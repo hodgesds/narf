@@ -169,6 +169,54 @@ fn smoke_abi_nfnetlink_needs_cap_net_admin() -> TestResult {
 }
 kernel_test_in!("syscall_abi/nft", smoke_abi_nfnetlink_needs_cap_net_admin);
 
+/// `netlink_dump_start`: a socket reads one listing at a time. While it does,
+/// another is `EBUSY`, and nothing of it is made.
+fn smoke_abi_nfnetlink_one_dump_at_a_time() -> TestResult {
+    const TABLES: usize = 200;
+    with_setup(|| {
+        let fd = open()?;
+        let many = |kind: u16, flags: u16| {
+            let mut datagram = message(NFNL_MSG_BATCH_BEGIN, 0, NFTABLES, &[]);
+            for n in 0..TABLES {
+                // NFTA_TABLE_NAME.
+                let name = alloc::format!("d{n:06}\0");
+                let name = [
+                    &12u16.to_ne_bytes()[..],
+                    &1u16.to_ne_bytes(),
+                    name.as_bytes(),
+                ]
+                .concat();
+                datagram.extend(message(kind, flags, 0, &name));
+            }
+            datagram.extend(message(NFNL_MSG_BATCH_END, 0, NFTABLES, &[]));
+            datagram
+        };
+        if !ask(fd, &many(NEWTABLE, NLM_F_CREATE))?.is_empty() {
+            return Err("adding tables failed");
+        }
+        let list = message(GETTABLE, NLM_F_DUMP, 0, &[]);
+        let two = [&list[..], &list].concat();
+        let replies = ask(fd, &two)?;
+        let again = ask(fd, &list)?;
+        let deleted = ask(fd, &many(DELTABLE, 0))?;
+        close(fd);
+        let count = |replies: &[(u16, i64)], of: (u16, i64)| {
+            replies.iter().filter(|reply| **reply == of).count()
+        };
+        if count(&replies, (NLMSG_ERROR, -16)) != 1 || count(&replies, (NLMSG_DONE, 0)) != 1 {
+            return Err("a second dump was not EBUSY");
+        }
+        if count(&replies, (NEWTABLE, 0)) != TABLES || count(&again, (NEWTABLE, 0)) != TABLES {
+            return Err("a listing that is read in pieces is not whole");
+        }
+        if !deleted.is_empty() {
+            return Err("deleting the tables failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/nft", smoke_abi_nfnetlink_one_dump_at_a_time);
+
 /// CAP_NET_ADMIN in a user namespace governs the network namespaces that it
 /// owns, and not the initial one.
 #[cfg(feature = "container")]

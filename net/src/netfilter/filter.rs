@@ -22,7 +22,9 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::rules::{Chain, ElemData, Match, Rule, Table};
 use super::{
@@ -75,25 +77,28 @@ fn conntrack_bit(nfproto: u8) -> u16 {
 #[derive(Clone, Debug)]
 pub struct Ruleset {
     tables: Arc<Vec<Arc<Table>>>,
-    order: Arc<HookOrder>,
     generation: u32,
     last_table: u64,
     last_base_chain: u64,
-    /// What it needs of each packet: see [`Filter::active`].
-    active: u16,
     /// Something was changed since the copy was made.
     changed: bool,
+}
+
+/// What packets read of a [`Ruleset`]. Nothing else holds one, so that the
+/// last packet that does is soon gone when it was replaced ([`retire`]).
+#[derive(Debug, Default)]
+struct Live {
+    tables: Arc<Vec<Arc<Table>>>,
+    order: HookOrder,
 }
 
 impl Ruleset {
     fn new() -> Self {
         Self {
             tables: Arc::default(),
-            order: Arc::default(),
             generation: 1,
             last_table: 0,
             last_base_chain: 0,
-            active: 0,
             changed: false,
         }
     }
@@ -112,6 +117,15 @@ impl Ruleset {
         self.tables
             .iter()
             .find(|table| table.family == family && table.name == name)
+    }
+
+    /// The table with `handle`.
+    pub fn table_by_handle(&self, handle: u64) -> Option<&Arc<Table>> {
+        let index = self
+            .tables
+            .binary_search_by_key(&handle, |table| table.handle)
+            .ok()?;
+        self.tables.get(index)
     }
 
     /// A table, to change it.
@@ -151,8 +165,9 @@ impl Ruleset {
         self.last_base_chain
     }
 
-    /// Bring `order` and `active` up to date with the tables.
-    fn index(&mut self) {
+    /// What packets read of it, and what it needs of each packet
+    /// ([`Filter::active`]).
+    fn index(&self) -> (Arc<Live>, u16) {
         let mut order = HookOrder::default();
         let mut active = 0;
         for (t, table) in self.tables.iter().enumerate() {
@@ -181,21 +196,22 @@ impl Ruleset {
                 (priority, Reverse(chain.registered))
             });
         }
-        self.order = Arc::new(order);
-        self.active = active;
         if active & ACTIVE_IPV6 != 0 {
             IPV6_CHAINS.store(true, Ordering::Release);
         }
+        let tables = self.tables.clone();
+        (Arc::new(Live { tables, order }), active)
     }
 
     /// `nft_table_validate`: whether the jumps from every base chain end, and
     /// soon enough.
     ///
     /// They may go through [`JUMP_STACK`] chains, the base chain included; a
-    /// jump back into a chain goes through any number. And at no hook may they
-    /// make a packet meet more than [`MAX_REPEATED`] rules beyond meeting
-    /// each once.
-    pub fn jumps_end(&self) -> bool {
+    /// jump back into a chain goes through any number. And at no hook may what
+    /// they repeat for one packet cost more than [`MAX_REPEATED`].
+    ///
+    /// `rest` is called between the base chains (`cond_resched`).
+    pub fn jumps_end(&self, rest: &dyn Fn()) -> bool {
         let mut repeated = [0u64; 2 * HookPoint::NUM];
         for table in self.tables.iter() {
             let mut walk = Walk::new(table);
@@ -205,6 +221,7 @@ impl Ruleset {
                 let Some(base) = chain.base else {
                     continue;
                 };
+                rest();
                 let Some(reach) = walk.chain(index, 0) else {
                     return false;
                 };
@@ -225,30 +242,51 @@ impl Ruleset {
     }
 }
 
-/// The most rules that the jumps may make one packet meet again at a hook.
+/// The most that the jumps may repeat for one packet at a hook, as [`cost`]
+/// counts it.
 ///
 /// The cost of a rule list grows with its length, which is its owner's
-/// choice; jumps multiply it: 16 chains with two jumps each to the next come
-/// to some hundred thousand evaluations of 31 rules. Linux lets them. The
-/// rulesets of Docker, firewalld and kube-proxy jump to most chains from one
-/// place and repeat only short ones, such as the one rule that marks a packet
-/// for masquerading, once for each service and endpoint: tens of thousands of
-/// those fit.
-const MAX_REPEATED: u64 = 65_536;
+/// choice, and with the memory that it is charged for; jumps multiply it: 16
+/// chains with two jumps each to the next cost some 200000, and have 31
+/// rules. Linux lets them. This much takes a packet about a millisecond.
+///
+/// The rulesets of Docker, firewalld and kube-proxy jump to most chains from
+/// one place, which repeats nothing, and to short ones from many: kube-proxy
+/// jumps to the rule that marks a packet for masquerading (a cost of 5) once
+/// for each service and endpoint, for which there is room 26000 times.
+const MAX_REPEATED: u64 = 131_072;
 
-/// The rules in the chains that jumps from the chains `bases` lead to, those
-/// included, each counted once.
+/// What it costs to evaluate `rule` of `table`: one for the rule and for each
+/// expression, and in a set a step more each time the set doubles.
+fn cost(table: &Table, rule: &Rule) -> u64 {
+    let exprs = rule.exprs.iter().map(|expr| match expr {
+        Expr::Lookup { set, .. } => {
+            let set = nft_expr::find_set(&table.sets, *set);
+            let len = set.map_or(0, |set| set.elements.len());
+            1 + u64::from(usize::BITS - len.leading_zeros())
+        }
+        _ => 1,
+    });
+    1 + exprs.sum::<u64>()
+}
+
+/// The [`cost`] of the rules in the chains that jumps from the chains `bases`
+/// lead to, those included, each counted once.
 fn rules_reached(table: &Table, bases: &[usize]) -> u64 {
     let mut seen = alloc::vec![false; table.chains.len()];
     let mut maps = alloc::collections::BTreeSet::new();
     let mut next = bases.to_vec();
-    let mut rules = 0;
+    let mut sum = 0;
     while let Some(index) = next.pop() {
         if core::mem::replace(&mut seen[index], true) {
             continue;
         }
         let chain = &table.chains[index];
-        rules += chain.rules.len() as u64;
+        sum += chain
+            .rules
+            .iter()
+            .map(|rule| cost(table, rule))
+            .sum::<u64>();
         for expr in chain.rules.iter().flat_map(|rule| &rule.exprs) {
             match expr {
                 Expr::Verdict(nft_expr::Verdict::Jump { chain, .. }) => {
@@ -272,7 +310,7 @@ fn rules_reached(table: &Table, bases: &[usize]) -> u64 {
             }
         }
     }
-    rules
+    sum
 }
 
 /// `NFT_JUMP_STACK_SIZE`.
@@ -283,8 +321,8 @@ const JUMP_STACK: usize = 16;
 struct Reach {
     /// The most chains gone through behind this one.
     height: usize,
-    /// The most rules evaluated from its first on, those of the chains it
-    /// jumps to included.
+    /// The most that its rules cost ([`cost`]), those of the chains it jumps to
+    /// included.
     evaluations: u64,
 }
 
@@ -292,9 +330,9 @@ struct Reach {
 #[derive(Clone, Copy, Debug, Default)]
 struct Targets {
     height: usize,
-    /// Evaluations before a jump comes back.
+    /// What a jump costs until it comes back.
     jump: u64,
-    /// Evaluations of a jump that does not come back.
+    /// What a jump costs that does not come back.
     goto: u64,
 }
 
@@ -356,7 +394,7 @@ impl<'a> Walk<'a> {
                 .evaluations
                 .saturating_add(targets.jump)
                 .max(targets.goto)
-                .saturating_add(1);
+                .saturating_add(cost(table, rule));
         }
         self.chains[index] = Some(reach);
         Some(reach)
@@ -404,14 +442,63 @@ fn next_generation(generation: u32) -> u32 {
     generation.wrapping_add(1).max(1)
 }
 
+/// What was replaced while a packet read it.
+static RETIRED: IrqSafeSpinLock<Vec<Arc<Live>>> = IrqSafeSpinLock::new(Vec::new());
+
+static DESTROY_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(destroy_retired), false);
+
+/// Free what was replaced (`nf_tables_commit_release`), in the task that
+/// replaced it. A packet on another CPU may still read it, and must not be the
+/// one to free it in the middle of an interrupt: then it is left to a worker
+/// (`nf_tables_trans_destroy_work`).
+fn retire(old: Arc<Live>) {
+    if let Err(old) = Arc::try_unwrap(old).map(drop) {
+        RETIRED.lock().push(old);
+        arm_destroy();
+    }
+}
+
+fn arm_destroy() {
+    // SAFETY: the delayed work is a static.
+    unsafe { workqueue::queue_delayed_work(workqueue::system_wq(), &DESTROY_WORK, 1) };
+}
+
+fn destroy_retired(_: WorkRef) {
+    let mut read = core::mem::take(&mut *RETIRED.lock());
+    // Nobody can come to read them any more. The others are freed here.
+    read.retain(|old| Arc::strong_count(old) > 1);
+    if !read.is_empty() {
+        RETIRED.lock().append(&mut read);
+        arm_destroy();
+    }
+}
+
+/// The ruleset of a [`Filter`], and the same for packets.
+#[derive(Debug)]
+struct Current {
+    ruleset: Ruleset,
+    live: Arc<Live>,
+}
+
+impl Current {
+    fn new() -> Self {
+        Self {
+            ruleset: Ruleset::new(),
+            live: Arc::default(),
+        }
+    }
+}
+
 /// The ruleset of a network namespace, and what packets need to know of it.
 #[derive(Debug)]
 pub struct Filter {
-    inner: IrqSafeSpinLock<Ruleset>,
+    inner: IrqSafeSpinLock<Current>,
     /// What the ruleset needs of each packet, readable without the lock: a
     /// bit for each [`slot`] with a base chain, [`ACTIVE_CT`] and
     /// [`ACTIVE_CT6`].
     active: AtomicU16,
+    /// `nft_net->commit_mutex`: held from the start of a batch to its end.
+    pub(crate) commit_mutex: Mutex<()>,
 }
 
 impl Default for Filter {
@@ -423,8 +510,9 @@ impl Default for Filter {
 impl Filter {
     pub fn new() -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(Ruleset::new()),
+            inner: IrqSafeSpinLock::new(Current::new()),
             active: AtomicU16::new(0),
+            commit_mutex: Mutex::new(()),
         }
     }
 
@@ -441,8 +529,8 @@ impl Filter {
 
     /// Get-or-create a table and chain of the in-kernel API, and change it.
     fn chain_mut(&self, table: &str, chain: &str, f: impl FnOnce(&mut Chain)) {
-        let mut guard = self.inner.lock();
-        let ruleset = &mut *guard;
+        let mut current = self.inner.lock();
+        let ruleset = &mut current.ruleset;
         let table = if ruleset.table(NFPROTO_IPV4, table).is_some() {
             ruleset.table_mut(NFPROTO_IPV4, table)
         } else {
@@ -452,8 +540,11 @@ impl Filter {
             f(table.chain(chain));
         }
         ruleset.generation = next_generation(ruleset.generation);
-        ruleset.index();
-        self.active.store(ruleset.active, Ordering::Release);
+        let (live, active) = ruleset.index();
+        let old = core::mem::replace(&mut current.live, live);
+        self.active.store(active, Ordering::Release);
+        drop(current);
+        retire(old);
     }
 
     /// Add a rule. Auto-creates the table and chain.
@@ -469,12 +560,9 @@ impl Filter {
     /// The verdict of the base chains at `hook`, which run in ascending
     /// priority until one drops the packet.
     fn eval_hook(&self, hook: HookPoint, at: &Arrival<'_>) -> Verdict {
-        let (tables, order) = {
-            let ruleset = self.inner.lock();
-            (ruleset.tables.clone(), ruleset.order.clone())
-        };
-        for &(table, chain) in &order[slot(at.packet.nfproto, hook)] {
-            let Some(table) = tables.get(table) else {
+        let live = self.inner.lock().live.clone();
+        for &(table, chain) in &live.order[slot(at.packet.nfproto, hook)] {
+            let Some(table) = live.tables.get(table) else {
                 continue;
             };
             let Some(chain) = table.chains.get(chain) else {
@@ -488,15 +576,15 @@ impl Filter {
         Verdict::Accept
     }
 
-    /// The tables of one moment, for a listing.
+    /// The tables of one moment.
     pub fn snapshot(&self) -> Arc<Vec<Arc<Table>>> {
-        self.inner.lock().tables.clone()
+        self.inner.lock().ruleset.tables.clone()
     }
 
-    /// Start an nfnetlink batch: a private copy of the ruleset to change, and
-    /// the generation it was made from for [`Self::commit`].
+    /// Start an nfnetlink batch or a listing: a private copy of the ruleset,
+    /// and the generation it was made from for [`Self::commit`].
     pub fn fork(&self) -> (u32, Ruleset) {
-        let mut ruleset = self.inner.lock().clone();
+        let mut ruleset = self.inner.lock().ruleset.clone();
         ruleset.changed = false;
         (ruleset.generation, ruleset)
     }
@@ -509,30 +597,37 @@ impl Filter {
             return true;
         }
         new.generation = next_generation(base);
-        new.index();
-        let active = new.active;
+        let (live, active) = new.index();
+        let new = Current { ruleset: new, live };
         let old = {
-            let mut live = self.inner.lock();
-            if live.generation != base {
+            let mut current = self.inner.lock();
+            if current.ruleset.generation != base {
                 return false;
             }
             self.active.store(active, Ordering::Release);
-            core::mem::replace(&mut *live, new)
+            core::mem::replace(&mut *current, new)
         };
         // Freed outside the lock.
-        drop(old);
+        drop(old.ruleset);
+        retire(old.live);
         true
+    }
+
+    /// Forget all tables, of a namespace that is gone.
+    pub(super) fn clear(&self) {
+        let old = {
+            let mut current = self.inner.lock();
+            self.active.store(0, Ordering::Release);
+            core::mem::replace(&mut *current, Current::new())
+        };
+        drop(old.ruleset);
+        retire(old.live);
     }
 
     /// Reset to empty. Test-only.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
-        let old = {
-            let mut ruleset = self.inner.lock();
-            self.active.store(0, Ordering::Release);
-            core::mem::replace(&mut *ruleset, Ruleset::new())
-        };
-        drop(old);
+        self.clear();
     }
 }
 

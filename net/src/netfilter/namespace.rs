@@ -154,6 +154,7 @@ pub(crate) fn remove(id: u64) {
     // Not under the lock, which every packet of a namespace takes. A packet on
     // another CPU may still hold the namespace: it finds little to free.
     if let Some(gone) = gone {
+        gone.filter.clear();
         gone.conntrack.clear();
         gone.conntrack6.clear();
     }

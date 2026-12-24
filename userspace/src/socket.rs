@@ -1466,6 +1466,8 @@ pub struct SocketFile {
     netlink_pktinfo: AtomicBool,
     netlink_broadcast_error: AtomicBool,
     netlink_no_enobufs: AtomicBool,
+    /// The listing that a NETLINK_NETFILTER socket is reading.
+    netlink_dump: IrqSafeSpinLock<netlink_queue::RunningDump>,
     netlink_cap_ack: AtomicBool,
     netlink_ext_ack: AtomicBool,
     netlink_strict_check: AtomicBool,
@@ -2665,6 +2667,7 @@ impl SocketFile {
             netlink_pktinfo: AtomicBool::new(false),
             netlink_broadcast_error: AtomicBool::new(false),
             netlink_no_enobufs: AtomicBool::new(false),
+            netlink_dump: IrqSafeSpinLock::new(netlink_queue::RunningDump::None),
             netlink_cap_ack: AtomicBool::new(false),
             netlink_ext_ack: AtomicBool::new(false),
             netlink_strict_check: AtomicBool::new(false),
@@ -9207,6 +9210,7 @@ impl SocketFile {
     }
 
     fn dispatch_netlink_netfilter(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        use narf_net::netlink_netfilter::{self, Answer, Sender};
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
@@ -9219,23 +9223,31 @@ impl SocketFile {
                 // socket's network namespace, of its opener and of the
                 // sender.
                 let ns = self.net_ns_id();
-                let admin = self.netfilter_admin.lock().clone().or_else(|| {
+                let delegated = self.netfilter_admin.lock().clone();
+                let admin = delegated.or_else(|| {
                     self.netlink_net_admin()
                         .then(|| narf_net::netfilter::NetfilterAdminHandle::for_request(ns))
                 });
-                // One answer refuses the whole datagram.
-                let refused = admin.is_none().then_some(buf);
-                let requests =
-                    netlink_queue::requests(if refused.is_some() { &[] } else { buf }, true);
-                for request in refused.into_iter().chain(requests) {
-                    let mut replies = narf_net::netlink_netfilter::build_replies_authorized(
-                        ns,
-                        request,
-                        admin.as_ref(),
-                    );
+                let task = netlink_queue::CurrentTask::new();
+                for request in netlink_queue::requests(buf, true) {
+                    if task.rest() {
+                        break;
+                    }
+                    let (mut replies, refused) =
+                        match netlink_netfilter::answer(ns, request, admin.as_ref(), &task) {
+                            Answer::Messages(replies) => (replies, false),
+                            Answer::Refused(replies) => (replies, true),
+                            Answer::Dump(dump) => match self.netlink_dump_start(dump, &task) {
+                                Ok(()) => continue,
+                                Err(errno) => (netlink_netfilter::refuse(request, errno), false),
+                            },
+                        };
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
                     if let Err(error) = self.queue_netlink_replies(replies) {
                         return SocketOpResult::Err(error);
+                    }
+                    if refused {
+                        break;
                     }
                 }
                 narf_net::readiness::notify(0);
@@ -9258,6 +9270,7 @@ impl SocketFile {
                 match message {
                     Some(message) => {
                         let group = self.record_queued_netlink_group(flags, message.len());
+                        self.netlink_dump_continue();
                         let n = buf.len().min(message.len());
                         buf[..n].copy_from_slice(&message[..n]);
                         let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));

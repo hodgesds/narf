@@ -14,14 +14,16 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use narf_lib::mutex::{Mutex, MutexGuard};
+
 use crate::netfilter::conntrack::{self, ConntrackSnapshot};
-use crate::netfilter::filter::Filter;
+use crate::netfilter::filter::{Filter, Ruleset};
 use crate::netfilter::{
     Address, NetfilterAdminHandle, NetfilterRights, Tuple, NFPROTO_IPV4, NFPROTO_IPV6,
     NFPROTO_UNSPEC,
 };
 use crate::netlink_nft::{
-    self, Message, Refused, Transaction, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, EPERM,
+    self, Message, Transaction, EINVAL, EMLINK, ENOENT, ENOMEM, EOPNOTSUPP, EPERM,
 };
 
 const NLMSG_HDRLEN: usize = 16;
@@ -70,6 +72,19 @@ const IPS_CONFIRMED: u32 = 1 << 3;
 const ERANGE: i32 = 34;
 const ERESTART: i32 = 85;
 const NLA_TYPE_MASK: u16 = !(3 << 14);
+/// About as many bytes, and as many messages, of a dump are made at a time.
+const DUMP_BYTES: usize = 16 * 1024;
+const DUMP_MESSAGES: usize = 64;
+
+/// What a request does in the name of the task that sent it.
+pub trait Sender {
+    /// `cond_resched`, between two messages. True when a fatal signal waits for
+    /// the task, which will hear no answer.
+    fn rest(&self) -> bool;
+
+    /// `mutex_lock`.
+    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()>;
+}
 
 pub(crate) fn align(len: usize) -> usize {
     (len + 3) & !3
@@ -223,12 +238,11 @@ fn find_attr(attrs: &[u8], requested_kind: u16) -> Option<&[u8]> {
     None
 }
 
-/// `ctnetlink_parse_tuple` of `CTA_TUPLE_ORIG`.
-fn requested_tuple<A>(attrs: &[u8]) -> Option<Tuple<A>>
+/// `ctnetlink_parse_tuple` of `CTA_TUPLE_ORIG` or `CTA_TUPLE_REPLY`.
+fn parse_tuple<A>(tuple: &[u8]) -> Option<Tuple<A>>
 where
     A: Address + for<'a> TryFrom<&'a [u8]>,
 {
-    let tuple = find_attr(attrs, CTA_TUPLE_ORIG)?;
     let ip = find_attr(tuple, CTA_TUPLE_IP)?;
     let proto = find_attr(tuple, CTA_TUPLE_PROTO)?;
     let src_ip = A::try_from(find_attr(ip, address_attr::<A>())?).ok()?;
@@ -315,71 +329,175 @@ fn with_ruleset<R>(net_ns_id: u64, f: impl FnOnce(&Filter) -> R) -> R {
     f(&crate::netfilter::namespace::get(net_ns_id).filter)
 }
 
-/// `ctnetlink_get_conntrack`.
-fn get_conntrack(net_ns_id: u64, message: Message<'_>, seq: u32) -> Result<Vec<Vec<u8>>, i32> {
-    if message.flags & NLM_F_DUMP != 0 {
-        let mut replies = Vec::new();
-        if matches!(message.family, NFPROTO_UNSPEC | NFPROTO_IPV4) {
-            let flows = conntrack::snapshot_in(net_ns_id);
-            replies.extend(flows.iter().map(|entry| encode_entry(entry, seq, true)));
-        }
-        if matches!(message.family, NFPROTO_UNSPEC | NFPROTO_IPV6) {
-            let flows = conntrack::snapshot6_in(net_ns_id);
-            replies.extend(flows.iter().map(|entry| encode_entry(entry, seq, true)));
-        }
-        replies.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
-        return Ok(replies);
-    }
+/// `ctnetlink_get_conntrack` of one flow, by its tuple in either direction.
+fn get_conntrack(net_ns_id: u64, message: Message<'_>, seq: u32) -> Result<Vec<u8>, i32> {
+    let tuple = find_attr(message.attrs, CTA_TUPLE_ORIG)
+        .or_else(|| find_attr(message.attrs, CTA_TUPLE_REPLY))
+        .ok_or(EINVAL)?;
     match message.family {
-        NFPROTO_IPV4 => find_conntrack(&conntrack::snapshot_in(net_ns_id), message.attrs, seq),
-        NFPROTO_IPV6 => find_conntrack(&conntrack::snapshot6_in(net_ns_id), message.attrs, seq),
-        _ => Err(EINVAL),
+        NFPROTO_IPV4 => {
+            let tuple = parse_tuple(tuple).ok_or(EINVAL)?;
+            let flow = conntrack::find_in(net_ns_id, &tuple).ok_or(ENOENT)?;
+            Ok(encode_entry(&flow, seq, false))
+        }
+        NFPROTO_IPV6 => {
+            let tuple = parse_tuple(tuple).ok_or(EINVAL)?;
+            let flow = conntrack::find6_in(net_ns_id, &tuple).ok_or(ENOENT)?;
+            Ok(encode_entry(&flow, seq, false))
+        }
+        _ => Err(EOPNOTSUPP),
     }
 }
 
-/// The one of `flows` that `attrs` names by its number or its tuple.
-fn find_conntrack<A>(
-    flows: &[ConntrackSnapshot<A>],
-    attrs: &[u8],
+/// What a [`Dump`] lists.
+enum Listed {
+    Nftables(netlink_nft::Dump),
+    /// The IPv4 flows of a namespace, then the IPv6 ones: which are left, and
+    /// the number of the next.
+    Flows {
+        net_ns_id: u64,
+        ipv4: bool,
+        ipv6: bool,
+        next: u64,
+    },
+}
+
+/// A listing whose reader has not seen its end (`struct netlink_callback`). It
+/// is made as it is read, so that it takes no more memory than its reader has
+/// room for.
+pub struct Dump {
     seq: u32,
-) -> Result<Vec<Vec<u8>>, i32>
-where
-    A: Address + AsRef<[u8]> + for<'a> TryFrom<&'a [u8]>,
-{
-    let requested_id = find_attr(attrs, CTA_ID)
-        .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
-        .map(|raw| u64::from(u32::from_be_bytes(raw)));
-    let requested_tuple = requested_tuple::<A>(attrs);
-    if requested_id.is_none() && requested_tuple.is_none() {
-        return Err(EINVAL);
+    listed: Listed,
+    ended: bool,
+}
+
+impl core::fmt::Debug for Dump {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Dump")
+            .field("seq", &self.seq)
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
     }
-    let found = flows.iter().find(|entry| {
-        requested_id == Some(entry.id)
-            || requested_tuple.is_some_and(|tuple| {
-                tuple.src_ip == entry.orig_src
-                    && tuple.dst_ip == entry.orig_dst
-                    && tuple.src_port == entry.orig_sport
-                    && tuple.dst_port == entry.orig_dport
-                    && tuple.proto == entry.l4proto_num
-            })
-    });
-    let entry = found.ok_or(ENOENT)?;
-    Ok(alloc::vec![encode_entry(entry, seq, false)])
+}
+
+impl Dump {
+    /// `netlink_dump`: the next messages, `NLMSG_DONE` behind the last.
+    pub fn fill(&mut self, sender: &dyn Sender) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut bytes = 0;
+        while !self.ended && bytes < DUMP_BYTES && out.len() < DUMP_MESSAGES {
+            let made = out.len();
+            self.more(&mut out);
+            bytes += out[made..].iter().map(Vec::len).sum::<usize>();
+            sender.rest();
+        }
+        out
+    }
+
+    /// Whether [`Self::fill`] has given the last message.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Add a few messages, or none, to `out`.
+    fn more(&mut self, out: &mut Vec<Vec<u8>>) {
+        let seq = self.seq;
+        match &mut self.listed {
+            Listed::Nftables(dump) => {
+                if let Some(message) = dump.next() {
+                    out.push(message);
+                    return;
+                }
+            }
+            Listed::Flows {
+                net_ns_id,
+                ipv4,
+                ipv6,
+                next,
+            } => {
+                if *ipv4 {
+                    match conntrack::page_in(*net_ns_id, next) {
+                        Some(flows) => {
+                            out.extend(flows.iter().map(|flow| encode_entry(flow, seq, true)));
+                        }
+                        None => (*ipv4, *next) = (false, 0),
+                    }
+                    return;
+                }
+                if *ipv6 {
+                    match conntrack::page6_in(*net_ns_id, next) {
+                        Some(flows) => {
+                            out.extend(flows.iter().map(|flow| encode_entry(flow, seq, true)));
+                        }
+                        None => *ipv6 = false,
+                    }
+                    return;
+                }
+            }
+        }
+        self.ended = true;
+        out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
+    }
+}
+
+/// The answer to a request.
+#[derive(Debug)]
+pub enum Answer {
+    /// These messages.
+    Messages(Vec<Vec<u8>>),
+    /// The sender may not ask: this, and nothing for the rest of the datagram.
+    Refused(Vec<Vec<u8>>),
+    /// A listing to start, unless the socket still has one
+    /// ([`refuse`] with `EBUSY`).
+    Dump(alloc::boxed::Box<Dump>),
+}
+
+impl Answer {
+    fn dump(seq: u32, listed: Listed) -> Self {
+        Self::Dump(alloc::boxed::Box::new(Dump {
+            seq,
+            listed,
+            ended: false,
+        }))
+    }
+}
+
+/// `netlink_ack` of the first message in `request` with an error.
+pub fn refuse(request: &[u8], errno: i32) -> Vec<Vec<u8>> {
+    let request = Request::read(request);
+    request.iter().map(|request| ack(errno, request)).collect()
 }
 
 /// `nfnetlink_rcv_msg`: the answer to a message outside a batch.
-fn answer(net_ns_id: u64, request: &Request<'_>) -> Result<Vec<Vec<u8>>, i32> {
+fn answer_message(net_ns_id: u64, request: &Request<'_>) -> Result<Answer, i32> {
     let Some(message) = request.message() else {
-        return Ok(Vec::new());
+        return Ok(Answer::Messages(Vec::new()));
     };
     match request.subsystem() {
         // Changes are taken in a batch only (`NFNL_CB_BATCH`).
         NFNL_SUBSYS_NFTABLES => {
             let (_, ruleset) = with_ruleset(net_ns_id, Filter::fork);
-            netlink_nft::get(&ruleset, message, request.seq)
+            Ok(match netlink_nft::get(ruleset, message, request.seq)? {
+                netlink_nft::Answer::Messages(messages) => Answer::Messages(messages),
+                netlink_nft::Answer::Dump(dump) => {
+                    Answer::dump(request.seq, Listed::Nftables(dump))
+                }
+            })
         }
         NFNL_SUBSYS_CTNETLINK if message.kind == IPCTNL_MSG_CT_GET => {
-            get_conntrack(net_ns_id, message, request.seq)
+            if message.flags & NLM_F_DUMP != 0 {
+                let of =
+                    |family| matches!(message.family, NFPROTO_UNSPEC) || message.family == family;
+                let listed = Listed::Flows {
+                    net_ns_id,
+                    ipv4: of(NFPROTO_IPV4),
+                    ipv6: of(NFPROTO_IPV6),
+                    next: 0,
+                };
+                return Ok(Answer::dump(request.seq, listed));
+            }
+            let flow = get_conntrack(net_ns_id, message, request.seq)?;
+            Ok(Answer::Messages(alloc::vec![flow]))
         }
         NFNL_SUBSYS_CTNETLINK => Err(EOPNOTSUPP),
         // No such subsystem.
@@ -391,25 +509,49 @@ fn answer(net_ns_id: u64, request: &Request<'_>) -> Result<Vec<Vec<u8>>, i32> {
 enum End<'a> {
     /// `NFNL_BATCH_DONE`, by this message.
     Done(Request<'a>),
-    /// The datagram ended, or a message failed: nothing is applied, and the
-    /// answers so far are sent.
-    Abort,
+    /// The datagram ended, which only asks whether the changes could be made
+    /// (`nft -c`): nothing is applied (`NFNL_ABORT_VALIDATE`).
+    Check,
+    /// A message failed: nothing is applied, and the answers are sent.
+    Failed,
     /// A message cannot be read, or another batch begins in this one: nothing
     /// is applied or answered.
     Malformed,
     /// There is no memory for a message: that is the only answer.
     NoMemory,
+    /// The sender is being killed: nothing is applied or answered.
+    Killed,
+}
+
+/// The table that a message which adds a rule or an element adds it to: family
+/// and `NFTA_RULE_TABLE`, or `NFTA_SET_ELEM_LIST_TABLE`, which is the same.
+fn adds_to<'a>(message: &Message<'a>) -> Option<(u8, &'a [u8])> {
+    let adds = matches!(
+        message.kind,
+        netlink_nft::NFT_MSG_NEWRULE | netlink_nft::NFT_MSG_NEWSETELEM
+    );
+    let table = find_attr(message.attrs, netlink_nft::NFTA_RULE_TABLE as u16);
+    table.filter(|_| adds).map(|table| (message.family, table))
 }
 
 /// Read the messages of a batch behind its first and apply them to
-/// `transaction`.
+/// `transaction`. Behind the message number `too_far`, the first after which
+/// the jumps go too far, whatever is added to its table goes too far as well
+/// (`NFT_VALIDATE_DO`).
 fn read_batch<'a>(
     mut rest: &'a [u8],
     transaction: &mut Transaction,
+    too_far: Option<usize>,
     replies: &mut Vec<Vec<u8>>,
+    sender: &dyn Sender,
 ) -> End<'a> {
     let mut failed = false;
+    let mut number = 0;
+    let mut too_far_in = None;
     while rest.len() >= NLMSG_HDRLEN {
+        if sender.rest() {
+            return End::Killed;
+        }
         let Some((request, message)) =
             Request::read(rest).and_then(|request| Some((request, request.message()?)))
         else {
@@ -421,14 +563,22 @@ fn read_batch<'a>(
             return End::Malformed;
         } else if request.kind == NFNL_MSG_BATCH_END {
             return if failed {
-                End::Abort
+                End::Failed
             } else {
                 End::Done(request)
             };
         } else if request.kind < NLMSG_MIN_TYPE || request.subsystem() != NFNL_SUBSYS_NFTABLES {
             Err(EINVAL)
         } else {
-            transaction.change(message)
+            let mut result = transaction.change(message);
+            if too_far == Some(number) {
+                too_far_in = adds_to(&message);
+                result = Err(EMLINK);
+            } else if too_far_in.is_some() && too_far_in == adds_to(&message) {
+                result = result.and(Err(EMLINK));
+            }
+            number += 1;
+            result
         };
         if result == Err(ENOMEM) {
             return End::NoMemory;
@@ -441,14 +591,60 @@ fn read_batch<'a>(
         }
         rest = request.skip(rest);
     }
-    End::Abort
+    if failed {
+        End::Failed
+    } else {
+        End::Check
+    }
+}
+
+/// Which message of a batch, all of which `ruleset` takes, is the first after
+/// which the jumps go too far. Linux looks at them after each message
+/// (`NFT_VALIDATE_DO`); here the batch is run in part some times over, since a
+/// look at them takes longer than a message.
+fn first_too_far(ruleset: &Ruleset, rest: &[u8], sender: &dyn Sender) -> usize {
+    let mut messages = Vec::new();
+    let mut left = rest;
+    while let Some(request) = Request::read(left) {
+        if request.kind == NFNL_MSG_BATCH_END {
+            break;
+        }
+        messages.extend(request.message());
+        left = request.skip(left);
+    }
+    // After `fine` messages they do not, after `bad` they do.
+    let (mut fine, mut bad) = (0, messages.len());
+    while bad - fine > 1 {
+        let half = fine + (bad - fine) / 2;
+        let mut transaction = Transaction::new(ruleset.clone());
+        for message in &messages[..half] {
+            let _ = transaction.change(*message);
+            if sender.rest() {
+                return 0;
+            }
+        }
+        let rest = || {
+            sender.rest();
+        };
+        if transaction.jumps_end(&rest) {
+            fine = half;
+        } else {
+            bad = half;
+        }
+    }
+    fine
 }
 
 /// `nfnetlink_rcv_skb_batch` and `nfnetlink_rcv_batch`: the messages behind
 /// `begin` change a private copy of the ruleset, which replaces the ruleset at
 /// the batch's end. Without that end, or after any error, nothing is changed.
 /// The answers are errors and acknowledgements only.
-fn run_batch(net_ns_id: u64, begin: &Request<'_>, rest: &[u8]) -> Vec<Vec<u8>> {
+fn run_batch(
+    net_ns_id: u64,
+    begin: &Request<'_>,
+    rest: &[u8],
+    sender: &dyn Sender,
+) -> Vec<Vec<u8>> {
     let Some((header, attrs)) = begin.body() else {
         return Vec::new();
     };
@@ -465,9 +661,25 @@ fn run_batch(net_ns_id: u64, begin: &Request<'_>, rest: &[u8]) -> Vec<Vec<u8>> {
         Some(Some(generation)) => u32::from_be_bytes(*generation),
         Some(None) => return alloc::vec![ack(ERANGE, begin)],
     };
-    let mut strict = false;
+    with_ruleset(net_ns_id, |live| {
+        // `nf_tables_valid_genid` takes it, and `nf_tables_commit` or
+        // `nf_tables_abort` gives it back.
+        let _turn = sender.lock(&live.commit_mutex);
+        change_ruleset(live, expected, begin, rest, sender)
+    })
+}
+
+/// [`run_batch`] with the namespace's `commit_mutex` held.
+fn change_ruleset(
+    live: &Filter,
+    expected: u32,
+    begin: &Request<'_>,
+    rest: &[u8],
+    sender: &dyn Sender,
+) -> Vec<Vec<u8>> {
+    let mut too_far = None;
     loop {
-        let (generation, ruleset) = with_ruleset(net_ns_id, Filter::fork);
+        let (generation, ruleset) = live.fork();
         if expected != 0 && expected != generation {
             return alloc::vec![ack(ERESTART, begin)];
         }
@@ -475,48 +687,62 @@ fn run_batch(net_ns_id: u64, begin: &Request<'_>, rest: &[u8]) -> Vec<Vec<u8>> {
         if begin.flags & NLM_F_ACK != 0 {
             replies.push(ack(0, begin));
         }
-        let mut transaction = Transaction::new(ruleset, strict);
-        let end = match read_batch(rest, &mut transaction, &mut replies) {
-            End::Done(end) => end,
-            End::Abort => return replies,
-            End::Malformed => return Vec::new(),
+        let mut transaction = Transaction::new(ruleset.clone());
+        let end = match read_batch(rest, &mut transaction, too_far, &mut replies, sender) {
+            End::Done(end) => Some(end),
+            End::Check => None,
+            End::Failed => return replies,
+            End::Malformed | End::Killed => return Vec::new(),
             End::NoMemory => return alloc::vec![ack(ENOMEM, begin)],
+        };
+        let jumps_end = transaction.jumps_end(&|| {
+            sender.rest();
+        });
+        if !jumps_end && too_far.is_none() {
+            // `NFNL_BATCH_REPLAY`, to say which message is wrong.
+            too_far = Some(first_too_far(&ruleset, rest, sender));
+            continue;
+        }
+        if !jumps_end {
+            replies.insert(0, ack(EMLINK, begin));
+            return replies;
+        }
+        let Some(end) = end else {
+            return replies;
         };
         let ruleset = match transaction.finish() {
             Ok(ruleset) => ruleset,
-            Err(Refused::Jumps(_)) if !strict => {
-                strict = true;
-                continue;
-            }
-            Err(Refused::Jumps(errno) | Refused::Batch(errno)) => {
+            Err(errno) => {
                 replies.insert(0, ack(errno, begin));
                 return replies;
             }
         };
-        if with_ruleset(net_ns_id, |live| live.commit(generation, ruleset)) {
+        if live.commit(generation, ruleset) {
             if end.flags & NLM_F_ACK != 0 {
                 replies.push(ack(0, &end));
             }
             return replies;
         }
-        // `NFNL_BATCH_REPLAY`: the ruleset has changed since.
+        // A rule that comes from inside the kernel went in meanwhile.
     }
 }
 
-/// `nfnetlink_rcv`: the replies to one datagram sent in namespace
-/// `net_ns_id`. Without authority over it, to list or to change, nothing in the
-/// datagram is looked at and its first message is answered with `EPERM`. What
-/// is no whole message is passed over.
-pub fn build_replies_authorized(
+/// `nfnetlink_rcv`: the answer to the first message of `request`, or to the
+/// batch that it begins, sent in namespace `net_ns_id`. Without authority over
+/// it, to list or to change, that is `EPERM`. What is no whole message is
+/// passed over.
+pub fn answer(
     net_ns_id: u64,
-    datagram: &[u8],
+    request: &[u8],
     admin: Option<&NetfilterAdminHandle>,
-) -> Vec<Vec<u8>> {
-    let Some(first) = Request::read(datagram) else {
-        return Vec::new();
+    sender: &dyn Sender,
+) -> Answer {
+    let Some(first) = Request::read(request) else {
+        return Answer::Messages(Vec::new());
     };
     let is_batch = first.kind == NFNL_MSG_BATCH_BEGIN;
-    let needed = if is_batch {
+    let resets = first.kind == (NFNL_SUBSYS_NFTABLES << 8) | netlink_nft::NFT_MSG_GETRULE_RESET;
+    let needed = if is_batch || resets {
         NetfilterRights::RULESET
     } else {
         NetfilterRights::READ
@@ -524,37 +750,77 @@ pub fn build_replies_authorized(
     let allowed =
         admin.is_some_and(|admin| admin.net_ns_id() == net_ns_id && admin.check(needed).is_ok());
     if !allowed {
-        return alloc::vec![ack(EPERM, &first)];
+        return Answer::Refused(alloc::vec![ack(EPERM, &first)]);
     }
     if is_batch {
-        return run_batch(net_ns_id, &first, first.skip(datagram));
+        return Answer::Messages(run_batch(net_ns_id, &first, first.skip(request), sender));
     }
     // `netlink_rcv_skb`.
     let mut replies = Vec::new();
+    if first.flags & NLM_F_REQUEST != 0 && first.kind >= NLMSG_MIN_TYPE {
+        match answer_message(net_ns_id, &first) {
+            Ok(Answer::Messages(messages)) => replies = messages,
+            // It ends with NLMSG_DONE, not with an acknowledgement
+            // (`netlink_dump_start`).
+            Ok(dump) => return dump,
+            Err(errno) => {
+                replies.push(ack(errno, &first));
+                return Answer::Messages(replies);
+            }
+        }
+    }
+    if first.flags & NLM_F_ACK != 0 {
+        replies.push(ack(0, &first));
+    }
+    Answer::Messages(replies)
+}
+
+/// A sender whose task nothing else waits for.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) struct Alone;
+
+#[cfg(any(test, feature = "kernel-test"))]
+impl Sender for Alone {
+    fn rest(&self) -> bool {
+        false
+    }
+
+    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+        loop {
+            if let Some(guard) = mutex.try_lock() {
+                return guard;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// The answers to all requests of a datagram, listings to their end.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn build_replies_authorized(
+    net_ns_id: u64,
+    datagram: &[u8],
+    admin: Option<&NetfilterAdminHandle>,
+) -> Vec<Vec<u8>> {
+    let mut replies = Vec::new();
     let mut rest = datagram;
     while let Some(request) = Request::read(rest) {
-        rest = request.skip(rest);
-        let mut acknowledge = request.flags & NLM_F_ACK != 0;
-        if request.flags & NLM_F_REQUEST != 0 && request.kind >= NLMSG_MIN_TYPE {
-            match answer(net_ns_id, &request) {
-                Ok(mut answers) => {
-                    // A dump ends with NLMSG_DONE, not with an
-                    // acknowledgement (`netlink_dump_start`).
-                    let ended = answers
-                        .last()
-                        .is_some_and(|last| last.get(4..6) == Some(&NLMSG_DONE.to_ne_bytes()[..]));
-                    acknowledge &= !ended;
-                    replies.append(&mut answers);
-                }
-                Err(errno) => {
-                    replies.push(ack(errno, &request));
-                    acknowledge = false;
+        match answer(net_ns_id, rest, admin, &Alone) {
+            Answer::Messages(mut messages) => replies.append(&mut messages),
+            Answer::Refused(mut messages) => {
+                replies.append(&mut messages);
+                break;
+            }
+            Answer::Dump(mut dump) => {
+                while !dump.ended() {
+                    replies.append(&mut dump.fill(&Alone));
                 }
             }
         }
-        if acknowledge {
-            replies.push(ack(0, &request));
+        if request.kind == NFNL_MSG_BATCH_BEGIN {
+            break;
         }
+        rest = request.skip(rest);
     }
     replies
 }
@@ -749,6 +1015,16 @@ mod tests {
         }
         let replies = build_replies_authorized(0, &two, Some(&reader));
         narf_kernel_test::kt_assert!(replies.len() >= 2);
+        // A listing that takes the counters back changes the ruleset.
+        let kind = (NFNL_SUBSYS_NFTABLES << 8) | netlink_nft::NFT_MSG_GETRULE_RESET;
+        let reset = frame(
+            kind,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            1,
+            &[NFPROTO_IPV4, 0, 0, 0],
+        );
+        let replies = build_replies_authorized(0, &reset, Some(&reader));
+        narf_kernel_test::kt_assert_eq!(&replies[0][16..20], &(-EPERM).to_ne_bytes());
         let batch = crate::netlink_nft_tests::batch(&[]);
         let replies = build_replies_authorized(0, &batch, Some(&reader));
         narf_kernel_test::kt_assert_eq!(replies.len(), 1);
@@ -759,25 +1035,26 @@ mod tests {
     }
     narf_kernel_test::kernel_test_in!("net/netlink_netfilter", every_request_needs_authority);
 
+    /// `ctnetlink_get_conntrack` asks for a tuple: the number of a flow alone
+    /// is `EINVAL`, a tuple that no flow has `ENOENT`.
     fn missing_point_query_returns_enoent() -> narf_kernel_test::TestResult {
         crate::netfilter::conntrack::__reset_for_test();
-        let mut body = alloc::vec![NFPROTO_IPV4, 0, 0, 0];
-        push_attr(&mut body, CTA_ID, &99u32.to_be_bytes());
-        let query = frame(
-            (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET,
-            NLM_F_REQUEST,
-            78,
-            &body,
-        );
-        let replies = build_replies(&query);
-        narf_kernel_test::kt_assert_eq!(
-            i32::from_ne_bytes(
-                replies[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
-                    .try_into()
-                    .unwrap()
-            ),
-            -ENOENT
-        );
+        let mut by_id = Vec::new();
+        push_attr(&mut by_id, CTA_ID, &99u32.to_be_bytes());
+        let mut by_tuple = Vec::new();
+        let unknown = tuple([192, 0, 2, 1], [192, 0, 2, 2], 1, 2, 17);
+        push_attr(&mut by_tuple, CTA_TUPLE_REPLY | NLA_F_NESTED, &unknown);
+        for (attrs, errno) in [(by_id, EINVAL), (by_tuple, ENOENT)] {
+            let body = [&[NFPROTO_IPV4, 0, 0, 0][..], &attrs].concat();
+            let query = frame(
+                (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET,
+                NLM_F_REQUEST,
+                78,
+                &body,
+            );
+            let replies = build_replies(&query);
+            narf_kernel_test::kt_assert_eq!(&replies[0][16..20], &(-errno).to_ne_bytes());
+        }
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/netlink_netfilter", missing_point_query_returns_enoent);

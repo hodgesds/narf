@@ -348,6 +348,13 @@ impl NftSet {
     }
 }
 
+/// The handles of a table's chains, or of its sets, by name
+/// (`nft_table::chains_ht`).
+type Names = Arc<BTreeMap<Arc<str>, u64>>;
+
+/// The most patterns [`Table::free_set_name`] remembers.
+const PATTERNS: usize = 8;
+
 /// A table: the chains and sets of one family. Both are in the order of
 /// their handles, which is that of their creation.
 #[derive(Clone, Debug)]
@@ -362,6 +369,11 @@ pub struct Table {
     pub userdata: Vec<u8>,
     pub chains: Vec<Arc<Chain>>,
     pub sets: Vec<Arc<NftSet>>,
+    chain_names: Names,
+    set_names: Names,
+    /// For what stands before and behind the number in the names of sets, a
+    /// number below which none is free.
+    numbered: BTreeMap<(String, String), usize>,
     _charge: Arc<Charge>,
 }
 
@@ -375,6 +387,9 @@ impl Table {
             userdata: Vec::new(),
             chains: Vec::new(),
             sets: Vec::new(),
+            chain_names: Names::default(),
+            set_names: Names::default(),
+            numbered: BTreeMap::new(),
             _charge: Arc::default(),
         }
     }
@@ -407,7 +422,34 @@ impl Table {
     }
 
     pub fn find_chain(&self, name: &str) -> Option<&Arc<Chain>> {
-        self.chains.iter().find(|chain| chain.name == name)
+        self.chains
+            .get(self.chain_index(*self.chain_names.get(name)?)?)
+    }
+
+    /// Put in a chain with a handle from [`Self::next_handle`] and a name that
+    /// no other has.
+    pub fn add_chain(&mut self, chain: Chain) {
+        Arc::make_mut(&mut self.chain_names).insert(chain.name.as_str().into(), chain.handle);
+        self.chains.push(Arc::new(chain));
+    }
+
+    /// Take the chain with `handle` out. What it refers to is still counted.
+    pub fn take_chain(&mut self, handle: u64) -> Option<Arc<Chain>> {
+        let index = self.chain_index(handle)?;
+        let chain = self.chains.remove(index);
+        Arc::make_mut(&mut self.chain_names).remove(chain.name.as_str());
+        Some(chain)
+    }
+
+    /// Give the chain with `handle` a name that no other has.
+    pub fn rename_chain(&mut self, handle: u64, name: &str) {
+        let Some(chain) = self.chain_mut(handle) else {
+            return;
+        };
+        let old = core::mem::replace(&mut chain.name, name.into());
+        let names = Arc::make_mut(&mut self.chain_names);
+        names.remove(old.as_str());
+        names.insert(name.into(), handle);
     }
 
     /// Where the chain with `handle` is.
@@ -424,7 +466,31 @@ impl Table {
     }
 
     pub fn find_set(&self, name: &str) -> Option<&Arc<NftSet>> {
-        self.sets.iter().find(|set| set.name == name)
+        nft_expr::find_set(&self.sets, *self.set_names.get(name)?)
+    }
+
+    /// Put in a set with a handle from [`Self::next_handle`] and a name that no
+    /// other has.
+    pub fn add_set(&mut self, set: NftSet) {
+        Arc::make_mut(&mut self.set_names).insert(set.name.as_str().into(), set.handle);
+        self.sets.push(Arc::new(set));
+    }
+
+    /// The first name that no set has of `before`, a number, and `after`
+    /// (`nf_tables_set_alloc_name`).
+    pub fn free_set_name(&mut self, before: &str, after: &str) -> String {
+        let pattern = (String::from(before), String::from(after));
+        let mut number = self.numbered.get(&pattern).copied().unwrap_or(0);
+        let mut name = alloc::format!("{before}{number}{after}");
+        while self.set_names.contains_key(name.as_str()) {
+            number += 1;
+            name = alloc::format!("{before}{number}{after}");
+        }
+        if self.numbered.len() >= PATTERNS && !self.numbered.contains_key(&pattern) {
+            self.numbered.clear();
+        }
+        self.numbered.insert(pattern, number);
+        name
     }
 
     /// The set with `handle`, to change it.
@@ -439,14 +505,14 @@ impl Table {
     /// Get-or-create a chain for in-kernel rules: one named after a hook is
     /// that hook's base chain.
     pub fn chain(&mut self, name: &str) -> &mut Chain {
-        let index = match self.chains.iter().position(|c| c.name == name) {
+        let known = self.chain_names.get(name).copied();
+        let index = match known.and_then(|handle| self.chain_index(handle)) {
             Some(index) => index,
             None => {
                 let base =
                     HookPoint::from_chain_name(name).map(|hook| BaseHook { hook, priority: 0 });
                 let handle = self.next_handle();
-                self.chains
-                    .push(Arc::new(Chain::new(name.into(), handle, base)));
+                self.add_chain(Chain::new(name.into(), handle, base));
                 self.chains.len() - 1
             }
         };
@@ -507,6 +573,14 @@ impl Table {
             return;
         };
         let set = self.sets.remove(index);
+        Arc::make_mut(&mut self.set_names).remove(set.name.as_str());
+        for ((before, after), free) in &mut self.numbered {
+            let number = set.name.strip_prefix(before.as_str());
+            let number = number.and_then(|rest| rest.strip_suffix(after.as_str()));
+            if let Some(Ok(number)) = number.map(str::parse::<usize>) {
+                *free = number.min(*free);
+            }
+        }
         self.uncount_elements(set.elements.values());
     }
 

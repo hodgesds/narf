@@ -14,9 +14,9 @@ use crate::netfilter::{
     Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC,
 };
 use crate::netlink_netfilter::{
-    build_replies_authorized, frame, push_attr, push_string_attr, NFNL_SUBSYS_NFTABLES, NLMSG_DONE,
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_NONREC, NLM_F_REPLACE,
-    NLM_F_REQUEST,
+    answer, build_replies_authorized, frame, push_attr, push_string_attr, Alone, Answer,
+    NFNL_SUBSYS_NFTABLES, NLMSG_DONE, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use crate::netlink_nft::*;
 
@@ -608,7 +608,7 @@ fn nft_jump_tree_is_refused() -> TestResult {
     for through_maps in [false, true] {
         let refused = tree(0x7566_770e, 16, through_maps);
         kt_assert_eq!(refused, (Some(EMLINK), 0, Verdict::Accept));
-        // About 2^13 evaluations.
+        // About 2^13 rules met.
         let taken = tree(0x7566_770e, 13, through_maps);
         kt_assert_eq!(taken, (None, 25, Verdict::Accept));
     }
@@ -643,12 +643,12 @@ fn nft_jump_tree_is_refused() -> TestResult {
         chain.rules.resize(60_000, jumps.clone());
         chain.rules.resize(100_000, plain);
     }
-    kt_assert!(ruleset.jumps_end());
+    kt_assert!(ruleset.jumps_end(&|| {}));
     let table = ruleset.table_mut(NFPROTO_IPV4, "t");
     if let Some(chain) = table.and_then(|table| table.chain_mut(base)) {
         chain.rules.resize(160_000, jumps);
     }
-    kt_assert!(!ruleset.jumps_end());
+    kt_assert!(!ruleset.jumps_end(&|| {}));
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_jump_tree_is_refused);
@@ -1529,3 +1529,86 @@ fn rule_counter(rules: &[Vec<u8>]) -> Option<(u64, u64)> {
     };
     Some((number(2)?, number(1)?))
 }
+
+/// `netlink_dump`: a listing is made in pieces as it is read, and goes on with
+/// the ruleset that it began with when that was changed.
+fn nft_listing_in_pieces() -> TestResult {
+    let nft = Nft::with_input(0x7566_7730);
+    let long = rule("in", &[verdict(NFT_CONTINUE)]).raw(NFTA_RULE_USERDATA, &[7; 200]);
+    let rules: Vec<_> = (0..300)
+        .map(|_| (NFT_MSG_NEWRULE, APPEND, long.clone()))
+        .collect();
+    kt_assert!(nft.send(&rules).is_empty());
+    let request = message(NFT_MSG_GETRULE, NLM_F_DUMP, nft.family, 1, &Attrs::new());
+    let Answer::Dump(mut dump) = answer(nft.ns, &request, Some(&nft.admin), &Alone) else {
+        return TestResult::Fail("a dump is no listing");
+    };
+    let mut seen = dump.fill(&Alone);
+    kt_assert!(!dump.ended() && seen.len() < 100);
+    kt_assert_eq!(nft.call(NFT_MSG_DELRULE, 0, &rule("in", &[])), 0);
+    while !dump.ended() {
+        seen.append(&mut dump.fill(&Alone));
+    }
+    kt_assert_eq!(seen.len(), 301);
+    let flags = (NLM_F_MULTI | NLM_F_APPEND).to_ne_bytes();
+    kt_assert!(seen[..300].iter().all(|rule| rule[6..8] == flags));
+    kt_assert!(dump.fill(&Alone).is_empty());
+
+    // A set takes as many messages.
+    let numbers = set("s", 1, 0, 4);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWSET, NLM_F_CREATE, &numbers), 0);
+    for part in 0..3u32 {
+        let keys: Vec<Attrs> = (0..1000)
+            .map(|n| element(&(part * 1000 + n).to_be_bytes()))
+            .collect();
+        let attrs = elements("s", 0, &keys);
+        kt_assert_eq!(nft.call(NFT_MSG_NEWSETELEM, NLM_F_CREATE, &attrs), 0);
+    }
+    let of = Attrs::new()
+        .str(NFTA_SET_ELEM_LIST_TABLE, "t")
+        .str(NFTA_SET_ELEM_LIST_SET, "s");
+    let listed = nft.dump(NFT_MSG_GETSETELEM, &of);
+    kt_assert!(listed.len() > 2);
+    let sum: usize = listed
+        .iter()
+        .map(|message| list_len(message, NFTA_SET_ELEM_LIST_ELEMENTS))
+        .sum();
+    kt_assert_eq!(sum, 3000);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_listing_in_pieces);
+
+/// `NFNL_ABORT_VALIDATE`: a batch without its end (`nft -c`) changes nothing,
+/// and says of which message the jumps go too far. In a batch with one Linux
+/// says so of every message that adds to the table behind it (`EMLINK`).
+fn nft_check_reports_jumps() -> TestResult {
+    let nft = Nft::with_input(0x7566_7731);
+    let to = |chain: &str, target: &str| rule(chain, &[jump(target)]);
+    let bodies = [
+        (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("a", None, None)),
+        (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("b", None, None)),
+        (NFT_MSG_NEWRULE, APPEND, to("in", "a")),
+        (NFT_MSG_NEWRULE, APPEND, to("a", "b")),
+        (NFT_MSG_NEWRULE, APPEND, to("b", "a")),
+        (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("c", None, None)),
+        (NFT_MSG_NEWRULE, APPEND, to("in", "c")),
+    ];
+    let messages: Vec<Vec<u8>> = bodies
+        .iter()
+        .zip(1..)
+        .map(|((kind, flags, attrs), seq)| message(*kind, *flags, nft.family, seq, attrs))
+        .collect();
+    let whole = batch(&messages);
+    let check = &whole[..whole.len() - 20];
+    let before = nft.state();
+    for request in [&whole[..], check] {
+        let refused = errors(&nft.raw(request));
+        kt_assert_eq!(refused.as_slice(), [(5, EMLINK), (7, EMLINK)].as_slice());
+    }
+    // Without the wrong rule there is nothing to say.
+    let fine = batch(&messages[..4]);
+    kt_assert!(nft.raw(&fine[..fine.len() - 20]).is_empty());
+    kt_assert_eq!(nft.state(), before);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_check_reports_jumps);
