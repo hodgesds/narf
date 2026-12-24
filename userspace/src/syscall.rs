@@ -3660,6 +3660,12 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
 /// Linux equivalent (ring submission, cap bootstrap, FB/shmem
 /// handles, firmware install). A Linux-compiled libc never reaches
 /// here on its own; only NARF-aware callers issue these numbers.
+///
+/// A call has one number on an architecture. A row whose call has a Linux
+/// number there ([`Syscall::raw`]) is not dispatched: the last rows are for
+/// aarch64, whose ABI has only the `*at` forms of those calls. Under a
+/// seccomp filter none of the range is served
+/// ([`is_private_number`], `seccomp::let_through`).
 const NARF_EXTENSION_TABLE: &[(Syscall, u32)] = &[
     (Syscall::Submit, 0x4000),
     (Syscall::Bootstrap, 0x4001),
@@ -3718,8 +3724,8 @@ const NARF_EXTENSION_TABLE: &[(Syscall, u32)] = &[
 /// table, built once at compile time. `from_raw` is on the syscall hot path —
 /// called on every trap and on every parked-syscall backstop re-poll — so a
 /// linear scan of the ~300-row `LINUX_TABLE` was pure per-syscall tax. Linux
-/// wire numbers are all `< FROM_RAW_LEN`; NARF extensions (`0x4000+`) stay a
-/// short linear scan since they're sparse and far out of range.
+/// wire numbers are all `< FROM_RAW_LEN`; NARF extensions (`0x4000+`) have a
+/// table of their own ([`NARF_FROM_RAW`]).
 const FROM_RAW_LEN: usize = 1024;
 
 const fn build_from_raw() -> [Option<Syscall>; FROM_RAW_LEN] {
@@ -3743,6 +3749,35 @@ const fn build_from_raw() -> [Option<Syscall>; FROM_RAW_LEN] {
 }
 
 static LINUX_FROM_RAW: [Option<Syscall>; FROM_RAW_LEN] = build_from_raw();
+
+/// The range [`NARF_EXTENSION_TABLE`] numbers calls in. Linux has no system
+/// call there on any architecture.
+const NARF_PRIVATE_BASE: u32 = 0x4000;
+const NARF_PRIVATE_LEN: usize = 0x100;
+
+/// Whether `n` is one of the numbers only this kernel gives a meaning to.
+#[inline]
+pub(crate) const fn is_private_number(n: u32) -> bool {
+    n.wrapping_sub(NARF_PRIVATE_BASE) < NARF_PRIVATE_LEN as u32
+}
+
+/// Reverse map of [`NARF_EXTENSION_TABLE`], without the rows whose call has a
+/// Linux number on this architecture. A row outside the range fails the
+/// build.
+const fn build_private_from_raw() -> [Option<Syscall>; NARF_PRIVATE_LEN] {
+    let mut t = [None; NARF_PRIVATE_LEN];
+    let mut i = 0;
+    while i < NARF_EXTENSION_TABLE.len() {
+        let (call, n) = NARF_EXTENSION_TABLE[i];
+        if call.raw() == n {
+            t[(n - NARF_PRIVATE_BASE) as usize] = Some(call);
+        }
+        i += 1;
+    }
+    t
+}
+
+static NARF_FROM_RAW: [Option<Syscall>; NARF_PRIVATE_LEN] = build_private_from_raw();
 
 impl Syscall {
     /// Wire number for this syscall on the calling architecture.
@@ -3786,16 +3821,9 @@ impl Syscall {
                 return entry;
             }
         }
-        // NARF extensions live at 0x4000+ (sparse, far out of the Linux range);
-        // a short linear scan is fine and keeps them out of the dense table.
-        let mut j = 0;
-        while j < NARF_EXTENSION_TABLE.len() {
-            if NARF_EXTENSION_TABLE[j].1 == n {
-                return Some(NARF_EXTENSION_TABLE[j].0);
-            }
-            j += 1;
-        }
-        None
+        // NARF extensions live at 0x4000+, far out of the Linux range.
+        let private = n.wrapping_sub(NARF_PRIVATE_BASE) as usize;
+        NARF_FROM_RAW.get(private).copied().flatten()
     }
 }
 
@@ -6236,7 +6264,7 @@ mod from_raw_tests {
             }
         }
         for &(v, m) in NARF_EXTENSION_TABLE.iter() {
-            if m == n {
+            if m == n && v.raw() == n {
                 return Some(v);
             }
         }
@@ -6266,6 +6294,49 @@ mod from_raw_tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/syscall", smoke_syscall_from_raw_matches_tables);
+
+    /// A call that has a Linux number has no other: its row in the private
+    /// range is not dispatched. One without a Linux number keeps the private
+    /// one, which is how user programs built for this kernel call it.
+    fn smoke_syscall_private_number_only_without_a_linux_one() -> TestResult {
+        for &(call, n) in NARF_EXTENSION_TABLE {
+            if !super::is_private_number(n) {
+                return TestResult::Fail("an extension row is outside the private range");
+            }
+            let has_linux_number = LINUX_TABLE.iter().any(|&(v, _)| v == call);
+            let found = Syscall::from_raw(n);
+            if has_linux_number && found.is_some() {
+                return TestResult::Fail("a call answers to a second number");
+            }
+            if !has_linux_number && (found != Some(call) || call.raw() != n) {
+                return TestResult::Fail("a call without a Linux number lost its private one");
+            }
+        }
+        // `open` is 2 on x86_64 and private on arm64, whose ABI has only
+        // `openat`.
+        let open = Syscall::from_raw(0x406f);
+        #[cfg(target_arch = "x86_64")]
+        let expected = None;
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected = Some(Syscall::OpenFile);
+        if open != expected {
+            return TestResult::Fail("0x406f is not what this architecture gives it");
+        }
+        // The calls of the user runtime.
+        if Syscall::from_raw(0x4060) != Some(Syscall::Sigaction)
+            || Syscall::from_raw(0x4000) != Some(Syscall::Submit)
+        {
+            return TestResult::Fail("a call of the user runtime is not dispatched");
+        }
+        if super::is_private_number(0x3fff) || super::is_private_number(0x4100) {
+            return TestResult::Fail("the private range is not 0x4000..0x4100");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/syscall",
+        smoke_syscall_private_number_only_without_a_linux_one
+    );
 
     #[cfg(feature = "syscall-trace")]
     fn smoke_namespace_enoent_trace_admits_only_selected_paths() -> TestResult {

@@ -1558,6 +1558,25 @@ pub(crate) fn __test_seccomp_work(task: u64) -> Option<u8> {
     crate::task::with_task_ref(task, |t| t.seccomp_work.load(Ordering::Acquire))
 }
 
+/// The call `nr` that nothing in the filter chain stopped, or `None` with
+/// `-ENOSYS` for a native number of this kernel's own range.
+///
+/// A filter is written against the numbers Linux gives calls on the
+/// architecture it tests for. For a task with one, the private range is
+/// therefore what it is on Linux: numbers without a system call, so that a
+/// call has the one number the filter judges it by. The filter still sees the
+/// number first, and an action it has for unknown calls takes effect.
+fn let_through(ctx: &mut dyn TrapContext, task: u64, nr: u32, arch: u32) -> Option<u32> {
+    if crate::syscall::is_private_number(nr)
+        && arch == AUDIT_ARCH_NATIVE
+        && mode_of(task) == SECCOMP_MODE_FILTER
+    {
+        ctx.set_return(SyscallReturn::not_implemented());
+        return None;
+    }
+    Some(nr)
+}
+
 #[inline(never)]
 fn secure_computing_slow(ctx: &mut dyn TrapContext, nr: u32) -> Option<u32> {
     let task = current_task_id();
@@ -1584,7 +1603,7 @@ fn secure_computing_slow(ctx: &mut dyn TrapContext, nr: u32) -> Option<u32> {
     let args = [a.arg0, a.arg1, a.arg2, a.arg3, a.arg4, a.arg5];
     let arch = syscall_arch(ctx);
     match evaluate_arch(task, nr, arch, ctx.rip(), args) {
-        Verdict::Allow => Some(nr),
+        Verdict::Allow => let_through(ctx, task, nr, arch),
         Verdict::Return(v) => {
             ctx.set_return(SyscallReturn::ok(v as u64));
             None
@@ -1623,7 +1642,9 @@ fn secure_computing_slow(ctx: &mut dyn TrapContext, nr: u32) -> Option<u32> {
                     let a = *ctx.args();
                     let args = [a.arg0, a.arg1, a.arg2, a.arg3, a.arg4, a.arg5];
                     match evaluate_arch(task, new_nr, arch, ctx.rip(), args) {
-                        Verdict::Allow | Verdict::TraceEvent(_) => Some(new_nr),
+                        Verdict::Allow | Verdict::TraceEvent(_) => {
+                            let_through(ctx, task, new_nr, arch)
+                        }
                         _ => {
                             // A recheck that is not ALLOW skips without a
                             // second action, like `__seccomp_filter`
@@ -1648,7 +1669,7 @@ fn secure_computing_slow(ctx: &mut dyn TrapContext, nr: u32) -> Option<u32> {
             UserNotifWait::Response(response)
                 if response.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE != 0 =>
             {
-                Some(nr)
+                let_through(ctx, task, nr, arch)
             }
             UserNotifWait::Response(response) => {
                 let value = if response.error == 0 {
@@ -2481,6 +2502,86 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/seccomp", smoke_seccomp_user_notification_addfd);
+
+    /// Under a filter a number of the private range is no system call:
+    /// `-ENOSYS`, also when the filter allows what it does not name. The
+    /// filter's own answer comes first, Linux numbers are not touched, and a
+    /// task without a filter keeps the range.
+    fn smoke_seccomp_filter_refuses_private_numbers() -> TestResult {
+        struct Ctx {
+            args: crate::syscall::SyscallArgs,
+            ret: Option<SyscallReturn>,
+        }
+        impl TrapContext for Ctx {
+            fn args(&self) -> &crate::syscall::SyscallArgs {
+                &self.args
+            }
+            fn set_return(&mut self, ret: SyscallReturn) {
+                self.ret = Some(ret);
+            }
+            fn user_rsp(&self) -> u64 {
+                0
+            }
+            fn rip(&self) -> u64 {
+                0x40_0000
+            }
+            fn set_rip(&mut self, _rip: u64) {}
+            fn redirect_to_kernel(&mut self, _rip: u64, _rsp: u64) -> bool {
+                false
+            }
+        }
+        /// `sigaction` of the user runtime, on every architecture.
+        const PRIVATE: u32 = 0x4060;
+        const DENIED: u32 = 0x4061;
+        let install = |state: TaskSeccomp| {
+            let _m = MUTATION.lock();
+            set(current_task_id(), state);
+        };
+        let run = |nr: u32| {
+            let mut ctx = Ctx {
+                args: crate::syscall::SyscallArgs::default(),
+                ret: None,
+            };
+            let dispatched = secure_computing(&mut ctx, nr);
+            (dispatched, ctx.ret)
+        };
+        let read = crate::syscall::Syscall::Read.raw();
+
+        if run(PRIVATE) != (Some(PRIVATE), None) {
+            return TestResult::Fail("a task without a filter was refused a private number");
+        }
+        // `if (nr == DENIED) return ERRNO(EPERM); return ALLOW;`
+        let prog = validate(alloc::vec![
+            stmt(BPF_LD | BPF_W | BPF_ABS, 0),
+            jump(BPF_JMP | BPF_JEQ | BPF_K, DENIED, 0, 1),
+            stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 1),
+            stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        ])
+        .expect("deny-list fixture validates");
+        install(TaskSeccomp {
+            mode: SECCOMP_MODE_FILTER,
+            filter: Some(Arc::new(SeccompFilter::new(prog, None, false, None))),
+        });
+        let private = run(PRIVATE);
+        let denied = run(DENIED);
+        let linux = run(read);
+        install(TaskSeccomp::default());
+
+        if private != (None, Some(SyscallReturn::not_implemented())) {
+            return TestResult::Fail("a private number under a filter was not ENOSYS");
+        }
+        if denied != (None, Some(SyscallReturn::ok((-1i64) as u64))) {
+            return TestResult::Fail("the filter's own answer did not come first");
+        }
+        if linux != (Some(read), None) {
+            return TestResult::Fail("a Linux number the filter allows was refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/seccomp",
+        smoke_seccomp_filter_refuses_private_numbers
+    );
 
     /// An i386 call (x86_64 `int 0x80`, `TrapContext::in_ia32_syscall`)
     /// reaches the filter as Linux's compat entry presents it: with

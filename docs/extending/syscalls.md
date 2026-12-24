@@ -159,9 +159,19 @@ Two const tables map variants ↔ wire numbers:
 - **`NARF_EXTENSION_TABLE`** — arch-independent NARF-native syscalls in the
   `0x4000..=0x40FF` range (`:3492`), e.g. `(Syscall::ShmemCreate, 0x4020)`.
 
-Lookup is `Syscall::from_raw(n) -> Option<Self>` (`:3611`) and
-`Syscall::raw(self) -> u32` (`:3583`), both `const fn` linear scans over the
-two tables; an unwired variant reports `u32::MAX` from `raw()`.
+A call has **one number** on an architecture. If the variant has a
+`LINUX_TABLE` row there, that is its number: a `NARF_EXTENSION_TABLE` row for
+the same variant is not dispatched on that architecture and returns `ENOSYS`.
+The last rows of that table are for aarch64, whose Linux ABI has only the `*at`
+forms of those calls. A row outside the range fails the build. For a task with
+a seccomp filter none of the range is served: what the filter lets through
+returns `ENOSYS` (`seccomp::let_through`).
+
+- `Syscall::from_raw(n) -> Option<Self>` is one index into a reverse table built
+  at compile time: `LINUX_FROM_RAW` for Linux numbers, `NARF_FROM_RAW` for the
+  private range.
+- `Syscall::raw(self) -> u32` is a `const fn` that scans the two tables, the
+  Linux one first; an unwired variant reports `u32::MAX`.
 
 ## Worked example: a handler on an existing variant (no core edit)
 
