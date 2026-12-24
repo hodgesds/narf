@@ -36,6 +36,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{register_proc, slice_read, ProcFile};
@@ -195,12 +196,12 @@ pub struct ConntrackSnapshot {
     pub l4proto_num: u8,
     pub timeout: u32,
     pub state: &'static str,
-    pub orig_src: [u8; 4],
-    pub orig_dst: [u8; 4],
+    pub orig_src: IpAddr,
+    pub orig_dst: IpAddr,
     pub orig_sport: u16,
     pub orig_dport: u16,
-    pub reply_src: [u8; 4],
-    pub reply_dst: [u8; 4],
+    pub reply_src: IpAddr,
+    pub reply_dst: IpAddr,
     pub reply_sport: u16,
     pub reply_dport: u16,
     pub assured: bool,
@@ -1149,6 +1150,23 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// An address as `ct_seq_show` prints it: `%pI4`, or `%pI6` with every digit.
+struct FlowAddr(IpAddr);
+
+impl core::fmt::Display for FlowAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let address = match self.0 {
+            IpAddr::V4(address) => return write!(f, "{address}"),
+            IpAddr::V6(address) => address,
+        };
+        for (index, word) in address.segments().iter().enumerate() {
+            let colon = if index == 0 { "" } else { ":" };
+            write!(f, "{colon}{word:04x}")?;
+        }
+        Ok(())
+    }
+}
+
 fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let mut s = String::new();
@@ -1161,15 +1179,13 @@ fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
         //   [ASSURED] mark=0 use=N
         let _ = write!(
             s,
-            "{:<8} {} {:<7} {} {:>6} {:<10} src={}.{}.{}.{} dst={}.{}.{}.{} sport={} dport={} src={}.{}.{}.{} dst={}.{}.{}.{} sport={} dport={}",
+            "{:<8} {} {:<7} {} {:>6} {:<10} src={} dst={} sport={} dport={} src={} dst={} sport={} dport={}",
             ct.l3proto, ct.l3proto_num,
             ct.l4proto, ct.l4proto_num,
             ct.timeout, ct.state,
-            ct.orig_src[0], ct.orig_src[1], ct.orig_src[2], ct.orig_src[3],
-            ct.orig_dst[0], ct.orig_dst[1], ct.orig_dst[2], ct.orig_dst[3],
+            FlowAddr(ct.orig_src), FlowAddr(ct.orig_dst),
             ct.orig_sport, ct.orig_dport,
-            ct.reply_src[0], ct.reply_src[1], ct.reply_src[2], ct.reply_src[3],
-            ct.reply_dst[0], ct.reply_dst[1], ct.reply_dst[2], ct.reply_dst[3],
+            FlowAddr(ct.reply_src), FlowAddr(ct.reply_dst),
             ct.reply_sport, ct.reply_dport,
         );
         if ct.assured {
@@ -1761,24 +1777,34 @@ kernel_test_in!(
 
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
-    *FAKE_CT.lock() = alloc::vec![ConntrackSnapshot {
+    let flow = ConntrackSnapshot {
         l3proto: "ipv4",
         l3proto_num: 2,
         l4proto: "tcp",
         l4proto_num: 6,
         timeout: 431999,
         state: "ESTABLISHED",
-        orig_src: [10, 0, 0, 5],
-        orig_dst: [8, 8, 8, 8],
+        orig_src: IpAddr::from([10, 0, 0, 5]),
+        orig_dst: IpAddr::from([8, 8, 8, 8]),
         orig_sport: 42000,
         orig_dport: 80,
-        reply_src: [8, 8, 8, 8],
-        reply_dst: [203, 0, 113, 7],
+        reply_src: IpAddr::from([8, 8, 8, 8]),
+        reply_dst: IpAddr::from([203, 0, 113, 7]),
         reply_sport: 80,
         reply_dport: 32768,
         assured: true,
         use_count: 2,
-    }];
+    };
+    let us = [0xfd00, 0, 0, 0, 0, 0, 0, 1u16];
+    let flow6 = ConntrackSnapshot {
+        l3proto: "ipv6",
+        l3proto_num: 10,
+        orig_src: IpAddr::from(us),
+        reply_dst: IpAddr::from(us),
+        assured: false,
+        ..flow.clone()
+    };
+    *FAKE_CT.lock() = alloc::vec![flow, flow6];
     fn fake_fn(_: u64) -> Vec<ConntrackSnapshot> {
         FAKE_CT.lock().clone()
     }
@@ -1786,11 +1812,13 @@ fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     let body = render_nf_conntrack(0);
     CONNTRACK_HOOK.store(prev, Ordering::Release);
     let text = core::str::from_utf8(&body).unwrap_or("");
-    let ok = text.lines().count() == 1
+    let ok = text.lines().count() == 2
         && text.contains("ESTABLISHED")
         && text.contains("[ASSURED]")
         && text.contains("src=10.0.0.5")
-        && text.contains("dport=32768");
+        && text.contains("dport=32768")
+        && text.contains("ipv6     10 tcp ")
+        && text.contains("src=fd00:0000:0000:0000:0000:0000:0000:0001 dst=8.8.8.8");
     if ok {
         TestResult::Pass
     } else {
