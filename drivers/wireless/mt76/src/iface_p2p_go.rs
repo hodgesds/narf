@@ -489,6 +489,9 @@ impl P2pGoIface {
                     }
                 }
             }
+            ApEvent::PacketLoss { peer, packets } => {
+                narf_wireless::nl80211::notify_cqm_packet_loss(&self.name, peer, packets);
+            }
         }
         Ok(())
     }
@@ -763,9 +766,13 @@ impl WirelessNetIface for P2pGoIface {
         }
     }
     fn ap_station_info(&self, peer: [u8; 6]) -> Option<narf_wireless::StationInfo> {
+        // `mt792x_sta_statistics`.
         self.ap_station_macs()
             .contains(&peer)
-            .then(narf_wireless::StationInfo::default)
+            .then(|| narf_wireless::StationInfo {
+                tx_failed: transport::boot_go_station_tx_failed(peer),
+                ..Default::default()
+            })
     }
     fn ap_control_generation(&self) -> Option<NonZeroU64> {
         NonZeroU64::new(self.generation.load(Ordering::Acquire))

@@ -317,6 +317,9 @@ impl Mt76Iface {
                     }
                 }
             }
+            ApEvent::PacketLoss { peer, packets } => {
+                narf_wireless::nl80211::notify_cqm_packet_loss(&self.name, peer, packets);
+            }
         }
         Ok(())
     }

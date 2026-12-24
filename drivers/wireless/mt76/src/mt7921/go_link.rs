@@ -25,8 +25,8 @@
 //!   capture stays open for the home station marks the GO `fenced`; it
 //!   renews again before its port reopens (`open_ap_capture`).
 //! - **TX completions.** `data_pending` entries carry `PendingOwner::Go`;
-//!   the home owner's waits retire a GO completion, whose TX status changes
-//!   nothing, and the GO's waits credit a station completion to the home link.
+//!   the home owner's waits retire a GO completion, whose TX status only
+//!   counts for its station, and the GO's waits credit a station completion to the home link.
 //! - **Channel.** Same channel only: beside an associated home station the
 //!   GO requires the home grant's primary channel (no 6 GHz) and leaves the
 //!   device-global tuning to the home owner; beside an idle home station it
@@ -301,9 +301,13 @@ impl<B: Backend> Session<B> {
             let _ = self.backend.open_receive_capture(self.receive_epoch);
         }
     }
-    /// An AP-owner FIFO entry: the GO's own in the GO role.
-    pub(super) fn push_ap_pending(&mut self) {
+    /// An AP-owner FIFO entry: the GO's own in the GO role. `destination` is
+    /// the frame's receiver.
+    pub(super) fn push_ap_pending(&mut self, destination: [u8; 6]) {
         let now = self.backend.now_ns();
+        if let Some(owner) = self.ap_owner.as_mut() {
+            owner.tx_peer = (destination[0] & 1 == 0).then_some(destination);
+        }
         if self.go_role() {
             self.data_pending.push_go(now);
         } else {
@@ -311,12 +315,12 @@ impl<B: Backend> Session<B> {
         }
     }
     /// Retire the front FIFO entry for an AP-owner wait. In the GO role a
-    /// home station entry is credited to the home link (`tx_credit`) and
-    /// `None` returned; otherwise the completion is the AP owner's.
+    /// home station entry is credited to the home link (`tx_credit`);
+    /// otherwise the completion is the AP owner's data frame.
     pub(super) fn retire_ap_completion(
         &mut self,
         completion: crate::mt7921::packet_tx::Completion,
-    ) -> Option<crate::mt7921::packet_tx::Completion> {
+    ) {
         match self.data_pending.pop_owner() {
             Some(PendingOwner::Station(link)) if self.go_role() => {
                 if link == self.station.link
@@ -324,9 +328,28 @@ impl<B: Backend> Session<B> {
                 {
                     self.station.tx_credit.push_back(completion.status);
                 }
-                None
             }
-            _ => Some(completion),
+            _ => {
+                let now = self.backend.now_ns();
+                if let Some(owner) = self.ap_owner.as_mut() {
+                    owner.frame_done(completion.status, completion.status == 0, now);
+                }
+            }
+        }
+    }
+    /// A home-owner wait retired the GO's data frame.
+    pub(super) fn retire_go_completion(
+        &mut self,
+        completion: crate::mt7921::packet_tx::Completion,
+    ) {
+        let now = self.backend.now_ns();
+        if let Some(owner) = self
+            .go
+            .as_mut()
+            .filter(|go| !go.swapped)
+            .and_then(|go| go.ap.as_mut())
+        {
+            owner.frame_done(completion.status, completion.status == 0, now);
         }
     }
     /// In the GO role, the next copy for the AP receive loop: the GO's own
@@ -493,6 +516,7 @@ impl<B: Backend> Session<B> {
             floor: 0,
             fenced: false,
             demuxed: alloc::collections::VecDeque::new(),
+            tx_peer: None,
         });
         role.stage(Stage::ApStart);
         role.boot_started = Some(role.backend.now_ns());
@@ -643,5 +667,10 @@ impl<B: Backend> Session<B> {
             .and_then(|go| go.ap.as_ref())
             .map(|owner| owner.peers.addresses())
             .unwrap_or_default()
+    }
+    /// `wcid->stats.tx_failed` of a GO peer.
+    pub(super) fn go_station_tx_failed(&self, peer: [u8; 6]) -> Option<u32> {
+        let owner = self.go.as_ref().filter(|go| !go.swapped)?.ap.as_ref()?;
+        owner.peers.get(peer).map(|peer| peer.tx.failed)
     }
 }
