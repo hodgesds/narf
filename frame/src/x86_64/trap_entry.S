@@ -290,6 +290,12 @@ common_trap:
     /* RDI = pointer to the trap frame (the current RSP). */
     mov rdi, rsp
 
+    /* The handler's frame record links to this trap frame, marked by bit 0,
+     * so that a walk of the frame pointers goes on at the interrupted
+     * instruction, with the registers of the frame (Linux
+     * ENCODE_FRAME_POINTER). POP_GPRS puts the interrupted RBP back. */
+    lea rbp, [rsp + 1]
+
     /* Call the Rust dispatcher. It may either:
      *   - return normally → we pop regs and iretq, resuming at the
      *     (possibly rewritten) RIP in the trap frame. This is how the

@@ -376,7 +376,7 @@ const STACK_DEPTH_REPORT_BYTES: usize = 24 * 1024;
 /// Hosted builds (the btrfs host harness) link without the kernel linker
 /// script, so there is no text range and nothing is reported as one.
 #[cfg(target_os = "none")]
-fn kernel_text_range() -> (u64, u64) {
+pub(crate) fn kernel_text_range() -> (u64, u64) {
     extern "C" {
         static __text_start: u8;
         static __text_end: u8;
@@ -388,7 +388,7 @@ fn kernel_text_range() -> (u64, u64) {
 }
 
 #[cfg(not(target_os = "none"))]
-fn kernel_text_range() -> (u64, u64) {
+pub(crate) fn kernel_text_range() -> (u64, u64) {
     (0, 0)
 }
 

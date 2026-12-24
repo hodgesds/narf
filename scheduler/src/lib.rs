@@ -115,6 +115,7 @@ pub mod steal;
 mod task_mm;
 mod topology;
 pub mod tunables;
+pub mod unwind;
 mod user_policy;
 pub mod workqueue;
 mod workqueue_tests;
