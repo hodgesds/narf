@@ -143,6 +143,7 @@ pub mod scsi_ioctl;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
+pub mod super_owner;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
@@ -171,6 +172,7 @@ mod propagation_tests;
 mod random_e2e_tests;
 mod scsi_generic_tests;
 mod securityfs_tests;
+mod super_owner_tests;
 mod sysfs_dmi_tests;
 mod sysfs_e2e_tests;
 mod sysfs_tests;
@@ -1242,6 +1244,17 @@ pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     fn identity(&self) -> u64;
 }
 
+/// The network namespace of an ioctl's or an open's caller
+/// ([`IoctlContext::net_ns`]), kept by a file that belongs to it (Linux
+/// `get_net(current->nsproxy->net_ns)`).
+pub trait NetNs: Send + Sync + core::fmt::Debug {
+    /// Its id in the network layer; 0 is the initial namespace.
+    fn id(&self) -> u64;
+    /// Linux `ns_capable(net->user_ns, cap)` for the task that is calling
+    /// now, which need not be the one that opened the file.
+    fn capable(&self, cap: u32) -> bool;
+}
+
 /// `read(2)` and `write(2)` of a file whose requests hold pointers to other
 /// memory of the caller's, like `/dev/sg*`: it gets the caller's buffer as it
 /// is, and the memory through `context`. Both return a count, or an errno;
@@ -1284,6 +1297,30 @@ pub trait IoctlContext: Sync {
     /// key claim is recorded for. `None` when the context has no task
     /// credentials (no claim then matches).
     fn fsuid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_euid()`, as an id of the initial user namespace. `None`
+    /// when the context has no task credentials.
+    fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
+    /// one of its supplementary groups. Fail-closed default.
+    fn in_egroup(&self, _gid: u32) -> bool {
+        false
+    }
+    /// Linux `make_kuid(current_user_ns(), uid)`: the caller's `uid` as an
+    /// id of the initial user namespace; `None` for one with no mapping.
+    fn make_kuid(&self, _uid: u32) -> Option<u32> {
+        None
+    }
+    /// Linux `make_kgid(current_user_ns(), gid)`; see [`Self::make_kuid`].
+    fn make_kgid(&self, _gid: u32) -> Option<u32> {
+        None
+    }
+    /// The calling task's network namespace. `None` when the context has no
+    /// task.
+    fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
     }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
@@ -1871,8 +1908,9 @@ pub trait FileOps: Send + Sync {
 
     /// Whether a change of the owner or the mode is for the filesystem's server
     /// to allow, which gets it with the caller's ids, and not for the VFS
-    /// (`ATTR_FORCE` in `fuse_setattr`). For a directory [`DirOps::mode_check`]
-    /// says so.
+    /// (`ATTR_FORCE` in `fuse_setattr`). Such a file may also be executed as
+    /// soon as one execute bit is set (`fuse_permission`). For a directory
+    /// [`DirOps::mode_check`] says so.
     fn setattr_forced(&self) -> bool {
         false
     }
@@ -2729,6 +2767,18 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for
+    /// before it asks for the device pages ([`FileOps::mmap_shared_backing`]):
+    /// device memory whose clear or move is still pending, which Linux waits
+    /// for in the first fault (`ttm_bo_vm_fault_idle`). `None`, the default,
+    /// when there is nothing to wait for. When the wait fails, so does the
+    /// `mmap`, as `EAGAIN` when it is `TimedOut`. A backing that is `Busy`
+    /// because such work was queued after the wait is waited for again. A
+    /// wrapper of another file asks that file.
+    fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
     /// Stable identity of the object whose direct mmap pages this operation
     /// exposes. Wrappers which forward `mmap_fault` and `truncate` to another
     /// file must forward this too, so truncation can find their VMA owners.
@@ -2889,11 +2939,10 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Export one DRM GEM handle as a dma-buf-like file. DRM drivers whose
-    /// GEM namespace is per-open override this instead of using the legacy
-    /// card-global export hook below. Linux routes
-    /// `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling `drm_file` for the
-    /// same reason: an integer handle is meaningful only in that open.
+    /// Export one of this DRM open's GEM handles as a dma-buf-like file.
+    /// Linux routes `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling
+    /// `drm_file` too: an integer handle is meaningful only in that open.
+    /// `NotFound` for a handle the open does not hold.
     fn drm_prime_export_file(
         &self,
         _gem_handle: u32,
@@ -3756,9 +3805,8 @@ pub trait DirOps: Send + Sync {
 
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
-    /// Default: unsupported — filesystems that can't hold a socket inode
-    /// leave the bound path invisible (`bind` still succeeds; connection
-    /// routing is independent of this node). tmpfs/memfs override it.
+    /// Default: unsupported — `bind` to a pathname on a filesystem that can't
+    /// hold a socket inode fails with EPERM.
     fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
@@ -4011,16 +4059,13 @@ pub trait FsInstance: Send + Sync + 'static {
         None
     }
 
-    /// `sb->s_user_ns`: the user namespace this filesystem was mounted from.
-    /// `None` is the initial one.
+    /// `sb->s_user_ns`: the user namespace the superblock belongs to, as
+    /// [`super_owner::record`] was told when it was made. `None` is the initial
+    /// one. The same for every view of the superblock, as
+    /// [`Self::backing_identity`] is.
     fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        None
+        super_owner::of(self.backing_identity())
     }
-
-    /// Record [`FsInstance::user_ns`] of a filesystem just made. Only one that
-    /// can be mounted from another user namespace, and be ID-mapped, needs to
-    /// keep it.
-    fn set_user_ns(&self, _owner: Option<Arc<dyn NsOwner>>) {}
 
     /// Root directory. Path resolution starts here for any path under
     /// the mount.
@@ -5076,6 +5121,11 @@ pub struct PinnedScope {
     /// `RESOLVE_NO_MAGICLINKS` — a proc-fd magic link stops the walk
     /// instead of jumping to the fd's file.
     pub no_magiclinks: bool,
+    /// `nd_jump_link` of a walk with `RESOLVE_NO_XDEV`, `RESOLVE_BENEATH` or
+    /// `RESOLVE_IN_ROOT` — a `/proc/<pid>` link leads out of it and stops it
+    /// with `CrossDevice`. Under `RESOLVE_NO_XDEV` Linux follows one that
+    /// stays on the mount it is on; this refuses that as well.
+    pub no_jumps: bool,
     /// `RESOLVE_BENEATH` — the walk may not leave the pinned root: a `..`
     /// at it (`follow_dotdot`'s `in_root`) and an absolute symlink
     /// (`nd_jump_root`) stop it with `CrossDevice` (`-EXDEV`), where
@@ -5264,7 +5314,8 @@ pub enum PinnedTarget {
     Directory,
     /// A non-directory leaf: [`PinnedWalk::dir`] is its parent, `name`
     /// the leaf spelling the caller asked for. `symlink` says that it is a
-    /// symlink, which the walk was not to follow.
+    /// symlink, which the walk was not to follow, or that one is mounted
+    /// there, which no walk follows.
     Leaf {
         name: alloc::string::String,
         symlink: bool,
@@ -5551,6 +5602,31 @@ impl XdevScope {
             self.armed.store(true, Relaxed);
         }
         Ok(())
+    }
+}
+
+impl PinnedScope {
+    /// Why a walk may not go through a magic link, if it may not
+    /// (`nd_jump_link`).
+    fn refused_jump(&self) -> Option<FsError> {
+        if self.no_magiclinks {
+            Some(FsError::SymlinkLoop)
+        } else if self.no_jumps {
+            Some(FsError::CrossDevice)
+        } else {
+            None
+        }
+    }
+}
+
+/// The last component `name` of a walk, on which a file is mounted. That may be
+/// a symlink: a bind mount of `/proc/<pid>/exe` is one.
+fn mounted_leaf(name: &str, mount: &MountLink) -> PinnedTarget {
+    let symlink =
+        (mount.fs.root_file()).is_some_and(|file| file.stat().mode.file_type == FileType::Symlink);
+    PinnedTarget::Leaf {
+        name: alloc::string::String::from(name),
+        symlink,
     }
 }
 
@@ -6070,17 +6146,14 @@ pub fn resolve_pinned_async<'a>(
                         current_mount = link;
                         continue;
                     }
-                    Some(Ok(MountChildCross::File(_))) => {
+                    Some(Ok(MountChildCross::File(link))) => {
                         if is_final {
                             return outcome(
                                 current,
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &link)),
                             );
                         }
                         remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
@@ -6306,17 +6379,14 @@ pub fn resolve_pinned_async<'a>(
                                     current_mount = link;
                                     continue;
                                 }
-                                Some(Ok(MountChildCross::File(_))) => {
+                                Some(Ok(MountChildCross::File(link))) => {
                                     if is_final {
                                         return outcome(
                                             current,
                                             current_mount,
                                             remaining,
                                             None,
-                                            Some(PinnedTarget::Leaf {
-                                                name: seg.clone().into_owned(),
-                                                symlink: false,
-                                            }),
+                                            Some(mounted_leaf(&seg, &link)),
                                         );
                                     }
                                     remaining.push_front(alloc::borrow::Cow::Owned(
@@ -6429,10 +6499,7 @@ pub fn resolve_pinned_async<'a>(
                                     current_mount,
                                     remaining,
                                     None,
-                                    Some(PinnedTarget::Leaf {
-                                        name: seg.clone().into_owned(),
-                                        symlink: false,
-                                    }),
+                                    Some(mounted_leaf(&seg, &next_mount)),
                                 );
                             }
                             return outcome(
@@ -6493,16 +6560,13 @@ pub fn resolve_pinned_async<'a>(
                                     Some(PinnedTarget::Directory),
                                 );
                             }
-                            Some(Ok(MountChildCross::File(_))) => {
+                            Some(Ok(MountChildCross::File(link))) => {
                                 return outcome(
                                     current,
                                     current_mount,
                                     remaining,
                                     None,
-                                    Some(PinnedTarget::Leaf {
-                                        name: seg.clone().into_owned(),
-                                        symlink: false,
-                                    }),
+                                    Some(mounted_leaf(&seg, &link)),
                                 );
                             }
                             Some(Err(error)) => {
@@ -6778,10 +6842,7 @@ pub fn resolve_pinned_async<'a>(
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &next_mount)),
                             );
                         }
                         return outcome(
@@ -6808,16 +6869,13 @@ pub fn resolve_pinned_async<'a>(
                                 Some(PinnedTarget::Directory),
                             );
                         }
-                        Some(Ok(MountChildCross::File(_))) => {
+                        Some(Ok(MountChildCross::File(link))) => {
                             return outcome(
                                 current,
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &link)),
                             );
                         }
                         Some(Err(error)) => {
@@ -6903,22 +6961,21 @@ pub fn resolve_pinned_async<'a>(
                 // spliced): the readlink text describes the fd's file
                 // and for a pathless descriptor names nothing, so the
                 // walk stops here and the caller jumps to the fd's own
-                // file (`nd_jump_link`). Under `RESOLVE_NO_MAGICLINKS`
-                // the link is a refusal, not a jump.
-                if f.as_any()
-                    .and_then(|node| node.downcast_ref::<procfs::pid_ext::ProcFdFile>())
-                    .is_some()
-                {
-                    if scope.no_magiclinks {
-                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            Some(FsError::SymlinkLoop),
-                            None,
-                        );
-                    }
+                // file (`nd_jump_link`). Under a scope that forbids it the
+                // link is a refusal, not a jump, as are the
+                // `/proc/<pid>/{root,cwd,exe}` links, whose text is walked.
+                let is_fd_link =
+                    (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::ProcFdFile>());
+                let is_magic = is_fd_link
+                    || (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::PidExtFile>());
+                if let Some(refused) = scope.refused_jump().filter(|_| is_magic) {
+                    // `proc_pid_get_link` asks whether the caller may follow it
+                    // before it jumps, and reading it asks the same.
+                    let error = f.read(0, &mut [0u8; 1]).await.err().unwrap_or(refused);
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(error), None);
+                }
+                if is_fd_link {
                     return outcome(
                         current,
                         current_mount,
@@ -7002,6 +7059,10 @@ pub fn resolve_pinned_async<'a>(
                 // A magic link's readlink text is not a pathname — stop
                 // here so the caller jumps to the fd's own file.
                 if is_magic_link_target(target) {
+                    if let Some(refused) = scope.refused_jump() {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(refused), None);
+                    }
                     return outcome(
                         current,
                         current_mount,
@@ -8465,36 +8526,6 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
     f(uid, gid)
 }
 
-/// Hook exporting a DRM GEM handle as an mmap-able dma-buf `FileOps`.
-/// Installed by the gpu driver (which owns the card / dumb-buffer tables)
-/// so `sys_ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD)` in the syscall layer — the
-/// only layer that owns the fd table — can turn a `(card_index,
-/// gem_handle)` pair into a shareable, CPU-mmap-able buffer fd. Until
-/// installed, PRIME export reports `None` (ioctl → ENODEV).
-static DRM_PRIME_EXPORT_HOOK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Install the DRM PRIME export hook (gpu `prime_export_fileops`).
-pub fn install_drm_prime_export_hook(f: fn(u32, u32) -> Option<Arc<dyn FileOps>>) {
-    DRM_PRIME_EXPORT_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
-}
-
-/// Export the dumb buffer named by `gem_handle` on card `card_index` as an
-/// mmap-able dma-buf `FileOps`, or `None` if the handle is unknown or the
-/// hook was never installed.
-pub fn drm_prime_export(card_index: u32, gem_handle: u32) -> Option<Arc<dyn FileOps>> {
-    let v = DRM_PRIME_EXPORT_HOOK.load(core::sync::atomic::Ordering::Acquire);
-    if v == 0 {
-        return None;
-    }
-    // SAFETY: v was stored by install_drm_prime_export_hook as exactly this
-    // `fn(u32, u32) -> Option<Arc<dyn FileOps>>` pointer; non-zero confirms
-    // it was installed.
-    let f: fn(u32, u32) -> Option<Arc<dyn FileOps>> =
-        unsafe { core::mem::transmute::<usize, fn(u32, u32) -> Option<Arc<dyn FileOps>>>(v) };
-    f(card_index, gem_handle)
-}
-
 /// The user namespace owning a namespace-scoped resource — Linux's
 /// `mnt_ns->user_ns`, fixed at creation by `copy_mnt_ns`.
 ///
@@ -8693,6 +8724,35 @@ pub fn mount_sources() -> Vec<String> {
         collect(ns.store());
     }
     sources
+}
+
+/// Every mount, in any mount namespace, of a filesystem called `name`, with its
+/// path. The copies of one that other namespaces have at the same path count
+/// once.
+#[cfg(feature = "cgroup")]
+pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
+    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        for mount in registry.inner.lock().iter() {
+            if mount.fs.name() == name
+                && !found
+                    .iter()
+                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
+            {
+                found.push((mount.path.clone(), mount.fs.clone()));
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    found
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
@@ -9561,9 +9621,6 @@ impl fmt::Debug for BindMount {
 }
 
 impl FsInstance for BindMount {
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.source.user_ns()
-    }
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
@@ -9679,9 +9736,6 @@ impl fmt::Debug for FileMount {
 }
 
 impl FsInstance for FileMount {
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.source.user_ns()
-    }
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
     }

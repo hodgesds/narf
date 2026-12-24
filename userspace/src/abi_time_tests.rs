@@ -2892,7 +2892,7 @@ fn smoke_abi_time_exec_deletes_posix_timers() -> TestResult {
     let pending =
         |signum: u32| crate::signal_pending_of(FAKE_TASK) & crate::handlers::sig_bit(signum) != 0;
     let image = crate::abi_execve_pagein_tests::build_exec_elf(1, 1, 1);
-    with_memfs(
+    with_programs(
         "/abi-exectimer",
         "abi-exectimer",
         &[("prog", image.as_slice())],

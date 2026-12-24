@@ -744,10 +744,11 @@ kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_ioctl_dev);
 
 fn smoke_abi_landlock_exec() -> TestResult {
     with_tree(|| {
-        let exec = || {
-            let path = c("/ll/prog");
-            sys(Syscall::Execve, a2(path.as_ptr() as u64, 0, 0))
-        };
+        let path = c("/ll/prog");
+        if call_chmod(path.as_ptr() as u64, 0o755) != Some(0) {
+            return Err("the fixture's program could not be made executable");
+        }
+        let exec = || sys(Syscall::Execve, a2(path.as_ptr() as u64, 0, 0));
         // The file is empty, so nothing is ever run.
         expect(exec(), ENOEXEC, "the fixture's program")?;
         let rules = ruleset(fs::EXECUTE | fs::READ_FILE, 0, 0)?;

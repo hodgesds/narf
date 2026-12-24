@@ -116,15 +116,16 @@ pub fn run(args: &Args) -> Result<String, String> {
     fsynced[..8].copy_from_slice(b"fsynced!");
     put(&file, &fsynced)?;
     fsync_file(&file)?;
+    // The image now carries a pending log, and nothing else: no commit
+    // after the fsync. Copied while still mounted, as a crash here would
+    // leave it — an unmount commits, and a commit ends the log. Everything
+    // below runs on the copy.
+    let snap = dir.join("snapshot.img");
+    linux::clone_file(&img, &snap);
     drop(file);
     drop(root);
     drop(fs);
     narf::reset();
-
-    // The image now carries a pending log, and nothing else: no commit
-    // after the fsync. Everything Linux does below runs on a copy.
-    let snap = dir.join("snapshot.img");
-    linux::clone_file(&img, &snap);
     let before = linux::log_super(&snap)?;
     if before.log_root == 0 {
         return Err("the fsync left no log on the device".into());

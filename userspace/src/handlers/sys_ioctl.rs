@@ -141,6 +141,34 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
     }
 }
 
+/// A network namespace as a device file keeps it
+/// ([`narf_filesystem::IoctlContext::net_ns`]).
+#[derive(Debug)]
+struct CallerNetNs {
+    /// `None` is the initial network namespace.
+    #[cfg(feature = "container")]
+    ns: Option<Arc<crate::namespaces::NetNamespace>>,
+}
+
+impl narf_filesystem::NetNs for CallerNetNs {
+    fn id(&self) -> u64 {
+        #[cfg(feature = "container")]
+        if let Some(ns) = &self.ns {
+            return ns.id();
+        }
+        0
+    }
+
+    fn capable(&self, cap: u32) -> bool {
+        let task = current_task_id();
+        #[cfg(feature = "container")]
+        if let Some(ns) = &self.ns {
+            return task_ns_capable(task, &ns.owner_user_ns(), cap);
+        }
+        task_capable(task, cap)
+    }
+}
+
 pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
@@ -282,6 +310,25 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     }
     fn fsuid(&self) -> Option<u32> {
         Some(current_host_fsuid(current_task_id()))
+    }
+    fn euid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).euid)
+    }
+    fn in_egroup(&self, gid: u32) -> bool {
+        let task = current_task_id();
+        read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)
+    }
+    fn make_kuid(&self, uid: u32) -> Option<u32> {
+        uid_from_user(current_task_id(), uid)
+    }
+    fn make_kgid(&self, gid: u32) -> Option<u32> {
+        gid_from_user(current_task_id(), gid)
+    }
+    fn net_ns(&self) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        Some(Arc::new(CallerNetNs {
+            #[cfg(feature = "container")]
+            ns: crate::namespaces::current_net_ns(current_task_id()),
+        }))
     }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         inode_owner_or_capable(current_task_id(), uid, gid)
@@ -1958,18 +2005,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // DRM_IOCTL_PRIME_HANDLE_TO_FD (_IOWR('d'=0x64, 0x2d, drm_prime_handle)):
     // export a GEM handle on a DRM card as a fresh mmap-able dma-buf fd. Like
     // TIOCGPTPEER, the fd-allocation side must live HERE (the syscall layer
-    // owns the fd table); the gpu driver only supplies the buffer FileOps via
-    // the registered PRIME hook. Mesa GBM's gbm_bo_get_fd relies on this to
+    // owns the fd table); the gpu driver only supplies the buffer FileOps
+    // (`FileOps::drm_prime_export_file`). Mesa GBM's gbm_bo_get_fd relies on this to
     // CPU-mmap the kwin QPainter swapchain buffer — without it kwin logged
     // "drmPrimeHandleToFD() failed: Not a tty" and could not render.
     if (cmd & 0xFF) == 0x2d && ((cmd >> 8) & 0xFF) == 0x64 {
-        // Export works from a card node OR a render node (a render node reports
-        // the card index it renders for); `drm_prime_export` keys on that index
-        // either way. Mesa may export from either fd it holds.
-        if let Some(card_idx) = ops
-            .as_drm_card_index()
-            .or_else(|| ops.as_drm_render_index())
-        {
+        // Export works from a card node OR a render node: Mesa may export
+        // from either fd it holds. The handle is looked up in that open.
+        if ops.as_drm_card_index().is_some() || ops.as_drm_render_index().is_some() {
             // struct drm_prime_handle { u32 handle; u32 flags; s32 fd; }
             let handle = read_user_u32(arg as u64);
             // UAPI drm.h aliases DRM_CLOEXEC to O_CLOEXEC (0x80000) and
@@ -1985,18 +2028,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let dmabuf = match ops.drm_prime_export_file(handle) {
                 Ok(file) => file,
-                // Non-VirtIO cards and dumb buffers retain the legacy
-                // card-global export hook.
-                Err(narf_filesystem::FsError::Unsupported) => {
-                    match narf_filesystem::drm_prime_export(card_idx, handle) {
-                        Some(file) => file,
-                        None => {
-                            ctx.set_return(errno_ret(ENOENT));
-                            return;
-                        }
-                    }
-                }
-                Err(narf_filesystem::FsError::NotFound) => {
+                Err(
+                    narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported,
+                ) => {
                     ctx.set_return(errno_ret(ENOENT));
                     return;
                 }

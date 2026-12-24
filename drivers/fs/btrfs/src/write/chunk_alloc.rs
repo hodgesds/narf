@@ -178,9 +178,9 @@ pub(crate) async fn alloc_chunk<B: BlockDevice + 'static>(
             .unwrap_or(0),
     );
     let (root_tree, _) = vol.root_tree_root();
-    if roots::find_root(vol, root_tree, format::FREE_SPACE_TREE_OBJECTID)
-        .await
-        .is_err()
+    if roots::find_optional_root(vol, root_tree, format::FREE_SPACE_TREE_OBJECTID)
+        .await?
+        .is_none()
     {
         return Err(FsError::NoSpace);
     }

@@ -264,11 +264,30 @@ fixed-mode KMS card when no native display driver registered one.
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
 - A dumb buffer exported through PRIME re-imports on the same present card
-  through either primary-node open. This resolves the existing live
-  card-global GEM handle and its exact retained backing before attempting a
+  through either primary-node open. This resolves the live buffer of the
+  card's dumb table and its exact retained backing before attempting a
   VirtIO resource import. A different card or stale backing returns EINVAL;
-  an unplugged card returns ENODEV. This retains the legacy card-global
-  namespace; it does not create an independent per-open GEM handle.
+  an unplugged card returns ENODEV. The importing open gets a handle of its
+  own, with its own reference, or the one it has already.
+- A dumb buffer of a card's own table (`Card::dumb_backings`: simpledrm,
+  bochs, VirtIO-GPU and other cards without native buffers) has one handle
+  number and one `MAP_DUMB` offset on the card, but the number names it only
+  in the opens that hold it (`Card::dumb_handles`, Linux's per-file
+  `object_idr`). CREATE_DUMB gives the handle to the calling open
+  (`grant_dumb_handle`), a PRIME import to the importing one
+  (`open_dumb_handle`). In another open MAP_DUMB, ADDFB, ADDFB2 and
+  PRIME_HANDLE_TO_FD answer ENOENT, DESTROY_DUMB and GEM_CLOSE EINVAL, and
+  `mmap` of the offset EACCES.
+  - Each handle, framebuffer, dma-buf file and mapping owns one reference.
+    `close_dumb_handle` drops the handle's own; a second close is EINVAL and
+    drops nothing. The device file's last close drops the handles left
+    (`release_file_dumb_handles`, as drm_gem_release).
+  - CREATE_DUMB, MAP_DUMB and DESTROY_DUMB on a render node are EACCES.
+    CREATE_DUMB refuses a pitch or size past 32 bits (EINVAL).
+  - A mapping's frames and its reference are taken in one hold of the card's
+    lock.
+  - LINUX-GAP: the numbers are the card's, not each file's, so an import
+    into another open returns the exporter's number.
 - `sysfb::remove_conflicting_framebuffers(base, size, name)` is
   `aperture_remove_conflicting_devices`. A native driver calls it with
   each range it is about to drive, before it registers its own card.
@@ -5054,7 +5073,16 @@ external metadata aliases (`retain_cpu_frame`/`release_cpu_frame`, reached
 through the filesystem alias hooks), so the backing survives fork's interval
 before owner publication. A token is pending until `mmap_published`; pending
 tokens, a moving backing, and any extra placement lease refuse the move
-(`Busy`). `amdgpu_vm::relocate`'s CPU-visible path allocates the destination
+(`Busy`). No CPU mapping shows bytes that are not the buffer's yet:
+`cpu_mapping::backing` is `Busy` while a KERNEL fence of the buffer (its
+clear, or an engine move) is pending, and `mmap` first waits for those
+fences through `FileOps::prepare_shared_mmap` (`cpu_mapping::prepare`, up to
+5 s, NoDevice once the card is lost), where Linux waits in the fault
+(`ttm_bo_vm_fault_idle`). Job fences do not hold a mapping up. VRAM of a lost
+card, and a buffer whose clear was given up (its fence's status is negative),
+are NoDevice to map. LINUX-GAP: Linux's wait has no limit and a fatal signal
+ends it; this one is not killable, and after 5 s `mmap` is EAGAIN.
+`amdgpu_vm::relocate`'s CPU-visible path allocates the destination
 and registers its rows, samples an empty reservation set and its generation,
 then asks the VM to revoke every CPU alias. The frozen commit releases the
 backing lease, rechecks exclusive ownership, domain and resv generation, copies
@@ -9595,9 +9623,12 @@ with it as the `UnmappedHeap`. Its `VramClear` queues clears in order; one
 drain task at a time submits the front ones (at most 32 fill packets) as a
 kernel job (`ColdBoot::submit_client_sdma_kernel`) under the platform owner,
 retrying while the ring is full, so clears run and complete in queue
-order. A clear's fence is its job's SDMA ticket, judged by the card's
+order. Each request keeps the range's reservation until it leaves the ring.
+A clear's fence is its job's SDMA ticket, judged by the card's
 submitter; a device that refuses the job for good (or has no owner)
-signals it, as nothing can run there any more.
+signals it with status ENODEV, as nothing can run there any more. A
+reset or suspend first collects the clears that finished, so only the others
+are given up.
 
 `unsafe amdgpu_ih7::Rings::new` prepares native OSSSYS7.0.0 rings with exact
 GC12/NBIO discovery banks. It rejects inherited enabled rings, enabled host
@@ -11296,7 +11327,7 @@ its one per-open object table. Another open's same-numbered handle names
 only that other open's object. Counter exhaustion returns NoSpace permanently,
 without wrapping onto a live id. Native primary-node selection is made when
 the file opens from its published KMS capabilities. Legacy primary cards that
-still use the separate card-global dumb table retain their disjoint large
+still use the separate card-wide dumb table retain their disjoint large
 handle range; compact primary handles are not claimed for that older path.
 
 GEM_MMAP and native MAP_DUMB return the opaque byte offset
@@ -11377,7 +11408,7 @@ owning open, so drm_fb_release leaves it). Deviations: a System RAM/GTT placemen
 direct-map alias (NARF does not retag RAM as USWC). User VRAM mappings are
 write-combined through the typed mmap backing. Migration back to VRAM runs before the commit
 rather than inside the pin;
-DRM_MODE_CREATE_DUMB from the render node keeps the card's table.
+DRM_MODE_CREATE_DUMB from the render node is EACCES, as every DUMB ioctl.
 SETCRTC admits such a framebuffer as a placed primary
 (`drm_native_planes::setcrtc_planes`), PAGE_FLIP requests the display's
 planes so a tiling change is a plane update.
@@ -14984,7 +15015,10 @@ paths; only the tables differ.
 
 - Placement (`amdgpu_gem`): a card may register a `VramHeap` (its owned
   pool plus `fb_base`/`fb_offset`); `GemState::for_card` opens then place
-  VRAM-allowed buffers there, zeroed through the BAR, with entries carrying
+  VRAM-allowed buffers there, always zeroed (GEM_CREATE sets
+  `VRAM_CLEARED` for every buffer, as amdgpu_gem_create_ioctl): by the
+  card's registered `VramClear` fill, whose fence becomes the buffer's
+  KERNEL reservation fence, or through the BAR without one. Entries carry
   `address - fb_base + fb_offset` and neither SYSTEM nor SNOOPED
   (`base_flags(false)` is VALID only, as `amdgpu_ttm_tt_pte_flags`). GTT
   buffers, VRAM|GTT ones when the heap is full, and every buffer on a card
@@ -15013,16 +15047,20 @@ paths; only the tables differ.
   the hardware sizes as before.
   A heap may also carry an `UnmappedHeap` (an `UnmappedPool` past the BAR
   and a `VramClear` engine): a `NO_CPU_ACCESS` VRAM buffer goes there
-  first, falling back to the visible heap. It is cleared by
-  `VramClear::clear(fb-aperture address, bytes)` — clears complete in
-  queue order, and a refused clear fails the create — whose fence becomes
-  the buffer's KERNEL reservation fence. Such a buffer has `phys` 0 and
+  first, falling back to the visible heap. It is always cleared by
+  `VramClear::clear(fb-aperture address, bytes, held)` — a refused clear
+  fails the create — whose fence becomes the buffer's KERNEL reservation
+  fence. For both heaps `held` is the range's reservation, shared with the
+  buffer's placement: the queued request keeps it until the engine is done,
+  so a buffer closed earlier returns the range to its pool only then. Such a buffer has `phys` 0 and
   `cpu_visible()` false: `frames`, `mmap_frames`, `load_u64`/`store_u64`
   refuse it. `GEM_MMAP` of any `NO_CPU_ACCESS` buffer is EPERM
   (`OperationNotPermitted`), as amdgpu_gem_mmap_ioctl. `GEM_VA` MAP adds
   the buffer's unsignalled KERNEL fences to its space
   (`VmState::depend_on`), and `AMDGPU_CS` waits for the space's
-  `VmState::kernel_fences()` before queueing.
+  `VmState::kernel_fences()` before queueing. A buffer whose clear was given
+  up is NoDevice to MAP, and while one is mapped (it was given up after the
+  MAP) `AMDGPU_CS` in that space is NoDevice; unmapping it ends that.
   On Navi48 the heap's `VramTransfer` (`amdgpu_navi48_platform` transfer
   mover) migrates these buffers: SDMA0 `COPY_LINEAR` kernel jobs move each
   chunk through a private 1 MiB CPU-mapped window of the driver's pool,

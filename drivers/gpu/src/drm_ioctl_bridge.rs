@@ -1849,6 +1849,11 @@ pub fn dispatch_virtgpu_mmap(
     }
     let handle = (offset >> 12) as u32;
     let resource = state.find(handle).ok_or_else(|| invalid_at(line!()))?;
+    virtgpu_frames(&resource, len)
+}
+
+/// The frames of the first `len` bytes (whole pages) of `resource`.
+pub(crate) fn virtgpu_frames(resource: &VirtGpuResource, len: usize) -> Result<Vec<u64>, FsError> {
     if !resource.is_cpu_mappable() || len > resource.len() {
         return Err(invalid_at(line!()));
     }
@@ -2484,9 +2489,9 @@ fn dispatch_card_for_file_inner(
         }
         IoctlCmd::ModeListLessees => handle_list_lessees(arg, &ctx),
         // Dumb-buffer ioctls — new in Rung 3.
-        IoctlCmd::ModeCreateDumb => handle_create_dumb(&mode_state, arg, &ctx),
-        IoctlCmd::ModeMapDumb => handle_map_dumb(&mode_state, arg, &ctx),
-        IoctlCmd::ModeDestroyDumb => handle_destroy_dumb(&mode_state, arg, &ctx),
+        IoctlCmd::ModeCreateDumb => handle_create_dumb(&mode_state, arg, &ctx, open_id),
+        IoctlCmd::ModeMapDumb => handle_map_dumb(&mode_state, arg, &ctx, open_id),
+        IoctlCmd::ModeDestroyDumb => handle_destroy_dumb(&mode_state, arg, &ctx, open_id),
         // SETCRTC / PAGE_FLIP — blit dumb buffer into the active scanout.
         IoctlCmd::ModeSetCrtc => handle_setcrtc(card_index, &mode_state, arg, &ctx),
         IoctlCmd::ModePageFlip => handle_page_flip(card_index, &mode_state, arg, &ctx, events),
@@ -2503,8 +2508,8 @@ fn dispatch_card_for_file_inner(
         // silent no-op through the generic path).
         IoctlCmd::ModeCursor => handle_cursor(card_index, &mode_state, arg, false, &ctx),
         IoctlCmd::ModeCursor2 => handle_cursor(card_index, &mode_state, arg, true, &ctx),
-        // GEM_CLOSE — free dumb backing if present.
-        IoctlCmd::GemClose => handle_gem_close(&mode_state, arg, &ctx),
+        // GEM_CLOSE — close this open's dumb buffer handle.
+        IoctlCmd::GemClose => handle_gem_close(&mode_state, arg, open_id),
         // RMFB of a framebuffer on screen turns its CRTC off; the native
         // display follows.
         IoctlCmd::ModeCloseFb => handle_closefb(&mode_state, arg, open_id),
@@ -7739,22 +7744,39 @@ fn release_framebuffer(card: &mut crate::drm::card::Card, fb_id: u32) {
     }
 }
 
+/// `drm_ioctl_permit` for CREATE_DUMB, MAP_DUMB and DESTROY_DUMB: none of
+/// them is `DRM_RENDER_ALLOW`, so a render node answers EACCES once the
+/// argument is copied in (EFAULT comes first).
+fn refuse_dumb_on_render_node(ctx: &DrmFileCtx) -> Result<(), FsError> {
+    if ctx.is_render_client() {
+        return Err(FsError::PermissionDenied);
+    }
+    Ok(())
+}
+
+/// A dumb buffer's packed line in bytes, or EINVAL when 32 bits do not hold
+/// it (drm_mode_create_dumb: `cpp > U32_MAX / args->width`).
+fn packed_dumb_pitch(width: u32, bpp_bytes: u32) -> Result<u32, FsError> {
+    width
+        .checked_mul(bpp_bytes)
+        .ok_or_else(|| invalid_at(line!()))
+}
+
 /// DRM_IOCTL_MODE_CREATE_DUMB — allocate a dumb buffer (physically
-/// contiguous pages) for a scanout-capable surface.
+/// contiguous pages) for a scanout-capable surface. Its handle is the
+/// calling open's (`open_id`).
 ///
 /// Linux ref: `drivers/gpu/drm/drm_dumb_buffers.c::drm_mode_create_dumb`.
 fn handle_create_dumb(
     mode_state: &alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     arg: usize,
     ctx: &DrmFileCtx,
+    open_id: u64,
 ) -> Result<u64, FsError> {
-    // Permission: CREATE_DUMB is RENDER_ALLOW in Linux; the ioctl_flags
-    // table already gates render-node access, so this just needs primary.
-    let _ = ctx;
-
     // SAFETY: arg is the ioctl arg pointer; copy_in bounds-checks.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let bytes = unsafe { copy_in(arg, core::mem::size_of::<DrmModeCreateDumbUapi>())? };
+    refuse_dumb_on_render_node(ctx)?;
     let mut req: DrmModeCreateDumbUapi =
         // SAFETY: bytes is freshly allocated of exactly the right size.
         // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -7779,11 +7801,15 @@ fn handle_create_dumb(
         }
         #[cfg(not(feature = "amdgpu"))]
         {
-            req.width * bpp_bytes
+            packed_dumb_pitch(req.width, bpp_bytes)?
         }
     } else {
-        req.width * bpp_bytes
+        packed_dumb_pitch(req.width, bpp_bytes)?
     };
+    // drm_mode_create_dumb: "overflow checks for 32bit size calculations".
+    if pitch.checked_mul(req.height).is_none() {
+        return Err(invalid_at(line!()));
+    }
     let raw_size = pitch as u64 * req.height as u64;
     // Round up to page size.
     let page_size: u64 = 4096;
@@ -7815,11 +7841,23 @@ fn handle_create_dumb(
         );
     }
 
-    // Register in the card's dumb_backings table.
-    let handle = {
+    // Register in the card's dumb_backings table, with a handle in the
+    // calling open's.
+    let registered = {
         let mut card = mode_state.lock();
-        card.register_dumb_backing(phys, size as usize, order)
-            .map_err(|_| invalid_at(line!()))?
+        let registered = card.register_dumb_backing(phys, size as usize, order);
+        if let Ok(handle) = registered {
+            card.grant_dumb_handle(open_id, handle);
+        }
+        registered
+    };
+    let handle = match registered {
+        Ok(handle) => handle,
+        Err(_) => {
+            // Nothing names the pages: they go back at once.
+            free_backing_pages(phys, order);
+            return Err(invalid_at(line!()));
+        }
     };
 
     // Write back the result.
@@ -7847,12 +7885,12 @@ fn handle_map_dumb(
     mode_state: &alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     arg: usize,
     ctx: &DrmFileCtx,
+    open_id: u64,
 ) -> Result<u64, FsError> {
-    let _ = ctx;
-
     // SAFETY: as above.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let bytes = unsafe { copy_in(arg, core::mem::size_of::<DrmModeMapDumbUapi>())? };
+    refuse_dumb_on_render_node(ctx)?;
     let mut req: DrmModeMapDumbUapi =
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DrmModeMapDumbUapi) };
@@ -7860,8 +7898,10 @@ fn handle_map_dumb(
     let mmap_offset = {
         let card = mode_state.lock();
         card.dumb_backing(req.handle)
+            .filter(|b| card.holds_dumb_handle(open_id, b.gem_handle))
             .map(|b| b.mmap_offset)
-            .ok_or_else(|| invalid_at(line!()))?
+            // drm_gem_dumb_map_offset: a handle not in the file's table.
+            .ok_or(FsError::NotFound)?
     };
 
     req.offset = mmap_offset;
@@ -7884,17 +7924,17 @@ fn handle_destroy_dumb(
     mode_state: &alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     arg: usize,
     ctx: &DrmFileCtx,
+    open_id: u64,
 ) -> Result<u64, FsError> {
-    let _ = ctx;
-
     // SAFETY: as above.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let bytes = unsafe { copy_in(arg, core::mem::size_of::<DrmModeDestroyDumbUapi>())? };
+    refuse_dumb_on_render_node(ctx)?;
     let req: DrmModeDestroyDumbUapi =
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DrmModeDestroyDumbUapi) };
 
-    if free_dumb_backing(mode_state, req.handle) {
+    if close_dumb_handle(mode_state, open_id, req.handle) {
         Ok(0)
     } else {
         // drm_mode_destroy_dumb() delegates to drm_gem_handle_delete(), which
@@ -7903,13 +7943,16 @@ fn handle_destroy_dumb(
     }
 }
 
-/// GEM_CLOSE — close a GEM handle and free its backing if it's a dumb buffer.
+/// GEM_CLOSE — close a dumb buffer handle of open `open_id`. The handles in
+/// a driver's own per-open table (virtio-gpu, amdgpu, Intel) are closed by
+/// that driver's dispatcher, which runs first: one that reaches this
+/// function is not, or no longer, the open's, and the references its buffer
+/// still has belong to someone else.
 fn handle_gem_close(
     mode_state: &alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     arg: usize,
-    ctx: &DrmFileCtx,
+    open_id: u64,
 ) -> Result<u64, FsError> {
-    let _ = ctx;
     if arg == 0 {
         return Err(invalid_at(line!()));
     }
@@ -7917,8 +7960,7 @@ fn handle_gem_close(
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let bytes = unsafe { copy_in(arg, 8)? };
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let removed_import = mode_state.lock().remove_virtgpu_import(handle);
-    if removed_import || free_dumb_backing(mode_state, handle) {
+    if close_dumb_handle(mode_state, open_id, handle) {
         Ok(0)
     } else {
         // Linux drm_gem_handle_delete() reports EINVAL for an unknown or
@@ -7927,21 +7969,19 @@ fn handle_gem_close(
     }
 }
 
-/// Free a dumb buffer's physical backing pages (helper shared by DESTROY_DUMB + GEM_CLOSE).
-fn free_dumb_backing(
+/// Close open `open_id`'s dumb buffer handle `gem_handle`, freeing the pages
+/// that go with it (shared by DESTROY_DUMB and GEM_CLOSE). False when the
+/// open holds no such handle.
+fn close_dumb_handle(
     mode_state: &alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
+    open_id: u64,
     gem_handle: u32,
 ) -> bool {
-    let (known, phys_order) = {
-        let mut card = mode_state.lock();
-        let known = card.dumb_backing(gem_handle).is_some();
-        (known, card.remove_dumb_backing(gem_handle))
-    };
-    if let Some((phys, order)) = phys_order {
-        let frame = narf_memory::frame::PhysFrame::new(narf_memory::addr::PhysAddr::new(phys));
-        narf_memory::frame::free_pages(frame, order);
+    let closed = mode_state.lock().close_dumb_handle(open_id, gem_handle);
+    if let Some(Some((phys, order))) = closed {
+        free_backing_pages(phys, order);
     }
-    known
+    closed.is_some()
 }
 
 /// Release one fd/mapping reference to a dumb backing. The registry owns the
@@ -7949,7 +7989,10 @@ fn free_dumb_backing(
 /// framebuffer, dma-buf, and mmap reference is gone.
 pub(crate) fn release_dumb_backing_ref(card_index: u32, gem_handle: u32) {
     if let Some(mode_state) = crate::drm_registry::mode_state(card_index) {
-        let _ = free_dumb_backing(&mode_state, gem_handle);
+        let freed = mode_state.lock().remove_dumb_backing(gem_handle);
+        if let Some((phys, order)) = freed {
+            free_backing_pages(phys, order);
+        }
     }
 }
 
@@ -9714,15 +9757,34 @@ fn blit_row_range_to_scanout(
 
 /// Return the physical frames backing a dumb buffer for `sys_mmap`.
 ///
-/// Called from `DriCardFile::mmap_frames`. `offset` is the fake mmap
-/// offset returned by MAP_DUMB (= gem_handle << 12); `len` is the
-/// requested mapping length.
-pub fn dispatch_mmap(card_index: u32, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+/// Called from `DriCardFile::mmap_frames` of open `open_id`. `offset` is
+/// the fake mmap offset returned by MAP_DUMB (= gem_handle << 12); `len` is
+/// the requested mapping length. A buffer the open holds no handle to is
+/// EACCES (drm_gem_mmap: `drm_vma_node_is_allowed`).
+pub fn dispatch_mmap(
+    card_index: u32,
+    open_id: u64,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u64>, FsError> {
     let mode_state = crate::drm_registry::mode_state(card_index).ok_or(FsError::Unsupported)?;
     let card = mode_state.lock();
+    dumb_frames(&card, open_id, offset, len)
+}
+
+/// [`dispatch_mmap`] on a card the caller has locked.
+pub(crate) fn dumb_frames(
+    card: &crate::drm::card::Card,
+    open_id: u64,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u64>, FsError> {
     let backing = card
         .dumb_backing_by_offset(offset)
         .ok_or_else(|| invalid_at(line!()))?;
+    if !card.holds_dumb_handle(open_id, backing.gem_handle) {
+        return Err(FsError::PermissionDenied);
+    }
     if len > backing.byte_len {
         return Err(invalid_at(line!()));
     }
@@ -9732,6 +9794,26 @@ pub fn dispatch_mmap(card_index: u32, offset: u64, len: usize) -> Result<Vec<u64
         frames.push(backing.phys + (i as u64) * 4096);
     }
     Ok(frames)
+}
+
+/// Whether ioctl `nr` is an ADDFB or ADDFB2 (request `arg`) of a dumb buffer
+/// open `open_id` holds no handle to. drm_gem_fb_create looks the handle up
+/// in the calling file's table, so that is ENOENT.
+fn fb_of_unheld_dumb(card: &crate::drm::card::Card, nr: u32, arg: &[u8], open_id: u64) -> bool {
+    // drm_mode_fb_cmd::handle, drm_mode_fb_cmd2::handles[0].
+    let at = match IoctlCmd::from_raw(nr) {
+        IoctlCmd::ModeAddFb => 24,
+        IoctlCmd::ModeAddFb2 => 20,
+        _ => return false,
+    };
+    let Some(handle) = arg
+        .get(at..at + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        return false;
+    };
+    card.dumb_backing(handle).is_some() && !card.holds_dumb_handle(open_id, handle)
 }
 
 /// Fallback: hand any other DRM_IOCTL_* number to the generic
@@ -9764,6 +9846,9 @@ fn handle_generic(
     };
     let result = {
         let mut card = mode_state.lock();
+        if !ctx.is_render_client() && fb_of_unheld_dumb(&card, nr, &in_bytes, open_id) {
+            return Err(FsError::NotFound);
+        }
         dispatch(&mut card, nr, &in_bytes, ctx).map_err(map_err)?
     };
     // Serialise the out-payload back to the user buffer for the ioctls

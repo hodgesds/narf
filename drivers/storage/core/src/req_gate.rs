@@ -26,6 +26,9 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_scheduler::sleep_pumps::{block_nested, NestedBlock};
+use narf_scheduler::{preempt_count, preempt_disable, PreemptGuard};
+
 /// RAII holder for a device's request gate. See the module docs for
 /// why this replaces holding the controller spinlock across I/O.
 #[derive(Debug)]
@@ -70,4 +73,31 @@ impl Drop for ReqGate<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Held with a lock that others spin for across a device's command: no task is
+/// polled on top of a wait of its holder, and none takes the CPU over from
+/// it. Either could want the lock, and as long as it spins on this CPU the
+/// holder does not go on.
+#[derive(Debug)]
+pub struct KeepCpu {
+    _nested: NestedBlock,
+    _preempt: PreemptGuard,
+}
+
+impl KeepCpu {
+    /// Before the lock is tried, so that there is no moment without.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            _nested: block_nested(),
+            _preempt: preempt_disable(),
+        }
+    }
+}
+
+/// Let other tasks run on this CPU. False if there are none to give way to,
+/// or the caller has something that keeps the CPU ([`KeepCpu`]).
+pub fn give_way() -> bool {
+    preempt_count() == 0 && narf_scheduler::cooperative_yield()
 }

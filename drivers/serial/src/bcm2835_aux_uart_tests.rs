@@ -193,8 +193,8 @@ kernel_test_in!("drivers-serial", smoke_bcm_aux_uart_dt_parse_pi4);
 fn smoke_bcm_aux_uart_divisor() -> TestResult {
     // 250 MHz fixture clock at 115200: steps =
     // round(250e6 / (8 * 115200)) = 271, divisor 270,
-    // achieved 250e6 / (8 * 271) = 115314.
-    if divisor_for(250_000_000, 115_200) != Some(270) || achieved_baud(250_000_000, 270) != 115_314
+    // achieved 250e6 / (8 * 271) = 115313, rounded down.
+    if divisor_for(250_000_000, 115_200) != Some(270) || achieved_baud(250_000_000, 270) != 115_313
     {
         return TestResult::Fail("divisor mismatch at fixture rate");
     }
@@ -208,11 +208,19 @@ fn smoke_bcm_aux_uart_divisor() -> TestResult {
     if divisor_for(92_160_000, 115_200) != Some(99) || achieved_baud(92_160_000, 99) != 115_200 {
         return TestResult::Fail("exact divisor mismatch");
     }
+    // 1 MHz / 8 is above 115200, so one step serves it. From there up
+    // to clock/4 (460800 / 4 = 115200) one step is still the nearest.
+    if divisor_for(1_000_000, 115_200) != Some(0)
+        || divisor_for(460_800, 115_200) != Some(0)
+        || achieved_baud(800_000, 0) != 100_000
+    {
+        return TestResult::Fail("one-step divisor mismatch");
+    }
     for (clock, baud) in [
         (0, 115_200),
         (250_000_000, 0),
-        // Baud above clock/8.
-        (1_000_000, 115_200),
+        // Baud above clock/4: the nearest step count is 0.
+        (460_799, 115_200),
         // Divisor wider than the 16-bit register.
         (250_000_000, 100),
     ] {
@@ -230,7 +238,7 @@ fn smoke_bcm_aux_uart_configure_and_io() -> TestResult {
     if uart.baud().is_some() {
         return TestResult::Fail("baud stated before configure");
     }
-    if uart.configure(115_200) != Ok(115_314) || uart.baud() != Some(115_200) {
+    if uart.configure(115_200) != Ok(115_313) || uart.baud() != Some(115_200) {
         return TestResult::Fail("configure mismatch");
     }
     if model.reg(REG_LCR) != LCR_8BIT

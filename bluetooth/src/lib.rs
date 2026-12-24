@@ -258,7 +258,7 @@ pub fn register_initcalls() {
     // sockets reach the native controller registry. Linux ref:
     // net/bluetooth/mgmt.c.
     narf_init::register(Stage::Late, "bluetooth-mgmt", || {
-        narf_filesystem::bluetooth::install_mgmt_handler(crate::mgmt::handle);
+        narf_filesystem::bluetooth::install_mgmt_handler(crate::mgmt::handle_from);
         narf_filesystem::bluetooth::install_hci_handlers(
             crate::hci_sock::send,
             crate::hci_sock::drain_event,

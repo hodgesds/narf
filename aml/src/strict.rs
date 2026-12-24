@@ -68,6 +68,9 @@ pub fn evaluate_method(path: &str, args: &[Value]) -> Result<Completion, Error> 
 }
 
 struct Context {
+    /// The all-ones Integer: 32 bits wide under a revision 1 DSDT (ACPICA
+    /// `acpi_gbl_integer_bit_width`, `acpi_ex_truncate_for32bit_table`).
+    ones: u64,
     fuel: usize,
     depth: usize,
     start: u64,
@@ -141,14 +144,35 @@ enum Target {
 
 impl Context {
     fn new() -> Result<Self, Error> {
-        if crate::NAMESPACE.lock().integer_width != Some(64) {
-            return Err(Error::Unsupported);
-        }
+        let ones = match crate::NAMESPACE.lock().integer_width {
+            Some(64) => u64::MAX,
+            Some(32) => u64::from(u32::MAX),
+            _ => return Err(Error::Unsupported),
+        };
         Ok(Self {
+            ones,
             fuel: FUEL,
             depth: 0,
             start: narf_time::wall::monotonic_ns(),
         })
+    }
+
+    fn truncate(&self, value: Value) -> Value {
+        match value {
+            Value::Integer(value) => Value::Integer(value & self.ones),
+            other => other,
+        }
+    }
+
+    /// A Field wider than an Integer reads as a Buffer, which the strict
+    /// profile does not have.
+    fn check_field(&self, path: &str) -> Result<(), Error> {
+        let wide = crate::oregion::field_for(path)
+            .is_some_and(|field| field.bit_length > u64::from(self.ones.count_ones()));
+        if wide {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
     }
 
     fn step(&mut self) -> Result<(), Error> {
@@ -191,6 +215,11 @@ impl Context {
                 let bytes = Self::bytes(node.method_body.0, node.method_body.1)?;
                 let mut cursor = Cursor::new(&bytes);
                 let mut frame = Frame::new(scope, args);
+                for arg in &mut frame.args {
+                    if let Value::Integer(value) = arg {
+                        *value &= self.ones;
+                    }
+                }
                 match self.walk(&mut cursor, &mut frame)? {
                     Flow::Return(value) => Ok(Completion::Value(value)),
                     Flow::Next => Ok(Completion::Void),
@@ -200,9 +229,12 @@ impl Context {
             NodeKind::Name if args.is_empty() => self
                 .stored(node.value.ok_or(Error::Missing)?, scope)
                 .map(Completion::Value),
-            NodeKind::Field if args.is_empty() => crate::oregion::read_field_checked(&node.path)
-                .map(|value| Completion::Value(Value::Integer(value)))
-                .map_err(Error::Field),
+            NodeKind::Field if args.is_empty() => {
+                self.check_field(&node.path)?;
+                crate::oregion::read_field_checked(&node.path)
+                    .map(|value| Completion::Value(Value::Integer(value)))
+                    .map_err(Error::Field)
+            }
             _ => Err(Error::Unsupported),
         }
     }
@@ -231,7 +263,7 @@ impl Context {
 
     fn stored_inner(&mut self, stored: NameValue, scope: &str) -> Result<Value, Error> {
         match stored {
-            NameValue::Integer(value) => Ok(Value::Integer(value)),
+            NameValue::Integer(value) => Ok(self.truncate(Value::Integer(value))),
             NameValue::String(value) if value.len() <= MAX_BYTES => Ok(Value::String(value)),
             NameValue::Buffer(value) if value.len() <= MAX_BYTES => Ok(Value::Buffer(value)),
             NameValue::Package(values) if values.len() <= MAX_ELEMENTS => values
@@ -299,7 +331,7 @@ impl Context {
         }
     }
 
-    fn write(target: Target, value: Value, frame: &mut Frame) -> Result<(), Error> {
+    fn write(&self, target: Target, value: Value, frame: &mut Frame) -> Result<(), Error> {
         match target {
             Target::Null => Ok(()),
             Target::Local(index) => {
@@ -321,6 +353,7 @@ impl Context {
                 Ok(())
             }
             Target::Named(node) if node.kind == NodeKind::Field => {
+                self.check_field(&node.path)?;
                 crate::oregion::write_field_checked(&node.path, integer(value)?)
                     .map_err(Error::Field)
             }
@@ -434,7 +467,8 @@ impl Context {
         self.depth += 1;
         let result = self.arg_inner(cursor, frame);
         self.depth -= 1;
-        result
+        // ACPICA narrows literals, the Ones object and results alike.
+        result.map(|value| self.truncate(value))
     }
 
     fn arg_inner(&mut self, cursor: &mut Cursor<'_>, frame: &mut Frame) -> Result<Value, Error> {
@@ -506,7 +540,7 @@ impl Context {
             0x70 => {
                 let value = self.arg(cursor, frame)?;
                 let target = Self::target(cursor, frame)?;
-                Self::write(target, value.clone(), frame)?;
+                self.write(target, value.clone(), frame)?;
                 Ok(value)
             }
             0x72 | 0x74 | 0x77 | 0x79..=0x7f => {
@@ -528,13 +562,14 @@ impl Context {
                     0x7e => !(a | b),
                     _ => a ^ b,
                 };
-                let value = Value::Integer(value);
-                Self::write(Self::target(cursor, frame)?, value.clone(), frame)?;
+                let value = self.truncate(Value::Integer(value));
+                self.write(Self::target(cursor, frame)?, value.clone(), frame)?;
                 Ok(value)
             }
             0x80 => {
-                let value = Value::Integer(!integer(self.arg(cursor, frame)?)?);
-                Self::write(Self::target(cursor, frame)?, value.clone(), frame)?;
+                let value = !integer(self.arg(cursor, frame)?)?;
+                let value = self.truncate(Value::Integer(value));
+                self.write(Self::target(cursor, frame)?, value.clone(), frame)?;
                 Ok(value)
             }
             0x90..=0x95 => {

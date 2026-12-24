@@ -1933,7 +1933,7 @@ fn smoke_userspace_execve_sets_comm_to_argv0_basename() -> TestResult {
     let mounted = narf_filesystem::registry().mount(
         &auth,
         "/execve-comm",
-        narf_filesystem::MemFs::with_seeds("execve-comm", &[("prog", &elf)]),
+        narf_filesystem::MemFs::with_programs("execve-comm", &[("prog", &elf)]),
     );
     if mounted.is_err() {
         crate::syscall::__test_clear_global();
@@ -2005,7 +2005,7 @@ fn smoke_userspace_execve_interp_unresolvable_is_enoent() -> TestResult {
     let mounted = narf_filesystem::registry().mount(
         &auth,
         "/execve-interp",
-        narf_filesystem::MemFs::with_seeds("execve-interp", &[("prog", &elf)]),
+        narf_filesystem::MemFs::with_programs("execve-interp", &[("prog", &elf)]),
     );
     if mounted.is_err() {
         crate::syscall::__test_clear_global();
@@ -2119,7 +2119,7 @@ fn smoke_userspace_execve_publishes_cmdline_argv_pack() -> TestResult {
     let mounted = narf_filesystem::registry().mount(
         &auth,
         "/execve-cmd",
-        narf_filesystem::MemFs::with_seeds("execve-cmd", &[("prog", &elf)]),
+        narf_filesystem::MemFs::with_programs("execve-cmd", &[("prog", &elf)]),
     );
     if mounted.is_err() {
         crate::syscall::__test_clear_global();
@@ -2208,7 +2208,7 @@ fn smoke_userspace_execve_with_envp_pack_accepts() -> TestResult {
             .mount(
                 &auth,
                 "/execve-envp",
-                MemFs::with_seeds("execve-envp", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-envp", &[("init", elf.as_slice())]),
             )
             .ok()
     };
@@ -2273,7 +2273,7 @@ fn execve_with_args(mount: &str, args: &[alloc::vec::Vec<u8>]) -> Option<Syscall
             .mount(
                 &auth,
                 mount,
-                MemFs::with_seeds("execve-args", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-args", &[("init", elf.as_slice())]),
             )
             .ok()
     };

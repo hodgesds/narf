@@ -111,7 +111,7 @@ node belonging to the currently claimed direct-handoff task does not trigger a
 queue-policy scan merely to rearm that same task.
 
 ### Lifecycle hooks — defaulted
-The default ClassScheduler uses per-task blocking-I/O wake metadata with a
+ClassScheduler uses per-task blocking-I/O wake metadata with a
 CPU-time credit ledger, owned by its implementation in `policy/blocking.rs`.
 It spends preferred execution, retains overshoot debt and repays it with
 ordinary execution, capped at one fair-share quantum. The core validates the preferred
@@ -149,11 +149,46 @@ whose ordering never reads vruntime. Direct-handoff service folds at the
 same weight. A parked task's `vruntime` is frozen (it is not charged while
 it is not running), which is exactly the "sleeper credit" that lets an
 eligibility policy react to a just-woken task. Per-CPU `VFLOOR[cpu]` tracks
-the maximum vruntime dispatched, so a long sleeper's credit can be clamped
-to one base slice of real time (`VFLOOR - BASE_SLICE * NICE_0_LOAD /
+the maximum vruntime dispatched in each class, so a long sleeper's credit can
+be clamped to one base slice of real time (`VFLOOR - BASE_SLICE * NICE_0_LOAD /
 weight`, Linux `place_entity()`'s lag clamp) and cross-CPU origin skew
-after a steal can be renormalized in core (policy never writes slots). A
-nice change reweights the entity preserving its lag in real time: the
+after a steal can be renormalized in core (policy never writes slots).
+`VFLOOR` below means the floor of the task's own class.
+
+Classes have separate floors because virtual runtime only orders tasks of one
+class, while a higher class can hold the CPU for any length of time. With a
+common floor, that time would place each waking task behind the peers in its
+class that stayed runnable. A class change therefore moves the task from one
+clock to another, and carries over at most one base slice of lag either way.
+The idle class's floor also advances with `Batch` and `Default` service, which
+is what its tiny share (§5) is measured against.
+
+The sleeper clamp is written to the slot, once per sleep
+(`TaskSlot::place_after_sleep`), as `place_entity` writes `se->vruntime`.
+A view of it on the policy side is not enough: such a bound moves with the
+floor, so a runtime left N seconds behind would keep winning the
+pick until the task had run for N seconds, starving everything else in its
+class. `WakeCell::slept` records the sleep, because a task that blocks around
+a direct handoff is not parked: the root's slot stays with its executor, and a
+target's may stay in `READY`.
+
+A task that stays runnable on its CPU keeps the lag it is owed, up to twice its
+request slice and at least twice the executor's default slice of real time
+(`eevdf::lag_limit`; the size is that of Linux `update_entity_lag`). The pick
+reads its runtime within that bound, and its dispatch stores it.
+Tasks that take turns never reach that. A task that `cpu.idle` or an exhausted
+`cpu.max` holds back would: it stays runnable throughout, and its peers would
+otherwise wait for it to catch up.
+
+The floor also follows a stackful task that runs alone. Once its slice is used
+up and nothing else can run, the task keeps the CPU without a new dispatch, so
+the tick raises the floor to the runtime it has reached
+(`advance_lone_vfloor`; Linux `update_curr` on the tick, with
+`avg_vruntime` counting `rq->curr`). Otherwise a task placed there later
+would be owed all the time that the other had run alone. The time counted
+leaves out interrupts and never exceeds what the executor will charge.
+
+A nice change reweights the entity preserving its lag in real time: the
 virtual lag against `VFLOOR` scales by `old_weight / new_weight` (Linux
 `reweight_entity` + `place_entity`), on both the `sched_setattr`/`setpriority`
 refresh path and the cgroup `cpu.weight` priority path.
@@ -162,9 +197,9 @@ refresh path and the cgroup `cpu.weight` priority path.
 `EevdfScheduler` adapts Linux `kernel/sched/fair.c` weighted accounting
 (tracker #3711, defect 1: nice was previously a tiebreak only):
 
-- **Virtual deadline:** `d = v_eff + slice * NICE_0_LOAD / weight`, where
-  `v_eff = max(vruntime, VFLOOR - BASE_SLICE * NICE_0_LOAD / weight)`
-  bounds sleeper credit and `slice` is the entity's request — a custom
+- **Virtual deadline:** `d = ve + slice * NICE_0_LOAD / weight`, where
+  `ve = max(vruntime, VFLOOR - lag_limit)` (§4) and `slice` is the entity's
+  request — a custom
   `sched_setattr` slice, else the fair base slice (`sched/base_slice_ns`)
   for a user task, else the `BASE_SLICE` horizon for a kernel task. The
   request travels on `SchedRow::slice_cycles`; the runner's protected
@@ -207,7 +242,11 @@ refresh path and the cgroup `cpu.weight` priority path.
   the runner's weight. `After` remains a request for the core's existing
   safe-boundary recheck; it does not arm a new timer.
 
-Both sides of the comparison use the same bounded-credit view. NARF does
+In the wake decision, both sides use the bounded credit of a sleeper,
+`v_eff = max(vruntime, VFLOOR - BASE_SLICE * NICE_0_LOAD / weight)`. The pick
+must not: that bound is smaller than an ordinary request slice, so a task that
+waits for its turn would see its deadline move along with the floor and could
+wait for seconds beside peers of another weight or slice. NARF does
 not yet provide Linux's group runqueue hierarchy (cgroup `cpu.weight`
 still collapses to a per-task nice), persistent per-entity deadlines and
 lag, or an augmented runqueue tree; the native classes also remain strict

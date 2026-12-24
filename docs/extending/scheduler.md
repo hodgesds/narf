@@ -79,8 +79,8 @@ Installation is a generation-stamped rolling replacement across CPU-local
 slots. Lifecycle hooks bracket publication and in-flight callbacks. A racing
 older install can return `SchedulerError::Superseded`; a policy requesting
 `QuantumUnit::Cycles` is refused with `CycleModeUnavailable` when the PMU work
-cycle source is unavailable. `ClassScheduler` is the current default;
-`FifoScheduler`, `PriorityScheduler`, and `EevdfScheduler` are also in-tree.
+cycle source is unavailable. `EevdfScheduler` is the current default;
+`ClassScheduler`, `FifoScheduler`, and `PriorityScheduler` are also in-tree.
 Use `current_scheduler_name()` and `current_scheduler_quantum_unit()` for
 diagnostics.
 

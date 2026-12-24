@@ -154,6 +154,74 @@ pub fn write_config32(
     Ok(())
 }
 
+/// The configuration window for a naturally aligned access of `len` bytes
+/// at `offset`.
+fn cfg_field(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+    len: u64,
+) -> Result<PhysAddr, PciError> {
+    cap.check_live()?;
+    if u64::from(offset) % len != 0 || u64::from(offset) + len > CFG_WINDOW_BYTES {
+        return Err(PciError::BadOffset);
+    }
+    pcie_cfg_phys(device)
+}
+
+/// Read a byte of the device's config space, for a register that is defined
+/// as one: some functions decode the access width. Otherwise as
+/// [`read_config32`].
+pub fn read_config8(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+) -> Result<u8, PciError> {
+    let cfg = cfg_field(cap, device, offset, 1)?;
+    // SAFETY: this function's config window; `cfg_field` checked the offset.
+    Ok(unsafe { cfg_read8(cfg, u64::from(offset)) })
+}
+
+/// Read a word of the device's config space; see [`read_config8`].
+pub fn read_config16(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+) -> Result<u16, PciError> {
+    let cfg = cfg_field(cap, device, offset, 2)?;
+    // SAFETY: this function's config window; `cfg_field` checked the offset.
+    Ok(unsafe { cfg_read16(cfg, u64::from(offset)) })
+}
+
+/// Write a byte of the device's config space and leave its neighbours
+/// alone; otherwise as [`write_config32`].
+pub fn write_config8(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+    value: u8,
+) -> Result<(), PciError> {
+    let cfg = cfg_field(cap, device, offset, 1)?;
+    // SAFETY: this function's config window; `cfg_field` checked the
+    // offset, and the live Write cap proves authority over the device.
+    unsafe { cfg_write8(cfg, u64::from(offset), value) };
+    Ok(())
+}
+
+/// Write a word of the device's config space; see [`write_config8`].
+pub fn write_config16(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+    value: u16,
+) -> Result<(), PciError> {
+    let cfg = cfg_field(cap, device, offset, 2)?;
+    // SAFETY: this function's config window; `cfg_field` checked the
+    // offset, and the live Write cap proves authority over the device.
+    unsafe { cfg_write16(cfg, u64::from(offset), value) };
+    Ok(())
+}
+
 /// Size of one PCIe function's configuration window.
 pub const CFG_WINDOW_BYTES: u64 = 4096;
 

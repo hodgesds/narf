@@ -42,8 +42,9 @@ The audit followed both the VFS surface and the task/accounting paths:
 | Core file placement | `cgroup.type`, events, freeze, kill, and local stat are absent on root; limit/stat files follow their cftype flags | Root and non-root core arrays and controller-file filters match these placement rules. |
 | Root controller state | Every registered controller has root css state independently of delegation | Root state is reconciled with the registry, allowing hierarchical counters and root statistical files without exposing root limit knobs. |
 | Delegation | Top-down availability, no internal processes, atomic writes, and no removal while a child delegates | `cgroup.subtree_control` validates before mutation, uses last-token-wins ordering, checks processes and threads, and returns busy for dependent children. |
+| Moving tasks | Write permission on `cgroup.procs` of the common ancestor, by the opener's credential and cgroup namespace; `CLONE_INTO_CGROUP` asks the same of its caller, and write permission on the target | `cgroupfs::permission` decides both, with credentials from the userspace crate. |
 | Limits on tree shape | `max` or a non-negative signed-int bound | `cgroup.max.depth` and `.descendants` reject malformed and out-of-range values. |
-| Namespaces | Paths are relative to the reader's cgroup namespace root; visible siblings use `..` | `/proc/<pid>/cgroup` projection computes the lowest common ancestor and emits relative components. |
+| Namespaces | Paths are relative to the reader's cgroup namespace root; visible siblings use `..` | `/proc/<pid>/cgroup` projection computes the lowest common ancestor and emits relative components. A `cgroup2` mount made in a cgroup namespace starts at its root. |
 | Membership | Process placement is exclusive and inherited across fork | The reverse PID index moves a task atomically through controller prechecks/hooks; fork and clone hooks inherit membership. |
 | Freeze/kill | Non-root control files use Linux value syntax; kill is invalid for a threaded cgroup; the freezer traps each thread (`JOBCTL_TRAP_FREEZE`), not the process, without job-control signals | Freezer state/events and recursive kill are wired; threaded kill is rejected. `cgroup.freeze` reaches each thread in the subtree whose effective state changes; moves into and out of a frozen cgroup and new threads follow it; a frozen thread keeps its signals pending, reads as `S`, and SIGKILL still ends it. |
 | Threaded transition | A populated/domain-controller cgroup cannot become threaded | The writable transition validates population and domain-only controllers and that the parent's threaded domain is valid and can anchor a threaded subtree. |
@@ -115,14 +116,14 @@ conformance.
    workingset and reclaim counters (read 0), `memory.min`/`memory.low`
    protection, `memory.oom.group` kills, real `memory.reclaim`, and the
    per-open-file `memory.peak` reset.
-4. **Delegation security.** Linux ownership rules, delegation boundary
-   containment, user-namespace permission checks, LSM hooks, release-agent
+4. **Delegation security.** Linux ownership rules for interface files,
+   user-namespace capabilities over cgroup files, LSM hooks, release-agent
    legacy behavior, and BPF cgroup programs other than the device controller
    (socket, sysctl and sockopt hooks, and cgroup BPF links) are outside the
    current VFS/controller model.
 5. **Mount and namespace breadth.** The unified initial hierarchy works, but
-   named/v1 hierarchies, all cgroup2 mount options, namespace-aware mount
-   ownership, and complete `/proc/cgroups` bookkeeping are not implemented.
+   named/v1 hierarchies, all cgroup2 mount options, the mountinfo root field of
+   a cgroup namespace's mount, and complete `/proc/cgroups` bookkeeping are not implemented.
 6. **perf_event sampling breadth.** `PERF_SAMPLE_CGROUP` is still refused,
    and a task moved out of a cgroup while it runs keeps that cgroup's events
    until its next switch-out instead of switching them out at the move.

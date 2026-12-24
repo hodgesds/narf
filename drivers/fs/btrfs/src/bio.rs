@@ -345,7 +345,9 @@ pub(crate) type IoFut<'a> = Pin<Box<dyn Future<Output = Result<(), FsError>> + S
 /// is the result.
 pub(crate) fn join_all(pending: Vec<IoFut<'_>>, window: usize) -> JoinAll<'_> {
     JoinAll {
-        pending,
+        // Started in the caller's order: a commit lists its nodes by address,
+        // and popping from the back sent them to the device in reverse.
+        pending: pending.into_iter(),
         running: Vec::new(),
         window: window.max(1),
         first_err: None,
@@ -354,7 +356,7 @@ pub(crate) fn join_all(pending: Vec<IoFut<'_>>, window: usize) -> JoinAll<'_> {
 
 /// See [`join_all`].
 pub(crate) struct JoinAll<'a> {
-    pending: Vec<IoFut<'a>>,
+    pending: alloc::vec::IntoIter<IoFut<'a>>,
     running: Vec<IoFut<'a>>,
     window: usize,
     first_err: Option<FsError>,
@@ -367,7 +369,7 @@ impl Future for JoinAll<'_> {
         let this = self.get_mut();
         loop {
             while this.running.len() < this.window {
-                match this.pending.pop() {
+                match this.pending.next() {
                     Some(f) => this.running.push(f),
                     None => break,
                 }
@@ -385,7 +387,7 @@ impl Future for JoinAll<'_> {
                     }
                 }
             }
-            if this.running.is_empty() && this.pending.is_empty() {
+            if this.running.is_empty() && this.pending.len() == 0 {
                 return Poll::Ready(match this.first_err.take() {
                     Some(e) => Err(e),
                     None => Ok(()),
@@ -393,7 +395,7 @@ impl Future for JoinAll<'_> {
             }
             // Something finished and a slot opened: start the next before
             // sleeping, so the window stays full.
-            if this.running.len() == before || this.pending.is_empty() {
+            if this.running.len() == before || this.pending.len() == 0 {
                 return Poll::Pending;
             }
         }

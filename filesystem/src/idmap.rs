@@ -40,8 +40,8 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NsOwner, PrivatePfnMap,
-    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, PrivatePfnMap, QuotaKind,
+    ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -1164,6 +1164,10 @@ impl FileOps for IdmappedFile {
         self.inner.prepare_shared_writable_mmap()
     }
 
+    fn prepare_shared_mmap<'a>(&'a self, offset: u64, len: usize) -> Option<FsFuture<'a, ()>> {
+        self.inner.prepare_shared_mmap(offset, len)
+    }
+
     fn mmap_backing_identity(&self) -> usize {
         self.inner.mmap_backing_identity()
     }
@@ -1414,6 +1418,26 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.fsuid()
     }
 
+    fn euid(&self) -> Option<u32> {
+        self.inner.euid()
+    }
+
+    fn in_egroup(&self, gid: u32) -> bool {
+        self.inner.in_egroup(gid)
+    }
+
+    fn make_kuid(&self, uid: u32) -> Option<u32> {
+        self.inner.make_kuid(uid)
+    }
+
+    fn make_kgid(&self, gid: u32) -> Option<u32> {
+        self.inner.make_kgid(gid)
+    }
+
+    fn net_ns(&self) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns()
+    }
+
     fn pin_user_pages(
         &self,
         address: u64,
@@ -1493,14 +1517,6 @@ impl IoctlContext for IdmappedContext<'_> {
 impl FsInstance for IdmappedFs {
     fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<IdMap>)> {
         Some((Arc::clone(&self.inner), Arc::clone(&self.map)))
-    }
-
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.inner.user_ns()
-    }
-
-    fn set_user_ns(&self, owner: Option<Arc<dyn NsOwner>>) {
-        self.inner.set_user_ns(owner)
     }
 
     fn root(&self) -> Arc<dyn DirOps> {

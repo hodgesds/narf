@@ -143,7 +143,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
         let was_socket = crate::socket::unbind_resolved_path(
             path,
             fs.backing_identity(),
-            parent.ino(),
+            parent.inode_key(),
             leaf,
         );
         if victim.is_none() && parent.mode_check() != narf_filesystem::ModeCheck::Vfs {

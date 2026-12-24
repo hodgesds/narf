@@ -48,9 +48,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
     covering_index, mnt_flags, mount_covers_path, mount_module_pins, move_mount_tree,
-    note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk, super_active, Dentry,
-    FsError, FsInstance, MntPropagation, Mount, MountNamespace, MountPoint, Placement, VfsRegistry,
-    PRIVATE_MOUNT_NS, REGISTRY,
+    note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk, super_active,
+    super_owner, Dentry, FsError, FsInstance, MntPropagation, Mount, MountNamespace, MountPoint,
+    Placement, VfsRegistry, PRIVATE_MOUNT_NS, REGISTRY,
 };
 
 /// `namespace_sem`: serialises changes to mount topology and propagation
@@ -1510,6 +1510,7 @@ impl VfsRegistry {
             let Mount { active, .. } = mount;
             super_active::deactivate(active);
         }
+        super_owner::release_unused();
         drop(displaced);
         notify_mount_change();
         Ok(())

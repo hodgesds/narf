@@ -29,6 +29,7 @@ narf-interrupts   = { path = "../interrupts" }
 narf-event-bus    = { path = "../event_bus" }
 narf-filesystem   = { path = "../filesystem" }
 narf-firmware-smbios = { path = "../firmware/smbios" }
+narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-input        = { path = "../input" }
 narf-crypto       = { path = "../crypto" }
 narf-ctap2        = { path = "../ctap2" }

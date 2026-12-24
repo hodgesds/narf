@@ -14,7 +14,8 @@
 //!   dispatch takes no global policy lock.
 //! - `install_scheduler(&cap, impl)` performs a lifecycle-hooked rolling swap
 //!   under a `Cap<SchedPolicy, Grant>` check.
-//! - Default `ClassScheduler` provides strict Linux-like class ordering.
+//! - The default, `EevdfScheduler`, shares the CPU by weight within a class.
+//! - `ClassScheduler` provides strict Linux-like class ordering.
 //! - Alternative `PriorityScheduler` picks the slot with the lowest
 //!   `Priority::raw()` value (numerically lower = scheduling-higher;
 //!   see `Priority::HIGH`).
@@ -149,8 +150,8 @@ pub struct TaskMeta {
     /// Accumulated weighted virtual runtime (EEVDF; see
     /// `specification/scheduling-policies.md` §4): charged
     /// `elapsed * NICE_0_LOAD / weight`, so it advances faster the lower
-    /// the task's weight. Frozen while parked, so a
-    /// long-slept task reads a low value relative to the CPU's `VFLOOR` — the
+    /// the task's weight. Frozen while parked, and at most one base slice of
+    /// real time behind the CPU's floor for its class once it wakes — the
     /// sleeper credit an eligibility policy (`EevdfScheduler`) uses to order
     /// picks and decide wake-preemption. Read-only projection of core state.
     pub vruntime: u64,
@@ -204,8 +205,8 @@ impl TaskMeta {
 /// then decides whether to shed work (calling [`crate::migrate_task`]). Carries
 /// exactly what a balance decision needs and the core can read cheaply (O(1) per
 /// CPU): the queued length, whether the CPU is idle-halted, and its EEVDF
-/// virtual-time floor (so a vruntime-ordered policy can compare virtual time
-/// across CPUs). `nr_queued` is the runnable-queue length (sleepers live in a
+/// virtual-time floor for the default class (so a vruntime-ordered policy can
+/// compare virtual time across CPUs). `nr_queued` is the runnable-queue length (sleepers live in a
 /// separate parked map) and `u16::MAX` for a CPU whose queue was momentarily
 /// lock-contended (reported busy so it is never mistaken for a light target).
 /// The running task is off-queue during its poll, so `nr_queued` counts only
@@ -278,7 +279,7 @@ pub struct CpuSchedContext {
     /// Read-only for policies; registration and ranking stay with the
     /// core and the cpufreq driver (see `crate::topology`).
     pub topology: &'static SchedTopology,
-    /// This CPU's EEVDF virtual-time floor (see
+    /// This CPU's EEVDF virtual-time floor for the class of `current` (see
     /// `specification/scheduling-policies.md` §4).
     pub vfloor: u64,
     /// Snapshot of the task currently running on `cpu`.
@@ -1961,7 +1962,8 @@ fn eevdf_buddy_eligible(
     cpu: CpuId,
 ) -> bool {
     let buddy = &q[pos];
-    let clamp = crate::vfloor(cpu.0 as usize).saturating_sub(crate::EEVDF_BASE_SLICE);
+    let clamp =
+        crate::vfloor(cpu.0 as usize, buddy.spec.class).saturating_sub(crate::EEVDF_BASE_SLICE);
     let v_buddy = u128::from(buddy.sched_vruntime().max(clamp));
     let mut sum: u128 = 0;
     let mut count: u64 = 0;
@@ -2173,12 +2175,12 @@ pub(crate) fn pick_next_slot(
     // Per eligibility tier: the highest class rank dispatchable at that
     // tier, and same-class weight-weighted vruntime sums for the EEVDF
     // buddy eligibility gate below (Linux `vruntime_eligible` against
-    // the weighted average, bounded-credit view as in the pick).
+    // the weighted average, bounded-credit view as in the wake decision).
     // Indexed [tier][class rank].
     let mut tier_class_rank = [0u8; 3];
     let mut class_vruntime_sum = [[0u128; SchedClass::COUNT]; 3];
     let mut class_weight_sum = [[0u128; SchedClass::COUNT]; 3];
-    let buddy_floor = crate::vfloor(cpu.0 as usize);
+    let floors = crate::vfloors(cpu.0 as usize);
     let mut class_pick: Option<(usize, u8, SchedClass, Priority, Option<u64>, i64)> = None;
     // Clear before scanning. A wake that races after this store raises the
     // hint and is never overwritten; a wake that completed before the store
@@ -2194,7 +2196,11 @@ pub(crate) fn pick_next_slot(
             let w =
                 crate::eevdf::weight(slot.spec.class, slot.spec.priority, slot.spec.cgroup.weight);
             class_vruntime_sum[tier as usize][rank as usize] += u128::from(w)
-                * u128::from(crate::eevdf::v_eff(slot.sched_vruntime(), buddy_floor, w));
+                * u128::from(crate::eevdf::v_eff(
+                    slot.sched_vruntime(),
+                    floors[rank as usize],
+                    w,
+                ));
             class_weight_sum[tier as usize][rank as usize] += u128::from(w);
         }
         // `best_tier` only ever rises, so the index at which it reaches its
@@ -2327,7 +2333,7 @@ pub(crate) fn pick_next_slot(
                 crate::eevdf::weight(wake.spec.class, wake.spec.priority, wake.spec.cgroup.weight);
             return weight_sum > 0
                 && crate::eevdf::eligible(
-                    crate::eevdf::v_eff(wake.sched_vruntime(), buddy_floor, w),
+                    crate::eevdf::v_eff(wake.sched_vruntime(), floors[rank as usize], w),
                     class_vruntime_sum[best_tier as usize][rank as usize],
                     weight_sum,
                 );

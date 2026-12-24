@@ -895,7 +895,7 @@ kernel_test_in!(
 /// (-ENOSYS) rather than in ring 3; -ENOEXEC means the image was refused.
 fn smoke_compat32_execve_of_an_i386_image_is_not_enoexec() -> TestResult {
     let image = i386_static_image();
-    with_memfs(
+    with_programs(
         "/compat32-exec",
         "compat32-exec",
         &[("hello", image.as_slice())],
@@ -1853,7 +1853,7 @@ fn smoke_compat32_execve_reads_32bit_argv_and_envp() -> TestResult {
         Ok(p) => p,
         Err(e) => return TestResult::Fail(e),
     };
-    let outcome = with_memfs(
+    let outcome = with_programs(
         "/compat32-x",
         "compat32-x",
         &[("hello", image.as_slice())],
@@ -1910,7 +1910,7 @@ fn smoke_compat32_exec_without_gnu_stack_reads_implies_exec() -> TestResult {
     const READ_IMPLIES_EXEC: i64 = 0x0040_0000;
     let legacy = i386_static_image_without_gnu_stack();
     let modern = i386_static_image();
-    with_memfs(
+    with_programs(
         "/compat32-rie",
         "compat32-rie",
         &[("legacy", legacy.as_slice()), ("modern", modern.as_slice())],

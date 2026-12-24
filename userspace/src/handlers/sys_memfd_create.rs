@@ -27,7 +27,7 @@ pub(crate) fn sys_memfd_create(ctx: &mut dyn TrapContext) {
     //   }
     //   if ((flags & MFD_EXEC) && (flags & MFD_NOEXEC_SEAL)) return -EINVAL;
     const MFD_HUGETLB: u32 = 0x0004;
-    const MFD_NOEXEC_SEAL: u32 = 0x0008;
+    use crate::linux_compat::MFD_NOEXEC_SEAL;
     const MFD_EXEC: u32 = 0x0010;
     const MFD_ALL_FLAGS: u32 = crate::linux_compat::MFD_CLOEXEC
         | crate::linux_compat::MFD_ALLOW_SEALING

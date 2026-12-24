@@ -271,7 +271,7 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
 fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
     use crate::bypass::classifier::{self, Verdict};
     let frame = skb.frame.to_mut();
-    let (verdict, len) = classifier::classify_on(&dev.name, frame, skb.queue);
+    let (verdict, len) = classifier::classify_on(dev.net_ns_id, &dev.name, frame, skb.queue);
     let len = len.min(frame.len());
     match verdict {
         Verdict::PassThrough => {

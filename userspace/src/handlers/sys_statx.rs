@@ -284,7 +284,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         #[cfg(not(feature = "container"))]
         let ns_stat = None;
         if ns_stat.is_none() && follow_final && !dir_named {
-            walked = match walked.follow_for_stat() {
+            walked = match walked.follow_to_open_file(true) {
                 Ok(walked) => walked,
                 Err(errno) => {
                     ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -292,10 +292,10 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
                 }
             };
         }
-        let follow_final = walked.follows(follow_final);
+        let follow_final = walked.follows(follow_final || dir_named);
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match stat_path_landing(&walked, follow_final) {
+            None => match stat_walked(&walked, follow_final) {
                 Ok((st, landing)) => {
                     refused = landing.refused;
                     (Ok(st), landing.mount)
