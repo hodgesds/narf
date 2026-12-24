@@ -175,6 +175,15 @@ impl Harness {
         );
         Ok(())
     }
+    /// `FakeAp` serves one association and refuses to authenticate a
+    /// station it has already admitted, so a rejoin needs a new one.
+    fn fresh_ap(&self, protected: bool) {
+        let mut peer = self.link.bulk.0.lock();
+        peer.ap = ap(peer.network, protected);
+        peer.ptk = None;
+        peer.replay.last_seen_pn = 0;
+        peer.next_pn = 1;
+    }
     fn parked(&self) -> bool {
         self.firmware.status().stage == FirmwareStage::Parked
             && self.link.bulk.0.lock().rx.is_none()
@@ -248,13 +257,7 @@ fn conversation(protected: bool) -> Result<(), &'static str> {
         h.parked() && h.link.bulk.0.lock().stops > 0 && old_rx.is_some(),
         "PM DOWN did not retire original USB and power-FSM ownership"
     );
-    {
-        let mut peer = h.link.bulk.0.lock();
-        peer.ap = ap(peer.network, protected);
-        peer.ptk = None;
-        peer.replay.last_seen_pn = 0;
-        peer.next_pn = 1;
-    }
+    h.fresh_ap(protected);
     h.request(true)?;
     h.settle()?;
     ensure!(
@@ -525,6 +528,7 @@ fn system_sleep_cycle() -> Result<(), &'static str> {
     );
     // UP, sleep, resume: fresh init back to a receiving radio with no
     // association carried over, then a fresh join works.
+    h.fresh_ap(false);
     h.request(true)?;
     h.settle()?;
     drive(h.device.system_park())?.map_err(|_| "PM second system park")?;
