@@ -4335,7 +4335,8 @@ come before both; TCP's listeners, and then its bind records, come after
 `state` and before `options`. A path that needs one lock after the other lets go of the
 first. An option that goes by the connection, such as `TCP_INFO`, `IP_MTU` or
 `TCP_WINDOW_CLAMP` with 0, looks at `state` first and keeps it until the value
-is read or stored, so that no `connect` or `listen` comes in between.
+is read or stored, so that no `connect` or `listen` comes in between. A kTLS
+context's transmit side is taken before its receive side.
 
 `AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
 caller’s transport header and payload on the selected IPv4 route. A raw UDP
