@@ -4822,6 +4822,7 @@ fn pci_radio_recover<'a>(
 /// dispatch callbacks can route to it from the moment the stack knows
 /// the name. Factoring this out keeps PCI and AHB registration from
 /// drifting apart — the exact failure mode the AHB side just fixed.
+#[inline(never)]
 fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     dev: Arc<Ath11kNetdev<Io, Irq, Q>>,
     tx_cons: Consumer<Frame, TX_RING_N>,
@@ -4882,16 +4883,23 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         }
     }
     narf_wireless::registry::register(dev.clone());
+    // Dyn heap futures (#4035): spawning the run/tx_pump state machines
+    // by value built them in this registration frame.
     let d = dev.clone();
-    narf_scheduler::spawn(async move { d.run().await });
+    narf_scheduler::spawn(super::future_heap::build(
+        move || async move { d.run().await },
+    ));
     let d = dev.clone();
-    narf_scheduler::spawn(async move { d.tx_pump(tx_cons).await });
+    narf_scheduler::spawn(super::future_heap::build(move || async move {
+        d.tx_pump(tx_cons).await
+    }));
     Ok(())
 }
 
 /// The radio's first netdev owns its system PM; any other one was asked for by
 /// user space (`NL80211_CMD_NEW_INTERFACE`), and only that one can fail, when its
 /// name is taken.
+#[inline(never)]
 fn register_pci_netdev(
     dev: Arc<PciNetdev>,
     tx_cons: Consumer<Frame, TX_RING_N>,

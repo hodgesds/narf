@@ -353,13 +353,13 @@ impl Grant {
         })
     }
 }
-pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>>>(
+pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>> + Send>(
     grant: Arc<Grant>,
     permission: Permission,
     environment: &impl super::prepare::station::Environment,
     future: F,
 ) -> Result<T, Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         grant
             .invoke(|| {
@@ -425,7 +425,7 @@ impl Grant {
 /// No descriptor is retired or re-labelled. A native host receipt plus
 /// actual scheduler idle precedes all physical selection/training changes.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn quiesce<F: core::future::Future<Output = Result<(), Error>>>(
+pub(super) async fn quiesce<F: core::future::Future<Output = Result<(), Error>> + Send>(
     io: &impl Io,
     expected_rf: u32,
     gains: Gains,
@@ -465,7 +465,7 @@ pub(super) async fn quiesce<F: core::future::Future<Output = Result<(), Error>>>
     {
         return Err(Error::Readback);
     }
-    operation.await?;
+    crate::future_heap::build(move || operation).await?; // dyn poll (#4035)
     tracking::readback(io, gains)?;
     if let Some(ht) = ht {
         ht.readback_width(io, gains.mcs, timing, width)?;

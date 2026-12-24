@@ -503,14 +503,14 @@ impl State {
 }
 /// Every poll that may access RF/IQK/TXAGC repeats current host policy and
 /// encloses that actual poll in every retained source capability invocation.
-pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>>>(
+pub(super) async fn wait<T, F: core::future::Future<Output = Result<T, Error>> + Send>(
     grant: Arc<Grant>,
     antenna: Option<Arc<super::antenna::Grant>>,
     permission: Permission,
     environment: &impl super::prepare::station::Environment,
     future: F,
 ) -> Result<T, Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let operation = || {
             if environment.preparation_failed()

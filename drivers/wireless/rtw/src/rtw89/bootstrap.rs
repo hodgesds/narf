@@ -377,10 +377,8 @@ impl Bootstrap {
                     // The reset guard stays held until the lifecycle is
                     // published, so removal sees either the reset or the owner.
                     let mut reset = self.reset.lock().await;
-                    let fence = reset
-                        .as_mut()
-                        .ok_or(Error::Cancelled)?
-                        .run()
+                    let reset_run = reset.as_mut().ok_or(Error::Cancelled)?.run();
+                    let fence = crate::future_heap::build(|| reset_run)
                         .await
                         .map_err(Error::Reset)?;
                     if self.removed.load(Ordering::Acquire) {
@@ -398,11 +396,8 @@ impl Bootstrap {
             self.set_stage(Stage::Discovery);
             let identity = {
                 let mut retained = lifecycle.retained.lock().await;
-                retained
-                    .as_mut()
-                    .ok_or(Error::Cancelled)?
-                    .io
-                    .discover()
+                let discover = retained.as_mut().ok_or(Error::Cancelled)?.io.discover();
+                crate::future_heap::build(|| discover)
                     .await
                     .map_err(Error::Startup)?
             };
@@ -434,7 +429,7 @@ impl Bootstrap {
             }
             loop {
                 if shell.closed() || self.suspended.load(Ordering::Acquire) {
-                    terminalize(&shell, &lifecycle).await;
+                    crate::future_heap::build(|| terminalize(&shell, &lifecycle)).await;
                     return Err(Error::Cancelled);
                 }
                 let result = {
@@ -447,7 +442,7 @@ impl Bootstrap {
                     });
                     // Keep the phase-dependent firmware/radio future in heap
                     // storage rather than embedding it in this supervisor.
-                    alloc::boxed::Box::pin(advance(&mut owner.io)).await
+                    crate::future_heap::build(|| advance(&mut owner.io)).await
                 };
                 match result {
                     Ok(true) => break,
@@ -483,9 +478,11 @@ impl Bootstrap {
                     }
                 }
             }
-            shell.activate().await.map_err(Error::Station)?;
+            crate::future_heap::build(|| shell.activate())
+                .await
+                .map_err(Error::Station)?;
             // rtw89_pci_ops_start: the packet runtime is live, enable MSI.
-            match shell.arm_interrupts().await {
+            match crate::future_heap::build(|| shell.arm_interrupts()).await {
                 Ok(vector) => narf_console::klog!("rtw8852b: MSI delivery on vector {}\n", vector),
                 Err(error) => narf_console::klog!("rtw8852b: polled delivery ({:?})\n", error),
             }
@@ -496,7 +493,7 @@ impl Bootstrap {
             // reservation is released, preserving its CH12/media-down operation.
             loop {
                 if shell.closed() && !shell.admission().teardown_pending() {
-                    terminalize(&shell, &lifecycle).await;
+                    crate::future_heap::build(|| terminalize(&shell, &lifecycle)).await;
                     break;
                 }
                 narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
@@ -966,11 +963,11 @@ fn publish_owner(owner: Arc<Bootstrap>, reservation: Reservation) {
         pci_did: Some(device.id.device),
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
-    narf_scheduler::spawn(async move {
+    narf_scheduler::spawn(crate::future_heap::build(move || async move {
         if let Err(error) = owner.drive().await {
             owner.report(error);
         }
-    });
+    }));
 }
 /// # Safety
 /// A trusted platform has actually reset/power-cycled this exact function,

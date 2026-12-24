@@ -89,7 +89,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn transmit_amsdu_batch_using(
         &mut self,
         packets: &[(Vec<u8>, u32)],
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if packets.is_empty() || packets.len() > 8 {
             return Err("MVM A-MSDU batch bound");
@@ -139,7 +139,7 @@ impl Owner {
         &mut self,
         body: &[u8],
         tid: u8,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let status = self.data_ready(&policy()?)?;
         if status.protected && !self.security.ready() {

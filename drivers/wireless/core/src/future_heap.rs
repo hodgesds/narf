@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
 
 //! Heap-retain infrequent driver control futures outside their callers.
+//!
+//! The inner future is type-erased (`Pin<Box<dyn Future>>`): polling it
+//! is an indirect call, so LLVM cannot inline the child's whole poll
+//! state machine into this wrapper's frame (the generic form reached
+//! ~29 KiB, #4035) nor into the awaiting parent's frame, and the
+//! direct-call worst path cannot chain through it. Construction still
+//! happens in a separate frame so a parent's poll does not reserve the
+//! child's full state, and cancellation still drops the original
+//! future and its guards.
 use alloc::boxed::Box;
 use core::{
     future::Future,
@@ -14,24 +22,24 @@ use core::{
 /// cancellation guards in pinned heap storage. The separate construction
 /// frame prevents a parent's poll from reserving its child's full state.
 #[inline(never)]
-pub fn build<F: Future>(make: impl FnOnce() -> F) -> HeapFuture<F> {
+pub fn build<'a, F: Future + Send + 'a>(make: impl FnOnce() -> F) -> HeapFuture<'a, F::Output> {
     HeapFuture {
         inner: Box::pin(make()),
     }
 }
 
-pub struct HeapFuture<F> {
-    inner: Pin<Box<F>>,
+pub struct HeapFuture<'a, T> {
+    inner: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 }
 
-impl<F> core::fmt::Debug for HeapFuture<F> {
+impl<T> core::fmt::Debug for HeapFuture<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HeapFuture").finish_non_exhaustive()
     }
 }
 
-impl<F: Future> Future for HeapFuture<F> {
-    type Output = F::Output;
+impl<T> Future for HeapFuture<'_, T> {
+    type Output = T;
 
     // Keep reconstruction/control polling separate under fat LTO too.
     // This indirection is used only outside packet/IRQ fast paths.

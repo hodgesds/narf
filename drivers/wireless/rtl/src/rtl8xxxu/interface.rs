@@ -852,10 +852,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> Wi
             return Err(WirelessError::InvalidArgs);
         }
         state.clear_transmit();
-        let result = state
-            .service
-            .connect(request.bssid, &request.ssid, mode, pmk, &request.ie)
-            .await;
+        let result = crate::future_heap::build(|| {
+            state
+                .service
+                .connect(request.bssid, &request.ssid, mode, pmk, &request.ie)
+        })
+        .await;
         if result.is_ok() {
             self.refresh_receive(&mut state);
             match state.service.current().and_then(|authority| {

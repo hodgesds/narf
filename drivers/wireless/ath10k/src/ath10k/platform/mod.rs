@@ -28,3 +28,43 @@ pub use kernel::*;
 pub(crate) mod kabi;
 #[cfg(feature = "module")]
 pub use kabi::*;
+
+/// Heap-retain infrequent driver control futures outside their callers,
+/// type-erased so polling is indirect and LLVM cannot inline the child's
+/// poll state machine into the awaiting parent's frame (#4035). Pure
+/// `alloc`/`core`, so one definition serves both builds.
+pub mod future_heap {
+    use alloc::boxed::Box;
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// Construct without polling, then retain the original future and its
+    /// cancellation guards in pinned heap storage.
+    #[inline(never)]
+    pub fn build<'a, F: Future + Send + 'a>(make: impl FnOnce() -> F) -> HeapFuture<'a, F::Output> {
+        HeapFuture {
+            inner: Box::pin(make()),
+        }
+    }
+
+    pub struct HeapFuture<'a, T> {
+        inner: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+    }
+
+    impl<T> core::fmt::Debug for HeapFuture<'_, T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("HeapFuture").finish_non_exhaustive()
+        }
+    }
+
+    impl<T> Future for HeapFuture<'_, T> {
+        type Output = T;
+        #[inline(never)]
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.get_mut().inner.as_mut().poll(cx)
+        }
+    }
+}

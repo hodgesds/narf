@@ -171,12 +171,13 @@ impl Proof {
                 ))
             })?
     }
-    pub(super) async fn fence<T, E, F: Future<Output = Result<T, E>>>(
+    pub(super) async fn fence<T, E, F: Future<Output = Result<T, E>> + Send>(
         &self,
         operation: F,
         map: fn(Error) -> E,
     ) -> Result<T, E> {
-        let mut operation = core::pin::pin!(operation);
+        // Type-erased heap future (#4035), as in the other fences.
+        let mut operation = crate::future_heap::build(move || operation);
         core::future::poll_fn(|cx| match self.invoke(|| operation.as_mut().poll(cx)) {
             Ok(poll) => poll,
             Err(error) => Poll::Ready(Err(map(error))),

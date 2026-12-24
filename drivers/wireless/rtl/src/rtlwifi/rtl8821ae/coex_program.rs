@@ -212,11 +212,11 @@ impl Program {
     pub(crate) fn base(&self) -> &Arc<Calibration> {
         &self.base
     }
-    pub(crate) async fn wait<F: core::future::Future<Output = Result<(), Error>>>(
+    pub(crate) async fn wait<F: core::future::Future<Output = Result<(), Error>> + Send>(
         &self,
         future: F,
     ) -> Result<(), Error> {
-        let mut future = core::pin::pin!(future);
+        let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
         core::future::poll_fn(|cx| match self.invoke(|| Ok(future.as_mut().poll(cx))) {
             Ok(poll) => poll,
             Err(error) => core::task::Poll::Ready(Err(error)),

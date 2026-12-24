@@ -43,7 +43,7 @@ impl From<BmiError> for Error {
         Self::Transport(error)
     }
 }
-pub(super) trait Hif {
+pub(super) trait Hif: Send {
     /// Metadata opt-in for a physical MSI-backed host-vote owner. A generic
     /// transport does not gain a new background receive consumer by default.
     fn runtime_idle_supported(&self) -> bool {
@@ -96,12 +96,19 @@ pub(super) trait Hif {
     fn wow_resume_hif(&mut self) -> Result<(), BmiError> {
         Ok(())
     }
-    async fn send(&mut self, pipe: u8, bytes: &[u8]) -> Result<(), BmiError>;
-    async fn receive(&mut self, budget_ms: u64) -> Result<(u8, Vec<u8>), BmiError>;
+    fn send(&mut self, pipe: u8, bytes: &[u8])
+        -> impl Future<Output = Result<(), BmiError>> + Send;
+    fn receive(
+        &mut self,
+        budget_ms: u64,
+    ) -> impl Future<Output = Result<(u8, Vec<u8>), BmiError>> + Send;
     /// Optional idle-safe progress. A timeout of an outstanding protocol wait
     /// remains an error; native polling overrides this without cancelling DMA.
-    async fn poll(&mut self, budget_ms: u64) -> Result<Option<(u8, Vec<u8>)>, BmiError> {
-        Ok(Some(self.receive(budget_ms).await?))
+    fn poll(
+        &mut self,
+        budget_ms: u64,
+    ) -> impl Future<Output = Result<Option<(u8, Vec<u8>)>, BmiError>> + Send {
+        async move { Ok(Some(self.receive(budget_ms).await?)) }
     }
 }
 impl Hif for super::boot::PciBoot {

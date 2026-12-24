@@ -678,8 +678,8 @@ pub fn set_dp_irqs_enabled(on: bool) {
 }
 
 /// Register access the runtime can move between tasks.
-pub trait RtIo: ChipIo + Send + 'static {}
-impl<T: ChipIo + Send + 'static> RtIo for T {}
+pub trait RtIo: ChipIo + Send + Sync + 'static {}
+impl<T: ChipIo + Send + Sync + 'static> RtIo for T {}
 
 /// A QMI session the runtime can move between tasks.
 pub trait RtQmi: QmiFw + Send + 'static {}
@@ -4108,7 +4108,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         restart: F,
     ) -> Result<Recovered, TransportError>
     where
-        F: for<'a> FnOnce(&'a mut Q) -> RestartFut<'a, Q>,
+        F: for<'a> FnOnce(&'a mut Q) -> RestartFut<'a, Q> + Send,
     {
         super::future_heap::build(|| self.rebuild_after_transport_reset(restart, true, false, 0))
             .await

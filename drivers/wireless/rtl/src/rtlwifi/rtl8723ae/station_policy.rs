@@ -108,12 +108,14 @@ pub(super) fn recipe_for(profile: Profile) -> [u8; 32] {
     h.finalize()
 }
 impl Program {
-    pub(in crate::rtlwifi) async fn wait<F: core::future::Future<Output = Result<(), Error>>>(
+    pub(in crate::rtlwifi) async fn wait<
+        F: core::future::Future<Output = Result<(), Error>> + Send,
+    >(
         &self,
         grant: Grant,
         future: F,
     ) -> Result<(), Error> {
-        let mut future = core::pin::pin!(future);
+        let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
         core::future::poll_fn(|cx| {
             let result = self.with_current(|| {
                 let domain = self.prepared.current_domain()?;

@@ -50,6 +50,43 @@ use narf_driver_macros::narf_driver;
 #[path = "module_tests.rs"]
 mod tests;
 
+/// Heap-retain infrequent control futures outside their callers,
+/// type-erased so polling cannot inline the child's state machine
+/// into the parent frame (#4035). Pure alloc/core: both builds.
+pub mod future_heap {
+    use alloc::boxed::Box;
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    #[inline(never)]
+    pub fn build<'a, F: Future + Send + 'a>(make: impl FnOnce() -> F) -> HeapFuture<'a, F::Output> {
+        HeapFuture {
+            inner: Box::pin(make()),
+        }
+    }
+
+    pub struct HeapFuture<'a, T> {
+        inner: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+    }
+
+    impl<T> core::fmt::Debug for HeapFuture<'_, T> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("HeapFuture").finish_non_exhaustive()
+        }
+    }
+
+    impl<T> Future for HeapFuture<'_, T> {
+        type Output = T;
+        #[inline(never)]
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.get_mut().inner.as_mut().poll(cx)
+        }
+    }
+}
+
 /// Kernel services under one name in both builds.
 pub mod mt76_gro_eligibility;
 pub mod mt76_rx_reassembly;

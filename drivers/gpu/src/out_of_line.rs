@@ -15,6 +15,11 @@
 //! own, called and returned from before the caller awaits, straight into
 //! the allocation, and polls it through a function of its own, entered only
 //! while the step runs.
+//!
+//! The inner future is type-erased (`Pin<Box<dyn Future>>`): polling is
+//! an indirect call, so the generic wrapper's poll frame no longer
+//! carries the child's whole state machine inlined into it (~23 KiB,
+//! #4035), and the direct-call worst path cannot chain through it.
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
@@ -32,13 +37,13 @@ pub(crate) use boxed;
 
 /// See [`boxed!`].
 #[must_use = "futures do nothing unless awaited"]
-pub(crate) struct OutOfLine<F>(Pin<Box<F>>);
+pub(crate) struct OutOfLine<'a, T>(Pin<Box<dyn Future<Output = T> + Send + 'a>>);
 
-impl<F> OutOfLine<F> {
+impl<'a, T> OutOfLine<'a, T> {
     /// `make`'s future, built in this frame (not the caller's) into a fresh
     /// allocation.
     #[inline(never)]
-    pub(crate) fn build(make: impl FnOnce() -> F) -> Self {
+    pub(crate) fn build<F: Future<Output = T> + Send + 'a>(make: impl FnOnce() -> F) -> Self {
         let mut slot = Box::<F>::new_uninit();
         slot.write(make());
         // SAFETY: `slot` was initialised by the `write` just above.
@@ -46,11 +51,11 @@ impl<F> OutOfLine<F> {
     }
 }
 
-impl<F: Future> Future for OutOfLine<F> {
-    type Output = F::Output;
+impl<T> Future for OutOfLine<'_, T> {
+    type Output = T;
 
     #[inline(never)]
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         self.0.as_mut().poll(cx)
     }
 }

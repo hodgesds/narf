@@ -42,8 +42,13 @@ impl Pause {
 /// every boot paid, even one returning NotPresent without the GPU. Not
 /// inlined, so building one costs a frame only on the path that runs it.
 #[inline(never)]
+#[inline(never)]
 fn block_on_boxed<Fut: core::future::Future>(make: impl FnOnce() -> Fut) -> Fut::Output {
-    narf_scheduler::block_on_spin(alloc::boxed::Box::pin(make()))
+    // Type-erased (#4035): `Box::pin(make())` polls through a direct
+    // call, so LLVM inlined the whole bring-up poll into the caller.
+    let fut: core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = Fut::Output>>> =
+        alloc::boxed::Box::pin(make());
+    narf_scheduler::block_on_spin(fut)
 }
 
 pub(super) fn start() -> InitResult {

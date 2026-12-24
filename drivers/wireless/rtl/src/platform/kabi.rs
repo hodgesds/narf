@@ -724,25 +724,27 @@ pub mod future_heap {
 
     /// Construct without polling, then retain the future in pinned heap
     /// storage (the separate frame keeps a parent from reserving it).
+    /// Type-erased so polling is indirect: LLVM cannot inline the
+    /// child's poll state machine into this frame (#4035).
     #[inline(never)]
-    pub fn build<F: Future>(make: impl FnOnce() -> F) -> HeapFuture<F> {
+    pub fn build<'a, F: Future + Send + 'a>(make: impl FnOnce() -> F) -> HeapFuture<'a, F::Output> {
         HeapFuture {
             inner: Box::pin(make()),
         }
     }
 
-    pub struct HeapFuture<F> {
-        inner: Pin<Box<F>>,
+    pub struct HeapFuture<'a, T> {
+        inner: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
     }
 
-    impl<F> core::fmt::Debug for HeapFuture<F> {
+    impl<T> core::fmt::Debug for HeapFuture<'_, T> {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("HeapFuture").finish_non_exhaustive()
         }
     }
 
-    impl<F: Future> Future for HeapFuture<F> {
-        type Output = F::Output;
+    impl<T> Future for HeapFuture<'_, T> {
+        type Output = T;
         #[inline(never)]
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             self.get_mut().inner.as_mut().poll(cx)
