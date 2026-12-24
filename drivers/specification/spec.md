@@ -968,6 +968,24 @@ function (and each root bus's host bridge `pci<seg>:<bus>`) to its
 companion: `acpi_find_child_device` by `_ADR` at each hop from the PCI root
 whose `_SEG` / `_BBN` names the root bus, never running AML.
 
+### 3.16 AMD 3D V-Cache optimizer (`narf_drivers_platform::amd_x3d_vcache`)
+
+Linux `x3d_vcache.c`: binds every present ACPI `AMDI0101` whose `_DSM`
+(`dff8e55f-bcfd-46fb-ba0a-efd0450f34ee`, revision 0) has function 1, and
+publishes `/sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00/amd_x3d_mode`
+(0644). It reads `frequency` or `cache`; writing one of them calls function 1
+with 0 or 1, the integer itself as the argument. Another word is `EINVAL`
+before the firmware is asked, a failed call is `EINVAL` and keeps the old mode.
+The probe sets the mode of `amd_3d_vcache.x3d_mode=` (default `frequency`), and
+a resume sets the current one again.
+
+"frequency" ranks the cores of the faster die first, "cache" those of the die
+with the larger L3. The firmware changes the CPPC ranking and raises
+notification 0x85 on the ACPI processors; `narf_power::amd_pstate` reads it
+again and hands it to the scheduler (`sched_set_itmt_core_prio`). What the
+ranking means for placement by cache size is in
+`scheduler/specification/spec.md` §3.3.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning

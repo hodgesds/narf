@@ -38,6 +38,9 @@ pub mod amd_pmc_quirks;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pmf;
 pub mod amd_smu;
+/// AMD 3D V-Cache optimizer: `amd_x3d_mode` (Linux `x3d_vcache.c`).
+#[cfg(target_arch = "x86_64")]
+pub mod amd_x3d_vcache;
 /// ACPI battery (`PNP0C0A`, `MSHW0146`), built on every
 /// architecture as Linux's `drivers/acpi/battery.c` is wherever ACPI
 /// is: an ACPI aarch64 laptop binds its batteries, a devicetree-only
@@ -425,6 +428,12 @@ pub fn register_initcalls() {
         Stage::Subsys,
         "samsung-galaxybook",
         samsung_galaxybook::galaxybook_probe_all,
+    );
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Subsys,
+        amd_x3d_vcache::DRIVER_NAME,
+        amd_x3d_vcache::probe_all,
     );
     narf_init::register(Stage::Subsys, "acpi-thermal", || {
         thermal::init();
