@@ -246,6 +246,7 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
   pub fn set_entropy_sink(sink: EntropySink);
   pub async fn pm_suspend_prepare();                                     // hwrng_pm_notifier
+  pub fn pm_suspend_prepare_sync();                                      // PM_RESTORE_PREPARE
   pub fn pm_post_suspend();
   ```
 
@@ -262,7 +263,8 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   with `bytes × quality / 1024` bits of credit (Linux `hwrng_fillfn`),
   on a reseed interval that lengthens with uptime. A suspend or
   hibernation stops the feeder before the tasks are frozen, waits for its
-  read in flight, and lets it run again after they are thawed (Linux
+  read in flight, and lets it run again after they are thawed; a boot that
+  restores an image does the same around the restore (Linux
   `hwrng_pm_notifier`). The pool records a
   pool seeded this way as the `HwRng` seed class (`filesystem/` spec),
   never as architectural entropy.

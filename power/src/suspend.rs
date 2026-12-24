@@ -180,8 +180,8 @@ async fn suspend_async_entry(
 
 /// The kernel threads a system sleep stops before the tasks are frozen and
 /// starts again after they are thawed: Linux's PM notifiers on
-/// `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` and, when this drops, on
-/// `PM_POST_SUSPEND` / `PM_POST_HIBERNATION`. The one subscriber is the hwrng
+/// `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` / `PM_RESTORE_PREPARE` and,
+/// when this drops, on the matching `PM_POST_*`. The one subscriber is the hwrng
 /// feeder (`hwrng_pm_notifier`, drivers/char/hw_random/core.c).
 pub(crate) struct SleepNotifiers;
 
@@ -191,6 +191,12 @@ impl SleepNotifiers {
         let notified = Self;
         narf_crypto::hwrng::pm_suspend_prepare().await;
         notified
+    }
+
+    /// [`Self::prepare`] for `software_resume`, an initcall.
+    pub(crate) fn prepare_sync() -> Self {
+        narf_crypto::hwrng::pm_suspend_prepare_sync();
+        Self
     }
 }
 

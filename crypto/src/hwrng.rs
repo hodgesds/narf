@@ -814,10 +814,17 @@ pub async fn pm_suspend_prepare() {
     CORE.pm_suspend_prepare().await;
 }
 
+/// [`pm_suspend_prepare`] for a synchronous caller in process context
+/// (`PM_RESTORE_PREPARE`, before a boot restores a hibernation image).
+/// While a read is in flight, its CPU runs its other tasks.
+pub fn pm_suspend_prepare_sync() {
+    drive(CORE.pm_suspend_prepare());
+}
+
 /// After the tasks are thawed (`PM_POST_SUSPEND`,
-/// `PM_POST_HIBERNATION`), or when the sleep was
+/// `PM_POST_HIBERNATION`, `PM_POST_RESTORE`), or when the sleep was
 /// given up: the feeder runs again if a source is current. Once for
-/// each [`pm_suspend_prepare`].
+/// each [`pm_suspend_prepare`] or [`pm_suspend_prepare_sync`].
 pub fn pm_post_suspend() {
     CORE.pm_post_suspend();
 }

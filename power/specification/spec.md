@@ -768,7 +768,8 @@ Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 
 1. Tell the kernel threads that must stop first (`SleepNotifiers`, Linux's PM
    notifiers): the hwrng feeder finishes its read and starts no other.
-   Hibernation does the same before its filesystem sync.
+   Hibernation does the same before its filesystem sync, and
+   `software_resume` before it reads the image (`PM_RESTORE_PREPARE`).
 2. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
    suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
 3. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads

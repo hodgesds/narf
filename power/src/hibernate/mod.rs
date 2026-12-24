@@ -13,7 +13,8 @@
 //! 3. Preallocate the snapshot; run the devices' freeze callbacks.
 //! 4. With interrupts off, capture the CPU state and take the snapshot.
 //! 5. Thaw the devices to write the image, sealed under a TPM-enrolled
-//!    slot.
+//!    slot. The TPM is one of those devices: it is suspended for the
+//!    snapshot and again on the way down, whichever way that is.
 //! 6. Run the devices' poweroff callbacks and power down; or, by
 //!    `/sys/power/disk`, suspend to RAM with the image on disk (`suspend`),
 //!    or read the image back and restore it at once (`test_resume`).
@@ -650,6 +651,8 @@ pub fn software_resume() -> ResumeSkip {
         return ResumeSkip::NotConfigured;
     };
     let offset: u64 = args.parse_value("narf.resume_offset").unwrap_or(0);
+    // `PM_RESTORE_PREPARE`, and `PM_POST_RESTORE` when the boot goes on.
+    let _notified = suspend::SleepNotifiers::prepare_sync();
     let skip = resume_from(device, offset, false);
     narf_console::write_str(&alloc::format!("  hibernate: no resume: {skip:?}\n"));
     skip
