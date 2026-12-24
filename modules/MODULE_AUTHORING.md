@@ -621,6 +621,13 @@ executor's heartbeat; wakers and IRQ callbacks only bring the next pass
 forward. Module code always runs in task context, so the locks spin
 across CPUs but never mask interrupts.
 
+The kernel makes one call at a time from the pollers and interrupt tasks
+of a module, whatever CPUs those run on: a callback never meets another of
+them. An interrupt callback runs on the CPU that takes the interrupt; a
+poller without one stays on the CPU it started on. Transmit, ethtool and
+other control callbacks come from system calls, on any CPU and at any time,
+so what they share with a poller needs a lock.
+
 `modules/rt-smoke` is the reference: it allocates, formats and runs two
 futures under an async mutex from `narf_module_init`, and the
 `modules/e2e` kernel test loads it on both architectures.

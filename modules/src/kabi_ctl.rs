@@ -1063,16 +1063,24 @@ pub(crate) fn intx_bind(
         id,
         line,
     });
-    narf_scheduler::spawn(async move {
-        let mut observed = narf_interrupts::fire_count(vector);
+    let turn = narf_bus::driver_match::module_upcall_turn(owner);
+    // The line is still masked, so no delivery is behind this.
+    let mut observed = narf_interrupts::fire_count(vector);
+    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
         loop {
             if !intx_live(id) {
                 return;
             }
-            let current = narf_interrupts::fire_count(vector);
-            if current != observed {
-                observed = current;
-                if crate::call_in_module_context(owner, || callback(cookie)) != 0 {
+            if narf_interrupts::fire_count(vector) != observed {
+                let upcall = turn.lock().await;
+                // Released while this waited for its turn.
+                if !intx_live(id) {
+                    return;
+                }
+                observed = narf_interrupts::fire_count(vector);
+                let rc = crate::call_in_module_context(owner, || callback(cookie));
+                drop(upcall);
+                if rc != 0 {
                     return;
                 }
                 continue;
