@@ -75,7 +75,11 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // `count != sizeof(ucnt)` is -EINVAL); such an object takes its
     // synchronous entry below.
     if count == 0 && !endpoint.ops.sync_io() {
-        ctx.set_return(SyscallReturn::ok(0));
+        ctx.set_return(if endpoint.ops.tty_hung_up() {
+            errno_ret(EIO)
+        } else {
+            SyscallReturn::ok(0)
+        });
         return;
     }
 
@@ -221,7 +225,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     }
 
     if let Some(lock) = endpoint.ops.tty_write_lock() {
-        write_pty_user(ctx, &endpoint, lock, count, |offset, len| {
+        write_tty_user(ctx, &endpoint, lock, count, |offset, len| {
             // SAFETY: the complete source range was validated above; the
             // guarded copy still catches a racing unmap.
             unsafe { copy_from_user_vec(user_ptr + offset as u64, len) }

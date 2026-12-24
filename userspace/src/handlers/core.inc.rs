@@ -1761,7 +1761,7 @@ pub fn init_per_task_state() {
         // a fn pointer to avoid a userspace→filesystem dep cycle.
         narf_filesystem::devfs_pty::set_controlling_tty_hook(set_controlling_tty);
         // A hangup of the slave takes it from the session that has it.
-        narf_filesystem::devfs_pty::install_pty_hangup_hook(pty_session_hung_up);
+        narf_filesystem::devfs_pty::install_pty_hangup_hook(tty_session_hung_up);
         // Route /dev/console TIOCSCTTY / TIOCNOTTY / TIOCGSID into the same
         // per-task CTTY + session tables so getty/login can claim the console
         // as their session's controlling terminal via /dev/console (or
@@ -1776,6 +1776,7 @@ pub fn init_per_task_state() {
         // own foreground process group (Linux `isig` -> `kill_pgrp`).
         narf_filesystem::console_tty::install_signal_pgrp_hook(console_isig_to_pgrp);
         narf_filesystem::vt::install_process_hooks(current_task_id, vt_signal_controller);
+        handler_sys_reboot::install_ctrl_alt_del();
         // The console tty's winsize follows the framebuffer console's text
         // grid (Linux `vc_do_resize` → `tty_do_resize`); applied at once if
         // the framebuffer console is already up.
@@ -7317,73 +7318,49 @@ unsafe fn write_pipe_user(
     ctx.set_return(SyscallReturn::ok(total as u64));
 }
 
-/// `write(2)` and `writev(2)` on an end of a pty: `tty_write` ->
+/// `write(2)` and `writev(2)` on a console tty or an end of a pty: `tty_write` ->
 /// `iterate_tty_write` -> `n_tty_write`. `copy(offset, len)` brings in a part
 /// of the request.
 ///
 /// All of it is written, waiting for room as often as that takes. A file with
 /// `O_NONBLOCK`, a signal, a hangup or a bad address ends it early with the
-/// count so far, or with the error if that is 0. Another write to the same end
+/// count so far, or with the error if that is 0. Another write to the same tty
 /// waits until this one is through.
 #[inline(never)]
-fn write_pty_user(
+fn write_tty_user(
     ctx: &mut dyn TrapContext,
     endpoint: &CopyFdEndpoint,
-    lock: &narf_filesystem::devfs_pty::WriteLock,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
     count: usize,
     mut copy: impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
 ) {
-    let task = current_task_id();
-    // `tty_write_lock`.
-    while !lock.try_lock() {
-        if endpoint.nonblocking() {
-            ctx.set_return(errno_ret(EAGAIN));
-            return;
-        }
-        let end =
-            wait_event_interruptible(ctx, None, || lock.is_free(), |waker| lock.arm(task, waker));
-        lock.disarm(task);
-        match end {
-            WaitEnd::Done | WaitEnd::TimedOut => {}
-            WaitEnd::Interrupted => {
-                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
-                return;
-            }
-            WaitEnd::NoStack => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
-            }
-        }
-    }
-    let (done, end) = write_pty_locked(ctx, endpoint, task, count, &mut copy);
-    lock.unlock();
+    let (done, end) = write_tty(ctx, endpoint, lock, count, &mut copy);
     if done != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
         ctx.set_return(SyscallReturn::ok(done as u64));
         return;
     }
     match end {
-        PtyWriteEnd::Written => ctx.set_return(SyscallReturn::ok(0)),
-        PtyWriteEnd::Errno(errno) => ctx.set_return(errno_ret(errno)),
-        PtyWriteEnd::Interrupted => {
+        TtyWriteEnd::Written => ctx.set_return(SyscallReturn::ok(0)),
+        TtyWriteEnd::Errno(errno) => ctx.set_return(errno_ret(errno)),
+        TtyWriteEnd::Interrupted => {
             restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
         }
-        PtyWriteEnd::NoStack => {
+        TtyWriteEnd::NoStack => {
             // Nothing is written yet, so the call can be made again.
-            if has_interrupting_signal(task) {
+            if has_interrupting_signal(current_task_id()) {
                 ctx.set_return(errno_ret(EINTR));
-            } else if !park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), PTY_ROOM) {
+            } else if !park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), TTY_ROOM) {
                 ctx.set_return(SyscallReturn::ok(0));
             }
         }
     }
 }
 
-/// What a write to a pty waits for. A hung-up file shows all of it.
-const PTY_ROOM: u32 = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
+/// What a write to a tty waits for. A hung-up file shows all of it.
+const TTY_ROOM: u32 = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
 
-/// Why [`write_pty_locked`] stopped.
-enum PtyWriteEnd {
+/// Why a write to a tty stopped.
+enum TtyWriteEnd {
     Written,
     /// A positive errno.
     Errno(i64),
@@ -7392,29 +7369,111 @@ enum PtyWriteEnd {
     NoStack,
 }
 
-/// The part of [`write_pty_user`] under the write lock. Returns how much was
-/// written as well.
-fn write_pty_locked(
+/// One write to a tty, under its write lock. Returns how much was written as well.
+fn write_tty(
     ctx: &mut dyn TrapContext,
     endpoint: &CopyFdEndpoint,
-    task: u64,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
     count: usize,
-    copy: &mut impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
-) -> (usize, PtyWriteEnd) {
-    // `iterate_tty_write`: what one `n_tty_write` gets.
-    const CHUNK: usize = 2048;
-    let ops = endpoint.ops.as_ref();
+    copy: &mut dyn FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
+) -> (usize, TtyWriteEnd) {
+    // `redirected_tty_write` picks the tty once for each write.
+    let redirect = endpoint.ops.tty_redirect();
+    let target = redirect.as_ref().unwrap_or(&endpoint.ops).as_ref();
+    let lock = match &redirect {
+        Some(target) => target.tty_write_lock().unwrap_or(lock),
+        None => lock,
+    };
+    let nonblocking = endpoint.nonblocking();
+    if let Err(end) = lock_tty_write(ctx, lock, nonblocking) {
+        return (0, end);
+    }
+    let (done, end) = write_tty_locked(ctx, target, lock, nonblocking, count, copy);
+    lock.unlock();
+    if done != 0 {
+        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+    }
+    (done, end)
+}
+
+/// `tty_write_lock`.
+fn lock_tty_write(
+    ctx: &mut dyn TrapContext,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    nonblocking: bool,
+) -> Result<(), TtyWriteEnd> {
+    let task = current_task_id();
+    while !lock.try_lock() {
+        if nonblocking {
+            return Err(TtyWriteEnd::Errno(EAGAIN));
+        }
+        let end =
+            wait_event_interruptible(ctx, None, || lock.is_free(), |waker| lock.arm(task, waker));
+        lock.disarm(task);
+        match end {
+            WaitEnd::Done | WaitEnd::TimedOut => {}
+            WaitEnd::Interrupted => return Err(TtyWriteEnd::Interrupted),
+            WaitEnd::NoStack => return Err(TtyWriteEnd::Errno(EAGAIN)),
+        }
+    }
+    Ok(())
+}
+
+/// Wait until `ops` takes output, for the write that holds its `lock`. `Err` if
+/// that is not to be.
+fn wait_for_tty_room(
+    ctx: &mut dyn TrapContext,
+    ops: &dyn narf_filesystem::FileOps,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    nonblocking: bool,
+) -> Result<(), TtyWriteEnd> {
+    let task = current_task_id();
+    if nonblocking {
+        return Err(TtyWriteEnd::Errno(EAGAIN));
+    }
+    if is_signal_pending(task) {
+        return Err(TtyWriteEnd::Interrupted);
+    }
+    let end = wait_event_interruptible(
+        ctx,
+        None,
+        || lock.has_room() || ops.poll_readiness() & narf_filesystem::POLL_ERR != 0,
+        |waker| {
+            let _ = ops.arm_readiness(task, TTY_ROOM, waker);
+        },
+    );
+    ops.disarm_readiness(task);
+    match end {
+        WaitEnd::Done | WaitEnd::TimedOut => Ok(()),
+        WaitEnd::Interrupted => Err(TtyWriteEnd::Interrupted),
+        WaitEnd::NoStack => Err(TtyWriteEnd::NoStack),
+    }
+}
+
+/// `iterate_tty_write`: what one `n_tty_write` gets.
+const TTY_CHUNK: usize = 2048;
+
+/// The part of [`write_tty`] under the write lock.
+fn write_tty_locked(
+    ctx: &mut dyn TrapContext,
+    ops: &dyn narf_filesystem::FileOps,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    nonblocking: bool,
+    count: usize,
+    copy: &mut dyn FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
+) -> (usize, TtyWriteEnd) {
+    let task = current_task_id();
     let mut done = 0usize;
     while done < count {
-        let chunk = match copy(done, CHUNK.min(count - done)) {
+        let chunk = match copy(done, TTY_CHUNK.min(count - done)) {
             Ok(chunk) if !chunk.is_empty() => chunk,
-            Ok(_) => return (done, PtyWriteEnd::Errno(EFAULT)),
-            Err(errno) => return (done, PtyWriteEnd::Errno(errno as i64)),
+            Ok(_) => return (done, TtyWriteEnd::Errno(EFAULT)),
+            Err(errno) => return (done, TtyWriteEnd::Errno(errno as i64)),
         };
         if let Err(denied) = tty_tostop_control(task, ops) {
             let end = match denied {
-                TtyDenied::Errno(errno) => PtyWriteEnd::Errno(errno),
-                TtyDenied::Stopped => PtyWriteEnd::Interrupted,
+                TtyDenied::Errno(errno) => TtyWriteEnd::Errno(errno),
+                TtyDenied::Stopped => TtyWriteEnd::Interrupted,
             };
             return (done, end);
         }
@@ -7425,33 +7484,125 @@ fn write_pty_locked(
                     at += n;
                     done += n;
                     if done < count && is_signal_pending(task) {
-                        return (done, PtyWriteEnd::Interrupted);
+                        return (done, TtyWriteEnd::Interrupted);
                     }
                     continue;
                 }
                 Some(Ok(_)) | Some(Err(narf_filesystem::FsError::WouldBlock)) | None => {}
-                Some(Err(error)) => return (done, PtyWriteEnd::Errno(copy_fs_errno(error))),
+                Some(Err(error)) => return (done, TtyWriteEnd::Errno(copy_fs_errno(error))),
             }
-            if endpoint.nonblocking() {
-                return (done, PtyWriteEnd::Errno(EAGAIN));
-            }
-            let end = wait_event_interruptible(
-                ctx,
-                None,
-                || ops.poll_readiness() & PTY_ROOM != 0,
-                |waker| {
-                    let _ = ops.arm_readiness(task, PTY_ROOM, waker);
-                },
-            );
-            ops.disarm_readiness(task);
-            match end {
-                WaitEnd::Done | WaitEnd::TimedOut => {}
-                WaitEnd::Interrupted => return (done, PtyWriteEnd::Interrupted),
-                WaitEnd::NoStack => return (done, PtyWriteEnd::NoStack),
+            if let Err(end) = wait_for_tty_room(ctx, ops, lock, nonblocking) {
+                return (done, end);
             }
         }
     }
-    (done, PtyWriteEnd::Written)
+    (done, TtyWriteEnd::Written)
+}
+
+/// `sendfile(2)` and `splice(2)` to a tty (`iter_file_splice_write`):
+/// [`copy_fd_to_fd`] in pieces, of which each 64 KiB are one write that holds the
+/// write lock and waits for room. `None` if a signal came before anything was
+/// written.
+#[inline(never)]
+fn copy_fd_to_tty(
+    ctx: &mut dyn TrapContext,
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    explicit_in: Option<u64>,
+    count: usize,
+) -> Option<Result<usize, CopyFdError>> {
+    const BATCH: usize = 64 * 1024;
+    let output = CopyFdEndpoint {
+        ops: output
+            .ops
+            .tty_redirect()
+            .unwrap_or_else(|| output.ops.clone()),
+        description: output.description.clone(),
+        status_flags: output.status_flags,
+    };
+    let lock = output.ops.tty_write_lock().unwrap_or(lock);
+    let mut total = 0usize;
+    let mut end = Ok(true);
+    while total < count && matches!(end, Ok(true)) {
+        end = match lock_tty_write(ctx, lock, output.nonblocking()) {
+            Ok(()) => {
+                let to = total.saturating_add(BATCH).min(count);
+                let end =
+                    copy_batch_to_tty(ctx, input, &output, lock, explicit_in, &mut total, to);
+                lock.unlock();
+                end
+            }
+            Err(end) => Err(tty_copy_end(end)),
+        };
+    }
+    match end {
+        Err(None) if total == 0 => None,
+        Err(Some(error)) if total == 0 => Some(Err(CopyFdError::Fs(error))),
+        _ => {
+            if total != 0 {
+                crate::mqueue::notify_modify_description(&output.description, &*output.ops);
+            }
+            Some(Ok(total))
+        }
+    }
+}
+
+/// The error of a copy that ended so, or `None` for a signal.
+fn tty_copy_end(end: TtyWriteEnd) -> Option<narf_filesystem::FsError> {
+    match end {
+        TtyWriteEnd::Interrupted => None,
+        _ => Some(narf_filesystem::FsError::WouldBlock),
+    }
+}
+
+/// The part of [`copy_fd_to_tty`] under the write lock: copy until `total` is
+/// `batch`. `Ok(false)` at the end of the input.
+fn copy_batch_to_tty(
+    ctx: &mut dyn TrapContext,
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+    explicit_in: Option<u64>,
+    total: &mut usize,
+    batch: usize,
+) -> Result<bool, Option<narf_filesystem::FsError>> {
+    use narf_filesystem::{FsError, POLL_HUP, POLL_IN};
+    let task = current_task_id();
+    // Nothing moved last time although the tty had room.
+    let mut idle = false;
+    while *total < batch {
+        if let Err(denied) = tty_tostop_control(task, output.ops.as_ref()) {
+            return Err(match denied {
+                TtyDenied::Errno(_) => Some(FsError::Io(narf_block::BlockError::IOError)),
+                TtyDenied::Stopped => None,
+            });
+        }
+        let at = explicit_in.map(|start| start.saturating_add(*total as u64));
+        match copy_fd_to_fd(input, output, at, None, TTY_CHUNK.min(batch - *total)) {
+            Ok(0) => return Ok(false),
+            Ok(moved) => {
+                *total += moved;
+                idle = false;
+                if is_signal_pending(task) {
+                    return Err(None);
+                }
+            }
+            Err(CopyFdError::Fs(FsError::WouldBlock)) => {
+                let empty = crate::pipe::is_pipe(input.ops.as_ref())
+                    && input.ops.poll_readiness() & (POLL_IN | POLL_HUP) == 0;
+                let had_room = lock.has_room();
+                if empty || (had_room && idle) {
+                    return Err(Some(FsError::WouldBlock));
+                }
+                idle = had_room;
+                wait_for_tty_room(ctx, output.ops.as_ref(), lock, output.nonblocking())
+                    .map_err(tty_copy_end)?;
+            }
+            Err(CopyFdError::Fs(error)) => return Err(Some(error)),
+        }
+    }
+    Ok(true)
 }
 
 /// Linux `access_ok()` shape for read/write buffers, without NARF's generic
@@ -17481,9 +17632,12 @@ pub fn wait_init() {
     if !SYSRQ_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_scheduler::sleep_pumps::register(sysrq_pump);
         // `wake_up_klogd`'s irq_work: a printk can commit a record from any
-        // context, so the `/dev/kmsg` poller wake runs from the executor's
-        // pump (idle, or at least every ~1 ms when busy).
-        narf_scheduler::sleep_pumps::register(narf_console::klog::flush_kmsg_wakeups);
+        // context, so the wake of the `/dev/kmsg` and `/dev/vcs*` pollers runs
+        // from the executor's pump (idle, or at least every ~1 ms when busy).
+        narf_scheduler::sleep_pumps::register(|| {
+            narf_console::klog::flush_kmsg_wakeups();
+            narf_console::flush_vt_text_wakeups();
+        });
     }
     // The orderly power-off (power button with no logind, thermal trip)
     // runs `kernel.poweroff_cmd` through this usermode helper, as Linux
@@ -20984,10 +21138,9 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
 
 /// `disassociate_ctty`: the session of `leader`, which is its leader, gives up
 /// its controlling terminal, because the leader asked for it or `on_exit`.
-/// The foreground process group is told.
-///
-/// LINUX-GAP: the files that are still open on a console tty are not hung up
-/// when its session leader exits (`tty_vhangup_session`).
+/// The foreground process group is told. When the leader exits, the files that
+/// are still open on a console tty are hung up (`tty_vhangup_session`), those of
+/// a pty are not.
 pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
     let exiting = on_exit.then_some(leader);
     let old_pgrp = TTY_OLD_PGRP.lock().remove(&leader);
@@ -21001,9 +21154,12 @@ pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
         None => {}
         Some(tty_id) => match narf_filesystem::console_tty::port_by_id(tty_id) {
             Some(port) => {
-                session_clear_tty(leader, tty_id);
                 let pgrp = port.fg_pgrp();
-                port.set_fg_pgrp(0);
+                if on_exit {
+                    port.hang_up();
+                }
+                port.clear_fg_pgrp(pgrp);
+                session_clear_tty(leader, tty_id);
                 hang_up_pgrp(pgrp, !on_exit, exiting);
             }
             None => {
@@ -21025,11 +21181,28 @@ fn no_tty(task: u64) {
     detach_controlling_tty(task);
 }
 
-/// `tty_signal_session_leader`: pty `tty_id`, the controlling terminal of the
+/// `tty_vhangup` of a console tty, for `vhangup(2)` and `TIOCVHANGUP`: the files
+/// that are open on it are hung up, and the session that has it loses it. It is
+/// free for the next `open` then.
+pub(crate) fn console_vhangup(port: &narf_filesystem::console_tty::TtyPort) {
+    let tty_id = port.tty_id();
+    // Session 0 is nobody's.
+    let leader = console_other_leaders(0, tty_id)
+        .into_iter()
+        .find(|&leader| crate::task::task_get(leader).is_some());
+    let pgrp = port.fg_pgrp();
+    port.hang_up();
+    port.clear_fg_pgrp(pgrp);
+    if let Some(leader) = leader {
+        tty_session_hung_up(tty_id, leader, pgrp);
+    }
+}
+
+/// `tty_signal_session_leader`: `tty_id`, the controlling terminal of the
 /// session of `leader`, was hung up. `pgrp` was its foreground process group,
 /// which hears of it when the leader exits, or now if the leader is gone.
 /// Installed in `init_per_task_state`.
-fn pty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
+fn tty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
     session_clear_tty(leader, tty_id);
     let alive = crate::task::task_get(leader).is_some();
     let left_to_leader = alive && {

@@ -1790,9 +1790,16 @@ A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
 buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
 not: `FileOps::write` on the master returns the count it had room for, then
 `FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
-room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
-`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
-written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and for a console
+tty, and tells `write(2)`, `writev(2)`, `sendfile`, `splice` and `io_submit` to go
+on, waiting for room, until all of the buffer is written, and to hold the tty's
+lock (`PtyWriter`) for that long, during which `poll` does not report `POLL_OUT`.
+`FileOps::tty_redirect` is the tty that a write to `/dev/console` goes to instead
+(`TIOCCONS`), chosen once for a write. Wrappers forward both. A signal character, a
+hangup and `TCOFLUSH` drop the slave's output but for the oldest 4095 bytes. While the slave's output is
+stopped (VSTOP under IXON until VSTART, `TCOOFF` until `TCOON`), a write to the slave
+is `FsError::WouldBlock`, it has no `POLL_OUT`, and echo waits; what the master has
+not read yet stays readable. `TCOOFF` on the master does that to the master's writes.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1834,22 +1841,59 @@ Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
 its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
-that nobody has open and `VT_GETSTATE` the VTs in use.
+that nobody has open and `VT_GETSTATE` the VTs in use. `VT_DISALLOCATE`
+(`vt::disallocate`) forgets a VT and its text, `EBUSY` for one that is open or in
+the foreground. `/dev/vcs<n>`, `/dev/vcsa<n>` and `/dev/vcsu<n>` are the cells of
+VT n's text (`narf_console::vt_text`), n = 0 or none the VT in the foreground;
+the first two can be written. `poll` reports `POLLPRI` when that text changed since
+the last read through the file, and `POLLHUP` once the VT is forgotten, when read,
+write and lseek are `ENXIO`.
+`TtyPort::hang_up` (`vhangup(2)`, `TIOCVHANGUP` and the exit of the session
+leader) hangs up every file open on a console tty but those of `/dev/console`:
+they answer as a hung-up pty slave does, and `FileOps::tty_hung_up` is true, by
+which a `write(2)` of no bytes is `EIO` too. Unread input is dropped, a VT gets its
+default termios, and the tty can be opened again. The close of the last file does
+the same to the input and a VT's termios. Ending the session is the
+syscall layer's part.
 Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground
 before a VT tty is read or polled, and before the foreground VT or its keyboard
-mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+mode changes. What a key does is in the key maps, function strings and accents
+(`vt::set_kbent`, `set_func`, `set_accents`: `KDSKBENT`, `KDSKBSENT`,
+`KDSKBDIACR[UC]`), which every VT shares and which are those of Linux's
+`defkeymap.map` at boot: Shift, Ctrl, Alt and AltGr choose the map, and the entry
+types a character in the VT's mode (`K_UNICODE`: UTF-8, `K_XLATE`: one byte), a
+string or a cursor sequence, combines with the next character, or asks for one of
+the switches below. In `K_RAW` and `K_MEDIUMRAW` a key types its code, pressed and
+released, and in `K_OFF` nothing. Caps, Num and Scroll Lock, the locked modifiers
+and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's own
+(`KDGKBLED`, `KDSKBLED`). `console_tty::keyboard_work`,
+which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
+must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
+the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
+a START or STOP character there (IXON) and Scroll Lock (`KDGKBLED` shows it) stop and
+restart the tty's output, for which a write and `POLL_OUT` wait
+(`TtyPort::output_stopped`, `TtyPort::flow_control`: `TCXONC`),
+and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
+switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
+the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
+`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
 `console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
 `tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
+`VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
+the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
+for the state of the console.
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
-(`VT_ACTIVATE`, `VT_GETMODE`, `VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
+(`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,
+`VT_GETSTATE`, `VT_OPENQRY`, `VT_RELDISP`,
 `VT_SETMODE`, `VT_WAITACTIVE`) to the VT layer whichever port backs the
 console: the switch is a logical VT-layer operation, so a serial-backed
 console can switch VTs (#2137). The KD ioctls stay rejected on a
@@ -1873,8 +1917,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 `console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
-`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need

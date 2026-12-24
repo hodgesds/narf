@@ -1287,8 +1287,16 @@ impl FileOps for IdmappedFile {
         self.inner.tty_acquire_controlling(arg, readable)
     }
 
-    fn tty_write_lock(&self) -> Option<&crate::devfs_pty::WriteLock> {
+    fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
         self.inner.tty_write_lock()
+    }
+
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        self.inner.tty_redirect()
+    }
+
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
     }
 
     fn tty_tostop(&self) -> bool {
