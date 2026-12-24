@@ -150,6 +150,8 @@ pub struct Protection {
     prot: RegionPerms,
     key: Option<u8>,
     execute_only: Option<u8>,
+    /// `RLIMIT_DATA`, soft and hard, for what the call makes writable.
+    data: (u64, u64),
 }
 
 impl From<RegionPerms> for Protection {
@@ -158,6 +160,7 @@ impl From<RegionPerms> for Protection {
             prot: perms.prot_only(),
             key: None,
             execute_only: None,
+            data: (u64::MAX, u64::MAX),
         }
     }
 }
@@ -170,6 +173,27 @@ impl Protection {
             key,
             execute_only,
             ..self
+        }
+    }
+
+    /// Hold the call to `RLIMIT_DATA`: `soft` and `hard` bytes of private
+    /// writable mappings (`mprotect_fixup`'s `may_expand_vm`).
+    pub fn with_data_limit(self, soft: u64, hard: u64) -> Self {
+        Self {
+            data: (soft, hard),
+            ..self
+        }
+    }
+
+    pub(crate) fn bounds_data(&self) -> bool {
+        self.data.0 != u64::MAX
+    }
+
+    pub(crate) fn data_limits(&self) -> crate::MremapLimits {
+        crate::MremapLimits {
+            data_bytes: self.data.0,
+            data_max_bytes: self.data.1,
+            ..crate::MremapLimits::UNLIMITED
         }
     }
 

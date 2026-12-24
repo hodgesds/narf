@@ -36,7 +36,8 @@
 //!     (0=heuristic, 1=always, 2=never) via
 //!     `narf_memory::reclaim::set_overcommit_mode`.
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
-//!   - `max_map_count`    — enforced by the address-space region-count check.
+//!   - `max_map_count`    — the most mappings an address space may have
+//!     (`narf_memory::set_max_map_count`).
 //!   - `panic_on_oom`     — checked by the OOM handler stub.
 //!   - `nr_hugepages`, `nr_hugepages_mempolicy`, `nr_overcommit_hugepages`
 //!     — the default hstate's pool (`narf_memory::hugetlb`).
@@ -74,7 +75,6 @@ use crate::FsError;
 static VFS_CACHE_PRESSURE: AtomicU64 = AtomicU64::new(100);
 static OVERCOMMIT_RATIO: AtomicU64 = AtomicU64::new(50);
 static OVERCOMMIT_KBYTES: AtomicU64 = AtomicU64::new(0);
-static MAX_MAP_COUNT: AtomicU64 = AtomicU64::new(65530);
 static PANIC_ON_OOM: AtomicU64 = AtomicU64::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
@@ -337,13 +337,13 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // max_map_count: default 65530. Wired: address-space region-count check.
+    // max_map_count: `proc_dointvec_minmax` from 0, on an int.
     register_sysctl(SysctlEntry {
         path: "vm/max_map_count",
-        read: || read_u64(&MAX_MAP_COUNT),
+        read: || read_val(narf_memory::max_map_count()),
         write: Some(|s| {
-            let v = parse_u64(s)?;
-            MAX_MAP_COUNT.store(v, Ordering::Relaxed);
+            let v = parse_u64_max(s, i32::MAX as u64)?;
+            narf_memory::set_max_map_count(v);
             Ok(())
         }),
         perms: 0o644,
@@ -401,13 +401,6 @@ pub fn register_all() {
 }
 
 // ── Public accessors for wired keys ─────────────────────────────
-
-/// Current `max_map_count` limit. Called by the address-space
-/// region-count check when it enforces the per-process mapping cap.
-#[inline]
-pub fn max_map_count() -> u64 {
-    MAX_MAP_COUNT.load(Ordering::Relaxed)
-}
 
 /// Current `panic_on_oom` flag.
 #[inline]
@@ -495,6 +488,32 @@ fn smoke_vm_swappiness_rejects_out_of_range() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_vm",
     smoke_vm_swappiness_rejects_out_of_range
+);
+
+/// The knob is the limit that address spaces are held to, an int from 0.
+fn smoke_vm_max_map_count_is_the_live_limit() -> TestResult {
+    ensure_registered();
+    let path = &["sys", "vm", "max_map_count"];
+    let saved = narf_memory::max_map_count();
+    let write = sysctl_write(path, b"262144\n");
+    let live = narf_memory::max_map_count();
+    let readback = sysctl_read(path);
+    let too_big = sysctl_write(path, b"2147483648\n");
+    narf_memory::set_max_map_count(saved);
+    if !matches!(write, Some(Ok(_))) || live != 262_144 || readback.as_deref() != Some("262144\n") {
+        return TestResult::Fail("vm/max_map_count does not set the limit");
+    }
+    if !matches!(too_big, Some(Err(crate::FsError::InvalidData))) {
+        return TestResult::Fail("vm/max_map_count took more than an int holds");
+    }
+    if narf_memory::DEFAULT_MAX_MAP_COUNT != 65530 {
+        return TestResult::Fail("vm/max_map_count does not start at Linux's 65530");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_vm",
+    smoke_vm_max_map_count_is_the_live_limit
 );
 
 fn smoke_vm_drop_caches_write_3() -> TestResult {

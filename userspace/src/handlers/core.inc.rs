@@ -1836,14 +1836,18 @@ unsafe fn mint_shared_ring_pair(
 
     let sq_vaddr = MMAP_CURSOR.fetch_add(0x1000, Ordering::Relaxed);
     let cq_vaddr = MMAP_CURSOR.fetch_add(0x1000, Ordering::Relaxed);
+    let limits = mapping_limits(current_task_id(), current_mlock_authority());
 
     if as_ref
-        .map_region(Region {
-            base: VirtAddr::new(sq_vaddr),
-            len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![sq_phys].into(),
-        })
+        .map_region_within(
+            Region {
+                base: VirtAddr::new(sq_vaddr),
+                len: 0x1000,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![sq_phys].into(),
+            },
+            limits,
+        )
         .is_err()
     {
         narf_memory::free_frame(sq_frame);
@@ -1851,12 +1855,15 @@ unsafe fn mint_shared_ring_pair(
         return Err(());
     }
     if as_ref
-        .map_region(Region {
-            base: VirtAddr::new(cq_vaddr),
-            len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![cq_phys].into(),
-        })
+        .map_region_within(
+            Region {
+                base: VirtAddr::new(cq_vaddr),
+                len: 0x1000,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![cq_phys].into(),
+            },
+            limits,
+        )
         .is_err()
     {
         narf_memory::free_frame(cq_frame);
@@ -13776,7 +13783,9 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// On failure returns the POSIX-positive errno the caller should negate for
 /// userspace (Linux parity, so glibc/malloc can branch on the exact code):
 ///   - **ENOMEM (12)** — the request covers an empty or gapped range
-///     (`mprotect_range`/`jit_mprotect`/`change_perms_range`'s error).
+///     (`mprotect_range`/`jit_mprotect`/`change_perms_range`'s error), would
+///     split a mapping at `vm.max_map_count`, or would make more memory
+///     writable than `RLIMIT_DATA` allows.
 ///   - **EACCES (13)** — a mapping that may not have the access
 ///     ([`RegionPerms::may`]), an MDWE refusal, or a JIT-gated transition (the
 ///     RW→RX flip or a W|X end state) the caller has no JIT capability for.
@@ -13905,7 +13914,11 @@ fn mprotect_apply(
     key: Option<u8>,
 ) -> Result<(), i64> {
     let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
+    let data = read_rlimit(current_task_id(), RLIMIT_DATA)
+        .unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let protection = narf_memory::pkeys::Protection::from(perms)
+        .with_keys(key, execute_only)
+        .with_data_limit(data.cur, data.max);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
     // region cleanly when the request covers only a slice; the legacy
     // `change_perms_range` is whole-region only.
@@ -22879,6 +22892,21 @@ pub fn __test_set_rlimit(task: u64, resource: usize, cur: u64, max: u64) -> bool
 struct MlockAuthority {
     limit_bytes: u64,
     bypass_limit: bool,
+}
+
+/// The limits of a call of `task` that maps memory or makes it writable.
+fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLimits {
+    let defaults = default_rlimits();
+    let data = read_rlimit(task, RLIMIT_DATA).unwrap_or(defaults[RLIMIT_DATA]);
+    narf_memory::MremapLimits {
+        memlock_bytes: authority.limit_bytes,
+        address_space_bytes: read_rlimit(task, RLIMIT_AS)
+            .unwrap_or(defaults[RLIMIT_AS])
+            .cur,
+        data_bytes: data.cur,
+        data_max_bytes: data.max,
+        bypass_memlock: authority.bypass_limit,
+    }
 }
 
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build
