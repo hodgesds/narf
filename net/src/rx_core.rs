@@ -237,9 +237,19 @@ fn check_vlan_id(dev: Option<&NetIfaceSnapshot>, skb: &mut RxSkb<'_>) -> Next {
     Next::Continue
 }
 
-/// `skb->dev->rx_handler`: `false` when it consumed the frame
-/// (`RX_HANDLER_CONSUMED`; `RX_HANDLER_ANOTHER` re-delivers on its own device
-/// and answers consumed). A handler that left a window of the frame
+/// What [`run_rx_handler`] leaves to do.
+enum Handled {
+    /// `RX_HANDLER_PASS`, or no handler.
+    Pass,
+    /// `RX_HANDLER_EXACT`.
+    Exact,
+    /// The handler took the frame (`RX_HANDLER_CONSUMED`;
+    /// `RX_HANDLER_ANOTHER` re-delivers on its own device and answers
+    /// consumed).
+    Consumed,
+}
+
+/// `skb->dev->rx_handler`. A handler that left a window of the frame
 /// (`RX_HANDLER_PASS` after decapsulation) hands that window on as the frame.
 ///
 /// Linux hands the handler the skb, whose tag is `skb->vlan_all` whether the
@@ -247,9 +257,9 @@ fn check_vlan_id(dev: Option<&NetIfaceSnapshot>, skb: &mut RxSkb<'_>) -> Next {
 /// and an [`crate::RxMeta`]: an 802.1Q tag goes into `RxMeta::vlan_tag`, which
 /// holds no protocol, so an 802.1ad one goes back into the bytes. A tag that
 /// a VLAN device took (`vlan_do_receive`) is gone from both.
-fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
+fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> Handled {
     if crate::iface::netdev_rx_handler(&dev.name).is_none() {
-        return true;
+        return Handled::Pass;
     }
     let mut meta = skb.meta;
     meta.vlan_tag = None;
@@ -265,7 +275,8 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         None => skb.frame.to_mut(),
     };
     match crate::iface::run_rx_handler(dev, frame, &meta, queue) {
-        crate::iface::RxHandlerResult::Consumed => false,
+        crate::iface::RxHandlerResult::Consumed => Handled::Consumed,
+        crate::iface::RxHandlerResult::Exact => Handled::Exact,
         crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
             let end = end.min(frame.len());
             let start = start.min(end);
@@ -273,9 +284,13 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
             skb.protocol = eth_proto(&window, 12);
             skb.net_off = ETH_HDR_LEN;
             skb.frame = Cow::Owned(window);
-            skb.frame.len() >= ETH_HDR_LEN
+            if skb.frame.len() >= ETH_HDR_LEN {
+                Handled::Pass
+            } else {
+                Handled::Consumed
+            }
         }
-        crate::iface::RxHandlerResult::Pass(_) => true,
+        crate::iface::RxHandlerResult::Pass(_) => Handled::Pass,
     }
 }
 
@@ -446,8 +461,16 @@ fn receive_core(
             // `vlan_do_receive`, before `check_vlan_id`.
             if matches!(next, Next::Continue) {
                 if let Some(here) = here {
-                    if !run_rx_handler(here, &mut skb) {
-                        return;
+                    match run_rx_handler(here, &mut skb) {
+                        Handled::Pass => {}
+                        Handled::Consumed => return,
+                        Handled::Exact => {
+                            let orig = orig.unwrap_or(here);
+                            if !crate::raw_sock::deliver_ptype_base(here, orig, &skb, true) {
+                                crate::iface::record_rx_nohandler(&here.name);
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -464,7 +487,7 @@ fn receive_core(
     }
     let here = steered.as_deref().or(orig);
     if let Some(here) = here {
-        crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
+        crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb, false);
         // The kernel's own `ptype_base` handlers of the 802 layer (MRP,
         // LLC/STP for GARP).
         if stack {

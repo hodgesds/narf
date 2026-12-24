@@ -1474,24 +1474,33 @@ pub(crate) fn deliver_ptype_all(dev: &NetIfaceSnapshot, skb: &crate::rx_core::Rx
 /// `orig_dev->ptype_specific` and, for a frame another device took over (a
 /// VLAN device), `skb->dev->ptype_specific`, each newest first. `dev` is
 /// `skb->dev`, `orig` the device the frame arrived on.
+///
+/// `exact` (`RX_HANDLER_EXACT`'s `deliver_exact`) leaves out `ptype_base`.
+/// Returns whether a hook got the frame.
 pub(crate) fn deliver_ptype_base(
     dev: &NetIfaceSnapshot,
     orig: &NetIfaceSnapshot,
     skb: &crate::rx_core::RxSkb<'_>,
-) {
+    exact: bool,
+) -> bool {
     if !hooks_live(dev) || skb.frame.len() < ETH_HDR_LEN {
-        return;
+        return false;
     }
     let net_dev = NetDev::from_snapshot(dev);
     let view = hook_skb(skb);
     let protocol = skb.protocol;
     let matches = |num: u16| num == protocol && num != ETH_P_ALL;
     let ns = net_dev.net_ns_id;
-    let mut hooks = ptype_list(ns, None, matches);
+    let mut hooks = if exact {
+        Vec::new()
+    } else {
+        ptype_list(ns, None, matches)
+    };
     hooks.extend(ptype_list(ns, Some(orig.ifindex), matches));
     if dev.ifindex != orig.ifindex {
         hooks.extend(ptype_list(ns, Some(dev.ifindex), matches));
     }
+    let taken = !hooks.is_empty();
     for hook in hooks {
         match hook {
             Hook::Sock(sock) => {
@@ -1504,6 +1513,7 @@ pub(crate) fn deliver_ptype_base(
             }
         }
     }
+    taken
 }
 
 /// `dev_queue_xmit_nit`: show a transmitted frame to every `ETH_P_ALL`

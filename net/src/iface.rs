@@ -2116,7 +2116,7 @@ fn record_rx_frame(name: &str, frame: &[u8]) {
     });
 }
 
-fn record_rx_nohandler(name: &str) {
+pub(crate) fn record_rx_nohandler(name: &str) {
     with_stats_mut(name, |stats| {
         stats.rx_nohandler = stats.rx_nohandler.saturating_add(1);
     });
@@ -5026,6 +5026,9 @@ pub enum RxHandlerResult {
     /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
     /// or with the `start..end` window of it the handler left there.
     Pass(Option<(usize, usize)>),
+    /// `RX_HANDLER_EXACT`: only packet sockets bound to the device get the
+    /// frame, not its stack nor the sockets of every device.
+    Exact,
 }
 
 /// `rx_handler_func_t`: sees every frame the device receives, after the

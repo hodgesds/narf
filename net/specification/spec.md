@@ -469,7 +469,7 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `iface::netdev_rx_handler_register` / `_unregister` / `netdev_rx_handler`
   (`NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &RxMeta,
   Option<u16> /* skb_get_rx_queue */) -> RxHandlerResult`,
-  `RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
+  `RxHandlerResult::{Consumed, Pass(window), Exact}`, run after the packet taps),
   `iface::set_sw_netstats` + `dev_sw_netstats_rx_add` / `_tx_add`,
   `iface::note_tx_dropped` / `note_rx_errors` / `note_tx_carrier_errors` /
   `note_collisions` / `note_tx_aborted_errors`, and
