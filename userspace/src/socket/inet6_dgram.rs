@@ -1158,7 +1158,8 @@ pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
         hard = pmtudisc != IPV6_PMTUDISC_DONT;
     }
     let connected = state_view(&sock).is_some_and(|(_, _, peer)| peer.is_some());
-    if !recverr && !(hard && connected) {
+    let told = recverr || (hard && connected);
+    if !told {
         return;
     }
     if recverr {
