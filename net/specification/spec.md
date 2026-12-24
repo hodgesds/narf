@@ -1931,6 +1931,10 @@ of the peer's window once it has shrunk that to end before it
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
+An active open without a bound port walks 32768-60999 from an offset keyed by
+the namespace, both addresses and the remote port, and advances it by a small
+random step (`__inet_hash_connect`, RFC 6056 §3.3.4). UDP's own allocator
+(`udp_sock`) starts each search at a random port of the same range.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link

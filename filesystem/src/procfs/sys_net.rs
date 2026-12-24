@@ -55,8 +55,8 @@
 //! - `tcp_congestion_control` / `tcp_cong_alg_name()` — no caller outside
 //!   tests; the TCP stack does not select its algorithm from this.
 //! - `ip_local_port_range` / `ephemeral_port_range()` — no caller outside
-//!   tests. `tcp::core::fresh_local_port` is a bare incrementing counter and
-//!   `udp_sock` has its own `UDP_EPHEMERAL_MIN/MAX` constants.
+//!   tests. `tcp::core` and `udp_sock` in `narf-net` and `ephemeral_port` in
+//!   `narf-userspace` use the default range as constants.
 //! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — stored in
 //!   `narf_lib::sysctl::ipv6` with the per-device keys (#2034); the
 //!   forwarding datapath that reads it is the remaining lane.

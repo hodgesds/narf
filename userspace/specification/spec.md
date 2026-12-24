@@ -4136,7 +4136,9 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
 - `bind` requires a 16-byte `sockaddr_in` (`EINVAL`), `AF_INET` or
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
-  Port 0 allocates an ephemeral port. Bindings conflict (`EADDRINUSE`) when
+  Port 0 allocates a port of 32768-60999, searched from a random one
+  (`udp_lib_get_port`; TCP `bind` to port 0 does the same, and IPv4 and IPv6
+  sockets share the ports in use). Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
   `SO_REUSEPORT` with one uid.
