@@ -402,9 +402,10 @@ pub(crate) fn throttle_over_high() {
     }
 }
 
-/// `narf_memory`'s wait for a cgroup below its limit, for memory the kernel
-/// touches on a task's behalf without a page fault. Returns whether to try
-/// again after `waits` waits before this one.
+/// `narf_memory`'s wait for a cgroup below its limit, or for free memory above
+/// the reserve, for user memory that the kernel touches or prepares on a task's
+/// behalf without a page fault. Returns whether to try again after `waits` waits
+/// before this one.
 pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32) -> bool {
     let killed = narf_userspace::handlers::current_task_fatal_signal_pending;
     // See `demand_page` on an exiting process.

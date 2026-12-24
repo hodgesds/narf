@@ -29,7 +29,8 @@ use alloc::sync::Arc;
 
 use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
 
-use crate::{DynEntry, ExecImage, SegmentFlags};
+use crate::new_frames::NewFrames;
+use crate::{DynEntry, ExecImage, Segment, SegmentFlags};
 
 /// Entry point the loader hands back for the scheduler to branch
 /// into once the address space is activated.
@@ -156,15 +157,23 @@ pub enum LoadBytesError {
     /// The image's `PT_LOAD` span does not fit the one PML4 slot a program is
     /// placed in ([`PROGRAM_WINDOW_BYTES`] minus the ASLR slack). Mapping it
     /// anyway would put VA outside the slot, which faults fatally on first
-    /// touch rather than failing the exec.
+    /// touch rather than failing the exec. Or a segment ends past the user half
+    /// of the address space, `TASK_SIZE - p_memsz < k` in `load_elf_binary`.
     ImageWindowOverflow,
+    /// A `PT_LOAD` of a file has its bytes at another offset within the page
+    /// than its address says, so no page of the file can be mapped there.
+    /// Linux's `elf_map` gets `-EINVAL` for it from `vm_mmap`.
+    MisalignedSegment,
     /// A `PT_LOAD` segment lies below the lowest address a program may map
     /// (`mmap_min_addr`). Linux's `elf_map` gets `-EPERM` for it from
     /// `security_mmap_addr`, as `mmap(2)` does.
     BelowMmapMinAddr,
     Elf(crate::ElfError),
     Load(LoadError),
+    /// There was no memory for the image. It says nothing about the image.
     NoFrame,
+    /// A segment that is copied ends past the image, or those of an image
+    /// without a file add up to more than twice its size.
     ByteCopyOutOfBounds,
     /// PT_DYNAMIC named a relocation table whose file-region
     /// pointers (DT_RELA / DT_JMPREL) couldn't be located in the
@@ -257,9 +266,9 @@ pub unsafe fn load_elf_into_at(
 /// the new image starts — the exec path itself pays only for the pages the
 /// image touches before it can run.
 ///
-/// Segments that are not congruent, or carry no file bytes, keep the eager
-/// path — as does every caller passing `None` (the in-memory execve flavour,
-/// the interpreter, and the tests).
+/// Short segments keep the eager path, as does every caller passing `None`
+/// (the in-memory execve flavour, a registered interpreter, and the tests). A
+/// segment of a file that is not congruent is refused, as by `elf_map`.
 ///
 /// `demand_writable_segments` selects whether writable segments may be
 /// demand-paged too. The program image passes `true`: nothing in the exec
@@ -367,16 +376,23 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     // here, otherwise `(mem_size+0xFFF)>>12` undercounts and
     // `map_region` rejects the misaligned base with
     // `AlignmentMismatch`.
-    let page_counts: alloc::vec::Vec<(usize, usize)> = image
+    let page_counts = image
         .segments
         .iter()
         .map(|seg| {
             // `elf_load` maps nothing for an empty segment, wherever it says
             // it lies.
             if seg.mem_size == 0 {
-                return (0, 0);
+                return Ok((0, 0));
             }
             let vaddr = seg.vaddr.wrapping_add(vaddr_bias);
+            // Neither the counts below nor the end of a region can overflow.
+            if vaddr
+                .checked_add(seg.mem_size)
+                .is_none_or(|end| end > AddressSpace::USER_HALF_END)
+            {
+                return Err(LoadBytesError::ImageWindowOverflow);
+            }
             let in_page = (vaddr & 0xFFF) as usize;
             let memory_pages = ((in_page + seg.mem_size as usize + 0xFFF) >> 12).max(1);
             let file_pages = if seg.file_size == 0 {
@@ -384,9 +400,9 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
             } else {
                 ((in_page + seg.file_size as usize + 0xFFF) >> 12).min(memory_pages)
             };
-            (file_pages, memory_pages)
+            Ok((file_pages, memory_pages))
         })
-        .collect();
+        .collect::<Result<alloc::vec::Vec<(usize, usize)>, LoadBytesError>>()?;
 
     // `security_mmap_addr` of each segment `elf_map` places. The bias is in the
     // address already, so a PIE's segments at link address 0 are far above
@@ -403,17 +419,24 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         return Err(LoadBytesError::BelowMmapMinAddr);
     }
 
-    // Which segments will be demand-paged. Decided BEFORE the allocation loop
-    // below, because a demand-paged segment must reserve no frames at all —
-    // that saving is the point.
+    // `elf_map`: a whole VA page can only be served by a whole file page when
+    // `vaddr` and `file_off` agree modulo the page size. The ELF ABI guarantees
+    // it and real binaries honour it (redis-server's RW segment sits at off
+    // 0x283c90 / vaddr 0x284c90 — both 0xc90). Nothing is mapped from the file
+    // for a segment without file bytes. An image without a file is copied from
+    // the kernel's own memory, wherever its bytes lie there.
+    if file.is_some()
+        && image.segments.iter().any(|seg| {
+            seg.file_size != 0 && (seg.vaddr.wrapping_add(vaddr_bias) ^ seg.file_off) & 0xFFF != 0
+        })
+    {
+        return Err(LoadBytesError::MisalignedSegment);
+    }
+
+    // Which segments will be demand-paged. A demand-paged segment reserves no
+    // frames at all — that saving is the point.
     //
-    // Congruence is the requirement: a whole VA page can only be served by a
-    // whole file page when `vaddr` and `file_off` agree modulo the page size.
-    // The ELF ABI guarantees it and real binaries honour it (redis-server's RW
-    // segment sits at off 0x283c90 / vaddr 0x284c90 — both 0xc90), but a
-    // malformed image must fall back rather than map the wrong bytes.
-    //
-    // A floor goes with it. There is no fault-around here yet — each page of a
+    // Short ones are not. There is no fault-around here yet — each page of a
     // FILE_DEMAND segment costs its own fault, file read, frame allocation and
     // leaf install — so for a segment of a few pages the faults cost more than
     // the bulk copy they replace, and demand paging would be a latency
@@ -435,7 +458,6 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         .map(|seg| {
             file.is_some()
                 && seg.file_size >= DEMAND_MIN_FILE_BYTES
-                && (seg.vaddr.wrapping_add(vaddr_bias) & 0xFFF) == (seg.file_off & 0xFFF)
                 // A caller that writes an image's pages before first touch
                 // must keep the segments it writes eager: translation cannot
                 // fault a demand-paged page in. No in-tree caller does
@@ -455,35 +477,39 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         narf_filesystem::install_mmap_truncate_hook(crate::mapped_file::truncate_file_mappings);
     }
 
-    // Allocate only file-image frames up front, chunk by chunk. Linux maps
-    // full BSS pages as anonymous demand-zero memory; allocating them here
-    // inflated every exec, fork COW retain, and child teardown in proportion
-    // to an ELF's untouched BSS (stress-ng reserves about 6.8 MiB).
-    let mut allocated: alloc::vec::Vec<PhysAddr> = alloc::vec::Vec::new();
-    for (index, &(file_pages, _)) in page_counts.iter().enumerate() {
-        if demand[index] {
+    // The bytes that are copied now must all be there. Asked for every segment
+    // before memory is taken for one. A demand-paged segment past the end of
+    // the file faults when it is touched, as a mapping of the file does.
+    let mut copied: u64 = 0;
+    for (seg, &is_demand) in image.segments.iter().zip(&demand) {
+        if seg.file_size == 0 {
             continue;
         }
-        for _ in 0..file_pages {
-            let f = narf_memory::alloc_frame().map_err(|_| LoadBytesError::NoFrame)?;
-            allocated.push(f.start_address());
+        let file_end = seg
+            .file_off
+            .checked_add(seg.file_size)
+            .ok_or(LoadBytesError::ByteCopyOutOfBounds)?;
+        if is_demand {
+            continue;
         }
+        if file_end > src.size() {
+            return Err(LoadBytesError::ByteCopyOutOfBounds);
+        }
+        copied = copied.saturating_add(seg.file_size);
     }
-
-    // Zero every allocated file-image frame before copying. This supplies the
-    // ELF-required zero fill after `p_filesz` in its final partial page, and
-    // also clears padding before an unaligned segment start.
-    for &p in &allocated {
-        // SAFETY: identity-mapped in low 4 GiB.
-        unsafe {
-            core::ptr::write_bytes(p.kernel_mut_ptr::<u8>(), 0, 4096);
-        }
+    // Without a file every segment is copied, also those that name the same
+    // bytes, so the size of the image has to bound their sum. A linker puts
+    // each byte into one segment, which leaves half of this to spare.
+    if file.is_none() && copied > src.size().saturating_mul(2) {
+        return Err(LoadBytesError::ByteCopyOutOfBounds);
     }
 
     // Push an exact-scatter file prefix plus, when present, a sparse anonymous
     // BSS suffix. Keeping the split page in the file prefix mirrors Linux's
     // elf_load(): padzero() clears that page and vm_brk_flags() creates only
-    // the following full pages as anonymous demand-zero memory.
+    // the following full pages as anonymous demand-zero memory. Allocating them
+    // here inflated every exec, fork COW retain, and child teardown in
+    // proportion to an ELF's untouched BSS (stress-ng reserves about 6.8 MiB).
     // One decision for the whole image: a binary either declared BTI or it did
     // not, so every executable segment is guarded or none is.
     let guarded = if image_wants_guarded_pages(image) {
@@ -498,28 +524,10 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     // not switch layers under a running image.
     let pinned_file = file.map(|ops| ops.mmap_pinned_file(alloc::sync::Arc::clone(ops)));
 
-    let mut cursor: usize = 0;
     for (index, (seg, &(file_pages, memory_pages))) in
         image.segments.iter().zip(page_counts.iter()).enumerate()
     {
         let is_demand = demand[index];
-        let phys: alloc::vec::Vec<PhysAddr> = if is_demand {
-            // No frames were reserved for this segment, and none are mapped:
-            // a sparse FILE_DEMAND region represents every page as absent
-            // until the first touch grows it.
-            alloc::vec::Vec::new()
-        } else {
-            let end = cursor
-                .checked_add(file_pages)
-                .ok_or(LoadBytesError::NoFrame)?;
-            if end > allocated.len() {
-                return Err(LoadBytesError::NoFrame);
-            }
-            let taken = allocated[cursor..end].to_vec();
-            cursor = end;
-            taken
-        };
-
         let vaddr = seg.vaddr.wrapping_add(vaddr_bias);
         let region_base = vaddr & !0xFFF;
         let perms = perms_of(addr_space, seg.flags) | guarded;
@@ -532,7 +540,9 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                     base: VirtAddr::new(region_base),
                     len,
                     perms: perms | RegionPerms::FILE_DEMAND,
-                    phys: phys.into(),
+                    // A sparse FILE_DEMAND region represents every page as
+                    // absent until the first touch grows it.
+                    phys: alloc::vec::Vec::new().into(),
                 };
                 // The owner has to become visible atomically with the mapping,
                 // or a fault could reach a FILE_DEMAND region with no owner to
@@ -600,14 +610,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                     .map(|_| ())
                     .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
             } else {
-                addr_space
-                    .map_region(Region {
-                        base: VirtAddr::new(region_base),
-                        len: (file_pages as u64) << 12,
-                        perms,
-                        phys: phys.into(),
-                    })
-                    .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
+                map_copied_segment(src, seg, addr_space, vaddr, file_pages, perms)?;
             }
         }
 
@@ -627,62 +630,46 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
         }
     }
 
-    // Copy segment data. The frames may not be physically contiguous
-    // (alloc_frame is a freelist), so we have to copy page by page,
-    // routing each 4 KiB chunk into its own backing frame. The
-    // first frame's destination offset matches the segment's in-page vaddr
-    // offset (zero for page-aligned segments, 0xf78 for musl's RW chunk). The
-    // final partial page stays zero past file_size; full BSS pages have no
-    // frame here and fault through the ordinary anonymous demand-zero path.
-    let mut cursor: usize = 0;
-    for (index, (seg, &(file_pages, _))) in
-        image.segments.iter().zip(page_counts.iter()).enumerate()
-    {
-        if demand[index] {
-            // Nothing to copy and nothing reserved: `demand_frame` reads this
-            // segment's pages on first touch, zero-filling any tail past
-            // `p_filesz` exactly as the eager path does below. The cursor must
-            // NOT advance — no frames were allocated for this segment.
-            continue;
-        }
-        let frames = &allocated[cursor..cursor + file_pages];
-        cursor += file_pages;
-
-        // The image is READ here, one page at a time, rather than indexed out
-        // of a whole-file buffer: a file-backed source reads only the bytes an
-        // eager segment actually needs, and a demand-paged segment is skipped
-        // above so it reads none at all.
-        let file_end = seg
-            .file_off
-            .checked_add(seg.file_size)
-            .ok_or(LoadBytesError::ByteCopyOutOfBounds)?;
-        if file_end > src.size() {
-            return Err(LoadBytesError::ByteCopyOutOfBounds);
-        }
-        let total = seg.file_size as usize;
-
-        let vaddr = seg.vaddr.wrapping_add(vaddr_bias);
-        let in_page = (vaddr & 0xFFF) as usize;
-
-        let mut written: usize = 0;
-        for (i, &frame) in frames.iter().enumerate() {
-            if written >= total {
-                break;
-            }
-            let dst_off = if i == 0 { in_page } else { 0 };
-            let chunk = core::cmp::min(4096 - dst_off, total - written);
-            // SAFETY: `frame` is an identity-mapped freshly-allocated
-            // 4 KiB phys frame; chunk + dst_off <= 4 KiB.
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut((frame.kernel_mut_ptr::<u8>()).add(dst_off), chunk)
-            };
-            src.read_exact_at(seg.file_off + written as u64, dst)
-                .map_err(LoadBytesError::Elf)?;
-            written += chunk;
-        }
-    }
-
     Ok(image.entry.wrapping_add(vaddr_bias))
+}
+
+/// Copy the file bytes of `seg` into fresh pages and map those: `pages` pages
+/// from the one that holds `vaddr`, the segment's address. The rest of the
+/// first and of the last page stays zero.
+///
+/// The image is READ here, one page at a time, rather than indexed out of a
+/// whole-file buffer: a file-backed source reads only the bytes an eager
+/// segment actually needs.
+#[inline(never)]
+fn map_copied_segment<S: crate::elf::ExecBytes + ?Sized>(
+    src: &S,
+    seg: &Segment,
+    addr_space: &AddressSpace,
+    vaddr: u64,
+    pages: usize,
+    perms: RegionPerms,
+) -> Result<(), LoadBytesError> {
+    let total = seg.file_size as usize;
+    // Zero for page-aligned segments, 0xf78 for musl's RW chunk.
+    let mut dst_off = (vaddr & 0xFFF) as usize;
+    let mut frames = NewFrames::default();
+    let mut written: usize = 0;
+    for index in 0..pages {
+        let frame = frames.add(index).map_err(|_| LoadBytesError::NoFrame)?;
+        let chunk = core::cmp::min(4096 - dst_off, total - written);
+        // SAFETY: `frame` is a 4 KiB frame that nothing else refers to yet,
+        // reached through the kernel's direct map; chunk + dst_off <= 4 KiB.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(frame.kernel_mut_ptr::<u8>().add(dst_off), chunk)
+        };
+        src.read_exact_at(seg.file_off + written as u64, dst)
+            .map_err(LoadBytesError::Elf)?;
+        written += chunk;
+        dst_off = 0;
+    }
+    frames
+        .map(addr_space, vaddr & !0xFFF, pages, perms)
+        .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))
 }
 
 /// Everything [`load_elf_bytes_file`] hands back for a loaded image.
@@ -748,11 +735,12 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     // own statics link in PML4[1] — see `init.ld` / `hello_static_x86_64.S`;
     // an i386 one at 0x08048000), so its bias is 0.
     let image = crate::elf::parse_from(src)?;
+    // It fails for want of memory alone.
     // SAFETY: `new_for_user` contract — caller is in kernel mode
     // with paging up.
     // SAFETY: Valid memory or trusted environment
-    let addr_space = unsafe { new_address_space_for(&image) }
-        .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
+    let addr_space =
+        unsafe { new_address_space_for(&image) }.map_err(|_| LoadBytesError::NoFrame)?;
 
     // An IA-32 image is placed in its 32-bit window rather than a PML4 slot.
     #[cfg(target_arch = "x86_64")]
@@ -790,9 +778,9 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
                 seg.vaddr.checked_add(seg.mem_size).map(|end| acc.max(end))
             })
             .ok_or(LoadBytesError::ImageWindowOverflow)?;
-        let usable = PROGRAM_WINDOW_BYTES
-            - (1u64 << narf_memory::kaslr::USER_ELF_RANDOM_BITS)
-            - image.max_align;
+        let usable = (PROGRAM_WINDOW_BYTES - (1u64 << narf_memory::kaslr::USER_ELF_RANDOM_BITS))
+            .checked_sub(image.max_align)
+            .ok_or(LoadBytesError::ImageWindowOverflow)?;
         if span > usable {
             return Err(LoadBytesError::ImageWindowOverflow);
         }

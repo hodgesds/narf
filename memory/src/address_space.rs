@@ -14920,6 +14920,11 @@ impl AddressSpace {
                                 failed = Some(AddressSpaceError::Overlap);
                                 break;
                             }
+                            // No memory for a page table.
+                            Err(MapError::FrameExhausted) => {
+                                failed = Some(AddressSpaceError::AllocationFailed);
+                                break;
+                            }
                             Err(MapError::NonCanonical) => {
                                 failed = Some(AddressSpaceError::OutOfRange);
                                 break;
@@ -15068,6 +15073,11 @@ impl AddressSpace {
                                 } else {
                                     crate::rmap::add(p, self.root, v);
                                 }
+                            }
+                            // No memory for a page table.
+                            Err(MapError::NoFrame) => {
+                                failed = Some(AddressSpaceError::AllocationFailed);
+                                break;
                             }
                             Err(MapError::NonCanonical) => {
                                 failed = Some(AddressSpaceError::OutOfRange);

@@ -200,6 +200,11 @@ pub fn watermark_high_zone(zone: Zone) -> u64;
 pub fn zone_free(zone: Zone) -> usize;
 pub fn zone_total(zone: Zone) -> usize;
 pub fn lowmem_reserve_pages() -> u64;
+/// One uninitialised order-0 user page for a system call that prepares it outside a
+/// page fault (`execve`'s new program): in `User` context, so refused before
+/// the kernel's reserve and charged to the caller's memory cgroup. On
+/// `ReservePressure` it waits for the ticket and tries again, as a fault does.
+pub fn reclaim::alloc_user_frame_waiting() -> Result<PhysFrame, FrameAllocError>;
 /// Return independently owned frames; buddy batches COW shard acquisition and
 /// bounded no-allocation cache/zone publication, while alternative allocators
 /// retain the scalar default.
@@ -1145,7 +1150,8 @@ impl AddressSpace {
         max_pages: usize,
     );
     /// Materialize every recorded base-page region; used for exec build and
-    /// callers that explicitly require eager population.
+    /// callers that explicitly require eager population. No memory for a page
+    /// table is `AllocationFailed`.
     pub unsafe fn materialize(&self) -> Result<(), AddressSpaceError>;
     /// Duplicate region ownership for fork-style COW. Present parent leaves
     /// whose frames become newly shared are write-protected before return.
