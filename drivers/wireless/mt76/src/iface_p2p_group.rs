@@ -441,6 +441,23 @@ fn send_group(cookie: u64, bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> 
     group.enqueue(bytes)
 }
 
+/// [`transport::associate_boot_group`] as a P2P client, behind a box and an
+/// erased type: the whole join's poll would otherwise be inlined into the
+/// caller's stack frame.
+#[inline(never)]
+fn join_group<'a>(
+    link: Link,
+    bss: &'a ScanBss,
+    ssid: &'a [u8],
+    security: crate::mt7921::association::Security,
+    extra_ies: &'a [u8],
+) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u16, transport::Error>> + Send + 'a>>
+{
+    Box::pin(transport::associate_boot_group(
+        link, bss, ssid, security, extra_ies, true,
+    ))
+}
+
 fn map_error(error: transport::Error) -> WirelessError {
     use transport::Error;
     match error {
@@ -585,7 +602,7 @@ impl WirelessNetIface for P2pGroupIface {
         // A P2P client never follows its GO onto a radar/NO_IR channel.
         let (bss, security, _) = parent.resolve_join(&request, security, six, false)?;
         let link = self.ensure_native().await?;
-        transport::associate_boot_group(link, &bss, &request.ssid, security, &request.ie, true)
+        join_group(link, &bss, &request.ssid, security, &request.ie)
             .await
             .map_err(map_error)?;
         if self.current().is_err() {
