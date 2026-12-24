@@ -545,3 +545,104 @@ kernel_test_in!(
     "drivers/gpu/amdgpu-vm/fragments",
     vm_fragments_respect_physical_runs_mapping_length_and_system_pages
 );
+
+/// Clearing a range costs what its page tables cost, not what its size
+/// would: nearly the whole address space is cleared around a handful of
+/// mappings, each loses its entries and its tables, and a mapping outside the
+/// range keeps both.
+fn vm_clears_a_range_by_the_tables_it_has() -> TestResult {
+    let page = GPU_PAGE_SIZE;
+    let gem = crate::amdgpu_gem::GemState::new();
+    let vm = VmState::new();
+    let (low, top) = vm.geometry().usable();
+    let (middle, far) = (0x10_0000_0000u64, top - page);
+    map_gtt(&gem, &vm, low, 1);
+    map_gtt(&gem, &vm, middle, 3);
+    map_gtt(&gem, &vm, sign_extend(far), 1);
+    let kept = vm.leaf_entry(low);
+    if kept.is_none_or(|pte| pte & PTE_VALID == 0) || vm.table_count() != 9 {
+        return TestResult::Fail("two mappings under one root entry and a distant third");
+    }
+    unmap(&gem, &vm, low + page, (top - low) / page - 1);
+    if vm.leaf_entry(low) != kept || vm.mapping_count() != 1 {
+        return TestResult::Fail("a mapping outside the range changed");
+    }
+    if vm.leaf_entry(middle).is_some() || vm.leaf_entry(far).is_some() || vm.table_count() != 4 {
+        return TestResult::Fail("the cleared range kept a table");
+    }
+    unmap(&gem, &vm, low, (top - low) / page);
+    if vm.mapping_count() != 0 || vm.table_count() != 0 || vm.root_phys().is_some() {
+        return TestResult::Fail("the cleared space kept a table");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/ranges",
+    vm_clears_a_range_by_the_tables_it_has
+);
+
+/// A PRT range over several leaf tables is written and cleared table by
+/// table, its cut exact at both ends and counted for the next job's TLB flush.
+/// One that needs more tables than a space may hold, directories included, is
+/// ENOMEM before anything changes, a REPLACE too.
+fn vm_prt_ranges_span_tables_and_stay_within_the_limit() -> TestResult {
+    const BASE: u64 = 0x1_0000_0000;
+    let page = GPU_PAGE_SIZE;
+    let gem = crate::amdgpu_gem::GemState::new();
+    let vm = VmState::new();
+    let prt = |operation: u32, va: u64, size: u64| {
+        let mut req = [0u8; 40];
+        req[8..12].copy_from_slice(&operation.to_le_bytes());
+        req[12..16].copy_from_slice(&uapi::AMDGPU_VM_PAGE_PRT.to_le_bytes());
+        req[16..24].copy_from_slice(&va.to_le_bytes());
+        req[32..40].copy_from_slice(&size.to_le_bytes());
+        dispatch(
+            amd(uapi::DRM_AMDGPU_GEM_VA),
+            req.as_ptr() as usize,
+            &vm,
+            &gem,
+            None,
+        )
+    };
+    let sparse = |index: u64| {
+        vm.leaf_entry(BASE + index * page)
+            .is_some_and(|pte| pte & (PTE_PRT | PTE_VALID) == PTE_PRT)
+    };
+    // Pages 0..1200 lie in three leaf tables.
+    if prt(uapi::AMDGPU_VA_OP_MAP, BASE, 1200 * page) != Ok(0) || !(0..1200).all(sparse) {
+        return TestResult::Fail("a PRT range over three tables");
+    }
+    let sequence = vm.tlb_seq();
+    if prt(uapi::AMDGPU_VA_OP_CLEAR, BASE + 100 * page, 1000 * page) != Ok(0)
+        || (0..1200).any(|index| sparse(index) == (100..1100).contains(&index))
+    {
+        return TestResult::Fail("a cut across tables is not exact");
+    }
+    if vm.tlb_seq() == sequence {
+        return TestResult::Fail("clearing a PRT range needs a TLB flush");
+    }
+    // The middle table went with its last entry.
+    if vm.table_count() != 5 {
+        return TestResult::Fail("an emptied leaf table stayed");
+    }
+    // As many leaf tables as a space holds leave no room for the directories.
+    let too_many = MAX_TABLES * 512 * page;
+    for (operation, va) in [
+        (uapi::AMDGPU_VA_OP_REPLACE, BASE),
+        (uapi::AMDGPU_VA_OP_MAP, 0x100_0000_0000),
+    ] {
+        if prt(operation, va, too_many) != Err(FsError::OutOfMemory)
+            || vm.mapping_count() != 2
+            || vm.table_count() != 5
+            || !sparse(0)
+            || !sparse(1199)
+        {
+            return TestResult::Fail("a range past the table limit is ENOMEM and changes nothing");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/ranges",
+    vm_prt_ranges_span_tables_and_stay_within_the_limit
+);

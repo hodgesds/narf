@@ -15212,6 +15212,10 @@ paths; only the tables differ.
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
   offsets and entries; only the covered range's entries are cleared.
+  Clearing follows the page tables that exist, one leaf table to a hold of
+  the locks, and every entry it clears, a PRT range's too, advances the TLB
+  sequence. A range that needs more tables than a space may hold by itself is
+  ENOMEM before anything changes, for REPLACE too.
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
