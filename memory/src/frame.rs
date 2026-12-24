@@ -2289,9 +2289,10 @@ pub fn alloc_user_frame() -> Result<PhysFrame, FrameAllocError> {
 /// Allocate one CPU-local `Movable` frame for a copy-on-write break, permitted
 /// to dip into the `min` reserve. See [`AllocContext::UserReserve`]: a CoW split
 /// is a legitimate write to a page the process already owns, so it must not be
-/// refused at the watermark and turned into a spurious SIGSEGV. Only
-/// `cow_split_on_write` uses this; every other user-backing fault stays on the
-/// reserve-respecting [`alloc_user_frame`].
+/// refused at the watermark and turned into a spurious SIGSEGV.
+/// `cow_split_on_write` takes its copy the same way, on the node the mapping's
+/// memory policy names (`mempolicy::alloc_cow_frame`); every other user-backing
+/// fault stays on the reserve-respecting [`alloc_user_frame`].
 pub fn alloc_user_frame_urgent() -> Result<PhysFrame, FrameAllocError> {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_alloc_caller(core::panic::Location::caller());
@@ -2491,9 +2492,11 @@ pub fn charge_shmem_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), 
 /// Allocate the page of a tmpfs file or a memfd. It is user memory: it leaves
 /// the kernel the `min` reserve, and the current task's memory cgroup is charged
 /// for it, as shmem. The caller zeroes it. A refusal has asked for reclaim, which
-/// [`crate::reclaim::wait_to_retry`] waits for.
-pub fn alloc_shmem_frame() -> Result<PhysFrame, FrameAllocError> {
-    let frame = alloc_frame_on_inner_ctx(current_cpu_node(), AllocContext::UserUncharged)?;
+/// [`crate::reclaim::wait_to_retry`] waits for. `position` is the page's place
+/// in an interleave cycle, the inode number plus the page index (Linux
+/// `shmem_get_pgoff_policy`).
+pub fn alloc_shmem_frame(position: u64) -> Result<PhysFrame, FrameAllocError> {
+    let frame = crate::mempolicy::alloc_shmem_frame(position)?;
     if let Err(error) = charge_shmem_frame_to_current(frame, 0) {
         free_frame(frame);
         return Err(error);

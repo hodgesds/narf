@@ -13007,7 +13007,11 @@ fn resolve_policy(task: u64, va: u64) -> StoredPolicy {
 /// calling thread, so a CLONE_VM sibling resolves the same binding the
 /// `mbind` caller set.
 fn vma_policy(va: u64) -> Option<StoredPolicy> {
-    let scope = mbind_scope();
+    vma_policy_in(mbind_scope(), va)
+}
+
+/// [`vma_policy`] in the address space `scope`.
+fn vma_policy_in(scope: u64, va: u64) -> Option<StoredPolicy> {
     MBIND_TABLE
         .lock()
         .as_ref()
@@ -13091,28 +13095,88 @@ fn futex_mpol_node(va: u64) -> i32 {
 /// before `demand_alloc_page`. Returns nothing; the slot is cleared by
 /// `clear_mempolicy_for_fault` afterward.
 pub fn publish_mempolicy_for_fault(va: u64) {
-    let task = current_task_id();
-    let policy = resolve_policy(task, va);
-    let allowed = narf_scheduler::task_mems_allowed(task);
-    let mode = policy.mode & !MPOL_MODE_FLAGS;
-    let interleave_index = if matches!(
-        mode,
-        narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-    ) {
-        // `get_vma_policy`: a fault picks its node by the page's place in the
-        // mapping, so the pattern does not depend on which page is touched
-        // first or how often.
-        mapping_page_index(va)
+    let space = if custom_mempolicy_possible() {
+        mbind_scope()
     } else {
+        // No address space has a range policy.
         0
     };
-    narf_memory::mempolicy_set(narf_memory::Mempolicy {
+    narf_memory::mempolicy_set(allocation_policy(narf_memory::PolicyOf::Mapping {
+        space,
+        va,
+    }));
+}
+
+/// The memory policy an allocation for the current task follows, within its
+/// `cpuset.mems`: [`narf_memory::Mempolicy::DEFAULT`] when neither applies.
+/// Never called with one of the policy tables locked.
+fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
+    use narf_memory::PolicyOf;
+    let task = current_task_id();
+    let policy = if !custom_mempolicy_possible() {
+        StoredPolicy::DEFAULT
+    } else if let PolicyOf::Mapping { space, va } = of {
+        vma_policy_in(space, va).unwrap_or_else(|| task_policy(task))
+    } else {
+        task_policy(task)
+    };
+    let mode = policy.mode & !MPOL_MODE_FLAGS;
+    let interleaves = matches!(
         mode,
-        nodemask: mpol_effective_nodemask(policy, online_mems_allowed(task)),
-        allowed,
+        narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
+    );
+    narf_memory::Mempolicy {
+        mode,
+        nodemask: if policy.nodemask == 0 {
+            0
+        } else {
+            mpol_effective_nodemask(policy, online_mems_allowed(task))
+        },
+        allowed: narf_scheduler::task_mems_allowed(task),
         home_node: policy.home_node,
-        interleave_index,
-    });
+        interleave_index: match of {
+            _ if !interleaves => 0,
+            // `get_vma_policy`: a fault picks its node by the page's place in
+            // the mapping, so the pattern does not depend on which page is
+            // touched first or how often.
+            PolicyOf::Mapping { space, va } => {
+                crate::mapped_file::interleave_position(space, va).unwrap_or(va >> 12)
+            }
+            PolicyOf::Position(position) => position,
+            PolicyOf::Task => task_interleave_index(task, true),
+        },
+    }
+}
+
+/// Give the memory crate the task's policies, for the pages it allocates
+/// outside a fault's published one. Called at boot, and by the calls that
+/// make a policy.
+pub fn install_mempolicy_hooks() {
+    narf_memory::install_policy_hook(allocation_policy);
+    narf_memory::hugetlb::install_policy_nodes_hook(hugetlb_policy_nodes);
+}
+
+/// `mm/mempolicy.c::init_nodemask_of_mempolicy` for the calling task: the
+/// nodes `nr_hugepages_mempolicy` writes resize on, or `None` for the default
+/// policy (which resizes on every node with memory).
+fn hugetlb_policy_nodes() -> Option<u64> {
+    let task = current_task_id();
+    let policy = MEMPOLICY_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&task).copied())?;
+    match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_LOCAL => Some(1u64 << narf_memory::frame::local_node()),
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => {
+            Some(1u64 << narf_memory::frame::local_node())
+        }
+        narf_memory::MPOL_PREFERRED
+        | narf_memory::MPOL_PREFERRED_MANY
+        | narf_memory::MPOL_BIND
+        | narf_memory::MPOL_INTERLEAVE
+        | narf_memory::MPOL_WEIGHTED_INTERLEAVE => Some(policy.nodemask),
+        _ => None,
+    }
 }
 
 /// The place of the page at `va` in its mapping: `vm_pgoff` counts from the

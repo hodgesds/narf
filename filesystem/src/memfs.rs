@@ -1688,16 +1688,17 @@ impl FilePage {
     ///
     /// No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
     /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
-    /// would for a full mount.
-    fn new_zeroed() -> Result<Self, FsError> {
-        Self::alloc().map_err(|_| FsError::OutOfMemory)
+    /// would for a full mount. `position` places the page under an interleave
+    /// policy: the inode number plus its index (`shmem_get_pgoff_policy`).
+    fn new_zeroed(position: u64) -> Result<Self, FsError> {
+        Self::alloc(position).map_err(|_| FsError::OutOfMemory)
     }
 
     /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
     /// the task that creates it (Linux `shmem_alloc_and_add_folio`).
-    fn alloc() -> Result<Self, narf_memory::FrameAllocError> {
+    fn alloc(position: u64) -> Result<Self, narf_memory::FrameAllocError> {
         let page = Self {
-            frame: narf_memory::frame::alloc_shmem_frame()?,
+            frame: narf_memory::frame::alloc_shmem_frame(position)?,
             mapped: false,
             fallocated: 0,
         };
@@ -1773,7 +1774,7 @@ const STEPS_PER_YIELD: usize = 32;
 /// it without the file's lock. `false`: give up with `OutOfMemory`.
 fn wait_for_page(waits: &mut u32) -> bool {
     const MAX_TRIES: u32 = 16;
-    let again = match FilePage::alloc() {
+    let again = match FilePage::alloc(0) {
         // There is one already, unless others keep taking it first.
         Ok(_page) => *waits < MAX_TRIES,
         Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
@@ -2028,8 +2029,8 @@ impl MemFile {
         self.times.touch_mtime();
     }
 
-    fn alloc_zero_page() -> Result<FilePage, FsError> {
-        FilePage::new_zeroed()
+    fn alloc_zero_page(&self, index: u64) -> Result<FilePage, FsError> {
+        FilePage::new_zeroed(self.ino.wrapping_add(index))
     }
 
     /// Write `buf` at `offset`, returning how much of it landed.
@@ -2078,7 +2079,7 @@ impl MemFile {
                 failure = Some(FsError::NoSpace);
             } else {
                 for index in missing {
-                    match Self::alloc_zero_page() {
+                    match self.alloc_zero_page(index) {
                         Ok(page) => allocated.push((index, page)),
                         Err(error) => {
                             failure = Some(error);
@@ -2128,7 +2129,7 @@ impl MemFile {
                     refusal = Some(error);
                     break;
                 }
-                match Self::alloc_zero_page() {
+                match self.alloc_zero_page(index) {
                     Ok(page) => {
                         slot.insert(page);
                     }
@@ -2258,7 +2259,7 @@ impl MemFile {
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
             if let alloc::collections::btree_map::Entry::Vacant(slot) = data.pages.entry(index) {
-                match FilePage::new_zeroed() {
+                match self.alloc_zero_page(index) {
                     Ok(mut page) => {
                         page.fallocated = call;
                         slot.insert(page);
@@ -2373,7 +2374,7 @@ impl FileOps for MemFile {
             let gid = self.gid.load(Ordering::Relaxed);
             let superblock = &self._inode_lease.superblock;
             superblock.reserve_blocks(uid, gid, 1)?;
-            let page = match FilePage::new_zeroed() {
+            let page = match self.alloc_zero_page(index) {
                 Ok(page) => page,
                 Err(error) => {
                     superblock.release_blocks(uid, gid, 1);
@@ -2828,7 +2829,7 @@ impl FileOps for MemFile {
         }
         let superblock = &self._inode_lease.superblock;
         superblock.reserve_blocks(uid, gid, 1)?;
-        let mut page = match FilePage::new_zeroed() {
+        let mut page = match self.alloc_zero_page(index) {
             Ok(page) => page,
             Err(error) => {
                 superblock.release_blocks(uid, gid, 1);

@@ -431,3 +431,83 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_mempolicy_interleaves_files_by_offset
 );
+
+/// A page-cache page takes the task's running interleave position, as Linux's
+/// `interleave_nodes` for a page without a mapping; a shared-memory page goes
+/// by its own place and leaves that position alone.
+fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
+    const MPOL_INTERLEAVE: u64 = 3;
+    with_setup(|| {
+        let nodes = [NODE0];
+        if call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_INTERLEAVE, nodes.as_ptr() as u64, 64),
+        ) != Some(0)
+        {
+            return Err("set_mempolicy failed");
+        }
+        let position = || crate::handlers::__test_interleave_index(FAKE_TASK);
+        let start = position();
+        let cache = narf_memory::alloc_cache_frame();
+        let after_cache = position();
+        let shared = narf_memory::alloc_shared_anonymous_frame(7);
+        let after_shared = position();
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        let got = cache.is_ok() && shared.is_ok();
+        for frame in [cache, shared].into_iter().flatten() {
+            narf_memory::free_frame(frame);
+        }
+        if !got {
+            return Err("an interleaved allocation failed");
+        }
+        if after_cache != start.map(|index| index + 1) {
+            return Err("a page-cache page must move the task's interleave position on");
+        }
+        if after_shared != after_cache {
+            return Err("a shared-memory page must not use the task's interleave position");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mempolicy_cache_page_takes_task_position
+);
+
+/// The task's binding places page-cache and shared anonymous pages too, not
+/// only private anonymous ones.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
+    if !narf_memory::is_numa_aware() || narf_memory::node_free(1) < 8 {
+        return TestResult::Skip("requires two NUMA memory nodes");
+    }
+    with_setup(|| {
+        let nodes = [NODE0 << 1];
+        if call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_BIND, nodes.as_ptr() as u64, 64),
+        ) != Some(0)
+        {
+            return Err("set_mempolicy(MPOL_BIND, node 1) failed");
+        }
+        let before = narf_memory::node_free(1);
+        let cache = narf_memory::alloc_cache_frame();
+        let shared = narf_memory::alloc_shared_anonymous_frame(0);
+        let after = narf_memory::node_free(1);
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        // The frames stay allocated: the ACPI parser smokes change the live
+        // SRAT, after which a free could go to the wrong node's zone.
+        if cache.is_err() || shared.is_err() {
+            return Err("a bound allocation failed");
+        }
+        if after + 2 != before {
+            return Err("a page-cache or shared page ignored the task's binding");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mempolicy_binds_cache_and_shared_pages
+);

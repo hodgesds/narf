@@ -254,11 +254,12 @@ pub use heap_backend::{
     HeapError, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
-    active as mempolicy_active, alloc_frame_policied, clear_active as mempolicy_clear,
+    active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,
+    alloc_shared_anonymous_frame, clear_active as mempolicy_clear, install_policy_hook,
     interleave_auto, interleave_node_at, interleave_weight, nearest_node,
     set_active as mempolicy_set, set_interleave_auto, set_interleave_bandwidth,
-    set_interleave_weight, Mempolicy, MPOL_BIND, MPOL_DEFAULT, MPOL_INTERLEAVE, MPOL_LOCAL,
-    MPOL_PREFERRED, MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
+    set_interleave_weight, Mempolicy, PolicyOf, MPOL_BIND, MPOL_DEFAULT, MPOL_INTERLEAVE,
+    MPOL_LOCAL, MPOL_PREFERRED, MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{

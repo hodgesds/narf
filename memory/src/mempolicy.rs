@@ -27,6 +27,10 @@
 //! - `MPOL_INTERLEAVE` → round-robin across the nodemask, advancing a
 //!   per-CPU counter each allocation.
 //!
+//! An allocation that is not a fault's own (page cache, tmpfs through a system
+//! call, a copy-on-write break, `mlock` and `MAP_POPULATE`) asks the syscall
+//! layer for the policy instead ([`install_policy_hook`]).
+//!
 //! The active slot is **per-CPU** rather than per-task so the memory
 //! crate stays decoupled from the task/scheduler crates: the fault
 //! path (which knows the current task's policy) installs it, the
@@ -34,7 +38,7 @@
 //! that never sets a policy leaves the slot at `MPOL_DEFAULT`, which
 //! reproduces today's local-first behavior exactly.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
 
@@ -51,6 +55,10 @@ enum Charge {
     CurrentTask,
     /// The caller, who knows whose page it is.
     ByCaller,
+    /// The allocator, for a copy-on-write break, which may take the reserve.
+    CowBreak,
+    /// The caller, for a page allocated as the kernel's own.
+    Kernel,
 }
 
 impl Charge {
@@ -58,6 +66,8 @@ impl Charge {
         match self {
             Charge::CurrentTask => AllocContext::User,
             Charge::ByCaller => AllocContext::UserUncharged,
+            Charge::CowBreak => AllocContext::UserReserve,
+            Charge::Kernel => AllocContext::Kernel,
         }
     }
 }
@@ -649,4 +659,144 @@ fn alloc_policied(local: usize, ahead: u64, charge: Charge) -> Result<PhysFrame,
     }
     policy.interleave_index = policy.interleave_index.wrapping_add(ahead);
     alloc_with(policy, local, charge)
+}
+
+/// Whose policy an allocation follows that is not a page fault's with a
+/// published one ([`set_active`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PolicyOf {
+    /// The mapping at `va` of address space `space`, else the task's own
+    /// (`get_vma_policy`).
+    Mapping { space: u64, va: u64 },
+    /// The task's own, for a page of a shared-memory file at this interleave
+    /// position (`shmem_get_pgoff_policy`).
+    Position(u64),
+    /// The task's own, for a page without a mapping: it takes the task's
+    /// running interleave position (`interleave_nodes`).
+    Task,
+}
+
+/// The syscall layer's policy tables, which know the current task.
+static POLICY_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the lookup of the current task's policies. It answers
+/// [`Mempolicy::DEFAULT`] when neither a policy nor a cpuset applies, may be
+/// called under a file's lock, and must not allocate from this module.
+pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy) {
+    POLICY_HOOK.store(f as usize, Ordering::Release);
+}
+
+fn policy_of(of: PolicyOf) -> Mempolicy {
+    let v = POLICY_HOOK.load(Ordering::Acquire);
+    if v == 0 {
+        return Mempolicy::DEFAULT;
+    }
+    // SAFETY: only `install_policy_hook` stores here, a
+    // `fn(PolicyOf) -> Mempolicy`.
+    let f: fn(PolicyOf) -> Mempolicy = unsafe { core::mem::transmute(v) };
+    f(of)
+}
+
+fn alloc_by(policy: Mempolicy, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let local = frame::local_node();
+    if policy == Mempolicy::DEFAULT {
+        u_alloc_on(local, charge)
+    } else {
+        alloc_with(policy, local, charge)
+    }
+}
+
+/// A page-cache page (Linux `filemap_alloc_folio`). It follows the task's own
+/// policy even in a page fault: a range policy does not reach the cache of a
+/// regular file. The caller charges it.
+pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(policy_of(PolicyOf::Task), Charge::Kernel)
+}
+
+/// [`alloc_cache_frame`] for a block of `1 << order` pages. The policy's node
+/// is asked first, and a block outside a binding or the cpuset is refused, as
+/// if there were none: the caller goes on without a cached block.
+pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
+    let policy = policy_of(PolicyOf::Task);
+    let local = frame::local_node();
+    if policy == Mempolicy::DEFAULT {
+        return frame::alloc_pages_on(local, order);
+    }
+    let nodes = policy.nodemask & policy.allowed;
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
+    let (first, bound) = match policy.mode {
+        MPOL_BIND => (nearest_node(nodes, anchor), nodes),
+        MPOL_PREFERRED_MANY => (nearest_node(nodes, anchor), policy.allowed),
+        MPOL_PREFERRED => (first_node(nodes), policy.allowed),
+        MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE if nodes != 0 => {
+            let weighted = policy.mode == MPOL_WEIGHTED_INTERLEAVE;
+            (
+                Some(interleave_node_at(nodes, weighted, policy.interleave_index)),
+                nodes,
+            )
+        }
+        _ => (nearest_node(policy.allowed, local), policy.allowed),
+    };
+    let block = frame::alloc_pages_on(first.unwrap_or(local), order)?;
+    // SAFETY: the kernel provides the topology hook, and the allocation
+    // returned a valid physical frame.
+    let node = unsafe { frame::narf_phys_node(block.start_address().raw()) };
+    if (bound >> node) & 1 == 0 {
+        frame::free_pages(block, order);
+        return Err(FrameAllocError::Exhausted);
+    }
+    Ok(block)
+}
+
+/// The policy of a shared-memory page (Linux `shmem_get_pgoff_policy`): the
+/// mapping's in a page fault, else the task's, at the page's own `position`.
+fn shmem_policy(position: u64) -> Mempolicy {
+    let mut policy = active();
+    if policy == Mempolicy::DEFAULT {
+        return policy_of(PolicyOf::Position(position));
+    }
+    policy.interleave_index = position;
+    policy
+}
+
+/// The page at interleave position `position` of a tmpfs file or a memfd. The
+/// caller charges it.
+pub(crate) fn alloc_shmem_frame(position: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(shmem_policy(position), Charge::ByCaller)
+}
+
+/// The page at `index` of shared anonymous memory. The caller charges it.
+pub fn alloc_shared_anonymous_frame(index: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(shmem_policy(index), Charge::Kernel)
+}
+
+/// The copy a write to a shared private page at `va` makes (Linux
+/// `folio_prealloc` → `vma_alloc_folio`). With nothing left on the nodes the
+/// policy allows it comes from any node: Linux would run its OOM killer
+/// there, and refusing the write would kill the writer with SIGSEGV.
+pub(crate) fn alloc_cow_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    let policy = policy_of(PolicyOf::Mapping { space, va });
+    alloc_by(policy, Charge::CowBreak)
+        .or_else(|_| u_alloc_on(frame::local_node(), Charge::CowBreak))
+}
+
+/// One page of a batch that fills a mapping ahead of its faults: each goes
+/// where a fault at its own address `va` would put it.
+pub(crate) fn alloc_demand_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(
+        policy_of(PolicyOf::Mapping { space, va }),
+        Charge::CurrentTask,
+    )
+}
+
+/// Run `fault`, which demand-allocates the page at `va` of address space
+/// `space`, under that mapping's policy, as the page-fault path does.
+pub(crate) fn with_mapping_policy<R>(space: u64, va: u64, fault: impl FnOnce() -> R) -> R {
+    set_active(policy_of(PolicyOf::Mapping { space, va }));
+    let result = fault();
+    clear_active();
+    result
 }

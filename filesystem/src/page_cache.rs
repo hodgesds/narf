@@ -389,10 +389,12 @@ impl CacheFolio {
     pub fn alloc_order_zeroed(order: u8) -> Option<Self> {
         let page_count = 1usize.checked_shl(u32::from(order))?;
         let len = PAGE_SIZE.checked_mul(page_count)?;
+        // The task's memory policy and cpuset place the page (Linux
+        // `filemap_alloc_folio`).
         let frame = if order == 0 {
-            narf_memory::alloc_frame().ok()?
+            narf_memory::alloc_cache_frame().ok()?
         } else {
-            narf_memory::alloc_pages_on(narf_memory::current_cpu_node(), order).ok()?
+            narf_memory::alloc_cache_pages(order).ok()?
         };
         // Page cache is user memory: charge it to the memory cgroup of the
         // task bringing it in (Linux `filemap_add_folio` →

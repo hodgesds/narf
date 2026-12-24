@@ -61,8 +61,10 @@ impl AnonymousSharedFile {
         }
     }
 
-    fn allocate_zeroed() -> Result<narf_memory::PhysFrame, FsError> {
-        let frame = narf_memory::frame::alloc_frame().map_err(|_| FsError::OutOfMemory)?;
+    fn allocate_zeroed(index: usize) -> Result<narf_memory::PhysFrame, FsError> {
+        // Where the mapping's memory policy puts it (`shmem_get_pgoff_policy`).
+        let frame = narf_memory::alloc_shared_anonymous_frame(index as u64)
+            .map_err(|_| FsError::OutOfMemory)?;
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
         if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
@@ -83,7 +85,7 @@ impl AnonymousSharedFile {
         if existing != 0 {
             return Ok(existing);
         }
-        let frame = Self::allocate_zeroed()?;
+        let frame = Self::allocate_zeroed(index)?;
         let candidate = frame.start_address().raw();
         match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(candidate),
@@ -102,7 +104,7 @@ impl AnonymousSharedFile {
         backing
             .reserve_slot(index)
             .map_err(|_| FsError::OutOfMemory)?;
-        let frame = Self::allocate_zeroed()?;
+        let frame = Self::allocate_zeroed(index)?;
         let phys = frame.start_address();
         *backing
             .get_mut(index)

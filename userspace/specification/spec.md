@@ -2741,8 +2741,15 @@ their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
 another node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
-is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask;
+between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
+covers private anonymous pages, pages read back from swap, copy-on-write
+copies, pages that `mlock` and `MAP_POPULATE` fill, and shared anonymous and
+tmpfs pages (the mapping's policy, else the task's), and page-cache pages (the
+task's own policy only, as in Linux). A copy-on-write break whose nodes are all
+full takes a page from any node, where Linux would run its OOM killer. A range
+policy on shared memory is still kept per address space, not on the file
+(Linux `shmem_set_policy`);
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without

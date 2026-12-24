@@ -102,6 +102,9 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         nodemask,
         home_node: u32::MAX,
     });
+    if new_policy.is_some() {
+        install_mempolicy_hooks();
+    }
     let space = current_address_space();
     // Asked and bound under the VMA transaction, as Linux's `do_mbind` does
     // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into

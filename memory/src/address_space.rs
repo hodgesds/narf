@@ -11865,7 +11865,7 @@ impl AddressSpace {
                 // this batch owns it exclusively — the anonymous half
                 // of demand_page_in, per page.
                 if let Ok(frame) =
-                    crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
+                    crate::mempolicy::alloc_demand_frame(self.identity(), claimed[index].v)
                 {
                     let phys = frame.start_address();
                     // SAFETY: the frame is exclusively owned by this
@@ -13124,9 +13124,11 @@ impl AddressSpace {
                 break;
             };
             crate::reclaim::retry_at_limit(|| {
-                // SAFETY: mlock operates on this live address-space root and the
-                // same allocator/MMU prerequisites as a user page fault.
-                unsafe { self.demand_alloc_page(VirtAddr::new(va)) }
+                crate::mempolicy::with_mapping_policy(self.identity(), va, || {
+                    // SAFETY: mlock operates on this live address-space root and
+                    // the same allocator/MMU prerequisites as a user page fault.
+                    unsafe { self.demand_alloc_page(VirtAddr::new(va)) }
+                })
             })
             .map_err(mlock_population_error)?;
             // `demand_alloc_page` returns Ok when a peer owns this page's
@@ -15801,9 +15803,10 @@ impl AddressSpace {
         // A CoW break must not be refused at the `min` watermark: the faulting
         // task already owns this shared page and is doing a legitimate write, so
         // failing here would deliver a spurious SIGSEGV on writable memory.
-        // `alloc_user_frame_urgent` stays `Movable` (frees in bulk on teardown)
+        // `AllocContext::UserReserve` stays `Movable` (frees in bulk on teardown)
         // but may consume the reserve, matching Linux's CoW-break policy.
-        let new_frame = match crate::frame::alloc_user_frame_urgent() {
+        // The copy goes where the mapping's memory policy puts it.
+        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v) {
             Ok(frame) => frame,
             Err(_) => {
                 let mut regions = self.regions.lock();
