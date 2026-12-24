@@ -16772,7 +16772,8 @@ job to blame. For both the watcher withdraws the queues and runs
 and Raphael have (`claim_automatic_recovery`). With `amdgpu.gpu_recovery=0`,
 after the budget or after a failed reset the queues stay withdrawn, one line
 says so, and the display goes on. The hung job's
-context gets `TimedOut`, every other unfinished job `Canceled`
+context gets `TimedOut`, unless the job finished during the queue reset, and
+every other unfinished job `Canceled`
 (`withdraw_for_reset`). The rebuilt owner adopts the client VRAM heap of the
 one it replaces: the carve-out survives a mode 2 reset, and client buffers and
 page tables stay in it.

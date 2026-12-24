@@ -1548,6 +1548,72 @@ kernel_test_in!(
     phoenix_cp_fault_blames_the_faulting_rings_oldest_job
 );
 
+/// Faults on two rings reset two queues, one after the other: the second is
+/// not forgotten while the first is handled.
+fn phoenix_faults_on_two_rings_are_both_handled() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_083e;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, backend) = phoenix_engine(CARD, 58);
+    let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    run(engine.submit(&vm, &gfx_submission(26, VA), &health, &[])).unwrap();
+    let mut compute = gfx_submission(26, VA);
+    compute.ibs[0].ip_type = uapi::AMDGPU_HW_IP_COMPUTE;
+    let second = run(engine.submit(&vm, &compute, &health, &[])).unwrap();
+    run(engine.clone().drain(0));
+    run(engine.clone().drain(1));
+    let mut watched = [None; RING_IDS];
+    engine.ring_fault(0);
+    engine.ring_fault(1);
+    assert!(matches!(
+        engine.check_hang(&mut watched, 0),
+        Verdict::Hung { ring: 0, .. }
+    ));
+    backend.complete(Ring::Gfx, 1);
+    assert!(matches!(
+        engine.check_hang(&mut watched, 1),
+        Verdict::Hung { ring: 1, ticket, .. } if ticket == second
+    ));
+    assert_eq!(engine.check_hang(&mut watched, 2), Verdict::Healthy);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_faults_on_two_rings_are_both_handled
+);
+
+/// When the reset of a queue fails, its hung job is to blame. If that job
+/// finished meanwhile, the next one on the ring is not blamed in its place.
+fn phoenix_failed_queue_reset_blames_the_hung_job_only() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_083f;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    for finished in [false, true] {
+        let (engine, backend) = phoenix_engine(CARD, 59 + u64::from(finished));
+        let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
+        let (hung, behind) = (Arc::new(Health::default()), Arc::new(Health::default()));
+        let ticket = run(engine.submit(&vm, &gfx_submission(27, VA), &hung, &[])).unwrap();
+        run(engine.submit(&vm, &gfx_submission(28, VA), &behind, &[])).unwrap();
+        run(engine.clone().drain(0));
+        if finished {
+            backend.complete(Ring::Gfx, 1);
+            assert!(engine.progress().is_some());
+        }
+        engine.give_up(0, ticket);
+        let blamed = (!finished).then_some(FsError::TimedOut);
+        assert_eq!(hung.error(), blamed);
+        assert_eq!(behind.error(), Some(FsError::Canceled));
+        Navi31Submitter::unregister(CARD);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_failed_queue_reset_blames_the_hung_job_only
+);
+
 /// A job still pending after Linux's job timeout of two seconds hangs its ring;
 /// a reset can also be asked for with no job to blame.
 fn phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests() -> TestResult {

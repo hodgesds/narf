@@ -1222,10 +1222,26 @@ impl Navi31Submitter {
             }
             let oldest = self.jobs.lock().oldest(ring);
             if let Some((_, vmid)) = oldest.filter(|&(oldest, _)| oldest == ticket) {
+                // The next pass looks after the faults of the later rings.
+                let later = reports & !((2u8 << ring) - 1);
+                self.reports.fetch_or(later, Ordering::AcqRel);
                 return Verdict::Hung { ring, ticket, vmid };
             }
         }
         Verdict::Healthy
+    }
+    /// End every job because `ticket` hung ring `ring`. If that job finished
+    /// during the reset of its queue, nobody is blamed.
+    fn give_up(&self, ring: usize, ticket: u64) {
+        let mut jobs = self.jobs.lock();
+        if jobs
+            .oldest(ring)
+            .is_some_and(|(oldest, _)| oldest == ticket)
+        {
+            jobs.hang(ring);
+        } else {
+            jobs.finish(FsError::Canceled);
+        }
     }
     /// One bounded hang watcher for a published native queue lifetime.
     /// It observes normal writebacks first; a timeout wakes clients with
@@ -1273,7 +1289,7 @@ impl Navi31Submitter {
                             continue;
                         }
                         let in_reset = crate::amdgpu_ctx::InReset::begin();
-                        engine.jobs.lock().hang(ring);
+                        engine.give_up(ring, ticket);
                         let _ = writeln!(
                             narf_console::Writer,
                             "amdgpu: Phoenix client ring {ring} hangs; unconfirmed memory retained"
