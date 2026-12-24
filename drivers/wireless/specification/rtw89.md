@@ -780,8 +780,9 @@ and retains any possibly published descriptors/buffers; stop bits or BME-off
 do not release memory.
 
 Each private polling invocation bounds both rings' descriptor work. Host-only
-16-bit WP doorbells preserve hardware RP, reject invalid/stale index movement,
-and require repost readback. `rx_packet::Assembler` checks actual RXBD write
+16-bit WP doorbells preserve hardware RP and require repost readback. An
+out-of-range producer index or a host half that is not ours is no work and is
+read again by the next poll; an all-ones word ends the owner. `rx_packet::Assembler` checks actual RXBD write
 extents, short/long RXD and driver-info offsets and bounded FS/LS assembly.
 It strips exactly four FCS bytes only from native Wi-Fi packets, and drops bad
 CRC/ICV or unsupported aggregate/hardware-crypto/nonlegacy profiles. RPQ uses
