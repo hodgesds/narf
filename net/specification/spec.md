@@ -2223,7 +2223,11 @@ first send, and expose Linux `SOL_NETLINK` membership and feature-option
 round trips. Group membership is not limited to the legacy 32-bit
 `sockaddr_nl.nl_groups` mask; `NETLINK_ADD_MEMBERSHIP`,
 `NETLINK_DROP_MEMBERSHIP`, and `NETLINK_LIST_MEMBERSHIPS` retain and report
-the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
+the full group-number bitmap. A protocol has 32 groups, rtnetlink `RTNLGRP_MAX`
+(39), and generic netlink those of its registered families in whole words of 64
+(`netlink_generic::multicast_groups`): a group above that is `EINVAL`, and the
+bitmap has that size once the socket has asked for a group
+(`netlink_realloc_groups`). Joining (by `bind` too) and leaving a group needs
 CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
 families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
 route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
