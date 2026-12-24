@@ -117,7 +117,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
     }
 
     /// Whether the other station slot has a peer of its own.
-    pub(super) fn sibling_has_peer(&self) -> bool {
+    pub(in crate::ath10k) fn sibling_has_peer(&self) -> bool {
         self.p2p_client.as_deref().is_some_and(|s| s.peer.is_some())
     }
     /// Whether the other station slot lost its link, or a join of it failed,
