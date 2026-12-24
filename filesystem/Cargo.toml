@@ -36,6 +36,8 @@ narf-rcu          = { path = "../rcu" }
 narf-observability = { path = "../observability" }
 narf-virt          = { path = "../virt" }
 async-trait       = "0.1"
+# Compressed pstore records of a Linux kernel are raw deflate streams.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]

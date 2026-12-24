@@ -520,6 +520,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // A child forked into a frozen cgroup starts frozen.
     #[cfg(feature = "cgroup")]
     cgroup_post_fork(child_tid.raw(), child_pid.raw(), child_pid.raw());
+    // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child
+    // can be found in all its groups.
+    narf_scheduler::core_sched_fork(narf_scheduler::TaskId(parent_pid), child_tid);
     // All child-visible state is now installed, so it is safe for the child
     // to execute on another CPU.
     pending_child.spawn();

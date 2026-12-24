@@ -610,6 +610,10 @@ pub fn build_disconnect(connection_handle: u16, reason: u8) -> [u8; 3] {
 /// is permitted to use for a host-initiated disconnect.
 pub const DISCONNECT_REASON_REMOTE_USER: u8 = 0x13;
 
+/// Disconnect reason: Authentication Failure (Vol 1 Part F §2.5), which
+/// Linux gives for a link that could not be secured.
+pub const DISCONNECT_REASON_AUTH_FAILURE: u8 = 0x05;
+
 // ── Central state machine ─────────────────────────────────────────
 //
 // A Central tracks its scan state + known peers. Real bring-up wires

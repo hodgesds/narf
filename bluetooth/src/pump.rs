@@ -156,7 +156,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_filesystem::bluetooth::{
     BtConnectStatus, BtLinkState, BtListener, BtRegisterStatus, BtScoConnectResult, BtSendError,
-    BT_SECURITY_LOW,
+    BT_SECURITY_HIGH, BT_SECURITY_LOW,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -172,8 +172,8 @@ use crate::event::{
     LeAdvertisingSetTerminated, LeChannelSelectionAlgorithm, LeConnectionComplete,
     LeEnhancedConnectionComplete, LeLongTermKeyRequest, LePeriodicAdvReport,
     LePeriodicAdvSyncEstablished, LePeriodicAdvSyncLost, LePeriodicAdvSyncTransferReceived,
-    LeScanRequestReceived, LeScanTimeout, NumberOfCompletedPackets, RemoteNameRequestComplete,
-    SyncConnectionComplete,
+    LeScanRequestReceived, LeScanTimeout, NumberOfCompletedPackets, RemoteFeatures,
+    RemoteNameRequestComplete, SyncConnectionComplete,
 };
 use crate::gap::{
     self, AdvertisingSetPhase, CentralPhase, ExtendedScannerPhase, PeriodicAdvertiserPhase,
@@ -204,6 +204,7 @@ use link_security::{Gate, HeldDlc, LinkCipher};
 
 #[path = "pump_classic_pairing.rs"]
 mod classic_pairing;
+pub(crate) use classic_pairing::classic_pin_must_be_full;
 pub use classic_pairing::{
     classic_cancel_pair, classic_pair, classic_pairings, classic_pin_reply, classic_user_confirm,
     classic_user_passkey, ClassicPairError,
@@ -1090,6 +1091,9 @@ impl PumpCore {
         if payload.is_empty() {
             return Ok(0);
         }
+        if self.sends_wait(handle, local_cid, 0) {
+            return Err(BtSendError::Busy);
+        }
         let conn_idx = match self.connections.iter().position(|c| c.handle == handle) {
             Some(i) => i,
             None => return Err(BtSendError::NoChannel),
@@ -1276,6 +1280,9 @@ impl PumpCore {
     ) -> Result<usize, BtSendError> {
         if payload.is_empty() {
             return Ok(0);
+        }
+        if self.sends_wait(handle, local_cid, dlci) {
+            return Err(BtSendError::Busy);
         }
         let conn_idx = match self.connections.iter().position(|c| c.handle == handle) {
             Some(i) => i,
@@ -1479,8 +1486,9 @@ impl PumpCore {
     /// calls report the live state, and `Open`/`Refused`/`Failed`
     /// consume the record — a second poll after one finds nothing
     /// pending. `Busy` means nothing was started (retry the call).
-    /// The first call's `sec_level` (`BT_SECURITY_*`) is what the link
-    /// must have before the peer is asked for the channel.
+    /// `sec_level` (`BT_SECURITY_*`) is what the link must have before the
+    /// peer is asked for the channel, and, when a later call asks for more,
+    /// before the channel is handed out.
     pub fn connect_outbound(
         &mut self,
         peer: [u8; 7],
@@ -1508,6 +1516,8 @@ impl PumpCore {
             };
             if stale {
                 self.outbound[pos].state = OutboundState::Failed;
+            } else if sec_level > self.outbound[pos].sec_level {
+                self.raise_outbound(pos, sec_level);
             }
             return self.take_outbound_status(pos, rfcomm);
         }
@@ -1679,8 +1689,13 @@ impl PumpCore {
     /// link's security where the open needs it, then send the
     /// channel-open request (or the RFCOMM SABM, reusing a live mux
     /// when one exists). Called from `connect_outbound` and from
-    /// the Connection Complete hooks.
+    /// the Connection Complete hooks. One that has its channel already,
+    /// and waits for more security than it was opened with, is done.
     fn advance_outbound(&mut self, pos: usize) {
+        if self.outbound[pos].local_cid != 0 {
+            self.outbound_opened(pos);
+            return;
+        }
         let (kind, handle) = {
             let rec = &self.outbound[pos];
             (rec.kind, rec.handle)
@@ -1949,10 +1964,8 @@ impl PumpCore {
         // The channel is the connecting socket's from here: claim
         // it so accept can never steal it, and wake parked waiters.
         self.claimed.push((handle, local_cid, 0));
-        let rec = &mut self.outbound[pos];
-        rec.peer_cid = dest_cid;
-        rec.state = OutboundState::Open;
-        narf_filesystem::bluetooth::publish_bt_channel_event();
+        self.outbound[pos].peer_cid = dest_cid;
+        self.outbound_opened(pos);
     }
 
     /// Answer one BR/EDR Connection Response (§4.3) to our
@@ -2244,8 +2257,7 @@ impl PumpCore {
             match self.outbound[pos].kind {
                 OutboundKind::BrEdr { .. } => {
                     self.claimed.push((handle, local_cid, 0));
-                    self.outbound[pos].state = OutboundState::Open;
-                    narf_filesystem::bluetooth::publish_bt_channel_event();
+                    self.outbound_opened(pos);
                 }
                 OutboundKind::Rfcomm { .. } => {
                     // The mux is open: SABM on DLCI 0 (initiator,
@@ -2317,11 +2329,10 @@ impl PumpCore {
                 }
                 if let Some(conn_idx) = self.connections.iter().position(|c| c.handle == handle) {
                     let sec_level = self.outbound[pos].sec_level;
-                    self.raise_channel_level(conn_idx, local_cid, sec_level);
+                    self.note_dlc_level(conn_idx, local_cid, fr.dlci, sec_level);
                 }
                 self.claimed.push((handle, local_cid, fr.dlci));
-                self.outbound[pos].state = OutboundState::Open;
-                narf_filesystem::bluetooth::publish_bt_channel_event();
+                self.outbound_opened(pos);
             }
             (OutboundState::DlcSabmSent, FRAME_DM) => {
                 self.outbound[pos].state = OutboundState::Failed;
@@ -2760,6 +2771,9 @@ impl PumpCore {
         let Some(conn) = self.connection_mut(handle) else {
             return;
         };
+        if frame.cid == CID_SMP {
+            conn.cipher.note_smp_sent();
+        }
         if conn.tx_overrun || conn.tx_answers >= 2 * TX_QUEUE_LIMIT {
             conn.tx_overrun = true;
             return;
@@ -4594,6 +4608,14 @@ impl SmpSession {
         method != smp::PairingMethod::JustWorks
     }
 
+    /// Whether nothing is left to do for the pairing.
+    fn is_done(&self) -> bool {
+        match self {
+            SmpSession::Responder(r) => r.state == smp::ResponderState::Done,
+            SmpSession::Initiator(i) => i.state == smp::PairingState::Done,
+        }
+    }
+
     /// Whether the session waits for its user's yes or no.
     fn awaits_confirm(&self) -> bool {
         match self {
@@ -4709,6 +4731,7 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         PairingError::NumericComparisonRejected => smp::SMP_FAILED_NUMERIC_COMPARISON_FAILED,
         PairingError::PasskeyEntryFailed => smp::SMP_FAILED_PASSKEY_ENTRY,
         PairingError::OobNotAvailable => smp::SMP_FAILED_OOB_NOT_AVAILABLE,
+        PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
         _ => smp::SMP_FAILED_UNSPECIFIED,
     }
 }
@@ -4733,17 +4756,19 @@ impl PumpCore {
     /// reported from the event handlers, not here: this only
     /// proves the command was issued.
     pub fn disconnect(&mut self, handle: u16) -> Result<(), DisconnectError> {
+        self.hang_up(handle, gap::DISCONNECT_REASON_REMOTE_USER)
+    }
+
+    /// [`Self::disconnect`] with another reason for the peer.
+    fn hang_up(&mut self, handle: u16, reason: u8) -> Result<(), DisconnectError> {
         if self.connection(handle).is_none() {
             return Err(DisconnectError::UnknownHandle);
         }
         if self.disconnecting.contains(&handle) {
             return Err(DisconnectError::AlreadyDisconnecting);
         }
-        self.send_command(
-            op::HCI_DISCONNECT,
-            &gap::build_disconnect(handle, gap::DISCONNECT_REASON_REMOTE_USER),
-        )
-        .map_err(|_| DisconnectError::Transport)?;
+        self.send_command(op::HCI_DISCONNECT, &gap::build_disconnect(handle, reason))
+            .map_err(|_| DisconnectError::Transport)?;
         self.disconnecting.push_back(handle);
         Ok(())
     }
@@ -4792,6 +4817,17 @@ impl PumpCore {
         io_cap: u8,
     ) -> Result<(), SmpInitiateError> {
         let io = smp::IoCapability::from_u8(io_cap).ok_or(SmpInitiateError::InvalidIoCap)?;
+        self.start_pairing(handle, io, false)
+    }
+
+    /// The pairing behind [`Self::smp_initiate_pairing_with_io`]. With
+    /// `mitm` it gives an authenticated key or none.
+    fn start_pairing(
+        &mut self,
+        handle: u16,
+        io: smp::IoCapability,
+        mitm: bool,
+    ) -> Result<(), SmpInitiateError> {
         let local = self.local_addr();
         let peer = {
             let conn = self
@@ -4810,6 +4846,9 @@ impl PumpCore {
         let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, peer, io);
         if let Some(oob) = crate::mgmt::remote_oob(self.index as u16, &peer) {
             initiator.set_peer_oob(oob);
+        }
+        if mitm {
+            initiator.require_mitm();
         }
         let req = initiator.start();
         let conn = self
@@ -5085,9 +5124,16 @@ impl PumpCore {
         });
     }
 
-    /// Keep the bond a pairing just completed, and hand its key to
-    /// userspace (NEW_LONG_TERM_KEY).
-    fn store_paired_bond(&mut self, bond: Bond) {
+    /// Keep the bond a pairing just completed, and hand the peer's
+    /// identity and the key to userspace (NEW_IRK, NEW_LONG_TERM_KEY). An
+    /// identity that cannot be one is forgotten with its key.
+    fn store_paired_bond(&mut self, mut bond: Bond) {
+        if bond.identity_valid() {
+            crate::mgmt::new_irk(self.index, &bond);
+        } else {
+            bond.peer_irk = None;
+            bond.peer_identity_addr = None;
+        }
         crate::mgmt::new_long_term_key(self.index, &bond);
         self.bonds.store(bond);
         self.refresh_sealed_bonds();
@@ -5646,6 +5692,7 @@ impl PumpCore {
                         self.connections
                             .push(Connection::new(cc.handle, false, peer));
                         self.sysfs_track_connect(cc.handle, false, &peer);
+                        self.read_peer_features(cc.handle);
                         // An outbound open waiting on this link
                         // sends its channel-open request now (#1532).
                         self.advance_outbound_on_acl(cc.handle, peer, false);
@@ -5786,6 +5833,7 @@ impl PumpCore {
                             self.on_controller_reset();
                         }
                         self.on_key_size_read(cc.opcode, status, cc.return_params);
+                        self.on_features_refused(cc.opcode, status);
                         self.on_ext_adv_command_done(
                             cc.opcode,
                             status,
@@ -5803,148 +5851,32 @@ impl PumpCore {
                     self.on_ext_adv_command_done(cs.opcode, cs.status, None);
                     self.on_disconnect_command_done(cs.opcode, cs.status);
                     self.on_security_command_refused(cs.opcode, cs.status);
+                    self.on_features_refused(cs.opcode, cs.status);
                 }
             }
             code if code == EventCode::EncryptionChange as u8 => {
                 // §7.7.8: Status(1) Handle(2) Encryption_Enabled(1).
-                let p = &event.params;
-                if p.len() >= 4 {
-                    let handle = u16::from_le_bytes([p[1], p[2]]) & 0x0FFF;
-                    let ok = p[0] == 0;
-                    let enabled = p[3] != 0;
-                    // A BR/EDR pairing waiting on encryption ends
-                    // here (LE pairings are SMP's, below).
-                    if self.connection(handle).is_some_and(|c| !c.le) {
-                        if let Some(conn) = self.connection_mut(handle) {
-                            if ok {
-                                conn.encrypted = enabled;
-                            }
-                        }
-                        self.classic_pairing_encryption_change(handle, p[0], enabled);
-                    }
-                    // Capture distribution output before acting
-                    // (the session borrow must end first). The
-                    // third element is the terminal outcome of a
-                    // mgmt-initiated pairing, if this event ended
-                    // one: `Some(true)` when an initiator session
-                    // just completed (Done), `Some(false)` when
-                    // one just failed.
-                    let (outs, bond, initiator_done) = match self.connection_mut(handle) {
-                        None => (Vec::new(), None, None),
-                        Some(conn) => {
-                            if ok {
-                                conn.encrypted = enabled;
-                            }
-                            let is_auth_complete = match &conn.smp {
-                                Some(SmpSession::Responder(r)) => {
-                                    r.state == smp::ResponderState::AuthComplete
-                                }
-                                Some(SmpSession::Initiator(i)) => {
-                                    i.state == smp::PairingState::AuthComplete
-                                }
-                                None => false,
-                            };
-                            if !is_auth_complete {
-                                (Vec::new(), None, None)
-                            } else if ok && enabled {
-                                // The link is encrypted: Phase 3
-                                // may start. On completion the bond
-                                // is stored and the session cleared.
-                                let (outs, bond, initiator_done) = match conn.smp.as_mut().unwrap()
-                                {
-                                    SmpSession::Responder(r) => {
-                                        let outs = r.begin_distribution();
-                                        let bond = (r.state == smp::ResponderState::Done
-                                            && r.bonded)
-                                            .then(|| responder_bond(r, conn.peer_addr));
-                                        (outs, bond, None)
-                                    }
-                                    SmpSession::Initiator(i) => {
-                                        let outs = i.begin_distribution();
-                                        let bond = (i.state == smp::PairingState::Done && i.bonded)
-                                            .then(|| initiator_bond(i, conn.peer_addr));
-                                        // Done here is terminal
-                                        // (nothing was expected
-                                        // from the peer); a
-                                        // non-bonded Done
-                                        // lingers in the
-                                        // session table, but
-                                        // the pairing itself
-                                        // completed. When the
-                                        // peer still owes
-                                        // distribution keys the
-                                        // session parks in
-                                        // WaitDistribution and
-                                        // the pairing is NOT
-                                        // terminal yet — the
-                                        // feed path completes
-                                        // it when Done is
-                                        // reached, so report
-                                        // None here rather
-                                        // than a premature
-                                        // failure.
-                                        let done = i.state == smp::PairingState::Done;
-                                        (outs, bond, if done { Some(true) } else { None })
-                                    }
-                                };
-                                if bond.is_some() {
-                                    conn.smp = None;
-                                }
-                                (outs, bond, initiator_done)
-                            } else {
-                                // Encryption failed or was switched
-                                // off mid-pairing: no bond forms. The
-                                // pairing already authenticated, so
-                                // this is a silent clear, not a
-                                // Pairing Failed — there is nothing
-                                // left to fail.
-                                let was_initiator =
-                                    matches!(conn.smp, Some(SmpSession::Initiator(_)));
-                                conn.smp = None;
-                                (
-                                    Vec::new(),
-                                    None,
-                                    if was_initiator { Some(false) } else { None },
-                                )
-                            }
-                        }
-                    };
-                    if let Some(bond) = bond {
-                        self.store_paired_bond(bond);
-                    }
-                    // Terminal initiator outcome: complete a
-                    // mgmt-initiated pairing (issue #815). mgmt
-                    // ignores it when no PAIR_DEVICE started this
-                    // pairing; a second fire is a no-op (the
-                    // pending entry is already gone).
-                    if let Some(done) = initiator_done {
-                        if let Some(conn) = self.connections.iter().find(|c| c.handle == handle) {
-                            let peer = conn.peer_addr;
-                            let status = if done {
-                                crate::mgmt::STATUS_SUCCESS
-                            } else {
-                                crate::mgmt::STATUS_AUTH_FAILED
-                            };
-                            crate::mgmt::pairing_complete(self.index, peer, status);
-                        }
-                    }
-                    let le = self
-                        .connections
-                        .iter()
-                        .find(|c| c.handle == handle)
-                        .map(|c| c.le)
-                        .unwrap_or(false);
-                    for out in outs {
-                        self.queue_frame(handle, le, &BFrame::new(CID_SMP, out.encode()));
-                    }
-                    self.on_link_encryption(handle, p[0], p[3]);
+                if let &[status, lo, hi, enabled, ..] = event.params.as_slice() {
+                    let handle = u16::from_le_bytes([lo, hi]) & 0x0FFF;
+                    self.on_encryption_change(handle, status, enabled);
                 }
             }
             code if code == EventCode::EncryptionKeyRefreshComplete as u8 => {
                 if let Some(refresh) = EncryptionKeyRefreshComplete::parse(event) {
-                    if refresh.status == 0 {
+                    if self.connection(refresh.handle).is_some_and(|c| c.le) {
+                        // How an LE link that is encrypted already changes
+                        // to the key of another pairing or bond.
+                        self.on_encryption_change(refresh.handle, refresh.status, 1);
+                    } else if refresh.status == 0 {
                         self.on_link_key_refresh(refresh.handle);
                     }
+                }
+            }
+            code if code == EventCode::ReadRemoteSupportedFeaturesComplete as u8
+                || code == EventCode::ReadRemoteExtendedFeaturesComplete as u8 =>
+            {
+                if let Some(page) = RemoteFeatures::parse(event) {
+                    self.on_peer_features(&page);
                 }
             }
             // §7.7.16: `hci_hardware_error_evt` keeps the code for
@@ -5958,6 +5890,117 @@ impl PumpCore {
                 self.on_classic_security_event(event);
             }
         }
+    }
+
+    /// The encryption of the link `handle` was switched on or off
+    /// (`enabled`, §7.7.8), or changed to another key, or `status` says
+    /// why it could not be. A pairing that waited for it goes on to hand
+    /// out its keys, or ends.
+    fn on_encryption_change(&mut self, handle: u16, status: u8, enabled: u8) {
+        let ok = status == 0;
+        // A BR/EDR pairing waiting on encryption ends here (LE pairings
+        // are SMP's, below).
+        if self.connection(handle).is_some_and(|c| !c.le) {
+            if let Some(conn) = self.connection_mut(handle) {
+                if ok {
+                    conn.encrypted = enabled != 0;
+                }
+            }
+            self.classic_pairing_encryption_change(handle, status, enabled != 0);
+        }
+        // Capture distribution output before acting (the session borrow
+        // must end first). The third element is the terminal outcome of a
+        // mgmt-initiated pairing, if this event ended one: `Some(true)`
+        // when an initiator session just completed (Done), `Some(false)`
+        // when one just failed.
+        let (outs, bond, initiator_done) = match self.connection_mut(handle) {
+            None => (Vec::new(), None, None),
+            Some(conn) => {
+                if ok {
+                    conn.encrypted = enabled != 0;
+                }
+                let is_auth_complete = match &conn.smp {
+                    Some(SmpSession::Responder(r)) => r.state == smp::ResponderState::AuthComplete,
+                    Some(SmpSession::Initiator(i)) => i.state == smp::PairingState::AuthComplete,
+                    None => false,
+                };
+                if !is_auth_complete {
+                    (Vec::new(), None, None)
+                } else if ok && enabled != 0 {
+                    // The link is encrypted: Phase 3 may start. On
+                    // completion the bond is stored and the session
+                    // cleared.
+                    let (outs, bond, initiator_done) = match conn.smp.as_mut().unwrap() {
+                        SmpSession::Responder(r) => {
+                            let outs = r.begin_distribution();
+                            let bond = (r.state == smp::ResponderState::Done && r.bonded)
+                                .then(|| responder_bond(r, conn.peer_addr));
+                            (outs, bond, None)
+                        }
+                        SmpSession::Initiator(i) => {
+                            let outs = i.begin_distribution();
+                            let bond = (i.state == smp::PairingState::Done && i.bonded)
+                                .then(|| initiator_bond(i, conn.peer_addr));
+                            // Done here is terminal (nothing was
+                            // expected from the peer); a non-bonded
+                            // Done is dropped once the link has taken
+                            // its key. When the peer still owes keys
+                            // the session parks in WaitDistribution
+                            // and the pairing is NOT terminal yet —
+                            // the feed path completes it when Done is
+                            // reached, so report None here rather than
+                            // a premature failure.
+                            let done = i.state == smp::PairingState::Done;
+                            (outs, bond, if done { Some(true) } else { None })
+                        }
+                    };
+                    if bond.is_some() {
+                        conn.smp = None;
+                    }
+                    (outs, bond, initiator_done)
+                } else {
+                    // Encryption failed or was switched off
+                    // mid-pairing: no bond forms. The pairing already
+                    // authenticated, so this is a silent clear, not a
+                    // Pairing Failed — there is nothing left to fail.
+                    let was_initiator = matches!(conn.smp, Some(SmpSession::Initiator(_)));
+                    conn.smp = None;
+                    (
+                        Vec::new(),
+                        None,
+                        if was_initiator { Some(false) } else { None },
+                    )
+                }
+            }
+        };
+        if let Some(bond) = bond {
+            self.store_paired_bond(bond);
+        }
+        // Terminal initiator outcome: complete a mgmt-initiated pairing
+        // (issue #815). mgmt ignores it when no PAIR_DEVICE started this
+        // pairing; a second fire is a no-op (the pending entry is already
+        // gone).
+        if let Some(done) = initiator_done {
+            if let Some(conn) = self.connections.iter().find(|c| c.handle == handle) {
+                let peer = conn.peer_addr;
+                let status = if done {
+                    crate::mgmt::STATUS_SUCCESS
+                } else {
+                    crate::mgmt::STATUS_AUTH_FAILED
+                };
+                crate::mgmt::pairing_complete(self.index, peer, status);
+            }
+        }
+        let le = self
+            .connections
+            .iter()
+            .find(|c| c.handle == handle)
+            .map(|c| c.le)
+            .unwrap_or(false);
+        for out in outs {
+            self.queue_frame(handle, le, &BFrame::new(CID_SMP, out.encode()));
+        }
+        self.on_link_encryption(handle, status, enabled);
     }
 }
 
@@ -6273,6 +6316,10 @@ impl PumpCore {
                 }
                 self.refuse_unbondable(auth_req)
             }
+            smp::SMP_PAIRING_FAILED => {
+                self.central_refused(conn_idx);
+                return false;
+            }
             _ => {
                 self.stats.frames_dropped_unrouted_cid += 1;
                 return false;
@@ -6280,6 +6327,7 @@ impl PumpCore {
         };
         if let Some(reason) = refuse {
             self.queue_pairing_failed(conn_idx, reason);
+            self.central_refused(conn_idx);
             return false;
         }
         // Either role advertises the controller's SET_IO_CAPABILITY
@@ -6307,6 +6355,9 @@ impl PumpCore {
         }
         let mut responder = Responder::with_io_capability(NarfSmpCrypto, peer, local, io);
         responder.confirm_just_works = true;
+        responder.mitm_required = self
+            .central_answered(conn_idx)
+            .is_some_and(|level| level >= BT_SECURITY_HIGH);
         if let Some(oob) = oob {
             responder.set_peer_oob(oob);
         }
@@ -6762,6 +6813,15 @@ const SOCKET_EVENT_QUEUE_CAP: usize = 128;
 /// wire (mirrors `hci_sock`'s private constant of the same name).
 const HCI_EVENT_PKT: u8 = 0x04;
 
+/// One [`secure_channel`] call that waits for the core.
+#[derive(Debug)]
+struct ChannelRaise {
+    handle: u16,
+    cid: u16,
+    sec_level: u8,
+    ask: bool,
+}
+
 #[derive(Debug)]
 struct PumpSlot {
     index: usize,
@@ -6769,6 +6829,8 @@ struct PumpSlot {
     /// a step has the core out.
     servers: SharedServers,
     core: Option<PumpCore>,
+    /// What sockets asked of their links while a step had the core.
+    raises: Vec<ChannelRaise>,
     socket_events: VecDeque<Vec<u8>>,
     socket_iso: VecDeque<Vec<u8>>,
     /// The controller was reset while a step had the core.
@@ -6823,6 +6885,7 @@ pub fn notify_controller_ready(index: usize) {
             index,
             servers: core.servers.clone(),
             core: Some(core),
+            raises: Vec::new(),
             socket_events: VecDeque::new(),
             socket_iso: VecDeque::new(),
             reset: false,
@@ -6976,7 +7039,13 @@ async fn pump_task(index: usize) {
         }
         if step.is_idle() {
             if event_driven {
-                Park(false).await;
+                match next_link_timeout(index) {
+                    // Whichever comes first: the next step looks.
+                    Some(at) => {
+                        let _ = narf_time::timeout(at, Park(false)).await;
+                    }
+                    None => Park(false).await,
+                }
             } else {
                 narf_time::usleep_range(2_000, 2_500).await;
             }
@@ -6990,6 +7059,18 @@ async fn pump_task(index: usize) {
         slot.task_running = false;
         slot.waker = None;
     }
+}
+
+/// When controller `index`'s pump has a timeout to act on. A parked
+/// controller's wait until it is unparked, and one whose core is lent out
+/// is asked again when that comes back, which wakes the task.
+fn next_link_timeout(index: usize) -> Option<narf_time::Deadline> {
+    if crate::pm::is_parked(index) {
+        return None;
+    }
+    let pumps = PUMPS.lock();
+    let slot = pumps.iter().find(|s| s.index == index)?;
+    slot.core.as_ref()?.next_link_timeout()
 }
 
 /// Ask controller `index`'s pump task to stop at its next iteration.
@@ -7134,6 +7215,59 @@ pub fn link_state(dev: u16, handle: u16) -> Option<BtLinkState> {
     let pumps = PUMPS.lock();
     let slot = pumps.iter().find(|s| s.index == dev as usize)?;
     slot.core.as_ref()?.link_state(handle)
+}
+
+/// [`link_state`] with the level of the socket's own channel `cid`.
+/// `None` when that is gone, too. See [`PumpCore::channel_security`].
+pub fn channel_security(dev: u16, handle: u16, cid: u16) -> Option<BtLinkState> {
+    let pumps = PUMPS.lock();
+    let slot = pumps.iter().find(|s| s.index == dev as usize)?;
+    slot.core.as_ref()?.channel_security(handle, cid)
+}
+
+/// The socket on channel (`handle`, `cid`) of controller `dev` asks for
+/// security `level` from here on, and with `ask` for the link to be
+/// secured now. See [`PumpCore::raise_channel`]. While a pump step has the
+/// core this is left for the next one, the latest level alone.
+pub fn secure_channel(dev: u16, handle: u16, cid: u16, level: u8, ask: bool) {
+    let index = dev as usize;
+    if with_core(index, |core| core.raise_channel(handle, cid, level, ask)).is_some() {
+        return;
+    }
+    if let Some(slot) = find_slot_mut(&mut PUMPS.lock(), index) {
+        let mut left = slot.raises.iter_mut();
+        match left.find(|r| (r.handle, r.cid) == (handle, cid)) {
+            Some(raise) => {
+                raise.sec_level = level;
+                raise.ask |= ask;
+            }
+            None => slot.raises.push(ChannelRaise {
+                handle,
+                cid,
+                sec_level: level,
+                ask,
+            }),
+        }
+    }
+}
+
+/// Whether what a socket sends on (`handle`, `cid`, `dlci`) of controller
+/// `dev` has to wait for the link's security. See
+/// [`PumpCore::sends_wait`].
+pub fn sends_wait(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
+    let pumps = PUMPS.lock();
+    let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
+        return false;
+    };
+    let asking = slot
+        .raises
+        .iter()
+        .any(|r| r.ask && (r.handle, r.cid) == (handle, cid));
+    asking
+        || slot
+            .core
+            .as_ref()
+            .is_some_and(|core| core.sends_wait(handle, cid, dlci))
 }
 
 /// Claim the oldest unclaimed channel opened by a peer to `psm` on
@@ -7916,11 +8050,12 @@ fn give_back(index: usize, mut core: PumpCore) {
 /// `IrqSafeSpinLock` held across transport I/O). Returns `None`
 /// when no pump exists for `index` or a step is currently running.
 fn with_core<R>(index: usize, f: impl FnOnce(&mut PumpCore) -> R) -> Option<R> {
-    let mut core = {
+    let (mut core, raises) = {
         let mut pumps = PUMPS.lock();
         let slot = find_slot_mut(&mut pumps, index)?;
-        slot.core.take()?
+        (slot.core.take()?, core::mem::take(&mut slot.raises))
     };
+    core.apply_raises(raises);
     let r = f(&mut core);
     give_back(index, core);
     Some(r)
@@ -8424,14 +8559,14 @@ pub fn hogp_boot_mode(index: usize, handle: u16) -> Option<bool> {
 /// ACL, route L2CAP frames, and flush outbound ACL subject to flow
 /// control. Returns zeros when no pump exists for `index`.
 pub fn pump_once(index: usize) -> PumpStep {
-    let mut core = {
+    let (mut core, raises) = {
         let mut pumps = PUMPS.lock();
         let Some(slot) = find_slot_mut_quiet(&mut pumps, index) else {
             return PumpStep::default();
         };
         slot.active = true;
         match slot.core.take() {
-            Some(core) => core,
+            Some(core) => (core, core::mem::take(&mut slot.raises)),
             // A step is already running for this controller (only
             // possible if a second caller drives it concurrently).
             None => return PumpStep::default(),
@@ -8441,6 +8576,7 @@ pub fn pump_once(index: usize) -> PumpStep {
     let commands_before = core.stats.commands_sent;
     let mut step = PumpStep::default();
     let mut socket_frames: Vec<Vec<u8>> = Vec::new();
+    core.apply_raises(raises);
 
     // Parked (mgmt power-off, system suspend, or USB autosuspend):
     // do not poll the transport — a gated USB port fails every
@@ -8543,6 +8679,9 @@ pub fn pump_once(index: usize) -> PumpStep {
             }
         }
     }
+    if !parked {
+        core.run_link_timeouts();
+    }
     // LE auto-connect (mgmt ADD_DEVICE): reconcile the accept list
     // and the background create with this step's connections.
     if !parked {
@@ -8631,7 +8770,7 @@ mod wake_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
-    use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
+    use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_MEDIUM};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// Scripted fake HCI controller: the fixture half of #822. The
@@ -20633,15 +20772,47 @@ mod tests {
     const SEC_HANDLE: u16 = 0x0041;
     const SEC_PEER: [u8; 6] = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
 
-    /// Bring controller 0 up with one BR/EDR link.
+    /// Bring controller 0 up with one BR/EDR link, both ends doing Secure
+    /// Simple Pairing.
     fn classic_link(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
+        classic_link_unread(fake)?;
+        read_features(fake, true);
+        Ok(())
+    }
+
+    /// [`classic_link`] before the peer's features are known.
+    fn classic_link_unread(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
         central_bring_up(fake.clone())?;
+        // SET_SSP, only recorded while the controller is not powered.
+        let _ = crate::mgmt::handle(&mgmt_frame(0x000b, 0, &[1]));
         fake.enqueue_event(classic_connection_complete(SEC_HANDLE, SEC_PEER));
         let _ = pump_once(0);
         if connection_count(0) != Some(1) {
             return Err("BR/EDR connection not tracked");
         }
+        if fake.sent_opcodes().last() != Some(&op::HCI_READ_REMOTE_SUPPORTED_FEATURES) {
+            return Err("the peer's features were not asked for");
+        }
         Ok(())
+    }
+
+    /// The controller reads the features of the peer of `SEC_HANDLE`,
+    /// whose host does Secure Simple Pairing when `ssp`. One that does not
+    /// has no second page to tell so (§7.7.11, §7.7.34).
+    fn read_features(fake: &ScriptedTransport, ssp: bool) {
+        let [lo, hi] = SEC_HANDLE.to_le_bytes();
+        let more = if ssp { 0x80 } else { 0 };
+        fake.enqueue_event(Event {
+            code: EventCode::ReadRemoteSupportedFeaturesComplete as u8,
+            params: alloc::vec![0, lo, hi, 0, 0, 0, 0, 0, 0, 0, more],
+        });
+        if ssp {
+            fake.enqueue_event(Event {
+                code: EventCode::ReadRemoteExtendedFeaturesComplete as u8,
+                params: alloc::vec![0, lo, hi, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+            });
+        }
+        let _ = pump_once(0);
     }
 
     /// Give the controller its transmit buffers back, so that what the
@@ -20848,6 +21019,659 @@ mod tests {
         "bluetooth/pump",
         smoke_pump_open_authenticates_a_paired_link
     );
+
+    /// Authentication Complete (§7.7.6) on the BR/EDR link.
+    fn authentication_complete(status: u8) -> Event {
+        let [lo, hi] = SEC_HANDLE.to_le_bytes();
+        Event {
+            code: EventCode::AuthenticationComplete as u8,
+            params: alloc::vec![status, lo, hi],
+        }
+    }
+
+    /// Hold a link key of `key_type` for the peer of the BR/EDR link.
+    fn hold_link_key(key_type: u8) {
+        let key = crate::classic_security::LinkKey {
+            bd_addr: SEC_PEER,
+            key_type,
+            value: [0x4B; 16],
+            pin_len: 0,
+        };
+        let _ = crate::mgmt::store_link_key(0, key);
+    }
+
+    /// Whether a BR/EDR Connection Request to `psm` went out.
+    fn asked_for(fake: &ScriptedTransport, psm: u16) -> bool {
+        sent_bredr_signalling(fake, SEC_HANDLE).iter().any(|c| {
+            c.code == l2cap::SignallingCode::ConnectionRequest as u8
+                && c.data.get(..2) == Some(&psm.to_le_bytes()[..])
+        })
+    }
+
+    /// The peer of the BR/EDR link, as a socket names it.
+    const SEC_SOCKET_PEER: [u8; 7] = [0, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+
+    /// A peer older than Bluetooth 2.1 is served at the default level over
+    /// a link without encryption, both ways, and is paired with for more.
+    /// Until its features are known nothing is decided.
+    fn smoke_pump_peer_before_simple_pairing() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link_unread(&fake)?;
+            let _ = register_psm(0, 0x1001, false);
+            let listener = BtListener {
+                psm: 0x1003,
+                le: false,
+                rfcomm: false,
+                sec_level: BT_SECURITY_MEDIUM,
+                backlog: 0,
+            };
+            let _ = register_listener(0, listener);
+            peer_opens(&fake, 1, 0x1001, 0x0051);
+            let open = || connect(0, SEC_SOCKET_PEER, 0x1005, false, false);
+            if open_answers(&fake, 1) != [OPEN_HELD]
+                || open() != BtConnectStatus::Pending
+                || asked_for(&fake, 0x1005)
+            {
+                return Err("an open did not wait for the peer's features");
+            }
+            read_features(&fake, false);
+            replenish(&fake, SEC_HANDLE);
+            if open_answers(&fake, 1) != [OPEN_HELD, OPEN_OK] || !asked_for(&fake, 0x1005) {
+                return Err("a peer before 2.1 was not served as it is");
+            }
+            if fake
+                .sent_opcodes()
+                .contains(&op::HCI_AUTHENTICATION_REQUESTED)
+            {
+                return Err("the default level should ask nothing of such a peer");
+            }
+            peer_opens(&fake, 2, 0x1003, 0x0052);
+            if open_answers(&fake, 2) != [OPEN_HELD]
+                || fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED)
+            {
+                return Err("such a peer should be paired with where a service asks for it");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_peer_before_simple_pairing);
+
+    /// While this host does not bond, a pairing goes on only where a
+    /// program here asked for it: not one that comes from the peer opening
+    /// a service, with a PIN or with Simple Pairing.
+    fn smoke_pump_peer_open_does_not_bond() -> TestResult {
+        use crate::classic_security::LK_UNAUTH_COMBINATION_P256;
+        for (ssp, own) in [(false, false), (false, true), (true, false), (true, true)] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                classic_link_unread(&fake)?;
+                read_features(&fake, ssp);
+                if ssp {
+                    // Such a peer is refused at once unless it is paired.
+                    hold_link_key(LK_UNAUTH_COMBINATION_P256);
+                }
+                let listener = BtListener {
+                    psm: 0x1003,
+                    le: false,
+                    rfcomm: false,
+                    sec_level: BT_SECURITY_MEDIUM,
+                    backlog: 0,
+                };
+                let _ = register_listener(0, listener);
+                if own {
+                    let level = BT_SECURITY_MEDIUM;
+                    let _ = connect_secured(0, SEC_SOCKET_PEER, 0x1005, false, false, level);
+                } else {
+                    peer_opens(&fake, 1, 0x1003, 0x0052);
+                }
+                if fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED) {
+                    return Err("the link was not authenticated");
+                }
+                let (question, no) = if ssp {
+                    (
+                        EventCode::IoCapabilityRequest,
+                        op::HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY,
+                    )
+                } else {
+                    (
+                        EventCode::PinCodeRequest,
+                        op::HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY,
+                    )
+                };
+                fake.enqueue_event(Event {
+                    code: question as u8,
+                    params: SEC_PEER.to_vec(),
+                });
+                let _ = pump_once(0);
+                if (fake.sent_opcodes().last() == Some(&no)) == own {
+                    return Err("a pairing did not follow who asked for it");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_peer_open_does_not_bond);
+
+    /// A peer that has paired with Simple Pairing is authenticated also
+    /// when it says that it does not know that: both ways, and at the
+    /// default level.
+    fn smoke_pump_paired_peer_stays_authenticated() -> TestResult {
+        for own in [false, true] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                classic_link_unread(&fake)?;
+                hold_link_key(crate::classic_security::LK_UNAUTH_COMBINATION_P256);
+                read_features(&fake, false);
+                let _ = register_psm(0, 0x1001, false);
+                let waits = if own {
+                    connect(0, SEC_SOCKET_PEER, 0x1005, false, false) == BtConnectStatus::Pending
+                        && !asked_for(&fake, 0x1005)
+                } else {
+                    peer_opens(&fake, 1, 0x1001, 0x0051);
+                    open_answers(&fake, 1) == [OPEN_HELD]
+                };
+                if !waits || fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED) {
+                    return Err("a paired peer's word was taken for it");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_paired_peer_stays_authenticated);
+
+    /// A connect that asks for more while it is under way gets its channel
+    /// once the link has that.
+    fn smoke_pump_connect_asks_for_more() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            hold_link_key(crate::classic_security::LK_UNAUTH_COMBINATION_P256);
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            let open = |level| connect_secured(0, SEC_SOCKET_PEER, 0x1001, false, false, level);
+            if open(BT_SECURITY_LOW) != BtConnectStatus::Pending {
+                return Err("the connect did not start");
+            }
+            replenish(&fake, SEC_HANDLE);
+            let request = sent_bredr_signalling(&fake, SEC_HANDLE)
+                .into_iter()
+                .find(|c| c.code == l2cap::SignallingCode::ConnectionRequest as u8);
+            let Some(request) = request else {
+                return Err("the peer was not asked for the channel");
+            };
+            if open(BT_SECURITY_HIGH) != BtConnectStatus::Pending {
+                return Err("the connect did not go on");
+            }
+            let mut payload = Vec::new();
+            l2cap::build_connection_response(
+                request.identifier,
+                0x0051,
+                0x0040,
+                l2cap::CONN_RESULT_SUCCESS,
+                l2cap::CONN_STATUS_NO_INFORMATION,
+            )
+            .encode(&mut payload);
+            fake.enqueue_acl(acl_packet(
+                SEC_HANDLE,
+                &BFrame::new(CID_SIGNALLING, payload),
+            ));
+            let _ = pump_once(0);
+            replenish(&fake, SEC_HANDLE);
+            if !peer_configure_bredr(&fake, SEC_HANDLE, 0x0040, 0x0051, 672) {
+                return Err("the channel was not configured");
+            }
+            if connect_ready(0, SEC_SOCKET_PEER, 0x1001, false, false)
+                || open(BT_SECURITY_HIGH) != BtConnectStatus::Pending
+                || fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED)
+            {
+                return Err("the channel was there before its security");
+            }
+            hold_link_key(crate::classic_security::LK_AUTH_COMBINATION_P192);
+            fake.enqueue_event(authentication_complete(0));
+            let _ = pump_once(0);
+            if open(BT_SECURITY_HIGH)
+                != BtConnectStatus::Open((SEC_HANDLE, 0x0040, 0x0051, SEC_SOCKET_PEER))
+                || channel_security(0, SEC_HANDLE, 0x0040).map(|s| s.sec_level)
+                    != Some(BT_SECURITY_HIGH)
+            {
+                return Err("the channel did not open at its level");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_connect_asks_for_more);
+
+    /// A connect at the default level to a peer that was never paired has
+    /// the link authenticated and encrypted before it is sent, with a
+    /// pairing that is for the link alone.
+    fn smoke_pump_connect_secures_a_new_peer() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            let open = || connect(0, SEC_SOCKET_PEER, 0x1001, false, false);
+            if open() != BtConnectStatus::Pending
+                || asked_for(&fake, 0x1001)
+                || fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED)
+            {
+                return Err("the link was not authenticated first");
+            }
+            fake.enqueue_event(Event {
+                code: EventCode::IoCapabilityRequest as u8,
+                params: SEC_PEER.to_vec(),
+            });
+            let _ = pump_once(0);
+            // §7.1.29: address, NoInputNoOutput, no OOB data, no bonding.
+            let mut want = SEC_PEER.to_vec();
+            want.extend_from_slice(&[0x03, 0x00, 0x00]);
+            let sent = fake.sent_command_params();
+            if sent.last() != Some(&(op::HCI_IO_CAPABILITY_REQUEST_REPLY, want)) {
+                return Err("the pairing should ask for no bond");
+            }
+            fake.enqueue_event(authentication_complete(0));
+            let _ = pump_once(0);
+            if asked_for(&fake, 0x1001)
+                || fake.sent_opcodes().last() != Some(&op::HCI_SET_CONNECTION_ENCRYPTION)
+            {
+                return Err("the link was not encrypted next");
+            }
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            replenish(&fake, SEC_HANDLE);
+            if !asked_for(&fake, 0x1001) {
+                return Err("the open did not go on over the encrypted link");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_connect_secures_a_new_peer);
+
+    /// Open PSM 0x1001 from the peer on a link encrypted with a Just Works
+    /// key: our CID is 0x0040.
+    fn open_over_unauthenticated_key(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
+        open_over_key_of(fake, true)
+    }
+
+    /// [`open_over_unauthenticated_key`], or on one with a key from a short
+    /// PIN to a peer that does no Simple Pairing.
+    fn open_over_key_of(fake: &Arc<ScriptedTransport>, ssp: bool) -> Result<(), &'static str> {
+        classic_link_unread(fake)?;
+        read_features(fake, ssp);
+        hold_link_key(if ssp {
+            crate::classic_security::LK_UNAUTH_COMBINATION_P256
+        } else {
+            crate::classic_security::LK_COMBINATION
+        });
+        encrypt_classic(fake, SEC_HANDLE, 16);
+        let _ = register_psm(0, 0x1001, false);
+        peer_opens(fake, 1, 0x1001, 0x0051);
+        if !peer_configure_bredr(fake, SEC_HANDLE, 0x0040, 0x0051, 672) {
+            return Err("the channel did not open");
+        }
+        if send_channel(0, SEC_HANDLE, 0x0040, &[1]) != Ok(1) {
+            return Err("the channel cannot send");
+        }
+        Ok(())
+    }
+
+    /// A connected channel that asks for more than its link has gets the
+    /// link authenticated again, and sends nothing until it has what it
+    /// asked for; when that fails it goes on waiting.
+    fn smoke_pump_connected_channel_asks_for_more() -> TestResult {
+        for works in [true, false] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                open_over_unauthenticated_key(&fake)?;
+                let before = fake.sent_opcodes().len();
+                secure_channel(0, SEC_HANDLE, 0x0040, BT_SECURITY_MEDIUM, true);
+                if fake.sent_opcodes().len() != before || sends_wait(0, SEC_HANDLE, 0x0040, 0) {
+                    return Err("what the link has already should cost nothing");
+                }
+                secure_channel(0, SEC_HANDLE, 0x0040, BT_SECURITY_HIGH, true);
+                if fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED) {
+                    return Err("the link was not authenticated again");
+                }
+                let send = || send_channel(0, SEC_HANDLE, 0x0040, &[2]);
+                if !sends_wait(0, SEC_HANDLE, 0x0040, 0) || send() != Err(BtSendError::Busy) {
+                    return Err("a send went out before the link was secured");
+                }
+                // The Just Works key is no answer any more.
+                fake.enqueue_event(Event {
+                    code: EventCode::LinkKeyRequest as u8,
+                    params: SEC_PEER.to_vec(),
+                });
+                let _ = pump_once(0);
+                if fake.sent_opcodes().last() != Some(&op::HCI_LINK_KEY_REQUEST_NEGATIVE_REPLY) {
+                    return Err("the old key was offered again");
+                }
+                if works {
+                    hold_link_key(crate::classic_security::LK_AUTH_COMBINATION_P192);
+                }
+                fake.enqueue_event(authentication_complete(if works { 0 } else { 5 }));
+                let _ = pump_once(0);
+                if sends_wait(0, SEC_HANDLE, 0x0040, 0) == works || send().is_ok() != works {
+                    return Err("sends did not follow the authentication");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_connected_channel_asks_for_more);
+
+    /// What a socket asks of its link while a pump step has the core is
+    /// done when that comes back, before anything else is sent.
+    fn smoke_pump_raise_during_a_step() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            open_over_unauthenticated_key(&fake)?;
+            let waits = with_core(0, |_| {
+                secure_channel(0, SEC_HANDLE, 0x0040, BT_SECURITY_HIGH, true);
+                sends_wait(0, SEC_HANDLE, 0x0040, 0)
+            });
+            if waits != Some(true) {
+                return Err("the raise was lost");
+            }
+            // Asking again and again while a step has the core is one ask.
+            let left = with_core(0, |_| {
+                for level in [BT_SECURITY_MEDIUM, BT_SECURITY_HIGH, BT_SECURITY_HIGH] {
+                    secure_channel(0, SEC_HANDLE, 0x0040, level, false);
+                }
+                find_slot_mut_quiet(&mut PUMPS.lock(), 0).map(|slot| {
+                    let raises = slot.raises.iter();
+                    raises.map(|r| r.sec_level).collect::<Vec<u8>>()
+                })
+            });
+            if left != Some(Some(alloc::vec![BT_SECURITY_HIGH])) {
+                return Err("raises for one channel piled up");
+            }
+            if send_channel(0, SEC_HANDLE, 0x0040, &[2]) != Err(BtSendError::Busy)
+                || fake.sent_opcodes().last() != Some(&op::HCI_AUTHENTICATION_REQUESTED)
+            {
+                return Err("a send overtook the raise");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_raise_during_a_step);
+
+    /// Let the timeouts that run on every link of controller 0 run out.
+    fn expire_link_timeouts() {
+        let _ = with_core(0, |core| {
+            for conn in core.connections.iter_mut() {
+                conn.cipher.expire_timeouts();
+            }
+        });
+        let _ = pump_once(0);
+    }
+
+    /// When encryption stops on a link to a peer older than Bluetooth 2.1,
+    /// a channel that relies on it alone has a few seconds for it to come
+    /// back, with a key long enough, and one that relies on an
+    /// authenticated key none. An open the peer has not answered is refused.
+    fn smoke_pump_channels_without_encryption() -> TestResult {
+        // The channel's level after opening, the length of the key with
+        // which encryption comes back, and whether the channel is there at
+        // once and in the end.
+        for (level, back, at_once, in_the_end) in [
+            (BT_SECURITY_MEDIUM, None, true, false),
+            (BT_SECURITY_MEDIUM, Some(16), true, true),
+            (BT_SECURITY_MEDIUM, Some(1), true, false),
+            (BT_SECURITY_HIGH, None, false, false),
+        ] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                open_over_key_of(&fake, false)?;
+                secure_channel(0, SEC_HANDLE, 0x0040, level, false);
+                let medium = BT_SECURITY_MEDIUM;
+                let open = || connect_secured(0, SEC_SOCKET_PEER, 0x1005, false, false, medium);
+                let pending = open() == BtConnectStatus::Pending;
+                replenish(&fake, SEC_HANDLE);
+                if !pending || !asked_for(&fake, 0x1005) {
+                    return Err("the peer was not asked for a channel");
+                }
+                let there = || drain_channel_rx(0, SEC_HANDLE, 0x0040).is_some();
+                fake.enqueue_event(smp888_encryption_change_event(SEC_HANDLE, 0, 0));
+                let _ = pump_once(0);
+                if there() != at_once {
+                    return Err("a channel ended at the wrong moment");
+                }
+                if open() != BtConnectStatus::Refused(l2cap::CONN_RESULT_REFUSED_SECURITY_BLOCK) {
+                    return Err("an open went on without encryption");
+                }
+                if let Some(key_size) = back {
+                    encrypt_classic(&fake, SEC_HANDLE, key_size);
+                }
+                expire_link_timeouts();
+                if there() != in_the_end {
+                    return Err("a channel's time without encryption was not kept");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_channels_without_encryption);
+
+    /// A link whose two ends do Simple Pairing ends with its encryption,
+    /// also when the peer says that it does not any more.
+    fn smoke_pump_link_ends_with_its_encryption() -> TestResult {
+        for says_so in [true, false] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                classic_link_unread(&fake)?;
+                hold_link_key(crate::classic_security::LK_UNAUTH_COMBINATION_P256);
+                read_features(&fake, says_so);
+                encrypt_classic(&fake, SEC_HANDLE, 16);
+                fake.enqueue_event(smp888_encryption_change_event(SEC_HANDLE, 0, 0));
+                let _ = pump_once(0);
+                if !dropped_for_security(&fake, SEC_HANDLE) {
+                    return Err("a link went on without encryption");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_link_ends_with_its_encryption);
+
+    /// Whether the last command drops link `handle` for Authentication
+    /// Failure.
+    fn dropped_for_security(fake: &ScriptedTransport, handle: u16) -> bool {
+        let [lo, hi] = handle.to_le_bytes();
+        fake.sent_command_params().last() == Some(&(op::HCI_DISCONNECT, alloc::vec![lo, hi, 0x05]))
+    }
+
+    /// A pairing whose peer goes silent costs it the link, and so does an
+    /// encryption that fails.
+    fn smoke_pump_silent_pairing_ends_the_link() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            let handle = gatt_client_bring_up_connected(fake.clone())?;
+            expire_link_timeouts();
+            if fake.sent_opcodes().contains(&op::HCI_DISCONNECT) {
+                return Err("a link without a pairing has no timeout");
+            }
+            if smp_initiate_pairing(0, handle) != Some(Ok(())) {
+                return Err("the pairing did not start");
+            }
+            let runs = with_core(0, |core| core.next_link_timeout());
+            let _ = pump_once(0);
+            if !matches!(runs, Some(Some(_))) || fake.sent_opcodes().contains(&op::HCI_DISCONNECT) {
+                return Err("the pairing had no time");
+            }
+            expire_link_timeouts();
+            if !dropped_for_security(&fake, handle) {
+                return Err("a silent peer kept its link");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_silent_pairing_ends_the_link);
+
+    /// SMP PDUs sent on `handle`.
+    fn sent_smp(fake: &ScriptedTransport, handle: u16) -> Vec<Vec<u8>> {
+        fake.sent_acl_frames()
+            .into_iter()
+            .filter(|(h, f)| *h == handle && f.cid == CID_SMP)
+            .map(|(_, f)| f.payload)
+            .collect()
+    }
+
+    /// An open that needs an authenticated key over a link encrypted with
+    /// a Just Works one pairs again, and goes on over the new key. A peer
+    /// that can do no better than Just Works is refused with the open.
+    fn smoke_pump_le_link_pairs_again() -> TestResult {
+        for works in [true, false] {
+            let result = run_fixture(|| {
+                test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+                let fake = Arc::new(ScriptedTransport::new());
+                let handle = gatt_client_bring_up_connected(fake.clone())?;
+                let bond = Bond {
+                    peer_addr: [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5],
+                    ltk: [0x5C; 16],
+                    key_size: FULL_KEY_SIZE,
+                    ediv: 0,
+                    rand: [0; 8],
+                    authenticated: false,
+                    peer_irk: None,
+                    peer_identity_addr: None,
+                    peer_csrk: None,
+                };
+                let _ = store_bond(0, bond);
+                fake.enqueue_event(smp888_encryption_change_event(handle, 0, 1));
+                let _ = pump_once(0);
+                // LE public in the socket domain.
+                let peer = [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
+                let open = || connect_secured(0, peer, 0x0080, true, false, BT_SECURITY_HIGH);
+                let pending = open() == BtConnectStatus::Pending;
+                let _ = pump_once(0);
+                let request = sent_smp(&fake, handle).pop().unwrap_or_default();
+                if !pending
+                    || request.first() != Some(&smp::SMP_PAIRING_REQUEST)
+                    || request.get(3).is_none_or(|auth| auth & smp::AUTH_MITM == 0)
+                {
+                    return Err("the two did not pair again for an authenticated key");
+                }
+                if !works {
+                    // The peer has no input and no output.
+                    let response = smp::PairingFeatureExchange {
+                        io_capability: smp::IoCapability::NoInputNoOutput as u8,
+                        oob_data_flag: 0,
+                        auth_req: smp::AUTH_BONDING | smp::AUTH_SC,
+                        max_encryption_key_size: 16,
+                        initiator_key_distribution: 0,
+                        responder_key_distribution: 0,
+                    }
+                    .encode(smp::SMP_PAIRING_RESPONSE);
+                    let out = smp888_step_acls(
+                        &fake,
+                        &[smp888_acl(handle, response.code, &response.payload)],
+                        handle,
+                    );
+                    if out
+                        != [alloc::vec![
+                            smp::SMP_PAIRING_FAILED,
+                            smp::SMP_FAILED_AUTH_REQUIREMENTS
+                        ]]
+                        || open()
+                            != BtConnectStatus::Refused(l2cap::CONN_RESULT_REFUSED_SECURITY_BLOCK)
+                    {
+                        return Err("a Just Works key was taken for an authenticated one");
+                    }
+                    return Ok(());
+                }
+                // As after the last DHKey Check of an authenticated pairing:
+                // the controller changes to the new key.
+                let _ = with_core(0, |core| {
+                    if let Some(conn) = core.connection_mut(handle) {
+                        if let Some(SmpSession::Initiator(i)) = conn.smp.as_mut() {
+                            i.state = smp::PairingState::AuthComplete;
+                            i.method = smp::PairingMethod::NumericComparison;
+                        }
+                        conn.cipher.starting = true;
+                    }
+                });
+                let [lo, hi] = handle.to_le_bytes();
+                fake.enqueue_event(Event {
+                    code: EventCode::EncryptionKeyRefreshComplete as u8,
+                    params: alloc::vec![0, lo, hi],
+                });
+                let _ = pump_once(0);
+                let paired = with_core(0, |core| {
+                    core.connection(handle).is_some_and(|c| c.smp.is_none())
+                });
+                if paired != Some(true)
+                    || link_state(0, handle).map(|s| s.sec_level) != Some(BT_SECURITY_FIPS)
+                {
+                    return Err("the link did not take the new key's level");
+                }
+                let asked = fake
+                    .sent_acl_frames()
+                    .iter()
+                    .any(|(h, f)| *h == handle && f.cid == CID_LE_SIGNALLING);
+                if !asked {
+                    return Err("the open did not go on over the new key");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_le_link_pairs_again);
+
+    /// The peripheral of an LE link asks the central for the security an
+    /// open needs, and refuses the open when the central will not.
+    fn smoke_pump_peripheral_asks_for_security() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            smp888_bring_up_connect(&fake)?;
+            let mut peer = SMP888_PEER_ADDR;
+            peer[0] = 1; // LE public in the socket domain.
+            let open = || connect_secured(0, peer, 0x0080, true, false, BT_SECURITY_MEDIUM);
+            let pending = open() == BtConnectStatus::Pending;
+            let _ = pump_once(0);
+            if !pending
+                || sent_smp(&fake, SMP888_HANDLE)
+                    != [alloc::vec![
+                        smp::SMP_SECURITY_REQUEST,
+                        smp::AUTH_BONDING | smp::AUTH_SC
+                    ]]
+            {
+                return Err("the central was not asked for security");
+            }
+            let no = smp888_acl(
+                SMP888_HANDLE,
+                smp::SMP_PAIRING_FAILED,
+                &[smp::SMP_FAILED_PAIRING_NOT_SUPPORTED],
+            );
+            let _ = smp888_step_acls(&fake, &[no], SMP888_HANDLE);
+            if open() != BtConnectStatus::Refused(l2cap::CONN_RESULT_REFUSED_SECURITY_BLOCK) {
+                return Err("the open outlived the central's refusal");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_peripheral_asks_for_security);
 
     /// Have the peer open an LE channel to a new listener at `sec_level`.
     /// True when the answer is the §4.23 result `want`.
@@ -21728,6 +22552,9 @@ mod tests {
             let _ = pump_once(0);
             if open() != BtConnectStatus::Refused(l2cap::CONN_RESULT_REFUSED_SECURITY_BLOCK) {
                 return Err("the open outlived the refused encryption");
+            }
+            if !dropped_for_security(&fake, handle) {
+                return Err("a link that cannot be encrypted should be dropped");
             }
             if smp_initiate_pairing(0, handle) != Some(Ok(())) {
                 return Err("the refused pairing is still in the way");

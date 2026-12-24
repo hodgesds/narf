@@ -48,7 +48,7 @@ use crate::{
 };
 
 const EFIVARFS_MAGIC: u64 = 0xde5e_81e4;
-const MAX_VARIABLES: usize = 4096;
+pub(crate) const MAX_VARIABLES: usize = 4096;
 const EFI_VARIABLE_MASK: u32 = attr::NON_VOLATILE
     | attr::BOOTSERVICE_ACCESS
     | attr::RUNTIME_ACCESS
@@ -67,7 +67,7 @@ const LINUX_EFI_RANDOM_SEED_TABLE_GUID: Guid = Guid::new(
     0x42f2,
     [0x81, 0xe5, 0x8a, 0xad, 0xf1, 0x80, 0xf5, 0x7b],
 );
-const LINUX_EFI_CRASH_GUID: Guid = Guid::new(
+pub(crate) const LINUX_EFI_CRASH_GUID: Guid = Guid::new(
     0xcfc8_fc79,
     0xbe2e,
     0x4ddc,

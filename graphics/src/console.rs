@@ -732,10 +732,27 @@ pub fn is_painting() -> bool {
 
 /// Hook for `narf-console` / kernel-log fan-out. Bytes go through
 /// the same path as a serial write — no formatting on this side.
+///
+/// A dying CPU writes the panic report here and cannot wait for good: the
+/// console's holder may be a CPU it stopped, or the drawing it interrupted.
+/// It tries for a moment, then leaves the screen as it is.
 pub fn write_bytes(bytes: &[u8]) {
-    let mut g = GLOBAL_FB_CONSOLE.lock();
-    if let Some(c) = g.as_mut() {
-        c.follow_vt();
+    /// A few milliseconds: a CPU that still runs has drawn its line by then.
+    const DYING_TRIES: u32 = 1 << 16;
+    let dying = narf_console::may_not_wait();
+    let mut g = if dying {
+        (0..DYING_TRIES).find_map(|_| {
+            core::hint::spin_loop();
+            GLOBAL_FB_CONSOLE.try_lock()
+        })
+    } else {
+        Some(GLOBAL_FB_CONSOLE.lock())
+    };
+    if let Some(c) = g.as_deref_mut().and_then(Option::as_mut) {
+        // This may allocate the screen of a VT.
+        if !dying {
+            c.follow_vt();
+        }
         c.write_bytes(bytes);
     }
 }
