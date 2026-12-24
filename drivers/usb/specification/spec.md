@@ -1836,12 +1836,21 @@ the USB download itself remains a target-silicon gate.
   a pure, ordered control-transfer plan executed against the xHCI:
   SET_CONFIGURATION, per-stream SET_INTERFACE alt selection,
   sampling-frequency SET_CUR (v1 endpoint control; v2 clock entity,
-  RANGE-resolved), and FeatureUnit GET_MIN/MAX/RES + SET_CUR
-  volume/mute. For UAC2, when the resolved clock source is reached
+  RANGE-resolved), and FeatureUnit GET_MIN/MAX/RES (v2: one RANGE) +
+  SET_CUR volume/mute. The volume set is 0 dB, or what the range has
+  nearest to it. A device that refuses its rate, volume or mute binds
+  all the same; a refused rate is sent again by the first prepare, which
+  reports the error. For UAC2, when the resolved clock source is reached
   through a clock selector, bind first reads the selector's current
   pin (GET_CUR on the selector control, §5.2.5.2.1) and switches it
   to the resolved source's pin (SET_CUR, issued only when the pin
   differs; skipped for single-pin selectors and absent controls).
+  A UAC1 endpoint is programmed a rate only if a whole CS_ENDPOINT
+  descriptor (7 bytes) says that it has the control, or the device is
+  one of those that Linux knows to say it wrongly. A UAC2 Feature Unit
+  control is used only if both its bits say that it can be programmed. A
+  Feature Unit volume whose maximum is not above its minimum is no control: it is
+  neither programmed nor surfaced (`__build_feature_ctl`).
   MIXER_UNIT descriptors decode in both revisions (per-input-channel
   × output-channel programmable-gain matrix, MCN-addressed) and
   SELECTOR_UNIT descriptors decode alongside them; the topology walk
