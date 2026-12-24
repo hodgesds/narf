@@ -1755,7 +1755,11 @@ async fn pump_task_inner(
             // A missing IRQ must not turn empty report reads into a spin.
             narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
         }
-        recovery_pending = false;
+        if aside.is_none() {
+            // The read that recovery asked for comes now. A report put aside
+            // earlier is not it.
+            recovery_pending = false;
+        }
 
         // Sticky-finger expiry (issue #2803, Linux
         // `mt_expired_timeout`): a device that stops reporting a
