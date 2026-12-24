@@ -550,14 +550,16 @@ fn record_quiescent(cell: &CpuCell) -> Option<u64> {
     if cell.active_readers.load(Ordering::Acquire) != 0 {
         return None;
     }
-    let now = GLOBAL_EPOCH.load(Ordering::Acquire);
     let prev = cell.last_quiescent.load(Ordering::Relaxed);
-    // Either we're behind (`prev < now`, regular progress) or we started
-    // at the sentinel `u64::MAX` ("inactive CPU") and are now active —
-    // in which case we need to adopt the current epoch so
-    // `all_cpus_past` tracks this CPU correctly.
-    if prev == u64::MAX || now > prev {
-        cell.last_quiescent.store(now, Ordering::Release);
+    if prev == u64::MAX {
+        // This CPU was not active and is now. That takes the full handshake:
+        // from here on an interrupt finds it active and does none of its own.
+        rejoin_census();
+    } else {
+        let now = GLOBAL_EPOCH.load(Ordering::Acquire);
+        if now > prev {
+            cell.last_quiescent.store(now, Ordering::Release);
+        }
     }
     let now_ns = narf_time::monotonic_ns();
     cell.last_quiescent_ns.store(now_ns, Ordering::Release);
