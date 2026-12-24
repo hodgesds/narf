@@ -120,6 +120,7 @@ const CBW_FLAG_IN: u8 = 0x80;
 const SCSI_TEST_UNIT_READY: u8 = 0x00;
 const SCSI_REQUEST_SENSE: u8 = 0x03;
 const SCSI_INQUIRY: u8 = 0x12;
+const SCSI_MODE_SENSE_6: u8 = 0x1A;
 const SCSI_START_STOP_UNIT: u8 = 0x1B;
 const SCSI_READ_CAPACITY_10: u8 = 0x25;
 const SCSI_READ_10: u8 = 0x28;
@@ -725,6 +726,59 @@ fn host_status_of(err: &MscError) -> u8 {
         err if is_gone(err) => host_status::DID_NO_CONNECT,
         _ => host_status::DID_ERROR,
     }
+}
+
+/// `SD_TIMEOUT`, in milliseconds.
+const SD_TIMEOUT_MS: u32 = 30_000;
+/// How long a disk may take to empty its cache: twice as long as for any other
+/// command (`SD_FLUSH_TIMEOUT_MULTIPLIER`).
+const SD_FLUSH_TIMEOUT_MS: u32 = 2 * SD_TIMEOUT_MS;
+
+/// `sd_read_cache_type`: whether the answer to MODE SENSE(6) says that the disk
+/// has a write cache in use. One that does not say has none. A write protected
+/// disk is not to be flushed.
+fn write_cache_on(mode: &[u8]) -> bool {
+    let &[length, _, device, descriptors, ..] = mode else {
+        return false;
+    };
+    if device & 0x80 != 0 {
+        return false;
+    }
+    let mode = &mode[..mode.len().min(usize::from(length) + 1)];
+    let mut at = 4 + usize::from(descriptors);
+    while let Some(&[page, size, flags]) = mode.get(at..).and_then(|rest| rest.first_chunk::<3>()) {
+        match page & 0x3f {
+            // Caching.
+            0x08 => return flags & 0x04 != 0,
+            // Write parameters of a simplified disk (RBC), the other way round.
+            0x06 => return flags & 0x01 == 0,
+            _ => {}
+        }
+        at += if page & 0x40 != 0 {
+            let low = mode.get(at + 3).copied().unwrap_or(0);
+            4 + usize::from(u16::from_be_bytes([flags, low]))
+        } else {
+            2 + usize::from(size)
+        };
+    }
+    false
+}
+
+/// `sd_sync_cache`: whether `r`, the end of a SYNCHRONIZE CACHE, lets a suspend
+/// go on. What the disk cannot do, and a disk that is gone, do not prevent it.
+fn cache_is_out(r: &ScsiResult) -> bool {
+    r.is_good()
+        || matches!(
+            r.host,
+            host_status::DID_BAD_TARGET | host_status::DID_NO_CONNECT
+        )
+        || r.sense_header().is_some_and(|sense| {
+            // Not a command for it; no medium; an unknown command; access not
+            // authorized; a format in progress.
+            sense.key == 5
+                || matches!(sense.asc, 0x3a | 0x20)
+                || matches!((sense.asc, sense.ascq), (0x74, 0x71) | (0x04, 0x04))
+        })
 }
 
 /// How a bulk-only exchange went.
@@ -1555,6 +1609,33 @@ impl MscDevice {
     /// (a failed flush must never read as success — #829).
     pub async fn synchronize_cache<T: BotTransport>(&self, t: &T) -> Result<(), MscError> {
         self.cmd_no_data(t, &encode_synchronize_cache10()).await
+    }
+
+    /// `sd_suspend`: a disk that has a write cache writes it to the medium.
+    /// False if the data may still be in the cache.
+    pub(crate) async fn flush_for_sleep<T: BotTransport>(&self, t: &T, ways: &DeviceWays) -> bool {
+        // All pages, in the 192 bytes that every other host asks for: some
+        // devices do not survive a request for the caching page alone.
+        let mut mode = [0u8; 192];
+        let ask = [SCSI_MODE_SENSE_6, 0, 0x3f, 0, mode.len() as u8, 0];
+        let r = self
+            .scsi_command(t, &ask, ScsiData::In(&mut mode), SD_TIMEOUT_MS, ways)
+            .await;
+        let got = mode.len().saturating_sub(r.resid as usize);
+        if !r.is_good() || !write_cache_on(&mode[..got]) {
+            return true;
+        }
+        let sync = encode_synchronize_cache10();
+        // It may fail three times.
+        for _ in 0..4 {
+            let r = self
+                .scsi_command(t, &sync, ScsiData::None, SD_FLUSH_TIMEOUT_MS, ways)
+                .await;
+            if cache_is_out(&r) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `INQUIRY` (SPC-4 §6.5). Returns the standard 36-byte INQUIRY
@@ -3281,18 +3362,30 @@ fn io_claim<'a>(xhci: &'a Xhci, dev: &MscDevice) -> Option<IoClaim<'a>> {
     })
 }
 
-/// `sd_suspend` for every disk of a controller: what its cache holds reaches
-/// the medium. A disk without a cache may refuse the command, and nothing
-/// here tells the two apart, so an error does not prevent the suspend.
-pub(crate) fn flush_for_sleep(controller: u8) {
+/// [`MscDevice::flush_for_sleep`] for every disk of `xhci`, which the caller
+/// holds. False ends the suspend, as the error of `sd_suspend` does. Other tasks
+/// run while a disk writes.
+pub(crate) async fn flush_for_sleep(xhci: &Xhci) -> bool {
     let count = MSC_DEVICES.lock().len();
     for idx in 0..count {
-        if with_device(idx, |dev| dev.controller == controller) == Some(true) {
-            if let Some(disk) = UsbMscBlockDevice::from_index(idx) {
-                let _ = narf_block::BlockDeviceSync::flush(&disk);
-            }
+        if with_device(idx, |dev| dev.controller == xhci.id()) != Some(true) {
+            continue;
+        }
+        let Some(disk) = UsbMscBlockDevice::from_index(idx) else {
+            continue;
+        };
+        // One that is gone has nothing to write.
+        let Ok((_, dev)) = disk.transport_snapshot() else {
+            continue;
+        };
+        let Some(_claim) = io_claim(xhci, &dev) else {
+            return false;
+        };
+        if !dev.flush_for_sleep(xhci, &disk.ways).await {
+            return false;
         }
     }
+    true
 }
 
 /// Keep each BOT command within the xHCI endpoint's single-page DMA buffer.

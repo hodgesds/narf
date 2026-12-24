@@ -238,8 +238,13 @@ also consult upstream Linux GPL sources.
     the resume without a timer. The block layer keeps new disk requests back
     (`UsbMscBlockDevice::held_back`). A disk command from the task that runs
     the suspend, or the power-down of a hibernation, fails at once instead
-    (`device_pm::in_transition`).
-  - Every disk writes its cache to the medium first (`sd_suspend`).
+    (`device_pm::in_transition`), and one from another caller that cannot
+    leave its CPU does after 2 s.
+  - A disk whose mode pages say that it has a write cache in use writes it to
+    the medium first (`sd_suspend`, `sd_read_cache_type`). It has 60 s for it,
+    while other tasks run, and may fail three times (`sd_sync_cache`). After
+    that the suspend is refused, so that no data is left in the cache of a disk
+    that may lose its power.
   - A device wakes the system if its `power/wakeup` says so
     (`narf_bus::wakeup::WakeupDevice::Usb`). The file exists for a device
     whose configuration offers remote wakeup, and is `enabled` at first for a

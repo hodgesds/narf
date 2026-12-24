@@ -14179,6 +14179,10 @@ struct FakeLun {
     ua_pending: bool,
     /// Knows READ CAPACITY(16).
     capacity16: bool,
+    /// Its mode pages, if it answers MODE SENSE, and what it says to
+    /// SYNCHRONIZE CACHE.
+    mode: Option<Vec<u8>>,
+    sync_sense: Option<[u8; 18]>,
     sense: [u8; 18],
     written: BTreeMap<u64, Vec<u8>>,
 }
@@ -14191,6 +14195,8 @@ impl FakeLun {
             present: true,
             ua_pending: false,
             capacity16: true,
+            mode: None,
+            sync_sense: None,
             sense: fake_sense(0, 0, 0),
             written: BTreeMap::new(),
         }
@@ -14247,6 +14253,8 @@ struct FakeState {
     host_resets: usize,
     clear_features: usize,
     max_data_stage: u32,
+    /// The longest that a flush was given, in cycles.
+    flush_patience: u64,
 }
 
 struct FakeBot {
@@ -14260,6 +14268,8 @@ struct FakeStats {
     host_resets: usize,
     clear_features: usize,
     max_data_stage: u32,
+    /// The longest that a flush was given, in cycles.
+    flush_patience: u64,
 }
 
 impl FakeStats {
@@ -14300,6 +14310,7 @@ impl FakeBot {
                 host_resets: 0,
                 clear_features: 0,
                 max_data_stage: 0,
+                flush_patience: 0,
             }),
         }
     }
@@ -14311,6 +14322,7 @@ impl FakeBot {
             host_resets: st.host_resets,
             clear_features: st.clear_features,
             max_data_stage: st.max_data_stage,
+            flush_patience: st.flush_patience,
         }
     }
     fn set_stall_data_in_once(&self) {
@@ -14371,6 +14383,13 @@ impl FakeBot {
             data_stall = data_len > 0;
         } else {
             match opcode {
+                0x1A if st.luns[lun].mode.is_some() => {
+                    staged = st.luns[lun].mode.clone();
+                }
+                0x35 if st.luns[lun].sync_sense.is_some() => {
+                    st.luns[lun].sense = st.luns[lun].sync_sense.unwrap_or_default();
+                    status = 1;
+                }
                 0x00 | 0x1B | 0x35 => {}
                 0x25 => {
                     let l = &st.luns[lun];
@@ -14548,6 +14567,22 @@ impl BotTransport for FakeBot {
             }
             None => Err(MscError::Xhci(XhciError::CmdTimeout)),
         }
+    }
+
+    async fn bulk_in_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        out: &mut [u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, MscError> {
+        {
+            let mut st = self.state.lock();
+            if st.cbws.last().is_some_and(|cbw| cbw[15] == 0x35) {
+                st.flush_patience = st.flush_patience.max(deadline.remaining_cycles());
+            }
+        }
+        self.bulk_in(slot_id, dci, out).await
     }
 
     async fn bulk_out(&self, _slot_id: u8, _dci: u8, data: &[u8]) -> Result<usize, MscError> {
@@ -15289,6 +15324,69 @@ fn smoke_msc_fixture_scsi_command() -> TestResult {
     }
 }
 kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_scsi_command);
+
+/// What a suspend asks of a disk with these mode pages, which says `sense` to
+/// a flush: whether the suspend goes on, the flushes, and whether the disk had
+/// the time that `sd_sync_cache` gives it.
+async fn msc_flush_for_sleep(
+    mode: Option<&[u8]>,
+    sense: Option<[u8; 18]>,
+) -> Result<(bool, usize, bool), &'static str> {
+    let mut lun = FakeLun::new(2048, 512);
+    lun.mode = mode.map(<[u8]>::to_vec);
+    lun.sync_sense = sense;
+    let fake = FakeBot::new(alloc::vec![lun]);
+    let mut devs = fake_attach(&fake).await.map_err(|_| "attach failed")?;
+    let ways = crate::msc::DeviceWays::default();
+    let done = devs.remove(0).flush_for_sleep(&fake, &ways).await;
+    let stats = fake.stats();
+    let patient = stats.flush_patience > narf_time::ns_to_cycles(50_000_000_000);
+    Ok((done, stats.cbw_opcode_count(0x35), patient))
+}
+
+/// `sd_suspend`: only a disk that has a write cache in use is flushed, with a
+/// minute for it, and one that cannot do it ends the suspend. A disk that does
+/// not know the command, or has no medium, does not.
+fn smoke_msc_flush_for_sleep() -> TestResult {
+    // A page of another kind, one with a subpage, then caching with its PS bit.
+    let mut cached = [0u8; 17];
+    cached[0] = 16;
+    cached[4..8].copy_from_slice(&[0x01, 2, 0, 0]);
+    cached[8..14].copy_from_slice(&[0x4a, 1, 0, 2, 0, 0]);
+    cached[14..17].copy_from_slice(&[0x88, 0x12, 0x04]);
+    let mut through = cached;
+    through[16] = 0;
+    let mut protected = cached;
+    protected[2] = 0x80;
+    let cases = [
+        (None, None, (true, 0, false), "no mode pages"),
+        (Some(&through), None, (true, 0, false), "write through"),
+        (Some(&protected), None, (true, 0, false), "write protected"),
+        (Some(&cached), None, (true, 1, true), "write back"),
+        (
+            Some(&cached),
+            Some(fake_sense(5, 0x20, 0)),
+            (true, 1, true),
+            "a disk that cannot flush",
+        ),
+        (
+            Some(&cached),
+            Some(fake_sense(3, 0x0c, 0)),
+            (false, 4, true),
+            "a disk that fails to write",
+        ),
+    ];
+    for (mode, sense, want, what) in cases {
+        let mode = mode.map(|page| &page[..]);
+        match narf_scheduler::block_on(msc_flush_for_sleep(mode, sense)) {
+            Ok(got) if got == want => {}
+            Ok(_) => return TestResult::Fail(what),
+            Err(m) => return TestResult::Fail(m),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/msc", smoke_msc_flush_for_sleep);
 
 /// Two controllers number their slots independently: the same slot id
 /// on xhci0 and xhci1 names two different devices. Hub bookkeeping and

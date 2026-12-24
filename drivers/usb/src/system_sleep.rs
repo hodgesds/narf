@@ -154,12 +154,20 @@ async fn disarm(xhci: &Xhci, armed: &Armed) {
 async fn suspend(xhci: &Xhci) -> Result<Armed, DevicePmError> {
     xhci.hold_for_sleep().await?;
     let armed = if xhci.needs_recovery() {
-        Armed::default()
+        Some(Armed::default())
     } else {
         let _user = xhci.sleep_user();
         resume_idle_devices(xhci).await;
-        msc::flush_for_sleep(xhci.id());
-        arm(xhci).await
+        if msc::flush_for_sleep(xhci).await {
+            Some(arm(xhci).await)
+        } else {
+            None
+        }
+    };
+    let Some(armed) = armed else {
+        // The bus is still up, and nothing is armed.
+        resume(xhci, &Armed::default()).await;
+        return Err(DevicePmError::DriverError);
     };
     if let Err(error) = xhci.suspend_bus().await {
         resume(xhci, &armed).await;
