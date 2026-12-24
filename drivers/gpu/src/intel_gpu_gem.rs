@@ -1357,6 +1357,11 @@ impl GemObject {
         if !snapshot.is_current() || snapshot.has_fences(dma_resv_usage_rw(true)) {
             return Err(FsError::WouldBlock);
         }
+        self.store(offset, bytes)
+    }
+
+    /// Store `bytes`, which lie inside the object, where the object lies now.
+    fn store(&self, offset: u64, bytes: &[u8]) -> Result<(), FsError> {
         let _guard = self.cpu.lock();
         let pool = self.vram_pool();
         let _bar = match &pool {
@@ -1379,27 +1384,32 @@ impl GemObject {
             .wc
             .as_ref()
             .map_or(backing.frames.as_slice(), |wc| wc.frames());
-        for (i, byte) in bytes.iter().enumerate() {
-            let at = offset + i as u64;
-            if let Some(base) = vram_virt {
-                // SAFETY: range checked; the allocation's WC alias is live.
-                unsafe { core::ptr::write_volatile((base + at) as *mut u8, *byte) };
-                continue;
-            }
-            if self.is_userptr() {
-                let pin = &self.pins[(at / PAGE) as usize];
-                let base = pin.phys().kernel_mut_ptr::<u8>();
-                // SAFETY: userptr pages remain pinned and mapped into kernel direct map; volatile write tolerates concurrent mappings.
-                unsafe { core::ptr::write_volatile(base.add((at % PAGE) as usize), *byte) };
-                continue;
-            }
-            let base = frames
-                .get((at / PAGE) as usize)
-                .ok_or(FsError::BadAddress)?
-                .start_address()
-                .kernel_mut_ptr::<u8>();
-            // SAFETY: same owned, range-checked pages as read().
-            unsafe { core::ptr::write_volatile(base.add((at % PAGE) as usize), *byte) };
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = offset + done as u64;
+            let left = bytes.len() - done;
+            // Where `at` lies, and how many bytes from there lie together.
+            let (to, run) = if let Some(base) = vram_virt {
+                ((base + at) as *mut u8, left)
+            } else {
+                let page = (at / PAGE) as usize;
+                let phys = if self.is_userptr() {
+                    self.pins[page].phys()
+                } else {
+                    frames.get(page).ok_or(FsError::BadAddress)?.start_address()
+                };
+                let within = (at % PAGE) as usize;
+                // SAFETY: `within` is less than the page's size.
+                let to = unsafe { phys.kernel_mut_ptr::<u8>().add(within) };
+                (to, left.min(PAGE as usize - within))
+            };
+            // SAFETY: the range was checked. The allocation's WC alias is live,
+            // userptr pages remain pinned, and the frames are the object's
+            // own; all are mapped by the kernel. `run` ends in the same page,
+            // or allocation. The raw copy forms no reference to memory that
+            // others may have mapped.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), to, run) };
+            done += run;
         }
         if self.is_wc() || backing.vram.is_some() {
             // Write-combining stores are weakly ordered: drain them before a
