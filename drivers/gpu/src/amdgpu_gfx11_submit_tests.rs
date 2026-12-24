@@ -212,7 +212,6 @@ fn gfx_submission(ctx_id: u32, va: u64) -> crate::amdgpu_cs::Submission {
         bo_handles: None,
         dependencies: Vec::new(),
         user_fence: None,
-        user_fence_addr: None,
     }
 }
 
@@ -2640,14 +2639,16 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     const VA: u64 = 0xffff_8001_0007_0000;
     let backend = Arc::new(FixtureBackend::new());
     let driver = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
-    let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
+    let (_gem, vm, handle) = client_space(CARD, VA, 0x2000);
     driver.install_preamble(2).unwrap();
     let a = Arc::new(Health::default());
     let b = Arc::new(Health::default());
     let gate = Arc::new(Gate(AtomicBool::new(false)));
     let first = gfx_submission(7, VA);
+    // A client's user fence is stored when its job retires: the frame's
+    // only writes from the ring are the driver's own fences.
     let mut second = gfx_submission(8, VA);
-    second.user_fence_addr = Some(0xdddd_0000);
+    second.user_fence = Some((handle, 16));
     let engine: Arc<dyn crate::amdgpu_cs::Submitter> = driver.clone();
     let receipt_a = vm
         .entity_receipt(a.timeline(0, false), &a, &engine)
@@ -2682,11 +2683,10 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     assert!(!driver.scheduled(blocked) && driver.scheduled(independent));
     assert!(!driver.retired(independent));
     let words = backend.last_emitted(Ring::Gfx);
-    assert!(words
+    // DATA_SEL 2, a 64-bit value: the user fence's packet and no other's.
+    assert!(!words
         .windows(8)
-        .any(|p| p[0] == pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6)
-            && p[3] == 0xdddd_0000
-            && p[5] == independent as u32));
+        .any(|p| p[0] == pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6) && p[2] == 0x4000_0000));
     backend.complete(Ring::Gfx, 1);
     assert!(driver.retired(independent) && !driver.retired(blocked));
     let receipts = vm.last_jobs();

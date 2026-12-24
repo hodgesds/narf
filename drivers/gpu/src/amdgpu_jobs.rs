@@ -94,8 +94,9 @@ pub(crate) struct Jobs<const RING_IDS: usize> {
     pub terminal: Option<FsError>,
     pending: TicketMap<Pending>,
     failed: History<FsError>,
-    /// A job which failed before emission cannot authorize a deferred free
-    /// even after later tickets retire. Keep its error for this epoch.
+    /// A job which failed before emission never retires, whatever later
+    /// tickets do: it is [`gone`](Jobs::gone) once nothing before it on its
+    /// ring is left. Keep its error for this epoch.
     never_emitted: TicketMap<FsError>,
     timed_out: hashbrown::HashSet<u64, FxBuildHasher>,
     signalled_at: History<u64>,
@@ -602,6 +603,32 @@ mod tests {
         rdna2_failed_ticket_survives_history_pressure_and_wrap
     );
 
+    /// A job that never ran is gone once nothing before it on its ring is
+    /// left; so is every job of an earlier epoch, and none of a later one.
+    fn rdna2_a_job_that_never_ran_is_gone_after_those_before_it() -> TestResult {
+        let mut jobs = Jobs::new(9);
+        let health = Arc::default();
+        let before = jobs.reserve(0, &health).unwrap();
+        let failed = jobs.reserve(0, &health).unwrap();
+        let after = jobs.reserve(0, &health).unwrap();
+        let other_ring = jobs.reserve(1, &health).unwrap();
+        jobs.published(before, ticket(9, 0, 1), 0);
+        let sweep = jobs.sweep_needed(0).unwrap();
+        jobs.swept(sweep);
+        jobs.fail_queued(failed, FsError::TimedOut);
+        assert!(jobs.sweep_needed(0).is_some());
+        assert!(!jobs.gone(before) && !jobs.gone(failed) && !jobs.gone(after));
+        jobs.observe_ring(0, 1);
+        assert!(jobs.gone(before) && jobs.gone(failed) && !jobs.gone(after));
+        assert!(!jobs.gone(other_ring) && !jobs.retired(failed));
+        assert!(jobs.gone(ticket(8, 0, 7)) && !jobs.gone(ticket(10, 0, 1)));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/fence-errors",
+        rdna2_a_job_that_never_ran_is_gone_after_those_before_it
+    );
+
     fn rdna2_deferred_sweep_observes_new_holds_and_late_publication() -> TestResult {
         let mut jobs = Jobs::new(17);
         let first = jobs.sweep_needed(0).unwrap();
@@ -740,6 +767,22 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
             .is_some_and(|done| signaled(done, ticket as u32))
     }
 
+    /// `Submitter::gone`.
+    pub fn gone(&self, ticket: u64) -> bool {
+        const EPOCHS: u32 = 0x07ff_ffff; // linux: n/a (epoch bits of `ring_index`)
+        let age = (ring_index(self.epoch, 0) >> 4).wrapping_sub((ticket >> 36) as u32) & EPOCHS;
+        if age != 0 {
+            // A later epoch's ticket is not this ledger's to judge.
+            return age <= EPOCHS / 2;
+        }
+        if self.never_emitted.contains_key(&ticket) {
+            return !self.pending.keys().any(|&other| {
+                ring_id(other) == ring_id(ticket) && signaled(ticket as u32, other as u32)
+            });
+        }
+        self.retired(ticket)
+    }
+
     /// A client-visible ticket can fail before emission. Physical retirement
     /// alone does not supersede a persistent fault.
     pub(crate) fn ticket_result(&self, ticket: u64) -> Option<Result<bool, FsError>> {
@@ -839,8 +882,9 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
         }
     }
 
-    /// A deferred hold becomes releasable when a ticket retires or a new
-    /// hold is registered for an already-retired ticket.
+    /// A deferred hold becomes releasable when a ticket retires or fails
+    /// before emission, or when a new hold is registered for a ticket that
+    /// already did.
     pub fn sweep_needed(&self, registrations: u64) -> Option<(u64, u64)> {
         let snapshot = (self.retirements, registrations);
         (self.last_sweep != Some(snapshot)).then_some(snapshot)
@@ -864,6 +908,8 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
         self.never_emitted.insert(ticket, error);
         self.rings[ring_id(ticket)].live -= 1;
         self.pending.remove(&ticket);
+        // What waited for this job may be free to go.
+        self.retirements = self.retirements.wrapping_add(1);
     }
 
     /// The software queue rejected the job before its ticket escaped.
@@ -1028,7 +1074,7 @@ pub(crate) fn record_progress<const N: usize>(
         )
     };
     if let Some(snapshot) = sweep {
-        crate::amdgpu_cs::retire(card, &|t| ledger.lock().retired(t));
+        crate::amdgpu_cs::retire(card, &|t| ledger.lock().gone(t));
         // Mark only the work actually checked, after releasing its holds.
         // Concurrent publications and registrations require another sweep.
         ledger.lock().swept(snapshot);

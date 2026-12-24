@@ -54,6 +54,7 @@ pub mod batched;
 pub mod epoch;
 pub mod gp_mode;
 pub mod hazard;
+pub mod params;
 pub mod policy;
 pub mod qsbr;
 pub mod sleepable;
@@ -427,8 +428,10 @@ pub fn defer_drop<T: Send + 'static>(owned: Owned<T>, _g: &ReadGuard) {
 /// quiescent point beyond the current epoch. Use when a raw `*mut T`
 /// derived from this box may still be held by another CPU that hasn't
 /// yet reached a quiescent state — freeing synchronously would let that
-/// CPU dereference freed memory. Allocation-free and IRQ-safe (the
-/// enqueue writes into a fixed per-CPU bucket under an IRQ mask).
+/// CPU dereference freed memory. Safe in an interrupt handler. Not in an NMI,
+/// because it allocates: there, retire an object that has its header already
+/// ([`defer_drop`], [`Atomic::store`], [`Atomic::clear`]), which waits for no
+/// lock.
 ///
 /// Reclamation progress: retired entries become reclaimable only once a
 /// LATER global epoch exists and every CPU has reported quiescence under
@@ -498,11 +501,18 @@ pub fn run_offloaded_reclaim() -> usize {
     qsbr::run_offloaded_reclaim()
 }
 
-/// Run ready callbacks assigned to `worker` (less than the installed worker
-/// count). Queue ownership follows the worker even when it migrates CPUs.
+/// Run the ready callbacks assigned to `worker` (less than the installed worker
+/// count) for a few milliseconds, and wake the worker again if some are left.
+/// Queue ownership follows the worker even when it migrates CPUs.
 #[inline]
 pub fn run_offloaded_reclaim_for(worker: usize) -> usize {
     qsbr::run_offloaded_reclaim_for(worker)
+}
+
+/// Take over what waits for a grace period on CPU `from`, which went offline —
+/// Linux's `rcutree_migrate_callbacks`.
+pub fn migrate_callbacks(from: usize) {
+    qsbr::migrate_callbacks(from);
 }
 
 /// Lock-free watchdog snapshot of active CPUs that have not crossed a QSBR
@@ -515,10 +525,18 @@ pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> narf_lib::cpumask::Cp
 /// Executor maintenance hook: open the next grace period when this CPU
 /// holds deferred objects that the current epoch can never release. See
 /// [`qsbr::advance_epoch_if_pending`]. Called once per executor round;
-/// near-free when the local defer bucket is empty.
+/// one load when the local defer bucket is empty.
 #[inline]
 pub fn advance_epoch_if_pending() {
     qsbr::advance_epoch_if_pending();
+}
+
+/// Whether this CPU has to keep its tick when it goes idle, because objects it
+/// retired wait for a grace period (Linux's `rcu_needs_cpu`). One load. Ask
+/// after [`report_idle`], with interrupts masked until the halt.
+#[inline]
+pub fn needs_cpu() -> bool {
+    qsbr::needs_cpu()
 }
 
 /// Declare that the current CPU is going idle (about to halt and
@@ -539,6 +557,14 @@ pub fn report_idle() {
 #[inline]
 pub fn exit_idle() -> bool {
     qsbr::exit_idle()
+}
+
+/// Leave the census as [`report_idle`] does, but touch nothing this CPU
+/// retired. Takes no lock, for a CPU that another one may stop at any
+/// instruction (see [`qsbr::reenter_idle`]).
+#[inline]
+pub fn reenter_idle() {
+    qsbr::reenter_idle();
 }
 
 /// Interrupt and NMI entry on behalf of RCU — Linux's `rcu_irq_enter` /
@@ -584,7 +610,8 @@ impl Drop for IrqEntry {
 /// what that means for a caller that cannot block indefinitely or that
 /// runs with interrupts masked. `sync_until` takes a deadline and
 /// reports whether the grace period actually elapsed; `sync_async`
-/// yields to the executor instead of spinning.
+/// yields to the executor instead of spinning. To wait for the destructors of
+/// what every CPU retired, use [`barrier`].
 pub fn sync() {
     qsbr::sync_blocking();
 }
@@ -614,7 +641,9 @@ pub fn sync_expedited_until(deadline_ns: u64) -> bool {
     qsbr::sync_expedited_until(deadline_ns)
 }
 
-pub use qsbr::{expedited_gp_count, set_expedite_kick, take_expedite_request, ExpediteKick};
+pub use qsbr::{
+    barrier, expedited_gp_count, set_expedite_kick, take_expedite_request, ExpediteKick,
+};
 
 /// Grace periods that waited past [`qsbr::STALL_WARN_NS`] on `cpu` —
 /// spec §3.3's `stuck_quiescent_cpu`.
