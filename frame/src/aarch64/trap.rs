@@ -7,12 +7,12 @@
 //! The EL1 vector table (`vec.S`) saves 31 GPRs on the current stack,
 //! then calls one of these with `x0 = &TrapFrame`. IRQ path dispatches
 //! to registered handlers + EOIs the GIC; everything else prints the
-//! trap state and exits.
+//! trap state and ends in the panic sequence.
 
 use core::fmt::Write;
 
 use narf_arch::aarch64::sysreg;
-use narf_console::Writer;
+use narf_console::{TrapWriter, Writer};
 
 /// The architecture-owned layout saved by `vec.S`'s `SAVE_ALL_GPRS` macro.
 pub use narf_arch::aarch64::trap_frame::TrapFrame;
@@ -254,15 +254,26 @@ pub extern "C" fn rust_aarch64_sync(frame: &TrapFrame) -> ! {
             sysreg::read_elr_el1(),
         )
     };
-    let _ = writeln!(Writer, "\n*** AARCH64 SYNCHRONOUS EXCEPTION ***");
-    let _ = writeln!(Writer, "  ESR_EL1: {:#018x}", esr);
-    let _ = writeln!(Writer, "  FAR_EL1: {:#018x}", far);
-    let _ = writeln!(Writer, "  ELR_EL1: {:#018x}", elr);
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 SYNCHRONOUS EXCEPTION ***");
+    let _ = writeln!(TrapWriter, "  ESR_EL1: {:#018x}", esr);
+    let _ = writeln!(TrapWriter, "  FAR_EL1: {:#018x}", far);
+    let _ = writeln!(TrapWriter, "  ELR_EL1: {:#018x}", elr);
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit is our fail path.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `die("Oops", ..)`.
+    let interrupt = if narf_lib::context::in_irq() {
+        " in interrupt"
+    } else {
+        ""
+    };
+    narf_console::fatal_exception(
+        format_args!("Oops: Fatal exception{interrupt}"),
+        FATAL_EXIT_CODE,
+    )
 }
+
+/// What a hypervisor's exit device is told after a fatal exception.
+const FATAL_EXIT_CODE: u32 = 42;
 
 /// Synchronous-exception dispatcher entered via `__narf_vec_sync_spx`
 /// or `__narf_vec_sync_el0`.
@@ -278,12 +289,12 @@ pub extern "C" fn rust_aarch64_sync(frame: &TrapFrame) -> ! {
 ///   the x86_64 #PF handler. Returns normally on successful split;
 ///   falls through to fatal otherwise.
 /// - Anything else: fatal — delegates to `rust_aarch64_sync` which
-///   prints diagnostics and calls `exit_kernel`.
+///   prints diagnostics and panics.
 const EC_SVC_AARCH64: u64 = 0b01_0101;
 const EC_DATA_ABORT_LOWER_EL: u64 = 0b10_0100;
 /// Data Abort taken from the *current* EL — i.e. a kernel fault. Until the
 /// BPF extable landed, this EC had no handler at all: it fell straight
-/// through to `rust_aarch64_sync` and `exit_kernel(42)`. There is no
+/// through to `rust_aarch64_sync` and the end of the kernel. There is no
 /// `arch/src/aarch64/probe.rs` either, so this is aarch64's first kernel
 /// fault-recovery surface, not a re-wiring of an existing one.
 const EC_DATA_ABORT_CURRENT_EL: u64 = 0b10_0101;
@@ -650,6 +661,18 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // a JIT bug, and resuming anyway would turn it into a corrupt register.
     }
 
+    // The exit call at the end of a panic or of the kernel tests, with no
+    // hypervisor to take it: step over it (`signal_exit` then returns).
+    if ec == EC_UNKNOWN && !from_el0 {
+        // SAFETY: the CPU has just fetched and refused this very instruction,
+        // so its address is mapped, aligned and readable at EL1.
+        let insn = unsafe { (frame.elr as *const u32).read_volatile() };
+        if insn == narf_arch::aarch64::SEMIHOSTING_HLT {
+            frame.elr += 4;
+            return;
+        }
+    }
+
     // Non-recoverable synchronous exception — fatal.
     rust_aarch64_sync(frame);
 }
@@ -829,22 +852,25 @@ fn zero_trap_frame_gpr(frame: &mut TrapFrame, reg: u8) {
 pub extern "C" fn rust_aarch64_sync_sp0(frame: &TrapFrame) -> ! {
     // SAFETY: ESR_EL1 always legal.
     let esr = unsafe { sysreg::read_esr_el1() };
-    let _ = writeln!(Writer, "\n*** AARCH64 SYNC (SP0) ***  ESR={:#x}", esr);
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 SYNC (SP0) ***  ESR={:#x}", esr);
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `__panic_unhandled`.
+    narf_console::fatal_exception(format_args!("Unhandled exception"), FATAL_EXIT_CODE)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_serror(frame: &TrapFrame) -> ! {
     // SAFETY: ESR_EL1 always legal.
     let esr = unsafe { sysreg::read_esr_el1() };
-    let _ = writeln!(Writer, "\n*** AARCH64 SError ***  ESR={:#x}", esr);
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 SError ***  ESR={:#x}", esr);
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `arm64_serror_panic`.
+    narf_console::fatal_exception(
+        format_args!("Asynchronous SError Interrupt"),
+        FATAL_EXIT_CODE,
+    )
 }
 
 // `vec.S`'s KSTACK_CHECK hard-codes the slot and the tested bit.
@@ -1092,11 +1118,11 @@ pub extern "C" fn rust_aarch64_bad_stack(frame: &mut TrapFrame, old_sp: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_unimpl(frame: &TrapFrame) -> ! {
-    let _ = writeln!(Writer, "\n*** AARCH64 vector: unimplemented slot ***");
+    narf_console::begin_fatal_report();
+    let _ = writeln!(TrapWriter, "\n*** AARCH64 vector: unimplemented slot ***");
     dump_frame(frame);
-    narf_console::run_panic_notifiers();
-    // SAFETY: exit.
-    unsafe { narf_arch::exit_kernel(42) }
+    // `__panic_unhandled`.
+    narf_console::fatal_exception(format_args!("Unhandled exception"), FATAL_EXIT_CODE)
 }
 
 // ── TrapContext impl for the SVC path ──────────────────────────────
@@ -2323,10 +2349,14 @@ kernel_test_in!("aarch64", smoke_aarch64_sa_siginfo_sets_three_args);
 fn dump_frame(f: &TrapFrame) {
     // Fatal-path only (every caller is `-> !`): the KASLR offset the boot log
     // no longer carries, so the slid registers below can be symbolised.
-    let _ = writeln!(Writer, "  {}", narf_memory::kaslr::KernelOffset::current());
-    let _ = writeln!(Writer, "  x0:  {:#018x}   x1:  {:#018x}", f.x0, f.x1);
-    let _ = writeln!(Writer, "  x2:  {:#018x}   x3:  {:#018x}", f.x2, f.x3);
-    let _ = writeln!(Writer, "  x30: {:#018x}", f.x30);
+    let _ = writeln!(
+        TrapWriter,
+        "  {}",
+        narf_memory::kaslr::KernelOffset::current()
+    );
+    let _ = writeln!(TrapWriter, "  x0:  {:#018x}   x1:  {:#018x}", f.x0, f.x1);
+    let _ = writeln!(TrapWriter, "  x2:  {:#018x}   x3:  {:#018x}", f.x2, f.x3);
+    let _ = writeln!(TrapWriter, "  x30: {:#018x}", f.x30);
 }
 
 /// An EL0 *fetch* from a page with no translation must reach the same healer

@@ -31,10 +31,9 @@
 //! written retroactively on arming. A hang *before* the executor starts is
 //! therefore not captured; the screen remains the log for that window.
 //! After arming the log is flushed every [`EARLY_FLUSH_MS`] for the first
-//! [`EARLY_WINDOW_MS`], then every [`LATE_FLUSH_MS`]. The panic report and a
-//! deliberate reboot/power-off get one final bounded flush through
-//! `narf_console::set_persist_hook`; a fatal CPU exception (the TCB trap
-//! printer) does not.
+//! [`EARLY_WINDOW_MS`], then every [`LATE_FLUSH_MS`]. A panic, a fatal CPU
+//! exception and a deliberate reboot/power-off get one final bounded flush
+//! through `narf_console::set_persist_hook`.
 
 extern crate alloc;
 
@@ -413,13 +412,18 @@ fn poll_bounded<F: core::future::Future>(
     }
 }
 
-/// `narf_console::PersistHook`: final bounded flush on panic (with the
-/// panic report) and before a deliberate reboot/power-off.
-fn persist_hook(msg: Option<&[u8]>) {
+/// `narf_console::PersistHook`: final bounded flush on panic (the log store
+/// ends with the report, or it comes along) and before a deliberate
+/// reboot/power-off.
+fn persist_hook(why: narf_console::PersistFlush<'_>) {
+    use narf_console::PersistFlush;
     let deadline = narf_time::Deadline::after_ms(FINAL_FLUSH_MS);
-    let extra: &[u8] = msg.unwrap_or(b"[bootlog: final flush before reboot/power-off]\n");
     // Never spin on the log-store lock from the panic path.
-    let _ = poll_bounded(flush_live(msg.is_none(), Some(extra)), deadline);
+    let (wait, extra) = match why {
+        PersistFlush::Panic(unlogged) => (false, unlogged),
+        PersistFlush::Transition => (true, "[bootlog: final flush before reboot/power-off]\n"),
+    };
+    let _ = poll_bounded(flush_live(wait, Some(extra.as_bytes())), deadline);
 }
 
 /// Mount `dev` privately (never in the VFS) and try to arm it.

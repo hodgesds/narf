@@ -89,8 +89,8 @@ privately, never in the VFS. Each boot creates one file and only appends,
 bounded by `MAX_LOG_BYTES` (a truncation note is written once). Flushes run
 every 1 s for the first minute after arming, then every 5 s, each ending in an
 fsync of the log file (FAT writes are not FUA); a final flush
-bounded at 3 s runs through `narf_console::set_persist_hook` on panic and
-before reboot/power-off. `narf.bootlog.selftest=panic` panics after the first
+bounded at 3 s runs through `narf_console::set_persist_hook` on a panic or a
+fatal exception, as the last saver, and before reboot/power-off. `narf.bootlog.selftest=panic` panics after the first
 flush (QEMU validation of the panic path only).
 
 ### Key Structs

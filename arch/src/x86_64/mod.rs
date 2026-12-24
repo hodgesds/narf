@@ -311,11 +311,19 @@ impl crate::DomainPrimitive for Pcid {
 /// Arbitrary I/O-port writes are always unsafe; port 0xF4 is specifically
 /// QEMU's debug-exit device and has no side effect elsewhere.
 pub unsafe fn exit_qemu(code: u32) -> ! {
+    // SAFETY: forwarded caller contract.
+    unsafe { signal_exit(code) };
+    halt_forever()
+}
+
+/// [`exit_qemu`]'s write to the exit device. Returns when there is none.
+///
+/// # Safety
+/// As [`exit_qemu`].
+pub unsafe fn signal_exit(code: u32) {
     // SAFETY: OUT to 0xF4 is benign if the device isn't attached, and
-    // exits cleanly if it is. Either way we fall into halt_forever.
-    // SAFETY: Valid memory or trusted environment
+    // exits cleanly if it is.
     unsafe {
         io_port::outb(0xF4, code as u8);
     }
-    halt_forever()
 }

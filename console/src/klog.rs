@@ -53,7 +53,12 @@
 //! guard ([`IN_RECORD`]) still short-circuits a record attempted from an NMI
 //! or fault on the CPU that already holds the lock. Trap output only tries
 //! the lock; a contended store must never prevent its physical-console output.
-//! The panic sink does not enter the store.
+//!
+//! The panic path never waits for the lock: a CPU it stopped may hold it, and
+//! so may the code that panicked. Linux's ringbuffer is lockless and has no
+//! such holder. Once every other CPU has stopped, the panicking CPU therefore
+//! uses the store without the lock ([`with_store_in_panic`]), so its report
+//! ends the log and the dumpers ([`crate::kmsg_dump`]) read it from there.
 
 extern crate alloc;
 
@@ -258,10 +263,12 @@ impl Store {
         d[(seq % d.len() as u64) as usize]
     }
 
+    /// The record's text. Empty for a descriptor whose block does not lie in
+    /// the ring: the panic path can meet one that a stopped CPU was writing.
     fn rec_text(&self, d: &Desc) -> &[u8] {
         let t = self.text();
         let p = (d.begin % t.len() as u64) as usize;
-        &t[p..p + d.len as usize]
+        t.get(p..p + d.len as usize).unwrap_or(&[])
     }
 
     /// Append a finished record, evicting the oldest ones to make room.
@@ -491,6 +498,41 @@ impl Store {
             self.clear_seq = seq;
         }
         len
+    }
+
+    // ── kmsg_dump ────────────────────────────────────────────────────
+
+    /// `kmsg_dump_get_buffer` with `syslog` set: fill `buf` with as many of
+    /// the newest records before `iter.next_seq` as fit whole, oldest first,
+    /// and move the iterator before them. `None` when no record is left. At
+    /// most `buf.len() - 1` bytes are used, as Linux keeps one for the NUL. A
+    /// record too long for `buf` is cut, where Linux would never get past it.
+    fn dump_get_buffer(&self, iter: &mut KmsgDumpIter, buf: &mut [u8]) -> Option<usize> {
+        let limit = buf.len().checked_sub(1)?;
+        iter.cur_seq = iter.cur_seq.max(self.clear_seq).max(self.first_seq);
+        iter.next_seq = iter.next_seq.min(self.next_seq);
+        if iter.cur_seq >= iter.next_seq {
+            return None;
+        }
+        // `find_first_fitting_seq`, counted from the newest record back.
+        let mut seq = iter.next_seq;
+        let mut total = 0usize;
+        while seq > iter.cur_seq {
+            let d = self.desc(seq - 1);
+            total += text_size(&d, self.rec_text(&d));
+            if total > limit {
+                break;
+            }
+            seq -= 1;
+        }
+        let first = seq.min(iter.next_seq - 1);
+        let mut len = 0;
+        for q in first..iter.next_seq {
+            let d = self.desc(q);
+            len += print_text_into(&d, self.rec_text(&d), &mut buf[len..limit]);
+        }
+        iter.next_seq = first;
+        Some(len)
     }
 
     /// `SYSLOG_ACTION_SIZE_UNREAD` (from a reader, not `/proc/kmsg`).
@@ -769,6 +811,32 @@ fn record_print_text(d: &Desc, text: &[u8], w: &mut Bounded) {
     }
 }
 
+/// [`record_print_text`] straight into `out`, cut at its end. Returns the
+/// bytes written. Needs no staging buffer: the panic path runs on whatever
+/// stack is left.
+fn print_text_into(d: &Desc, text: &[u8], out: &mut [u8]) -> usize {
+    let mut pfx = [0u8; 48];
+    let prefix_len = syslog_prefix(d, &mut pfx);
+    let mut at = 0;
+    for line in text.split(|&b| b == b'\n') {
+        for part in [&pfx[..prefix_len], line, &b"\n"[..]] {
+            let n = part.len().min(out.len() - at);
+            out[at..at + n].copy_from_slice(&part[..n]);
+            at += n;
+        }
+    }
+    at
+}
+
+/// Which records a dumper still has to read (`struct kmsg_dump_iter`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct KmsgDumpIter {
+    /// The oldest record to dump.
+    pub cur_seq: u64,
+    /// One past the newest record to dump.
+    pub next_seq: u64,
+}
+
 // ── global store ────────────────────────────────────────────────────
 
 static RING: IrqSafeSpinLock<Store> = IrqSafeSpinLock::new(Store::new());
@@ -874,8 +942,67 @@ fn lock_for_trap() -> Option<IrqSafeSpinLockGuard<'static, Store>> {
     }
 }
 
+/// The CPU the kernel is panicking on; `usize::MAX` while it is not.
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Every other CPU has stopped: nothing else can be using the store.
+static PANIC_ALONE: AtomicBool = AtomicBool::new(false);
+
+/// The panic path is inside the store. An NMI that lands there finds it set
+/// and keeps out.
+static PANIC_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// [`Store::grow`] is replacing the rings: the one change to the store that
+/// is not safe to read half done.
+static GROWING: AtomicBool = AtomicBool::new(false);
+
+/// The kernel panics on the calling CPU, which never returns to the code it
+/// interrupted. From here on this CPU does not wait for the store lock.
+/// `alone` says that every other CPU has stopped, which lets it use the store
+/// whoever holds the lock. Called again when the panic path itself faulted:
+/// what was interrupted never leaves the store then.
+pub(crate) fn enter_panic(alone: bool) {
+    PANIC_BUSY.store(false, Ordering::Release);
+    PANIC_ALONE.store(alone, Ordering::Release);
+    PANIC_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Release);
+}
+
+/// The panic path's [`with_store`]. Never blocks: alone, it needs no lock;
+/// otherwise it waits a bounded time ([`lock_for_trap`]).
+fn with_store_in_panic<R>(cpu: usize, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+    if PANIC_BUSY.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let r = if !PANIC_ALONE.load(Ordering::Acquire) {
+        if IN_RECORD.load(Ordering::Acquire) == cpu {
+            None
+        } else {
+            lock_for_trap().map(|mut g| f(&mut g))
+        }
+    } else if let Some(mut g) = RING.try_lock() {
+        Some(f(&mut g))
+    } else if GROWING.load(Ordering::Acquire) {
+        None
+    } else {
+        // SAFETY: the lock's holder is a stopped CPU, or the code on this CPU
+        // that the panic interrupted and never returns to (`enter_panic`'s
+        // contract), so nobody else reads or writes the store, now or later;
+        // `PANIC_BUSY` keeps an NMI on this CPU out. The holder may have been
+        // stopped inside an update. Its counters are single words, each old
+        // or new, and `rec_text` checks a descriptor's block against the ring,
+        // so every state one update leaves is usable; `GROWING` excludes the
+        // replacement of the rings.
+        Some(f(unsafe { &mut *RING.as_ptr() }))
+    };
+    PANIC_BUSY.store(false, Ordering::Release);
+    r
+}
+
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> Option<R> {
     let cpu = narf_lib::percpu::current_cpu();
+    if PANIC_CPU.load(Ordering::Acquire) == cpu {
+        return with_store_in_panic(cpu, f);
+    }
     if IN_RECORD.load(Ordering::Acquire) == cpu {
         return None;
     }
@@ -944,25 +1071,54 @@ pub(crate) fn try_record_trap(s: &str) {
     if s.is_empty() {
         return;
     }
-    let cpu = narf_lib::percpu::current_cpu();
-    if IN_RECORD.load(Ordering::Acquire) == cpu {
+    if !record_trap_level(DEFAULT_MESSAGE_LOGLEVEL as u8, s) {
         note_dropped();
-        return;
     }
+}
+
+/// The panic report, at `KERN_EMERG` as Linux prints it (`pr_emerg`). `false`
+/// when it could not be stored.
+pub(crate) fn record_panic(s: &str) -> bool {
+    record_trap_level(0, s)
+}
+
+fn record_trap_level(level: u8, s: &str) -> bool {
+    let cpu = narf_lib::percpu::current_cpu();
     let ts = now_ns();
+    let append = |store: &mut Store| {
+        report_dropped(store, ts);
+        store.append(level, ts, trap_caller(cpu), s.as_bytes());
+    };
+    if PANIC_CPU.load(Ordering::Acquire) == cpu {
+        return with_store_in_panic(cpu, append).is_some();
+    }
+    if IN_RECORD.load(Ordering::Acquire) == cpu {
+        return false;
+    }
     let Some(mut store) = lock_for_trap() else {
-        note_dropped();
-        return;
+        return false;
     };
     IN_RECORD.store(cpu, Ordering::Release);
-    report_dropped(&mut store, ts);
-    store.append(
-        DEFAULT_MESSAGE_LOGLEVEL as u8,
-        ts,
-        trap_caller(cpu),
-        s.as_bytes(),
-    );
+    append(&mut store);
     IN_RECORD.store(usize::MAX, Ordering::Release);
+    true
+}
+
+/// `kmsg_dump_rewind`: an iterator over the records since the log was last
+/// cleared.
+pub fn kmsg_dump_rewind() -> KmsgDumpIter {
+    with_store(|s| KmsgDumpIter {
+        cur_seq: s.clear_seq,
+        next_seq: s.next_seq,
+    })
+    .unwrap_or_default()
+}
+
+/// `kmsg_dump_get_buffer(iter, true, ..)`: the next block of the log for a
+/// dumper, newest block first, each line as `<prio>[time] text`. Returns its
+/// length, or `None` when no record is left. Does not allocate.
+pub fn kmsg_dump_get_buffer(iter: &mut KmsgDumpIter, buf: &mut [u8]) -> Option<usize> {
+    with_store(|s| s.dump_get_buffer(iter, buf)).flatten()
 }
 
 /// Store one complete message from userspace (`/dev/kmsg` write) with an
@@ -1112,6 +1268,9 @@ const EXPORT_PREFIX_MAX: usize = 32;
 pub fn export_since(seq: u64, max_bytes: usize, wait: bool) -> Option<Export> {
     let with = |f: &mut dyn FnMut(&mut Store)| -> bool {
         let cpu = narf_lib::percpu::current_cpu();
+        if PANIC_CPU.load(Ordering::Acquire) == cpu {
+            return with_store_in_panic(cpu, |s| f(s)).is_some();
+        }
         if IN_RECORD.load(Ordering::Acquire) == cpu {
             return false;
         }
@@ -1320,7 +1479,12 @@ pub fn setup_log_buf() {
         );
         return;
     };
-    let old = with_store(|s| s.grow(text, descs));
+    let old = with_store(|s| {
+        GROWING.store(true, Ordering::Release);
+        let old = s.grow(text, descs);
+        GROWING.store(false, Ordering::Release);
+        old
+    });
     drop(old);
     let _ = writeln!(crate::Writer, "log_buf_len: {} bytes", log_buf_len());
 }

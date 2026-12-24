@@ -482,9 +482,14 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   address, pc/sp/fp and a backtrace read from the overflowed stack, takes no
   lock and allocates nothing, then panics — except for an overflow a
   kernel-test build armed for that exact stack, which is retired instead.
-- Panic path never returns; it quiesces the system and hands over to
-  `console/`. On SMP (Stage 2+) it broadcasts an `IPI-NMI` to halt APs
-  before calling `console::panic_sink`.
+- The panic path never returns. A fatal exception's handler calls
+  `console::begin_fatal_report`, prints the registers and the stack through
+  the trap sink, and ends in `console::fatal_exception` with exit code 42.
+  `console::panic_sink` and `fatal_exception` stop the other CPUs, save the
+  log and restart if asked (`console/` §3.2). A handler that faults while it
+  prints goes on with the savers.
+- A fatal report reads the interrupted stack only up to the top of the kernel
+  stack that holds it (`memory::kstack::stack_containing`).
 
 ## 5. Architecture notes
 

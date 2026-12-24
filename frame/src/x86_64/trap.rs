@@ -1491,11 +1491,27 @@ mod kcore {
         unsafe { put_bytes(&v.to_le_bytes()) };
     }
 
-    /// Stream the ELF core for `frame` out COM2.
-    pub unsafe fn dump(frame: &TrapFrame) {
+    /// Whether a UART answers at COM2: its scratch register keeps a byte
+    /// (Linux `autoconfig`). A port that never reports room in its FIFO would
+    /// hold up the panic for hours.
+    unsafe fn present() -> bool {
+        const SCRATCH: u16 = COM2 + 7;
+        // SAFETY: the scratch register has no effect on the UART.
+        unsafe {
+            outb(SCRATCH, 0x5A);
+            inb(SCRATCH) == 0x5A
+        }
+    }
+
+    /// Stream the ELF core for `frame` out COM2. `stack_end` is one past the
+    /// last mapped byte of the stack the exception was taken on.
+    pub unsafe fn dump(frame: &TrapFrame, stack_end: u64) {
         // SAFETY: fatal-path COM2 port I/O plus read_volatile of the live
         // kernel stack window (guarded canonical range below).
         unsafe {
+            if !present() {
+                return;
+            }
             init();
             // 4 pages from rsp's page upward (the kernel stack grows down,
             // so the live caller frames sit at/above rsp — capture enough to
@@ -1589,7 +1605,11 @@ mod kcore {
             let mut a = stack_lo;
             let end = stack_lo + stack_len;
             while a < end {
-                let b = core::ptr::read_volatile(a as *const u8);
+                let b = if a < stack_end {
+                    core::ptr::read_volatile(a as *const u8)
+                } else {
+                    0
+                };
                 put(b);
                 a += 1;
             }
@@ -1864,8 +1884,8 @@ fn observe_trap_entry_ac() {
 ///     it: record the vector, rewrite `frame.rip` to the probe's
 ///     recovery RIP, and return. The asm tail restores GPRs and
 ///     `iretq`s to the rewritten RIP.
-///   - Otherwise print the frame and call `exit_kernel(42)`, which
-///     does not return.
+///   - Otherwise print the frame and end in the panic sequence
+///     (`narf_console::fatal_exception`), which does not return.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
     #[cfg(feature = "kernel-test")]
@@ -2753,6 +2773,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // blocking re-acquire from inside the trap handler would
     // deadlock against itself, which is why every line past the
     // first one used to vanish.
+    narf_console::begin_fatal_report();
     let _ = writeln!(TrapWriter, "\n*** CPU EXCEPTION ***");
     let _ = writeln!(
         TrapWriter,
@@ -2862,10 +2883,16 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // fault.
     let sp = frame.rsp & !0x7u64;
     let canonical = sp >= 0x1000 && !(0x0000_8000_0000_0000..0xFFFF_8000_0000_0000).contains(&sp);
+    // Nothing is mapped above a kernel stack: reading on from a shallow one
+    // would fault right here.
+    let stack_end = narf_memory::kstack::stack_containing(sp).map_or(u64::MAX, |(_, top)| top);
     if canonical {
         let _ = writeln!(TrapWriter, "  stack @ rsp {:#018x}:", sp);
         for row in 0..10u64 {
             let base = sp + row * 32;
+            if base > stack_end - 32 {
+                break;
+            }
             let mut w = [0u64; 4];
             for (i, slot) in w.iter_mut().enumerate() {
                 // SAFETY: `base` is canonical + 8-aligned; the kernel stack
@@ -2903,7 +2930,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             );
             let mut printed = 0u32;
             for i in 0..128u64 {
-                if printed >= 16 {
+                if printed >= 16 || sp + i * 8 > stack_end - 8 {
                     break;
                 }
                 // SAFETY: same canonical/aligned RSP guard as the dump above.
@@ -2929,24 +2956,31 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     }
 
     // Kernel core dump out COM2 (captured by QEMU `-serial file:<path>`), so a
-    // kernel crash can be analyzed offline in gdb. Harmless if COM2 isn't routed.
-    let _ = writeln!(
-        TrapWriter,
-        "*** writing kernel core to COM2 (capture with QEMU -serial file:) ***"
-    );
-    // SAFETY: fatal path, single-threaded-enough; COM2 is the standard 2nd ISA
-    // serial and `frame` is the live trap frame.
-    unsafe {
-        kcore::dump(frame);
+    // kernel crash can be analyzed offline in gdb. Not for a second exception,
+    // taken by the panic path itself.
+    if !narf_console::panicking_here() {
+        let _ = writeln!(
+            TrapWriter,
+            "*** writing kernel core to COM2 (capture with QEMU -serial file:) ***"
+        );
+        // SAFETY: fatal path, single-threaded-enough; COM2 is the standard 2nd
+        // ISA serial and `frame` is the live trap frame.
+        unsafe {
+            kcore::dump(frame, stack_end);
+        }
+        let _ = writeln!(TrapWriter, "*** kernel core written ***");
     }
-    let _ = writeln!(TrapWriter, "*** kernel core written ***");
-    // The report is out: tell whoever wants to know that the kernel died.
-    narf_console::run_panic_notifiers();
 
-    // SAFETY: after a fatal exception we have no policy to resume; exit with
-    // a non-zero code so cargo narf / verification can see the failure.
-    // SAFETY: Valid memory or trusted environment
-    unsafe { narf_arch::exit_kernel(42) }
+    // The report is out. After a fatal exception there is nothing to resume:
+    // stop the machine, save the log, and end a virtual machine with a
+    // non-zero code so cargo narf / verification can see the failure. NMI, #DF
+    // and #MC interrupt whatever ran, as an interrupt does (`in_interrupt`).
+    let interrupt = if narf_lib::context::in_irq() || matches!(frame.vector, 2 | 8 | 18) {
+        " in interrupt"
+    } else {
+        ""
+    };
+    narf_console::fatal_exception(format_args!("Fatal exception{interrupt}"), 42)
 }
 
 // ── TrapContext impl for the int-0x80 path ─────────────────────────
