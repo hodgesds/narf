@@ -15360,7 +15360,7 @@ impl RingBuf {
         RingSample {
             seq: g.sample_seq,
             data: !g.buf.is_empty() || !g.packets.is_empty(),
-            space: g.has_space(),
+            space: self.psock.has_space().unwrap_or_else(|| g.has_space()),
             eof_held: shutdown & Self::DIRECTION_CLOSED != 0 && self.psock.eof_held(),
             shutdown,
             reset: self.reset.load(Ordering::Acquire),
@@ -15882,7 +15882,9 @@ impl RingBuf {
     }
 
     fn has_space(&self) -> bool {
-        self.inner.lock().has_space()
+        self.psock
+            .has_space()
+            .unwrap_or_else(|| self.inner.lock().has_space())
     }
 
     /// Record the sending endpoint's `sk_sndbuf`, which bounds how much it

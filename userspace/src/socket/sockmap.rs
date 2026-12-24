@@ -127,6 +127,16 @@ impl RingPsock {
         self.rx_psock().is_some_and(|p| p.rx_pending())
     }
 
+    /// Whether a write into this ring would be taken, with a sockmap verdict
+    /// at its reading end: the bytes then go to the reader's psock, whatever
+    /// room the ring has. `None` without one. When there is no room the psock
+    /// says so once there is ([`PsockSocket::psock_rx_progress`]).
+    pub(super) fn has_space(&self) -> Option<bool> {
+        self.rx_psock()
+            .filter(|p| p.rx_on())
+            .map(|p| p.rx_room(1) != 0)
+    }
+
     fn set_rx(&self, psock: &Arc<Psock>) {
         let mut g = self.rx.lock();
         *g = Some(Arc::downgrade(psock));
@@ -346,7 +356,13 @@ impl SocketFile {
         depth: u32,
     ) -> Option<Result<usize, SockError>> {
         let psock = tx.psock.rx_psock()?;
-        skmsg::rx_input(&psock, buf, depth).map(Ok)
+        let n = skmsg::rx_input(&psock, buf, depth)?;
+        if tx.psock.has_space() == Some(false) {
+            // The ring itself saw nothing of this: a sender that now waits
+            // must not find it writable.
+            tx.sync_readiness(0);
+        }
+        Some(Ok(n))
     }
 
     /// Around a loopback receive from `rx`: deliver this socket's judged
@@ -530,9 +546,11 @@ impl PsockSocket for SocketFile {
         } else if !rx.psock.clear_rx(Arc::as_ptr(psock)) {
             return false;
         }
-        if !on && rx.is_closed() {
-            // Nothing holds back the end of the stream any more.
-            rx.sync_readiness(narf_filesystem::POLL_IN);
+        // Whether the other end can write now depends on something else, and
+        // without a psock nothing holds back the end of the stream.
+        rx.sync_readiness(narf_filesystem::POLL_OUT | narf_filesystem::POLL_IN);
+        if !on {
+            rx.wake_reader();
         }
         true
     }
@@ -544,9 +562,12 @@ impl PsockSocket for SocketFile {
             if let Some(writer) = rx.psock.writer_psock() {
                 skmsg::schedule(&writer, 0);
             }
-            if rx.is_closed() {
-                // A reader that waited for the end of the stream.
-                rx.sync_readiness(narf_filesystem::POLL_IN);
+            // The other end's sender (`sk_write_space`), and a reader that
+            // waited for the end of the stream.
+            let closed = rx.is_closed();
+            let end = if closed { narf_filesystem::POLL_IN } else { 0 };
+            rx.sync_readiness(narf_filesystem::POLL_OUT | end);
+            if closed {
                 rx.wake_reader();
             }
         } else if let Some(tcb) = self.kernel_tcb_id() {

@@ -5064,7 +5064,8 @@ verdict passes is written into the ring, so `recv`, `poll` and splice see
 it as received data; a receive drains the socket's own backlog and the
 backlog of the socket writing its ring. A peer's end of stream is seen by
 `recv` and `poll` only when the psock has nothing left for the reader
-(`RingPsock::eof_held`).
+(`RingPsock::eof_held`), and the peer can write while that psock has room
+for more of its stream (`RingPsock::has_space`), whatever room the ring has.
 A redirect out of the socket that fails for good is reported once, by
 `recv`, a failing send or `SO_ERROR`, and as POLLERR (`sk_err`). On a
 kernel-TCP connection

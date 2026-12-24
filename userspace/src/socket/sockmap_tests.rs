@@ -590,9 +590,20 @@ fn smoke_sockmap_msg_verdicts_over_tcp() -> TestResult {
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_msg_verdicts_over_tcp);
 
+/// Whether poll(2) reports `fd` writable now.
+fn pollout(fd: &Fd) -> bool {
+    const POLLOUT: u16 = 4;
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(fd.0 as i32).to_ne_bytes());
+    pfd[4..6].copy_from_slice(&POLLOUT.to_ne_bytes());
+    let r = call(Syscall::Poll.raw(), a2(pfd.as_mut_ptr() as u64, 1, 0));
+    r == Some(1) && u16::from_ne_bytes([pfd[6], pfd[7]]) & POLLOUT != 0
+}
+
 /// A proxy between two loopback connections whose receiver does not read at
-/// first: the sender is stopped, its close is not reported while judged and
-/// unjudged bytes still wait, and every byte arrives.
+/// first: the sender is stopped and not writable until the receiver reads,
+/// its close is not reported while judged and unjudged bytes still wait, and
+/// every byte arrives.
 fn smoke_sockmap_slow_redirect_over_loopback() -> TestResult {
     with_setup(|| {
         let (_l1, c1, s1) = tcp_pair(47_650)?;
@@ -614,29 +625,45 @@ fn smoke_sockmap_slow_redirect_over_loopback() -> TestResult {
         if sent >= LIMIT {
             return Err("a slow redirect target did not stop the sender");
         }
+        if pollout(&c1) {
+            return Err("a sender stopped by a slow redirect is still writable");
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut got = 0;
+        // Read from the receiver until `done`. A work item on another CPU may
+        // be the one that moves the rest, so a pause is not the end.
+        let mut read_until = |done: &dyn Fn(usize) -> bool| -> Result<usize, &'static str> {
+            let end = narf_time::monotonic_ns() + 5_000_000_000;
+            while !done(got) {
+                let r = call(
+                    Syscall::SocketRecv.raw(),
+                    a4(c2.0, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0),
+                )
+                .unwrap_or(EIO);
+                if r <= 0 {
+                    if narf_time::monotonic_ns() > end {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let n = r as usize;
+                if (got..got + n).zip(&buf[..n]).any(|(i, b)| byte(i) != *b) {
+                    return Err("a slow redirect changed the stream");
+                }
+                got += n;
+            }
+            Ok(got)
+        };
+        let read = read_until(&|got| got == sent || pollout(&c1))?;
+        if read == sent || !pollout(&c1) {
+            return Err("a sender is not writable again once the receiver reads");
+        }
         drop(c1);
         if recv_all(&s1) != Err(EAGAIN) {
             return Err("end of stream before the last byte was judged");
         }
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut got = 0;
-        // One read frees at least one byte, and as a rule the whole buffer.
-        for _ in 0..sent {
-            let r = call(
-                Syscall::SocketRecv.raw(),
-                a4(c2.0, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0),
-            )
-            .unwrap_or(EIO);
-            if r <= 0 {
-                break;
-            }
-            let n = r as usize;
-            if (got..got + n).zip(&buf[..n]).any(|(i, b)| byte(i) != *b) {
-                return Err("a slow redirect changed the stream");
-            }
-            got += n;
-        }
-        if got != sent {
+        if read_until(&|got| got == sent)? != sent {
             return Err("a slow redirect lost bytes");
         }
         if recv_all(&s1) != Ok(Vec::new()) {
