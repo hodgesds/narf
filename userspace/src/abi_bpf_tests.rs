@@ -676,7 +676,8 @@ fn smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero() -> TestResult {
         // Each accepted capability on its own is enough, at an ordinary uid.
         for cap in [CAP_BPF, CAP_SYS_ADMIN] {
             with_caps_only(1000, &[cap]);
-            let fd = load_prog(BPF_PROG_TYPE_TRACING, &insns)
+            // A type that needs nothing beyond the gate.
+            let fd = load_prog(BPF_PROG_TYPE_SOCKET_FILTER, &insns)
                 .ok_or("bpf() not Ok for a capable non-root task")?;
             if fd < 0 {
                 return Err("a non-root task holding CAP_BPF or CAP_SYS_ADMIN was refused");
@@ -687,7 +688,7 @@ fn smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero() -> TestResult {
         // A capability that is NOT one of the two does not open the gate —
         // otherwise the test above would pass against `caps != 0`.
         with_caps_only(0, &[CAP_SYS_PTRACE]);
-        if load_prog(BPF_PROG_TYPE_TRACING, &insns) != Some(-1) {
+        if load_prog(BPF_PROG_TYPE_SOCKET_FILTER, &insns) != Some(-1) {
             return Err("an unrelated capability satisfied the BPF gate");
         }
 
@@ -699,29 +700,61 @@ kernel_test_in!("syscall_abi", smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero);
 
 const CAP_NET_ADMIN: u32 = 12;
 
-/// SK_SKB and SK_MSG programs act on other sockets' data, so Linux's
-/// `bpf_prog_load()` wants CAP_NET_ADMIN for them on top of CAP_BPF
-/// (`is_net_admin_prog_type()`; CAP_SYS_ADMIN covers both). CAP_BPF alone
-/// is EPERM.
-fn smoke_abi_bpf_sockmap_prog_types_need_net_admin() -> TestResult {
+/// `bpf_prog_load()` wants more than CAP_BPF for a program that reaches past
+/// the loader's own objects: CAP_NET_ADMIN for one on the traffic of an
+/// interface or of other sockets or for a cgroup's devices
+/// (`is_net_admin_prog_type()`), CAP_PERFMON for one that sees the whole
+/// system's events (`is_perfmon_prog_type()`). CAP_BPF alone is EPERM, the
+/// other type's capability does not help, and CAP_SYS_ADMIN covers all.
+fn smoke_abi_bpf_prog_types_need_their_capability() -> TestResult {
     const BPF_PROG_TYPE_SK_SKB: u32 = 14;
     const BPF_PROG_TYPE_SK_MSG: u32 = 16;
     with_setup(|| {
-        let insns = ret_imm(1);
+        let ret = ret_imm(1);
+        let xdp = xdp_bounded_byte_program();
+        let types: [(u32, &[u8], u32, u32); 5] = [
+            (BPF_PROG_TYPE_XDP, &xdp, CAP_NET_ADMIN, CAP_PERFMON),
+            (BPF_PROG_TYPE_SK_SKB, &ret, CAP_NET_ADMIN, CAP_PERFMON),
+            (BPF_PROG_TYPE_SK_MSG, &ret, CAP_NET_ADMIN, CAP_PERFMON),
+            (BPF_PROG_TYPE_TRACING, &ret, CAP_PERFMON, CAP_NET_ADMIN),
+            (
+                BPF_PROG_TYPE_RAW_TRACEPOINT,
+                &ret,
+                CAP_PERFMON,
+                CAP_NET_ADMIN,
+            ),
+        ];
         let result = (|| {
-            for ty in [BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SK_MSG] {
-                with_caps_only(1000, &[CAP_BPF]);
-                if load_prog(ty, &insns) != Some(-1 /* EPERM */) {
-                    return Err("CAP_BPF alone loaded a sockmap program");
-                }
-                for caps in [&[CAP_BPF, CAP_NET_ADMIN][..], &[CAP_SYS_ADMIN][..]] {
+            for (ty, insns, needed, other) in types {
+                for caps in [&[CAP_BPF][..], &[CAP_BPF, other][..], &[needed][..]] {
                     with_caps_only(1000, caps);
-                    let fd = load_prog(ty, &insns).ok_or("bpf() not Ok")?;
+                    if load_prog(ty, insns) != Some(-1 /* EPERM */) {
+                        return Err("a program type loaded without its capabilities");
+                    }
+                }
+                for caps in [&[CAP_BPF, needed][..], &[CAP_SYS_ADMIN][..]] {
+                    with_caps_only(1000, caps);
+                    let fd = load_prog(ty, insns).ok_or("bpf() not Ok")?;
                     if fd < 0 {
-                        return Err("CAP_BPF + CAP_NET_ADMIN or CAP_SYS_ADMIN was refused");
+                        return Err("a program type was refused with its capabilities");
                     }
                     let _ = call(Syscall::Close.raw(), a0(fd as u64));
                 }
+            }
+            // The device controller's programs are there only with cgroups.
+            #[cfg(feature = "cgroup")]
+            {
+                const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+                with_caps_only(1000, &[CAP_BPF]);
+                if load_prog(BPF_PROG_TYPE_CGROUP_DEVICE, &ret) != Some(-1) {
+                    return Err("CAP_BPF alone loaded a cgroup device program");
+                }
+                with_caps_only(1000, &[CAP_BPF, CAP_NET_ADMIN]);
+                let fd = load_prog(BPF_PROG_TYPE_CGROUP_DEVICE, &ret).ok_or("bpf() not Ok")?;
+                if fd < 0 {
+                    return Err("CAP_BPF and CAP_NET_ADMIN did not load a cgroup device program");
+                }
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
             }
             Ok(())
         })();
@@ -731,9 +764,120 @@ fn smoke_abi_bpf_sockmap_prog_types_need_net_admin() -> TestResult {
 }
 kernel_test_in!(
     "syscall_abi",
-    smoke_abi_bpf_sockmap_prog_types_need_net_admin
+    smoke_abi_bpf_prog_types_need_their_capability
 );
 
+/// The rest of what CAP_BPF alone does not give. An id names an object of
+/// anybody's, so the walk and the lookup by id, like the statistics of every
+/// program and the query of another task's descriptor, are CAP_SYS_ADMIN's.
+/// A map of sockets or devices, and what is attached to an interface, are
+/// CAP_NET_ADMIN's. The caller's own objects stay usable.
+fn smoke_abi_bpf_cap_bpf_reaches_own_objects_only() -> TestResult {
+    const BPF_MAP_TYPE_DEVMAP: u32 = 14;
+    const BPF_MAP_TYPE_SOCKMAP: u32 = 15;
+    const BPF_MAP_TYPE_XSKMAP: u32 = 17;
+    const EPERM: Option<i64> = Some(-1);
+    with_setup(|| {
+        // Something for an id to name.
+        let theirs = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4).ok_or("bpf() not Ok")?;
+        if theirs < 0 {
+            return Err("BPF_MAP_CREATE failed");
+        }
+        let id = map_id_of(theirs)?;
+        let probe = fresh_probe();
+        let result = (|| {
+            with_caps_only(1000, &[CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON]);
+            for cmd in [
+                BPF_PROG_GET_NEXT_ID,
+                BPF_MAP_GET_NEXT_ID,
+                BPF_LINK_GET_NEXT_ID,
+                BPF_BTF_GET_NEXT_ID,
+            ] {
+                if next_id(cmd, 0).0 != EPERM {
+                    return Err("an id walk without CAP_SYS_ADMIN was not EPERM");
+                }
+                // The attributes are checked first.
+                if next_id(cmd, u32::MAX).0 != Some(EINVAL) {
+                    return Err("a bad start_id without CAP_SYS_ADMIN was not EINVAL");
+                }
+            }
+            for cmd in [
+                BPF_PROG_GET_FD_BY_ID,
+                BPF_MAP_GET_FD_BY_ID,
+                BPF_LINK_GET_FD_BY_ID,
+                BPF_BTF_GET_FD_BY_ID,
+            ] {
+                // Before the lookup: an id that names nothing says so to
+                // nobody.
+                if fd_by_id(cmd, id) != EPERM || fd_by_id(cmd, u32::MAX) != EPERM {
+                    return Err("a lookup by id without CAP_SYS_ADMIN was not EPERM");
+                }
+            }
+            if enable_stats(0) != EPERM {
+                return Err("BPF_ENABLE_STATS without CAP_SYS_ADMIN was not EPERM");
+            }
+            let mut query = task_fd_query_attr(FAKE_TASK as u32, theirs as u32);
+            if bpf_mut(BPF_TASK_FD_QUERY, &mut query) != EPERM {
+                return Err("BPF_TASK_FD_QUERY without CAP_SYS_ADMIN was not EPERM");
+            }
+
+            with_caps_only(1000, &[CAP_BPF]);
+            for kind in [
+                BPF_MAP_TYPE_DEVMAP,
+                BPF_MAP_TYPE_SOCKMAP,
+                BPF_MAP_TYPE_XSKMAP,
+            ] {
+                if create_map(kind, 4, 4, 4) != EPERM {
+                    return Err("CAP_BPF alone made a map of sockets or devices");
+                }
+            }
+            let mut query = query_attr(probe, BPF_TRACE_FENTRY, 0, 0);
+            if prog_query(&mut query) != EPERM {
+                return Err("BPF_PROG_QUERY without CAP_NET_ADMIN was not EPERM");
+            }
+            if bpf(BPF_PROG_DETACH, &attach_attr(probe, 0, BPF_TRACE_FENTRY)) != EPERM {
+                return Err("BPF_PROG_DETACH of a probe without CAP_PERFMON was not EPERM");
+            }
+            // Ordinary use, with CAP_BPF and nothing else.
+            let own = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4).ok_or("bpf() not Ok")?;
+            if own < 0 {
+                return Err("CAP_BPF alone did not make an array map");
+            }
+            let (key, value) = (1u32, 7u64);
+            let (key_at, value_at) = (&raw const key as u64, &raw const value as u64);
+            let stored = elem(BPF_MAP_UPDATE_ELEM, own, key_at, value_at, BPF_ANY);
+            let known = map_id_of(own);
+            let _ = call(Syscall::Close.raw(), a0(own as u64));
+            if stored != Some(0) || known.is_err() {
+                return Err("CAP_BPF alone could not use its own map");
+            }
+
+            with_caps_only(1000, &[CAP_BPF, CAP_NET_ADMIN]);
+            let sockmap = create_map(BPF_MAP_TYPE_SOCKMAP, 4, 4, 4).ok_or("bpf() not Ok")?;
+            if sockmap < 0 {
+                return Err("CAP_NET_ADMIN did not make a sockmap");
+            }
+            let _ = call(Syscall::Close.raw(), a0(sockmap as u64));
+
+            with_caps_only(1000, &[CAP_SYS_ADMIN]);
+            let again = fd_by_id(BPF_MAP_GET_FD_BY_ID, id).ok_or("bpf() not Ok")?;
+            if again < 0 {
+                return Err("CAP_SYS_ADMIN did not open a map by id");
+            }
+            let _ = call(Syscall::Close.raw(), a0(again as u64));
+            Ok(())
+        })();
+        restore_bpf_privilege();
+        let _ = call(Syscall::Close.raw(), a0(theirs as u64));
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_bpf_cap_bpf_reaches_own_objects_only
+);
+
+const CAP_PERFMON: u32 = 38;
 const CAP_SYS_PTRACE: u32 = 19;
 
 fn smoke_abi_bpf_requires_privilege() -> TestResult {
@@ -975,6 +1119,40 @@ fn smoke_abi_perf_set_bpf_neg() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_perf_set_bpf_neg);
+
+/// A tracepoint event takes the program types made for tracing and no other
+/// (`perf_event_set_bpf_prog`, EINVAL): a socket filter runs in the same
+/// context, and its load asked for less.
+fn smoke_abi_perf_set_bpf_takes_tracing_programs_only() -> TestResult {
+    with_setup(|| {
+        let ev = open_tracepoint_event().ok_or("could not open a tracepoint event")?;
+        let attach = |ty: u32| {
+            let fd = load_prog(ty, &ret_imm(1)).filter(|fd| *fd >= 0)?;
+            let set = call(
+                Syscall::Ioctl.raw(),
+                a2(ev as u64, PERF_EVENT_IOC_SET_BPF, fd as u64),
+            );
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            set
+        };
+        let filter = attach(BPF_PROG_TYPE_SOCKET_FILTER);
+        let raw = attach(BPF_PROG_TYPE_RAW_TRACEPOINT);
+        let tracing = attach(BPF_PROG_TYPE_TRACING);
+        // The event drops the program that it still has.
+        let _ = call(Syscall::Close.raw(), a0(ev as u64));
+        if filter != Some(EINVAL) {
+            return Err("SET_BPF took a socket filter");
+        }
+        if raw != Some(0) || tracing != Some(0) {
+            return Err("SET_BPF refused a program made for tracing");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_perf_set_bpf_takes_tracing_programs_only
+);
 
 /// `SET_BPF` is an entry point into running a BPF program, so it takes the same
 /// privilege gate `bpf(2)` does.
@@ -3417,6 +3595,10 @@ fn next_id(cmd: u64, start: u32) -> (Option<i64>, u32) {
     (r, get_u32(&attr, 4))
 }
 
+/// The largest `start_id` the walks take: "attr->start_id >= INT_MAX" is
+/// EINVAL.
+const LAST_START_ID: u32 = i32::MAX as u32 - 1;
+
 /// `BPF_*_GET_FD_BY_ID`.
 fn fd_by_id(cmd: u64, id: u32) -> Option<i64> {
     fd_by_id_flags(cmd, id, 0)
@@ -4052,11 +4234,16 @@ fn smoke_abi_bpf_get_next_id_neg() -> TestResult {
     with_setup(|| {
         // Past the last possible id there is nothing, and the answer is ENOENT
         // rather than a zero id reported as success.
-        if next_id(BPF_PROG_GET_NEXT_ID, u32::MAX).0 != Some(ENOENT) {
+        if next_id(BPF_PROG_GET_NEXT_ID, LAST_START_ID).0 != Some(ENOENT) {
             return Err("BPF_PROG_GET_NEXT_ID past the end did not return ENOENT");
         }
-        if next_id(BPF_MAP_GET_NEXT_ID, u32::MAX).0 != Some(ENOENT) {
+        if next_id(BPF_MAP_GET_NEXT_ID, LAST_START_ID).0 != Some(ENOENT) {
             return Err("BPF_MAP_GET_NEXT_ID past the end did not return ENOENT");
+        }
+        for start in [LAST_START_ID + 1, u32::MAX] {
+            if next_id(BPF_PROG_GET_NEXT_ID, start).0 != Some(EINVAL) {
+                return Err("a start_id of INT_MAX or more was not EINVAL");
+            }
         }
         // A `bpf_attr` shorter than the command's own fields.
         let mut attr = [0u8; ATTR_LEN];
@@ -4449,7 +4636,7 @@ fn smoke_abi_bpf_link_id_cmds_neg() -> TestResult {
         }
         // Past the last possible id there is nothing, and the answer is ENOENT
         // rather than a zero id reported as success.
-        if next_id(BPF_LINK_GET_NEXT_ID, u32::MAX).0 != Some(ENOENT) {
+        if next_id(BPF_LINK_GET_NEXT_ID, LAST_START_ID).0 != Some(ENOENT) {
             return Err("BPF_LINK_GET_NEXT_ID past the end did not return ENOENT");
         }
         // A `bpf_attr` shorter than the command's own fields.
@@ -6271,7 +6458,7 @@ fn smoke_abi_bpf_btf_id_cmds_neg() -> TestResult {
         if fd_by_id(BPF_BTF_GET_FD_BY_ID, u32::MAX) != Some(ENOENT) {
             return Err("BPF_BTF_GET_FD_BY_ID on an unassigned id did not return ENOENT");
         }
-        if next_id(BPF_BTF_GET_NEXT_ID, u32::MAX).0 != Some(ENOENT) {
+        if next_id(BPF_BTF_GET_NEXT_ID, LAST_START_ID).0 != Some(ENOENT) {
             return Err("BPF_BTF_GET_NEXT_ID past the end did not return ENOENT");
         }
         // A `bpf_attr` shorter than the command's own fields.
@@ -6700,6 +6887,89 @@ fn smoke_abi_bpf_obj_pin_prog_pos() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_obj_pin_prog_pos);
+
+/// A pin is a file of its maker's, mode 0600: `BPF_OBJ_GET` needs of it what
+/// the access asked for needs, and `BPF_OBJ_PIN` needs write permission on
+/// the directory.
+fn smoke_abi_bpf_pin_permissions() -> TestResult {
+    use narf_filesystem::DirOps;
+    const AT: &str = "/bpf-pin-perm";
+    const OWNER: u32 = 1000;
+    const OTHER: u32 = 1001;
+    with_setup(|| {
+        let fs = alloc::sync::Arc::new(narf_filesystem::bpffs::BpfFs::new());
+        let root = fs.root_dir();
+        // As Linux mounts it: everybody may pin.
+        root.set_dir_mode(0o1777);
+        let handle = registry()
+            .mount_arc(mount_authority(), AT, fs)
+            .map_err(|_| "mounting bpffs failed")?;
+        let result = (|| {
+            let path = CPath::new("/bpf-pin-perm/m");
+            with_caps_only(OWNER, &[CAP_BPF]);
+            let fd = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4).ok_or("bpf() not Ok")?;
+            if fd < 0 || obj_pin(fd, &path) != Some(0) {
+                return Err("the owner could not pin a map");
+            }
+            let opens = |flags: u32| -> bool {
+                let fd = obj_get_flags(&path, flags).unwrap_or(-1);
+                if fd >= 0 {
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                }
+                fd >= 0
+            };
+            if !opens(0) || !opens(BPF_F_RDONLY_FLAG) {
+                return Err("the owner of a pin could not open it");
+            }
+            with_caps_only(OTHER, &[CAP_BPF]);
+            if obj_get(&path) != Some(EACCES)
+                || obj_get_flags(&path, BPF_F_RDONLY_FLAG) != Some(EACCES)
+            {
+                return Err("another user opened a pin of mode 0600");
+            }
+            // Read permission for others is read-only access for others.
+            with_caps_only(OWNER, &[CAP_BPF]);
+            let mode = call(
+                Syscall::Fchmodat.raw(),
+                a2(-100i64 as u64, path.ptr(), 0o604),
+            );
+            if mode != Some(0) {
+                return Err("chmod of a pin by its owner failed");
+            }
+            with_caps_only(OTHER, &[CAP_BPF]);
+            if !opens(BPF_F_RDONLY_FLAG) {
+                return Err("a pin readable by others did not open read-only");
+            }
+            if obj_get(&path) != Some(EACCES)
+                || obj_get_flags(&path, BPF_F_WRONLY_FLAG) != Some(EACCES)
+            {
+                return Err("a pin readable by others opened for writing");
+            }
+            // The capability that overrides file modes does so here.
+            const CAP_DAC_OVERRIDE: u32 = 1;
+            with_caps_only(OTHER, &[CAP_BPF, CAP_DAC_OVERRIDE]);
+            if !opens(0) {
+                return Err("CAP_DAC_OVERRIDE did not open a pin");
+            }
+            root.set_dir_mode(0o755);
+            with_caps_only(OTHER, &[CAP_BPF]);
+            let refused = CPath::new("/bpf-pin-perm/n");
+            if obj_pin(fd, &refused) != Some(EACCES) {
+                return Err("a pin was made in a directory the caller may not write");
+            }
+            // A name that is taken says so before the permission is asked for.
+            if obj_pin(fd, &path) != Some(EEXIST) {
+                return Err("pinning onto a taken name was not EEXIST");
+            }
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            Ok(())
+        })();
+        restore_bpf_privilege();
+        let _ = registry().unmount(&handle, AT);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_bpf_pin_permissions);
 
 // ── BPF_OBJ_PIN: negative ───────────────────────────────────────────
 

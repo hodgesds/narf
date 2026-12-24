@@ -314,6 +314,13 @@ relative path reports `EBADF` or `ENOTDIR` before bpffs lookup. A nonzero
 through the ordinary cwd/chroot normalization, so path-fd pinning cannot escape
 the task's filesystem view.
 
+A pin is a file: it has mode 0600 and the filesystem uid and gid of the task
+that made it, which `chmod` and `chown` change. `BPF_OBJ_PIN` needs write and
+search permission on the directory (`may_create`, `EACCES`; a name that is
+taken is `EEXIST` before that), and `BPF_OBJ_GET` needs the permission on the
+pin that its access asks for: read for `BPF_F_RDONLY`, write for
+`BPF_F_WRONLY`, both without either (`path_permission`, `EACCES`).
+
 ### 3.6 Runtime statistics
 
 `BPF_ENABLE_STATS(BPF_STATS_RUN_TIME)` returns a close-on-exec anonymous fd and
@@ -874,7 +881,24 @@ sleepable program cooperate; it does not restore fuel. Exhaustion terminates
 the program with a diagnostic, not a fault.
 
 **4.10 — Loading requires `Cap<BpfProgLoad, Grant>`.** There is no
-unprivileged mode and no second set of limits.
+unprivileged mode. `bpf(2)` as a whole needs `CAP_BPF`, and what reaches past
+the objects a task holds descriptors of needs more, as in Linux
+(`CAP_SYS_ADMIN` stands in for each):
+
+| Operation | Capability |
+|---|---|
+| load XDP, `CGROUP_DEVICE`, `SK_SKB`, `SK_MSG` (`is_net_admin_prog_type`) | `CAP_NET_ADMIN` |
+| load `RAW_TRACEPOINT`, `TRACING` (`is_perfmon_prog_type`) | `CAP_PERFMON` |
+| create a sockmap, sockhash, devmap or xskmap | `CAP_NET_ADMIN` |
+| `BPF_PROG_QUERY`; `BPF_PROG_DETACH` from an interface, or of a cgroup's program without its descriptor | `CAP_NET_ADMIN` |
+| `BPF_PROG_DETACH` from a probe | `CAP_PERFMON` |
+| `*_GET_NEXT_ID`, `*_GET_FD_BY_ID`, `BPF_TASK_FD_QUERY`, `BPF_ENABLE_STATS` | `CAP_SYS_ADMIN` |
+
+Each refusal is `EPERM`. The commands about ids check their attributes first: a
+`start_id` of `INT_MAX` or more is `EINVAL` for every caller. A program's
+capability is asked at load and not at attach: attaching takes the program's
+descriptor. `PERF_EVENT_IOC_SET_BPF` takes only the types that see the
+system's events, `RAW_TRACEPOINT` and `TRACING`; another is `EINVAL`.
 
 **4.11 — The verifier fails closed.** Any construct it cannot prove safe is
 rejected. `VerifyError` carries an instruction index wherever one exists.

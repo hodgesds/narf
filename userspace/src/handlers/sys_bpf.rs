@@ -460,6 +460,9 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     if size < TFQ_PROBE_ADDR + 8 {
         return -EINVAL;
     }
+    if !capable(CAP_SYS_ADMIN) {
+        return -EPERM;
+    }
     if u32_at(&attr, TFQ_FLAGS) != 0 {
         return -EINVAL;
     }
@@ -544,6 +547,24 @@ fn prog_dev_bound_init(prog_type: u32, prog_flags: u32, ifindex: u32) -> Result<
     Ok(ifindex)
 }
 
+/// What `bpf_prog_load()` asks for on top of the CAP_BPF that the syscall gate
+/// checked: `is_net_admin_prog_type()` for a program that runs on the traffic
+/// of an interface or of other sockets, or decides for the tasks of a cgroup,
+/// and `is_perfmon_prog_type()` for one that sees the whole system's events.
+/// It is asked at load only, as there: attaching takes the program's
+/// descriptor, and whoever holds one was given it. A socket filter and a
+/// `BPF_PROG_TYPE_SYSCALL` program need no more than CAP_BPF.
+fn prog_type_capability(prog_type: u32) -> Option<u32> {
+    match prog_type {
+        BPF_PROG_TYPE_XDP
+        | narf_bpf::prog::BPF_PROG_TYPE_CGROUP_DEVICE
+        | narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB
+        | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG => Some(CAP_NET_ADMIN),
+        BPF_PROG_TYPE_RAW_TRACEPOINT | BPF_PROG_TYPE_TRACING => Some(CAP_PERFMON),
+        _ => None,
+    }
+}
+
 fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     let attr = match read_attr(attr_uptr, size) {
         Ok(a) => a,
@@ -600,18 +621,10 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     if insn_cnt == 0 || insn_cnt > narf_bpf::prog::MAX_INSNS {
         return -EINVAL;
     }
-    // Linux's `is_net_admin_prog_type()` gate in `bpf_prog_load()`
-    // (kernel/bpf/syscall.c): a program that runs on other sockets' data
-    // also needs CAP_NET_ADMIN (or CAP_SYS_ADMIN, `bpf_token_capable()`),
-    // on top of the CAP_BPF the syscall gate checked. Applied to the
-    // sockmap types; XDP and CGROUP_DEVICE are on Linux's list too but
-    // predate this check here.
-    if matches!(
-        prog_type,
-        narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG
-    ) && !(capable(CAP_NET_ADMIN) || capable(CAP_SYS_ADMIN))
-    {
-        return -EPERM;
+    if let Some(cap) = prog_type_capability(prog_type) {
+        if !bpf_token_capable(cap) {
+            return -EPERM;
+        }
     }
     let byte_len = insn_cnt * core::mem::size_of::<narf_bpf_isa::Insn>();
     // SAFETY: `copy_from_user_vec` validates the range and the length bound
@@ -1149,6 +1162,13 @@ fn map_create(attr_uptr: u64, size: usize) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
+    // `map_create()`, "check privileged map type permissions": a map of
+    // sockets or of redirect targets.
+    if (kind.is_sockmap() || matches!(kind, MapKind::DevMap | MapKind::XskMap))
+        && !bpf_token_capable(CAP_NET_ADMIN)
+    {
+        return -EPERM;
+    }
 
     let map_attr = MapAttr {
         kind,
@@ -1260,10 +1280,13 @@ fn enable_stats(attr_uptr: u64, size: usize) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
-    if size < END
-        || u32_at(&attr, 0) != BPF_STATS_RUN_TIME
-        || attr[END..size].iter().any(|b| *b != 0)
-    {
+    if size < END || attr[END..size].iter().any(|b| *b != 0) {
+        return -EINVAL;
+    }
+    if !capable(CAP_SYS_ADMIN) {
+        return -EPERM;
+    }
+    if u32_at(&attr, 0) != BPF_STATS_RUN_TIME {
         return -EINVAL;
     }
 

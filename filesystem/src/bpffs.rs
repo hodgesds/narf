@@ -38,7 +38,7 @@
 //! yields reads and writes as `EINVAL` (Linux's `bpf_dummy_read` /
 //! `bpf_dummy_write`) and downcasts to `BpfPin`, not to `ProgFile`, so no
 //! `bpf(2)` command will accept it as a program or map fd. Recovering the real
-//! object is [`BpfDir::pinned_object`], which only a caller that already knows
+//! object is [`BpfPin::object`], which only a caller that already knows
 //! about bpffs can reach.
 //!
 //! ## What is deliberately absent
@@ -52,8 +52,9 @@
 //! renames a pin — `bpftool` unpins and re-pins — and an unexercised
 //! atomic-replace path is a place for a reference to go missing silently.
 //!
-//! // LINUX-GAP: no per-mount `mode=`/`uid=`/`gid=` options. Every pin stats as
-//! `0600 root:root`, which is what Linux's default umask produces anyway.
+//! // LINUX-GAP: no per-mount `mode=`/`uid=`/`gid=` options. A pin starts as
+//! `0600` and its maker's, which is what Linux's default umask produces, and
+//! `chmod` and `chown` change that.
 //!
 //! GPL-2.0-or-later — NARF is GPL-2.0-or-later as of 2026-05-20.
 
@@ -77,7 +78,7 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, 
 // a `get_next_ino()` number (`bpf_get_inode`).
 const BPFFS_ROOT_INO: u64 = 1;
 
-/// Permission bits a pin stats with. Linux uses
+/// Permission bits a pin starts with. Linux uses
 /// `S_IFREG | ((S_IRUSR | S_IWUSR) & ~current_umask())` in `bpf_obj_do_pin`.
 const PIN_PERMS: u16 = 0o600;
 
@@ -93,6 +94,9 @@ pub struct BpfPin {
     ino: u64,
     /// The mount's `st_dev`.
     dev: u64,
+    perms: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
     obj: Arc<dyn FileOps>,
 }
 
@@ -147,10 +151,33 @@ impl FileOps for BpfPin {
             blocks: 0,
             mode: Mode {
                 file_type: FileType::File,
-                perms: PIN_PERMS,
+                perms: self.perms.load(Ordering::Relaxed) as u16,
             },
             mtime_cycles: 0,
         }
+    }
+
+    fn owners(&self) -> (u32, u32) {
+        (
+            self.uid.load(Ordering::Relaxed),
+            self.gid.load(Ordering::Relaxed),
+        )
+    }
+
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.uid.store(uid, Ordering::Relaxed);
+            self.gid.store(gid, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.perms
+                .store(u32::from(perms) & 0o7777, Ordering::Relaxed);
+            Ok(())
+        })
     }
 
     /// The hook `BPF_OBJ_GET` recovers the pin through when it has resolved a
@@ -183,6 +210,8 @@ pub struct BpfDir {
     dev: u64,
     entries: IrqSafeSpinLock<BTreeMap<String, BpfEntry>>,
     perms: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
 }
 
 impl fmt::Debug for BpfDir {
@@ -201,10 +230,14 @@ impl BpfDir {
             dev,
             entries: IrqSafeSpinLock::new(BTreeMap::new()),
             perms: AtomicU32::new(u32::from(perms)),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
         }
     }
 
-    /// Pin `obj` under `name`, taking a strong reference to it.
+    /// Pin `obj` under `name`, taking a strong reference to it. The pin is
+    /// `owner`'s (uid and gid) with mode 0600 (`bpf_get_inode` ->
+    /// `inode_init_owner`).
     ///
     /// `Err(FsError::Busy)` when the name is taken — the caller maps that to
     /// `EEXIST`, matching Linux, where `user_path_create` refuses a positive
@@ -212,7 +245,12 @@ impl BpfDir {
     /// atomic replace: silently dropping the previous pin's reference would
     /// free an object out from under a loader that believed its pin still
     /// named it.
-    pub fn pin_object(&self, name: &str, obj: Arc<dyn FileOps>) -> Result<Arc<BpfPin>, FsError> {
+    pub fn pin_object(
+        &self,
+        name: &str,
+        obj: Arc<dyn FileOps>,
+        owner: (u32, u32),
+    ) -> Result<Arc<BpfPin>, FsError> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(FsError::InvalidPath);
         }
@@ -223,22 +261,26 @@ impl BpfDir {
         let pin = Arc::new(BpfPin {
             ino: crate::inode_id::get_next_ino(),
             dev: self.dev,
+            perms: AtomicU32::new(u32::from(PIN_PERMS)),
+            uid: AtomicU32::new(owner.0),
+            gid: AtomicU32::new(owner.1),
             obj,
         });
         g.insert(name.to_string(), BpfEntry::Pin(Arc::clone(&pin)));
         Ok(pin)
     }
 
-    /// The object pinned under `name`, with a fresh strong reference.
+    /// The pin called `name`: its owner and mode say who may have
+    /// [`BpfPin::object`].
     ///
     /// `None` for an absent name *and* for a name that is a subdirectory: a
     /// directory is not a BPF object, and the caller distinguishes the two
     /// cases (`ENOENT` vs `EACCES`) by also asking [`Self::has_entry`].
     #[must_use]
-    pub fn pinned_object(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    pub fn pin(&self, name: &str) -> Option<Arc<BpfPin>> {
         let g = self.entries.lock();
         match g.get(name)? {
-            BpfEntry::Pin(p) => Some(p.object()),
+            BpfEntry::Pin(p) => Some(Arc::clone(p)),
             BpfEntry::Dir(_) => None,
         }
     }
@@ -423,6 +465,18 @@ impl DirOps for BpfDir {
             .store(u32::from(perms) & 0o7777, Ordering::Relaxed);
     }
 
+    fn dir_owners(&self) -> (u32, u32) {
+        (
+            self.uid.load(Ordering::Relaxed),
+            self.gid.load(Ordering::Relaxed),
+        )
+    }
+
+    fn set_dir_owners(&self, uid: u32, gid: u32) {
+        self.uid.store(uid, Ordering::Relaxed);
+        self.gid.store(gid, Ordering::Relaxed);
+    }
+
     /// The hook [`as_bpf_dir`] downcasts through — and therefore the thing that
     /// makes "is this path in bpffs?" answerable at all.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
@@ -439,10 +493,10 @@ impl BpfFs {
     /// A fresh, empty bpffs.
     #[must_use]
     pub fn new() -> Self {
-        // 0o700: Linux's bpffs root is world-traversable, but NARF has no
-        // per-mount `mode=` option to tighten it with afterwards, and a pin is
-        // a capability. `dir_mode` is settable through `chmod(2)` if a
-        // deployment wants it looser.
+        // 0o700: Linux's bpffs root is 0o1777 without a `mode=` option, so
+        // that everybody may pin there, and each pin's own owner and mode say
+        // who may open it. NARF starts with root alone and has no `mode=`;
+        // `chmod(2)` on the root opens it up.
         Self {
             root: Arc::new(BpfDir::new(
                 0o700,
@@ -505,6 +559,9 @@ mod smoke {
     #[derive(Debug)]
     struct Probe;
 
+    /// The owner of the pins made here.
+    const ROOT: (u32, u32) = (0, 0);
+
     impl FileOps for Probe {
         fn read<'a>(&'a self, _o: u64, _b: &'a mut [u8]) -> FsFuture<'a, usize> {
             Box::pin(async { Err(FsError::Unsupported) })
@@ -566,7 +623,7 @@ mod smoke {
         let root = fs.root_dir();
         let (obj, weak) = probe();
 
-        if root.pin_object("prog", obj.clone()).is_err() {
+        if root.pin_object("prog", obj.clone(), ROOT).is_err() {
             return TestResult::Fail("pin_object refused a fresh name");
         }
 
@@ -580,8 +637,8 @@ mod smoke {
         // …and it is still *retrievable*, not merely alive — an object kept
         // alive by a reference nothing can find again would pass the check
         // above while being useless.
-        let Some(back) = root.pinned_object("prog") else {
-            return TestResult::Fail("pinned_object lost the object after the handle closed");
+        let Some(back) = root.pin("prog").map(|pin| pin.object()) else {
+            return TestResult::Fail("the pin lost the object after the handle closed");
         };
         drop(back);
 
@@ -603,18 +660,18 @@ mod smoke {
         let fs = BpfFs::new();
         let root = fs.root_dir();
         let (obj, _weak) = probe();
-        if root.pin_object("m", Arc::clone(&obj)).is_err() {
+        if root.pin_object("m", Arc::clone(&obj), ROOT).is_err() {
             return TestResult::Fail("pin_object refused a fresh name");
         }
-        let Some(back) = root.pinned_object("m") else {
-            return TestResult::Fail("pinned_object found nothing");
+        let Some(back) = root.pin("m").map(|pin| pin.object()) else {
+            return TestResult::Fail("the pin was not found");
         };
         if !Arc::ptr_eq(&obj, &back) {
-            return TestResult::Fail("pinned_object returned a different allocation");
+            return TestResult::Fail("the pin returned a different allocation");
         }
         // A miss is a miss, not a fabrication.
-        if root.pinned_object("absent").is_some() {
-            return TestResult::Fail("pinned_object invented an entry");
+        if root.pin("absent").is_some() {
+            return TestResult::Fail("a pin was invented");
         }
         TestResult::Pass
     }
@@ -627,10 +684,10 @@ mod smoke {
         let root = fs.root_dir();
         let (first, first_weak) = probe();
         let (second, second_weak) = probe();
-        if root.pin_object("dup", first).is_err() {
+        if root.pin_object("dup", first, ROOT).is_err() {
             return TestResult::Fail("first pin refused");
         }
-        match root.pin_object("dup", second) {
+        match root.pin_object("dup", second, ROOT) {
             Err(FsError::Busy) => {}
             Err(_) => return TestResult::Fail("duplicate pin reported the wrong error"),
             Ok(_) => return TestResult::Fail("duplicate pin succeeded — it must be EEXIST"),
@@ -656,7 +713,7 @@ mod smoke {
         let (obj, _w) = probe();
 
         for bad in ["", ".", "..", "a/b"] {
-            if root.pin_object(bad, Arc::clone(&obj)).is_ok() {
+            if root.pin_object(bad, Arc::clone(&obj), ROOT).is_ok() {
                 return TestResult::Fail("pin_object accepted a name that is not a leaf");
             }
         }
@@ -668,7 +725,7 @@ mod smoke {
         }
 
         // A pin is not readable or writable as bytes.
-        if root.pin_object("p", obj).is_err() {
+        if root.pin_object("p", obj, ROOT).is_err() {
             return TestResult::Fail("pin_object refused a fresh name");
         }
         let Some(node) = root.lookup("p") else {
@@ -712,10 +769,10 @@ mod smoke {
         let Some(sub) = as_bpf_dir(&*sub) else {
             return TestResult::Fail("a bpffs subdirectory is not a BpfDir");
         };
-        if sub.pin_object("inner", obj).is_err() {
+        if sub.pin_object("inner", obj, ROOT).is_err() {
             return TestResult::Fail("pin into a subdirectory failed");
         }
-        if root.pinned_object("sub").is_some() {
+        if root.pin("sub").is_some() {
             return TestResult::Fail("a directory answered as a pinned object");
         }
         if !root.has_entry("sub") {
@@ -777,7 +834,7 @@ mod smoke {
 
         // Pin through the registry the way the syscall handler will.
         let pinned = registry().resolve_parent_absolute("/bpffs-smoke/x", |_fs, dir, leaf| {
-            as_bpf_dir(&*dir).map(|d| d.pin_object(leaf, Arc::clone(&obj)).is_ok())
+            as_bpf_dir(&*dir).map(|d| d.pin_object(leaf, Arc::clone(&obj), ROOT).is_ok())
         });
         if pinned != Some(Some(true)) {
             verdict = TestResult::Fail("pin through resolve_parent_absolute failed");

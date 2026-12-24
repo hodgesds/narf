@@ -403,6 +403,17 @@ pub(crate) fn bpf_prog_detach(attr_uptr: u64, size: usize) -> i64 {
         Ok(t) => t,
         Err(e) => return e,
     };
+    // The target alone names what goes away, without a descriptor that shows
+    // it is the caller's. Linux takes an XDP program off an interface through
+    // rtnetlink, which asks for CAP_NET_ADMIN; a probe needs what loading a
+    // program for it does.
+    let cap = match target {
+        LinkTarget::Xdp(_) => CAP_NET_ADMIN,
+        LinkTarget::Probe(_) => CAP_PERFMON,
+    };
+    if !bpf_token_capable(cap) {
+        return -EPERM;
+    }
     // LINUX-GAP: `attach_bpf_fd` is not read. Linux only consults it to pick
     // *which* of several `BPF_F_ALLOW_MULTI` programs to remove, and NARF's
     // hooks hold one. Validating it would imply a per-program detach that does
@@ -477,7 +488,7 @@ fn cgroup_device_detach(attr: &[u8; ATTR_BUF]) -> i64 {
     // An fd that is not a device program is "no program", as Linux's
     // `IS_ERR(prog) → prog = NULL`.
     let prog = device_prog_from_fd(u32_at(attr, PA_ATTACH_BPF_FD)).ok();
-    let net_capable = capable(CAP_NET_ADMIN) || capable(CAP_SYS_ADMIN);
+    let net_capable = bpf_token_capable(CAP_NET_ADMIN);
     match crate::cgroup_bpf::detach(
         &cg,
         prog.as_ref(),
@@ -847,6 +858,10 @@ pub(crate) fn bpf_prog_query(attr_uptr: u64, size: usize) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
+    // `bpf_net_capable()`.
+    if !bpf_token_capable(CAP_NET_ADMIN) {
+        return -EPERM;
+    }
     if size < Q_COUNT + 4 {
         return -EINVAL;
     }
