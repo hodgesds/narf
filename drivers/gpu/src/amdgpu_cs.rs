@@ -162,11 +162,6 @@ pub struct Submission {
     /// The user fence (`AMDGPU_CHUNK_ID_FENCE`): a GEM handle and the byte
     /// offset the job's handle is written at once it completes.
     pub user_fence: Option<(u32, u32)>,
-    /// The GPU address of the user fence's 8-byte slot in the job's VM
-    /// (`VmState::va_of`), filled in by `dispatch_async` once the fence BO
-    /// is resolved. `None` when the BO is not mapped in this space: the
-    /// ring cannot write it and the CPU fallback writes on retire.
-    pub user_fence_addr: Option<u64>,
 }
 
 /// One `drm_amdgpu_cs_chunk_syncobj { handle, flags, point }` (a binary
@@ -176,12 +171,6 @@ pub struct SyncobjPoint {
     pub handle: u32,
     pub flags: u32,
     pub point: u64,
-}
-
-impl Submission {
-    pub(crate) fn aligned_user_fence(&self) -> Option<u64> {
-        self.user_fence_addr.filter(|&address| address % 8 == 0)
-    }
 }
 
 /// `drm_amdgpu_cs_chunk_dep`: a submission named by its context, ring and
@@ -530,7 +519,6 @@ pub fn parse(
         bo_handles,
         dependencies,
         user_fence,
-        user_fence_addr: None,
     })
 }
 
@@ -621,11 +609,6 @@ pub trait Submitter: Send + Sync {
         seq: u64,
         deadline_ns: u64,
     ) -> Pin<Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>>;
-    /// Hardware writeback eligibility for an accepted submission. The ioctl
-    /// can choose its fallback before the worker writes a single packet.
-    fn writes_user_fence(&self, _submission: &Submission) -> bool {
-        false
-    }
 }
 
 static SUBMITTERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn Submitter>)>> =
@@ -969,14 +952,14 @@ impl narf_filesystem::DrmFence for Scheduled {
 
 /// A job's user fence, written with the job's handle when the job retires.
 ///
-/// Fallback only: the ring writes it on the submit path
-/// (`amdgpu_ring_emit_fence` after the IBs, as in Linux) whenever the fence
-/// BO is mapped in the job's VM and the ring can emit the write — see
-/// `Submission::user_fence_addr` and `Submitter::writes_user_fence`. The
-/// CPU store below runs only for submissions the ring could not write (an
-/// unmapped fence BO, an unaligned slot, a gang or ring without the packet),
-/// and is a no-op once the ring has already written the ticket, so a client
-/// polling the buffer sees the ring's write, not a retire round-trip.
+/// The CPU stores it through the buffer's own mapping, on every engine: the
+/// value lands in the buffer the FENCE chunk names, whatever the client's
+/// address space maps. Packets of a kernel ring run in VMID 0, so an address
+/// of the client's space is never put into one.
+///
+/// LINUX-GAP: Linux has the ring write it (`amdgpu_ring_emit_fence` at
+/// `job->uf_addr`, the buffer's own GPU address from
+/// `amdgpu_bo_gpu_offset`), without a CPU round trip.
 struct UserFence {
     object: Arc<crate::amdgpu_gem::GemMapping>,
     offset: u64,
@@ -1266,7 +1249,7 @@ pub async fn dispatch_async(
     // dependency waits as well, and recheck on each polling iteration.
     crate::amdgpu_gem::ensure_placement_live(card)?;
     let started = narf_time::monotonic_ns();
-    let (mut submission, bo_list_handle) = validated(arg, vm, ctx)?;
+    let (submission, bo_list_handle) = validated(arg, vm, ctx)?;
     engine.validate_submission(&submission)?;
     // amdgpu_ctx_get_entity: a context whose job hung or was canceled
     // fails every later submission with that error.
@@ -1354,16 +1337,13 @@ pub async fn dispatch_async(
         }
     }
     // amdgpu_cs_p1_user_fence: a one-page buffer of this open, with the
-    // 8-byte fence inside it, and never a userptr (EINVAL). Its GPU address
-    // in this space is what the ring writes at emit time; without a mapping
-    // the CPU fallback writes on retire instead.
+    // 8-byte fence inside it, and never a userptr (EINVAL).
     let user_fence = match submission.user_fence {
         Some((handle, offset)) => {
             let object = gem.lookup(handle).ok_or(FsError::InvalidData)?;
             if object.byte_len != 4096 || offset > 4096 - 8 || object.is_userptr() {
                 return Err(FsError::InvalidData);
             }
-            submission.user_fence_addr = vm.va_of(&object, u64::from(offset), 8);
             Some((object.clone(), object.mapping(), u64::from(offset)))
         }
         None => None,
@@ -1457,18 +1437,19 @@ pub async fn dispatch_async(
         retired.push(object.dma_buf().resv.add_prepared(snapshot, &addition));
     }
     if let Some((_, object, offset)) = user_fence {
-        // The ring already wrote this job's fence at emit time
-        // (`Submitter::writes_user_fence`): no CPU store on retire.
-        if !engine.writes_user_fence(&submission) {
-            defer_until(
-                card,
-                alloc::vec![seq],
-                Box::new(UserFence {
-                    object,
-                    offset,
-                    ticket: seq,
-                }),
-            );
+        defer_until(
+            card,
+            alloc::vec![seq],
+            Box::new(UserFence {
+                object,
+                offset,
+                ticket: seq,
+            }),
+        );
+        // A client polls the buffer without another ioctl. A job that ended
+        // before its fence was registered has no completion left to store it.
+        if engine.gone(seq) {
+            retire(card, &|ticket| engine.gone(ticket));
         }
     }
     // amdgpu_cs_post_dependencies: a timeline point for a non-zero point,

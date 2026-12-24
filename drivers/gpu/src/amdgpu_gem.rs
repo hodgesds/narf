@@ -1447,8 +1447,16 @@ impl GemPlacement {
     /// Store `value` at byte `offset` from the CPU.
     pub fn store_u64(&self, offset: u64, value: u64) -> Option<()> {
         let at = self.cpu_ptr(offset)?;
-        // SAFETY: as `load_u64`.
-        unsafe { core::ptr::write_volatile(at.cast::<[u8; 8]>(), value.to_le_bytes()) };
+        let word = at.cast::<u64>();
+        // SAFETY: as `load_u64`; the one-word store, which a reader that
+        // polls the value sees whole, is used where it is aligned.
+        unsafe {
+            if word.is_aligned() {
+                core::ptr::write_volatile(word, value.to_le());
+            } else {
+                core::ptr::write_volatile(at.cast::<[u8; 8]>(), value.to_le_bytes());
+            }
+        }
         Some(())
     }
 

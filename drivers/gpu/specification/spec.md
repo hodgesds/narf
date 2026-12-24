@@ -9710,7 +9710,9 @@ monitor behind a separate
 async mutex. The final framebuffer handoff starts its executor task; HDMI scans
 and firmware/display owner locks cannot delay its draining. The worker snapshots
 the IRQ counter before draining, releases its lock before all waits/yields, and
-uses a 100 ms watchdog drain in MSI mode. Unsupported/unavailable MSI keeps
+uses a 100 ms watchdog drain in MSI mode. After a pass that found vectors it
+samples the client rings (`amdgpu_navi48_platform::fence_interrupt`), so what
+finished jobs held goes at the interrupt. Unsupported/unavailable MSI keeps
 diagnosed polling at 1 ms. Partial setup is disabled where authority permits;
 an IH arming error fails the handoff with its owners retained. ARM hardware MSI
 is explicitly refused until ITS has real ITT backing; register models still
@@ -15305,7 +15307,8 @@ Dependencies must name a ring the engine serves and a handle of that ring.
 A `FENCE` chunk (`Submission::user_fence`: handle, offset) names a
 one-page GEM buffer of the open with the 8 bytes at `offset` inside it
 (EINVAL otherwise, as amdgpu_cs_p1_user_fence); the job's handle is stored
-there by the CPU when a fence read retires the job (`GemMapping` retains
+there by the CPU when a fence interrupt or read finds the job gone, on every
+engine that takes the chunk (`GemMapping` retains
 the exact placement through `defer_until`), never replacing a newer handle of the same ring.
 
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting
