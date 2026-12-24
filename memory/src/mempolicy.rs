@@ -485,7 +485,7 @@ fn alloc_with(
             // leaves the mask empty for both interleave modes, so a full node
             // spills to the nearest one of the cpuset, in the policy or not.
             let result = if unconstrained {
-                u_alloc_on(node, charge)
+                alloc_preferred(node, charge)
             } else {
                 alloc_preferred_within(node, allowed, charge)
             };
@@ -502,7 +502,7 @@ fn alloc_with(
             let preferred = policy.nodemask & allowed;
             let node = first_node(preferred).unwrap_or(local);
             if unconstrained {
-                u_alloc_on(node, charge)
+                alloc_preferred(node, charge)
             } else {
                 alloc_preferred_within(node, allowed, charge)
             }
@@ -511,6 +511,7 @@ fn alloc_with(
             alloc_preferred_many(policy.nodemask & allowed, allowed, anchor, charge)
         }
         // DEFAULT and LOCAL mean local-first, but never outside cpuset.mems.
+        MPOL_LOCAL if unconstrained => alloc_preferred(local, charge),
         _ if unconstrained => u_alloc_on(local, charge),
         _ => alloc_preferred_within(local, allowed, charge),
     }
@@ -611,6 +612,18 @@ fn alloc_preferred_many(
         .map(|&node| (node, node))
         .chain(rest.iter().map(|&node| (node, anchor)));
     alloc_first(nodes, anchor, charge)
+}
+
+/// Allocate on `node`, or else on the nearest node with room, where no cpuset
+/// limits the task. The default zone's own fallback passes over a node whose
+/// memory is all below 4 GiB, which a policy can name all the same.
+fn alloc_preferred(node: usize, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let online = frame::online_node_mask();
+    if online == 0 || frame::strict_zone(node) == frame::default_zone() {
+        u_alloc_on(node, charge)
+    } else {
+        alloc_preferred_within(node, online, charge)
+    }
 }
 
 /// Allocate on `preferred` when allowed, then try the remaining allowed
@@ -911,7 +924,8 @@ pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
         }
         _ => (nearest_node(policy.allowed, local), policy.allowed),
     };
-    let block = frame::alloc_pages_on(first.unwrap_or(local), order)?;
+    let first = first.unwrap_or(local);
+    let block = frame::alloc_pages_on_zoned(first, frame::strict_zone(first), order)?;
     // SAFETY: the kernel provides the topology hook, and the allocation
     // returned a valid physical frame.
     let node = unsafe { frame::narf_phys_node(block.start_address().raw()) };

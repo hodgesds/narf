@@ -3474,7 +3474,7 @@ fn alloc_frame_on_strict_inner(
 /// on a node whose memory is all below 4 GiB. A policy may name just that node,
 /// and its memory is then not the low end of anything (Linux
 /// `setup_per_zone_lowmem_reserve` counts the higher zones of the same node).
-fn strict_zone(node: usize) -> buddy::Zone {
+pub(crate) fn strict_zone(node: usize) -> buddy::Zone {
     let only_low = node_zone_total(node, buddy::Zone::Normal) == 0
         && node_zone_total(node, buddy::Zone::Dma32) != 0;
     if only_low {

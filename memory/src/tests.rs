@@ -14587,7 +14587,7 @@ kernel_test_in!(
 
 /// A node that is alone in a binding serves it from whatever zone its memory
 /// is in: on a machine whose node 0 ends below 4 GiB that is Dma32, while the
-/// default zone is Normal.
+/// default zone is Normal. So it does when a policy only prefers it.
 fn smoke_strict_allocation_uses_the_nodes_own_zone() -> TestResult {
     use crate::buddy::Zone;
     let mut low_only = 0;
@@ -14606,6 +14606,27 @@ fn smoke_strict_allocation_uses_the_nodes_own_zone() -> TestResult {
         crate::free_frame(frame);
         if !low {
             return TestResult::Fail("a strict request left its node");
+        }
+        for (mode, nodemask) in [
+            (crate::MPOL_PREFERRED, 1 << node),
+            (crate::MPOL_INTERLEAVE, 1 << node),
+            (crate::MPOL_LOCAL, 0),
+        ] {
+            let policy = crate::Mempolicy {
+                mode,
+                nodemask,
+                allowed: u64::MAX,
+                home_node: u32::MAX,
+                interleave_index: 0,
+            };
+            let Ok(frame) = crate::mempolicy::alloc_frame_with(policy, node) else {
+                return TestResult::Fail("a policy for a node with only low memory got no page");
+            };
+            let low = frame.start_address().raw() < Zone::DMA32_LIMIT_BYTES;
+            crate::free_frame(frame);
+            if !low {
+                return TestResult::Fail("a policy passed over a node with only low memory");
+            }
         }
     }
     if low_only == 0 {

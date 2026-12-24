@@ -343,7 +343,8 @@ pub fn shared_policy_possible() -> bool;
 pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
 /// Allocations under a policy try one node at a time, nearest first: its
 /// default zone, then Dma32 above that zone's reserve; a node whose memory is
-/// all below 4 GiB begins with Dma32. When all nodes are full the error is
+/// all below 4 GiB begins with Dma32, also under a policy that only prefers
+/// it. When all nodes are full the error is
 /// `ReservePressure` with a ticket for the nearest one's reclaimer.
 /// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
