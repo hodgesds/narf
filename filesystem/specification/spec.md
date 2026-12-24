@@ -1888,11 +1888,12 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. A kernel task that the kernel bound to its CPUs is not moved: `EINVAL`
-(`cgroup_procs_write_start`, `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a descriptor
-still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
-leaves the task charged where it was, whatever the limits there; moving a task
-that exits meanwhile is `ESRCH`.
+perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
+`PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
+descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
+refused move leaves the task charged where it was, whatever the limits there;
+moving a task that exits meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup

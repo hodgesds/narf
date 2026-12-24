@@ -240,10 +240,21 @@ fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
     let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
         return TestResult::Fail("mkdir failed");
     };
-    let task = narf_scheduler::spawn_with_spec(
-        core::future::pending::<()>(),
-        narf_scheduler::TaskSpec::unthrottled(),
-    );
+    // A process that an earlier test left behind can have the number of the
+    // new task, and the write is then about that process.
+    let task = (0..64)
+        .map(|_| {
+            narf_scheduler::spawn_with_spec(
+                core::future::pending::<()>(),
+                narf_scheduler::TaskSpec::unthrottled(),
+            )
+        })
+        .find(|task| !crate::cgroupfs::names_a_process(task.raw()));
+    let Some(task) = task else {
+        narf_scheduler::__reset_queues_for_test();
+        let _ = poll_once(root.rmdir(name));
+        return TestResult::Fail("64 new kernel tasks all had the number of a process");
+    };
     let id = task.raw().to_string();
     let refused = ["cgroup.procs", "cgroup.threads"].map(|file| {
         child.lookup(file).is_some_and(|f| {

@@ -2104,22 +2104,25 @@ fn parse_writer_id(text: &str, caller: impl FnOnce() -> Option<u64>) -> Result<u
     }
 }
 
-/// Linux `cgroup_procs_write_start`: a kernel task that the kernel bound to its
-/// CPUs (`PF_NO_SETAFFINITY`) does not leave the root cgroup, where a cpuset
-/// could not confine it. Kernel tasks are known by their scheduler id only, so
-/// an id that names a process or a thread of one is not looked up as such.
+/// Linux `cgroup_procs_write_start`: a kernel task whose CPUs are the kernel's
+/// decision (`PF_NO_SETAFFINITY`), one bound to a CPU or a workqueue worker,
+/// does not leave the root cgroup, where a cpuset could not confine it. Kernel
+/// tasks are known by their scheduler id only, so an id that names a process or
+/// a thread of one is not looked up as such.
 fn refuse_bound_kernel_task(id: u64) -> Result<(), FsError> {
-    if !narf_scheduler::task_affinity_is_bound(narf_scheduler::TaskId(id)) {
-        return Ok(());
+    if narf_scheduler::task_affinity_is_bound(narf_scheduler::TaskId(id)) && !names_a_process(id) {
+        Err(FsError::InvalidData)
+    } else {
+        Ok(())
     }
+}
+
+/// Whether `id` is that of a process or of a thread of one.
+pub(crate) fn names_a_process(id: u64) -> bool {
     // One lock at a time.
     let placed = { TASK_CGROUP.lock().contains_key(&id) };
     let thread = { THREAD_TGID.lock().contains_key(&id) };
-    if placed || thread || narf_scheduler::cgroup::task_id_for_process(id).is_some() {
-        Ok(())
-    } else {
-        Err(FsError::InvalidData)
-    }
+    placed || thread || narf_scheduler::cgroup::task_id_for_process(id).is_some()
 }
 
 /// `cgroup.threads` write: move one thread (Linux `__cgroup_procs_write`
