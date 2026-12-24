@@ -188,6 +188,10 @@ struct OverlayMount {
     changes: AtomicU64,
     /// Numbers the names of copies that are to have none.
     unnamed: AtomicU64,
+    /// The lower regular files that were copied up and are still held, by the
+    /// key of the copy: Linux's inode hash, which a lookup of the copy by any
+    /// name finds the `ovl_inode` in (`ovl_get_inode`).
+    copies: IrqSafeSpinLock<BTreeMap<InodeKey, Weak<OverlayFile>>>,
     /// Asked before anything is looked up, read or changed in a layer.
     access: LayerAccess,
 }
@@ -220,6 +224,13 @@ impl OverlayMount {
     /// lookup that starts from here on finds one or the other.
     fn copied(&self) {
         self.changes.fetch_add(2, Ordering::AcqRel);
+    }
+
+    /// The file that `upper`, which a lookup found in the upper layer, is the
+    /// copy of, if anybody still holds it from before the copy-up.
+    fn copied_from(&self, upper: &dyn FileOps) -> Option<Arc<OverlayFile>> {
+        let key = upper.inode_key();
+        self.copies.lock().get(&key).and_then(Weak::upgrade)
     }
 
     /// The change counter, once no change is under way.
@@ -507,7 +518,7 @@ impl UpperDir {
             return known;
         }
         let place = (Arc::clone(self), name.to_string());
-        let file = Arc::new(OverlayFile::new(place, lower, metacopy));
+        let file = OverlayFile::new(place, lower, metacopy);
         files.insert(name.to_string(), Arc::downgrade(&file));
         Some(file)
     }
@@ -751,7 +762,11 @@ impl Drop for UpperDir {
 
 /// Remove the entry of something being dropped from its directory's table,
 /// unless the name has been given to something else.
-fn forget_dropped<T>(table: &IrqSafeSpinLock<BTreeMap<String, Weak<T>>>, name: &str) {
+fn forget_dropped<K, Q, T>(table: &IrqSafeSpinLock<BTreeMap<K, Weak<T>>>, name: &Q)
+where
+    K: Ord + core::borrow::Borrow<Q>,
+    Q: Ord + ?Sized,
+{
     let mut table = table.lock();
     if table
         .get(name)
@@ -982,6 +997,7 @@ impl OverlayFs {
             layout: Mutex::new(()),
             changes: AtomicU64::new(0),
             unnamed: AtomicU64::new(0),
+            copies: IrqSafeSpinLock::new(BTreeMap::new()),
             access,
         });
         let root_upper = UpperDir::new(Arc::clone(&mount), Place::Root, upper, None, None);
@@ -1429,7 +1445,12 @@ impl OverlayDir {
             // still what the name is, and a rename has to wait for the copy.
             Ok(Some(FoundFile::Upper(file))) => match self.upper.known_file(name) {
                 Some(copying) if copying.copied_up().is_none() => Ok(copying as Arc<dyn FileOps>),
-                _ => Ok(file),
+                // Who holds a file from before its copy-up and who looks it up
+                // now have the same inode.
+                _ => Ok(match self.mount.copied_from(file.as_ref()) {
+                    Some(held) => held as Arc<dyn FileOps>,
+                    None => file,
+                }),
             },
             Ok(Some(FoundFile::Lower(lower))) => {
                 let file = self.upper.file(name, lower, None, seen)?;
@@ -2584,6 +2605,17 @@ impl DirOps for OverlayDir {
 
     fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // The upper layer knows its own file, not what the overlay shows it
+            // as. Copied before anything is locked, as in `link_entry`.
+            let copy = match (node.as_any())
+                .and_then(|any| any.downcast_ref::<OverlayFile>())
+                .filter(|file| Arc::ptr_eq(&file.mount, &self.mount))
+            {
+                Some(file) if file.is_gone() => return Err(FsError::NotFound),
+                Some(file) => Some(file.ensure_copied_up().await?),
+                None => None,
+            };
+            let node = copy.unwrap_or(node);
             let at = self.new_name(name).await?;
             at.upper.link_node(name, node).await?;
             self.created(at, name).await;
@@ -2609,8 +2641,10 @@ impl DirOps for OverlayDir {
 }
 
 /// A file whose data is in a lower layer only, or was when it was looked up.
-/// One is shared by every holder of the name ([`UpperDir::file`]).
+/// One is shared by every holder of the name ([`UpperDir::file`]), and once it is
+/// copied up by every holder of the copy ([`OverlayMount::copies`]).
 struct OverlayFile {
+    this: Weak<OverlayFile>,
     mount: Arc<OverlayMount>,
     /// The directory and name a copy-up puts it at; `None` once that name was
     /// removed, moved or replaced.
@@ -2639,6 +2673,10 @@ impl Drop for OverlayFile {
         if let Some((dir, name)) = place {
             forget_dropped(&dir.files, &name);
         }
+        let copy = self.upper_file.lock().take();
+        if let Some(copy) = copy {
+            forget_dropped(&self.mount.copies, &copy.inode_key());
+        }
     }
 }
 
@@ -2647,15 +2685,34 @@ impl OverlayFile {
         place: (Arc<UpperDir>, String),
         lower: Arc<dyn FileOps>,
         metacopy: Option<Arc<dyn FileOps>>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: Weak::clone(this),
             mount: Arc::clone(&place.0.mount),
             place: IrqSafeSpinLock::new(Some(place)),
             lower,
             metacopy,
             upper_file: IrqSafeSpinLock::new(None),
             copying: Mutex::new(()),
+        })
+    }
+
+    /// The copy-up is done: `copy` has the data from now on, and a lookup that
+    /// finds it finds this file. It knows it first, so that no lookup takes the
+    /// copy for another file.
+    fn publish_copy(&self, copy: &Arc<dyn FileOps>) {
+        let key = copy.inode_key();
+        // A special file is its driver's, which every open asks anew.
+        if key.ino != 0 && copy.stat().mode.file_type == FileType::File {
+            let this = Weak::clone(&self.this);
+            self.mount.copies.lock().insert(key, this);
         }
+        *self.upper_file.lock() = Some(Arc::clone(copy));
+    }
+
+    /// Whether its name was removed before there was a copy (`i_nlink == 0`).
+    fn is_gone(&self) -> bool {
+        self.place.lock().is_none() && self.copied_up().is_none()
     }
 
     fn copied_up(&self) -> Option<Arc<dyn FileOps>> {
@@ -2684,12 +2741,15 @@ impl OverlayFile {
 
     /// The file that takes an ioctl: only a special file, whose driver does.
     /// `ovl_file_operations` has no `.unlocked_ioctl`, and a filesystem's own
-    /// ioctl could change the lower file. LINUX-GAP: a file that was in the
-    /// upper layer when it was looked up is that layer's own, and takes them.
+    /// ioctl could change the lower file. LINUX-GAP: a file that is in the
+    /// upper layer, or was copied there, takes that layer's.
     fn ioctl_file(&self) -> Result<Arc<dyn FileOps>, FsError> {
+        if let Some(copy) = self.copied_up() {
+            return Ok(copy);
+        }
         match self.lower.stat().mode.file_type {
             FileType::File => Err(FsError::Unsupported),
-            _ => Ok(self.active()),
+            _ => Ok(Arc::clone(&self.lower)),
         }
     }
 
@@ -2767,7 +2827,7 @@ impl OverlayFile {
             }
             if let Some(upper) = &self.metacopy {
                 self.fill_metacopy(upper).await?;
-                *self.upper_file.lock() = Some(Arc::clone(upper));
+                self.publish_copy(upper);
                 self.mount.copied();
                 return Ok(Arc::clone(upper));
             }
@@ -2790,7 +2850,7 @@ impl OverlayFile {
                 None => self.copy_unnamed(owners).await,
             };
             if let Ok(copied) = &copied {
-                *self.upper_file.lock() = Some(Arc::clone(copied));
+                self.publish_copy(copied);
             }
             // Also when it failed: a lookup may have found the beginning of
             // the copy, which is gone.
@@ -3032,6 +3092,14 @@ impl FileOps for OverlayFile {
         self.inode().inode_flags()
     }
 
+    /// `ovl_fileattr_set`. LINUX-GAP: for a file that is not copied up yet
+    /// there is no copy-up here, as it can wait.
+    fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
+        self.copied_up()
+            .ok_or(FsError::Unsupported)?
+            .set_inode_flags(flags)
+    }
+
     /// `ovl_file_operations` sets no `.poll`, so an overlaid regular file is
     /// not pollable — the overlay does not change what the inode is. Decided
     /// per inode, so a special file showing through stays pollable.
@@ -3058,9 +3126,9 @@ impl FileOps for OverlayFile {
         self.inode().ino()
     }
 
-    // LINUX-GAP: `ovl_get_inode` keeps the lower inode's identity across the
-    // copy-up of a file, through the origin the upper file records. NARF
-    // records none, so a file looked up after its copy-up is another inode.
+    // LINUX-GAP: `ovl_get_inode` keeps the lower inode's identity for good,
+    // through the origin the upper file records. NARF records none, so it keeps
+    // it for as long as the file is held ([`OverlayMount::copies`]).
     fn inode_key(&self) -> InodeKey {
         match &self.metacopy {
             Some(upper) => upper.inode_key(),
@@ -3069,11 +3137,14 @@ impl FileOps for OverlayFile {
     }
 
     /// The upper file of a metacopy, which stays the inode when it gets its
-    /// data. LINUX-GAP: a lower file's are not passed on.
+    /// data, or the copy. LINUX-GAP: a lower file's are not passed on.
     fn inode_attrs(&self) -> InodeAttrs {
         match &self.metacopy {
             Some(upper) => upper.inode_attrs(),
-            None => shown_times(self.active().inode_attrs()),
+            None => match self.copied_up() {
+                Some(upper) => upper.inode_attrs(),
+                None => shown_times(self.lower.inode_attrs()),
+            },
         }
     }
 
@@ -3140,6 +3211,18 @@ impl FileOps for OverlayFile {
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move { self.active().fsync(data_only).await })
+    }
+
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().fsync_range(start, end, data_only).await })
+    }
+
+    fn sync_file_range<'a>(&'a self, start: u64, end: u64, flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().sync_file_range(start, end, flags).await })
+    }
+
+    fn cachestat_range(&self, first: u64, last: u64) -> Option<crate::CacheStat> {
+        self.active().cachestat_range(first, last)
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {

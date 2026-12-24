@@ -3056,8 +3056,8 @@ description. An exit gives it back before the parent is told
 (`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
 program may be replaced as soon as it was waited for. A usermode helper of the kernel
 is held to the same. A memfd counts from when it is opened again, not from
-`memfd_create`, and an active swap file does not run. LINUX-GAP: a file of an overlay
-that is copied up counts as another one for who looks it up from then on.
+`memfd_create`, and an active swap file does not run. A file of an overlay stays the
+same one when it is copied up while it is in use.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;

@@ -17,9 +17,6 @@
 //! [`WriteCount`] is one such use, until it is dropped. An open file description
 //! holds one, and what shares the description shares the count: a `fork` or an
 //! exit of a process with others changes no table.
-//!
-//! LINUX-GAP: a file of an overlay has another key once it was copied up, so who
-//! opened it before is not counted with who opens it after.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;

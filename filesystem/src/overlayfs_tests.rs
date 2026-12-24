@@ -985,6 +985,52 @@ fn smoke_overlay_lookup_overtaken_by_copy_up() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_lookup_overtaken_by_copy_up);
 
+/// A file that is held while it is copied up is one inode with what later
+/// lookups find, by its old name, a new one and a second one, and another than a
+/// new file at its name.
+fn smoke_overlay_copy_up_keeps_the_inode() -> TestResult {
+    let (lower, upper) = (layer("ovk-lower"), layer("ovk-upper"));
+    seed(&lower, &["f"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let key_at = |name| now(root.lookup_async(name)).map(|file| file.inode_key());
+
+    let Ok(held) = now(root.lookup_async("f")) else {
+        return TestResult::Fail("fixture: no lower file");
+    };
+    let key = held.inode_key();
+    check!(
+        now(held.set_perms(0o755)).is_ok() && held.inode_key() == key,
+        "a chmod of a lower file failed or made it another inode"
+    );
+    check!(
+        key_at("f") == Ok(key),
+        "a lookup after the copy-up found another inode"
+    );
+    check!(
+        now(root.link("f", "linked")).is_ok() && key_at("linked") == Ok(key),
+        "a link to the copy is another inode"
+    );
+    check!(
+        now(root.rename("f", "moved")).is_ok() && key_at("moved") == Ok(key),
+        "the renamed copy is another inode"
+    );
+    check!(
+        now(root.create("f")).is_ok() && key_at("f").is_ok_and(|other| other != key),
+        "a new file at the old name is the old inode"
+    );
+    drop(held);
+    check!(
+        key_at("moved").is_ok() && key_at("moved") == key_at("linked"),
+        "the copy is two inodes once nobody holds the file"
+    );
+    check!(
+        contents(&root, "moved").as_deref() == Ok("f"),
+        "the copy lost its data"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_copy_up_keeps_the_inode);
+
 /// Nothing can be moved to, linked or made in a directory that was removed.
 fn smoke_overlay_removed_dir_takes_nothing() -> TestResult {
     let (lower, upper) = (layer("ovr-lower"), layer("ovr-upper"));

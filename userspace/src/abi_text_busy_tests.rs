@@ -434,3 +434,46 @@ kernel_test_in!(
     "syscall_abi/text_busy",
     smoke_abi_text_busy_goes_by_the_filesystem
 );
+
+/// `ovl_get_inode`: a program of a lower layer is still the one that runs when it was
+/// copied up since, and is also not written to by another of its names.
+fn smoke_abi_text_busy_overlay_copy_is_the_program() -> TestResult {
+    with_fs(|| {
+        use narf_filesystem::FsInstance;
+        let lower = MemFs::with_seeds("tb-lower", &[("p", &NO_IMAGE)]).root();
+        let upper = MemFs::new("tb-upper").root();
+        let mounted = narf_filesystem::registry()
+            .mount(
+                &narf_filesystem::bootstrap_mount_authority(),
+                "/tb-overlay",
+                narf_filesystem::OverlayFs::new("overlay", upper, alloc::vec![lower]),
+            )
+            .map_err(|_| "fixture: could not mount an overlay")?;
+        let (old, new) = (c"/tb-overlay/p", c"/tb-overlay/moved");
+        let result = run(FAKE_TASK, "/tb-overlay/p").map(|()| {
+            let (old, new) = (old.as_ptr() as u64, new.as_ptr() as u64);
+            let changed = call(Syscall::Chmod.raw(), a1(old, 0o700));
+            let written = opens("/tb-overlay/p", O_RDWR);
+            let moved = call(Syscall::Rename.raw(), a1(old, new));
+            let written = [written, opens("/tb-overlay/moved", O_RDWR)];
+            crate::handlers::__test_forget_program(FAKE_TASK);
+            (changed, moved, written, opens("/tb-overlay/moved", O_RDWR))
+        });
+        let _ = narf_filesystem::registry().unmount(&mounted, "/tb-overlay");
+        let (changed, moved, written, ended) = result?;
+        if [changed, moved] != [Some(0), Some(0)] {
+            return Err("fixture: could not change the program");
+        }
+        if written != [Some(ETXTBSY), Some(ETXTBSY)] {
+            return Err("a running program was opened for writing after its copy-up");
+        }
+        if ended != Some(0) {
+            return Err("a program that ended is still busy");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/text_busy",
+    smoke_abi_text_busy_overlay_copy_is_the_program
+);
