@@ -9,10 +9,9 @@ use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
-use crate::netfilter::filter;
 use crate::netfilter::{
-    namespace, HookPoint, NetfilterAdminHandle, NetfilterRights, PktCtx, Verdict, NFPROTO_IPV4,
-    NFPROTO_UNSPEC,
+    conntrack, filter, namespace, HookPoint, NetfilterAdminHandle, NetfilterRights, PktCtx,
+    Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC,
 };
 use crate::netlink_netfilter::{
     build_replies_authorized, frame, push_attr, push_string_attr, NFNL_SUBSYS_NFTABLES, NLMSG_DONE,
@@ -926,6 +925,162 @@ fn nft_anonymous_sets_ranges_and_maps() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_anonymous_sets_ranges_and_maps);
+
+/// What `nft -f` sends for
+/// `table <family> filter { chain input { type filter hook input priority
+/// filter; policy drop; ct state established,related accept; iifname "lo"
+/// accept; tcp dport { 22, 80-443 } accept; } }`.
+fn host_firewall(family: u8) -> Vec<u8> {
+    let port = |port: u16| port.to_be_bytes();
+    let input = |exprs: &[Attrs]| {
+        let mut list = Attrs::new();
+        for expr in exprs {
+            list = list.nest(NFTA_LIST_ELEM, expr.clone());
+        }
+        Attrs::new()
+            .str(NFTA_RULE_TABLE, "filter")
+            .str(NFTA_RULE_CHAIN, "input")
+            .nest(NFTA_RULE_EXPRESSIONS, list)
+    };
+    let hook = Attrs::new()
+        .num(NFTA_HOOK_HOOKNUM, 1)
+        .num(NFTA_HOOK_PRIORITY, 0);
+    let chain = Attrs::new()
+        .str(NFTA_CHAIN_TABLE, "filter")
+        .str(NFTA_CHAIN_NAME, "input")
+        .num(NFTA_CHAIN_POLICY, NF_DROP as u32)
+        .str(NFTA_CHAIN_TYPE, "filter")
+        .nest(NFTA_CHAIN_HOOK, hook);
+    // Host byte order: IP_CT_ESTABLISHED and IP_CT_RELATED. With the
+    // operation, NFT_BITWISE_MASK_XOR, named.
+    let state = Attrs::new()
+        .num(1, 1)
+        .num(2, 1)
+        .num(3, 4)
+        .num(6, 0)
+        .value(4, &6u32.to_ne_bytes())
+        .value(5, &[0; 4]);
+    // `iifname "lo"` compares the whole name.
+    let mut lo = [0u8; 16];
+    lo[..2].copy_from_slice(b"lo");
+    let ports = Attrs::new()
+        .str(NFTA_SET_TABLE, "filter")
+        .str(NFTA_SET_NAME, "__set%d")
+        .num(NFTA_SET_FLAGS, 7)
+        .num(NFTA_SET_KEY_TYPE, 13)
+        .num(NFTA_SET_KEY_LEN, 2)
+        .num(NFTA_SET_ID, 1)
+        .nest(NFTA_SET_DESC, Attrs::new().num(NFTA_SET_DESC_SIZE, 5));
+    let mut list = Attrs::new();
+    for element in [
+        range_end(&port(0)),
+        element(&port(22)),
+        range_end(&port(23)),
+        element(&port(80)),
+        range_end(&port(444)),
+    ] {
+        list = list.nest(NFTA_LIST_ELEM, element);
+    }
+    let elements = Attrs::new()
+        .str(NFTA_SET_ELEM_LIST_SET, "__set%d")
+        .num(NFTA_SET_ELEM_LIST_SET_ID, 1)
+        .str(NFTA_SET_ELEM_LIST_TABLE, "filter")
+        .nest(NFTA_SET_ELEM_LIST_ELEMENTS, list);
+    let accept = || verdict(NF_ACCEPT);
+    let messages = [
+        (
+            NFT_MSG_NEWTABLE,
+            0,
+            Attrs::new().str(NFTA_TABLE_NAME, "filter").num(2, 0),
+        ),
+        (NFT_MSG_NEWCHAIN, 0, chain),
+        (
+            NFT_MSG_NEWRULE,
+            APPEND,
+            input(&[
+                ct_state(),
+                expr("bitwise", state),
+                cmp(1, &[0; 4]),
+                accept(),
+            ]),
+        ),
+        (
+            NFT_MSG_NEWRULE,
+            APPEND,
+            input(&[meta(6), cmp(0, &lo), accept()]),
+        ),
+        (NFT_MSG_NEWSET, NLM_F_CREATE, ports),
+        (NFT_MSG_NEWSETELEM, NLM_F_CREATE, elements),
+        (
+            NFT_MSG_NEWRULE,
+            APPEND,
+            input(&[
+                meta(16),
+                cmp(0, &[6]),
+                load(2, 2, 2),
+                lookup("__set%d", 1),
+                accept(),
+            ]),
+        ),
+    ];
+    let messages: Vec<Vec<u8>> = messages
+        .iter()
+        .enumerate()
+        .map(|(seq, (kind, flags, attrs))| message(*kind, *flags, family, seq as u32 + 1, attrs))
+        .collect();
+    batch(&messages)
+}
+
+/// The usual firewall of a host: what it began itself, what is local and what
+/// it serves gets in.
+fn nft_host_firewall() -> TestResult {
+    let nft = Nft::new(0x7566_7710);
+    kt_assert!(nft.raw(&host_firewall(NFPROTO_IPV4)).is_empty());
+    let (_, tables, chains, rules, sets) = nft.state();
+    kt_assert_eq!((tables, chains, rules, sets), (1, 1, 3, 1));
+    for (dport, reached) in [
+        (21, Verdict::Drop),
+        (22, Verdict::Accept),
+        (23, Verdict::Drop),
+        (80, Verdict::Accept),
+        (443, Verdict::Accept),
+        (444, Verdict::Drop),
+    ] {
+        kt_assert_eq!(nft.eval(HookPoint::LocalIn, &tcp(dport)), reached);
+    }
+    // Not TCP, though what would be its port is served.
+    let mut udp = tcp(22);
+    udp[9] = 17;
+    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &udp), Verdict::Drop);
+    let mut local = tcp(9999);
+    let mut ctx = PktCtx::new_ipv4(HookPoint::LocalIn, "lo", "", &mut local).with_net_ns(nft.ns);
+    kt_assert_eq!(filter::filter_input(&mut ctx), Verdict::Accept);
+
+    // The answer to a connection that the host made, and only that.
+    let mut answer = tcp(40_000);
+    answer[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    answer[16..20].copy_from_slice(&[10, 0, 0, 1]);
+    answer[20..22].copy_from_slice(&9999u16.to_be_bytes());
+    answer[33] = 0x12;
+    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &answer), Verdict::Drop);
+    let mut request = tcp(9999);
+    let mut ctx = PktCtx::new_ipv4(HookPoint::LocalOut, "", "lo", &mut request).with_net_ns(nft.ns);
+    kt_assert_eq!(conntrack::conntrack_hook(&mut ctx), Verdict::Accept);
+    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &answer), Verdict::Accept);
+    answer[21] ^= 1;
+    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &answer), Verdict::Drop);
+
+    // IPv6 packets meet no hooks yet. Such a table would let them all in, so
+    // it is refused and changes nothing.
+    let before = nft.state();
+    for family in [NFPROTO_INET, NFPROTO_IPV6] {
+        let sent = errors(&nft.raw(&host_firewall(family)));
+        kt_assert_eq!(sent.first(), Some(&(1, EOPNOTSUPP)));
+    }
+    kt_assert_eq!(nft.state(), before);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_host_firewall);
 
 /// `nft_delchain`, `nft_deltable`, `nft_flush`: a chain goes with its rules
 /// and a table with its chains, unless `NLM_F_NONREC` asks for an empty one.
