@@ -919,9 +919,7 @@ kernel_test_in!(
 // argv / parent, and asserts the rendered output matches that known state
 // — field counts + key fields, never brittle full strings. pid == tid
 // identity (like FAKE_TASK) so the TaskId-keyed comm/argv/fd tables and
-// the pid-keyed PARENT_OF row agree. Every hook this helper installs is
-// undone on exit so the filesystem crate's un-hooked-slot assertions
-// (`smoke_fd_lookup_no_hook_returns_none` etc.) still hold.
+// the pid-keyed PARENT_OF row agree. The FD_PATH hook is as it was on exit.
 
 /// Wire the procfs per-pid hooks to the real handlers, mount `ProcFs` at a
 /// UNIQUE per-pid path, run `body` (passed that mount base, e.g.
@@ -940,10 +938,9 @@ kernel_test_in!(
 ///     process-global `AtomicUsize` fn-pointer stores with no boot-time
 ///     install in a `kernel-test` build (the harness runs before
 ///     `install_all_hooks`). `install_proc_ext_hooks` / `install_proc_path_hooks`
-///     would leave FD_PATH / EXE_PATH / CWD_PATH / ENVIRON installed, which
-///     the filesystem crate's `smoke_fd_lookup_no_hook_returns_none`,
-///     `smoke_magic_links_empty_without_hook`, and `smoke_environ_empty_without_hook`
-///     tests assert are ABSENT. So this helper installs only what the
+///     would leave EXE_PATH / CWD_PATH / ENVIRON installed, which the filesystem
+///     crate's `smoke_magic_links_empty_without_hook` and
+///     `smoke_environ_empty_without_hook` tests assert are ABSENT. So this helper installs only what the
 ///     renderers under test need and what it can undo:
 ///       - `install_proc_hooks` (TASK_INFO / CURRENT_PID / LIST_PIDS) — no
 ///         test asserts these absent, and `pid_resolve`/`current_outer_pid`
@@ -969,9 +966,8 @@ fn with_procfs(
     // `handlers::kernel_buffers_guard` and `with_setup`, which does the same
     // for the tests that use the closure form of this harness.
     let _kbuf = crate::handlers::kernel_buffers_guard();
-    // FD_PATH: snapshot so we can restore the exact prior slot (0 in a
-    // kernel-test build) after the test, keeping the un-hooked fd-lookup
-    // assertion valid. Install by re-pointing through the restore seam.
+    // FD_PATH: snapshot so we can restore the exact prior slot after the test.
+    // Install by re-pointing through the restore seam.
     let fd_path_prev = narf_filesystem::procfs::__test_fd_path_hook_snapshot();
     narf_filesystem::procfs::__test_fd_path_hook_restore(crate::handlers::fd_path_of as usize);
     // Synthetic task with pid == tid identity + a real registry entry so
@@ -1001,8 +997,7 @@ fn with_procfs(
     };
     let outcome = body(&base);
     let _ = registry().unmount(&handle, &base);
-    // Undo the FD_PATH install so `smoke_fd_lookup_no_hook_returns_none`
-    // still sees the slot unhooked.
+    // Undo the FD_PATH install.
     narf_filesystem::procfs::__test_fd_path_hook_restore(fd_path_prev);
     if pid != FAKE_TASK {
         crate::handlers::release_reaped_task(pid);
@@ -4841,10 +4836,18 @@ fn smoke_abi_proc2_proc_dirfd_survives_chroot_in_pid_ns() -> TestResult {
         register(MANAGER_TASK, MANAGER_PID);
         register(VICTIM_TASK, VICTIM_PID);
         crate::pid_ns::unshare_pid_ns(MANAGER_TASK, MANAGER_PID);
+        let saved_pidns = narf_filesystem::procfs::__test_pidns_hooks_snapshot();
+        narf_filesystem::procfs::install_proc_pidns_hooks(
+            crate::handlers::proc_current_outer_pid,
+            crate::handlers::proc_pid_resolve,
+            crate::handlers::proc_pid_report,
+            crate::handlers::proc_current_tid,
+        );
         let result = match crate::pid_ns::inherit_into_child(MANAGER_TASK, FAKE_TASK, FAKE_TASK) {
             Some(inner) if inner == VICTIM_PID => proc_dirfd_chroot_walk(b"/proc/self/fdinfo/\0"),
             _ => Err("fixture: the caller did not get inner pid 2"),
         };
+        narf_filesystem::procfs::__test_pidns_hooks_restore(saved_pidns);
         crate::pid_ns::__test_reset();
         for task in [MANAGER_TASK, VICTIM_TASK] {
             crate::task::release_task(task);
