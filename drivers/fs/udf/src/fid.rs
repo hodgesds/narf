@@ -98,6 +98,22 @@ pub fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
+/// Bytes of a FID ahead of its variable-length tail.
+pub const FID_HEADER_LEN: usize = 38;
+
+/// The length on disc of the FID whose first [`FID_HEADER_LEN`] bytes `header`
+/// starts with (`udf_dir_entry_len`), or `None` when it is no FID.
+pub fn fid_record_length(header: &[u8]) -> Option<usize> {
+    if header.len() < FID_HEADER_LEN
+        || read_descriptor_tag(header, 0).tag_identifier != tag_id::FILE_IDENTIFIER_DESCRIPTOR
+    {
+        return None;
+    }
+    let l_fi = usize::from(header[19]);
+    let l_iu = usize::from(u16::from_le_bytes([header[36], header[37]]));
+    Some(align4(FID_HEADER_LEN + l_iu + l_fi))
+}
+
 /// Decode one File Identifier Descriptor at `buf[offset..]`. On
 /// success returns the decoded FID and the total bytes the record
 /// consumes on disc (already 4-byte aligned).

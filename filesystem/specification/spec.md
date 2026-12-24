@@ -2273,6 +2273,8 @@ pub struct ReaddirEntry { pub name: String, pub file_type: FileType, pub next: u
 pub trait DirOps {
     // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
     // up to `max` entries, each with the position that resumes after it.
+    // Fewer than `max` entries may mean that damage follows: the call at the
+    // position after them returns the error.
     fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
     // The same for an open directory whose per-open state is `stream`
     // (`file->private_data`); default: `readdir_async`.
