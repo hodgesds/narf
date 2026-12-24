@@ -6335,7 +6335,10 @@ and message limits, the minimum lowered by the overdrive minimum percentage
 when the board supports PPT overdrive); out-of-range writes are EINVAL. The
 store validates synchronously and `amdgpu_navi48_platform::set_power_cap(w)`
 applies SetPptLimit (0x32) on the executor, which needs the PPT feature
-(FEATURE_THROTTLERS_BIT); an accepted write is recorded
+(FEATURE_THROTTLERS_BIT), in the control queue of the level and `pp_dpm_*`
+writes (`amdgpu_dpm_level::ControlQueue`; RX 7000 likewise): writes apply in
+the order they were accepted on whichever CPUs their tasks run, as under
+Linux's `adev->pm.mutex`. An accepted write is recorded
 (`applied_power_cap`) and is what `power1_cap` reads, as Linux's
 `smu->current_power_limit`. `amdgpu_hwmon::publish_writable` adds writable
 attributes to the shared hwmon node; its `show` returns
@@ -13110,7 +13113,8 @@ percentage when the board supports PPT overdrive); out-of-range writes are
 EINVAL, and 0 is rejected (it means the default only for the default limit
 type, which hwmon does not use). The store validates synchronously and
 `amdgpu_navi22_platform::set_power_cap(w)` applies SetPptLimit (0x32) on the
-executor, which needs the PPT feature; `power1_cap` reads PMFW on every read,
+executor, which needs the PPT feature, in the order the writes were accepted
+(`amdgpu_dpm_level::ControlQueue`); `power1_cap` reads PMFW on every read,
 so the new limit is visible without recording it. The hwmon node is also
 published under the DRM device directory (`.../device/hwmon/hwmon<N>`, the
 Linux path), and `pp_dpm_sclk`/`pp_dpm_mclk` on the device directory show the
@@ -13347,9 +13351,9 @@ user's last level and profile (not its `pp_dpm_*` ranges), reads the
 activity-monitor tables and marks the controls ready; `withdraw()` clears
 that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
 publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
-change to a task; `CONTROL` serializes changes. Level and `pp_dpm_*` writes
-apply in the order they were accepted (`amdgpu_dpm_level::ControlQueue`; each
-level depends on the one before:
+change to a task; `CONTROL` serializes changes. All writes apply in the
+order they were accepted (`amdgpu_dpm_level::ControlQueue`), whichever CPUs
+their tasks run on (each level depends on the one before:
 `manual` keeps what it finds, `profile_exit` returns to the saved level, so
 `profile_exit` is checked against the level the queued writes leave,
 `amdgpu_dpm_level::PendingLevel`); a newer `pp_power_profile_mode` or
@@ -13522,7 +13526,21 @@ failure, cancellation, revocation and device loss are terminal and retain
 published memory. `status()` returns `Status { state, jpeg, proof }`.
 `route_interrupts(ih, status)` subscribes the started rings' VCN/VCN1
 (client 0x10/0x0e: 124 decode, 119/120 encode) and JPEG (153) sources and
-forwards them to `amdgpu_fence_navi22::Engine::{Vcn0, Vcn1, Jpeg}`.
+forwards them to `amdgpu_fence_navi22::Engine::{Vcn0, Vcn1, Jpeg}`, in an
+irq thread of the IH vector like the kernel-queue fence router (a plain task
+when the IH is polled).
+
+**CPUs.** The amdgpu tasks run on any CPU, as the works of Linux's
+`drm_sched` (ordered, unbound), `amdgpu_dm_irq` (unbound), reset-domain and
+system workqueues do; the IH drains and fence routers are irq threads of
+their vector. What the tasks share is behind the platform's `OWNER` mutex,
+the SMU, IH-service and placement mutexes or IRQ-safe locks, and a worker
+started on demand is claimed by a swap or under its queue's lock. A worker
+that ends gives its claim back with a swap (or under the lock) before it
+looks for late work. A lease or a buffer is dropped with the IRQ-safe queue
+locks released. The hang detector of an earlier owner neither registers for
+nor consumes an emitted job (`amdgpu_navi22_tdr`: its epoch is checked under
+the waker's lock).
 
 The retained platform owner also runs VCN3 idle work as Linux's
 `amdgpu_vcn_idle_work_handler`: VCN_IDLE_TIMEOUT (1 s) after the last use,
