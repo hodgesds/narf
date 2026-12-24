@@ -1068,7 +1068,7 @@ pub mod kernel_fpu {
 - **The boot CPU's speculation MSRs survive a system sleep.**
   `s3_resume::save_resume_context` saves Linux's `pm_save_spec_msr` list
   (`x86_64::pm_msr`) and `s3_wake_continuation` writes it back before the
-  device resume hook runs, for S3 and for a restored hibernation image. A
+  resume hook runs, for S3 and for a restored hibernation image. A
   `SPEC_CTRL` that does not read back as saved re-runs the CPU's policy
   transition, so the published state is never one the wake did not verify.
   The application processors reapply their policy in their bring-up.

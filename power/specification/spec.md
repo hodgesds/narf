@@ -819,7 +819,7 @@ slots and firmware enters them in different modes:
   the boot CPU's speculation-control MSRs that
   `save_resume_context` saved (`narf_arch::x86_64::pm_msr`, Linux
   `msr_restore_context`; `arch/specification/cpu-security.md`,
-  "System sleep"), and only then runs the device resume hook.
+  "System sleep"), and only then runs the resume hook.
 - `FirmwareWakingVector` (+12): firmware enters it in real mode,
   at a sub-1 MiB address. The kernel copies a real-mode stub to
   phys 0x8000 (the AP trampoline page, dead after bring-up) and
@@ -1026,7 +1026,7 @@ above 0x3 left by one and set bit 0. Calls after function 0 use revision 0
 on AMD and 1 on Intel, and a function runs only if its mask lists it.
 
 Suspend-to-idle calls `prepare_late` after the device fan-out and the
-framebuffer blank, before the IRQ mask:
+framebuffer blank, before the other CPUs stop:
 - screen off;
 - LPS0 entry (on AMD the vendor entry comes before the Microsoft Modern
   Standby pair, on Intel after it);
@@ -1227,10 +1227,16 @@ armed with `narf_interrupts::wake::enable_irq_wake`, the SCI among them, ends th
 sleep (`pm_system_wakeup`). The loop halts through
 `narf_arch::idle_halt_then_disable`, with the CPU's timers off
 (`timer_pump::tick_suspend`) as the clock stands still. A wakeup event at another
-CPU interrupts the parked one (`s2idle_wake`). S3 suspends the device interrupts
-in its syscore phase, but for the SCI, and masks right before the sleep what is
-not in `wake_irq_allowlist()` (the SCI's vector there is the one its handler was
-installed on, recorded in `narf_acpi`, not a FADT-derived value).
+CPU interrupts the parked one (`s2idle_wake`).
+
+S3 suspends the device interrupts at the same place and resumes them there on
+every way out, after a sleep and after an attempt that stopped before it. The SCI
+stays on (`set_no_suspend`; its vector is the one its handler was installed on,
+recorded in `narf_acpi`, not a FADT-derived value), since an event before the
+sleep must still end the suspend. The wake hook brings back only what
+`syscore_resume` does in Linux: the LAPIC, interrupt remapping, the IOAPICs and
+the clocks. The firmware leaves the sleep state, the other CPUs start, and then
+the devices resume, with their interrupts, in the thread that suspended them.
 
 `s2idle_loop` asks the platform's `wake` before each halt, with interrupts
 enabled and the clocks running; only the halt itself stands outside

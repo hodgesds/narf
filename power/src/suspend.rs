@@ -281,6 +281,43 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     #[cfg(target_arch = "x86_64")]
     let _acpi =
         crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S3);
+    crate::device_pm::set_platform_noirq(Some(crate::device_pm::PlatformNoirq {
+        prepare: device_irqs_suspend,
+        restore: device_irqs_resume,
+    }));
+    let result = suspend_devices_and_enter(cap);
+    crate::device_pm::set_platform_noirq(None);
+    PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+    result
+}
+
+/// The ACPI interrupt stays an ordinary one up to the sleep: an event that it
+/// brings before that must still end the suspend.
+fn keep_sci(on: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(sci) = narf_acpi::sci_vector() {
+        narf_interrupts::wake::set_no_suspend(sci, on);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = on;
+}
+
+/// `suspend_device_irqs`, between the devices' late and noirq suspend.
+fn device_irqs_suspend() {
+    keep_sci(true);
+    narf_interrupts::wake::suspend_device_irqs();
+}
+
+/// `resume_device_irqs`, between their noirq and early resume.
+fn device_irqs_resume() {
+    narf_interrupts::wake::resume_device_irqs();
+    keep_sci(false);
+}
+
+/// `suspend_devices_and_enter`. Leaves the phase for the caller to end.
+fn suspend_devices_and_enter(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
     PHASE.store(SuspendPhase::QuiescingDrivers as u8, Ordering::Release);
     // suspend_devices_and_enter: dpm_suspend_start stops at the first device
     // that fails (an outstanding DMA/mailbox transaction never powers off);
@@ -290,7 +327,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     if !crate::device_pm::suspend_all_devices().ok() {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(SuspendError::Aborted);
     }
     // suspend_devices_and_enter: `if (suspend_test(TEST_DEVICES))
@@ -299,7 +335,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
     }
     // Blank the framebuffer + park the console hook so the FB
@@ -312,7 +347,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
     }
     // Nonboot-CPU phase (#4086): Linux disable_nonboot_cpus()
@@ -321,7 +355,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(SuspendError::Aborted);
     }
     if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Processors) {
@@ -329,7 +362,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
     }
     // Syscore phase (#4086): after devices + platform prepare,
@@ -341,7 +373,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(SuspendError::Aborted);
     }
     // `if (suspend_test(TEST_CORE)) goto Resume_devices`:
@@ -352,7 +383,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
     }
     PHASE.store(SuspendPhase::SyncingCache as u8, Ordering::Release);
@@ -384,9 +414,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
                     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
                     let _ = crate::device_pm::resume_all_devices();
                     invoke_fb_resume();
-                    restore_irq_masks();
                     PHASE.store(SuspendPhase::ThawingUserspace as u8, Ordering::Release);
-                    PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
                     return Ok(());
                 }
                 Err(e) => {
@@ -399,9 +427,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
                     PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
                     let _ = crate::device_pm::resume_all_devices();
                     invoke_fb_resume();
-                    restore_irq_masks();
                     PHASE.store(SuspendPhase::ThawingUserspace as u8, Ordering::Release);
-                    PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
                     return Err(e);
                 }
             }
@@ -418,7 +444,6 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     let _resume_report = crate::device_pm::resume_all_devices();
     invoke_fb_resume();
     PHASE.store(SuspendPhase::ThawingUserspace as u8, Ordering::Release);
-    PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
     Err(SuspendError::NotImplemented)
 }
 
@@ -842,8 +867,7 @@ pub(crate) fn restore_ioapic() {
 fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     let slp = s3_slp_typ().ok_or(SuspendError::NotImplemented)?;
-    // `ioapic_suspend`, before the vectors below are masked: 8 IOAPICs of up
-    // to 256 pins.
+    // `ioapic_suspend`: 8 IOAPICs of up to 256 pins.
     let mut ioapic = alloc::vec::Vec::with_capacity(8 * 256);
     // SAFETY: the IOAPICs this kernel mapped are live.
     unsafe { narf_acpi::ioapic::save_all(&mut ioapic) };
@@ -862,11 +886,6 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     // Stamp the pre-suspend TSC so the resume hook can detect a
     // backwards jump and propagate to the timekeeping subsystem.
     snapshot_tsc_pre_suspend();
-    // Snapshot every IRQ vector's pre-suspend mask state and mask all but
-    // the wake sources (`suspend_device_irqs`, which leaves the SCI on): the
-    // firmware wakes the machine once it sleeps, but an event before that,
-    // such as the RTC's alarm, must still end the suspend.
-    let _ = snapshot_and_mask_irqs(&crate::s2idle::wake_irq_allowlist());
     // setjmp the caller. On wake we'll re-enter via longjmp with
     // S3_RESUMED_SENTINEL.
     let mut jmp_snapshot = narf_arch::x86_64::setjmp::JmpBuf::default();
@@ -882,9 +901,8 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
         // acpi_pm_finish: acpi_disable_wakeup_devices and
         // acpi_leave_sleep_state.
         acpi_leave_sleep_state_s3();
-        // Device fan-out already ran in the continuation; just unwind.
-        PHASE.store(SuspendPhase::ThawingUserspace as u8, Ordering::Release);
-        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        // The caller resumes the CPUs and the devices.
+        PHASE.store(SuspendPhase::RestoringCpuState as u8, Ordering::Release);
         return Ok(());
     }
     // Stash the JmpBuf where the wake continuation can find it.
@@ -1035,123 +1053,6 @@ pub fn s3_enter(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), Suspe
         crate::autosleep::on_resume();
     }
     result
-}
-
-// ── IRQ-source mask snapshot ────────────────────────────────────────
-//
-// On S3 entry every IRQ vector except wake-sources must be soft-
-// masked so a spurious controller IRQ between PM1 SLP_EN latch and
-// the actual sleep entry doesn't wake the system. On resume we
-// restore each vector's prior mask state from the snapshot.
-//
-// Wake-sources are identified by `PMC.WAKE_STS` on AMD SoCs (the
-// platform tells the OS which lines latched during sleep); on
-// Intel they live in GPE blocks. We don't poll them here — the
-// platform driver does — but we keep them unmasked through the
-// snapshot/restore so when wake fires the LAPIC routes them to
-// dispatch.
-//
-// Reference: Linux `kernel/irq/pm.c::suspend_device_irqs`.
-
-/// Snapshot of the soft-mask state of every IRQ vector. Packed as
-/// 4 × 64-bit words covering vectors 0..=255. Vectors 0..=31 are
-/// CPU exceptions; we still snapshot them for parity but they're
-/// never soft-maskable on real silicon (the kernel doesn't disable
-/// exception delivery).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct IrqMaskSnapshot {
-    pub words: [u64; 4],
-}
-
-impl IrqMaskSnapshot {
-    /// True if vector `v` was masked at snapshot time.
-    pub fn is_masked(&self, v: u8) -> bool {
-        let (w, b) = ((v >> 6) as usize, v & 63);
-        (self.words[w] >> b) & 1 == 1
-    }
-
-    /// Set the mask bit for vector `v`.
-    pub fn set(&mut self, v: u8, masked: bool) {
-        let (w, b) = ((v >> 6) as usize, v & 63);
-        if masked {
-            self.words[w] |= 1u64 << b;
-        } else {
-            self.words[w] &= !(1u64 << b);
-        }
-    }
-}
-
-/// Stored across suspend → resume so the resume-fan-out can put
-/// each vector back into its pre-suspend mask state.
-static IRQ_MASK_SAVED: [AtomicU64; 4] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static IRQ_MASK_HAS_SNAPSHOT: AtomicBool = AtomicBool::new(false);
-
-/// Walk the IRQ dispatch table, snapshot every vector's mask state,
-/// and soft-mask every vector outside the wake-source allowlist.
-/// Returns the encoded snapshot for diagnostic / smoke use; the
-/// kernel also stashes a copy in static storage for the resume
-/// path to consume.
-///
-/// `wake_sources` is the set of vectors that must stay unmasked
-/// across suspend (PMC wake lines, RTC alarm, lid switch). Empty
-/// means "mask everything except non-maskable exceptions".
-pub fn snapshot_and_mask_irqs(wake_sources: &[u8]) -> IrqMaskSnapshot {
-    let mut snap = IrqMaskSnapshot::default();
-    // Vectors 32..=255 are IRQs (vectors 0..=31 are CPU
-    // exceptions — not soft-maskable).
-    for v in 32u8..=255u8 {
-        if narf_interrupts::is_masked(v) {
-            snap.set(v, true);
-        }
-        if !wake_sources.contains(&v) {
-            narf_interrupts::disable_irq(v);
-        }
-    }
-    // Stash for the resume fan-out.
-    for (i, w) in snap.words.iter().enumerate() {
-        IRQ_MASK_SAVED[i].store(*w, Ordering::Release);
-    }
-    IRQ_MASK_HAS_SNAPSHOT.store(true, Ordering::Release);
-    snap
-}
-
-/// Restore every vector's mask state from the snapshot taken by
-/// [`snapshot_and_mask_irqs`]. Called from the resume fan-out
-/// (post wake trampoline, post device_pm::resume_all_devices).
-/// No-op if no snapshot is recorded.
-pub fn restore_irq_masks() {
-    if !IRQ_MASK_HAS_SNAPSHOT.load(Ordering::Acquire) {
-        return;
-    }
-    let snap = IrqMaskSnapshot {
-        words: [
-            IRQ_MASK_SAVED[0].load(Ordering::Acquire),
-            IRQ_MASK_SAVED[1].load(Ordering::Acquire),
-            IRQ_MASK_SAVED[2].load(Ordering::Acquire),
-            IRQ_MASK_SAVED[3].load(Ordering::Acquire),
-        ],
-    };
-    for v in 32u8..=255u8 {
-        if snap.is_masked(v) {
-            narf_interrupts::disable_irq(v);
-        } else {
-            narf_interrupts::enable_irq(v);
-        }
-    }
-    IRQ_MASK_HAS_SNAPSHOT.store(false, Ordering::Release);
-}
-
-#[doc(hidden)]
-pub fn __test_reset_irq_snapshot() {
-    for w in IRQ_MASK_SAVED.iter() {
-        w.store(0, Ordering::Release);
-    }
-    IRQ_MASK_HAS_SNAPSHOT.store(false, Ordering::Release);
 }
 
 // ── TSC handling across S3 ──────────────────────────────────────────

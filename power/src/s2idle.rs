@@ -85,7 +85,6 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, NoopOp};
@@ -292,36 +291,6 @@ fn kick_parked_cpu() {
 /// PCI wake route saw its event.
 pub fn wake_event_pending() -> bool {
     narf_bus::wakeup_count::pm_wakeup_pending() || crate::pci_wake::wake_event_pending()
-}
-
-/// IRQ vectors that must stay unmasked up to the sleep for S3, so a wake
-/// event can actually fire: the driver lines
-/// armed for wake, and the vector the platform installed the ACPI SCI
-/// handler on — the fixed power/sleep buttons, the RTC's alarm and the
-/// EC/lid GPEs all funnel through the SCI on the Stage-5 laptops.
-///
-/// The vector is read from `narf_acpi`'s install record, never
-/// derived from the FADT: the install path
-/// (`drivers/platform/src/ec.rs::init_sci`) remaps `SCI_INT`
-/// through the MADT override table and installs `dispatch_sci` at
-/// a dynamically allocated vector, so `32 + sci_int` names some
-/// other vector entirely — exempting it would keep an unrelated
-/// vector live while the real SCI stays masked and no wake source
-/// can ever fire. With no install recorded there is no SCI handler
-/// to exempt, so the list is empty rather than a FADT-derived
-/// guess, and only a wakeup event from elsewhere ends the suspend.
-pub fn wake_irq_allowlist() -> Vec<u8> {
-    // Driver lines armed with `enable_irq_wake` (Linux keeps
-    // `IRQD_WAKEUP_ARMED` lines enabled across `suspend_device_irqs`).
-    #[allow(unused_mut)]
-    let mut v = narf_interrupts::wake::armed_vectors();
-    #[cfg(target_arch = "x86_64")]
-    if let Some(vector) = narf_acpi::sci_vector() {
-        if !v.contains(&vector) {
-            v.push(vector);
-        }
-    }
-    v
 }
 
 // ── Park statistics ─────────────────────────────────────────────────

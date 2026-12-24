@@ -22,15 +22,14 @@
 //! suspended (reverse order) and reports the failure, so the
 //! caller unwinds devices with syscore back up.
 //!
-//! Registrants today: the device interrupts
-//! (`narf_interrupts::wake::suspend_device_irqs`), registered from
-//! [`register_builtin_ops`]. LINUX-GAP: Linux turns them off earlier, before
-//! the devices' noirq suspend, as suspend-to-idle does here. Timekeeping and
-//! the IRQ mask
-//! snapshot stay hand-sequenced inside the platform steps for
-//! the reasons recorded there (AML may sleep and needs the
-//! clock) — migrating them is the remainder, not a silent
-//! omission. Suspend-to-idle has no syscore phase, as in Linux.
+//! Nothing registers today. Timekeeping, the IOAPICs, the LAPIC and
+//! interrupt remapping stay hand-sequenced inside the platform steps
+//! (`suspend::enter_s3_prepared` and the wake hook) for the reasons
+//! recorded there (AML may sleep and needs the clock). Migrating them is
+//! the remainder, not a silent omission. The device interrupts are no
+//! syscore op: Linux turns them off earlier, before the devices' noirq
+//! suspend (`device_pm::set_platform_noirq`). Suspend-to-idle has no
+//! syscore phase, as in Linux.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +55,7 @@ static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Register syscore ops (Linux `register_syscore_ops`).
 /// Re-registering the same name replaces the entry in place,
-/// so initcall re-runs under the test harness stay idempotent.
+/// so a repeated registration stays idempotent.
 /// Returns false when the registry is full.
 pub fn register_syscore_ops(ops: SyscoreOps) -> bool {
     let mut registry = OPS.lock();
@@ -114,38 +113,6 @@ pub fn syscore_resume() {
     for op in ops.iter().rev() {
         (op.resume)();
     }
-}
-
-/// The ACPI interrupt stays an ordinary one up to the sleep: an event that it
-/// brings before that must still end the suspend.
-fn keep_sci(on: bool) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(sci) = narf_acpi::sci_vector() {
-        narf_interrupts::wake::set_no_suspend(sci, on);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = on;
-}
-
-fn device_irqs_suspend() -> Result<(), i32> {
-    keep_sci(true);
-    narf_interrupts::wake::suspend_device_irqs();
-    Ok(())
-}
-
-fn device_irqs_resume() {
-    narf_interrupts::wake::resume_device_irqs();
-    keep_sci(false);
-}
-
-/// Register the built-in syscore ops. Called from the power
-/// initcalls; idempotent by name.
-pub fn register_builtin_ops() {
-    let _ = register_syscore_ops(SyscoreOps {
-        name: "device-irqs",
-        suspend: device_irqs_suspend,
-        resume: device_irqs_resume,
-    });
 }
 
 /// Test seam: drop every registrant and the suspended flag.
@@ -223,7 +190,6 @@ mod tests {
             return TestResult::Fail("syscore resume did not clear");
         }
         __reset_for_test();
-        register_builtin_ops();
         TestResult::Pass
     }
     kernel_test_in!("power/syscore", smoke_syscore_order_and_rollback);

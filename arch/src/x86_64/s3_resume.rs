@@ -30,8 +30,8 @@
 //!      continuation function.
 //!   4. Rust continuation: restores IA32_PAT and the saved
 //!      speculation-control MSRs (`pm_msr`), calls
-//!      power::resume_all_devices() and returns to the suspending
-//!      thread (longjmp-style).
+//!      the hook of `power` and returns to the suspending thread
+//!      (longjmp-style), which resumes the devices.
 //!
 //! Firmware that implements only the legacy 32-bit
 //! `FirmwareWakingVector` is entered in real mode instead: the
@@ -356,15 +356,15 @@ pub fn set_resume_context_virt(virt: u64) {
     RESUME_CONTEXT_VIRT.store(virt, core::sync::atomic::Ordering::Release);
 }
 
-/// Post-wake hook to fan out device resume. Registered by
+/// Post-wake hook for what resumes before the devices. Registered by
 /// `narf_power` at boot via [`set_resume_hook`] so this module
 /// stays dependency-free (power → arch, not the other way).
 /// Held as a raw `usize` for atomic storage; transmuted back to
 /// a function pointer at call time.
 static RESUME_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Register the function the wake continuation calls to run device
-/// resume fan-out. Power crate calls this from `register_initcalls`.
+/// Register the function the wake continuation calls before it returns
+/// to the suspending caller. Power crate calls this from `register_initcalls`.
 pub fn set_resume_hook(hook: extern "C" fn()) {
     RESUME_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
 }
@@ -397,9 +397,8 @@ pub fn resume_context_static_addr() -> usize {
 
 #[cfg(target_arch = "x86_64")]
 /// Rust continuation invoked by the asm trampoline after CR3, GDT,
-/// IDT, and RSP have been reloaded. Runs the device resume fan-out
-/// (registered handlers fire in forward registration order), then
-/// longjmps back to the suspending caller using the saved JmpBuf.
+/// IDT, and RSP have been reloaded. Runs the registered resume hook,
+/// then longjmps back to the suspending caller using the saved JmpBuf.
 ///
 /// `arm_s3_resume` populates `S3_CALLER_JMP` via a paired `setjmp`
 /// before the PM1 write; on wake we hand-off here.
@@ -424,10 +423,9 @@ pub unsafe extern "C" fn s3_wake_continuation() -> ! {
     // SAFETY: CPL=0 on the CPU that saved them, IRQs off, the kernel CR3,
     // IDT and GS base are live again.
     let _ = unsafe { crate::x86_64::pm_msr::restore_context() };
-    // Run the registered device-resume hook (set by `power` at
-    // boot via `set_resume_hook`). The hook can't return errors
-    // through this path — the longjmp carries only the success
-    // code; failed device-resume is logged separately.
+    // Run the registered resume hook (set by `power` at boot via
+    // `set_resume_hook`). The devices resume in the caller, after the
+    // longjmp.
     let hook = RESUME_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if hook != 0 {
         // SAFETY: the hook is an `extern "C" fn() -> ()` Rust

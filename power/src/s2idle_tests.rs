@@ -10,6 +10,7 @@ use super::*;
 use crate::device_pm::{self, DevicePmError, DevicePmOps};
 use crate::pm_debug::{self, PmTestLevel};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering::SeqCst;
 use narf_bus::wakeup_count::{pm_system_wakeup, pm_wakeup_clear};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -203,9 +204,11 @@ impl DevicePmOps for InterruptedDevice {
     }
 }
 
-/// `dpm_resume_noirq` ends with `resume_device_irqs`: an interrupt that came
-/// before is held back, and a driver's early resume has its interrupts again.
-fn smoke_s2idle_resume_has_its_interrupts() -> TestResult {
+/// Suspend [`InterruptedDevice`] by `sleep`: the interrupts it was served in
+/// its noirq resume and in its early resume, or `None` if the sleep did not run.
+fn interrupted(
+    sleep: impl FnOnce(&Cap<Power, narf_capabilities::Invoke>) -> bool,
+) -> Option<(u32, u32)> {
     let _registry = device_pm::__test_isolate_registry();
     suspend::__test_reset();
     __test_reset();
@@ -228,20 +231,66 @@ fn smoke_s2idle_resume_has_its_interrupts() -> TestResult {
     AT_NOIRQ.store(u32::MAX, SeqCst);
     AT_EARLY.store(u32::MAX, SeqCst);
     pm_wakeup_clear();
-    let cap: Cap<Power, narf_capabilities::Invoke> = Cap::bootstrap();
-    let (result, exit) = __test_suspend_to_idle_bounded(&cap, 1);
+    let ran = sleep(&Cap::bootstrap());
     narf_interrupts::remove_handler(VECTOR, "s2idle-test", 0);
     narf_interrupts::dispatch::clear_hw_mask(VECTOR);
+    pm_debug::__reset_for_test();
     __test_reset();
-    if result.is_err() || exit != ParkExit::BoundExhausted {
-        return TestResult::Fail("the sleep did not run");
+    ran.then(|| (AT_NOIRQ.load(SeqCst), AT_EARLY.load(SeqCst)))
+}
+
+/// `dpm_resume_noirq` ends with `resume_device_irqs`: an interrupt that came
+/// before is held back, and a driver's early resume has its interrupts again.
+fn smoke_s2idle_resume_has_its_interrupts() -> TestResult {
+    let served = interrupted(|cap| {
+        let (result, exit) = __test_suspend_to_idle_bounded(cap, 1);
+        result.is_ok() && exit == ParkExit::BoundExhausted
+    });
+    match served {
+        None => TestResult::Fail("the sleep did not run"),
+        Some((0, 1)) => TestResult::Pass,
+        Some((0, _)) => TestResult::Fail("the early resume did not have its interrupt"),
+        Some(_) => TestResult::Fail("a handler ran before its device's noirq resume was done"),
     }
-    if AT_NOIRQ.load(SeqCst) != 0 {
-        return TestResult::Fail("a handler ran before its device's noirq resume was done");
+}
+kernel_test_in!("power/s2idle", smoke_s2idle_resume_has_its_interrupts);
+
+/// S3 holds the device interrupts back at the same place, but for the ACPI one,
+/// whose events must still end the suspend. No line stays masked afterwards.
+fn smoke_s3_resume_has_its_interrupts() -> TestResult {
+    let s3 = |cap: &Cap<Power, narf_capabilities::Invoke>| {
+        pm_debug::__test_set_delay_ms(0);
+        pm_debug::set_test_level(PmTestLevel::Platform);
+        suspend::claim_suspend_transition()
+            .and_then(|()| suspend::suspend_devices_and_enter_claimed(cap))
+            .is_ok()
+    };
+    let served = interrupted(s3);
+    let masked = narf_interrupts::is_masked(VECTOR);
+    #[cfg(target_arch = "x86_64")]
+    let served_sci = {
+        // The one its handler is installed on, whatever the FADT names.
+        let sci = narf_acpi::sci_vector();
+        narf_acpi::record_sci_vector(VECTOR);
+        let served = interrupted(s3);
+        narf_acpi::record_sci_vector(sci.unwrap_or(0));
+        served
+    };
+    match served {
+        None => return TestResult::Fail("the suspend did not run"),
+        Some((0, 1)) => {}
+        Some((0, _)) => return TestResult::Fail("the early resume did not have its interrupt"),
+        Some(_) => {
+            return TestResult::Fail("a handler ran before its device's noirq resume was done")
+        }
     }
-    if AT_EARLY.load(SeqCst) != 1 {
-        return TestResult::Fail("the early resume did not have its interrupt");
+    if masked {
+        return TestResult::Fail("a line stayed masked after the resume");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if served_sci != Some((1, 1)) {
+        return TestResult::Fail("the ACPI interrupt was held back");
     }
     TestResult::Pass
 }
-kernel_test_in!("power/s2idle", smoke_s2idle_resume_has_its_interrupts);
+kernel_test_in!("power/suspend", smoke_s3_resume_has_its_interrupts);
