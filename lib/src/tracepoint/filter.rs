@@ -18,7 +18,6 @@
 use super::format::{Format, COMMON_FIELDS};
 use super::{COMM_LEN, DATA_LOC};
 use crate::cpumask::CpuMask;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 /// What `create_filter` returns, negated: `EINVAL`, or for a filter whose
@@ -238,12 +237,11 @@ impl Filter {
         }
         let mut steps: Vec<Step> = Vec::new();
         let mut inverts: Vec<bool> = Vec::new();
-        let mut levels = Vec::new();
-        levels.push(Level {
+        let mut levels = alloc::vec![Level {
             invert: false,
             and: false,
             or: false,
-        });
+        }];
         let mut invert = false;
         let mut next = 0;
         'expression: while next < text.len() {

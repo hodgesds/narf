@@ -770,9 +770,9 @@ fn prog_test_run(attr_uptr: u64, size: usize) -> i64 {
     if prog.linux_prog_type() == Some(BPF_PROG_TYPE_SOCKET_FILTER) {
         return prog_test_run_skb(&prog, attr_uptr, size, &attr);
     }
-    // `sk_msg_prog_ops` and `tracepoint_prog_ops` have no `test_run`. LINUX-GAP: Linux runs an SK_SKB
-    // program through `bpf_prog_test_run_skb`; NARF builds its context only
-    // from a socket in a sockmap.
+    // `sk_msg_prog_ops` and `tracepoint_prog_ops` have no `test_run`.
+    // LINUX-GAP: Linux runs an SK_SKB program through `bpf_prog_test_run_skb`;
+    // NARF builds its context only from a socket in a sockmap.
     if matches!(
         prog.linux_prog_type(),
         Some(

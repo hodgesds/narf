@@ -16,7 +16,6 @@ use super::format::{Format, Placed};
 use super::{align_up, submit, syscall_table, Delivery, Record, Tp, COMMON_BYTES, DATA_LOC};
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -135,14 +134,8 @@ fn placed(ty: &'static str, name: String, offset: usize, size: usize, signed: bo
 
 pub(super) fn describe(id: u16) -> Option<Format> {
     let (call, enter) = of_id(id)?;
-    let mut fields = Vec::new();
-    fields.push(placed(
-        "int",
-        String::from("__syscall_nr"),
-        COMMON_BYTES,
-        4,
-        true,
-    ));
+    let number = String::from("__syscall_nr");
+    let mut fields = alloc::vec![placed("int", number, COMMON_BYTES, 4, true)];
     let print_fmt = if enter {
         let mut offset = ARGS_OFFSET;
         for &(ty, name) in call.args {

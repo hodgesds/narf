@@ -25,6 +25,7 @@
 //! share ([`SampledContext::callchain`], [`SampledContext::user_stack_dump`]).
 
 use super::*;
+use core::cell::UnsafeCell;
 use narf_interrupts::InterruptedUserState;
 use narf_linux_perf_uapi::{PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER, PERF_SAMPLE_REGS_ABI_32};
 use narf_memory::AddressSpace;
