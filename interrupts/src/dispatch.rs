@@ -440,6 +440,7 @@ pub fn is_masked(vector: u8) -> bool {
 /// than safety.
 pub fn synchronize_irq(vector: u8) {
     while SLOTS[vector as usize].in_flight.load(Ordering::Acquire) > 0 {
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }

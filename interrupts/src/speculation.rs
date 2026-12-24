@@ -91,6 +91,9 @@ fn apply(cpu: usize, here: usize, vector: u8, policy: Policy) -> Result<(), Erro
             {
                 return Err(Error::Busy);
             }
+            // Interrupts are masked here, and the target may be waiting for
+            // this CPU before it takes the command.
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         };
         request.store(IDLE, Ordering::Release);
