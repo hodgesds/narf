@@ -739,7 +739,8 @@ pub fn is_painting() -> bool {
 pub fn write_bytes(bytes: &[u8]) {
     /// A few milliseconds: a CPU that still runs has drawn its line by then.
     const DYING_TRIES: u32 = 1 << 16;
-    let mut g = if narf_console::may_not_wait() {
+    let dying = narf_console::may_not_wait();
+    let mut g = if dying {
         (0..DYING_TRIES).find_map(|_| {
             core::hint::spin_loop();
             GLOBAL_FB_CONSOLE.try_lock()
@@ -748,7 +749,10 @@ pub fn write_bytes(bytes: &[u8]) {
         Some(GLOBAL_FB_CONSOLE.lock())
     };
     if let Some(c) = g.as_deref_mut().and_then(Option::as_mut) {
-        c.follow_vt();
+        // This may allocate the screen of a VT.
+        if !dying {
+            c.follow_vt();
+        }
         c.write_bytes(bytes);
     }
 }
