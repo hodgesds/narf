@@ -19,7 +19,7 @@ use super::*;
 /// idiom — `flock(lockfd, LOCK_EX | LOCK_NB)` and treat EWOULDBLOCK as
 /// "another copy is already running" — saw EPERM and aborted instead.
 pub(crate) fn sys_flock(ctx: &mut dyn TrapContext) {
-    use crate::fd::locks::{FileKey, Lock, F_RDLCK, F_UNLCK, F_WRLCK};
+    use crate::fd::locks::{Lock, F_RDLCK, F_UNLCK, F_WRLCK};
     const LOCK_SH: u32 = 1;
     const LOCK_EX: u32 = 2;
     const LOCK_NB: u32 = 4;
@@ -62,7 +62,7 @@ pub(crate) fn sys_flock(ctx: &mut dyn TrapContext) {
     // task: dup/fork aliases share one lock, and two independent opens in one
     // process conflict. This call keeps the description while it waits, so a
     // concurrent close drops the lock only when the call is over.
-    let key = FileKey::of(&file.ops);
+    let key = file.description.lock_key(&file.ops);
     file.description.note_lock(key);
     let pid = task_to_pid_raw(task).unwrap_or(task);
     let lock = Lock::flock(file.description.lock_owner(), pid, ty);

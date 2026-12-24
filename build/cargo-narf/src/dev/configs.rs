@@ -137,12 +137,11 @@
 //! (`SELECTED_INITCALL_NAMES`, gated on exactly the same `cfg` as
 //! each registration), so the fixture now expects exactly the set
 //! the build selected — for a production build that IS the file's
-//! set, and a partial config passes the smoke there. In the
-//! kernel-test habitat the selection is unified back to the full
-//! set by narf-verification's default-features facade deps (see
-//! `frame/src/census.rs`), so the smoke there passes by
-//! agreement; making a kernel-test boot actually exclude a driver
-//! is the verification-deps follow-up.
+//! set, and a partial config passes the smoke there. The network
+//! selection also holds with boot-init or kernel-test enabled:
+//! narf-verification uses the e1000 leaf and net core directly,
+//! leaving the net facade features to frame. The storage facade
+//! still has a default-features dependency from narf-verification.
 //! `configs/partial-census.toml` is the acceptance case (net
 //! e1000 `"n"`, everything else `"y"`).
 

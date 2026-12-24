@@ -28,6 +28,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_aml::resource::ResourceItem;
+use narf_interrupts::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
@@ -302,7 +303,11 @@ fn register_for_dispatch(p: *const AmdFchGpio) {
     }
 }
 
-fn shared_isr() {
+/// `amd_gpio_irq_handler`: handled if any controller had an interrupt for a
+/// pin somebody registered, so that the unhandled-interrupt detector sees a
+/// line that is stuck for another reason.
+fn shared_isr(_cookie: u64) -> IrqStatus {
+    let mut handled = false;
     let len = DISPATCH_LEN.load(Ordering::Acquire);
     let snap: [usize; MAX_DISPATCH] = *DISPATCH.lock();
     for &pv in &snap[..len] {
@@ -315,17 +320,24 @@ fn shared_isr() {
         // never dropped after boot.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let ctrl = unsafe { &*(pv as *const AmdFchGpio) };
-        ctrl.dispatch_irqs();
+        handled |= ctrl.dispatch_irqs();
+    }
+    if handled {
+        IrqStatus::Handled
+    } else {
+        IrqStatus::None
     }
 }
 
 impl AmdFchGpio {
     /// Demultiplex the controller summary, then clear RW1C status after
     /// handlers and signal the controller EOI (in addition to the APIC EOI).
-    fn dispatch_irqs(&self) {
+    /// Returns whether a registered pin had fired.
+    fn dispatch_irqs(&self) -> bool {
         if self.mmio_len < SUMMARY_HIGH + 4 {
-            return;
+            return false;
         }
+        let mut handled = false;
         // SAFETY: both summary registers are within the retained mapping.
         let mut pending = unsafe {
             u64::from(self.read_reg(SUMMARY_LOW)) | (u64::from(self.read_reg(SUMMARY_HIGH)) << 32)
@@ -362,6 +374,8 @@ impl AmdFchGpio {
                 let mut value = unsafe { self.read_reg(off) };
                 if tab[pin as usize].is_none() {
                     value &= !BIT_INTR_DELIVERY;
+                } else {
+                    handled = true;
                 }
                 // SAFETY: the same checked pin offset is still mapped.
                 unsafe { self.write_reg(off, value | STATUS_MASK) };
@@ -370,6 +384,7 @@ impl AmdFchGpio {
         let _guard = self.handlers.lock();
         // SAFETY: the master register is inside the checked controller window.
         unsafe { self.write_reg(MASTER, self.read_reg(MASTER) | MASTER_EOI) };
+        handled
     }
 }
 
@@ -459,12 +474,13 @@ fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE
     };
-    narf_interrupts::install_handler(v, shared_isr);
+    narf_interrupts::install_handler_named(v, "pinctrl_amd", 0, shared_isr);
     // SAFETY: vector + handler installed before unmask.
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         GSI_ROUTED.store(true, Ordering::Release);
         Some(v)
     } else {
+        narf_interrupts::remove_handler(v, "pinctrl_amd", 0);
         let _ = narf_interrupts::vector::free(v);
         None
     }
@@ -578,6 +594,6 @@ pub fn __reset_dispatch_for_test() {
 
 /// Test-only: drive the shared ISR exactly as the IDT would.
 #[doc(hidden)]
-pub fn __dispatch_for_test() {
-    shared_isr();
+pub fn __dispatch_for_test() -> IrqStatus {
+    shared_isr(0)
 }

@@ -33,18 +33,23 @@ pub fn slide_from_env() -> Result<u64> {
 
 /// Write `slide` into the image's `kaslr_slide_override` word.
 pub fn set_slide(elf: &Path, slide: u64) -> Result<()> {
+    patch_symbol(elf, SYMBOL, &slide.to_le_bytes())
+}
+
+/// Overwrite the bytes at `symbol` in the image, when they differ.
+pub(super) fn patch_symbol(elf: &Path, symbol: &str, value: &[u8]) -> Result<()> {
     let mut bytes = std::fs::read(elf)?;
-    let addr = symbol_value(&bytes, SYMBOL)?
-        .with_context(|| format!("{} has no `{SYMBOL}` symbol", elf.display()))?;
-    let offset = file_offset(&bytes, addr)?
-        .with_context(|| format!("`{SYMBOL}` at {addr:#x} is not in a loaded file range"))?;
-    let word = bytes
-        .get_mut(offset..offset + 8)
-        .context("slide word runs past the end of the file")?;
-    if word == slide.to_le_bytes() {
+    let addr = symbol_value(&bytes, symbol)?
+        .with_context(|| format!("{} has no `{symbol}` symbol", elf.display()))?;
+    let offset = file_offset(&bytes, addr, value.len() as u64)?
+        .with_context(|| format!("`{symbol}` at {addr:#x} is not in a loaded file range"))?;
+    let field = bytes
+        .get_mut(offset..offset + value.len())
+        .with_context(|| format!("`{symbol}` runs past the end of the file"))?;
+    if field == value {
         return Ok(());
     }
-    word.copy_from_slice(&slide.to_le_bytes());
+    field.copy_from_slice(value);
     std::fs::write(elf, &bytes)?;
     Ok(())
 }
@@ -91,8 +96,9 @@ fn symbol_value(bytes: &[u8], name: &str) -> Result<Option<u64>> {
     Ok(None)
 }
 
-/// File offset of virtual address `addr`, from the PT_LOAD that holds it.
-fn file_offset(bytes: &[u8], addr: u64) -> Result<Option<usize>> {
+/// File offset of the `len` bytes at virtual address `addr`, from the
+/// PT_LOAD that holds them.
+fn file_offset(bytes: &[u8], addr: u64, len: u64) -> Result<Option<usize>> {
     let phoff = u64_at(bytes, 0x20) as usize;
     let phentsize = u16_at(bytes, 0x36) as usize;
     let phnum = u16_at(bytes, 0x38) as usize;
@@ -104,7 +110,7 @@ fn file_offset(bytes: &[u8], addr: u64) -> Result<Option<usize>> {
         let offset = u64_at(bytes, ph + 0x08);
         let vaddr = u64_at(bytes, ph + 0x10);
         let filesz = u64_at(bytes, ph + 0x20);
-        if addr >= vaddr && addr + 8 <= vaddr + filesz {
+        if addr >= vaddr && addr + len <= vaddr + filesz {
             return Ok(Some((offset + (addr - vaddr)) as usize));
         }
     }

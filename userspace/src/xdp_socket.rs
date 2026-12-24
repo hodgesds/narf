@@ -165,8 +165,32 @@ pub enum XdpOpError {
     /// `EFAULT`: the UMEM's address range does not start with memory that the
     /// caller may write.
     Fault,
-    /// `ENOMEM`: it does, but a later page is not such memory.
+    /// `ENOMEM`: it does, but a later page is not such memory, or there is
+    /// none for the UMEM.
     NoMemory,
+    /// `ENOBUFS`: the UMEM is more than the caller's `RLIMIT_MEMLOCK`.
+    LockLimit,
+}
+
+/// What the caller is charged for a UMEM: its pages against `RLIMIT_MEMLOCK`
+/// (`xdp_umem_account_pages`), and their memory to its cgroup. They are
+/// charged until the socket and the mappings that share them are gone.
+struct UmemAccount {
+    _locked: crate::locked_vm::LockedPages,
+    #[cfg(feature = "cgroup")]
+    _memory: narf_memory::KernelCharge,
+}
+
+impl UmemAccount {
+    fn charge(size: u32) -> Result<Self, XdpOpError> {
+        let pages = u64::from(size).div_ceil(narf_memory::PAGE_SIZE);
+        Ok(Self {
+            _locked: crate::locked_vm::LockedPages::charge(pages).ok_or(XdpOpError::LockLimit)?,
+            #[cfg(feature = "cgroup")]
+            _memory: narf_memory::KernelCharge::current(pages * narf_memory::PAGE_SIZE)
+                .ok_or(XdpOpError::NoMemory)?,
+        })
+    }
 }
 
 // ── setsockopt dispatch ────────────────────────────────────────────
@@ -197,7 +221,10 @@ pub fn handle_umem_reg_with_owner(
     {
         return Err(XdpOpError::InvalidArg);
     }
-    let umem = Umem::register(size, chunk).map_err(|_| XdpOpError::InvalidArg)?;
+    Umem::check_geometry(size, chunk).map_err(|_| XdpOpError::InvalidArg)?;
+    let account = alloc::boxed::Box::new(UmemAccount::charge(size)?);
+    let umem =
+        Umem::register_accounted(size, chunk, Some(account)).map_err(|_| XdpOpError::NoMemory)?;
     if reg.addr != 0 {
         if reg.addr < narf_memory::AddressSpace::USER_HALF_END {
             let Some(as_ref) = crate::handlers::active_user_as() else {

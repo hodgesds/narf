@@ -34,19 +34,42 @@ pub(super) struct Request {
     /// `STA_REC_BA` (`mt7925_mcu_uni_rx_ba`), never a WTBL TLV. Set by
     /// the station from its radio, not parsed from the frame.
     pub uni: bool,
+    /// The answer to an HE peer ends with this ADDBA Extension data.
+    pub ext: Option<u8>,
 }
+/// `ieee80211_add_addbaext`: the answer permits no fragments in the A-MPDU,
+/// unless the request's own element does not set that bit.
+pub(super) fn answer_extension(request: &[u8]) -> u8 {
+    const NO_FRAG: u8 = 1;
+    let mut elements = request.get(33..).unwrap_or(&[]);
+    while let [id, length, rest @ ..] = elements {
+        let Some(body) = rest.get(..usize::from(*length)) else {
+            break;
+        };
+        if *id == EID_ADDBA_EXT {
+            return match body.first() {
+                None | Some(0) => NO_FRAG,
+                Some(data) => NO_FRAG & data,
+            };
+        }
+        elements = &rest[body.len()..];
+    }
+    NO_FRAG
+}
+/// `WLAN_EID_ADDBA_EXT`.
+pub(super) const EID_ADDBA_EXT: u8 = 159;
 impl Request {
     /// `limit` is the peer's mac80211 `max_buf_size`: `HE_WINDOW` for a
     /// negotiated HE peer, otherwise `HT_WINDOW`.
     pub fn parse(frame: &[u8], limit: u16) -> Option<Self> {
-        if frame.len() != 33 || frame[24..26] != [3, 0] {
+        if frame.len() < 33 || frame[24..26] != [3, 0] {
             return None;
         }
         let parameters = u16::from_le_bytes([frame[27], frame[28]]);
         let tid = ((parameters >> 2) & 15) as u8;
         let requested = parameters >> 6;
         let sequence = u16::from_le_bytes([frame[31], frame[32]]);
-        if parameters & 2 == 0 || usize::from(tid) >= TIDS || sequence & 15 != 0 {
+        if parameters & 2 == 0 || usize::from(tid) >= TIDS {
             return None;
         }
         if !matches!(limit, HT_WINDOW | HE_WINDOW) || requested > limit {
@@ -63,13 +86,14 @@ impl Request {
             timeout: u16::from_le_bytes([frame[29], frame[30]]),
             amsdu: parameters & 1 != 0,
             uni: false,
+            ext: (limit == HE_WINDOW).then(|| answer_extension(frame)),
         })
     }
     /// mac80211 `__ieee80211_start_rx_ba_session` (agg-rx.c:337-357):
     /// after the TID check (REQUEST_DECLINED), `buf_size > max_buf_size`
     /// is declined with WLAN_STATUS_INVALID_QOS_PARAM, never clamped.
     pub fn oversize(frame: &[u8], limit: u16) -> bool {
-        if frame.len() != 33 || frame[24..26] != [3, 0] {
+        if frame.len() < 33 || frame[24..26] != [3, 0] {
             return false;
         }
         let parameters = u16::from_le_bytes([frame[27], frame[28]]);
@@ -85,6 +109,9 @@ impl Request {
                 .to_le_bytes(),
         );
         frame[31..33].copy_from_slice(&self.timeout.to_le_bytes());
+        if let Some(data) = self.ext {
+            frame.extend_from_slice(&[EID_ADDBA_EXT, 1, data]);
+        }
         frame
     }
     /// Linux `mt76_connac_mcu_alloc_sta_req`: `bss_idx = mvif->idx`,

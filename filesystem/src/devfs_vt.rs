@@ -24,18 +24,16 @@
 //! `drivers/tty/vt/keyboard.c` (`vt_do_*`), `drivers/tty/vt/vt.c::
 //! con_font_op`, `drivers/tty/vt/vc_screen.c`.
 //!
-//! LINUX-GAP: `perm` in `vt_k_ioctl` is "this tty is the caller's
-//! controlling terminal, or CAP_SYS_TTY_CONFIG". The ioctls here ask for the
-//! capability from the terminal's own session too (the restrictive
-//! direction). NARF's console driver has no loadable font, so
-//! every font operation ends where dummycon's does (-ENOSYS); `/dev/vcs*`
-//! exist for allocated VTs but NARF keeps no VT screen buffer, so they
-//! read as empty.
+//! LINUX-GAP: NARF's console driver has no loadable font, so every font
+//! operation ends where dummycon's does (-ENOSYS); `/dev/vcs*` exist for
+//! allocated VTs but are not connected to the text the framebuffer console
+//! keeps for each VT, so they read as empty.
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::console_tty::{vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -69,11 +67,6 @@ const MAX_FONT_WIDTH: u32 = 64;
 const MAX_FONT_HEIGHT: u32 = 128;
 const MAX_FONT_GLYPHS: u32 = 512;
 
-/// `vt_k_ioctl`'s `perm` — see the module LINUX-GAP.
-pub(crate) fn vt_perm() -> bool {
-    crate::caller_capable(CAP_SYS_TTY_CONFIG)
-}
-
 /// `conv_8bit_to_uni` / `conv_uni_to_8bit` over the default (identity)
 /// user map. LINUX-GAP: `PIO_UNISCRNMAP` is not modelled, so the user map
 /// never changes.
@@ -85,8 +78,14 @@ fn conv_uni_to_8bit(uni: u32) -> u8 {
     }
 }
 
-/// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c` and `con_font_op`.
-pub(crate) fn vt_keyboard_ioctl(vt: u32, cmd: u32, arg: usize) -> Result<u64, FsError> {
+/// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c` and `con_font_op`, on
+/// `vt` through a file of `port`.
+pub(crate) fn vt_keyboard_ioctl(
+    port: &TtyPort,
+    vt: u32,
+    cmd: u32,
+    arg: usize,
+) -> Result<u64, FsError> {
     match cmd {
         // "this is naïve." — `put_user(KB_101, (char __user *)arg)`.
         KDGKBTYPE => {
@@ -117,8 +116,9 @@ pub(crate) fn vt_keyboard_ioctl(vt: u32, cmd: u32, arg: usize) -> Result<u64, Fs
                 unsafe { copy_out(arg + 2, &v)? };
                 return Ok(0);
             }
-            // `if (!perm || !capable(CAP_SYS_TTY_CONFIG)) return -EPERM;`
-            if !vt_perm() {
+            // `if (!perm || !capable(CAP_SYS_TTY_CONFIG)) return -EPERM;`:
+            // owning the terminal is not enough here.
+            if !crate::caller_capable(CAP_SYS_TTY_CONFIG) {
                 return Err(FsError::OperationNotPermitted);
             }
             let value = u16::from_ne_bytes([kbe[2], kbe[3]]);
@@ -149,7 +149,9 @@ pub(crate) fn vt_keyboard_ioctl(vt: u32, cmd: u32, arg: usize) -> Result<u64, Fs
                 unsafe { copy_out(arg + 1, &s)? };
                 return Ok(0);
             }
-            if !vt_perm() {
+            // As for KDSKBENT: the key map and the function strings are shared
+            // by every VT.
+            if !crate::caller_capable(CAP_SYS_TTY_CONFIG) {
                 return Err(FsError::OperationNotPermitted);
             }
             // `strndup_user(kb_string, 512)`: longer than 511 is -EINVAL.
@@ -194,7 +196,7 @@ pub(crate) fn vt_keyboard_ioctl(vt: u32, cmd: u32, arg: usize) -> Result<u64, Fs
             Ok(0)
         }
         KDSKBDIACR | KDSKBDIACRUC => {
-            if !vt_perm() {
+            if !vt_perm(port) {
                 return Err(FsError::OperationNotPermitted);
             }
             let mut cnt = [0u8; 4];
@@ -234,16 +236,16 @@ pub(crate) fn vt_keyboard_ioctl(vt: u32, cmd: u32, arg: usize) -> Result<u64, Fs
             crate::vt::set_accents(table);
             Ok(0)
         }
-        KDFONTOP => font_op(arg),
+        KDFONTOP => font_op(port, vt, arg),
         _ => Err(FsError::Unsupported),
     }
 }
 
 /// `KDFONTOP` -> `con_font_op` for a console driver that has no font
-/// operations (`vc_sw->con_font_get/set/default == NULL`), the VT always in
-/// `KD_TEXT`. `struct console_font_op { u32 op, flags, width, height,
-/// charcount; u8 *data; }` — 32 bytes on LP64, `data` at offset 24.
-fn font_op(arg: usize) -> Result<u64, FsError> {
+/// operations (`vc_sw->con_font_get/set/default == NULL`). `struct
+/// console_font_op { u32 op, flags, width, height, charcount; u8 *data; }` —
+/// 32 bytes on LP64, `data` at offset 24.
+fn font_op(port: &TtyPort, vt: u32, arg: usize) -> Result<u64, FsError> {
     let mut raw = [0u8; 32];
     // SAFETY: `arg` is the caller's `struct console_font_op *`.
     unsafe { copy_in(arg, &mut raw)? };
@@ -251,9 +253,18 @@ fn font_op(arg: usize) -> Result<u64, FsError> {
     let (op, width, height, charcount) = (w(0), w(8), w(12), w(16));
     let data = u64::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8]));
     // `if (!perm && op.op != KD_FONT_OP_GET) return -EPERM;`
-    if !vt_perm() && op != KD_FONT_OP_GET {
+    if op != KD_FONT_OP_GET && !vt_perm(port) {
         return Err(FsError::OperationNotPermitted);
     }
+    // `if (vc->vc_mode != KD_TEXT) return -EINVAL;` comes before the missing
+    // driver operation.
+    let no_font_ops = || {
+        Err(if crate::vt::kd_mode(vt) == crate::vt::KD_TEXT {
+            FsError::NotImplemented
+        } else {
+            FsError::InvalidData
+        })
+    };
     match op {
         KD_FONT_OP_SET | KD_FONT_OP_SET_TALL => {
             // `con_font_set`'s argument checks come first.
@@ -272,7 +283,7 @@ fn font_op(arg: usize) -> Result<u64, FsError> {
             {
                 return Err(FsError::InvalidData);
             }
-            Err(FsError::NotImplemented)
+            no_font_ops()
         }
         KD_FONT_OP_GET | KD_FONT_OP_GET_TALL => {
             // `if (vpitch > max_font_height) return -EINVAL;`
@@ -284,9 +295,9 @@ fn font_op(arg: usize) -> Result<u64, FsError> {
             if vpitch > MAX_FONT_HEIGHT {
                 return Err(FsError::InvalidData);
             }
-            Err(FsError::NotImplemented)
+            no_font_ops()
         }
-        KD_FONT_OP_SET_DEFAULT => Err(FsError::NotImplemented),
+        KD_FONT_OP_SET_DEFAULT => no_font_ops(),
         // "was buggy and never really used"
         KD_FONT_OP_COPY => Err(FsError::InvalidData),
         _ => Err(FsError::NotImplemented),
@@ -352,7 +363,7 @@ pub(crate) struct DevVcs {
 
 impl FileOps for DevVcs {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // No VT screen buffer to copy out (module LINUX-GAP).
+        // The VT's text is out of reach here (module LINUX-GAP).
         Box::pin(async { Ok(0) })
     }
 

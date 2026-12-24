@@ -292,8 +292,25 @@ multipath / fabrics (defer).
   `create_io_queues_preferred` (Linux `nvme_resume` = controller reset) — followed by
   an identity re-check against the pre-suspend snapshot (Identify
   serial/model/NN + the registered namespace set; the firmware revision is
-  not compared). A mismatch leaves the controller torn down and fails the
-  resume rather than serving a different disk under the old registrations.
+  not compared). A mismatch leaves the controller torn down, removes the slot
+  with its block devices, partitions and `/dev/nvme*` nodes, and fails the
+  resume rather than serving a different disk under the old registrations; the
+  new controller binds on the next probe.
+  From the start of `suspend` new requests are held back (Linux
+  `nvme_start_freeze` / `nvme_quiesce_io_queues`), and the commands at the
+  device get up to 30 s to finish (`nvme_wait_freeze_timeout`); the teardown
+  requeues what is left. A held request waits in its future, and a synchronous
+  caller yields, until `resume` rebuilt the queues; then it is served. It fails
+  only when the resume fails or the controller is removed. Two callers fail at
+  once instead of waiting: a task that runs the device transition
+  (`narf_power::device_pm::in_transition`), since the resume waits for it, and
+  a synchronous caller that cannot sleep. A plain (non-stackful) kernel task
+  that waits for a filesystem inside its own poll (`filesystem/src/sync_wait.rs`,
+  which warns about each such caller) stays in that poll until the resume, so
+  its CPU cannot be stopped: `cpu_park` gives up after 100 ms, and the suspend
+  ends with `-EBUSY` and rolls back. A suspend that does not end with the
+  controller suspended releases the requests again. The PCI function reset
+  (`reset_prepare` .. `reset_done`) holds requests the same way.
 - **Interrupt / multi-queue datapath + AER** (#928). Probe runs
   `Controller::create_io_queues_preferred`: Set Features — Number of
   Queues (FID 0x07, NVMe Base Spec 2.0c §5.27) + per-queue MSI-X pairs

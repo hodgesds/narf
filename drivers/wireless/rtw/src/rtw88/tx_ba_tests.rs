@@ -503,8 +503,9 @@ pub(super) fn delba_and_key_epoch<F: Fixture>() -> Result<(), &'static str> {
     f.pump();
     f.advance_ms(101);
     f.pump();
-    if !f.received().is_empty() || f.retained() != retained {
-        return Err("T/R key epoch published old reordered original or released pool");
+    // A rekey keeps the recipient session and what it holds, as Linux does.
+    if f.received() != vec![expected] || f.retained() != retained {
+        return Err("a group rekey dropped a reordered frame or released the pool");
     }
     send(&f, &up(112))?;
     f.pump();

@@ -462,6 +462,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             .filter(|generation| *generation != u64::MAX)
             .ok_or(Error::Exhausted)?;
         self.mode_generation.store(next, Ordering::Release);
+        self.ended.store(false, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.closed.store(false, Ordering::Release);
         Ok(())
     }

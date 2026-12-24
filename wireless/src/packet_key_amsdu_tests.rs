@@ -232,7 +232,6 @@ fn smoke_ccmp_amsdu_forged_header_mic_key_and_extents_keep_replay_unchanged() ->
         (22, 1),
         (24, 1),
         (24, 0x80),
-        (25, 1),
     ] {
         let mut key = Key::new(&tk, 0, Role::Pairwise, LOCAL, PEER, 5).unwrap();
         let mut bad = h.clone();
@@ -260,6 +259,13 @@ fn smoke_ccmp_amsdu_forged_header_mic_key_and_extents_keep_replay_unchanged() ->
         || key.unprotect_amsdu(&h, &seal(&h, &body, &tk, 6, 0)) != Ok(expected)
     {
         return TestResult::Fail("bad aggregate extents poisoned valid later CCMP");
+    }
+    // The second QoS Control octet is outside the AAD and has no say.
+    let mut buffered = header(LOCAL, 3);
+    buffered[25] = 0xb0;
+    let (body, expected) = plaintext(LOCAL);
+    if key.unprotect_amsdu(&buffered, &seal(&h, &body, &tk, 7, 0)) != Ok(expected) {
+        return TestResult::Fail("AP PS buffer state refused an aggregate");
     }
     TestResult::Pass
 }

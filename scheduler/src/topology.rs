@@ -106,7 +106,7 @@
 //! applies it for every caller.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
@@ -143,6 +143,15 @@ struct LlcShared {
     scan_busy_ns: AtomicU64,
     scan_total_ns: AtomicU64,
 }
+
+/// NUMA nodes the distance table names (Linux `CONFIG_NODES_SHIFT` 6). A node
+/// above that keeps the distances the ACPI SLIT defaults to.
+const MAX_NODES: usize = 64;
+
+/// Linux `LOCAL_DISTANCE`, `REMOTE_DISTANCE` and `RECLAIM_DISTANCE`.
+const LOCAL_DISTANCE: u32 = 10;
+const REMOTE_DISTANCE: u32 = 20;
+const RECLAIM_DISTANCE: u32 = 30;
 
 /// `nr_idle_scan` of an LLC whose utilisation is not known yet: no bound.
 const NOT_MEASURED: u32 = u32::MAX;
@@ -254,6 +263,16 @@ pub struct SchedTopology {
     llc: [AtomicCpuMask; MAX_CPUS],
     /// The CPUs of this CPU's NUMA node. Empty when the node is unknown.
     node: [AtomicCpuMask; MAX_CPUS],
+    /// The number of this CPU's NUMA node plus one; zero when it is unknown.
+    node_id: [AtomicU32; MAX_CPUS],
+    /// Linux `node_distance(from, to)` at `from * MAX_NODES + to`; zero when
+    /// the firmware gave none.
+    distance: [AtomicU8; MAX_NODES * MAX_NODES],
+    /// Linux `node_reclaim_distance`; zero for `RECLAIM_DISTANCE`.
+    reclaim_distance: AtomicU32,
+    /// The CPUs whose last-level cache is known, and those whose NUMA node is.
+    with_llc: AtomicCpuMask,
+    with_node: AtomicCpuMask,
     /// Every CPU that ever called [`Self::register`]: with the firmware's
     /// CPU count, bounds the scans that would otherwise walk all
     /// `MAX_CPUS` ids.
@@ -295,6 +314,16 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
     // The SRAT map is keyed through the MADT, which a later CPU start may
     // have completed: rebuild rather than extend.
     TOPOLOGY.set_nodes(|cpu| narf_acpi::cpu_node(cpu as u32));
+    TOPOLOGY.set_node_distances(|from, to| u32::from(narf_acpi::node_distance(from, to)));
+    // Linux `init_amd_zen_common`: two hops are near enough on Zen.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::ident::{read, Vendor};
+        let ident = read();
+        if ident.vendor == Vendor::Amd && ident.family >= 0x17 {
+            TOPOLOGY.reclaim_distance.store(32, Ordering::Release);
+        }
+    }
 }
 
 /// Record one identity and link the CPUs that share it. Concurrent
@@ -343,6 +372,11 @@ impl SchedTopology {
             smt: [const { AtomicCpuMask::new() }; MAX_CPUS],
             llc: [const { AtomicCpuMask::new() }; MAX_CPUS],
             node: [const { AtomicCpuMask::new() }; MAX_CPUS],
+            node_id: [const { AtomicU32::new(0) }; MAX_CPUS],
+            distance: [const { AtomicU8::new(0) }; MAX_NODES * MAX_NODES],
+            reclaim_distance: AtomicU32::new(0),
+            with_llc: AtomicCpuMask::new(),
+            with_node: AtomicCpuMask::new(),
             registered: AtomicCpuMask::new(),
             priority: [const { AtomicI32::new(0) }; MAX_CPUS],
             shared: [const {
@@ -409,6 +443,9 @@ impl SchedTopology {
             self.smt_present.store(true, Ordering::Release);
         }
         link(&self.llc_id, &self.llc, cpu, llc);
+        if !self.llc_span(cpu).is_empty() {
+            self.with_llc.set(cpu, Ordering::Release);
+        }
     }
 
     /// Rebuild every CPU's NUMA node span from `node_of`.
@@ -435,7 +472,81 @@ impl SchedTopology {
                 .and_then(|node| spans.iter().find(|(n, _)| *n == node))
                 .map_or(CpuMask::EMPTY, |(_, span)| *span);
             mask.store(&span, Ordering::Release);
+            self.with_node
+                .assign(cpu, !span.is_empty(), Ordering::Release);
+            let id = node_of(cpu).and_then(|node| node.checked_add(1));
+            self.node_id[cpu].store(id.unwrap_or(0), Ordering::Release);
         }
+    }
+
+    /// Record how far the nodes that hold CPUs are from each other, as
+    /// `node_distance` tells it. Bring-up and test entry point, after
+    /// [`Self::set_nodes`]. Placement reads this copy, so it takes no lock.
+    pub fn set_node_distances(&self, node_distance: impl Fn(u32, u32) -> u32) {
+        let mut nodes = 0u64;
+        for id in &self.node_id {
+            let node = id.load(Ordering::Acquire).wrapping_sub(1) as usize;
+            if node < MAX_NODES {
+                nodes |= 1u64 << node;
+            }
+        }
+        let present = |node: &usize| (nodes >> *node) & 1 != 0;
+        for from in (0..MAX_NODES).filter(present) {
+            for to in (0..MAX_NODES).filter(present) {
+                let distance = node_distance(from as u32, to as u32).clamp(1, 255);
+                self.distance[from * MAX_NODES + to].store(distance as u8, Ordering::Release);
+            }
+        }
+    }
+
+    /// Linux `cpu_to_node(cpu)`; `None` when it is unknown.
+    #[inline]
+    pub fn node_of(&self, cpu: usize) -> Option<u32> {
+        self.node_id
+            .get(cpu)
+            .and_then(|id| id.load(Ordering::Relaxed).checked_sub(1))
+    }
+
+    /// Linux `node_distance` between the nodes of two CPUs. A CPU whose node
+    /// is unknown is local to the others like it and remote from the rest.
+    #[inline]
+    pub fn node_distance(&self, from: usize, to: usize) -> u32 {
+        let node = |cpu: usize| {
+            self.node_id
+                .get(cpu)
+                .map_or(0, |id| id.load(Ordering::Relaxed) as usize)
+        };
+        let (from, to) = (node(from), node(to));
+        if (1..=MAX_NODES).contains(&from) && (1..=MAX_NODES).contains(&to) {
+            let at = (from - 1) * MAX_NODES + (to - 1);
+            let distance = self.distance[at].load(Ordering::Relaxed);
+            if distance != 0 {
+                return u32::from(distance);
+            }
+        }
+        if from == to {
+            LOCAL_DISTANCE
+        } else {
+            REMOTE_DISTANCE
+        }
+    }
+
+    /// Linux `node_reclaim_distance`: fork and exec balancing and affine wakes
+    /// do not reach nodes that are further away (`sd_init`).
+    #[inline]
+    pub fn node_reclaim_distance(&self) -> u32 {
+        match self.reclaim_distance.load(Ordering::Relaxed) {
+            0 => RECLAIM_DISTANCE,
+            distance => distance,
+        }
+    }
+
+    /// Whether a wake may be affine between two CPUs: Linux leaves
+    /// `SD_WAKE_AFFINE` off a domain that spans nodes further apart than
+    /// `node_reclaim_distance` (`sd_init`).
+    #[inline]
+    pub(crate) fn wake_affine_spans(&self, from: usize, to: usize) -> bool {
+        self.node_distance(from, to) <= self.node_reclaim_distance()
     }
 
     /// Linux `cpu_smt_mask(cpu)`; always contains `cpu` (when `cpu` is in
@@ -462,6 +573,33 @@ impl SchedTopology {
         self.node
             .get(cpu)
             .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
+    }
+
+    /// Linux `cpumask_of_node(cpu_to_node(cpu))`. Linux gives a CPU that the
+    /// firmware left out some node (`numa_init_array`); here all of those count
+    /// as one node, as [`Self::node_distance`] has it.
+    #[inline]
+    pub(crate) fn node_peers(&self, cpu: usize) -> CpuMask {
+        let node = self.node_span(cpu);
+        if node.is_empty() {
+            CpuMask::FULL.and_not(&self.with_node.load(Ordering::Relaxed))
+        } else {
+            node
+        }
+    }
+
+    /// Linux `cpu_coregroup_mask(cpu)` (drivers/base/arch_topology.c): the CPUs
+    /// of its last-level cache. Where no cache is known that is the node, or
+    /// what is left of it without the CPUs of known caches.
+    #[inline]
+    pub(crate) fn llc_peers(&self, cpu: usize) -> CpuMask {
+        let llc = self.llc_span(cpu);
+        if llc.is_empty() {
+            self.node_peers(cpu)
+                .and_not(&self.with_llc.load(Ordering::Relaxed))
+        } else {
+            llc
+        }
     }
 
     /// The CPUs one multi-core balance pass spreads over (Linux: the span of
@@ -703,6 +841,62 @@ impl SchedTopology {
         found
     }
 
+    /// The part of Linux `select_idle_sibling` that searches one last-level
+    /// cache, whose CPUs are `span`, for a task that would wait on `target`.
+    /// `prev` is the task's own CPU if it is one of them.
+    fn select_idle_llc(
+        &self,
+        target: usize,
+        prev: Option<usize>,
+        span: &CpuMask,
+        scan: &Scan<'_>,
+    ) -> Option<usize> {
+        let mut has_idle_core = false;
+        if self.smt_active() {
+            has_idle_core = self.test_idle_cores(target);
+            if !has_idle_core {
+                let sibling = prev.and_then(|prev| self.select_idle_smt(prev, span, scan));
+                if sibling.is_some() {
+                    return sibling;
+                }
+            }
+        }
+        let limit = self.nr_idle_scan(target);
+        let found = self.select_idle_cpu(span, has_idle_core, target, limit, scan);
+        if has_idle_core && limit != 0 && found.core.is_none() {
+            self.set_idle_cores(target, false);
+        }
+        found.pick()
+    }
+
+    /// Linux `select_idle_sibling` for a wake that is affine to `target`, the
+    /// busy CPU of the waker: an idle CPU of its last-level cache
+    /// ([`Self::llc_peers`]). `prev` is the wakee's own CPU, which is busy, in
+    /// that cache or not. `None` when there is none, and the wakee then queues
+    /// on `target`.
+    pub(crate) fn select_idle_in_cache(
+        &self,
+        prev: CpuId,
+        target: CpuId,
+        is_online: &dyn Fn(CpuId) -> bool,
+        is_idle: &dyn Fn(CpuId) -> bool,
+        allowed: &dyn Fn(CpuId) -> bool,
+    ) -> Option<CpuId> {
+        let target = target.0 as usize;
+        let span = self.llc_peers(target) & self.present_ids();
+        let prev = Some(prev.0 as usize).filter(|&prev| span.contains(prev));
+        let usable = |cpu: usize| is_online(CpuId(cpu as u32)) && allowed(CpuId(cpu as u32));
+        let idle = |cpu: usize| is_idle(CpuId(cpu as u32));
+        let sibling_idle = |cpu: usize| !is_online(CpuId(cpu as u32)) || idle(cpu);
+        let scan = Scan {
+            usable: &usable,
+            idle: &idle,
+            sibling_idle: &sibling_idle,
+        };
+        self.select_idle_llc(target, prev, &span, &scan)
+            .map(|cpu| CpuId(cpu as u32))
+    }
+
     /// Wake-time idle-CPU selection for a task leaving the busy `prev_cpu`:
     /// Linux `select_idle_sibling`, intersected with the wakee's affinity.
     ///
@@ -765,21 +959,7 @@ impl SchedTopology {
         };
         let smt = self.smt_active();
         if !llc.is_empty() {
-            let mut has_idle_core = false;
-            if smt {
-                has_idle_core = self.test_idle_cores(prev);
-                if !has_idle_core {
-                    if let Some(cpu) = self.select_idle_smt(prev, &llc, &scan) {
-                        return Some(CpuId(cpu as u32));
-                    }
-                }
-            }
-            let limit = self.nr_idle_scan(prev);
-            let found = self.select_idle_cpu(&llc, has_idle_core, prev, limit, &scan);
-            if has_idle_core && limit != 0 && found.core.is_none() {
-                self.set_idle_cores(prev, false);
-            }
-            if let Some(cpu) = found.pick() {
+            if let Some(cpu) = self.select_idle_llc(prev, Some(prev), &llc, &scan) {
                 return Some(CpuId(cpu as u32));
             }
         }
@@ -1021,6 +1201,15 @@ impl SchedTopology {
         for mask in self.smt.iter().chain(&self.llc).chain(&self.node) {
             mask.store(&CpuMask::EMPTY, Ordering::SeqCst);
         }
+        for id in &self.node_id {
+            id.store(0, Ordering::SeqCst);
+        }
+        for distance in &self.distance {
+            distance.store(0, Ordering::SeqCst);
+        }
+        self.reclaim_distance.store(0, Ordering::SeqCst);
+        self.with_llc.store(&CpuMask::EMPTY, Ordering::SeqCst);
+        self.with_node.store(&CpuMask::EMPTY, Ordering::SeqCst);
         self.registered.store(&CpuMask::EMPTY, Ordering::SeqCst);
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);
@@ -1243,6 +1432,64 @@ mod tests {
     kernel_test_in!(
         "scheduler/topology",
         smoke_sched_wake_scan_bounded_by_llc_utilisation
+    );
+
+    /// An affine wake finds an idle CPU in the cache of its waker and nowhere
+    /// else, and does not reach a node beyond `node_reclaim_distance`. CPUs
+    /// that report no cache share their node's.
+    fn smoke_sched_affine_wake_stays_in_the_wakers_cache() -> TestResult {
+        let topology = SchedTopology::new_boxed();
+        // Node 0: CPUs 0-3 with a cache, 4-7 that report none. Node 1: 8-11.
+        for cpu in 0..12usize {
+            let llc = match cpu {
+                0..=3 => Some(1),
+                4..=7 => None,
+                _ => Some(2),
+            };
+            topology.register(cpu, None, llc);
+        }
+        topology.set_nodes(|cpu| (cpu < 12).then_some(u32::from(cpu >= 8)));
+        let pick = |target: u32, busy: u64, allowed: u64| {
+            let online = |cpu: CpuId| cpu.0 < 12;
+            let idle = |cpu: CpuId| busy & (1 << cpu.0) == 0;
+            let allowed = |cpu: CpuId| allowed & (1 << cpu.0) != 0;
+            topology
+                .select_idle_in_cache(CpuId(9), CpuId(target), &online, &idle, &allowed)
+                .map(|cpu| cpu.0)
+        };
+        if pick(0, 0b0011, ONLINE) != Some(2) || pick(0, 0b0011, 0b1000) != Some(3) {
+            return TestResult::Fail("an idle CPU of the waker's cache was not found");
+        }
+        if pick(0, 0b1111, ONLINE).is_some() {
+            return TestResult::Fail("an affine wake left the waker's cache");
+        }
+        if pick(4, 0b0011_0000, ONLINE) != Some(6) || pick(4, 0b1111_0000, ONLINE).is_some() {
+            return TestResult::Fail("CPUs without a known cache do not count as sharing one");
+        }
+        topology.set_node_distances(|from, to| if from == to { 10 } else { 30 });
+        if !topology.wake_affine_spans(0, 4) || !topology.wake_affine_spans(0, 8) {
+            return TestResult::Fail("a near node was out of reach of an affine wake");
+        }
+        topology.set_node_distances(|from, to| if from == to { 10 } else { 31 });
+        if !topology.wake_affine_spans(0, 4) || topology.wake_affine_spans(0, 8) {
+            return TestResult::Fail("an affine wake crossed node_reclaim_distance");
+        }
+        // Threads (0,1), (2,3), … of one cache, no core known to be idle: the
+        // idle thread of the wakee's core comes before the scan from the waker.
+        let threads = SchedTopology::new_boxed();
+        zen4(&threads);
+        let online = |cpu: CpuId| cpu.0 < 12;
+        let idle = |cpu: CpuId| cpu.0 == 3 || cpu.0 == 9;
+        let anywhere = |_: CpuId| true;
+        let picked = threads.select_idle_in_cache(CpuId(8), CpuId(0), &online, &idle, &anywhere);
+        if picked != Some(CpuId(9)) {
+            return TestResult::Fail("the idle thread of the wakee's own core was passed over");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_affine_wake_stays_in_the_wakers_cache
     );
 
     /// The tick refreshes the running system's scan bound: in an LLC with no

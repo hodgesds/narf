@@ -136,10 +136,33 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
                 },
                 Err(errno) if errno == EAGAIN as i32 => {
                     handler_sys_socket_recv::socket_recv_would_block(
-                        ctx, nonblock, sock.as_ref(), resumed,
+                        ctx,
+                        nonblock,
+                        sock.as_ref(),
+                        resumed,
                     );
                 }
                 Err(errno) => ctx.set_return(errno_ret(errno as i64)),
+            }
+            return;
+        }
+        let nonblock = endpoint.nonblocking() || sock.is_nonblock();
+        if handler_sys_socket_recv::tls_receives_in_passes(ctx, &sock, 0, nonblock) {
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            let result = handler_sys_socket_recv::tls_recv(
+                ctx,
+                &sock,
+                count,
+                0,
+                nonblock,
+                resumed,
+                (0, 0),
+                |at, bytes| scatter_to_iovecs(&iovecs, at, bytes).is_ok(),
+            );
+            match result {
+                None => {}
+                Some(Ok(n)) => ctx.set_return(SyscallReturn::ok(n as u64)),
+                Some(Err(e)) => ctx.set_return(errno_ret(e.errno() as i64)),
             }
             return;
         }
@@ -180,8 +203,8 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    if let Some(ret) = tty_background_access(task, endpoint.ops.as_ref(), false) {
-        ctx.set_return(SyscallReturn::ok(ret as u64));
+    if let Err(denied) = tty_job_control(task, endpoint.ops.as_ref()) {
+        denied.finish(ctx);
         return;
     }
 

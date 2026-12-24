@@ -652,7 +652,7 @@ pub(crate) fn set_pid_source(source: Option<fn() -> Option<u64>>) {
 
 fn current_pid() -> Option<u64> {
     match PID_SOURCE.load(Ordering::Acquire) {
-        0 => narf_scheduler::current_cgroup_pid(),
+        0 => narf_scheduler::current_cgroup_pid().or_else(crate::devfs_loop::submitting_process),
         ptr => {
             // SAFETY: a non-zero value was stored by `set_pid_source` from a
             // `fn() -> Option<u64>`; it round-trips through `usize` intact.
@@ -663,8 +663,9 @@ fn current_pid() -> Option<u64> {
 }
 
 /// Block-layer hook, in the submitting task's context: charge the request
-/// to the running process's cgroups. No process (writeback, kernel work):
-/// nothing is charged.
+/// to the running process's cgroups, or to those of the process whose loop
+/// device request a kernel task carries on. No process (writeback, kernel
+/// work): nothing is charged.
 fn io_charge_hook(unit: &'static str, dir: IoDir, bytes: u64) -> u64 {
     match current_pid() {
         Some(pid) => charge_io(pid, unit, dir, bytes),

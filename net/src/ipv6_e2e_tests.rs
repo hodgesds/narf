@@ -3283,6 +3283,272 @@ fn smoke_v6_icmp6_dest_unreach_aborts_syn_sent() -> TestResult {
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_icmp6_dest_unreach_aborts_syn_sent);
 
+/// Hosts on two sides of a router: ours on `iface` with `local`, the router
+/// with a known address, and `remote` behind it.
+struct Routed {
+    iface: &'static str,
+    local: [u8; 16],
+    remote: [u8; 16],
+}
+
+impl Routed {
+    const MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x66];
+    const ROUTER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0xab];
+    const ROUTER: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    fn new(iface: &'static str) -> Self {
+        let host = |net| [0x20, 1, 0x0d, 0xb8, 0, net, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let hosts = Self {
+            iface,
+            local: host(0x79),
+            remote: host(0x7a),
+        };
+        reset_v6(iface, Self::MAC);
+        crate::tcp::core::__reset_for_test();
+        addrs::add(addrs::Ipv6IfAddr {
+            iface: String::from(iface),
+            addr: hosts.local,
+            prefix_len: 64,
+            state: addrs::AddrState::Preferred,
+            scope: addrs::AddrScope::Global,
+            preferred_deadline_ns: u64::MAX,
+            valid_deadline_ns: u64::MAX,
+            temporary: false,
+        });
+        crate::ipv6::route::add(crate::ipv6::route::Route {
+            prefix: [0; 16],
+            prefix_len: 0,
+            gateway: Some(Self::ROUTER),
+            iface: String::from(iface),
+            metric: 100,
+            valid_deadline_ns: 0,
+            protocol: crate::ipv6::route::RTPROT_BOOT,
+            pref: crate::ipv6::route::PREF_MEDIUM,
+        });
+        seed_peer(iface, Self::ROUTER, Self::ROUTER_MAC);
+        hosts
+    }
+
+    /// The router reports that `sent`, a packet of ours, exceeds `mtu`.
+    fn too_big(&self, mtu: u32, sent: &[u8]) {
+        let quoted = &sent[..sent.len().min(200)];
+        let message = crate::pkt_ipv6::packet_too_big(mtu, quoted);
+        let mut frame = build_icmpv6_frame(
+            Self::ROUTER_MAC,
+            Self::MAC,
+            Self::ROUTER,
+            self.local,
+            &message,
+        );
+        crate::tcp_stack::rx_handler(self.iface, &mut frame);
+    }
+}
+
+impl Drop for Routed {
+    fn drop(&mut self) {
+        iface::unregister(self.iface);
+        ipv6_stack::__reset_for_test();
+        let _ = drain_v6();
+    }
+}
+
+/// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
+/// on its way makes the connection send it again in segments that fit; one
+/// that quotes another sequence number changes nothing.
+fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
+    use crate::tcp::core::{self as tcp, ConnectStatus};
+    let hosts = Routed::new("v6e2e-pmtu-tcp");
+    let Ok(id) = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default()) else {
+        return TestResult::Fail("setup: connect failed");
+    };
+    const TCP: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+    let syn = drain_v6();
+    let Some(syn) = syn.first().filter(|f| f.len() >= TCP + 20) else {
+        return TestResult::Fail("setup: no SYN");
+    };
+    let word = |f: &[u8], at: usize| u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
+    // The SYN-ACK, with an MSS option of 1440.
+    let mut segment = crate::pkt_tcp::TcpHeader {
+        src_port: TCP6_PORT,
+        dst_port: u16::from_be_bytes([syn[TCP], syn[TCP + 1]]),
+        sequence: 0x1000,
+        acknowledgement: word(syn, TCP + 4).wrapping_add(1),
+        header_len: 24,
+        flags: crate::pkt_tcp::FLAG_SYN | crate::pkt_tcp::FLAG_ACK,
+        window: 65535,
+        options: vec![2, 4, 0x05, 0xa0],
+        ..Default::default()
+    }
+    .encode();
+    let sum = pseudo_checksum(hosts.remote, hosts.local, NEXT_HEADER_TCP, &segment);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    let mut packet = Ipv6Header {
+        version: 6,
+        payload_length: segment.len() as u16,
+        next_header: NEXT_HEADER_TCP,
+        hop_limit: 64,
+        src_ip: hosts.remote,
+        dst_ip: hosts.local,
+        ..Default::default()
+    }
+    .encode()
+    .to_vec();
+    packet.extend_from_slice(&segment);
+    ipv6_stack::rx_frame(hosts.iface, &packet);
+    let _ = drain_v6();
+    // Each segment's sequence number and its data's length.
+    let segments = |frames: &[Vec<u8>]| -> Vec<(u32, usize)> {
+        frames
+            .iter()
+            .filter(|f| f.len() >= TCP + 20)
+            .map(|f| {
+                let header = usize::from(f[TCP + 12] >> 4) * 4;
+                (word(f, TCP + 4), f.len() - TCP - header)
+            })
+            .filter(|(_, len)| *len != 0)
+            .collect()
+    };
+    let result = (|| {
+        if tcp::connect_status(id) != ConnectStatus::Connected {
+            return Err("setup: the connection is not established");
+        }
+        if tcp::send(id, &[0x5a; 2000]) != Ok(2000) {
+            return Err("setup: send failed");
+        }
+        let sent = drain_v6();
+        let first = match segments(&sent).as_slice() {
+            [(seq, 1440), (_, 560)] => *seq,
+            _ => return Err("setup: want segments of 1440 and 560 bytes"),
+        };
+        let mut stranger = sent[0][ETH_HDR_LEN..].to_vec();
+        stranger[IPV6_HDR_LEN + 4..IPV6_HDR_LEN + 8]
+            .copy_from_slice(&first.wrapping_sub(1).to_be_bytes());
+        hosts.too_big(1300, &stranger);
+        tcp::set_pmtudisc6(id, 5); // IPV6_PMTUDISC_OMIT
+        hosts.too_big(1300, &sent[0][ETH_HDR_LEN..]);
+        tcp::set_pmtudisc6(id, 1); // IPV6_PMTUDISC_WANT
+        if !segments(&drain_v6()).is_empty() || ipv6_stack::path_mtus_held_in(0) != 0 {
+            return Err("a message that is not to be believed set the path MTU");
+        }
+        hosts.too_big(1300, &sent[0][ETH_HDR_LEN..]);
+        let again = segments(&drain_v6());
+        if again != [(first, 1240), (first.wrapping_add(1240), 760)] {
+            return Err("the segments were not sent again in the size that fits");
+        }
+        if ipv6_stack::path_mtu_to(0, &hosts.remote).map(|(mtu, _)| mtu) != Some(1300) {
+            return Err("the path MTU is not known to the next connection");
+        }
+        Ok(())
+    })();
+    tcp::remove_tcb(id);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_tcp_follows_the_path_mtu);
+
+/// `ip6_fragment`, `icmpv6_err`: an echo request that exceeds the path MTU goes
+/// to the router in fragments, and a Packet Too Big about it, not about one
+/// that was never sent, makes them smaller.
+fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
+    let hosts = Routed::new("v6e2e-pmtu-echo");
+    // The packets of one echo request, if they are fragments of it.
+    let echo = |seq: u16| -> Option<Vec<Vec<u8>>> {
+        ipv6_stack::send_echo_request(hosts.iface, hosts.remote, 0x77, seq, &[0x5a; 2000]).ok()?;
+        let frames = drain_v6();
+        let mut message = Vec::new();
+        for frame in &frames {
+            let (dst_mac, _, ip, body) = decode_v6_frame(frame)?;
+            if dst_mac != Routed::ROUTER_MAC || ip.next_header != NEXT_HEADER_FRAGMENT {
+                return None;
+            }
+            message.extend_from_slice(body.get(8..)?);
+        }
+        let whole = message.len() == 2008 && icmp6_checksum_ok(hosts.local, hosts.remote, &message);
+        whole.then(|| {
+            frames
+                .iter()
+                .map(|frame| frame[ETH_HDR_LEN..].to_vec())
+                .collect()
+        })
+    };
+    let Some(sent) = echo(1) else {
+        return TestResult::Fail("a large echo request did not leave in fragments to the router");
+    };
+    let mut stranger = sent[0].clone();
+    stranger[IPV6_HDR_LEN + 8 + 4] ^= 1; // another identifier
+    hosts.too_big(1400, &stranger);
+    if ipv6_stack::path_mtus_held_in(0) != 0 {
+        return TestResult::Fail("a message that was never sent set the path MTU");
+    }
+    hosts.too_big(1400, &sent[0]);
+    let _ = drain_v6();
+    match echo(2) {
+        Some(packets) if packets.iter().all(|packet| packet.len() <= 1400) => {}
+        _ => return TestResult::Fail("the fragments do not fit the path"),
+    }
+    // 1448 bytes: more than the path carries, less than the device does.
+    let body = crate::ipv6::icmp6_sock::build_echo_request(0x77, 3, &[0; 1400]);
+    let whole = |device: bool| {
+        let mtu = ipv6_stack::Icmp6Mtu {
+            dontfrag: true,
+            device,
+        };
+        ipv6_stack::send_icmp6_prio_in(0, hosts.iface, hosts.local, hosts.remote, &body, 64, 0, mtu)
+    };
+    if whole(false) != Err(ipv6_stack::Icmp6SendError::MessageTooLong) || !drain_v6().is_empty() {
+        return TestResult::Fail("IPV6_DONTFRAG did not refuse a message the path does not carry");
+    }
+    if whole(true).is_err()
+        || !matches!(drain_v6().as_slice(), [one] if one.len() == ETH_HDR_LEN + 1448)
+    {
+        return TestResult::Fail("IPV6_PMTUDISC_PROBE did not send up to the device's MTU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_large_echo_follows_the_path_mtu);
+
+/// A large echo reply goes where the request says and repeats what it says, so
+/// a Packet Too Big about it does not show that this host sent anything.
+fn smoke_v6_large_echo_reply_teaches_no_path_mtu() -> TestResult {
+    let hosts = Routed::new("v6e2e-pmtu-rep");
+    let mut request = crate::ipv6::icmp6_sock::build_echo_request(0x78, 1, &[0x5a; 1400]);
+    let sum = pseudo_checksum(hosts.remote, hosts.local, NEXT_HEADER_ICMPV6, &request);
+    request[2..4].copy_from_slice(&sum.to_be_bytes());
+    let mut packet = Ipv6Header {
+        version: 6,
+        payload_length: request.len() as u16,
+        next_header: NEXT_HEADER_ICMPV6,
+        hop_limit: 64,
+        src_ip: hosts.remote,
+        dst_ip: hosts.local,
+        ..Default::default()
+    }
+    .encode()
+    .to_vec();
+    packet.extend_from_slice(&request);
+    ipv6_stack::rx_frame(hosts.iface, &packet);
+    let replies = drain_v6();
+    let [reply] = replies.as_slice() else {
+        return TestResult::Fail("a large echo request was not answered with one packet");
+    };
+    if reply.len() != ETH_HDR_LEN + 1448
+        || reply[ETH_HDR_LEN + IPV6_HDR_LEN] != crate::pkt_ipv6::ICMPV6_ECHO_REPLY
+    {
+        return TestResult::Fail("the answer is no echo reply of the same size");
+    }
+    hosts.too_big(1300, &reply[ETH_HDR_LEN..]);
+    if ipv6_stack::path_mtus_held_in(0) != 0 {
+        return TestResult::Fail("a message about an echo reply set the path MTU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/ipv6_e2e",
+    smoke_v6_large_echo_reply_teaches_no_path_mtu
+);
+
 /// NetworkManager sets a managed device's `accept_ra` to 0 and handles RAs
 /// itself: `ndisc_router_discovery` then takes no default router, route,
 /// prefix or address from them (`ipv6_accept_ra`), so only NetworkManager's

@@ -286,6 +286,20 @@ pub fn register_initcalls() {
         }
         InitResult::Ok
     });
+    // `S2IDLE_VALIDATED` / `S3_VALIDATED` on the command line arm the sleep
+    // states; without them `/sys/power/state` offers neither.
+    narf_init::register(Stage::PostCore, "sleep-state-gates", || {
+        let cmdline = narf_boot::cmdline();
+        let s2idle = s2idle::boot_apply_s2idle_validated_flag(cmdline);
+        let s3 = suspend::boot_apply_s3_validated_flag(cmdline);
+        if s2idle || s3 {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  sleep-state-gates: s2idle armed: {s2idle}, S3 armed: {s3}"
+            );
+        }
+        InitResult::Ok
+    });
     // Thermal registry bring-up (#907). `thermal::init()` creates the
     // generic zone registry and installs the default StepPolicy
     // governor. It must run BEFORE the Stage::Subsys producers that
