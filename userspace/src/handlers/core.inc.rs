@@ -13480,25 +13480,29 @@ fn transfer_iovecs_at(
 /// Vtable installed by narf-fb. Each fn pointer is the kernel-side
 /// implementation of one syscall.
 ///
-/// Contract:
+/// Contract: `pid` is the calling process ([`current_process_id`]). A
+/// handle of another process is a bad handle.
 /// - `connect(pid, scanout_id) -> Option<handle>` — `0` is reserved as
 ///   "invalid handle" so `Option<NonZeroU64>` shape is encoded as
-///   `0 = None, n = Some(n)` on the wire.
-/// - `info(handle, out: &mut [u32; 6])` — fills `width, height,
+///   `0 = None, n = Some(n)` on the wire. The syscall handler has
+///   asked whether the caller may draw on the screen.
+/// - `info(pid, handle, out: &mut [u32; 6])` — fills `width, height,
 ///   stride_bytes, format, scanout_id, _resv`. Returns `false` on
 ///   bad handle.
-/// - `ring_map(handle) -> Option<phys>` — kernel returns the ring's
-///   phys, the syscall handler does the user-VA mapping.
-/// - `flush_wait(handle) -> Option<u64>` — drain count snapshot, or
-///   `None` on bad handle.
-/// - `disconnect(handle) -> bool` — `true` on success.
+/// - `ring_map(pid, handle, map)` — calls `map` with the ring's phys,
+///   a page with counted references (`EXTERNAL_REFS`) that stays for
+///   the call; the syscall handler does the user-VA mapping there.
+///   Returns `false` on bad handle.
+/// - `flush_wait(pid, handle) -> u64` — drain count snapshot, or
+///   0 on bad handle.
+/// - `disconnect(pid, handle) -> bool` — `true` on success.
 #[derive(Copy, Clone)]
 pub struct FbSyscallVtable {
     pub connect: fn(pid: u64, scanout_id: u64) -> u64,
-    pub info: fn(handle: u64, out: &mut [u32; 6]) -> bool,
-    pub ring_map: fn(handle: u64) -> u64,
-    pub flush_wait: fn(handle: u64) -> u64,
-    pub disconnect: fn(handle: u64) -> bool,
+    pub info: fn(pid: u64, handle: u64, out: &mut [u32; 6]) -> bool,
+    pub ring_map: fn(pid: u64, handle: u64, map: &mut dyn FnMut(u64)) -> bool,
+    pub flush_wait: fn(pid: u64, handle: u64) -> u64,
+    pub disconnect: fn(pid: u64, handle: u64) -> bool,
 }
 
 impl core::fmt::Debug for FbSyscallVtable {
@@ -13518,6 +13522,25 @@ pub fn install_fb_syscall_vtable(v: &'static FbSyscallVtable) {
         v as *const FbSyscallVtable as *mut FbSyscallVtable,
         core::sync::atomic::Ordering::Release,
     );
+}
+
+/// Test hook: install another FB vtable, or none. Returns the one before, for
+/// the case to put back.
+#[doc(hidden)]
+pub fn __test_swap_fb_vtable(
+    next: Option<&'static FbSyscallVtable>,
+) -> Option<&'static FbSyscallVtable> {
+    let raw = next.map_or(core::ptr::null_mut(), |v| {
+        v as *const FbSyscallVtable as *mut FbSyscallVtable
+    });
+    let prev = FB_VTABLE.swap(raw, core::sync::atomic::Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // SAFETY: only ever stored from a `&'static` input, by
+        // `install_fb_syscall_vtable` or this function.
+        Some(unsafe { &*prev })
+    }
 }
 
 #[doc(hidden)]
@@ -13543,11 +13566,9 @@ fn fb_vtable() -> Option<&'static FbSyscallVtable> {
 
 /// Kernel-FB-console ownership tracker. First Connect detaches
 /// the console hook (saving the prior); last Disconnect restores
-/// it. Refcount is the count of live FB handles seen by the
-/// syscall layer — sub-handle reaping (e.g. the FB driver
-/// silently expiring a handle) doesn't decrement it; a
-/// Disconnect syscall does. That mirrors the userspace-driven
-/// connect/disconnect lifecycle.
+/// it. Refcount is the count of live FB handles: a Disconnect
+/// syscall lowers it, and so does the end of a process that has
+/// some ([`release_fb_console`]).
 mod fb_console_owner {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13585,6 +13606,21 @@ mod fb_console_owner {
     }
 }
 
+/// A process that has ended had `handles` FB handles: the console gets the
+/// screen back once there are no others.
+pub fn release_fb_console(handles: u32) {
+    for _ in 0..handles {
+        fb_console_owner::on_disconnect();
+    }
+}
+
+/// The process of the running thread, by the id that process-exit observers
+/// get.
+fn current_process_id() -> u64 {
+    let task = current_task_id();
+    task_to_pid_raw(task).unwrap_or(task)
+}
+
 // ── Shmem syscalls ─────────────────────────────────────────────────
 //
 // Three syscalls (Create / Map / Destroy) form the shared-memory
@@ -13593,6 +13629,8 @@ mod fb_console_owner {
 
 #[derive(Copy, Clone)]
 pub struct ShmemSyscallVtable {
+    /// `pid` owns the region, which ends with that process
+    /// ([`current_process_id`]); 0 for one that no process owns.
     pub create: fn(pid: u64, len: u64) -> u64,
     /// Create an unnamed MAP_SHARED object. Returned frames each carry one
     /// creator reference which the caller releases after VMA publication.
@@ -22907,6 +22945,16 @@ fn current_mlock_authority() -> MlockAuthority {
         limit_bytes,
         bypass_limit: capable(CAP_IPC_LOCK),
     }
+}
+
+/// The user, by user namespace and host uid, that locked shared memory of the
+/// running thread is counted against.
+fn current_lock_user() -> (u64, u32) {
+    #[cfg(feature = "container")]
+    let user_ns = crate::namespaces::current_user_ns(current_task_id()).id();
+    #[cfg(not(feature = "container"))]
+    let user_ns = 0;
+    (user_ns, current_ucred().uid)
 }
 
 /// Current task's process-shared Linux limits for automatic stack growth in

@@ -14,8 +14,7 @@ pub(crate) fn sys_shmem_destroy(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let pid = current_task_id();
-    if (v.pid_of)(handle) != pid {
+    if (v.pid_of)(handle) != current_process_id() {
         ctx.set_return(SyscallReturn::invalid_op());
         return;
     }

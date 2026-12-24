@@ -383,19 +383,11 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
             let locked = cmd == SHM_LOCK;
             if seg.locked != locked {
                 if locked {
+                    let (user_ns, uid) = current_lock_user();
                     match (vtable.lock)(
                         seg.handle,
-                        {
-                            #[cfg(feature = "container")]
-                            {
-                                crate::namespaces::current_user_ns(current_task_id()).id()
-                            }
-                            #[cfg(not(feature = "container"))]
-                            {
-                                0
-                            }
-                        },
-                        current_ucred().uid,
+                        user_ns,
+                        uid,
                         authority.limit_bytes,
                         privileged || authority.bypass_limit,
                     ) {

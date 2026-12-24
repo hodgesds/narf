@@ -135,6 +135,139 @@ fn smoke_abi_misc_fb_disconnect_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_misc_fb_disconnect_neg);
 
+/// A framebuffer whose handles are the ids of the processes they belong to.
+static PROCESS_HANDLES: crate::handlers::FbSyscallVtable = crate::handlers::FbSyscallVtable {
+    connect: |pid, _scanout| pid,
+    info: |pid, handle, _out| pid == handle,
+    ring_map: |_pid, _handle, _map| false,
+    flush_wait: |pid, handle| u64::from(pid == handle),
+    disconnect: |pid, handle| pid == handle,
+};
+
+/// The framebuffer device as devfs has it, with these permissions.
+struct Fb0 {
+    perms: u16,
+    rdev: u64,
+}
+
+impl narf_filesystem::FileOps for Fb0 {
+    fn read<'a>(&'a self, _: u64, _: &'a mut [u8]) -> narf_filesystem::FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Ok(0) })
+    }
+    fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Ok(0) })
+    }
+    fn stat(&self) -> narf_filesystem::Stat {
+        narf_filesystem::Stat {
+            size: 0,
+            blocks: 0,
+            mode: narf_filesystem::Mode {
+                file_type: narf_filesystem::FileType::Special,
+                perms: self.perms,
+            },
+            mtime_cycles: 0,
+        }
+    }
+    fn rdev(&self) -> u64 {
+        self.rdev
+    }
+}
+
+/// Run `body` with [`PROCESS_HANDLES`] in place of the framebuffer.
+fn with_process_handles(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    with_setup(|| {
+        let vtable = crate::handlers::__test_swap_fb_vtable(Some(&PROCESS_HANDLES));
+        let fb0 = narf_filesystem::devfs::__test_swap_fb0(None);
+        let outcome = body();
+        drop(narf_filesystem::devfs::__test_swap_fb0(fb0));
+        crate::handlers::__test_swap_fb_vtable(vtable);
+        outcome
+    })
+}
+
+/// Drawing on the screen takes CAP_SYS_ADMIN or the right to open the
+/// framebuffer device for reading and writing.
+fn smoke_abi_misc_fb_connect_needs_the_device() -> TestResult {
+    with_process_handles(|| {
+        let connect = || {
+            let handle = call(Syscall::FbConnect.raw(), a0(0));
+            if let Some(handle) = handle {
+                let _ = call(Syscall::FbDisconnect.raw(), a0(handle as u64));
+            }
+            handle.is_some()
+        };
+        let fb0 = |perms: u16, minor: u32| {
+            let rdev = narf_filesystem::devfs::linux_makedev(29, minor);
+            drop(narf_filesystem::devfs::__test_swap_fb0(Some(
+                alloc::sync::Arc::new(Fb0 { perms, rdev }),
+            )));
+        };
+        let lowest_free_fd = || {
+            let fd = call_open(b"/dev/null\0".as_ptr() as u64, 0);
+            if let Some(fd) = fd {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            fd
+        };
+        let free = lowest_free_fd();
+        if !connect() {
+            return Err("CAP_SYS_ADMIN must be enough to connect");
+        }
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 1000, 1000);
+        if connect() {
+            return Err("connected without a framebuffer device to open");
+        }
+        fb0(0o660, 0);
+        if connect() {
+            return Err("connected without the right to open the framebuffer device");
+        }
+        fb0(0o444, 0);
+        if connect() {
+            return Err("connected with the right to read the framebuffer device only");
+        }
+        fb0(0o666, 0);
+        if !connect() {
+            return Err("who may open the framebuffer device must be able to connect");
+        }
+        if lowest_free_fd() != free {
+            return Err("fb_connect left a descriptor open");
+        }
+        fb0(0o666, 1);
+        if connect() {
+            return Err("another device than the framebuffer's was enough");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_misc_fb_connect_needs_the_device);
+
+/// A framebuffer handle is the process's: every thread may use it.
+fn smoke_abi_misc_fb_handle_is_the_process_s() -> TestResult {
+    const THREAD: u64 = 0xD031;
+    with_process_handles(|| {
+        crate::task::release_task(THREAD);
+        let _thread = crate::task::Task::new_registered(THREAD, THREAD);
+        crate::handlers::register_task_to_pid(THREAD, FAKE_TASK);
+        crate::handlers::__test_set_caps(THREAD, u64::MAX, u64::MAX);
+        set_task(THREAD);
+        let handle = call(Syscall::FbConnect.raw(), a0(0));
+        set_task(FAKE_TASK);
+        let mut info = [0u8; 24];
+        let seen = call(
+            Syscall::FbInfo.raw(),
+            a1(FAKE_TASK, info.as_mut_ptr() as u64),
+        );
+        let closed = call(Syscall::FbDisconnect.raw(), a0(FAKE_TASK));
+        crate::task::release_task(THREAD);
+        if handle != Some(FAKE_TASK as i64) || seen != Some(0) || closed != Some(0) {
+            return Err("a thread's handle is not the process's");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_misc_fb_handle_is_the_process_s);
+
 // ── Bootstrap / RingKick — both need a live user AddressSpace + per-task
 //    ring state that the harness can't build, so only the no-state
 //    InvalidOp negative is reachable. ──

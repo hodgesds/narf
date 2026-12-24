@@ -28,6 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_ipc::shared_ring::SharedConsumer;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_shmem::SharedPage;
 
 use crate::cmd_ring::{self, DrawCmd, DrawRing, RING_DEPTH};
 use crate::{select_active, FbWriter};
@@ -43,15 +44,19 @@ struct EntryState {
 /// + scanout are kept for reverse-lookup on process exit.
 pub struct Entry {
     pub handle: u64,
+    /// The process that connected, by the id its exit observers get. No other
+    /// may use the handle.
     pub pid: u64,
     pub scanout_id: u32,
-    pub phys: u64,
     state: IrqSafeSpinLock<EntryState>,
     /// Excludes concurrent and sleep-pump-recursive execution for this entry
     /// without making either caller spin. The consumer lock is held only long
     /// enough to pop a command; device I/O runs after IRQs are restored.
     draining: AtomicBool,
     drained: AtomicU64,
+    /// The ring's page. It outlives this entry in the mappings of it. Declared
+    /// last, so that it is dropped after the consumer that points into it.
+    ring: SharedPage,
 }
 
 impl Entry {
@@ -68,7 +73,7 @@ impl core::fmt::Debug for Entry {
             .field("handle", &self.handle)
             .field("pid", &self.pid)
             .field("scanout_id", &self.scanout_id)
-            .field("phys", &format_args!("{:#x}", self.phys))
+            .field("phys", &format_args!("{:#x}", self.ring.phys()))
             .field("drained", &self.drained())
             .finish_non_exhaustive()
     }
@@ -119,16 +124,12 @@ pub fn connect(pid: u64, scanout_id: u32) -> Result<u64, ConnectError> {
         return Err(ConnectError::NoBackend);
     }
 
-    let frame = narf_memory::alloc_frame().map_err(|_| ConnectError::OutOfMemory)?;
-    let phys = frame.start_address();
+    let ring = SharedPage::new().map_err(|_| ConnectError::OutOfMemory)?;
 
     // Buddy RAM, not MMIO -- reached through the kernel direct map.
-    let ring_ptr = phys.kernel_mut_ptr::<DrawRing>();
-    // SAFETY: direct-mapped 4 KiB region; we own this freshly-
-    // allocated frame.
-    // SAFETY: Valid memory or trusted environment
+    let ring_ptr = narf_memory::PhysAddr::new(ring.phys()).kernel_mut_ptr::<DrawRing>();
+    // SAFETY: direct-mapped 4 KiB region, zeroed and not shared yet.
     unsafe {
-        core::ptr::write_bytes(ring_ptr as *mut u8, 0, 4096);
         cmd_ring::init_in(ring_ptr);
     }
     // SAFETY: SPSC contract — the producer half goes to userspace
@@ -141,10 +142,10 @@ pub fn connect(pid: u64, scanout_id: u32) -> Result<u64, ConnectError> {
         handle,
         pid,
         scanout_id,
-        phys: phys.raw(),
         state: IrqSafeSpinLock::new(EntryState { consumer }),
         draining: AtomicBool::new(false),
         drained: AtomicU64::new(0),
+        ring,
     }));
     let waker = DRAIN_WAKER.lock().take();
     if let Some(w) = waker {
@@ -177,7 +178,7 @@ pub fn ring_phys(handle: u64) -> Option<u64> {
         .lock()
         .iter()
         .find(|e| e.handle == handle)
-        .map(|e| e.phys)
+        .map(|e| e.ring.phys())
 }
 
 /// Snapshot of the cumulative drain count for `handle`. Returns
@@ -191,26 +192,39 @@ pub fn drain_count(handle: u64) -> Option<u64> {
 }
 
 /// Tear down a connection. Removes the entry, drops the consumer.
-/// The backing frame stays in the freelist's "leaked" set today —
-/// `narf_memory` doesn't have `free_frame` plumbing yet. Returns
-/// `true` if a matching handle was found.
+/// The ring's page goes with its last mapping. Returns `true` if a
+/// matching handle was found.
 pub fn disconnect(handle: u64) -> bool {
-    let mut g = REGISTRY.lock();
-    if let Some(idx) = g.iter().position(|e| e.handle == handle) {
-        g.remove(idx);
-        true
-    } else {
-        false
-    }
+    let entry = {
+        let mut g = REGISTRY.lock();
+        let found = g.iter().position(|e| e.handle == handle);
+        found.map(|idx| g.remove(idx))
+    };
+    // Dropped here, with the registry unlocked.
+    entry.is_some()
 }
 
 /// Disconnect every handle owned by `pid`. Called from process-
 /// exit cleanup so a crashed userspace doesn't leak handles.
 pub fn disconnect_all_for_pid(pid: u64) -> u32 {
-    let mut g = REGISTRY.lock();
-    let before = g.len();
-    g.retain(|e| e.pid != pid);
-    (before - g.len()) as u32
+    let closed: Vec<Arc<Entry>> = {
+        let mut g = REGISTRY.lock();
+        let (closed, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut *g)
+            .into_iter()
+            .partition(|e| e.pid == pid);
+        *g = kept;
+        closed
+    };
+    closed.len() as u32
+}
+
+/// The connection `handle` of process `pid`, and of no other.
+fn owned(pid: u64, handle: u64) -> Option<Arc<Entry>> {
+    REGISTRY
+        .lock()
+        .iter()
+        .find(|e| e.handle == handle && e.pid == pid)
+        .cloned()
 }
 
 /// Walk every registered ring; drain each through the supplied
@@ -230,7 +244,10 @@ pub fn drain_all(writer: &FbWriter) -> (u32, u32) {
         let Some(_claim) = DrainClaim::try_acquire(&e.draining) else {
             continue;
         };
-        loop {
+        // Both ends of the ring are in the page that the program writes, and it
+        // may go on adding commands: one pass takes no more than the ring
+        // holds, and the next one goes on from there.
+        for _ in 0..RING_DEPTH {
             let cmd = {
                 let mut st = e.state.lock();
                 st.consumer.try_recv().ok()
@@ -238,7 +255,7 @@ pub fn drain_all(writer: &FbWriter) -> (u32, u32) {
             let Some(cmd) = cmd else {
                 break;
             };
-            if cmd_ring::execute(cmd, writer).is_ok() {
+            if cmd_ring::execute(cmd, writer, e.pid).is_ok() {
                 let _ = e
                     .drained
                     .fetch_update(Ordering::Release, Ordering::Relaxed, |n| {
@@ -277,7 +294,8 @@ pub fn count() -> usize {
 /// Test-only reset.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    REGISTRY.lock().clear();
+    let entries = core::mem::take(&mut *REGISTRY.lock());
+    drop(entries);
     NEXT_HANDLE.store(1, Ordering::Relaxed);
 }
 
@@ -303,8 +321,8 @@ fn fb_vt_connect(pid: u64, scanout_id: u64) -> u64 {
     connect(pid, scanout_id as u32).unwrap_or_default()
 }
 
-fn fb_vt_info(handle: u64, out: &mut [u32; 6]) -> bool {
-    match info(handle) {
+fn fb_vt_info(pid: u64, handle: u64, out: &mut [u32; 6]) -> bool {
+    match owned(pid, handle).and_then(|_| info(handle)) {
         Some(arr) => {
             *out = arr;
             true
@@ -313,14 +331,19 @@ fn fb_vt_info(handle: u64, out: &mut [u32; 6]) -> bool {
     }
 }
 
-fn fb_vt_ring_map(handle: u64) -> u64 {
-    ring_phys(handle).unwrap_or(0)
+fn fb_vt_ring_map(pid: u64, handle: u64, map: &mut dyn FnMut(u64)) -> bool {
+    // Held while `map` runs: the page is there until the mapping has it.
+    let Some(entry) = owned(pid, handle) else {
+        return false;
+    };
+    map(entry.ring.phys());
+    true
 }
 
-fn fb_vt_flush_wait(handle: u64) -> u64 {
-    drain_count(handle).unwrap_or(0)
+fn fb_vt_flush_wait(pid: u64, handle: u64) -> u64 {
+    owned(pid, handle).map_or(0, |entry| entry.drained())
 }
 
-fn fb_vt_disconnect(handle: u64) -> bool {
-    disconnect(handle)
+fn fb_vt_disconnect(pid: u64, handle: u64) -> bool {
+    owned(pid, handle).is_some() && disconnect(handle)
 }

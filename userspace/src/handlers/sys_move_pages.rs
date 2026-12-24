@@ -73,6 +73,9 @@ pub(crate) fn move_registry_frame(
         (vtable.replace_frame)(old, new_phys.raw()),
         "a referenced shared-memory page lost its registry entry"
     );
+    // The page keeps its memory cgroup (Linux `mem_cgroup_migrate`): the free
+    // of `old` then uncharges nothing.
+    narf_memory::frame::transfer_frame_memcg(old_phys, new_phys);
     narf_memory::free_frame(narf_memory::PhysFrame::new(old_phys));
     Ok(())
 }

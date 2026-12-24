@@ -45,7 +45,8 @@ unsafe impl Sync for Shmem {}
 impl Shmem {
     /// Allocate `len` bytes (rounded up to a page) and map them
     /// into the calling process's VA. Returns a handle that owns
-    /// both the kernel-side region and the user-VA mapping.
+    /// both the kernel-side region and the user-VA mapping. The
+    /// regions of a user count against its `RLIMIT_MEMLOCK`.
     pub fn create(len: usize) -> Result<Self, ShmemError> {
         // SAFETY: pure syscalls.
         let handle = unsafe { syscall1(SYS_SHMEM_CREATE, len as u64) };
