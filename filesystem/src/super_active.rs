@@ -49,6 +49,7 @@ use core::task::{Context, Poll, Waker};
 use narf_block::disk_policy::DevId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::write_count::WriteCounts;
 use crate::{FsError, FsInstance, HeldInode, ModuleMountPins};
 
 /// One superblock's active state — Linux's `s_active` count is the
@@ -58,6 +59,8 @@ pub struct SuperActive {
     /// The registration of the block device it is on (`s_bdev`), when it was
     /// mounted from one.
     device: IrqSafeSpinLock<Option<DevId>>,
+    /// The files on it that are written to or run.
+    write_counts: Arc<WriteCounts>,
     /// `None` only once the shutdown has taken it.
     inner: Option<Shutdown>,
 }
@@ -123,6 +126,7 @@ pub(crate) fn activate(
     let active = Arc::new(SuperActive {
         identity,
         device: IrqSafeSpinLock::new(None),
+        write_counts: Arc::new(WriteCounts::new()),
         inner: Some(Shutdown {
             fs: Arc::clone(fs),
             _module_pins: module_pins,
@@ -188,6 +192,10 @@ impl SuperActive {
         if id.is_some() {
             *self.device.lock() = id;
         }
+    }
+
+    pub(crate) fn write_counts(&self) -> &Arc<WriteCounts> {
+        &self.write_counts
     }
 
     /// Whether this is `fs`'s superblock.
