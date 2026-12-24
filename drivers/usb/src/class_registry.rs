@@ -660,7 +660,8 @@ pub(crate) fn module_candidates(
 /// Test-only: the first module match accepting `(vid, pid)` with
 /// configuration descriptor `config`, as `(name, probe)`. Lets a module's
 /// e2e load test (`modules/e2e/rtw88`) check its id table and call its
-/// probe without a device.
+/// probe without a device. Module text runs only through the call gate, so
+/// the test enters the module's context first.
 pub fn __module_probe_for_test(
     vid: u16,
     pid: u16,
