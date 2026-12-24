@@ -4115,14 +4115,8 @@ impl E1000 {
     }
 
     fn recover_inner(&self) -> Result<(), E1000Error> {
-        // Preserve runtime receive state across the reset: bring-up
-        // programs RCTL without UPE and `set_rx_mode` adds the filter
-        // bits later, so the live RCTL feeds `rctl_config`, which
-        // also restores BSIZE/LPE (MTU) and VFE (VLAN filter).
         // CTRL.RST clears CTRL.VME (and VET); keep whether VLAN
         // tag strip/insert was on so it is restored with VET below.
-        // SAFETY: identity-mapped MMIO.
-        let rctl_live = unsafe { self.mmio.read32(REG_RCTL) };
         // SAFETY: identity-mapped MMIO.
         let vme_live = unsafe { self.mmio.read32(REG_CTRL) } & CTRL_VME != 0;
         // Linux `e1000_restore_vlan` re-enables VLAN mode whenever a
@@ -4229,8 +4223,11 @@ impl E1000 {
             if vme {
                 self.mmio.write32(REG_VET, VET_8021Q);
             }
+            // UPE and MPE as they are now: they may differ from those before
+            // the reset (`set_rx_mode` meanwhile, or no address slots).
+            let rctl = self.mmio.read32(REG_RCTL);
             self.mmio
-                .write32(REG_RCTL, RCTL_EN | self.rctl_config(rctl_live));
+                .write32(REG_RCTL, RCTL_EN | self.rctl_config(rctl));
             // Flow-control defaults (bring-up step 6b): thresholds
             // zero, RFCE/TFCE clear. CTRL.VME back on if it was.
             self.mmio.write32(REG_FCRTL, 0);
@@ -7529,6 +7526,11 @@ mod tests {
                 device.mmio.write32(slot, 0);
                 device.mmio.write32(slot + 4, 0);
                 device.mmio.write32(word, 0);
+                // What RCTL held before the reset does not count: the mode may
+                // change during it.
+                let stale = device.mmio.read32(super::REG_RCTL);
+                let filters = super::RCTL_UPE | super::RCTL_MPE;
+                device.mmio.write32(super::REG_RCTL, stale ^ filters);
             }
             if device.recover().is_err() || programmed() != (rctl, ral, rah, true) {
                 return TestResult::Fail("e1000 recovery lost the receive mode");
