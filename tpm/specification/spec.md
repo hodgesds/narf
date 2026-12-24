@@ -81,10 +81,9 @@ startup type did not match the TPM's state — the device was
 already started, or a `State` startup found no saved state. The
 trait folds both into the caller's goal state (`Clear` +
 `TPM_RC_VALUE` ⇒ success; `State` + `TPM_RC_VALUE` ⇒ one retry as
-`Clear`); every other response code propagates. The
-Shutdown(STATE) → Startup(STATE) suspend/resume sequencing that
-consumes the `State` form is owned by the power-suspend program
-(#1003), not by this interface.
+`Clear`); every other response code propagates. After a system sleep
+that began with Shutdown(STATE) (§3.4) the firmware submits
+Startup(STATE), as on Linux; the platform transport does not.
 
 **Lifecycle (`self_test`, #942).** `TPM2_SelfTest` (Part 3 §9.5)
 is the edge that proves the TPM can execute commands before any
