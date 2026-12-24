@@ -86,8 +86,9 @@ fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
 }
 
 /// Linux `capacity_of(cpu)` at cycle `now`. Linux keeps the value of the last
-/// balance pass; here it is worked out when it is asked for, which happens only
-/// on CPUs of unequal capacity.
+/// balance pass; here it is worked out when it is asked for: on CPUs of unequal
+/// capacity, and on machines with several last-level caches for the capacity
+/// of a cache (`refresh_idle_scan`).
 pub(crate) fn capacity_of(cpu: usize, now: u64) -> u64 {
     let max = crate::topology::current().actual_capacity(cpu);
     let Some(queue) = crate::pelt::QUEUES.get(cpu) else {
