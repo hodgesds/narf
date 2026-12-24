@@ -3059,6 +3059,10 @@ read-only mount.
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
 relaxation for a caller privileged over the mount is not offered.
+Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
+(`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
+the `PIDFD_GET_*_NAMESPACE` ioctls of a pidfd, after `ESRCH` for a process that
+is gone or has exited and `EINVAL` for an argument that is not 0.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal

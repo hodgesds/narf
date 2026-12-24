@@ -2445,6 +2445,21 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(ESRCH));
                 return;
             };
+            if arg != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            // `pidfd_ioctl`: a task without an `nsproxy`.
+            if target_task != task && crate::task::task_has_exited(target_task) {
+                ctx.set_return(errno_ret(ESRCH));
+                return;
+            }
+            // It mirrors `proc_ns_get_link`: a namespace of another process
+            // takes ptrace access to it.
+            if !may_follow_proc_fd(task, target_task, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             if let Some(nsfd) = flavour.and_then(|f| namespace_fd_for_task(target_task, f)) {
                 let ops_dyn: Arc<dyn narf_filesystem::FileOps> = nsfd;
                 // Linux mints these O_CLOEXEC (pidfs open_namespace).
@@ -2463,7 +2478,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 return;
             }
-            // `pidfd_ioctl`: a task without an `nsproxy`.
+            // It exited meanwhile.
             if flavour.is_some() && crate::task::task_has_exited(target_task) {
                 ctx.set_return(errno_ret(ESRCH));
                 return;
