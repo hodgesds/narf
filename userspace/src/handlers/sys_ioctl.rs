@@ -1463,7 +1463,7 @@ fn btrfs_ioctl_permission(
                     return Err(EPERM);
                 }
                 let (uid, gid) = dir.dir_owners();
-                return may_delete_in(&*dir, uid, gid, task)
+                return may_delete_in(&*dir, (uid, gid, 0), task)
                     .map(|()| None)
                     .map_err(|errno| -errno);
             }
@@ -1493,7 +1493,8 @@ fn btrfs_ioctl_permission(
                 dir_write_access(&*victim, task).map_err(copy_fs_errno)?;
             }
             let (uid, gid) = victim.dir_owners();
-            may_delete_in(&*dir, uid, gid, task).map_err(|errno| -errno)?;
+            let owned = (uid, gid, victim.dir_inode_flags());
+            may_delete_in(&*dir, owned, task).map_err(|errno| -errno)?;
             if admin {
                 return Ok(None);
             }
@@ -1596,18 +1597,21 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         let no_device_ioctl = t
             .description(fd)
             .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
-        // A btrfs ioctl goes by the mount that this very file was opened on.
-        let btrfs_file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC {
+        // A btrfs ioctl and `chattr`'s go by the mount that this very file was
+        // opened on.
+        let file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC
+            || super::handler_sys_file_attr::is_fileattr_ioctl(cmd)
+        {
             t.description(fd)
         } else {
             None
         };
         t.get(fd).map(|e| {
             let status_flags = t.status_flags(fd).unwrap_or(e.status_flags);
-            (e.ops.clone(), status_flags, no_device_ioctl, btrfs_file)
+            (e.ops.clone(), status_flags, no_device_ioctl, file)
         })
     });
-    let (ops, status_flags, no_device_ioctl, btrfs_file) = match entry {
+    let (ops, status_flags, no_device_ioctl, file) = match entry {
         Some(Some(entry)) => entry,
         _ => {
             ctx.set_return(errno_ret(EBADF));
@@ -1746,78 +1750,19 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     }
     // ── FS_IOC_GETFLAGS / FS_IOC_SETFLAGS — `chattr`'s inode flags ────
     //
-    // `fs/file_attr.c`. Handled here rather than in `FileOps::ioctl`
-    // because the flags are a VFS concept the VFS enforces; a filesystem
-    // only stores them.
-    const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
-    const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
-    if cmd == FS_IOC_GETFLAGS {
-        // `fuse_priv_ioctl_prepare`.
-        if !ops.admits_caller() {
-            ctx.set_return(errno_ret(EACCES));
+    // `fs/ioctl.c::do_vfs_ioctl`. Handled here rather than in
+    // `FileOps::ioctl` because the VFS enforces the flags; a filesystem only
+    // stores them. One without them may answer the command itself.
+    if super::handler_sys_file_attr::is_fileattr_ioctl(cmd) {
+        let done =
+            super::handler_sys_file_attr::fileattr_ioctl(&ops, file.as_deref(), cmd, arg as u64);
+        if let Some(done) = done {
+            ctx.set_return(match done {
+                Ok(()) => SyscallReturn::ok(0),
+                Err(errno) => errno_ret(errno),
+            });
             return;
         }
-        let flags = ops.inode_flags();
-        // SAFETY: the UAPI argument is a single `int`; copy_to_user
-        // range-validates the four bytes.
-        if unsafe { copy_to_user(arg as u64, &flags.to_ne_bytes()) }.is_err() {
-            ctx.set_return(errno_ret(EFAULT));
-            return;
-        }
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
-    }
-    if cmd == FS_IOC_SETFLAGS {
-        let mut raw = [0u8; 4];
-        // SAFETY: as above — a single `int` argument.
-        if unsafe { copy_from_user(&mut raw, arg as u64) }.is_err() {
-            ctx.set_return(errno_ret(EFAULT));
-            return;
-        }
-        let requested = u32::from_ne_bytes(raw);
-        // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
-        // "Verify that we are the owner or have CAP_FOWNER".
-        let (uid, gid) = ops.owners();
-        if !inode_owner_or_capable(task, uid, gid) {
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
-        // Then `vfs_fileattr_get` of the old flags, and with it
-        // `fuse_priv_ioctl_prepare`.
-        if !ops.admits_caller() {
-            ctx.set_return(errno_ret(EACCES));
-            return;
-        }
-        let current = ops.inode_flags();
-        // `fileattr_set_prepare`:
-        //
-        //     /*
-        //      * The IMMUTABLE and APPEND_ONLY flags can only be changed by
-        //      * the relevant capability.
-        //      */
-        //     if ((fa->flags ^ old_ma->flags) & (FS_APPEND_FL | FS_IMMUTABLE_FL) &&
-        //         !capable(CAP_LINUX_IMMUTABLE))
-        //             return -EPERM;
-        //
-        // Note it is the CHANGE that is privileged, not the value: a
-        // caller may rewrite the word as long as these two bits keep the
-        // value they already had.
-        if (requested ^ current) & narf_filesystem::FS_PRIVILEGED_FL != 0
-            && !capable(CAP_LINUX_IMMUTABLE)
-        {
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
-        let result = match ops.set_inode_flags(requested) {
-            Ok(()) => 0,
-            // A filesystem that cannot store them must not pretend it
-            // did: userspace would believe a file is immutable while
-            // nothing enforces it. ENOTTY is what an unsupported ioctl
-            // reports.
-            Err(_) => -ENOTTY,
-        };
-        ctx.set_return(SyscallReturn::ok(result as u64));
-        return;
     }
     // Every filesystem that trims starts with
     // `if (!capable(CAP_SYS_ADMIN)) return -EPERM;` (`ext4_ioctl`,
@@ -1939,7 +1884,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         };
         if let Err(errno) =
-            btrfs_snapshot_permission(task, btrfs_file.as_deref(), &*source, &*destination)
+            btrfs_snapshot_permission(task, file.as_deref(), &*source, &*destination)
         {
             ctx.set_return(errno_ret(errno));
             return;
@@ -2760,7 +2705,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // `btrfs_ioctl_subvol_setflags` asks before it reads the flags.
             if cmd == BTRFS_IOC_SUBVOL_SETFLAGS {
                 if let Err(errno) =
-                    btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &[])
+                    btrfs_ioctl_permission(task, &*ops, file.as_deref(), cmd, &[])
                 {
                     ctx.set_return(errno_ret(errno));
                     return;
@@ -2877,7 +2822,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let mut subvolume = None;
             if cmd != BTRFS_IOC_SUBVOL_SETFLAGS {
-                match btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &input) {
+                match btrfs_ioctl_permission(task, &*ops, file.as_deref(), cmd, &input) {
                     Ok(checked) => subvolume = checked,
                     Err(errno) => {
                         ctx.set_return(errno_ret(errno));

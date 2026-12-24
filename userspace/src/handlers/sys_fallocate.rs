@@ -159,7 +159,17 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
         return;
     };
     match outcome {
-        Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+        Ok(()) => {
+            use crate::killable_wait::WriteSync;
+            let mut sb_flags = endpoint.description.sb_flags();
+            // `if (file->f_flags & O_SYNC && EXT4_SB(inode->i_sb)->s_journal)`
+            let status = endpoint.description.status_flags();
+            if WriteSync::of_description(status) != WriteSync::None {
+                sb_flags |= narf_filesystem::sb_flags::SYNCHRONOUS;
+            }
+            let synced = XattrTarget::File(endpoint.ops).sync_if_asked(sb_flags);
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
+        }
         Err(narf_filesystem::FsError::Unsupported) => ctx.set_return(errno_ret(EOPNOTSUPP)),
         Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
     }

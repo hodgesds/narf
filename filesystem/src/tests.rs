@@ -4862,6 +4862,40 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                         ..Default::default()
                     }),
                 ))
+            } else if matches!(
+                (input.cmd, input.in_size, input.out_size),
+                (0x8008_6601, 0, 4)
+                    | (0x4008_6602, 4, 0)
+                    | (0x801c_581f, 0, 28)
+                    | (0x401c_5820, 28, 0)
+            ) {
+                // `chattr`'s four, on a file or a directory. The flags are
+                // kept, xflags are only looked at.
+                let dir = u32::from(hdr.nodeid == 1) * FUSE_IOCTL_DIR;
+                if input.flags != dir {
+                    return Some(fuse_reply(unique, -22, &[]));
+                }
+                let mut out = pod_as_bytes(&FuseIoctlOut::default());
+                match input.cmd {
+                    0x8008_6601 => out.extend_from_slice(
+                        &FUSE_CHATTR_FLAGS
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            .to_ne_bytes(),
+                    ),
+                    0x4008_6602 => FUSE_CHATTR_FLAGS.store(
+                        u32::from_ne_bytes(payload.try_into().ok()?),
+                        core::sync::atomic::Ordering::Relaxed,
+                    ),
+                    // FS_XFLAG_NODUMP, 1, 2, 3 and 4.
+                    0x801c_581f => {
+                        for word in [0x80u32, 1, 2, 3, 4, 0, 0] {
+                            out.extend_from_slice(&word.to_ne_bytes());
+                        }
+                    }
+                    _ if payload[..4] == 0x80u32.to_ne_bytes() && payload[12] == 9 => {}
+                    _ => return Some(fuse_reply(unique, -22, &[])),
+                }
+                Some(fuse_reply(unique, 0, &out))
             } else {
                 Some(fuse_reply(unique, -22, &[]))
             }
@@ -5628,6 +5662,74 @@ fn smoke_fs_fuse_metadata_queries() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_metadata_queries);
+
+/// The flags that the FUSE test server has been given.
+static FUSE_CHATTR_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `fuse_fileattr_get` and `fuse_fileattr_set`: the server is asked, with an
+/// `unsigned int` or a `struct fsxattr`, on a file and on a directory.
+fn smoke_fs_fuse_chattr_asks_the_server() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FileAttr, FsInstance, FS_IMMUTABLE_FL, FS_NODUMP_FL};
+    use alloc::sync::Arc;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-chattr", Arc::clone(&conn)));
+    let mut asks = core::pin::pin!(async {
+        if fs.init().await.is_err() {
+            return Err("FUSE_INIT failed");
+        }
+        let dir = fs.root();
+        let Ok(file) = dir.lookup_async("hello").await else {
+            return Err("FUSE_LOOKUP failed");
+        };
+        let nodump = FileAttr::from_flags(FS_NODUMP_FL);
+        let immutable = FileAttr::from_flags(FS_IMMUTABLE_FL);
+        let fsx = FileAttr {
+            extsize: 1,
+            nextents: 2,
+            projid: 3,
+            cowextsize: 4,
+            ..FileAttr::from_xflags(0x80)
+        };
+        let project = FileAttr { projid: 9, ..fsx };
+        if file.fileattr_set(nodump).await != Ok(()) || file.fileattr_get(false).await != Ok(nodump)
+        {
+            return Err("FS_IOC_SETFLAGS and FS_IOC_GETFLAGS on a file failed");
+        }
+        if file.fileattr_get(true).await != Ok(fsx) || file.fileattr_set(project).await != Ok(()) {
+            return Err("FS_IOC_FSGETXATTR and FS_IOC_FSSETXATTR on a file failed");
+        }
+        if file.fileattr_set(fsx).await != Err(crate::FsError::InvalidData) {
+            return Err("the server's error was lost");
+        }
+        if dir.dir_fileattr_set(immutable).await != Ok(())
+            || dir.dir_fileattr_get(false).await != Ok(immutable)
+            || dir.dir_fileattr_get(true).await != Ok(fsx)
+        {
+            return Err("chattr on a directory failed");
+        }
+        Ok(())
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..1000 {
+        if let Poll::Ready(done) = asks.as_mut().poll(&mut cx) {
+            return match done {
+                Ok(()) => TestResult::Pass,
+                Err(why) => TestResult::Fail(why),
+            };
+        }
+        while let Some(request) = conn.dequeue_request() {
+            if let Some(reply) = fuse_daemon_answer(&request) {
+                let _ = conn.complete_reply(&reply);
+            }
+        }
+    }
+    TestResult::Fail("a FUSE request was not answered")
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_chattr_asks_the_server);
 
 /// Linux mutation operations traverse the real VFS trait surface and
 /// produce replies with the expected entry/open shapes.

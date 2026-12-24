@@ -3400,7 +3400,9 @@ fn open_impl_reserved(
         }
     }
 
-    if inode_flags_refuse_open(&*ops, flags, want_w, may_write) {
+    // `do_open` asks for nothing of a file that this open has made, so one that
+    // starts out immutable (`efivarfs`) can be filled.
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created) {
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
@@ -3626,11 +3628,20 @@ pub(crate) fn may_open_inode(
         return Err(EACCES);
     }
     match served_dir(ops) {
-        Some(dir) => dir_inode_permission(&*dir, || {
+        Some(dir) => dir_inode_permission(&*dir, may_write, || {
             mode_permits_open(task, ops, want_r, may_write).is_ok()
         })
         .map_err(copy_fs_errno),
-        None => mode_permits_open(task, ops, want_r, may_write),
+        // `inode_permission`: "Nobody gets write access to an immutable file",
+        // before its mode. What the mode allows is refused later
+        // ([`inode_flags_refuse_open`]).
+        None => mode_permits_open(task, ops, want_r, may_write).map_err(|errno| {
+            if may_write && ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+                EPERM
+            } else {
+                errno
+            }
+        }),
     }
 }
 
@@ -3754,6 +3765,8 @@ fn truncate_on_open(
     match outcome.ok_or(EINTR)? {
         Some(Ok(())) => {
             file_remove_privs(ops.as_ref(), task);
+            let sb_flags = active.as_ref().map_or(0, |sb| sb.sb_flags());
+            XattrTarget::File(ops.clone()).sync_if_asked(sb_flags)?;
             Ok(true)
         }
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(false),
@@ -5085,6 +5098,11 @@ pub mod linux_compat {
     // Linux 6.6+ uses this attribute for the cheap mount-point probe that
     // systemd runs before attempting to mount its API filesystems.
     pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+    pub const STATX_ATTR_AUTOMOUNT: u64 = 0x0000_1000;
+    pub const STATX_ATTR_DAX: u64 = 0x0020_0000;
+
+    // The attributes that are `chattr` flags have the same bits as those,
+    // `FS_*_FL`: compressed, immutable, append-only, no dump and encrypted.
 
     // ── Flag bits (fcntl.h AT_*) ─────────────────────────────────
     pub const AT_FDCWD: i32 = -100;
@@ -6083,7 +6101,7 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
             return Ok(key);
         }
     } else if let Some(dir) = resolve_dir_absolute(&walked) {
-        dir_inode_permission(&*dir, || {
+        dir_inode_permission(&*dir, true, || {
             let (uid, gid) = dir.dir_owners();
             node_permission(task, None, dir.dir_mode(), uid, gid, true, write).is_ok()
         })
@@ -7074,6 +7092,21 @@ impl CopyFdEndpoint {
     }
 }
 
+/// The lock that keeps the end of a regular file in place for a write with
+/// `O_APPEND`; `None` for any other write. The error is a positive errno.
+fn append_write_guard(
+    endpoint: &CopyFdEndpoint,
+) -> Result<Option<narf_lib::mutex::MutexGuard<'static, ()>>, i64> {
+    if !endpoint.append()
+        || endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File
+    {
+        return Ok(None);
+    }
+    poll_blocking(endpoint.description.append_lock().lock())
+        .map(Some)
+        .ok_or(EIO)
+}
+
 pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
     match error {
         narf_filesystem::FsError::NotFound => 2,
@@ -7880,7 +7913,8 @@ fn copy_fd_to_fd(
     if total != 0 && !output.ops.is_stream() {
         let sync =
             crate::killable_wait::WriteSync::of_description(output.description.status_flags())
-                .with_sb_flags(output.description.sb_flags());
+                .with_sb_flags(output.description.sb_flags())
+                .with_inode_flags(output.ops.inode_flags());
         if sync != crate::killable_wait::WriteSync::None {
             let last = output_start.saturating_add(total as u64 - 1);
             match poll_blocking(output.ops.fsync_range(
@@ -9857,6 +9891,7 @@ pub(crate) fn may_delete_flags(file: &dyn narf_filesystem::FileOps) -> u32 {
 fn path_inode_flags(path: &str) -> u32 {
     resolve_file_absolute_ext(path, true)
         .map(|file| file.inode_flags())
+        .or_else(|| resolve_dir_absolute(path).map(|dir| dir.dir_inode_flags()))
         .unwrap_or(0)
 }
 
@@ -10811,6 +10846,14 @@ pub(crate) struct HeldXattr {
     opened: Option<fd::Description>,
 }
 
+/// The superblock flags of the inode that an xattr call is about.
+fn xattr_sb_flags(path: &str, held: Option<&HeldXattr>) -> u64 {
+    match held.and_then(|held| held.opened.as_deref()) {
+        Some(opened) => opened.sb_flags(),
+        None => sync_flags_at(path),
+    }
+}
+
 /// `mnt_want_write` or, for a descriptor, `mnt_want_write_file`.
 fn xattr_want_write(path: &str, held: Option<&HeldXattr>) -> Result<(), i64> {
     match held.and_then(|held| held.opened.as_deref()) {
@@ -10832,6 +10875,60 @@ impl XattrTarget {
         match self {
             Self::File(file) => file.admits_caller(),
             Self::Dir(dir) => dir.admits_caller(),
+        }
+    }
+
+    /// The `FS_*_FL` flags that the VFS enforces.
+    fn inode_flags(&self) -> u32 {
+        match self {
+            Self::File(file) => file.inode_flags(),
+            Self::Dir(dir) => dir.dir_inode_flags(),
+        }
+    }
+
+    /// `->fileattr_get`, which only regular files and directories have.
+    /// `None` if the wait was given up, here and below.
+    fn fileattr_get(
+        &self,
+        fsx: bool,
+    ) -> Option<Result<narf_filesystem::FileAttr, narf_filesystem::FsError>> {
+        match self {
+            _ if !self.user_xattr_capable() => Some(Err(narf_filesystem::FsError::Unsupported)),
+            Self::File(file) => poll_blocking(file.fileattr_get(fsx)),
+            Self::Dir(dir) => poll_blocking(dir.dir_fileattr_get(fsx)),
+        }
+    }
+
+    /// `->fileattr_set`.
+    fn fileattr_set(
+        &self,
+        attr: narf_filesystem::FileAttr,
+    ) -> Option<Result<(), narf_filesystem::FsError>> {
+        match self {
+            Self::File(file) => poll_blocking(file.fileattr_set(attr)),
+            Self::Dir(dir) => poll_blocking(dir.dir_fileattr_set(attr)),
+        }
+    }
+
+    /// `if (IS_SYNC(inode)) ext4_handle_sync(handle);`, for a change that is
+    /// not a write: `chattr +S`, or a superblock with the flags `sb_flags`,
+    /// wants it on the disk before the call returns. The error is a positive
+    /// errno.
+    pub(crate) fn sync_if_asked(&self, sb_flags: u64) -> Result<(), i64> {
+        if sb_flags & narf_filesystem::sb_flags::SYNCHRONOUS == 0
+            && self.inode_flags() & narf_filesystem::FS_SYNC_FL == 0
+        {
+            return Ok(());
+        }
+        let synced = match self {
+            Self::File(file) => poll_blocking(file.fsync(false)),
+            Self::Dir(dir) => poll_blocking(dir.fsync(false)),
+        };
+        match synced {
+            // Nothing to make durable.
+            Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+            Some(Err(error)) => Err(copy_fs_errno(error)),
+            None => Err(EIO),
         }
     }
 
@@ -11042,10 +11139,7 @@ fn xattr_permission_check(
     // attribute on a read-only filesystem or on an immutable /
     // append-only inode".
     if write {
-        let iflags = match target {
-            Some(XattrTarget::File(file)) => file.inode_flags(),
-            _ => 0,
-        };
+        let iflags = target.map_or(0, XattrTarget::inode_flags);
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
             return Err(XE_PERM);
         }
@@ -11263,6 +11357,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let sb_flags = xattr_sb_flags(&path, held.as_ref());
     // A path can name a file or a directory; both are inodes with xattrs.
     let target = held
         .map(|held| held.target)
@@ -11297,7 +11392,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
         return;
     }
-    let stored = match target {
+    let stored = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.set_xattr(&name, &value, flags as u32)),
         None => None,
@@ -11308,7 +11403,8 @@ fn xattr_set_core(
             // behind would resurrect through the read fallback the
             // moment the real value is removed.
             xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
             return;
         }
         // `XATTR_REPLACE` of a side-tabled value the real store does
@@ -11542,6 +11638,7 @@ fn xattr_remove_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    let sb_flags = xattr_sb_flags(&path, held.as_ref());
     let target = held
         .map(|held| held.target)
         .or_else(|| xattr_target(&path));
@@ -11554,7 +11651,7 @@ fn xattr_remove_core(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let removed = match target {
+    let removed = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.remove_xattr(&name)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.remove_xattr(&name)),
         None => None,
@@ -11564,7 +11661,8 @@ fn xattr_remove_core(
             // Clear any side entry too, or the read fallback would
             // resurrect the value just removed.
             xattr_side_remove(&path, &name);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = target.map_or(Ok(()), |target| target.sync_if_asked(sb_flags));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
             return;
         }
         // The real store does not hold it, but the side table may
@@ -11679,10 +11777,7 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
     if !forced {
         target.attr_permission()?;
     }
-    let iflags = match target {
-        XattrTarget::File(file) => file.inode_flags(),
-        XattrTarget::Dir(_) => 0,
-    };
+    let iflags = target.inode_flags();
     let (uid, gid, perms, is_dir) = target.meta();
     if !touch {
         if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
@@ -13720,9 +13815,18 @@ fn transfer_iovecs_at(
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
     const CHUNK: usize = 64 * 1024;
-    let mut off = pos;
+    // As in `handler_sys_pwrite64::write_at`.
+    let _append_guard = if is_write {
+        append_write_guard(endpoint)?
+    } else {
+        None
+    };
+    let mut off = match _append_guard {
+        Some(_) => endpoint.ops.stat().size,
+        None => pos,
+    };
     let mut total = 0usize;
-    // RLIMIT_FSIZE, against the explicit offset. The limit bounds the whole
+    // RLIMIT_FSIZE, against where the write goes. The limit bounds the whole
     // transfer rather than any one iovec, so it becomes a budget on the
     // staged list below: entries past it are dropped and the one straddling
     // it is trimmed, which is how `generic_write_checks` shortening `count`
@@ -13774,6 +13878,7 @@ fn transfer_iovecs_at(
                 endpoint.description.status_flags(),
             )
             .with_sb_flags(endpoint.description.sb_flags())
+            .with_inode_flags(endpoint.ops.inode_flags())
             .with_rwf(rwf);
             match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
@@ -22253,11 +22358,18 @@ pub(crate) const CAP_FOWNER: u32 = 3;
 ///             if (err == -EACCES && !refreshed)  fuse_perm_getattr(), again;
 ///     }
 /// ```
+///
+/// `write` is `mask & MAY_WRITE`: "Nobody gets write access to an immutable
+/// file."
 fn dir_inode_permission(
     dir: &dyn narf_filesystem::DirOps,
+    write: bool,
     permitted: impl Fn() -> bool,
 ) -> Result<(), narf_filesystem::FsError> {
     use narf_filesystem::ModeCheck;
+    if write && dir.dir_inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0 {
+        return Err(narf_filesystem::FsError::OperationNotPermitted);
+    }
     if !dir.admits_caller() {
         return Err(narf_filesystem::FsError::PermissionDenied);
     }
@@ -22479,7 +22591,7 @@ fn dir_write_access(
     dir: &dyn narf_filesystem::DirOps,
     task: u64,
 ) -> Result<(), narf_filesystem::FsError> {
-    dir_inode_permission(dir, || dir_mode_permits_write(dir, task))?;
+    dir_inode_permission(dir, true, || dir_mode_permits_write(dir, task))?;
     // Whoever decides, nobody writes to a directory with an owner that the
     // mount does not map (`HAS_UNMAPPED_ID`).
     if narf_filesystem::has_unmapped_id(dir.dir_owners()) {
@@ -22547,10 +22659,13 @@ fn sticky_permits_removal(dir_uid: u32, victim_uid: u32, victim_gid: u32, task: 
 ///
 /// The two failures are deliberately different errnos, as Linux's are: the
 /// permission check is -EACCES, the sticky refusal is -EPERM.
+///
+/// `victim` is what [`entry_owner`] says of the name. An append-only directory
+/// loses no names, and neither goes a victim that is immutable, append-only or
+/// a swap file: this is what makes `chattr +i` survive an `rm -f` by root.
 pub(crate) fn may_delete_in(
     dir: &dyn narf_filesystem::DirOps,
-    victim_uid: u32,
-    victim_gid: u32,
+    (victim_uid, victim_gid, victim_flags): (u32, u32, u32),
     task: u64,
 ) -> Result<(), i64> {
     // "Inode writeback is not safe when the uid or gid are invalid."
@@ -22558,6 +22673,11 @@ pub(crate) fn may_delete_in(
         return Err(-EOVERFLOW);
     }
     dir_write_access(dir, task).map_err(|error| -copy_fs_errno(error))?;
+    if dir.dir_inode_flags() & narf_filesystem::FS_APPEND_FL != 0
+        || victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0
+    {
+        return Err(-EPERM);
+    }
     let (dir_uid, _) = dir.dir_owners();
     // Where a server decides there is no sticky bit
     // (`fuse_change_attributes_common`).
@@ -22582,10 +22702,7 @@ pub(crate) fn may_delete_in(
 ///
 /// The flags ride along so `unlink` can enforce the privileged-victim
 /// refusal from this same leaf lookup (#2901 D4) instead of a second
-/// full VFS walk (`path_inode_flags`). A directory-only victim has no
-/// flag word to read (`DirOps` carries none) and reports 0 — the same
-/// answer the walk probe gave there, since the full-path resolve fails
-/// for dir-only entries. Note the flags are the LINK's own: the old
+/// full VFS walk (`path_inode_flags`). Note the flags are the LINK's own: the old
 /// probe followed the final symlink and read the target's flags, so a
 /// symlink naming an immutable file was refused; Linux's `may_delete`
 /// checks the victim dentry's inode, so the link's flags are the
@@ -22602,7 +22719,7 @@ pub(crate) fn entry_owner(
     }
     if let Some(sub) = dir.lookup_dir(leaf) {
         let (uid, gid) = sub.dir_owners();
-        return Ok(Some((uid, gid, 0)));
+        return Ok(Some((uid, gid, sub.dir_inode_flags())));
     }
     match poll_blocking(dir.lookup_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
         Ok(file) => {
@@ -22616,7 +22733,7 @@ pub(crate) fn entry_owner(
     match poll_blocking(dir.lookup_dir_async(leaf)).unwrap_or(Err(FsError::Interrupted)) {
         Ok(sub) => {
             let (uid, gid) = sub.dir_owners();
-            Ok(Some((uid, gid, 0)))
+            Ok(Some((uid, gid, sub.dir_inode_flags())))
         }
         Err(FsError::NotFound) => Ok(None),
         Err(error) if error.stops_lookup() || dir.mode_check() != ModeCheck::Vfs => {
@@ -22685,7 +22802,9 @@ fn dir_permitted(
     request: narf_filesystem::AccessRequest,
     creds: PtraceCreds,
 ) -> Result<(), narf_filesystem::FsError> {
-    dir_inode_permission(dir, || dir_mode_permits(dir, task, request, creds))
+    dir_inode_permission(dir, request.write, || {
+        dir_mode_permits(dir, task, request, creds)
+    })
 }
 
 /// Whether the mode and the ACL of `dir` allow `request`.
@@ -22700,7 +22819,8 @@ fn dir_mode_permits(
     // Every open asks this of every directory on its way, so where the mode
     // alone decides it does so here: see [`dir_mode_permits_write`]. The owner is
     // never subject to an ACL.
-    let wanted = u16::from(request.read) * 0o4 + u16::from(request.exec);
+    let (read, write) = (u16::from(request.read), u16::from(request.write));
+    let wanted = read * 0o4 + write * 0o2 + u16::from(request.exec);
     let others = wanted * 0o11;
     let real_ids = creds == PtraceCreds::Access;
     let caller = if real_ids {
@@ -22811,6 +22931,12 @@ fn node_permission(
 ) -> Result<(), i64> {
     if file.is_some_and(|file| !file.admits_caller()) {
         return Err(EACCES);
+    }
+    // "Nobody gets write access to an immutable file."
+    if request.write
+        && file.is_some_and(|f| f.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0)
+    {
+        return Err(EPERM);
     }
     let acl = match file {
         Some(file) if !is_dir => match poll_blocking(narf_filesystem::acl_of_file(

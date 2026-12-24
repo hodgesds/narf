@@ -788,9 +788,10 @@ pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
 /// A store hit a read-only PTE that maps frame `phys` in a writable shared
 /// mapping: dirty the folio and its inode (Linux `page_mkwrite` →
 /// `folio_mark_dirty`). Returns `false` when `phys` is not a tracked page
-/// (see [`mapped_folio_write_enabled`]) or its file is an active swap area,
-/// whose blocks the cached page no longer describes; after `true` that function answers
-/// `Some(true)` and the fault path installs the PTE writable.
+/// (see [`mapped_folio_write_enabled`]), or its file refuses the store
+/// ([`crate::writeback::InodeWritebackOps::refuses_mapped_stores`]); after `true`
+/// that function answers `Some(true)` and the fault path installs the PTE
+/// writable.
 ///
 /// Called by the memory crate's `write_notify` hook with an address-space
 /// lock held: it takes only spinlocks and never waits, so unlike Linux

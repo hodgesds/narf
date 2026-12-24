@@ -253,18 +253,16 @@ fn rename_side_kind(path: &str, side: &RenameSide) -> Option<bool> {
     None
 }
 
-/// `path_inode_flags` from the probe. A symlink and a directory are asked
-/// through the file-shaped resolver, which finds the link itself for a path
-/// whose walk is checked; the overwhelmingly common regular-file leaf answers
-/// from the probed node directly.
+/// `path_inode_flags` from the probe. A symlink is asked through the
+/// file-shaped resolver, which finds the link itself for a path whose walk is
+/// checked; anything else answers from the probed node directly.
 fn rename_side_inode_flags(path: &str, side: &RenameSide) -> u32 {
     match &side.node {
         Some(node) if node.stat().mode.file_type != narf_filesystem::FileType::Symlink => {
             may_delete_flags(node.as_ref())
         }
         Some(_) => path_inode_flags(path),
-        None if side.subdir.is_some() => path_inode_flags(path),
-        None => 0,
+        None => (side.subdir.as_ref()).map_or(0, |dir| dir.dir_inode_flags()),
     }
 }
 
@@ -377,22 +375,23 @@ fn rename_impl(
     // that does not: write+exec on each directory, plus the sticky rule for
     // each victim — moving ANOTHER user's file out of /tmp is exactly what
     // S_ISVTX forbids.
-    for (side, must_exist) in [(&old_side, true), (&new_side, new_kind.is_some())] {
+    // An immutable or append-only victim is -EPERM: renaming it away is a
+    // removal.
+    for (side, path, must_exist) in [
+        (&old_side, old_path, true),
+        (&new_side, new_path, new_kind.is_some()),
+    ] {
         let verdict = match side.owner() {
-            Some((uid, gid)) => may_delete_in(&*side.parent, uid, gid, task),
+            Some((uid, gid)) => {
+                let victim = (uid, gid, rename_side_inode_flags(path, side));
+                may_delete_in(&*side.parent, victim, task)
+            }
             None if must_exist => Ok(()),
             None => may_create_in(&*side.parent, task),
         };
         if let Err(errno) = verdict {
             return errno;
         }
-    }
-    // `may_delete`: an immutable or append-only victim is -EPERM — renaming
-    // it away is a removal.
-    if rename_side_inode_flags(old_path, &old_side) & narf_filesystem::FS_PRIVILEGED_FL != 0
-        || rename_side_inode_flags(new_path, &new_side) & narf_filesystem::FS_PRIVILEGED_FL != 0
-    {
-        return -EPERM;
     }
     // `may_delete_dentry` on the destination, with the SOURCE's type:
     // a directory may only replace a directory, and a non-directory only a
@@ -403,6 +402,28 @@ fn rename_impl(
             Some(false) if old_is_dir => return -ENOTDIR,
             Some(true) if !old_is_dir => return -EISDIR,
             _ => {}
+        }
+    }
+    // "If we are going to change the parent - check write permissions, we'll
+    // need to flip '..'."
+    if parent_of_abs(old_path) != parent_of_abs(new_path) {
+        let moves = [
+            (&old_side, true),
+            (&new_side, exchange && new_kind == Some(true)),
+        ];
+        for dir in moves
+            .into_iter()
+            .filter(|(side, moves)| *moves && side.is_dir())
+            .filter_map(|(side, _)| side.subdir.as_ref())
+        {
+            let write = narf_filesystem::AccessRequest {
+                read: false,
+                write: true,
+                exec: false,
+            };
+            if let Err(error) = dir_permitted(&**dir, task, write, PtraceCreds::Fs) {
+                return -copy_fs_errno(error);
+            }
         }
     }
     // `vfs_rename`: `if (is_local_mountpoint(old_dentry) ||

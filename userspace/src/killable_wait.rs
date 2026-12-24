@@ -530,6 +530,15 @@ impl WriteSync {
         }
     }
 
+    /// The other half of `IS_SYNC(inode)`: `chattr +S` (`S_SYNC`).
+    pub(crate) fn with_inode_flags(self, iflags: u32) -> Self {
+        if iflags & narf_filesystem::FS_SYNC_FL != 0 {
+            Self::Full
+        } else {
+            self
+        }
+    }
+
     /// `kiocb_set_rw_flags`: a `pwritev2` flag word can only ask for more.
     pub(crate) fn with_rwf(self, rwf: u64) -> Self {
         const RWF_DSYNC: u64 = 0x02;
