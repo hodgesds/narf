@@ -363,6 +363,11 @@ CPU's governor worker turns HWP on again, reads what the CPU reaches now, moves
 the policy's limits to that and writes the request
 (`intel_pstate_hwp_reenable`). Then, and when a CPU goes offline or `no_turbo`
 changes, the capacities of all CPUs are told anew (`hybrid_update_capacity`).
+A CPU with an HWP policy does not go offline today: `cpu_take_offline` refuses
+it with `Busy`, because the CPU's governor worker is bound to it, and nothing
+moves or stops such a worker. In Linux the policy's CPU goes offline
+(`intel_pstate_cpu_offline`). What is said here of offline CPUs takes effect
+once that is possible.
 Not here: the energy model (`hybrid_register_perf_domain`) and the HWP
 notification interrupt, after which Linux reads the capabilities again.
 
