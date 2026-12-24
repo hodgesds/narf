@@ -2015,8 +2015,9 @@ pub struct DgramPacket {
     /// Per-datagram SCM_RIGHTS payload. AF_UNIX datagrams preserve message
     /// boundaries, so these descriptors must not share the stream ring.
     pub(crate) fds: scm::QueuedRights,
-    /// What an AF_UNIX datagram is charged to its sender.
-    pub(crate) wmem: Option<send_room::WmemCharge>,
+    /// What an AF_UNIX datagram is charged to its sender, given back when the
+    /// datagram is dropped. Nothing reads it.
+    pub(crate) _wmem: Option<send_room::WmemCharge>,
     /// What an AF_INET datagram's IPv4 receive control messages report.
     /// `None` for AF_UNIX.
     pub(crate) inet4_rx: Option<Inet4RxInfo>,
@@ -13265,7 +13266,7 @@ impl SocketFile {
                     peer_port: 0,
                     payload,
                     fds,
-                    wmem,
+                    _wmem: wmem,
                     inet4_rx: None,
                 };
                 if let SocketState::UnixDgram { inbox, .. } = &mut *ds {
@@ -16425,7 +16426,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         peer_port: 0,
         payload: alloc::vec![0u8; 7], // head datagram: 7 bytes
         fds: scm::QueuedRights::default(),
-        wmem: None,
+        _wmem: None,
         inet4_rx: None,
     });
     inbox.push_back(DgramPacket {
@@ -16435,7 +16436,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         peer_port: 0,
         payload: alloc::vec![0u8; 3], // second datagram: ignored by SIOCINQ
         fds: scm::QueuedRights::default(),
-        wmem: None,
+        _wmem: None,
         inet4_rx: None,
     });
     *sock.state.lock() = SocketState::UnixDgram {

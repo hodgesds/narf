@@ -151,7 +151,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
             peer_port: 0,
             payload: kept.to_vec(),
             fds: Default::default(),
-            wmem: None,
+            _wmem: None,
             inet4_rx: Some(Inet4RxInfo {
                 dst,
                 dport: 0,
