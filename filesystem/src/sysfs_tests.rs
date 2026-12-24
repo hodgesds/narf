@@ -3755,3 +3755,104 @@ fn smoke_sysfs_bonding_slave_dir() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_bonding_slave_dir);
+
+/// `netdev_adjacent_sysfs_add`: the links between a device under a PCI
+/// function and its master, relative as Linux has them, and gone with it.
+fn smoke_sysfs_net_adjacency_links() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sysfs::{NetIfaceInfo, NetPciParent};
+
+    static LINKED: AtomicBool = AtomicBool::new(false);
+
+    fn devices() -> Vec<NetIfaceInfo> {
+        alloc::vec![
+            NetIfaceInfo {
+                name: "adj0".to_string(),
+                ifindex: 6,
+                pci_parent: Some(NetPciParent {
+                    segment: 0,
+                    bus: 0x02,
+                    device: 0,
+                    function: 0,
+                    vendor_id: 0x8086,
+                    device_id: 0x100e,
+                    subsystem_vendor_id: 0,
+                    subsystem_device_id: 0,
+                    class: 0x020000,
+                    driver: "e1000".to_string(),
+                }),
+                ..NetIfaceInfo::default()
+            },
+            NetIfaceInfo {
+                name: "adjbond".to_string(),
+                ifindex: 7,
+                ..NetIfaceInfo::default()
+            },
+        ]
+    }
+
+    fn links(name: &str) -> Vec<(String, String)> {
+        let link = |link: &str, to: &str| (link.to_string(), to.to_string());
+        match name {
+            _ if !LINKED.load(Ordering::Relaxed) => Vec::new(),
+            "adj0" => alloc::vec![link("master", "adjbond"), link("upper_adjbond", "adjbond")],
+            _ => alloc::vec![link("lower_adj0", "adj0")],
+        }
+    }
+
+    LINKED.store(false, Ordering::Relaxed);
+    let installed = crate::sysfs::install_net_links_hook(Some(links));
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    crate::sysfs::populate_net_class();
+
+    let result = (|| {
+        let devices = crate::sysfs::get_root()
+            .get_child("devices")
+            .ok_or("no /sys/devices")?;
+        let find = |path: &[&str]| {
+            path.iter()
+                .try_fold(devices.clone(), |dir, name| dir.get_child(name))
+        };
+        let slave = find(&["pci0000:02", "0000:02:00.0", "net", "adj0"]).ok_or("no adj0")?;
+        let bond = find(&["virtual", "net", "adjbond"]).ok_or("no adjbond")?;
+        LINKED.store(true, Ordering::Relaxed);
+        crate::sysfs::sync_net_links("adj0");
+        crate::sysfs::sync_net_links("adjbond");
+        let to_bond = Some("../../../../virtual/net/adjbond");
+        if slave.get_symlink("master").as_deref() != to_bond
+            || slave.get_symlink("upper_adjbond").as_deref() != to_bond
+        {
+            return Err("the slave's master or upper_ link is wrong");
+        }
+        if bond.get_symlink("lower_adj0").as_deref()
+            != Some("../../../pci0000:02/0000:02:00.0/net/adj0")
+        {
+            return Err("the bond's lower_ link is wrong");
+        }
+        LINKED.store(false, Ordering::Relaxed);
+        crate::sysfs::sync_net_links("adj0");
+        crate::sysfs::sync_net_links("adjbond");
+        if slave.get_symlink("master").is_some()
+            || slave.get_symlink("upper_adjbond").is_some()
+            || bond.get_symlink("lower_adj0").is_some()
+        {
+            return Err("a link stays after the devices were unlinked");
+        }
+        if slave.get_symlink("subsystem").is_none() {
+            return Err("another symlink of the device was removed");
+        }
+        Ok(())
+    })();
+    let _ = crate::sysfs::install_net_links_hook(installed);
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_net_adjacency_links);

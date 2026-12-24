@@ -561,6 +561,8 @@ fn install_procfs_net_hooks() {
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,
     });
     narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
+    let _ = narf_filesystem::sysfs::install_net_links_hook(Some(narf_net::netdev_adj::sysfs_links));
+    narf_net::netdev_adj::install_sysfs_links_hook(narf_filesystem::sysfs::sync_net_links);
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
         set_iff: |name, flags, caller| {

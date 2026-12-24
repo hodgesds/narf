@@ -1732,8 +1732,10 @@ walkers `netdev_walk_all_upper_dev` / `netdev_walk_all_lower_dev(dev, f)`
 when it backtracks; a non-zero return stops). `iface::unregister` drops any
 links the NETDEV_UNREGISTER listeners left (Linux WARNs). RTM_NEWLINK
 carries IFLA_MASTER, and the link dump's IFLA_MASTER filter follows
-`link_master_filtered`. Not modelled: the `upper_*` / `lower_*` / `master`
-sysfs links.
+`link_master_filtered`. `sysfs_links` names the `upper_*` / `lower_*` (same
+network namespace) and `master` links in a device's sysfs directory, and the
+hook of `install_sysfs_links_hook` brings both ends up to date on every link
+and unlink.
 
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`

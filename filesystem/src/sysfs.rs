@@ -2892,6 +2892,62 @@ pub fn sync_bonding_slave(name: &str) {
     }
 }
 
+/// Hook type: the adjacency links of a device (`upper_<name>`,
+/// `lower_<name>`, `master`), each with the device it leads to.
+type NetLinksFn = fn(&str) -> Vec<(String, String)>;
+
+static NET_LINKS_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<NetLinksFn>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install what tells the adjacency links of a device, returning the one
+/// before it.
+pub fn install_net_links_hook(links: Option<NetLinksFn>) -> Option<NetLinksFn> {
+    core::mem::replace(&mut *NET_LINKS_HOOK.lock(), links)
+}
+
+/// The target `sysfs_create_link` gives a link in directory `from` to `to`.
+fn relative_path(from: &str, to: &str) -> String {
+    let from: Vec<&str> = from.split('/').collect();
+    let to: Vec<&str> = to.split('/').collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut path = "../".repeat(from.len() - common);
+    path.push_str(&to[common..].join("/"));
+    path
+}
+
+/// `netdev_adjacent_sysfs_add` / `netdev_adjacent_sysfs_del`: the links in
+/// the directory of device `name` as its neighbours are now.
+fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, name: &str) {
+    let hook = *NET_LINKS_HOOK.lock();
+    let Some(links_of) = hook else {
+        return;
+    };
+    let links = links_of(name);
+    for old in kobj.symlink_names() {
+        let adjacent = old == "master" || old.starts_with("upper_") || old.starts_with("lower_");
+        if adjacent && !links.iter().any(|(link, _)| *link == old) {
+            kobj.remove_symlink(&old);
+        }
+    }
+    let from = kobj.path();
+    for (link, device) in links {
+        if let Some((_, target)) = find_net_kobjects(devices, &device).pop() {
+            kobj.add_symlink(link, relative_path(&from, &target.path()));
+        }
+    }
+}
+
+/// The neighbours of device `name` changed.
+pub fn sync_net_links(name: &str) {
+    let _publication = NET_PUBLICATION.lock();
+    let Some(devices) = get_root().get_child("devices") else {
+        return;
+    };
+    for (_, kobj) in find_net_kobjects(&devices, name) {
+        publish_net_links(&devices, &kobj, name);
+    }
+}
+
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
 /// kobject for an interface registered or updated after boot (for example
 /// async-firmware wireless radios), optionally emitting `ADD`/`CHANGE` (or
@@ -3065,6 +3121,7 @@ fn publish_net_iface_entry(
     class_net.add_symlink(name_owned.clone(), class_target);
     publish_bonding_attrs(&kobj, &name_owned);
     publish_bonding_slave(&kobj, &name_owned);
+    publish_net_links(devices, &kobj, &name_owned);
 
     if info.is_wireless {
         let class_ieee80211 = {

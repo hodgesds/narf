@@ -2425,6 +2425,7 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     // "Notify protocols, that a new device appeared."
     if let Some(moved) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+        crate::netdev_adj::sysfs_resync(&moved);
     }
     Ok(())
 }
