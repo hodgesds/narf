@@ -1895,8 +1895,13 @@ its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
 for the state of the console.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
+the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
+`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+(`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
+as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
-unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
+unregisters on cancellation, and a signal ends it with `EINTR`; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
 (`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,

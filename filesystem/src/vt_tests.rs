@@ -162,6 +162,7 @@ fn smoke_vt_text_devices_and_disallocate() -> TestResult {
         },
         set_cursor: |_, col, row| TEXT.lock().1 = (col, row),
         free: |vt| FREED.lock().push(vt),
+        resize: |_, _| None,
     };
     let _hooks = Hooks::install();
     *TEXT.lock() = (*b"ab\0cd\0", (2, 1));
@@ -532,3 +533,75 @@ kernel_test_in!(
     "filesystem/vt/process",
     smoke_vt_wait_cancellation_and_ioctl
 );
+
+/// `VT_WAITEVENT` ends with the event it is for, and `VT_RESIZE` is one if it
+/// changes the size, which has to fit the screen.
+fn smoke_vt_events_and_resize() -> TestResult {
+    use crate::FsError;
+    use narf_console::VtTextOps;
+    static GRID: IrqSafeSpinLock<(u32, u32)> = IrqSafeSpinLock::new((3, 2));
+    static OPS: VtTextOps = VtTextOps {
+        size: || Some(*GRID.lock()),
+        read: |_| None,
+        write: |_, _, _, _| {},
+        set_cursor: |_, _, _| {},
+        free: |_| {},
+        resize: |cols, rows| {
+            let mut grid = GRID.lock();
+            if cols > 3 || rows > 2 {
+                return None;
+            }
+            if cols != 0 {
+                grid.0 = cols;
+            }
+            if rows != 0 {
+                grid.1 = rows;
+            }
+            Some(*grid)
+        },
+    };
+    let _hooks = Hooks::install();
+    *GRID.lock() = (3, 2);
+    let saved = narf_console::__test_swap_vt_text_ops(Some(&OPS));
+    narf_console::set_text_grid_hook(crate::console_tty::grid_changed);
+    let count = Arc::new(Counter(AtomicU64::new(0)));
+    let waker = core::task::Waker::from(count.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    let mut switched = alloc::boxed::Box::pin(wait_event(VT_EVENT_SWITCH));
+    let mut resized = alloc::boxed::Box::pin(wait_event(VT_EVENT_RESIZE));
+    let idle =
+        switched.as_mut().poll(&mut cx).is_pending() && resized.as_mut().poll(&mut cx).is_pending();
+    let moved = activate(2).is_ok();
+    let switch = switched.as_mut().poll(&mut cx);
+    let too_wide = resize(4, 0);
+    let same = resize(3, 2);
+    let early = resized.as_mut().poll(&mut cx).is_ready();
+    let narrower = resize(2, 0);
+    let resize = resized.as_mut().poll(&mut cx);
+    let none = narf_scheduler::block_on_spin(wait_event(VT_MAX_EVENT + 1));
+    let size = *GRID.lock();
+    drop((switched, resized));
+    let left = EVENT_WAITS.lock().len();
+
+    let _ = narf_console::__test_swap_vt_text_ops(saved);
+    let (cols, rows) = narf_console::vt_text_size().unwrap_or((0, 0));
+    narf_console::set_text_grid(cols, rows);
+    crate::console_tty::__test_reset_cooked();
+
+    if !idle || !moved || switch != Poll::Ready(Ok([VT_EVENT_SWITCH, 1, 2])) {
+        return TestResult::Fail("a switch is not the event that a wait for one gets");
+    }
+    if too_wide != Err(FsError::InvalidData) || same != Ok(()) || early {
+        return TestResult::Fail("a size that does not fit was taken, or the same one is news");
+    }
+    // The last of the two VTs that there are.
+    if narrower != Ok(()) || size != (2, 2) || resize != Poll::Ready(Ok([VT_EVENT_RESIZE, 2, 2])) {
+        return TestResult::Fail("VT_RESIZE did not resize, or not say so");
+    }
+    if none != Err(FsError::InvalidData) || left != 0 {
+        return TestResult::Fail("a bit that is no event was taken, or a wait is left over");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/vt/process", smoke_vt_events_and_resize);

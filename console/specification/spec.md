@@ -163,7 +163,7 @@ pub type VtWriteHook = fn(u32, &[u8]);
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook);
 pub fn prepare_vt(vt: u32);
 pub struct VtText { cols, rows, cursor, chars }
-pub struct VtTextOps { size, read, write, set_cursor, free }  // framebuffer console's
+pub struct VtTextOps { size, read, write, set_cursor, free, resize }  // framebuffer console's
 pub fn set_vt_text_ops(ops: &'static VtTextOps);
 pub fn vt_text(vt: u32) -> Option<VtText>;        // /dev/vcs*
 pub fn vt_text_size() -> Option<(u32, u32)>;      // columns, rows
@@ -173,6 +173,7 @@ pub fn flush_vt_text_wakeups();                   // from an executor pump
 pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]);
 pub fn set_vt_cursor(vt: u32, col: u32, row: u32);
 pub fn free_vt(vt: u32);                          // VT_DISALLOCATE
+pub fn resize_vt_text(cols: u32, rows: u32) -> Option<bool>;  // VT_RESIZE
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's
