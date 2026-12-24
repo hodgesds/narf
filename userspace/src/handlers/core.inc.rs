@@ -11450,7 +11450,7 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(XE_EXIST as u64));
         return;
     }
-    let stored = match target {
+    let stored = match &target {
         Some(XattrTarget::File(file)) => poll_blocking(file.set_xattr(&name, &value, flags as u32)),
         Some(XattrTarget::Dir(dir)) => poll_blocking(dir.set_xattr(&name, &value, flags as u32)),
         None => None,
