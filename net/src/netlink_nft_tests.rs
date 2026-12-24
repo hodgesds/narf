@@ -8,15 +8,17 @@
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::netfilter::{
     conntrack, filter, namespace, HookPoint, NetfilterAdminHandle, NetfilterRights, PktCtx,
     Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC,
 };
 use crate::netlink_netfilter::{
-    answer, build_replies_authorized, frame, push_attr, push_string_attr, Alone, Answer,
+    answer, build_replies_authorized, frame, push_attr, push_string_attr, Alone, Answer, Sender,
     NFNL_SUBSYS_NFTABLES, NLMSG_DONE, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use crate::netlink_nft::*;
 
@@ -1684,3 +1686,159 @@ fn nft_named_set_again() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_named_set_again);
+
+/// A sender that sees the events of its batches, as `nft monitor` in another
+/// task would if `listens`.
+struct Watcher {
+    listens: bool,
+    seen: IrqSafeSpinLock<Vec<(bool, Vec<u8>)>>,
+}
+
+impl Watcher {
+    const PORTID: u32 = 4242;
+
+    /// Of each event since the last call: the message's type, its sequence
+    /// number, and whether it is an echo.
+    fn take(&self) -> Vec<(u16, u32, bool)> {
+        let datagrams = core::mem::take(&mut *self.seen.lock());
+        let mut events = Vec::new();
+        for (echo, datagram) in &datagrams {
+            let mut rest = &datagram[..];
+            while let [l0, l1, _, _, kind, 10, _, _, s0, s1, s2, s3, p0, p1, p2, p3, ..] = *rest {
+                let portid = u32::from_ne_bytes([p0, p1, p2, p3]);
+                let kind = if portid == Self::PORTID {
+                    u16::from(kind)
+                } else {
+                    u16::MAX
+                };
+                events.push((kind, u32::from_ne_bytes([s0, s1, s2, s3]), *echo));
+                let len = usize::from(u16::from_ne_bytes([l0, l1]));
+                rest = rest.get(len.max(4)..).unwrap_or(&[]);
+            }
+        }
+        events
+    }
+}
+
+impl Sender for Watcher {
+    fn rest(&self) -> bool {
+        false
+    }
+
+    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+        Alone.lock(mutex)
+    }
+
+    fn task(&self) -> (u32, alloc::string::String) {
+        (1, "nft".into())
+    }
+
+    fn portid(&self) -> u32 {
+        Self::PORTID
+    }
+
+    fn has_listeners(&self, group: u32) -> bool {
+        // NFNLGRP_NFTABLES.
+        self.listens && group == 7
+    }
+
+    fn notify(&self, _group: u32, echo: bool, message: &[u8]) {
+        self.seen.lock().push((echo, message.to_vec()));
+    }
+
+    fn lost(&self, _group: u32) {}
+}
+
+/// `nf_tables_commit` tells of what it changed in the order of the batch, of a
+/// table's end from the inside out (`nft_flush_table`), and of the new
+/// generation last. Without listeners it answers the messages that ask for an
+/// echo; of a batch that fails there is nothing to tell.
+fn nft_changes_are_told() -> TestResult {
+    let nft = Nft::new(0x7566_7734);
+    let send = |watcher: &Watcher, messages: &[(u16, u16, Attrs)]| {
+        let messages: Vec<Vec<u8>> = messages
+            .iter()
+            .zip(1..)
+            .map(|((kind, flags, attrs), seq)| message(*kind, *flags, nft.family, seq, attrs))
+            .collect();
+        answer(nft.ns, &batch(&messages), Some(&nft.admin), watcher);
+        watcher.take()
+    };
+    let key = |port: u16| element(&port.to_be_bytes());
+    let watcher = Watcher {
+        listens: true,
+        seen: IrqSafeSpinLock::new(Vec::new()),
+    };
+    let made = send(
+        &watcher,
+        &[
+            (NFT_MSG_NEWTABLE, NLM_F_CREATE, table()),
+            (
+                NFT_MSG_NEWCHAIN,
+                NLM_F_CREATE,
+                chain("in", Some((1, 0)), None),
+            ),
+            (NFT_MSG_NEWSET, NLM_F_CREATE, set("ports", 1, 0, 2)),
+            (
+                NFT_MSG_NEWSETELEM,
+                NLM_F_CREATE,
+                elements("ports", 1, &[key(22), key(443), key(22)]),
+            ),
+            (
+                NFT_MSG_NEWRULE,
+                APPEND,
+                rule("in", &[load(2, 2, 2), lookup("ports", 1)]),
+            ),
+        ],
+    );
+    let expected = [
+        (NFT_MSG_NEWTABLE, 1, false),
+        (NFT_MSG_NEWCHAIN, 2, false),
+        (NFT_MSG_NEWSET, 3, false),
+        (NFT_MSG_NEWSETELEM, 0, false),
+        (NFT_MSG_NEWSETELEM, 0, false),
+        (NFT_MSG_NEWRULE, 5, false),
+        (NFT_MSG_NEWGEN, 0, false),
+    ];
+    kt_assert_eq!(made.as_slice(), expected.as_slice());
+    let failed = send(
+        &watcher,
+        &[
+            (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("c", None, None)),
+            (NFT_MSG_DELCHAIN, 0, chain("none", None, None)),
+        ],
+    );
+    kt_assert!(failed.is_empty());
+
+    let quiet = Watcher {
+        listens: false,
+        seen: IrqSafeSpinLock::new(Vec::new()),
+    };
+    let echoed = send(
+        &quiet,
+        &[
+            (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("c", None, None)),
+            (
+                NFT_MSG_DELSETELEM,
+                NLM_F_ECHO,
+                elements("ports", 0, &[key(443)]),
+            ),
+        ],
+    );
+    kt_assert_eq!(
+        echoed.as_slice(),
+        [(NFT_MSG_DELSETELEM, 0, true)].as_slice()
+    );
+    let gone = send(&watcher, &[(NFT_MSG_DELTABLE, 0, table())]);
+    let expected = [
+        (NFT_MSG_DELRULE, 1, false),
+        (NFT_MSG_DELSET, 1, false),
+        (NFT_MSG_DELCHAIN, 1, false),
+        (NFT_MSG_DELCHAIN, 1, false),
+        (NFT_MSG_DELTABLE, 1, false),
+        (NFT_MSG_NEWGEN, 0, false),
+    ];
+    kt_assert_eq!(gone.as_slice(), expected.as_slice());
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_changes_are_told);

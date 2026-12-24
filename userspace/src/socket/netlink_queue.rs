@@ -9,10 +9,14 @@
 //! sockets, and the kernel's replies and events. All of it is charged against
 //! the receiver's `SO_RCVBUF`.
 
-use super::{skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK};
+use super::{
+    skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK, NETLINK_NETFILTER,
+    NETLINK_SOCKETS,
+};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
@@ -77,27 +81,45 @@ pub(super) enum RunningDump {
     Waiting(Box<Dump>),
 }
 
-/// The calling task, for the time of one request or datagram.
-#[derive(Debug)]
-pub(super) struct CurrentTask {
+/// The calling task and the netfilter socket that it uses, for the time of one
+/// request or datagram.
+pub(super) struct CurrentTask<'a> {
+    socket: &'a SocketFile,
     /// When it last had a scheduling point, in monotonic ns.
     rested: Cell<u64>,
     killed: Cell<bool>,
 }
 
-impl CurrentTask {
+impl<'a> CurrentTask<'a> {
     /// How long it works on between two scheduling points.
     const SLICE_NS: u64 = 1_000_000;
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(socket: &'a SocketFile) -> Self {
         Self {
+            socket,
             rested: Cell::new(narf_time::monotonic_ns()),
             killed: Cell::new(false),
         }
     }
+
+    /// The netfilter sockets of the socket's namespace in `group`.
+    fn members(&self, group: u32) -> Vec<Arc<SocketFile>> {
+        let sockets: Vec<Arc<SocketFile>> = {
+            let mut sockets = NETLINK_SOCKETS.lock();
+            sockets.retain(|weak| weak.strong_count() != 0);
+            sockets.iter().filter_map(Weak::upgrade).collect()
+        };
+        let namespace = self.socket.net_ns_id();
+        let is_member = |socket: &Arc<SocketFile>| {
+            socket.protocol == NETLINK_NETFILTER
+                && socket.net_ns_id() == namespace
+                && socket.netlink_memberships.lock().contains(&group)
+        };
+        sockets.into_iter().filter(is_member).collect()
+    }
 }
 
-impl Sender for CurrentTask {
+impl Sender for CurrentTask<'_> {
     fn rest(&self) -> bool {
         if narf_time::monotonic_ns().saturating_sub(self.rested.get()) >= Self::SLICE_NS {
             crate::handlers::cond_resched();
@@ -121,6 +143,32 @@ impl Sender for CurrentTask {
         let task = crate::handlers::current_task_id();
         let name = crate::handlers::proc_comm_of_task(task).unwrap_or_default();
         (crate::handlers::linux_tid_for_task(task) as u32, name)
+    }
+
+    fn portid(&self) -> u32 {
+        self.socket.ensure_netlink_portid()
+    }
+
+    fn has_listeners(&self, group: u32) -> bool {
+        !self.members(group).is_empty()
+    }
+
+    fn notify(&self, group: u32, echo: bool, message: &[u8]) {
+        for member in self.members(group) {
+            // `nlmsg_notify`: the sender hears of it once.
+            if !(echo && core::ptr::eq(Arc::as_ptr(&member), self.socket)) {
+                member.queue_netlink_message(group, message);
+            }
+        }
+        if echo {
+            self.socket.queue_netlink_message(0, message);
+        }
+    }
+
+    fn lost(&self, group: u32) {
+        for member in self.members(group) {
+            member.netlink_overrun();
+        }
     }
 }
 
@@ -262,7 +310,7 @@ impl SocketFile {
     pub(super) fn netlink_dump_start(
         &self,
         dump: Box<Dump>,
-        task: &CurrentTask,
+        task: &CurrentTask<'_>,
     ) -> Result<(), i32> {
         const EBUSY: i32 = 16;
         const ENOBUFS: i32 = 105;
@@ -288,7 +336,7 @@ impl SocketFile {
             return;
         }
         if let Some(dump) = self.netlink_dump_take() {
-            self.netlink_dump_fill(dump, &CurrentTask::new());
+            self.netlink_dump_fill(dump, &CurrentTask::new(self));
         }
     }
 
@@ -306,7 +354,7 @@ impl SocketFile {
 
     /// `netlink_dump`: queue the next messages of `dump`, which is `Busy`.
     /// False when the socket has no room for any.
-    fn netlink_dump_fill(&self, mut dump: Box<Dump>, task: &CurrentTask) -> bool {
+    fn netlink_dump_fill(&self, mut dump: Box<Dump>, task: &CurrentTask<'_>) -> bool {
         loop {
             let rcvbuf = self.options.lock().rcvbuf as usize;
             let room = self.netlink_rmem.load(Ordering::Acquire) < rcvbuf;

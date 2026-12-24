@@ -9228,7 +9228,7 @@ impl SocketFile {
                     self.netlink_net_admin()
                         .then(|| narf_net::netfilter::NetfilterAdminHandle::for_request(ns))
                 });
-                let task = netlink_queue::CurrentTask::new();
+                let task = netlink_queue::CurrentTask::new(self);
                 for request in netlink_queue::requests(buf, true) {
                     if task.rest() {
                         break;

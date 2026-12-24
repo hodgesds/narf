@@ -120,6 +120,16 @@ impl Ruleset {
         self.generation
     }
 
+    /// The generation after this one.
+    pub(crate) fn next_generation(&self) -> u32 {
+        next_generation(self.generation)
+    }
+
+    /// Whether something was changed since the copy was made.
+    pub(crate) fn is_changed(&self) -> bool {
+        self.changed
+    }
+
     /// The tables in the order of their creation.
     pub fn tables(&self) -> &[Arc<Table>] {
         &self.tables

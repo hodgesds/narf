@@ -10,12 +10,15 @@
 //! and this evaluator does not is refused with `EOPNOTSUPP`, never taken and
 //! left out.
 
+mod events;
+
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
+use self::events::Events;
 use crate::netfilter::filter::Ruleset;
 use crate::netfilter::rules::{
     account, padded_key, BaseHook, Chain, Elem, ElemData, ElemKey, NftSet, Rule, Table, KEY_BYTES,
@@ -23,8 +26,8 @@ use crate::netfilter::rules::{
 };
 use crate::netfilter::{self, HookPoint, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC};
 use crate::netlink_netfilter::{
-    align, frame, push_attr, push_string_attr, NFNL_SUBSYS_NFTABLES, NLM_F_APPEND, NLM_F_CREATE,
-    NLM_F_DUMP, NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
+    align, frame, push_attr, push_string_attr, Sender, NFNL_SUBSYS_NFTABLES, NLM_F_APPEND,
+    NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
 };
 use crate::nft_expr::{
     Base, CmpOp, Counter, Data, Expr, Limit, MapTarget, MetaKey, Reg, Verdict, DATA_BYTES,
@@ -1028,6 +1031,8 @@ pub(crate) struct Message<'a> {
     pub kind: u16,
     /// `nlmsg_flags`.
     pub flags: u16,
+    /// `nlmsg_seq`.
+    pub seq: u32,
     /// `nfgen_family`.
     pub family: u8,
     /// The attributes behind `struct nfgenmsg`.
@@ -1048,9 +1053,11 @@ pub(crate) struct Transaction {
     starts: BTreeMap<(u64, u64), Option<ElemKey>>,
     /// The anonymous sets that the batch made, by the handles of table and set.
     anonymous: Vec<(u64, u64)>,
+    events: Events,
 }
 
 impl Transaction {
+    /// Only to see what becomes of `ruleset`.
     pub fn new(ruleset: Ruleset) -> Self {
         Self {
             ruleset,
@@ -1058,12 +1065,24 @@ impl Transaction {
             rules: SetIds::new(),
             starts: BTreeMap::new(),
             anonymous: Vec::new(),
+            events: Events::default(),
+        }
+    }
+
+    /// To commit what becomes of `ruleset`, and tell of it.
+    pub fn of(ruleset: Ruleset, sender: &dyn Sender) -> Self {
+        let events = Events::new(ruleset.next_generation(), sender);
+        Self {
+            events,
+            ..Self::new(ruleset)
         }
     }
 
     /// The ruleset to commit, unless the batch as a whole is wrong
-    /// (`nf_tables_commit`). The caller has looked at the jumps.
-    pub fn finish(self) -> Result<Ruleset, i32> {
+    /// (`nf_tables_commit`), and what to do once it is: tell of it, for a batch
+    /// that began with a message of these `nlmsg_flags` and `nlmsg_seq`. The
+    /// caller has looked at the jumps.
+    pub fn finish(self) -> Result<(Ruleset, impl FnOnce(u16, u32, &dyn Sender)), i32> {
         // "nftables ruleset with unbound set".
         let unbound = self.anonymous.iter().any(|(table, set)| {
             self.ruleset
@@ -1074,7 +1093,9 @@ impl Transaction {
         if unbound {
             return Err(EINVAL);
         }
-        Ok(self.ruleset)
+        let events = self.events;
+        let tell = move |flags: u16, seq: u32, sender: &dyn Sender| events.send(flags, seq, sender);
+        Ok((self.ruleset, tell))
     }
 
     /// `nf_tables_validate`: whether the jumps go no further than they may.
@@ -1085,10 +1106,6 @@ impl Transaction {
     /// One message of the batch (the `NFNL_CB_BATCH` entries of
     /// `nf_tables_cb`).
     pub fn change(&mut self, message: Message<'_>) -> Result<(), i32> {
-        if message.flags & NLM_F_ECHO != 0 {
-            // `nlmsg_notify`: there are no notifications to send back.
-            return Err(EOPNOTSUPP);
-        }
         match message.kind {
             NFT_MSG_NEWTABLE => self.new_table(message),
             NFT_MSG_DELTABLE => self.del_table(message),
@@ -1117,11 +1134,6 @@ impl Transaction {
         }
     }
 
-    /// `nft_table_lookup`, to change the table.
-    fn table(&mut self, family: u8, table: Option<&[u8]>) -> Result<&mut Table, i32> {
-        self.ruleset.table_mut(family, name(table)?).ok_or(ENOENT)
-    }
-
     /// `nf_tables_newtable`.
     fn new_table(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &TABLE)?;
@@ -1148,6 +1160,8 @@ impl Transaction {
             if !table.charge() {
                 return Err(ENOMEM);
             }
+            let show = |listing: &Listing| listing.table(table);
+            self.events.push(&message, 0, false, show);
         }
         Ok(())
     }
@@ -1161,10 +1175,14 @@ impl Transaction {
             .transpose()?;
         let handle = be64(attrs[NFTA_TABLE_HANDLE]);
         if message.family == NFPROTO_UNSPEC || (wanted.is_none() && handle.is_none()) {
-            self.ruleset.delete_tables(|table| {
+            let goes = |table: &Table| {
                 (message.family == NFPROTO_UNSPEC || message.family == table.family)
                     && wanted.is_none_or(|name| name == table.name)
-            });
+            };
+            for table in self.ruleset.tables().iter().filter(|table| goes(table)) {
+                self.events.table_gone(&message, table);
+            }
+            self.ruleset.delete_tables(goes);
             return Ok(());
         }
         let is_it = |table: &Table| {
@@ -1184,6 +1202,7 @@ impl Transaction {
         {
             return Err(EBUSY);
         }
+        self.events.table_gone(&message, table);
         self.ruleset.delete_tables(is_it);
         Ok(())
     }
@@ -1193,7 +1212,19 @@ impl Transaction {
     fn new_chain(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &CHAIN)?;
         let registered = self.ruleset.next_base_chain();
-        let table = self.table(message.family, attrs[NFTA_CHAIN_TABLE])?;
+        let Self {
+            ruleset, events, ..
+        } = self;
+        let table = ruleset
+            .table_mut(message.family, name(attrs[NFTA_CHAIN_TABLE])?)
+            .ok_or(ENOENT)?;
+        let mut tell = |table: &Table, handle: u64| {
+            let chain = table.chain_index(handle);
+            if let Some(chain) = chain.and_then(|index| table.chains.get(index)) {
+                let show = |listing: &Listing| listing.chain(table, chain);
+                events.push(&message, 0, false, show);
+            }
+        };
         let hook = attrs[NFTA_CHAIN_HOOK];
         let name = attrs[NFTA_CHAIN_NAME]
             .map(|raw| name(Some(raw)))
@@ -1242,6 +1273,7 @@ impl Transaction {
                 return Err(ENOMEM);
             }
             table.add_chain(chain);
+            tell(table, handle);
             return Ok(());
         };
         if message.flags & NLM_F_EXCL != 0 {
@@ -1274,6 +1306,7 @@ impl Transaction {
         if let Some(name) = new_name {
             table.rename_chain(handle, name).ok_or(ENOMEM)?;
         }
+        tell(table, handle);
         Ok(())
     }
 
@@ -1281,7 +1314,12 @@ impl Transaction {
     /// else jumps to it.
     fn del_chain(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &CHAIN)?;
-        let table = self.table(message.family, attrs[NFTA_CHAIN_TABLE])?;
+        let Self {
+            ruleset, events, ..
+        } = self;
+        let table = ruleset
+            .table_mut(message.family, name(attrs[NFTA_CHAIN_TABLE])?)
+            .ok_or(ENOENT)?;
         let chain = match be64(attrs[NFTA_CHAIN_HANDLE]) {
             Some(handle) => table
                 .chain_index(handle)
@@ -1302,6 +1340,11 @@ impl Transaction {
         let handle = chain.handle;
         let chain = table.take_chain(handle).ok_or(ENOENT)?;
         for rule in &chain.rules {
+            events.rule(&message, true, table, &chain, rule);
+        }
+        let show = |listing: &Listing| listing.chain(table, &chain);
+        events.push(&message, 0, true, show);
+        for rule in &chain.rules {
             table.unbind(rule);
         }
         Ok(())
@@ -1315,6 +1358,7 @@ impl Transaction {
             ruleset,
             sets,
             rules,
+            events,
             ..
         } = self;
         let table = ruleset
@@ -1377,9 +1421,15 @@ impl Transaction {
         let userdata = attrs[NFTA_RULE_USERDATA].unwrap_or(&[]).to_vec();
         let rule = Rule::nft(handle, exprs, userdata).ok_or(ENOMEM)?;
         table.bind(&rule);
+        let rule = Arc::new(rule);
         let place = &mut table.chain_mut(chain).ok_or(ENOENT)?.rules;
         let old = replace.then(|| place.remove(index));
-        place.insert(index, Arc::new(rule));
+        place.insert(index, rule.clone());
+        let at = table.chain_index(chain).ok_or(ENOENT)?;
+        if let Some(old) = &old {
+            events.rule(&message, true, table, &table.chains[at], old);
+        }
+        events.rule(&message, false, table, &table.chains[at], &rule);
         if let Some(old) = old {
             table.unbind(&old);
         }
@@ -1392,15 +1442,23 @@ impl Transaction {
     /// `nf_tables_delrule`: one rule, all of a chain, or all of a table.
     fn del_rule(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &RULE)?;
-        let Self { ruleset, rules, .. } = self;
+        let Self {
+            ruleset,
+            rules,
+            events,
+            ..
+        } = self;
         let table = ruleset
             .table_mut(message.family, name(attrs[NFTA_RULE_TABLE])?)
             .ok_or(ENOENT)?;
+        // Each with the handle of its chain.
         let mut gone = Vec::new();
         if attrs[NFTA_RULE_CHAIN].is_none() {
             for chain in &mut table.chains {
                 if !chain.rules.is_empty() {
-                    gone.append(&mut Arc::make_mut(chain).rules);
+                    let handle = chain.handle;
+                    let rules = core::mem::take(&mut Arc::make_mut(chain).rules);
+                    gone.extend(rules.into_iter().map(|rule| (handle, rule)));
                 }
             }
         } else {
@@ -1423,11 +1481,19 @@ impl Transaction {
             let chain = chain.handle;
             let from = &mut table.chain_mut(chain).ok_or(ENOENT)?.rules;
             match index {
-                Some(index) => gone.push(from.remove(index)),
-                None => gone.append(from),
+                Some(index) => gone.push((chain, from.remove(index))),
+                None => {
+                    let rules = core::mem::take(from);
+                    gone.extend(rules.into_iter().map(|rule| (chain, rule)));
+                }
             }
         }
-        for rule in &gone {
+        for (chain, rule) in &gone {
+            if let Some(at) = table.chain_index(*chain) {
+                events.rule(&message, true, table, &table.chains[at], rule);
+            }
+        }
+        for (_, rule) in &gone {
             table.unbind(rule);
         }
         Ok(())
@@ -1442,6 +1508,7 @@ impl Transaction {
             ruleset,
             sets,
             anonymous,
+            events,
             ..
         } = self;
         let table = ruleset
@@ -1470,6 +1537,9 @@ impl Transaction {
                 // `nft_trans_set_size`.
                 table.set_mut(handle).ok_or(ENOENT)?.size = set.size;
             }
+            if let Some(set) = crate::nft_expr::find_set(&table.sets, handle) {
+                events.push(&message, 0, false, |listing| listing.set(table, set));
+            }
             sets.insert(id, (table.handle, handle));
             return Ok(());
         }
@@ -1488,6 +1558,9 @@ impl Transaction {
             anonymous.push((table.handle, handle));
         }
         table.add_set(set);
+        if let Some(set) = table.sets.last() {
+            events.push(&message, 0, false, |listing| listing.set(table, set));
+        }
         sets.insert(id, (table.handle, handle));
         Ok(())
     }
@@ -1498,7 +1571,12 @@ impl Transaction {
         if message.family == NFPROTO_UNSPEC {
             return Err(EAFNOSUPPORT);
         }
-        let table = self.table(message.family, attrs[NFTA_SET_TABLE])?;
+        let Self {
+            ruleset, events, ..
+        } = self;
+        let table = ruleset
+            .table_mut(message.family, name(attrs[NFTA_SET_TABLE])?)
+            .ok_or(ENOENT)?;
         let set = match be64(attrs[NFTA_SET_HANDLE]) {
             Some(handle) => crate::nft_expr::find_set(&table.sets, handle),
             None => table.find_set(name(attrs[NFTA_SET_NAME])?),
@@ -1511,6 +1589,7 @@ impl Transaction {
         if set.bindings != 0 || (message.flags & NLM_F_NONREC != 0 && !set.elements.is_empty()) {
             return Err(EBUSY);
         }
+        events.push(&message, 0, true, |listing| listing.set(table, set));
         let handle = set.handle;
         table.remove_set(handle);
         Ok(())
@@ -1524,6 +1603,7 @@ impl Transaction {
             ruleset,
             sets,
             starts,
+            events,
             ..
         } = self;
         let table = ruleset
@@ -1540,7 +1620,21 @@ impl Transaction {
         }
         let handle = set.handle;
         let start = starts.entry((table.handle, handle)).or_default();
-        entries(list).try_for_each(|(_, raw)| add_element(table, handle, raw, message.flags, start))
+        for (_, raw) in entries(list) {
+            let added = add_element(table, handle, raw, message.flags, start)?;
+            let set = crate::nft_expr::find_set(&table.sets, handle);
+            let Some((set, key)) = set.zip(added) else {
+                continue;
+            };
+            let added = set.elements.get_key_value(&key);
+            events.push(&unnumbered(message), 0, false, |listing| {
+                listing.elements(table, set, added.into_iter()).0
+            });
+            if too_large(set) {
+                return Err(ENFILE);
+            }
+        }
+        Ok(())
     }
 
     /// `nf_tables_delsetelem`: the elements named, or all.
@@ -1548,7 +1642,12 @@ impl Transaction {
         let attrs = parse(message.attrs, &ELEM_LIST)?;
         // `NFT_MSG_DESTROYSETELEM` passes over elements that are not there.
         let destroy = message.kind == NFT_MSG_DESTROYSETELEM;
-        let table = self.table(message.family, attrs[NFTA_SET_ELEM_LIST_TABLE])?;
+        let Self {
+            ruleset, events, ..
+        } = self;
+        let table = ruleset
+            .table_mut(message.family, name(attrs[NFTA_SET_ELEM_LIST_TABLE])?)
+            .ok_or(ENOENT)?;
         let set = table
             .find_set(name(attrs[NFTA_SET_ELEM_LIST_SET])?)
             .ok_or(ENOENT)?;
@@ -1565,24 +1664,43 @@ impl Transaction {
                 keys.push(element_key(set, &parse(raw, &ELEM)?)?);
             }
         }
+        let mut tell = |table: &Table, key: &ElemKey, elem: &Elem| {
+            if let Some(set) = crate::nft_expr::find_set(&table.sets, handle) {
+                let gone = core::iter::once((key, elem));
+                events.push(&unnumbered(message), 0, true, |listing| {
+                    listing.elements(table, set, gone).0
+                });
+            }
+        };
         let set = table.set_mut(handle).ok_or(ENOENT)?;
         let mut gone = Vec::new();
         if attrs[NFTA_SET_ELEM_LIST_ELEMENTS].is_none() {
             let all = core::mem::take(&mut set.elements);
+            for (key, elem) in all.iter() {
+                tell(table, key, elem);
+            }
             table.uncount_elements(all.values());
             return Ok(());
         }
         let elements = Arc::make_mut(&mut set.elements);
         for key in keys {
             match elements.remove(&key) {
-                Some(elem) => gone.push(elem),
+                Some(elem) => gone.push((key, elem)),
                 None if destroy => {}
                 None => return Err(ENOENT),
             }
         }
-        table.uncount_elements(gone.iter());
+        for (key, elem) in &gone {
+            tell(table, key, elem);
+        }
+        table.uncount_elements(gone.iter().map(|(_, elem)| elem));
         Ok(())
     }
+}
+
+/// `nf_tables_fill_setelem_info`: an event of an element has no `nlmsg_seq`.
+fn unnumbered(message: Message<'_>) -> Message<'_> {
+    Message { seq: 0, ..message }
 }
 
 /// `nft_chain_parse_hook`: where a base chain runs. `current` is an existing
@@ -1868,14 +1986,15 @@ fn range_place(set: &NftSet, key: &ElemKey, start: &mut Option<ElemKey>) -> Resu
 }
 
 /// `nft_add_set_elem`: put the element that `raw` describes into the set with
-/// handle `set`. See [`range_place`] for `start`.
+/// handle `set`, and give its key unless it was there before. See
+/// [`range_place`] for `start`. The set may be [`too_large`] then.
 fn add_element(
     table: &mut Table,
     set: u64,
     raw: &[u8],
     flags: u16,
     start: &mut Option<ElemKey>,
-) -> Result<(), i32> {
+) -> Result<Option<ElemKey>, i32> {
     let found = crate::nft_expr::find_set(&table.sets, set).ok_or(ENOENT)?;
     let (key, mut elem) = read_element(table, found, raw)?;
     let ranges = found.flags & NFT_SET_INTERVAL != 0;
@@ -1887,27 +2006,16 @@ fn add_element(
     };
     match place {
         Place::Free => {}
-        Place::Null => return Ok(()),
+        Place::Null => return Ok(None),
         Place::Taken => {
             let same = existing.is_some_and(|existing| existing.data == elem.data);
             return if same && flags & NLM_F_EXCL == 0 {
-                Ok(())
+                Ok(None)
             } else {
                 Err(EEXIST)
             };
         }
     }
-    // `nft_set_maxsize`: a range is two elements, and one that only says
-    // where the first range has not begun yet is not counted.
-    let limit = match (found.size, ranges) {
-        (0, _) => usize::MAX,
-        (size, false) => size as usize,
-        (size, true) => {
-            let null = found.elements.contains_key(&([0; KEY_BYTES], false));
-            (size as usize).saturating_mul(2) + usize::from(null)
-        }
-    };
-    let full = found.elements.len() >= limit;
     // The nodes of the tree are between half and all full.
     let more = core::mem::size_of::<(ElemKey, Elem)>() / 2
         + elem.userdata.as_ref().map_or(0, |data| data.len());
@@ -1918,27 +2026,41 @@ fn add_element(
     if let Some(ElemData::Verdict(verdict)) = data {
         table.count_jump(verdict, false);
     }
-    if full {
-        return Err(ENFILE);
-    }
-    Ok(())
+    Ok(Some(key))
+}
+
+/// `nft_set_maxsize`: a range is two elements, and one that only says where the
+/// first range has not begun yet is not counted.
+fn too_large(set: &NftSet) -> bool {
+    let limit = match (set.size, set.flags & NFT_SET_INTERVAL != 0) {
+        (0, _) => return false,
+        (size, false) => size as usize,
+        (size, true) => {
+            let null = set.elements.contains_key(&([0; KEY_BYTES], false));
+            (size as usize).saturating_mul(2) + usize::from(null)
+        }
+    };
+    set.elements.len() > limit
 }
 
 // ── Listing ──────────────────────────────────────────────────────────
 
-/// The ruleset that messages show, and how they are marked.
-struct Listing<'a> {
-    ruleset: &'a Ruleset,
+/// The generation that messages show, and how they are marked.
+struct Listing {
+    generation: u32,
     seq: u32,
     /// `NLM_F_MULTI` in a dump.
     flags: u16,
+    /// They tell that something was deleted, and say little more than its
+    /// name.
+    deleted: bool,
 }
 
-impl Listing<'_> {
+impl Listing {
     /// `nfnl_msg_put`: a body of `family` that names the generation it shows.
     fn body(&self, family: u8) -> Vec<u8> {
         let mut body = alloc::vec![family, 0, 0, 0];
-        body[2..4].copy_from_slice(&(self.ruleset.generation() as u16).to_be_bytes());
+        body[2..4].copy_from_slice(&(self.generation as u16).to_be_bytes());
         body
     }
 
@@ -1958,6 +2080,9 @@ impl Listing<'_> {
         let used = table.chains.len() + table.sets.len();
         put_be32(&mut body, NFTA_TABLE_USE, used as u32);
         put_be64(&mut body, NFTA_TABLE_HANDLE, table.handle);
+        if self.deleted {
+            return self.message(NFT_MSG_DELTABLE, &body);
+        }
         put_be32(&mut body, NFTA_TABLE_FLAGS, 0);
         put_userdata(&mut body, NFTA_TABLE_USERDATA, &table.userdata);
         self.message(NFT_MSG_NEWTABLE, &body)
@@ -1969,6 +2094,9 @@ impl Listing<'_> {
         put_name(&mut body, NFTA_CHAIN_TABLE, &table.name);
         put_name(&mut body, NFTA_CHAIN_NAME, &chain.name);
         put_be64(&mut body, NFTA_CHAIN_HANDLE, chain.handle);
+        if self.deleted {
+            return self.message(NFT_MSG_DELCHAIN, &body);
+        }
         if let Some(base) = chain.base {
             let mut hook = Vec::new();
             put_be32(&mut hook, NFTA_HOOK_HOOKNUM, base.hook as u32);
@@ -2011,7 +2139,12 @@ impl Listing<'_> {
         }
         put(&mut body, NFTA_RULE_EXPRESSIONS, &list);
         put_userdata(&mut body, NFTA_RULE_USERDATA, &rule.userdata);
-        self.message(NFT_MSG_NEWRULE, &body)
+        let kind = if self.deleted {
+            NFT_MSG_DELRULE
+        } else {
+            NFT_MSG_NEWRULE
+        };
+        self.message(kind, &body)
     }
 
     /// `nf_tables_fill_set`.
@@ -2020,6 +2153,9 @@ impl Listing<'_> {
         put_name(&mut body, NFTA_SET_TABLE, &table.name);
         put_name(&mut body, NFTA_SET_NAME, &set.name);
         put_be64(&mut body, NFTA_SET_HANDLE, set.handle);
+        if self.deleted {
+            return self.message(NFT_MSG_DELSET, &body);
+        }
         if set.flags != 0 {
             put_be32(&mut body, NFTA_SET_FLAGS, set.flags);
         }
@@ -2093,7 +2229,12 @@ impl Listing<'_> {
         put_name(&mut body, NFTA_SET_ELEM_LIST_TABLE, &table.name);
         put_name(&mut body, NFTA_SET_ELEM_LIST_SET, &set.name);
         put(&mut body, NFTA_SET_ELEM_LIST_ELEMENTS, &list);
-        (self.message(NFT_MSG_NEWSETELEM, &body), last)
+        let kind = if self.deleted {
+            NFT_MSG_DELSETELEM
+        } else {
+            NFT_MSG_NEWSETELEM
+        };
+        (self.message(kind, &body), last)
     }
 
     /// `nft_get_set_elem`: the element a request names.
@@ -2160,7 +2301,8 @@ impl Iterator for Dump {
         let [at_table, at, at_rule] = &mut self.at;
         let append = matches!(self.listed, Listed::Rules { .. });
         let listing = Listing {
-            ruleset,
+            generation: ruleset.generation(),
+            deleted: false,
             seq: self.seq,
             // `__nf_tables_dump_rules` marks rules so.
             flags: NLM_F_MULTI | if append { NLM_F_APPEND } else { 0 },
@@ -2242,33 +2384,43 @@ pub(crate) enum Answer {
     Dump(Dump),
 }
 
+/// `nf_tables_fill_gen_info`.
+fn generation_message(generation: u32, seq: u32, sender: &dyn Sender) -> Vec<u8> {
+    let listing = Listing {
+        generation,
+        seq,
+        flags: 0,
+        deleted: false,
+    };
+    let (pid, comm) = sender.task();
+    let mut body = listing.body(NFPROTO_UNSPEC);
+    put_be32(&mut body, NFTA_GEN_ID, generation);
+    put_be32(&mut body, NFTA_GEN_PROC_PID, pid);
+    put_name(&mut body, NFTA_GEN_PROC_NAME, &comm);
+    listing.message(NFT_MSG_NEWGEN, &body)
+}
+
 /// Answer a `NFT_MSG_GET*` request (the other entries of `nf_tables_cb`).
-///
-/// `asker` is the task that asks, its pid and name.
 pub(crate) fn get(
     ruleset: Ruleset,
     message: Message<'_>,
     seq: u32,
-    asker: impl FnOnce() -> (u32, String),
+    sender: &dyn Sender,
 ) -> Result<Answer, i32> {
     let dump = message.flags & NLM_F_DUMP != 0;
     let family = message.family;
     let listing = Listing {
-        ruleset: &ruleset,
+        generation: ruleset.generation(),
         seq,
         flags: 0,
+        deleted: false,
     };
     let find_table = |raw: Option<&[u8]>| ruleset.table(family, name(raw)?).ok_or(ENOENT);
     let mut out = Vec::new();
     let listed = match message.kind {
         NFT_MSG_GETGEN => {
-            // `nf_tables_fill_gen_info`. It has no dump.
-            let mut body = listing.body(NFPROTO_UNSPEC);
-            put_be32(&mut body, NFTA_GEN_ID, ruleset.generation());
-            let (pid, comm) = asker();
-            put_be32(&mut body, NFTA_GEN_PROC_PID, pid);
-            put_name(&mut body, NFTA_GEN_PROC_NAME, &comm);
-            out.push(listing.message(NFT_MSG_NEWGEN, &body));
+            // It has no dump.
+            out.push(generation_message(ruleset.generation(), seq, sender));
             return Ok(Answer::Messages(out));
         }
         NFT_MSG_GETTABLE => {

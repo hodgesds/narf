@@ -91,6 +91,11 @@ fn ask(fd: u64, request: &[u8]) -> Result<Vec<(u16, i64)>, &'static str> {
     if call(Syscall::SocketSend.raw(), args) != Some(request.len() as i64) {
         return Err("an nfnetlink request was not taken");
     }
+    waiting(fd)
+}
+
+/// All that waits to be read, as [`ask`] gives it.
+fn waiting(fd: u64) -> Result<Vec<(u16, i64)>, &'static str> {
     let mut replies = Vec::new();
     // More than the connections that earlier tests can have left.
     for _ in 0..5000 {
@@ -216,6 +221,45 @@ fn smoke_abi_nfnetlink_one_dump_at_a_time() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/nft", smoke_abi_nfnetlink_one_dump_at_a_time);
+
+/// `nf_tables_table_notify`, `nf_tables_gen_notify`: a member of
+/// NFNLGRP_NFTABLES hears of a change by another socket, and one that asks
+/// with NLM_F_ECHO hears of its own before the acknowledgement.
+fn smoke_abi_nft_tells_of_changes() -> TestResult {
+    const SOL_NETLINK: u64 = 270;
+    const NETLINK_ADD_MEMBERSHIP: u64 = 1;
+    const NFNLGRP_NFTABLES: u32 = 7;
+    const NLM_F_ECHO: u16 = 8;
+    with_setup(|| {
+        let monitor = open()?;
+        let group = NFNLGRP_NFTABLES.to_ne_bytes();
+        let args = a4(
+            monitor,
+            SOL_NETLINK,
+            NETLINK_ADD_MEMBERSHIP,
+            group.as_ptr() as u64,
+            4,
+        );
+        if call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+            return Err("joining NFNLGRP_NFTABLES failed");
+        }
+        let nft = open()?;
+        let made = ask(nft, &batch(NEWTABLE, NLM_F_CREATE | NLM_F_ECHO))?;
+        let heard = waiting(monitor)?;
+        let deleted = ask(nft, &batch(DELTABLE, 0))?;
+        let heard_of_end = waiting(monitor)?;
+        close(nft);
+        close(monitor);
+        if made != [(NEWTABLE, 0), (NLMSG_ERROR, 0)] || deleted != [(NLMSG_ERROR, 0)] {
+            return Err("the sender did not hear of its change once");
+        }
+        if heard != [(NEWTABLE, 0), (NEWGEN, 0)] || heard_of_end != [(DELTABLE, 0), (NEWGEN, 0)] {
+            return Err("a member of the group did not hear of the changes");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/nft", smoke_abi_nft_tells_of_changes);
 
 /// CAP_NET_ADMIN in a user namespace governs the network namespaces that it
 /// owns, and not the initial one.

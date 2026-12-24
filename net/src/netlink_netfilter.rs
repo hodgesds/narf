@@ -88,6 +88,19 @@ pub trait Sender {
 
     /// `task_pid_nr` and `get_task_comm`.
     fn task(&self) -> (u32, String);
+
+    /// `NETLINK_CB(skb).portid`.
+    fn portid(&self) -> u32;
+
+    /// `nfnetlink_has_listeners` in the namespace of the request.
+    fn has_listeners(&self, group: u32) -> bool;
+
+    /// `nfnetlink_send`: queue `message` for the members of `group` there and,
+    /// with `echo`, for the sender, a member or not.
+    fn notify(&self, group: u32, echo: bool, message: &[u8]);
+
+    /// `nfnetlink_set_err` with `ENOBUFS`: messages to `group` were lost.
+    fn lost(&self, group: u32);
 }
 
 pub(crate) fn align(len: usize) -> usize {
@@ -319,6 +332,7 @@ impl<'a> Request<'a> {
         Some(Message {
             kind: self.kind & 0xff,
             flags: self.flags,
+            seq: self.seq,
             family,
             attrs,
         })
@@ -485,7 +499,7 @@ fn answer_message(
         // Changes are taken in a batch only (`NFNL_CB_BATCH`).
         NFNL_SUBSYS_NFTABLES => {
             let (_, ruleset) = with_ruleset(net_ns_id, Filter::fork);
-            let answer = netlink_nft::get(ruleset, message, request.seq, || sender.task())?;
+            let answer = netlink_nft::get(ruleset, message, request.seq, sender)?;
             Ok(match answer {
                 netlink_nft::Answer::Messages(messages) => Answer::Messages(messages),
                 netlink_nft::Answer::Dump(dump) => {
@@ -696,7 +710,7 @@ fn change_ruleset(
         if begin.flags & NLM_F_ACK != 0 {
             replies.push(ack(0, begin));
         }
-        let mut transaction = Transaction::new(ruleset.clone());
+        let mut transaction = Transaction::of(ruleset.clone(), sender);
         let end = match read_batch(rest, &mut transaction, too_far, &mut replies, sender) {
             End::Done(end) => Some(end),
             End::Check => None,
@@ -719,14 +733,19 @@ fn change_ruleset(
         let Some(end) = end else {
             return replies;
         };
-        let ruleset = match transaction.finish() {
-            Ok(ruleset) => ruleset,
+        let (ruleset, tell) = match transaction.finish() {
+            Ok(finished) => finished,
             Err(errno) => {
                 replies.insert(0, ack(errno, begin));
                 return replies;
             }
         };
+        let changed = ruleset.is_changed();
         if live.commit(generation, ruleset) {
+            // Before the acknowledgements.
+            if changed {
+                tell(begin.flags, begin.seq, sender);
+            }
             if end.flags & NLM_F_ACK != 0 {
                 replies.push(ack(0, &end));
             }
@@ -806,6 +825,18 @@ impl Sender for Alone {
     fn task(&self) -> (u32, String) {
         (7, String::from("alone"))
     }
+
+    fn portid(&self) -> u32 {
+        0
+    }
+
+    fn has_listeners(&self, _group: u32) -> bool {
+        false
+    }
+
+    fn notify(&self, _group: u32, _echo: bool, _message: &[u8]) {}
+
+    fn lost(&self, _group: u32) {}
 }
 
 /// The answers to all requests of a datagram, listings to their end.
