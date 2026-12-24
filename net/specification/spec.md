@@ -591,8 +591,10 @@ map id (`xsk_map_id`, resolved by `xsk_by_id` while the socket is open);
 calls `xsk_rcv(id, iface, queue, bytes)` — `__xsk_map_redirect` → `xsk_rcv`
 in copy mode: `xsk_rcv_check` (`-ENXIO` unbound, `-EINVAL` another device or
 queue, `-ENOSPC` past a chunk), a FILL chunk (`-ENOMEM`), the copy, the RX
-descriptor (`-ENOBUFS`); `xsk_generic_rcv` for the stack's generic XDP. A
-zero-copy queue publishes its own UMEM buffer to its bound socket instead.
+descriptor (`-ENOBUFS`); `xsk_generic_rcv(id, net_ns_id, iface, queue, bytes)`
+for the stack's generic XDP, where `iface` is the device of that name in
+`net_ns_id`. A zero-copy queue publishes its own UMEM buffer to its bound socket
+instead.
 
 **Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
 for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
