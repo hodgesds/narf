@@ -234,6 +234,65 @@ kernel_test_in!(
     smoke_scheduler_nested_round_is_not_quiescent
 );
 
+/// The tick's report for a CPU in user mode ([`crate::rcu_user_tick`]) keeps
+/// the same rule: silent inside a nested round, whose outer frame may hold raw
+/// RCU pointers, and a report in a top-level one. Each task makes the call and
+/// reads this CPU's reported epoch before its own poll boundary can report.
+fn smoke_scheduler_user_tick_report_skips_nested_rounds() -> TestResult {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static BEFORE: AtomicU64 = AtomicU64::new(0);
+    static AFTER: AtomicU64 = AtomicU64::new(0);
+
+    fn spawn_tick() {
+        BEFORE.store(0, Ordering::Relaxed);
+        AFTER.store(0, Ordering::Relaxed);
+        let cpu = narf_lib::percpu::current_cpu();
+        // This CPU reports an epoch; a retirement then opens the next.
+        narf_rcu::report_quiescent();
+        {
+            let guard = narf_rcu::pin();
+            narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+        }
+        narf_rcu::advance_epoch_if_pending();
+        crate::spawn(async move {
+            BEFORE.store(narf_rcu::__test_last_quiescent(cpu), Ordering::Relaxed);
+            narf_lib::sync::without_interrupts(crate::rcu_user_tick);
+            AFTER.store(narf_rcu::__test_last_quiescent(cpu), Ordering::Relaxed);
+        });
+    }
+    let seen = || {
+        (
+            BEFORE.load(Ordering::Relaxed),
+            AFTER.load(Ordering::Relaxed),
+        )
+    };
+
+    crate::__reset_queues_for_test();
+    spawn_tick();
+    let _ = crate::poll_one_round_nested();
+    let nested = seen();
+    spawn_tick();
+    let _ = crate::poll_one_round();
+    let top = seen();
+    crate::__reset_queues_for_test();
+    narf_rcu::report_quiescent();
+
+    if nested.0 == 0 || top.0 == 0 {
+        return TestResult::Fail("a round did not poll the ready task");
+    }
+    if nested.1 != nested.0 {
+        return TestResult::Fail("a user tick in a nested round reported a quiescent state");
+    }
+    if top.1 <= top.0 {
+        return TestResult::Fail("a user tick in a top-level round reported nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/rcu_idle",
+    smoke_scheduler_user_tick_report_skips_nested_rounds
+);
+
 /// An idle CPU leaves the QSBR census (`report_idle` publishes the
 /// "inactive" sentinel, past every epoch). When it wakes, it must rejoin the
 /// census before it runs anything that reads RCU-protected data — Linux's

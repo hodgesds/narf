@@ -116,6 +116,13 @@ its direct expiry call. The snapshot is restored before EOI and the task-stack
 preemption/signal tail. Hardware acknowledge/EOI and timer re-arm ownership are
 unchanged. aarch64's user SP comes from the saved trap frame.
 
+On both architectures a tick that interrupted user mode (CPL 3, EL0) then
+reports an RCU quiescent state through `scheduler::rcu_user_tick()`
+(`rcu/` §3.7). It is the first step of the task-stack tail: after EOI and the
+handlers, so none of them holds an RCU reference, and before the preemption
+hooks, which may switch tasks. A tick that interrupted kernel code never
+reports one.
+
 On aarch64 the BSP selects the interrupt controller during early bring-up,
 before any IRQ is unmasked: it locates the boot devicetree
 (`narf_boot::aarch64::locate_dtb`), calls `narf_interrupts::aarch64::gic::probe`

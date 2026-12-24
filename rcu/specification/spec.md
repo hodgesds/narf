@@ -155,7 +155,8 @@ Global default per call site is chosen by the consumer; NARF picks:
   re-kicking each `EXPEDITE_REKICK_NS` (1 ms) while any lags. The
   target's handler calls `take_expedite_request()` and, when it returns
   true, `resched_current()`, so quiescence is reported at that CPU's next
-  poll boundary. Quiescence is never reported from interrupt context.
+  poll boundary, or by its next tick from user mode (§3.7). Quiescence is
+  never reported from an interrupt handler.
 - **Grace-period mode** (`rcu::gp_mode`, Linux `rcu_expedited` /
   `rcu_normal`): `sync()`/`sync_until`/`SyncFuture` take the expedited
   path while `rcu_expedited != 0`; `rcu_normal != 0` forces every wait,
@@ -288,6 +289,38 @@ sleep-pump step during a driver busy-wait) is not a quiescent point:
 the interrupted frame may hold driver gates, locks or raw RCU
 pointers.
 
+**Ticks from user mode (Linux `rcu_sched_clock_irq(user = 1)`).** A task
+computing in user mode reaches no poll boundary, and one preempted there
+returns through the scheduler's suppressed path, so poll boundaries alone
+leave its CPU holding every grace period open. The timer tick reports for it:
+
+```rust
+// Tick exit path, when the tick interrupted user mode; reached through
+// scheduler::rcu_user_tick(), which leaves out nested rounds.
+pub fn report_quiescent_from_user_tick();
+```
+
+- User code holds no kernel reference, and the call is made with interrupts
+  masked after every handler has returned, before anything that may switch
+  tasks. The executor frame below the task holds what it polls by ownership.
+- It reports nothing while a `ReadGuard` is live on the CPU, nor inside a
+  nested round, for the reason given above. A tick that interrupted kernel
+  code reports nothing: that code may hold references no guard counts.
+- A kernel task preempted while it holds an RCU reference is not protected by
+  the executor withholding its report: the next cooperative return on that CPU
+  reports, and so does this tick. Preemptible kernel code holds such a
+  reference only under `pin()` or `scheduler::preempt_disable()`, both of
+  which refuse the switch.
+- It also does the rest of a poll boundary's work for this CPU's deferred
+  entries: it opens the epoch they need and hands expired ones to the
+  reclamation worker. It runs no destructor. With no worker installed the
+  entries stay queued for the next poll boundary.
+- It runs with interrupts masked, so its cost does not depend on how many
+  entries wait. They move as whole chains, by pointer (Linux
+  `rcu_segcblist_advance`): the tick seals the chain that has collected, hands
+  it over once its newest entry has expired, then seals the next. The other
+  CPUs' epochs are read only while a sealed chain waits.
+
 A second, read-only hook exists for the scheduler:
 
 ```rust
@@ -394,7 +427,8 @@ the `Drop` impl sees the correct PKS/MTE rights.
 - Once a reclaim offload is installed, no destructor runs inside
   `report_quiescent` / `report_idle`: those only detach and hand off.
   A quiescent report can therefore never re-enter a driver gate or
-  lock held by the frame that reported it.
+  lock held by the frame that reported it. The report made by a tick from
+  user mode never runs one, worker or not.
 - A sleepable reader whose cap is revoked has its guard forcibly
   drained at its next `await` boundary (cooperative — the task sees
   a cancellation signal, its Drop runs, reservation releases).

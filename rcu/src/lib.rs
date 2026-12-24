@@ -456,6 +456,17 @@ pub fn report_quiescent() {
     qsbr::report_quiescent();
 }
 
+/// Declare a quiescent state from a timer tick that interrupted user mode —
+/// Linux `rcu_sched_clock_irq(user = 1)`. Called on the tick's exit path after
+/// every handler has returned, through `narf_scheduler::rcu_user_tick`, which
+/// leaves out nested executor rounds. Runs no destructor: expired entries go
+/// to the reclaim worker, or stay queued when none is installed. See
+/// [`qsbr::report_quiescent_from_user_tick`].
+#[inline]
+pub fn report_quiescent_from_user_tick() {
+    qsbr::report_quiescent_from_user_tick();
+}
+
 /// QSBR read guards live on the current CPU; zero outside every read
 /// section. The scheduler checks it wherever a continuation is about to leave
 /// its CPU, because a guard that is unpinned on another CPU corrupts both
