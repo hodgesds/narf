@@ -160,6 +160,9 @@ kernel_test_in!("syscall_abi", smoke_abi_perf_userpage_rdpmc);
 fn smoke_abi_perf_rdpmc_attr() -> TestResult {
     with_setup(|| {
         install_test_address_space()?;
+        // Boot does this (`install_user_task_hooks`), which the test image
+        // skips. Without it the attribute reads 1 and takes nothing.
+        crate::perf_event::install_rdpmc_attr_hooks();
         let Some(cpu) = narf_filesystem::sysfs_root()
             .get_child("bus")
             .and_then(|bus| bus.get_child("event_source"))

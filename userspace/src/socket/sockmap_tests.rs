@@ -199,10 +199,17 @@ fn sockmap(value: u32, max: u32) -> Result<Fd, &'static str> {
     )
 }
 
+/// One element command. An empty `key` is a NULL one: the address of an empty
+/// slice is not zero, and the kernel would read a key there.
 fn elem(cmd: u64, map: &Fd, key: &[u8], value: u64, flags: u64) -> Option<i64> {
+    let key = if key.is_empty() {
+        0
+    } else {
+        key.as_ptr() as u64
+    };
     let mut a = [0u8; ATTR_LEN];
     put32(&mut a, 0, map.0 as u32);
-    put64(&mut a, 8, key.as_ptr() as u64);
+    put64(&mut a, 8, key);
     put64(&mut a, 16, value);
     put64(&mut a, 24, flags);
     bpf(cmd, &mut a)
