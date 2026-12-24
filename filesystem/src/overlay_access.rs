@@ -29,7 +29,7 @@ pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_MKNOD: u32 = 27;
 pub const CAP_SETFCAP: u32 = 31;
 
-const XATTR_NAME_CAPS: &str = "security.capability";
+pub(crate) const XATTR_NAME_CAPS: &str = "security.capability";
 const S_ISVTX: u16 = 0o1000;
 
 /// The credentials an overlay was mounted with (`ofs->creator_cred`). Ids are
