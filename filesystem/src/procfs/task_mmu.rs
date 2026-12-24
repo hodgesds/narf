@@ -126,8 +126,7 @@ fn read_pagemap(
     let task_size = if mm.is_compat32_layout() {
         AddressSpace::COMPAT32_TASK_SIZE
     } else {
-        // TASK_SIZE_MAX leaves the last page of the user half out.
-        AddressSpace::USER_HALF_END - PAGE
+        AddressSpace::USER_HALF_END
     };
     let first = offset / ENTRY as u64;
     let left = (task_size / PAGE).saturating_sub(first);

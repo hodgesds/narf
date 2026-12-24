@@ -15,6 +15,7 @@ pub mod cpuid;
 pub mod debug;
 pub mod e0pd;
 pub mod ecv;
+pub mod el0_access;
 pub mod ete;
 pub mod gcs;
 pub mod gits;

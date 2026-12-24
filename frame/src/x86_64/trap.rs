@@ -1864,38 +1864,6 @@ pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
     }
 }
 
-/// Keep the `int 0x80` return `iretq` from faulting at CPL 0 on the user's
-/// SS. A task may have loaded SS with a TLS selector and then emptied or
-/// narrowed that slot with `set_thread_area` (the only call that changes a
-/// slot under a running task); `iretq` reloads SS from the GDT, and its #GP
-/// would land after common_trap's exit `swapgs`, on the kernel stack with
-/// the user GS base. Linux turns that fault into a SIGSEGV for the task
-/// (`fixup_bad_iret`); NARF has no bad-IRET fixup, so an SS that is no
-/// longer a valid user stack segment becomes `__USER_DS` (the only other
-/// stack segment a user can hold).
-fn sanitize_user_ss(frame: &mut TrapFrame) {
-    use narf_arch::x86_64::segments::{cpu_tls, GDT_ENTRY_TLS_MAX, GDT_ENTRY_TLS_MIN};
-    let ss = frame.ss as u16;
-    if ss == super::gdt::UDATA_SEL || frame.cs & 3 != 3 {
-        return;
-    }
-    let index = usize::from(ss >> 3);
-    // A stack segment at CPL 3: GDT (TI 0), RPL 3, and a present DPL-3
-    // writable data descriptor.
-    let valid = ss & 7 == 3 && (GDT_ENTRY_TLS_MIN..=GDT_ENTRY_TLS_MAX).contains(&index) && {
-        let desc = cpu_tls()[index - GDT_ENTRY_TLS_MIN];
-        let present = desc & (1 << 47) != 0;
-        let code_or_data = desc & (1 << 44) != 0;
-        let dpl3 = (desc >> 45) & 3 == 3;
-        let data = desc & (1 << 43) == 0;
-        let writable = desc & (1 << 41) != 0;
-        present && code_or_data && dpl3 && data && writable
-    };
-    if !valid {
-        frame.ss = u64::from(super::gdt::UDATA_SEL);
-    }
-}
-
 /// IST continuations must return on their exception stack without scheduling.
 /// In particular, NMI handling is not an ordinary interrupt-exit boundary. A
 /// #DB (vector 1) with a user CS is not one: `debug_trap` moved it to the
@@ -1985,7 +1953,6 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         if frame.rip == entry_rip.wrapping_sub(2) {
             frame.rax = orig_eax;
         }
-        sanitize_user_ss(frame);
         return;
     }
 
@@ -2564,9 +2531,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // The hook returns true when it rewrote the trap frame to land
     // at a user signal handler — fall through to the asm tail's
     // iretq, which carries the rewritten RIP back to user mode where
-    // the handler runs. Returning false (no handler installed, or an
-    // unmappable vector like #DF) means the user genuinely deserves
-    // the panic surface below.
+    // the handler runs. Returning false means the vector has no signal
+    // of its own.
     if (frame.cs & 3) == 3 {
         // An alignment-check fault (#AC, vector 17) is a real fault for the
         // task whether or not a signal handler is installed: count it here,
@@ -2651,6 +2617,16 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             };
             let mut ctx = X86TrapContext::from_int80(frame);
             if hook(&mut ctx, vector, info) {
+                return;
+            }
+            // What a program does never stops the machine. The exceptions
+            // without a signal of their own, which no program of a CPU set
+            // up as this one is can raise, are a SIGSEGV. Not a #DF or #VC:
+            // they are the kernel's failure, on an IST stack, where a
+            // signal's delivery must not sleep.
+            if !matches!(vector, 8 | 29)
+                && hook(&mut ctx, 13, narf_userspace::SyncFaultInfo::default())
+            {
                 return;
             }
         }
@@ -3017,6 +2993,22 @@ impl<'a> X86TrapContext<'a> {
     }
 }
 
+impl X86TrapContext<'_> {
+    /// Point the frame at a signal handler, with selectors that can run it
+    /// whatever the program left in them (Linux `x64_setup_rt_frame`): the
+    /// flat stack segment, and for a 64-bit program that is in compatibility
+    /// mode 64-bit code again. The handler of an i386 program is i386 code.
+    fn enter_handler(&mut self, handler: u64) {
+        self.frame.rip = handler;
+        self.frame.ss = u64::from(super::gdt::UDATA_SEL);
+        if self.in_compat_mode()
+            && narf_userspace::active_user_as().is_none_or(|space| !space.is_compat32_layout())
+        {
+            self.frame.cs = u64::from(super::gdt::UCODE_SEL);
+        }
+    }
+}
+
 impl<'a> TrapContext for X86TrapContext<'a> {
     fn args(&self) -> &SyscallArgs {
         &self.args
@@ -3165,10 +3157,9 @@ impl<'a> TrapContext for X86TrapContext<'a> {
         f.rcx = s.rcx;
         f.rbx = s.rbx;
         f.rax = s.rax;
-        // `iretq` to a non-canonical rip faults at CPL 0, and NARF has no
-        // bad-IRET fixup: such a rip becomes 0, which faults in user mode, as
-        // the `syscall` path does with `sysret_safe_rip`.
-        f.rip = super::syscall::sysret_safe_rip(s.rip);
+        // Whatever it is: `iret_fault_trap` answers for one that `iretq`
+        // cannot load, as for any other.
+        f.rip = s.rip;
         f.rflags = (s.rflags & USER_FLAGS) | (f.rflags & !USER_FLAGS);
         f.rsp = s.rsp;
         self.args = if self.ia32 {
@@ -3424,7 +3415,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             self.frame.rdi = params.signum as u64;
             self.frame.rsi = siginfo_vaddr;
             self.frame.rdx = uctx_vaddr;
-            self.frame.rip = params.handler;
+            self.enter_handler(params.handler);
             true
         } else if minimal_push {
             // Naive-handler path: [saved_rip, signum] only. Handler
@@ -3445,7 +3436,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             // handler that inspects RSI sees a defined value rather
             // than a stale register.
             self.frame.rsi = new_rsp + 8;
-            self.frame.rip = params.handler;
+            self.enter_handler(params.handler);
             true
         } else {
             // SA_ONSTACK trampoline path: [fallback_return][SigContext].
@@ -3492,7 +3483,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             self.frame.rdi = params.signum as u64;
             // The trampoline reads sigcontext via rsi (libc convention).
             self.frame.rsi = ctx_vaddr;
-            self.frame.rip = params.handler;
+            self.enter_handler(params.handler);
             true
         }
     }
@@ -3801,11 +3792,12 @@ unsafe fn perform_sigreturn(ctx: &mut X86TrapContext<'_>, sc_vaddr: u64, is_rt: 
     ctx.frame.rax = sc_rax;
     ctx.frame.rip = sc_rip;
 
-    // CF | PF | AF | ZF | SF | TF | IF | DF | OF — every flag user code may
+    // CF | PF | AF | ZF | SF | TF | DF | OF — every flag user code may
     // depend on across a signal (arithmetic flags decide branches; DF steers
-    // rep movs). Privileged bits (IOPL, NT, RF, VM, AC, VIF, VIP) stay under
-    // kernel control, matching Linux's sigreturn policy.
-    const SAFE_RFLAGS: u64 = 0xFD5;
+    // rep movs). The rest (IF, IOPL, NT, RF, VM, AC, VIF, VIP) stays as the
+    // task entered with it, so interrupts are on in user mode whatever the
+    // frame says.
+    const SAFE_RFLAGS: u64 = 0xDD5;
     let preserved = sc_rflags & SAFE_RFLAGS;
     let kept_kernel = ctx.frame.rflags & !SAFE_RFLAGS;
     ctx.frame.rflags = preserved | kept_kernel;
@@ -4780,10 +4772,11 @@ kernel_test_in!(
 /// sigreturn restores the interrupted context's arithmetic RFLAGS
 /// (CF/PF/AF/ZF/SF/OF) and DF from the frame — a signal landing
 /// between a `cmp` and its branch must not misfire the branch, and
-/// DF steers `rep movs` — while privileged bits (AC, IOPL) from
+/// DF steers `rep movs` — while privileged bits (IF, AC, IOPL) from
 /// user-controlled frame input stay under kernel control.
 fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
     const ZF: u64 = 1 << 6;
+    const IF: u64 = 1 << 9;
     const DF: u64 = 1 << 10;
     const AC: u64 = 1 << 18;
     const IOPL: u64 = 3 << 12;
@@ -4815,7 +4808,7 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
 
     // Rewrite the saved mcontext rflags the way user code can: the
     // flags the interrupted context depends on, alongside privileged
-    // bits an attacker would love sigreturn to launder.
+    // bits sigreturn must not take from it, and with interrupts off.
     let uctx_vaddr = frame.rdx;
     let rflags_vaddr = uctx_vaddr
         + (core::mem::offset_of!(UContext, uc_mcontext) + core::mem::offset_of!(McContext, rflags))
@@ -4823,7 +4816,7 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
     // SAFETY: rewrites one field of the UContext the arch just wrote
     // into the kernel-resident smoke stack.
     // SAFETY: Valid memory or trusted environment
-    unsafe { (rflags_vaddr as *mut u64).write_unaligned(0x202 | ZF | DF | AC | IOPL) };
+    unsafe { (rflags_vaddr as *mut u64).write_unaligned(0x2 | ZF | DF | AC | IOPL) };
 
     let sc_vaddr = frame.rsi;
     let mut ctx = X86TrapContext::from_int80(&mut frame);
@@ -4844,6 +4837,9 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
     }
     if frame.rflags & IOPL != 0 {
         return TestResult::Fail("sigreturn let user frame input raise IOPL");
+    }
+    if frame.rflags & IF == 0 {
+        return TestResult::Fail("sigreturn let user frame input turn interrupts off");
     }
     TestResult::Pass
 }

@@ -1640,6 +1640,44 @@ kernel_test_in!(
     smoke_abi_mem_mmap_fixed_range_enomem_precedes_align_einval_pos
 );
 
+/// User space ends at TASK_SIZE_MAX. On x86_64 that is a page below the end
+/// of the canonical half, so that no instruction in it has a return address
+/// that is not canonical: the page below the limit can be mapped, the one at
+/// it cannot, nor can a range that reaches into it.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_mem_mmap_leaves_the_last_canonical_page_out() -> TestResult {
+    const LIMIT: u64 = (1 << 47) - 4096;
+    with_setup(|| {
+        with_mem_test_as(|_| {
+            let map = |base: u64, len: u64| {
+                call(
+                    Syscall::Mmap.raw(),
+                    mmap_args(
+                        base,
+                        len,
+                        PROT_READ,
+                        MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
+                        (-1i64) as u64,
+                        0,
+                    ),
+                )
+            };
+            if map(LIMIT, 0x1000) != Some(ENOMEM) || map(LIMIT - 0x1000, 0x2000) != Some(ENOMEM) {
+                return Err("the page at TASK_SIZE_MAX could be mapped");
+            }
+            if map(LIMIT - 0x1000, 0x1000) != Some((LIMIT - 0x1000) as i64) {
+                return Err("the page below TASK_SIZE_MAX could not be mapped");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem_mmap_leaves_the_last_canonical_page_out
+);
+
 /// `ksys_mmap_pgoff`: for a file that is not hugetlbfs,
 /// `else if (unlikely(flags & MAP_HUGETLB)) { retval = -EINVAL; goto out_fput; }`.
 /// ENODEV would say "this file cannot be mapped at all" and make a caller

@@ -5556,12 +5556,12 @@ mod sigframe {
     const SA_ONSTACK: u32 = 0x08_00_00_00;
     const SA_RESTART: u32 = 0x10_00_00_00;
     const SYSV_RED_ZONE: u64 = 128;
-    /// CF | PF | AF | ZF | SF | TF | IF | DF | OF — every flag user
+    /// CF | PF | AF | ZF | SF | TF | DF | OF — every flag user
     /// code may legitimately depend on across a signal (arithmetic flags
-    /// decide branches; DF steers rep movs). Privileged/kernel-managed bits
-    /// (IOPL, NT, RF, VM, AC, VIF, VIP) stay under kernel control, matching
-    /// Linux's sigreturn policy.
-    const SAFE_RFLAGS: u64 = 0xFD5;
+    /// decide branches; DF steers rep movs). The rest (IF, IOPL, NT, RF, VM,
+    /// AC, VIF, VIP) stays as the system call entered with it, so interrupts
+    /// are on in user mode whatever the frame says.
+    const SAFE_RFLAGS: u64 = 0xDD5;
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
     struct McContext {

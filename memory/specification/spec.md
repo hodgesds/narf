@@ -1094,6 +1094,10 @@ impl AddressSpace {
     pub fn is_compat32_layout(&self) -> bool;
     /// Linux `mm->mmap_base` (bottom-up): fixed for the address space's life.
     pub fn mmap_floor(&self) -> u64;
+    /// End of what a user address space can map: TASK_SIZE_MAX on x86_64,
+    /// (1 << 47) - 4096, so that no return address is non-canonical; 1 << 47
+    /// on aarch64.
+    pub const USER_HALF_END: u64;
     pub const COMPAT32_TASK_SIZE: u64;       // 0xFFFF_E000
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
     pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below the 8 MiB stack reservation

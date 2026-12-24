@@ -374,11 +374,28 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   built only by `fill_ldt` from requests `tls_desc_okay` accepts: DPL 3,
   32-bit, data, present, never L — no 16-bit stack segment (no espfix
   leak), no call-gate or system descriptor.
-- `int 0x80` serves user tasks only; a kernel-mode `int 0x80` panics. Its
-  return replaces a user SS that no longer names a present DPL-3 writable
-  data segment (a TLS slot emptied or narrowed under it) with `__USER_DS`,
-  so the `iretq` cannot fault at CPL 0 (Linux delivers SIGSEGV through
-  `fixup_bad_iret`; NARF has no bad-IRET fixup).
+- `int 0x80` serves user tasks only; a kernel-mode `int 0x80` panics.
+- **A context `iretq` cannot load is the task's fault, not the kernel's.**
+  Every production x86_64 return to user mode other than SYSRET ends at one
+  instruction, `narf_arch::x86_64::user_mode::narf_iretq_to_user`, with the
+  user's GS base and registers live (two entries of the test harness in
+  `verification/src/lib.rs` have an `iretq` of their own). Its #GP, #SS or
+  #NP (a RIP that is not canonical, an SS whose TLS slot is gone) enters
+  `iret_fault_trap`, which goes back to the kernel's GS, puts the frame the
+  `iretq` was at on top of the task's kernel stack as the interrupted context,
+  and goes on as for that exception taken at CPL3: the task gets its signal
+  (Linux `fixup_bad_iret`). SYSRET is taken only to a canonical RIP. So no
+  source of a user context (signal handler, signal frame, ELF entry, tracer,
+  clone) has to check one for the exit's sake.
+- No user flag is live in the kernel: `IA32_FMASK` clears every flag user mode
+  can set (Linux `MSR_SYSCALL_MASK`), NT among them, with which `iretq` faults.
+- An exception from user mode never ends in the kernel's own failure path,
+  except an x86_64 #DF or #VC: one without a signal of its own is SIGSEGV on
+  x86_64 and SIGILL on aarch64 (`bad_el0_sync`).
+- Each aarch64 CPU writes the controls of what EL0 may use before it runs a
+  user task (`narf_arch::aarch64::el0_access::init_current_cpu`): `CTR_EL0`,
+  cache maintenance by address, `DC ZVA`, WFI/WFE and the virtual counter are
+  allowed; DAIF, the timers, the physical counter and the PMU are not.
 - **x86_64 trap entry clears the live direction flag before executing any
   compiler-generated code.** CPL3 may be interrupted between `std` and `cld`;
   the CPU-pushed RFLAGS retains that user state for `iretq`, while the kernel

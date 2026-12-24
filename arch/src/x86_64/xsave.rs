@@ -350,6 +350,17 @@ static FPU_XSAVE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 static FPU_USE_XSAVEOPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// The MXCSR bits this CPU has; the ones of a CPU that does not say until
+/// [`init_task_fpu`] asks.
+static MXCSR_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0xffbf);
+
+/// The MXCSR bits this CPU has (Linux `mxcsr_feature_mask`). Loading any other
+/// raises #GP, so an image from elsewhere is held to these. Its own bytes
+/// 28..32, where the CPU stores the same mask, are no authority for that.
+pub fn mxcsr_mask() -> u32 {
+    MXCSR_MASK.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The components every task's FPU area holds, in the standard format: the
 /// boot-selected `XCR0` mask, or 0 for the `FXSAVE` image of a CPU without a
 /// usable `XSAVE` (Linux `fpu_user_cfg.max_features`, or no `use_xsave()`).
@@ -378,9 +389,24 @@ pub fn component_layout(n: u32) -> (usize, usize) {
 /// the standard area fits [`FPU_AREA_SIZE`]; otherwise leaves the `FXSAVE`
 /// fallback in place.
 ///
+/// Records [`mxcsr_mask`] too.
+///
 /// # Safety
-/// `CR4.OSXSAVE = 1` (so `XGETBV` won't `#GP`).
+/// `CR4.OSXSAVE = 1` (so `XGETBV` won't `#GP`), `CR4.OSFXSR = 1` and
+/// `CR0.TS = 0`.
 pub unsafe fn init_task_fpu() {
+    #[repr(C, align(16))]
+    struct Image([u8; 512]);
+    let mut image = Image([0; 512]);
+    // SAFETY: a whole, aligned FXSAVE image; caller-asserted control bits.
+    unsafe { fxsave(image.0.as_mut_ptr()) };
+    let b = &image.0;
+    match u32::from_ne_bytes([b[28], b[29], b[30], b[31]]) {
+        // 0: a CPU without DAZ, whose mask is the default (SDM Vol. 1
+        // §11.6.6).
+        0 => {}
+        mask => MXCSR_MASK.store(mask, core::sync::atomic::Ordering::Relaxed),
+    }
     // Save/restore only the components actually enabled in XCR0.
     // SAFETY: caller asserts CR4.OSXSAVE=1.
     let mask = unsafe { read_xcr0() };

@@ -1991,6 +1991,63 @@ fn smoke_abi_ptrace_fp_regsets() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_fp_regsets);
 
+/// Which MXCSR a tracer may write is the CPU's say (`mxcsr_feature_mask`),
+/// whatever mask an image written before carries, in the legacy region and in
+/// the XSAVE image. One the CPU has is written as given.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_ptrace_mxcsr_is_held_to_the_cpu() -> TestResult {
+    use crate::ptrace::{PTRACE_GETFPREGS, PTRACE_SETFPREGS};
+    use narf_arch::x86_64::xsave;
+    const NT_X86_XSTATE: u64 = 0x202;
+    // Every exception masked, flush to zero; and the same with bit 31.
+    const HAS: u32 = 0x9f80;
+    const LACKS: u32 = 0x8000_9f80;
+    with_tracee(|| {
+        crate::user_task::__test_with_task_fpu(SIB_TASK, || {
+            trap_seized(0)?;
+            let mut fx = [0u8; 512];
+            if ptrace(PTRACE_GETFPREGS, SIB_TID, 0, fx.as_mut_ptr() as u64) != Some(0) {
+                return Err("PTRACE_GETFPREGS failed");
+            }
+            fx[24..28].copy_from_slice(&HAS.to_ne_bytes());
+            fx[28..32].copy_from_slice(&u32::MAX.to_ne_bytes());
+            if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, fx.as_ptr() as u64) != Some(0) {
+                return Err("an MXCSR the CPU has was refused");
+            }
+            let mut bad = fx;
+            bad[24..28].copy_from_slice(&LACKS.to_ne_bytes());
+            if ptrace(PTRACE_SETFPREGS, SIB_TID, 0, bad.as_ptr() as u64) != Some(EINVAL) {
+                return Err("an image's own mask let an MXCSR in that the CPU does not have");
+            }
+            if ptrace(PTRACE_GETFPREGS, SIB_TID, 0, bad.as_mut_ptr() as u64) != Some(0)
+                || bad[24..28] != HAS.to_ne_bytes()
+            {
+                return Err("the MXCSR is not the last one that was accepted");
+            }
+            let mask = xsave::task_xfeatures();
+            if mask == 0 {
+                return Ok(());
+            }
+            let size = xsave::area_size_for_mask(mask);
+            let mut xs = alloc::vec![0u8; size];
+            if getregset(NT_X86_XSTATE, &mut xs).0 != Some(0) {
+                return Err("NT_X86_XSTATE could not be read");
+            }
+            xs[28..32].copy_from_slice(&u32::MAX.to_ne_bytes());
+            if setregset(NT_X86_XSTATE, &xs).0 != Some(0) {
+                return Err("an XSAVE image with an MXCSR the CPU has was refused");
+            }
+            xs[24..28].copy_from_slice(&LACKS.to_ne_bytes());
+            if setregset(NT_X86_XSTATE, &xs).0 != Some(EINVAL) {
+                return Err("an XSAVE image let an MXCSR in that the CPU does not have");
+            }
+            Ok(())
+        })
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_ptrace_mxcsr_is_held_to_the_cpu);
+
 /// The i386 view of a thread that trapped in compatibility mode
 /// (`task_user_regset_view`): `user_regs_struct32`, the i387 `NT_PRFPREG`
 /// (`fpregs_get`/`set`), `NT_PRXFPREG` and `NT_386_TLS`; and the TLS

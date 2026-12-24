@@ -46,17 +46,33 @@ const IA32_FMASK: u32 = 0xC000_0084;
 /// `syscall` / `sysret` instructions in 64-bit mode.
 const EFER_SCE: u64 = 1;
 
-/// Bits to mask out of RFLAGS on SYSCALL entry. Clear IF
-/// (interrupts) so the kernel runs with IRQs off until it
-/// chooses to re-enable; clear DF (direction flag) so string
-/// instructions in the kernel run forward by default; clear TF
-/// so single-step from user can't trigger a debug exception
-/// inside the kernel entry.
-const RFLAGS_IF: u64 = 1 << 9;
-const RFLAGS_DF: u64 = 1 << 10;
-const RFLAGS_TF: u64 = 1 << 8;
-const RFLAGS_AC: u64 = 1 << 18;
-const SFMASK_BITS: u64 = RFLAGS_IF | RFLAGS_DF | RFLAGS_TF | RFLAGS_AC;
+/// Bits to mask out of RFLAGS on SYSCALL entry: every flag user mode can set,
+/// so that none of its flags is live in the kernel (Linux `syscall_init`'s
+/// MSR_SYSCALL_MASK). An interrupt gate does this by itself for IF, TF, NT
+/// and RF.
+///
+/// IF: the kernel runs with IRQs off until it chooses to re-enable. DF:
+/// string instructions run forward. TF: a single-stepped `syscall` raises no
+/// debug exception inside the entry. NT: `iretq` with it set is a #GP in long
+/// mode, and it would stay set across a task switch. AC: SMAP is enforced.
+/// The user's own flags are in R11 and come back from there.
+const SFMASK_BITS: u64 = {
+    const CF: u64 = 1 << 0;
+    const PF: u64 = 1 << 2;
+    const AF: u64 = 1 << 4;
+    const ZF: u64 = 1 << 6;
+    const SF: u64 = 1 << 7;
+    const TF: u64 = 1 << 8;
+    const IF: u64 = 1 << 9;
+    const DF: u64 = 1 << 10;
+    const OF: u64 = 1 << 11;
+    const IOPL: u64 = 3 << 12;
+    const NT: u64 = 1 << 14;
+    const RF: u64 = 1 << 16;
+    const AC: u64 = 1 << 18;
+    const ID: u64 = 1 << 21;
+    CF | PF | AF | ZF | SF | TF | IF | DF | OF | IOPL | NT | RF | AC | ID
+};
 
 /// Naked assembly SYSCALL entry. Hardware loads RIP from
 /// `IA32_LSTAR` here when a user task executes `syscall`. On
@@ -448,20 +464,18 @@ extern "C" fn dispatch_syscall(
         ret = narf_userspace::SyscallReturn::ok(num as u64);
     }
 
-    // SYSRET-canonical guard. Linux forces IRET instead of SYSRET when the
-    // return RIP may be non-canonical ("SYSRET has trouble with uncanonical
-    // addresses" — arch/x86/entry/entry_64.S). NARF's sysret tail
-    // (`syscall_entry_x86_64`) has no such guard: a non-canonical return RIP
-    // makes `sysretq` #GP at CPL=0 AFTER it has already loaded the user RSP and
-    // swapgs'd (syscall.rs `mov rsp,[..]; swapgs; sysretq`) — i.e. the #GP fires
-    // on the USER stack with user GS. NARF's trap entry decides swapgs by CS.RPL
-    // (not by the GS base like Linux's paranoid_entry), so it runs that #GP
-    // handler on the user stack with the wrong GS → wild control transfer (the
-    // `rip=0x3` kernel #UD class). Rewriting a non-canonical RIP to 0 makes the
-    // `sysretq` land in USER mode and fault THERE (#PF, CS=user), which routes
-    // through the normal user-fault → SIGSEGV path: the process dies cleanly and
-    // the kernel survives. The return value is unchanged.
-    state.rip = sysret_safe_rip(state.rip);
+    // `sysretq` to a RIP that is not canonical raises #GP at CPL 0, on the
+    // user stack it has already loaded. Linux takes IRET for such a RIP
+    // ("SYSRET has trouble with uncanonical addresses", `do_syscall_64`):
+    // the `iretq` fails on the kernel stack, where `iret_fault_trap` makes
+    // the exception the task's own, a SIGSEGV at that RIP. RCX and R11 are
+    // what `sysretq` would have left, and RAX what the exit asm folds.
+    if state.valid != 2 && !is_canonical(state.rip) {
+        state.rcx = state.rip;
+        state.r11 = state.rflags;
+        state.rax = ret.user_rax();
+        state.valid = 2;
+    }
 
     // SAFETY: the dispatcher has completed on the current task's stack, with
     // no locks held. Both SYSRET and the sigreturn IRET tail retain masked IRQs.
@@ -492,9 +506,8 @@ extern "C" fn dispatch_syscall(
 /// Restores ALL GPRs (including rcx/r11, which `sysretq` cannot) from the
 /// kernel-stack `UserState` snapshot and enters CPL=3 via `iretq`. The
 /// 5-word iretq frame is built just below the snapshot on the same kernel
-/// stack. `state.rip` has already been canonicalised by `sysret_safe_rip`,
-/// so a crafted non-canonical sigframe RIP faults in USER mode (#PF at 0),
-/// not at the kernel iretq.
+/// stack. Also the exit for a RIP that is not canonical, which
+/// `iret_fault_trap` answers for the task.
 ///
 /// # Safety
 /// `state` must be the live kernel-stack snapshot of the current syscall,
@@ -529,7 +542,7 @@ unsafe extern "C" fn sigreturn_iret_exit_x86_64(
         // region is dead caller-frame stack; this function never returns.
         "mov rax, [rdi + 136]", // user RSP
         "mov rcx, [rdi + 128]", // user RFLAGS
-        "mov rdx, [rdi + 120]", // user RIP (sysret_safe_rip-canonicalised)
+        "mov rdx, [rdi + 120]", // user RIP
         "lea rsp, [rdi - 40]",
         "mov qword ptr [rsp + 32], 0x2B", // SS = UDATA_SEL (DPL=3)
         "mov [rsp + 24], rax",
@@ -553,7 +566,8 @@ unsafe extern "C" fn sigreturn_iret_exit_x86_64(
         "mov rax, [rdi + 112]",
         "mov rdi, [rdi + 72]",
         "swapgs",
-        "iretq",
+        "jmp {iret}",
+        iret = sym narf_arch::x86_64::user_mode::narf_iretq_to_user,
     )
 }
 
@@ -582,20 +596,11 @@ pub unsafe extern "C" fn syscall32_ignore_x86_64() {
     )
 }
 
-/// Canonical-address guard for a SYSRET target RIP. Returns `rip` unchanged
-/// when it is canonical (bits [63:47] are a sign-extension of bit 47, the only
-/// form `sysretq` can return to without #GP), and `0` otherwise. `0` is
-/// canonical and unmapped in user space, so a `sysretq` to it faults cleanly in
-/// USER mode rather than #GP'ing at CPL=0 on the user stack. See the call site
-/// in `dispatch_syscall` for the full rationale.
+/// Whether `rip` is canonical: bits [63:47] are a sign-extension of bit 47,
+/// the only form `sysretq` can return to without a #GP at CPL 0.
 #[inline]
-pub fn sysret_safe_rip(rip: u64) -> u64 {
-    // Canonical iff sign-extending bit 47 reproduces the value.
-    if ((rip as i64) << 16 >> 16) as u64 == rip {
-        rip
-    } else {
-        0
-    }
+const fn is_canonical(rip: u64) -> bool {
+    ((rip as i64) << 16 >> 16) as u64 == rip
 }
 
 /// Program the SYSCALL MSRs and enable EFER.SCE. After this
@@ -668,64 +673,52 @@ pub unsafe fn enable() {
     }
 }
 
-// ── SYSRET-canonical guard tests ───────────────────────────────────
-//
-// `sysret_safe_rip` is the guard that prevents a non-canonical return
-// RIP from reaching `sysretq` (which would #GP at CPL=0 on the user
-// stack — the rip=0x3 wild-jump class). Canonical RIPs pass through
-// unchanged; non-canonical ones are rewritten to 0 (canonical +
-// unmapped → a clean user-mode #PF → SIGSEGV).
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-fn smoke_x86_64_sysret_canonical_rips_pass_through() -> TestResult {
-    // Canonical low (user) addresses, including the boundary 2^47-1.
-    for &rip in &[
-        0x0u64,
-        0x1000,
+/// The RIPs `sysretq` can return to, up to the edges of both halves, and
+/// those that need the `iretq` exit.
+fn smoke_x86_64_sysret_takes_only_canonical_rips() -> TestResult {
+    for rip in [
+        0u64,
         0x4000_0000,
-        0x0000_7fff_ffff_ffff, // max canonical low half
-    ] {
-        if sysret_safe_rip(rip) != rip {
-            return TestResult::Fail("canonical low RIP was altered");
-        }
-    }
-    // Canonical high (kernel) addresses, including the boundary.
-    for &rip in &[
-        0xffff_8000_0000_0000, // min canonical high half
-        0xffff_ffff_8000_0000, // kernel text
+        0x0000_7fff_ffff_ffff,
+        0xffff_8000_0000_0000,
         0xffff_ffff_ffff_ffff,
     ] {
-        if sysret_safe_rip(rip) != rip {
-            return TestResult::Fail("canonical high RIP was altered");
+        if !is_canonical(rip) {
+            return TestResult::Fail("a canonical RIP was kept off the SYSRET exit");
+        }
+    }
+    for rip in [
+        0x0000_8000_0000_0000u64,
+        0x1234_5678_9abc_def0,
+        0x7fff_ffff_ffff_ffff,
+        0xffff_7fff_ffff_ffff,
+    ] {
+        if is_canonical(rip) {
+            return TestResult::Fail("a non-canonical RIP was left to SYSRET");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "frame/x86_64",
-    smoke_x86_64_sysret_canonical_rips_pass_through
+    smoke_x86_64_sysret_takes_only_canonical_rips
 );
 
-fn smoke_x86_64_sysret_noncanonical_rips_rewritten_to_zero() -> TestResult {
-    // Non-canonical RIPs (bits [63:47] not a sign-extension of bit 47) —
-    // exactly the values that make `sysretq` #GP at CPL=0 on the user
-    // stack — must be neutralised to 0.
-    for &rip in &[
-        0x0000_8000_0000_0000, // first non-canonical above the low half
-        0x1234_5678_9abc_def0,
-        0xdead_beef_dead_beef,
-        0x7fff_ffff_ffff_ffff, // bit 47 clear but high bits set
-        0xffff_7fff_ffff_ffff, // just below the canonical high half
-    ] {
-        if sysret_safe_rip(rip) != 0 {
-            return TestResult::Fail("non-canonical RIP was not rewritten to 0");
-        }
+/// No flag user mode can set survives into a system call: `IA32_FMASK` is
+/// Linux's MSR_SYSCALL_MASK.
+fn smoke_x86_64_syscall_entry_masks_every_user_flag() -> TestResult {
+    // SAFETY: RDMSR of an architectural MSR at CPL0.
+    let mask = unsafe { msr::rdmsr(IA32_FMASK) };
+    if mask != 0x0025_7FD5 {
+        return TestResult::Fail("IA32_FMASK is not Linux's MSR_SYSCALL_MASK");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "frame/x86_64",
-    smoke_x86_64_sysret_noncanonical_rips_rewritten_to_zero
+    smoke_x86_64_syscall_entry_masks_every_user_flag
 );
 
 /// `IA32_CSTAR` is where an AMD CPU sends `syscall` executed in
