@@ -90,21 +90,16 @@ fn down(cpu: usize, unplug: bool) {
 /// is folded and given back.
 fn leave_counters(_: u64) -> u64 {
     let cpu = narf_lib::percpu::current_cpu();
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+    let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
+    let Some(contexts) = context::try_lock(cpu, task) else {
         return cross_cpu::AGAIN;
     };
-    let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
-    for weak in registry.visible_to(task, cpu) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        let out = cross_cpu::in_interrupt(|| event.try_group_sched_out(cpu));
-        irq_put(cpu, event);
-        if !out {
-            return cross_cpu::AGAIN;
-        }
+    let out =
+        cross_cpu::in_interrupt(|| contexts.all().all(|event| event.try_group_sched_out(cpu)));
+    if !out {
+        return cross_cpu::AGAIN;
     }
-    drop(registry);
+    drop(contexts);
     let orphans = core::mem::replace(&mut *ORPHANED_COUNTERS[cpu].lock(), [None; ORPHAN_SLOTS]);
     cross_cpu::in_interrupt(|| {
         for counter in orphans.into_iter().flatten() {

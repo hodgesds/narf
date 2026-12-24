@@ -3699,21 +3699,30 @@ one of its tasks, and waits up to a millisecond until the pass is over
 (`perf_install_in_context`, `perf_event_enable`). A task that runs gets an event
 opened on it there and then (`perf_task_install`): the open makes every CPU pass
 a barrier and then looks at what each runs, so a task that is not found running
-sees the event at its next switch in. The callback takes the registry only with
-`try_lock` and retries, because a peer holding it may be waiting on this CPU.
-Published events are listed by context (`EventRegistry`): by CPU for the events
-of a CPU and those of its cgroups, and by task for the events opened on a task
-or inherited by it, as Linux reaches them from the CPU's `cpuctx` and
-`task->perf_event_ctxp`. The hooks of a context switch, a page fault, an
-`mmap`, a fork, an exec and an exit walk the events of the task that made them
-and those of its CPU. How many a hook walks is bounded by the events on the
-task, each of which holds a descriptor and charged memory, and by the CPU and
-cgroup events of its CPU, which need `CAP_PERFMON` while
-`kernel.perf_event_paranoid > 0`. All lists share one lock, where Linux has one
-for each context, so a hook can wait for one about another task. A task that no
-event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
-CPU or a cgroup) does not take the lock, except when its process exits while a
-task event exists and when a thread that is not the main one execs.
+sees the event at its next switch in.
+The scheduler's hooks, the software events and the timer find events by context
+(`perf_context.rs`), as Linux does in the CPU's `cpuctx` and in
+`task->perf_event_ctxp`. Each CPU has a list of its own events and those of its
+cgroups, under its own lock. The events that track a task, opened on it or
+inherited by it, are in one of 256 lists, by a hash of the task's id, each with
+its own lock. A context switch takes the lock of its CPU and of its task, and so
+waits only for a CPU that changes or walks the same two; it walks the events of
+that task and the cgroup events of that CPU. No occurrence of a software event
+is passed over because a lock is taken. An entry holds no reference: an event
+leaves the lists, waiting for their locks, before any of it goes, so a hook or
+an interrupt never has the last reference to an event and never runs its
+destructor. The locks go in the order registry, CPU, task, event; none is taken
+in an NMI, and none is held while memory is allocated.
+What an open, a close, an `mmap`, a fork, an exec, an exit or the sample drain
+does goes by the registry of all events (`EventRegistry`), which lists them by
+the same contexts under one lock of its own. They walk the events of the task
+that made them and those of its CPU. How many a hook walks is bounded by the
+events on the task, each of which holds a descriptor and charged memory, and by
+the CPU and cgroup events of its CPU, which need `CAP_PERFMON` while
+`kernel.perf_event_paranoid > 0`. A task that no event can concern (none tracks
+it, by `PERF_TASK_FILTER`, and there is none of a CPU or a cgroup) takes no lock
+at all, except when its process exits while a task event exists and when a
+thread that is not the main one execs.
 A CPU that stops folds and gives back every counter first and gets none until it
 runs again (`perf_hotplug.rs`, which the kernel calls through
 `narf_lib::perf::cpu_down` and `cpu_up`). A CPU that is unplugged, as each
@@ -3851,7 +3860,10 @@ CPU-wide events, direct attribution to task-bound events through the
 for minor/major, the switch hook for context switches, migrations and cgroup
 switches). A cgroup switch is a context switch between tasks of different
 cgroups, counted for the outgoing one; the idle task is in the root, and moving
-a task counts nothing (`perf_event_task_sched_out`). All seven are counting-only:
+a task counts nothing (`perf_event_task_sched_out`). A migration is the
+scheduler's own: the first switch-in after the task's slice began on another CPU
+than the last one counts it, on the new CPU (`perf_event_task_migrate`). All
+seven are counting-only:
 sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY

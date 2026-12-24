@@ -538,7 +538,10 @@ borrowed. Thus both hardware-root transitions retain the outgoing page tables
 without extra Arc clones, nested IRQ-lock operations, or an observable
 ownerless interval. When the global perf gate is off, switch
 attribution stops before the cross-crate callback; an enabled gate still
-reaches the perf registry's authoritative live-event check.
+reaches the perf registry's authoritative live-event check. While the gate is
+on, each slice start says whether its task last ran on another CPU
+(`narf_lib::perf::slice_starts`), which the switch hook that follows counts as
+the task's migration.
 Syscall-frequency per-CPU wake, urgent-handoff, and runnable-peer cells occupy
 separate cache lines; independent CPUs never serialize their local scheduling
 hints through false sharing. This is a representation rule only: the same

@@ -26,6 +26,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::KernelCharge;
 #[path = "perf_callchain.rs"]
 mod callchain;
+#[path = "perf_context.rs"]
+mod context;
 #[path = "perf_cross_cpu.rs"]
 mod cross_cpu;
 #[path = "perf_hotplug.rs"]
@@ -178,12 +180,14 @@ enum EventList {
     Task(u64),
 }
 
-/// The published events, by context. A hook about a task and a CPU reaches the
+/// The published events, by context. What an open, a close, a fork, an exec, an
+/// exit, a record or the sample drain does about a task and a CPU reaches the
 /// events of that task and of that CPU and no others, as Linux does from
-/// `task->perf_event_ctxp` and the CPU's `cpuctx`. A hook walks no event of
-/// another task; it can still wait for the lock of the lists, which it does not
-/// take when no event can concern its task ([`perf_hook_idle`]). Walks allocate
-/// nothing and follow creation order.
+/// `task->perf_event_ctxp` and the CPU's `cpuctx`. None of them takes the lock
+/// when no event can concern its task ([`perf_hook_idle`]). A context switch, a
+/// software event and the multiplexing timer never take it: they walk the lists
+/// of [`context`], which this one keeps the same. Walks allocate nothing and
+/// follow creation order.
 struct EventRegistry {
     lists: BTreeMap<(EventList, u64), Weak<PerfEventFile>>,
 }
@@ -193,10 +197,6 @@ impl EventRegistry {
         Self {
             lists: BTreeMap::new(),
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.lists.is_empty()
     }
 
     fn list(&self, list: EventList) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
@@ -250,10 +250,13 @@ impl EventRegistry {
     fn insert(&mut self, file: &Arc<PerfEventFile>) {
         let event = Arc::downgrade(file);
         let context = if file.is_cgroup_event() {
+            context::add_to_cgroups(file.target_cpu as usize, file);
             EventList::Cgroup(file.target_cpu as usize)
         } else if file.target_task() == u64::MAX {
+            context::add_to_cpu(file.target_cpu as usize, file);
             EventList::Cpu(file.target_cpu as usize)
         } else {
+            context::add_to_task(file.target_task(), file);
             self.lists.insert(
                 (EventList::Process(file.target_pid), file.id),
                 event.clone(),
@@ -267,15 +270,18 @@ impl EventRegistry {
     fn track(&mut self, task: u64, file: &Arc<PerfEventFile>) {
         self.lists
             .insert((EventList::Task(task), file.id), Arc::downgrade(file));
+        context::add_to_task(task, file);
     }
 
     /// `task` does not track the event `id` any more.
     fn untrack(&mut self, task: u64, id: u64) {
         self.lists.remove(&(EventList::Task(task), id));
+        context::take_from_task(task, id);
     }
 
     /// Take `file` out of every list.
     fn remove(&mut self, file: &PerfEventFile) {
+        context::forget(file);
         if file.is_cgroup_event() || file.target_task() == u64::MAX {
             let cpu = file.target_cpu as usize;
             self.lists.remove(&(EventList::Cgroup(cpu), file.id));
@@ -284,15 +290,17 @@ impl EventRegistry {
         }
         self.lists
             .remove(&(EventList::Process(file.target_pid), file.id));
-        self.untrack(file.target_task(), file.id);
+        self.lists
+            .remove(&(EventList::Task(file.target_task()), file.id));
         for &task in &file.inherited_tasks.lock().live {
-            self.untrack(task, file.id);
+            self.lists.remove(&(EventList::Task(task), file.id));
         }
     }
 }
 
-/// Take an event that is going away out of the registry. It may go while this
-/// CPU walks the registry, so it does not wait for the lock.
+/// Take an event that is going away, and that is in no list of [`context`] any
+/// more, out of the registry. It may go while this CPU walks the registry, so it
+/// does not wait for the lock.
 fn forget_perf_event(file: &PerfEventFile) {
     match PERF_EVENT_REGISTRY.try_lock() {
         Some(mut registry) => registry.remove(file),
@@ -300,9 +308,10 @@ fn forget_perf_event(file: &PerfEventFile) {
     }
 }
 /// Serializes the ACTIVE_PERF_EVENTS 0↔1 transition with the low-level fast
-/// gate. Registry users take the registry lock first; Drop takes only this
-/// lock and never waits for the registry's ([`forget_perf_event`]), because a
-/// temporary Arc of a registry walk may be the last.
+/// gate. Registry users take the registry lock first; Drop takes this lock and
+/// those of [`context`] and never waits for the registry's
+/// ([`forget_perf_event`]), because a temporary Arc of a registry walk may be the
+/// last.
 static PERF_EVENT_GATE_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 static PERF_LAST_SELECTED_TASK: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; narf_lib::percpu::MAX_CPUS];
@@ -314,8 +323,6 @@ const PERF_MULTIPLEX_QUANTUM_NS: u64 = {
     let ms = 1_000 / narf_time::timer::HZ;
     (if ms < 1 { 1 } else { ms }) * 1_000_000
 };
-/// Retry delay of a mux timer expiry that found the registry contended.
-const PERF_MUX_RETRY_NS: u64 = 50_000;
 
 /// The architecture's counter handle as the scheduling state stores it.
 #[cfg(target_arch = "x86_64")]
@@ -378,13 +385,6 @@ const ORPHAN_SLOTS: usize = 16;
 static ORPHANED_COUNTERS: [IrqSafeSpinLock<[Option<ArchCounter>; ORPHAN_SLOTS]>;
     narf_lib::percpu::MAX_CPUS] =
     [const { IrqSafeSpinLock::new([None; ORPHAN_SLOTS]) }; narf_lib::percpu::MAX_CPUS];
-/// Events whose last reference the mux timer would otherwise drop in hard
-/// IRQ context; dropped from the next context switch on that CPU instead.
-const DEFERRED_DROP_SLOTS: usize = 8;
-type DeferredDrops = [Option<Arc<dyn FileOps>>; DEFERRED_DROP_SLOTS];
-static DEFERRED_EVENT_DROPS: [IrqSafeSpinLock<DeferredDrops>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new([const { None }; DEFERRED_DROP_SLOTS]) };
-        narf_lib::percpu::MAX_CPUS];
 
 /// Prepare every possible CPU's hrtimer base for the mux timers. Runs at
 /// open, where allocation is permitted.
@@ -493,24 +493,20 @@ fn perf_cgroup_kick(cpu: usize) {
 /// `perf_cgroup_switch` for the task that runs on this CPU, `cpu`: the cgroup
 /// events that task's context holds but that are not of its cgroup any more go
 /// out, and those of its cgroup come in. The scheduling pass that follows gives
-/// them their counters. Runs in the mux timer's interrupt with the registry
-/// locked, which keeps the task-switch hook out.
+/// them their counters. Runs in the mux timer's interrupt with the contexts of
+/// `cpu` and of `task`, its current task, locked.
 ///
 /// Between two tasks it does nothing: the switch hook has taken the events out,
 /// or is going to look at them. The switch in is over, and `CPU_CTX_TASK` names
 /// the task, shortly before the CPU executes it.
 #[cfg(feature = "cgroup")]
-fn perf_cgroup_switch(cpu: usize, registry: &EventRegistry, now: u64) {
-    let task = current_task_id();
+fn perf_cgroup_switch(cpu: usize, task: u64, contexts: &context::Contexts, now: u64) {
     if CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
         && crate::task::running_cgroup_id(task).is_none()
     {
         return;
     }
-    for weak in registry.list(EventList::Cgroup(cpu)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    for event in contexts.of_cgroups() {
         let held_by = event.sched.lock().ctx_task[cpu];
         let member = event.tracks_task(task);
         if held_by != NO_TASK && !(member && held_by == task) {
@@ -533,32 +529,27 @@ fn perf_cgroup_switch(cpu: usize, registry: &EventRegistry, now: u64) {
                 event.task_ctx_in(cpu, task, now);
             }
         }
-        irq_put(cpu, event);
     }
 }
 
 /// No cgroup event can be opened without cgroups.
 #[cfg(not(feature = "cgroup"))]
-fn perf_cgroup_switch(_cpu: usize, _registry: &EventRegistry, _now: u64) {}
+fn perf_cgroup_switch(_cpu: usize, _task: u64, _contexts: &context::Contexts, _now: u64) {}
 
 /// `__perf_install_in_context` for the task that runs on this CPU, `cpu`: what
 /// its context got while it ran is switched in, and the scheduling pass that
 /// follows gives it counters. Runs in the mux timer's interrupt with the
-/// registry locked, which keeps the task-switch hook out.
+/// contexts of `cpu` and of `task`, its current task, locked.
 ///
 /// Between two tasks it does nothing, as [`perf_cgroup_switch`].
-fn perf_task_install(cpu: usize, registry: &EventRegistry, now: u64) {
-    let task = current_task_id();
+fn perf_task_install(cpu: usize, task: u64, contexts: &context::Contexts, now: u64) {
     if task == 0
         || (CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
             && crate::task::current_cached_identity(task).is_none())
     {
         return;
     }
-    for weak in registry.list(EventList::Task(task)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    for event in contexts.of_task() {
         if event.in_task_ctx(task, cpu, true) {
             if event.enabled.load(Ordering::Acquire)
                 && (event.target_cpu < 0 || event.target_cpu as usize == cpu)
@@ -573,37 +564,7 @@ fn perf_task_install(cpu: usize, registry: &EventRegistry, now: u64) {
                 event.task_ctx_in(cpu, task, now);
             }
         }
-        irq_put(cpu, event);
     }
-}
-
-/// Drop an event reference taken in hard IRQ context. The last reference is
-/// parked for the next context switch on this CPU instead of running the
-/// event's destructor (which frees memory and cancels timers) in the IRQ.
-fn irq_put(cpu: usize, event: Arc<dyn FileOps>) {
-    if Arc::strong_count(&event) > 1 {
-        drop(event);
-        return;
-    }
-    let mut parked = DEFERRED_EVENT_DROPS[cpu].lock();
-    if let Some(slot) = parked.iter_mut().find(|slot| slot.is_none()) {
-        *slot = Some(event);
-        return;
-    }
-    drop(parked);
-    drop(event);
-}
-
-/// Drop the references [`irq_put`] parked on `cpu`. Executor context.
-fn drain_deferred_drops(cpu: usize) {
-    let parked: DeferredDrops = {
-        let mut parked = DEFERRED_EVENT_DROPS[cpu].lock();
-        if parked.iter().all(Option::is_none) {
-            return;
-        }
-        core::mem::replace(&mut *parked, [const { None }; DEFERRED_DROP_SLOTS])
-    };
-    drop(parked);
 }
 
 /// Leave a counter that `cpu` could not be made to give back to that CPU's mux
@@ -656,21 +617,15 @@ fn perf_mux_hrtimer_handler(
         PERF_MUX_SERVED[cpu].store(asked, Ordering::Release);
         return HrtimerRestart::NoRestart;
     }
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+    if cgroup_resched || install {
+        let task = current_task_id();
+        let contexts = context::lock(cpu, task);
         if cgroup_resched {
-            PERF_CGROUP_RESCHED[cpu].store(true, Ordering::Release);
+            perf_cgroup_switch(cpu, task, &contexts, now);
         }
         if install {
-            PERF_TASK_INSTALL[cpu].store(true, Ordering::Release);
+            perf_task_install(cpu, task, &contexts, now);
         }
-        perf_mux_forward(timer, cpu, PERF_MUX_RETRY_NS);
-        return HrtimerRestart::Restart;
-    };
-    if cgroup_resched {
-        perf_cgroup_switch(cpu, &registry, now);
-    }
-    if install {
-        perf_task_install(cpu, &registry, now);
     }
     // perf_rotate_context rotates only a context marked rotate_necessary, at
     // most once per interval (an early kick schedules but does not rotate).
@@ -680,8 +635,7 @@ fn perf_mux_hrtimer_handler(
     if rotate {
         PERF_LAST_MULTIPLEX_NS[cpu].store(now, Ordering::Relaxed);
     }
-    let rotations = perf_mux_pass(cpu, &registry, rotate, true);
-    drop(registry);
+    let rotations = perf_mux_pass(cpu, rotate);
     PERF_MUX_SERVED[cpu].store(asked, Ordering::Release);
     // Clear ACTIVE before re-checking ROTATE: a restart that landed
     // during the pass set ROTATE and, seeing ACTIVE still true, did not
@@ -703,28 +657,21 @@ fn perf_mux_hrtimer_handler(
 /// disabled from another CPU, then the CPU context (Linux schedules it
 /// first: cpu pinned, cpu flexible), then the task context switched in here.
 /// Returns whether a context still has a waiting flexible group.
-fn perf_mux_pass(cpu: usize, registry: &EventRegistry, rotate: bool, in_irq: bool) -> bool {
-    let put = |event: Arc<PerfEventFile>| {
-        if in_irq {
-            irq_put(cpu, event);
-        }
-    };
+fn perf_mux_pass(cpu: usize, rotate: bool) -> bool {
     let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
-    for weak in registry.visible_to(task, cpu) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    let contexts = context::lock(cpu, task);
+    for event in contexts.all() {
         if event.is_slot_event() && !event.enabled.load(Ordering::Acquire) {
             cross_cpu::until(|| event.try_group_sched_out(cpu));
         }
-        put(event);
     }
-    let mut rotations = ctx_sched_pass(cpu, None, registry, rotate, in_irq);
+    let mut rotations = ctx_sched_pass(cpu, PassCtx::Cpu, &contexts, rotate);
     if task != NO_TASK {
-        rotations |= ctx_sched_pass(cpu, Some(task), registry, rotate, in_irq);
+        rotations |= ctx_sched_pass(cpu, PassCtx::Task(task), &contexts, rotate);
     }
     rotations
 }
+
 #[cfg(target_arch = "x86_64")]
 static PMI_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
 /// [`PMI_VECTOR`] for NMI context, which cannot take its lock; 0 until set.
@@ -802,10 +749,6 @@ fn publish_perf_event(registry: &mut EventRegistry, file: &Arc<PerfEventFile>) {
         }
     } else {
         CPU_CTX_EVENTS.fetch_add(1, Ordering::Release);
-        if file.attr.type_ == PERF_TYPE_SOFTWARE && file.attr.config == PERF_COUNT_SW_CPU_MIGRATIONS
-        {
-            CPU_MIGRATION_EVENTS.fetch_add(1, Ordering::Release);
-        }
         if file.attr.type_ == PERF_TYPE_SOFTWARE
             && file.attr.config == PERF_COUNT_SW_CGROUP_SWITCHES
         {
@@ -876,10 +819,6 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
         }
     } else {
         CPU_CTX_EVENTS.fetch_sub(1, Ordering::AcqRel);
-        if file.attr.type_ == PERF_TYPE_SOFTWARE && file.attr.config == PERF_COUNT_SW_CPU_MIGRATIONS
-        {
-            CPU_MIGRATION_EVENTS.fetch_sub(1, Ordering::AcqRel);
-        }
         if file.attr.type_ == PERF_TYPE_SOFTWARE
             && file.attr.config == PERF_COUNT_SW_CGROUP_SWITCHES
         {
@@ -898,9 +837,10 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
     true
 }
 
-/// Published group leaders that requested exclusive use of the PMU. The
-/// registry lock serializes publication with placement. An event that is
-/// closing can keep the count positive until Drop, which only costs a scan.
+/// Published group leaders that requested exclusive use of the PMU. One is
+/// counted before it is enabled, and so before it can be on a counter. An event
+/// that is closing can keep the count positive until Drop, which only costs a
+/// scan.
 static EXCLUSIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Registered `PERF_FLAG_PID_CGROUP` events.
@@ -930,7 +870,7 @@ static TASK_BOUND_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 const CGROUP_TARGET: u64 = u64::MAX - 1;
 /// Registered `PERF_FLAG_PID_CGROUP` events (Linux `perf_cgroup_events`).
 /// While any exists, a context switch of a task no task event tracks still
-/// does the exact registry walk, because the task may be in a counted cgroup.
+/// does the exact walk, because the task may be in a counted cgroup.
 static CGROUP_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 /// Registered events of a CPU (`pid == -1`, `target_task` `u64::MAX`). While
 /// any exists, what any task does may be for its records.
@@ -998,7 +938,7 @@ fn perf_hook_idle(task: u64) -> bool {
 
 /// Live task-bound events per software-counter config (indexed by the
 /// `PERF_COUNT_SW_*` config value; only the seven real counters use slots).
-/// Lets a phenomenon's hook skip the registry walk entirely when no
+/// Lets a phenomenon's hook skip the walk entirely when no
 /// task-bound event of its config exists — the same fast-gate shape as
 /// `TASK_BOUND_PERF_EVENTS` / `CPU_USER_CLOCK_EVENTS`.
 static TASK_SW_EVENT_LIVE: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
@@ -1026,13 +966,11 @@ fn sw_event_live_slot(config: u64) -> Option<&'static AtomicUsize> {
 /// this is the task-bound half. A CPU-pinned task event counts only
 /// occurrences on its CPU; a CPU-wide event never reaches this walk.
 ///
-/// Runs at the phenomenon's site (trap handler, switch hook, cgroup move),
-/// so it must stay cheap when nothing is listening: the per-config live
-/// count gates the registry lock. The walk itself is best-effort
-/// (`try_lock`): a trap firing while the registry lock is held on this CPU
-/// (an `open`/`close` in progress) skips the attribution rather than
-/// spinning on a lock its own CPU holds — the per-CPU total already moved,
-/// so only a task-bound attribution can be dropped, never the count.
+/// Runs at the phenomenon's site (trap handler, switch hook), so it must stay
+/// cheap when nothing is listening: the per-config live count and the filter of
+/// the tasks come before any lock. The walk waits for no lock but that of the
+/// task's and the CPU's own context, and loses no occurrence
+/// (`___perf_sw_event`: the task's context and the CPU's hash are always there).
 pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
     let Some(slot) = sw_event_live_slot(config) else {
         return;
@@ -1040,13 +978,16 @@ pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
     if slot.load(Ordering::Acquire) == 0 {
         return;
     }
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+    if !perf_task_maybe_tracked(task) && CGROUP_PERF_EVENTS.load(Ordering::Acquire) == 0 {
         return;
-    };
-    for weak in registry.context(cpu, Some(task)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    }
+    // Nothing an NMI does is one of these events, and it may have interrupted a
+    // walk of the lists.
+    if narf_interrupts::in_nmi() {
+        return;
+    }
+    let contexts = context::lock(cpu, task);
+    for event in contexts.events(PassCtx::Task(task)) {
         if event.attr.type_ != PERF_TYPE_SOFTWARE || event.attr.config != config {
             continue;
         }
@@ -1057,64 +998,15 @@ pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
             continue;
         }
         // "if (event->hw.state & PERF_HES_STOPPED) return 1;"
-        if rate::group_throttled(cpu, event_group_id(&event)) {
+        if rate::group_throttled(cpu, event_group_id(event)) {
             continue;
         }
         event.count_accumulated.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-/// Last CPU each task switched out on, for `PERF_COUNT_SW_CPU_MIGRATIONS`:
-/// a switch-in on a different CPU than the recorded switch-out is one
-/// migration. Exact-match slots (`task` stored beside `cpu`): a hash
-/// collision loses a migration (the displaced task finds no slot for
-/// itself), it never invents one. Slots are cleared on thread exit, so a
-/// recycled task id cannot inherit a stale CPU.
-const MIGRATION_SLOTS: usize = 256;
-static MIGRATION_LAST_CPU: [(AtomicU64, AtomicU32); MIGRATION_SLOTS] =
-    [const { (AtomicU64::new(u64::MAX), AtomicU32::new(0)) }; MIGRATION_SLOTS];
-
-fn migration_slot(task: u64) -> usize {
-    (task.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - MIGRATION_SLOTS.trailing_zeros())) as usize
-}
-
-/// Live CPU-wide `PERF_COUNT_SW_CPU_MIGRATIONS` events. The switch-out
-/// recording must run for CPU-wide events too (their reads come from the
-/// per-CPU counter alone), so the migration gate is the OR of this and the
-/// task-bound live count — never a registry scan per switch.
-static CPU_MIGRATION_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-fn migration_event_live() -> bool {
-    TASK_SW_EVENT_LIVE[PERF_COUNT_SW_CPU_MIGRATIONS as usize].load(Ordering::Acquire) != 0
-        || CPU_MIGRATION_EVENTS.load(Ordering::Acquire) != 0
-}
-
-/// Record a switch-out for migration detection. No-op unless a migration
-/// event is live.
-pub(crate) fn note_migration_switch_out(task: u64, cpu: usize) {
-    if !migration_event_live() {
-        return;
-    }
-    let (slot_task, slot_cpu) = &MIGRATION_LAST_CPU[migration_slot(task)];
-    slot_cpu.store(cpu as u32, Ordering::Relaxed);
-    slot_task.store(task, Ordering::Release);
-}
-
-/// Check a switch-in for a migration: the task's last switch-out was on a
-/// different CPU. No-op unless a migration event is live.
-pub(crate) fn note_migration_switch_in(task: u64, cpu: usize) {
-    if !migration_event_live() {
-        return;
-    }
-    let (slot_task, slot_cpu) = &MIGRATION_LAST_CPU[migration_slot(task)];
-    if slot_task.load(Ordering::Acquire) == task && slot_cpu.load(Ordering::Acquire) as usize != cpu
-    {
-        narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CPU_MIGRATIONS);
-    }
-}
-
 /// Live CPU-wide `PERF_COUNT_SW_CGROUP_SWITCHES` events, which read the CPU's
-/// counter alone, as [`CPU_MIGRATION_EVENTS`].
+/// counter alone, unlike those of a task or a cgroup.
 static CPU_CGROUP_SWITCH_EVENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// The last task that left each CPU, for `PERF_COUNT_SW_CGROUP_SWITCHES`. Only
@@ -1179,15 +1071,6 @@ fn note_cgroup_switch(task: u64, running: bool, cpu: usize) {
     }
     if idle {
         narf_lib::perf::note_sw_event(0, PERF_COUNT_SW_CGROUP_SWITCHES);
-    }
-}
-
-/// Clear a dead task's migration slot so a recycled task id cannot inherit
-/// its CPU and count a spurious migration on its first switch-in.
-pub(crate) fn clear_migration_slot(task: u64) {
-    let (slot_task, _) = &MIGRATION_LAST_CPU[migration_slot(task)];
-    if slot_task.load(Ordering::Acquire) == task {
-        slot_task.store(u64::MAX, Ordering::Release);
     }
 }
 
@@ -1984,6 +1867,8 @@ struct PerfEventFile {
     sched: IrqSafeSpinLock<SchedState<ArchCounter>>,
     multiplex_cursor: AtomicUsize,
     registered: AtomicBool,
+    /// Its entries in the lists of [`context`].
+    entries: context::Entries,
     /// Linux `event->lost_samples`: every record this event could not put in
     /// its ring, for `PERF_FORMAT_LOST`. The ring's own count of those not yet
     /// reported by a `PERF_RECORD_LOST` is [`PerfRing::lost`].
@@ -3024,9 +2909,10 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
-        // With the lock, so that no call from the CPU that takes this one down
-        // comes between the look and the counter.
-        if hotplug::is_down(cpu) {
+        // With the lock, which a disable takes to find the counters after it has
+        // turned the event off, and which no call from the CPU that takes this
+        // one down comes between.
+        if !self.enabled.load(Ordering::Acquire) || hotplug::is_down(cpu) {
             return true;
         }
         if state.slots[cpu].is_some()
@@ -3305,9 +3191,10 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
-        // With the lock, so that no call from the CPU that takes this one down
-        // comes between the look and the counter.
-        if hotplug::is_down(cpu) {
+        // With the lock, which a disable takes to find the counters after it has
+        // turned the event off, and which no call from the CPU that takes this
+        // one down comes between.
+        if !self.enabled.load(Ordering::Acquire) || hotplug::is_down(cpu) {
             return true;
         }
         if state.slots[cpu].is_some()
@@ -4310,9 +4197,14 @@ impl PerfEventFile {
     /// with `wake`, wake its waiters whether or not that changed
     /// (`wake_up_all(&event->waitq)`).
     fn sync_poll(&self, wake: bool) {
+        self.publish_poll(self.poll_mask(), wake);
+    }
+
+    /// [`Self::sync_poll`] where `perf_poll` reports `level`. Looks at no other
+    /// event, so it may run in an interrupt and with the contexts locked.
+    fn publish_poll(&self, level: u32, wake: bool) {
         const MASK: u32 =
             narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR;
-        let level = self.poll_mask();
         self.readiness.set(level, MASK & !level);
         if wake {
             self.readiness.notify(MASK);
@@ -4758,7 +4650,7 @@ pub(crate) fn on_exec(
 fn end_task_ctx(registry: &mut EventRegistry, task: u64, parent_pid: u32) {
     let cpu = narf_lib::percpu::current_cpu();
     let (pid, tid) = perf_task_identity(task);
-    switch_task_events(registry, task, false, cpu);
+    on_task_switch_tracked(task, false, cpu);
     for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
         if event.takes_sideband(task, cpu) && event.takes_task_records() {
             let _ = event.task_record(PERF_RECORD_EXIT, pid, parent_pid, tid, parent_pid);
@@ -4810,7 +4702,7 @@ fn end_task_ctx(registry: &mut EventRegistry, task: u64, parent_pid: u32) {
     drop(own);
     // A cgroup event is not the task's and counts on.
     if CGROUP_PERF_EVENTS.load(Ordering::Acquire) != 0 {
-        switch_task_events(registry, task, true, cpu);
+        on_task_switch_tracked(task, true, cpu);
     }
 }
 
@@ -5149,7 +5041,7 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
     let mut registry = PERF_EVENT_REGISTRY.lock();
     // `task` runs here, and what is left of its run is not counted: the
     // counters are folded now, and start again when `leader` is switched in.
-    switch_task_events(&registry, task, false, narf_lib::percpu::current_cpu());
+    on_task_switch_tracked(task, false, narf_lib::percpu::current_cpu());
     // One that both threads track is here once.
     let tracked: BTreeMap<u64, Arc<PerfEventFile>> = [task, leader]
         .into_iter()
@@ -5218,10 +5110,6 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
 }
 
 pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
-    // A dead task's migration slot must not survive it: a recycled task id
-    // would otherwise inherit its CPU and count a spurious migration on its
-    // first switch-in. Cleared even with no live events, for the same reason.
-    clear_migration_slot(tid);
     if perf_hook_idle(tid) {
         return;
     }
@@ -5231,13 +5119,12 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
     // thread took come before that record, and before its events poll HUP.
     // "Report the task dead after unscheduling the events so that we won't get
     // any samples after PERF_RECORD_EXIT."
-    {
-        let registry = PERF_EVENT_REGISTRY.lock();
+    narf_lib::sync::without_interrupts(|| {
         let cpu = narf_lib::percpu::current_cpu();
         if CPU_CTX_TASK[cpu].load(Ordering::Acquire) == tid {
-            switch_task_events(&registry, tid, false, cpu);
+            on_task_switch_tracked(tid, false, cpu);
         }
-    }
+    });
     drain_irq_samples();
     let parent_pid = crate::handlers::parent_of_get(pid).unwrap_or(0);
     let exit_tid = perf_task_identity(tid).1;
@@ -5294,6 +5181,9 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
             drop(state);
             left = true;
         }
+        // Before the event forgets the task: no list of the task's names it from
+        // here on.
+        context::take_from_task(tid, event.id);
         // perf_event_exit_event: the event opened on this thread is in
         // PERF_EVENT_STATE_EXIT from now on.
         let mut exited = event.target_task() == tid;
@@ -6224,17 +6114,20 @@ pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
 }
 
 /// How many events a hook about `task` on `cpu` looks at: those of the task's
-/// own context, and with them those of the CPU's contexts. An entry whose event
-/// went while the registry was locked names none and is not counted
-/// ([`PERF_REGISTRY_STALE`]).
+/// own context, and with them those of the CPU's contexts.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn events_walked_for_test(task: u64, cpu: usize) -> (usize, usize) {
+    let contexts = context::lock(cpu, task);
+    (contexts.of_task().count(), contexts.all().count())
+}
+
+/// Run `f` while no one can have the registry of all events, with interrupts
+/// masked: what a hook does meanwhile, it does without.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn with_registry_locked_for_test(f: impl FnOnce()) {
     let registry = PERF_EVENT_REGISTRY.lock();
-    let live = |event: &&Weak<PerfEventFile>| event.strong_count() != 0;
-    (
-        registry.list(EventList::Task(task)).filter(live).count(),
-        registry.visible_to(task, cpu).filter(live).count(),
-    )
+    f();
+    drop(registry);
 }
 
 /// How many siblings the group leader `fd_num` keeps an entry for.
@@ -6447,31 +6340,19 @@ fn group_needs_sched_in(leader: &PerfEventFile, cpu: usize) -> bool {
 /// Linux `group_sched_in`: the leader and its enabled siblings go on the PMU
 /// together or not at all (`group_error` schedules out what went on). An
 /// exclusive group needs a PMU no other group uses (`group_can_go_on`).
-fn group_sched_in(
-    leader: &PerfEventFile,
-    cpu: usize,
-    registry: &EventRegistry,
-    in_irq: bool,
-) -> bool {
+fn group_sched_in(leader: &PerfEventFile, cpu: usize, contexts: &context::Contexts) -> bool {
     debug_assert!(leader.is_group_leader());
     if EXCLUSIVE_PERF_EVENTS.load(Ordering::Acquire) != 0 {
         let exclusive = leader.is_exclusive();
         // The contexts switched in on `cpu` hold every event with a counter
         // there.
-        let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
-        for weak in registry.visible_to(task, cpu) {
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
-            let conflict = (exclusive || event.is_exclusive())
-                && event_group_id(&event) != leader.id
-                && event_active_on_cpu(&event, cpu);
-            if in_irq {
-                irq_put(cpu, event);
-            }
-            if conflict {
-                return false;
-            }
+        let conflict = contexts.all().any(|event| {
+            (exclusive || event.is_exclusive())
+                && event_group_id(event) != leader.id
+                && event_active_on_cpu(event, cpu)
+        });
+        if conflict {
+            return false;
         }
     }
 
@@ -6530,10 +6411,6 @@ enum PassCtx {
 }
 
 impl PassCtx {
-    fn of(task: Option<u64>) -> Self {
-        task.map_or(Self::Cpu, Self::Task)
-    }
-
     fn contains(self, event: &PerfEventFile, cpu: usize) -> bool {
         match self {
             Self::Cpu => {
@@ -6553,22 +6430,11 @@ impl PassCtx {
 /// groups out, move the first to the tail with `rotate_ctx`, schedule in
 /// again) for one context on the current CPU. Groups failing
 /// `event_filter_match` (another CPU, a hybrid PMU not covering this CPU)
-/// stay INACTIVE without blocking the rest. Allocation-free; IRQ-safe locks
-/// only. Returns `rotate_necessary`.
-fn ctx_sched_pass(
-    cpu: usize,
-    task: Option<u64>,
-    registry: &EventRegistry,
-    rotate: bool,
-    in_irq: bool,
-) -> bool {
-    let ctx = PassCtx::of(task);
+/// stay INACTIVE without blocking the rest. `contexts` are those switched in on
+/// `cpu`, locked. Allocation-free; IRQ-safe locks only. Returns
+/// `rotate_necessary`.
+fn ctx_sched_pass(cpu: usize, ctx: PassCtx, contexts: &context::Contexts, rotate: bool) -> bool {
     let now = narf_time::local_clock();
-    let put = |event: Arc<PerfEventFile>| {
-        if in_irq {
-            irq_put(cpu, event);
-        }
-    };
     let eligible = |event: &PerfEventFile| {
         event.enabled.load(Ordering::Acquire)
             && !event.is_detached()
@@ -6581,30 +6447,23 @@ fn ctx_sched_pass(
     // A CPU context is always switched in on its CPU: its enabled events are
     // INACTIVE (time_enabled advancing) whether or not they get a counter.
     if matches!(ctx, PassCtx::Cpu) {
-        for weak in registry.context(cpu, task) {
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
+        for event in contexts.of_cpu() {
             if event.enabled.load(Ordering::Acquire)
                 && event.is_slot_event()
-                && ctx.contains(&event, cpu)
+                && ctx.contains(event, cpu)
             {
                 event.sched.lock().times.start_enabled(cpu, now);
             }
-            put(event);
         }
     }
 
     // Pinned groups first; one that cannot go on is in ERROR, which read
     // reports as EOF (merge_sched_in -> PERF_EVENT_STATE_ERROR).
-    for weak in registry.context(cpu, task) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        if eligible(&event)
+    for event in contexts.events(ctx) {
+        if eligible(event)
             && event.is_pinned()
-            && group_needs_sched_in(&event, cpu)
-            && !group_sched_in(&event, cpu, registry, in_irq)
+            && group_needs_sched_in(event, cpu)
+            && !group_sched_in(event, cpu, contexts)
             && !event.scheduling_error.swap(true, Ordering::AcqRel)
         {
             // merge_sched_in: PERF_EVENT_STATE_ERROR, "if
@@ -6613,44 +6472,30 @@ fn ctx_sched_pass(
             if event.has_fasync() {
                 event.pending_kill.store(SIGIO_POLL_ERR, Ordering::Release);
             }
-            event.sync_poll(true);
+            event.publish_poll(narf_filesystem::POLL_ERR, true);
         }
-        put(event);
     }
 
     let mut flexible = 0usize;
     let mut waiting = false;
     let mut anchor = None;
-    for weak in registry.context(cpu, task) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
-        if eligible(&event) && !event.is_pinned() {
+    for event in contexts.events(ctx) {
+        if eligible(event) && !event.is_pinned() {
             flexible += 1;
-            waiting |= group_needs_sched_in(&event, cpu);
+            waiting |= group_needs_sched_in(event, cpu);
             if anchor.is_none() {
                 anchor = Some(event);
-                continue;
             }
         }
-        put(event);
     }
-    let Some(anchor) = anchor else {
+    let Some(anchor) = anchor.filter(|_| waiting) else {
         return false;
     };
-    if !waiting {
-        put(anchor);
-        return false;
-    }
     if rotate {
-        for weak in registry.context(cpu, task) {
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
-            if eligible(&event) && !event.is_pinned() && event_active_on_cpu(&event, cpu) {
-                group_sched_out(&event, cpu);
+        for event in contexts.events(ctx) {
+            if eligible(event) && !event.is_pinned() && event_active_on_cpu(event, cpu) {
+                group_sched_out(event, cpu);
             }
-            put(event);
         }
         let cursor = anchor.multiplex_cursor.load(Ordering::Relaxed);
         anchor
@@ -6661,33 +6506,28 @@ fn ctx_sched_pass(
     // progress follows a task across CPUs; every CPU sees the same anchor
     // because the context's list keeps creation order.
     let start = anchor.multiplex_cursor.load(Ordering::Relaxed) % flexible;
-    put(anchor);
 
     let mut merge = FlexibleSchedIn::new();
     for pass in 0..2 {
         let mut ordinal = 0;
-        for weak in registry.context(cpu, task) {
+        for event in contexts.events(ctx) {
             if pass == 1 && ordinal == start {
                 break;
             }
-            let Some(event) = weak.upgrade() else {
-                continue;
-            };
-            if eligible(&event) && !event.is_pinned() {
+            if eligible(event) && !event.is_pinned() {
                 let selected = sched::rotated_pass_selects(pass, ordinal, start);
                 ordinal += 1;
-                if selected && group_needs_sched_in(&event, cpu) {
+                if selected && group_needs_sched_in(event, cpu) {
                     // A waiting leader clears can_add_hw for later
                     // leaders, but a group whose leader is already
                     // ACTIVE still gets its member addition tried: the
                     // member needs one counter, not a rotation slot.
-                    let leader_active = event_active_on_cpu(&event, cpu);
+                    let leader_active = event_active_on_cpu(event, cpu);
                     merge.visit_member_addition(leader_active, || {
-                        group_sched_in(&event, cpu, registry, in_irq)
+                        group_sched_in(event, cpu, contexts)
                     });
                 }
             }
-            put(event);
         }
     }
     merge.rotate_necessary
@@ -6716,17 +6556,16 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
     }
     // Software counting events run before the task-bound early return:
     // CPU-wide events count untracked switches too. A switch-out is one
-    // context switch for the outgoing task / this CPU; a switch-in on a
-    // different CPU than the task's last switch-out is one migration.
+    // context switch for the outgoing task / this CPU; the first switch-in of
+    // a task that the scheduler has moved here is one migration, counted here
+    // (`task->sched_migrated` in `__perf_event_task_sched_in`).
     let cpu = narf_lib::percpu::current_cpu();
     if !running {
         narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CONTEXT_SWITCHES);
-        note_migration_switch_out(task, cpu);
-    } else {
-        note_migration_switch_in(task, cpu);
+    } else if narf_lib::perf::take_migration() {
+        narf_lib::perf::note_sw_event(task, PERF_COUNT_SW_CPU_MIGRATIONS);
     }
     note_cgroup_switch(task, running, cpu);
-    drain_deferred_drops(cpu);
     // `perf_sched_events`: per-CPU events (perf top / perf record -a) need no
     // context-switch work at all.
     if TASK_BOUND_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
@@ -6748,20 +6587,16 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
 /// few loads.
 #[inline(never)]
 fn on_task_switch_tracked(task: u64, running: bool, cpu: usize) {
-    let registry = PERF_EVENT_REGISTRY.lock();
-    if !registry.is_empty() {
-        switch_task_events(&registry, task, running, cpu);
-    }
+    switch_task_events(&context::lock(cpu, task), task, running, cpu);
 }
 
-/// Switch the context of `task` in or out on the current CPU `cpu`.
-fn switch_task_events(registry: &EventRegistry, task: u64, running: bool, cpu: usize) {
+/// Switch the context of `task` in or out on the current CPU `cpu`. `contexts`
+/// are theirs.
+fn switch_task_events(contexts: &context::Contexts, task: u64, running: bool, cpu: usize) {
     let now = narf_time::local_clock();
+    let ctx = PassCtx::Task(task);
 
-    for weak in registry.context(cpu, Some(task)) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    for event in contexts.events(ctx) {
         let Some(clock) = &event.software_clock else {
             continue;
         };
@@ -6788,18 +6623,14 @@ fn switch_task_events(registry: &EventRegistry, task: u64, running: bool, cpu: u
         // perf_event_context_sched_out: a topdown group folds PERF_METRICS
         // into its metric events while the slots counter is still live.
         #[cfg(target_arch = "x86_64")]
-        for weak in registry.context(cpu, Some(task)) {
-            if let Some(event) = weak.upgrade() {
-                if event.in_task_ctx(task, cpu, false) {
-                    event.topdown_fold(cpu, false);
-                }
+        for event in contexts.events(ctx) {
+            if event.in_task_ctx(task, cpu, false) {
+                event.topdown_fold(cpu, false);
             }
         }
-        for weak in registry.context(cpu, Some(task)) {
-            if let Some(event) = weak.upgrade() {
-                if event.in_task_ctx(task, cpu, false) {
-                    event.task_ctx_out(cpu, task, now);
-                }
+        for event in contexts.events(ctx) {
+            if event.in_task_ctx(task, cpu, false) {
+                event.task_ctx_out(cpu, task, now);
             }
         }
         let _ =
@@ -6809,17 +6640,15 @@ fn switch_task_events(registry: &EventRegistry, task: u64, running: bool, cpu: u
 
     PERF_LAST_SELECTED_TASK[cpu].store(task, Ordering::Relaxed);
     CPU_CTX_TASK[cpu].store(task, Ordering::Release);
-    for weak in registry.context(cpu, Some(task)) {
-        if let Some(event) = weak.upgrade() {
-            if event.in_task_ctx(task, cpu, true) {
-                event.task_ctx_in(cpu, task, now);
-            }
+    for event in contexts.events(ctx) {
+        if event.in_task_ctx(task, cpu, true) {
+            event.task_ctx_in(cpu, task, now);
         }
     }
     // perf_event_context_sched_in -> ctx_sched_in in the context's current
     // (rotated) order. Only the mux timer rotates (perf_rotate_context);
     // a context switch does not.
-    if ctx_sched_pass(cpu, Some(task), registry, false, false) {
+    if ctx_sched_pass(cpu, ctx, contexts, false) {
         perf_mux_hrtimer_restart(cpu);
     }
 }
@@ -6895,6 +6724,9 @@ impl Drop for PerfEventFile {
                 .lock()
                 .retain(|member| !core::ptr::eq(member.event.as_ptr(), this));
         }
+        // Then for the hooks and the timer. No CPU gives the event a counter or
+        // starts its clock after this.
+        context::forget(self);
         if self.attr.type_ == PERF_TYPE_BREAKPOINT {
             breakpoint_slot_release(self.target_task.load(Ordering::Acquire));
         }
@@ -8232,6 +8064,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         sched: IrqSafeSpinLock::new(sched_state),
         multiplex_cursor: AtomicUsize::new(0),
         registered: AtomicBool::new(false),
+        entries: context::Entries::new(),
         lost_samples: AtomicU64::new(0),
         clock,
         pending_kill: AtomicU8::new(0),

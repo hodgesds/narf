@@ -1781,10 +1781,8 @@ fn smoke_perf_software_counting_events() -> TestResult {
 kernel_test_in!("syscall_abi/perf", smoke_perf_software_counting_events);
 
 /// The switch hook itself counts context switches and detects migrations:
-/// a switch-out/in pair on one CPU is one context switch and no migration;
-/// the migration table counts a switch-in on a different CPU than the
-/// recorded switch-out, counts nothing for a same-CPU pair, and counts
-/// nothing once the slot is cleared on thread exit.
+/// a switch-out/in pair on one CPU is one context switch and no migration, and
+/// the first switch-in of a task that the scheduler moved to this CPU is one.
 fn smoke_perf_software_switch_migration() -> TestResult {
     with_setup(|| {
         narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
@@ -1852,24 +1850,30 @@ fn smoke_perf_software_switch_migration() -> TestResult {
         if read_count(mig_task)? != base_mig_task || read_count(mig_cpu)? != base_mig_cpu {
             return Err("same-CPU switch pair counted a migration");
         }
-        // The table itself: out on CPU 0, in on CPU 1 is one migration.
-        crate::perf_event::note_migration_switch_out(FAKE_TASK, 0);
-        crate::perf_event::note_migration_switch_in(FAKE_TASK, 1);
-        if read_count(mig_task)? != base_mig_task + 1 || read_count(mig_cpu)? != base_mig_cpu + 1 {
-            return Err("cross-CPU switch-in did not count exactly one migration");
+        // A task whose slice starts here after it ran on another CPU counts one
+        // migration, at its first switch-in. Without interrupts no switch of
+        // another task comes in between.
+        let migrate = |migrated: bool| {
+            narf_lib::sync::without_interrupts(|| {
+                narf_lib::perf::slice_starts(migrated);
+                crate::perf_event::on_task_switch(FAKE_TASK, true);
+                crate::perf_event::on_task_switch(FAKE_TASK, true);
+            });
+        };
+        let base_mig_cpu = read_count(mig_cpu)?;
+        migrate(true);
+        if read_count(mig_task)? != base_mig_task + 1 {
+            return Err("a task that came from another CPU did not count exactly one migration");
         }
-        // Same CPU out/in: no migration.
-        crate::perf_event::note_migration_switch_out(FAKE_TASK, 2);
-        crate::perf_event::note_migration_switch_in(FAKE_TASK, 2);
-        if read_count(mig_task)? != base_mig_task + 1 || read_count(mig_cpu)? != base_mig_cpu + 1 {
-            return Err("same-CPU switch-in counted a migration");
+        if narf_lib::percpu::current_cpu() == cpu && read_count(mig_cpu)? <= base_mig_cpu {
+            return Err("a migration to a CPU did not count there");
         }
-        // A cleared slot (thread exit) cannot migrate on its next switch-in.
-        crate::perf_event::clear_migration_slot(FAKE_TASK);
-        crate::perf_event::note_migration_switch_in(FAKE_TASK, 5);
-        if read_count(mig_task)? != base_mig_task + 1 || read_count(mig_cpu)? != base_mig_cpu + 1 {
-            return Err("cleared migration slot counted a migration");
+        // One that ran here before counts none.
+        migrate(false);
+        if read_count(mig_task)? != base_mig_task + 1 {
+            return Err("a task that stayed on its CPU counted a migration");
         }
+        crate::perf_event::on_task_switch(FAKE_TASK, false);
         for fd in [ctx_task, ctx_cpu, mig_task, mig_cpu] {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
         }
@@ -2014,6 +2018,58 @@ kernel_test_in!(
     "syscall_abi/perf",
     perf_exclusive_gate_follows_group_lifetime
 );
+
+/// A context switch and a software event of a task go on, and are counted, while
+/// something else has the registry of all events: they need the lists of the task
+/// and of the CPU alone.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
+    with_setup(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let open = |config: u64| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                config,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                ..PerfEventAttr::default()
+            };
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            )
+            .filter(|&fd| fd >= 0)
+            .ok_or("could not open a software event")
+        };
+        let read = |fd: i64| {
+            let mut count = 0u64;
+            call(
+                Syscall::Read.raw(),
+                a2(fd as u64, &mut count as *mut u64 as u64, 8),
+            )
+            .filter(|&len| len == 8)
+            .map(|_| count)
+            .ok_or("a software event did not read as one word")
+        };
+        let faults = open(PERF_COUNT_SW_PAGE_FAULTS)?;
+        let switches = open(PERF_COUNT_SW_CONTEXT_SWITCHES)?;
+        let before = (read(faults)?, read(switches)?);
+        crate::perf_event::with_registry_locked_for_test(|| {
+            narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS);
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_task_switch(FAKE_TASK, true);
+        });
+        let after = (read(faults)?, read(switches)?);
+        for fd in [faults, switches] {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        if after.0 != before.0 + 1 || after.1 != before.1 + 1 {
+            return Err("an event was passed over while the registry was locked");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_hooks_need_no_registry);
 
 /// A hook about a task looks at the events of that task and of the CPU it runs
 /// on, as Linux reaches them from the task and the CPU: an event opened for
