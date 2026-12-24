@@ -954,8 +954,9 @@ pub fn rename_dentry_same_dir(
 
 pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
 // d_prune_aliases + shrink_dcache_parent for the inodes whose FileOps/DirOps
-// data addresses are `targets`: unhashes every cached dentry naming one and
-// every cached child of one, then awaits one RCU grace period (only when any
+// data addresses are `targets`: unhashes cache-only dentries naming one and
+// cache-only children of one; referenced paths remain live. Awaits one RCU
+// grace period (only when any
 // went) so retired bucket snapshots drop their references. fscrypt key
 // removal (`FscryptInode::lock_files`) uses it.
 ```
@@ -994,7 +995,14 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   It has stable parent/name identity while hashed, carries either positive
   inode-operation references or an explicit negative state, and has a
   per-dentry sequence. A mount owns its root dentry. Child dentries retain a
-  referenced parent, while the bounded global hash is the lookup index.
+  referenced parent, while the global hash is the lookup index. Each bucket
+  targets eight entries; cache pressure only reclaims entries with no owned
+  references beyond the current and proposed hash snapshots. Referenced
+  directories and their ancestors stay hashed, so unrelated lookups cannot
+  make a live cwd appear deleted. Positive entries may exceed the target
+  while pinned; later insertions reclaim unused excess entries. Negative
+  probes skip publication when pinned entries fill the bucket. Inode-cache
+  pruning also retains referenced dentries.
   Replacing or unlinking a name first unhashes its dentry and advances that
   sequence; a same-directory rename instead moves the dentry in place (see
   below). Old bucket snapshots and their objects are reclaimed only after a
@@ -1038,7 +1046,10 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
   the same interlocking validation chain as `__d_lookup_rcu`; the final child
-  is converted to owned `Arc` references only after its sequence validates.
+  is converted to an owned dentry `Arc` under its bucket's writer lock after
+  its sequence validates. Cache-pressure eviction rechecks reference counts
+  under that lock, excluding a race with the first owned reference. Cloning
+  an already owned reference needs no lock because the original pins it.
   Intermediate dentries stay borrowed from the pinned hash snapshots, so the
   fast walk performs no per-component reference-count stores.
   A miss, symlink, non-directory component, concurrent mutation, or `DirOps`

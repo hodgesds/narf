@@ -572,9 +572,11 @@ fn smoke_abi_path_search_starts_below() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_path_search_starts_below);
 
-/// The dcache may let go of the working directory for want of room. That is
-/// where walks start all the same, and what is above it is not searched.
-fn smoke_abi_path_search_starts_at_an_evicted_directory() -> TestResult {
+/// The dcache does not evict a directory that is in use (`d_prune_aliases`
+/// takes dentries without references alone, fs/dcache.c). A change of its name
+/// drops the dentry of the working directory all the same. That is where walks
+/// start even so, and what is above it is not searched.
+fn smoke_abi_path_search_starts_at_a_dropped_directory() -> TestResult {
     with_tmpfs("/ps", "size=1M", || {
         fixture()?;
         let shared = c"/ps/priv/shared";
@@ -587,13 +589,23 @@ fn smoke_abi_path_search_starts_at_an_evicted_directory() -> TestResult {
         let Some((pwd, dir)) = pwd.and_then(|pwd| pwd.directory().map(|dir| (pwd, dir))) else {
             return Err("fixture: no dentry of the working directory");
         };
+        let above = pwd.parent().flatten().and_then(|above| above.directory());
+        let Some(above) = above else {
+            return Err("fixture: no directory above the working directory");
+        };
         let targets = [alloc::sync::Arc::as_ptr(&dir) as *const () as usize];
         {
-            // The first poll drops the dentries. Nobody waits for the memory.
+            // The first poll evicts what it may. Nobody waits for the memory.
             let mut evicted = core::pin::pin!(narf_filesystem::evict_inode_dentries(&targets));
             let mut context = core::task::Context::from_waker(core::task::Waker::noop());
             let _ = core::future::Future::poll(evicted.as_mut(), &mut context);
         }
+        let evicted = pwd.is_dropped();
+        // What a rename to another directory does before it moves the name.
+        drop(narf_filesystem::begin_path_mutation(
+            above.as_ref(),
+            &["shared"],
+        ));
         let dropped = pwd.is_dropped();
         let (below, looped, up, stays) = as_other_user(|| {
             let below = [
@@ -610,24 +622,27 @@ fn smoke_abi_path_search_starts_at_an_evicted_directory() -> TestResult {
             (below, looped, up, stays)
         });
         let _ = call(Syscall::Chdir.raw(), a0(ptr(c"/")));
+        if evicted {
+            return Err("the dcache evicted the working directory");
+        }
         if !dropped {
             return Err("fixture: the working directory is still cached");
         }
         if below != [Some(0); 5] || stays != Some(0) {
-            return Err("a walk from an evicted directory checked what is above it");
+            return Err("a walk from a dropped directory checked what is above it");
         }
         if looped != Some(ELOOP) {
-            return Err("a walk from an evicted directory lost its error");
+            return Err("a walk from a dropped directory lost its error");
         }
         if up != [Some(EACCES); 2] {
-            return Err("`..` led out of an evicted directory unchecked");
+            return Err("`..` led out of a dropped directory unchecked");
         }
         Ok(())
     })
 }
 kernel_test_in!(
     "syscall_abi",
-    smoke_abi_path_search_starts_at_an_evicted_directory
+    smoke_abi_path_search_starts_at_a_dropped_directory
 );
 
 /// `access_override_creds`: access(2) walks by the real ids too, and without
