@@ -916,7 +916,7 @@ fn reopen_kms(bar: &narf_bus::MmioRegion) {
     ) else {
         return;
     };
-    let guard = display.legacy();
+    let guard = display.legacy_wait();
     if let Ok(mut guard) = guard {
         guard.console_replaced(&console);
     }

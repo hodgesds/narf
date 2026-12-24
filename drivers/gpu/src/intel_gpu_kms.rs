@@ -2438,6 +2438,25 @@ impl<M: Platform> Device<M> {
             _power,
         })
     }
+    /// [`Self::legacy`] for a caller with no next round to come back in: a
+    /// power transition, a Type-C or out-of-band hotplug event. Another CPU
+    /// may hold the owner for a moment (the delayed VDD off, the FBC carve
+    /// survey): wait for it, as Linux sleeps on the modeset locks. Any other
+    /// refusal returns at once.
+    pub(crate) fn legacy_wait(&self) -> Result<LegacyGuard<'_, M>, FsError> {
+        let mut guard = self.legacy();
+        if guard.is_err() {
+            narf_scheduler::responsive_spin_until(
+                || {
+                    let held = self.state.is_locked();
+                    guard = self.legacy();
+                    guard.is_ok() || !held
+                },
+                narf_time::Deadline::after_ms(100),
+            );
+        }
+        guard
+    }
     pub(crate) fn legacy(&self) -> Result<LegacyGuard<'_, M>, FsError> {
         let state = self.state.try_lock().ok_or(FsError::Busy)?;
         let _power = self.platform.display_power()?;

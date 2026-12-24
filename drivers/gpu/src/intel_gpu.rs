@@ -1912,10 +1912,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// controller's scanout state and the fb-console publication
 /// follow the new surface. Returns the new active scanout.
 pub fn relight_display(mode: &crate::intel_gpu_modeset::Mode) -> Option<ActiveScanout> {
+    let _pass = external_pass_sync()?;
     let display =
         with_controller(|gpu| crate::intel_gpu_kms::display_for_bar(&gpu.gtt_mmadr)).flatten();
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().ok()?),
+        Some(display) => Some(display.legacy_wait().ok()?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {
@@ -2425,11 +2426,60 @@ fn rkl_panel_declared() -> bool {
     declared
 }
 
+/// One external-output pass at a time. The hotplug drain, the service passes
+/// of the Gen9 interrupt owner and of the GT owner, the out-of-band
+/// detection, the Type-C bridge and the panel's power transitions each run
+/// on whichever CPU their task is on. They share the session slots, the pipe
+/// claims and the hotplug monitor over many register steps, and the display's
+/// KMS owner cannot tell them apart where a display has none. Linux holds
+/// `mode_config.mutex` over each (`i915_hotplug_work_func`,
+/// `drm_atomic_helper_suspend`). Taken before the KMS owner; a pass never
+/// awaits while it holds it.
+static EXTERNAL_PASS: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
+
+/// The held [`EXTERNAL_PASS`].
+pub(crate) type ExternalPass = narf_lib::mutex::MutexGuard<'static, ()>;
+
+/// How long a synchronous caller waits for another CPU's pass, a modeset
+/// with its link training included.
+const EXTERNAL_PASS_WAIT_MS: u64 = 1000;
+
+/// Wait for the pass in flight and take the next one.
+pub(crate) async fn external_pass() -> ExternalPass {
+    EXTERNAL_PASS.lock().await
+}
+
+/// [`external_pass`] for a synchronous caller; `None` when the pass in
+/// flight did not end in time.
+pub(crate) fn external_pass_sync() -> Option<ExternalPass> {
+    let mut pass = EXTERNAL_PASS.try_lock();
+    if pass.is_none() {
+        narf_scheduler::responsive_spin_until(
+            || {
+                pass = EXTERNAL_PASS.try_lock();
+                pass.is_some()
+            },
+            narf_time::Deadline::after_ms(EXTERNAL_PASS_WAIT_MS),
+        );
+    }
+    pass
+}
+
 /// Drain pending combo-DDI hotplug events and act on them.
 /// Called once at the end of probe (a sink already attached at
-/// boot is picked up there); a future periodic-polled caller
-/// can invoke it the same way.
-pub fn poll_dp_hpd_events() {
+/// boot is picked up there) and by the periodic drains. `false`: a pass
+/// runs on another CPU, so nothing was drained; the caller asks again at
+/// its next round.
+pub fn poll_dp_hpd_events() -> bool {
+    let Some(pass) = EXTERNAL_PASS.try_lock() else {
+        return false;
+    };
+    poll_dp_hpd_events_locked(&pass);
+    true
+}
+
+/// [`poll_dp_hpd_events`] under the caller's pass.
+pub(crate) fn poll_dp_hpd_events_locked(_pass: &ExternalPass) {
     // The inherited pipe, port and shared watermarks have no native
     // allocation. A hotplug modeset must not overwrite their configuration.
     let Some(bar) =
@@ -3221,7 +3271,11 @@ fn step_external_sst(bar: &MmioRegion, stop: bool) -> Result<bool, narf_filesyst
     step_external_sst_inner(bar, stop)
 }
 /// Existing runtime actor calls this outside the GT mutex. No executor bridge.
+/// A pass on another CPU covers this round; the actor comes back.
 pub(crate) fn service_external_sst(bar: &MmioRegion) {
+    let Some(_pass) = EXTERNAL_PASS.try_lock() else {
+        return;
+    };
     // HDCP (`narf.intel.hdcp=1`; inert otherwise) on the routes as they
     // stand before this pass's hotplug work.
     crate::intel_hdcp_live::service(bar);
@@ -3862,7 +3916,10 @@ pub(crate) fn stop_external_sst_locked(bar: &MmioRegion) -> Result<(), narf_file
     }
 }
 /// Explicit PM/reset drain. Dropping the future leaves the same retained phase.
+/// It first waits for a hotplug pass on another CPU to end, as
+/// `intel_hpd_cancel_work` does before suspend.
 pub(crate) async fn retire_external_sst(bar: &MmioRegion) -> Result<(), narf_filesystem::FsError> {
+    let _pass = external_pass().await;
     let lock_deadline = narf_time::monotonic_ns().saturating_add(50_000_000);
     loop {
         match step_external_sst(bar, true) {
@@ -4125,6 +4182,23 @@ fn mst_poll_notifications(ddi: crate::intel_gpu_ddi::Ddi) {
 pub mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A drain beside another CPU's external-output pass touches nothing and
+    /// says so; once that pass ended the next round drains.
+    fn smoke_external_pass_runs_alone() -> TestResult {
+        let Some(pass) = external_pass_sync() else {
+            return TestResult::Fail("no pass is running");
+        };
+        if poll_dp_hpd_events() {
+            return TestResult::Fail("a drain must not run beside a pass");
+        }
+        drop(pass);
+        if !poll_dp_hpd_events() {
+            return TestResult::Fail("the drain must run after the pass");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/intel_gpu", smoke_external_pass_runs_alone);
 
     /// Cross-crate native fixture hook: exercises the real CPU-view gate,
     /// without constructing a PCI display or pretending any GEM DMA retired.
