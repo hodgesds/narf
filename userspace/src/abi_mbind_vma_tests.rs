@@ -74,6 +74,78 @@ fn with_space(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     })
 }
 
+/// `kernel_move_pages`: `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE` and works with
+/// it. `do_pages_move` reports what is wrong with a page in its status, which is
+/// no failure of the call, and stops at a node that is not there with the
+/// statuses before it written.
+fn smoke_abi_move_pages_flags_and_statuses() -> TestResult {
+    const MPOL_MF_MOVE: u64 = 2;
+    const MPOL_MF_MOVE_ALL: u64 = 4;
+    const UNTOUCHED: i32 = 77;
+    with_space(|| {
+        let base = anon(0, 3, false)?;
+        // The first page is there, the second was not touched, the third is not
+        // mapped.
+        if call(Syscall::Mlock2.raw(), a3(base, PAGE, 0, 0)) != Some(0)
+            || call(Syscall::Munmap.raw(), a1(base + 2 * PAGE, PAGE)) != Some(0)
+        {
+            return Err("setup: mlock or munmap failed");
+        }
+        let pages = [base, base + PAGE, base + 2 * PAGE];
+        let move_pages = |nodes: Option<&[i32; 3]>, flags: u64, status: &mut [i32; 3]| {
+            *status = [UNTOUCHED; 3];
+            call(
+                Syscall::MovePages.raw(),
+                SyscallArgs {
+                    arg0: 0,
+                    arg1: 3,
+                    arg2: pages.as_ptr() as u64,
+                    arg3: nodes.map_or(0, |nodes| nodes.as_ptr() as u64),
+                    arg4: status.as_mut_ptr() as u64,
+                    arg5: flags,
+                },
+            )
+        };
+        let mut status = [0i32; 3];
+        let absent = [ENOENT as i32, EFAULT as i32];
+        if move_pages(None, 0, &mut status) != Some(0) || status[1..] != absent || status[0] < 0 {
+            return Err("a query must tell a page not there from an address not mapped");
+        }
+        let here = [status[0]; 3];
+        for flags in [MPOL_MF_MOVE, MPOL_MF_MOVE_ALL] {
+            if move_pages(Some(&here), flags, &mut status) != Some(0)
+                || status[0] != here[0]
+                || status[1..] != absent
+            {
+                return Err("a page that is not there made move_pages fail");
+            }
+        }
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let refused = move_pages(Some(&here), MPOL_MF_MOVE_ALL, &mut status);
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        if refused != Some(EPERM) {
+            return Err("MPOL_MF_MOVE_ALL must need CAP_SYS_NICE");
+        }
+        for bad in [-1, i32::MAX] {
+            let nodes = [here[0], bad, here[0]];
+            if move_pages(Some(&nodes), MPOL_MF_MOVE, &mut status) != Some(ENODEV)
+                || status != [here[0], UNTOUCHED, UNTOUCHED]
+            {
+                return Err("a node that is not there must end the call with ENODEV");
+            }
+        }
+        // Node 63 is not on the machine, so the task may use no node of it.
+        narf_scheduler::set_task_mems_allowed(FAKE_TASK, 1 << 63);
+        let outside = move_pages(Some(&here), MPOL_MF_MOVE, &mut status);
+        narf_scheduler::clear_task_mems_allowed(FAKE_TASK);
+        if outside != Some(EACCES) || status != [UNTOUCHED; 3] {
+            return Err("a node outside the cpuset must end the call with EACCES");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_move_pages_flags_and_statuses);
+
 /// `munmap` closes the VMAs and their policies go with them; a mapping made
 /// there later has none. A `MAP_FIXED` mapping replaces the VMAs under it,
 /// policies and all.

@@ -2741,7 +2741,12 @@ cookie from `IA32_TSC_AUX`, while node queries and aarch64 use the syscall until
 their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
-another node. `migrate_pages(2)` moves the caller's resident private pages
+another node. What is wrong with one page is its status (`-EFAULT` without a
+mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+`MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
+failure of the call. A node without memory ends it with `ENODEV`, one outside
+`cpuset.mems` with `EACCES`, and a page that found no memory there with the
+number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
 between node masks. `set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write
