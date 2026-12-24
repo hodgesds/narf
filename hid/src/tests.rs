@@ -41,6 +41,91 @@ kernel_test_in!(
     smoke_hid_descriptor_unbalanced_end_collection_rejected
 );
 
+/// `hid_parser_global` and `hid_add_field` (`hid-core.c`): elements of up to
+/// 256 bits, up to `HID_MAX_USAGES` of them, and reports of up to
+/// `HID_MAX_BUFFER_SIZE` bytes with their id. A descriptor over any of them is
+/// refused as a whole.
+fn smoke_hid_descriptor_size_limits() -> TestResult {
+    use crate::descriptor::MAX_REPORT_BYTES;
+    use crate::DescriptorError;
+
+    /// Report 1: `items` feature items of `count` elements of `size` bits.
+    fn feature(size: u32, count: u32, items: usize) -> alloc::vec::Vec<u8> {
+        let mut blob = alloc::vec![0x85, 0x01, 0x77];
+        blob.extend_from_slice(&size.to_le_bytes());
+        blob.push(0x97);
+        blob.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..items {
+            blob.extend_from_slice(&[0xB1, 0x02]);
+        }
+        blob
+    }
+    for (size, count, items, bytes) in [
+        (8, 256, 1, 256),
+        (256, 1, 1, 32),
+        (1, 12288, 1, 1536),
+        (8, 5461, 3, MAX_REPORT_BYTES),
+        // Nothing that has a size.
+        (0, 12288, 1, 0),
+    ] {
+        let Ok(parsed) = parse(&feature(size, count, items)) else {
+            return TestResult::Fail("a report within the limits was refused");
+        };
+        if parsed.report_body_bits(1, FieldKind::Feature).div_ceil(8) != bytes {
+            return TestResult::Fail("wrong length of a report within the limits");
+        }
+    }
+    for (size, count, items) in [
+        (257, 1, 1),
+        (u32::MAX, 1, 1),
+        (1, 12289, 1),
+        (1, u32::MAX, 1),
+        (256, 12288, 1),
+        (8, 5461, 4),
+        (256, 64, 8),
+        // Refused where it is declared, whether or not a report uses it.
+        (257, 0, 0),
+        (0, 12289, 0),
+    ] {
+        if parse(&feature(size, count, items)) != Err(DescriptorError::ReportTooLarge) {
+            return TestResult::Fail("a report over the limits was taken");
+        }
+    }
+    // Reports count separately, by id and by kind.
+    let mut blob = feature(8, 5461, 3);
+    blob.extend_from_slice(&[0x81, 0x02, 0x85, 0x02, 0xB1, 0x02]);
+    if parse(&blob).is_err() {
+        return TestResult::Fail("two reports were counted as one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_descriptor_size_limits);
+
+/// A field that says it holds more than the report carries is a short report,
+/// whatever its count.
+fn smoke_hid_extract_checks_length_first() -> TestResult {
+    use crate::ReportError;
+
+    let blob = [0x75, 0x08, 0x95, 0x04, 0x81, 0x02];
+    let mut field = parse(&blob).expect("parse").fields.remove(0);
+    if extract(&field, &[1, 2, 3, 4]) != Ok(alloc::vec![1, 2, 3, 4]) {
+        return TestResult::Fail("a field that fits was not read");
+    }
+    if extract(&field, &[1, 2, 3]) != Err(ReportError::Short) {
+        return TestResult::Fail("a short report was taken");
+    }
+    field.report_count = u32::MAX;
+    if extract(&field, &[0; 64]) != Err(ReportError::Short) {
+        return TestResult::Fail("a field longer than the report was taken");
+    }
+    field.report_count = 0;
+    if extract(&field, &[]) != Ok(alloc::vec::Vec::new()) {
+        return TestResult::Fail("an empty field was refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("hid", smoke_hid_extract_checks_length_first);
+
 fn smoke_hid_descriptor_long_item_skipped() -> TestResult {
     // Long item: 0xFE, dataSize=2, longTag=0x55, two data bytes.
     // Followed by a valid Usage Page (Generic Desktop) item.

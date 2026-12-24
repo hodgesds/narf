@@ -23,7 +23,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_memory::{
@@ -563,6 +564,10 @@ struct MappingOwner {
     /// Absolute in the FILE, not relative to `base`, so `punch` moving `base`
     /// and `file_offset` cannot invalidate it.
     zero_from: Option<u64>,
+    /// `vma->vm_file` was opened for writing and counts as that while something
+    /// maps it, also once the descriptor is closed. Given back with the last user
+    /// of the address space ([`release_writers`]).
+    writer: Option<Arc<WriteCount>>,
     /// `/proc/<pid>/maps` identity of the mapped file, captured at `mmap`.
     /// `None` when the creator recorded none (the exec loader's segments,
     /// whose identity lives in the exec image table). Shared by `Arc` so
@@ -612,6 +617,9 @@ pub(crate) struct MappingProvenance {
     /// mapping left is not synced and torn down until the last one goes.
     /// Held for its drop.
     pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
+    /// What makes the mapped descriptor's file count as open for writing, for the
+    /// rows of the mapping to hold.
+    pub(crate) writer: Option<Weak<WriteCount>>,
 }
 
 /// One mmap owner's file identity and smaps attributes. The rows retain the
@@ -725,6 +733,9 @@ struct MappingOwnerTable {
     futex_view: futex_index::View,
     /// See [`with_unsplittable_lock`]. Taken before the VMA transaction.
     unsplittable: IrqSafeSpinLock<()>,
+    /// Some row has, or had, a [`MappingOwner::writer`]. Set under the lock of the
+    /// rows.
+    has_writers: AtomicBool,
 }
 
 impl MappingOwnerTable {
@@ -733,6 +744,7 @@ impl MappingOwnerTable {
             rows: IrqSafeSpinLock::new(Vec::new()),
             futex_view: futex_index::View::new(),
             unsplittable: IrqSafeSpinLock::new(()),
+            has_writers: AtomicBool::new(false),
         }
     }
 
@@ -900,6 +912,37 @@ pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn 
     ))
 }
 
+/// `mmput` by the last user of an address space: its mappings write to no file any
+/// more. What else belongs to it stays until the last reference to it is gone,
+/// which may be long after the parent of a process has seen its exit.
+pub(crate) fn release_writers(address_space_id: u64) {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return;
+    };
+    // Few processes map a file that they write to.
+    if !bucket.has_writers.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    // A few rows at a time, as their lock keeps interrupts out. Nobody changes them
+    // any more.
+    const ROWS: usize = 64;
+    let mut from = 0;
+    loop {
+        let mut writers = [const { None::<Arc<WriteCount>> }; ROWS];
+        {
+            let mut owners = bucket.lock();
+            let Some(rows) = owners.get_mut(from..).filter(|rows| !rows.is_empty()) else {
+                return;
+            };
+            for (owner, writer) in rows.iter_mut().zip(&mut writers) {
+                *writer = owner.writer.take();
+            }
+        }
+        drop(writers);
+        from += ROWS;
+    }
+}
+
 pub(crate) fn drop_address_space(address_space_id: u64) {
     // Nothing is written here. This runs wherever the last reference to an
     // address space happens to drop — for `exit`, a SIGKILL and the old
@@ -1024,12 +1067,18 @@ fn publish_mapping_owner(
     // publication fails.
     debug_assert!(private_copy || pfn.is_some() || futex_identity.is_some());
     let futex_identity = futex_identity.filter(|_| !private_copy && pfn.is_none());
+    let writer = (provenance.as_ref())
+        .and_then(|provenance| provenance.writer.as_ref())
+        .and_then(Weak::upgrade);
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
     let mut owners = owner_bucket.lock_mut();
     let receipt = publish()?;
     if replace {
         punch_locked(&mut owners, base, len);
+    }
+    if writer.is_some() {
+        owner_bucket.has_writers.store(true, Ordering::Release);
     }
     insert_owner_sorted(
         &mut owners,
@@ -1047,6 +1096,7 @@ fn publish_mapping_owner(
                 phys,
             }),
             zero_from,
+            writer,
             provenance,
             pfn,
             vm_flags,
@@ -4174,6 +4224,7 @@ fn register(
             writeback,
             // Not an ELF segment: no `padzero` window.
             zero_from: None,
+            writer: None,
             provenance: None,
             pfn: None,
             vm_flags: narf_filesystem::MmapVmFlags::default(),
@@ -4291,6 +4342,7 @@ fn prepare_aliases_locked(
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
+            writer: mapping.writer.clone(),
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4429,6 +4481,7 @@ fn prepare_relocated_owners_locked(
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
+            writer: mapping.writer.clone(),
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4529,6 +4582,7 @@ fn prepare_punch_suffixes_locked(
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
             zero_from: mapping.zero_from,
+            writer: mapping.writer.clone(),
             provenance: mapping.provenance.clone(),
             pfn: mapping.pfn,
             vm_flags: mapping.vm_flags,
@@ -4656,6 +4710,7 @@ fn punch_locked(owners: &mut Vec<MappingOwner>, base: u64, len: u64) {
                     lifetime: mapping.lifetime.clone(),
                     private_copy: mapping.private_copy,
                     zero_from: mapping.zero_from,
+                    writer: mapping.writer.clone(),
                     provenance: mapping.provenance.clone(),
                     pfn: mapping.pfn,
                     vm_flags: mapping.vm_flags,
@@ -4702,7 +4757,10 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     // parent still carries madvise flag ranges (#3812) the child
     // must inherit / have withheld below.
     let mut skipped = Vec::new();
-    let inherited: Vec<_> = match existing_mapping_owners(parent_id) {
+    let parent_bucket = existing_mapping_owners(parent_id);
+    let has_writers = (parent_bucket.as_ref())
+        .is_some_and(|parent_bucket| parent_bucket.has_writers.load(Ordering::Acquire));
+    let inherited: Vec<_> = match parent_bucket {
         None => Vec::new(),
         Some(parent_bucket) => parent_bucket
             .lock()
@@ -4727,6 +4785,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
                 lifetime: mapping.lifetime.clone(),
                 private_copy: mapping.private_copy,
                 zero_from: mapping.zero_from,
+                writer: mapping.writer.clone(),
                 provenance: mapping.provenance.clone(),
                 pfn: mapping.pfn,
                 vm_flags: mapping.vm_flags,
@@ -4735,7 +4794,11 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             })
             .collect(),
     };
-    mapping_owners(child_id).lock().extend(inherited);
+    let child_bucket = mapping_owners(child_id);
+    child_bucket.lock().extend(inherited);
+    if has_writers {
+        child_bucket.has_writers.store(true, Ordering::Release);
+    }
     // Recorded batches are NOT inherited (#737 step 2): clear any the
     // child somehow already holds, so a parent's advise can never
     // install pages in the child's space.

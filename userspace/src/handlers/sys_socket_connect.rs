@@ -51,6 +51,11 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
     loop {
         match sock.dispatch_op(crate::socket::SocketOp::Connect { addr: addr.clone() }) {
             crate::socket::SocketOpResult::Ok(_) => ctx.set_return(SyscallReturn::ok(0)),
+            crate::socket::SocketOpResult::Err(crate::socket::SockError::AcceptQueueFull)
+                if !socket_listener_nonblock(task, fd, &sock) =>
+            {
+                wait_for_accept_queue(ctx, &sock, resumed);
+            }
             crate::socket::SocketOpResult::Err(e) => {
                 let errno = e.errno() as i64;
                 // AF_UNIX accept queue full (#4094): a blocking
@@ -115,6 +120,43 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
             _ => ctx.set_return(errno_ret(EINVAL)), // unreachable
         }
         return;
+    }
+}
+
+/// A blocking connect(2) to a listener of this host whose accept queue is full.
+/// Linux drops the SYN and sends it again after 1, 2, 4 seconds and so on, at
+/// most 120, TCP_SYNCNT times; then the connect is ETIMEDOUT. This one looks
+/// again when a connection was accepted, and every second. SO_SNDTIMEO and
+/// signals end it as in [`inet_wait_for_connect`].
+#[cold]
+fn wait_for_accept_queue(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    resumed: Option<u64>,
+) {
+    const SECOND: u64 = 1_000_000_000;
+    let syn_limit = (0..=sock.tcp_syncnt())
+        .map(|sent| (SECOND << sent.min(7)).min(120 * SECOND))
+        .sum::<u64>();
+    let timeo = crate::socket::timeo_ns(sock.sndtimeo());
+    let (limit, expired) = match timeo {
+        Some(timeo) if timeo < syn_limit => (timeo, EINPROGRESS),
+        _ => (syn_limit, ETIMEDOUT),
+    };
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let deadline = resumed.unwrap_or_else(|| now.saturating_add(limit));
+    if now >= deadline {
+        ctx.set_return(errno_ret(expired));
+        return;
+    }
+    if timeo.is_some() && has_interrupting_signal(current_task_id()) {
+        ctx.set_return(errno_ret(EINTR));
+        return;
+    }
+    super::handler_sys_socket_recv::sock_timeo_store(ctx, sock, deadline);
+    if !park_reexecute_on_io_deadline(ctx, deadline.min(now.saturating_add(SECOND))) {
+        // No task to park (kernel-test context).
+        ctx.set_return(errno_ret(ETIMEDOUT));
     }
 }
 

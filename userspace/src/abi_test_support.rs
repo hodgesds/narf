@@ -190,6 +190,8 @@ pub fn setup() {
         crate::handlers::proc_task_info,
     );
     narf_filesystem::procfs::install_proc_task_ops(Some(crate::proc_task::PROC_TASK_OPS));
+    // Without it `/proc/<pid>/fd` has no entries.
+    narf_filesystem::procfs::__test_fd_path_hook_restore(crate::handlers::fd_path_of as usize);
     // The no-AS baseline this harness promises is established above, by the
     // save-clear-restore of `address_space_lookup()`. An earlier version of this
     // file also installed a `None`-returning lookup here; upstream arrived at

@@ -1692,7 +1692,7 @@ fn build_minix1_image_writable() -> Vec<u8> {
     img[sb + 6..sb + 8].copy_from_slice(&1u16.to_le_bytes()); // s_zmap_blocks
     img[sb + 8..sb + 10].copy_from_slice(&5u16.to_le_bytes()); // s_firstdatazone
     img[sb + 10..sb + 12].copy_from_slice(&0u16.to_le_bytes()); // s_log_zone_size
-    img[sb + 12..sb + 16].copy_from_slice(&0x7fff_ffffu32.to_le_bytes()); // s_max_size
+    img[sb + 12..sb + 16].copy_from_slice(&((7 + 512 + 512 * 512) * 1024u32).to_le_bytes()); // s_max_size
     img[sb + 16..sb + 18].copy_from_slice(&0x138Fu16.to_le_bytes()); // V1, 30-char names
     img[BS * 2] = 0b0000_0111; // inode bitmap: reserved + inodes 1, 2
     img[BS * 3] = 0b0000_0111; // zone bitmap: reserved + zones 5, 6
@@ -2956,6 +2956,16 @@ fn smoke_minix_mount_refuses_impossible_geometry() -> TestResult {
             return TestResult::Fail(what);
         }
     }
+    // V1 zone pointers map 7 + 512 + 512 * 512 zones of 1 KiB, the fixture's
+    // limit.
+    let mut img = build_minix1_image_writable();
+    if !matches!(mount(img.clone()), Some(Ok(_))) {
+        return TestResult::Fail("the undamaged V1 image did not mount");
+    }
+    img[1024 + 12] += 1;
+    if !matches!(mount(img), Some(Err(FsError::InvalidData))) {
+        return TestResult::Fail("a V1 file size limit past the zone pointers was accepted");
+    }
     if !matches!(mount(build_minix3_image(b"")), Some(Ok(_))) {
         return TestResult::Fail("the undamaged image did not mount");
     }
@@ -2965,6 +2975,51 @@ kernel_test_in!(
     "drivers/fs/minix",
     smoke_minix_mount_refuses_impossible_geometry
 );
+
+/// `s_max_size` limits every file: a write at or past it and a truncate past it
+/// are `EFBIG`, and a write that crosses it is cut short there.
+fn smoke_minix_file_size_limit() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    const LIMIT: u64 = 3000;
+    for mut img in [build_minix1_image_writable(), build_minix3_image(b"")] {
+        img[1024 + 12..1024 + 16].copy_from_slice(&(LIMIT as u32).to_le_bytes());
+        let device = RamBlockDevice::from_image(512, img);
+        let volume = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        let file = match poll_once(volume.root().lookup_async("hi.txt")) {
+            Some(Ok(f)) => f,
+            _ => return TestResult::Fail("lookup failed"),
+        };
+        if poll_once(file.write(LIMIT, b"x")) != Some(Err(FsError::FileTooLarge))
+            || poll_once(file.write(u64::MAX, b"x")) != Some(Err(FsError::FileTooLarge))
+        {
+            return TestResult::Fail("a write past the limit was accepted");
+        }
+        if poll_once(file.write(LIMIT - 2, b"abcd")) != Some(Ok(2)) || file.stat().size != LIMIT {
+            return TestResult::Fail("a write over the limit was not cut short there");
+        }
+        for len in [LIMIT + 1, (1 << 32) + 5] {
+            if poll_once(file.truncate(len)) != Some(Err(FsError::FileTooLarge)) {
+                return TestResult::Fail("a truncate past the limit was accepted");
+            }
+        }
+        if file.stat().size != LIMIT {
+            return TestResult::Fail("a refused truncate changed the size");
+        }
+        if poll_once(file.truncate(1)) != Some(Ok(()))
+            || poll_once(file.truncate(LIMIT)) != Some(Ok(()))
+        {
+            return TestResult::Fail("a truncate up to the limit was refused");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_file_size_limit);
 
 /// A directory larger than the volume's data zones is damaged: it reads as
 /// `Corrupted` (`EUCLEAN`).

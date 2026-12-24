@@ -35,8 +35,8 @@ use sound::{CardInfo, SoundError};
 
 use crate::uac::{
     alt_sound_rates, clock_rate_admitted, snap_clock_rate, BindOutcome, ClockSubrange, PcmFormat,
-    PcmRing, StreamChoice, UacAlt, UacTopology, UacVersion, CHANNEL_MASTER, FEATURE_MUTE,
-    FEATURE_VOLUME, FU_CS_MUTE, FU_CS_VOLUME,
+    PcmRing, StreamChoice, UacAlt, UacTopology, UacVersion, CHANNEL_MASTER, DEFAULT_VOLUME_RANGE,
+    FEATURE_MUTE, FEATURE_VOLUME, FU_CS_MUTE, FU_CS_VOLUME,
 };
 
 // ── Format mapping (descriptor shape → sound enums) ────────────────
@@ -163,7 +163,8 @@ pub struct StreamState {
     /// against them, exactly as the bind path checked its own
     /// SET_CUR.
     pub clock_ranges: Vec<ClockSubrange>,
-    /// Rate currently programmed on the device (Hz).
+    /// Rate currently programmed on the device (Hz); 0 when it
+    /// refused the bind's.
     pub current_rate_hz: IrqSafeSpinLock<u32>,
     /// Alt setting currently selected on the device (0 = idle).
     pub active_alt: AtomicU8,
@@ -216,20 +217,22 @@ impl UacCardState {
         let build = |choice: &StreamChoice| -> Arc<StreamState> {
             let dir = BindOutcome::dir_idx(choice.capture);
             let stream = topo.streams.iter().find(|s| s.iface == choice.iface);
-            let fu = topo
-                .feature_unit_for(choice.terminal_link)
-                .map(|f| FuState {
+            let fu = topo.feature_unit_for(choice.terminal_link).map(|f| {
+                let volume_range = outcome.volume_range[dir].unwrap_or(DEFAULT_VOLUME_RANGE);
+                let mut master_controls = f.master_controls;
+                if !outcome.has_volume(choice.capture) {
+                    master_controls &= !FEATURE_VOLUME;
+                }
+                FuState {
                     unit_id: f.id,
-                    master_controls: f.master_controls,
-                    volume_range: outcome.volume_range[dir].unwrap_or((i16::MIN as i32, 0, 256)),
-                    volume_db256: IrqSafeSpinLock::new(0),
+                    master_controls,
+                    volume_range,
+                    volume_db256: IrqSafeSpinLock::new(outcome.bind_volume(choice.capture)),
                     muted: AtomicBool::new(false),
-                });
+                }
+            });
             let clock = topo.clock_for_terminal(choice.terminal_link);
-            let rate_hz = match topo.version {
-                UacVersion::V2 => outcome.clock_rate_hz[dir].unwrap_or(choice.rate_hz),
-                UacVersion::V1 => choice.rate_hz,
-            };
+            let rate_hz = outcome.clock_rate_hz[dir].unwrap_or(choice.rate_hz);
             Arc::new(StreamState {
                 iface: choice.iface,
                 terminal_link: choice.terminal_link,
@@ -355,7 +358,8 @@ impl UacCardState {
     }
 
     /// Program the sampling frequency for one direction: UAC1
-    /// endpoint control, or the UAC2 clock entity when the clock
+    /// endpoint control, if the endpoint in use has one
+    /// (`set_sample_rate_v1`), or the UAC2 clock entity when the clock
     /// is programmable (a fixed clock rejects with BadState and
     /// the caller keeps the bind-time rate). Returns the rate
     /// the device was actually left running at, which the
@@ -372,6 +376,14 @@ impl UacCardState {
     pub fn set_rate(&self, dir: &StreamState, hz: u32) -> Result<u32, SoundError> {
         match self.version {
             UacVersion::V1 => {
+                let alt = dir.active_alt.load(Ordering::SeqCst);
+                if !dir
+                    .alts
+                    .iter()
+                    .any(|a| a.alt_setting == alt && a.ep_freq_control)
+                {
+                    return Ok(hz);
+                }
                 self.control_out(
                     0x22,
                     crate::uac::REQ_SET_CUR,
@@ -428,9 +440,13 @@ impl UacCardState {
     }
 
     fn fu_get_cur(&self, fu: &FuState, cs: u8, out: &mut [u8]) -> Result<usize, SoundError> {
+        let request = match self.version {
+            UacVersion::V1 => crate::uac::REQ_GET_CUR,
+            UacVersion::V2 => crate::uac::REQ_CUR,
+        };
         self.control_in(
             0xA1,
-            crate::uac::REQ_GET_CUR,
+            request,
             crate::uac::fu_wvalue(cs, CHANNEL_MASTER),
             crate::uac::fu_windex(fu.unit_id, self.ac_iface),
             out,
@@ -749,10 +765,14 @@ impl PcmDevice for UsbAudioCard {
         match self.dir(capture) {
             Ok(dir) => {
                 let c = &dir.choice;
+                let rate_hz = match *dir.current_rate_hz.lock() {
+                    0 => c.rate_hz,
+                    hz => hz,
+                };
                 HwParams {
                     format: sound_format(c.subframe_size, c.bit_resolution)
                         .unwrap_or(SampleFormat::S16LE),
-                    rate: rate_enum(*dir.current_rate_hz.lock()).unwrap_or(SampleRate::R48000),
+                    rate: rate_enum(rate_hz).unwrap_or(SampleRate::R48000),
                     channels: channels_enum(c.channels).unwrap_or(ChannelCount::Stereo),
                     period_size: 1024,
                     periods: 4,
@@ -865,6 +885,9 @@ impl PcmDevice for UsbAudioCard {
             ControlKind::MasterVolume | ControlKind::CaptureVolume
         ) {
             let (_, fu) = self.fu_for(id.kind).ok_or(SoundError::NoSuchControl)?;
+            if !fu.has_volume() {
+                return Err(SoundError::NoSuchControl);
+            }
             let (min, max, res) = fu.volume_range;
             return Ok(ControlInfo {
                 id,

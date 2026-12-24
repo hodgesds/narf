@@ -160,7 +160,7 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
     };
     match outcome {
         Ok(()) => {
-            crate::mqueue::notify_modify_description(&endpoint.description);
+            crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
             ctx.set_return(SyscallReturn::ok(0));
         }
         Err(narf_filesystem::FsError::Unsupported) => ctx.set_return(errno_ret(EOPNOTSUPP)),

@@ -46,8 +46,8 @@ use crate::handlers::{
     current_change_propagation, current_clone_mount_tree, current_fs_arc_at,
     current_has_locked_children, current_mount_devname_at, current_mount_id_at, current_mount_list,
     current_mount_tree_on_top, current_share_mount_group, current_task_id, fd_path_for_task,
-    mount_admin, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags, walk_empty_path,
-    walk_fd_link, walk_path_at, CheckedPath,
+    mount_admin, mount_point_of, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags,
+    walk_empty_path, walk_path_at, CheckedPath, OpenLink,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -1896,11 +1896,16 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     // attaching it literally below procfs makes the syscall report success
     // while systemd's subsequent /proc/self/mountinfo scan cannot find its
     // `Where=` path.
-    let target = match walk_fd_link(task, &to_path) {
-        Ok(Some(landed)) => Ok(mount_table_path(landed)),
-        // A relative target resolves against `to_dfd`, as for any *at call.
-        Ok(None) => resolve_at_mount_path(task, a.arg2, &to_path),
-        Err(errno) => Err(-errno),
+    // A relative target resolves against `to_dfd`, as for any *at call.
+    let target = if to_path.is_empty() {
+        resolve_at_mount_path(task, a.arg2, &to_path)
+    } else {
+        walk_path_at(task, a.arg2 as i64, &to_path)
+            .and_then(|walked| match walked.link_at_end() {
+                Some((_, OpenLink::Fd(_))) => mount_point_of(walked),
+                _ => Ok(mount_table_path(walked)),
+            })
+            .map_err(|errno| -errno)
     };
     let target = match target {
         Ok(target) => target,

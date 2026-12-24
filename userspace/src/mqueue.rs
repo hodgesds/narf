@@ -49,14 +49,40 @@ const O_NONBLOCK: u64 = 0o4000;
 // POSIX message queues
 // ════════════════════════════════════════════════════════════════════
 
-/// Resolve an mqd to its open-description id via the FileOps hook.
-fn queue_id_of(task: u64, mqd: u32) -> Option<u64> {
-    fd::with_table(task, |t| t.get(mqd).and_then(|e| e.ops.mq_queue_id())).flatten()
+/// The open file of a queue: `fd_file(f)` in `ipc/mqueue.c`.
+struct OpenQueue {
+    /// Its open-description id, from the FileOps hook.
+    id: u64,
+    /// `f_flags & O_NONBLOCK`. The open file has it, whether it came from
+    /// mq_open(2) or from a mounted mqueue filesystem.
+    nonblock: bool,
+}
+
+/// The queue behind `mqd`. `fdget` does not see an `O_PATH` descriptor.
+fn queue_of(task: u64, mqd: u32) -> Option<OpenQueue> {
+    queue_for(task, mqd, |flags| flags & fd::O_PATH == 0)
+}
+
+/// [`queue_of`] a descriptor whose status flags `allow` what the caller is
+/// about to do: "if (unlikely(!(fd_file(f)->f_mode & FMODE_READ))) return
+/// -EBADF;", or FMODE_WRITE. The permissions of the queue were asked for the
+/// access that the file was opened for, whether by mq_open(2) or by its name in
+/// a mounted mqueue filesystem.
+fn queue_for(task: u64, mqd: u32, allow: fn(u32) -> bool) -> Option<OpenQueue> {
+    let file = fd::lookup(task, mqd)?;
+    let flags = file.description.status_flags();
+    if !allow(flags) {
+        return None;
+    }
+    Some(OpenQueue {
+        id: file.ops.mq_queue_id()?,
+        nonblock: flags & fd::O_NONBLOCK != 0,
+    })
 }
 
 pub(crate) fn set_fd_nonblock(task: u64, mqd: u32, enabled: bool) {
-    if let Some(id) = queue_id_of(task, mqd) {
-        let _ = mqueuefs::set_nonblock(id, enabled);
+    if let Some(queue) = queue_of(task, mqd) {
+        let _ = mqueuefs::set_nonblock(queue.id, enabled);
     }
 }
 
@@ -142,8 +168,8 @@ fn timeout_deadline(timeout_ptr: u64) -> Result<Option<u64>, i64> {
 /// Handle the full/empty slow path. Linux interprets the supplied timeout as
 /// an absolute CLOCK_REALTIME deadline. NARF parks and re-executes the syscall;
 /// queue state is rechecked after a readiness wake or a 1ms safety deadline.
-fn park_would_block(ctx: &mut dyn TrapContext, handle_id: u64, timeout_ptr: u64) {
-    if mqueuefs::is_nonblock(handle_id).unwrap_or(true) {
+fn park_would_block(ctx: &mut dyn TrapContext, nonblock: bool, timeout_ptr: u64) {
+    if nonblock {
         ctx.set_return(err(EAGAIN));
         return;
     }
@@ -343,13 +369,6 @@ pub fn sys_mq_unlink(ctx: &mut dyn TrapContext) {
 pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, a.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let msg_ptr = a.arg1;
     let msg_len = a.arg2 as usize;
     let prio = a.arg3 as u32;
@@ -374,6 +393,14 @@ pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
         ctx.set_return(err(EINVAL));
         return;
     }
+    // The descriptor comes between them.
+    let OpenQueue { id, nonblock } = match queue_for(task, a.arg0 as u32, fd::opened_for_writing) {
+        Some(queue) => queue,
+        None => {
+            ctx.set_return(err(EBADF));
+            return;
+        }
+    };
     match mqueuefs::msgsize_of(id) {
         Ok(msgsize) if msg_len > msgsize as usize => {
             ctx.set_return(err(EMSGSIZE));
@@ -427,7 +454,7 @@ pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
             narf_net::readiness::notify(0);
             ctx.set_return(SyscallReturn::ok(0));
         }
-        Err(narf_filesystem::MqueueError::WouldBlock) => park_would_block(ctx, id, a.arg4),
+        Err(narf_filesystem::MqueueError::WouldBlock) => park_would_block(ctx, nonblock, a.arg4),
         Err(error) => ctx.set_return(err(mq_errno(error))),
     }
 }
@@ -449,13 +476,6 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
     const SIGEV_NONE: i32 = 1;
     let args = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, args.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let notification = if args.arg1 == 0 {
         None
     } else {
@@ -487,7 +507,12 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
             value,
         })
     };
-    match mqueuefs::notify(id, process_of(task), notification) {
+    // `do_mq_notify` looks at the notification first.
+    let Some(queue) = queue_of(task, args.arg0 as u32) else {
+        ctx.set_return(err(EBADF));
+        return;
+    };
+    match mqueuefs::notify(queue.id, process_of(task), notification) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(error) => ctx.set_return(err(mq_errno(error))),
     }
@@ -497,13 +522,6 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
 pub fn sys_mq_timedreceive(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, a.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let msg_ptr = a.arg1;
     let msg_len = a.arg2 as usize;
     let prio_ptr = a.arg3;
@@ -512,10 +530,17 @@ pub fn sys_mq_timedreceive(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    let OpenQueue { id, nonblock } = match queue_for(task, a.arg0 as u32, fd::opened_for_reading) {
+        Some(queue) => queue,
+        None => {
+            ctx.set_return(err(EBADF));
+            return;
+        }
+    };
     let (bytes, priority) = match mqueuefs::receive(id, msg_len) {
         Ok(message) => message,
         Err(narf_filesystem::MqueueError::WouldBlock) => {
-            park_would_block(ctx, id, a.arg4);
+            park_would_block(ctx, nonblock, a.arg4);
             return;
         }
         Err(error) => {
@@ -545,13 +570,6 @@ pub fn sys_mq_timedreceive(ctx: &mut dyn TrapContext) {
 pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, a.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let new_ptr = a.arg1;
     let old_ptr = a.arg2;
 
@@ -572,6 +590,14 @@ pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
         None
     };
 
+    // `do_mq_getsetattr` looks at the new flags first.
+    let OpenQueue { id, nonblock } = match queue_of(task, a.arg0 as u32) {
+        Some(queue) => queue,
+        None => {
+            ctx.set_return(err(EBADF));
+            return;
+        }
+    };
     let attr = match mqueuefs::attributes(id) {
         Ok(attr) => attr,
         Err(error) => {
@@ -580,18 +606,6 @@ pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
         }
     };
 
-    if old_ptr != 0 {
-        let mut out = [0u8; 64];
-        out[0..8].copy_from_slice(&attr.flags.to_le_bytes());
-        out[8..16].copy_from_slice(&attr.maxmsg.to_le_bytes());
-        out[16..24].copy_from_slice(&attr.msgsize.to_le_bytes());
-        out[24..32].copy_from_slice(&attr.curmsgs.to_le_bytes());
-        // SAFETY: old_ptr is the user struct mq_attr out-pointer; validated by copy_to_user.
-        if unsafe { crate::handlers::copy_to_user(old_ptr, &out) }.is_err() {
-            ctx.set_return(err(EFAULT));
-            return;
-        }
-    }
     if let Some(flags) = new_flags {
         if let Err(error) = mqueuefs::set_nonblock(id, flags & O_NONBLOCK as i64 != 0) {
             ctx.set_return(err(mq_errno(error)));
@@ -610,6 +624,19 @@ pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
                     },
             )
         });
+    }
+    if old_ptr != 0 {
+        let mut out = [0u8; 64];
+        let flags = if nonblock { O_NONBLOCK } else { 0 };
+        out[0..8].copy_from_slice(&flags.to_le_bytes());
+        out[8..16].copy_from_slice(&attr.maxmsg.to_le_bytes());
+        out[16..24].copy_from_slice(&attr.msgsize.to_le_bytes());
+        out[24..32].copy_from_slice(&attr.curmsgs.to_le_bytes());
+        // SAFETY: old_ptr is the user struct mq_attr out-pointer; validated by copy_to_user.
+        if unsafe { crate::handlers::copy_to_user(old_ptr, &out) }.is_err() {
+            ctx.set_return(err(EFAULT));
+            return;
+        }
     }
     ctx.set_return(SyscallReturn::ok(0));
 }
@@ -1139,6 +1166,9 @@ enum Used {
     By(MountView),
     /// By a file that was opened on no mount.
     ByNoMount,
+    /// By a file that no name leads to. Its [`nameless_key`] stands for the path,
+    /// and says which inode it is by itself.
+    Nameless,
     /// By the kernel, which changed it on the filesystem with this
     /// [`MountView::superblock_id`].
     OnFilesystem(usize),
@@ -1186,6 +1216,7 @@ impl<'a> Event<'a> {
             // As `crate::fd::names` has it: what is on no mount is named in the
             // initial namespace.
             Used::ByNoMount => return at.initial && !self.looked_up,
+            Used::Nameless => return !self.looked_up,
             Used::OnFilesystem(superblock) => {
                 let (Inode::Known(inode) | Inode::LookedUp(inode)) = inode else {
                     return false;
@@ -1235,7 +1266,7 @@ impl<'a> Event<'a> {
                     object.and_then(|object| directory_above(mount, self.path, object, may_wait))
                 }
                 Used::By(mount) => directory_inode_on(mount, dir, may_wait),
-                Used::ByNoMount | Used::OnFilesystem(_) => None,
+                Used::ByNoMount | Used::Nameless | Used::OnFilesystem(_) => None,
             });
         }
         self.unsure.set(false);
@@ -1292,6 +1323,61 @@ fn fs_notify_file(name: &names::FileName, mask: u32, is_dir: bool, may_wait: boo
     let used = name.mount().cloned().map_or(Used::ByNoMount, Used::By);
     let inodes = [Inode::Known(name.inode), Inode::Unknown];
     Event::new(&name.path, used, inodes).send(mask, is_dir, may_wait);
+}
+
+/// Set once a file that no name leads to is watched. Until then a write to a
+/// pipe or a socket makes no key.
+static NAMELESS_WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// What a watch on a file that no name leads to is listed under, instead of a
+/// path. No path starts like this. `None` if the filesystem cannot tell its
+/// files apart.
+///
+/// LINUX-GAP: the watch does not end with the file, and only the changes that
+/// [`fs_notify_open_file`] and [`fs_notify_at`] are told of reach it: Linux reports
+/// that the file is opened, read and closed as well.
+fn nameless_key(file: &dyn FileOps) -> Option<String> {
+    let key = file.inode_key();
+    let dev = file.inode_attrs().dev;
+    (key.ino != 0).then(|| alloc::format!("\0{dev}:{}:{}:{}", key.dev, key.space, key.ino))
+}
+
+/// The key of what [`crate::handlers::user_path_lookup`] found at `path`, if no
+/// name leads there. A watch is to be added with it.
+fn watch_nameless(path: &str) -> Option<String> {
+    let (file, _) = crate::handlers::open_file_at(path)?;
+    let key = nameless_key(&*file)?;
+    NAMELESS_WATCHED.store(true, Ordering::Release);
+    Some(key)
+}
+
+fn fs_notify_nameless(file: &dyn FileOps, mask: u32, is_dir: bool) {
+    if NAMELESS_WATCHED.load(Ordering::Acquire) {
+        if let Some(key) = nameless_key(file).filter(|key| path_maybe_watched(key)) {
+            Event::new(&key, Used::Nameless, [Inode::Unknown; 2]).send(mask, is_dir, true);
+        }
+    }
+}
+
+/// [`fs_notify_file`] for the open file `file` with the name `name`. It may have one
+/// and be watched without: what covers it does not cover it for its descriptors.
+fn fs_notify_open_file(name: Option<names::FileName>, file: &dyn FileOps, mask: u32) {
+    if let Some(name) = name {
+        fs_notify_file(&name, mask, false, true);
+    }
+    fs_notify_nameless(file, mask, false);
+}
+
+/// [`fs_notify`] for the file that the walk of `abs_path` ended at, which may be
+/// one that no name leads to.
+fn fs_notify_at(abs_path: &str, mask: u32, is_dir: bool) {
+    if !fs_notify_active() {
+        return;
+    }
+    match crate::handlers::open_file_at(abs_path) {
+        Some((file, _)) => fs_notify_nameless(&*file, mask, is_dir),
+        None => fs_notify(abs_path, mask, is_dir),
+    }
 }
 
 /// inotify half of [`fs_notify`]: for every instance, every watch whose
@@ -1438,24 +1524,28 @@ pub(crate) fn notify_open(abs_path: &str, is_dir: bool) {
 /// IN_ATTRIB on `abs_path` — metadata changed (chmod/chown/utimes). Used
 /// for a path we can name directly (not via an fd).
 pub(crate) fn notify_attrib(abs_path: &str, is_dir: bool) {
-    fs_notify(abs_path, IN_ATTRIB, is_dir);
+    fs_notify_at(abs_path, IN_ATTRIB, is_dir);
 }
 
 /// IN_ATTRIB for the file behind `fd` (fchmod/fchown/futimens), looked up
 /// via the name its open file carries.
-pub(crate) fn notify_attrib_fd(task: u64, fd: u32) {
-    if !fs_notify_active() {
-        return;
-    }
-    if let Some(name) = fd_name(task, fd) {
-        fs_notify_file(&name, IN_ATTRIB, false, true);
+pub(crate) fn notify_attrib_fd(task: u64, fd: u32, file: &dyn FileOps) {
+    if fs_notify_active() {
+        fs_notify_open_file(fd_name(task, fd), file, IN_ATTRIB);
     }
 }
 
 /// IN_MODIFY on `abs_path` — content changed via a path-keyed call
 /// (truncate(2)) with no fd to consult.
 pub fn notify_modify_path(abs_path: &str) {
-    fs_notify(abs_path, IN_MODIFY, false);
+    fs_notify_at(abs_path, IN_MODIFY, false);
+}
+
+/// [`notify_modify_path`] for a file that was reached without a name.
+pub(crate) fn notify_modify_nameless(file: &dyn FileOps) {
+    if fs_notify_active() {
+        fs_notify_open_file(None, file, IN_MODIFY);
+    }
 }
 
 /// IN_MODIFY for a file of the cgroup hierarchy that the kernel changed
@@ -1477,24 +1567,21 @@ pub fn notify_modify_inode(file: &narf_filesystem::ModifiedFile<'_>) {
 }
 
 /// IN_MODIFY for the file behind `fd`, looked up via the name it carries.
-pub(crate) fn notify_modify_fd(task: u64, fd: u32) {
-    if !fs_notify_active() {
-        return;
-    }
-    if let Some(name) = fd_name(task, fd) {
-        fs_notify_file(&name, IN_MODIFY, false, true);
+pub(crate) fn notify_modify_fd(task: u64, fd: u32, file: &dyn FileOps) {
+    if fs_notify_active() {
+        fs_notify_open_file(fd_name(task, fd), file, IN_MODIFY);
     }
 }
 
 /// `fsnotify_modify(file)` for a write that already holds its open file:
 /// the name is the description's own, so no second descriptor-table lookup
 /// runs between the write and its event.
-pub(crate) fn notify_modify_description(description: &crate::fd::OpenFileDescription) {
-    if !fs_notify_active() {
-        return;
-    }
-    if let Some(name) = description.name() {
-        fs_notify_file(&name, IN_MODIFY, false, true);
+pub(crate) fn notify_modify_description(
+    description: &crate::fd::OpenFileDescription,
+    file: &dyn FileOps,
+) {
+    if fs_notify_active() {
+        fs_notify_open_file(description.name(), file, IN_MODIFY);
     }
 }
 
@@ -2001,7 +2088,7 @@ pub fn sys_inotify_add_watch(ctx: &mut dyn TrapContext) {
     // same key through `user_path_lookup`.
     let object = crate::handlers::looked_up_object(task, &found, follow);
     let at = WatchedAt::new(&found.path, None, object.map(|(file, _)| file.inode_key()));
-    let path = event_path(found);
+    let path = watch_nameless(&found.path).unwrap_or_else(|| event_path(found));
     let wd = with_inotify(|m| {
         let st = m.get_mut(&id)?;
         // Re-adding an already-watched path returns the existing wd and
@@ -2854,7 +2941,7 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
                 })
                 .and_then(|(file, superblock)| FanObject::new(&file, &superblock));
         }
-        Some(event_path(found))
+        Some(watch_nameless(&found.path).unwrap_or_else(|| event_path(found)))
     };
     // An anonymous object (no path to key an inode mark on) is accepted, as
     // Linux accepts it; NARF simply has no path event that could match it.

@@ -27,7 +27,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::write_count::WriteCount;
+use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 
 pub mod locks;
@@ -138,6 +139,10 @@ pub(crate) struct OpenFileDescription {
     /// `*at` syscall's directory, the inotify/fanotify close event `__fput`
     /// sends (`fsnotify_close`).
     name: IrqSafeSpinLock<Option<names::FileName>>,
+    /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
+    /// program runs from: until the last use of the description is gone. Before
+    /// the superblock, as it holds the inode.
+    write_count: Option<Arc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
@@ -264,14 +269,43 @@ pub(crate) type Description = Arc<OpenFileDescription>;
 
 /// An open file that no descriptor leads to: the one a program runs from
 /// (`mm->exe_file`). It has no name until it is bound to one, and like an
-/// `O_PATH` file it sends no close event.
-pub(crate) fn open_without_descriptor(ops: &Arc<dyn FileOps>) -> Description {
-    FdTable::new_description(&FdEntry {
+/// `O_PATH` file it sends no close event. `run` is what [`deny_write_access`]
+/// said of it.
+pub(crate) fn open_without_descriptor(
+    ops: &Arc<dyn FileOps>,
+    run: Option<Arc<WriteCount>>,
+) -> Description {
+    let entry = FdEntry {
         ops: Arc::clone(ops),
         offset: 0,
         flags: 0,
         status_flags: O_PATH,
-    })
+    };
+    FdTable::description_with(&entry, 0, run)
+}
+
+/// `get_write_access` of the file `ops` on the superblock `active`: `ETXTBSY` (a
+/// positive errno) while it runs. The file counts as open for writing until what
+/// this returns is dropped.
+#[inline(never)]
+pub(crate) fn get_write_access(
+    ops: &Arc<dyn FileOps>,
+    active: Option<&SuperActive>,
+) -> Result<Option<Arc<WriteCount>>, i64> {
+    let count = WriteCount::writer(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
+    Ok(count.map(Arc::new))
+}
+
+/// `deny_write_access`, as [`get_write_access`] for a file that is to run:
+/// `ETXTBSY` while it is open for writing, as an active swap file is.
+#[inline(never)]
+pub(crate) fn deny_write_access(
+    ops: &Arc<dyn FileOps>,
+    active: Option<&SuperActive>,
+) -> Result<Option<Arc<WriteCount>>, i64> {
+    crate::handlers::swapfile_check(&**ops)?;
+    let count = WriteCount::runner(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
+    Ok(count.map(Arc::new))
 }
 
 const APPEND_LOCK_SHARDS: usize = 64;
@@ -333,6 +367,12 @@ impl OpenFileDescription {
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
     pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
+    }
+
+    /// What makes the file count as open for writing, for a mapping of it to hold
+    /// as well (`vma->vm_file`).
+    pub(crate) fn write_count(&self) -> Option<Arc<WriteCount>> {
+        self.write_count.clone()
     }
 
     /// The `s_flags` of the superblock this file was opened through
@@ -872,12 +912,18 @@ impl FdTable {
         Some(candidate)
     }
 
-    fn install_reserved(&mut self, fd: u32, entry: FdEntry, landlock_denied: u32) -> bool {
+    fn install_reserved(
+        &mut self,
+        fd: u32,
+        entry: FdEntry,
+        landlock_denied: u32,
+        writer: Option<Arc<WriteCount>>,
+    ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
             return false;
         }
-        let description = Self::restricted_description(&entry, landlock_denied);
+        let description = Self::description_with(&entry, landlock_denied, writer);
         self.set_with_description(fd, entry, description);
         true
     }
@@ -892,7 +938,7 @@ impl FdTable {
         for (fd, entry, landlock_denied) in entries {
             let removed = self.reserved.remove(&fd);
             debug_assert!(removed);
-            let description = Self::restricted_description(&entry, landlock_denied);
+            let description = Self::description_with(&entry, landlock_denied, None);
             self.set_with_description(fd, entry, description);
         }
         true
@@ -907,12 +953,16 @@ impl FdTable {
     }
 
     fn new_description(entry: &FdEntry) -> Description {
-        Self::restricted_description(entry, 0)
+        Self::description_with(entry, 0, None)
     }
 
     /// The description of a file whose opener lacked the Landlock rights
-    /// `landlock_denied`.
-    fn restricted_description(entry: &FdEntry, landlock_denied: u32) -> Description {
+    /// `landlock_denied`, and which counts as `write_count` says.
+    fn description_with(
+        entry: &FdEntry,
+        landlock_denied: u32,
+        write_count: Option<Arc<WriteCount>>,
+    ) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
                 offset: entry.offset,
@@ -939,6 +989,7 @@ impl FdTable {
             signal_domain: IrqSafeSpinLock::new(None),
             cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
+            write_count,
             dir_stream: narf_filesystem::DirStream::new(),
         })
     }
@@ -1446,9 +1497,21 @@ pub(crate) struct FdReservation {
     fd: u32,
     active: bool,
     landlock_denied: u32,
+    writer: Option<Arc<WriteCount>>,
 }
 
 impl FdReservation {
+    /// `do_dentry_open`: the file `ops` on the superblock `active` is being opened
+    /// for writing ([`get_write_access`]).
+    pub(crate) fn get_write_access(
+        &mut self,
+        ops: &Arc<dyn FileOps>,
+        active: Option<Arc<SuperActive>>,
+    ) -> Result<(), i64> {
+        self.writer = get_write_access(ops, active.as_deref())?;
+        Ok(())
+    }
+
     /// The file to be installed is one that Landlock does not allow these
     /// rights on ([`OpenFileDescription::landlock_denies`]).
     pub(crate) fn deny_landlock(&mut self, rights: u32) {
@@ -1464,7 +1527,7 @@ impl FdReservation {
 
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
         let installed = with_table(self.task_id, |table| {
-            table.install_reserved(self.fd, entry, self.landlock_denied)
+            table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
         })
         .unwrap_or(false);
         if installed {
@@ -1493,6 +1556,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         fd,
         active: true,
         landlock_denied: 0,
+        writer: None,
     })
 }
 
