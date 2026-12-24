@@ -52,25 +52,30 @@
 //!
 //! ## Queues and bounds
 //!
-//! Each psock has one backlog (Linux's `ingress_skb` plus the work item that
-//! drains it): stream bytes still to be judged, and judged bytes still to be
-//! delivered to this socket's reader or sent out of it. It is bounded by
-//! [`PSOCK_BACKLOG_MAX`] bytes. A redirect into a full backlog drops the
-//! bytes and counts them ([`PsockStats::drops`]); stream input into a full
-//! backlog is refused, which the sender sees as a full socket.
+//! Each psock has a backlog (Linux's `ingress_skb` plus the work item that
+//! drains it) in three queues that move independently of each other:
 //!
-//! The backlog is drained synchronously, by whoever puts work in it or reads
-//! the socket ([`pump`]), one drainer at a time per psock. Redirect chains
-//! recurse at most [`MAX_REDIRECT_DEPTH`] psocks deep; past that the work
-//! waits in the target's backlog for its next drain.
+//! * **input** — received stream bytes still to be judged, and in front of
+//!   them the judged messages whose redirect target has no room yet;
+//! * **ingress** — judged bytes for this socket's reader, its own and those
+//!   other sockets redirect to it;
+//! * **egress** — judged bytes to send out of this socket.
 //!
-//! // LINUX-GAP: Linux drains `ingress_skb` from a workqueue
-//! (`sk_psock_backlog`) and retries a full destination later on its own.
-//! NARF drains when the psock is next touched: a send or receive on the
-//! socket, new input, an acknowledgement that made send room on a
-//! kernel-TCP connection ([`crate::tcp_bpf::after_segment`]), or a read of
-//! the ring a loopback socket writes. Work parked behind a full destination
-//! waits for one of those.
+//! So a socket that cannot send still has its received stream judged, and two
+//! sockets that redirect to each other cannot block one another.
+//!
+//! The bytes of its own stream (input, and what of it passed into ingress),
+//! the bytes redirected into ingress and those in egress are bounded by
+//! [`PSOCK_BACKLOG_MAX`] each. A redirect to a full target waits at the head
+//! of its source's input and is tried again once the target has room; stream
+//! input past the bound is refused, which closes the sender's window. Linux
+//! has no such bound: `sk_psock_skb_redirect` queues without one.
+//!
+//! The backlog is drained synchronously, by whoever puts work in it, makes
+//! room for it or reads the socket ([`pump`]), one drainer at a time per
+//! psock. Redirect chains recurse at most [`MAX_REDIRECT_DEPTH`] psocks deep;
+//! past that, and past the item budget of one drain, the psock's work item
+//! goes on (`sk_psock_backlog`).
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
@@ -78,6 +83,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use crate::strparser::{StrParser, StrpCallbacks};
 
@@ -101,11 +107,15 @@ pub const SK_MSG_PUSH_ROOM: usize = 4096;
 /// Largest message the stream parser assembles (Linux: the socket's receive
 /// buffer). A longer length is `-EMSGSIZE`.
 pub const STRP_MAX_MSG: usize = 128 * 1024;
-/// Bytes one psock's backlog may hold.
+/// Bytes a psock's backlog may hold of its own received stream, of what other
+/// sockets redirect to its reader, and of what waits to be sent out of it,
+/// each.
 pub const PSOCK_BACKLOG_MAX: usize = 256 * 1024;
 /// How many psocks deep one redirect chain is drained in the same call.
 pub const MAX_REDIRECT_DEPTH: u32 = 8;
-/// Backlog items one drain handles before it leaves the rest for the next.
+/// Most bytes joined into one backlog item.
+const BACKLOG_ITEM_MAX: usize = 64 * 1024;
+/// Backlog items one drain handles before it leaves the rest to the work item.
 const MAX_DRAIN_ROUNDS: usize = 256;
 
 /// `-EAGAIN`.
@@ -118,6 +128,8 @@ const ENOMEM: i32 = 12;
 const EPIPE: i32 = 32;
 /// `-EBUSY`.
 const EBUSY: i32 = 16;
+/// `-EOPNOTSUPP`.
+const EOPNOTSUPP: i32 = 95;
 
 /// The socket fields `struct sk_msg_md` and `struct __sk_buff` expose, in
 /// the byte order a BPF load of those fields sees.
@@ -318,6 +330,11 @@ pub trait PsockSocket: Send + Sync {
     /// stream to [`rx_input`]. Returns whether the socket can: a socket whose
     /// receive path has no hook runs no receive programs.
     fn psock_set_rx(&self, psock: Option<&Arc<Psock>>) -> bool;
+    /// Stream input or judged bytes that this socket was told to wait for
+    /// ([`Psock::rx_room`], [`Psock::rx_pending`]) have moved: there may be
+    /// room for more of its stream, and a reader may look again. Called while
+    /// the psock is drained; must not wait.
+    fn psock_rx_progress(&self) {}
     /// `psock` was released: forget it, so that adding the socket to a map
     /// again makes a fresh one.
     fn psock_detach(&self, psock: &Psock);
@@ -404,23 +421,13 @@ struct TxState {
     redir: Option<Redirect>,
 }
 
-/// One unit of backlog work.
+/// One item of a psock's input queue.
 #[derive(Debug)]
-enum Backlog {
+enum Input {
     /// Received stream bytes not yet judged.
     Raw(Vec<u8>),
-    /// Judged bytes for this socket's reader.
-    Ingress(Vec<u8>),
-    /// Judged bytes to send out of this socket.
-    Egress(Vec<u8>),
-}
-
-impl Backlog {
-    fn len(&self) -> usize {
-        match self {
-            Backlog::Raw(d) | Backlog::Ingress(d) | Backlog::Egress(d) => d.len(),
-        }
-    }
+    /// A judged message on its way to another socket.
+    Redirect(Redirect, Vec<u8>),
 }
 
 #[derive(Debug, Default)]
@@ -431,14 +438,109 @@ struct PsockInner {
     rx_on: bool,
     /// The stream parser, while a parser and a stream verdict are set.
     strp: Option<StrParser>,
-    backlog: VecDeque<Backlog>,
-    backlog_bytes: usize,
+    /// This socket's received stream, in order.
+    input: VecDeque<Input>,
+    /// Bytes of its own stream here: `input`, and what passed into `ingress`.
+    input_bytes: usize,
+    /// Judged bytes for this socket's reader; `true` for its own stream's.
+    ingress: VecDeque<(Vec<u8>, bool)>,
+    /// Bytes other sockets redirected into `ingress`.
+    ingress_bytes: usize,
+    /// Judged bytes to send out of this socket.
+    egress: VecDeque<Vec<u8>>,
+    egress_bytes: usize,
+    /// Raw input and ingress items not yet dealt with, the one being worked
+    /// on included: what this socket's reader may still get.
+    for_reader: usize,
+    /// The socket waits for [`PsockSocket::psock_rx_progress`].
+    rx_wait: bool,
+    /// Psocks whose input is blocked by a redirect to this one.
+    waiters: Vec<Weak<Psock>>,
+}
+
+impl PsockInner {
+    /// `data` left `ingress` for the reader, or was dropped.
+    fn uncharge_ingress(&mut self, own: bool, n: usize) {
+        let bytes = if own {
+            &mut self.input_bytes
+        } else {
+            &mut self.ingress_bytes
+        };
+        *bytes = bytes.saturating_sub(n);
+    }
+
+    /// Queue judged bytes for the reader, joining them to the last item where
+    /// that is cheap: a reader sees one stream (`__sk_msg_recvmsg`).
+    fn push_ingress(&mut self, data: Vec<u8>, own: bool) {
+        if own {
+            self.input_bytes += data.len();
+        } else {
+            self.ingress_bytes += data.len();
+        }
+        if let Some((last, last_own)) = self.ingress.back_mut() {
+            if *last_own == own {
+                if let Err(data) = join(last, data) {
+                    self.ingress.push_back((data, own));
+                    self.for_reader += 1;
+                }
+                return;
+            }
+        }
+        self.ingress.push_back((data, own));
+        self.for_reader += 1;
+    }
+
+    fn push_egress(&mut self, data: Vec<u8>) {
+        self.egress_bytes += data.len();
+        match self.egress.back_mut() {
+            Some(last) => {
+                if let Err(data) = join(last, data) {
+                    self.egress.push_back(data);
+                }
+            }
+            None => self.egress.push_back(data),
+        }
+    }
+
+    /// Drop everything waiting (`__sk_psock_zap_ingress`), handing back the
+    /// input queue and the psocks that waited for room.
+    fn zap(&mut self) -> (VecDeque<Input>, Vec<Weak<Psock>>) {
+        self.ingress = VecDeque::new();
+        self.egress = VecDeque::new();
+        self.input_bytes = 0;
+        self.ingress_bytes = 0;
+        self.egress_bytes = 0;
+        self.for_reader = 0;
+        self.rx_wait = false;
+        (
+            core::mem::take(&mut self.input),
+            core::mem::take(&mut self.waiters),
+        )
+    }
+}
+
+/// Append the small `data` to `last` if they fit one backlog item, so that a
+/// stream of tiny messages does not become as many allocations.
+fn join(last: &mut Vec<u8>, data: Vec<u8>) -> Result<(), Vec<u8>> {
+    if last.len() + data.len() > BACKLOG_ITEM_MAX || last.try_reserve(data.len()).is_err() {
+        return Err(data);
+    }
+    last.extend_from_slice(&data);
+    Ok(())
+}
+
+/// A copy of `data`, or `None` without the memory for it.
+fn copy_of(data: &[u8]) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(data.len()).ok()?;
+    v.extend_from_slice(data);
+    Some(v)
 }
 
 /// Counters for one psock.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PsockStats {
-    /// Bytes a full backlog refused or a dead target lost.
+    /// Bytes lost to a dead target or a socket that cannot send any more.
     pub drops: u64,
     /// Messages the stream parser delivered to the verdict.
     pub strp_msgs: u64,
@@ -459,8 +561,14 @@ pub struct Psock {
     tx: IrqSafeSpinLock<TxState>,
     /// One sender at a time runs the send verdict (`lock_sock`).
     tx_busy: AtomicBool,
-    /// One drainer at a time works the backlog.
+    /// One drainer at a time works the backlog; `rx_again` tells it that
+    /// there is something new to look at.
     rx_busy: AtomicBool,
+    rx_again: AtomicBool,
+    /// `psock->work`. Queued, it holds a strong reference to the psock.
+    work: DelayedWork,
+    /// Id of the psock whose `waiters` hold this one, or 0.
+    parked_on: AtomicU32,
     /// Released: the socket closed or left every map.
     dead: AtomicBool,
     drops: AtomicU64,
@@ -498,6 +606,9 @@ impl Psock {
             tx: IrqSafeSpinLock::new(TxState::default()),
             tx_busy: AtomicBool::new(false),
             rx_busy: AtomicBool::new(false),
+            rx_again: AtomicBool::new(false),
+            work: DelayedWork::new(WorkFn::Sync(backlog_work), false),
+            parked_on: AtomicU32::new(0),
             dead: AtomicBool::new(false),
             drops: AtomicU64::new(0),
             strp_msgs: AtomicU64::new(0),
@@ -584,8 +695,9 @@ impl Psock {
     /// # Errors
     ///
     /// `EBUSY` if this psock already runs a program of a kind `progs` sets,
-    /// including the stream and skb verdicts, which exclude each other — the
-    /// psock is left as it was.
+    /// including the stream and skb verdicts, which exclude each other;
+    /// `EOPNOTSUPP` if a receive verdict cannot run as the socket's receive
+    /// path takes none (its connection ended). The psock is left as it was.
     pub fn link(
         self: &Arc<Self>,
         map: Weak<dyn PsockMap>,
@@ -599,6 +711,7 @@ impl Psock {
         // reuseport programs; it takes no programs (`no_progs`).
         let none = PsockProgs::default();
         let progs = if self.listener { &none } else { progs };
+        let undo = (map.as_ptr() as *const (), key.clone());
         let start_rx = {
             let mut g = self.inner.lock();
             let have = &g.progs;
@@ -638,16 +751,49 @@ impl Psock {
             }
             start
         };
-        if start_rx {
-            if let Some(sock) = self.socket() {
-                if !sock.psock_set_rx(Some(self)) {
-                    // No receive hook on this socket: its programs never run,
-                    // which is what `rx_on` must say.
-                    self.inner.lock().rx_on = false;
-                }
-            }
+        if start_rx
+            && self
+                .socket()
+                .is_some_and(|sock| !sock.psock_set_rx(Some(self)))
+        {
+            // No receive hook on this socket: its programs would never run,
+            // and the caller must hear of it.
+            self.undo_link(undo.0, &undo.1, progs);
+            return Err(EOPNOTSUPP);
         }
         Ok(())
+    }
+
+    /// Take back a [`Self::link`] whose receive side could not start.
+    fn undo_link(&self, map: *const (), key: &[u8], progs: &PsockProgs) {
+        let mut old = PsockProgs::default();
+        {
+            let mut g = self.inner.lock();
+            if let Some(i) = g
+                .links
+                .iter()
+                .rposition(|l| l.map.as_ptr() as *const () == map && l.key == key)
+            {
+                g.links.remove(i);
+            }
+            g.rx_on = false;
+            g.strp = None;
+            let p = &mut g.progs;
+            if progs.msg_verdict.is_some() {
+                old.msg_verdict = p.msg_verdict.take();
+            }
+            if progs.stream_parser.is_some() {
+                old.stream_parser = p.stream_parser.take();
+            }
+            if progs.stream_verdict.is_some() {
+                old.stream_verdict = p.stream_verdict.take();
+            }
+            if progs.skb_verdict.is_some() {
+                old.skb_verdict = p.skb_verdict.take();
+            }
+        }
+        // As in [`release`]: no lock is held while a program goes.
+        drop(old);
     }
 
     /// `sock_map_del_link`: the map entry at `key` of `map` no longer holds
@@ -655,6 +801,8 @@ impl Psock {
     /// verdict. Returns whether the psock has no links left — the caller then
     /// releases it from its socket.
     pub fn unlink_from(&self, map: *const (), key: &[u8]) -> bool {
+        // Dropped with no lock held, as in [`release`].
+        let mut old = PsockProgs::default();
         let (stop_rx, empty) = {
             let mut g = self.inner.lock();
             let mut stop_rx = false;
@@ -669,6 +817,11 @@ impl Psock {
                     if let Some(mut s) = g.strp.take() {
                         s.stop();
                     }
+                    // sk_psock_stop_strp / sk_psock_stop_verdict: the slots
+                    // are free for another map's programs.
+                    old.stream_parser = g.progs.stream_parser.take();
+                    old.stream_verdict = g.progs.stream_verdict.take();
+                    old.skb_verdict = g.progs.skb_verdict.take();
                     stop_rx = true;
                 }
             }
@@ -682,38 +835,95 @@ impl Psock {
         empty
     }
 
-    /// Put work on this psock's backlog. Fails when the backlog has no room.
-    fn enqueue(&self, item: Backlog) -> Result<(), Backlog> {
+    /// `sk_psock_skb_redirect`'s queueing: `data` for this socket's reader
+    /// (`ingress`) or to send out of it. Hands `data` back when that queue is
+    /// full; `from` is then drained again once there is room.
+    fn enqueue(
+        &self,
+        data: Vec<u8>,
+        ingress: bool,
+        from: Option<&Arc<Psock>>,
+    ) -> Result<(), Vec<u8>> {
         let mut g = self.inner.lock();
-        if g.backlog_bytes + item.len() > PSOCK_BACKLOG_MAX {
-            return Err(item);
+        let held = if ingress {
+            g.ingress_bytes
+        } else {
+            g.egress_bytes
+        };
+        // An empty queue takes a message of any length.
+        if held != 0 && held + data.len() > PSOCK_BACKLOG_MAX {
+            if let Some(from) = from {
+                if from.parked_on.swap(self.id, Ordering::AcqRel) != self.id {
+                    g.waiters.push(Arc::downgrade(from));
+                }
+            }
+            return Err(data);
         }
-        g.backlog_bytes += item.len();
-        g.backlog.push_back(item);
+        if ingress {
+            g.push_ingress(data, false);
+        } else {
+            g.push_egress(data);
+        }
         Ok(())
     }
 
-    fn requeue_front(&self, item: Backlog) {
+    /// Take over a judged message whose source closes, up to as much again
+    /// as the queue's bound.
+    fn adopt(&self, data: Vec<u8>, ingress: bool) {
         let mut g = self.inner.lock();
-        g.backlog_bytes += item.len();
-        g.backlog.push_front(item);
+        let held = if ingress {
+            g.ingress_bytes
+        } else {
+            g.egress_bytes
+        };
+        if held + data.len() > 2 * PSOCK_BACKLOG_MAX {
+            drop(g);
+            self.drop_bytes(data.len());
+        } else if ingress {
+            g.push_ingress(data, false);
+        } else {
+            g.push_egress(data);
+        }
     }
 
-    fn dequeue(&self) -> Option<Backlog> {
-        let mut g = self.inner.lock();
-        let item = g.backlog.pop_front()?;
-        g.backlog_bytes -= item.len();
-        Some(item)
-    }
-
-    fn backlog_empty(&self) -> bool {
-        self.inner.lock().backlog.is_empty()
+    fn idle(&self) -> bool {
+        let g = self.inner.lock();
+        g.input.is_empty() && g.ingress.is_empty() && g.egress.is_empty()
     }
 
     /// Bytes waiting in the backlog.
     #[must_use]
     pub fn backlog_bytes(&self) -> usize {
-        self.inner.lock().backlog_bytes
+        let g = self.inner.lock();
+        g.input_bytes + g.ingress_bytes + g.egress_bytes
+    }
+
+    /// How much of `want` stream bytes the backlog has room for. When that is
+    /// less, the socket hears [`PsockSocket::psock_rx_progress`] later.
+    #[must_use]
+    pub fn rx_room(&self, want: usize) -> usize {
+        let mut g = self.inner.lock();
+        let room = PSOCK_BACKLOG_MAX.saturating_sub(g.input_bytes);
+        g.rx_wait |= room < want;
+        room.min(want)
+    }
+
+    /// Whether bytes that this socket's reader may still get are here: not
+    /// judged yet, or judged and not handed over. The socket then hears
+    /// [`PsockSocket::psock_rx_progress`] when they move.
+    #[must_use]
+    pub fn rx_pending(&self) -> bool {
+        let mut g = self.inner.lock();
+        let pending = g.for_reader != 0;
+        g.rx_wait |= pending;
+        pending
+    }
+
+    /// Off the waiters of psock `id`.
+    fn unpark(&self, id: u32) {
+        let _ = self
+            .parked_on
+            .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     fn drop_bytes(&self, n: usize) {
@@ -729,16 +939,35 @@ pub fn release(psock: &Arc<Psock>) {
     if psock.dead.swap(true, Ordering::AcqRel) {
         return;
     }
-    let (links, progs) = {
+    let (links, progs, input, waiters) = {
         let mut g = psock.inner.lock();
         g.rx_on = false;
         if let Some(mut s) = g.strp.take() {
             s.stop();
         }
-        g.backlog.clear();
-        g.backlog_bytes = 0;
-        (core::mem::take(&mut g.links), core::mem::take(&mut g.progs))
+        let (input, waiters) = g.zap();
+        (
+            core::mem::take(&mut g.links),
+            core::mem::take(&mut g.progs),
+            input,
+            waiters,
+        )
     };
+    // What was judged and only waited for room is the target's in Linux
+    // (its `ingress_skb`), and outlives this socket.
+    for item in input {
+        if let Input::Redirect(r, data) = item {
+            if r.target.is_live() {
+                r.target.adopt(data, r.ingress);
+                schedule(&r.target, 0);
+            }
+        }
+    }
+    // Redirects that waited for this socket are dropped by their sources.
+    for source in waiters.iter().filter_map(Weak::upgrade) {
+        source.unpark(psock.id);
+        schedule(&source, 0);
+    }
     let (cork, redir) = {
         let mut tx = psock.tx.lock();
         tx.eval = Eval::None;
@@ -886,12 +1115,14 @@ fn redirect_send(r: &Redirect, data: &[u8], depth: u32) -> (usize, Option<i32>) 
         return (0, Some(EPIPE));
     };
     if r.ingress {
-        match r.target.enqueue(Backlog::Ingress(data.to_vec())) {
-            Ok(()) => {
+        // bpf_tcp_ingress: -ENOMEM past the receive buffer
+        // (sk_rmem_schedule).
+        match copy_of(data).map(|v| r.target.enqueue(v, true, None)) {
+            Some(Ok(())) => {
                 drain(&r.target, depth + 1);
                 (data.len(), None)
             }
-            Err(_) => (0, Some(ENOMEM)),
+            _ => (0, Some(ENOMEM)),
         }
     } else {
         match push(target.as_ref(), data, depth + 1) {
@@ -1016,30 +1247,88 @@ pub fn rx_input(psock: &Arc<Psock>, data: &[u8], depth: u32) -> Option<usize> {
     if !psock.rx_on() {
         return None;
     }
-    let room = {
-        let g = psock.inner.lock();
-        PSOCK_BACKLOG_MAX.saturating_sub(g.backlog_bytes)
-    };
-    let n = data.len().min(room);
-    if n > 0 && psock.enqueue(Backlog::Raw(data[..n].to_vec())).is_err() {
+    let mut n = psock.rx_room(data.len());
+    if n < data.len() {
+        // Something may have room again by now.
+        drain(psock, depth);
+        n = psock.rx_room(data.len());
+    }
+    if n == 0 {
         return Some(0);
     }
-    drain(psock, depth);
+    let Some(raw) = copy_of(&data[..n]) else {
+        retry(psock);
+        return Some(0);
+    };
+    rx_take(psock, raw, depth);
     Some(n)
+}
+
+/// [`rx_input`] of bytes that already left the socket's receive queue, for
+/// which the caller saw [`Psock::rx_room`]. If the programs stopped
+/// meanwhile, the bytes are ordinary received data and go to the reader
+/// (`sk_psock_verdict_apply`, `SK_PASS`).
+pub fn rx_take(psock: &Arc<Psock>, data: Vec<u8>, depth: u32) {
+    if data.is_empty() || !psock.is_live() {
+        return;
+    }
+    {
+        let mut g = psock.inner.lock();
+        g.input_bytes += data.len();
+        g.for_reader += 1;
+        g.input.push_back(Input::Raw(data));
+    }
+    drain(psock, depth);
 }
 
 /// Drain `psock`'s backlog now: called when its socket is read or written,
 /// and when the ring its socket sends into is read, so work parked behind a
 /// full destination moves on.
 pub fn pump(psock: &Arc<Psock>) {
-    if !psock.backlog_empty() {
+    if !psock.idle() {
         drain(psock, 0);
+    }
+}
+
+/// `schedule_delayed_work(&psock->work, delay)`: drain `psock`'s backlog from
+/// its work item, `delay` jiffies from now.
+pub fn schedule(psock: &Arc<Psock>, delay: u64) {
+    // SAFETY: the work lives in the psock's `Arc` allocation, which the
+    // reference taken below keeps until the work function gives it back; the
+    // caller's own reference covers the moment in between.
+    if unsafe { workqueue::schedule_delayed_work(&psock.work, delay) } {
+        // SAFETY: the caller holds a strong reference.
+        unsafe { Arc::increment_strong_count(Arc::as_ptr(psock)) };
+    }
+}
+
+/// There was no memory to move `psock`'s stream on: try again a jiffy from
+/// now, the socket's own part included ([`PsockSocket::psock_rx_progress`]).
+pub fn retry(psock: &Arc<Psock>) {
+    psock.inner.lock().rx_wait = true;
+    schedule(psock, 1);
+}
+
+/// `sk_psock_backlog`.
+fn backlog_work(r: WorkRef) {
+    // SAFETY: only `Psock::work` runs this function. `WorkRef` points to the
+    // first field of that `DelayedWork`, and the queued work held the strong
+    // reference that is taken over here.
+    let psock = unsafe {
+        Arc::from_raw(
+            (r.as_ptr() as *const u8).sub(core::mem::offset_of!(Psock, work)) as *const Psock,
+        )
+    };
+    let told = core::mem::take(&mut psock.inner.lock().rx_wait);
+    drain(&psock, 0);
+    if let Some(sock) = psock.socket().filter(|_| told && psock.is_live()) {
+        sock.psock_rx_progress();
     }
 }
 
 /// The receive-side outputs of one judged chunk, in order.
 struct RxOut {
-    own: Vec<Backlog>,
+    own: Vec<Vec<u8>>,
     redirects: Vec<(Redirect, Vec<u8>)>,
 }
 
@@ -1048,6 +1337,7 @@ struct RxOut {
 struct StrpCb<'a> {
     parser: &'a dyn PsockProg,
     verdict: &'a dyn PsockProg,
+    psock: &'a Psock,
     meta: &'a SkMeta,
     out: &'a mut RxOut,
     msgs: u64,
@@ -1060,27 +1350,52 @@ impl StrpCallbacks for StrpCb<'_> {
 
     fn rcv_msg(&mut self, msg: Vec<u8>) {
         self.msgs += 1;
-        judge_skb(self.verdict, self.meta, msg, self.out);
+        judge_skb(self.psock, self.verdict, self.meta, msg, self.out);
     }
 }
 
-/// `sk_psock_verdict_apply`, collecting rather than delivering.
-fn judge_skb(verdict: &dyn PsockProg, meta: &SkMeta, data: Vec<u8>, out: &mut RxOut) {
+/// `sk_psock_verdict_apply`, collecting rather than delivering. A redirect
+/// to the ingress of the socket itself is a pass.
+fn judge_skb(
+    psock: &Psock,
+    verdict: &dyn PsockProg,
+    meta: &SkMeta,
+    data: Vec<u8>,
+    out: &mut RxOut,
+) {
     let mut skb = SkSkb { data, redir: None };
     let ret = verdict.run_skb_verdict(&mut skb, meta);
-    match map_verdict(ret, skb.redir.is_some()) {
-        Eval::Pass => out.own.push(Backlog::Ingress(skb.data)),
-        Eval::Redirect => {
-            if let Some(r) = skb.redir.take() {
-                out.redirects.push((r, skb.data));
+    let redir = skb.redir.take();
+    let data = skb.data;
+    if data.is_empty() {
+        return;
+    }
+    match (map_verdict(ret, redir.is_some()), redir) {
+        (Eval::Redirect, Some(r)) if !(r.ingress && r.target.id == psock.id) => {
+            if let Some((last_r, last)) = out.redirects.last_mut() {
+                if last_r.ingress == r.ingress && last_r.target.id == r.target.id {
+                    if let Err(data) = join(last, data) {
+                        out.redirects.push((r, data));
+                    }
+                    return;
+                }
             }
+            out.redirects.push((r, data));
         }
-        Eval::Drop | Eval::None => {}
+        (Eval::Pass | Eval::Redirect, _) => match out.own.last_mut() {
+            Some(last) => {
+                if let Err(data) = join(last, data) {
+                    out.own.push(data);
+                }
+            }
+            None => out.own.push(data),
+        },
+        (Eval::Drop | Eval::None, _) => {}
     }
 }
 
 /// Judge one chunk of received stream bytes.
-fn judge_raw(psock: &Psock, sock: &dyn PsockSocket, data: &[u8]) -> RxOut {
+fn judge_raw(psock: &Psock, sock: &dyn PsockSocket, data: Vec<u8>) -> RxOut {
     let mut out = RxOut {
         own: Vec::new(),
         redirects: Vec::new(),
@@ -1090,7 +1405,8 @@ fn judge_raw(psock: &Psock, sock: &dyn PsockSocket, data: &[u8]) -> RxOut {
         if !g.rx_on {
             // The receive side stopped since the bytes were queued: they are
             // ordinary received data now.
-            out.own.push(Backlog::Ingress(data.to_vec()));
+            drop(g);
+            out.own.push(data);
             return out;
         }
         (g.progs.clone(), g.strp.take())
@@ -1102,11 +1418,12 @@ fn judge_raw(psock: &Psock, sock: &dyn PsockSocket, data: &[u8]) -> RxOut {
             let mut cb = StrpCb {
                 parser: parser.as_ref(),
                 verdict: verdict.as_ref(),
+                psock,
                 meta: &meta,
                 out: &mut out,
                 msgs: 0,
             };
-            let _ = strp.process(data, &mut cb);
+            let _ = strp.process(&data, &mut cb);
             let msgs = cb.msgs;
             psock.strp_msgs.fetch_add(msgs, Ordering::Relaxed);
             if strp.stopped() {
@@ -1119,106 +1436,199 @@ fn judge_raw(psock: &Psock, sock: &dyn PsockSocket, data: &[u8]) -> RxOut {
                 g.strp = Some(strp);
             }
         }
-        (_, _, Some(verdict)) => judge_skb(verdict.as_ref(), &meta, data.to_vec(), &mut out),
-        _ => out.own.push(Backlog::Ingress(data.to_vec())),
+        (_, _, Some(verdict)) => judge_skb(psock, verdict.as_ref(), &meta, data, &mut out),
+        _ => out.own.push(data),
     }
     out
 }
 
-/// Work `psock`'s backlog until it is empty, a destination is full, or the
-/// round budget is spent. One drainer at a time; a caller that finds the
-/// psock busy leaves its work for the drainer, which looks again after it
-/// lets go.
+/// Work `psock`'s backlog until nothing in it can move. One drainer at a
+/// time; a caller that finds the psock busy leaves its work for the drainer,
+/// which looks again before and after it lets go. A drain that runs out of
+/// its item budget, or is too deep in a redirect chain, leaves the rest to
+/// the work item.
 fn drain(psock: &Arc<Psock>, depth: u32) {
     if depth > MAX_REDIRECT_DEPTH {
+        schedule(psock, 0);
         return;
     }
+    let mut budget = MAX_DRAIN_ROUNDS;
+    psock.rx_again.store(true, Ordering::SeqCst);
+    while psock.rx_again.load(Ordering::SeqCst) {
+        if psock.rx_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        while psock.rx_again.swap(false, Ordering::SeqCst) {
+            if !psock.is_live() {
+                let _zapped = psock.inner.lock().zap();
+            } else if let Some(sock) = psock.socket() {
+                drain_lanes(psock, sock.as_ref(), depth, &mut budget);
+            }
+            // Otherwise the socket is closing: [`release`] deals with what is
+            // here.
+            if budget == 0 {
+                psock.rx_busy.store(false, Ordering::SeqCst);
+                schedule(psock, 0);
+                return;
+            }
+        }
+        psock.rx_busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One drainer's work: each queue as far as it goes, until none moves.
+fn drain_lanes(psock: &Arc<Psock>, sock: &dyn PsockSocket, depth: u32, budget: &mut usize) {
     loop {
-        if psock.rx_busy.swap(true, Ordering::AcqRel) {
+        let sent = drain_egress(psock, sock, depth, budget);
+        let read = drain_ingress(psock, sock, budget);
+        let judged = drain_input(psock, sock, depth, budget);
+        if !(sent || read || judged) {
             return;
         }
-        let Some(sock) = psock.socket().filter(|_| psock.is_live()) else {
+        // Room was made: tell the socket, and the psocks whose redirects
+        // waited for it.
+        let (told, waiters) = {
             let mut g = psock.inner.lock();
-            g.backlog.clear();
-            g.backlog_bytes = 0;
-            drop(g);
-            psock.rx_busy.store(false, Ordering::Release);
-            return;
+            (
+                core::mem::take(&mut g.rx_wait),
+                core::mem::take(&mut g.waiters),
+            )
         };
-        let mut stalled = false;
-        let mut rounds = 0;
-        while let Some(item) = psock.dequeue() {
-            rounds += 1;
-            if rounds > MAX_DRAIN_ROUNDS {
-                psock.requeue_front(item);
-                stalled = true;
-                break;
-            }
-            match item {
-                Backlog::Raw(data) => {
-                    let out = judge_raw(psock, sock.as_ref(), &data);
-                    // This socket's own deliveries go first, in order.
-                    for own in out.own.into_iter().rev() {
-                        psock.requeue_front(own);
-                    }
-                    for (r, bytes) in out.redirects {
-                        deliver_redirect(psock, &r, bytes, depth);
-                    }
-                }
-                Backlog::Ingress(data) => match sock.psock_ingress(&data) {
-                    Some(n) if n < data.len() => {
-                        psock.requeue_front(Backlog::Ingress(data[n..].to_vec()));
-                        stalled = true;
-                        break;
-                    }
-                    Some(_) => {}
-                    None => psock.drop_bytes(data.len()),
-                },
-                Backlog::Egress(data) => match sock.psock_egress(&data, depth + 1) {
-                    Ok(n) if n == data.len() => {}
-                    Ok(n) => {
-                        psock.requeue_front(Backlog::Egress(data[n..].to_vec()));
-                        stalled = true;
-                        break;
-                    }
-                    Err(_) => {
-                        // skb_send_sock failed for good (the socket is
-                        // gone or shut down): sk_psock_backlog drops it.
-                        psock.drop_bytes(data.len());
-                    }
-                },
-            }
+        if told {
+            sock.psock_rx_progress();
         }
-        psock.rx_busy.store(false, Ordering::Release);
-        if stalled || psock.backlog_empty() {
+        for source in waiters.iter().filter_map(Weak::upgrade) {
+            source.unpark(psock.id);
+            drain(&source, depth + 1);
+        }
+        if *budget == 0 {
             return;
         }
     }
 }
 
-/// `sk_psock_skb_redirect`: queue judged bytes on the target psock.
-fn deliver_redirect(from: &Arc<Psock>, r: &Redirect, data: Vec<u8>, depth: u32) {
-    let n = data.len();
+/// Send out of the socket. Whether anything moved.
+fn drain_egress(psock: &Psock, sock: &dyn PsockSocket, depth: u32, budget: &mut usize) -> bool {
+    let mut moved = false;
+    while *budget != 0 {
+        let Some(mut data) = psock.inner.lock().egress.pop_front() else {
+            break;
+        };
+        *budget -= 1;
+        let n = match sock.psock_egress(&data, depth + 1) {
+            Ok(n) => n.min(data.len()),
+            Err(_) => {
+                // skb_send_sock failed for good (the socket is gone or shut
+                // down): sk_psock_backlog drops it.
+                psock.drop_bytes(data.len());
+                data.len()
+            }
+        };
+        moved |= n != 0;
+        let mut g = psock.inner.lock();
+        g.egress_bytes = g.egress_bytes.saturating_sub(n);
+        if n < data.len() {
+            data.drain(..n);
+            g.egress.push_front(data);
+            break;
+        }
+    }
+    moved
+}
+
+/// Hand judged bytes to the socket's reader. Whether anything moved.
+fn drain_ingress(psock: &Psock, sock: &dyn PsockSocket, budget: &mut usize) -> bool {
+    let mut moved = false;
+    while *budget != 0 {
+        let Some((mut data, own)) = psock.inner.lock().ingress.pop_front() else {
+            break;
+        };
+        *budget -= 1;
+        let n = match sock.psock_ingress(&data) {
+            Some(n) => n.min(data.len()),
+            None => {
+                psock.drop_bytes(data.len());
+                data.len()
+            }
+        };
+        moved |= n != 0;
+        let mut g = psock.inner.lock();
+        g.uncharge_ingress(own, n);
+        if n < data.len() {
+            data.drain(..n);
+            g.ingress.push_front((data, own));
+            break;
+        }
+        g.for_reader = g.for_reader.saturating_sub(1);
+    }
+    moved
+}
+
+/// Judge the received stream and pass on its redirects, up to one whose
+/// target has no room. Whether anything moved.
+fn drain_input(psock: &Arc<Psock>, sock: &dyn PsockSocket, depth: u32, budget: &mut usize) -> bool {
+    let mut moved = false;
+    while *budget != 0 {
+        let Some(item) = psock.inner.lock().input.pop_front() else {
+            break;
+        };
+        *budget -= 1;
+        match item {
+            Input::Raw(data) => {
+                let n = data.len();
+                let out = judge_raw(psock, sock, data);
+                let mut g = psock.inner.lock();
+                g.input_bytes = g.input_bytes.saturating_sub(n);
+                for own in out.own {
+                    g.push_ingress(own, true);
+                }
+                for (r, data) in out.redirects.into_iter().rev() {
+                    g.input_bytes += data.len();
+                    g.input.push_front(Input::Redirect(r, data));
+                }
+                g.for_reader = g.for_reader.saturating_sub(1);
+            }
+            Input::Redirect(r, data) => {
+                let n = data.len();
+                if let Err(data) = deliver_redirect(psock, &r, data, depth) {
+                    let mut g = psock.inner.lock();
+                    if psock.is_live() {
+                        g.input.push_front(Input::Redirect(r, data));
+                        break;
+                    }
+                    // [`release`] emptied the queue meanwhile.
+                    drop(g);
+                    r.target.adopt(data, r.ingress);
+                    schedule(&r.target, 0);
+                    continue;
+                }
+                let mut g = psock.inner.lock();
+                g.input_bytes = g.input_bytes.saturating_sub(n);
+            }
+        }
+        moved = true;
+    }
+    moved
+}
+
+/// `sk_psock_skb_redirect`: queue judged bytes on the target psock. Hands
+/// them back when the target has no room; `from` is drained again once it
+/// has.
+fn deliver_redirect(
+    from: &Arc<Psock>,
+    r: &Redirect,
+    data: Vec<u8>,
+    depth: u32,
+) -> Result<(), Vec<u8>> {
     // The target must still be in a map and open (`SK_PSOCK_TX_ENABLED`).
     if !r.target.is_live() || r.target.socket().is_none() {
-        from.drop_bytes(n);
-        return;
+        from.drop_bytes(data.len());
+        return Ok(());
     }
-    let item = if r.ingress {
-        Backlog::Ingress(data)
-    } else {
-        Backlog::Egress(data)
-    };
-    if Arc::ptr_eq(from, &r.target) {
-        // To itself: the bytes stay in this drain, behind what is queued.
-        if from.enqueue(item).is_err() {
-            from.drop_bytes(n);
-        }
-        return;
+    r.target.enqueue(data, r.ingress, Some(from))?;
+    // To itself: the bytes stay in this drain, behind what is queued.
+    if !Arc::ptr_eq(from, &r.target) {
+        drain(&r.target, depth + 1);
     }
-    if r.target.enqueue(item).is_err() {
-        r.target.drop_bytes(n);
-        return;
-    }
-    drain(&r.target, depth + 1);
+    Ok(())
 }

@@ -3530,10 +3530,12 @@ running programs through `PsockProg`, both traits so the module knows
 neither the socket layer nor the BPF runtime. `Psock::new(sock, cookie,
 listener)`; `Psock::link(map, key, progs)` takes a map's programs
 (`EBUSY` when the socket already runs a program of a kind they set,
-`sock_map_link`) and starts the receive side once a receive verdict is set
-(a stream parser with a stream verdict runs through the stream parser, a
-verdict alone judges each received chunk); `unlink_from` reverses one
-link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
+`sock_map_link`; `EOPNOTSUPP` when its receive path takes no psock) and
+starts the receive side once a receive verdict is set (a stream parser with
+a stream verdict runs through the stream parser, a verdict alone judges each
+received chunk); `unlink_from` reverses one link and frees the slots of the
+receive programs it stops (`sock_map_del_link`); `release(psock)` takes it
+out of every map (`PsockMap::unlink`).
 
 - `sendmsg(psock, buf, depth)` is `tcp_bpf_sendmsg` /
   `tcp_bpf_send_verdict`: messages of at most `SK_MSG_MAX` bytes, the
@@ -3546,14 +3548,27 @@ link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
 - `rx_input(psock, data, depth) -> Option<usize>` takes received stream
   bytes while the receive side runs (`None` otherwise). Pass queues them
   for the socket's own reader (`PsockSocket::psock_ingress`), redirect to
-  the target psock's backlog, drop discards. `pump(psock)` drains a
-  backlog stalled behind a full destination.
-- Bounds: one backlog per psock of at most `PSOCK_BACKLOG_MAX` bytes
-  (input past it is refused, a redirect into a full one is dropped and
-  counted in `PsockStats::drops`), redirect chains drained at most
-  `MAX_REDIRECT_DEPTH` psocks deep in one call, stream messages at most
-  `STRP_MAX_MSG` bytes. LINUX-GAP: no backlog work item; a backlog drains
-  when its psock is next touched.
+  the target psock's backlog, drop discards. `rx_take(psock, data, depth)`
+  is the same for bytes that already left the receive queue. `pump(psock)`
+  drains a backlog stalled behind a full destination.
+- The backlog is three queues that move independently: the socket's own
+  stream still to be judged (`input`), judged bytes for its reader
+  (`ingress`) and judged bytes to send out of it (`egress`). A socket that
+  cannot send still has its input judged, so sockets that redirect to each
+  other do not block. Its own stream, what others redirect to its reader and
+  what waits to be sent are bounded by `PSOCK_BACKLOG_MAX` bytes each. A
+  redirect whose target is full waits at the head of its source's input and
+  goes on when the target has room; input past the bound is refused, which
+  closes the sender's window (Linux queues redirects without a bound). A
+  source that closes leaves what was judged to the targets.
+  `Psock::rx_room` and `Psock::rx_pending` tell a socket to wait, and
+  `PsockSocket::psock_rx_progress` that it may look again. Bytes are lost
+  only to a target that is gone or cannot send any more
+  (`PsockStats::drops`).
+- Redirect chains are drained at most `MAX_REDIRECT_DEPTH` psocks deep in
+  one call; the rest, a long backlog and a failed allocation go on in the
+  psock's work item (`sk_psock_backlog`, `schedule(psock, delay)`). Stream
+  messages are at most `STRP_MAX_MSG` bytes.
 - A listener's psock takes no programs (`sock_map_link`, `no_progs`).
 
 `narf_net::tcp_bpf` puts a psock on a kernel-TCP connection
@@ -3562,15 +3577,19 @@ on)` when its receive programs start and stop. TCP calls
 `after_segment(tcb)` once a segment is processed: with a receive verdict
 the queued bytes are taken and judged in order (`sk_psock_verdict_data_ready`
 / `sk_psock_strp_data_ready`), as far as the backlog has room, so a slow
-reader closes TCP's window; the backlog is drained again
-(`sk_psock_write_space`). `ingress(tcb, data)` queues bytes for the
-socket's reader (`ingress_msg`, at most `PSOCK_BACKLOG_MAX`), which
-`recv(tcb, buf, peek) -> Option<Result<usize, i32>>` returns before TCP's
+reader or redirect target closes TCP's window; the backlog is drained again
+(`sk_psock_write_space`), and `rx_progress(tcb)` takes more of the stream
+once it has room. `ingress(tcb, data)` queues bytes for the socket's reader
+(`ingress_msg`, at most `PSOCK_BACKLOG_MAX`), which `recv(tcb, buf, peek) ->
+Option<Result<usize, i32>>` returns before TCP's
 (`tcp_bpf_recvmsg{,_parser}`; `None`: ask TCP), `poll_state` / `readable`
 count as readable and `queue_ioctl(Inq)` reports (`tcp_bpf_ioctl`: TCP's
-own queue only without a receive verdict). A connection that reaches
-TIME-WAIT or CLOSED is unhashed (`unhash(tcb)`, `sock_map_unhash`): its
-psock is released from every map.
+own queue only without a receive verdict). TCP's error and end of stream
+come after the last byte that may be for this reader: while some are being
+judged or wait in the backlog a read is `EAGAIN`, `poll` does not report
+TCP as readable, and the reader is notified when that is over. A connection
+that reaches TIME-WAIT or CLOSED is unhashed (`unhash(tcb)`,
+`sock_map_unhash`): its psock is released from every map.
 
 ## 4. Invariants & safety properties
 

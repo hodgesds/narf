@@ -15,7 +15,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -30,14 +30,18 @@ const EACCES: i32 = 13;
 const EBUSY: i32 = 16;
 const EPROTO: i32 = 71;
 const EMSGSIZE: i32 = 90;
+const EOPNOTSUPP: i32 = 95;
 
 // ── stand-ins ──────────────────────────────────────────────────────
 
-/// A socket whose ingress and egress are byte vectors with a capacity.
+/// A socket whose ingress and egress are byte vectors with a capacity, and
+/// whose receive path takes a psock while `hook` is set.
 struct FakeSock {
     rx: IrqSafeSpinLock<Vec<u8>>,
     tx: IrqSafeSpinLock<Vec<u8>>,
     rx_cap: usize,
+    tx_cap: AtomicUsize,
+    hook: AtomicBool,
 }
 
 impl FakeSock {
@@ -46,6 +50,8 @@ impl FakeSock {
             rx: IrqSafeSpinLock::new(Vec::new()),
             tx: IrqSafeSpinLock::new(Vec::new()),
             rx_cap,
+            tx_cap: AtomicUsize::new(usize::MAX),
+            hook: AtomicBool::new(true),
         })
     }
 
@@ -67,8 +73,11 @@ impl PsockSocket for FakeSock {
     }
 
     fn psock_egress(&self, data: &[u8], _depth: u32) -> Result<usize, i32> {
-        self.tx.lock().extend_from_slice(data);
-        Ok(data.len())
+        let mut g = self.tx.lock();
+        let room = self.tx_cap.load(Ordering::Relaxed).saturating_sub(g.len());
+        let n = data.len().min(room);
+        g.extend_from_slice(&data[..n]);
+        Ok(n)
     }
 
     fn psock_meta(&self) -> SkMeta {
@@ -79,7 +88,7 @@ impl PsockSocket for FakeSock {
     }
 
     fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
-        true
+        self.hook.load(Ordering::Relaxed)
     }
 
     fn psock_detach(&self, _psock: &Psock) {}
@@ -551,3 +560,144 @@ fn smoke_skmsg_receive_verdicts() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/sockmap", smoke_skmsg_receive_verdicts);
+
+/// Bytes whose value depends on their position.
+fn stream(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8).collect()
+}
+
+/// A psock whose verdict redirects everything to the egress of `target`.
+fn forwarder(
+    sock: &Arc<FakeSock>,
+    psock: &Arc<Psock>,
+    target: &Arc<Psock>,
+    m: &Arc<FakeMap>,
+) -> Result<(), &'static str> {
+    let redir = TestProg::new(SK_PASS);
+    *redir.redir.lock() = Some(Redirect {
+        target: target.clone(),
+        ingress: false,
+    });
+    sock.tx_cap.store(0, Ordering::Relaxed);
+    link(psock, m, &rx_progs(None, &redir)).map_err(|_| "linking a verdict failed")
+}
+
+/// Offer `data[*sent..]` in pieces until some of it is refused.
+fn offer(psock: &Arc<Psock>, data: &[u8], sent: &mut usize) {
+    while *sent < data.len() {
+        let end = data.len().min(*sent + 16 * 1024);
+        match skmsg::rx_input(psock, &data[*sent..end], 0) {
+            Some(n) if n > 0 => *sent += n,
+            _ => return,
+        }
+    }
+}
+
+fn redirect_waits() -> Result<(), &'static str> {
+    let m = map();
+    let data = stream(1_000_000);
+    let (a_sock, b_sock) = (FakeSock::new(1 << 20), FakeSock::new(1 << 20));
+    let (a, b) = (psock_for(&a_sock), psock_for(&b_sock));
+    forwarder(&a_sock, &a, &b, &m)?;
+    forwarder(&b_sock, &b, &a, &m)?;
+
+    // b cannot send: a's stream fills b's egress, then a's own input, and is
+    // then refused, with nothing lost.
+    let mut sent = 0;
+    offer(&a, &data, &mut sent);
+    if sent >= data.len() || sent <= PSOCK_BACKLOG_MAX {
+        return Err("a redirect to a full target did not stop its source");
+    }
+    if a.backlog_bytes() > PSOCK_BACKLOG_MAX || b.backlog_bytes() > PSOCK_BACKLOG_MAX {
+        return Err("a stalled redirect grew past its bound");
+    }
+
+    // The other direction still works.
+    if skmsg::rx_input(&b, b"other way", 0) != Some(9) {
+        return Err("a socket that cannot send took no input");
+    }
+    a_sock.tx_cap.store(usize::MAX, Ordering::Relaxed);
+    skmsg::pump(&a);
+    if a_sock.tx() != b"other way" {
+        return Err("two sockets that redirect to each other blocked");
+    }
+
+    // b sends a little at a time; the rest of the stream follows.
+    let mut got = Vec::new();
+    for _ in 0..2_000 {
+        b_sock.tx_cap.store(8192, Ordering::Relaxed);
+        skmsg::pump(&b);
+        got.append(&mut b_sock.tx.lock());
+        offer(&a, &data, &mut sent);
+        if got.len() == data.len() {
+            break;
+        }
+    }
+    if got != data {
+        return Err("a redirected stream lost or reordered bytes");
+    }
+    if a.stats().drops != 0 || b.stats().drops != 0 {
+        return Err("a full target counted drops");
+    }
+
+    // What was judged outlives its source, as Linux's `ingress_skb` does.
+    b_sock.tx_cap.store(0, Ordering::Relaxed);
+    let mut sent = 0;
+    offer(&a, &data, &mut sent);
+    skmsg::release(&a);
+    b_sock.tx_cap.store(usize::MAX, Ordering::Relaxed);
+    skmsg::pump(&b);
+    let got = b_sock.tx();
+    if got.len() <= PSOCK_BACKLOG_MAX || got[..] != data[..got.len()] {
+        return Err("a judged redirect went with the socket it came from");
+    }
+    skmsg::release(&b);
+    Ok(())
+}
+
+/// `sk_psock_skb_redirect` never loses a judged message, whatever the target
+/// can send, and a socket's stream is judged whether or not it can send
+/// itself. Linux queues without a bound; here the source waits.
+fn smoke_skmsg_redirect_waits_for_target() -> TestResult {
+    match redirect_waits() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/sockmap", smoke_skmsg_redirect_waits_for_target);
+
+/// A receive verdict on a socket whose receive path takes no psock is refused
+/// and leaves nothing behind; `sock_map_del_link` frees the program slots of
+/// the map that goes (`sk_psock_stop_strp`, `sk_psock_stop_verdict`).
+fn smoke_skmsg_link_and_unlink_programs() -> TestResult {
+    let m = map();
+    let pass = TestProg::new(SK_PASS);
+    let progs = rx_progs(Some(&pass), &pass);
+    let sock = FakeSock::new(1 << 20);
+    let psock = psock_for(&sock);
+    sock.hook.store(false, Ordering::Relaxed);
+    if link(&psock, &m, &progs) != Err(EOPNOTSUPP) {
+        return TestResult::Fail("a verdict that cannot run was linked");
+    }
+    let have = psock.progs();
+    if psock.link_count() != 0 || have.has_rx() || have.stream_parser.is_some() || psock.rx_on() {
+        return TestResult::Fail("a refused link left programs behind");
+    }
+    sock.hook.store(true, Ordering::Relaxed);
+    let plain = map();
+    if link(&psock, &m, &progs).is_err()
+        || link(&psock, &plain, &PsockProgs::default()).is_err()
+        || !psock.rx_on()
+    {
+        return TestResult::Fail("linking after a refusal failed");
+    }
+    if psock.unlink_from(Arc::as_ptr(&m) as *const (), &[0, 0, 0, 0]) || psock.rx_on() {
+        return TestResult::Fail("removing the verdict's map did not stop the receive side");
+    }
+    if link(&psock, &m, &progs).is_err() || !psock.rx_on() {
+        return TestResult::Fail("the programs of a removed map still held their slots");
+    }
+    skmsg::release(&psock);
+    TestResult::Pass
+}
+kernel_test_in!("net/sockmap", smoke_skmsg_link_and_unlink_programs);
