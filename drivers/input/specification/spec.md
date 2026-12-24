@@ -42,9 +42,11 @@ next wait at once. The AMD SFH and Intel ISH report pumps sleep 5 ms between
 two passes, as `amd_sfh_work_buffer` queues itself again with a delay. These
 pumps run on any CPU.
 
-The PS/2 mouse recovery task runs on the boot CPU, where IRQ 12 is routed: a
-re-probe replaces the decoder state and the evdev node that the interrupt
-handler uses without a lock.
+The PS/2 mouse recovery task is an irq thread of IRQ 12's vector: it runs on
+the CPU that takes the interrupt and moves with it. A re-probe of a PS/2 port
+unpublishes the evdev nodes and waits for the handlers of both port interrupts
+(`synchronize_irq`) before it drops the nodes, as `serio_pause_rx` keeps the
+interrupt out in Linux.
 
 that the bits are finger count — and the keys are advertised under the same
 gate; the middle button (`BTN_MIDDLE`, packet byte 0 bit 2 via

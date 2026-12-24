@@ -371,7 +371,7 @@ static RECOVERY: narf_lib::sync::IrqSafeSpinLock<psmouse::PsmouseRecovery> =
 /// [`psmouse::RecoveryRequest`] by construction below.
 static RECOVERY_REQUEST: AtomicU8 = AtomicU8::new(0);
 
-/// The recovery worker was spawned (once, from `init()`).
+/// The recovery worker was spawned (once, by [`start_recovery_task`]).
 static RECOVERY_TASK_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// A `0xAA` byte arrived at phase 0 and is being held pending
@@ -1877,18 +1877,28 @@ pub unsafe fn init() -> Result<(), InitError> {
         }
     }
 
-    // The recovery worker (issue #2835): drains the
-    // resync/reconnect requests the IRQ feed path raises and
-    // runs the port I/O in task context. Spawned once; a failed
-    // re-probe leaves the worker polling for the next request.
-    if !RECOVERY_TASK_STARTED.swap(true, Ordering::AcqRel) {
-        // On the boot CPU, where IRQ 12 is routed: a re-probe replaces the
-        // decoder state and the evdev node that `on_irq12` uses without a
-        // lock, so the two must not run at the same time.
-        narf_scheduler::spawn_on_boot_cpu(recovery_task());
-    }
-
     Ok(())
+}
+
+/// Start the recovery worker (issue #2835), which drains the resync and
+/// reconnect requests that the IRQ feed path raises and runs the port I/O in
+/// task context. Once: a failed re-probe leaves the worker polling for the
+/// next request. Called when IRQ 12 is routed: the worker runs on the CPU
+/// that takes the interrupt and moves with it, so that a re-probe never
+/// replaces the decoder state under a handler on another CPU. Without a
+/// routed interrupt nothing but the boot CPU's poll feeds the decoder.
+pub(crate) fn start_recovery_task() {
+    if RECOVERY_TASK_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    match wakeup_vector() {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, recovery_task());
+        }
+        None => {
+            narf_scheduler::spawn_on_boot_cpu(recovery_task());
+        }
+    }
 }
 
 /// The exact capability set registered by init, also used by publication
@@ -2646,11 +2656,22 @@ pub(crate) fn trackpoint_evdev_caps() -> Option<DeviceCaps> {
 /// by `reprobe()` and the test hook below — this is the half of
 /// re-probe that does not touch the I/O ports.
 fn drop_stale_registration() {
+    // Linux `serio_pause_rx` before `serio->drv` goes: unpublish the nodes,
+    // then wait for a handler on another CPU that may still use one.
+    for node in [
+        &MOUSE_NODE_PTR,
+        &ALPS_DEV2_PTR,
+        &ALPS_DEV3_PTR,
+        &PT_NODE_PTR,
+        &ELANTECH_TP_NODE_PTR,
+    ] {
+        node.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    }
+    crate::i8042::synchronize_port_irqs();
     if let Some(id) = MOUSE_EVDEV_ID.lock().take() {
         ROUTER.unregister_device(id);
     }
     *MOUSE_EVDEV_NODE.lock() = None;
-    MOUSE_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
     // The ALPS secondary nodes are part of the same
     // registration: a re-probe that re-negotiates a different
     // (or no) ALPS pad must not leave a stale stick/bare-mouse
@@ -2659,12 +2680,10 @@ fn drop_stale_registration() {
         ROUTER.unregister_device(id);
     }
     *ALPS_DEV2_NODE.lock() = None;
-    ALPS_DEV2_PTR.store(core::ptr::null_mut(), Ordering::Release);
     if let Some(id) = ALPS_DEV3_ID.lock().take() {
         ROUTER.unregister_device(id);
     }
     *ALPS_DEV3_NODE.lock() = None;
-    ALPS_DEV3_PTR.store(core::ptr::null_mut(), Ordering::Release);
     ALPS_DEV3_PENDING.store(false, Ordering::Release);
     // The trackpoint node rides the same re-probe cycle: a fresh
     // `init()` re-registers it when the renegotiated pad still
@@ -2674,7 +2693,6 @@ fn drop_stale_registration() {
         ROUTER.unregister_device(id);
     }
     *PT_EVDEV_NODE.lock() = None;
-    PT_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
     PT_PORT.lock().reset();
     PT_REL_DX.store(0, Ordering::Release);
     PT_REL_DY.store(0, Ordering::Release);
@@ -2686,7 +2704,6 @@ fn drop_stale_registration() {
         ROUTER.unregister_device(id);
     }
     *ELANTECH_TP_NODE.lock() = None;
-    ELANTECH_TP_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
     ELANTECH_TP_BTNS.store(0, Ordering::Release);
     // A power-cycled mouse forgets any half-assembled packet and
     // any accumulated delta; the fresh probe starts clean.
@@ -2720,7 +2737,9 @@ pub unsafe fn reprobe() -> Result<(), InitError> {
     drop_stale_registration();
     // SAFETY: same exclusive-port-ownership contract as `init`;
     // the caller upholds it.
-    unsafe { init() }
+    unsafe { init() }?;
+    start_recovery_task();
+    Ok(())
 }
 
 /// Test hook: seed a mouse registration the way `init()` does,
