@@ -36,8 +36,8 @@ tombstoned and flushed before its clusters are freed, so a cut leaks
 clusters rather than dangling a name. The first mutation stamps
 `VolumeDirty` in both boot sectors; `sync` clears it and restamps
 `PercentInUse`. A volume that mounts dirty, fails its boot-region or
-up-case checksum, lacks an allocation bitmap, or sits on a read-only
-device mounts read-only. Symlinks, hard links, device nodes, xattrs, and
+up-case checksum, lacks an allocation bitmap, is longer than its device, or
+sits on a read-only device mounts read-only. Symlinks, hard links, device nodes, xattrs, and
 tmpfiles have no exFAT on-disk form and are refused, as on Linux.
 
 Every layout detail, magic value, and algorithm traces to the public Microsoft

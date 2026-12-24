@@ -9,6 +9,12 @@
 
 use super::FatVersion;
 
+/// Most data clusters each FAT width can number (`MAX_FAT12`, `MAX_FAT16`,
+/// `MAX_FAT32` in Linux `include/uapi/linux/msdos_fs.h`).
+const MAX_FAT12: u32 = 0xFF4;
+const MAX_FAT16: u32 = 0xFFF4;
+const MAX_FAT32: u32 = 0x0FFF_FFF6;
+
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct Bpb {
@@ -105,20 +111,80 @@ impl Bpb {
         }
     }
 
-    /// Determine FAT version based on cluster count logic (MS spec p. 14).
-    pub fn detect_version(&self, fat32_ext: Option<&Fat32ExtBpb>) -> FatVersion {
-        let root_dir_sectors = (self.root_ent_cnt as u32 * 32).div_ceil(self.bytes_per_sec as u32);
-        let fat_size = self.fat_size(fat32_ext);
-        let data_sectors = self.total_sectors()
-            - (self.rsvd_sec_cnt as u32 + (self.num_fats as u32 * fat_size) + root_dir_sectors);
-        let count_of_clusters = data_sectors / self.sec_per_clus as u32;
+    /// First sector of the data area (`sbi->data_start`), or `None` when the
+    /// reserved sectors, the FATs and the root directory do not fit in the
+    /// volume.
+    fn data_start(&self, fat32_ext: Option<&Fat32ExtBpb>) -> Option<u32> {
+        let sector = u64::from(self.bytes_per_sec).max(1);
+        let root_dir_sectors = (u64::from(self.root_ent_cnt) * 32).div_ceil(sector);
+        let start = u64::from(self.rsvd_sec_cnt)
+            + u64::from(self.num_fats) * u64::from(self.fat_size(fat32_ext))
+            + root_dir_sectors;
+        u32::try_from(start)
+            .ok()
+            .filter(|&start| start <= self.total_sectors())
+    }
 
-        if count_of_clusters < 4085 {
-            FatVersion::Fat12
-        } else if count_of_clusters < 65525 {
+    /// Whole clusters in the data area; 0 when there is none.
+    fn data_area_clusters(&self, fat32_ext: Option<&Fat32ExtBpb>) -> u32 {
+        self.data_start(fat32_ext).map_or(0, |start| {
+            (self.total_sectors() - start) / u32::from(self.sec_per_clus).max(1)
+        })
+    }
+
+    /// The volume's data clusters (`sbi->max_cluster - FAT_START_ENT`): what
+    /// the data area holds, but never more than one FAT has entries for
+    /// (`calc_fat_clusters`), so a valid cluster number always has an entry
+    /// of its own.
+    pub fn data_clusters(&self, fat32_ext: Option<&Fat32ExtBpb>, version: FatVersion) -> u32 {
+        let entry_bits: u64 = match version {
+            FatVersion::Fat12 => 12,
+            FatVersion::Fat16 => 16,
+            FatVersion::Fat32 => 32,
+        };
+        let fat_bits = u64::from(self.fat_size(fat32_ext)) * u64::from(self.bytes_per_sec) * 8;
+        // Entries 0 and 1 number no cluster.
+        let in_fat = (fat_bits / entry_bits).saturating_sub(2);
+        self.data_area_clusters(fat32_ext)
+            .min(u32::try_from(in_fat).unwrap_or(u32::MAX))
+    }
+
+    /// Whether the geometry describes a FAT volume: the checks of Linux
+    /// `fat_read_bpb` and `fat_fill_super` (`fs/fat/inode.c`), which refuse
+    /// anything else with `-EINVAL`. All later sector and cluster arithmetic
+    /// relies on them: no divisor is 0, and every sector number the BPB
+    /// implies fits in 32 bits. Two differ: metadata longer than the volume is
+    /// refused here, and a root directory that ends inside a sector is not.
+    pub fn is_valid(&self, fat32_ext: Option<&Fat32ExtBpb>) -> bool {
+        let bytes_per_sec = self.bytes_per_sec;
+        if self.rsvd_sec_cnt == 0
+            || self.num_fats == 0
+            || !matches!(bytes_per_sec, 512 | 1024 | 2048 | 4096)
+            || !self.sec_per_clus.is_power_of_two()
+            || self.fat_size(fat32_ext) == 0
+            || self.data_start(fat32_ext).is_none()
+        {
+            return false;
+        }
+        let version = self.detect_version(fat32_ext);
+        let max = match version {
+            FatVersion::Fat12 => MAX_FAT12,
+            FatVersion::Fat16 => MAX_FAT16,
+            FatVersion::Fat32 => MAX_FAT32,
+        };
+        self.data_clusters(fat32_ext, version) <= max
+    }
+
+    /// Determine the FAT version as Linux `fat_fill_super` does: a volume
+    /// whose only FAT size is the 32-bit field is FAT32; the cluster count
+    /// tells FAT12 from FAT16 (MS spec p. 14).
+    pub fn detect_version(&self, fat32_ext: Option<&Fat32ExtBpb>) -> FatVersion {
+        if self.fat_sz_16 == 0 && fat32_ext.is_some_and(|ext| ext.fat_sz_32 != 0) {
+            FatVersion::Fat32
+        } else if self.data_area_clusters(fat32_ext) > MAX_FAT12 {
             FatVersion::Fat16
         } else {
-            FatVersion::Fat32
+            FatVersion::Fat12
         }
     }
 }

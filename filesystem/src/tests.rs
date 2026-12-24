@@ -4402,6 +4402,109 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_cache_notifications);
 
+/// A connection keeps a bounded amount of what its server stores and of the
+/// answers that the server does not read, and nothing before it is mounted or
+/// after it is gone.
+fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
+    use crate::fuse::*;
+    use crate::fuse_conn::{DevFuse, FuseConnection, FuseFs};
+    use crate::FsError;
+
+    let store = |nodeid: u64, data: &[u8]| {
+        let mut body = pod_as_bytes(&FuseNotifyStoreOut {
+            nodeid,
+            offset: 0,
+            size: data.len() as u32,
+            padding: 0,
+        });
+        body.extend_from_slice(data);
+        fuse_reply(0, FUSE_NOTIFY_STORE, &body)
+    };
+    let retrieve = |nodeid: u64| {
+        let body = pod_as_bytes(&FuseNotifyRetrieveOut {
+            notify_unique: 1,
+            nodeid,
+            offset: 0,
+            size: 4096,
+            padding: 0,
+        });
+        fuse_reply(0, FUSE_NOTIFY_RETRIEVE, &body)
+    };
+    let fixed = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseNotifyRetrieveIn>();
+
+    let conn = FuseConnection::new();
+    // The data of the first of 1000 pages is gone, that of the last is not.
+    let page = [0x5au8; 4096];
+    for nodeid in 1..=1000 {
+        if conn.complete_reply(&store(nodeid, &page)).is_err() {
+            return TestResult::Fail("FUSE_NOTIFY_STORE refused");
+        }
+    }
+    for (nodeid, kept) in [(1, 0), (1000, page.len())] {
+        if conn.complete_reply(&retrieve(nodeid)).is_err() {
+            return TestResult::Fail("FUSE_NOTIFY_RETRIEVE refused");
+        }
+        let Some(reply) = conn.dequeue_request() else {
+            return TestResult::Fail("FUSE_NOTIFY_RETRIEVE not answered");
+        };
+        if reply.len() != fixed + kept || reply[fixed..] != page[..kept] {
+            return TestResult::Fail("wrong data from FUSE_NOTIFY_RETRIEVE");
+        }
+    }
+
+    // Data too large to keep is not kept, and neither is what it replaced.
+    let large = alloc::vec![0xa5u8; 32 * 4096];
+    if conn.complete_reply(&store(999, &large)).is_err()
+        || conn.complete_reply(&retrieve(999)).is_err()
+        || !conn
+            .dequeue_request()
+            .is_some_and(|reply| reply.len() == fixed)
+    {
+        return TestResult::Fail("a store left older data in its place");
+    }
+
+    // Unread answers: refused at some point, and taken again after a read.
+    let mut queued = 0;
+    let refused = loop {
+        match conn.complete_reply(&retrieve(1000)) {
+            Ok(_) if queued < 1000 => queued += 1,
+            Ok(_) => return TestResult::Fail("unread answers have no limit"),
+            Err(error) => break error,
+        }
+    };
+    if refused != FsError::OutOfMemory || queued == 0 || conn.waiting_requests() != queued {
+        return TestResult::Fail("an answer past the limit was not ENOMEM");
+    }
+    while conn.dequeue_request().is_some() {}
+    if conn.complete_reply(&retrieve(1000)).is_err() {
+        return TestResult::Fail("the limit counts answers that were read");
+    }
+    conn.disconnect();
+    if conn.complete_reply(&retrieve(1000)) != Err(FsError::NoDevice)
+        || conn.complete_reply(&store(1, &page)).is_err()
+        || conn.has_request()
+    {
+        return TestResult::Fail("a dead connection queued an answer");
+    }
+
+    let dev = DevFuse::open_new();
+    let message = store(1, &page);
+    let write = || narf_scheduler::block_on_spin(dev.write(0, &message));
+    if write() != Err(FsError::OperationNotPermitted) {
+        return TestResult::Fail("a write to /dev/fuse before the mount was not EPERM");
+    }
+    let Some(mounted) = DevFuse::connection_of(&dev) else {
+        return TestResult::Fail("/dev/fuse has no connection");
+    };
+    let fs = FuseFs::new("fuse-notify", mounted);
+    if write() != Ok(message.len()) {
+        return TestResult::Fail("a write to a mounted /dev/fuse failed");
+    }
+    drop(fs);
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_notifications_are_bounded);
+
 fn smoke_fs_fuse_batches_forgets() -> TestResult {
     use crate::fuse::*;
     use crate::fuse_conn::FuseConnection;

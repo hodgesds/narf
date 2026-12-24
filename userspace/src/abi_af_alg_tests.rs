@@ -672,6 +672,58 @@ fn smoke_af_alg_hash_accept_clones_state() -> TestResult {
 }
 kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_accept_clones_state);
 
+/// An open digest holds no input where the hash can take it in pieces. One
+/// that cannot keeps at most what the socket may queue.
+fn smoke_af_alg_hash_open_digest_memory() -> TestResult {
+    with_setup(|| {
+        let _unrestricted = Unrestricted::new();
+        let piece = alloc::vec![0x5au8; 64 * 1024];
+        let fd = bound("hash", "sha256")?;
+        let op = accept(fd)?;
+        // More than the default send buffer in all.
+        for _ in 0..6 {
+            if send(op, &piece, MSG_MORE) != piece.len() as i64 {
+                return Err("a piece of a long message was refused");
+            }
+        }
+        let reference = capi::alloc_hash("sha256")
+            .and_then(|t| t.digest_sync(&alloc::vec![0x5au8; 6 * 64 * 1024]))
+            .map_err(|_| "reference digest failed")?;
+        if recv_vec(op, 32).map_err(|_| "recv failed")? != reference {
+            return Err("the digest of a long message mismatch");
+        }
+        close(op);
+        close(fd);
+
+        let fd = bound("hash", "sha3-256")?;
+        let op = accept(fd)?;
+        if send(op, b"ab", MSG_MORE) != 2 {
+            return Err("sha3-256 partial send failed");
+        }
+        let clone = accept(op)?;
+        let reference = capi::alloc_hash("sha3-256")
+            .and_then(|t| t.digest_sync(b"abc"))
+            .map_err(|_| "reference digest failed")?;
+        if digest_once(clone, b"c")? != reference {
+            return Err("sha3-256 over MSG_MORE pieces mismatch");
+        }
+        // 4 MiB in all.
+        let refused = (0..64).any(|_| send(op, &piece, MSG_MORE) == ENOMEM);
+        if !refused {
+            return Err("a socket kept more input than it may queue");
+        }
+        // The digest went with the refused send.
+        if digest_once(op, b"abc")? != reference {
+            return Err("a refused send left its digest open");
+        }
+        close(clone);
+        close(op);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_open_digest_memory);
+
 fn smoke_af_alg_hmac_keys() -> TestResult {
     with_setup(|| {
         let _unrestricted = Unrestricted::new();

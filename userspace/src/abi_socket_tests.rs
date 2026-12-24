@@ -14140,6 +14140,90 @@ kernel_test_in!(
     smoke_abi_tcp_listen_on_two_devices
 );
 
+/// `SO_BINDTODEVICE` on an IPv6 listener, set before or after `listen`: a
+/// connection to `::1` arrives on loopback, one to another address of this
+/// host on that address's device. A listener bound to a device gets only
+/// what arrives there, an unbound one gets both.
+fn smoke_abi_tcp6_listener_device() -> TestResult {
+    with_setup(|| {
+        const NIC_ADDR: [u8; 16] = [0xfd, 0, 0, 0x31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6];
+        let name = narf_net::iface::register("abi-l6%d", [2, 0, 0, 0, 49, 6], |_, _| Ok(()));
+        let listener = sockopt_socket(so::AF_INET6, SOCK_STREAM | SOCK_NONBLOCK)?;
+        narf_net::ipv6::addrs::add_in(
+            0,
+            narf_net::ipv6::addrs::Ipv6IfAddr {
+                iface: name.clone(),
+                addr: NIC_ADDR,
+                prefix_len: 64,
+                state: narf_net::ipv6::addrs::AddrState::Preferred,
+                scope: narf_net::ipv6::addrs::scope_of(&NIC_ADDR),
+                preferred_deadline_ns: u64::MAX,
+                valid_deadline_ns: u64::MAX,
+                temporary: false,
+            },
+        );
+        let endpoint = sockaddr_in6([0; 16], 34128, 0);
+        // Whether a new connection to `addr` reaches the listener.
+        let reached = |addr: [u8; 16]| -> Result<bool, &'static str> {
+            let local = sockaddr_in6(addr, 34128, 0);
+            let client = sockopt_socket(so::AF_INET6, SOCK_STREAM | SOCK_NONBLOCK)?;
+            let _ = call(
+                Syscall::SocketConnect.raw(),
+                a2(client, local.as_ptr() as u64, local.len() as u64),
+            );
+            let accepted = call(Syscall::SocketAccept.raw(), a0(listener));
+            sockopt_close(&[client]);
+            match accepted {
+                Some(EAGAIN) => Ok(false),
+                Some(fd) if fd >= 0 => {
+                    sockopt_close(&[fd as u64]);
+                    Ok(true)
+                }
+                _ => Err("accept failed"),
+            }
+        };
+        let result = (|| {
+            sockopt_bind(listener, &endpoint)?;
+            if sockopt_set(listener, SOL_SOCKET, SO_BINDTODEVICE, name.as_bytes())? != 0 {
+                return Err("failed to bind the listener to the NIC");
+            }
+            if call(Syscall::SocketListen.raw(), a1(listener, 4)) != Some(0) {
+                return Err("listen failed");
+            }
+            if reached(IN6ADDR_LOOPBACK)? {
+                return Err("a listener on the NIC got a loopback connection");
+            }
+            if !reached(NIC_ADDR)? {
+                return Err("a listener on the NIC missed a connection to the NIC's address");
+            }
+            if sockopt_set(listener, SOL_SOCKET, SO_BINDTODEVICE, b"lo")? != 0 {
+                return Err("failed to bind the listener to lo");
+            }
+            if !reached(IN6ADDR_LOOPBACK)? {
+                return Err("a listener on lo missed a loopback connection");
+            }
+            if reached(NIC_ADDR)? {
+                return Err("a listener on lo got a connection to the NIC's address");
+            }
+            if sockopt_set(listener, SOL_SOCKET, SO_BINDTODEVICE, b"")? != 0 {
+                return Err("failed to unbind the listener");
+            }
+            if !reached(IN6ADDR_LOOPBACK)? || !reached(NIC_ADDR)? {
+                return Err("an unbound listener missed a local connection");
+            }
+            Ok(())
+        })();
+        sockopt_close(&[listener]);
+        narf_net::ipv6::addrs::remove_in(0, &name, &NIC_ADDR);
+        narf_net::iface::unregister(&name);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-bind-listen",
+    smoke_abi_tcp6_listener_device
+);
+
 /// systemd-resolved's `link_address_update_rtnl` reads IFA_FLAGS from every
 /// RTM_NEWADDR and fails the whole manager with ENODATA when it is absent
 /// ("Could not create manager: No data available"). Linux always emits it
@@ -15031,4 +15115,81 @@ fn smoke_abi_socket_unix_stream_nonblocking_read_write() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_socket_unix_stream_nonblocking_read_write
+);
+
+/// EPIPE from the calls that write to a socket as to a file comes with SIGPIPE
+/// for a stream (`unix_stream_sendmsg`), and without it for datagrams and
+/// records after the receiver's `shutdown(SHUT_RD)` (`unix_dgram_sendmsg`).
+fn smoke_abi_socket_file_writes_raise_sigpipe_for_streams_only() -> TestResult {
+    with_setup(|| {
+        const SHUT_RD: u64 = 0;
+        let task = crate::handlers::current_task_id();
+        let byte = *b"x";
+        let at = byte.as_ptr() as u64;
+        let iov = [at, 1u64];
+        let write = Syscall::Write.raw();
+
+        let file = match call(Syscall::MemfdCreate.raw(), a1(c"source".as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("memfd_create failed"),
+        };
+        let mut ends = [0i32; 2];
+        if call(Syscall::Pipe2.raw(), a1(ends.as_mut_ptr() as u64, 0)) != Some(0) {
+            return Err("pipe2 failed");
+        }
+        let (rd, wr) = (ends[0] as u64, ends[1] as u64);
+        if call(write, a2(file, at, 1)) != Some(1) || call(write, a2(wr, at, 1)) != Some(1) {
+            return Err("could not fill the sources");
+        }
+
+        for (kind, stream) in [
+            (SOCK_STREAM, true),
+            (SOCK_DGRAM, false),
+            (SOCK_SEQPACKET, false),
+        ] {
+            let (tx, rx) = make_pair(kind | SOCK_NONBLOCK)?;
+            let gone = if stream {
+                call(Syscall::Close.raw(), a0(rx))
+            } else {
+                call(Syscall::SocketShutdown.raw(), a1(rx, SHUT_RD))
+            };
+            if gone != Some(0) {
+                return Err("could not end the receiving side");
+            }
+            let mut offset = 0u64;
+            for (number, args) in [
+                (write, a2(tx, at, 1)),
+                (Syscall::Writev.raw(), a2(tx, iov.as_ptr() as u64, 1)),
+                (
+                    Syscall::Sendfile.raw(),
+                    a3(tx, file, &mut offset as *mut u64 as u64, 1),
+                ),
+                (Syscall::Splice.raw(), a5(rd, 0, tx, 0, 1, 0)),
+            ] {
+                crate::handlers::clear_signal_pending(task, 13);
+                let result = call(number, args);
+                let raised =
+                    crate::handlers::signal_pending_bits(task) & crate::handlers::sig_bit(13) != 0;
+                crate::handlers::clear_signal_pending(task, 13);
+                if result != Some(EPIPE) {
+                    return Err("a write without a receiver is not EPIPE");
+                }
+                if raised != stream {
+                    return Err("SIGPIPE does not go by the type of the socket");
+                }
+            }
+            let _ = call(Syscall::Close.raw(), a0(tx));
+            if !stream {
+                let _ = call(Syscall::Close.raw(), a0(rx));
+            }
+        }
+        for fd in [file, rd, wr] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_file_writes_raise_sigpipe_for_streams_only
 );

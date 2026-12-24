@@ -1797,7 +1797,8 @@ carry the low 16 bits of their snapshot's generation in `nfgenmsg.res_id`.
 The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a
 private copy of the ruleset, which replaces the ruleset at the end as one new
 generation. After an error in any of them, or without the end, nothing is
-changed (`nfnetlink_rcv_batch`). Conntrack mutations plus unsupported
+changed. A batch is answered with errors and acknowledgements only
+(`nfnetlink_rcv_batch`). Conntrack mutations plus unsupported
 nfnetlink subsystems return `EOPNOTSUPP`; Linux netlink does not grant ambient
 filter/NAT authority.
 
@@ -1936,9 +1937,12 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
-listener with a device binding. Passive opens inherit that binding, and
-accept-queue selection stays within listeners with the same binding.
+`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` and
+`listen6_on_in(ns, addr, port, backlog, oif)` publish an IPv4 or IPv6 listener
+with a device binding: only segments that arrive on that device
+(`handle_segment_on`, `handle_segment6_on`: `dif`) match it. Passive opens
+inherit that binding, and accept-queue selection stays within listeners with
+the same binding.
 Passive-open children are bounded and owned until accepted: a listener
 holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
 (further SYNs are dropped for the peer to retransmit; no SYN cookies),
@@ -1952,6 +1956,21 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
 check is ignored, and none of these changes the child.
+A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
+SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
+segment without RST passes `tcp_validate_incoming`'s checks before it is
+processed, for IPv4 and IPv6 alike: PAWS, a sequence number within the
+advertised window, no SYN, and an acknowledgement number between
+`SND.UNA - min(largest window seen, bytes acknowledged)` and the highest
+sequence number sent (RFC 5961 §5.2). A segment that fails changes nothing,
+`ts_recent` included, and is answered with the current ACK; challenge ACKs,
+those for an in-window RST among them, and answers to segments that carry no
+data go out at most once per `TCP_INVALID_RATELIMIT_NS` (500 ms) per
+connection. The advertised window ends at the furthest edge any ACK of ours
+carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not move it back.
+A pure ACK is numbered with the highest sequence number sent, or with the end
+of the peer's window once it has shrunk that to end before it
+(`tcp_acceptable_seq`).
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
@@ -1991,8 +2010,12 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. ICMPv6 Packet Too Big
-messages monotonically reduce the namespace-scoped destination cache.
+socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+message sets the last one when it quotes a packet that a UDP socket of the
+namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`) or a WireGuard
+device's, and reports an MTU of at least 1280 that is smaller than the known
+one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
+destinations per namespace; the oldest makes room.
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -2017,7 +2040,14 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_csum_at`) follows the same rule.
+reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+queues are keyed by (namespace, saddr, daddr, id), and by the arrival
+interface for a link-local or multicast destination. Overlapping fragments
+discard the datagram (RFC 5722); a packet that is whole despite its Fragment
+header is not queued (RFC 6946). Over `IPV6_FRAG_HIGH_THRESH` (4 MiB per
+namespace) every fragment is refused. After 60 s a queue is freed by the IPv6
+timer or the namespace's next fragment, sending ICMPv6 Time Exceeded code 1 by
+the interface the fragments came from when offset 0 had arrived.
 `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
 
@@ -2589,6 +2619,7 @@ socket layer parks the task.
 pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
+pub fn listen6_on_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize, oif: u32) -> Result<u32, ()>;
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
 pub fn send_errno_sockc(id: u32, buf: &[u8],
@@ -3198,6 +3229,20 @@ nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
 registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
+
+Software devices give received frames back to the stack through
+`softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): a veth end, a VXLAN or
+WireGuard device's inner frame, a packet an SA hands to loopback or to an xfrm
+interface of another namespace. The first frame on a CPU is received inside
+the call; one that arrives while that runs waits in the CPU's backlog (at most
+`NETDEV_MAX_BACKLOG` frames, then dropped and counted on the device) and is
+received after it, `dev_weight` = 64 per round, the rest by a task on that
+CPU. A round is not preempted. The kernel stack in use therefore does not
+grow with the number of devices or headers a frame goes through. Transmits
+that lead into another device's transmit nest at most 1 +
+`XMIT_RECURSION_LIMIT` (8) deep per task (`dev_xmit_recursion`); past that, or
+with less than 16 KiB of a task's stack left, the transmit fails and is
+counted as dropped.
 
 Bridge and VXLAN forwarding tables age: an address not seen for
 `IFLA_BR_AGEING_TIME` / `IFLA_VXLAN_AGEING` (300 s) leaves within 10 s after
@@ -3866,6 +3911,10 @@ References (public-only, all IETF documents):
   that has not answered within 3 s loses its queue and its `Incomplete` entry
   by the next IPv6 packet that has to wait, or by the neighbour table's
   periodic collection.
+- `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
+  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace a message arrived in and deliver to that namespace's sockets
+  only (`raw_v6_match`).
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
@@ -3911,6 +3960,42 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- Neighbour discovery is taken only with hop limit 255 and unfragmented
+  (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
+  neighbour table and creates none; it replaces a known address only with the
+  Override flag (`__neigh_update`). An entry is created when a packet needs the
+  neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
+  Advertisement or an accepted Redirect that carries the sender's or target's
+  link-layer address. A neighbour is asked three times, a second apart, and
+  removed without an answer; an address not confirmed for 30 s is asked for
+  again five seconds after its next use. The table holds at most
+  `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
+  that holds the most loses the one of least use. With 128 or more, idle ones
+  that are no default router leave after 60 s. `connect(2)` to an unknown
+  neighbour asks for it before it fails with `EHOSTUNREACH`, and so does a TCP
+  segment that is to be answered, whose retransmission is answered then.
+- `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
+  current first hop of its destination, to another router on the link or to the
+  destination itself, while the interface does not forward and
+  `net.ipv6.conf.<dev>.accept_redirects` is not 0. It is kept beside the FIB,
+  for at most 5120 destinations per namespace, until the destination's route
+  has another gateway or no packet has used it for 60 s.
+- Routes from Router Advertisements stand beside configured ones; a
+  configured route to the same prefix and interface replaces them until the
+  next advertisement. An interface keeps `route::MAX_LEARNED` = 16 default
+  routers and as many on-link prefixes, each until its lifetime ends; lifetime
+  0 removes it. Among routes that are as good, the one learned first is used
+  until its router does not answer three solicitations
+  (`route::neighbours_failed`); then it goes behind the others. The router
+  preference (RFC 4191) is reported and does not influence the choice. SLAAC
+  stops at `net.ipv6.conf.<dev>.max_addresses` addresses
+  (16), refreshes the lifetimes of those it has without changing their state
+  (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
+  prefix is still preferred. A new address is tentative until its duplicate
+  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4): one probe within a
+  second, with a nonce (RFC 7527), and a second for an answer. Another node's
+  probe or advertisement for the address removes it. Expired routes and addresses leave within 30 s
+  (`ip6_rt_gc_interval`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

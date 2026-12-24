@@ -96,23 +96,28 @@ impl LogCsums {
     /// or empty when the log has none (`nodatasum`, preallocation). A log
     /// that covers only part of a new extent (Linux logs the referenced
     /// part of an uncompressed one) is not replayed here.
+    ///
+    /// The work is bounded by the checksums the log holds, not by `len`.
     fn of_extent(&self, bytenr: u64, len: u64) -> Result<Vec<u8>, FsError> {
-        let sectors = len / self.sectorsize;
+        let end = bytenr.checked_add(len).ok_or(FsError::InvalidData)?;
         let mut out = Vec::new();
-        let mut missing = 0u64;
-        for i in 0..sectors {
-            match self.sector(bytenr + i * self.sectorsize) {
-                Some(sum) => out.extend_from_slice(sum),
-                None => missing += 1,
-            }
+        for i in 0..len / self.sectorsize {
+            let Some(sum) = self.sector(bytenr + i * self.sectorsize) else {
+                // Nothing for the first sector: is there any further in?
+                let partial = i != 0
+                    || self
+                        .items
+                        .range(bytenr..end)
+                        .any(|(_, body)| !body.is_empty());
+                return if partial {
+                    Err(FsError::Unsupported)
+                } else {
+                    Ok(Vec::new())
+                };
+            };
+            out.extend_from_slice(sum);
         }
-        if missing == sectors {
-            Ok(Vec::new())
-        } else if missing == 0 {
-            Ok(out)
-        } else {
-            Err(FsError::Unsupported)
-        }
+        Ok(out)
     }
 }
 
@@ -121,8 +126,8 @@ impl LogCsums {
 async fn read_logs<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     log_root: u64,
-) -> Result<(Vec<SubvolLog>, Vec<u64>), FsError> {
-    let mut blocks = Vec::new();
+) -> Result<(Vec<SubvolLog>, BTreeSet<u64>), FsError> {
+    let mut blocks = BTreeSet::new();
     tree_blocks(vol, log_root, &mut blocks).await?;
     let start = BtrfsKey::new(format::TREE_LOG_OBJECTID, format::ROOT_ITEM_KEY, 0);
     let mut cursor = btree::Cursor::seek(vol, log_root, &start).await?;
@@ -139,6 +144,7 @@ async fn read_logs<B: BlockDevice + 'static>(
         let mut items = Vec::new();
         let mut log_cursor = btree::Cursor::seek(vol, root, &BtrfsKey::new(0, 0, 0)).await?;
         while let Some((item_key, body)) = log_cursor.current()? {
+            items.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
             items.push((item_key, body.to_vec()));
             log_cursor.advance().await?;
         }
@@ -151,23 +157,50 @@ async fn read_logs<B: BlockDevice + 'static>(
     Ok((logs, blocks))
 }
 
-/// The address of every block of the tree at `root`.
+/// Add the address of every block of the log tree at `root` to `blocks`.
+///
+/// Each child is checked against its parent as every tree walk checks it
+/// ([`btree::verify_child`]: generation, level, first key), so the levels
+/// strictly descend. No block belongs to two places of a log: one that is
+/// named twice is corruption, which also bounds the walk by the filesystem's
+/// size.
 async fn tree_blocks<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     root: u64,
-    out: &mut Vec<u64>,
+    blocks: &mut BTreeSet<u64>,
 ) -> Result<(), FsError> {
-    let mut stack = alloc::vec![root];
-    while let Some(addr) = stack.pop() {
-        out.push(addr);
-        let node = vol.read_node(addr).await?;
-        if btree::level(&node)? > 0 {
-            for slot in 0..btree::nritems(&node)? as usize {
-                stack.push(btree::internal_blockptr(&node, slot)?);
-            }
+    if !blocks.insert(root) {
+        return Err(FsError::InvalidData);
+    }
+    // The nodes from the root down, each with the next child to visit.
+    let mut path = alloc::vec![(vol.read_node_shared(root).await?, 0usize)];
+    while let Some((node, next)) = path.last_mut() {
+        let slot = *next;
+        if btree::level(node)? == 0 || slot >= btree::nritems(node)? as usize {
+            path.pop();
+            continue;
         }
+        *next += 1;
+        if !blocks.insert(btree::internal_blockptr(node, slot)?) {
+            return Err(FsError::InvalidData);
+        }
+        let child = btree::read_child_shared(vol, node, slot).await?;
+        path.push((child, 0));
     }
     Ok(())
+}
+
+/// Whether `[bytenr, bytenr + len)` can be one data extent: whole sectors,
+/// inside one chunk (`btrfs_alloc_logged_file_extent` fails for an extent
+/// without a block group).
+fn is_data_extent<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>, bytenr: u64, len: u64) -> bool {
+    let sectorsize = u64::from(vol.sectorsize());
+    len != 0
+        && bytenr % sectorsize == 0
+        && len % sectorsize == 0
+        && vol
+            .logical_chunk_remaining(bytenr)
+            .is_ok_and(|left| len <= left)
 }
 
 /// Whether the data extent `(bytenr, len)` has an item in the committed
@@ -296,7 +329,8 @@ async fn check_log<B: BlockDevice + 'static>(
             format::EXTENT_DATA_KEY => {
                 if let Some((bytenr, len)) = disk_extent(key, body)? {
                     if !extent_committed(vol, bytenr, len).await?
-                        && csums.of_extent(bytenr, len).is_err()
+                        && (!is_data_extent(vol, bytenr, len)
+                            || csums.of_extent(bytenr, len).is_err())
                     {
                         return Ok(false);
                     }

@@ -79,11 +79,39 @@ pub struct Ipv6IfAddr {
 struct NamespacedAddr {
     net_ns_id: u64,
     addr: Ipv6IfAddr,
+    /// Duplicate address detection, while the stack runs it for this address.
+    dad: Option<Dad>,
 }
+
+/// Duplicate address detection of a tentative address (RFC 4862 §5.4).
+#[derive(Copy, Clone, Debug)]
+struct Dad {
+    /// Sent with the probe, which shows when the link returns it (RFC 7527).
+    nonce: [u8; 6],
+    /// When the address is taken into use; `None` until the probe is sent.
+    ends_ns: Option<u64>,
+}
+
+/// A solicitation that asks whether another node has `target`.
+#[derive(Clone, Debug)]
+pub(crate) struct DadProbe {
+    pub(crate) net_ns_id: u64,
+    pub(crate) iface: String,
+    pub(crate) target: [u8; 16],
+    pub(crate) nonce: [u8; 6],
+}
+
+/// RETRANS_TIME (`ND_RETRANS_TIMER`): how long an answer to the one probe
+/// (`dad_transmits`) may take.
+const DAD_WAIT_NS: u64 = 1_000_000_000;
 
 static ADDRS: IrqSafeSpinLock<Vec<NamespacedAddr>> = IrqSafeSpinLock::new(Vec::new());
 
-fn iface_namespace(iface: &str) -> u64 {
+/// `MIN_VALID_LIFETIME`: an advertisement does not shorten the life left to
+/// an address below two hours (RFC 4862 §5.5.3 e).
+const MIN_VALID_LIFETIME_NS: u64 = 2 * 3600 * 1_000_000_000;
+
+pub(super) fn iface_namespace(iface: &str) -> u64 {
     crate::iface::lookup(iface)
         .map(|entry| entry.net_ns_id)
         .unwrap_or(0)
@@ -138,6 +166,7 @@ pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
         g.push(NamespacedAddr {
             net_ns_id,
             addr: addr.clone(),
+            dad: None,
         });
         existed
     };
@@ -146,6 +175,142 @@ pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
     if !existed {
         mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
     }
+}
+
+/// Take an address from an advertised prefix, or refresh the lifetimes of
+/// one the interface has (`addrconf_prefix_rcv_add_addr`); its state stays.
+/// Returns whether the interface has the address now: it takes no more once
+/// it holds `max_addresses` (0: no limit), nor one whose lifetime is 0.
+/// Duplicate address detection starts for a new one (`addrconf_dad_start`).
+pub(super) fn autoconf_in(
+    net_ns_id: u64,
+    addr: Ipv6IfAddr,
+    max_addresses: i32,
+    now_ns: u64,
+) -> bool {
+    let mut nonce = [0u8; 6];
+    crate::ip_output::get_random_bytes(&mut nonce);
+    {
+        let mut g = ADDRS.lock();
+        if let Some(e) = g.iter_mut().find(|e| {
+            e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr
+        }) {
+            let known = &mut e.addr;
+            if known.valid_deadline_ns == u64::MAX && known.preferred_deadline_ns == u64::MAX {
+                // Configured by hand (IFA_F_PERMANENT).
+                return true;
+            }
+            let left = known.valid_deadline_ns.saturating_sub(now_ns);
+            known.valid_deadline_ns = addr
+                .valid_deadline_ns
+                .max(now_ns.saturating_add(left.min(MIN_VALID_LIFETIME_NS)));
+            known.preferred_deadline_ns = addr.preferred_deadline_ns;
+            if known.state == AddrState::Deprecated && now_ns < known.preferred_deadline_ns {
+                known.state = AddrState::Preferred;
+            }
+            return true;
+        }
+        if addr.valid_deadline_ns <= now_ns {
+            return false;
+        }
+        // `ipv6_count_addresses`: every address counts, configured ones too.
+        let held = g
+            .iter()
+            .filter(|e| e.net_ns_id == net_ns_id && e.addr.iface == addr.iface)
+            .count();
+        if max_addresses != 0 && i32::try_from(held).is_ok_and(|n| n >= max_addresses) {
+            return false;
+        }
+        g.push(NamespacedAddr {
+            net_ns_id,
+            addr: addr.clone(),
+            dad: Some(Dad {
+                nonce,
+                ends_ns: None,
+            }),
+        });
+    }
+    mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
+    super::timer::arm_tick();
+    super::timer::arm_gc();
+    true
+}
+
+/// `addrconf_dad_work`: returns the probes that are due, and takes the
+/// addresses into use whose probe nobody has answered in time. Also returns
+/// whether duplicate address detection still runs for an address.
+pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, bool) {
+    let mut probes = Vec::new();
+    let mut waiting = false;
+    for e in ADDRS.lock().iter_mut() {
+        let a = &mut e.addr;
+        let Some(dad) = e.dad.as_mut().filter(|_| a.state == AddrState::Tentative) else {
+            continue;
+        };
+        match dad.ends_ns {
+            Some(ends_ns) if now_ns >= ends_ns => {
+                a.state = if now_ns < a.preferred_deadline_ns {
+                    AddrState::Preferred
+                } else {
+                    AddrState::Deprecated
+                };
+                e.dad = None;
+                continue;
+            }
+            Some(_) => {}
+            None => {
+                dad.ends_ns = Some(now_ns.saturating_add(DAD_WAIT_NS));
+                probes.push(DadProbe {
+                    net_ns_id: e.net_ns_id,
+                    iface: a.iface.clone(),
+                    target: a.addr,
+                    nonce: dad.nonce,
+                });
+            }
+        }
+        waiting = true;
+    }
+    (probes, waiting)
+}
+
+/// Whether `nonce` is the one of our own probe for `addr`: the link returned
+/// the probe, and no other node asks (`ndisc_recv_ns`).
+pub(super) fn is_own_probe(net_ns_id: u64, iface: &str, addr: &[u8; 16], nonce: &[u8]) -> bool {
+    ADDRS.lock().iter().any(|e| {
+        e.net_ns_id == net_ns_id
+            && e.addr.iface == iface
+            && &e.addr.addr == addr
+            && e.dad.is_some_and(|dad| dad.nonce[..] == *nonce)
+    })
+}
+
+/// Shorten the lifetimes of the interface's temporary addresses in the /64
+/// of `prefix` to those it is advertised with now (`manage_tempaddrs`; RFC
+/// 8981 §3.4 never extends them). Returns whether one of them is still
+/// preferred.
+pub(super) fn refresh_temporary_in(
+    net_ns_id: u64,
+    iface: &str,
+    prefix: &[u8; 16],
+    preferred_deadline_ns: u64,
+    valid_deadline_ns: u64,
+    now_ns: u64,
+) -> bool {
+    let mut preferred = false;
+    for e in ADDRS.lock().iter_mut().filter(|e| {
+        e.net_ns_id == net_ns_id
+            && e.addr.iface == iface
+            && e.addr.temporary
+            && e.addr.addr[..8] == prefix[..8]
+    }) {
+        let a = &mut e.addr;
+        a.preferred_deadline_ns = a.preferred_deadline_ns.min(preferred_deadline_ns);
+        a.valid_deadline_ns = a
+            .valid_deadline_ns
+            .min(valid_deadline_ns.max(now_ns.saturating_add(MIN_VALID_LIFETIME_NS)));
+        preferred |= now_ns < a.preferred_deadline_ns;
+    }
+    preferred
 }
 
 /// Remove an address by `(iface, addr)`.
@@ -384,9 +549,10 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     })
 }
 
-/// Walk every address and demote/expire per the current time.
-pub fn age_tick(now_ns: u64) {
-    let expired: Vec<(u64, String, [u8; 16])> = {
+/// Walk every address and demote/expire per the current time. Returns
+/// whether an address with a lifetime is left.
+pub fn age_tick(now_ns: u64) -> bool {
+    let (expired, left) = {
         let mut g = ADDRS.lock();
         for e in g.iter_mut() {
             if e.addr.state == AddrState::Preferred && now_ns >= e.addr.preferred_deadline_ns {
@@ -396,19 +562,23 @@ pub fn age_tick(now_ns: u64) {
                 e.addr.state = AddrState::Invalid;
             }
         }
-        let expired = g
+        let expired: Vec<(u64, String, [u8; 16])> = g
             .iter()
             .filter(|e| e.addr.state == AddrState::Invalid)
             .map(|e| (e.net_ns_id, e.addr.iface.clone(), e.addr.addr))
             .collect();
         g.retain(|e| e.addr.state != AddrState::Invalid);
-        expired
+        let left = g.iter().any(|e| {
+            e.addr.valid_deadline_ns != u64::MAX || e.addr.preferred_deadline_ns != u64::MAX
+        });
+        (expired, left)
     };
     // Expiry drops the address's multicast groups like an
     // explicit remove; the iface lock is never taken under ADDRS.
     for (net_ns_id, iface, addr) in expired {
         mc_hw_addr(net_ns_id, &iface, &addr, false);
     }
+    left
 }
 
 /// Pick a source address for sending to `dst` on `iface`. Returns the

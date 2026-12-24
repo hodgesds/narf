@@ -750,3 +750,31 @@ fn smoke_iso9660_always_read_only() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_always_read_only);
+
+/// A directory whose extent runs past the end of the medium reads as `EIO`,
+/// whatever length its record gives.
+fn smoke_iso9660_directory_past_the_medium_is_eio() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::{FsError, FsInstance};
+
+    // The fixture's root directory starts at sector 18 of 24.
+    for length in [7 * SECTOR_SIZE as u32, u32::MAX] {
+        let (mut img, _) = build_iso9660_image();
+        // §8.4.18 root directory record, §9.1.4 data length.
+        write_u32_be_le(&mut img, 16 * SECTOR_SIZE + 156 + 10, length);
+        let Some(volume) = mount_dated(img) else {
+            return TestResult::Fail("mount failed");
+        };
+        if !matches!(
+            poll_once(volume.root().enumerate_async(0, 16)),
+            Some(Err(FsError::Io(BlockError::IOError)))
+        ) {
+            return TestResult::Fail("a directory past the medium was listed");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/iso9660",
+    smoke_iso9660_directory_past_the_medium_is_eio
+);

@@ -215,7 +215,7 @@ pub struct NodeLimits {
     pub total: u64,
     pub block_max: u16,
     /// The system zone, sorted and disjoint (empty when not built).
-    pub zone: alloc::sync::Arc<[ZoneRange]>,
+    pub zone: alloc::sync::Arc<Vec<ZoneRange>>,
     /// The inode whose tree is checked: its own system-zone blocks (the
     /// journal's) are valid for it.
     pub ino: u32,

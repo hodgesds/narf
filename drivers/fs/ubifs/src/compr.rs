@@ -73,9 +73,40 @@ fn inflate_raw(src: &[u8], max_out: usize) -> Result<Vec<u8>, FsError> {
     }
 }
 
-/// The crypto API's `zstd`: one zstd frame.
+/// The history a zstd frame's decoder must keep, from its header (RFC 8878
+/// section 3.1.1.1): the window descriptor, or the content size of a
+/// single-segment frame. `None` when the header is cut short.
+fn zstd_window(frame: &[u8]) -> Option<u64> {
+    let descriptor = *frame.get(4)?;
+    if descriptor & 0x20 == 0 {
+        let window = *frame.get(5)?;
+        let base = 1u64 << (10 + (window >> 3));
+        return Some(base + base / 8 * u64::from(window & 7));
+    }
+    let at = 5 + [0usize, 1, 2, 4][usize::from(descriptor & 3)];
+    let len = [1usize, 2, 4, 8][usize::from(descriptor >> 6)];
+    let size = frame
+        .get(at..at + len)?
+        .iter()
+        .rev()
+        .fold(0u64, |size, &byte| (size << 8) | u64::from(byte));
+    // The two-byte form stores the size less 256.
+    Some(if len == 2 { size + 256 } else { size })
+}
+
+/// The largest window a frame may ask for: what RFC 8878 (section 3.1.1.1.2)
+/// tells every decoder to support. A UBIFS node holds 4 KiB at most, but its
+/// frame may name a larger window than its data needs.
+const MAX_ZSTD_WINDOW: u64 = 8 << 20;
+
+/// The crypto API's `zstd`: one zstd frame. The decoder holds back up to a
+/// window of output before it returns any, so the window is limited before it
+/// starts.
 fn zstd(src: &[u8], max_out: usize) -> Result<Vec<u8>, FsError> {
     use ruzstd::io::Read;
+    if zstd_window(src).is_none_or(|window| window > MAX_ZSTD_WINDOW) {
+        return Err(FsError::InvalidData);
+    }
     let mut decoder =
         ruzstd::decoding::StreamingDecoder::new(src).map_err(|_| FsError::InvalidData)?;
     // One byte of room past the limit shows an overrun.

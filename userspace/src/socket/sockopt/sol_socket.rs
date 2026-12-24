@@ -149,7 +149,7 @@ impl SocketFile {
                     let _ = narf_net::tcp::core::set_buffer_limits(id, Some(sndbuf), None);
                 }
                 // `sk->sk_write_space(sk)`: a raised limit wakes writers.
-                self.unix_stream_sndbuf_changed(sndbuf as usize);
+                self.unix_sndbuf_changed(sndbuf as usize);
                 OK
             }
             SO_RCVBUF | SO_RCVBUFFORCE => {
@@ -306,7 +306,7 @@ impl SocketFile {
                     ifindex_name(self.net_ns_id(), val as u32)
                 };
                 drop(o);
-                self.update_ipv4_listener_device();
+                self.update_listener_device();
                 OK
             }
             SO_BUF_LOCK => {

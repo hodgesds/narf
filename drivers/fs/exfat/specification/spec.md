@@ -19,9 +19,9 @@ serves lookup/enumerate/read plus write, truncate, fallocate,
 create/mkdir/unlink/rmdir, rename/rename_to, set-times, and set-perms
 through the VFS `FileOps`/`DirOps` surface, subject to the mount-time
 writable verdict (dirty, TexFAT, boot/up-case checksum failure, missing
-allocation bitmap, or a read-only device mounts read-only). Existing
-volume/node APIs are described in the [driver README](../README.md) and
-their Rust documentation.
+allocation bitmap, a volume longer than its device, or a read-only device
+mounts read-only). Existing volume/node APIs are described in the
+[driver README](../README.md) and their Rust documentation.
 
 ## 4. Invariants
 
@@ -35,6 +35,16 @@ tombstone flushed before cluster freeing. The first mutation stamps
 `VolumeDirty` in both boot sectors before touching anything else; `sync`
 clears it after a flush. Every content mutation bumps the entry's
 page-cache generation before the bytes move.
+
+A mount uses only a boot sector whose regions fit together
+(`ExfatBootSector::shifts_in_range`, `regions_in_range`); any other is
+`InvalidData` (`EINVAL`). A volume longer than its device mounts read-only,
+and a cluster past the end of the device is `EIO`. A cluster number from the
+disk, in a directory entry or a FAT link, is `EIO` unless it is in the heap,
+and so is a directory longer than the heap. A list of clusters is never longer
+than the clusters on the device (`clusters_on_device`). An up-case table
+longer than 0x10000 entries is not read: the volume mounts read-only with the
+ASCII mapping.
 
 ## 5. Architecture notes
 

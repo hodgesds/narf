@@ -76,6 +76,9 @@ in the new 4-byte `dev_t` layout and read in either layout. Directory link
 counts are 2 plus one per subdirectory, plus one for the root, as
 `jffs2_iget()` reports them.
 
+A hole node reads as zeros whatever its length. A data node that expands to
+more than 4 MiB is `ENOMEM`, as in Linux, whose `kmalloc` of the node fails.
+
 ## 5. Not ported (LINUX-GAP)
 
 - The NAND write buffer and OOB cleanmarkers (`wbuf.c`): NAND is read-only.

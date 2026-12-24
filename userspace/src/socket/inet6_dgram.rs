@@ -1102,6 +1102,27 @@ impl SocketFile {
     }
 }
 
+/// Whether a socket here sends from `(local_ip, local_port)` to
+/// `(peer_ip, peer_port)`.
+pub(super) fn sends(
+    net_ns_id: u64,
+    local_ip: [u8; 16],
+    local_port: u16,
+    peer_ip: [u8; 16],
+    peer_port: u16,
+    in_ifindex: u32,
+) -> bool {
+    let found = {
+        let guard = INET6_DGRAM_BOUND.lock();
+        guard.as_ref().and_then(|map| {
+            lookup(
+                map, net_ns_id, peer_ip, peer_port, local_ip, local_port, in_ifindex,
+            )
+        })
+    };
+    found.is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn deliver_wire(
     net_ns_id: u64,

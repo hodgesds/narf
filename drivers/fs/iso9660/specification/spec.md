@@ -44,6 +44,7 @@ otherwise.
 
 - **Read-Only:** All mutation operations (write, create, unlink) return `FsError::ReadOnly` or `Unsupported`.
 - **Descriptor Sequence:** The driver must correctly follow the Volume Descriptor sequence until the Volume Descriptor Set Terminator is reached.
+- **Extent bounds:** A directory extent that runs past the end of the device is `EIO`; its length is never allocated before that check.
 
 ## 5. Architecture notes
 

@@ -570,6 +570,7 @@ fn enqueue_local(sock: &SocketFile, pkt: DgramPacket, gso: Option<u16>) {
                 peer_port: pkt.peer_port,
                 payload: chunk.to_vec(),
                 fds: Default::default(),
+                wmem: None,
                 inet4_rx: pkt.inet4_rx,
             },
         );
@@ -647,6 +648,7 @@ pub(super) fn deliver_wire(
                     peer_port: sport,
                     payload: payload.to_vec(),
                     fds: Default::default(),
+                    wmem: None,
                     inet4_rx: Some(rx),
                 },
             );
@@ -680,6 +682,7 @@ pub(super) fn deliver_wire(
             peer_port: sport,
             payload: payload.to_vec(),
             fds: Default::default(),
+            wmem: None,
             inet4_rx: Some(rx),
         },
     );
@@ -1229,6 +1232,7 @@ impl SocketFile {
                         peer_port: local_port,
                         payload: buf.to_vec(),
                         fds: Default::default(),
+                        wmem: None,
                         inet4_rx: Some(rx),
                     },
                     gso,
@@ -1333,6 +1337,7 @@ impl SocketFile {
                         peer_port: local_port,
                         payload: buf.to_vec(),
                         fds: Default::default(),
+                        wmem: None,
                         inet4_rx: Some(rx),
                     },
                     gso,
@@ -1523,6 +1528,7 @@ impl SocketFile {
                         peer_port: local_port,
                         payload: buf.to_vec(),
                         fds: Default::default(),
+                        wmem: None,
                         inet4_rx: Some(rx),
                     },
                     gso,

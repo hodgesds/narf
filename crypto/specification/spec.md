@@ -351,6 +351,24 @@ pub fn fuzz_driver(driver: &str, iters: usize) -> Result<bool, CryptoError>;
 pub fn list() -> Vec<AlgRecord>;                                    // /proc/crypto
 ```
 
+A `HashTfm` digests a whole message (`digest`), or gives the running state
+of one fed in pieces (`crypto_ahash_init`, `_update`, `_final`; a clone is
+`_export` and `_import`):
+
+```rust
+impl HashTfm {
+    // None: no HashStream for this hash, digest() only
+    pub fn stream(&self) -> Option<Result<HashStream, CryptoError>>;
+}
+impl HashStream {                              // Clone; wiped on drop
+    pub fn update(&mut self, data: &[u8]);
+    pub fn finish(&self) -> Vec<u8>;           // equals digest() of it all
+}
+```
+
+MD5, SHA-1, SHA-2, the HMACs over them and `cmac(aes)` have a stream. It runs
+the library code of the hash, whichever driver the handle selected.
+
 Each `alloc_*` has an `alloc_*_driver(driver)` twin that names one
 implementation. The kinds follow Linux's types (`ahash`, `skcipher`,
 `aead`, `sig`, `kpp`, `akcipher`, `rng`, `cipher`); `kem` is NARF's own,

@@ -89,6 +89,59 @@ impl FuseBacking {
     }
 }
 
+/// The most that a connection keeps of its server's own messages: the data
+/// that FUSE_NOTIFY_STORE left, and apart from that the answers to
+/// FUSE_NOTIFY_RETRIEVE that wait to be read. It is the data of one request by
+/// Linux's default, `FUSE_DEFAULT_MAX_PAGES_PER_REQ` pages. Linux has the first
+/// in the page cache, which can be reclaimed, and answers from there.
+const NOTIFY_DATA_MAX: usize = 32 * 4096;
+
+/// What the server stored with FUSE_NOTIFY_STORE, for it to take back with
+/// FUSE_NOTIFY_RETRIEVE, by node and offset. As a page cache it may drop
+/// anything at any time; what it does drop is the entry with the lowest key.
+#[derive(Default)]
+struct NotifyCache {
+    data: BTreeMap<(u64, u64), Vec<u8>>,
+    /// [`Self::cost`] of all entries, at most [`NOTIFY_DATA_MAX`].
+    used: usize,
+}
+
+impl NotifyCache {
+    /// An entry takes room for its key too, or many small ones would fit.
+    fn cost(data: &[u8]) -> usize {
+        core::mem::size_of::<((u64, u64), Vec<u8>)>() + data.len()
+    }
+
+    fn remove(&mut self, key: &(u64, u64)) {
+        if let Some(old) = self.data.remove(key) {
+            self.used -= Self::cost(&old);
+        }
+    }
+
+    /// Drop up to `count` entries.
+    fn prune(&mut self, count: usize) {
+        for _ in 0..count {
+            let Some((_, old)) = self.data.pop_first() else {
+                return;
+            };
+            self.used -= Self::cost(&old);
+        }
+    }
+
+    fn store(&mut self, key: (u64, u64), data: Vec<u8>) {
+        self.remove(&key);
+        let cost = Self::cost(&data);
+        if cost > NOTIFY_DATA_MAX {
+            return;
+        }
+        while self.used + cost > NOTIFY_DATA_MAX {
+            self.prune(1);
+        }
+        self.used += cost;
+        self.data.insert(key, data);
+    }
+}
+
 /// `FuseConnection::max_stack_depth` before FUSE_INIT has decided it.
 const STACK_DEPTH_UNDECIDED: u32 = u32::MAX;
 
@@ -350,6 +403,9 @@ pub struct FuseConnection {
     /// connection. `dup()` shares one endpoint; FUSE_DEV_IOC_CLONE creates
     /// another and the connection dies only when the last endpoint closes.
     daemon_endpoints: AtomicUsize,
+    /// `/dev/fuse` files have a `struct fuse_dev` (`fuse_dev_install`): the
+    /// connection was mounted once.
+    installed: AtomicBool,
     /// Superblocks this connection serves (`fuse_mount_add` /
     /// `fuse_mount_remove`): the last one's shutdown aborts it.
     mounts: AtomicUsize,
@@ -374,7 +430,10 @@ pub struct FuseConnection {
     /// stacked this deep. 0 without passthrough. The first FUSE_INIT decides
     /// it for good, because the backings already registered rely on it.
     max_stack_depth: AtomicU32,
-    notify_cache: IrqSafeSpinLock<BTreeMap<(u64, u64), Vec<u8>>>,
+    notify_cache: IrqSafeSpinLock<NotifyCache>,
+    /// Bytes of the FUSE_NOTIFY_REPLY messages in `pending`. Changes under its
+    /// lock.
+    notify_replies: AtomicUsize,
     notify_epoch: AtomicU64,
 }
 
@@ -414,6 +473,7 @@ impl FuseConnection {
             connected: core::sync::atomic::AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
             daemon_endpoints: AtomicUsize::new(1),
+            installed: AtomicBool::new(false),
             mounts: AtomicUsize::new(0),
             initialized: core::sync::atomic::AtomicBool::new(false),
             negotiated_minor: AtomicU32::new(0),
@@ -431,7 +491,8 @@ impl FuseConnection {
             next_backing_id: AtomicU32::new(1),
             backing_files: IrqSafeSpinLock::new(BTreeMap::new()),
             max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
-            notify_cache: IrqSafeSpinLock::new(BTreeMap::new()),
+            notify_cache: IrqSafeSpinLock::new(NotifyCache::default()),
+            notify_replies: AtomicUsize::new(0),
             notify_epoch: AtomicU64::new(0),
         }
     }
@@ -594,6 +655,7 @@ impl FuseConnection {
     /// A superblock now serves this connection (`fuse_mount_add`).
     fn add_mount(&self) {
         self.mounts.fetch_add(1, Ordering::AcqRel);
+        self.installed.store(true, Ordering::Release);
     }
 
     /// A superblock this connection served went away
@@ -740,7 +802,14 @@ impl FuseConnection {
         for waker in wakers {
             waker.wake();
         }
-        self.pending.lock().clear();
+        {
+            let mut pending = self.pending.lock();
+            pending.clear();
+            self.notify_replies.store(0, Ordering::Relaxed);
+        }
+        // Whoever has the lock next sees that the connection is gone.
+        let stored = core::mem::take(&mut *self.notify_cache.lock());
+        drop(stored);
         self.interrupts.lock().clear();
         self.delivered.lock().clear();
         self.background_deferred.lock().clear();
@@ -908,8 +977,11 @@ impl FuseConnection {
     /// read. Returns whether that worked.
     fn remove_pending(&self, unique: u64) -> bool {
         let mut pending = self.pending.lock();
+        // The server chose the number of a FUSE_NOTIFY_REPLY.
         let this = |request: &Vec<u8>| {
-            pod_from_bytes::<FuseInHeader>(request).is_some_and(|header| header.unique == unique)
+            pod_from_bytes::<FuseInHeader>(request).is_some_and(|header| {
+                header.unique == unique && header.opcode != FuseOpcode::NotifyReply as u32
+            })
         };
         match pending.iter().position(this) {
             Some(at) => pending.remove(at).is_some(),
@@ -1016,6 +1088,10 @@ impl FuseConnection {
             if front.len() > max_len {
                 return Err(FsError::InvalidData);
             }
+            if header.opcode == FuseOpcode::NotifyReply as u32 {
+                self.notify_replies
+                    .fetch_sub(front.len(), Ordering::Relaxed);
+            }
             return Ok(pending.pop_front());
         }
 
@@ -1092,7 +1168,16 @@ impl FuseConnection {
         !self.pending.lock().is_empty() || !self.interrupts.lock().is_empty()
     }
 
-    fn enqueue_notify_reply(&self, unique: u64, nodeid: u64, offset: u64, data: &[u8]) {
+    /// `fuse_simple_notify_reply`: ENODEV on a dead connection. A server that
+    /// does not read its answers gets ENOMEM for more than [`NOTIFY_DATA_MAX`]
+    /// of them, as an allocation for one may fail.
+    fn enqueue_notify_reply(
+        &self,
+        unique: u64,
+        nodeid: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), FsError> {
         let context = request_context();
         let input = FuseNotifyRetrieveIn {
             offset,
@@ -1115,7 +1200,21 @@ impl FuseConnection {
         let mut request = pod_as_bytes(&header);
         request.extend_from_slice(&pod_as_bytes(&input));
         request.extend_from_slice(data);
-        self.queue_request(request);
+        {
+            let mut pending = self.pending.lock();
+            if !self.is_connected() {
+                return Err(FsError::NoDevice);
+            }
+            let queued = self.notify_replies.load(Ordering::Relaxed);
+            if queued != 0 && queued + request.len() > NOTIFY_DATA_MAX {
+                return Err(FsError::OutOfMemory);
+            }
+            self.notify_replies
+                .store(queued + request.len(), Ordering::Relaxed);
+            pending.push_back(request);
+        }
+        self.request_wait.wake(POLL_IN);
+        Ok(())
     }
 
     /// Daemon side: complete the request identified by the reply's
@@ -1133,9 +1232,10 @@ impl FuseConnection {
             return Err(FsError::InvalidData);
         }
         let body = &reply[core::mem::size_of::<FuseOutHeader>()..];
-        let taken = if hdr.unique == 0 {
-            self.notified(hdr.error, body)
-        } else if hdr.error <= -FIRST_KERNEL_ERROR || hdr.error > 0 {
+        if hdr.unique == 0 {
+            return self.notified(hdr.error, body).map(|()| reply.len());
+        }
+        let taken = if hdr.error <= -FIRST_KERNEL_ERROR || hdr.error > 0 {
             None
         } else {
             let request = hdr.unique & !FUSE_INT_REQ_BIT;
@@ -1155,30 +1255,34 @@ impl FuseConnection {
         taken.map(|()| reply.len()).ok_or(FsError::InvalidData)
     }
 
-    /// `fuse_notify`: a message of the daemon's own, with its kind. `None` if it
-    /// is malformed.
-    fn notified(&self, kind: i32, body: &[u8]) -> Option<()> {
+    /// `fuse_notify`: a message of the daemon's own, with its kind. EINVAL
+    /// if it is malformed.
+    fn notified(&self, kind: i32, body: &[u8]) -> Result<(), FsError> {
         if kind == FUSE_NOTIFY_POLL {
-            let notify: FuseNotifyPollWakeupOut = pod_from_bytes(body)?;
+            let notify: FuseNotifyPollWakeupOut =
+                pod_from_bytes(body).ok_or(FsError::InvalidData)?;
             if let Some((_, registered)) = self.poll_handles.lock().get(&notify.kh).cloned() {
                 registered.store(false, Ordering::Release);
             }
-            return Some(());
+            return Ok(());
         }
         let valid = match kind {
             FUSE_NOTIFY_INVAL_INODE => {
-                let notify: FuseNotifyInvalInodeOut = pod_from_bytes(body)?;
+                let notify: FuseNotifyInvalInodeOut =
+                    pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 notify.ino != 0 && body.len() == core::mem::size_of::<FuseNotifyInvalInodeOut>()
             }
             FUSE_NOTIFY_INVAL_ENTRY => {
-                let notify: FuseNotifyInvalEntryOut = pod_from_bytes(body)?;
+                let notify: FuseNotifyInvalEntryOut =
+                    pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 notify.parent != 0
                     && notify.namelen != 0
                     && body.len()
                         == core::mem::size_of::<FuseNotifyInvalEntryOut>() + notify.namelen as usize
             }
             FUSE_NOTIFY_DELETE => {
-                let notify: FuseNotifyDeleteOut = pod_from_bytes(body)?;
+                let notify: FuseNotifyDeleteOut =
+                    pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 notify.parent != 0
                     && notify.child != 0
                     && notify.namelen != 0
@@ -1186,20 +1290,29 @@ impl FuseConnection {
                         == core::mem::size_of::<FuseNotifyDeleteOut>() + notify.namelen as usize
             }
             FUSE_NOTIFY_STORE => {
-                let notify: FuseNotifyStoreOut = pod_from_bytes(body)?;
+                let notify: FuseNotifyStoreOut =
+                    pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 let header_len = core::mem::size_of::<FuseNotifyStoreOut>();
                 let valid = notify.nodeid != 0
                     && notify.padding == 0
                     && body.len() == header_len + notify.size as usize;
                 if valid {
-                    self.notify_cache
-                        .lock()
-                        .insert((notify.nodeid, notify.offset), body[header_len..].to_vec());
+                    let key = (notify.nodeid, notify.offset);
+                    let data = &body[header_len..];
+                    // One too large to keep still replaces what was there.
+                    let data = (NotifyCache::cost(data) <= NOTIFY_DATA_MAX).then(|| data.to_vec());
+                    let mut cache = self.notify_cache.lock();
+                    match data {
+                        Some(data) if self.is_connected() => cache.store(key, data),
+                        Some(_) => {}
+                        None => cache.remove(&key),
+                    }
                 }
                 valid
             }
             FUSE_NOTIFY_RETRIEVE => {
-                let notify: FuseNotifyRetrieveOut = pod_from_bytes(body)?;
+                let notify: FuseNotifyRetrieveOut =
+                    pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 if notify.notify_unique == 0
                     || notify.nodeid == 0
                     || notify.padding != 0
@@ -1210,16 +1323,18 @@ impl FuseConnection {
                     let data = self
                         .notify_cache
                         .lock()
+                        .data
                         .get(&(notify.nodeid, notify.offset))
                         .cloned()
                         .unwrap_or_default();
-                    let size = core::cmp::min(data.len(), notify.size as usize);
+                    let most = notify.size.min(self.max_write()) as usize;
+                    let size = core::cmp::min(data.len(), most);
                     self.enqueue_notify_reply(
                         notify.notify_unique,
                         notify.nodeid,
                         notify.offset,
                         &data[..size],
-                    );
+                    )?;
                     true
                 }
             }
@@ -1233,26 +1348,25 @@ impl FuseConnection {
                 }
             }
             FUSE_NOTIFY_PRUNE => {
-                let notify: FuseNotifyPruneOut = pod_from_bytes(body)?;
+                let notify: FuseNotifyPruneOut =
+                    pod_from_bytes(body).ok_or(FsError::InvalidData)?;
                 if body.len() != core::mem::size_of::<FuseNotifyPruneOut>()
                     || notify.padding != 0
                     || notify.spare != 0
                 {
                     false
                 } else {
-                    let mut cache = self.notify_cache.lock();
-                    for _ in 0..notify.count {
-                        let Some(key) = cache.keys().next().copied() else {
-                            break;
-                        };
-                        cache.remove(&key);
-                    }
+                    self.notify_cache.lock().prune(notify.count as usize);
                     true
                 }
             }
             _ => false,
         };
-        valid.then_some(())
+        if valid {
+            Ok(())
+        } else {
+            Err(FsError::InvalidData)
+        }
     }
 
     /// The daemon answered request `unique`. `None` if the answer is malformed:
@@ -1749,7 +1863,13 @@ impl FileOps for DevFuse {
     /// Daemon write: parse a reply (`fuse_out_header` + body) and complete
     /// the matching in-flight request, waking its parked VFS caller.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.conn.complete_reply(buf) })
+        Box::pin(async move {
+            // `fuse_get_dev`: nothing is mounted on it yet.
+            if !self.conn.installed.load(Ordering::Acquire) {
+                return Err(FsError::OperationNotPermitted);
+            }
+            self.conn.complete_reply(buf)
+        })
     }
 
     fn stat(&self) -> Stat {

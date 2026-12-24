@@ -148,7 +148,9 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
                 }
             }
             Err(CopyFdError::Fs(narf_filesystem::FsError::BrokenPipe)) => {
-                raise_signal_pending(task, 13); // SIGPIPE
+                if output.epipe_raises_sigpipe() {
+                    raise_signal_pending(task, 13); // SIGPIPE
+                }
                 (-EPIPE, 0)
             }
             Err(CopyFdError::Fs(error)) => (-copy_fs_errno(error), 0),

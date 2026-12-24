@@ -129,9 +129,9 @@ pub enum DefragUser {
 /// A run of contiguous fragments — `FRAG_CB(head)->frag_run_len` and the
 /// skbs chained behind it, flattened into one buffer.
 #[derive(Debug)]
-struct Run {
+pub(crate) struct Run {
     offset: usize,
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Run {
@@ -325,14 +325,15 @@ static FQDIRS: IrqSafeSpinLock<BTreeMap<u64, Fqdir>> = IrqSafeSpinLock::new(BTre
 static QUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// `inet_frag_queue_insert` results.
-enum Insert {
+pub(crate) enum Insert {
     Ok,
     Dup,
     Overlap,
 }
 
-/// `inet_frag_queue_insert` over the flattened run list.
-fn queue_insert(runs: &mut Vec<Run>, offset: usize, end: usize, data: &[u8]) -> Insert {
+/// `inet_frag_queue_insert` over the flattened run list. IPv6 reassembly
+/// (`ipv6_stack`) uses it too.
+pub(crate) fn queue_insert(runs: &mut Vec<Run>, offset: usize, end: usize, data: &[u8]) -> Insert {
     let Some(last) = runs.last_mut() else {
         // First fragment: `fragrun_create`.
         runs.push(Run {

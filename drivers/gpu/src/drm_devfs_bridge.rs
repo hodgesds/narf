@@ -1202,20 +1202,11 @@ pub struct PrimeDmaBufFile {
     inode: narf_filesystem::inode_id::InodeId,
 }
 
-/// A new dma-buf inode: `drivers/dma-buf/dma-buf.c::dma_buf_getfile` makes
-/// one `alloc_anon_inode(dma_buf_mnt->mnt_sb)` per buffer and renumbers it
-/// from a dmabuf-private 64-bit counter (`atomic64_inc_return`, from 1).
 // LINUX-GAP: Linux caches the dma_buf on the GEM object
 // (`drm_gem_prime_handle_to_dmabuf` reuses `obj->dma_buf`), so exporting one
 // handle twice yields the same inode; NARF mints a file, and an inode, per
 // export.
-fn dma_buf_inode() -> narf_filesystem::inode_id::InodeId {
-    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-    narf_filesystem::inode_id::InodeId {
-        dev: narf_filesystem::inode_id::PseudoFs::DmaBuf.dev(),
-        ino: NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-    }
-}
+use narf_filesystem::dma_buf::dma_buf_inode;
 
 /// Intel PRIME export of system or VRAM storage. The same card imports the
 /// object itself; another Intel card attaches through `intel_gpu_prime`

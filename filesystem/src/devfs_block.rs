@@ -313,9 +313,27 @@ impl BlockFile {
             BLKDISCARD | BLKSECDISCARD | BLKZEROOUT => {
                 // The argument points at a `u64 range[2]`: byte
                 // offset and byte length (Linux `blkdev_ioctl`'s
-                // discard/zeroout arms).
+                // discard/zeroout arms). `blk_ioctl_discard` reads it before
+                // it looks at the device and the descriptor, the other two
+                // look at the descriptor first.
                 let mut raw = [0u8; 16];
-                ctx.read(arg, &mut raw)?;
+                if cmd == BLKDISCARD {
+                    ctx.read(arg, &mut raw)?;
+                    if !self.dev.supports_trim() {
+                        return Err(FsError::OperationNotSupported);
+                    }
+                }
+                if !ctx.writable() {
+                    return Err(FsError::BadFd);
+                }
+                if cmd == BLKSECDISCARD {
+                    // No device here guarantees secure erase;
+                    // refusing beats claiming it happened.
+                    return Err(FsError::OperationNotSupported);
+                }
+                if cmd == BLKZEROOUT {
+                    ctx.read(arg, &mut raw)?;
+                }
                 let start = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                 let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
                 let bs = u64::from(self.logical_block_size().max(1));
@@ -341,14 +359,6 @@ impl BlockFile {
                         done += take as u64;
                     }
                     return Ok(0);
-                }
-                if cmd == BLKSECDISCARD {
-                    // No device here guarantees secure erase;
-                    // refusing beats claiming it happened.
-                    return Err(FsError::OperationNotSupported);
-                }
-                if !self.dev.supports_trim() {
-                    return Err(FsError::OperationNotSupported);
                 }
                 self.dev
                     .trim(self.start_lba + start / bs, len / bs)
@@ -1550,3 +1560,111 @@ fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/devfs", smoke_block_ioctl_blk_crypto_keys);
+
+/// A disk of 64 sectors that keeps its data and discards to zeroes.
+struct DiscardBlk(IrqSafeSpinLock<Vec<u8>>);
+
+impl BlockDeviceSync for DiscardBlk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        64
+    }
+    fn read(
+        &self,
+        lba: u64,
+        _n: u16,
+        out: &mut [u8],
+    ) -> Result<(), narf_block::registry::BlockIoError> {
+        let at = lba as usize * 512;
+        let len = out.len();
+        out.copy_from_slice(&self.0.lock()[at..at + len]);
+        Ok(())
+    }
+    fn write(
+        &self,
+        lba: u64,
+        _n: u16,
+        data: &[u8],
+    ) -> Result<(), narf_block::registry::BlockIoError> {
+        let at = lba as usize * 512;
+        self.0.lock()[at..at + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+    fn supports_trim(&self) -> bool {
+        true
+    }
+    fn trim(&self, lba: u64, count: u64) -> Result<(), narf_block::registry::BlockIoError> {
+        let at = lba as usize * 512;
+        self.0.lock()[at..at + count as usize * 512].fill(0);
+        Ok(())
+    }
+}
+
+/// [`UserMem`] behind a descriptor open for writing.
+struct WriterMem(UserMem);
+
+impl IoctlContext for WriterMem {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        self.0.read(address, destination)
+    }
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        self.0.write(address, source)
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+}
+
+/// `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need a descriptor open for
+/// writing (`blk_ioctl_discard`, `blk_ioctl_secure_erase`,
+/// `blk_ioctl_zeroout`) and leave the disk alone without one.
+fn smoke_block_ioctl_erase_needs_a_writer() -> TestResult {
+    const BLKDISCARD: u32 = 0x1277;
+    const BLKSECDISCARD: u32 = 0x127D;
+    const BLKZEROOUT: u32 = 0x127F;
+    let disk = Arc::new(DiscardBlk(IrqSafeSpinLock::new(
+        alloc::vec![0x5a; 64 * 512],
+    )));
+    let file = BlockFile::from_dev(disk.clone());
+    let range = || {
+        let mut m = alloc::vec![0u8; 16];
+        m[..8].copy_from_slice(&1024u64.to_le_bytes());
+        m[8..].copy_from_slice(&512u64.to_le_bytes());
+        UserMem(IrqSafeSpinLock::new(m))
+    };
+    let reader = range();
+    for cmd in [BLKDISCARD, BLKSECDISCARD, BLKZEROOUT] {
+        if poll_ready(file.ioctl_user(cmd, USER_BASE, &reader)) != Some(Err(FsError::BadFd)) {
+            return TestResult::Fail("a descriptor that is not open for writing was not EBADF");
+        }
+    }
+    if disk.0.lock().iter().any(|&byte| byte != 0x5a) {
+        return TestResult::Fail("a refused request changed the disk");
+    }
+    let writer = WriterMem(range());
+    for cmd in [BLKDISCARD, BLKZEROOUT] {
+        disk.0.lock().fill(0x5a);
+        if poll_ready(file.ioctl_user(cmd, USER_BASE, &writer)) != Some(Ok(0)) {
+            return TestResult::Fail("a writer could not erase its range");
+        }
+        let data = disk.0.lock();
+        if data[1024..1536].iter().any(|&byte| byte != 0)
+            || data[..1024].iter().any(|&byte| byte != 0x5a)
+            || data[1536..].iter().any(|&byte| byte != 0x5a)
+        {
+            return TestResult::Fail("the erased range is not the one asked for");
+        }
+    }
+    if poll_ready(file.ioctl_user(BLKSECDISCARD, USER_BASE, &writer))
+        != Some(Err(FsError::OperationNotSupported))
+    {
+        return TestResult::Fail("secure erase was not EOPNOTSUPP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/devfs", smoke_block_ioctl_erase_needs_a_writer);

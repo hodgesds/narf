@@ -722,6 +722,46 @@ pub struct V4l2Buffer {
     /// USERPTR capture staging: the pump copies here (it runs outside the
     /// caller's address space); `DQBUF` copies this to `userptr` via `ctx`.
     pub staged: Vec<u8>,
+    /// The dma-buf that `frames` belong to, for a DMABUF buffer.
+    import: Option<Import>,
+}
+
+/// A dma-buf that a buffer captures into (vb2's `plane.dbuf`). Its frames are
+/// its exporter's, and neither go nor move while this is held: `_lifetime` is
+/// the owner of a mapping that is never published. Not to be dropped under the
+/// device lock, as the exporter may have more to do then.
+struct Import {
+    _file: Arc<dyn FileOps>,
+    _lifetime: Option<Arc<dyn MmapLifetime>>,
+}
+
+impl core::fmt::Debug for Import {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Import").finish_non_exhaustive()
+    }
+}
+
+/// The frames of the first `len` bytes of the dma-buf `file`, and the hold on
+/// them. `None` for a file of another kind, one that is too short, and one
+/// whose memory is not RAM, which the capture copy could not reach.
+fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFrame>, Import)> {
+    if !narf_filesystem::dma_buf::is_dma_buf_file(&*file) {
+        return None;
+    }
+    let backing = file.mmap_backing(0, len.div_ceil(PAGE) * PAGE).ok()?;
+    let mut frames = Vec::with_capacity(backing.frames.len());
+    for addr in backing.frames {
+        let addr = PhysAddr::new(addr);
+        if !narf_memory::frame::is_system_ram(addr) {
+            return None;
+        }
+        frames.push(PhysFrame::containing(addr));
+    }
+    let import = Import {
+        _file: file,
+        _lifetime: backing.lifetime,
+    };
+    Some((frames, import))
 }
 
 impl V4l2Buffer {
@@ -1074,7 +1114,8 @@ pub fn mmap_buffer_frames(
     let buf = g
         .buffers
         .iter_mut()
-        .find(|b| b.mmap_offset as u64 == offset)
+        // `vb2_mmap`: only an MMAP buffer has memory of its own to map.
+        .find(|b| b.memory == V4L2_MEMORY_MMAP && b.mmap_offset as u64 == offset)
         .ok_or(FsError::InvalidData)?;
     if len > buf.frames.len() * PAGE {
         return Err(FsError::InvalidData);
@@ -1114,16 +1155,17 @@ pub fn free_buffer_pool(buffers: &mut Vec<V4l2Buffer>) {
 struct VideoDmaBuf {
     frames: Vec<PhysFrame>,
     byte_len: usize,
+    inode: narf_filesystem::inode_id::InodeId,
     dev: Arc<IrqSafeSpinLock<VideoDevice>>,
 }
 
 impl FileOps for VideoDmaBuf {
     fn ino(&self) -> u64 {
-        narf_filesystem::inode_id::anon_inode().ino
+        self.inode.ino
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        narf_filesystem::inode_id::anon_inode().attrs()
+        self.inode.attrs()
     }
 
     /// A dma-buf is not byte-readable; it is mmap'd. `read` → EOF.
@@ -1188,12 +1230,17 @@ fn expbuf(
         let Some(buf) = g.buffers.get_mut(index) else {
             return Ok(errno(EINVAL));
         };
+        // `vb2_core_expbuf`: an imported buffer is its exporter's to export.
+        if buf.memory != V4L2_MEMORY_MMAP {
+            return Ok(errno(EINVAL));
+        }
         buf.mapped = true; // block REQBUFS reuse while the fd can alias frames
         (buf.frames.clone(), buf.length as usize)
     };
     let dmabuf = Arc::new(VideoDmaBuf {
         frames,
         byte_len,
+        inode: narf_filesystem::dma_buf::dma_buf_inode(),
         dev: dev.clone(),
     });
     let fd = ctx.install_file(dmabuf as Arc<dyn FileOps>, flags & O_CLOEXEC != 0)?;
@@ -1577,11 +1624,14 @@ fn reqbufs(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
         return errno(EINVAL);
     }
     let mmap = memory == V4L2_MEMORY_MMAP;
+    // Declared before the lock, so that the imports go after it.
+    let mut imports: Vec<Import> = Vec::new();
     let mut g = dev.lock();
     // Cannot reconfigure while any buffer is still mapped (vb2: EBUSY).
     if g.buffers.iter().any(|buf| buf.mapped) {
         return errno(EBUSY);
     }
+    imports.extend(g.buffers.iter_mut().filter_map(|buf| buf.import.take()));
     free_buffer_pool(&mut g.buffers);
     g.streaming = false;
     g.clear_queue_error();
@@ -1624,6 +1674,7 @@ fn reqbufs(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
                 owns_frames: mmap,
                 userptr: 0,
                 staged: Vec::new(),
+                import: None,
             });
         }
     }
@@ -1748,28 +1799,25 @@ fn qbuf(
         (rd_i32(b, 64), rd_u64(b, 64))
     };
     // For DMABUF, resolve the imported file's frames before taking the lock.
-    let imported = if memory == V4L2_MEMORY_DMABUF {
-        // `__prepare_dmabuf`: EINVAL for a descriptor that is not a dma-buf.
+    let mut imported = None;
+    if memory == V4L2_MEMORY_DMABUF {
+        // `__prepare_dmabuf`: EINVAL for a descriptor that is not a dma-buf,
+        // and for a dma-buf shorter than the buffer.
         let file = ctx.file(fd_val).map_err(|_| FsError::InvalidData)?;
-        let len = dev.lock().format.sizeimage() as usize;
-        match file.mmap_frames(0, len.div_ceil(PAGE) * PAGE) {
-            Ok(addrs) => Some(
-                addrs
-                    .into_iter()
-                    .map(|a| PhysFrame::containing(PhysAddr::new(a)))
-                    .collect::<Vec<_>>(),
-            ),
-            Err(_) => return Ok(errno(EINVAL)),
+        let length = dev.lock().buffers.get(index).map(|buf| buf.length as usize);
+        imported = length.and_then(|len| import_dmabuf(file, len));
+        if imported.is_none() {
+            return Ok(errno(EINVAL));
         }
-    } else {
-        None
-    };
+    }
     let userptr = if memory == V4L2_MEMORY_USERPTR {
         userptr_val
     } else {
         0
     };
 
+    // The import that this one replaces, which goes after the lock.
+    let mut replaced = None;
     let mut g = dev.lock();
     let Some(buf) = g.buffers.get_mut(index) else {
         return Ok(errno(EINVAL));
@@ -1785,8 +1833,11 @@ fn qbuf(
     match memory {
         V4L2_MEMORY_USERPTR => buf.userptr = userptr,
         V4L2_MEMORY_DMABUF => {
-            buf.frames = imported.unwrap_or_default();
-            buf.owns_frames = false;
+            if let Some((frames, import)) = imported.take() {
+                buf.frames = frames;
+                buf.owns_frames = false;
+                replaced = buf.import.replace(import);
+            }
         }
         _ => {}
     }
@@ -1795,6 +1846,7 @@ fn qbuf(
     let (length, offset) = (buf.length, buf.mmap_offset);
     write_buffer_desc(b, index as u32, buf, btype);
     drop(g);
+    drop(replaced);
     if is_mplane(btype) {
         wr_u64(b, 64, planes_ptr);
         write_plane(ctx, planes_ptr, 0, length, offset)?;

@@ -1380,6 +1380,12 @@ pub trait IoctlContext: Sync {
     fn file(&self, _fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
         Err(FsError::BadFd)
     }
+    /// [`Self::file`], with whether that description is open for writing
+    /// (Linux `file->f_mode & FMODE_WRITE`). Both come from one look at the
+    /// table. Fail-closed default: not for writing.
+    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+        Ok((self.file(fd)?, false))
+    }
     fn process_id(&self) -> u32 {
         0
     }
@@ -3001,9 +3007,10 @@ pub trait FileOps: Send + Sync {
         false
     }
 
-    /// Apply Linux `TIOCSCTTY` policy to this PTY endpoint and install the
-    /// controlling-terminal state. `readable` is the open-file description's
-    /// FMODE_READ equivalent. `Ok(false)` means this object is not a PTY.
+    /// Apply Linux `TIOCSCTTY` policy to this tty (a PTY endpoint or a console
+    /// tty) and install the controlling-terminal state. `readable` is the
+    /// open-file description's FMODE_READ equivalent. `Ok(false)` means this
+    /// object is not a tty.
     fn tty_acquire_controlling(&self, _arg: usize, _readable: bool) -> Result<bool, FsError> {
         Ok(false)
     }

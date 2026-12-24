@@ -172,7 +172,10 @@ the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
 operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
 when an address is requested); accepted before the key, it answers `ENOKEY`
 until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
-short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
+short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
+digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
+none of its input; a hash without one keeps its input, up to the queue limit
+of a cipher socket (`ENOMEM` past it). Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
@@ -371,6 +374,15 @@ retain the sender's real uid/gid and pid captured at send time. This is
 independent of `NETLINK_PKTINFO`, so a caller requesting only packet info needs
 room for only that control record. Packet info precedes credentials, matching
 Linux netlink ancillary ordering; truncation follows normal `MSG_CTRUNC` rules.
+All that waits to be received on a netlink socket is charged at skb `truesize`
+against its `SO_RCVBUF`; an empty queue takes one message of any size. A
+unicast from another socket to a full queue waits, or returns `EAGAIN`
+(`netlink_attachskb`), and a receive or the receiver's close wakes its sender.
+A group message or a reply of the kernel that does not fit is lost, and the
+socket's next receive reports `ENOBUFS`, once until everything queued before
+was read, unless `NETLINK_NO_ENOBUFS` is set. The messages of one datagram are
+handled one after the other, and a dump that starts with room is queued to its
+end. A datagram over `SO_SNDBUF - 32` is `EMSGSIZE`.
 Other tasks, including UID 0, acquire none. The caller remains responsible
 for selecting/loading the service executable and presenting stack authority;
 these APIs never infer a grant from a process name or UID.
@@ -1002,8 +1014,18 @@ requires that slave to be the caller's controlling tty; a master query bypasses
 that ownership check. `TIOCSPGRP` on either endpoint requires the caller to
 control the slave and distinguishes `ENOTTY`, `EFAULT`, `EINVAL`, `ESRCH`, and
 `EPERM` in Linux order. NARF has no authenticated ambient `CAP_SYS_ADMIN`
-bridge, so tty stealing and the unreadable-fd privileged bypass fail closed
-with `EPERM`; emulated capset masks and uid zero never authorize them.
+bridge, so for a pty, tty stealing and the unreadable-fd privileged bypass fail
+closed with `EPERM`; emulated capset masks and uid zero never authorize them.
+A console tty follows the same rules for the same ioctls. A session has it
+through its leader, and loses it when the leader gives it up or exits; a
+process that never had a terminal recorded keeps the boot console until a
+session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
+acquires a console tty that another session holds (or through an unreadable
+fd) whatever the argument, and leaves it to both. Opening a console tty other
+than `/dev/console` and `/dev/tty0` for reading without `O_NOCTTY` acquires it
+for a session leader that has no terminal, if no session holds it. A read from
+the background is checked with the same test of ownership, and `TIOCNOTTY` on a
+console tty that is not the caller's terminal is `ENOTTY`.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
@@ -1193,12 +1215,22 @@ State sampling and readiness publication are serialized per ring, so an older
 occupancy/close sample cannot replace a newer published level.
 Connected AF_UNIX `SOCK_SEQPACKET` and datagram socketpairs retain one record
 per send; receive consumes at most one record and reports truncation through
-the existing `MSG_TRUNC` result path. Per-record `SCM_RIGHTS` and
-`SCM_CREDENTIALS` remain associated with that record; credentials snapshot the
-sender's effective identity at send time. `SO_PEERCRED` snapshots connection
-identity at `connect`/`listen`/`socketpair`. Stored credentials are
-host-absolute and are translated into the receiving task's PID/user namespace,
-with unmapped uid/gid values reported as the overflow id.
+the existing `MSG_TRUNC` result path. Every record and every AF_UNIX datagram
+is charged at skb `truesize` to its sender until it is received or discarded:
+with `SO_SNDBUF` charged a send waits or returns `EAGAIN`, `POLL_OUT` returns
+once at most a quarter is charged (`unix_writable`), and a record over
+`SO_SNDBUF - 32` is `EMSGSIZE`. A datagram also waits while the receiver has
+more than 512 queued. A receive, a reconnect, a shutdown or the receiver's
+close wakes the sends of a socket that wait; one that finds no room again wakes
+nobody. A datagram to a receiver after its `shutdown(SHUT_RD)` is `EPIPE`.
+`EPIPE` from a socket raises `SIGPIPE` for `SOCK_STREAM` only, also from
+`write`, `writev`, `sendfile`, `splice` and an AIO write.
+Per-record `SCM_RIGHTS` and `SCM_CREDENTIALS` remain associated with that
+record; credentials snapshot the sender's effective identity at send time.
+`SO_PEERCRED` snapshots connection identity at `connect`/`listen`/`socketpair`.
+Stored credentials are host-absolute and are translated into the receiving
+task's PID/user namespace, with unmapped uid/gid values reported as the
+overflow id.
 Files sent with `SCM_RIGHTS` and not received yet are counted for the sending
 user, in all namespaces. A `sendmsg` with rights while that user has more in
 flight than the task's `RLIMIT_NOFILE` is `ETOOMANYREFS`, unless the task has
@@ -4057,7 +4089,10 @@ before creating a private network namespace.
 Two AF_INET stream sockets can bind and listen on the same wildcard address
 and port when `SO_BINDTODEVICE` names distinct interfaces. Each listener
 accepts connections arriving on its own interface. An unrestricted bind
-overlaps both device reservations.
+overlaps both device reservations. An AF_INET6 listener likewise accepts only
+connections arriving on the interface it is bound to, whether bound before or
+after `listen`. A connection to `::1` arrives on `lo`, and one to another
+address of this host on the interface that has the address.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
@@ -4185,8 +4220,9 @@ Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
 scope-id routing, and Linux RFC 3542 input filtering via `setsockopt`/`getsockopt`
 with `IPPROTO_ICMPV6` level and `ICMP6_FILTER` (256-bit type mask where bit 0
 passes and 1 blocks). Inbound ICMPv6 messages deliver via `narf_net::ipv6::icmp6_sock`
-with per-socket durable readiness cells for poll and epoll. Each message carries
-its ingress ifindex and IPv6 hop limit (`icmp6_sock::on_rx_on`); `recvfrom` gives
+to the sockets of the network namespace they arrived in, with per-socket durable
+readiness cells for poll and epoll. Each message carries its ingress
+ifindex and IPv6 hop limit (`icmp6_sock::on_rx_on`); `recvfrom` gives
 a link-local source that ifindex as `sin6_scope_id` (`rawv6_recvmsg`), and
 `recvmsg` reports IPV6_PKTINFO (destination, ifindex) and IPV6_HOPLIMIT when
 requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc

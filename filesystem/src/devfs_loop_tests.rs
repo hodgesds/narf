@@ -87,10 +87,14 @@ impl FileOps for RamFile {
 }
 
 /// Ioctl context over a flat user-memory buffer (the ioctl
-/// argument is a byte offset into it) plus an fd table.
+/// argument is a byte offset into it) plus an fd table. The loop node
+/// is open for writing if `writable`, and so is every descriptor but
+/// `read_only`.
 struct TestContext {
     mem: IrqSafeSpinLock<Vec<u8>>,
     files: BTreeMap<i32, Arc<dyn FileOps>>,
+    writable: bool,
+    read_only: Option<i32>,
 }
 
 impl TestContext {
@@ -98,6 +102,8 @@ impl TestContext {
         Self {
             mem: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
             files,
+            writable: true,
+            read_only: None,
         }
     }
 }
@@ -133,8 +139,16 @@ impl IoctlContext for TestContext {
         false
     }
 
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
     fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
         self.files.get(&fd).cloned().ok_or(FsError::BadFd)
+    }
+
+    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+        Ok((self.file(fd)?, self.read_only != Some(fd)))
     }
 }
 
@@ -596,3 +610,162 @@ fn smoke_loop_control_and_refusals() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/devfs_loop", smoke_loop_control_and_refusals);
+
+/// Flags of a bound device, as `LOOP_GET_STATUS64` reports them.
+fn flags_of(node: &dyn FileOps, ctx: &TestContext) -> Result<u32, &'static str> {
+    crate::wait_sync(node.ioctl_user(LOOP_GET_STATUS64, 0, ctx)).map_err(|_| "get-status")?;
+    Ok(u32_at(&ctx.mem.lock(), 52))
+}
+
+/// A device is read-only unless its own node and the backing file are both
+/// open for writing, and `LOOP_SET_STATUS64` does not change that.
+fn read_only_binding() -> Result<(), &'static str> {
+    cleanup(214);
+    control_ioctl(LOOP_CTL_ADD, 214).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop214").ok_or("node missing")?;
+    let backing = RamFile::new(64 * 1024, 0x5a);
+    let mut files = BTreeMap::new();
+    files.insert(3, backing.clone() as Arc<dyn FileOps>);
+    let mut ctx = TestContext::new(files);
+
+    for (writable, read_only) in [(true, Some(3)), (false, None)] {
+        ctx.writable = writable;
+        ctx.read_only = read_only;
+        crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 3, &ctx)).map_err(|_| "set-fd")?;
+        if flags_of(&*node, &ctx)? != LO_FLAGS_READ_ONLY {
+            return Err("the device was not made read-only");
+        }
+        // Ask for no flag but autoclear.
+        ctx.mem.lock()[..LOOP_INFO64_SIZE].fill(0);
+        put32(&mut ctx.mem.lock(), 52, LO_FLAGS_AUTOCLEAR);
+        let set = crate::wait_sync(node.ioctl_user(LOOP_SET_STATUS64, 0, &ctx));
+        if !writable {
+            if !matches!(set, Err(FsError::OperationNotPermitted)) {
+                return Err("set-status through a read-only node was not EPERM");
+            }
+        } else {
+            set.map_err(|_| "set-status")?;
+            if flags_of(&*node, &ctx)? != LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR {
+                return Err("set-status changed the read-only flag");
+            }
+        }
+        let view = narf_block::find_block_device("loop214").ok_or("registry entry")?;
+        if !view.is_read_only()
+            || view.write(0, 1, &[1u8; 512]).is_ok()
+            || view.trim(0, 1).is_ok()
+            || backing.0.lock().iter().any(|&byte| byte != 0x5a)
+        {
+            return Err("a read-only device took a write");
+        }
+        let mut sector = [0u8; 512];
+        view.read(0, 1, &mut sector).map_err(|_| "read")?;
+        if sector != [0x5a; 512] {
+            return Err("data of a read-only device");
+        }
+        drop(view);
+        crate::wait_sync(node.ioctl_user(LOOP_CLR_FD, 0, &ctx)).map_err(|_| "clr-fd")?;
+    }
+
+    // Only a read-only device takes another file.
+    ctx.writable = true;
+    ctx.read_only = None;
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 3, &ctx)).map_err(|_| "set-fd rw")?;
+    if flags_of(&*node, &ctx)? != 0 {
+        return Err("a writable device got flags");
+    }
+    if !matches!(
+        crate::wait_sync(node.ioctl_user(LOOP_CHANGE_FD, 3, &ctx)),
+        Err(FsError::InvalidData)
+    ) {
+        return Err("change-fd of a writable device was not EINVAL");
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_CLR_FD, 0, &ctx)).map_err(|_| "clr-fd rw")?;
+    Ok(())
+}
+
+fn smoke_loop_read_only_binding() -> TestResult {
+    let result = read_only_binding();
+    cleanup(214);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_read_only_binding);
+
+/// Loop devices may stand on one another, up to [`MAX_LOOP_NESTING`], but
+/// never in a ring.
+fn stacking() -> Result<(), &'static str> {
+    const FIRST: u32 = 220;
+    let last = FIRST + MAX_LOOP_NESTING as u32;
+    let mut files = BTreeMap::new();
+    files.insert(0, RamFile::new(64 * 1024, 0x5a) as Arc<dyn FileOps>);
+    let mut nodes = Vec::new();
+    for number in FIRST..=last {
+        cleanup(number);
+        control_ioctl(LOOP_CTL_ADD, u64::from(number)).map_err(|_| "add")?;
+        let node = lookup_loop_file(&format!("loop{number}")).ok_or("node missing")?;
+        files.insert(number as i32, node.clone());
+        nodes.push(node);
+    }
+    let mut ctx = TestContext::new(files);
+    // Read-only, so that they take another file later.
+    ctx.writable = false;
+    let bind_to = |upper: usize, fd: u64| {
+        crate::wait_sync(nodes[upper].ioctl_user(LOOP_SET_FD, fd, &ctx)).err()
+    };
+    if bind_to(0, u64::from(FIRST)) != Some(FsError::BadFd) {
+        return Err("a device on itself was not EBADF");
+    }
+    if bind_to(0, u64::from(FIRST) + 1) != Some(FsError::InvalidData) {
+        return Err("a device on an unbound one was not EINVAL");
+    }
+    if bind_to(0, 0).is_some() {
+        return Err("bind to a file");
+    }
+    for upper in 1..MAX_LOOP_NESTING {
+        if bind_to(upper, u64::from(FIRST) + upper as u64 - 1).is_some() {
+            return Err("bind to the device below");
+        }
+    }
+    if bind_to(MAX_LOOP_NESTING, u64::from(last) - 1) != Some(FsError::InvalidData) {
+        return Err("a stack past the limit was not EINVAL");
+    }
+    let mut sector = [0u8; 512];
+    let read = crate::wait_sync(nodes[MAX_LOOP_NESTING - 1].read(1024, &mut sector));
+    if !matches!(read, Ok(512)) || sector != [0x5a; 512] {
+        return Err("read through the whole stack");
+    }
+    let change = |device: usize, fd: u64| {
+        crate::wait_sync(nodes[device].ioctl_user(LOOP_CHANGE_FD, fd, &ctx)).err()
+    };
+    for upper in 0..MAX_LOOP_NESTING as u64 {
+        if change(0, u64::from(FIRST) + upper) != Some(FsError::BadFd) {
+            return Err("a ring of devices was not EBADF");
+        }
+    }
+    // Another stack of two, which would make the first one too high.
+    if bind_to(MAX_LOOP_NESTING, 0).is_some() {
+        return Err("bind of a second stack");
+    }
+    if change(0, u64::from(last)) != Some(FsError::InvalidData) {
+        return Err("a stack that grew from below was not EINVAL");
+    }
+    if change(MAX_LOOP_NESTING - 1, u64::from(last)).is_some() {
+        return Err("a device could not move to another one");
+    }
+    Ok(())
+}
+
+fn smoke_loop_stacking() -> TestResult {
+    let result = stacking();
+    // From the top, so that no device goes before the one on it.
+    for number in (220..=220 + MAX_LOOP_NESTING as u32).rev() {
+        cleanup(number);
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_stacking);

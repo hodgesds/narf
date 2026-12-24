@@ -439,7 +439,9 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 return;
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
-                raise_signal_pending(task, 13); // SIGPIPE even after a prefix
+                if endpoint.epipe_raises_sigpipe() {
+                    raise_signal_pending(task, 13); // SIGPIPE even after a prefix
+                }
                 if total == 0 {
                     ctx.set_return(errno_ret(EPIPE));
                     return;
