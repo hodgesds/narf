@@ -377,7 +377,10 @@ fn install_net_stack() {
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
-    narf_net::ip_output::install_random_hook(narf_filesystem::csprng::fill);
+    narf_net::ip_output::install_random_hook(
+        narf_filesystem::csprng::fill,
+        narf_filesystem::csprng::is_seeded,
+    );
 
     // Loopback. `register_loopback` had NO caller outside the tests, so a
     // real boot had no "lo" interface at all — and nothing assigned

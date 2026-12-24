@@ -706,20 +706,17 @@ fn smoke_rand_pool_is_seeded_before_any_read() -> TestResult {
     // manufacture that situation rather than hope for it.
     crate::csprng::__test_unseed();
     // Non-zero sentinel: distinguishes "the pool wrote zeros" (the
-    // original bug) from "the pool wrote nothing" (the #1026 refusal
-    // on entropy-less hardware, where `fill` leaves the buffer
-    // untouched by design).
+    // original bug) from "nothing was written".
     let mut buf = [0xCDu8; 64];
-    crate::csprng::fill(&mut buf);
+    let from_pool = crate::csprng::fill(&mut buf);
+    if buf.iter().all(|&x| x == 0) || buf == [0xCDu8; 64] {
+        return TestResult::Fail("fill did not answer");
+    }
     match crate::csprng::seed_class() {
         Some(_) => {
-            // A source exists: the fill must have seeded on demand and
-            // served real output — never the uninit all-zeros block.
-            if buf.iter().all(|&x| x == 0) {
-                return TestResult::Fail("csprng served all zeros from the UNSEEDED pool");
-            }
-            if buf == [0xCDu8; 64] {
-                return TestResult::Fail("csprng claims a seed class but wrote nothing");
+            // A source exists: the fill must have seeded on demand.
+            if !from_pool {
+                return TestResult::Fail("csprng claims a seed class but did not serve from it");
             }
             if !crate::csprng::CSPRNG_SEEDED.load(core::sync::atomic::Ordering::Acquire) {
                 return TestResult::Fail(
@@ -729,11 +726,10 @@ fn smoke_rand_pool_is_seeded_before_any_read() -> TestResult {
             TestResult::Pass
         }
         None => {
-            // No hardware source: refusal is the floor working. The
-            // buffer must be untouched and the fallible fill must
-            // agree that there is nothing to serve.
-            if buf != [0xCDu8; 64] {
-                return TestResult::Fail("unseeded pool wrote into a reader's buffer");
+            // No hardware source: refusal is the floor working. The fill
+            // says so, and the fallible one has nothing to serve.
+            if from_pool {
+                return TestResult::Fail("fill took an unseeded pool for a seeded one");
             }
             if crate::csprng::try_fill(&mut [0u8; 8]).is_ok() {
                 return TestResult::Fail("try_fill served bytes from an unseeded pool");
@@ -749,20 +745,14 @@ kernel_test_in!(
 
 /// Two draws must differ. A fixed keystream from an unseeded pool would also
 /// fail the case above; this additionally catches a pool that seeds but does
-/// not advance its counter. On entropy-less hardware the #1026 floor makes
-/// both draws refuse instead — the pin there is that neither writes.
+/// not advance. On entropy-less hardware both come from the uncredited chain,
+/// which does not repeat itself either.
 fn smoke_rand_successive_draws_differ() -> TestResult {
     crate::csprng::__test_unseed();
     let mut a = [0xCDu8; 64];
     let mut b = [0xCDu8; 64];
     crate::csprng::fill(&mut a);
     crate::csprng::fill(&mut b);
-    if crate::csprng::seed_class().is_none() {
-        if a != [0xCDu8; 64] || b != [0xCDu8; 64] {
-            return TestResult::Fail("unseeded pool wrote into a draw buffer");
-        }
-        return TestResult::Pass;
-    }
     if a == b {
         return TestResult::Fail("two csprng draws returned identical bytes");
     }

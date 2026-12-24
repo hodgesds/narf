@@ -2033,6 +2033,11 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
 check is ignored, and none of these changes the child.
+Random bytes come through `ip_output::install_random_hook(fill, ready)`.
+`get_random_bytes` always answers, `get_random_bytes_seeded` also says whether
+from the seeded pool, and `random_ready` whether that is seeded. The hash keys
+behind initial sequence numbers, ephemeral ports, IP IDs and RPS are drawn once
+(`OnceKey`); one drawn before the pool is seeded is replaced when it is.
 A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
 SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
 segment without RST passes `tcp_validate_incoming`'s checks before it is
@@ -3524,6 +3529,9 @@ own code with the driver's observable behaviour.
   Handshake messages go to one workqueue item (`system_unbound_wq`); a
   backlog of 512 or one within the last second means "under load":
   MAC2 / cookie replies and the per-source rate limiter (20/s, burst 5).
+  No ephemeral key and no cookie nonce is made before the random pool is
+  seeded: Linux waits for it, here the initiation is tried again by the
+  retransmit timer.
 - *Timers* (`timers::PeerTimers`): the whitepaper table — retransmit
   after Rekey-Timeout + jitter, give up after 18 retries, keepalive after
   Keepalive-Timeout, new handshake after Keepalive + Rekey-Timeout of

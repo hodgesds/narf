@@ -487,9 +487,12 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
 - While unseeded, cryptographic fills fail: `csprng::try_fill` returns
   `CsprngError::EntropyUnavailable`, device reads fail with
   `FsError::WouldBlock`, `getrandom(2)` returns `-EAGAIN`, and `AT_RANDOM`
-  is omitted from new processes. The infallible in-kernel `csprng::fill`
-  (net IP-ID hook) leaves its buffer unchanged on refusal; it is not a
-  cryptographic interface.
+  is omitted from new processes. The in-kernel `csprng::fill`
+  (`get_random_bytes`, the net stack's hook) always answers and returns
+  whether the bytes are the pool's. While the pool is unseeded it answers
+  from a hash chain over the clocks, the device timings and the CPU's
+  random instruction, which is not credited and never reaches the pool:
+  such bytes do for identifiers, hash seeds and backoffs, never for keys.
 - The seed class is observable, never silent: `csprng::seed_class()`,
   the boot console line, and the kernel log announce a Conditioned or
   HwRng seed or an unseeded pool; `RNDGETENTCNT` and
@@ -499,10 +502,7 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   independently of readiness, so seedrng can size its saved seed.
 - `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
   `boot_id` (one per boot, drawn at the first read) are pool output, as in
-  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
-  for identifiers only. While the pool is unseeded it answers from a hash
-  chain over the clocks, the device timings and the CPU's random
-  instruction, which is not credited and never reaches the pool.
+  Linux's `proc_do_uuid`, and always answer, by way of `csprng::fill`.
 
 ### 3.0b Inode timestamps
 

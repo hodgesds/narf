@@ -922,3 +922,45 @@ fn smoke_ipout_append_check_table() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ip_output", smoke_ipout_append_check_table);
+
+/// A hash key that was drawn before the random pool was seeded serves only until
+/// it is, and one that was drawn from the seeded pool stays.
+fn smoke_ipout_hash_key_is_drawn_again_from_the_seeded_pool() -> TestResult {
+    use ip_output::OnceKey;
+    let once = OnceKey::new();
+    let early = once.draw(
+        || false,
+        |buf| {
+            buf.fill(1);
+            false
+        },
+    );
+    let same = once.draw(
+        || false,
+        |buf| {
+            buf.fill(2);
+            true
+        },
+    );
+    if early != [0x0101_0101_0101_0101; 2] || same != early {
+        return TestResult::Fail("the key changed while the pool was not seeded");
+    }
+    let kept = once.draw(
+        || true,
+        |buf| {
+            buf.fill(3);
+            true
+        },
+    );
+    if kept != [0x0303_0303_0303_0303; 2] {
+        return TestResult::Fail("the early key outlived the seed");
+    }
+    if once.get() != kept {
+        return TestResult::Fail("the key from the seeded pool was not kept");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/ip_output",
+    smoke_ipout_hash_key_is_drawn_again_from_the_seeded_pool
+);

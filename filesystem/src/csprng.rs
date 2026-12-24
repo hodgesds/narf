@@ -113,17 +113,13 @@
 //! semantics: both deliver CSPRNG bytes; neither blocks once the pool
 //! is seeded.
 //!
-//! `/proc/sys/kernel/random/uuid` and `boot_id` always answer, as in Linux:
-//! `random_id_bytes` draws from the pool and, only while that refuses,
-//! from an uncredited hash chain beside it. It serves identifiers, never
-//! keys, and leaves the pool unseeded.
-//!
-//! The legacy infallible [`fill`] remains for in-kernel,
-//! non-cryptographic consumers whose contract cannot fail (the net
-//! stack's IP-ID hook is installed as a bare `fn(&mut [u8])`). On
-//! refusal it leaves the caller's buffer **unchanged** — visibly
-//! absent output rather than silently predictable output. It must
-//! never serve a cryptographic consumer; they all use [`try_fill`].
+//! [`fill`] always answers, as Linux's `get_random_bytes` does before
+//! `crng_ready()`: it draws from the pool and, only while that refuses,
+//! from an uncredited hash chain beside it, which leaves the pool
+//! unseeded. It says which of the two it was, so that the network stack,
+//! which draws through it, makes no key of the second kind and keeps no
+//! hash secret of that kind once the pool is seeded. It also serves
+//! identifiers (`/proc/sys/kernel/random/uuid` and `boot_id`).
 //!
 //! # Thread safety
 //!
@@ -906,34 +902,23 @@ pub fn try_fill(buf: &mut [u8]) -> Result<(), CsprngError> {
     Ok(())
 }
 
-/// Fill `buf` with CSPRNG bytes, for in-kernel **non-cryptographic**
-/// consumers whose contract cannot fail — today the net stack's IP-ID
-/// random hook, installed as a bare `fn(&mut [u8])`.
-///
-/// If the pool is unseeded and cannot be seeded, `buf` is left
-/// **unchanged** (the refusal itself is kernel-logged once by the
-/// seed path). Callers that need bytes with any provenance guarantee
-/// must use [`try_fill`] and handle its refusal.
-pub fn fill(buf: &mut [u8]) {
-    let _ = try_fill(buf);
-}
-
-/// Fill `buf` whatever the state of the pool: from the pool when it is
-/// seeded or can be, else with the best this machine has. For identifiers
-/// that Linux hands out from an unseeded pool too (`proc_do_uuid`), never
-/// for a key, a token or a nonce: those take [`try_fill`] and its refusal.
-/// Linux draws these with `get_random_bytes`, which serves keys too; the name
-/// here says that this does not.
-pub(crate) fn random_id_bytes(buf: &mut [u8]) {
-    if try_fill(buf).is_err() {
+/// Fill `buf` whatever the state of the pool (`get_random_bytes`): from the
+/// pool when it is seeded or can be, else with the best this machine has.
+/// Returns whether it was the pool. Without it the bytes do for an identifier
+/// (`proc_do_uuid`), a hash seed or a backoff, never for a key, a token or a
+/// nonce: who cannot do without those takes [`try_fill`] and its refusal.
+pub fn fill(buf: &mut [u8]) -> bool {
+    let seeded = try_fill(buf).is_ok();
+    if !seeded {
         fill_unseeded(buf);
     }
+    seeded
 }
 
 /// The hash chain [`fill_unseeded`] answers from.
 static UNSEEDED_CHAIN: IrqSafeSpinLock<[u8; 32]> = IrqSafeSpinLock::new([0; 32]);
 
-/// Bytes for [`random_id_bytes`] without a seed: a SHA-256 chain that takes
+/// Bytes for [`fill`] without a seed: a SHA-256 chain that takes
 /// in, for every 32 bytes, the clocks, the device timings and what the CPU's
 /// random instruction gives. No two answers are the same and none leads back
 /// to an earlier one, but nothing here is credited or reaches the pool. The

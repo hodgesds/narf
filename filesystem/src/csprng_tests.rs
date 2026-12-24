@@ -711,12 +711,14 @@ fn csprng_native_contract() -> TestResult {
             if last_entropy_source().is_some() {
                 return TestResult::Fail("unseeded pool records an entropy source");
             }
-            // The infallible in-kernel fill must leave the buffer
-            // untouched rather than writing predictable bytes.
-            let mut sentinel = [0xCDu8; 16];
-            fill(&mut sentinel);
-            if sentinel != [0xCDu8; 16] {
-                return TestResult::Fail("fill() wrote bytes on an entropy-less machine");
+            // The infallible in-kernel fill answers, and says that the
+            // bytes are not from the pool.
+            let (mut one, mut two) = ([0u8; 16], [0u8; 16]);
+            if fill(&mut one) || fill(&mut two) {
+                return TestResult::Fail("fill() took an unseeded pool for a seeded one");
+            }
+            if one == two || one == [0u8; 16] {
+                return TestResult::Fail("fill() repeats itself without a seed");
             }
             TestResult::Pass
         }
@@ -724,7 +726,7 @@ fn csprng_native_contract() -> TestResult {
 }
 kernel_test_in!("filesystem/csprng", csprng_native_contract);
 
-/// `random_id_bytes` answers without a seed: every 32 bytes and every call
+/// `fill` answers without a seed: every 32 bytes and every call
 /// differ, and an answer that is no multiple of 32 is filled to its end.
 fn csprng_unseeded_answers_differ() -> TestResult {
     let (mut a, mut b) = ([0u8; 80], [0u8; 80]);

@@ -1005,6 +1005,11 @@ pub fn send_handshake_initiation(dev: &Arc<WgDevice>, peer: &Arc<Peer>, retry: b
             None
         } else {
             let m = st.handshake.create_initiation(&identity, idx, &ts);
+            if m.is_none() && !crate::ip_output::random_ready() {
+                // Linux waits for the random pool. Here the retransmit timer
+                // tries again.
+                st.timers.initiation_sent(now, jitter());
+            }
             m.map(|mut m| {
                 st.cookie.add_macs(&mut m, now);
                 st.timers.initiation_sent(now, jitter());
@@ -1014,6 +1019,7 @@ pub fn send_handshake_initiation(dev: &Arc<WgDevice>, peer: &Arc<Peer>, retry: b
     };
     let Some(msg) = msg else {
         dev.index_remove_handshake(peer, idx);
+        peer_timer_sync(peer);
         return;
     };
     let _ = send_to_peer(dev, peer, &msg);
