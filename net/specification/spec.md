@@ -3240,7 +3240,7 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   take rtnl before the transaction (`configures_under_rtnl`), and a
   transaction commits only the fields it changed. `packet_mc_add` and
   `packet_mc_drop` hold rtnl, not the socket's lock, while the device is
-  told.
+  told; a device that left meanwhile is -ENODEV.
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master, an `rx_handler` or a
