@@ -82,18 +82,18 @@ observation and ordering remain complete.
 
 For an exact synchronous wake of a sleeping direct-eligible partner on another
 CPU, the core may make a non-blocking attempt to move the queued wakee to the
-waker's CPU when both source and destination use the built-in class/FIFO
-policies and the destination has no other runnable peer. This is the Linux
+waker's CPU when both source and destination use built-in policies that permit
+direct handoff and the waker is all its CPU runs. This is the Linux
 `wake_affine_idle(..., sync)` `rq->nr_running == 1` direction (NARF's running
 waker is temporarily off-queue): the sleeping
-slot moves, never the currently executing continuation. Failure may instead
-request that the running direct-eligible waker join the wakee's authoritative
-home after the waker returns to the executor. Both `WF_SYNC`-shaped placement
-paths revalidate live hard affinity and CPU lifecycle state and use the same
-core-owned migration enqueue as every other allowed move; the destination
-still dispatches through `pick_next`. The exact wake also suppresses the
-generic idle-sibling pull hint, which would let a thief split the pair that
-co-location and the urgent buddy are establishing.
+slot moves, never the currently executing continuation. Unless the waker is about
+to block and switches to the wakee directly, an idle CPU of the waker's cache
+comes before the waker's CPU (Linux `select_idle_sibling`). The attempt respects
+live hard affinity, isolation, `node_reclaim_distance`, CPU lifecycle state and
+`wake_wide`, and uses the
+same core-owned migration enqueue as every other allowed move; the destination
+still dispatches through `pick_next`. When it is refused, the wake is an
+ordinary one, and `select_task_rq` is asked as for any other.
 
 ### `wakeup_preempt` — defaulted, opt-in
 

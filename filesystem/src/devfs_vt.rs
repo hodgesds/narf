@@ -26,7 +26,8 @@
 //!
 //! LINUX-GAP: NARF's console driver has no loadable font, so every font
 //! operation ends where dummycon's does (-ENOSYS); `/dev/vcs*` exist for
-//! allocated VTs but NARF keeps no VT screen buffer, so they read as empty.
+//! allocated VTs but are not connected to the text the framebuffer console
+//! keeps for each VT, so they read as empty.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -362,7 +363,7 @@ pub(crate) struct DevVcs {
 
 impl FileOps for DevVcs {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // No VT screen buffer to copy out (module LINUX-GAP).
+        // The VT's text is out of reach here (module LINUX-GAP).
         Box::pin(async { Ok(0) })
     }
 

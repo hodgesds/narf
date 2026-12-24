@@ -383,6 +383,13 @@ impl QuotaGroup {
             .saturating_add(self.period_cycles.saturating_mul(periods));
     }
 
+    /// Whether the window that `now` is in has no allowance left, without
+    /// rolling it forward.
+    fn exhausted(&self, now: u64) -> bool {
+        let window_end = self.window_start.saturating_add(self.period_cycles);
+        self.spent >= self.allowance() && (self.period_cycles == 0 || now < window_end)
+    }
+
     fn charge(&mut self, elapsed: u64, now: u64) {
         self.roll(now);
         let was_exhausted = self.spent >= self.allowance();
@@ -685,6 +692,22 @@ pub(crate) fn charge_cgroup_cpu(slot: &crate::TaskSlot, elapsed: u64, now: u64) 
             }
         }
     }
+}
+
+/// Whether an ancestor group of `slot` has spent its allowance at `now`, for a
+/// snapshot that must not wait: while another CPU has the groups' lock the
+/// answer is no.
+pub(crate) fn cgroup_quota_exhausted_hint(slot: &crate::TaskSlot, now: u64) -> bool {
+    let quotas = &slot.spec.cgroup.quotas;
+    if quotas.iter().all(|&g| g == 0) {
+        return false;
+    }
+    QUOTA_GROUPS.try_lock().is_some_and(|groups| {
+        quotas
+            .iter()
+            .filter_map(|id| groups.get(id))
+            .any(|group| group.exhausted(now))
+    })
 }
 
 /// Quota eligibility for the slot at `now`: `Throttled` (with the

@@ -14779,8 +14779,8 @@ const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 
 /// Largest transfer that takes the synchronous handoff on the AF_UNIX
 /// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `wake_urgent_task` (modelled on Linux `WF_SYNC`; pipes
-/// no longer do this, see `pipe_queue::Transfer`). Bulk transfers keep the
+/// waiter through `narf_scheduler::SyncWakes` (Linux `WF_SYNC`; pipes do it
+/// for every size, see `pipe_queue::publish`). Bulk transfers keep the
 /// ordinary wake so the running endpoint can batch.
 const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
 
@@ -15301,8 +15301,8 @@ impl RingBuf {
     /// samples by their number and takes the level only from the newest, so
     /// a reader and a writer that overtake each other between sampling and
     /// publishing cannot leave the older level behind
-    /// (`Readiness::publish_sample`). The wake therefore runs holding the
-    /// cell's lock and nothing else: Linux calls `sk_data_ready` /
+    /// (`Readiness::publish_sample`). The wake therefore runs holding at most
+    /// the cell's lock: Linux calls `sk_data_ready` /
     /// `sk_write_space` after `unix_state_unlock`, and `__wake_up` holds
     /// only the wait-queue lock (net/unix/af_unix.c, net/core/sock.c).
     ///
@@ -15315,11 +15315,12 @@ impl RingBuf {
     /// do.
     ///
     /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's WF_SYNC-shaped handoff (`wake_urgent_task`) so a small
-    /// send/recv co-locates its consumer instead of running the placement
-    /// scan; bulk transfers
-    /// keep the ordinary wake so the running endpoint can batch. Closed
-    /// rings always wake all and never take the urgent route.
+    /// scheduler's synchronous wake (`WF_SYNC`), after the cell's lock
+    /// (`narf_scheduler::SyncWakes`): the consumer of a small send/recv comes
+    /// to a sender that is about to block, or to an idle CPU of the sender's
+    /// cache, and is placed like any other wakee when neither fits. Bulk
+    /// transfers keep the ordinary wake so the running endpoint can batch.
+    /// Closed rings always wake all and never take the urgent route.
     fn publish_sampled(&self, event: u32, sample: RingSample, urgent: bool) {
         let RingSample {
             seq,
@@ -15382,21 +15383,16 @@ impl RingBuf {
             // `wake_up_interruptible_sync_poll`. The selected sleeper is
             // handed to the scheduler as a synchronous wake, which does not
             // ask to preempt the task that is still sending.
+            let mut wakes = narf_scheduler::SyncWakes::new();
             let _ = self.readiness.publish_sample_with_exclusive_wake(
                 seq,
                 add,
                 clear,
                 event,
-                |task_id, waker| {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    narf_scheduler::wake_urgent_task(waker, task_id);
-                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    {
-                        let _ = task_id;
-                        waker.wake_by_ref();
-                    }
-                },
+                |task_id, waker| wakes.add(task_id, waker),
             );
+            // The cell's lock is gone: wake what was selected.
+            drop(wakes);
         } else {
             self.readiness.publish_sample(seq, add, clear, event);
         }
@@ -18482,7 +18478,9 @@ kernel_test_in!(
 
 /// Linux calls `sk_data_ready` after `unix_state_unlock`, and `__wake_up`
 /// holds only the wait-queue lock. A send must wake its reader with neither
-/// the sender's state lock nor the ring's own lock held.
+/// the sender's state lock nor the ring's own lock held. The sleeping reader is
+/// woken after the wait-queue lock as well, with interrupts enabled, so that
+/// the scheduler looks for an idle CPU for it.
 fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::readiness::WaitNode;
@@ -18492,6 +18490,7 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
         ring: Arc<RingBuf>,
         free: AtomicU32,
         held: AtomicU32,
+        open: AtomicU32,
     }
     impl alloc::task::Wake for Probe {
         fn wake(self: Arc<Self>) {
@@ -18505,9 +18504,13 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
             } else {
                 self.held.fetch_add(1, Ordering::Relaxed);
             }
+            if narf_arch::interrupts_enabled() {
+                self.open.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
+    let masked = !narf_arch::interrupts_enabled();
     let tx = Arc::new(RingBuf::new());
     let sender = SocketFile::new(AF_UNIX, SOCK_STREAM);
     *sender.state.lock() = SocketState::UnixConnected {
@@ -18520,6 +18523,7 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
         ring: tx.clone(),
         free: AtomicU32::new(0),
         held: AtomicU32::new(0),
+        open: AtomicU32::new(0),
     });
     let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
     // A sleeping reader, and an observer such as poll keeps on the ring.
@@ -18548,6 +18552,9 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     }
     if probe.free.load(Ordering::Relaxed) != 2 {
         return TestResult::Fail("the send did not wake the sleeper and the observer");
+    }
+    if !masked && probe.open.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the send woke the sleeper with interrupts masked");
     }
     TestResult::Pass
 }

@@ -551,6 +551,18 @@ impl Queue {
         self.doing.store(next.pack(), Ordering::Relaxed);
     }
 
+    /// `cpu_load` and `cpu_util` of a CPU, which may be another one, at cycle
+    /// `now`. What an idle CPU did decays meanwhile, as the blocked load does
+    /// that Linux updates for it (`update_nohz_stats`).
+    pub(crate) fn averages(&self, now: u64) -> (u64, u64) {
+        let mut load = self.load();
+        let at = self.at.load(Ordering::Relaxed);
+        if at != 0 && self.doing.load(Ordering::Relaxed) == Busy::Idle.pack() {
+            load.advance(narf_time::cycles_to_ns(now.saturating_sub(at)), Busy::Idle);
+        }
+        (load.load(), load.util().min(u64::from(CAPACITY)))
+    }
+
     /// `clock_task - rq_clock_pelt` at cycle `now`.
     #[inline]
     fn behind_at(&self, now: u64) -> u64 {

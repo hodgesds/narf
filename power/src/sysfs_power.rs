@@ -104,7 +104,7 @@ pub fn populate(power: &Arc<Kobject>) {
 }
 
 /// The text before the first newline (`memchr(buf, '\n', n)`).
-fn first_line(data: &[u8]) -> &[u8] {
+pub(crate) fn first_line(data: &[u8]) -> &[u8] {
     match data.iter().position(|&b| b == b'\n') {
         Some(end) => &data[..end],
         None => data,
@@ -134,27 +134,21 @@ fn bracketed<'a>(labels: impl Iterator<Item = (&'a str, bool)>) -> String {
 
 // ── autosleep / wake locks ─────────────────────────────────────────
 
-/// `kernel/power/autosleep.c::autosleep_show`: offered states with
-/// the current one bracketed (`off` always offered).
+/// `kernel/power/main.c::autosleep_show`: the current state alone.
 fn autosleep_show() -> String {
-    let current = crate::autosleep::state();
-    bracketed(
-        [
-            crate::autosleep::Autosleep::Off,
-            crate::autosleep::Autosleep::Freeze,
-            crate::autosleep::Autosleep::Mem,
-        ]
-        .into_iter()
-        .filter(|s| s.supported())
-        .map(|s| (s.label(), s == current)),
-    )
+    format!("{}\n", crate::autosleep::state().label())
 }
 
-/// `autosleep_store`: a state label; unsupported/unknown is
-/// `-EINVAL` and leaves the state unchanged.
+/// `kernel/power/main.c::autosleep_store`: a state label; unsupported/unknown
+/// is `-EINVAL` and leaves the state unchanged. `mem` becomes the `mem_sleep`
+/// choice here, so with `s2idle` the file reads `freeze` afterwards.
 fn autosleep_store(data: &[u8]) -> Result<(), FsError> {
+    use crate::autosleep::Autosleep;
     let label = core::str::from_utf8(first_line(data)).map_err(|_| FsError::InvalidData)?;
-    let next = crate::autosleep::Autosleep::parse(label).ok_or(FsError::InvalidData)?;
+    let next = match Autosleep::parse(label).ok_or(FsError::InvalidData)? {
+        Autosleep::Mem if crate::mem_sleep::current() == MemSleep::S2idle => Autosleep::Freeze,
+        state => state,
+    };
     crate::autosleep::set_state(next).map_err(|()| FsError::InvalidData)
 }
 
@@ -206,8 +200,12 @@ fn mem_sleep_show() -> String {
 }
 
 /// `kernel/power/main.c::mem_sleep_store` (`decode_suspend_state`): an
-/// offered label, up to an optional newline, else `-EINVAL`.
+/// offered label, up to an optional newline, else `-EINVAL`; `-EBUSY` while
+/// autosleep is on.
 fn mem_sleep_store(data: &[u8]) -> Result<(), FsError> {
+    if crate::autosleep::state() != crate::autosleep::Autosleep::Off {
+        return Err(FsError::Busy);
+    }
     let label = first_line(data);
     let state = MemSleep::ALL
         .into_iter()

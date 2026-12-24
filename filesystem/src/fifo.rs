@@ -111,9 +111,18 @@ impl FifoShared {
         if transfer.is_silent(poll_usage) {
             return;
         }
+        // Dropped, and the peer woken, after the lock.
+        let mut wakes = narf_scheduler::SyncWakes::new();
         let _publish = self.publish.lock();
         let (add, clear) = self.level();
-        crate::pipe_queue::publish(&self.readiness, add, clear, transfer, poll_usage);
+        crate::pipe_queue::publish(
+            &self.readiness,
+            add,
+            clear,
+            transfer,
+            poll_usage,
+            &mut wakes,
+        );
     }
 
     /// Shared unread byte count for FIONREAD on either open direction.
