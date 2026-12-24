@@ -4597,6 +4597,13 @@ fn do_execve_resolved(
         // link text. Chromium launches every child (network service,
         // renderers, GPU) with `execvp("/proc/self/exe", ...)`, so exec'ing
         // the procfs node itself failed every launch.
+        //
+        // `proc_pid_get_link`: `proc_fd_access_allowed`.
+        let owner = proc_exe_link_owner(task, &path_owned);
+        if owner.is_some_and(|owner| !may_follow_proc_fd(task, owner, PtraceCreds::Fs)) {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let mut jumped = None;
         if let Some(exe) = proc_exe_magic_target(task, &path_owned) {
             jumped = Some(WalkStart::at(

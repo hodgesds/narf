@@ -1119,6 +1119,43 @@ kernel_test_in!(
     smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access
 );
 
+/// `execve(2)` follows a `/proc/<pid>/exe` link like every other call: with
+/// ptrace access to that process only.
+fn smoke_abi_procfd_exec_of_an_exe_link_needs_ptrace_access() -> TestResult {
+    with_fs(|| {
+        // An empty program, so that an exec which finds it says ENOEXEC.
+        let path = c"/pf/f".as_ptr() as u64;
+        let ready = call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o755)) == Some(0);
+        fork_process(OTHER);
+        crate::handlers::set_proc_exe(OTHER, "/pf/f");
+        crate::handlers::set_proc_exe(FAKE_TASK, "/pf/f");
+        let link = alloc::format!("/proc/{OTHER}/exe\0");
+        let exec = |path: u64| call(Syscall::Execve.raw(), a2(path, 0, 0));
+        let allowed = exec(link.as_ptr() as u64);
+        let _ = call(Syscall::Setfsgid.raw(), a0(957));
+        let _ = call(Syscall::Setfsuid.raw(), a0(957));
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
+        let refused = exec(link.as_ptr() as u64);
+        let own = exec(c"/proc/self/exe".as_ptr() as u64);
+        let by_name = exec(path);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        reap_process(OTHER);
+        if !ready || [allowed, own, by_name] != [Some(ENOEXEC); 3] {
+            return Err("the program was not found by its name and the links to it");
+        }
+        if refused != Some(EACCES) {
+            return Err("execve followed another user's /proc/<pid>/exe link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exec_of_an_exe_link_needs_ptrace_access
+);
+
 /// `proc_pid_get_link` asks for ptrace access whatever the system call that
 /// follows the link does with the file, so a caller without it can neither
 /// change nor look at another process's file through its descriptors.
