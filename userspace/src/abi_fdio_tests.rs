@@ -5495,9 +5495,9 @@ fn smoke_abi_fdio_flock_meets_through_two_devtmpfs() -> TestResult {
         let authority = bootstrap_mount_authority();
         let mount = |at| registry().mount(&authority, at, narf_filesystem::DevFs::new());
         let one = mount("/flk-dev").map_err(|_| "could not mount a devtmpfs")?;
-        let result = (|| {
+        let result = (|| -> Result<_, &'static str> {
             let two = mount("/flk-dev2").map_err(|_| "could not mount another devtmpfs")?;
-            let locked = (|| {
+            let locked = (|| -> Result<_, &'static str> {
                 let a = open_fd(b"/flk-dev/null\0")? as u64;
                 let b = open_fd(b"/flk-dev2/null\0")? as u64;
                 let locked = [a, b].map(|fd| flock_op(fd, LOCK_EX_OP | LOCK_NB_OP));
