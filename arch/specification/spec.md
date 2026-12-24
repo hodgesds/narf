@@ -854,7 +854,20 @@ pub mod debugreg {
                           // set_virtual_dr6, note_triggered, blockstep,
                           // set_blockstep, unsafe switch_in(cpu)
     pub unsafe fn switch_out(cpu: usize);
-    pub fn armed() -> u64;
+    /// A breakpoint of the perf core: address, R/W and LEN as in DR7, and an
+    /// address mask where `bpext()` (AMD `BPEXT`) says there can be one.
+    pub struct PerfBreakpoint { addr: u64, control: u8, mask: u64 }
+    pub fn bpext() -> bool;
+    /// The perf core's breakpoints of this CPU, at most four. They take the
+    /// registers that the running task's own leave free (`compose`: DR0..DR3,
+    /// DR7 and which breakpoint each register has).
+    pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]);
+    pub fn compose(task_addr: [u64; 4], task_dr7: u64, perf: &[PerfBreakpoint])
+        -> ([u64; 4], u64, [u8; 4]);
+    /// Which of them DR6 says were hit, as a set, and the DR6 bits for them.
+    pub fn perf_hits(dr6: u64) -> (u8, u64);
+    pub fn task_dr7() -> u64;   // the running task's own
+    pub fn armed() -> u64;      // everything
     pub unsafe fn user_trap_cleared_btf();
     pub unsafe fn read_reset_dr6() -> u64;
     /// A kernel-mode #DB's reasons (DR6 read and reset), with the trap bits

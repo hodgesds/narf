@@ -460,6 +460,10 @@ resolved it. It counts for the CPU, for the calling task through the hook, and
 for perf if `task` is not 0. A fault is major if its page had to be read, or if
 it waited for another task to read it.
 
+`perf::with_event_address(addr, body)` gives what `body` notes with
+`perf::note_sw_event` an address, which the hook of that function finds in
+`perf::event_address()` (0 without one). `body` runs with interrupts masked.
+
 Vector mapping: `TIMER` = timer-wheel expiry, `HRTIMER` = soft hrtimer expiry,
 `NET_RX` = a `WorkKind::SoftIrq` task poll, `SCHED` = a policy-requested
 migration, `RCU` = an RCU callback batch; `HI`, `NET_TX`, `BLOCK`, `IRQ_POLL`

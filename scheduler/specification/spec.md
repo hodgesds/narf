@@ -215,6 +215,8 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>>;
 /// switch hook that runs for the published address space.
 pub fn active_user_as_identity(cpu: usize) -> u64;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
+/// In that hook, when a task leaves the CPU: whether it was preempted.
+pub fn stackful::perf_switch_preempted() -> bool;
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]

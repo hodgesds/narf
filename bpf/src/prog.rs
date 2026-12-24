@@ -7,7 +7,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_bpf_isa::Insn;
 use narf_bpf_verifier::kfunc::Context;
@@ -2396,8 +2396,25 @@ impl BpfProg {
     }
 }
 
+/// What [`set_unload_hook`] installed, or 0.
+static UNLOAD_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Have `hook` called with every program whose last reference goes, before the
+/// program does (`perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_UNLOAD, 0)` in
+/// `__bpf_prog_put`). It runs wherever that reference is dropped.
+pub fn set_unload_hook(hook: fn(&BpfProg)) {
+    UNLOAD_HOOK.store(hook as usize, Ordering::Release);
+}
+
 impl Drop for BpfProg {
     fn drop(&mut self) {
+        let hook = UNLOAD_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            // SAFETY: only `set_unload_hook` writes this word, from a function
+            // of this type.
+            let hook: fn(&BpfProg) = unsafe { core::mem::transmute(hook) };
+            hook(self);
+        }
         // Prune the id entry. The registry holds a `Weak`, so a lookup racing
         // this teardown already fails rather than resurrecting anything — this
         // is about the table not growing by one slot per program for the whole

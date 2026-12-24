@@ -1425,6 +1425,9 @@ impl AddressSpace {
     /// is locked; base and huge tables are observed separately. Like the
     /// diagnostic NUMA snapshot, allocation failure may return a short list.
     pub fn regions_metadata_snapshot(&self) -> Vec<RegionMetadata>;
+    /// The base-page mappings that `[base, base+len)` touches, in order.
+    pub fn regions_metadata_intersecting(&self, base: VirtAddr, len: u64)
+        -> Vec<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
     /// Read resident, readable user RAM through the direct map from interrupt

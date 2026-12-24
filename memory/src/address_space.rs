@@ -13330,6 +13330,29 @@ impl AddressSpace {
             .collect()
     }
 
+    /// The mappings of base pages that `[base, base+len)` touches, in address
+    /// order.
+    pub fn regions_metadata_intersecting(
+        &self,
+        base: VirtAddr,
+        len: u64,
+    ) -> alloc::vec::Vec<RegionMetadata> {
+        let lo = base.as_u64();
+        let Some(hi) = lo.checked_add(len) else {
+            return alloc::vec::Vec::new();
+        };
+        self.regions
+            .lock()
+            .overlapping(lo, hi)
+            .map(|r| RegionMetadata {
+                base: r.base,
+                len: r.len,
+                perms: r.perms,
+                kernel_page_kb: 4,
+            })
+            .collect()
+    }
+
     /// `mprotect_range` **without** the W^X end-state rejection.
     ///
     /// Not public: the only caller is `wx::jit_mprotect`, which has already

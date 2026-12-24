@@ -217,6 +217,32 @@ pub fn note_sw_event(task: u64, config: u64) {
     }
 }
 
+/// The address that the software events a CPU notes now are about.
+static EVENT_ADDRESS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Run `body`, which calls [`note_sw_event`] for something that happened at the
+/// address `addr` (the last argument of `perf_sw_event`). `body` runs with
+/// interrupts masked.
+pub fn with_event_address<R>(addr: u64, body: impl FnOnce() -> R) -> R {
+    crate::sync::without_interrupts(|| {
+        let slot = EVENT_ADDRESS.get(current_cpu());
+        let before = slot.map_or(0, |slot| slot.swap(addr, Ordering::Relaxed));
+        let result = body();
+        if let Some(slot) = slot {
+            slot.store(before, Ordering::Relaxed);
+        }
+        result
+    })
+}
+
+/// The address of [`with_event_address`] that this CPU is in, or 0. For the hook
+/// of [`note_sw_event`].
+pub fn event_address() -> u64 {
+    EVENT_ADDRESS
+        .get(current_cpu())
+        .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
 /// Counters summed across all CPUs (a `perf_events`-style aggregate read).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Snapshot {

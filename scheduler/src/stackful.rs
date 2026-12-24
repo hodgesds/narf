@@ -926,10 +926,22 @@ pub fn set_user_perf_switch_hook(hook: fn(u64, bool)) {
     USER_PERF_SWITCH_HOOK.store(hook as usize, Ordering::Release);
 }
 
+/// Whether the task that each CPU last told the perf hook of leaving it was
+/// taken off it while it could have gone on.
+static PERF_SWITCH_PREEMPTED: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+/// For the hook of [`set_user_perf_switch_hook`], when a task leaves the
+/// current CPU: whether it is still runnable (`task->on_rq`), taken off by a
+/// preemption.
+pub fn perf_switch_preempted() -> bool {
+    PERF_SWITCH_PREEMPTED[this_cpu()].load(Ordering::Relaxed)
+}
+
 #[inline]
-fn user_perf_switch(task: u64, running: bool, _kernel_task: &KernelTask) {
+fn user_perf_switch(task: u64, running: bool, kernel_task: &KernelTask) {
     #[cfg(feature = "instruction-quantum")]
-    instruction_switch(_kernel_task, running);
+    instruction_switch(kernel_task, running);
     // The userspace perf registry owns this global fast gate and toggles it on
     // the same 0<->1 live-event transitions that make the switch hook useful.
     // Keep ordinary task switches to one predictable load/branch rather than
@@ -939,6 +951,10 @@ fn user_perf_switch(task: u64, running: bool, _kernel_task: &KernelTask) {
     }
     let hook = USER_PERF_SWITCH_HOOK.load(Ordering::Acquire);
     if hook != 0 {
+        if !running {
+            let preempted = kernel_task.preempted.load(Ordering::Relaxed);
+            PERF_SWITCH_PREEMPTED[this_cpu()].store(preempted, Ordering::Relaxed);
+        }
         // SAFETY: only `set_user_perf_switch_hook` writes this slot.
         let hook: fn(u64, bool) = unsafe { core::mem::transmute(hook) };
         hook(task, running);
