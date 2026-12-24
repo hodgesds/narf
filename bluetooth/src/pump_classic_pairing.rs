@@ -26,6 +26,8 @@
 
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
+
 use super::{with_core, PumpCore};
 use crate::classic::{self, ClassicPhase};
 use crate::classic_security::{
@@ -89,7 +91,10 @@ impl PumpCore {
             self.classic_pairings.remove(victim);
         }
         let io = crate::mgmt::io_capability(self.index as u16);
-        self.classic_pairings.push(Pairing::new(*bd, io));
+        let mut record = Pairing::new(*bd, io);
+        // With its link, the record ends when that does.
+        record.handle = self.bredr_handle_for(bd);
+        self.classic_pairings.push(record);
         self.classic_pairings.last_mut().unwrap()
     }
 
@@ -192,7 +197,7 @@ impl PumpCore {
             if let Some(a) = AuthenticationComplete::parse(event) {
                 self.on_authentication_complete(a.status, a.handle);
                 // An encrypted link may have a stronger key now.
-                self.on_link_authenticated(a.handle);
+                self.on_link_authenticated(a.status, a.handle);
             }
         } else {
             return false;
@@ -284,14 +289,14 @@ impl PumpCore {
     fn on_pin_code_request(&mut self, bd: [u8; 6]) {
         let bondable = crate::mgmt::bondable(self.index as u16);
         let p = self.pairing_entry(&bd);
-        if !bondable && !p.auth_pending {
+        if !bondable && !p.initiator {
             self.send_classic(&classic::build_pin_code_negative_reply(bd));
             return;
         }
         p.waiting = Some(UserWait::PinCode);
-        // A 16-digit PIN is demanded only for high security, which
-        // nothing here asks for.
-        crate::mgmt::bredr_pin_code_request(self.index, bd, false);
+        // An authenticated key takes a PIN of 16 digits.
+        let secure = p.mitm_required;
+        crate::mgmt::bredr_pin_code_request(self.index, bd, secure);
     }
 
     /// User Confirmation Request (§7.7.42): accept Just Works without
@@ -381,22 +386,38 @@ impl PumpCore {
     }
 
     /// Ask the controller to authenticate and encrypt the link `handle`
-    /// to `bd` for a channel that needs it (Linux `hci_conn_auth`), with
-    /// a key protected against a middleman when `mitm`. True when that
-    /// is on its way.
+    /// to `bd` for a channel that needs `level` (Linux `hci_conn_auth`).
+    /// Below MEDIUM, a pairing that this takes is for the link alone and
+    /// leaves no bond (`l2cap_get_auth_type`); above it, the key has to be
+    /// protected against a middleman. `initiator` when a program here asks,
+    /// and not the peer. True when that is on its way.
     pub(super) fn request_classic_security(
         &mut self,
         handle: u16,
         bd: [u8; 6],
-        mitm: bool,
+        level: u8,
+        initiator: bool,
     ) -> bool {
         let p = self.pairing_entry(&bd);
         p.handle = Some(handle);
-        if mitm {
-            p.auth_type |= 0x01;
+        p.initiator |= initiator;
+        let running = p.auth_pending || p.encrypt_pending;
+        // What is under way becomes a pairing that is kept when a channel
+        // asks for that meanwhile, but not the other way round.
+        if !running || level >= BT_SECURITY_MEDIUM {
+            // What the link was asked to protect against stays asked.
+            let mitm = p.auth_type & sec::AT_MITM;
+            p.auth_type = mitm
+                | if level >= BT_SECURITY_MEDIUM {
+                    sec::AT_GENERAL_BONDING
+                } else {
+                    sec::AT_NO_BONDING
+                };
+        }
+        if level >= BT_SECURITY_HIGH {
+            p.auth_type |= sec::AT_MITM;
             p.mitm_required = true;
         }
-        let running = p.auth_pending || p.encrypt_pending;
         p.encrypt_pending = true;
         if running {
             return true;
@@ -628,6 +649,13 @@ impl PumpCore {
         true
     }
 
+    /// Whether the PIN that `bd` waits for must have 16 digits, because
+    /// a channel on the link needs an authenticated key.
+    fn classic_pin_must_be_full(&self, bd: &[u8; 6]) -> bool {
+        self.pairing(bd)
+            .is_some_and(|p| p.mitm_required && p.waiting == Some(UserWait::PinCode))
+    }
+
     /// Answer a PIN Code Request for `bd`: `Some((len, pin))` replies,
     /// `None` refuses. False when no PIN is being waited for.
     pub fn classic_pin_reply(&mut self, bd: [u8; 6], pin: Option<(u8, [u8; 16])>) -> bool {
@@ -703,6 +731,12 @@ pub fn classic_pair(index: usize, bd: [u8; 6], io_cap: u8) -> Option<Result<(), 
 /// [`PumpCore::classic_cancel_pair`].
 pub fn classic_cancel_pair(index: usize, bd: [u8; 6]) -> Option<bool> {
     with_core(index, |core| core.classic_cancel_pair(bd))
+}
+
+/// Whether the PIN that BR/EDR peer `bd` waits for on controller `index`
+/// must have 16 digits (Linux `pin_code_reply`).
+pub(crate) fn classic_pin_must_be_full(index: usize, bd: [u8; 6]) -> bool {
+    with_core(index, |core| core.classic_pin_must_be_full(&bd)) == Some(true)
 }
 
 /// Answer a BR/EDR PIN Code Request. See

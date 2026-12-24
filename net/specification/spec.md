@@ -1010,6 +1010,7 @@ pub fn set_link(admin: &AdminHandle, up: bool) -> Result<(), AdminError>;
 pub fn set_mtu (admin: &AdminHandle, mtu: u32) -> Result<(), AdminError>;
 pub fn set_mac (admin: &AdminHandle, mac: [u8; 6]) -> Result<(), AdminError>;
 pub fn add_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
+pub fn set_primary_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
@@ -1025,6 +1026,12 @@ pub fn stats   (iface: &Cap<NetIface, Read>) -> IfaceStats;
 Admin is deliberately separate from Rx/Tx: a stack daemon needs Rx+Tx but
 usually not Admin. `AdminHandle` binds the revocable authority to exactly one
 interface; every operation checks current cap validity before mutation.
+
+`set_primary_ipv4` replaces the transmit address and prefix under RTNL.
+It preserves secondary bindings and the primary's prefix-route policy,
+updates the connected routes for the affected prefixes, and leaves the
+gateway unchanged. A non-initial namespace stores its own loopback primary
+through `LoopbackChange::SetPrimaryIpv4`.
 
 The legacy Linux-compatibility registry retains the `register_netdevice`
 metadata that sysfs and rtnetlink expose: name/address assignment types,
@@ -2597,7 +2604,14 @@ encapsulations).
   `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
   `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
   else the last error stands (so a malformed `IP_XFRM_POLICY` is
-  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `-EOPNOTSUPP`, as on Linux with both built in). The table of these
+  sockets has the innermost lock: a packet copies the sockets it may belong
+  to, and asks each for its binding (`XfrmSock::xfrm_binding`), or lets go of
+  the last reference to one, after the table is unlocked. It takes references
+  only to sockets of its namespace and protocol (`XfrmSock::xfrm_proto`), so
+  the segments of a closing TCP socket keep no other socket. Only UDP sockets
+  have a binding: a policy on a TCP, raw or ping socket is stored and does not
+  apply to its packets, unlike on Linux. `UDP_ENCAP` takes 0,
   `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
   reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
   counters (Linux 7.3's 32, through `XfrmInIptfsError` and
@@ -2897,7 +2911,12 @@ EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
 
 Traffic that is not new TCP data goes through the queue's qdisc
-(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
+(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the
+`sch_fifo` kinds bypass an empty queue when their limit admits one frame,
+`psched_mtu` bytes for `bfifo`, and `pfifo_head_drop` drops the head of
+`sch->q`, never a requeued frame. The counters charge
+`qdisc_pkt_len_segs_init`'s length and segments, so a TSO frame counts as
+the packets it becomes, TCP's own offers to the driver included): with the
 queue stopped it waits there and leaves at the wake, ahead of the waiting
 connections. With the queue running it uses the interface's ordinary send
 hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
@@ -3746,15 +3765,18 @@ rec_seq sizes, crypto-info length, crypto API name).
   seq, rcd_sn, dir)`, and `tls_dev_xmit(netdev, ctx, seq, payload)` — the
   TLS step of its `ndo_start_xmit`, since NARF's transmit hook carries no
   socket) and installs it with `set_tlsdev_ops(name, ops)`
-  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier refuses
-  TLS features without ops (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs
-  `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
+  (`clear_tlsdev_ops`, `has_tlsdev_ops`); a netdevice notifier
+  (`tls_device_init`, at network init) refuses TLS features without ops
+  (`NETDEV_REGISTER` / `FEAT_CHANGE`) and runs `tls_device_down(ns, ifindex)` on `NETDEV_DOWN` / `NETDEV_UNREGISTER`
   (TX to the fallback, RX degraded, driver contexts deleted, ops dropped
   on unregister). `TlsDevCtx::new(ns, flow)` is a socket's context;
   `set_tx_offload(dev, info, write_seq)` / `set_rx_offload(dev, info,
   copied_seq)` follow `tls_set_device_offload{,_rx}` (`EEXIST`,
-  `EOPNOTSUPP` without the feature bit / ops or not TLS 1.2, `EINVAL`
-  non-GCM TX or device down, the driver's errno) and count
+  `EOPNOTSUPP` without the feature bit / ops, not TLS 1.2, or the other
+  direction on another device or on one that went down
+  (`tls_device_can_attach`), `EINVAL` non-GCM TX or device down, the
+  driver's errno; a device that goes down while the driver installs the
+  keys takes the context down too, as under `device_offload_lock`) and count
   `Tls{Tx,Rx}Device` / `TlsCurr{Tx,Rx}Device`; `cleanup_tx` / `cleanup_rx`
   release them. TX: `tx_push(ctx, cipher, type, data)` (plaintext record
   onto the record list), `push_record`, `clean_acked(seq)`,
@@ -3807,10 +3829,13 @@ running programs through `PsockProg`, both traits so the module knows
 neither the socket layer nor the BPF runtime. `Psock::new(sock, cookie,
 listener)`; `Psock::link(map, key, progs)` takes a map's programs
 (`EBUSY` when the socket already runs a program of a kind they set,
-`sock_map_link`) and starts the receive side once a receive verdict is set
-(a stream parser with a stream verdict runs through the stream parser, a
-verdict alone judges each received chunk); `unlink_from` reverses one
-link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
+`sock_map_link`; `EOPNOTSUPP` when its receive path takes no psock) and
+starts the receive side once a receive verdict is set (a stream parser with
+a stream verdict runs through the stream parser, a verdict alone judges each
+received chunk); `unlink_from` reverses one link and frees the slots of the
+receive programs it stops (`sock_map_del_link`); `release(psock)` takes it
+out of every map (`PsockMap::unlink`), and leaves its backlog to its one
+drainer.
 
 - `sendmsg(psock, buf, depth)` is `tcp_bpf_sendmsg` /
   `tcp_bpf_send_verdict`: messages of at most `SK_MSG_MAX` bytes, the
@@ -3823,14 +3848,63 @@ link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
 - `rx_input(psock, data, depth) -> Option<usize>` takes received stream
   bytes while the receive side runs (`None` otherwise). Pass queues them
   for the socket's own reader (`PsockSocket::psock_ingress`), redirect to
-  the target psock's backlog, drop discards. `pump(psock)` drains a
-  backlog stalled behind a full destination.
-- Bounds: one backlog per psock of at most `PSOCK_BACKLOG_MAX` bytes
-  (input past it is refused, a redirect into a full one is dropped and
-  counted in `PsockStats::drops`), redirect chains drained at most
-  `MAX_REDIRECT_DEPTH` psocks deep in one call, stream messages at most
-  `STRP_MAX_MSG` bytes. LINUX-GAP: no backlog work item; a backlog drains
-  when its psock is next touched.
+  the target psock's backlog, drop discards. `rx_take(psock, data, depth)`
+  is the same for bytes that already left the receive queue; a
+  `Psock::rx_hold` from before they did keeps the programs for them.
+  `pump(psock)`
+  drains a backlog stalled behind a full destination.
+- The backlog is three queues that move independently: the socket's own
+  stream still to be judged (`input`), judged bytes for its reader
+  (`ingress`) and judged bytes to send out of it (`egress`). A socket that
+  cannot send still has its input judged, so sockets that redirect to each
+  other do not block. Its own stream, what others redirect to its reader and
+  what waits to be sent are bounded by `PSOCK_BACKLOG_MAX` bytes each. A
+  redirect whose target is full waits at the head of its source's input and
+  goes on when the target has room; input past the bound is refused, which
+  closes the sender's window (Linux queues redirects without a bound). A
+  released psock drops what waits for its reader or to be sent, judges the
+  rest of the stream it took, and its redirects go to their targets, waiting
+  for room there with the psock (Linux judges on arrival and has them in the
+  target's `ingress_skb` by then).
+  `Psock::rx_room` and `Psock::rx_pending` tell a socket to wait, and
+  `PsockSocket::psock_rx_progress` that it may look again. Bytes are lost
+  only to a target that is gone or cannot send any more, and with a psock
+  whose reader did not get to them (`PsockStats::drops`).
+- A send out of a socket that fails with `ENOMEM` is tried again a jiffy
+  later (Linux's `-EAGAIN`). Any other error breaks the pipe as in
+  `sk_psock_backlog`: what waits to be sent is dropped, the socket reports
+  the error (`PsockSocket::psock_error`, `sk_psock_report_error`), and the
+  psock takes neither a redirect nor a pass from then on
+  (`SK_PSOCK_TX_ENABLED`).
+- Redirect chains are drained at most `MAX_REDIRECT_DEPTH` psocks deep in
+  one call; the rest, a long backlog and a failed allocation go on in the
+  psock's work item (`sk_psock_backlog`, `schedule(psock, delay)`), which
+  also puts the last reference to a socket that was closed while its backlog
+  was drained. Stream messages are at most `STRP_MAX_MSG` bytes.
+- A listener's psock takes no programs (`sock_map_link`, `no_progs`).
+
+`narf_net::tcp_bpf` puts a psock on a kernel-TCP connection
+(`tcp_bpf.c`): `attach(tcb, psock)` / `detach(tcb, psock)`, `set_rx(tcb,
+psock, on)` when its receive programs start and stop; only the psock that is
+on the connection can stop them. TCP calls
+`after_segment(tcb)` once a segment is processed: with a receive verdict
+the queued bytes are taken and judged in order (`sk_psock_verdict_data_ready`
+/ `sk_psock_strp_data_ready`), as far as the backlog has room, so a slow
+reader or redirect target closes TCP's window; the backlog is drained again
+(`sk_psock_write_space`), and `rx_progress(tcb)` takes more of the stream
+once it has room. `ingress(tcb, data)` queues bytes for the socket's reader
+(`ingress_msg`, at most `PSOCK_BACKLOG_MAX`), which `recv(tcb, buf, peek) ->
+Option<Result<usize, i32>>` returns before TCP's
+(`tcp_bpf_recvmsg{,_parser}`; `None`: ask TCP), `poll_state` / `readable`
+count as readable and `queue_ioctl(Inq)` reports (`tcp_bpf_ioctl`: TCP's
+own queue only without a receive verdict). TCP's error and end of stream
+come after the last byte that may be for this reader: while some are being
+judged, or wait in the backlog or in TCP for room in it, a read is `EAGAIN`,
+`poll` reports neither TCP's bytes nor its end of stream, and the reader is
+notified when that is over. A connection that reaches TIME-WAIT or CLOSED or
+whose socket closes is unhashed (`unhash(tcb)`, `sock_map_unhash`,
+`sock_map_close`): its psock is released from every map, once it has taken
+and judged all that TCP still holds.
 
 ## 4. Invariants & safety properties
 

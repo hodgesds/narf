@@ -218,7 +218,11 @@ adds to a directory seeds the count one past the highest index in the tree
 only grows, so removing the newest name does not give its index, and the
 position a paused reader holds, to the next name created. The count is
 dropped with the directory (rmdir, a rename over it, orphan eviction) and
-with its tree (subvolume deletion). Unlike Linux, an open directory does not
+with its tree (subvolume deletion). A subvolume's id is given once while the
+filesystem is mounted (`btrfs_get_free_objectid`): what is still open in a
+deleted subvolume can be asked for its attributes and synced; everything else
+is `NotFound` and never means a later one. Linux keeps the deleted tree until
+its last open inode is gone. Unlike Linux, an open directory does not
 snapshot its last index (`btrfs_opendir`'s `last_index`), so a listing can
 return a name that was renamed within the directory after it began.
 

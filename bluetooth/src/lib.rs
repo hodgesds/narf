@@ -312,7 +312,9 @@ pub fn register_initcalls() {
         // link under its channel.
         narf_filesystem::bluetooth::install_bt_link_handlers(
             crate::pump::update_listener,
-            crate::pump::link_state,
+            crate::pump::channel_security,
+            crate::pump::secure_channel,
+            crate::pump::sends_wait,
         );
         // Stage: install the SCO socket handlers (issue #814) so
         // AF_BLUETOOTH SCO connect/send/recv reach the pump's SCO

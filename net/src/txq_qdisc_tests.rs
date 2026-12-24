@@ -1060,8 +1060,10 @@ kernel_test_in!("net/txq/tc", tc_class_pfifo_replace_and_delete);
 
 /// `tc qdisc replace dev X parent :1 pfifo_head_drop limit 2`
 /// (`sch_fifo.c`): at a full queue the arriving frame queues and the
-/// head is dropped (`NET_XMIT_CN`, counted in `qstats.drops`), so the
-/// wake posts the second and third frames, never the first. Then
+/// head of `sch->q` is dropped (`NET_XMIT_CN`, counted in
+/// `qstats.drops`). The first frame took the bypass and was requeued on
+/// `gso_skb`, which `__qdisc_queue_drop_head` does not touch, so the
+/// second is dropped and the wake posts the first and third. Then
 /// `bfifo limit 60` changed to 120 (`fifo_init` as `change`): the byte
 /// backlog admits two 60-byte frames and drops the third.
 fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
@@ -1123,7 +1125,11 @@ fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
         "head_drop never drops the sender"
     );
     kt_assert!(stats.qlen == 2 && stats.drops == 1 && stats.backlog == 120);
-    kt_assert_eq!(posted, alloc::vec![(0, 8), (0, 12)], "the head frame left");
+    kt_assert_eq!(
+        posted,
+        alloc::vec![(0, 4), (0, 12)],
+        "the head dropped was not sch->q's"
+    );
     kt_assert_eq!(rb, 0);
     kt_assert_eq!(change, 0, "fifo_init change refused");
     kt_assert!(bkind == QdiscKind::Bfifo && blimit == 120);
@@ -1132,6 +1138,150 @@ fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/txq/tc", tc_class_pfifo_head_drop_and_bfifo);
+
+/// `pfifo_tail_enqueue` with only a requeued frame waiting at limit 1:
+/// `sch->q` is empty, so nothing is dropped, the arriving frame queues
+/// past the limit and `qstats.drops` still counts.
+fn tc_pfifo_head_drop_keeps_the_requeued_frame() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, name, ifindex) = mq_device();
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        1,
+        "pfifo_head_drop",
+        Some(&1u32.to_ne_bytes()),
+    );
+    let q0 = nic.queues[0].clone();
+    q0.stop();
+    let dev = iface::lookup(&name).expect("registered");
+    let sent = [send(&dev, 4, 0), send(&dev, 8, 0)];
+    let stats = q0.qdisc_stats();
+    let _ = q0.wake();
+    q0.run_wakeups();
+    let posted = nic.posted.lock().clone();
+    iface::unregister(&name);
+    kt_assert_eq!(r, 0);
+    kt_assert_eq!(sent, [Ok(()), Ok(())]);
+    kt_assert!(stats.requeues == 1 && stats.qlen == 2 && stats.backlog == 120);
+    kt_assert_eq!(stats.drops, 1);
+    kt_assert_eq!(posted, alloc::vec![(0, 4), (0, 8)]);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_pfifo_head_drop_keeps_the_requeued_frame);
+
+/// `__fifo_init` for `bfifo`: `TCQ_F_CAN_BYPASS` is set when the byte
+/// limit holds a full frame (`psched_mtu`). A bypassed frame that finds
+/// the queue stopped is requeued (`requeues`); an enqueued one is not.
+fn tc_bfifo_bypasses_when_a_full_frame_fits() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, name, ifindex) = mq_device();
+    let dev = iface::lookup(&name).expect("registered");
+    let mtu = super::psched_mtu(&dev);
+    let set = |flags: u16, limit: u32| {
+        tc(
+            RTM_NEWQDISC,
+            flags,
+            ifindex,
+            0,
+            1,
+            "bfifo",
+            Some(&limit.to_ne_bytes()),
+        )
+    };
+    let q0 = nic.queues[0].clone();
+    let small = set(F_CREATE | F_REPLACE, mtu - 1);
+    q0.stop();
+    let first = send(&dev, 4, 0);
+    let below = q0.qdisc_stats();
+    let _ = q0.wake();
+    q0.run_wakeups();
+    let large = set(0, mtu);
+    q0.stop();
+    let second = send(&dev, 8, 0);
+    let at = q0.qdisc_stats();
+    let _ = q0.wake();
+    q0.run_wakeups();
+    let posted = nic.posted.lock().clone();
+    iface::unregister(&name);
+    kt_assert_eq!([small, large], [0, 0]);
+    kt_assert_eq!([first, second], [Ok(()), Ok(())]);
+    kt_assert!(below.qlen == 1 && below.requeues == 0, "bypassed too early");
+    kt_assert!(
+        at.qlen == 1 && at.requeues == 1,
+        "a full frame fits: bypass"
+    );
+    kt_assert_eq!(posted, alloc::vec![(0, 4), (0, 8)]);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_bfifo_bypasses_when_a_full_frame_fits);
+
+/// An Ethernet + IPv4 + TCP frame with `payload` bytes behind 54 bytes of
+/// headers.
+fn tcp_frame(payload: usize) -> Vec<u8> {
+    let mut f = alloc::vec![0u8; 54 + payload];
+    f[12..14].copy_from_slice(&[0x08, 0x00]);
+    f[14] = 0x45;
+    f[23] = 6;
+    f[46] = 5 << 4;
+    f
+}
+
+/// `qdisc_pkt_len_segs_init` and `bstats_update`: a TSO frame counts one
+/// packet per segment and the headers each segment repeats, on the bypass,
+/// through the queue and on TCP's own offer to the driver.
+fn txq_qdisc_counts_tso_segments() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let tso = crate::TxMeta::with_tso(1448);
+    let big = tcp_frame(3000);
+    let mut tagged = big[..12].to_vec();
+    tagged.extend_from_slice(&[0x81, 0x00, 0, 5]);
+    tagged.extend_from_slice(&big[12..]);
+    let whole = super::qdisc_pkt_len_segs(&big, &crate::TxMeta::plain());
+    let cut = super::qdisc_pkt_len_segs(&big, &tso);
+    let vlan = super::qdisc_pkt_len_segs(&tagged, &tso);
+    let one = super::qdisc_pkt_len_segs(&tcp_frame(1448), &tso);
+    let none = super::qdisc_pkt_len_segs(&tcp_frame(0), &tso);
+    let (nic, dev, name) = setup("qdisc%d");
+    nic.picked.store(true, Ordering::SeqCst);
+    let q = nic.q();
+    let info = TxSkbInfo {
+        priority: 0,
+        rx_queue: None,
+        edt_ns: 0,
+    };
+    let bypass = dev.xmit_meta_info(&big, tso, info);
+    let after_bypass = q.qdisc_stats();
+    q.stop();
+    let held = [
+        dev.xmit_meta_info(&big, tso, info),
+        dev.xmit_meta_info(&big, tso, info),
+    ];
+    let waiting = q.qdisc_stats();
+    let _ = q.wake();
+    q.run_wakeups();
+    let sent = q.qdisc_stats();
+    let direct = dev.try_xmit_copy(&*nic, 0, &big, tso, None, info);
+    let after_direct = q.qdisc_stats();
+    iface::unregister(&name);
+    kt_assert_eq!(whole, (3054, 1));
+    kt_assert_eq!(cut, (3054 + 2 * 54, 3));
+    kt_assert_eq!(vlan, (3058 + 2 * 58, 3));
+    kt_assert_eq!(one, (1502, 1));
+    kt_assert_eq!(none, (54, 1));
+    kt_assert_eq!(bypass, Ok(()));
+    kt_assert_eq!(held, [Ok(()), Ok(())]);
+    kt_assert!(after_bypass.packets == 3 && after_bypass.bytes == 3162);
+    kt_assert!(waiting.qlen == 2 && waiting.backlog == 2 * 3162);
+    kt_assert!(sent.qlen == 0 && sent.backlog == 0);
+    kt_assert!(sent.packets == 9 && sent.bytes == 3 * 3162);
+    kt_assert_eq!(direct, Ok(()));
+    kt_assert!(after_direct.packets == 12 && after_direct.bytes == 4 * 3162);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_counts_tso_segments);
 
 /// `tc qdisc replace dev X parent :1 fq_codel flows 16 quantum 1514`:
 /// grafted on queue 0 with Linux defaults elsewhere, dumped with nested

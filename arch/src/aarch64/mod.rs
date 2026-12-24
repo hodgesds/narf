@@ -68,6 +68,20 @@ pub use user_mode::{
 /// with `-semihosting` enabled. No effect on real hardware beyond the
 /// trap.
 pub unsafe fn exit_qemu(code: u32) -> ! {
+    // SAFETY: forwarded caller contract.
+    unsafe { signal_exit(code) };
+    halt_forever()
+}
+
+/// The A64 semihosting call, `HLT #0xF000`. Undefined where nothing takes it;
+/// the EL1 exception handler then steps over it.
+pub const SEMIHOSTING_HLT: u32 = 0xD45E_0000;
+
+/// [`exit_qemu`]'s semihosting call. Returns when nothing takes it.
+///
+/// # Safety
+/// As [`exit_qemu`]; the EL1 vectors must be installed.
+pub unsafe fn signal_exit(code: u32) {
     use core::arch::asm;
     // ARM semihosting: W0 = SYS_EXIT (0x18), X1 = &(reason, subcode);
     // but the simpler SYS_EXIT_EXTENDED (0x20) takes reason + exit code.
@@ -77,9 +91,7 @@ pub unsafe fn exit_qemu(code: u32) -> ! {
     let params: [u64; 2] = [0x20026, code as u64];
     // SAFETY: HLT #0xF000 in EL1 traps into QEMU's semihosting if
     // `-semihosting` is supplied; otherwise it's an UNDEFINED that
-    // traps to our (absent) exception vector — hence halt_forever
-    // as fallback.
-    // SAFETY: Valid memory or trusted environment
+    // the exception vector steps over.
     unsafe {
         asm!(
             "mov x0, #0x20",            // SYS_EXIT_EXTENDED
@@ -91,5 +103,4 @@ pub unsafe fn exit_qemu(code: u32) -> ! {
             options(nostack),
         );
     }
-    halt_forever()
 }

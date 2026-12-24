@@ -154,6 +154,7 @@ Per Arm ARM "TLB maintenance operations":
 | op            | scope                           |
 |---------------|--------------------------------|
 | `TLBI VMALLE1` | full TLB this CPU              |
+| `TLBI VMALLE1IS` | full TLB, all CPUs           |
 | `TLBI VAE1IS`  | single VA + one encoded ASID, all CPUs in IS shareability |
 | `TLBI VAAE1IS` | single VA + every ASID, all CPUs in IS shareability |
 | `TLBI ASIDE1IS`| all entries with this ASID, all CPUs |
@@ -162,6 +163,7 @@ Per Arm ARM "TLB maintenance operations":
 Wrapper module `arch::aarch64::sysreg::tlbi`:
 
 ```rust
+pub unsafe fn tlbi_all_inner_shareable();
 pub unsafe fn tlbi_asid_inner_shareable(asid: u16);
 pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64);
 ```
@@ -184,6 +186,28 @@ Writer (the CPU performing the unmap):
   3. For each peer CPU running with a stale view: send a
      **TLB-shootdown IPI** with `(tag, va_range)`.
   4. Spin until each peer ACKs.
+
+Steps 2 to 4 are one section with interrupts masked. Step 3 covers every CPU
+but the one that runs it, so that CPU must be the one that ran step 2. A task
+that moved to another CPU in between would leave the CPU it arrives on
+unflushed. Linux `flush_tlb_kernel_range` disables preemption over the same
+section. `flush_tlb_mm_range` and `arch_tlbbatch_flush` do not: when another
+CPU needs the flush, `flush_tlb_multi` picks the CPUs and flushes them, the
+sending one included, with preemption off inside `on_each_cpu_mask`. The
+wait in step 4 masks interrupts in any case and serves other CPUs' requests
+meanwhile, and a peer runs step 2's flush masked, so the mask adds only the
+local flush. There is no request for the remote half alone. A page-table helper
+that already flushed the CPU it ran on still asks for the whole invalidation.
+The same holds for the untagged kernel-range flushes (`invlpg_global*`,
+`unmap_kernel_pages`, `free_empty_pt`, `flush_user_tlb_all_cpus`).
+
+Neither half goes page by page over a long range. The limit is
+`paging::TLB_SINGLE_PAGE_FLUSH_CEILING`, 33 pages on x86_64 (Linux
+`tlb_single_page_flush_ceiling`) and 511 on aarch64 (Linux `MAX_DVM_OPS`).
+A tagged range past it becomes a flush of the whole tag before either half
+runs. An untagged kernel range past it drops everything, GLOBAL entries
+included, because sealed BPF text is GLOBAL. On x86_64 the sender and the
+receiver run the same function for it, `flush_kernel_range_local`.
 
 Peer CPU IPI handler:
 
@@ -222,8 +246,6 @@ pub struct ShootdownRequest {
 
 pub fn shootdown(req: ShootdownRequest);
 pub fn shootdown_range(tag: u16, va: u64, pages: u64);
-pub fn shootdown_remote(req: ShootdownRequest);
-pub fn shootdown_remote_full_for_tag(residency_tag: u16);
 pub fn shootdown_target_mask(req: ShootdownRequest) -> u64;
 pub fn set_active_as(cpu: u32, tag: u16);
 pub fn clear_active_as(cpu: u32, tag: u16);
@@ -236,8 +258,7 @@ pub fn shootdown_count() -> u64;     // per-CPU counter
 ```
 
 `shootdown` applies the invalidation locally and then dispatches its remote
-half. `shootdown_remote` is for page-table helpers that already completed the
-local half. A tracked lifetime tag publishes CPU residency before its
+half, in one section (§4.1). A tracked lifetime tag publishes CPU residency before its
 context-register load. Its bit is conservative history and remains set across
 NOFLUSH context switches; tag retirement invalidates every CPU in that history
 before reuse. Hash collisions and stale set bits can only add an IPI, never
@@ -258,10 +279,12 @@ CPU each miss the other's publication. Address-space mutation and swap-out use
 the tag-aware local-plus-remote surface because the edited root may be inactive
 on the writer CPU; frame ownership is never released before completion.
 
-On aarch64, tag/VA and tag-wide requests use Inner Shareable TLBI operations;
-the architecture already propagates them across the shareability domain, so
-the software SGI half is omitted. An untagged local `VMALLE1` request still
-uses the interrupt bridge because that instruction is not shareable-scoped.
+On aarch64, every request uses an Inner Shareable TLBI operation
+(`VMALLE1IS` for an untagged one, as Linux `flush_tlb_all`). The architecture
+propagates it across the shareability domain, so the software SGI half is
+omitted, and it does not matter which CPU issues it. The one local flush is the
+`VMALLE1` that follows a TTBR0 write under ASID 0. `AddressSpace::activate`
+runs both with interrupts masked, so they stay on one CPU.
 
 ## 5. Test surface
 
@@ -275,6 +298,12 @@ uses the interrupt bridge because that instruction is not shareable-scoped.
 | `tlbi_aside1is_compiles`           | aarch64 ASIDE1IS wrapper assembles cleanly |
 | `shootdown_local_only_when_up`     | shootdown() on UP exits without panic |
 | `tlb_shootdown_target_mask_excludes_unselected_peer` | only selected peer ACKs a targeted request |
+| `tlb_flush_cannot_move_between_its_halves` | every sender reaches its cross-CPU half with interrupts masked |
+| `tlb_untagged_request_is_broadcast_in_hardware` | aarch64 `full()` needs no SGI |
+| `tlb_long_tagged_range_becomes_tag_wide` | a range past the ceiling is one flush of its tag |
+| `tlb_long_tagged_range_is_sent_tag_wide` | other CPUs get that one flush, not the range |
+| `tlb_long_kernel_range_drops_global_entries` | an untagged range past the ceiling drops GLOBAL entries on both CPUs |
+| `aarch64_long_range_is_one_tlbi` | a 512-page range is one `VMALLE1IS` |
 
 ## 6. Out of scope (v0.1)
 
