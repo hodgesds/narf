@@ -56,6 +56,8 @@ mod rate;
 #[cfg(target_arch = "x86_64")]
 #[path = "perf_rdpmc.rs"]
 mod rdpmc;
+#[path = "perf_reads.rs"]
+mod reads;
 #[path = "perf_records.rs"]
 mod records;
 #[path = "perf_event_sched.rs"]
@@ -110,6 +112,7 @@ use narf_linux_perf_uapi::{
 use pages::SampledPages;
 use pmu_sample::PmuSample;
 pub use pmus::register_perf_pmus;
+use reads::StagedReads;
 #[cfg(feature = "kernel-test")]
 pub(crate) use records::text_poke_for_test;
 pub(crate) use records::{on_bpf_load, on_bpf_unload, on_mmap, on_namespaces, ProtectionChange};
@@ -1488,6 +1491,8 @@ struct PendingSample {
     spent: AtomicU32,
     /// The registers, the call chain and the user stack.
     context: PendingContext,
+    /// The counts of the events that sample them.
+    reads: StagedReads,
     event_ids: [AtomicU64; SAMPLE_COUNTER_SLOTS],
     periods: [AtomicU64; SAMPLE_COUNTER_SLOTS],
 }
@@ -2742,21 +2747,28 @@ impl PerfEventFile {
     /// the current CPU (Linux `x86_perf_event_update` without the store); with
     /// `task`, only of a counter that counts that task.
     fn live_local_delta(&self, task: Option<u64>) -> u64 {
+        if let Some(task) = task.filter(|_| self.trace.is_some()) {
+            return trace::hits_of(task, self.id);
+        }
+        if !self.is_slot_event() && self.breakpoint.is_none() {
+            return 0;
+        }
+        self.local_delta_in(&self.sched.lock(), task)
+    }
+
+    /// [`Self::live_local_delta`] with the event's scheduling lock held, for an
+    /// event that is no tracepoint's.
+    fn local_delta_in(&self, state: &SchedState<ArchCounter>, task: Option<u64>) -> u64 {
         if let (Some(breakpoint), Some(task)) = (&self.breakpoint, task) {
             // The hits that no task has been credited with yet.
-            let state = self.sched.lock();
             return (state.ctx_task.iter().enumerate())
                 .filter(|&(_, &held)| held == task)
                 .map(|(cpu, _)| breakpoint.hits_on(cpu))
                 .fold(0, u64::wrapping_add);
         }
-        if let Some(task) = task.filter(|_| self.trace.is_some()) {
-            return trace::hits_of(task, self.id);
-        }
         if !self.is_slot_event() {
             return 0;
         }
-        let state = self.sched.lock();
         let counts_it = |cpu: usize| task.is_none_or(|task| state.ctx_task[cpu] == task);
         #[cfg(target_arch = "x86_64")]
         if self.sample_period.load(Ordering::Acquire) != 0 {
@@ -3921,7 +3933,12 @@ impl PerfEventFile {
         // PERIOD precede READ and CALLCHAIN. Otherwise perf interprets a
         // sample period as the callchain length and rejects the record.
         if sample_type & PERF_SAMPLE_READ != 0 {
-            self.append_sample_read(&mut record, task);
+            if context.reads().is_empty() {
+                self.append_sample_read(&mut record, task);
+            }
+            for &word in context.reads() {
+                push_u64(&mut record, word);
+            }
         }
         if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
             push_u64(&mut record, callchain_len as u64);
@@ -5383,7 +5400,7 @@ impl Overflows {
 
     /// Stage a sample of what was added, with what the PMU told of it.
     fn capture(&self, cpu: usize, pmu: Option<&PmuSample>) {
-        if self.counters != 0 && !capture_sample(cpu, self, None, pmu) && self.spent != 0 {
+        if self.counters != 0 && !capture_sample(cpu, self, None, pmu, None) && self.spent != 0 {
             rate::defer_budget_end(cpu, self.spent);
         }
     }
@@ -5401,7 +5418,7 @@ fn capture_clock_sample(
     overflow.counters = 1;
     overflow.spent = u32::from(spent);
     overflow.periods[0] = period;
-    capture_sample(cpu, &overflow, Some((id, needs, perf_clock)), None)
+    capture_sample(cpu, &overflow, Some((id, needs, perf_clock)), None, None)
 }
 
 /// Claim a free slot of the staging ring of `cpu`, for this producer alone
@@ -5446,11 +5463,16 @@ fn stage_throttle_record(cpu: usize, event_id: u64, record_type: u32) {
     SAMPLE_DRAIN_CPUS.set(cpu, Ordering::Release);
 }
 
+/// Stage a sample of `overflows` on `cpu`, the running CPU, with what the PMU
+/// told of it. `clock` is for an event without a counter: its id, what it
+/// samples and its clock. `known` is the event if the caller has it at hand.
+/// `false` if there was no room.
 fn capture_sample(
     cpu: usize,
     overflows: &Overflows,
     clock: Option<(u64, Needs, PerfClock)>,
     pmu: Option<&PmuSample>,
+    known: Option<&PerfEventFile>,
 ) -> bool {
     let counters = overflows.counters;
     let needs = match clock {
@@ -5517,6 +5539,13 @@ fn capture_sample(
         let id = clock.map_or_else(|| active_id.load(Ordering::Acquire), |(id, _, _)| id);
         pending.event_ids[idx].store(id, Ordering::Relaxed);
         pending.periods[idx].store(overflows.periods[idx], Ordering::Relaxed);
+    }
+    pending.reads.clear();
+    if needs.reads() {
+        let overflows = (0..SAMPLE_COUNTER_SLOTS)
+            .filter(|slot| counters & (1 << slot) != 0)
+            .map(|slot| (slot, pending.event_ids[slot].load(Ordering::Relaxed)));
+        pending.reads.stage_all(cpu, task, known, overflows);
     }
     pending.state.store(2, Ordering::Release);
     true
@@ -6048,7 +6077,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             let counters = pending.counters.load(Ordering::Relaxed);
             let spent = pending.spent.load(Ordering::Relaxed);
             // SAFETY: this consumer owns the acquired state-1 slot.
-            let mut context = unsafe { pending.context.view(source_cpu, ip) }
+            let context = unsafe { pending.context.view(source_cpu, ip) }
                 .with_addr(pending.addr.load(Ordering::Relaxed))
                 .with_pages(SampledPages::of_words(
                     pending
@@ -6067,6 +6096,8 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                     continue;
                 };
                 let period = pending.periods[slot].load(Ordering::Relaxed);
+                let mut words = [0; reads::WORDS];
+                let mut context = context.with_reads(pending.reads.copy(slot, &mut words));
                 context.period = period;
                 let now = if event.clock.is_counter_clock() {
                     counter_time

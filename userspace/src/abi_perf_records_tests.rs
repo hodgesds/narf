@@ -17,6 +17,7 @@ use narf_linux_perf_uapi::{
     PERF_ATTR_FLAG_NAMESPACES, PERF_RECORD_BPF_EVENT, PERF_RECORD_KSYMBOL,
     PERF_RECORD_MISC_SWITCH_OUT, PERF_RECORD_NAMESPACES, PERF_RECORD_READ, PERF_RECORD_SAMPLE,
     PERF_RECORD_SWITCH, PERF_RECORD_SWITCH_CPU_WIDE, PERF_SAMPLE_ADDR, PERF_SAMPLE_IP,
+    PERF_SAMPLE_READ,
 };
 
 const PERF_EVENT_IOC_SET_FILTER: u64 = 0x4008_2406;
@@ -764,4 +765,46 @@ fn smoke_abi_perf_exited_target_comes_first() -> TestResult {
 kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_exited_target_comes_first
+);
+
+/// A `PERF_SAMPLE_READ` has the counts of the group at the overflow, whatever
+/// is counted before the sample is written (`perf_output_read_group`).
+fn smoke_abi_perf_sample_read_is_of_the_overflow() -> TestResult {
+    with_setup(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let sampled = PerfEventAttr {
+            sample_period_or_freq: 1,
+            sample_type: PERF_SAMPLE_READ,
+            read_format: PERF_FORMAT_GROUP,
+            ..attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS_MAJ, 0)
+        };
+        let counted = attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS_MIN, 0);
+        let leader = open_fd(&sampled, 0, cpu, -1)?;
+        let member = open_fd(&counted, 0, cpu, leader as i32)?;
+        let ring = map(leader)?;
+        // No drain of the samples comes in between.
+        narf_lib::sync::without_interrupts(|| {
+            for _ in 0..3 {
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MIN);
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+            }
+        });
+        crate::perf_event::drain_irq_samples();
+        let samples = [0u64, 32, 64].map(|at| {
+            let words = [8, 16, 24].map(|word_at| word(&ring, 1, at + word_at));
+            (header(&ring, at).0, words)
+        });
+        drop(ring);
+        close(member);
+        close(leader);
+        if samples != [1, 2, 3].map(|count| (PERF_RECORD_SAMPLE, [2, count, count])) {
+            return Err("a sample has not the counts of its own overflow");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_sample_read_is_of_the_overflow
 );

@@ -318,6 +318,7 @@ impl Core {
                 &overflow,
                 Some((self.id, self.needs, self.clock)),
                 None,
+                None,
             );
             if direct && !staged {
                 self.take_signalled();

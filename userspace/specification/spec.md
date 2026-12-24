@@ -3770,7 +3770,13 @@ refresh adds a new budget. A zero argument retains Linux's effectively
 unlimited behavior.
 `PERF_SAMPLE_READ` appends the event's authoritative counter snapshot using
 the same standalone or group `read_format` layout as fd `read(2)`, including
-enabled/running scaling times, IDs, and loss fields when selected.
+enabled/running scaling times, IDs, and loss fields when selected. The counts of
+the event and its group are read when the overflow happens, on its CPU
+(`perf_reads.rs`), with locks that the interrupt or NMI only tries. The drain
+reads them when it writes the sample if a lock was taken, if the reads of all
+events of the overflow have more than 71 words, and for the metrics of
+`PERF_METRICS` and what a tracepoint counted for one inheriting task, which are
+behind locks that may be waited for.
 Sample records also serialize `ADDR`, `CALLCHAIN`, `RAW`, `REGS_USER`,
 `STACK_USER`, `WEIGHT`, `DATA_SRC`, `TRANSACTION`, `PHYS_ADDR`,
 `DATA_PAGE_SIZE`, and `WEIGHT_STRUCT` in Linux

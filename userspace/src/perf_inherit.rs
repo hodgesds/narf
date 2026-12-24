@@ -38,6 +38,14 @@ struct ReadCounts {
     lost: u64,
 }
 
+impl ReadCounts {
+    /// With the times of the children that `exited`.
+    fn add_times(&mut self, exited: sched::TaskCount) {
+        self.enabled = self.enabled.saturating_add(exited.enabled);
+        self.running = self.running.saturating_add(exited.running);
+    }
+}
+
 impl PerfEventFile {
     /// Children inherit the event, so it keeps what each task counted.
     fn inherits(&self) -> bool {
@@ -78,13 +86,97 @@ impl PerfEventFile {
             value: own.count.wrapping_add(self.live_local_delta(Some(task))),
             enabled: own.enabled,
             running: own.running.min(own.enabled),
-            // `__perf_output_begin` counts what a child loses on its parent.
-            lost: if task == self.target_task() {
-                self.lost_samples.load(Ordering::Acquire)
-            } else {
-                0
-            },
+            lost: self.lost_of(task),
         }
+    }
+
+    /// [`Self::read_counts`] for an interrupt or NMI: `None` when a lock is
+    /// taken, or for a count that is not kept where one can look.
+    fn try_read_counts(&self, task: Option<u64>) -> Option<ReadCounts> {
+        if self.trace.is_some() && task.is_some() {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.topdown_leader().is_some() {
+            return None;
+        }
+        let now = narf_time::local_clock();
+        let state = self.sched.try_lock()?;
+        let own = task.and_then(|task| Some((task, state.task_count(task, now)?)));
+        if let Some((task, own)) = own {
+            return Some(ReadCounts {
+                value: (own.count).wrapping_add(self.local_delta_in(&state, Some(task))),
+                enabled: own.enabled,
+                running: own.running.min(own.enabled),
+                lost: self.lost_of(task),
+            });
+        }
+        let (enabled, running) = state.times.read(now);
+        let more = if self.is_slot_event() {
+            self.local_delta_in(&state, None)
+        } else if !self.enabled.load(Ordering::Acquire) {
+            0
+        } else if self.is_cgroup_clock() {
+            self.since_base(running)
+        } else {
+            self.since_base(self.try_raw_count()?)
+        };
+        Some(ReadCounts {
+            value: (self.count_accumulated.load(Ordering::Acquire)).wrapping_add(more),
+            enabled,
+            running,
+            lost: self.lost_samples.load(Ordering::Acquire),
+        })
+    }
+
+    /// [`Self::raw_count`] of an event that is not a cgroup's clock, for
+    /// [`Self::try_read_counts`].
+    fn try_raw_count(&self) -> Option<u64> {
+        if !self.is_task_software_clock() || self.is_detached() {
+            return Some(self.raw_count());
+        }
+        let tasks = self.inherited_tasks.try_lock()?;
+        if !tasks.live.is_empty() {
+            return None;
+        }
+        let live = if tasks.target_software_retired {
+            0
+        } else {
+            crate::task::cpu_times_try(self.target_task())?.total_ns()
+        };
+        Some(tasks.retired_software_ns.wrapping_add(live))
+    }
+
+    /// The records that the event of `task` lost: `__perf_output_begin` counts
+    /// what a child loses on its parent.
+    fn lost_of(&self, task: u64) -> u64 {
+        if task == self.target_task() {
+            self.lost_samples.load(Ordering::Acquire)
+        } else {
+            0
+        }
+    }
+
+    /// [`Self::append_sample_read`] for an interrupt or NMI, which passes the
+    /// words to `push`. `None` when it cannot tell all of them.
+    pub(super) fn try_sample_read(&self, task: u64, push: &mut dyn FnMut(u64)) -> Option<()> {
+        let task = self.inherits().then_some(task);
+        if self.attr.read_format & PERF_FORMAT_GROUP == 0 {
+            let mut own = self.try_read_counts(task)?;
+            if task == Some(self.target_task()) {
+                own.add_times(self.sched.try_lock()?.tasks.exited());
+            }
+            self.put_read_one(&own, push);
+            return Some(());
+        }
+        let leader = self.leader_event().unwrap_or(self);
+        let members = leader.group_members.try_lock()?;
+        self.put_read_group(
+            members.len(),
+            core::iter::once(leader).chain(members.iter().map(Sibling::event)),
+            |event| event.try_read_counts(task),
+            push,
+        )
     }
 
     /// `perf_output_read` for a `PERF_SAMPLE_READ` of `task`: "the combination
@@ -102,14 +194,18 @@ impl PerfEventFile {
 
     /// `perf_output_read_one`.
     fn append_read_one(&self, payload: &mut Vec<u8>, task: Option<u64>) {
-        let format = self.attr.read_format;
         let mut own = self.read_counts(task);
         if task == Some(self.target_task()) {
-            let exited = self.sched.lock().tasks.exited();
-            own.enabled = own.enabled.saturating_add(exited.enabled);
-            own.running = own.running.saturating_add(exited.running);
+            own.add_times(self.sched.lock().tasks.exited());
         }
-        let mut push = |value: u64| payload.extend_from_slice(&value.to_ne_bytes());
+        self.put_read_one(&own, &mut |value| {
+            payload.extend_from_slice(&value.to_ne_bytes());
+        });
+    }
+
+    /// The words of a read of this event alone.
+    fn put_read_one(&self, own: &ReadCounts, push: &mut dyn FnMut(u64)) {
+        let format = self.attr.read_format;
         push(own.value);
         if format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
             push(own.enabled);
@@ -125,8 +221,7 @@ impl PerfEventFile {
         }
     }
 
-    /// `perf_output_read_group`: this event's times, then `leader` and its
-    /// siblings `members`.
+    /// [`Self::put_read_group`] of `leader` and its siblings `members`.
     fn append_read_group(
         &self,
         payload: &mut Vec<u8>,
@@ -134,11 +229,28 @@ impl PerfEventFile {
         leader: &PerfEventFile,
         members: &[Arc<dyn FileOps>],
     ) {
+        let _ = self.put_read_group(
+            members.len(),
+            core::iter::once(leader).chain(members.iter().filter_map(as_perf_event)),
+            |event| Some(event.read_counts(task)),
+            &mut |value| payload.extend_from_slice(&value.to_ne_bytes()),
+        );
+    }
+
+    /// `perf_output_read_group`: this event's times, then the `events` of the
+    /// group, which are the leader and `siblings` more, as `read` has them.
+    /// `None` when it does not have one.
+    fn put_read_group<'e>(
+        &self,
+        siblings: usize,
+        events: impl Iterator<Item = &'e PerfEventFile>,
+        read: impl Fn(&PerfEventFile) -> Option<ReadCounts>,
+        push: &mut dyn FnMut(u64),
+    ) -> Option<()> {
         let format = self.attr.read_format;
-        let mut push = |value: u64| payload.extend_from_slice(&value.to_ne_bytes());
-        push(1 + members.len() as u64);
+        push(1 + siblings as u64);
         if format & (PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING) != 0 {
-            let own = self.read_counts(task);
+            let own = read(self)?;
             if format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
                 push(own.enabled);
             }
@@ -146,8 +258,8 @@ impl PerfEventFile {
                 push(own.running);
             }
         }
-        for event in core::iter::once(leader).chain(members.iter().filter_map(as_perf_event)) {
-            let counts = event.read_counts(task);
+        for event in events {
+            let counts = read(event)?;
             push(counts.value);
             if format & PERF_FORMAT_ID != 0 {
                 push(event.id);
@@ -156,6 +268,7 @@ impl PerfEventFile {
                 push(counts.lost);
             }
         }
+        Some(())
     }
 
     /// `perf_event_read_event`: the `PERF_RECORD_READ` with what the child

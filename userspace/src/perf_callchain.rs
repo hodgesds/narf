@@ -193,6 +193,8 @@ pub(super) struct Needs {
     user_regs: bool,
     /// Something of [`SampledPages`].
     pages: bool,
+    /// `PERF_SAMPLE_READ`.
+    reads: bool,
 }
 
 impl Needs {
@@ -230,6 +232,7 @@ impl Needs {
                     | PERF_SAMPLE_STACK_USER,
             ),
             pages: sampled(pages::SAMPLED),
+            reads: sampled(PERF_SAMPLE_READ),
         }
     }
 
@@ -242,7 +245,13 @@ impl Needs {
             user_stack: self.user_stack.max(other.user_stack),
             user_regs: self.user_regs || other.user_regs,
             pages: self.pages || other.pages,
+            reads: self.reads || other.reads,
         }
+    }
+
+    /// Whether some event samples its counts.
+    pub(super) fn reads(self) -> bool {
+        self.reads
     }
 
     /// What the page tables say of a sample of the running task at `ip` that is
@@ -301,6 +310,7 @@ impl Needs {
             | (u64::from(self.user_regs) << 48)
             | (u64::from(self.deferred_frames) << 49)
             | (u64::from(self.pages) << 62)
+            | (u64::from(self.reads) << 63)
     }
 
     /// The inverse of [`Self::pack`].
@@ -313,6 +323,7 @@ impl Needs {
             // No more than RECORD_FRAMES, which take 13 bits.
             deferred_frames: (word >> 49) as u16 & 0x1fff,
             pages: (word >> 62) & 1 != 0,
+            reads: word >> 63 != 0,
         }
     }
 
@@ -420,6 +431,7 @@ impl PendingContext {
             exact: staged.exact,
             pmu: Some(&staged.pmu),
             pages: SampledPages::default(),
+            reads: &[],
             period: 0,
         }
     }
@@ -975,6 +987,9 @@ pub(super) struct SampledContext<'a> {
     pmu: Option<&'a PmuSample>,
     /// What the page tables said when it was taken.
     pages: SampledPages,
+    /// `PERF_SAMPLE_READ` of the one event that the sample is for next, as of
+    /// the overflow; nothing if it is to be read now.
+    reads: &'a [u64],
     /// `perf_sample_data::period`, of the one event that the sample is for next.
     pub(super) period: u64,
 }
@@ -998,6 +1013,7 @@ impl<'a> SampledContext<'a> {
             exact: false,
             pmu: None,
             pages: SampledPages::default(),
+            reads: &[],
             period: 0,
         }
     }
@@ -1018,6 +1034,7 @@ impl<'a> SampledContext<'a> {
             exact: false,
             pmu: None,
             pages: SampledPages::default(),
+            reads: &[],
             period: 0,
         }
     }
@@ -1036,6 +1053,16 @@ impl<'a> SampledContext<'a> {
     /// The same with what [`Needs::pages`] told.
     pub(super) fn with_pages(self, pages: SampledPages) -> Self {
         Self { pages, ..self }
+    }
+
+    /// The same for an event that read the words `reads`.
+    pub(super) fn with_reads(self, reads: &'a [u64]) -> Self {
+        Self { reads, ..self }
+    }
+
+    /// `PERF_SAMPLE_READ`, or nothing if it is to be read now.
+    pub(super) fn reads(&self) -> &'a [u64] {
+        self.reads
     }
 
     /// `perf_sample_data::phys_addr`: the PMU's own, or that of the address.
@@ -1369,6 +1396,7 @@ mod tests {
             exact: false,
             pmu: None,
             pages: SampledPages::default(),
+            reads: &[],
             period: 0,
         };
         let in_user = SampledContext {
