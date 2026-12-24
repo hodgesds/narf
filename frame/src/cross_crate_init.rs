@@ -63,7 +63,7 @@ fn install_proc_mountinfo_hook() {
     // ONLY via inotify_add_watch(..., "cgroup.events", IN_MODIFY)
     // (systemd src/core/cgroup.c). Without this, every Type=forking start
     // job hangs forever waiting for a notification that never comes.
-    narf_filesystem::set_modify_notifier(narf_userspace::mqueue::notify_modify_path);
+    narf_filesystem::set_modify_notifier(narf_userspace::mqueue::notify_modify_inode);
 }
 
 /// Wake poll/epoll waiters after a mount-table mutation. `/proc/*/mountinfo`
