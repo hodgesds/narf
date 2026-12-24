@@ -1159,6 +1159,24 @@ pub(crate) fn request_reclaim_ticket(
     publish_reclaim_request(node, pages, authorize_oom, authorize_oom)
 }
 
+/// Wait until an allocation of user memory that was refused with `error` is worth
+/// another try: for the reclaim cycle it asked for, after `waits` such waits.
+/// `false` when it asked for none, when the caller cannot wait, or when it is to
+/// give up (a fatal signal, or `MAX_RECLAIM_RETRIES`). Call it with no lock held.
+pub fn wait_to_retry(error: crate::FrameAllocError, waits: u32) -> bool {
+    let crate::FrameAllocError::ReservePressure(ticket) = error else {
+        return false;
+    };
+    let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
+    // With interrupts off, somebody up the call chain holds a spinlock.
+    if hook == 0 || !crate::context::irqs_enabled() {
+        return false;
+    }
+    // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
+    let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
+    hook(ticket, waits)
+}
+
 /// `fn(ticket, waits) -> again`: wait for the cycle of `ticket` to complete, after
 /// `waits` such waits. `false` when the caller cannot wait, or is to give up.
 pub type LimitWaitHook = fn(ReclaimTicket, u32) -> bool;

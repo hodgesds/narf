@@ -16,7 +16,7 @@
 //! `poll_readiness(POLL_IN)` reports any in-mask pending → epoll-
 //! integrated.
 //!
-//! `MemFdFile` is an anonymous, growable byte buffer with a Linux-
+//! `MemFdFile` is a file on the kernel's own tmpfs mount with a Linux-
 //! shaped seal word (F_SEAL_SHRINK / GROW / WRITE / SEAL). Seals are
 //! one-way: once set they never clear; `F_SEAL_SEAL` itself blocks
 //! adding more seals. fcntl(F_ADD_SEALS / F_GET_SEALS) routes through
@@ -26,11 +26,10 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::mutex::Mutex;
 
 // ── signalfd4 ──────────────────────────────────────────────────────
 
@@ -281,60 +280,18 @@ pub enum SealError {
     Denied,
 }
 
-/// Wave-70 memfd_create backing. Anonymous growable byte buffer +
-/// Page-frame-backed store for a memfd. The content lives in dedicated
-/// physical frames (page-aligned, never relocated) rather than a heap
-/// `Vec<u8>`, so two `MAP_SHARED` mappings of the same memfd — e.g. a
-/// Wayland client and the compositor sharing a wl_shm pool — alias the
-/// same memory. `mmap_frames` hands these frames to `sys_mmap`.
-struct MemfdStore {
-    /// Backing page frames (zeroed on allocation). `frames[i]` covers
-    /// bytes `[i*4096, (i+1)*4096)`.
-    frames: Vec<narf_memory::PhysFrame>,
-    /// Logical file length (may be < frames.len()*4096).
-    len: usize,
-}
-
-impl MemfdStore {
-    /// Grow the frame list to cover `pages` pages, zeroing new frames.
-    /// Returns false on allocation failure.
-    fn ensure_pages(&mut self, pages: usize) -> bool {
-        while self.frames.len() < pages {
-            match narf_memory::alloc_frame() {
-                Ok(f) => {
-                    // SAFETY: a freshly-allocated frame is identity-mapped
-                    // (x86_64 KERNEL_PHYS_OFFSET == 0) and owned by us.
-                    unsafe {
-                        core::ptr::write_bytes(f.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
-                    }
-                    self.frames.push(f);
-                }
-                Err(_) => return false,
-            }
-        }
-        true
-    }
-
-    /// Identity-mapped pointer to backing page `page`.
-    fn page_ptr(&self, page: usize) -> *mut u8 {
-        self.frames[page].start_address().kernel_mut_ptr::<u8>()
-    }
-}
-
-impl Drop for MemfdStore {
-    fn drop(&mut self) {
-        // NOTE: a mapping that outlives the memfd fd (close-then-use, which
-        // Linux permits) would dangle. The shm pattern keeps the fd open for
-        // the mapping's lifetime, so this is sound in practice.
-        for f in self.frames.drain(..) {
-            narf_memory::free_frame(f);
-        }
-    }
-}
-
-/// a Linux-shaped seal word. Read/write/truncate respect seals.
+/// Wave-70 memfd_create backing: a tmpfs file (`shmem_file_setup`), and in
+/// front of it a Linux-shaped seal word that write, truncate, fallocate and
+/// mmap respect. As in any tmpfs file a page exists from the first store,
+/// fault or `fallocate` of it on, every mapping and `read`/`write` share that
+/// one page (a Wayland client and the compositor sharing a wl_shm pool), and
+/// an access past the end is SIGBUS.
 pub struct MemFdFile {
-    store: IrqSafeSpinLock<MemfdStore>,
+    file: Arc<dyn FileOps>,
+    /// Held by whatever looks at the seals and then changes the file, and by
+    /// whoever adds a seal (Linux: `inode_lock`): once a seal is set, no change
+    /// that it forbids is still under way.
+    change: Mutex<()>,
     seals: AtomicU32,
     /// Whether sealing is allowed (MFD_ALLOW_SEALING). When false,
     /// every F_ADD_SEALS returns -EPERM and F_GET_SEALS returns
@@ -353,7 +310,7 @@ pub struct MemFdFile {
 impl core::fmt::Debug for MemFdFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MemFdFile")
-            .field("len", &self.store.lock().len)
+            .field("len", &self.file.stat().size)
             .field("seals", &self.seals.load(Ordering::Relaxed))
             .field("allow_sealing", &self.allow_sealing)
             .finish()
@@ -400,10 +357,8 @@ impl MemFdFile {
         // must return F_SEAL_SEAL per Linux man-page semantics.
         let initial_seals = if allow { 0 } else { F_SEAL_SEAL };
         Arc::new(Self {
-            store: IrqSafeSpinLock::new(MemfdStore {
-                frames: Vec::new(),
-                len: 0,
-            }),
+            file: narf_filesystem::memfs::new_shmem_file(),
+            change: Mutex::new(()),
             seals: AtomicU32::new(initial_seals),
             allow_sealing: allow,
             inode,
@@ -440,39 +395,17 @@ impl MemFdFile {
         // Linux's `F_SEAL_WRITE` additionally fails with EBUSY while writable
         // shared mappings exist; NARF does not track them per memfd.
         //
-        // A CAS loop rather than load-then-store, so two concurrent sealers
-        // cannot drop each other's bits or slip past a racing F_SEAL_SEAL
-        // (Linux serialises this under `inode_lock`).
+        // Wait out a write or resize that began before the seal. That fails only
+        // where the caller cannot wait at all.
+        let Some(_change) = crate::handlers::poll_blocking(self.change.lock()) else {
+            return Err(SealError::Denied);
+        };
         self.seals
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 ((cur & F_SEAL_SEAL) == 0).then_some(cur | new_seals)
             })
             .map(|_| ())
             .map_err(|_| SealError::Denied)
-    }
-}
-
-/// Copy `buf.len()` bytes between a byte slice and the frame store at byte
-/// `off`. `to_store=true` writes buf→store, false reads store→buf. The
-/// caller guarantees the store covers `[off, off+buf.len())`.
-fn store_copy(store: &MemfdStore, off: usize, buf: &mut [u8], to_store: bool) {
-    let mut done = 0;
-    while done < buf.len() {
-        let abs = off + done;
-        let page = abs / 4096;
-        let in_page = abs % 4096;
-        let n = core::cmp::min(buf.len() - done, 4096 - in_page);
-        // SAFETY: `page` is within the store's frames (caller-ensured), each
-        // frame is 4096 identity-mapped bytes; `in_page + n <= 4096`.
-        unsafe {
-            let p = store.page_ptr(page).add(in_page);
-            if to_store {
-                core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), p, n);
-            } else {
-                core::ptr::copy_nonoverlapping(p, buf[done..].as_mut_ptr(), n);
-            }
-        }
-        done += n;
     }
 }
 
@@ -494,112 +427,111 @@ impl FileOps for MemFdFile {
         offset: u64,
         max: usize,
     ) -> Result<Option<narf_filesystem::pipe_buffer::SplicePage>, FsError> {
-        let store = self.store.lock();
-        if offset >= store.len as u64 || max == 0 {
-            return Ok(None);
-        }
-        let within = (offset & 4095) as usize;
-        let len = max.min(4096 - within).min(store.len - offset as usize);
-        let phys = store.frames[offset as usize / 4096].start_address();
-        // SAFETY: the store owns this allocator frame and its lock excludes
-        // replacement/drop until the independent physical retain completes.
-        let pin = unsafe { narf_memory::address_space::UserPagePin::retain_ram(phys) };
-        Ok(Some(narf_filesystem::pipe_buffer::SplicePage::new(
-            pin, within, len,
-        )))
+        self.file.splice_read_page(offset, max)
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let g = self.store.lock();
-            let off = offset as usize;
-            if off >= g.len {
-                return Ok(0);
-            }
-            let n = core::cmp::min(buf.len(), g.len - off);
-            store_copy(&g, off, &mut buf[..n], false);
-            Ok(n)
-        })
+        self.file.read(offset, buf)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let seals = self.seals.load(Ordering::Acquire);
+            let _change = self.change.lock().await;
+            let seals = self.seals();
             // `mm/shmem.c::shmem_write_begin`: either write seal is EPERM.
             if (seals & F_SEAL_ANY_WRITE) != 0 {
                 return Err(FsError::OperationNotPermitted);
             }
-            let mut g = self.store.lock();
-            let off = offset as usize;
-            let new_end = off + buf.len();
+            let size = self.file.stat().size;
             // F_SEAL_GROW: only fill existing space.
-            if new_end > g.len && (seals & F_SEAL_GROW) != 0 {
-                if off >= g.len {
-                    return Err(FsError::OperationNotPermitted);
-                }
-                let n = g.len - off;
-                let mut tmp = buf[..n].to_vec();
-                store_copy(&g, off, &mut tmp, true);
-                return Ok(n);
-            }
-            let pages = new_end.div_ceil(4096);
-            if !g.ensure_pages(pages) {
-                return Err(FsError::Unsupported);
-            }
-            if new_end > g.len {
-                g.len = new_end;
-            }
-            let mut tmp = buf.to_vec();
-            store_copy(&g, off, &mut tmp, true);
-            Ok(buf.len())
+            let buf =
+                if (seals & F_SEAL_GROW) != 0 && offset.saturating_add(buf.len() as u64) > size {
+                    if offset >= size {
+                        return Err(FsError::OperationNotPermitted);
+                    }
+                    &buf[..(size - offset) as usize]
+                } else {
+                    buf
+                };
+            self.file.write(offset, buf).await
         })
     }
 
     fn stat(&self) -> Stat {
-        let g = self.store.lock();
-        Stat {
-            size: g.len as u64,
-            blocks: (g.len as u64).div_ceil(512),
-            mode: Mode {
-                file_type: FileType::File,
-                perms: self.perms,
-            },
-            mtime_cycles: 0,
-        }
+        let mut stat = self.file.stat();
+        stat.mode.perms = self.perms;
+        stat.mtime_cycles = 0;
+        stat
     }
 
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            let seals = self.seals.load(Ordering::Acquire);
-            let mut g = self.store.lock();
-            let cur = g.len as u64;
+            let _change = self.change.lock().await;
+            let seals = self.seals();
+            let cur = self.file.stat().size;
             if len < cur && (seals & F_SEAL_SHRINK) != 0 {
                 return Err(FsError::OperationNotPermitted);
             }
             if len > cur && (seals & F_SEAL_GROW) != 0 {
                 return Err(FsError::OperationNotPermitted);
             }
-            // Allocate frames up-front (the shm pattern truncates to the pool
-            // size before mmap). Shrinking keeps frames to avoid dangling an
-            // active mapping; only `len` changes.
-            let pages = (len as usize).div_ceil(4096);
-            if !g.ensure_pages(pages) {
-                return Err(FsError::Unsupported);
-            }
-            g.len = len as usize;
-            Ok(())
+            self.file.truncate(len).await
         })
     }
 
-    /// `MAP_SHARED` backing — return the physical frames for the byte range
-    /// `[offset, offset+len)` so both mappers alias the same memory. This is
-    /// what makes wl_shm work: the compositor sees the client's pixels.
+    fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            const KEEP_SIZE: u32 = 0x01;
+            const PUNCH_HOLE: u32 = 0x02;
+            let _change = self.change.lock().await;
+            let seals = self.seals();
+            // `mm/shmem.c::shmem_fallocate`: a mode tmpfs does not have is
+            // refused as that, whatever the seals.
+            let sealed = match mode & !KEEP_SIZE {
+                PUNCH_HOLE => (seals & F_SEAL_ANY_WRITE) != 0,
+                0 => {
+                    (seals & F_SEAL_GROW) != 0 && offset.saturating_add(len) > self.file.stat().size
+                }
+                _ => false,
+            };
+            if sealed {
+                return Err(FsError::OperationNotPermitted);
+            }
+            self.file.fallocate(mode, offset, len).await
+        })
+    }
+
+    fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
+        self.file.seek(offset, whence)
+    }
+
+    fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {
+        self.file.cachestat_range(first, last)
+    }
+
+    /// `MAP_SHARED` backing: the file's own page, made on the first fault, so
+    /// that all mappers alias the same memory. This is what makes wl_shm work:
+    /// the compositor sees the client's pixels.
     fn mmap_is_ram(&self) -> bool {
         true
     }
 
     fn is_shmem(&self) -> bool {
         true
+    }
+
+    fn supports_mmap_fault(&self) -> bool {
+        true
+    }
+
+    fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
+        self.file.mmap_fault(offset)
+    }
+
+    /// The tmpfs file takes its pages out of the mappings when it shrinks or
+    /// gets a hole, and finds those of this memfd by its own identity.
+    fn mmap_backing_identity(&self) -> usize {
+        self.file.mmap_backing_identity()
     }
 
     /// `mm/memfd.c::check_write_seal`, reached from `do_mmap` after the
@@ -634,20 +566,5 @@ impl FileOps for MemFdFile {
         } else {
             7
         }
-    }
-
-    fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
-        if offset & 0xFFF != 0 {
-            return Err(FsError::InvalidData);
-        }
-        let mut g = self.store.lock();
-        let start = (offset as usize) / 4096;
-        let pages = len.div_ceil(4096);
-        if !g.ensure_pages(start + pages) {
-            return Err(FsError::Unsupported);
-        }
-        Ok((start..start + pages)
-            .map(|p| g.frames[p].start_address().raw())
-            .collect())
     }
 }

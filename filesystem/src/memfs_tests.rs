@@ -805,6 +805,144 @@ kernel_test_in!(
     "filesystem/memfs",
     smoke_memfs_retired_page_charge_released_when_inode_dies
 );
+
+fn used_blocks(fs: &TmpFs) -> u64 {
+    match poll_once(fs.statfs()) {
+        Some(Ok(stat)) => stat.blocks - stat.blocks_free,
+        _ => u64::MAX,
+    }
+}
+
+/// A file page that left the file while it was mapped comes back when the hole
+/// is filled again, zeroed: punching and filling over and over takes no memory
+/// beyond the file's own pages, and a mapping of the page is of the file again.
+fn smoke_memfs_refilled_hole_takes_its_mapped_page_back() -> TestResult {
+    const PUNCH_HOLE: u32 = 0x02;
+    const KEEP_SIZE: u32 = 0x01;
+    let fs = match TmpFs::from_options_with_total("size=64K,nr_inodes=8", 4096, 0, 0) {
+        Ok(fs) => fs,
+        Err(_) => return TestResult::Fail("tmpfs construction failed"),
+    };
+    let file = match poll_once(fs.root().create("refilled")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("tmpfs create failed"),
+    };
+    if poll_once(file.write(0, &[0xA5u8; 4096])) != Some(Ok(4096)) {
+        return TestResult::Fail("seed write failed");
+    }
+    let Ok(frame) = file.mmap_fault(0) else {
+        return TestResult::Fail("mmap_fault failed");
+    };
+    for round in 0..20 {
+        if poll_once(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 0, 4096)) != Some(Ok(())) {
+            return TestResult::Fail("hole punch failed");
+        }
+        // By a fault, a write and a preallocation in turn.
+        let filled = match round % 3 {
+            0 => file.mmap_fault(0) == Ok(frame),
+            1 => poll_once(file.write(100, b"x")) == Some(Ok(1)),
+            _ => poll_once(file.fallocate(0, 0, 4096)) == Some(Ok(())),
+        };
+        if !filled || file.mmap_fault(0) != Ok(frame) {
+            return TestResult::Fail("the hole was not filled with the page that is mapped");
+        }
+        let mut back = [0xFFu8; 8];
+        if poll_once(file.read(0, &mut back)) != Some(Ok(8)) || back != [0u8; 8] {
+            return TestResult::Fail("the refilled page shows what it had before the punch");
+        }
+        if used_blocks(&fs) != 1 {
+            return TestResult::Fail("punching and filling one page charged more than one");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/memfs",
+    smoke_memfs_refilled_hole_takes_its_mapped_page_back
+);
+
+/// `shmem_fallocate` takes back what it added when it cannot finish, and leaves
+/// what the file had. Longer than the call does at a time, so that some of it
+/// is done when it fails.
+fn smoke_tmpfs_failed_fallocate_leaves_the_file_as_it_was() -> TestResult {
+    const PAGES: u64 = 36;
+    let fs = match TmpFs::from_options_with_total("size=160K,nr_inodes=8", 4096, 0, 0) {
+        Ok(fs) => fs,
+        Err(_) => return TestResult::Fail("tmpfs construction failed"),
+    };
+    let root = fs.root();
+    let (file, other) = match (
+        poll_once(root.create("file")),
+        poll_once(root.create("other")),
+    ) {
+        (Some(Ok(file)), Some(Ok(other))) => (file, other),
+        _ => return TestResult::Fail("tmpfs create failed"),
+    };
+    if poll_once(other.fallocate(0, 0, 20 * 4096)) != Some(Ok(()))
+        || poll_once(file.write(3 * 4096, b"kept")) != Some(Ok(4))
+        || used_blocks(&fs) != 21
+    {
+        return TestResult::Fail("setup: the files do not have their blocks");
+    }
+    let size = file.stat().size;
+    if poll_once(file.fallocate(0, 0, PAGES * 4096)) != Some(Err(FsError::NoSpace)) {
+        return TestResult::Fail("fallocate past the free blocks was not ENOSPC");
+    }
+    let mut back = [0u8; 4];
+    if used_blocks(&fs) != 21
+        || file.stat().size != size
+        || file.stat().blocks != 4096 / 512
+        || poll_once(file.read(3 * 4096, &mut back)) != Some(Ok(4))
+        || &back != b"kept"
+    {
+        return TestResult::Fail("a failed fallocate changed the file");
+    }
+    // With the other file gone there is room.
+    drop(other);
+    if poll_once(root.unlink("other")) != Some(Ok(()))
+        || poll_once(file.fallocate(0, 0, PAGES * 4096)) != Some(Ok(()))
+        || used_blocks(&fs) != PAGES
+        || file.stat().size != PAGES * 4096
+    {
+        return TestResult::Fail("fallocate within the free blocks failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/tmpfs",
+    smoke_tmpfs_failed_fallocate_leaves_the_file_as_it_was
+);
+
+/// A file on the kernel's own tmpfs mount has no page until one is written,
+/// mapped or preallocated, however long it is.
+fn smoke_memfs_shmem_file_is_sparse() -> TestResult {
+    const LEN: u64 = 1 << 40;
+    let file = crate::memfs::new_shmem_file();
+    if poll_once(file.truncate(LEN)) != Some(Ok(())) || file.stat().size != LEN {
+        return TestResult::Fail("the file did not get its length");
+    }
+    let mut back = [0xFFu8; 16];
+    if file.stat().blocks != 0
+        || poll_once(file.read(LEN / 2, &mut back)) != Some(Ok(16))
+        || back != [0; 16]
+        || file.stat().blocks != 0
+    {
+        return TestResult::Fail("a hole has pages or does not read as zero");
+    }
+    if poll_once(file.write(LEN - 1, b"x")) != Some(Ok(1))
+        || file.stat().blocks != 4096 / 512
+        || file.mmap_fault(LEN / 2).is_err()
+        || file.stat().blocks != 2 * 4096 / 512
+    {
+        return TestResult::Fail("a store and a fault did not take one page each");
+    }
+    if file.mmap_fault(LEN).is_ok() {
+        return TestResult::Fail("a fault past the end got a page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/memfs", smoke_memfs_shmem_file_is_sparse);
+
 // ── Smoke 9: distinct inodes (rm_rf / DSO-dedup hazard guard) ──────────
 //
 // MemFs assigns a unique, stable st_ino to every node from a high base.

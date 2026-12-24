@@ -226,6 +226,7 @@ mod abi_may_prot_tests;
 mod abi_mbind_vma_tests;
 mod abi_mem2_tests;
 mod abi_mem_tests;
+mod abi_memfd_pages_tests;
 mod abi_misc_tests;
 // The owners of namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]

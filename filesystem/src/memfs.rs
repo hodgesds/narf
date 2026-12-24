@@ -33,7 +33,7 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -1654,25 +1654,30 @@ struct FilePage {
     /// leave userspace a writable window onto whatever is allocated next.
     /// See `filesystem/specification/tmpfs-shared-mappings.md`.
     mapped: bool,
+    /// The `fallocate` call that made this page while nobody has stored to or
+    /// mapped it since (Linux: the folio is not uptodate), otherwise 0. If that
+    /// call fails it takes the page back.
+    fallocated: u32,
 }
 
 impl FilePage {
-    /// Allocate a zeroed page. `NoSpace` on allocator exhaustion, which is
-    /// the same answer the heap path gave.
+    /// Allocate a zeroed page. It does not wait for memory: its callers hold
+    /// the file's lock.
+    ///
+    /// No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
+    /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
+    /// would for a full mount.
     fn new_zeroed() -> Result<Self, FsError> {
-        // No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
-        // must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
-        // would for a full mount.
-        let frame = narf_memory::frame::alloc_frame().map_err(|_| FsError::OutOfMemory)?;
-        // A tmpfs/shmem page is user memory, charged to the memory cgroup of
-        // the task that creates it (Linux `shmem_alloc_and_add_folio`).
-        if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
-            narf_memory::frame::free_frame(frame);
-            return Err(FsError::OutOfMemory);
-        }
+        Self::alloc().map_err(|_| FsError::OutOfMemory)
+    }
+
+    /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
+    /// the task that creates it (Linux `shmem_alloc_and_add_folio`).
+    fn alloc() -> Result<Self, narf_memory::FrameAllocError> {
         let page = Self {
-            frame,
+            frame: narf_memory::frame::alloc_shmem_frame()?,
             mapped: false,
+            fallocated: 0,
         };
         // SAFETY: the frame was just allocated and is owned exclusively by
         // this `FilePage`; `kernel_ptr` is its direct-map address and the
@@ -1734,15 +1739,38 @@ impl Drop for FilePage {
     }
 }
 
+/// Pages that one hold of a file's data lock allocates or takes out: as many
+/// as a write brings at a time. The lock keeps interrupts off, so a call over a
+/// long range takes it once for each such step.
+const STEP_PAGES: usize = 16;
+
+/// After how many steps a long `fallocate` lets other tasks run.
+const STEPS_PER_YIELD: usize = 32;
+
+/// Wait until there may be a page for a file again, `waits` times so far. Call
+/// it without the file's lock. `false`: give up with `OutOfMemory`.
+fn wait_for_page(waits: &mut u32) -> bool {
+    const MAX_TRIES: u32 = 16;
+    let again = match FilePage::alloc() {
+        // There is one already, unless others keep taking it first.
+        Ok(_page) => *waits < MAX_TRIES,
+        Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
+    };
+    *waits += 1;
+    again
+}
+
 struct FileData {
     len: u64,
     pages: BTreeMap<u64, FilePage>,
     /// Pages removed from the file's contents while a mapping could still
-    /// reach them. They are no longer part of the file — reads see a hole —
-    /// but their frames stay owned until the inode dies, and stay CHARGED
-    /// against the mount and the owner's quota so `mmap`-then-punch cannot
-    /// become an unaccounted allocation.
-    retired: Vec<FilePage>,
+    /// reach them, by file page and frame. They are no longer part of the
+    /// file — reads see a hole — but their frames stay owned until the inode
+    /// dies, and stay CHARGED against the mount and the owner's quota so
+    /// `mmap`-then-punch cannot become an unaccounted allocation. When the
+    /// file gets a page there again it is this one ([`FileData::revive`]), so
+    /// they do not add up either.
+    retired: BTreeMap<(u64, u64), FilePage>,
 }
 
 impl FileData {
@@ -1751,7 +1779,7 @@ impl FileData {
         Self {
             len: 0,
             pages: BTreeMap::new(),
-            retired: Vec::new(),
+            retired: BTreeMap::new(),
         }
     }
 
@@ -1799,30 +1827,31 @@ impl FileData {
     /// freed: a mapping may still hold a PTE for it. It keeps its charge,
     /// so removing mapped pages can never be a way to hold frames the
     /// mount's accounting does not see.
-    fn release_page(&mut self, page: FilePage) -> bool {
+    fn release_page(&mut self, index: u64, page: FilePage) -> bool {
         if page.mapped {
-            self.retired.push(page);
+            self.retired.insert((index, page.phys()), page);
             false
         } else {
             true
         }
     }
 
-    /// Remove every page from `first` onward, returning how many had their
-    /// block charge released (retired pages keep theirs).
-    fn remove_pages_from(&mut self, first: u64) -> u64 {
-        let old = core::mem::take(&mut self.pages);
-        let mut released = 0;
-        for (index, page) in old {
-            if index >= first {
-                if self.release_page(page) {
-                    released += 1;
-                }
-            } else {
-                self.pages.insert(index, page);
+    /// Put the retired pages of the holes among pages `[first, stop)` back into
+    /// the file, zeroed: a mapping left of one is of this file page. Their
+    /// charge was never released. A page that a pipe or a device holds keeps
+    /// what it had when it left the file, so it stays out.
+    fn revive(&mut self, first: u64, stop: u64) {
+        let mut from = (first, 0);
+        while let Some((&key, page)) = self.retired.range(from..(stop, 0)).next() {
+            from = (key.0, key.1 + 1);
+            if self.pages.contains_key(&key.0) || narf_memory::frame::frame_is_held(page.frame) {
+                continue;
+            }
+            if let Some(page) = self.retired.remove(&key) {
+                page.zero_range(0, PAGE_SIZE as usize);
+                self.pages.insert(key.0, page);
             }
         }
-        released
     }
 }
 
@@ -2015,6 +2044,7 @@ impl MemFile {
         let uid = self.uid.load(Ordering::Relaxed);
         let gid = self.gid.load(Ordering::Relaxed);
         let mut data = self.data.lock();
+        data.revive(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
         let missing = data.missing_pages(offset, buf.len())?;
         let count = missing.len() as u64;
         let superblock = &self._inode_lease.superblock;
@@ -2089,8 +2119,9 @@ impl MemFile {
             }
             let page = data
                 .pages
-                .get(&index)
+                .get_mut(&index)
                 .expect("write materialised this page");
+            page.fallocated = 0;
             page.copy_in(within, &buf[written..written + chunk]);
             written += chunk;
         }
@@ -2115,8 +2146,9 @@ impl MemFile {
             let chunk = core::cmp::min(buf.len() - copied, PAGE_SIZE as usize - within);
             let page = data
                 .pages
-                .get(&index)
+                .get_mut(&index)
                 .expect("write reserved every missing page");
+            page.fallocated = 0;
             page.copy_in(within, &buf[copied..copied + chunk]);
             copied += chunk;
         }
@@ -2129,38 +2161,94 @@ impl MemFile {
         // pages are retired, mirroring ext2's hole punch; a page left
         // mapped would keep serving its retired frame instead of the hole.
         crate::unmap_mapping_range(self, (offset / PAGE_SIZE) * PAGE_SIZE)?;
-        let mut data = self.data.lock();
-        let indexes: Vec<u64> = data
-            .pages
-            .range((offset / PAGE_SIZE)..end.div_ceil(PAGE_SIZE))
-            .map(|(&index, _)| index)
-            .collect();
-        let mut released = 0;
-        for index in indexes {
-            let page_start = index * PAGE_SIZE;
-            let page_end = page_start + PAGE_SIZE;
-            if offset <= page_start && end >= page_end {
-                if let Some(page) = data.pages.remove(&index) {
-                    // A page a mapping may still reach is retired, not
-                    // freed, and keeps its charge — see `release_page`.
-                    if data.release_page(page) {
-                        released += 1;
+        // The pages wholly inside the hole go, the ends of the others are zeroed.
+        let first = offset.div_ceil(PAGE_SIZE);
+        let stop = (end / PAGE_SIZE).max(first);
+        {
+            let data = self.data.lock();
+            for index in [offset / PAGE_SIZE, end / PAGE_SIZE] {
+                let page_start = index * PAGE_SIZE;
+                let from = offset.saturating_sub(page_start).min(PAGE_SIZE);
+                let to = (end - page_start).min(PAGE_SIZE);
+                if from < to && to - from < PAGE_SIZE {
+                    if let Some(page) = data.pages.get(&index) {
+                        page.zero_range(from as usize, (to - from) as usize);
                     }
-                }
-            } else if let Some(page) = data.pages.get(&index) {
-                let start = offset.saturating_sub(page_start) as usize;
-                let stop = core::cmp::min(end.saturating_sub(page_start), PAGE_SIZE) as usize;
-                if start < stop {
-                    page.zero_range(start, stop - start);
                 }
             }
         }
-        drop(data);
+        self.remove_pages(first, stop, |_| true);
+        Ok(())
+    }
+
+    /// Take the pages among `[first, stop)` that `which` names out of the file, a
+    /// step at a time, and release the block charge of those that no mapping can
+    /// reach (see [`FileData::release_page`]).
+    fn remove_pages(&self, first: u64, stop: u64, which: impl Fn(&FilePage) -> bool) {
+        let mut next = first;
+        while next < stop {
+            let mut found = [0u64; STEP_PAGES];
+            let mut count = 0;
+            let mut seen = 0;
+            let mut released = 0;
+            let mut data = self.data.lock();
+            for (&index, page) in data.pages.range(next..stop).take(STEP_PAGES) {
+                seen += 1;
+                next = index + 1;
+                if which(page) {
+                    found[count] = index;
+                    count += 1;
+                }
+            }
+            for &index in &found[..count] {
+                if let Some(page) = data.pages.remove(&index) {
+                    if data.release_page(index, page) {
+                        released += 1;
+                    }
+                }
+            }
+            drop(data);
+            self.release_blocks(released);
+            if seen < STEP_PAGES {
+                return;
+            }
+        }
+    }
+
+    fn release_blocks(&self, blocks: u64) {
         self._inode_lease.superblock.release_blocks(
             self.uid.load(Ordering::Relaxed),
             self.gid.load(Ordering::Relaxed),
-            released,
+            blocks,
         );
+    }
+
+    /// Give the holes among pages `[first, stop)`, a step at most, zeroed pages
+    /// for the `fallocate` call `call`. On failure those made so far stay for
+    /// the caller to take back.
+    fn preallocate(&self, first: u64, stop: u64, call: u32) -> Result<(), FsError> {
+        let superblock = &self._inode_lease.superblock;
+        let uid = self.uid.load(Ordering::Relaxed);
+        let gid = self.gid.load(Ordering::Relaxed);
+        let mut data = self.data.lock();
+        data.revive(first, stop);
+        let mut missing = (stop - first) - data.pages.range(first..stop).count() as u64;
+        superblock.reserve_blocks(uid, gid, missing)?;
+        for index in first..stop {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = data.pages.entry(index) {
+                match FilePage::new_zeroed() {
+                    Ok(mut page) => {
+                        page.fallocated = call;
+                        slot.insert(page);
+                        missing -= 1;
+                    }
+                    Err(error) => {
+                        superblock.release_blocks(uid, gid, missing);
+                        return Err(error);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2173,24 +2261,26 @@ impl MemFile {
 
 impl Drop for MemFile {
     fn drop(&mut self) {
-        let mut data = self.data.lock();
+        let (mut pages, mut retired) = {
+            let mut data = self.data.lock();
+            (
+                core::mem::take(&mut data.pages),
+                core::mem::take(&mut data.retired),
+            )
+        };
         // Retired pages kept their block charge "until the inode dies"
         // (`release_page`) — this is that point, so they are returned with
         // the live pages. Releasing only `pages` leaked one block of the
         // mount's budget (and the owner's quota) per page truncated or
         // punched while mapped, until in-range faults could no longer
         // reserve one.
-        let blocks = (data.pages.len() + data.retired.len()) as u64;
+        let blocks = (pages.len() + retired.len()) as u64;
         // No mapping can still reach a page: every mapping owner holds an
         // `Arc` to this file, so the inode only dies after the last one is
         // gone. The frames are free to return to the allocator.
-        for page in data.pages.values_mut() {
+        for page in pages.values_mut().chain(retired.values_mut()) {
             page.mapped = false;
         }
-        for page in data.retired.iter_mut() {
-            page.mapped = false;
-        }
-        drop(data);
         self._inode_lease.superblock.release_blocks(
             self.uid.load(Ordering::Relaxed),
             self.gid.load(Ordering::Relaxed),
@@ -2201,12 +2291,21 @@ impl Drop for MemFile {
 
 /// Mint a fresh empty in-memory file outside any directory. The
 /// returned `FileOps` handle owns the storage; dropping the last
-/// reference frees the bytes. Used by `sys_memfd_create` so an
-/// anonymous fd can back a real `MemFile` without occupying a
-/// VFS path.
+/// reference frees the bytes. It has a mount of its own; for
+/// `memfd_create` see [`new_shmem_file`].
 pub fn new_anon_file() -> Arc<dyn FileOps> {
     let superblock = MemSuper::new_anonymous();
     Arc::new(MemFile::new(&superblock, &[]).expect("unlimited anonymous memfile"))
+}
+
+/// Mint a sparse file on the kernel's own tmpfs mount, `shm_mnt`, for
+/// `memfd_create` (`mm/shmem.c::shmem_file_setup`). That mount has no size
+/// limit: a page is charged to the memory cgroup of the task that first writes,
+/// maps or preallocates it, and a hole takes none.
+pub fn new_shmem_file() -> Arc<dyn FileOps> {
+    static SHM_MNT: OnceLock<Arc<MemSuper>> = OnceLock::new();
+    let superblock = SHM_MNT.get_or_init(|| MemSuper::new(MemFsKind::Tmpfs, None, None));
+    Arc::new(MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit"))
 }
 
 /// Mint a standalone in-memory file with explicit DAC metadata (initial
@@ -2245,7 +2344,8 @@ impl FileOps for MemFile {
         let within = (offset % PAGE_SIZE) as usize;
         let len = max
             .min(PAGE_SIZE as usize - within)
-            .min((data.len - offset) as usize);
+            .min((data.len - offset).min(PAGE_SIZE) as usize);
+        data.revive(index, index + 1);
         if let alloc::collections::btree_map::Entry::Vacant(entry) = data.pages.entry(index) {
             let uid = self.uid.load(Ordering::Relaxed);
             let gid = self.gid.load(Ordering::Relaxed);
@@ -2298,7 +2398,15 @@ impl FileOps for MemFile {
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.write_inner(offset, buf) })
+        Box::pin(async move {
+            let mut waits = 0;
+            loop {
+                match self.write_inner(offset, buf) {
+                    Err(FsError::OutOfMemory) if wait_for_page(&mut waits) => {}
+                    done => return done,
+                }
+            }
+        })
     }
 
     fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> Result<(), FsError> {
@@ -2390,7 +2498,7 @@ impl FileOps for MemFile {
             // write; lock order is data -> super.
             let data = self.data.lock();
             self._inode_lease
-                .rechown(uid, gid, data.pages.len() as u64)?;
+                .rechown(uid, gid, (data.pages.len() + data.retired.len()) as u64)?;
             self.uid.store(uid, Ordering::Relaxed);
             self.gid.store(gid, Ordering::Relaxed);
             drop(data);
@@ -2451,8 +2559,10 @@ impl FileOps for MemFile {
                     return Err(error);
                 }
                 let mut data = self.data.lock();
-                let first_removed = len.div_ceil(PAGE_SIZE);
-                let released = data.remove_pages_from(first_removed);
+                // Out of the file in one go, so that a write which grows the
+                // file again keeps what it writes, and let go one by one
+                // after the lock.
+                let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
                 if len % PAGE_SIZE != 0 {
                     if let Some(page) = data.pages.get(&(len / PAGE_SIZE)) {
                         let from = (len % PAGE_SIZE) as usize;
@@ -2460,11 +2570,13 @@ impl FileOps for MemFile {
                     }
                 }
                 drop(data);
-                self._inode_lease.superblock.release_blocks(
-                    self.uid.load(Ordering::Relaxed),
-                    self.gid.load(Ordering::Relaxed),
-                    released,
-                );
+                let mut released = 0;
+                for (index, page) in removed {
+                    if !page.mapped || self.data.lock().release_page(index, page) {
+                        released += 1;
+                    }
+                }
+                self.release_blocks(released);
             } else {
                 // Extending a tmpfs file creates a hole. No page/block is
                 // charged until a write or fallocate materialises it.
@@ -2569,50 +2681,59 @@ impl FileOps for MemFile {
                 return self.punch_hole(offset, len);
             }
             let end = offset.checked_add(len).ok_or(FsError::NoSpace)?;
-            // Materialise every hole in [offset, end) as ONE data-lock
-            // transaction: bulk block reservation, batch page allocation,
-            // single insert pass. The previous shape called write_inner per
-            // 4 KiB page (two lock acquisitions, a per-page block charge, an
-            // mtime touch, and a redundant zero memcpy into a fresh zeroed
-            // page each time) — ~1 ms per 8 MiB call, and the per-page
-            // superblock charge convoyed concurrent workers.
-            let uid = self.uid.load(Ordering::Relaxed);
-            let gid = self.gid.load(Ordering::Relaxed);
-            let mut data = self.data.lock();
-            let missing = data.missing_pages(offset, len as usize)?;
-            if !missing.is_empty() {
-                let count = missing.len() as u64;
-                let superblock = &self._inode_lease.superblock;
-                superblock.reserve_blocks(uid, gid, count)?;
-                let mut allocated = Vec::new();
-                if allocated.try_reserve_exact(missing.len()).is_err() {
-                    superblock.release_blocks(uid, gid, count);
-                    return Err(FsError::NoSpace);
-                }
-                for index in &missing {
-                    match Self::alloc_zero_page() {
-                        Ok(page) => allocated.push((*index, page)),
-                        Err(error) => {
-                            // Preallocation is all-or-nothing (Linux undoes
-                            // the partial folio allocation on failure too).
-                            drop(allocated);
-                            superblock.release_blocks(uid, gid, count);
-                            return Err(error);
-                        }
+            let first = offset / PAGE_SIZE;
+            let stop = end.div_ceil(PAGE_SIZE);
+            // "Try to avoid a swapstorm if len is impossible to satisfy".
+            let max_blocks = self
+                ._inode_lease
+                .superblock
+                .max_blocks
+                .load(Ordering::Relaxed);
+            if max_blocks != 0 && stop - first > max_blocks {
+                return Err(FsError::NoSpace);
+            }
+            // Give every hole in [offset, end) a page, a step at a time, each
+            // one data-lock transaction with one block reservation. Between
+            // two steps the call waits for memory that reclaim can still
+            // find, lets other tasks run, and ends if its task is killed.
+            // Preallocation is all-or-nothing (Linux undoes the folios it
+            // added on failure too).
+            static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
+            let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed).max(1);
+            let mut next = first;
+            let mut waits = 0;
+            let mut steps = 0usize;
+            while next < stop {
+                let step = stop.min(next + STEP_PAGES as u64);
+                let done = if crate::killable::current_killed() {
+                    Err(FsError::Interrupted)
+                } else {
+                    self.preallocate(next, step, call)
+                };
+                match done {
+                    Ok(()) => {
+                        next = step;
+                        waits = 0;
+                    }
+                    Err(FsError::OutOfMemory) if wait_for_page(&mut waits) => {}
+                    Err(error) => {
+                        self.remove_pages(first, step, |page| page.fallocated == call);
+                        return Err(error);
                     }
                 }
-                for (index, page) in allocated {
-                    data.pages.insert(index, page);
+                steps += 1;
+                if steps % STEPS_PER_YIELD == 0 {
+                    narf_scheduler::yield_now().await;
                 }
             }
             // Plain fallocate over already-backed bytes is a semantic no-op:
             // fresh pages read as zeros exactly like the holes they replace,
             // so no mmap-cache generation change is needed. Only the EOF
             // extension below is observable.
-            if mode & KEEP_SIZE == 0 && end > data.len {
-                data.len = end;
+            if mode & KEEP_SIZE == 0 {
+                let mut data = self.data.lock();
+                data.len = data.len.max(end);
             }
-            drop(data);
             Ok(())
         })
     }
@@ -2688,8 +2809,10 @@ impl FileOps for MemFile {
         if offset >= data.len {
             return Err(FsError::BadAddress);
         }
+        data.revive(index, index + 1);
         if let Some(page) = data.pages.get_mut(&index) {
             page.mapped = true;
+            page.fallocated = 0;
             return Ok(page.phys());
         }
         let superblock = &self._inode_lease.superblock;

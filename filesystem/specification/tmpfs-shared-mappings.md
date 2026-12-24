@@ -27,13 +27,10 @@ That is not what `mmap(MAP_SHARED)` means. It affects every `MAP_SHARED`
 mapping of a tmpfs FILE: `shm_open` + `mmap` (POSIX shared memory lives on
 `/dev/shm`), and anything that maps a file on `/tmp` or `/run`.
 
-It does NOT affect `memfd_create`, which has its own backing type
-(`MemfdStore` in `userspace/src/linux_compat.rs`) that already stores page
-frames and already answers `mmap_frames`, so two mappings of one memfd
-already aliased the same memory — that is what makes `wl_shm` work.
-`memfs::new_anon_file` exists but only two unit tests call it. An earlier
-draft of this document claimed memfd went through `MemFile`; it does not,
-and the corrected scope is narrower.
+It did not affect `memfd_create`, which at the time had a backing type of its
+own that allocated every page up front. Since then a memfd is a `MemFile` too
+(`memfs::new_shmem_file`), so everything below holds for it, sparseness
+included.
 
 ## What already exists
 
@@ -96,7 +93,9 @@ shootdown that implies.
 `mmap_fault` is not returned to the buddy while the file lives. `truncate`
 and hole-punch remove it from the file's logical contents — reads see a
 hole, `stat` reports the smaller size — and move the frame to a retired
-list freed when the inode is.
+list freed when the inode is. When the file gets a page at that offset again,
+it is the retired one, zeroed, so a file never has more pages than offsets
+that were in use. Only a page that a pipe or a device still holds stays out.
 
 Two properties make this the right trade:
 

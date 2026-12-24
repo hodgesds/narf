@@ -2198,7 +2198,7 @@ pub enum AllocContext {
     UserReserve,
     /// Like `User`, for a page whose memory-cgroup charge the caller makes
     /// itself: one read back from swap belongs to the cgroup it was swapped out
-    /// of, not to the current task's.
+    /// of, not to the current task's, and a tmpfs page is charged as shmem.
     UserUncharged,
 }
 
@@ -2484,6 +2484,26 @@ pub fn charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameA
 /// `memory.stat` counts under both `file` and `shmem` (Linux `NR_SHMEM`).
 pub fn charge_shmem_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameAllocError> {
     charge_frame_to_current_as(frame, order, true)
+}
+
+/// Allocate the page of a tmpfs file or a memfd. It is user memory: it leaves
+/// the kernel the `min` reserve, and the current task's memory cgroup is charged
+/// for it, as shmem. The caller zeroes it. A refusal has asked for reclaim, which
+/// [`crate::reclaim::wait_to_retry`] waits for.
+pub fn alloc_shmem_frame() -> Result<PhysFrame, FrameAllocError> {
+    let frame = alloc_frame_on_inner_ctx(current_cpu_node(), AllocContext::UserUncharged)?;
+    if let Err(error) = charge_shmem_frame_to_current(frame, 0) {
+        free_frame(frame);
+        return Err(error);
+    }
+    Ok(frame)
+}
+
+/// Whether a device or a pipe holds `frame` beside the mappings of it, with a
+/// [`crate::address_space::UserPagePin`]. What the holder sees must not change
+/// under it when the page leaves its file.
+pub fn frame_is_held(frame: PhysFrame) -> bool {
+    cow::is_pinned(frame.start_address())
 }
 
 fn charge_frame_to_current_as(
