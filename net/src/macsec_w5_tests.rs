@@ -739,3 +739,44 @@ fn smoke_macsec_netns() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_netns);
+
+/// A receive mode set while somebody else holds rtnl does not wait for it, as
+/// it may come from a poll pass that the holder waits for: the lower device
+/// gets it once rtnl is free.
+fn smoke_macsec_rx_mode_does_not_wait_for_rtnl() -> TestResult {
+    const GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x79];
+    let lower = Lower::new(0x5E5F, [2, 0x5e, 5, 0, 0, 0x5f], 0, 0);
+    let has_group = |ifindex: u32| {
+        let addrs = crate::iface::dev_hw_addrs(0, ifindex);
+        addrs.iter().any(|a| a.addr == GROUP)
+    };
+    let r = (|| {
+        crate::iface::set_link_state(&lower.name, true);
+        let d = newlink(&lower, LinkData::default()).map_err(|_| "newlink")?;
+        let r = (|| {
+            dev::dev_change_up(&d, true).map_err(|_| "macsec up")?;
+            let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
+            let set = crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false);
+            let early = has_group(lower.ifindex());
+            drop(other);
+            if set.is_err() || !has_group(d.ifindex) {
+                return Err("the group address was refused while rtnl was taken");
+            }
+            if early {
+                return Err("the lower device was changed without rtnl");
+            }
+            if !crate::rx_mode::__run_for_test() || !has_group(lower.ifindex()) {
+                return Err("the lower device did not get the group address");
+            }
+            Ok(())
+        })();
+        dev::macsec_dellink(&d);
+        if r.is_ok() && has_group(lower.ifindex()) {
+            return Err("the lower device kept the group address");
+        }
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_rx_mode_does_not_wait_for_rtnl);

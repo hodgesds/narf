@@ -19,7 +19,10 @@
 //! * `rtnl_lock` is [`crate::rtnl::rtnl_lock`]: every configuration path
 //!   holds it while it changes a SecY and calls the offload. The SecY tree itself sits under
 //!   its device's leaf lock (`MacsecDev::secy`), which the datapath and
-//!   offloads take only briefly and never across a call out.
+//!   offloads take only briefly and never across a call out. A receive mode
+//!   may come from the receive path and does not wait for rtnl: it goes to
+//!   the lower device at once or, while somebody else has it, from a work
+//!   ([`crate::rx_mode`]).
 //! * GCM runs synchronously (`crypto_aead_encrypt` never returns
 //!   -EINPROGRESS), so `macsec_encrypt_done` / `macsec_decrypt_done` are
 //!   the inline continuations.
