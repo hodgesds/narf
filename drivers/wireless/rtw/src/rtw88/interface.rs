@@ -16,7 +16,9 @@ use crate::rtw88::platform::{
     narf_console, narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler, narf_time, narf_wireless,
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -84,6 +86,8 @@ pub(super) struct Device<I: Io> {
     activating: AtomicBool,
     admitted: AtomicBool,
     up: AtomicBool,
+    /// Reason code of the next loss of the link that the station reports.
+    loss_reason: AtomicU16,
     port: AtomicBool,
     rts_capable: AtomicBool,
     rts: AtomicU32,
@@ -204,6 +208,7 @@ impl<I: Io + 'static> Device<I> {
             activating: AtomicBool::new(false),
             admitted: AtomicBool::new(false),
             up: AtomicBool::new(false),
+            loss_reason: AtomicU16::new(1),
             port: AtomicBool::new(false),
             rts_capable: AtomicBool::new(false),
             rts: AtomicU32::new(u32::MAX),
@@ -605,7 +610,8 @@ impl<I: Io + 'static> Device<I> {
         // particular, do not invoke ndo_open/ndo_stop under retained locks.
         narf_net::iface::set_link_metadata(&self.name, up, None, None);
         if was && !up {
-            narf_wireless::nl80211::notify_disconnect(&self.name, 1, false);
+            let reason = self.loss_reason.swap(1, Ordering::AcqRel);
+            narf_wireless::nl80211::notify_disconnect(&self.name, reason, false);
         }
     }
     fn publish_link(
@@ -761,6 +767,9 @@ impl<I: Io + 'static> Device<I> {
         }
         let result: Result<Vec<(Vec<u8>, super::publication::Publication)>, Error> = async {
             let frames = settle::<I, _>(owner.station_poll()).await?;
+            if owner.station_take_beacon_loss() {
+                narf_wireless::nl80211::notify_cqm_beacon_loss(&self.name);
+            }
             self.publish_link(owner)?;
             if self.closed() {
                 rings.clear();
@@ -865,7 +874,13 @@ impl<I: Io + 'static> Device<I> {
                     frames
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                if error == Error::ConnectionLost {
+                    self.loss_reason.store(
+                        narf_wireless::conn_monitor::REASON_INACTIVITY,
+                        Ordering::Release,
+                    );
+                }
                 rings.clear();
                 self.close();
                 if !self.admission.teardown_pending() {
@@ -1136,7 +1151,7 @@ fn error(error: Error) -> WirelessError {
     match error {
         Error::Busy | Error::State => WirelessError::Busy,
         Error::Profile | Error::Management(_) => WirelessError::InvalidArgs,
-        Error::Timeout => WirelessError::Timeout,
+        Error::Timeout | Error::ConnectionLost => WirelessError::Timeout,
         Error::Entropy => WirelessError::NotSupported,
         _ => WirelessError::HardwareError,
     }

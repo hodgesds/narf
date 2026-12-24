@@ -125,6 +125,8 @@ pub(in crate::rtw88) struct Peer {
     pub(in crate::rtw88) hold_data: bool,
     /// Actual software-scan Probe Request DMA bytes, in publication order.
     pub(in crate::rtw88) probes: Vec<Vec<u8>>,
+    /// Null frames of connection polls.
+    pub(in crate::rtw88) nulls: Vec<Vec<u8>>,
 }
 impl Peer {
     pub(in crate::rtw88) fn new(protected: bool) -> Self {
@@ -181,6 +183,7 @@ impl Peer {
             m2_original: None,
             hold_data: false,
             probes: Vec::new(),
+            nulls: Vec::new(),
         }
     }
     pub(in crate::rtw88) fn downlink(&mut self, ethernet: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -263,6 +266,16 @@ impl Peer {
         }
         if frame.len() < 24 || frame[4..10] != AP || frame[10..16] != self.plan.station {
             return Err("native AP peer identity");
+        }
+        if matches!(frame[0], 0x48 | 0xc8) {
+            if narf_wireless::conn_monitor::null_frame_qos(frame) != Some(self.qos)
+                || self.ap.phase() != ApPhase::Authorized
+                || self.qos && frame[22..24] != [0, 0]
+            {
+                return Err("native connection poll form/phase");
+            }
+            self.nulls.push(frame.to_vec());
+            return Ok((Vec::new(), false));
         }
         if frame[0] == 0xd0 {
             if frame.len() == 33 && frame[24..26] == [3, 0] {
@@ -988,7 +1001,26 @@ fn smoke_rtw8822ce_native_entropy_peer_deadline_and_current_power_close() -> Tes
         h.join();
         match case {
             0 => {
+                // This used to end the link after 5 s without a beacon. Linux
+                // asks the access point first (`ieee80211_mgd_probe_ap`): an
+                // ACK for the Null frame keeps the link, and it ends after two
+                // Null frames without an ACK.
                 h.env.clock.fetch_add(6000, Ordering::AcqRel);
+                h.pump();
+                if h.closed() || !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+                    return TestResult::Fail(
+                        "RTL8822CE missed beacons ended a link whose AP still answers",
+                    );
+                }
+                let before = h.model(|io| {
+                    io.packets.controls.silent.store(true, Ordering::Release);
+                    io.packets.tx_publications
+                });
+                h.env.clock.fetch_add(6000, Ordering::AcqRel);
+                h.pump();
+                if h.model(|io| io.packets.tx_publications) != before + 2 {
+                    return TestResult::Fail("RTL8822CE did not ask the silent AP exactly twice");
+                }
             }
             1 => h.calibration.revoke(),
             _ => h.model(|io| io.policy.lock().rules.clear()),

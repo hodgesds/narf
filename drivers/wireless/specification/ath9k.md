@@ -3132,8 +3132,8 @@ restarted by the in-place reset with the association kept: Linux reaches
 it through `ath_restart_work` -> `ath_hw_rx_inactive_check` about 5 s
 later; here `wow_resume` queues `ResetType::RxInactive` directly (RX is
 known stopped) and restarts the connection monitor, so the access-proved
-packet path never runs against the WoW-sleeping chip and the 5 s
-link-loss window cannot expire first. Not done: PCI PME_En / D-state
+packet path never runs against the WoW-sleeping chip and no beacon loss
+is found first. Not done: PCI PME_En / D-state
 (platform-owned; `narf_bus::pci_pme::arm` has no driver caller) and the
 MCI engine work in suspend (setup, GPM handling, profile flush); the
 WoW `mci_enabled` flag itself is wired at probe (§3.12). Smoke (written, not executed):
