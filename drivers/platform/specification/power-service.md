@@ -39,6 +39,9 @@ entering a parked CPU does not depend on that task being scheduled.
 
 Platform suspend/freeze service actions schedule the corresponding async
 power coordinator with the composition root's existing Invoke authority.
+The coordinator runs on the boot CPU, because suspend and freeze take every
+other CPU down (`freeze_secondary_cpus`) and S3 resume and the restore of a
+hibernation image come back on it.
 The coordinator passes S3 or S0Idle to target-aware driver preparation.
 Callbacks never call `block_on` recursively from an executor poll.
 
