@@ -979,13 +979,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
-        for _ in 0..count {
-            if matches!(
-                policy.mode,
-                narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
-            ) {
-                policy.interleave_index = task_interleave_index(task, true);
-            }
+        // `huge_node` → `get_vma_policy`: an interleaved page's node goes by
+        // its index in the mapping (`vm_pgoff` and the offset, in huge
+        // pages), not by what the task mapped before.
+        for index in 0..count as u64 {
+            policy.interleave_index = (offset / page_size).wrapping_add(index);
             policies.push(policy);
         }
         let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(

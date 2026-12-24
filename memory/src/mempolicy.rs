@@ -139,8 +139,8 @@ pub struct Mempolicy {
     pub allowed: u64,
     /// Distance anchor for MPOL_BIND (`u32::MAX` = lowest masked node).
     pub home_node: u32,
-    /// Position in the cycle of ordinary and weighted interleave: the page
-    /// number for a page fault, the task's sequence for hugetlb mappings.
+    /// Position in the cycle of ordinary and weighted interleave: the page's
+    /// place in its mapping, or the task's sequence for a page without one.
     pub interleave_index: u64,
 }
 

@@ -900,6 +900,23 @@ pub(crate) fn shared_futex_key_at(address_space_id: u64, va: u64) -> Option<Shar
     result
 }
 
+/// The interleave position of the page at `va` in a mapping of a file
+/// (`get_vma_policy`): its page offset in the file, which is the same in every
+/// mapping of it, moved on by the inode number for tmpfs (`shmem_get_policy`).
+/// `None` for private anonymous memory. Shared anonymous memory has no inode
+/// number here, so it starts at 0.
+pub(crate) fn interleave_position(address_space_id: u64, va: u64) -> Option<u64> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let mapping = find_owner(&owners, va)?;
+    let page = mapping.file_offset.wrapping_add(va - mapping.base) >> 12;
+    let inode = match &mapping.provenance {
+        Some(file) if mapping.ops.is_shmem() => file.inode,
+        _ => 0,
+    };
+    Some(inode.wrapping_add(page))
+}
+
 /// Retain the actual owner for mmap identity tests, outside the futex hot path.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {

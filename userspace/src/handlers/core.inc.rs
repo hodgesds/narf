@@ -13100,11 +13100,9 @@ pub fn publish_mempolicy_for_fault(va: u64) {
         narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
     ) {
         // `get_vma_policy`: a fault picks its node by the page's place in the
-        // mapping (for anonymous memory, its page number), so the pattern
-        // does not depend on which page is touched first or how often. The
-        // task's own position is for hugetlb mappings, which are filled at
-        // mmap time in one go.
-        va >> 12
+        // mapping, so the pattern does not depend on which page is touched
+        // first or how often.
+        mapping_page_index(va)
     } else {
         0
     };
@@ -13115,6 +13113,12 @@ pub fn publish_mempolicy_for_fault(va: u64) {
         home_node: policy.home_node,
         interleave_index,
     });
+}
+
+/// The place of the page at `va` in its mapping: `vm_pgoff` counts from the
+/// file's start for a file, and is the page number for anonymous memory.
+fn mapping_page_index(va: u64) -> u64 {
+    crate::mapped_file::interleave_position(mbind_scope(), va).unwrap_or(va >> 12)
 }
 
 /// Clear the per-CPU active mempolicy after a fault is serviced.

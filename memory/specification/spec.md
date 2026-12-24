@@ -308,8 +308,8 @@ pub struct Mempolicy {
     /// MPOL_BIND/MPOL_PREFERRED_MANY distance anchor; u32::MAX selects
     /// the policy's default anchor.
     pub home_node: u32,
-    /// Position in an interleave cycle: a fault's page number, or the
-    /// task's sequence position for hugetlb mappings.
+    /// Position in an interleave cycle: the page's place in its mapping, or
+    /// the task's sequence position for a page without one.
     pub interleave_index: u64,
 }
 pub fn mempolicy_set(policy: Mempolicy);

@@ -386,3 +386,48 @@ fn smoke_abi_get_mempolicy_addr_and_mask() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_get_mempolicy_addr_and_mask);
+
+/// An interleaved page of a file goes by its offset in the file, wherever and
+/// however often the file is mapped (`get_vma_policy`); private anonymous
+/// memory goes by its page number.
+fn smoke_abi_mempolicy_interleaves_files_by_offset() -> TestResult {
+    const MPOL_INTERLEAVE: u64 = 3;
+    let position = |va: u64| {
+        crate::handlers::publish_mempolicy_for_fault(va);
+        let position = narf_memory::mempolicy_active().interleave_index;
+        crate::handlers::clear_mempolicy_for_fault();
+        position
+    };
+    with_space(|| {
+        let shared = mmap(0, 4, MAP_SHARED | MAP_ANONYMOUS, u64::MAX)?;
+        let private = anon(0, 4, false)?;
+        let nodes = [NODE0];
+        if call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_INTERLEAVE, nodes.as_ptr() as u64, 64),
+        ) != Some(0)
+        {
+            return Err("set_mempolicy failed");
+        }
+        let seen = [
+            position(shared),
+            position(shared + 3 * PAGE),
+            position(private + PAGE),
+        ];
+        // Cut off the first page: the rest keeps its places in the file.
+        let cut = call(Syscall::Munmap.raw(), a1(shared, PAGE));
+        let after = position(shared + 3 * PAGE);
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        if seen != [0, 3, private / PAGE + 1] {
+            return Err("an interleaved page did not go by its place in the mapping");
+        }
+        if cut != Some(0) || after != 3 {
+            return Err("cutting the mapping moved the pages' places in the file");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mempolicy_interleaves_files_by_offset
+);

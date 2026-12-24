@@ -201,8 +201,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
 
 /// Where a page moved to `policy` goes (`alloc_migration_target_by_mpol`):
 /// the node to try first, and the nodes to fall back on. An interleaved page
-/// goes by its place in its mapping: `index` for a hugetlb page, else the
-/// page `va` is.
+/// goes by its place in its mapping: `index` for a hugetlb page, else what
+/// [`mapping_page_index`] makes of `va`.
 fn mpol_target_nodes(
     policy: StoredPolicy,
     allowed: u64,
@@ -219,7 +219,7 @@ fn mpol_target_nodes(
     let nearest = |mask: u64| narf_memory::nearest_node(mask, anchor).unwrap_or(local);
     match mpol_mode(policy) {
         mode @ (narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE) => {
-            let index = index.unwrap_or(va.as_u64() >> 12);
+            let index = index.unwrap_or_else(|| mapping_page_index(va.as_u64()));
             let weighted = mode == narf_memory::MPOL_WEIGHTED_INTERLEAVE;
             (
                 narf_memory::interleave_node_at(nodes, weighted, index),

@@ -2774,14 +2774,16 @@ Automatic mode consumes real local-node HMAT access-bandwidth coordinates,
 reduces them to bounded integer ratios, and is controlled by the sibling
 `auto` attribute. A manual node-weight write disables automatic mode.
 A page fault under ordinary or weighted interleave takes its position in the
-placement cycle from the faulting address (its page number), as Linux does
-for a mapping: neither the order of the faults nor a fault that finds its
-page already there changes the pattern, and a page read ahead from swap
-takes the position of its own address. Hugetlb mappings, which are filled at
-`mmap` time, use a task-owned sequence position instead (Linux takes the
-address there too); it survives CPU migration and is reclaimed with the
-task. CPU-local allocator state does not determine a process's placement
-cycle.
+placement cycle from the page's place in its mapping, as Linux
+`get_vma_policy` does: the page number for private anonymous memory, the page
+offset in the file for a file mapping (moved on by the inode number for
+tmpfs), so every mapping of a file agrees. Neither the order of the faults
+nor a fault that finds its page already there changes the pattern, and a page
+read ahead from swap takes the position of its own address. A hugetlb mapping
+takes each huge page's index in the mapping (`huge_node`). The task-owned
+sequence position (`il_prev`), which survives CPU migration and is reclaimed
+with the task, is for pages without a mapping. CPU-local allocator state does
+not determine a process's placement cycle.
 `MPOL_F_NUMA_BALANCING` is accepted only with `MPOL_BIND` or
 `MPOL_PREFERRED_MANY`. A bounded periodic scan protects one eligible base page
 per task every 256 running timer ticks. Its next access restores the mapping
