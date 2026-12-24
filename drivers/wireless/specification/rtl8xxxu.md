@@ -236,7 +236,9 @@ receive-only; all key/TID counters use the strict CCMP owner described below.
 under a regular async mutex. Both its worker and synchronous network drains
 poll the same USB receipts/RSNA/crypto path; the latter uses `try_lock`, never
 `block_on` or another task's progress. Stack receive callbacks run after all
-driver/ring guards are released, so ARP/ND may reenter transmit safely. Native
+driver/ring guards are released, so ARP/ND may reenter transmit safely. An owner
+that another CPU holds during the delivery (watchdog, sender) costs no received
+frame: the receive epoch decides whether the rest of the batch is current. Native
 plaintext crosses to Ethernet only through checked RFC1042/address/profile
 admission. Packet queues and per-step RX processing are bounded.
 
@@ -1870,7 +1872,11 @@ whose resume is the fresh-init wake restoring the pre-sleep IFF_UP
 state, while a USB disconnect (replug or sleep re-enumeration) removes
 the DEVICES entry, withdraws the station and netdev and releases the
 attach singleton so the fresh probe attaches a new DOWN netdev. No
-association or key survives either path.
+association or key survives either path. The attach task runs on any CPU, next
+to a disconnect: it takes and names the claim under one lock, together with the
+look at the DEVICES entry, so the claim of a lost function is never left
+behind; and it looks at the entry once more after the last registration and
+withdraws the station itself if the disconnect came too early to find it.
 The repository's matched8821CU/8822BU profiles need the actual upstream
 `rtw88/rtw8821cu.c`/`rtw8822bu.c` USB transport and C21/C22B radio semantics;
 EU descriptor/register helpers cannot establish those VHT runtimes. The
