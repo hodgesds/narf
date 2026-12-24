@@ -9,7 +9,7 @@ use crate::rtw89::{
     fragment_wire, packet_core as packet, radio_policy, rx_packet, station_control,
 };
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 const OWN: [u8; 6] = [2, 4, 6, 8, 10, 12];
 const AP: [u8; 6] = [2, 3, 5, 7, 11, 13];
 struct FragmentFixture(Fixture);
@@ -340,147 +340,99 @@ fn fences() -> Result<(), &'static str> {
             return Err("lost original source/program/peer/awake grant published fragment");
         }
     }
-    let (mut f, admission, _, _) = setup();
-    let mut original_rx = vec![8, 2, 0, 0];
-    original_rx.extend_from_slice(&OWN);
-    original_rx.extend_from_slice(&AP);
-    original_rx.extend_from_slice(&AP);
-    original_rx.extend_from_slice(&[0, 0]);
-    original_rx.extend_from_slice(&[0x61; 40]);
-    crate::rtw89::rx_dma::tests::native_publish_one(&mut f.0.native.receive, &original_rx);
-    let armed = Arc::new(AtomicBool::new(false));
-    let observed = armed.clone();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let record_attempts = attempts.clone();
-    let rx = addr_set_for_chip(ChipId::Rtl8852B).rx[0].idx as usize;
-    let ptr = f.0.words.as_mut_ptr() as usize + rx;
-    let effect = Arc::new(move || {
-        if observed.load(Ordering::Acquire) && record_attempts.fetch_add(1, Ordering::AcqRel) >= 1 {
-            // SAFETY: exclusively retained inert MMIO RAM, original HCI RX producer,
-            // no Rust alias/concurrent producer. Runs at actual final cap boundary.
-            unsafe {
-                (ptr as *mut u32).write_volatile(1 << 16);
-            }
-        }
-    });
-    let (qualification, _, _) = radio_policy::tests::fragment_model(Some(effect));
-    f.0.native.ordinary = Some(OrdinaryGrant::B(Arc::new(qualification)));
-    let train =
-        f.0.native
-            .fragment_binding(&admission)
-            .map_err(|_| "prefix original binding")?
-            .plain(frames())
-            .map_err(|_| "prefix train")?;
-    let part = train.next().ok_or("prefix part")?;
-    armed.store(true, Ordering::Release);
-    let idx = crate::rtw89::packet_format::Queue::Data.regs().idx as usize / 4;
-    let before = f.0.words[idx];
-    if f.0.native.submit_fragment(&part, false) != Err(packet::Error::Busy)
-        || f.0.native.state != State::Active
-        || part.current().is_err()
-        || train.next().is_none()
-        || f.0.words[idx] != before
-        || f.0
-            .native
-            .station_runtime
-            .core
-            .as_ref()
-            .unwrap()
-            .model_fragment()
-            .unwrap()
-            .is_some()
-    {
-        return Err("final actual RX producer refusal consumed part or issued DMA instead of unpublished Busy");
-    }
-    // The SAME retained part may publish once the original prefix is actually
-    // serviced; no new peer/key/program or ciphertext is captured.
-    armed.store(false, Ordering::Release);
-    let step =
-        f.0.native
-            .poll_packets()
-            .map_err(|_| "actual deferred original RX prefix consumption")?;
-    if !step.consumed_rx
-        || step
-            .frame
-            .as_ref()
-            .map(narf_wireless::station_security::RawFrame::bytes)
-            != Some(original_rx.as_slice())
-        || f.0.words[rx / 4] != 0x00010001
-    {
-        return Err("actual native RX prefix/consumer rearm was not observed");
-    }
-    if f.0.native.submit_fragment(&part, false).is_err() || train.next().is_some() {
-        return Err("strictly unpublished Busy could not retry same original part");
-    }
-    // A SECOND producer arrives specifically after issue/BD publication but
-    // before the actual native doorbell, independently of callback counts.
-    let (mut late, admission, _, _) = setup();
-    let rx = addr_set_for_chip(ChipId::Rtl8852B).rx[0].idx as usize;
-    let ptr = late.0.words.as_mut_ptr() as usize + rx;
-    let slot = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
-        None::<alloc::sync::Weak<crate::rtw89::command_native::FragmentTrain>>,
-    ));
-    let observed = slot.clone();
-    let effect = Arc::new(move || {
-        let issued = observed
-            .lock()
-            .as_ref()
-            .and_then(alloc::sync::Weak::upgrade)
-            .is_some_and(|train| train.model_issued());
-        if issued {
-            // SAFETY: original exclusively retained private MMIO RAM; actual
-            // source HCI producer changes only after the original issued flag.
-            unsafe {
-                (ptr as *mut u32).write_volatile(1 << 16);
-            }
-        }
-    });
-    let (qualification, _, _) = radio_policy::tests::fragment_model(Some(effect));
-    late.0.native.ordinary = Some(OrdinaryGrant::B(Arc::new(qualification)));
-    let train = late
-        .0
-        .native
-        .fragment_binding(&admission)
-        .map_err(|_| "late original binding")?
-        .plain(frames())
-        .map_err(|_| "late immutable train")?;
-    *slot.lock() = Some(Arc::downgrade(&train));
-    let part = train.next().ok_or("late original part")?;
-    let idx = crate::rtw89::packet_format::Queue::Data.regs().idx as usize / 4;
-    let before = late.0.words[idx];
-    let result = late.0.native.submit_fragment(&part, false);
-    let core = late
-        .0
-        .native
-        .station_runtime
-        .core
-        .as_ref()
-        .ok_or("late retained actual Core")?;
-    let retained = core
-        .model_fragment()
-        .map_err(|_| "late retained issued DMA")?
-        .ok_or("late refusal released uncertain DMA")?;
-    if result != Err(packet::Error::Access)
-        || late.0.native.state != State::Terminal
-        || late.0.words[idx] != before
-        || late.0.words[rx / 4] != 1 << 16
-        || !train.model_issued()
-        || train.next().is_some()
-        || part.current().is_ok()
-        || core.reclaimed()
-        || retained.body != part.bytes()
-        || retained.descriptors[..8] == [0; 8]
-    {
-        return Err("post-issue actual producer was ignored at final doorbell, downgraded to Busy, or released uncertain DMA");
-    }
     Ok(())
 }
-fn smoke_rtw8852b_fragment_native_final_producer_loss_and_original_current_fences() -> TestResult {
+fn smoke_rtw8852b_fragment_native_loss_and_original_current_fences() -> TestResult {
     fences().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!(
     "drivers/wireless/rtw89/fragmentation",
-    smoke_rtw8852b_fragment_native_final_producer_loss_and_original_current_fences
+    smoke_rtw8852b_fragment_native_loss_and_original_current_fences
+);
+/// Input that nobody has read yet holds no fragment back and does not end the
+/// owner, whether it is there before the frame is split or comes in between the
+/// issue of a part and its doorbell. mac80211 sends regardless of what waits to
+/// be received.
+fn unread_input() -> Result<(), &'static str> {
+    for late in [false, true] {
+        let (mut f, admission, _, _) = setup();
+        let mut received = vec![8, 2, 0, 0];
+        received.extend_from_slice(&OWN);
+        received.extend_from_slice(&AP);
+        received.extend_from_slice(&AP);
+        received.extend_from_slice(&[0, 0]);
+        received.extend_from_slice(&[0x61; 40]);
+        crate::rtw89::rx_dma::tests::native_publish_one(&mut f.0.native.receive, &received);
+        let rx = addr_set_for_chip(ChipId::Rtl8852B).rx[0].idx as usize;
+        let issued = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+            None::<alloc::sync::Weak<crate::rtw89::command_native::FragmentTrain>>,
+        ));
+        if late {
+            let ptr = f.0.words.as_mut_ptr() as usize + rx;
+            let observed = issued.clone();
+            let arrived = AtomicBool::new(false);
+            let effect = Arc::new(move || {
+                let issued = observed
+                    .lock()
+                    .as_ref()
+                    .and_then(alloc::sync::Weak::upgrade)
+                    .is_some_and(|train| train.model_issued());
+                if issued && !arrived.swap(true, Ordering::AcqRel) {
+                    // SAFETY: exclusively retained inert MMIO RAM, no Rust alias
+                    // or concurrent producer. Runs inside the capability checks
+                    // of the publication.
+                    unsafe {
+                        (ptr as *mut u32).write_volatile(1 << 16);
+                    }
+                }
+            });
+            let (qualification, _, _) = radio_policy::tests::fragment_model(Some(effect));
+            f.0.native.ordinary = Some(OrdinaryGrant::B(Arc::new(qualification)));
+        } else {
+            f.0.words[rx / 4] = 1 << 16;
+        }
+        let train =
+            f.0.native
+                .fragment_binding(&admission)
+                .map_err(|_| "unread input refused the split")?
+                .plain(frames())
+                .map_err(|_| "train beside unread input")?;
+        *issued.lock() = Some(Arc::downgrade(&train));
+        let part = train.next().ok_or("part beside unread input")?;
+        let idx = crate::rtw89::packet_format::Queue::Data.regs().idx as usize / 4;
+        let before = f.0.words[idx];
+        if f.0.native.submit_fragment(&part, false).is_err()
+            || f.0.native.state != State::Active
+            || !train.model_issued()
+            || f.0.words[idx] == before
+        {
+            return Err("unread input held a fragment back or ended the owner");
+        }
+        if f.0.words[rx / 4] != 1 << 16 {
+            return Err("the input did not come in before the doorbell");
+        }
+        let step =
+            f.0.native
+                .poll_packets()
+                .map_err(|_| "receive beside a fragment in flight")?;
+        if step
+            .frame
+            .as_ref()
+            .map(narf_wireless::station_security::RawFrame::bytes)
+            != Some(received.as_slice())
+            || f.0.words[rx / 4] != 0x0001_0001
+        {
+            return Err("the input beside a fragment was lost");
+        }
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_fragment_native_goes_out_beside_unread_input() -> TestResult {
+    unread_input().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/fragmentation",
+    smoke_rtw8852b_fragment_native_goes_out_beside_unread_input
 );
 fn ppdu_step() -> Result<(), &'static str> {
     let (mut f, _, _, _) = setup();

@@ -329,8 +329,11 @@ fn composition(protected: bool, narrowed: bool) -> Result<(), &'static str> {
         b"C22 native QoS downlink",
     );
     let wire = e.h.peer.lock().downlink(&downlink)?;
-    // Unsupported QoS control and invalid CCMP never consume the valid
-    // packet's replay state. The following exact native frame must survive.
+    // An A-MSDU without HT, a +HTC header without its field and invalid CCMP
+    // never consume the valid packet's replay state. mac80211 looks at no other
+    // QoS Control bit: another TID, No Ack and the second octet go up on an open
+    // link. On a protected one the TID is part of the MIC, and the packet number
+    // passes once.
     for fault in 0..5 {
         let mut bad = wire.clone();
         match fault {
@@ -351,7 +354,8 @@ fn composition(protected: bool, narrowed: bool) -> Result<(), &'static str> {
     }
     e.h.model(|io| io.packets.receive(&wire, false, false));
     e.h.pump();
-    if e.h.received().iter().filter(|p| *p == &downlink).count() != 1 {
+    let passed = if protected { 1 } else { 4 };
+    if e.h.received().iter().filter(|p| *p == &downlink).count() != passed {
         return Err("C22 native raw QoS/CCMP downlink failed");
     }
     if protected {

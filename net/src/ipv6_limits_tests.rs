@@ -27,8 +27,8 @@ use crate::ipv6::slaac::{self, SlaacConfig};
 use crate::ipv6_stack::{self, Fragment6, FRAG_REASSEMBLY_TIMEOUT_NS, IPV6_FRAG_HIGH_THRESH};
 use crate::pkt_ipv6::{
     neighbor_advertisement, packet_too_big, pseudo_checksum, router_advertisement, Ipv6Header,
-    NA_FLAG_OVERRIDE, NA_FLAG_SOLICITED, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH, NEXT_HEADER_ICMPV6,
-    NEXT_HEADER_TCP, NEXT_HEADER_UDP,
+    NA_FLAG_OVERRIDE, NA_FLAG_ROUTER, NA_FLAG_SOLICITED, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH,
+    NEXT_HEADER_ICMPV6, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
 
 type Outcome = Result<(), &'static str>;
@@ -477,9 +477,11 @@ fn redirect(target: [u8; 16], dst: [u8; 16]) -> Vec<u8> {
     body
 }
 
-/// RFC 4861 §8.1: only the first hop of a destination redirects it, to a
-/// router on the link or to the destination itself. The redirect concerns
-/// that destination alone and ends with the route it was given for.
+/// RFC 4861 §8.1: only a first hop of a destination redirects it, to a
+/// router on the link or to the destination itself. That is the gateway of a
+/// route to it, or where that gateway sent its packets
+/// (`__ip6_route_redirect`). The redirect concerns that destination alone and
+/// ends with the route it was given for.
 fn smoke_v6_redirect_only_from_the_first_hop() -> TestResult {
     with_iface("v6lim-rd", |iface| {
         let (router, better, other) = (link_local(1), link_local(2), link_local(3));
@@ -512,9 +514,29 @@ fn smoke_v6_redirect_only_from_the_first_hop() -> TestResult {
         if gateway_for(elsewhere) != Some(router) || routes() != 1 {
             return Err("a redirect changed more than its destination");
         }
-        if ndp::on_redirect(iface, router, &redirect(other, dst)) != NdRxResult::Ignored {
-            return Err("a router that is the first hop no longer redirected");
+        if ndp::on_redirect(iface, other, &redirect(router, dst)) != NdRxResult::Ignored {
+            return Err("a router that packets do not go to redirected them");
         }
+        if ndp::on_redirect(iface, better, &redirect(other, dst)) != NdRxResult::Updated
+            || gateway_for(dst) != Some(other)
+        {
+            return Err("the router they were redirected to could not redirect them");
+        }
+        if ndp::on_redirect(iface, router, &redirect(better, dst)) != NdRxResult::Updated
+            || gateway_for(dst) != Some(better)
+            || route::redirects_held_in(0) != 1
+        {
+            return Err("the gateway of the route could not redirect them again");
+        }
+        // The gateway of a less specific route: that is for when its route is
+        // used.
+        add_route(iface, 0, other);
+        if ndp::on_redirect(iface, other, &redirect(router, dst)) != NdRxResult::Updated
+            || gateway_for(dst) != Some(better)
+        {
+            return Err("a redirect applied to the packets of another route");
+        }
+        route::remove(&[0; 16], 0, iface);
         add_route(iface, 48, other);
         if gateway_for(dst) != Some(other) || route::redirects_held_in(0) != 0 {
             return Err("a redirect outlived the route it was given for");
@@ -581,6 +603,15 @@ fn smoke_v6_ra_routes_are_bounded() -> TestResult {
         }
         if gateways().first() != Some(&configured) {
             return Err("an advertisement replaced a configured default route");
+        }
+        // As many addresses as they please, as many routers.
+        use narf_lib::sysctl::ipv6::{set_device, Key};
+        set_device(iface, Key::MaxAddresses, 0);
+        let _ = advertise(link_local(0x80), 1800);
+        set_device(iface, Key::MaxAddresses, route::MAX_LEARNED as i32);
+        let _ = advertise(link_local(0x81), 1800);
+        if gateways().len() != route::MAX_LEARNED + 2 || gateways().contains(&link_local(0x81)) {
+            return Err("the limit of advertised routers does not follow max_addresses");
         }
         let _ = advertise(link_local(1), 0);
         let _ = advertise(configured, 0);
@@ -655,6 +686,109 @@ fn smoke_v6_silent_router_gives_way() -> TestResult {
     result(outcome)
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_silent_router_gives_way);
+
+/// RFC 4191: among routers that answer, the one that advertised the highest
+/// preference is used, wherever it stands in the table. An expired route, and
+/// a more specific one whose router is silent, are passed over
+/// (`fib6_table_lookup`).
+fn smoke_v6_router_preference_ranks() -> TestResult {
+    const NS: u64 = 7_311;
+    const IFACE: &str = "v6lim-pref";
+    let (low, medium, high) = (link_local(1), link_local(2), link_local(3));
+    let dst = global(19, 1);
+    let first_hop = || match route::lookup_in(NS, &dst, None) {
+        NextHop::Gateway { gateway, .. } => Some(gateway),
+        _ => None,
+    };
+    let to_dst = |gateway, metric, valid_deadline_ns| Route {
+        prefix: dst,
+        prefix_len: 64,
+        gateway: Some(gateway),
+        iface: String::from(IFACE),
+        metric,
+        valid_deadline_ns,
+        protocol: route::RTPROT_BOOT,
+        pref: route::PREF_MEDIUM,
+    };
+    let fail = |router| route::neighbours_failed(alloc::vec![(NS, String::from(IFACE), router)]);
+    let outcome = (|| {
+        for (router, flags) in [(low, 0x18), (medium, 0), (high, 0x08)] {
+            let ra = router_advertisement(64, flags, 1800, 0, 0, &[]);
+            let _ = ndp::on_ra_in(NS, IFACE, router, &ra, monotonic_ns());
+        }
+        if first_hop() != Some(high) {
+            return Err("the router of the highest preference is not the first hop");
+        }
+        fail(high);
+        if first_hop() != Some(medium) {
+            return Err("the next preference did not take over");
+        }
+        fail(medium);
+        fail(low);
+        if first_hop() != Some(high) {
+            return Err("with no router that answers, preference does not decide");
+        }
+        // Another station's address says nothing about this router.
+        ipv6_stack::neighbor_resolved(NS, "v6lim-other", low, peer_mac(1));
+        ipv6_stack::neighbor_resolved(NS, IFACE, low, peer_mac(1));
+        if first_hop() != Some(low) {
+            return Err("the only router that answers is not the first hop");
+        }
+        let silent = link_local(4);
+        route::add_in(NS, to_dst(silent, 100, 0));
+        if first_hop() != Some(silent) {
+            return Err("setup: the more specific route is not used");
+        }
+        fail(silent);
+        if first_hop() != Some(low) {
+            return Err("a silent router's route hid a less specific one");
+        }
+        route::add_in(NS, to_dst(medium, 100, 1));
+        if first_hop() != Some(low) {
+            return Err("an expired route was used");
+        }
+        Ok(())
+    })();
+    ndp::remove_namespace(NS);
+    route::remove_namespace(NS);
+    result(outcome)
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_router_preference_ranks);
+
+/// RFC 4861 §7.2.5: a router that advertises itself without the Router flag is
+/// a host from then on (`rt6_clean_tohost`). At an address that is not taken
+/// for its own, that says nothing.
+fn smoke_v6_router_becomes_a_host() -> TestResult {
+    const NS: u64 = 7_312;
+    const IFACE: &str = "v6lim-host";
+    let router = link_local(1);
+    let first_hop = || route::lookup_in(NS, &global(20, 1), None);
+    let routed = NextHop::Gateway {
+        iface: String::from(IFACE),
+        gateway: router,
+    };
+    let advertise = |flags, mac| {
+        let na = neighbor_advertisement(flags, router, &lladdr(2, peer_mac(mac)));
+        let _ = ndp::on_na_in(NS, IFACE, &na);
+    };
+    let ra = router_advertisement(64, 0, 1800, 0, 0, &lladdr(1, peer_mac(1)));
+    let _ = ndp::on_ra_in(NS, IFACE, router, &ra, monotonic_ns());
+    advertise(NA_FLAG_SOLICITED | NA_FLAG_ROUTER, 1);
+    advertise(NA_FLAG_SOLICITED, 2);
+    let kept = first_hop() == routed && ndp::routers_in(NS).len() == 1;
+    advertise(NA_FLAG_SOLICITED, 1);
+    let gone = first_hop() == NextHop::Unreachable && ndp::routers_in(NS).is_empty();
+    ndp::remove_namespace(NS);
+    route::remove_namespace(NS);
+    if !kept {
+        return TestResult::Fail("a router was dropped although it is one still");
+    }
+    if !gone {
+        return TestResult::Fail("a host was kept as a default router");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_router_becomes_a_host);
 
 /// RFC 4862 §5.4: an autoconfigured address is asked for on the link once and
 /// used a second later when nobody has answered. Another node's probe for it
@@ -938,6 +1072,15 @@ fn smoke_v6_path_mtu_only_for_own_traffic() -> TestResult {
         }
         if report(1400, us, SENDING_PORT) != before + 1 {
             return Err("the path MTU of our own traffic was not taken");
+        }
+        // `rt6_nh_dump_exceptions`: it is a route of its own.
+        let own_route = route::exceptions_in(0).into_iter().any(|(route, mtu)| {
+            (route.prefix, route.prefix_len, route.gateway) == (dst, 128, Some(router))
+                && (mtu, route.iface.as_str()) == (Some(1400), iface)
+                && route.valid_deadline_ns > monotonic_ns()
+        });
+        if !own_route {
+            return Err("the destination is not listed with its path MTU");
         }
         let send = |len: usize| {
             ipv6_stack::send_udp(

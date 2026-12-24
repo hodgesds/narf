@@ -29,6 +29,10 @@ pub mod magic {
     pub const V3: u16 = 0x4D5A;
 }
 
+/// Most bytes a V1 inode can map: 7 direct zones, one indirect and one double
+/// indirect of 512 pointers each.
+const V1_MAX_SIZE: u32 = (7 + 512 + 512 * 512) * 1024;
+
 /// Decoded superblock — version-agnostic view used by the rest of
 /// the driver. All sizes are in BYTES unless suffixed `_blocks` or
 /// `_zones`.
@@ -49,7 +53,7 @@ pub struct Superblock {
     pub first_data_zone: u32,
     /// log2(zone_size / block_size); always 0 in practice for V1/V2.
     pub log_zone_size: u8,
-    /// Maximum file size (advisory).
+    /// Maximum file size (`s_maxbytes`).
     pub max_size: u32,
     /// Block size in bytes. V1/V2: hard-coded 1024. V3: read from
     /// the superblock at offset 24.
@@ -144,6 +148,8 @@ impl Superblock {
             && self.first_data_zone < self.nzones
             && covers(self.imap_blocks, self.ninodes)
             && covers(self.zmap_blocks, self.nzones - self.first_data_zone + 1)
+            // The triple indirect zone of V2 and V3 maps more than a `u32`.
+            && (self.version != MinixVersion::V1 || self.max_size <= V1_MAX_SIZE)
     }
 
     /// Zone size in bytes (= block_size << log_zone_size).

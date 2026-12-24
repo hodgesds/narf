@@ -270,6 +270,53 @@ kernel_test_in!(
     "drivers/wireless/cyw43439/ht20",
     smoke_cyw_native_worker_works_off_a_backlog_without_sleeping
 );
+/// `brcmf_netdev_start_xmit` gives a frame to the bus at once. Here a sender
+/// wakes the sleeping worker, which sends all that is queued before it sleeps.
+fn transmit_wakes_the_worker() -> Result<(), &'static str> {
+    let h = Harness::new_features(true, None, None, Some((1, 0)))?;
+    h.scan_and_associate(true)?;
+    let mut worker = pin!(h.device.clone().receive_worker());
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..8 {
+        if worker.as_mut().poll(&mut context).is_ready() {
+            return Err("the worker ended");
+        }
+    }
+    let plan = network_plan();
+    let frame = udp_ipv4(
+        AP,
+        OWN,
+        plan.lease_ip,
+        plan.server_ip,
+        49153,
+        7,
+        b"cyw-transmit-wake",
+    );
+    let before = h.device.lifecycle.service.lock().count();
+    for _ in 0..3 {
+        h.device.enqueue(&frame).map_err(|()| "uplink enqueue")?;
+    }
+    if h.device.lifecycle.service.lock().count() == before {
+        return Err("a sender did not wake the worker");
+    }
+    for _ in 0..16 {
+        if worker.as_mut().poll(&mut context).is_ready() {
+            return Err("the worker ended with frames to send");
+        }
+    }
+    let mut state = h.device.state.try_lock().ok_or("station in use")?;
+    if state.pending.is_some() || matches!(state.tx.try_recv(), Ok(Some(_))) {
+        return Err("the worker slept with frames left to send");
+    }
+    Ok(())
+}
+fn smoke_cyw_native_transmit_wakes_the_worker() -> TestResult {
+    transmit_wakes_the_worker().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/ht20",
+    smoke_cyw_native_transmit_wakes_the_worker
+);
 static DELIVERED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 /// A receive handler that drains again, as a socket wait on another CPU can
 /// while the worker still delivers its batch.

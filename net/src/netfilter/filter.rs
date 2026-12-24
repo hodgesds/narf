@@ -12,22 +12,29 @@
 //! `prerouting`, `input`, `forward`, `output` or `postrouting` is that
 //! hook's base chain and accepts by default.
 //!
-//! Filter hooks run at priority `0` so they sit *between* conntrack
-//! (`-200`) and NAT (`+100`). The chains of a hook run there in ascending
-//! priority.
+//! The chains of a hook run there in ascending priority, before or after
+//! connection tracking (`-200`) and address translation (`-100` and `100`)
+//! as their priority says.
+//!
+//! A change is made on a private copy of the ruleset, by one writer at a
+//! time ([`Filter::begin`]), and takes effect as a whole
+//! ([`Update::commit`]). The lock that packets take is held only to read or
+//! replace one pointer, and what a change replaces is freed by a writer.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::ops::RangeInclusive;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
-use super::rules::{BaseHook, Chain, Match, Rule, Table};
+use super::rules::{BaseHook, Chain, Match, NftSet, Rule, Table};
 use super::{
     conntrack, ipv4_is_later_fragment, ipv4_l4_offset, parse_tuple_ipv4, HookPoint, PktCtx, Tuple,
-    Verdict, IPV4_OFF_DST, IPV4_OFF_PROTO, IPV4_OFF_SRC,
+    Verdict, IPV4_OFF_DST, IPV4_OFF_PROTO, IPV4_OFF_SRC, NF_IP_PRI_CONNTRACK,
+    NF_IP_PRI_CONNTRACK_DEFRAG, NF_IP_PRI_NAT_DST, NF_IP_PRI_NAT_SRC,
 };
 use crate::nft_expr::{self, Expr, RuleOutcome};
 
@@ -37,10 +44,8 @@ pub enum RulesetError {
     NotFound,
     /// The object is in use: it is not empty, or a rule refers to it.
     NotEmpty,
-    /// A jump to a base chain.
-    Unsupported,
-    /// A jump that would lead back to the chain it is in.
-    Loop,
+    /// The set holds as many elements as it was made for.
+    Full,
 }
 
 /// Where a new rule goes in its chain (`nf_tables_newrule`).
@@ -58,61 +63,85 @@ pub enum RulePlace {
     Replace(u64),
 }
 
-#[derive(Clone, Debug)]
-struct Ruleset {
-    /// Shared with the packets being filtered; a writer copies what they
-    /// still read.
-    tables: Arc<Vec<Table>>,
-    generation: u32,
-    next_rule_handle: u64,
-    next_set_id: u32,
-    /// The hooks with a base chain, a bit each.
-    hooks: u8,
-    /// Rules that read connection-tracking state.
-    ct_rules: usize,
+/// What packets and listings read: the tables, in the order they were made,
+/// and the base chains of every hook in the order they run.
+#[derive(Clone, Debug, Default)]
+pub struct Tables {
+    all: Vec<Arc<Table>>,
+    base: [Vec<BaseChain>; HookPoint::NUM],
 }
 
-impl Ruleset {
-    fn new() -> Self {
-        Self {
-            tables: Arc::default(),
-            generation: 1,
-            next_rule_handle: 1,
-            next_set_id: 1,
-            hooks: 0,
-            ct_rules: 0,
+/// A base chain by the handles of its table and its own.
+#[derive(Copy, Clone, Debug)]
+struct BaseChain {
+    priority: i32,
+    table: u64,
+    chain: u64,
+}
+
+impl core::ops::Deref for Tables {
+    type Target = [Arc<Table>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.all
+    }
+}
+
+impl Tables {
+    fn index_of(&self, handle: u64) -> Option<usize> {
+        self.all
+            .binary_search_by_key(&handle, |table| table.handle)
+            .ok()
+    }
+
+    /// The base chains at `hook` with one of `priorities`.
+    fn base_chains(&self, hook: HookPoint, priorities: &RangeInclusive<i32>) -> &[BaseChain] {
+        let chains = &self.base[hook as usize];
+        let from = chains.partition_point(|chain| chain.priority < *priorities.start());
+        let to = chains.partition_point(|chain| chain.priority <= *priorities.end());
+        &chains[from..to]
+    }
+
+    /// The verdict of some of the [`Self::base_chains`], with what their rules
+    /// change of the packet visible to the caller.
+    fn eval(
+        &self,
+        chains: &[BaseChain],
+        fields: &Fields<'_>,
+        packet: &mut nft_expr::Packet,
+    ) -> Verdict {
+        for base in chains {
+            let chain = self.index_of(base.table).and_then(|at| {
+                let table = &self.all[at];
+                Some((&**table, &**table.chains.get(&base.chain)?))
+            });
+            let Some((table, chain)) = chain else {
+                continue;
+            };
+            match eval_base_chain(table, chain, fields, packet) {
+                Verdict::Accept => {}
+                verdict => return verdict,
+            }
         }
+        Verdict::Accept
     }
+}
 
-    fn table(&self, name: &str) -> Result<&Table, RulesetError> {
-        self.tables
-            .iter()
-            .find(|table| table.name == name)
-            .ok_or(RulesetError::NotFound)
-    }
-
-    fn table_mut(&mut self, name: &str) -> Result<&mut Table, RulesetError> {
-        Arc::make_mut(&mut self.tables)
-            .iter_mut()
-            .find(|table| table.name == name)
-            .ok_or(RulesetError::NotFound)
-    }
-
-    /// Bring `hooks` and `ct_rules` up to date with `tables`.
-    fn recount(&mut self) {
-        self.hooks = self
-            .tables
-            .iter()
-            .flat_map(|table| &table.chains)
-            .filter_map(|chain| chain.base)
-            .fold(0, |hooks, base| hooks | hook_bit(base.hook));
-        self.ct_rules = self
-            .tables
-            .iter()
-            .flat_map(|table| &table.chains)
-            .map(|chain| count_ct(&chain.rules))
-            .sum();
-    }
+/// A ruleset and how to change it. The tables are shared with the packets
+/// being filtered and with other copies; a change copies the parts it
+/// touches that anyone else still reads.
+#[derive(Clone, Debug)]
+pub(crate) struct Ruleset {
+    tables: Arc<Tables>,
+    generation: u32,
+    last_table_handle: u64,
+    /// Rules that read connection-tracking state.
+    ct_rules: usize,
+    /// Something was changed since the ruleset was copied.
+    changed: bool,
+    /// The rules with a jump added since, by the handles of their table and
+    /// their own.
+    new_jumps: Vec<(u64, u64)>,
 }
 
 const fn hook_bit(hook: HookPoint) -> u8 {
@@ -122,47 +151,619 @@ const fn hook_bit(hook: HookPoint) -> u8 {
 /// In [`Filter::active`], beside the hooks: a rule reads connection state.
 const ACTIVE_CT: u8 = 1 << 7;
 
-fn count_ct(rules: &[Rule]) -> usize {
-    rules.iter().filter(|rule| rule.uses_conntrack()).count()
+fn count_ct<'a>(rules: impl IntoIterator<Item = &'a Arc<Rule>>) -> usize {
+    rules
+        .into_iter()
+        .filter(|rule| rule.uses_conntrack())
+        .count()
 }
 
-fn find_chain<'a>(table: &'a Table, name: &str) -> Result<&'a Chain, RulesetError> {
-    table
-        .chains
-        .iter()
-        .find(|chain| chain.name == name)
-        .ok_or(RulesetError::NotFound)
+/// A chain on the way of a walk along the jumps of a table.
+struct Walk {
+    chain: u64,
+    /// The next rule to look at.
+    next: usize,
+    /// The rule that led here.
+    by: Option<u64>,
+    deepest: Below,
 }
 
-fn jumps(chain: &Chain) -> impl Iterator<Item = &str> {
-    chain
-        .rules
-        .iter()
-        .flat_map(|rule| &rule.exprs)
-        .filter_map(|expr| match expr {
-            Expr::Jump { chain, .. } => Some(chain.as_str()),
-            _ => None,
-        })
+/// How far the jumps of a chain lead at most: how many chains further, and
+/// the rule and the chain the longest way begins with.
+#[derive(Copy, Clone, Default)]
+struct Below {
+    chains: usize,
+    rule: u64,
+    chain: u64,
 }
 
-/// Whether following jumps from chain `from` leads to chain `to`.
-fn leads_to(table: &Table, from: &str, to: &str) -> bool {
-    let mut names: Vec<&str> = alloc::vec![from];
-    let mut next = 0;
-    while let Some(&name) = names.get(next) {
-        if name == to {
-            return true;
+impl Ruleset {
+    fn new() -> Self {
+        Self {
+            tables: Arc::default(),
+            generation: 1,
+            last_table_handle: 0,
+            ct_rules: 0,
+            changed: false,
+            new_jumps: Vec::new(),
         }
-        next += 1;
-        if let Ok(chain) = find_chain(table, name) {
-            for target in jumps(chain) {
-                if !names.contains(&target) {
-                    names.push(target);
+    }
+
+    pub(crate) fn tables(&self) -> &Tables {
+        &self.tables
+    }
+
+    pub(crate) fn table(&self, name: &str) -> Result<&Table, RulesetError> {
+        self.tables
+            .iter()
+            .find(|table| table.name == name)
+            .map(|table| &**table)
+            .ok_or(RulesetError::NotFound)
+    }
+
+    fn table_mut(&mut self, name: &str) -> Result<&mut Table, RulesetError> {
+        let at = self
+            .tables
+            .iter()
+            .position(|table| table.name == name)
+            .ok_or(RulesetError::NotFound)?;
+        Ok(Arc::make_mut(&mut Arc::make_mut(&mut self.tables).all[at]))
+    }
+
+    /// Append `rule` to a chain of the in-kernel API, creating table and
+    /// chain: one named after a hook is that hook's base chain.
+    fn append(&mut self, table: &str, chain: &str, rule: Rule) {
+        let handle = self.get_or_create_chain(table, chain);
+        let ct = usize::from(rule.uses_conntrack());
+        if let Some(chain) = self
+            .table_mut(table)
+            .ok()
+            .and_then(|table| table.chains.get_mut(&handle))
+        {
+            Arc::make_mut(chain).rules.push(Arc::new(rule));
+            self.ct_rules += ct;
+            self.changed = true;
+        }
+    }
+
+    fn get_or_create_chain(&mut self, table: &str, chain: &str) -> u64 {
+        // Both exist already, or are made.
+        let _ = self.create_table(table);
+        let base = HookPoint::from_chain_name(chain).map(|hook| BaseHook { hook, priority: 0 });
+        match self.create_chain(table, chain, base, Verdict::Accept) {
+            Ok(handle) => handle,
+            Err(_) => self
+                .table(table)
+                .ok()
+                .and_then(|table| table.chain(chain))
+                .map_or(0, |chain| chain.handle),
+        }
+    }
+
+    pub(crate) fn create_table(&mut self, name: &str) -> Result<(), RulesetError> {
+        if self.table(name).is_ok() {
+            return Err(RulesetError::AlreadyExists);
+        }
+        self.last_table_handle += 1;
+        let table = Table::new(name.to_string(), self.last_table_handle);
+        Arc::make_mut(&mut self.tables).all.push(Arc::new(table));
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Delete a table with all it contains; with `only_empty`
+    /// (`NLM_F_NONREC`) not when it contains anything.
+    pub(crate) fn delete_table(
+        &mut self,
+        handle: u64,
+        only_empty: bool,
+    ) -> Result<(), RulesetError> {
+        let at = self.tables.index_of(handle).ok_or(RulesetError::NotFound)?;
+        let table = &self.tables[at];
+        if only_empty && !(table.chains.is_empty() && table.sets.is_empty()) {
+            return Err(RulesetError::NotEmpty);
+        }
+        let ct = count_ct(table.chains.values().flat_map(|chain| &chain.rules));
+        let tables = Arc::make_mut(&mut self.tables);
+        tables.all.remove(at);
+        for chains in &mut tables.base {
+            chains.retain(|chain| chain.table != handle);
+        }
+        self.ct_rules -= ct;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// `nft_flush`: delete every table, or the one called `name` if there is
+    /// one, with all they contain.
+    pub(crate) fn flush(&mut self, name: Option<&str>) {
+        let gone = |table: &Table| name.is_none_or(|name| name == table.name);
+        if !self.tables.iter().any(|table| gone(table)) {
+            return;
+        }
+        let ct: usize = self
+            .tables
+            .iter()
+            .filter(|table| gone(table))
+            .flat_map(|table| table.chains.values())
+            .map(|chain| count_ct(&chain.rules))
+            .sum();
+        // In one pass, however many tables there are.
+        let Tables { all, base } = Arc::make_mut(&mut self.tables);
+        all.retain(|table| !gone(table));
+        for chains in base {
+            chains.retain(|chain| {
+                all.binary_search_by_key(&chain.table, |table| table.handle)
+                    .is_ok()
+            });
+        }
+        self.ct_rules -= ct;
+        self.changed = true;
+    }
+
+    /// Keep `userdata` with a table, or with its chain `chain`.
+    pub(crate) fn set_userdata(
+        &mut self,
+        table: &str,
+        chain: Option<u64>,
+        userdata: Vec<u8>,
+    ) -> Result<(), RulesetError> {
+        let table = self.table_mut(table)?;
+        match chain {
+            None => table.userdata = userdata,
+            Some(chain) => {
+                let chain = table.chains.get_mut(&chain).ok_or(RulesetError::NotFound)?;
+                Arc::make_mut(chain).userdata = userdata;
+            }
+        }
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Delete every rule in every chain of a table (`NFT_MSG_DELRULE`
+    /// without a chain).
+    pub(crate) fn flush_table(&mut self, table: &str) -> Result<(), RulesetError> {
+        let chains: Vec<u64> = self.table(table)?.chains.keys().copied().collect();
+        for chain in chains {
+            self.flush_chain(table, chain)?;
+        }
+        Ok(())
+    }
+
+    /// Delete every rule in a chain.
+    pub(crate) fn flush_chain(&mut self, table: &str, chain: u64) -> Result<(), RulesetError> {
+        let table = self.table_mut(table)?;
+        let chain = table.chains.get_mut(&chain).ok_or(RulesetError::NotFound)?;
+        if chain.rules.is_empty() {
+            return Ok(());
+        }
+        let rules = core::mem::take(&mut Arc::make_mut(chain).rules);
+        for rule in &rules {
+            table.release(rule);
+        }
+        self.ct_rules -= count_ct(&rules);
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Create a chain: a base chain running at `base`, where `policy` is the
+    /// verdict on a packet no rule decided, or a regular chain. Returns its
+    /// handle.
+    pub(crate) fn create_chain(
+        &mut self,
+        table: &str,
+        name: &str,
+        base: Option<BaseHook>,
+        policy: Verdict,
+    ) -> Result<u64, RulesetError> {
+        if self.table(table)?.chain(name).is_some() {
+            return Err(RulesetError::AlreadyExists);
+        }
+        let table = self.table_mut(table)?;
+        let table_handle = table.handle;
+        let handle = table.new_handle();
+        let name: Arc<str> = Arc::from(name);
+        table.chain_names.insert(name.clone(), handle);
+        table.chains.insert(
+            handle,
+            Arc::new(Chain {
+                name,
+                handle,
+                base,
+                policy,
+                rules: Vec::new(),
+                userdata: Vec::new(),
+            }),
+        );
+        if let Some(BaseHook { hook, priority }) = base {
+            let chains = &mut Arc::make_mut(&mut self.tables).base[hook as usize];
+            // `nf_hook_entries_grow`: in front of others of its priority.
+            let at = chains.partition_point(|other| other.priority < priority);
+            chains.insert(
+                at,
+                BaseChain {
+                    priority,
+                    table: table_handle,
+                    chain: handle,
+                },
+            );
+        }
+        self.changed = true;
+        Ok(handle)
+    }
+
+    /// Give a chain another name. The rules that jump to it still do.
+    pub(crate) fn rename_chain(
+        &mut self,
+        table: &str,
+        chain: u64,
+        name: &str,
+    ) -> Result<(), RulesetError> {
+        if self.table(table)?.chain(name).is_some() {
+            return Err(RulesetError::AlreadyExists);
+        }
+        let table = self.table_mut(table)?;
+        let chain = table.chains.get_mut(&chain).ok_or(RulesetError::NotFound)?;
+        let name: Arc<str> = Arc::from(name);
+        table.chain_names.remove(&chain.name);
+        table.chain_names.insert(name.clone(), chain.handle);
+        Arc::make_mut(chain).name = name;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Delete a chain no rule jumps to, its own included, with its rules; with
+    /// `only_empty` (`NLM_F_NONREC`) not when it has any.
+    pub(crate) fn delete_chain(
+        &mut self,
+        table: &str,
+        handle: u64,
+        only_empty: bool,
+    ) -> Result<(), RulesetError> {
+        let in_table = self.table(table)?;
+        let chain = in_table.chains.get(&handle).ok_or(RulesetError::NotFound)?;
+        if in_table.uses(handle) != 0 || (only_empty && !chain.rules.is_empty()) {
+            return Err(RulesetError::NotEmpty);
+        }
+        let base = chain.base;
+        self.flush_chain(table, handle)?;
+        let table = self.table_mut(table)?;
+        if let Some(chain) = table.chains.remove(&handle) {
+            table.chain_names.remove(&chain.name);
+        }
+        let table_handle = table.handle;
+        if let Some(base) = base {
+            Arc::make_mut(&mut self.tables).base[base.hook as usize]
+                .retain(|other| (other.table, other.chain) != (table_handle, handle));
+        }
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Set a base chain's default policy.
+    pub(crate) fn set_policy(
+        &mut self,
+        table: &str,
+        chain: u64,
+        policy: Verdict,
+    ) -> Result<(), RulesetError> {
+        let chain = self
+            .table_mut(table)?
+            .chains
+            .get_mut(&chain)
+            .ok_or(RulesetError::NotFound)?;
+        Arc::make_mut(chain).policy = policy;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Add an nft expression rule (`NFT_MSG_NEWRULE`, #4097), whose jumps
+    /// and lookups name chains and sets of `table`, with the `userdata` to
+    /// keep. Returns its handle.
+    /// Whether the jumps lead in a circle is for [`Self::validate`] to say.
+    pub(crate) fn add_rule(
+        &mut self,
+        table: &str,
+        chain: u64,
+        exprs: Vec<Expr>,
+        userdata: Vec<u8>,
+        place: RulePlace,
+    ) -> Result<u64, RulesetError> {
+        let rules = &self
+            .table(table)?
+            .chains
+            .get(&chain)
+            .ok_or(RulesetError::NotFound)?
+            .rules;
+        let position = |handle: u64| {
+            rules
+                .iter()
+                .position(|rule| rule.handle == handle)
+                .ok_or(RulesetError::NotFound)
+        };
+        let index = match place {
+            RulePlace::Head => 0,
+            RulePlace::Tail => rules.len(),
+            RulePlace::Before(handle) | RulePlace::Replace(handle) => position(handle)?,
+            RulePlace::After(handle) => position(handle)? + 1,
+        };
+        let table = self.table_mut(table)?;
+        let handle = match place {
+            RulePlace::Replace(handle) => handle,
+            _ => table.new_handle(),
+        };
+        let verdict = exprs.iter().rev().find_map(|e| match e {
+            Expr::Verdict(nft_expr::Verdict::Drop) => Some(Verdict::Drop),
+            Expr::Verdict(_) => Some(Verdict::Accept),
+            _ => None,
+        });
+        let mut rule = Rule::new(Match::any(), verdict.unwrap_or(Verdict::Accept));
+        rule.exprs = exprs;
+        rule.userdata = userdata;
+        rule.handle = handle;
+        let jumps = rule
+            .exprs
+            .iter()
+            .any(|expr| matches!(expr, Expr::Jump { .. }));
+        let added = usize::from(rule.uses_conntrack());
+        table.hold(&rule);
+        let rules =
+            &mut Arc::make_mut(table.chains.get_mut(&chain).ok_or(RulesetError::NotFound)?).rules;
+        let mut removed = 0;
+        if matches!(place, RulePlace::Replace(_)) {
+            let old = rules.remove(index);
+            rules.insert(index, Arc::new(rule));
+            table.release(&old);
+            removed = usize::from(old.uses_conntrack());
+        } else {
+            rules.insert(index, Arc::new(rule));
+        }
+        let table_handle = table.handle;
+        if jumps {
+            self.new_jumps.push((table_handle, handle));
+        }
+        self.ct_rules = self.ct_rules + added - removed;
+        self.changed = true;
+        Ok(handle)
+    }
+
+    /// Delete the rule with this handle.
+    pub(crate) fn delete_rule(
+        &mut self,
+        table: &str,
+        chain: u64,
+        handle: u64,
+    ) -> Result<(), RulesetError> {
+        let at = self
+            .table(table)?
+            .chains
+            .get(&chain)
+            .and_then(|chain| chain.rules.iter().position(|rule| rule.handle == handle))
+            .ok_or(RulesetError::NotFound)?;
+        let table = self.table_mut(table)?;
+        let chain = table.chains.get_mut(&chain).ok_or(RulesetError::NotFound)?;
+        let rule = Arc::make_mut(chain).rules.remove(at);
+        table.release(&rule);
+        self.ct_rules -= usize::from(rule.uses_conntrack());
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Create a set (`NFT_MSG_NEWSET`) like `set`, which gets a handle of
+    /// the table's; returns it.
+    pub(crate) fn create_set(&mut self, table: &str, mut set: NftSet) -> Result<u64, RulesetError> {
+        if self.table(table)?.set(&set.name).is_some() {
+            return Err(RulesetError::AlreadyExists);
+        }
+        let table = self.table_mut(table)?;
+        let handle = table.new_handle();
+        set.handle = handle;
+        table.set_names.insert(set.name.clone(), handle);
+        table.sets.insert(handle, Arc::new(set));
+        self.changed = true;
+        Ok(handle)
+    }
+
+    /// Delete a set no rule looks into; with `only_empty` (`NLM_F_NONREC`)
+    /// not when it has elements.
+    pub(crate) fn delete_set(
+        &mut self,
+        table: &str,
+        handle: u64,
+        only_empty: bool,
+    ) -> Result<(), RulesetError> {
+        let in_table = self.table(table)?;
+        let set = in_table.sets.get(&handle).ok_or(RulesetError::NotFound)?;
+        if in_table.uses(handle) != 0 || (only_empty && !set.elements.is_empty()) {
+            return Err(RulesetError::NotEmpty);
+        }
+        let table = self.table_mut(table)?;
+        if let Some(set) = table.sets.remove(&handle) {
+            table.set_names.remove(&set.name);
+        }
+        self.changed = true;
+        Ok(())
+    }
+
+    fn set_mut(&mut self, table: &str, set: u64) -> Result<&mut NftSet, RulesetError> {
+        let set = self
+            .table_mut(table)?
+            .sets
+            .get_mut(&set)
+            .ok_or(RulesetError::NotFound)?;
+        Ok(Arc::make_mut(set))
+    }
+
+    /// Change how many elements a set takes (`nft_trans_set_size`).
+    pub(crate) fn resize_set(
+        &mut self,
+        table: &str,
+        set: u64,
+        size: u32,
+    ) -> Result<(), RulesetError> {
+        self.set_mut(table, set)?.size = size;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// `nft_add_set_elem`: add elements to a set. One that is there already
+    /// stays, or with `exclusive` (`NLM_F_EXCL`) is an error.
+    pub(crate) fn add_elements(
+        &mut self,
+        table: &str,
+        set: u64,
+        elements: &[u128],
+        exclusive: bool,
+    ) -> Result<(), RulesetError> {
+        let set = self.set_mut(table, set)?;
+        let before = set.elements.len();
+        for element in elements {
+            if set.elements.contains(element) {
+                if exclusive {
+                    return Err(RulesetError::AlreadyExists);
                 }
+                continue;
+            }
+            if set.size != 0 && set.elements.len() >= set.size as usize {
+                return Err(RulesetError::Full);
+            }
+            set.elements.insert(*element);
+        }
+        let added = set.elements.len() != before;
+        self.changed |= added;
+        Ok(())
+    }
+
+    /// `nft_del_setelem`: delete elements of a set. One that is not there is
+    /// an error, except with `may_miss` (`NFT_MSG_DESTROYSETELEM`).
+    pub(crate) fn delete_elements(
+        &mut self,
+        table: &str,
+        set: u64,
+        elements: &[u128],
+        may_miss: bool,
+    ) -> Result<(), RulesetError> {
+        let set = self.set_mut(table, set)?;
+        let mut removed = false;
+        for element in elements {
+            if set.elements.remove(element) {
+                removed = true;
+            } else if !may_miss {
+                return Err(RulesetError::NotFound);
+            }
+        }
+        self.changed |= removed;
+        Ok(())
+    }
+
+    /// `nft_set_flush`: delete every element of a set.
+    pub(crate) fn flush_set(&mut self, table: &str, set: u64) -> Result<(), RulesetError> {
+        let set = self.set_mut(table, set)?;
+        let removed = !set.elements.is_empty();
+        set.elements.clear();
+        self.changed |= removed;
+        Ok(())
+    }
+
+    /// `nft_table_validate`: jumps lead from a base chain through no more than
+    /// [`JUMP_STACK`] chains with itself, so in no circle either. The error is
+    /// the place in `new_jumps` of the last rule added on such a way.
+    /// Every chain is looked at once, however many rules lead to it.
+    pub(crate) fn validate(&self) -> Result<(), Option<usize>> {
+        let touched: BTreeSet<u64> = self.new_jumps.iter().map(|(table, _)| *table).collect();
+        for handle in touched {
+            let Some(at) = self.tables.index_of(handle) else {
+                continue;
+            };
+            if let Err(way) = validate_table(&self.tables[at]) {
+                return Err(self
+                    .new_jumps
+                    .iter()
+                    .rposition(|(table, rule)| *table == handle && way.contains(rule)));
+            }
+        }
+        Ok(())
+    }
+
+    /// How many rules with a jump were added since the ruleset was copied.
+    pub(crate) fn new_jumps(&self) -> usize {
+        self.new_jumps.len()
+    }
+}
+
+/// [`Ruleset::validate`] of one table; the error holds the rules on the way
+/// that is too long.
+fn validate_table(table: &Table) -> Result<(), Vec<u64>> {
+    let mut known: BTreeMap<u64, Below> = BTreeMap::new();
+    for base in table.chains.values().filter(|chain| chain.base.is_some()) {
+        let mut path: Vec<Walk> = alloc::vec![Walk {
+            chain: base.handle,
+            next: 0,
+            by: None,
+            deepest: Below::default(),
+        }];
+        while let Some(here) = path.last_mut() {
+            let rule = table
+                .chains
+                .get(&here.chain)
+                .and_then(|chain| chain.rules.get(here.next));
+            let Some(rule) = rule else {
+                // Every rule was looked at.
+                let (chain, below, by) = (here.chain, here.deepest, here.by);
+                known.insert(chain, below);
+                path.pop();
+                if let (Some(from), Some(rule)) = (path.last_mut(), by) {
+                    if below.chains + 1 > from.deepest.chains {
+                        from.deepest = Below {
+                            chains: below.chains + 1,
+                            rule,
+                            chain,
+                        };
+                    }
+                }
+                continue;
+            };
+            here.next += 1;
+            let target = rule.exprs.iter().find_map(|expr| match expr {
+                Expr::Jump { chain, .. } => Some(*chain),
+                _ => None,
+            });
+            let Some(target) = target else {
+                continue;
+            };
+            let below = known.get(&target).copied();
+            if path.len() + 1 + below.map_or(0, |below| below.chains) > JUMP_STACK {
+                let mut way: Vec<u64> = path.iter().filter_map(|walk| walk.by).collect();
+                way.push(rule.handle);
+                let mut next = below;
+                while let Some(below) = next.filter(|below| below.chains != 0) {
+                    way.push(below.rule);
+                    next = known.get(&below.chain).copied();
+                }
+                return Err(way);
+            }
+            match below {
+                Some(below) => {
+                    if let Some(from) = path.last_mut() {
+                        if below.chains + 1 > from.deepest.chains {
+                            from.deepest = Below {
+                                chains: below.chains + 1,
+                                rule: rule.handle,
+                                chain: target,
+                            };
+                        }
+                    }
+                }
+                None => path.push(Walk {
+                    chain: target,
+                    next: 0,
+                    by: Some(rule.handle),
+                    deepest: Below::default(),
+                }),
             }
         }
     }
-    false
+    Ok(())
 }
 
 /// Tables and their generation belong to the same network namespace.
@@ -172,6 +773,10 @@ pub struct Filter {
     /// What the ruleset needs of each packet, readable without the lock:
     /// [`hook_bit`]s and [`ACTIVE_CT`].
     active: AtomicU8,
+    /// Somebody is changing the ruleset (`nftables_pernet::commit_mutex`).
+    writing: AtomicBool,
+    /// Replaced tables that a packet or a listing still reads.
+    retired: IrqSafeSpinLock<Vec<Arc<Tables>>>,
 }
 
 impl Default for Filter {
@@ -180,30 +785,77 @@ impl Default for Filter {
     }
 }
 
-impl Filter {
-    pub fn new() -> Self {
-        Self::with(Ruleset::new())
-    }
+/// The right to change a ruleset, held by one task at a time.
+struct Writer<'a> {
+    filter: &'a Filter,
+    /// Nothing that could wait for the right runs on top of its holder.
+    _nested: narf_scheduler::sleep_pumps::NestedBlock,
+}
 
-    fn with(ruleset: Ruleset) -> Self {
-        let filter = Self {
-            inner: IrqSafeSpinLock::new(ruleset),
-            active: AtomicU8::new(0),
-        };
-        filter.publish(&filter.inner.lock());
-        filter
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.filter.writing.store(false, Ordering::Release);
     }
+}
 
-    /// `ruleset`, the content of the held lock, was changed.
-    fn changed(&self, ruleset: &mut Ruleset) {
+/// A change to a ruleset: a private copy that packets see once it is
+/// committed. Dropped before that, it changes nothing.
+pub(crate) struct Update<'a> {
+    pub(crate) ruleset: Ruleset,
+    writer: Writer<'a>,
+}
+
+impl Update<'_> {
+    /// `nf_tables_commit`: packets see all changes at once, as one new
+    /// generation.
+    pub(crate) fn commit(self) {
+        let Self {
+            mut ruleset,
+            writer,
+        } = self;
+        if !ruleset.changed {
+            return;
+        }
+        ruleset.changed = false;
+        ruleset.new_jumps = Vec::new();
         // Linux reserves zero for an unspecified generation.
         ruleset.generation = ruleset.generation.wrapping_add(1).max(1);
-        self.publish(ruleset);
+        let filter = writer.filter;
+        let old = {
+            let mut live = filter.inner.lock();
+            filter.publish(&ruleset);
+            core::mem::replace(&mut *live, ruleset)
+        };
+        filter.retire(old.tables);
+    }
+}
+
+impl Filter {
+    pub fn new() -> Self {
+        Self {
+            inner: IrqSafeSpinLock::new(Ruleset::new()),
+            active: AtomicU8::new(0),
+            writing: AtomicBool::new(false),
+            retired: IrqSafeSpinLock::new(Vec::new()),
+        }
     }
 
     fn publish(&self, ruleset: &Ruleset) {
+        let hooks = (0..HookPoint::NUM as u32)
+            .filter_map(HookPoint::from_hooknum)
+            .filter(|hook| !ruleset.tables.base[*hook as usize].is_empty())
+            .fold(0, |hooks, hook| hooks | hook_bit(hook));
         let ct = if ruleset.ct_rules != 0 { ACTIVE_CT } else { 0 };
-        self.active.store(ruleset.hooks | ct, Ordering::Release);
+        self.active.store(hooks | ct, Ordering::Release);
+    }
+
+    /// Free replaced tables, except those still being read: they wait for the
+    /// next change. No new reader can come to them.
+    fn retire(&self, old: Arc<Tables>) {
+        let mut waiting = core::mem::take(&mut *self.retired.lock());
+        waiting.push(old);
+        waiting.retain(|tables| Arc::strong_count(tables) > 1);
+        *self.retired.lock() = waiting;
     }
 
     /// Whether a base chain runs at `hook`.
@@ -216,348 +868,50 @@ impl Filter {
         self.active.load(Ordering::Acquire) & ACTIVE_CT != 0
     }
 
-    /// Get-or-create a table and chain of the in-kernel API.
-    fn chain_mut<F>(&self, table: &str, chain: &str, f: F)
-    where
-        F: FnOnce(&mut Chain),
-    {
-        let mut guard = self.inner.lock();
-        let ruleset = &mut *guard;
-        let tables = Arc::make_mut(&mut ruleset.tables);
-        let i = match tables.iter().position(|t| t.name == table) {
-            Some(i) => i,
-            None => {
-                tables.push(Table::new(table.to_string()));
-                tables.len() - 1
+    /// Start a change of the ruleset, once no other is under way. Not from
+    /// atomic context: it waits, as `rtnl_lock` does.
+    pub(crate) fn begin(&self) -> Update<'_> {
+        while self
+            .writing
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if !narf_scheduler::cooperative_yield() {
+                if !narf_lib::context::in_irq() {
+                    narf_scheduler::sleep_pumps::run();
+                }
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
             }
+        }
+        let writer = Writer {
+            filter: self,
+            _nested: narf_scheduler::sleep_pumps::block_nested(),
         };
-        f(tables[i].chain(chain));
-        ruleset.recount();
-        self.changed(ruleset);
+        let ruleset = self.inner.lock().clone();
+        Update { ruleset, writer }
+    }
+
+    /// Change the ruleset by `f` alone.
+    pub(crate) fn update<R>(&self, f: impl FnOnce(&mut Ruleset) -> R) -> R {
+        let mut update = self.begin();
+        let result = f(&mut update.ruleset);
+        update.commit();
+        result
     }
 
     /// Add a rule. Auto-creates the table and chain.
     pub fn add(&self, table: &str, chain: &str, rule: Rule) {
-        self.chain_mut(table, chain, |c| c.append(rule));
-    }
-
-    pub fn create_table(&self, name: &str) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        if ruleset.table(name).is_ok() {
-            return Err(RulesetError::AlreadyExists);
-        }
-        Arc::make_mut(&mut ruleset.tables).push(Table::new(name.to_string()));
-        self.changed(&mut ruleset);
-        Ok(())
-    }
-
-    /// Delete a table with all it contains; with `only_empty`
-    /// (`NLM_F_NONREC`) not when it contains anything.
-    pub fn delete_table(&self, name: &str, only_empty: bool) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        let table = ruleset.table(name)?;
-        if only_empty && !(table.chains.is_empty() && table.sets.is_empty()) {
-            return Err(RulesetError::NotEmpty);
-        }
-        Arc::make_mut(&mut ruleset.tables).retain(|table| table.name != name);
-        ruleset.recount();
-        self.changed(&mut ruleset);
-        Ok(())
-    }
-
-    /// `nft_flush`: delete every table, or the one called `name` if there is
-    /// one, with all they contain.
-    pub fn flush(&self, name: Option<&str>) {
-        let mut ruleset = self.inner.lock();
-        let gone = |table: &Table| name.is_none_or(|name| name == table.name);
-        if !ruleset.tables.iter().any(gone) {
-            return;
-        }
-        Arc::make_mut(&mut ruleset.tables).retain(|table| !gone(table));
-        ruleset.recount();
-        self.changed(&mut ruleset);
-    }
-
-    /// Delete every rule in every chain of a table (`NFT_MSG_DELRULE`
-    /// without a chain).
-    pub fn flush_table(&self, name: &str) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        for chain in &mut ruleset.table_mut(name)?.chains {
-            chain.rules.clear();
-        }
-        ruleset.recount();
-        self.changed(&mut ruleset);
-        Ok(())
-    }
-
-    /// Create a chain: a base chain running at `base`, where `policy` is the
-    /// verdict on a packet no rule decided, or a regular chain.
-    pub fn create_chain(
-        &self,
-        table: &str,
-        chain: &str,
-        base: Option<BaseHook>,
-        policy: Verdict,
-    ) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        if find_chain(ruleset.table(table)?, chain).is_ok() {
-            return Err(RulesetError::AlreadyExists);
-        }
-        let mut chain = Chain::new(chain.to_string(), base);
-        chain.policy = policy;
-        ruleset.table_mut(table)?.chains.push(chain);
-        if let Some(base) = base {
-            ruleset.hooks |= hook_bit(base.hook);
-        }
-        self.changed(&mut ruleset);
-        Ok(())
-    }
-
-    /// `NotFound` without the table.
-    pub fn check_table(&self, table: &str) -> Result<(), RulesetError> {
-        self.inner.lock().table(table).map(|_| ())
-    }
-
-    /// Where `chain` runs; `None` is a regular chain.
-    pub fn chain_base(&self, table: &str, chain: &str) -> Result<Option<BaseHook>, RulesetError> {
-        find_chain(self.inner.lock().table(table)?, chain).map(|chain| chain.base)
-    }
-
-    /// Delete a chain no rule jumps to, with its rules; with `only_empty`
-    /// (`NLM_F_NONREC`) not when it has any.
-    pub fn delete_chain(
-        &self,
-        table: &str,
-        chain: &str,
-        only_empty: bool,
-    ) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        let in_table = ruleset.table(table)?;
-        let has_rules = !find_chain(in_table, chain)?.rules.is_empty();
-        let used = in_table
-            .chains
-            .iter()
-            .flat_map(jumps)
-            .any(|target| target == chain);
-        if used || (only_empty && has_rules) {
-            return Err(RulesetError::NotEmpty);
-        }
-        ruleset
-            .table_mut(table)?
-            .chains
-            .retain(|candidate| candidate.name != chain);
-        ruleset.recount();
-        self.changed(&mut ruleset);
-        Ok(())
+        self.update(|ruleset| ruleset.append(table, chain, rule));
     }
 
     /// Set a chain's default policy. Auto-creates the table and chain.
-    pub fn set_policy(&self, table: &str, chain: &str, v: Verdict) {
-        self.chain_mut(table, chain, |c| c.policy = v);
-    }
-
-    /// Append an nft expression rule (`NFT_MSG_NEWRULE`, #4097).
-    /// Table and chain must exist (Linux: ENOENT otherwise), and so must
-    /// every chain it jumps to, which has to be a regular one.
-    /// Returns the assigned rule handle.
-    pub fn add_nft_rule(
-        &self,
-        table: &str,
-        chain: &str,
-        exprs: Vec<Expr>,
-        place: RulePlace,
-    ) -> Result<u64, RulesetError> {
-        let mut guard = self.inner.lock();
-        let in_table = guard.table(table)?;
-        let position = |handle: u64| -> Result<usize, RulesetError> {
-            find_chain(in_table, chain)?
-                .rules
-                .iter()
-                .position(|rule| rule.handle == handle)
-                .ok_or(RulesetError::NotFound)
-        };
-        let index = match place {
-            RulePlace::Head => 0,
-            RulePlace::Tail => find_chain(in_table, chain)?.rules.len(),
-            RulePlace::Before(handle) | RulePlace::Replace(handle) => position(handle)?,
-            RulePlace::After(handle) => position(handle)? + 1,
-        };
-        for expr in &exprs {
-            // `nft_verdict_init`, `nft_chain_validate`.
-            if let Expr::Jump { chain: target, .. } = expr {
-                if find_chain(in_table, target)?.base.is_some() {
-                    return Err(RulesetError::Unsupported);
-                }
-                if leads_to(in_table, target, chain) {
-                    return Err(RulesetError::Loop);
-                }
-            }
-        }
-        let ruleset = &mut *guard;
-        let handle = match place {
-            RulePlace::Replace(handle) => handle,
-            _ => {
-                let handle = ruleset.next_rule_handle;
-                ruleset.next_rule_handle = handle.wrapping_add(1).max(1);
-                handle
-            }
-        };
-        let verdict = exprs.iter().rev().find_map(|e| match e {
-            Expr::Verdict(nft_expr::Verdict::Drop) => Some(Verdict::Drop),
-            Expr::Verdict(_) => Some(Verdict::Accept),
-            _ => None,
+    pub fn set_policy(&self, table: &str, chain: &str, policy: Verdict) {
+        self.update(|ruleset| {
+            let chain = ruleset.get_or_create_chain(table, chain);
+            // The chain is there.
+            let _ = ruleset.set_policy(table, chain, policy);
         });
-        let mut rule = Rule::new(Match::any(), verdict.unwrap_or(Verdict::Accept));
-        rule.exprs = exprs;
-        rule.handle = handle;
-        let added = usize::from(rule.uses_conntrack());
-        let rules = &mut ruleset
-            .table_mut(table)?
-            .chains
-            .iter_mut()
-            .find(|c| c.name == chain)
-            .ok_or(RulesetError::NotFound)?
-            .rules;
-        let removed = if matches!(place, RulePlace::Replace(_)) {
-            usize::from(rules.remove(index).uses_conntrack())
-        } else {
-            0
-        };
-        rules.insert(index, rule);
-        ruleset.ct_rules = ruleset.ct_rules + added - removed;
-        self.changed(ruleset);
-        Ok(handle)
-    }
-
-    /// Delete one rule by handle, or every rule in the chain when
-    /// `handle` is 0 (`NFT_MSG_DELRULE` flush form).
-    pub fn delete_nft_rule(
-        &self,
-        table: &str,
-        chain: &str,
-        handle: u64,
-    ) -> Result<(), RulesetError> {
-        let mut guard = self.inner.lock();
-        let ruleset = &mut *guard;
-        let rules = &mut ruleset
-            .table_mut(table)?
-            .chains
-            .iter_mut()
-            .find(|c| c.name == chain)
-            .ok_or(RulesetError::NotFound)?
-            .rules;
-        let ct_before = count_ct(rules);
-        if handle == 0 {
-            rules.clear();
-        } else {
-            let pos = rules
-                .iter()
-                .position(|r| r.handle == handle)
-                .ok_or(RulesetError::NotFound)?;
-            rules.remove(pos);
-        }
-        let ct_after = count_ct(rules);
-        ruleset.ct_rules = ruleset.ct_rules - ct_before + ct_after;
-        self.changed(ruleset);
-        Ok(())
-    }
-
-    /// Create a set (`NFT_MSG_NEWSET`); returns its set id.
-    pub fn create_set(
-        &self,
-        table: &str,
-        name: &str,
-        key_type: u32,
-        key_len: u32,
-        flags: u32,
-    ) -> Result<u32, RulesetError> {
-        let mut ruleset = self.inner.lock();
-        let id = ruleset.next_set_id;
-        if ruleset
-            .table(table)?
-            .sets
-            .iter()
-            .any(|set| set.name == name)
-        {
-            return Err(RulesetError::AlreadyExists);
-        }
-        ruleset.table_mut(table)?.sets.push(super::rules::NftSet {
-            name: name.to_string(),
-            id,
-            key_type,
-            key_len,
-            flags,
-            elements: BTreeSet::new(),
-        });
-        ruleset.next_set_id = id.wrapping_add(1).max(1);
-        self.changed(&mut ruleset);
-        Ok(id)
-    }
-
-    /// Delete a set no rule looks into.
-    pub fn delete_set(&self, table: &str, name: &str) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        let in_table = ruleset.table(table)?;
-        let id = in_table
-            .sets
-            .iter()
-            .find(|set| set.name == name)
-            .ok_or(RulesetError::NotFound)?
-            .id;
-        let used = in_table
-            .chains
-            .iter()
-            .flat_map(|chain| &chain.rules)
-            .flat_map(|rule| &rule.exprs)
-            .any(|expr| matches!(expr, Expr::Lookup { set_id, .. } if *set_id == id));
-        if used {
-            return Err(RulesetError::NotEmpty);
-        }
-        ruleset.table_mut(table)?.sets.retain(|set| set.id != id);
-        self.changed(&mut ruleset);
-        Ok(())
-    }
-
-    /// Add/remove set elements (`NFT_MSG_NEWSETELEM`/`DELSETELEM`).
-    pub fn set_elements(
-        &self,
-        table: &str,
-        name: &str,
-        elements: &[u64],
-        add: bool,
-    ) -> Result<(), RulesetError> {
-        let mut ruleset = self.inner.lock();
-        let set = ruleset
-            .table_mut(table)?
-            .sets
-            .iter_mut()
-            .find(|set| set.name == name)
-            .ok_or(RulesetError::NotFound)?;
-        for element in elements {
-            if add {
-                set.elements.insert(*element);
-            } else {
-                set.elements.remove(element);
-            }
-        }
-        self.changed(&mut ruleset);
-        Ok(())
-    }
-
-    /// A copy of set `name` in `table` without its elements.
-    pub fn set_info(&self, table: &str, name: &str) -> Option<super::rules::NftSet> {
-        let ruleset = self.inner.lock();
-        let set = ruleset
-            .table(table)
-            .ok()?
-            .sets
-            .iter()
-            .find(|set| set.name == name)?;
-        Some(super::rules::NftSet {
-            name: set.name.clone(),
-            elements: BTreeSet::new(),
-            ..*set
-        })
     }
 
     /// The verdict of the base chains at `hook`, which run in ascending
@@ -571,78 +925,26 @@ impl Filter {
         ct_state: Option<conntrack::CtState>,
         packet: &nft_expr::Packet,
     ) -> Verdict {
-        let mut pkt = *packet;
-        self.eval_hook_mut(hook, tuple, iface_in, iface_out, ct_state, &mut pkt)
-    }
-
-    /// [`Self::eval_hook`] with packet mutation (NAT/mark) visible
-    /// to the caller.
-    pub fn eval_hook_mut(
-        &self,
-        hook: HookPoint,
-        tuple: &Tuple,
-        iface_in: &str,
-        iface_out: &str,
-        ct_state: Option<conntrack::CtState>,
-        packet: &mut nft_expr::Packet,
-    ) -> Verdict {
-        let tables = self.inner.lock().tables.clone();
-        let mut chains: Vec<(i32, &Table, &Chain)> = Vec::new();
-        for table in tables.iter() {
-            for chain in &table.chains {
-                if let Some(base) = chain.base.filter(|base| base.hook == hook) {
-                    chains.push((base.priority, table, chain));
-                }
-            }
-        }
-        chains.sort_by_key(|(priority, ..)| *priority);
-        for (_, table, chain) in chains {
-            match eval_base_chain(table, chain, tuple, iface_in, iface_out, ct_state, packet) {
-                Verdict::Accept => continue,
-                v => return v,
-            }
-        }
-        Verdict::Accept
+        let fields = Fields {
+            tuple,
+            iface_in,
+            iface_out,
+            ct_state,
+        };
+        let mut packet = *packet;
+        let tables = self.snapshot();
+        let chains = tables.base_chains(hook, &(i32::MIN..=i32::MAX));
+        tables.eval(chains, &fields, &mut packet)
     }
 
     /// Consistent ruleset snapshot for read-only nfnetlink enumeration:
     /// userspace never observes a table/chain/rule mixture from different
     /// updates.
-    pub fn snapshot(&self) -> Arc<Vec<Table>> {
+    pub fn snapshot(&self) -> Arc<Tables> {
         self.inner.lock().tables.clone()
     }
 
-    /// Start an nfnetlink batch: a private copy of the ruleset to change, and
-    /// the generation it was made from for [`Self::commit`].
-    pub(crate) fn fork(&self) -> (u32, Filter) {
-        let ruleset = self.inner.lock().clone();
-        (ruleset.generation, Self::with(ruleset))
-    }
-
-    /// End an nfnetlink batch (`nf_tables_commit`): packets see all changes
-    /// of `fork` at once, as one new generation. False, with nothing changed,
-    /// when the ruleset is no longer the one `fork` was made from.
-    pub(crate) fn commit(&self, base: u32, fork: &Filter) -> bool {
-        let mut new = fork.inner.lock().clone();
-        if new.generation == base {
-            return true;
-        }
-        let old = {
-            let mut live = self.inner.lock();
-            if live.generation != base {
-                return false;
-            }
-            new.generation = base;
-            let old = core::mem::replace(&mut *live, new);
-            self.changed(&mut live);
-            old
-        };
-        // Freed outside the lock.
-        drop(old);
-        true
-    }
-
-    pub(crate) fn snapshot_with_generation(&self) -> (u32, Arc<Vec<Table>>) {
+    pub(crate) fn snapshot_with_generation(&self) -> (u32, Arc<Tables>) {
         let ruleset = self.inner.lock();
         (ruleset.generation, ruleset.tables.clone())
     }
@@ -654,9 +956,13 @@ impl Filter {
     /// Reset to empty. Test-only.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
-        let mut ruleset = self.inner.lock();
-        *ruleset = Ruleset::new();
-        self.publish(&ruleset);
+        let new = Ruleset::new();
+        let old = {
+            let mut live = self.inner.lock();
+            self.publish(&new);
+            core::mem::replace(&mut *live, new)
+        };
+        self.retire(old.tables);
     }
 }
 
@@ -703,12 +1009,13 @@ pub fn nf_table_set_policy_in(net_ns_id: u64, table: &str, chain: &str, v: Verdi
 
 // ── Hooks ───────────────────────────────────────────────────────────
 
-fn filter_for(hook: HookPoint, ctx: &mut PktCtx<'_>) -> Verdict {
+/// Run the base chains at the packet's hook with one of `priorities`.
+fn filter_for(ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict {
     if ctx.net_ns_id == 0 {
-        return filter_with(filter(), conntrack::ct(), hook, ctx);
+        return filter_with(filter(), conntrack::ct(), ctx, priorities);
     }
-    match super::namespace::lookup(ctx.net_ns_id) {
-        Some(ns) => filter_with(&ns.filter, &ns.conntrack, hook, ctx),
+    match ctx.netfilter() {
+        Some(ns) => filter_with(&ns.filter, &ns.conntrack, ctx, priorities),
         None => Verdict::Accept,
     }
 }
@@ -716,10 +1023,17 @@ fn filter_for(hook: HookPoint, ctx: &mut PktCtx<'_>) -> Verdict {
 fn filter_with(
     filter: &Filter,
     table: &conntrack::Conntrack,
-    hook: HookPoint,
     ctx: &mut PktCtx<'_>,
+    priorities: &RangeInclusive<i32>,
 ) -> Verdict {
+    let hook = ctx.hook;
     if !filter.runs_at(hook) {
+        return Verdict::Accept;
+    }
+    // Most parts of a hook point have no chain, and need nothing of the packet.
+    let tables = filter.snapshot();
+    let chains = tables.base_chains(hook, priorities);
+    if chains.is_empty() {
         return Verdict::Accept;
     }
     let packet = ctx.packet();
@@ -747,9 +1061,17 @@ fn filter_with(
             0
         }
     };
-    let ct_state = filter
-        .uses_conntrack()
-        .then(|| conntrack::packet_state(table, packet));
+    // Chains that run before tracking see a packet of no flow
+    // (`nft_ct_get_eval`).
+    let tracked = !matches!(hook, HookPoint::PreRouting | HookPoint::LocalOut)
+        || *priorities.start() >= NF_IP_PRI_CONNTRACK;
+    let ct_state = filter.uses_conntrack().then(|| {
+        if tracked {
+            conntrack::packet_state(table, packet, ctx.conntrack_id)
+        } else {
+            conntrack::CtState::Invalid
+        }
+    });
     let mut facts = nft_expr::Packet {
         saddr4: u32::from_be_bytes(tuple.src_ip),
         daddr4: u32::from_be_bytes(tuple.dst_ip),
@@ -759,6 +1081,8 @@ fn filter_with(
         no_ports: !has_ports,
         iif: crate::iface::ifindex_of(ctx.iface_in).unwrap_or(0),
         oif: crate::iface::ifindex_of(ctx.iface_out).unwrap_or(0),
+        iifname: nft_expr::ifname(ctx.iface_in),
+        oifname: nft_expr::ifname(ctx.iface_out),
         len: packet.len() as u32,
         ct_state: match ct_state {
             // Linux NF_CT_STATE_* bits. A packet without a flow is invalid.
@@ -769,45 +1093,84 @@ fn filter_with(
         },
         mark: ctx.mark,
     };
-    let verdict = filter.eval_hook_mut(
-        hook,
-        &tuple,
-        ctx.iface_in,
-        ctx.iface_out,
+    let fields = Fields {
+        tuple: &tuple,
+        iface_in: ctx.iface_in,
+        iface_out: ctx.iface_out,
         ct_state,
-        &mut facts,
-    );
+    };
+    let verdict = tables.eval(chains, &fields, &mut facts);
     ctx.mark = facts.mark;
     verdict
 }
 
-pub fn filter_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::PreRouting, ctx)
-}
-pub fn filter_input(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::LocalIn, ctx)
-}
-pub fn filter_forward(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::Forward, ctx)
-}
-pub fn filter_output(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::LocalOut, ctx)
-}
-pub fn filter_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::PostRouting, ctx)
+/// Run the chains of the packet's hook whose priority is from `FIRST` to
+/// `LAST`.
+fn filter_between<const FIRST: i32, const LAST: i32>(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_for(ctx, &(FIRST..=LAST))
 }
 
-/// Register the filter hooks at priority `0` (sits between conntrack
-/// `-200` and NAT `+100`).
+pub fn filter_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_between::<{ i32::MIN }, { i32::MAX }>(ctx)
+}
+pub fn filter_input(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_between::<{ i32::MIN }, { i32::MAX }>(ctx)
+}
+pub fn filter_forward(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_between::<{ i32::MIN }, { i32::MAX }>(ctx)
+}
+
+/// Register the filter hooks. Something else runs in between at three of the
+/// points, so a base chain runs in the part its priority is in. One with the
+/// very priority of reassembly or of tracking comes after it, one with that
+/// of address translation before it. Hooks of one priority run in the order
+/// they were registered: this comes after `conntrack`.
 pub fn register_default_hooks() {
+    use HookPoint::{Forward, LocalIn, LocalOut, PostRouting, PreRouting};
+    const FIRST: i32 = i32::MIN;
+    const LAST: i32 = i32::MAX;
+    const BEFORE_DEFRAG: i32 = NF_IP_PRI_CONNTRACK_DEFRAG - 1;
+    const BEFORE_CONNTRACK: i32 = NF_IP_PRI_CONNTRACK - 1;
+    const AFTER_NAT_DST: i32 = NF_IP_PRI_NAT_DST + 1;
+    const AFTER_NAT_SRC: i32 = NF_IP_PRI_NAT_SRC + 1;
     // The ruleset exists before a packet, which may arrive in the middle of
     // anything, first asks for it.
     let _ = filter();
-    super::nf_register_hook(HookPoint::PreRouting, 0, filter_prerouting);
-    super::nf_register_hook(HookPoint::LocalIn, 0, filter_input);
-    super::nf_register_hook(HookPoint::Forward, 0, filter_forward);
-    super::nf_register_hook(HookPoint::LocalOut, 0, filter_output);
-    super::nf_register_hook(HookPoint::PostRouting, 0, filter_postrouting);
+    for hook in [PreRouting, LocalOut] {
+        super::nf_register_hook(hook, FIRST, filter_between::<FIRST, BEFORE_DEFRAG>);
+        super::nf_register_hook(
+            hook,
+            NF_IP_PRI_CONNTRACK_DEFRAG,
+            filter_between::<NF_IP_PRI_CONNTRACK_DEFRAG, BEFORE_CONNTRACK>,
+        );
+    }
+    super::nf_register_hook(
+        PreRouting,
+        NF_IP_PRI_CONNTRACK,
+        filter_between::<NF_IP_PRI_CONNTRACK, NF_IP_PRI_NAT_DST>,
+    );
+    super::nf_register_hook(
+        PreRouting,
+        AFTER_NAT_DST,
+        filter_between::<AFTER_NAT_DST, LAST>,
+    );
+    super::nf_register_hook(
+        LocalOut,
+        NF_IP_PRI_CONNTRACK,
+        filter_between::<NF_IP_PRI_CONNTRACK, LAST>,
+    );
+    super::nf_register_hook(LocalIn, 0, filter_input);
+    super::nf_register_hook(Forward, 0, filter_forward);
+    super::nf_register_hook(
+        PostRouting,
+        FIRST,
+        filter_between::<FIRST, NF_IP_PRI_NAT_SRC>,
+    );
+    super::nf_register_hook(
+        PostRouting,
+        AFTER_NAT_SRC,
+        filter_between::<AFTER_NAT_SRC, LAST>,
+    );
 }
 
 /// One-shot initializer — installs filter + conntrack + NAT hooks.
@@ -820,23 +1183,28 @@ pub fn init_all_default_hooks() {
 /// `NFT_JUMP_STACK_SIZE`.
 const JUMP_STACK: usize = 16;
 
+/// What the rules of in-kernel users match on.
+struct Fields<'a> {
+    tuple: &'a Tuple,
+    iface_in: &'a str,
+    iface_out: &'a str,
+    ct_state: Option<conntrack::CtState>,
+}
+
 /// `nft_do_chain`: the verdict of base chain `base`, following the jumps of
-/// its rules into the regular chains of `table`. Jumps never lead in a circle
-/// ([`Filter::add_nft_rule`]).
+/// its rules into the regular chains of `table`, which lead neither in a
+/// circle nor too far ([`Ruleset::validate`]).
 fn eval_base_chain(
     table: &Table,
     base: &Chain,
-    tuple: &Tuple,
-    iface_in: &str,
-    iface_out: &str,
-    ct_state: Option<conntrack::CtState>,
+    fields: &Fields<'_>,
     packet: &mut nft_expr::Packet,
 ) -> Verdict {
-    let in_set = |id: u32, value: u64| {
+    let in_set = |set: u64, value: u128| {
         table
             .sets
-            .iter()
-            .any(|set| set.id == id && set.elements.contains(&value))
+            .get(&set)
+            .is_some_and(|set| set.elements.contains(&value))
     };
     // The rule to go on with in each chain a jump left.
     let mut stack: [(&Chain, usize); JUMP_STACK] = [(base, 0); JUMP_STACK];
@@ -847,27 +1215,32 @@ fn eval_base_chain(
         while let Some(rule) = chain.rules.get(next) {
             next += 1;
             if rule.handle == 0 {
-                if rule.m.matches(tuple, iface_in, iface_out, ct_state) {
+                if rule.m.matches(
+                    fields.tuple,
+                    fields.iface_in,
+                    fields.iface_out,
+                    fields.ct_state,
+                ) {
                     return rule.verdict;
                 }
                 continue;
             }
-            let Some(reached) = nft_expr::eval_rule_outcome(&rule.exprs, packet, &in_set) else {
-                continue;
-            };
-            if rule.exprs.iter().any(|e| matches!(e, Expr::Counter)) {
-                rule.counter.add(packet.len);
-            }
-            if reached != RuleOutcome::Verdict(nft_expr::Verdict::Continue) {
-                outcome = Some(reached);
-                break;
+            match nft_expr::eval_rule_outcome(&rule.exprs, packet, &in_set, Some(&rule.counter)) {
+                None | Some(RuleOutcome::Verdict(nft_expr::Verdict::Continue)) => {}
+                reached => {
+                    outcome = reached;
+                    break;
+                }
             }
         }
         match outcome {
             Some(RuleOutcome::Verdict(nft_expr::Verdict::Accept)) => return Verdict::Accept,
             Some(RuleOutcome::Verdict(nft_expr::Verdict::Drop)) => return Verdict::Drop,
-            Some(RuleOutcome::Jump { chain: name, goto }) => {
-                let Ok(target) = find_chain(table, &name) else {
+            Some(RuleOutcome::Jump {
+                chain: target,
+                goto,
+            }) => {
+                let Some(target) = table.chains.get(&target) else {
                     return Verdict::Drop;
                 };
                 if !goto {
@@ -877,7 +1250,7 @@ fn eval_base_chain(
                     stack[depth] = (chain, next);
                     depth += 1;
                 }
-                (chain, next) = (target, 0);
+                (chain, next) = (&**target, 0);
             }
             // The end of the chain, or a return from it.
             Some(RuleOutcome::Verdict(nft_expr::Verdict::Continue) | RuleOutcome::Return)

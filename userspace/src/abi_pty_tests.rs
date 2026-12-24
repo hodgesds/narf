@@ -624,6 +624,11 @@ fn console_job_control(
     const TIOCGSID: u64 = 0x5429;
     const VT_ACTIVATE: u64 = 0x5606;
     const KDSETMODE: u64 = 0x4B3A;
+    const KDSKBMODE: u64 = 0x4B45;
+    const KDSKBENT: u64 = 0x4B47;
+    const KDSIGACCEPT: u64 = 0x4B4E;
+    const KDSKBDIACRUC: u64 = 0x4BFB;
+    const K_UNICODE: u64 = 3;
     const O_NONBLOCK: u64 = 0o4000;
 
     let ioctl = |fd: u64, cmd: u64, arg: u64| call(Syscall::Ioctl.raw(), a2(fd, cmd, arg));
@@ -642,6 +647,13 @@ fn console_job_control(
             .ok_or("open(/dev/tty1) failed")
     };
 
+    // MAX_DIACR entries: what is too many for whom the ioctl is allowed.
+    let mut accents = 256u32;
+    let accents = &mut accents as *mut u32 as u64;
+    // `struct kbentry`: key 30 of the plain table.
+    let mut entry = [0u8, 30, 0x61, 0];
+    let entry = entry.as_mut_ptr() as u64;
+
     set_task(owner);
     let mine = open_tty1(O_RDWR | O_NOCTTY)?;
     if get(mine, TIOCGSID) != Some(ENOTTY)
@@ -650,6 +662,8 @@ fn console_job_control(
         || ioctl(mine, TIOCNOTTY, 0) != Some(ENOTTY)
         || ioctl(mine, VT_ACTIVATE, 1) != Some(EPERM)
         || ioctl(mine, KDSETMODE, 0) != Some(EPERM)
+        || ioctl(mine, KDSKBMODE, K_UNICODE) != Some(EPERM)
+        || ioctl(mine, KDSKBDIACRUC, accents) != Some(EPERM)
     {
         return Err("a console that is not the caller's terminal obeyed it");
     }
@@ -662,8 +676,14 @@ fn console_job_control(
     if set_fg(mine, owner) != Some(0)
         || ioctl(mine, VT_ACTIVATE, 1) != Some(0)
         || ioctl(mine, KDSETMODE, 0) != Some(0)
+        || ioctl(mine, KDSKBMODE, K_UNICODE) != Some(0)
+        || ioctl(mine, KDSKBDIACRUC, accents) != Some(EINVAL)
     {
         return Err("the console did not obey the session that has it");
+    }
+    // The key map is every VT's, and a kbrequest signal needs CAP_KILL too.
+    if ioctl(mine, KDSKBENT, entry) != Some(EPERM) || ioctl(mine, KDSIGACCEPT, 28) != Some(EPERM) {
+        return Err("having the terminal stood in for a capability");
     }
     if set_fg(mine, 0x6BFF_FFF0) != Some(ESRCH) || set_fg(mine, other) != Some(EPERM) {
         return Err("TIOCSPGRP accepted a group that is not in the session");
@@ -684,6 +704,9 @@ fn console_job_control(
     if ioctl(mine, TIOCNOTTY, 0) != Some(0) || set_fg(mine, owner) != Some(ENOTTY) {
         return Err("TIOCNOTTY left the console with the session");
     }
+    if port.fg_pgrp() != 0 || !has_sighup(owner) {
+        return Err("TIOCNOTTY did not tell the foreground group");
+    }
     set_task(other);
     let theirs = open_tty1(O_RDWR)?;
     if get(theirs, TIOCGPGRP) != Some(other as i64) || port.fg_pgrp() != other {
@@ -700,5 +723,418 @@ fn console_job_control(
     if read == Some(EINTR) {
         return Err("a console the session lost stopped a member that read it");
     }
+
+    // The leader exits with the member's group in the foreground.
+    crate::handlers::__test_set_sid(member, other);
+    crate::handlers::ctty_fork(other, member);
+    set_task(other);
+    if set_fg(theirs, member) != Some(0) || has_sighup(member) {
+        return Err("the second leader could not set its foreground group");
+    }
+    crate::handlers::disassociate_ctty(other, true);
+    if !has_sighup(member) || port.fg_pgrp() != 0 {
+        return Err("the exit of a console's leader must hang up on the foreground group");
+    }
+    if crate::handlers::task_ctty(member).is_some() {
+        return Err("a member kept the console of a leader that exited");
+    }
     Ok(())
 }
+
+/// SIGHUP is pending for `task`.
+fn has_sighup(task: u64) -> bool {
+    has_signal(task, 1)
+}
+
+fn has_signal(task: u64, signum: u32) -> bool {
+    crate::handlers::signal_pending_of(task) & crate::handlers::sig_bit(signum) != 0
+}
+
+/// The leaders of two sessions, and a job of the first.
+const LEADER: u64 = 0x6B20_0001;
+const OTHER: u64 = 0x6B20_0002;
+const JOB: u64 = 0x6B20_0003;
+const TIOCSCTTY: u64 = 0x540E;
+const TIOCGPGRP: u64 = 0x540F;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCNOTTY: u64 = 0x5422;
+const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
+
+/// Run `body` with [`LEADER`], [`OTHER`] and [`JOB`], none of which has a
+/// controlling terminal.
+fn with_sessions(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    with_setup(|| {
+        for task in [LEADER, OTHER, JOB] {
+            crate::task::release_task(task);
+            let _ = crate::task::Task::new_registered(task, task);
+            crate::handlers::register_task_to_pid(task, task);
+            crate::handlers::register_pid_task_mapping(task, task);
+            crate::handlers::__test_set_sid(task, task);
+            crate::handlers::__test_set_pgid(task, task);
+            crate::handlers::detach_controlling_tty(task);
+        }
+        // A group of its own, in the first session.
+        crate::handlers::__test_set_sid(JOB, LEADER);
+        let outcome = body();
+        set_task(FAKE_TASK);
+        for task in [LEADER, OTHER, JOB] {
+            crate::task::release_task(task);
+        }
+        crate::handlers::parent_of_remove(JOB);
+        // Closes the ptys, with nobody left to tell.
+        fd::__test_reset();
+        crate::handlers::__test_ctty_reset();
+        crate::handlers::__test_sid_reset();
+        crate::handlers::__test_pgid_reset();
+        outcome
+    })
+}
+
+/// Open the slave `index` as the current task.
+fn open_slave(index: u32, flags: u64) -> Result<u64, &'static str> {
+    let path = alloc::format!("/dev/pts/{index}\0");
+    call_open(path.as_ptr() as u64, flags)
+        .and_then(|fd| u64::try_from(fd).ok())
+        .ok_or("open(/dev/pts/N) failed")
+}
+
+fn tty_ioctl(fd: u64, cmd: u64, arg: u64) -> Option<i64> {
+    call(Syscall::Ioctl.raw(), a2(fd, cmd, arg))
+}
+
+/// `tcgetpgrp`: the group, or the negative errno.
+fn foreground(fd: u64) -> Option<i64> {
+    let mut pgrp = -1i32;
+    let rc = tty_ioctl(fd, TIOCGPGRP, &mut pgrp as *mut i32 as u64)?;
+    Some(if rc == 0 { i64::from(pgrp) } else { rc })
+}
+
+fn set_foreground(fd: u64, pgrp: u64) -> Option<i64> {
+    let mut pgrp = pgrp as i32;
+    tty_ioctl(fd, TIOCSPGRP, &mut pgrp as *mut i32 as u64)
+}
+
+/// `task` has no controlling terminal: `/dev/tty` is ENXIO.
+fn is_detached(task: u64) -> bool {
+    set_task(task);
+    call_open(c"/dev/tty".as_ptr() as u64, O_RDWR | O_NOCTTY) == Some(ENXIO)
+}
+
+/// `tty_open_proc_set_tty` and `tiocsctty` for a pty: the leader that opens a
+/// free slave for reading without O_NOCTTY has it, by path or by TIOCGPTPEER.
+/// Another session takes it only with CAP_SYS_ADMIN and `arg == 1`, and then
+/// the first has none.
+fn smoke_abi_pty_open_takes_a_free_terminal() -> TestResult {
+    with_sessions(|| {
+        set_task(LEADER);
+        let (master, index) = open_master()?;
+        for task in [LEADER, OTHER, JOB] {
+            crate::handlers::__test_set_caps(task, 0, 0);
+        }
+        for flags in [O_RDWR | O_NOCTTY, O_WRONLY] {
+            let fd = open_slave(index, flags)?;
+            if foreground(fd) != Some(ENOTTY) || !is_detached(LEADER) {
+                return Err("an open with O_NOCTTY, or only for writing, took the terminal");
+            }
+        }
+        let mine = open_slave(index, O_RDONLY)?;
+        if foreground(mine) != Some(LEADER as i64) || is_detached(LEADER) {
+            return Err("opening a free slave did not make it the leader's terminal");
+        }
+        crate::handlers::ctty_fork(LEADER, JOB);
+
+        set_task(OTHER);
+        let theirs = open_slave(index, O_RDWR)?;
+        if foreground(theirs) != Some(ENOTTY)
+            || tty_ioctl(theirs, TIOCSCTTY, 0) != Some(EPERM)
+            || tty_ioctl(theirs, TIOCSCTTY, 1) != Some(EPERM)
+        {
+            return Err("a session took another's terminal without a capability");
+        }
+        const CAP_SYS_ADMIN: u64 = 1 << 21;
+        crate::handlers::__test_set_caps(OTHER, CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+        if tty_ioctl(theirs, TIOCSCTTY, 0) != Some(EPERM)
+            || tty_ioctl(theirs, TIOCSCTTY, 1) != Some(0)
+            || foreground(theirs) != Some(OTHER as i64)
+        {
+            return Err("TIOCSCTTY with arg 1 and CAP_SYS_ADMIN must take the terminal");
+        }
+        if !is_detached(LEADER) || !is_detached(JOB) {
+            return Err("the session that lost the terminal still has it");
+        }
+
+        set_task(OTHER);
+        if tty_ioctl(theirs, TIOCNOTTY, 0) != Some(0) {
+            return Err("TIOCNOTTY failed");
+        }
+        set_task(LEADER);
+        let peer = |flags: u64| {
+            tty_ioctl(master, TIOCGPTPEER, flags)
+                .and_then(|fd| u64::try_from(fd).ok())
+                .ok_or("TIOCGPTPEER failed")
+        };
+        if foreground(peer(O_RDWR | O_NOCTTY)?) != Some(ENOTTY) {
+            return Err("TIOCGPTPEER with O_NOCTTY took the terminal");
+        }
+        if foreground(peer(O_RDWR)?) != Some(LEADER as i64) {
+            return Err("TIOCGPTPEER did not take the free terminal");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_open_takes_a_free_terminal);
+
+/// `TIOCNOTTY` on a pty (`no_tty`): only through the slave that is the caller's
+/// terminal. A member gives it up for itself, the leader for its session, with
+/// SIGHUP to the foreground group, and then it is free.
+fn smoke_abi_pty_tiocnotty_gives_the_terminal_up() -> TestResult {
+    with_sessions(|| {
+        set_task(LEADER);
+        let (master, index) = open_master()?;
+        let mine = open_slave(index, O_RDWR)?;
+        if set_foreground(mine, JOB) != Some(0) {
+            return Err("the leader could not set its foreground group");
+        }
+        if tty_ioctl(master, TIOCNOTTY, 0) != Some(ENOTTY) {
+            return Err("TIOCNOTTY through the master must be ENOTTY");
+        }
+        set_task(OTHER);
+        let theirs = open_slave(index, O_RDWR)?;
+        if tty_ioctl(theirs, TIOCNOTTY, 0) != Some(ENOTTY) {
+            return Err("TIOCNOTTY on another session's terminal must be ENOTTY");
+        }
+
+        crate::handlers::ctty_fork(LEADER, JOB);
+        set_task(JOB);
+        let job_fd = open_slave(index, O_RDWR)?;
+        if tty_ioctl(job_fd, TIOCNOTTY, 0) != Some(0) || !is_detached(JOB) || has_sighup(JOB) {
+            return Err("a member's TIOCNOTTY must detach that member and signal nobody");
+        }
+        set_task(LEADER);
+        if foreground(mine) != Some(JOB as i64) {
+            return Err("a member's TIOCNOTTY took the terminal from the session");
+        }
+
+        crate::handlers::ctty_fork(LEADER, JOB);
+        if tty_ioctl(mine, TIOCNOTTY, 0) != Some(0) || foreground(mine) != Some(ENOTTY) {
+            return Err("TIOCNOTTY left the terminal with the leader");
+        }
+        if !has_sighup(JOB) || has_sighup(LEADER) || !is_detached(JOB) {
+            return Err("the leader's TIOCNOTTY must hang up on the foreground group");
+        }
+        set_task(OTHER);
+        let free = open_slave(index, O_RDWR)?;
+        if foreground(free) != Some(OTHER as i64) {
+            return Err("a terminal that was given up is not free");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_tiocnotty_gives_the_terminal_up
+);
+
+/// Who hears of the end of a session's terminal. The master closes
+/// (`tty_signal_session_leader`): SIGHUP to the leader, and to the foreground
+/// group when the leader exits. The leader exits (`disassociate_ctty`): SIGHUP
+/// to the foreground group, and the terminal is free.
+fn smoke_abi_pty_hangup_reaches_the_session() -> TestResult {
+    with_sessions(|| {
+        let mut byte = 0u8;
+        let byte = &mut byte as *mut u8 as u64;
+        set_task(LEADER);
+        let (master, index) = open_master()?;
+        let mine = open_slave(index, O_RDWR)?;
+        crate::handlers::ctty_fork(LEADER, JOB);
+        if set_foreground(mine, JOB) != Some(0) {
+            return Err("the leader could not set its foreground group");
+        }
+        close(master);
+        if !has_sighup(LEADER) || has_sighup(JOB) {
+            return Err("closing the master must send SIGHUP to the leader alone");
+        }
+        if !is_detached(JOB) || !is_detached(LEADER) {
+            return Err("the session kept a terminal whose master is closed");
+        }
+        if call(Syscall::Read.raw(), a2(mine, byte, 1)) != Some(0)
+            || call(Syscall::Write.raw(), a2(mine, byte, 1)) != Some(EIO)
+            || foreground(mine) != Some(EIO)
+        {
+            return Err("the slave is not hung up after the master closed");
+        }
+        crate::handlers::disassociate_ctty(LEADER, true);
+        if !has_sighup(JOB) {
+            return Err("the old foreground group outlived the leader without a SIGHUP");
+        }
+
+        crate::handlers::__test_signal_reset();
+        crate::handlers::__test_set_sid(JOB, OTHER);
+        set_task(OTHER);
+        let (_master, index) = open_master()?;
+        let theirs = open_slave(index, O_RDWR)?;
+        crate::handlers::ctty_fork(OTHER, JOB);
+        if set_foreground(theirs, JOB) != Some(0) {
+            return Err("the second leader could not set its foreground group");
+        }
+        crate::handlers::disassociate_ctty(OTHER, true);
+        if !has_sighup(JOB) || has_sighup(OTHER) || !is_detached(JOB) {
+            return Err("the leader's exit must hang up on the foreground group alone");
+        }
+        // The pty is owned by its opener, as both are root here.
+        set_task(LEADER);
+        let next = open_slave(index, O_RDWR)?;
+        if foreground(next) != Some(LEADER as i64) {
+            return Err("the terminal of a session that ended is not free");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_hangup_reaches_the_session);
+
+/// The master closes when the leader has given its session up already
+/// (`tty_old_pgrp` finds nobody to keep it): the foreground group hears of it
+/// at once.
+fn smoke_abi_pty_hangup_without_a_leader_reaches_the_job() -> TestResult {
+    with_sessions(|| {
+        set_task(LEADER);
+        let (master, index) = open_master()?;
+        let mine = open_slave(index, O_RDWR)?;
+        crate::handlers::ctty_fork(LEADER, JOB);
+        if set_foreground(mine, JOB) != Some(0) {
+            return Err("the leader could not set its foreground group");
+        }
+        crate::handlers::__test_set_sid(LEADER, OTHER);
+        close(master);
+        if !has_sighup(JOB) {
+            return Err("the foreground group was left without a SIGHUP");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_hangup_without_a_leader_reaches_the_job
+);
+
+/// `tty_check_change`: a background group that changes its terminal gets
+/// SIGTTOU, unless the caller blocks it. An orphaned one, which nobody could
+/// continue, gets EIO, and EIO for a read too.
+fn smoke_abi_pty_background_group_changes_nothing() -> TestResult {
+    const TCSETS: u64 = 0x5402;
+    const TCFLSH: u64 = 0x540B;
+    const SIGTTOU: u32 = 22;
+    with_sessions(|| {
+        set_task(LEADER);
+        let (master, index) = open_master()?;
+        let _mine = open_slave(index, O_RDWR)?;
+        crate::handlers::ctty_fork(LEADER, JOB);
+        // The leader can continue its child's group.
+        crate::handlers::__test_parent_of_set(JOB, LEADER);
+
+        set_task(JOB);
+        let fd = open_slave(index, O_RDWR)?;
+        let mut termios = [0u8; 64];
+        let termios = termios.as_mut_ptr() as u64;
+        if tty_ioctl(fd, TCGETS, termios) != Some(0) || has_signal(JOB, SIGTTOU) {
+            return Err("a background group must be able to read the termios");
+        }
+        for (cmd, arg) in [(TCSETS, termios), (TCFLSH, 0)] {
+            if tty_ioctl(fd, cmd, arg) == Some(0) || !has_signal(JOB, SIGTTOU) {
+                return Err("a background group changed the terminal without SIGTTOU");
+            }
+            crate::handlers::__test_signal_reset();
+        }
+        if set_foreground(fd, JOB) == Some(0) || !has_signal(JOB, SIGTTOU) {
+            return Err("a background group took the foreground without SIGTTOU");
+        }
+        crate::handlers::__test_signal_reset();
+
+        let ttou = crate::handlers::sig_bit(SIGTTOU);
+        crate::handlers::set_signal_mask_for_task(JOB, ttou);
+        if tty_ioctl(fd, TCSETS, termios) != Some(0) || has_signal(JOB, SIGTTOU) {
+            return Err("with SIGTTOU blocked the change must go through");
+        }
+        crate::handlers::set_signal_mask_for_task(JOB, 0);
+
+        crate::handlers::parent_of_remove(JOB);
+        let mut byte = 0u8;
+        let byte = &mut byte as *mut u8 as u64;
+        if tty_ioctl(fd, TCSETS, termios) != Some(EIO)
+            || set_foreground(fd, JOB) != Some(ENOTTY)
+            || call(Syscall::Read.raw(), a2(fd, byte, 1)) != Some(EIO)
+            || has_signal(JOB, SIGTTOU)
+        {
+            return Err("an orphaned background group must get an error and no signal");
+        }
+
+        set_task(LEADER);
+        if tty_ioctl(master, TCSETS, termios) != Some(0) {
+            return Err("the foreground group could not change the termios");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_background_group_changes_nothing
+);
+
+/// `kill_orphaned_pgrp`: when the parent of a stopped job in its own session
+/// exits, the job's group gets SIGHUP and goes on. One that is not stopped is
+/// left alone.
+fn smoke_abi_pty_orphaned_stopped_job_is_hung_up() -> TestResult {
+    with_sessions(|| {
+        set_task(OTHER);
+        crate::handlers::__test_parent_of_set(JOB, LEADER);
+        crate::handlers::__test_orphanize_children_of(LEADER);
+        if has_sighup(JOB) {
+            return Err("a running job was hung up when its parent exited");
+        }
+        crate::handlers::__test_parent_of_set(JOB, LEADER);
+        let job = crate::task::task_get(JOB).ok_or("the job is gone")?;
+        job.group_exec.stop.lock().stopped = true;
+        crate::handlers::__test_orphanize_children_of(LEADER);
+        if !has_sighup(JOB) || crate::jobctl::group_stop(JOB).stopped {
+            return Err("a stopped job was left stopped with nobody to continue it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_orphaned_stopped_job_is_hung_up
+);
+
+/// `vhangup(2)` on a pty, as login(1) uses it: the files open on the slave are
+/// hung up, and the leader has the terminal again once it opens it again.
+fn smoke_abi_pty_vhangup_then_open_again() -> TestResult {
+    with_sessions(|| {
+        set_task(LEADER);
+        let (master, index) = open_master()?;
+        let old = open_slave(index, O_RDWR)?;
+        if call(Syscall::Vhangup.raw(), a0(0)) != Some(0) {
+            return Err("vhangup failed");
+        }
+        let mut termios = [0u8; 64];
+        let termios = termios.as_mut_ptr() as u64;
+        if tty_ioctl(old, TCGETS, termios) != Some(EIO)
+            || foreground(old) != Some(EIO)
+            || set_foreground(old, LEADER) != Some(ENOTTY)
+            || tty_ioctl(old, TIOCSCTTY, 0) != Some(EIO)
+        {
+            return Err("vhangup left a file of the terminal in use");
+        }
+        if !has_sighup(LEADER) || !is_detached(LEADER) {
+            return Err("vhangup left the terminal with the session");
+        }
+        let new = open_slave(index, O_RDWR)?;
+        if foreground(new) != Some(LEADER as i64) || tty_ioctl(new, TCGETS, termios) != Some(0) {
+            return Err("the terminal cannot be opened again after vhangup");
+        }
+        close(master);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_vhangup_then_open_again);

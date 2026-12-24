@@ -82,9 +82,9 @@ impl<V> ExceptionTable<V> {
     }
 
     /// Keep the entries `keep` picks.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Key, &V) -> bool) {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Key, &mut V) -> bool) {
         let mut gone = Vec::new();
-        for (key, (_, value)) in &self.entries {
+        for (key, (_, value)) in &mut self.entries {
             if !keep(key, value) {
                 gone.push(*key);
             }
@@ -92,6 +92,13 @@ impl<V> ExceptionTable<V> {
         for key in gone {
             self.remove(&key);
         }
+    }
+
+    /// The destinations of `net_ns_id` and their values.
+    pub(crate) fn iter_in(&self, net_ns_id: u64) -> impl Iterator<Item = (&[u8; 16], &V)> {
+        self.entries
+            .range((net_ns_id, [0; 16])..=(net_ns_id, [0xFF; 16]))
+            .map(|((_, dst), (_, value))| (dst, value))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
