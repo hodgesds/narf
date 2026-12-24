@@ -9128,9 +9128,7 @@ fn exec_ptracer_capable(task: u64) -> bool {
 ///   * the saved and filesystem ids are reset to the effective ones on every
 ///     exec, not only on a transition.
 ///
-/// LINUX-GAP: `LSM_UNSAFE_SHARE` (another process shares this task's
-/// `fs_struct` via CLONE_FS) is not detected — NARF keeps no count of
-/// fs_struct sharers — so that arm of the downgrade never fires.
+/// `unsafe_share` is `LSM_UNSAFE_SHARE`, from [`FsExec`].
 fn cap_bprm_creds_from_file(
     task: u64,
     old: UidGid,
@@ -9138,6 +9136,7 @@ fn cap_bprm_creds_from_file(
     new: &mut UidGid,
     caps: &mut Caps,
     fcaps: Option<crate::file_caps::FileCapsGrant>,
+    unsafe_share: bool,
 ) -> bool {
     let root_uid = uid_from_user(task, 0).unwrap_or(u32::MAX);
     let has_fcap = fcaps.is_some_and(|f| f.has_fcap);
@@ -9169,7 +9168,7 @@ fn cap_bprm_creds_from_file(
     let id_changed = new.euid != old.euid || !cred_in_group_p(task, old, new.egid);
     if id_changed || gained {
         let nnp = read_prctl(task).no_new_privs;
-        if nnp || !exec_ptracer_capable(task) {
+        if nnp || unsafe_share || !exec_ptracer_capable(task) {
             if !task_capable_in_own_ns(task, CAP_SETUID) || nnp {
                 new.euid = new.uid;
                 new.egid = new.gid;
@@ -9262,7 +9261,8 @@ fn mm_ns_above(task: u64, file: &dyn narf_filesystem::FileOps) -> u32 {
 /// no file behind it (an anonymous memfd handed to `execveat`), which has
 /// no set-id bits to honour but still gets the capability recomputation.
 /// `mount_id` is the mount the file was opened on, `None` for one on no mount,
-/// and `mount_path` its path, for the attributes kept by path.
+/// and `mount_path` its path, for the attributes kept by path. `unsafe_share`:
+/// another process uses the caller's fs_struct ([`FsExec::is_shared`]).
 ///
 /// `Err` is the positive errno the exec fails with: `get_file_caps` refused
 /// the file's `security.capability` (malformed, or a legacy binary the
@@ -9272,6 +9272,7 @@ pub(crate) fn exec_prepare_credentials(
     file: Option<&dyn narf_filesystem::FileOps>,
     mount_path: &str,
     mount_id: Option<u64>,
+    unsafe_share: bool,
 ) -> Result<ExecCred, i64> {
     let old = read_uidgid(task);
     let old_caps = read_caps(task);
@@ -9282,7 +9283,15 @@ pub(crate) fn exec_prepare_credentials(
         bprm_fill_uid(task, file, &mut ids);
         fcaps = get_file_caps(task, file, mount_path, &old_caps)?;
     }
-    let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps, fcaps);
+    let secureexec = cap_bprm_creds_from_file(
+        task,
+        old,
+        old_caps,
+        &mut ids,
+        &mut caps,
+        fcaps,
+        unsafe_share,
+    );
     let unreadable = file.filter(|&f| would_dump(task, f));
     Ok(ExecCred {
         ids,
@@ -9723,7 +9732,10 @@ pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
     let mount_id = current_mount_id_at(&mount_path);
-    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id) else {
+    let shared = FsExec::begin(task).is_shared();
+    let Ok(cred) =
+        exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id, shared)
+    else {
         return false;
     };
     exec_commit_credentials(task, &cred);
@@ -9737,7 +9749,8 @@ pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
     let mount_id = current_mount_id_at(&mount_path);
-    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id)?;
+    let shared = FsExec::begin(task).is_shared();
+    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id, shared)?;
     exec_commit_credentials(task, &cred);
     Ok(cred.secureexec)
 }
@@ -15169,6 +15182,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
+    // `copy_fs`: the root and the directory of a program that is about to
+    // start are not to be shared with another process.
+    if flags & CLONE_FS != 0 && fs_in_exec(parent_pid) {
+        ctx.set_return(errno_ret(EAGAIN));
+        return;
+    }
 
     // The child's thread state (Linux `copy_thread`): the parent's segment
     // state and FS/GS bases, with CLONE_SETTLS applied — through `set_new_tls`,
@@ -15900,7 +15919,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // by either is seen by both); otherwise the child gets a copy. Without
     // the copy, a process exec'd inside a chroot couldn't fork+exec further
     // binaries from the chrooted rootfs.
-    fs_fork(parent_pid, child_tid.raw(), share_fs);
+    if share_fs {
+        fs_clone(parent_pid, child_tid.raw());
+    } else {
+        fs_fork(parent_pid, child_tid.raw(), false);
+    }
     // `personality` lives in task_struct, which `copy_process` duplicates for
     // every child regardless of CLONE_FS.
     personality_fork(parent_pid, child_tid.raw());
