@@ -462,7 +462,14 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             self.writeback_locked(&mut st).await?;
             drop(st);
             freed.sort_unstable();
-            let sec_per_clus = u64::from(self.bpb.sec_per_clus);
+            // The device's range of a run of clusters.
+            let blocks_per_sector = u64::from(self.bpb.bytes_per_sec)
+                / u64::from(self.device.logical_block_size()).max(1);
+            let blocks_per_cluster = u64::from(self.bpb.sec_per_clus) * blocks_per_sector;
+            let range = |first: u32, last: u32| narf_block::LbaRange {
+                start: u64::from(self.first_sector_of_cluster(first)) * blocks_per_sector,
+                blocks: u64::from(last - first + 1) * blocks_per_cluster,
+            };
             let mut run_start = freed[0];
             let mut prev = freed[0];
             for &cluster in &freed[1..] {
@@ -470,21 +477,11 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
                     prev = cluster;
                     continue;
                 }
-                self.device
-                    .discard(narf_block::LbaRange {
-                        start: u64::from(self.first_sector_of_cluster(run_start)),
-                        blocks: u64::from(prev - run_start + 1) * sec_per_clus,
-                    })
-                    .await;
+                self.device.discard(range(run_start, prev)).await;
                 run_start = cluster;
                 prev = cluster;
             }
-            self.device
-                .discard(narf_block::LbaRange {
-                    start: u64::from(self.first_sector_of_cluster(run_start)),
-                    blocks: u64::from(prev - run_start + 1) * sec_per_clus,
-                })
-                .await;
+            self.device.discard(range(run_start, prev)).await;
         }
         Ok(())
     }

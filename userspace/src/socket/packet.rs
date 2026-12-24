@@ -109,6 +109,14 @@ fn put_bytes(buf: &mut [u8], v: &[u8]) -> SocketOpResult {
     SocketOpResult::OptValue { n }
 }
 
+/// `addr` as the caller passed it, with its family.
+fn raw_sockaddr(addr: &SockAddr) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(2 + addr.body.len());
+    raw.extend_from_slice(&addr.family.to_ne_bytes());
+    raw.extend_from_slice(&addr.body);
+    raw
+}
+
 impl SocketFile {
     /// `packet_create` past `validate_socket_create`'s checks: build the
     /// kernel half in this socket's network namespace. `protocol` is the
@@ -184,12 +192,7 @@ impl SocketFile {
             | SocketOp::Accept
             | SocketOp::Shutdown { .. } => SocketOpResult::Err(SockError::NotSupported),
             SocketOp::Send { buf, addr, .. } => {
-                let name = addr.map(|a| {
-                    let mut raw = Vec::with_capacity(2 + a.body.len());
-                    raw.extend_from_slice(&a.family.to_ne_bytes());
-                    raw.extend_from_slice(&a.body);
-                    raw
-                });
+                let name = addr.as_ref().map(raw_sockaddr);
                 let prio = self.options.lock().ext.priority;
                 // `sockcm_init` + `sock_cmsg_send`: an `SO_PRIORITY` cmsg
                 // overrides `sk_priority` for this send.
@@ -687,6 +690,19 @@ impl SocketFile {
     pub(crate) fn packet_write(&self, data: &[u8]) -> Result<usize, i64> {
         let sock = self.packet_sock().ok_or(errno::EBADF)?;
         sock.sendmsg(data, None).map_err(i64::from)
+    }
+
+    /// The errno of a send of `len` bytes to `addr` whose data could not be
+    /// copied in, which failed with `errno`. `packet_snd` copies only after it
+    /// found the device up and `len` within its MTU.
+    pub(crate) fn packet_copy_errno(&self, len: usize, addr: Option<&SockAddr>, errno: i64) -> i64 {
+        let Some(sock) = self.packet_sock() else {
+            return errno;
+        };
+        match sock.check_send(len, addr.map(raw_sockaddr).as_deref()) {
+            Ok(()) => errno,
+            Err(e) => i64::from(e),
+        }
     }
 
     /// `sock_read_iter` → `packet_recvmsg(flags = 0)`: the head frame, cut

@@ -47,14 +47,40 @@ const O_NONBLOCK: u64 = 0o4000;
 // POSIX message queues
 // ════════════════════════════════════════════════════════════════════
 
-/// Resolve an mqd to its open-description id via the FileOps hook.
-fn queue_id_of(task: u64, mqd: u32) -> Option<u64> {
-    fd::with_table(task, |t| t.get(mqd).and_then(|e| e.ops.mq_queue_id())).flatten()
+/// The open file of a queue: `fd_file(f)` in `ipc/mqueue.c`.
+struct OpenQueue {
+    /// Its open-description id, from the FileOps hook.
+    id: u64,
+    /// `f_flags & O_NONBLOCK`. The open file has it, whether it came from
+    /// mq_open(2) or from a mounted mqueue filesystem.
+    nonblock: bool,
+}
+
+/// The queue behind `mqd`. `fdget` does not see an `O_PATH` descriptor.
+fn queue_of(task: u64, mqd: u32) -> Option<OpenQueue> {
+    queue_for(task, mqd, |flags| flags & fd::O_PATH == 0)
+}
+
+/// [`queue_of`] a descriptor whose status flags `allow` what the caller is
+/// about to do: "if (unlikely(!(fd_file(f)->f_mode & FMODE_READ))) return
+/// -EBADF;", or FMODE_WRITE. The permissions of the queue were asked for the
+/// access that the file was opened for, whether by mq_open(2) or by its name in
+/// a mounted mqueue filesystem.
+fn queue_for(task: u64, mqd: u32, allow: fn(u32) -> bool) -> Option<OpenQueue> {
+    let file = fd::lookup(task, mqd)?;
+    let flags = file.description.status_flags();
+    if !allow(flags) {
+        return None;
+    }
+    Some(OpenQueue {
+        id: file.ops.mq_queue_id()?,
+        nonblock: flags & fd::O_NONBLOCK != 0,
+    })
 }
 
 pub(crate) fn set_fd_nonblock(task: u64, mqd: u32, enabled: bool) {
-    if let Some(id) = queue_id_of(task, mqd) {
-        let _ = mqueuefs::set_nonblock(id, enabled);
+    if let Some(queue) = queue_of(task, mqd) {
+        let _ = mqueuefs::set_nonblock(queue.id, enabled);
     }
 }
 
@@ -140,8 +166,8 @@ fn timeout_deadline(timeout_ptr: u64) -> Result<Option<u64>, i64> {
 /// Handle the full/empty slow path. Linux interprets the supplied timeout as
 /// an absolute CLOCK_REALTIME deadline. NARF parks and re-executes the syscall;
 /// queue state is rechecked after a readiness wake or a 1ms safety deadline.
-fn park_would_block(ctx: &mut dyn TrapContext, handle_id: u64, timeout_ptr: u64) {
-    if mqueuefs::is_nonblock(handle_id).unwrap_or(true) {
+fn park_would_block(ctx: &mut dyn TrapContext, nonblock: bool, timeout_ptr: u64) {
+    if nonblock {
         ctx.set_return(err(EAGAIN));
         return;
     }
@@ -341,13 +367,6 @@ pub fn sys_mq_unlink(ctx: &mut dyn TrapContext) {
 pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, a.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let msg_ptr = a.arg1;
     let msg_len = a.arg2 as usize;
     let prio = a.arg3 as u32;
@@ -372,6 +391,14 @@ pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
         ctx.set_return(err(EINVAL));
         return;
     }
+    // The descriptor comes between them.
+    let OpenQueue { id, nonblock } = match queue_for(task, a.arg0 as u32, fd::opened_for_writing) {
+        Some(queue) => queue,
+        None => {
+            ctx.set_return(err(EBADF));
+            return;
+        }
+    };
     match mqueuefs::msgsize_of(id) {
         Ok(msgsize) if msg_len > msgsize as usize => {
             ctx.set_return(err(EMSGSIZE));
@@ -425,7 +452,7 @@ pub fn sys_mq_timedsend(ctx: &mut dyn TrapContext) {
             narf_net::readiness::notify(0);
             ctx.set_return(SyscallReturn::ok(0));
         }
-        Err(narf_filesystem::MqueueError::WouldBlock) => park_would_block(ctx, id, a.arg4),
+        Err(narf_filesystem::MqueueError::WouldBlock) => park_would_block(ctx, nonblock, a.arg4),
         Err(error) => ctx.set_return(err(mq_errno(error))),
     }
 }
@@ -447,13 +474,6 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
     const SIGEV_NONE: i32 = 1;
     let args = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, args.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let notification = if args.arg1 == 0 {
         None
     } else {
@@ -485,7 +505,12 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
             value,
         })
     };
-    match mqueuefs::notify(id, process_of(task), notification) {
+    // `do_mq_notify` looks at the notification first.
+    let Some(queue) = queue_of(task, args.arg0 as u32) else {
+        ctx.set_return(err(EBADF));
+        return;
+    };
+    match mqueuefs::notify(queue.id, process_of(task), notification) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(error) => ctx.set_return(err(mq_errno(error))),
     }
@@ -495,13 +520,6 @@ pub fn sys_mq_notify(ctx: &mut dyn TrapContext) {
 pub fn sys_mq_timedreceive(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, a.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let msg_ptr = a.arg1;
     let msg_len = a.arg2 as usize;
     let prio_ptr = a.arg3;
@@ -510,10 +528,17 @@ pub fn sys_mq_timedreceive(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    let OpenQueue { id, nonblock } = match queue_for(task, a.arg0 as u32, fd::opened_for_reading) {
+        Some(queue) => queue,
+        None => {
+            ctx.set_return(err(EBADF));
+            return;
+        }
+    };
     let (bytes, priority) = match mqueuefs::receive(id, msg_len) {
         Ok(message) => message,
         Err(narf_filesystem::MqueueError::WouldBlock) => {
-            park_would_block(ctx, id, a.arg4);
+            park_would_block(ctx, nonblock, a.arg4);
             return;
         }
         Err(error) => {
@@ -543,13 +568,6 @@ pub fn sys_mq_timedreceive(ctx: &mut dyn TrapContext) {
 pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
     let task = current_task_id();
-    let id = match queue_id_of(task, a.arg0 as u32) {
-        Some(id) => id,
-        None => {
-            ctx.set_return(err(EBADF));
-            return;
-        }
-    };
     let new_ptr = a.arg1;
     let old_ptr = a.arg2;
 
@@ -570,6 +588,14 @@ pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
         None
     };
 
+    // `do_mq_getsetattr` looks at the new flags first.
+    let OpenQueue { id, nonblock } = match queue_of(task, a.arg0 as u32) {
+        Some(queue) => queue,
+        None => {
+            ctx.set_return(err(EBADF));
+            return;
+        }
+    };
     let attr = match mqueuefs::attributes(id) {
         Ok(attr) => attr,
         Err(error) => {
@@ -578,18 +604,6 @@ pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
         }
     };
 
-    if old_ptr != 0 {
-        let mut out = [0u8; 64];
-        out[0..8].copy_from_slice(&attr.flags.to_le_bytes());
-        out[8..16].copy_from_slice(&attr.maxmsg.to_le_bytes());
-        out[16..24].copy_from_slice(&attr.msgsize.to_le_bytes());
-        out[24..32].copy_from_slice(&attr.curmsgs.to_le_bytes());
-        // SAFETY: old_ptr is the user struct mq_attr out-pointer; validated by copy_to_user.
-        if unsafe { crate::handlers::copy_to_user(old_ptr, &out) }.is_err() {
-            ctx.set_return(err(EFAULT));
-            return;
-        }
-    }
     if let Some(flags) = new_flags {
         if let Err(error) = mqueuefs::set_nonblock(id, flags & O_NONBLOCK as i64 != 0) {
             ctx.set_return(err(mq_errno(error)));
@@ -608,6 +622,19 @@ pub fn sys_mq_getsetattr(ctx: &mut dyn TrapContext) {
                     },
             )
         });
+    }
+    if old_ptr != 0 {
+        let mut out = [0u8; 64];
+        let flags = if nonblock { O_NONBLOCK } else { 0 };
+        out[0..8].copy_from_slice(&flags.to_le_bytes());
+        out[8..16].copy_from_slice(&attr.maxmsg.to_le_bytes());
+        out[16..24].copy_from_slice(&attr.msgsize.to_le_bytes());
+        out[24..32].copy_from_slice(&attr.curmsgs.to_le_bytes());
+        // SAFETY: old_ptr is the user struct mq_attr out-pointer; validated by copy_to_user.
+        if unsafe { crate::handlers::copy_to_user(old_ptr, &out) }.is_err() {
+            ctx.set_return(err(EFAULT));
+            return;
+        }
     }
     ctx.set_return(SyscallReturn::ok(0));
 }
@@ -1037,7 +1064,12 @@ static NAMELESS_WATCHED: AtomicBool = AtomicBool::new(false);
 /// that the file is opened, read and closed as well.
 fn nameless_key(file: &dyn FileOps) -> Option<String> {
     let key = file.inode_key();
-    let dev = file.inode_attrs().dev;
+    // An overlay's key has the layer's in it, and the file has another `st_dev` once
+    // it was copied up.
+    let dev = match key.dev {
+        0 => file.inode_attrs().dev,
+        _ => 0,
+    };
     (key.ino != 0).then(|| alloc::format!("\0{dev}:{}:{}:{}", key.dev, key.space, key.ino))
 }
 

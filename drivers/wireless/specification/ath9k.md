@@ -278,23 +278,28 @@ decoding/PN commit, with current PTK/GTK identity and all16 TID replay
 windows. Open aggregates require the protected bit clear and the same native
 peer/header/controlled-port bounds. No subframe supplies EAPOL/control or an
 unauthenticated prefix. Native Category3 immediate ADDBA requests receive
-an exact status37 decline through actual legacy DMA/ACK/idle receipts;
+an exact status37 decline through actual legacy DMA/ACK/idle receipts, or
+status38 for the delayed policy or a buffer over64, as in
+`__ieee80211_start_rx_ba_session`;
 enqueue alone creates no delivered response or BA agreement.
 
 Native capture records receive-time data admission. Ciphertext seen before
-M4 or during a pending key reply cannot acquire authorization from a later
-receipt and does not advance PN. Actual `ReplyReady`, terminal key receipt
-and close retire decoded/queued data and monotonic receive epochs. Fresh
-current source/policy/port/epoch checks gate IPC allocation/publication and
-each unlocked stack callback, including a fully reopened rekey between two
-callbacks. Initial authorization precedes carrier; an established rekey
-preserves physical carrier while withholding DATA. Ordinary pending TX
+the initial M4 cannot acquire authorization from a later receipt and does not
+advance PN: opening the port and close retire decoded/queued data and the
+receive epoch. A later key exchange drops nothing received, as in mac80211:
+frames read before and during it wait for the reply and are delivered behind it,
+Block Ack sessions and their buffers stay (`ieee80211_pairwise_rekey` with
+software crypto), a frame under a replaced key fails its MIC, and the stack may
+queue frames to send meanwhile. Only the sender's repeats under the old key end.
+Current source/policy/epoch checks gate IPC allocation/publication and
+each unlocked stack callback. Initial authorization precedes carrier; an
+established rekey preserves physical carrier. Ordinary pending TX
 credit does not close receive authorization. All radio/state/ring/publication
 locks are released before actual stack callbacks. The IRQ-masked1ms service,
 NULL tail/buf_hold and published mapping retention remain unchanged.
 Fresh RX continues while an ordinary native DATA TX owns its descriptor;
-ADDBA replies wait for that credit, and an actual EAPOL rekey can immediately
-close receive and retain its reply until the DATA receipt frees native TX.
+ADDBA replies wait for that credit, and so does the reply of an actual EAPOL
+rekey, which holds receive until it is out.
 Open QoS DATA has independent TID sequence counters, including wrap;
 management/ADDBA replies do not consume them. Secured QoS uses the shared
 per-TID sequence owner preserved across key replies.
@@ -333,38 +338,41 @@ the negotiated/BAR-filter/DELBA continuation. The existing NULL tail and
 delayed descriptor reuse are preserved, never self-linked to fake capacity.
 
 An actual bound immediate ADDBA request supplies dialog/TID/window/SSN and
-TU inactivity. Requests above the HT64-MPDU maximum are declined; window0
+TU inactivity; elements may follow, and Retry, PwrMgt and MoreData are ignored.
+A request with the dialog token of the live session or of the proposal only gets
+its answer again, or status37 if its timeout differs. Another token replaces the
+session. A frame older than the SSN passes until the session has seen one of its
+own. A BlockAckReq or a Block Ack policy frame for a TID without a session gets
+one DELBA, reason38, until a session starts (`unexpected_agg`).
+Requests above the HT64-MPDU maximum are declined; window0
 uses the qualified default and a smaller measured maximum narrows the actual
 response. No invented initial sequence is used. An exact native response
 ACK plus queue idle and a fresh RX-idle fence precede activation. A pending
 proposal can stage at most64 opaque originals against its explicit SSN and
 captured receive epoch, only after the proposal and while the controlled port
 was already open. Neither crypto/PN nor delivery occurs before the positive
-receipt; DELBA, key/epoch/source loss, failure and cancellation discard the
-stage. Pre-M4, closed-port and pre-proposal captures are never staged. This
+receipt; a DELBA of the peer, source loss, failure and cancellation discard the
+stage. Pre-M4 and pre-proposal captures are never staged. This
 preserves a legitimate first burst queued before the1ms worker sees TX ACK.
-A duplicate
-unchanged request may receive another success without resetting sequence,
-buffers or timer. A changed live request is declined until explicit teardown,
-and so is a request for another TID while a proposal is pending.
+A later fragment ends the proposal, as it ends a session: what was staged is
+delivered in order, what follows is appended to it, and the DELBA goes out behind
+the response. A request for another TID while a proposal is pending is declined.
 
 Sixteen heap-backed TID owners hold at most64 complete original MPDUs each.
 Twelve-bit half-range comparison handles wrap, duplicates, old frames,
 bounded future-window movement and native compressed single-TID BAR.
 Only ordered original MPDUs enter CCMP/PN/A-MSDU admission. Native AR9002
 rate/width/GI/STBC/error status is validated on every descriptor, consistent
-with Linux's per-MPDU preprocessing. FIRST/MORE aggregation context must
-match current unicast peer/TID/rate/STBC coding, at most8191 captured MPDU/FCS/delimiter
-bytes,64 MPDUs and100ms of retained context. This is a bounded host admission
-extent, not an invented total-PHY-length field for unreported null delimiters.
-Missing/invalid/closed-port descriptors retire that context; no stale PHY or
-header is supplied to a later orphan member. Split buffers, HT40, SGI20,
+with Linux's per-MPDU preprocessing. As in `ath_rx_tasklet`, no subframe depends
+on another one of its A-MPDU: a CRC error, another coding or a missing first
+subframe costs that descriptor alone, since the MAC has acknowledged the others
+and the peer will not repeat them. Aggregated data of a TID without a session is
+delivered as it came (`ieee80211_rx_reorder_ampdu`, `dont_reorder`). Split
+buffers, HT40, SGI20,
 extra streams, delimiter errors and unsupported crypto images remain closed.
-The whole3839-byte A-MSDU can compose with A-MPDU only when the actual
-ADDBA request/response enables it. Normal ACK and unicast BlockAck policy
-use the original header; the explicit shared BlockAck aggregate method is
-called only for an original that a session has put in order, even if that
-session has ended since.
+A whole3839-byte A-MSDU is accepted inside an A-MPDU, whether or not the ADDBA
+exchange named it: mac80211 does not check that bit on receive. Normal ACK and
+unicast BlockAck policy use the original header.
 Multicast normal-ACK GTK traffic retains the existing independent path.
 
 Native progress/idle drives100ms reorder-hole release. Nonzero inactivity is
@@ -376,13 +384,13 @@ by the existing 1ms worker rather than a claimed IRQ path. Current policy,
 power/readbacks and both signed sources still gate descriptor/copy/doorbell,
 receipt and final publication. Pending key replies take priority; CPU teardown
 ownership survives the held reply without authorizing DATA. Incoming peer
-DELBA, key replies, peer loss and terminal close retire opaque ownership;
-key replies preserve the actual protocol sequence head while dropping buffers.
+DELBA, peer loss and terminal close retire opaque ownership; key replies do not.
+A DELBA goes out after the frames that were read before it are delivered.
 No timer, Drop or cancellation implicitly delivers buffered data.
 
 This recipient continuation creates no TX BA or native TX A-MPDU; §3.3
 provides that separate measured sender owner. No delayed BA,
-multi-TID BAR, NoAck/NoExplicitAck, fragment, hardware-decap or extra QoS AC
+multi-TID BAR, hardware-decap or extra QoS AC
 profile is inferred. Original/decoded receive queues remain bounded to256;
 resource failure closes the owner and retains native mappings.
 
@@ -415,6 +423,31 @@ delivery, off the radio, because an uplink frame that the stack sends from the
 delivery fails while the radio is locked. If another CPU uses the radio during a
 delivery, for example to send, the rest of the batch waits: the next pass
 delivers it before it runs a step.
+
+#### Frames without an ACK
+
+As in `ieee80211_tx_status_ext`, a lost ACK never closes an open link.
+
+| Frame | Without an ACK |
+|---|---|
+| ADDBA response, DELBA, key reply | counts as sent; the peer repeats what it needs an answer to |
+| ADDBA request | counts as sent; no response within100ms ends in a DELBA (reason37) and single frames |
+| BAR | data goes on; the BAR is sent again after the next acknowledged frame of the TID |
+| Null, PM=1 | the station stays awake and sends data; another notice after10ms |
+| Null, PM=0 | counts as sent; every later frame has PM=0 |
+| PS-Poll | repeated, within the8 polls of a beacon |
+
+An acknowledged PS-Poll that brings no data within1024TU ends the wait. The TIM of
+the next beacon decides whether to poll again.
+
+Fragments of data frames are put together, by `Security` on a protected link and
+by its shared `Reassembly` on an open one. The first fragment keeps its place in
+a session. A later one ends the session with a DELBA, reason 38, and is lost, so
+the next fragmented frame passes (`ieee80211_rx_reorder_ampdu`).
+
+A unicast frame with the Retry bit and the sequence control of the peer's last
+one with its TID is a repeat and is dropped before anything looks at it
+(`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
 
 A peer DELBA ends the session when it is read. What the reorder buffer released
 before it is still delivered; what the buffer still holds is discarded, as in
@@ -479,8 +512,8 @@ Foreign/partial/wrong-dialog/TID/policy/window responses create no session.
 Declines retain single-MPDU HT. An accepted window below4 receives an actual
 initiator DELBA before that fallback. Setup and BAR recovery have bounded
 100ms deadlines; nonzero negotiated inactivity is exactly TU*1024us and
-produces native sender DELBA(initiator1, reason39). Ambiguous control failure
-closes the owner. No implicit success is inferred from enqueue or Drop.
+produces native sender DELBA(initiator1, reason39). A contradictory control
+status closes the owner; a missing ACK does not. No implicit success is inferred from enqueue or Drop.
 
 The existing two retained payload maps and two descriptors form one real
 two-MPDU aggregate when two valid IPC packets are already available. A lone

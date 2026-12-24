@@ -411,7 +411,8 @@ fn write_fid(
         dst[off + 39..off + 39 + name.len()].copy_from_slice(name);
     }
     // Pad bytes beyond raw_len already zero.
-    finalise_tag(dst, off, off + 16, raw_len - 16);
+    // The CRC covers the padding too.
+    finalise_tag(dst, off, off + 16, total - 16);
     total
 }
 
@@ -1119,41 +1120,144 @@ fn smoke_udf_timezone_edges() -> TestResult {
 
 kernel_test_in!("drivers/fs/udf", smoke_udf_timezone_edges);
 
-/// A directory longer than the medium is damaged (`Corrupted`, `EUCLEAN`),
-/// one whose extent runs past its end reads as `EIO`, and an extent that is
-/// not recorded ends the directory.
-fn smoke_udf_directory_past_the_medium_is_refused() -> TestResult {
-    use narf_block::BlockError;
-    use narf_filesystem::{FsError, FsInstance};
+/// The fixture with `stream` as the root directory's FIDs, in the extents
+/// `(raw extent_length, lbn)`; the stream is put in the sectors of those that
+/// are on the medium. The partition starts at sector 257 of 264, and lbns 2, 5
+/// and 6 are free.
+fn mount_udf_with_root(
+    stream: &[u8],
+    information_length: u64,
+    extents: &[(u32, u32)],
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+    use narf_filesystem::FsInstance;
 
-    // The fixture's root File Entry is sector 258 of 264; its one extent is
-    // at sector 259.
     const ROOT_FE: usize = 258 * SECTOR_SIZE;
-    let list = |information_length: u64, extent_length_raw: u32| {
-        let (mut img, _) = build_udf_image();
-        img[ROOT_FE + 56..ROOT_FE + 64].copy_from_slice(&information_length.to_le_bytes());
-        write_long_ad(&mut img, ROOT_FE + 176, extent_length_raw, 2, 0);
-        poll_once(mount_udf(img)?.root().enumerate_async(0, 16))
-    };
-    for length in [264 * SECTOR_SIZE as u64 + 1, 1 << 40, u64::MAX] {
-        if !matches!(list(length, 0x3FFF_F800), Some(Err(FsError::Corrupted))) {
-            return TestResult::Fail("a directory longer than the medium was listed");
+    let (mut img, _) = build_udf_image();
+    img[ROOT_FE + 56..ROOT_FE + 64].copy_from_slice(&information_length.to_le_bytes());
+    let ads = (extents.len() * 16) as u32;
+    img[ROOT_FE + 172..ROOT_FE + 176].copy_from_slice(&ads.to_le_bytes());
+    let mut sectors = stream.chunks(SECTOR_SIZE);
+    for (i, &(length, lbn)) in extents.iter().enumerate() {
+        write_long_ad(&mut img, ROOT_FE + 176 + i * 16, length, lbn, 0);
+        let at = (257 + lbn as usize) * SECTOR_SIZE;
+        if let (Some(to), Some(from)) = (img.get_mut(at..at + SECTOR_SIZE), sectors.next()) {
+            to.fill(0);
+            to[..from.len()].copy_from_slice(from);
         }
     }
-    if !matches!(
-        list(6 * SECTOR_SIZE as u64, 0x3FFF_F800),
-        Some(Err(FsError::Io(BlockError::IOError)))
-    ) {
-        return TestResult::Fail("an extent past the medium was read");
+    Some(mount_udf(img)?.root())
+}
+
+/// A directory is read sector by sector: what comes before damage is listed
+/// and found, and the damage is the answer at the position after it, as with
+/// Linux `udf_readdir`: a stream that ends early or an entry that is none is
+/// `EUCLEAN`, a sector past the end of the medium is `EIO`.
+fn smoke_udf_damaged_directory_lists_what_comes_before() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::{FsError, DIR_POS_FIRST};
+
+    const EIO: FsError = FsError::Io(BlockError::IOError);
+    const SECTOR: u32 = SECTOR_SIZE as u32;
+    // One sector full of entries: 36 files, the first 48 bytes long, the
+    // others 56, after a parent entry of 40.
+    let mut full = vec![0u8; SECTOR_SIZE];
+    let mut at = write_fid(&mut full, 0, 0x0A, 1, 0, SECTOR, &[], 2);
+    at += write_fid(&mut full, at, 0, 3, 0, SECTOR, b"TEST.TXT", 2);
+    for i in 0..35 {
+        let name = alloc::format!("FILLER-NAME-{i:05}");
+        at += write_fid(&mut full, at, 0, 3, 0, SECTOR, name.as_bytes(), 2);
     }
-    // Extent type 1: allocated, not recorded.
-    match list(6 * SECTOR_SIZE as u64, (1 << 30) | 0x3FFF_F800) {
-        Some(Ok(entries)) if entries.is_empty() => {}
-        _ => return TestResult::Fail("an unrecorded extent did not read as empty"),
+    if at != SECTOR_SIZE {
+        return TestResult::Fail("the fixture's entries do not fill the sector");
+    }
+    // The last entry's tag damaged.
+    let mut damaged = full.clone();
+    damaged[SECTOR_SIZE - 56] ^= 1;
+    // Its CRC length one short.
+    let mut short_crc = full.clone();
+    short_crc[SECTOR_SIZE - 56 + 10] -= 1;
+
+    // What the directory holds, its length and extents, how many files come
+    // before the damage, and the damage.
+    type Case<'a> = (&'a [u8], u64, &'a [(u32, u32)], usize, FsError);
+    let two = 2 * SECTOR_SIZE as u64;
+    let one = SECTOR_SIZE as u64;
+    let cases: [Case<'_>; 8] = [
+        (&full, two, &[(SECTOR, 2), (SECTOR, 7)], 36, EIO),
+        (&full, u64::MAX, &[(0x3FFF_F800, 6)], 36, EIO),
+        (&full, two, &[(SECTOR, 2)], 36, FsError::Corrupted),
+        (
+            &full,
+            two,
+            &[(SECTOR, 2), ((1 << 30) | SECTOR, 5)],
+            36,
+            FsError::Corrupted,
+        ),
+        (
+            &full,
+            two,
+            &[(SECTOR, 2), (SECTOR, 5)],
+            36,
+            FsError::Corrupted,
+        ),
+        (&full, one - 4, &[(SECTOR, 2)], 35, FsError::Corrupted),
+        (&damaged, one, &[(SECTOR, 2)], 35, FsError::Corrupted),
+        (&short_crc, one, &[(SECTOR, 2)], 35, FsError::Corrupted),
+    ];
+    for (stream, length, extents, files, error) in cases {
+        let Some(root) = mount_udf_with_root(stream, length, extents) else {
+            return TestResult::Fail("mount failed");
+        };
+        let Some(Ok(entries)) = poll_once(root.readdir_async(DIR_POS_FIRST, 64)) else {
+            return TestResult::Fail("the entries before the damage were not listed");
+        };
+        if entries.len() != files || entries[0].name != "TEST.TXT" {
+            return TestResult::Fail("wrong entries before the damage");
+        }
+        if poll_once(root.readdir_async(entries[files - 1].next, 64)) != Some(Err(error)) {
+            return TestResult::Fail("wrong error at the damage");
+        }
+        if poll_once(root.enumerate_async(0, 64)) != Some(Err(error)) {
+            return TestResult::Fail("wrong result of a read of the whole directory");
+        }
+        if !matches!(
+            poll_once(root.lookup_async("filler-name-00033")),
+            Some(Ok(_))
+        ) {
+            return TestResult::Fail("an entry before the damage was not found");
+        }
+        if poll_once(root.lookup_async("other.txt")).and_then(|found| found.err()) != Some(error) {
+            return TestResult::Fail("wrong error for a name that was not found");
+        }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/udf",
-    smoke_udf_directory_past_the_medium_is_refused
+    smoke_udf_damaged_directory_lists_what_comes_before
 );
+
+/// An entry that starts in one extent and ends in the next is read whole.
+fn smoke_udf_entry_across_extents() -> TestResult {
+    const SECTOR: u32 = SECTOR_SIZE as u32;
+    let mut stream = vec![0u8; 2 * SECTOR_SIZE];
+    let mut at = write_fid(&mut stream, 0, 0x0A, 1, 0, SECTOR, &[], 2);
+    for i in 0..36 {
+        let name = alloc::format!("FILLER-NAME-{i:05}");
+        at += write_fid(&mut stream, at, 0, 3, 0, SECTOR, name.as_bytes(), 2);
+    }
+    if at <= SECTOR_SIZE {
+        return TestResult::Fail("the fixture's last entry does not cross");
+    }
+    let extents = [(SECTOR, 2), (SECTOR, 6)];
+    let Some(root) = mount_udf_with_root(&stream[..at], at as u64, &extents) else {
+        return TestResult::Fail("mount failed");
+    };
+    match poll_once(root.enumerate_async(0, 64)) {
+        Some(Ok(entries)) if entries.len() == 36 && entries[35].0 == "FILLER-NAME-00035" => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("an entry across two extents was not listed"),
+    }
+}
+kernel_test_in!("drivers/fs/udf", smoke_udf_entry_across_extents);

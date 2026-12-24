@@ -5964,6 +5964,7 @@ fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
         current: || TASK,
         pending: |task| task == TASK && SIGNAL.load(SeqCst) == 2,
         interrupted: |task| task == TASK && SIGNAL.load(SeqCst) != 0,
+        freezing: || false,
         interruptible: |_| {
             SLEEPS.fetch_add(1, SeqCst);
         },

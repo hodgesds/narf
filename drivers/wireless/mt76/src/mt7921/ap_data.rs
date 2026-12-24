@@ -115,6 +115,7 @@ impl<B: Backend> Session<B> {
             .map_err(|e| self.ap_data_failure(e))?;
         Ok(super::super::PacketStep {
             transmitted,
+            again: false,
             received,
             link: None,
             receive_epoch: self.receive_epoch,

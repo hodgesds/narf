@@ -21,6 +21,7 @@ use super::conv;
 use super::stage::{self, Stage};
 use super::table::{call_native, forward_args, succeeded};
 use crate::errno::{to_ret, EINVAL, EMSGSIZE, ENOBUFS, ENOMEM};
+use crate::socket::SocketFile;
 use crate::syscall::{Ia32Abi, Syscall, SyscallArgs, SyscallReturn, TrapContext};
 
 const UIO_MAXIOV: u32 = 1024;
@@ -46,7 +47,7 @@ const COMPAT_MMSGHDR: usize = 32;
 /// Header bytes of a native and a compat `cmsghdr`.
 const CMSG_HDR: usize = 16;
 const COMPAT_CMSG_HDR: usize = 12;
-/// Room for the control messages `crate::socket::sock_control_fits` takes
+/// Room for the control messages that [`SocketFile::control_fits`] takes
 /// whatever `net.core.optmem_max` is.
 const CMSG_STACK_ROOM: usize = 64;
 
@@ -129,9 +130,10 @@ fn native_iovecs(m: &CompatMsghdr) -> Result<Vec<u8>, i64> {
 /// the control buffer `m` sends its records span, from their lengths alone.
 /// Each record must hold its header and fit in the buffer (EINVAL), there
 /// must be at least one (EINVAL), and `sock_kmalloc` must take the native
-/// form of all of them (ENOMEM). So the span is below the native size, and
-/// that is below `net.core.optmem_max`, whatever `msg_controllen` says.
-fn cmsg_span(m: &CompatMsghdr) -> Result<usize, i64> {
+/// form of all of them (ENOMEM) for a socket that `holds` so much option
+/// memory. So the span is below the native size, and that is below
+/// `net.core.optmem_max`, whatever `msg_controllen` says.
+fn cmsg_span(m: &CompatMsghdr, holds: usize) -> Result<usize, i64> {
     let len = m.controllen as usize;
     let mut off = 0usize;
     let mut native = 0usize;
@@ -143,7 +145,7 @@ fn cmsg_span(m: &CompatMsghdr) -> Result<usize, i64> {
             return Err(EINVAL);
         }
         native += (CMSG_HDR + cmlen - COMPAT_CMSG_HDR).next_multiple_of(8);
-        if !crate::socket::sock_control_fits(native) {
+        if !SocketFile::control_fits(holds, native) {
             return Err(ENOMEM);
         }
         off += cmlen.next_multiple_of(4);
@@ -158,14 +160,14 @@ fn cmsg_span(m: &CompatMsghdr) -> Result<usize, i64> {
 /// compat control messages `m` sends, checked as [`cmsg_span`] does; the
 /// data is copied as it is. A `msg_controllen` past INT_MAX is ENOBUFS
 /// (`____sys_sendmsg`).
-fn native_cmsgs(m: &CompatMsghdr) -> Result<Vec<u8>, i64> {
+fn native_cmsgs(m: &CompatMsghdr, holds: usize) -> Result<Vec<u8>, i64> {
     if m.controllen == 0 {
         return Ok(Vec::new());
     }
     if m.controllen > i32::MAX as u32 {
         return Err(ENOBUFS);
     }
-    let len = cmsg_span(m)?;
+    let len = cmsg_span(m, holds)?;
     let mut raw = crate::handlers::try_zeroed_staging(len)?;
     conv::read_user(u64::from(m.control), &mut raw)?;
     let mut out = Vec::new();
@@ -274,16 +276,33 @@ fn native_control_room(cap: u32) -> usize {
     }
 }
 
+/// A native `struct msghdr` on the caller's stack.
+struct StagedMsg {
+    at: u64,
+    /// Its control buffer, 0 for none.
+    control: u64,
+    /// The bytes that its iovecs hold, as far as one call moves them.
+    len: u64,
+}
+
 /// A native `struct msghdr` staged for compat `m`: its name buffer as it is
 /// (`struct sockaddr` is the same on both ABIs), native iovecs, and either
-/// the native form of its control messages (`send`) or an empty native
-/// control buffer to receive into. Returns the msghdr's staged address and,
-/// for a receive, the control buffer's.
-fn stage_msghdr(stage: &mut Stage, m: &CompatMsghdr, send: bool) -> Result<(u64, u64), i64> {
+/// the native form of its control messages, to `send` them from a socket that
+/// holds so much option memory, or an empty native control buffer to receive
+/// into.
+fn stage_msghdr(
+    stage: &mut Stage,
+    m: &CompatMsghdr,
+    send: Option<usize>,
+) -> Result<StagedMsg, i64> {
     let iov = native_iovecs(m)?;
-    let ctrl = if send { native_cmsgs(m)? } else { Vec::new() };
+    let len = iov.chunks_exact(16).map(|iov| get_u64(iov, 8)).sum::<u64>();
+    let ctrl = match send {
+        Some(holds) => native_cmsgs(m, holds)?,
+        None => Vec::new(),
+    };
     let iov_at = stage.put(&iov)?;
-    let (ctrl_at, ctrl_len) = if send {
+    let (ctrl_at, ctrl_len) = if send.is_some() {
         (
             if ctrl.is_empty() {
                 0
@@ -304,7 +323,20 @@ fn stage_msghdr(stage: &mut Stage, m: &CompatMsghdr, send: bool) -> Result<(u64,
     hdr[32..40].copy_from_slice(&ctrl_at.to_le_bytes());
     hdr[40..48].copy_from_slice(&(ctrl_len as u64).to_le_bytes());
     hdr[48..52].copy_from_slice(&m.flags.to_le_bytes());
-    Ok((stage.put(&hdr)?, ctrl_at))
+    Ok(StagedMsg {
+        at: stage.put(&hdr)?,
+        control: ctrl_at,
+        len: len.min(crate::handlers::MAX_USER_COPY as u64),
+    })
+}
+
+/// The option memory that the socket `fd` holds before it sends `m`, as far as
+/// it matters. The native handler judges `fd`.
+fn optmem_held(fd: u64, m: &CompatMsghdr) -> usize {
+    if m.controllen == 0 {
+        return 0;
+    }
+    crate::handlers::current_socket_result(fd as u32).map_or(0, |sock| sock.optmem_held())
 }
 
 /// Stage bytes for one compat msghdr's native form: header, iovecs and
@@ -397,8 +429,8 @@ fn sendmsg_staged(
 ) -> Result<Option<SyscallReturn>, i64> {
     let m = read_compat_msghdr(msg)?;
     let mut stage = Stage::new(ctx, stage_bytes(&m, true))?;
-    let (at, _) = stage_msghdr(&mut stage, &m, true)?;
-    let args = args(conv::sext(fd), at, flags, 0, 0, 0);
+    let staged = stage_msghdr(&mut stage, &m, Some(optmem_held(fd, &m)))?;
+    let args = args(conv::sext(fd), staged.at, flags, 0, 0, 0);
     Ok(call_native(
         ctx,
         Syscall::SocketSendMsg,
@@ -426,53 +458,90 @@ fn recvmsg_staged(
 ) -> Result<Option<SyscallReturn>, i64> {
     let m = read_compat_msghdr(msg)?;
     let mut stage = Stage::new(ctx, stage_bytes(&m, false))?;
-    let (at, ctrl_at) = stage_msghdr(&mut stage, &m, false)?;
-    let args = args(conv::sext(fd), at, flags, 0, 0, 0);
+    let staged = stage_msghdr(&mut stage, &m, None)?;
+    let args = args(conv::sext(fd), staged.at, flags, 0, 0, 0);
     // A receive that parks re-executes the whole call later.
     let Some(ret) = call_native(ctx, Syscall::SocketRecvMsg, args, Ia32Abi::default()) else {
         return Ok(None);
     };
     if succeeded(&ret) {
-        finish_recv(ctx, &m, msg, at, ctrl_at)?;
+        finish_recv(ctx, &m, msg, staged.at, staged.control)?;
     }
     Ok(Some(ret))
 }
 
-/// The compat `mmsghdr` vector at `vec`, `vlen` entries (UIO_MAXIOV at
-/// most, as `__sys_sendmmsg`/`do_recvmmsg` clamp it).
-fn read_compat_mmsghdrs(vec: u64, vlen: u64) -> Result<Vec<CompatMsghdr>, i64> {
+/// The compat `mmsghdr`s at `vec`, `vlen` entries (UIO_MAXIOV at most, as
+/// `do_recvmmsg` clamps it) or as many as can be read, and the error at which
+/// that ended: it takes them one by one, and what it received before an error
+/// is its result.
+fn read_compat_mmsghdrs(vec: u64, vlen: u64) -> Result<(Vec<CompatMsghdr>, Option<i64>), i64> {
     let n = vlen.min(u64::from(UIO_MAXIOV)) as usize;
-    let mut raw = alloc::vec![0u8; n * COMPAT_MMSGHDR];
-    if n != 0 {
-        conv::read_user(vec, &mut raw)?;
+    let mut msgs = Vec::with_capacity(n);
+    for i in 0..n {
+        match read_compat_msghdr(vec + (i * COMPAT_MMSGHDR) as u64) {
+            Ok(m) => msgs.push(m),
+            Err(e) if i == 0 => return Err(e),
+            Err(e) => return Ok((msgs, Some(e))),
+        }
     }
-    Ok(raw
-        .chunks_exact(COMPAT_MMSGHDR)
-        .map(CompatMsghdr::parse)
-        .collect())
+    Ok((msgs, None))
 }
 
-/// A native `mmsghdr` vector staged for `msgs`: the msghdr part of each
-/// entry built as [`stage_msghdr`] builds one. Returns the vector's address
-/// and each entry's staged control buffer.
-fn stage_mmsghdrs(
-    stage: &mut Stage,
-    msgs: &[CompatMsghdr],
-    send: bool,
-) -> Result<(u64, Vec<u64>), i64> {
-    let mut vec = alloc::vec![0u8; msgs.len() * MMSGHDR];
-    let mut ctrls = Vec::with_capacity(msgs.len());
-    for (i, m) in msgs.iter().enumerate() {
-        let (at, ctrl_at) = stage_msghdr(stage, m, send)?;
-        ctrls.push(ctrl_at);
-        let hdr = stage::read_back(at, MSGHDR)?;
-        vec[i * MMSGHDR..i * MMSGHDR + MSGHDR].copy_from_slice(&hdr);
-    }
-    Ok((stage.put(&vec)?, ctrls))
+/// What [`stage_mmsghdrs`] staged.
+struct StagedVector {
+    /// The vector's address.
+    at: u64,
+    /// Each entry's control buffer.
+    controls: Vec<u64>,
+    /// The error of the entry that could not be built.
+    ended: Option<i64>,
 }
 
-/// `sendmmsg(fd, mmsg, vlen, flags)` (i386 345, `compat_sys_sendmmsg`):
-/// each sent entry's `msg_len` is written back.
+/// A native `mmsghdr` vector staged to receive into `msgs`: the msghdr part
+/// of each entry built as [`stage_msghdr`] builds one. It ends before an entry
+/// that cannot be built, unless that is the first.
+fn stage_mmsghdrs(stage: &mut Stage, msgs: &[CompatMsghdr]) -> Result<StagedVector, i64> {
+    let mut vec = Vec::with_capacity(msgs.len() * MMSGHDR);
+    let mut controls = Vec::with_capacity(msgs.len());
+    let mut ended = None;
+    for m in msgs {
+        let staged = match stage_msghdr(stage, m, None) {
+            Ok(staged) => staged,
+            Err(e) if controls.is_empty() => return Err(e),
+            Err(e) => {
+                ended = Some(e);
+                break;
+            }
+        };
+        controls.push(staged.control);
+        vec.extend_from_slice(&stage::read_back(staged.at, MSGHDR)?);
+        vec.resize(controls.len() * MMSGHDR, 0);
+    }
+    Ok(StagedVector {
+        at: stage.put(&vec)?,
+        controls,
+        ended,
+    })
+}
+
+/// A `sendmmsg` or `recvmmsg` whose first message failed with `e`: the native
+/// handler judges the descriptor `fd` before it looks at that.
+fn first_message_failed(
+    ctx: &mut dyn TrapContext,
+    variant: Syscall,
+    fd: u64,
+    flags: u64,
+    timeout: u64,
+    e: i64,
+) -> Result<Option<SyscallReturn>, i64> {
+    let args = args(conv::sext(fd), 0, 0, flags, timeout, 0);
+    match call_native(ctx, variant, args, Ia32Abi::default()) {
+        Some(ret) if !succeeded(&ret) => Ok(Some(ret)),
+        _ => Err(e),
+    }
+}
+
+/// `sendmmsg(fd, mmsg, vlen, flags)` (i386 345, `compat_sys_sendmmsg`).
 pub(crate) fn compat_sendmmsg(
     ctx: &mut dyn TrapContext,
     fd: u64,
@@ -480,8 +549,94 @@ pub(crate) fn compat_sendmmsg(
     vlen: u64,
     flags: u64,
 ) -> Option<Syscall> {
-    let result = mmsg_staged(ctx, Syscall::Sendmmsg, fd, vec, vlen, flags, None);
+    let result = sendmmsg_staged(ctx, fd, vec, vlen, flags);
     finish(ctx, Syscall::Sendmmsg, result)
+}
+
+/// `__sys_sendmmsg` for a compat caller: each message is converted when the
+/// ones before it have been sent, and its `msg_len` is written back. An error
+/// ends the call, which returns it only if nothing was sent.
+fn sendmmsg_staged(
+    ctx: &mut dyn TrapContext,
+    fd: u64,
+    vec: u64,
+    vlen: u64,
+    flags: u64,
+) -> Result<Option<SyscallReturn>, i64> {
+    const MSG_DONTWAIT: u64 = 0x40;
+    let n = vlen.min(u64::from(UIO_MAXIOV));
+    let mut sent = 0u64;
+    while sent < n {
+        let at = vec + sent * COMPAT_MMSGHDR as u64;
+        // Once something was sent, a message that would have to wait ends the
+        // call, as in the native handler.
+        let flags = if sent == 0 {
+            flags
+        } else {
+            flags | MSG_DONTWAIT
+        };
+        match send_one_of_many(ctx, fd, at, flags) {
+            Ok(Sent::All) => sent += 1,
+            Ok(Sent::Part) => {
+                sent += 1;
+                break;
+            }
+            // An error, or a wait for which the call is issued again.
+            Ok(Sent::No(ret)) if sent == 0 => return Ok(ret),
+            Err(e) if sent == 0 => {
+                return first_message_failed(ctx, Syscall::Sendmmsg, fd, flags, 0, e);
+            }
+            Ok(Sent::No(_)) | Err(_) => break,
+        }
+    }
+    if n == 0 {
+        let args = args(conv::sext(fd), 0, 0, flags, 0, 0);
+        return Ok(call_native(
+            ctx,
+            Syscall::Sendmmsg,
+            args,
+            Ia32Abi::default(),
+        ));
+    }
+    Ok(Some(SyscallReturn::ok(sent)))
+}
+
+/// What became of one message of a `sendmmsg`.
+enum Sent {
+    All,
+    /// Only the first part of it (`msg_data_left`).
+    Part,
+    /// Nothing: the native handler's return, `None` if it parked.
+    No(Option<SyscallReturn>),
+}
+
+/// Send the compat `mmsghdr` at `compat_at` as a native `sendmmsg` of one
+/// message, and write its `msg_len` back.
+fn send_one_of_many(
+    ctx: &mut dyn TrapContext,
+    fd: u64,
+    compat_at: u64,
+    flags: u64,
+) -> Result<Sent, i64> {
+    let m = read_compat_msghdr(compat_at)?;
+    let mut stage = Stage::new(ctx, stage_bytes(&m, true) + MMSGHDR)?;
+    let staged = stage_msghdr(&mut stage, &m, Some(optmem_held(fd, &m)))?;
+    let mut mmsg = stage::read_back(staged.at, MSGHDR)?;
+    mmsg.resize(MMSGHDR, 0);
+    let at = stage.put(&mmsg)?;
+    let args = args(conv::sext(fd), at, 1, flags, 0, 0);
+    let ret = match call_native(ctx, Syscall::Sendmmsg, args, Ia32Abi::default()) {
+        Some(ret) if succeeded(&ret) => ret,
+        other => return Ok(Sent::No(other)),
+    };
+    debug_assert_eq!(ret.value, 1);
+    let msg_len = stage::read_back(at + MSGHDR as u64, 4)?;
+    conv::write_user(compat_at + COMPAT_MSGHDR as u64, &msg_len)?;
+    Ok(if u64::from(get_u32(&msg_len, 0)) < staged.len {
+        Sent::Part
+    } else {
+        Sent::All
+    })
 }
 
 /// `recvmmsg(fd, mmsg, vlen, flags, timeout)` (i386 337 with an
@@ -497,8 +652,7 @@ pub(crate) fn compat_recvmmsg(
     timeout: u64,
     time32: bool,
 ) -> Option<Syscall> {
-    let recv = Some((timeout, time32));
-    let result = mmsg_staged(ctx, Syscall::Recvmmsg, fd, vec, vlen, flags, recv);
+    let result = recvmmsg_staged(ctx, fd, vec, vlen, flags, (timeout, time32));
     finish(ctx, Syscall::Recvmmsg, result)
 }
 
@@ -513,55 +667,88 @@ fn timespec32_to_native(ptr: u64) -> Result<[u8; 16], i64> {
     Ok(native)
 }
 
-fn mmsg_staged(
+fn recvmmsg_staged(
     ctx: &mut dyn TrapContext,
-    variant: Syscall,
     fd: u64,
     vec: u64,
     vlen: u64,
     flags: u64,
-    recv: Option<(u64, bool)>,
+    timeout: (u64, bool),
 ) -> Result<Option<SyscallReturn>, i64> {
-    let send = recv.is_none();
-    let msgs = read_compat_mmsghdrs(vec, vlen)?;
-    let bytes = msgs.iter().map(|m| stage_bytes(m, send)).sum::<usize>()
-        + msgs.len() * (MMSGHDR + MSGHDR)
-        + 64;
-    let mut stage = Stage::new(ctx, bytes)?;
-    let (at, ctrls) = stage_mmsghdrs(&mut stage, &msgs, send)?;
+    let (timeout, time32) = timeout;
     // A time32 receive timeout becomes a staged native `__kernel_timespec`.
-    let (timeout, staged_timeout) = match recv {
-        Some((ptr, true)) if ptr != 0 => {
-            let native = timespec32_to_native(ptr)?;
-            let staged = stage.put(&native)?;
-            (staged, Some((ptr, staged)))
-        }
-        Some((ptr, _)) => (ptr, None),
-        None => (0, None),
+    let native_timeout = if time32 && timeout != 0 {
+        Some(timespec32_to_native(timeout)?)
+    } else {
+        None
     };
-    let args = args(conv::sext(fd), at, msgs.len() as u64, flags, timeout, 0);
-    let Some(ret) = call_native(ctx, variant, args, Ia32Abi::default()) else {
+    let stage_timeout = |stage: &mut Stage| match &native_timeout {
+        Some(native) => stage.put(native),
+        None => Ok(timeout),
+    };
+    let staged = read_compat_mmsghdrs(vec, vlen).and_then(|(msgs, unread)| {
+        let bytes = msgs.iter().map(|m| stage_bytes(m, false)).sum::<usize>()
+            + msgs.len() * (MMSGHDR + MSGHDR)
+            + 64;
+        let mut stage = Stage::new(ctx, bytes)?;
+        let vector = stage_mmsghdrs(&mut stage, &msgs)?;
+        Ok((msgs, unread, vector, stage_timeout(&mut stage)?))
+    });
+    let (msgs, unread, vector, timeout_at) = match staged {
+        Ok(staged) => staged,
+        Err(e) => {
+            let at = stage_timeout(&mut Stage::new(ctx, 16)?)?;
+            return first_message_failed(ctx, Syscall::Recvmmsg, fd, flags, at, e);
+        }
+    };
+    let StagedVector {
+        at,
+        controls,
+        ended,
+    } = vector;
+    let args = args(
+        conv::sext(fd),
+        at,
+        controls.len() as u64,
+        flags,
+        timeout_at,
+        0,
+    );
+    let Some(mut ret) = call_native(ctx, Syscall::Recvmmsg, args, Ia32Abi::default()) else {
         return Ok(None);
     };
     if !succeeded(&ret) {
         return Ok(Some(ret));
     }
-    let done = (ret.value as usize).min(msgs.len());
+    let done = (ret.value as usize).min(controls.len());
+    // Its turn comes when all before it were received.
+    let mut error = ended.or(unread).filter(|_| done == controls.len());
     for (i, m) in msgs.iter().take(done).enumerate() {
         let native_at = at + (i * MMSGHDR) as u64;
         let compat_at = vec + (i * COMPAT_MMSGHDR) as u64;
-        if !send {
-            finish_recv(ctx, m, compat_at, native_at, ctrls[i])?;
+        let copied = finish_recv(ctx, m, compat_at, native_at, controls[i])
+            .and_then(|()| stage::read_back(native_at + MSGHDR as u64, 4))
+            .and_then(|msg_len| conv::write_user(compat_at + COMPAT_MSGHDR as u64, &msg_len));
+        if let Err(e) = copied {
+            if i == 0 {
+                return Err(e);
+            }
+            error = Some(e);
+            ret = SyscallReturn::ok(i as u64);
+            break;
         }
-        let msg_len = stage::read_back(native_at + MSGHDR as u64, 4)?;
-        conv::write_user(compat_at + COMPAT_MSGHDR as u64, &msg_len)?;
     }
-    if let Some((user, staged)) = staged_timeout {
-        let left = stage::read_back(staged, 16)?;
+    if let Some(e) = error {
+        if let Ok(sock) = crate::handlers::current_socket_result(fd as u32) {
+            sock.keep_recvmmsg_error(e);
+        }
+    }
+    if native_timeout.is_some() {
+        let left = stage::read_back(timeout_at, 16)?;
         let mut ts = [0u8; 8];
         ts[0..4].copy_from_slice(&left[0..4]);
         ts[4..8].copy_from_slice(&left[8..12]);
-        conv::write_user(user, &ts)?;
+        conv::write_user(timeout, &ts)?;
     }
     Ok(Some(ret))
 }

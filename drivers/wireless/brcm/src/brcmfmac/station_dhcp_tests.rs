@@ -928,6 +928,80 @@ kernel_test_in!(
     smoke_brcmf_native_failed_disconnect_and_late_keys_stay_closed
 );
 
+/// An associated station carries any packet both ways, as Linux does: an 802.3
+/// length frame, a full MTU behind one VLAN tag and a bare header. The longest
+/// frame is sent too; a longer one is refused at the netdev and the link stays.
+fn any_packet_both_ways() -> Result<(), &'static str> {
+    let harness = Harness::new(6, false, false)?;
+    harness.associate(false)?;
+    let frame = |from: [u8; 6], to: [u8; 6], kind: [u8; 2], length: usize| {
+        let mut bytes = vec![0x5a; length];
+        bytes[..6].copy_from_slice(&to);
+        bytes[6..12].copy_from_slice(&from);
+        bytes[12..14].copy_from_slice(&kind);
+        bytes
+    };
+    for (kind, length) in [([0, 0x26], 60), ([0x81, 0], 1518), ([8, 0], 14)] {
+        let sent = frame(OWN, AP, kind, length);
+        harness
+            .device
+            .enqueue(&sent)
+            .map_err(|()| "station refused to send a packet for its type or length")?;
+        harness.pump();
+        if !harness.bus.uplink(&sent) {
+            return Err("station did not send the packet unchanged");
+        }
+        let received = frame(AP, OWN, kind, length);
+        harness.bus.downlink(&received);
+        harness.pump();
+        if !harness.received(&received) {
+            return Err("station did not deliver a received packet unchanged");
+        }
+    }
+    // The addresses do not decide either: the stack tells a packet for
+    // another address itself, and any destination has a flow.
+    let other = frame(AP, [2, 9, 9, 9, 9, 9], [8, 0], 60);
+    harness.bus.downlink(&other);
+    harness.pump();
+    if !harness.received(&other) {
+        return Err("station kept a packet for another address from the stack");
+    }
+    let zero = frame(OWN, [0; 6], [8, 0], 60);
+    harness
+        .device
+        .enqueue(&zero)
+        .map_err(|()| "station refused to send a packet for its destination")?;
+    harness.pump();
+    if !harness.bus.uplink(&zero) || harness.device.transport_failed() {
+        return Err("a packet's destination ended the transport");
+    }
+    let longest = crate::brcmfmac::vif_demux::TX_FRAME_MAX;
+    let sent = frame(OWN, AP, [0x81, 0], longest);
+    harness
+        .device
+        .enqueue(&sent)
+        .map_err(|()| "station refused its longest frame")?;
+    harness.pump();
+    if !harness.bus.uplink(&sent)
+        || harness
+            .device
+            .enqueue(&frame(OWN, AP, [0x81, 0], longest + 1))
+            .is_ok()
+        || !harness.device.link_up()
+        || harness.device.transport_failed()
+    {
+        return Err("frame length ended the link, or had no bound at the netdev");
+    }
+    Ok(())
+}
+fn smoke_brcmf_station_carries_any_packet_both_ways() -> TestResult {
+    any_packet_both_ways().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/station",
+    smoke_brcmf_station_carries_any_packet_both_ways
+);
+
 #[path = "live_policy_tests.rs"]
 mod live_policy_tests;
 

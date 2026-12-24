@@ -837,7 +837,7 @@ struct CipherMac {
 /// Doubling in GF(2^64) / GF(2^128) as SP 800-38B §5.3 defines it: shift
 /// the big-endian block left, reduce with `R_64 = 0x1b` or `R_128 =
 /// 0x87` (masked by the carry, not branched on it).
-fn dbl(b: &[u8]) -> Zeroizing<Vec<u8>> {
+pub(super) fn dbl(b: &[u8]) -> Zeroizing<Vec<u8>> {
     let rb = if b.len() == 16 { 0x87 } else { 0x1b };
     let mut out = Zeroizing::new(vec![0u8; b.len()]);
     for i in 0..b.len() {

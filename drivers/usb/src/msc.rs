@@ -498,7 +498,8 @@ pub struct MscDevice {
     /// Reset).
     pub interface: u8,
     /// Block size reported by READ CAPACITY(10), or by
-    /// READ CAPACITY(16) when the 10-byte form overflows.
+    /// READ CAPACITY(16) when the 10-byte form overflows. The device
+    /// chooses it: what the disk goes by is `disk_geometry`.
     pub lba_bytes: u32,
     /// Last LBA reported by READ CAPACITY. This is a `u64`
     /// because a device over 2 TiB reports it through
@@ -824,21 +825,49 @@ impl MscDevice {
             controller: 0,
             uas: None,
         };
-        let (block_bytes, last_lba10) = dev.read_capacity_10(t).await?;
-        dev.lba_bytes = block_bytes;
-        dev.last_lba = u64::from(last_lba10);
+        dev.read_geometry(t).await?;
+        Ok(dev)
+    }
+
+    /// Fill in `lba_bytes`, `last_lba` and the command form from what the
+    /// LUN reports (`sd_read_capacity`).
+    async fn read_geometry<T: BotTransport>(&mut self, t: &T) -> Result<(), MscError> {
+        let (mut block_bytes, last_lba10) = self.read_capacity_10(t).await?;
+        self.last_lba = u64::from(last_lba10);
         if last_lba10 == u32::MAX {
             // SBC-3 READ CAPACITY(10): a returned last LBA of
             // 0xFFFF_FFFF means the capacity does not fit the
             // 10-byte response (or ends exactly there). Ask again
             // with READ CAPACITY(16) and let its 64-bit last LBA
-            // decide both the capacity and the command form.
-            let (block_bytes16, last_lba16) = dev.read_capacity_16(t).await?;
-            dev.lba_bytes = block_bytes16;
-            dev.last_lba = last_lba16;
-            dev.cmd16 = last_lba16 > u64::from(u32::MAX);
+            // decide both the capacity and the command form. One that
+            // does not know the command has 0xFFFF_FFFF for its last
+            // LBA ("Using 0xffffffff as device size").
+            match self.read_capacity_16(t).await {
+                Ok((block_bytes16, last_lba16)) => {
+                    block_bytes = block_bytes16;
+                    self.last_lba = last_lba16;
+                    self.cmd16 = last_lba16 > u64::from(u32::MAX);
+                }
+                Err(e) if is_gone(&e) => return Err(e),
+                Err(_) => {}
+            }
         }
-        Ok(dev)
+        // `sd_read_capacity` takes a size of zero for 512.
+        self.lba_bytes = if block_bytes == 0 { 512 } else { block_bytes };
+        Ok(())
+    }
+
+    /// Block size and capacity in blocks of the disk this LUN is. One that
+    /// reports a block size that is not supported is a disk of no size, with
+    /// blocks of 512 bytes, as for `sd_read_capacity`: its reads and writes
+    /// are all out of range, but `/dev/sg*` still reaches it, for one, to
+    /// format it anew. `None` before the LUN was asked.
+    pub(crate) fn disk_geometry(&self) -> Option<(u32, u64)> {
+        match self.lba_bytes {
+            0 => None,
+            size @ (512 | 1024 | 2048 | 4096) => Some((size, self.last_lba.wrapping_add(1))),
+            _ => Some((512, 0)),
+        }
     }
 
     /// Allocate a fresh CBW tag.
@@ -2074,19 +2103,7 @@ async fn try_bind_uas(
                 controller: 0,
                 uas: Some(shared.clone()),
             };
-            let attached = async {
-                let (block_bytes, last_lba10) = dev.read_capacity_10(xhci_dev).await?;
-                dev.lba_bytes = block_bytes;
-                dev.last_lba = u64::from(last_lba10);
-                if last_lba10 == u32::MAX {
-                    let (block_bytes16, last_lba16) = dev.read_capacity_16(xhci_dev).await?;
-                    dev.lba_bytes = block_bytes16;
-                    dev.last_lba = last_lba16;
-                    dev.cmd16 = last_lba16 > u64::from(u32::MAX);
-                }
-                Ok::<(), MscError>(())
-            }
-            .await;
+            let attached = dev.read_geometry(xhci_dev).await;
             match attached {
                 Ok(()) => devs.push(dev),
                 Err(e) => {
@@ -2703,13 +2720,20 @@ pub fn __reset_msc_for_test() {
 /// bind → detach → replug publication state on any test kernel.
 #[doc(hidden)]
 pub fn __insert_msc_for_test(slot_id: u8) -> usize {
+    __insert_msc_sized_for_test(slot_id, 512)
+}
+
+/// [`__insert_msc_for_test`], of a device that reported blocks of
+/// `lba_bytes` bytes.
+#[doc(hidden)]
+pub fn __insert_msc_sized_for_test(slot_id: u8, lba_bytes: u32) -> usize {
     let dev = MscDevice {
         slot_id,
         bulk_in: 3,
         bulk_out: 2,
         lun: 0,
         interface: 0,
-        lba_bytes: 512,
+        lba_bytes,
         last_lba: 2047,
         cmd16: false,
         generation: 0,
@@ -2922,7 +2946,7 @@ pub struct UsbMscBlockDevice {
     /// disk (or by a rebind of the same disk — a rebind is a new
     /// bind, with a new generation).
     generation: u64,
-    /// Cached lba_size_bytes — read from MscDevice::lba_bytes once
+    /// Cached lba_size_bytes — read from MscDevice::disk_geometry once
     /// at construction so we don't re-enter the registry on every
     /// `lba_size()` call.
     lba_size: u32,
@@ -2952,18 +2976,16 @@ impl core::fmt::Debug for UsbMscBlockDevice {
 impl UsbMscBlockDevice {
     /// Wrap MSC_DEVICES[idx] as a BlockDeviceSync. Returns None if
     /// the index isn't bound, or the device hasn't completed
-    /// READ CAPACITY(10) (lba_size == 0).
+    /// READ CAPACITY(10) (lba_bytes == 0).
     pub fn from_index(idx: usize) -> Option<Self> {
         let g = MSC_DEVICES.lock();
         let dev = g.get(idx).and_then(|slot| slot.as_ref())?;
-        if dev.lba_bytes == 0 {
-            return None;
-        }
+        let (lba_size, capacity) = dev.disk_geometry()?;
         Some(Self {
             idx,
             generation: dev.generation,
-            lba_size: dev.lba_bytes,
-            capacity: dev.last_lba + 1,
+            lba_size,
+            capacity,
             cmd16: dev.cmd16,
             ways: DeviceWays::default(),
         })

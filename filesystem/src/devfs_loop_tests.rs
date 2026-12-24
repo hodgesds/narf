@@ -6,6 +6,7 @@
 //! publication, partscan, autoclear, and the refusal paths.
 use super::*;
 use alloc::collections::BTreeMap;
+use core::sync::atomic::AtomicUsize;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// In-memory regular file usable as a loop backing file.
@@ -23,8 +24,13 @@ impl core::fmt::Debug for RamFile {
     }
 }
 
+/// The bottom of the stack that the last [`RamFile`] read ran on.
+static READ_ON_STACK: AtomicUsize = AtomicUsize::new(0);
+
 impl FileOps for RamFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        let stack = narf_scheduler::stackful::current_stack_range().map_or(0, |(bottom, _)| bottom);
+        READ_ON_STACK.store(stack, Ordering::Relaxed);
         let result = {
             let data = self.0.lock();
             let start = offset as usize;
@@ -528,6 +534,9 @@ fn control_and_refusals() -> Result<(), &'static str> {
     let mut files = BTreeMap::new();
     files.insert(3, backing as Arc<dyn FileOps>);
     files.insert(4, small as Arc<dyn FileOps>);
+    // More by some sectors, and by less than one.
+    files.insert(6, RamFile::new(513 * 1024, 0) as Arc<dyn FileOps>);
+    files.insert(7, RamFile::new(512 * 1024 + 511, 0) as Arc<dyn FileOps>);
     let ctx = TestContext::new(files);
 
     // Encryption and unknown flags are refused, not ignored.
@@ -557,6 +566,7 @@ fn control_and_refusals() -> Result<(), &'static str> {
     {
         let mut mem = ctx.mem.lock();
         put32(&mut mem, LOOP_CONFIG_INFO + 52, LO_FLAGS_READ_ONLY);
+        mem[LOOP_CONFIG_INFO + 56..LOOP_CONFIG_INFO + 61].copy_from_slice(b"image");
     }
     crate::wait_sync(node.ioctl_user(LOOP_CONFIGURE, 0, &ctx)).map_err(|_| "ro configure")?;
     let view = narf_block::find_block_device("loop212").ok_or("registry entry missing")?;
@@ -578,15 +588,26 @@ fn control_and_refusals() -> Result<(), &'static str> {
         return Err("block size changed capacity");
     }
 
-    // CHANGE_FD to a file too small for the capacity is refused;
-    // to an adequate file it succeeds and keeps the geometry.
-    if !matches!(
-        crate::wait_sync(node.ioctl_user(LOOP_CHANGE_FD, 4, &ctx)),
-        Err(FsError::InvalidData)
-    ) {
-        return Err("change to small file not refused");
+    // CHANGE_FD takes only a file that gives the device the same number of
+    // sectors, and what the device reports of itself stays.
+    for fd in [4, 6] {
+        if !matches!(
+            crate::wait_sync(node.ioctl_user(LOOP_CHANGE_FD, fd, &ctx)),
+            Err(FsError::InvalidData)
+        ) {
+            return Err("change to a file of another size not refused");
+        }
     }
-    crate::wait_sync(node.ioctl_user(LOOP_CHANGE_FD, 3, &ctx)).map_err(|_| "change-fd")?;
+    for fd in [7, 3] {
+        crate::wait_sync(node.ioctl_user(LOOP_CHANGE_FD, fd, &ctx)).map_err(|_| "change-fd")?;
+        if node.stat().size != 512 * 1024 {
+            return Err("change-fd changed the capacity");
+        }
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_GET_STATUS64, 0, &ctx)).map_err(|_| "get-status")?;
+    if &ctx.mem.lock()[56..61] != b"image" {
+        return Err("change-fd lost the file name");
+    }
 
     // Direct-I/O flag round-trips through status.
     crate::wait_sync(node.ioctl_user(LOOP_SET_DIRECT_IO, 1, &ctx)).map_err(|_| "direct io")?;
@@ -693,15 +714,14 @@ fn smoke_loop_read_only_binding() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs_loop", smoke_loop_read_only_binding);
 
-/// Loop devices may stand on one another, up to [`MAX_LOOP_NESTING`], but
-/// never in a ring.
+/// Loop devices may stand on one another, but never in a ring.
 fn stacking() -> Result<(), &'static str> {
     const FIRST: u32 = 220;
-    let last = FIRST + MAX_LOOP_NESTING as u32;
+    const DEVICES: usize = 4;
     let mut files = BTreeMap::new();
     files.insert(0, RamFile::new(64 * 1024, 0x5a) as Arc<dyn FileOps>);
     let mut nodes = Vec::new();
-    for number in FIRST..=last {
+    for number in (FIRST..).take(DEVICES) {
         cleanup(number);
         control_ioctl(LOOP_CTL_ADD, u64::from(number)).map_err(|_| "add")?;
         let node = lookup_loop_file(&format!("loop{number}")).ok_or("node missing")?;
@@ -723,35 +743,25 @@ fn stacking() -> Result<(), &'static str> {
     if bind_to(0, 0).is_some() {
         return Err("bind to a file");
     }
-    for upper in 1..MAX_LOOP_NESTING {
+    for upper in 1..DEVICES {
         if bind_to(upper, u64::from(FIRST) + upper as u64 - 1).is_some() {
             return Err("bind to the device below");
         }
     }
-    if bind_to(MAX_LOOP_NESTING, u64::from(last) - 1) != Some(FsError::InvalidData) {
-        return Err("a stack past the limit was not EINVAL");
-    }
     let mut sector = [0u8; 512];
-    let read = crate::wait_sync(nodes[MAX_LOOP_NESTING - 1].read(1024, &mut sector));
+    let read = crate::wait_sync(nodes[DEVICES - 1].read(1024, &mut sector));
     if !matches!(read, Ok(512)) || sector != [0x5a; 512] {
         return Err("read through the whole stack");
     }
     let change = |device: usize, fd: u64| {
         crate::wait_sync(nodes[device].ioctl_user(LOOP_CHANGE_FD, fd, &ctx)).err()
     };
-    for upper in 0..MAX_LOOP_NESTING as u64 {
+    for upper in 0..DEVICES as u64 {
         if change(0, u64::from(FIRST) + upper) != Some(FsError::BadFd) {
             return Err("a ring of devices was not EBADF");
         }
     }
-    // Another stack of two, which would make the first one too high.
-    if bind_to(MAX_LOOP_NESTING, 0).is_some() {
-        return Err("bind of a second stack");
-    }
-    if change(0, u64::from(last)) != Some(FsError::InvalidData) {
-        return Err("a stack that grew from below was not EINVAL");
-    }
-    if change(MAX_LOOP_NESTING - 1, u64::from(last)).is_some() {
+    if change(DEVICES - 1, u64::from(FIRST)).is_some() {
         return Err("a device could not move to another one");
     }
     Ok(())
@@ -760,7 +770,7 @@ fn stacking() -> Result<(), &'static str> {
 fn smoke_loop_stacking() -> TestResult {
     let result = stacking();
     // From the top, so that no device goes before the one on it.
-    for number in (220..=220 + MAX_LOOP_NESTING as u32).rev() {
+    for number in (220..224).rev() {
         cleanup(number);
     }
     match result {
@@ -769,3 +779,231 @@ fn smoke_loop_stacking() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/devfs_loop", smoke_loop_stacking);
+
+const HIGH_STACK: core::ops::Range<u32> = 100..200;
+
+/// Bind the devices of [`HIGH_STACK`] on one another, write, read and close.
+/// Runs in a task that has a stack of its own.
+fn high_stack() -> Result<(), &'static str> {
+    let bottom = RamFile::new(64 * 1024, 0x5a);
+    let mut lower: Arc<dyn FileOps> = bottom.clone();
+    for number in HIGH_STACK {
+        cleanup(number);
+        control_ioctl(LOOP_CTL_ADD, u64::from(number)).map_err(|_| "add")?;
+        let node = lookup_loop_file(&format!("loop{number}")).ok_or("node missing")?;
+        let ctx = TestContext::new(BTreeMap::from([(3, lower)]));
+        {
+            let mut mem = ctx.mem.lock();
+            put32(&mut mem, 0, 3);
+            put32(&mut mem, LOOP_CONFIG_INFO + 52, LO_FLAGS_AUTOCLEAR);
+        }
+        crate::wait_sync(node.ioctl_user(LOOP_CONFIGURE, 0, &ctx)).map_err(|_| "configure")?;
+        lower = node
+            .open_instance_checked(true)
+            .map_err(|_| "open")?
+            .ok_or("no open instance")?;
+    }
+    if !matches!(crate::wait_sync(lower.write(1024, &[0xa5; 512])), Ok(512))
+        || bottom.0.lock()[1024..1536] != [0xa5; 512]
+    {
+        return Err("write through the whole stack");
+    }
+    let mut data = [0u8; 1024];
+    if !matches!(crate::wait_sync(lower.read(512, &mut data)), Ok(1024))
+        || data[..512] != [0x5a; 512]
+        || data[512..] != [0xa5; 512]
+    {
+        return Err("read through the whole stack");
+    }
+    let own = narf_scheduler::stackful::current_stack_range().map_or(0, |(bottom, _)| bottom);
+    if own == 0 || READ_ON_STACK.load(Ordering::Relaxed) == own {
+        return Err("one stack carried the request through every device");
+    }
+    // Nothing else uses the devices: each goes with the one on it.
+    drop(lower);
+    if HIGH_STACK.filter_map(find_device).any(|d| d.is_bound()) {
+        return Err("autoclear stopped on the way down");
+    }
+    Ok(())
+}
+
+/// Run `test` in a task that has a stack of its own.
+fn in_a_task(test: fn() -> Result<(), &'static str>) -> TestResult {
+    static OUTCOME: IrqSafeSpinLock<Option<Result<(), &'static str>>> = IrqSafeSpinLock::new(None);
+    *OUTCOME.lock() = None;
+    narf_scheduler::spawn_stackful(async move {
+        let result = test();
+        *OUTCOME.lock() = Some(result);
+    });
+    let deadline = narf_time::monotonic_ns() + 60_000_000_000;
+    loop {
+        let outcome = OUTCOME.lock().take();
+        match outcome {
+            Some(Ok(())) => return TestResult::Pass,
+            Some(Err(why)) => return TestResult::Fail(why),
+            None if narf_time::monotonic_ns() >= deadline => {
+                return TestResult::Fail("a request never came back");
+            }
+            None => {
+                let _ = narf_scheduler::poll_one_round();
+            }
+        }
+    }
+}
+
+/// A request reaches the bottom of any number of loop devices, and so does the
+/// last close.
+fn smoke_loop_high_stack() -> TestResult {
+    in_a_task(|| {
+        let result = high_stack();
+        HIGH_STACK.rev().for_each(cleanup);
+        result
+    })
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_high_stack);
+
+/// A file whose contents are those of another, as one of a filesystem on a
+/// loop device has them from that device.
+struct FileOn(IrqSafeSpinLock<Option<Arc<dyn FileOps>>>);
+
+impl FileOps for FileOn {
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        let below = self.0.lock().clone();
+        Box::pin(async move {
+            match below {
+                Some(below) => below.read(offset, buf).await,
+                None => Err(FsError::NoDevice),
+            }
+        })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Err(FsError::ReadOnly) })
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 64 * 1024,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: 0o644,
+            },
+            mtime_cycles: 0,
+        }
+    }
+}
+
+/// Bind a device to a file whose contents come from that device.
+fn ring_through_a_file(file: &Arc<FileOn>) -> Result<(), &'static str> {
+    control_ioctl(LOOP_CTL_ADD, 216).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop216").ok_or("node missing")?;
+    let backing: Arc<dyn FileOps> = file.clone();
+    let ctx = TestContext::new(BTreeMap::from([(3, backing)]));
+    {
+        let mut mem = ctx.mem.lock();
+        put32(&mut mem, 0, 3);
+        put32(&mut mem, LOOP_CONFIG_INFO + 52, LO_FLAGS_READ_ONLY);
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_CONFIGURE, 0, &ctx)).map_err(|_| "configure")?;
+    *file.0.lock() = Some(node.clone());
+    if crate::wait_sync(node.read(0, &mut [0u8; 512])).is_ok() {
+        return Err("a request that goes round got an answer");
+    }
+    Ok(())
+}
+
+/// A request that goes round through files ends with an error.
+fn smoke_loop_ring_through_a_file() -> TestResult {
+    in_a_task(|| {
+        cleanup(216);
+        let file = Arc::new(FileOn(IrqSafeSpinLock::new(None)));
+        let result = ring_through_a_file(&file);
+        let node = file.0.lock().take();
+        drop(node);
+        cleanup(216);
+        result
+    })
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_ring_through_a_file);
+
+/// The I/O of a request that is handed over is charged to the process that
+/// submitted it, however often that happens.
+#[cfg(feature = "cgroup-io")]
+fn smoke_loop_handed_over_request_keeps_its_process() -> TestResult {
+    in_a_task(|| {
+        let request = HandedOver {
+            times: 0,
+            process: Some(4242),
+        };
+        let seen = request.run(|| {
+            on_another_stack(|| {
+                let first = submitting_process();
+                on_another_stack(submitting_process).map(|second| (first, second))
+            })
+        });
+        if !matches!(seen, Ok(Ok((Some(4242), Some(4242))))) {
+            return Err("a request lost its process");
+        }
+        if submitting_process().is_some() {
+            return Err("a task kept the process of a request");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "cgroup-io")]
+kernel_test_in!(
+    "filesystem/devfs_loop",
+    smoke_loop_handed_over_request_keeps_its_process
+);
+
+/// An image of 4 MiB with one MBR partition of `sectors` sectors.
+fn partitioned(sectors: u32) -> Arc<dyn FileOps> {
+    let image = RamFile::new(4 * 1024 * 1024, 0);
+    {
+        let mut data = image.0.lock();
+        data[446 + 4] = 0x83;
+        data[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        data[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
+        data[510..512].copy_from_slice(&[0x55, 0xaa]);
+    }
+    image
+}
+
+/// `LOOP_CHANGE_FD` of a device that shows its partitions shows those of the
+/// new file.
+fn change_fd_partitions() -> Result<(), &'static str> {
+    cleanup(215);
+    control_ioctl(LOOP_CTL_ADD, 215).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop215").ok_or("node missing")?;
+    let ctx = TestContext::new(BTreeMap::from([
+        (3, partitioned(4096)),
+        (4, partitioned(1024)),
+    ]));
+    {
+        let mut mem = ctx.mem.lock();
+        put32(&mut mem, 0, 3);
+        let flags = LO_FLAGS_PARTSCAN | LO_FLAGS_READ_ONLY;
+        put32(&mut mem, LOOP_CONFIG_INFO + 52, flags);
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_CONFIGURE, 0, &ctx)).map_err(|_| "configure")?;
+    let partition = || narf_block::find_block_device("loop215p1").map(|p| p.capacity());
+    if partition() != Some(4096) {
+        return Err("partition of the first file");
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_CHANGE_FD, 4, &ctx)).map_err(|_| "change-fd")?;
+    if partition() != Some(1024) {
+        return Err("partition of the second file");
+    }
+    Ok(())
+}
+
+fn smoke_loop_change_fd_partitions() -> TestResult {
+    let result = change_fd_partitions();
+    cleanup(215);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_change_fd_partitions);

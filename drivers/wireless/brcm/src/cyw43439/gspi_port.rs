@@ -32,7 +32,6 @@ use super::PortError;
 
 const F1_LIMIT: usize = 64;
 const READ_PAD: usize = 16;
-const RX_LIMIT: usize = 1536;
 const TX_LIMIT: usize = 2040;
 const IRQ: u32 = 4;
 const IRQ_ERRORS: u16 = 0x009f;
@@ -387,7 +386,8 @@ impl GspiTransport {
             return Ok(0);
         }
         let len = ((status >> 9) & 0x7ff) as usize;
-        if !(12..=RX_LIMIT).contains(&len) {
+        // A received packet of any length the status field can name is read.
+        if len < 12 {
             return self.abort_frame(TransportError::BadFraming);
         }
         if len > buffer.len() {

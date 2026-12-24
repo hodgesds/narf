@@ -23,7 +23,8 @@ enum Phase {
 #[derive(Debug)]
 pub(super) struct Agreement {
     phase: Phase,
-    next_dialog: u16,
+    /// The last token used (`ampdu_mlme.dialog_token_allocator`).
+    last_dialog: u8,
     dialog: u8,
     own: [u8; 6],
     peer: [u8; 6],
@@ -41,12 +42,16 @@ pub(super) struct Agreement {
     /// MT7925 (CONNAC3): the agreement is programmed with one UNI
     /// `STA_REC_BA` (`mt7925_mcu_uni_tx_ba`), never a WTBL TLV.
     uni: bool,
+    /// Requests since the last accepted one (`ampdu_mlme.addba_req_num`).
+    requests: u8,
+    /// Time of the last request (`ampdu_mlme.last_addba_req_time`).
+    requested_at: u64,
 }
 impl Default for Agreement {
     fn default() -> Self {
         Self {
             phase: Phase::Fresh,
-            next_dialog: 1,
+            last_dialog: 0,
             dialog: 0,
             own: [0; 6],
             peer: [0; 6],
@@ -61,10 +66,34 @@ impl Default for Agreement {
             tid: 0,
             ssn: 0,
             uni: false,
+            requests: 0,
+            requested_at: 0,
         }
     }
 }
 impl Agreement {
+    /// `ieee80211_start_tx_ba_session`: more than `HT_AGG_BURST_RETRIES`
+    /// requests without success leave `HT_AGG_RETRIES_PERIOD` before the next,
+    /// and more than `HT_AGG_MAX_RETRIES` end them for this connection.
+    pub fn may_request(&self, now: u64) -> bool {
+        const MAX_RETRIES: u8 = 15;
+        const BURST_RETRIES: u8 = 3;
+        const RETRIES_PERIOD_NS: u64 = 15_000_000_000;
+        matches!(self.phase, Phase::Fresh | Phase::Fallback)
+            && !self.published
+            && !self.remote
+            && self.requests <= MAX_RETRIES
+            && (self.requests <= BURST_RETRIES
+                || now.saturating_sub(self.requested_at) >= RETRIES_PERIOD_NS)
+    }
+    pub fn count_request(&mut self, now: u64) {
+        self.requests = self.requests.saturating_add(1);
+        self.requested_at = now;
+    }
+    /// No more requests on this connection.
+    pub fn give_up(&mut self) {
+        self.requests = u8::MAX;
+    }
     pub fn begin_connection(&mut self) -> bool {
         if self.published || self.remote {
             return false;
@@ -78,24 +107,20 @@ impl Agreement {
         self.amsdu = false;
         true
     }
-    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<bool, Error> {
+    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<(), Error> {
         if self.phase != Phase::Fresh || self.published {
             return Err(Error::Busy);
         }
-        // Do not reuse a dialog while an old native RX can still name it.
-        // Optional BA exhaustion preserves this fresh peer's non-BA path.
-        if self.next_dialog > 255 {
-            self.fallback();
-            return Ok(false);
-        }
-        self.dialog = self.next_dialog as u8;
-        self.next_dialog += 1;
+        // `ieee80211_tx_ba_session_handle_start`: the token is a `u8` that
+        // wraps, so a long connection never runs out of requests.
+        self.last_dialog = self.last_dialog.wrapping_add(1);
+        self.dialog = self.last_dialog;
         self.own = own;
         self.peer = peer;
         self.channel = channel;
         self.phase = Phase::Requested;
         self.remote = true;
-        Ok(true)
+        Ok(())
     }
     pub fn restart(
         &mut self,
@@ -103,16 +128,20 @@ impl Agreement {
         peer: [u8; 6],
         channel: u8,
         ssn: u16,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         if ssn >= 4096 {
             return Err(Error::Bounds);
         }
         if !self.begin_connection() {
             return Err(Error::Busy);
         }
-        let started = self.start(own, peer, channel)?;
+        self.start(own, peer, channel)?;
         self.ssn = ssn;
-        Ok(started)
+        Ok(())
+    }
+    /// The request is out and its answer is still to come.
+    pub fn requested(&self) -> bool {
+        self.phase == Phase::Requested
     }
     pub fn offered(&self) -> bool {
         self.phase == Phase::Offered
@@ -184,7 +213,8 @@ impl Agreement {
         {
             return false;
         }
-        if frame[25] == 1 && frame.len() == 33 {
+        // An HE peer's answer ends with the ADDBA Extension element.
+        if frame[25] == 1 && frame.len() >= 33 {
             let parameters = u16::from_le_bytes([frame[29], frame[30]]);
             if parameters >> 2 & 15 != u16::from(self.tid) {
                 return false;
@@ -211,7 +241,7 @@ impl Agreement {
             return true;
         }
         if frame[25] == 2
-            && frame.len() == 30
+            && frame.len() >= 30
             && u16::from_le_bytes([frame[26], frame[27]]) == u16::from(self.tid) << 12
             && frame[28..30] != [0, 0]
         {
@@ -237,6 +267,7 @@ impl Agreement {
         }
         self.phase = Phase::Active;
         self.activity = now;
+        self.requests = 0;
         Ok(())
     }
     pub fn touch(&mut self, now: u64) {
@@ -371,8 +402,8 @@ impl Agreement {
     }
 }
 
-/// Per-TID protocol/native-record lifetime. Dialogs are never reused within
-/// a TID even across peer generations; every response also binds its TID.
+/// Per-TID protocol/native-record lifetime. Every response binds its TID, and
+/// each request of a TID has the next dialog token, across peers too.
 #[derive(Debug)]
 pub(super) struct Owner {
     agreements: [Agreement; 8],
@@ -400,7 +431,10 @@ impl Owner {
         if self.published() || self.remote() {
             return false;
         }
-        self.agreements.iter_mut().all(Agreement::begin_connection)
+        self.agreements.iter_mut().all(|agreement| {
+            agreement.requests = 0;
+            agreement.begin_connection()
+        })
     }
     pub fn active(&self) -> bool {
         self.active_tid(0)
@@ -459,7 +493,7 @@ impl Owner {
             .for_each(Agreement::reset_after_quiescence);
     }
     // TID0 adapters retain the original diagnostic/test API.
-    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<bool, Error> {
+    pub fn start(&mut self, own: [u8; 6], peer: [u8; 6], channel: u8) -> Result<(), Error> {
         self.agreements[0].start(own, peer, channel)
     }
     pub fn fallback(&mut self) {

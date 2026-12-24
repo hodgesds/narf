@@ -410,7 +410,7 @@ extern "C" fn mount(
         unsafe { core::ptr::read_unaligned(sector.as_ptr() as *const ExfatBootSector) };
     if !boot.has_exfat_signature()
         || !boot.shifts_in_range()
-        || boot.must_be_zero.iter().any(|b| *b != 0)
+        || !boot.is_zeroed_bpb()
         || boot.number_of_fats == 0
         || boot.number_of_fats > 2
         || !boot.regions_in_range()

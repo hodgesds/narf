@@ -24,6 +24,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::upcase_table::DEFAULT_UPCASE;
+
 /// Longest up-case table stream (§7.2.5): one uncompressed u16 for each of
 /// the 0x10000 code units.
 pub const MAX_STREAM_BYTES: u64 = 0x10000 * 2;
@@ -37,9 +39,26 @@ pub struct UpcaseTable {
 }
 
 impl UpcaseTable {
-    /// An ASCII-only fallback table used when no on-disk table has
-    /// been loaded yet (e.g. early-mount, or the reduced table on a
-    /// freshly formatted volume).
+    /// `exfat_load_default_upcase_table`: the recommended table, for a volume
+    /// whose own is missing or does not verify.
+    pub fn recommended() -> Self {
+        let mut table = Decoder::new();
+        table.feed(DEFAULT_UPCASE.iter().copied());
+        table.finish()
+    }
+
+    /// The table of a stream as read from the volume, if it verifies (Linux
+    /// `exfat_load_upcase_table`): it describes every code unit, and the
+    /// §7.2.3 checksum of the bytes that do so is `checksum`. What follows
+    /// them is not looked at.
+    pub fn load(stream: &[u8], checksum: u32) -> Option<Self> {
+        let mut table = Decoder::new();
+        let used = table.feed(units(stream)) * 2;
+        (table.index >= 0xFFFF && upcase_checksum(&stream[..used]) == checksum)
+            .then(|| table.finish())
+    }
+
+    /// A table that maps the ASCII letters only.
     pub fn ascii_fallback() -> Self {
         let mut table = vec![0u16; 0x10000];
         for (i, slot) in table.iter_mut().enumerate() {
@@ -59,38 +78,13 @@ impl UpcaseTable {
     /// Returns an in-memory table sized to `0x10000` (one slot per
     /// possible u16 input).
     ///
-    /// Spec NOTE on §7.2.5.2: only the *compressed* on-disk
-    /// representation uses the `0xFFFF` escape. We don't validate
-    /// the table's checksum against §7.2.3 — that's TODO for write
-    /// (a read-only mount can't damage the table, and a malformed
-    /// table just means wrong case folding).
+    /// Verifies nothing: a mount takes a volume's table from
+    /// [`Self::load`]. Code units that the stream does not describe map to
+    /// themselves.
     pub fn decompress(stream: &[u8]) -> Self {
-        let mut table = vec![0u16; 0x10000];
-        let mut i: usize = 0;
-        let mut input_index: usize = 0;
-        while i + 2 <= stream.len() && input_index < 0x10000 {
-            let v = u16::from_le_bytes([stream[i], stream[i + 1]]);
-            i += 2;
-            if v == 0xFFFF && i + 2 <= stream.len() {
-                let run = u16::from_le_bytes([stream[i], stream[i + 1]]) as usize;
-                i += 2;
-                let end = (input_index + run).min(0x10000);
-                for (j, slot) in table.iter_mut().enumerate().take(end).skip(input_index) {
-                    *slot = j as u16;
-                }
-                input_index = end;
-            } else {
-                table[input_index] = v;
-                input_index += 1;
-            }
-        }
-        // Identity-fill any tail not described by the stream — a
-        // truncated table just means "no folding for those code
-        // units", which matches the spec's compression semantics.
-        for (j, slot) in table.iter_mut().enumerate().skip(input_index) {
-            *slot = j as u16;
-        }
-        Self { table }
+        let mut table = Decoder::new();
+        table.feed(units(stream));
+        table.finish()
     }
 
     /// Upper-case a single UTF-16 code unit via lookup.
@@ -115,6 +109,61 @@ impl UpcaseTable {
             }
         }
         true
+    }
+}
+
+/// The u16 values of an on-disk stream.
+fn units(stream: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    stream
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+}
+
+/// A table being decompressed (§7.2.5.2).
+struct Decoder {
+    /// The identity, except for what the stream has mapped so far.
+    table: Vec<u16>,
+    /// The code unit that the next value is for.
+    index: usize,
+}
+
+impl Decoder {
+    fn new() -> Self {
+        Self {
+            table: (0..=0xFFFF).collect(),
+            index: 0,
+        }
+    }
+
+    /// Take values until the table is complete or the stream ends. Returns
+    /// how many were taken.
+    fn feed(&mut self, values: impl Iterator<Item = u16>) -> usize {
+        let mut taken = 0;
+        let mut skip = false;
+        for value in values {
+            if self.index > 0xFFFF {
+                break;
+            }
+            taken += 1;
+            if skip {
+                // A run of code units that map to themselves.
+                self.index += usize::from(value);
+                skip = false;
+            } else if value == 0xFFFF && self.index != 0xFFFF {
+                skip = true;
+            } else {
+                // `exfat_toupper`: 0 stands for no mapping.
+                if value != 0 {
+                    self.table[self.index] = value;
+                }
+                self.index += 1;
+            }
+        }
+        taken
+    }
+
+    fn finish(self) -> UpcaseTable {
+        UpcaseTable { table: self.table }
     }
 }
 

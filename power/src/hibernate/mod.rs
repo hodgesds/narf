@@ -48,8 +48,9 @@ use crate::device_pm;
 use crate::freezer::{self, FreezeError};
 use crate::suspend::{self, SuspendPhase};
 use crate::suspend_service::{
-    attempt_resume, BlockStore, ConsolePrompt, HwKeyEntropy, ImageStore, KeyCustodyAnchor,
-    PolicyLevel, RecordedPolicy, ResumeRefusal, ServiceError, SuspendService, TpmAnchor,
+    attempt_resume, AnchorError, BlockStore, ConsolePrompt, HwKeyEntropy, ImageStore,
+    KeyCustodyAnchor, PolicyLevel, RecordedPolicy, ResumeRefusal, ServiceError, SuspendService,
+    TpmAnchor, VerifiedResume,
 };
 use crate::system_pm::{self, SystemSleepState};
 use crate::Power;
@@ -83,8 +84,9 @@ pub fn image_path() -> String {
 static RESTORING: AtomicBool = AtomicBool::new(false);
 
 /// The image's protection: `narf.hibernate_policy=off` opts out of the TPM
-/// seal (the image is still authenticated, but anyone with the disk can
-/// read it, as a default Linux image). The default is TPM sealing. The
+/// seal. The key of such an image is public: its checks find damage, not a
+/// forgery, and whoever can read or write the disk can read or replace the
+/// image, as with a default Linux image. The default is TPM sealing. The
 /// resuming boot must opt in too, or an unsealed image is refused.
 pub fn policy() -> PolicyLevel {
     match narf_boot::args().value("narf.hibernate_policy") {
@@ -174,6 +176,10 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     let file = image_file::prepare(&image_path(), image_len)
         .await
         .map_err(HibernateError::ImageFile)?;
+    // The file is this hibernation's now. An image it still held must not
+    // come back if this one stops before it writes its own. (Linux takes no
+    // swap file that still holds one: its signature is not a swap file's.)
+    unmark(&file.store(), None).map_err(HibernateError::Seal)?;
     // `pm_sleep_fs_sync()`, unconditionally for hibernation (Linux does
     // not consult `sync_on_suspend` here), the image file's own metadata
     // included.
@@ -201,11 +207,25 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     freezer::thaw_processes();
     if result.is_ok() {
         // The image has done its job; a later boot must not restore it
-        // again (`swsusp_unmark`).
-        let _ = file.store().write_all(0, &[0u8; BLOCK as usize]);
-        let _ = file.store().flush();
+        // again.
+        let _ = unmark(&file.store(), tpm.as_ref());
     }
     result
+}
+
+/// `swsusp_unmark`: no boot restores the image in `store` from here on. Its
+/// header is erased and, where `tpm` numbers the images, the counter moves
+/// on first, so that no copy of the image is the newest any more. Neither
+/// step waits for the other to succeed.
+#[inline(never)]
+pub(crate) fn unmark(store: &dyn ImageStore, tpm: Option<&TpmAnchor>) -> Result<(), ServiceError> {
+    let advanced = tpm.map(|tpm| tpm.advance_epoch());
+    store.write_all(0, &[0u8; BLOCK as usize])?;
+    store.flush()?;
+    match advanced {
+        Some(Err(e)) => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// `hibernation_snapshot` + `swsusp_write` + `power_down`. Returns only in
@@ -317,6 +337,8 @@ fn snapshot_and_write(
     // the devices stay as the thaw for the write left them (amdgpu's thaw,
     // for one, does not resume a normal hibernation's GPU).
     if let Err(e) = write_image(file, tpm, &prealloc, &record) {
+        // Linux marks the swap only after a write without an error.
+        let _ = unmark(&file.store(), tpm);
         drop(prealloc);
         secondary.restart();
         return Err(e);
@@ -328,7 +350,7 @@ fn snapshot_and_write(
         // hibernate(): `snapshot_test` instead of `power_down()`.
         crate::system::HibernationMode::TestResume => {
             if let Some(secondary) = secondary.take() {
-                return test_resume(file, secondary);
+                return test_resume(file, tpm, secondary);
             }
         }
         // power_down(): `suspend_devices_and_enter(mem_sleep_current)` with
@@ -388,9 +410,7 @@ fn snapshot_and_write(
                 if let Some(secondary) = secondary {
                     secondary.restart();
                 }
-                // swsusp_unmark.
-                let _ = file.store().write_all(0, &[0u8; BLOCK as usize]);
-                let _ = file.store().flush();
+                let _ = unmark(&file.store(), tpm);
                 return Err(HibernateError::Devices);
             }
             crate::system::hibernation_power_down(crate::system::HibernationMode::Shutdown)
@@ -431,15 +451,18 @@ fn suspend_after_image(cap: &Cap<Power, Invoke>) -> Result<(), suspend::SuspendE
 /// `Captured::Restored` arm, which restarts the CPUs `secondary` names and
 /// restores the devices. This returns only when the restore did not happen,
 /// with the devices running again.
-fn test_resume(file: &image_file::ImageFile, secondary: Secondary) -> Result<(), HibernateError> {
+fn test_resume(
+    file: &image_file::ImageFile,
+    tpm: Option<&TpmAnchor>,
+    secondary: Secondary,
+) -> Result<(), HibernateError> {
     let skip = resume_from(&file.device, file.resume_offset(), true);
     narf_console::write_str(&alloc::format!(
         "  hibernate: test_resume did not restore the image: {skip:?}\n"
     ));
     secondary.restart();
     // Not left behind for a later boot once the system has moved on.
-    let _ = file.store().write_all(0, &[0u8; BLOCK as usize]);
-    let _ = file.store().flush();
+    let _ = unmark(&file.store(), tpm);
     Err(HibernateError::TestResume(skip))
 }
 
@@ -525,6 +548,26 @@ fn recover() {
     device_pm::set_hibernate_recovering(false);
 }
 
+/// The epoch every image says that was sealed before the TPM's counter
+/// numbered them. No image gets this number and none that has it restores,
+/// so a counter that has just started vouches for none of those.
+const UNCOUNTED_EPOCH: u64 = 1;
+
+/// The epoch to seal the next image in: the TPM's counter, moved on. The
+/// image's keys are derived from it, and [`may_restore`] takes the newest
+/// image only.
+pub(crate) fn image_epoch(tpm: &TpmAnchor) -> Result<u64, ServiceError> {
+    let advance = || -> Result<u64, ServiceError> {
+        tpm.advance_epoch()?
+            .ok_or(ServiceError::Anchor(AnchorError::Failed))
+    };
+    let epoch = advance()?;
+    if epoch == UNCOUNTED_EPOCH {
+        return advance();
+    }
+    Ok(epoch)
+}
+
 /// `swsusp_write`: seal the payload into the image file, under a fresh
 /// slot the TPM wraps, or under the OFF policy without one.
 fn write_image(
@@ -540,7 +583,10 @@ fn write_image(
     let mut service = SuspendService::new(HwKeyEntropy);
     let level = match tpm {
         Some(tpm) => {
-            service.create_epoch().map_err(HibernateError::Seal)?;
+            let epoch = image_epoch(tpm).map_err(HibernateError::Seal)?;
+            service
+                .create_epoch_at(epoch)
+                .map_err(HibernateError::Seal)?;
             service.enroll(tpm).map_err(HibernateError::Seal)?;
             PolicyLevel::Tpm
         }
@@ -588,6 +634,9 @@ pub enum ResumeSkip {
     MemoryMapChanged,
     /// An unsealed (OFF-policy) image, and this boot did not opt in.
     OffPolicyRefused,
+    /// A sealed image older than the last one this machine sealed or
+    /// restored, by the TPM's counter.
+    Stale,
     Arch(ArchError),
     Devices,
     Store,
@@ -604,6 +653,29 @@ pub fn software_resume() -> ResumeSkip {
     let skip = resume_from(device, offset, false);
     narf_console::write_str(&alloc::format!("  hibernate: no resume: {skip:?}\n"));
     skip
+}
+
+/// Whether this boot may restore the verified `image`: an unsealed one only
+/// when its own command line opts in, a sealed one only while the counter of
+/// `tpm` shows the epoch it was sealed in.
+pub(crate) fn may_restore(
+    image: VerifiedResume,
+    tpm: Option<&TpmAnchor>,
+) -> Result<VerifiedResume, ResumeSkip> {
+    if image.policy().level == PolicyLevel::Off {
+        return match policy() {
+            PolicyLevel::Off => Ok(image),
+            _ => Err(ResumeSkip::OffPolicyRefused),
+        };
+    }
+    match tpm.and_then(|tpm| tpm.epoch()) {
+        Some(epoch) if epoch == image.sms_epoch() && epoch != UNCOUNTED_EPOCH => Ok(image),
+        Some(_) => Err(ResumeSkip::Stale),
+        // The counter does not answer: nothing says the image is the newest.
+        None => Err(ResumeSkip::Refused(ResumeRefusal::Service(
+            AnchorError::Unavailable.into(),
+        ))),
+    }
 }
 
 /// `load_image_and_restore` from `device` at block `offset`. `live` is the
@@ -633,12 +705,24 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
     let anchors: alloc::vec::Vec<&dyn KeyCustodyAnchor> =
         tpm.iter().map(|t| t as &dyn KeyCustodyAnchor).collect();
     let verified = match attempt_resume(&store, &anchors, &mut ConsolePrompt) {
-        Ok(v) => v,
         Err(ResumeRefusal::NoImage) => return ResumeSkip::NoImage,
-        Err(e) => return ResumeSkip::Refused(e),
+        result => result
+            .map_err(ResumeSkip::Refused)
+            .and_then(|image| may_restore(image, tpm.as_ref())),
     };
-    if verified.policy().level == PolicyLevel::Off && policy() != PolicyLevel::Off {
-        return ResumeSkip::OffPolicyRefused;
+    // `swsusp_check` resets the signature before `swsusp_read` loads the
+    // image, and so does this, once the image is verified: whether this boot restores the image, refuses it
+    // or dies on the way, the system goes on and the image must not come
+    // back later over what changed since. The TPM does not number an
+    // unsealed image this boot asked for.
+    let unsealed = matches!(&verified, Ok(image) if image.policy().level == PolicyLevel::Off);
+    let unmarked = unmark(&store, tpm.as_ref().filter(|_| !unsealed));
+    let verified = match verified {
+        Ok(image) => image,
+        Err(skip) => return skip,
+    };
+    if let Err(e) = unmarked {
+        return ResumeSkip::Refused(ResumeRefusal::Service(e));
     }
     let (header, mut loader) = match restore::load_payload(&verified, &store) {
         Ok(loaded) => loaded,
@@ -660,12 +744,6 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
             return ResumeSkip::Arch(e);
         }
     };
-    // Consume the image before jumping: a restore that dies in the copy
-    // must cold-boot next time, not loop.
-    if store.write_all(0, &[0u8; BLOCK as usize]).is_err() || store.flush().is_err() {
-        loader.abandon();
-        return ResumeSkip::Store;
-    }
     // `resume_target_kernel`: quiesce, interrupts off, jump.
     if !device_pm::freeze_all_devices().ok() {
         recover();
