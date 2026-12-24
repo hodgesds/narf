@@ -796,6 +796,20 @@ fn br_handle_frame(
     let Some(dev) = iface::lookup(&bridge_name) else {
         return Consumed;
     };
+    // `skb->vlan_all`: the receive core keeps an 802.1Q tag beside the
+    // bytes. The bridge forwards and delivers the frame with its tag
+    // (`br_dev_queue_push_xmit` sends the skb with `vlan_tci` set), so it
+    // goes back into the bytes; snooping reads the untagged frame.
+    let mut tagged = meta.vlan_tag.map(|tci| crate::vlan_reinsert(frame, tci));
+    let untagged: Option<Vec<u8>> = tagged.is_some().then(|| frame.to_vec());
+    let meta = &crate::RxMeta {
+        vlan_tag: None,
+        ..*meta
+    };
+    let frame: &mut [u8] = match tagged.as_mut() {
+        Some(tagged) => tagged,
+        None => frame,
+    };
     if frame.len() >= crate::pkt::ETH_HDR_LEN {
         let dst: [u8; 6] = frame[..6].try_into().unwrap();
         // STP BPDU to the bridge group address.
@@ -831,7 +845,11 @@ fn br_handle_frame(
         // The tables are shared with `bridge`: a just-learned destination
         // forwards.
         learn(&bridge, src, port.ifindex);
-        snoop_igmp(&bridge, port.ifindex, frame);
+        snoop_igmp(
+            &bridge,
+            port.ifindex,
+            untagged.as_deref().unwrap_or(&frame[..]),
+        );
     }
     let local = forward(&bridge, frame, port.ifindex, crate::TxMeta::plain());
     if local && dev.link_up {

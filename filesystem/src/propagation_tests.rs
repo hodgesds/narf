@@ -736,6 +736,7 @@ fn other_user_ns_keeps_mounts_in_place() -> Outcome {
         let refused = [
             ns.unmount("/s/over"),
             ns.unmount_tree("/s"),
+            ns.unmount_tree("/"),
             ns.move_mount("/s/over", "/moved"),
         ];
         if !refused

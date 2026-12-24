@@ -9815,6 +9815,82 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_subvolume_destroy_ioctl);
 
+/// `btrfs_get_free_objectid`: a subvolume id is given once while the
+/// filesystem is mounted. What is open in a deleted subvolume reads and writes
+/// nothing any more, and the subvolumes made afterwards are not affected.
+fn smoke_btrfs_subvolume_id_is_given_once() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let root = vol.root();
+    let parent = root.ino();
+    let make = |name: &str| {
+        let id = poll_once(crate::write::create_subvolume(&vol, parent, name, false))?.ok()?;
+        let dir = poll_once(root.lookup_dir_async(name))?.ok()?;
+        Some((id, dir))
+    };
+    let Some((first, old_dir)) = make("first") else {
+        return TestResult::Fail("the first subvolume was not made");
+    };
+    let old_file = match poll_once(old_dir.create_with_attrs("f", 0o644, 1000, 1000)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create in the first subvolume failed"),
+    };
+    if !matches!(poll_once(old_file.write(0, b"old")), Some(Ok(3))) {
+        return TestResult::Fail("write in the first subvolume failed");
+    }
+    let deleted = crate::write::destroy_subvolume(&vol, parent, Some("first"), None);
+    if !matches!(poll_once(deleted), Some(Ok(()))) {
+        return TestResult::Fail("the first subvolume was not deleted");
+    }
+
+    let Some((second, new_dir)) = make("second") else {
+        return TestResult::Fail("the second subvolume was not made");
+    };
+    if second <= first {
+        return TestResult::Fail("the id of a deleted subvolume was given again");
+    }
+    let new_file = match poll_once(new_dir.create_with_attrs("f", 0o600, 0, 0)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create in the second subvolume failed"),
+    };
+    if !matches!(poll_once(new_file.write(0, b"new")), Some(Ok(3))) {
+        return TestResult::Fail("write in the second subvolume failed");
+    }
+    if new_file.owners() != (0, 0) || new_dir.dir_owners() != (0, 0) {
+        return TestResult::Fail("the second subvolume has owners of the first");
+    }
+
+    let mut buf = [0u8; 8];
+    if matches!(poll_once(old_file.read(0, &mut buf)), Some(Ok(_)))
+        || matches!(poll_once(old_file.write(0, b"xxx")), Some(Ok(_)))
+        || matches!(poll_once(old_file.set_perms(0o666)), Some(Ok(_)))
+        || matches!(poll_once(old_dir.lookup_async("f")), Some(Ok(_)))
+        || matches!(poll_once(old_dir.create("g")), Some(Ok(_)))
+        || matches!(poll_once(old_dir.unlink("f")), Some(Ok(_)))
+    {
+        return TestResult::Fail("a deleted subvolume was read or written");
+    }
+    if !matches!(poll_once(old_file.fsync(false)), Some(Ok(())))
+        || !matches!(poll_once(old_file.stat_async()), Some(Ok(stat)) if stat.size == 3)
+    {
+        return TestResult::Fail("fsync or stat of an open file of a deleted subvolume failed");
+    }
+    match poll_once(new_file.read(0, &mut buf)) {
+        Some(Ok(3)) if &buf[..3] == b"new" => {}
+        _ => return TestResult::Fail("the second subvolume lost its data"),
+    }
+    // A third id is above both, with the second still there.
+    match make("third") {
+        Some((third, _)) if third > second => TestResult::Pass,
+        _ => TestResult::Fail("the third subvolume has no new id"),
+    }
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_subvolume_id_is_given_once);
+
 /// A writable multi-component `subvol=` mount commits into that subvolume's
 /// own tree id. The new root must be published through its `ROOT_ITEM`, data
 /// backrefs must name the subvolume rather than tree 5, and both an explicit

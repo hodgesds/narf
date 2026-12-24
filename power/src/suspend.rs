@@ -795,11 +795,32 @@ pub(crate) fn install_real_mode_wake_stub(
     Ok(())
 }
 
+/// The IOAPIC entries [`enter_s3_prepared`] saved (`ioapic_suspend`).
+#[cfg(target_arch = "x86_64")]
+static S3_IOAPIC: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<narf_acpi::ioapic::SavedEntry>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// `ioapic_resume`: the sleep lost the redirection tables; write back what
+/// [`enter_s3_prepared`] saved. Runs in the wake continuation, on the only
+/// CPU, with interrupts off.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn restore_ioapic() {
+    let saved = core::mem::take(&mut *S3_IOAPIC.lock());
+    // SAFETY: the IOAPICs this kernel saved, interrupts off.
+    unsafe { narf_acpi::ioapic::restore_all(&saved) };
+}
+
 /// Called only after the outer orchestrator successfully quiesced all drivers.
 #[cfg(target_arch = "x86_64")]
 fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     let slp = s3_slp_typ().ok_or(SuspendError::NotImplemented)?;
+    // `ioapic_suspend`, before the vectors below are masked: 8 IOAPICs of up
+    // to 256 pins.
+    let mut ioapic = alloc::vec::Vec::with_capacity(8 * 256);
+    // SAFETY: the IOAPICs this kernel mapped are live.
+    unsafe { narf_acpi::ioapic::save_all(&mut ioapic) };
+    *S3_IOAPIC.lock() = ioapic;
     // Snapshot CPU state.
     // SAFETY: caller is on the boot CPU with interrupts gated as
     // part of the suspend phase machinery.

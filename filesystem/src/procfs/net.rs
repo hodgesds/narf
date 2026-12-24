@@ -1372,6 +1372,11 @@ fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
     }
 }
 
+/// The id of the calling thread's network namespace.
+pub(super) fn callers_net_ns_id() -> Option<u64> {
+    resolve_namespace(None).map(|namespace| namespace.id())
+}
+
 #[derive(Debug)]
 struct NetworkTable(fn(u64) -> Vec<u8>);
 
@@ -1450,26 +1455,33 @@ pub fn register_private_table(path: &str, render: fn(u64) -> Vec<u8>) {
 
 /// A per-device network table rendered by name (e.g.
 /// `/proc/net/bonding/<dev>`, `bond_procfs.c`): the render fn
-/// receives the device name captured at registration.
+/// receives the device name captured at registration. It is in the
+/// `/proc/net` of the device's namespace only.
 #[derive(Debug)]
 struct NamedTable {
     name: String,
+    net_ns_id: u64,
     render: fn(&str) -> String,
 }
 
 impl ProcFile for NamedTable {
+    fn net_ns_id(&self) -> Option<u64> {
+        Some(self.net_ns_id)
+    }
+
     fn read(&self) -> Vec<u8> {
         (self.render)(&self.name).into_bytes()
     }
 }
 
-/// Register a named per-device table at `path` (registry path,
-/// e.g. `net/bonding/bond0`).
-pub fn register_named_table(path: &str, name: &str, render: fn(&str) -> String) {
+/// Register the table of device `name` in namespace `net_ns_id` at `path`
+/// (registry path, e.g. `net/bonding/bond0`).
+pub fn register_named_table(path: &str, name: &str, net_ns_id: u64, render: fn(&str) -> String) {
     register_proc(
         path,
         Arc::new(NamedTable {
             name: String::from(name),
+            net_ns_id,
             render,
         }),
     );
@@ -2111,6 +2123,39 @@ fn smoke_proc_net_dir_lists_all_registered_files() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/net",
     smoke_proc_net_dir_lists_all_registered_files
+);
+
+/// A per-device file such as `/proc/net/bonding/<bond>` is in the
+/// `/proc/net` of its device's namespace only.
+fn smoke_proc_net_device_file_stays_in_its_namespace() -> TestResult {
+    use crate::DirOps;
+    const OWN: &str = "smoke-own";
+    const OTHER: &str = "smoke-other";
+    let Some(here) = callers_net_ns_id() else {
+        return TestResult::Fail("the test has no network namespace");
+    };
+    let path = |name: &str| alloc::format!("net/bonding/{name}");
+    register_named_table(&path(OWN), OWN, here, |_| String::new());
+    register_named_table(&path(OTHER), OTHER, here + 1, |_| String::new());
+    let dir = super::ProcDynamicDir {
+        path_components: alloc::vec![String::from("net"), String::from("bonding")],
+    };
+    let listed = |name: &str| dir.iter().any(|entry| entry.name == name);
+    let own = listed(OWN) && dir.lookup(OWN).is_some();
+    let other = listed(OTHER) || dir.lookup(OTHER).is_some();
+    unregister_named_table(&path(OWN));
+    unregister_named_table(&path(OTHER));
+    if !own {
+        return TestResult::Fail("a device of this namespace has no file");
+    }
+    if other {
+        return TestResult::Fail("a device of another namespace has a file here");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_proc_net_device_file_stays_in_its_namespace
 );
 
 fn smoke_subsystem_can_unregister_file() -> TestResult {

@@ -88,9 +88,12 @@
 //! loadable module can register a source without sharing generics
 //! with the kernel.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -105,6 +108,9 @@ pub const RNG_BUFFER_SIZE: usize = 64;
 
 /// Misc-device minor of `/dev/hwrng` (Linux `HWRNG_MINOR`).
 pub const HWRNG_MINOR: u32 = 183;
+
+/// What a waiting read of a source awaits ([`HwRng::ready`]).
+pub type Ready<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// Errors from the core and from sources.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -146,6 +152,16 @@ pub trait HwRng: Send + Sync {
     /// available now, possibly 0; with `wait == true` the source may
     /// wait a bounded time for data. Errors mean the device failed.
     fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>;
+
+    /// For a source whose device says when it has data: a future that ends
+    /// when a read may find some, or an error to report. Readers of such a
+    /// source sleep on it for as long as the device takes, as in Linux
+    /// `wait_for_completion_killable`, and then `read` without waiting.
+    /// `None`, the default, is for a source that does its own bounded wait
+    /// in `read`.
+    fn ready(&self) -> Option<Ready<'_>> {
+        None
+    }
 
     /// Prepare the device before it first becomes current (Linux
     /// `hwrng::init`). Default: nothing to do.
@@ -226,6 +242,19 @@ impl Drop for ConfigGuard<'_> {
     }
 }
 
+/// A read reference of a source ([`Core::get_current`]), given back when a wait
+/// for the source ends or is abandoned.
+struct InUse<'a> {
+    core: &'a Core,
+    src: Arc<Source>,
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        self.core.put(&self.src);
+    }
+}
+
 impl Core {
     const fn new(feeds: bool) -> Self {
         Self {
@@ -261,14 +290,14 @@ impl Core {
 
     /// Drop a reference; the last one of a source that is no longer
     /// current runs its cleanup.
-    fn put(&self, src: Arc<Source>) {
+    fn put(&self, src: &Arc<Source>) {
         let last = {
             let _reg = self.reg.lock();
             src.refs.fetch_sub(1, Ordering::AcqRel) == 1
         };
         if last {
             let _cfg = self.config_lock();
-            self.cleanup_if_idle(&src);
+            self.cleanup_if_idle(src);
         }
     }
 
@@ -433,7 +462,7 @@ impl Core {
             };
             let end = buf.len().min(done + RNG_BUFFER_SIZE);
             let r = src.rng.read(&mut buf[done..end], wait);
-            self.put(src);
+            self.put(&src);
             match r {
                 Ok(n) if n > 0 => {
                     done += n.min(end - done);
@@ -449,6 +478,47 @@ impl Core {
                         };
                     }
                 }
+                Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
+            }
+        }
+        Ok(done)
+    }
+
+    /// Sleep until the current source has data, if its device says when
+    /// ([`HwRng::ready`]). Returns whether it does.
+    async fn wait_ready(&self) -> bool {
+        let Some(src) = self.get_current() else {
+            return false;
+        };
+        let used = InUse { core: self, src };
+        let ready = used.src.rng.ready();
+        match ready {
+            Some(ready) => {
+                ready.await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `rng_dev_read`: [`Self::read`], with a wait that sleeps for a source
+    /// whose device says when it has data.
+    async fn read_async(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let waited = wait && self.wait_ready().await;
+            let end = buf.len().min(done + RNG_BUFFER_SIZE);
+            let chunk = &mut buf[done..end];
+            let want = chunk.len();
+            match self.read(chunk, wait && !waited) {
+                Ok(n) => {
+                    done += n;
+                    if n < want && !waited {
+                        return Ok(done);
+                    }
+                }
+                // Another reader was first: wait for the next data.
+                Err(HwRngError::WouldBlock) if waited => {}
                 Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
             }
         }
@@ -529,12 +599,14 @@ impl Core {
             return Feed::NoSource;
         };
         let mut buf = zeroize::Zeroizing::new([0u8; RNG_BUFFER_SIZE]);
-        let r = src.rng.read(&mut buf[..], true);
+        // The task waited for a source that says when it has data.
+        let wait = src.rng.ready().is_none();
+        let r = src.rng.read(&mut buf[..], wait);
         let quality = src.quality.load(Ordering::Relaxed);
         let n = match r {
             Ok(n) if n > 0 => n.min(RNG_BUFFER_SIZE),
             _ => {
-                self.put(src);
+                self.put(&src);
                 return Feed::Empty;
             }
         };
@@ -542,7 +614,7 @@ impl Core {
             src.unhealthy.store(true, Ordering::Release);
         }
         let unhealthy = src.unhealthy.load(Ordering::Acquire);
-        self.put(src);
+        self.put(&src);
         let bits = if unhealthy {
             0
         } else {
@@ -587,8 +659,17 @@ pub fn unregister(name: &str) -> bool {
 /// `wait`, a source that keeps returning nothing after its own
 /// bounded wait ends the read short (or `WouldBlock` when nothing at
 /// all was read) instead of hanging the caller.
+///
+/// For callers that cannot sleep; `/dev/hwrng` uses [`read_async`].
 pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
     CORE.read(buf, wait)
+}
+
+/// Linux `rng_dev_read`: as [`read`], except that a waiting read of a source
+/// whose device says when it has data ([`HwRng::ready`]) sleeps until `buf` is
+/// full, however long that takes.
+pub async fn read_async(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+    CORE.read_async(buf, wait).await
 }
 
 // ── sysfs (`/sys/class/misc/hw_random/`) ─────────────────────────────
@@ -758,7 +839,10 @@ pub fn reseed_interval_ms(uptime_ns: u64) -> u64 {
 
 async fn feeder_task(gen: u64) {
     use narf_scheduler::narf_time;
-    loop {
+    while FEEDER_GEN.load(Ordering::Acquire) == gen {
+        // Bounded, so that this task ends when the source goes away.
+        let deadline = narf_time::Deadline::after_ms(10_000);
+        let _ = narf_time::timeout(deadline, CORE.wait_ready()).await;
         if FEEDER_GEN.load(Ordering::Acquire) != gen {
             return;
         }
