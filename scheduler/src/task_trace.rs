@@ -500,7 +500,12 @@ pub fn set_task_zombie(id: crate::TaskId) {
 
 /// The user task `id` as an event names it.
 pub fn task_info(id: crate::TaskId) -> Option<TaskInfo> {
-    Some(crate::user_task_cputime(id)?.trace.info())
+    crate::user_policy::with_task_cputime(id, info_of)
+}
+
+/// The user task with these accounts as an event names it.
+pub fn info_of(task: &crate::TaskCputime) -> TaskInfo {
+    task.trace.info()
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

@@ -121,6 +121,7 @@ pub mod sud;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;
+mod task_events;
 pub mod time_ns;
 pub mod timer_slack;
 mod txq_files;

@@ -306,6 +306,17 @@ pub fn user_task_cputime(id: TaskId) -> Option<Arc<crate::cputime::TaskCputime>>
         .map(|control| control.cputime.clone())
 }
 
+/// Run `read`, which takes no lock, on what [`user_task_cputime`] returns. No
+/// reference is taken, so that this is for interrupts too.
+pub(crate) fn with_task_cputime<R>(
+    id: TaskId,
+    read: impl FnOnce(&crate::cputime::TaskCputime) -> R,
+) -> Option<R> {
+    let controls = CONTROLS.lock();
+    let control = controls.get(&id)?;
+    Some(read(&control.cputime))
+}
+
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling> {
     let control = CONTROLS.lock().get(&id).cloned()?;
     let config = control.desired.lock().config;
