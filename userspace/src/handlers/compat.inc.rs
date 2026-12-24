@@ -1754,6 +1754,9 @@ fn proc_link_inode(
         }
         _ => return None,
     };
+    if has_left_fs(task) {
+        return None;
+    }
     dir.dentry.directory().map(narf_filesystem::HeldInode::Dir)
 }
 
@@ -7996,6 +7999,16 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
     task_in_group_or_capable(current_task_id(), uid, gid)
 }
 
+/// Whether `task` has none of its root, its working directory and its mount
+/// namespace any more: Linux's task without `fs` and `nsproxy`. Exit marks the
+/// task before it gives them up, and then nothing in their tables is what a
+/// task in the initial ones has too, so ask this after reading them. The
+/// current task has them.
+fn has_left_fs(task: u64) -> bool {
+    task != current_task_id() && crate::task::task_has_exited(task)
+}
+
+/// `None` for a task that has exited.
 pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
     let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
@@ -8034,7 +8047,7 @@ pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
             propagation
         );
     }
-    Some(s)
+    (!has_left_fs(task)).then_some(s)
 }
 
 /// The mount rows `task` sees: its namespace's mounts reachable from its root,
@@ -8069,12 +8082,11 @@ pub(crate) fn mountinfo_rows_seen_by(task: u64) -> alloc::vec::Vec<narf_filesyst
 
 /// Current mount-table generation in the named task's mount namespace. Procfs
 /// uses this to expose Linux's `POLLPRI` edge on an open mountinfo file after
-/// attach, detach, or move operations.
-pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
+/// attach, detach, or move operations. `None` for a task that has exited.
+pub fn proc_ns_mountinfo_generation(pid: u64) -> Option<u64> {
     let task = proc_pid_to_tid(pid);
-    mount_namespace_of(task)
-        .map(|ns| ns.mountinfo_generation())
-        .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
+    let generation = with_mount_table(task, |table| table.mountinfo_generation());
+    (!has_left_fs(task)).then_some(generation)
 }
 
 /// `file->f_cred`, as far as [`Self::capable`] needs it.
@@ -11654,19 +11666,21 @@ fn executable_path(exe: &crate::proc_identity::ExecutableFile) -> Option<alloc::
 /// unlinked one carries ` (deleted)`, neither of which the cwd
 /// string can express. The host path is rendered in the READER's
 /// root frame, as Linux `proc_pid_readlink`/`d_path` does. When no
-/// pin renders, the string tables compose the same host spelling.
+/// pin renders, the string tables compose the same host spelling. `None` for a
+/// task that has exited (`proc_cwd_link`: -ENOENT).
 pub fn proc_cwd_path(pid: u64) -> Option<alloc::string::String> {
     let tid = proc_pid_to_tid(pid);
     let root = root_dir_prefix(tid).unwrap_or_else(|| alloc::string::String::from("/"));
     let string_host = compose_host_path(&root, &cwd_of(tid));
-    Some(match pwd_pin(tid) {
+    let link = match pwd_pin(tid) {
         Some(pin) => match render_pin_host(tid, &pin) {
             PinRender::Path(host) => render_proc_link(&host, false),
             PinRender::Deleted => render_proc_link(&string_host, true),
             PinRender::Unavailable => render_proc_link(&string_host, false),
         },
         None => render_proc_link(&string_host, false),
-    })
+    };
+    (!has_left_fs(tid)).then_some(link)
 }
 
 /// Render `target` (a host-view absolute path) the way Linux's `d_path()`
@@ -11710,6 +11724,8 @@ fn d_path_from_root(target: &str, reader_root: &str) -> alloc::string::String {
 /// (`src/modules/flatpak-utils.h`, `module-access.c`). With the host-view name
 /// the open resolves inside the reader's chroot, finds nothing, and every
 /// PipeWire client in the container hangs at connect.
+///
+/// `None` for a task that has exited (`proc_root_link`: -ENOENT).
 pub fn proc_root_path(pid: u64) -> Option<alloc::string::String> {
     let tid = proc_pid_to_tid(pid);
     // From the target's root pin when it renders (Refs #3177): a
@@ -11719,14 +11735,15 @@ pub fn proc_root_path(pid: u64) -> Option<alloc::string::String> {
     // so the string table stays the fallback either way.
     let target = task_map_get(&ROOT_DIR_TABLE, fs_key(tid))
         .unwrap_or_else(|| alloc::string::String::from("/"));
-    Some(match root_pin(tid) {
+    let link = match root_pin(tid) {
         Some(pin) => match render_pin_host(tid, &pin) {
             PinRender::Path(host) => render_proc_link(&host, false),
             PinRender::Deleted => render_proc_link(&target, true),
             PinRender::Unavailable => render_proc_link(&target, false),
         },
         None => render_proc_link(&target, false),
-    })
+    };
+    (!has_left_fs(tid)).then_some(link)
 }
 
 /// Store NUL-separated argv bytes for a task. /proc/[pid]/cmdline

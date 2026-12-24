@@ -480,7 +480,9 @@ at their former paths; a task still rooted in the old tree (one chrooted
 below the old root, which `chroot_fs_refs` leaves where it is) sees that tree
 as it was, without the new root's subtree or the `put_old` attachment.
 Mounts left below a `put_old` attachment that is no longer mounted belong to
-no tree and are not listed.
+no tree and are not listed. A root that reaches no mount has empty listings.
+A task that has exited has none: `/proc/<pid>/{mountinfo,mounts,mountstats}`
+are `EINVAL` (`mounts_open_common`), and its `root` and `cwd` links `ENOENT`.
 As Linux `chroot_fs_refs` does, the swap moves every task of the caller's
 mount namespace, not only the caller: each one whose root is the old root
 gets the new root, and each whose cwd is at the old root moves to the new
