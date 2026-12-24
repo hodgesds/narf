@@ -69,6 +69,9 @@ struct Bind {
     /// live module image; production binds always carry it.
     io: Option<ModuleGpuIo>,
     scanout: Option<ScanoutDesc>,
+    /// Last recorded submission sequence (ABI v2); monotonic per
+    /// bind, a replayed or regressed sequence is refused.
+    last_submit_seq: u64,
 }
 
 /// Snapshot of one module GPU bind for kernel-side consumers (the fb /
@@ -113,6 +116,7 @@ impl HostState {
             caps,
             io,
             scanout: None,
+            last_submit_seq: 0,
         });
         0
     }
@@ -156,6 +160,28 @@ impl HostState {
         // A republish under the same generation is a modeset change:
         // replace the recorded geometry, keep the bind.
         bind.scanout = Some(desc);
+        0
+    }
+
+    fn submit(
+        &mut self,
+        owner: u64,
+        token: u64,
+        generation: u64,
+        bytes: u64,
+        seq: u64,
+    ) -> i32 {
+        if bytes == 0 || seq == 0 {
+            return -22; // EINVAL
+        }
+        let bind = match self.find_mut(owner, token, generation) {
+            Ok(bind) => bind,
+            Err(errno) => return errno,
+        };
+        if seq <= bind.last_submit_seq {
+            return -22; // EINVAL: sequence must advance
+        }
+        bind.last_submit_seq = seq;
         0
     }
 
@@ -211,6 +237,10 @@ fn host_scanout_publish(owner: u64, token: u64, generation: u64, desc: ScanoutDe
     STATE.lock().scanout_publish(owner, token, generation, desc)
 }
 
+fn host_submit(owner: u64, token: u64, generation: u64, bytes: u64, seq: u64) -> i32 {
+    STATE.lock().submit(owner, token, generation, bytes, seq)
+}
+
 fn host_scanout_unpublish(owner: u64, token: u64, generation: u64) -> i32 {
     STATE.lock().scanout_unpublish(owner, token, generation)
 }
@@ -231,6 +261,7 @@ pub(crate) fn install() {
         bind: host_bind,
         scanout_publish: host_scanout_publish,
         scanout_unpublish: host_scanout_unpublish,
+        submit: host_submit,
         retire_token: host_retire_token,
         retire_owner: host_retire_owner,
     });
@@ -289,6 +320,8 @@ mod tests {
             height: 1080,
             stride: 1920 * 4,
             format: fourcc::XRGB8888,
+            fb_dma: 0,
+            fb_offset: 0,
         }
     }
 
@@ -346,6 +379,16 @@ mod tests {
         };
         assert_eq!(state.scanout_publish(7, 11, 100, bad), -22);
         assert_eq!(state.snapshots()[0].scanout, None);
+    }
+
+    #[test]
+    fn submit_sequence_must_advance_and_is_generation_fenced() {
+        let mut state = HostState::default();
+        assert_eq!(state.bind(7, 11, 100, caps::SCANOUT | caps::SUBMIT, None), 0);
+        assert_eq!(state.submit(7, 11, 100, 4096, 1), 0);
+        assert_eq!(state.submit(7, 11, 100, 4096, 1), -22);
+        assert_eq!(state.submit(7, 11, 99, 4096, 2), ESTALE);
+        assert_eq!(state.submit(7, 11, 100, 4096, 2), 0);
     }
 
     #[test]

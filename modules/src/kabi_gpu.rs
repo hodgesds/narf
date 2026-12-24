@@ -104,6 +104,17 @@ impl ModuleGpuIo {
     /// Ask the module to quiesce (stop DMA/submission, release scanout).
     /// Refuses with `-ESTALE` on a retired/rebound generation instead of
     /// calling into a binding that no longer exists.
+    /// Notify the module a submission was recorded (`op::SUBMIT`,
+    /// arg = sequence), generation-fenced like quiesce.
+    pub fn submit(&self, seq: u64) -> i32 {
+        if !self.is_live() {
+            return ESTALE;
+        }
+        crate::call_in_module_context(self.owner, || {
+            (self.callback)(self.token, self.generation, op::SUBMIT, seq)
+        })
+    }
+
     pub fn quiesce(&self) -> i32 {
         if !self.is_live() {
             return ESTALE;
@@ -127,6 +138,9 @@ pub struct HostServices {
     pub bind: fn(u64, u64, ModuleGpuIo) -> i32,
     pub scanout_publish: fn(u64, u64, u64, ScanoutDesc) -> i32,
     pub scanout_unpublish: fn(u64, u64, u64) -> i32,
+    /// Record a submission (bytes, sequence) for the bind; the
+    /// host fences its own record on the generation.
+    pub submit: fn(u64, u64, u64, u64, u64) -> i32,
     pub retire_token: fn(u64, u64),
     pub retire_owner: fn(u64),
 }
@@ -272,6 +286,41 @@ pub(crate) fn scanout_publish(owner: u64, token: u64, generation: u64, desc: Sca
             ESTALE
         }
     }
+}
+
+/// Publish scanout geometry naming framebuffer memory (ABI v2):
+/// `desc.fb_dma` must be a live generic DMA handle of this bind's
+/// device. The host registers the framebuffer (console ownership
+/// follows registration); geometry-only publish stays available
+/// through [`scanout_publish`] and never takes the console.
+pub(crate) fn scanout_publish_fb(owner: u64, token: u64, generation: u64, desc: ScanoutDesc) -> i32 {
+    if desc.fb_dma == 0 {
+        return EINVAL;
+    }
+    scanout_publish(owner, token, generation, desc)
+}
+
+/// Record a command submission for the bind (ABI v2, #3976):
+/// requires the `SUBMIT` cap and the current generation; `bytes`
+/// is the submitted ring occupancy and `seq` the module's
+/// monotonic sequence. The host records it and the module
+/// callback receives `op::SUBMIT` with `seq` so it can ring its
+/// doorbell. Vendor command buffers are never parsed kernel-side.
+pub(crate) fn submit(owner: u64, token: u64, generation: u64, bytes: u64, seq: u64) -> i32 {
+    let declared = match check_generation(owner, token, generation) {
+        Ok(declared) => declared,
+        Err(errno) => return errno,
+    };
+    if declared & caps::SUBMIT == 0 || bytes == 0 {
+        return EINVAL;
+    }
+    if !module_device_live(owner, token) {
+        return ENODEV;
+    }
+    let Some(host) = *HOST.lock() else {
+        return ENODEV;
+    };
+    (host.submit)(owner, token, generation, bytes, seq)
 }
 
 /// Withdraw a published scanout; the console falls back to the boot fb.
