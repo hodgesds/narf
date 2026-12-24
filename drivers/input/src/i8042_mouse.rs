@@ -1084,115 +1084,6 @@ pub fn is_initialized() -> bool {
     STATE.initialized.load(Ordering::Acquire)
 }
 
-// ── PS/2 wakeup source (issue #2840) ────────────────────────────────────────
-//
-// Linux `i8042_start` (`drivers/input/serio/i8042.c`, v7.4-rc5)
-// marks every serio port wakeup-capable
-// (`device_set_wakeup_capable(&serio->dev, true)`); suspend arms
-// the ports that may wake (`i8042_pm_suspend`:
-// `enable_irq_wake(irq)` where `device_may_wakeup`), resume
-// disarms them (`i8042_pm_resume`: `disable_irq_wake(irq)`), and
-// every received byte records a wakeup event
-// (`psmouse_receive_byte`: `pm_wakeup_event(&serio->dev, 0)`).
-// The NARF record is the IRQ-12 vector stashed at routing time
-// (`narf_input::I8042_MOUSE_IRQ_VECTOR`, 0 = never routed): a
-// non-zero vector is the configured wakeup source, exactly as
-// `I2cHidWakeup` (`i2c_hid_pm.rs`, issue #2823) records
-// `may_wakeup` + vector for i2c-hid. The keyboard port is out of
-// scope here (atkbd wakeup is its own item).
-
-/// IRQ-12 vector currently armed as a wake source (0 = none).
-/// The stored vector — not a re-read of the routing atomic —
-/// pairs each arm with its own disarm, so a re-route between
-/// suspend and resume cannot unbalance the wake depth (same
-/// shape as `i2c_hid_pm::WAKE_ARMED`).
-static WAKE_ARMED_VECTOR: AtomicU8 = AtomicU8::new(0);
-
-/// Wakeup events recorded on AUX input, this driver's own
-/// wakeup-source record (Linux `struct wakeup_source`'s
-/// `event_count`): one per AUX byte delivered while a wakeup
-/// source is configured. The actual system wake is the armed
-/// vector — a delivery on it during the suspend window latches
-/// `wakeup_pending` (`narf_interrupts::wake::note_delivery`).
-static WAKEUP_EVENTS: AtomicU64 = AtomicU64::new(0);
-
-/// The AUX port's wakeup vector, if IRQ 12 was routed.
-pub(crate) fn wakeup_vector() -> Option<u8> {
-    match narf_input::I8042_MOUSE_IRQ_VECTOR.load(Ordering::Acquire) {
-        0 => None,
-        vector => Some(vector),
-    }
-}
-
-/// Whether the AUX port is a configured wakeup source: IRQ 12
-/// was routed, so the port is wakeup-capable. Port-level, as in
-/// Linux: `i8042_start` marks the port capable at registration
-/// (`device_set_wakeup_capable`), independent of which device —
-/// if any — is bound behind it. The suspend hook that calls
-/// [`arm_wake_for_suspend`] only runs when a PS/2 device
-/// initialised (`i8042::pm_suspend`), so arming stays scoped to
-/// present hardware; with no routed IRQ there is nothing to arm.
-pub(crate) fn may_wakeup() -> bool {
-    wakeup_vector().is_some()
-}
-
-/// Arm the AUX wake vector for suspend: Linux's PM core arms
-/// wake IRQs at `dpm_suspend_noirq` (`device_wakeup_arm_wake_irqs`
-/// for bus devices, `dev_pm_arm_wake_irq` → `enable_irq_wake`).
-/// Idempotent — a second arm without a resume in between is a
-/// no-op — and best-effort: a vector that cannot arm leaves the
-/// device asleep without wake, but suspend itself still succeeds.
-/// Called from `i8042::pm_suspend`, after the channels are
-/// quiesced.
-pub(crate) fn arm_wake_for_suspend() {
-    if WAKE_ARMED_VECTOR.load(Ordering::Acquire) != 0 || !may_wakeup() {
-        return;
-    }
-    let Some(vector) = wakeup_vector() else {
-        return;
-    };
-    if narf_interrupts::wake::enable_irq_wake(vector).is_ok() {
-        WAKE_ARMED_VECTOR.store(vector, Ordering::Release);
-    }
-}
-
-/// Undo [`arm_wake_for_suspend`]: `disable_irq_wake` for the
-/// vector this suspend armed, and only then — a suspend that
-/// never armed (no mouse, no routed IRQ, or an arm that failed)
-/// touches nothing, so the wake depth stays balanced. Called
-/// from `i8042::pm_resume` before any channel bring-up, as
-/// Linux's `i8042_pm_resume` disarms before the controller
-/// resume.
-pub(crate) fn disarm_wake_after_resume() {
-    let vector = WAKE_ARMED_VECTOR.swap(0, Ordering::AcqRel);
-    if vector != 0 {
-        let _ = narf_interrupts::wake::disable_irq_wake(vector);
-    }
-}
-
-/// Record one input wakeup event (Linux `pm_wakeup_event` in
-/// `psmouse_receive_byte`): called once per AUX byte delivered
-/// on IRQ 12 while a wakeup source is configured. No-op without
-/// a configured source — Linux's `pm_wakeup_event` is a no-op
-/// without an attached source.
-pub(crate) fn note_input_wakeup_event() {
-    if wakeup_vector().is_some() {
-        WAKEUP_EVENTS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Test hook: how many input wakeup events have been recorded.
-#[doc(hidden)]
-pub fn __wakeup_event_count_for_test() -> u64 {
-    WAKEUP_EVENTS.load(Ordering::Acquire)
-}
-
-/// Test hook: the vector currently armed as a wake source (0 = none).
-#[doc(hidden)]
-pub fn __wake_armed_vector_for_test() -> u8 {
-    WAKE_ARMED_VECTOR.load(Ordering::Acquire)
-}
-
 /// The resume outcome for one reconnect attempt (issue #2840):
 /// the pure decision behind [`resume`], fixture-testable
 /// without touching the ports.
@@ -2525,7 +2416,7 @@ pub(crate) fn elantech_trackpoint_caps() -> DeviceCaps {
 /// * Wakeup: the IRQ-12 wake arm is undone by
 ///   `i8042::pm_resume` before this runs (Linux
 ///   `i8042_pm_resume`: `disable_irq_wake`); see
-///   [`arm_wake_for_suspend`] / [`disarm_wake_after_resume`].
+///   [`crate::i8042_pm`].
 pub(crate) fn resume() {
     STATE.phase.store(0, Ordering::Release);
     STATE.rel_dx_acc.store(0, Ordering::Release);
@@ -4634,6 +4525,9 @@ fn feed_relative_byte(byte: u8) {
 /// IRQ context only.
 pub unsafe fn on_irq12() {
     let port = crate::i8042::PORT_LOCK.lock();
+    if crate::i8042_pm::interrupt_locked() {
+        return;
+    }
     // `i8042_interrupt`: no byte (another reader took it) is no data, and
     // the status register's AUX bit, not the IRQ line, says whose byte
     // it is.
@@ -4641,6 +4535,7 @@ pub unsafe fn on_irq12() {
         return;
     };
     if status & crate::i8042::STATUS_AUX_DATA == 0 {
+        crate::i8042_pm::KBD.wakeup_event();
         crate::i8042::keyboard_byte(byte);
         return;
     }
@@ -4648,7 +4543,7 @@ pub unsafe fn on_irq12() {
     narf_input::I8042_MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     // Linux `psmouse_receive_byte` records a wakeup event for
     // every byte delivered to psmouse (issue #2840).
-    note_input_wakeup_event();
+    crate::i8042_pm::AUX.wakeup_event();
 
     feed_byte(byte);
 }
@@ -4700,10 +4595,6 @@ pub fn __reset_for_test() {
     *SYNAPTICS_IMAGE_MT.lock() = psmouse::SynapticsImageMtState::new();
     ALPS.lock().reset();
     ALPS_ACTIVE.store(false, Ordering::Release);
-    // A seeded wake arm must not leak its wake depth into the
-    // next test (same rule as `i2c_hid_pm::__reset_for_test`).
-    disarm_wake_after_resume();
-    WAKEUP_EVENTS.store(0, Ordering::Release);
     psmouse::set_detected(
         psmouse::PsmouseHardware::Generic,
         psmouse::PsmouseProtocol::Standard,

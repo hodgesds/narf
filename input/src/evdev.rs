@@ -2739,6 +2739,26 @@ pub fn dispatch_key_with_scan_to_node(node: &DeviceNode, code: u16, pressed: boo
     node.dispatch(EvdevEvent::syn_report(now));
 }
 
+/// `input_dev_release_keys`, before a system sleep: "Keys that are pressed now
+/// are unlikely to be still pressed when we resume", and their release may
+/// never be seen.
+pub fn release_keys_on_node(node: &DeviceNode) {
+    let now = narf_time::monotonic_ns();
+    let mut released = false;
+    for code in (0..=key::KEY_MAX).filter(|&code| node.is_key_down(code)) {
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code,
+            value: 0,
+        });
+        released = true;
+    }
+    if released {
+        node.dispatch(EvdevEvent::syn_report(now));
+    }
+}
+
 /// Convenience helper for switch drivers (lid/tablet/dock): dispatch an
 /// `EV_SW` state change to the given `DeviceNode`, followed by
 /// `EV_SYN SYN_REPORT` (Linux `input_report_switch` + `input_sync`).

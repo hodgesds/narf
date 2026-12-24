@@ -534,8 +534,7 @@ pub fn __wakeup_event_count_for_test(driver: &I2cHidDriver) -> u64 {
 /// `pm_wakeup_event` needs a `BusDevice`, which ACPI I2C devices
 /// do not have — so the event count lives in [`WAKEUP_EVENTS`].
 /// The actual system wake is the armed vector: a delivery on it
-/// during the suspend window latches `wakeup_pending`
-/// (`narf_interrupts::wake::note_delivery`).
+/// during the suspend window (`narf_interrupts::wake`).
 pub fn note_input_wakeup_event(driver: &I2cHidDriver) {
     let key = (
         alloc::string::String::from(driver.bus().name()),

@@ -233,6 +233,14 @@ pub fn platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, W
     Ok(device)
 }
 
+/// `device_set_wakeup_capable(&pdev->dev, true)` for a device on no bus that may
+/// not wake the system before its `power/wakeup` file, or its driver, says so.
+pub fn platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice {
+    let device = WakeupDevice::Platform(name);
+    update_flags(device, |f| f.can_wakeup = true);
+    device
+}
+
 /// The wakeup-capable ACPI device object named `name`, if one was made so.
 pub fn acpi_wakeup_device(name: &str) -> Option<WakeupDevice> {
     TABLE.lock().iter().find_map(|(d, _)| match d {

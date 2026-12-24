@@ -828,6 +828,14 @@ pub fn read_alarm() -> Result<WkAlarm, i32> {
     })
 }
 
+/// `rtc_read_next_alarm`: when the next armed timer of rtc0 expires, whoever set
+/// it, in wall-clock seconds. `None` for no such timer or no alarm hardware.
+pub fn read_next_alarm() -> Option<i64> {
+    let core = CORE.lock();
+    core.hw.as_ref()?;
+    core.first().map(|(_, at)| at)
+}
+
 /// `rtc_set_alarm`: replace the alarm time; arm it when `enabled`.
 pub fn set_alarm(time: i64, enabled: bool) -> Result<(), i32> {
     let mut core = CORE.lock();

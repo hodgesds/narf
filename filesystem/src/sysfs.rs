@@ -2212,6 +2212,9 @@ fn wakeup_class_change(device: narf_bus::wakeup::WakeupDevice, id: u32, add: boo
         WakeupDevice::Bus(narf_bus::BusAddr::Pcie(addr)) => {
             format!("devices/{}/{}", pci_host_name(addr), pci_slot_name(addr))
         }
+        WakeupDevice::Platform(name) if name.starts_with("serio") => {
+            format!("bus/serio/devices/{name}")
+        }
         WakeupDevice::Platform(name) => format!("bus/platform/devices/{name}"),
         WakeupDevice::Acpi(name) => format!("bus/acpi/devices/{name}"),
         WakeupDevice::Bus(_) => return,
@@ -6430,6 +6433,25 @@ pub fn add_acpi_fixed_button(name: &'static str, hid: &str) {
         "acpi-button",
         &format!("acpi:{hid}:"),
     );
+}
+
+/// `serio_add_port` for a port of the i8042 controller (`serio0`, `serio1`):
+/// the controller's platform device, the port below it and on the `serio` bus.
+///
+/// LINUX-GAP: no `id/`, `drvctl` or `bind_mode`, and no driver links.
+pub fn add_serio_port(name: &'static str, description: &'static str) {
+    let root = get_root();
+    let platform = get_or_create_child(&get_or_create_child(&root, "devices"), "platform");
+    let controller = get_or_create_child(&platform, "i8042");
+    let port = get_or_create_child(&controller, name);
+    kobject_add_attr(&port, "description", move || format!("{description}\n"));
+    pm_wakeup_attr_group(&port, narf_bus::wakeup::WakeupDevice::Platform(name), true);
+    let bus = get_or_create_child(&root, "bus");
+    get_or_create_child(&get_or_create_child(&bus, "platform"), "devices")
+        .add_symlink("i8042", "../../../devices/platform/i8042");
+    get_or_create_child(&get_or_create_child(&bus, "serio"), "devices")
+        .add_symlink(name, format!("../../../devices/platform/i8042/{name}"));
+    port.add_symlink("subsystem", "../../../../bus/serio");
 }
 
 /// The `alarmtimer` platform device that `alarmtimer_rtc_add_device` makes for

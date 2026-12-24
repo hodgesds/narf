@@ -51,6 +51,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_filesystem::rtc_class::errno::EINVAL;
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -193,6 +194,8 @@ pub enum PmcError {
     Unknown,
     /// Any other failure response.
     Failed(u32),
+    /// The RTC alarm could not be handed over (an errno).
+    Rtc(i32),
     /// Not on this SoC (`-ENODEV`/`-EINVAL`: Picasso's SMU logging, an
     /// old Cezanne SMU's idle mask, a CPU without a scratch register).
     Unsupported,
@@ -239,6 +242,10 @@ pub trait Mailbox: SmuMailbox {
     /// `amd_pmc_skip_nvme_smi_handler`: bit 0 of the FCH PM scratch byte
     /// cleared.
     fn clear_fch_scratch_bit0(&mut self);
+    /// The seconds until `rtc_read_next_alarm`'s alarm, `None` without one.
+    fn rtc_alarm_in(&mut self) -> Result<Option<i64>, i32>;
+    /// `rtc_alarm_irq_enable(rtc0, 0)`.
+    fn rtc_alarm_off(&mut self) -> Result<(), i32>;
 }
 
 /// `amd_pmc_send_cmd` without a data reply, on this CPU's PMC mailbox
@@ -393,16 +400,64 @@ pub fn metrics(mb: &mut impl Mailbox, st: &mut State) -> Result<Metrics, PmcErro
     })
 }
 
-/// `amd_pmc_verify_czn_rtc`'s gate: from SMU 64.53 Cezanne's PMFW takes an
-/// RTC wake time in the hint's upper 16 bits. NARF has no RTC alarm API,
-/// so no alarm is pending: `arg` goes out unchanged, as Linux sends it with
-/// none armed.
+/// `amd_pmc_verify_czn_rtc`: from SMU 64.53 Cezanne's PMFW takes the seconds to
+/// the RTC's next alarm in the hint's upper 16 bits, and wakes the machine
+/// itself. The RTC's own interrupt is then off. An alarm it cannot take, one
+/// less than 5 seconds or more than 18 hours away, fails the hint.
 pub fn czn_rtc_hint(mb: &mut impl Mailbox, st: &mut State, arg: u32) -> Result<u32, PmcError> {
     let [_, major, minor, _] = smu_version(mb, st)?;
     if major < 64 || (major == 64 && minor < 53) {
         return Ok(arg);
     }
-    Ok(arg)
+    let Some(seconds) = mb.rtc_alarm_in().map_err(PmcError::Rtc)? else {
+        return Ok(arg);
+    };
+    // In the past.
+    if seconds < 0 {
+        return Ok(arg);
+    }
+    let seconds = u16::try_from(seconds)
+        .ok()
+        .filter(|&seconds| seconds > 4)
+        .ok_or(PmcError::Rtc(EINVAL))?;
+    mb.rtc_alarm_off().map_err(PmcError::Rtc)?;
+    Ok(arg | u32::from(seconds) << 16)
+}
+
+/// `amd_pmc_wa_irq1`: the keyboard's interrupt line may not wake the machine.
+/// "IRQ1 may cause an interrupt during resume even without a keyboard press."
+fn wa_irq1() {
+    use narf_bus::wakeup::{device_may_wakeup, wakeup_store, WakeupDevice};
+    let keyboard = WakeupDevice::Platform("serio0");
+    if device_may_wakeup(keyboard) {
+        log(format_args!(
+            "Disabling IRQ1 wakeup source to avoid platform firmware bug"
+        ));
+        let _ = wakeup_store(keyboard, b"disabled");
+    }
+}
+
+/// `amd_pmc_pm`, on a machine whose IRQ1 must not wake it. Linux does this in
+/// the device's suspend and takes back what i8042's has armed; here it comes
+/// before any suspend, so nothing gets armed.
+struct Irq1Pm;
+impl narf_power::device_pm::DevicePmOps for Irq1Pm {
+    fn prepare(&self) -> Result<bool, narf_power::device_pm::DevicePmError> {
+        wa_irq1();
+        Ok(false)
+    }
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        Ok(())
+    }
+}
+
+/// `disable_8042_wakeup`: a listed machine's quirk says it, and an unlisted
+/// Renoir, Cezanne or Barcelo has the bug.
+fn disable_8042_wakeup(cpu: u16, quirk: Option<crate::amd_pmc_quirks::Quirk>) -> bool {
+    quirk.map_or(cpu == cpu_id::CZN, |quirk| quirk.spurious_8042)
 }
 
 /// `amd_pmc_s2idle_prepare`: the next check is the first of this suspend
@@ -568,6 +623,15 @@ impl Mailbox for Mmio {
             // SAFETY: the byte just mapped.
             unsafe { core::ptr::write_volatile(at, core::ptr::read_volatile(at) & !1) };
         }
+    }
+    fn rtc_alarm_in(&mut self) -> Result<Option<i64>, i32> {
+        let Some(at) = narf_filesystem::rtc_class::read_next_alarm() else {
+            return Ok(None);
+        };
+        Ok(Some(at - narf_filesystem::rtc_class::read_time()?))
+    }
+    fn rtc_alarm_off(&mut self) -> Result<(), i32> {
+        narf_filesystem::rtc_class::alarm_irq_enable(false)
     }
 }
 /// `pmc.lock` (Linux `dev->lock`, a mutex) and the PMC it guards, plus the
@@ -801,17 +865,17 @@ pub fn init() -> Result<(), PmcError> {
     let quirk = if options.disable_workarounds {
         crate::amd_pmc_quirks::Quirk::default()
     } else {
-        match crate::amd_pmc_quirks::lookup(&crate::amd_pmc_quirks::read_dmi()) {
-            Some((ident, quirk)) => {
-                if quirk.s2idle_bug_mmio {
-                    log(format_args!(
-                        "Using s2idle quirk to avoid {ident} platform firmware bug"
-                    ));
-                }
-                quirk
-            }
-            None => crate::amd_pmc_quirks::Quirk::default(),
+        let listed = crate::amd_pmc_quirks::lookup(&crate::amd_pmc_quirks::read_dmi());
+        if let Some((ident, _)) = listed.filter(|(_, quirk)| quirk.s2idle_bug_mmio) {
+            log(format_args!(
+                "Using s2idle quirk to avoid {ident} platform firmware bug"
+            ));
         }
+        let quirk = listed.map(|(_, quirk)| quirk);
+        if disable_8042_wakeup(root.id.device, quirk) {
+            narf_power::device_pm::register_device_pm_ops("amd_pmc", Arc::new(Irq1Pm));
+        }
+        quirk.unwrap_or_default()
     };
     *amd_smu::lock(&PMC.lock, WaitMode::current()) = Some(Bound {
         mmio: Mmio {

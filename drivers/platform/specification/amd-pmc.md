@@ -37,7 +37,7 @@ pub fn smu_version(mb, st) -> Result<[u8; 4], PmcError>;         // program, maj
 pub fn setup_logging(mb, st) -> Result<(), PmcError>;            // amd_pmc_setup_smu_logging
 pub struct Metrics { pub s0i3_last_entry_status: u32, pub timein_s0i3_lastcapture: u64 }
 pub fn metrics(mb, st) -> Result<Metrics, PmcError>;             // get_metrics_table
-pub fn czn_rtc_hint(mb, st, arg: u32) -> Result<u32, PmcError>;  // amd_pmc_verify_czn_rtc's gate
+pub fn czn_rtc_hint(mb, st, arg: u32) -> Result<u32, PmcError>;  // amd_pmc_verify_czn_rtc
 pub fn idle_mask(mb, st) -> Result<u32, PmcError>;               // amd_pmc_idlemask_read
 pub fn prepare(mb, st) -> Result<(), PmcError>;                  // amd_pmc_s2idle_prepare
 pub struct Check { pub delayed: bool, pub idle_mask: Option<u32> }
@@ -122,6 +122,13 @@ interrupts. They spin on the raw counter because the park has frozen
   reads (`readx_poll_timeout`); a data reply waits
   `usleep_range(DELAY_MIN_US, 10 * DELAY_MAX_US)`.
 - A failed hint is logged and never stops the suspend, as in Linux.
+- On a machine with the `spurious_8042` quirk, and on an unlisted Renoir,
+  Cezanne or Barcelo, the keyboard may not wake the machine
+  (`amd_pmc_wa_irq1`): its `power/wakeup` is set to `disabled` in the
+  `prepare` of every system sleep, before i8042 arms its line.
+- Cezanne from SMU 64.53 (`czn_rtc_hint`): the seconds to the RTC's next alarm
+  go into the hint's upper 16 bits and the RTC's own interrupt is turned off.
+  An alarm less than 5 s or more than 65535 s away fails the hint, as in Linux.
 
 ## 5. Architecture
 
@@ -143,11 +150,6 @@ Stage 5 (Silicon): real S0ix on the AMD laptops and Raphael.
 ## 8. Open questions
 
 - STB is off by default in Linux (`enable_stb`) and is not ported.
-- `spurious_8042` (`amd_pmc_wa_irq1`) needs nothing here: NARF's s2idle
-  park masks every discrete IRQ, IRQ1 included, and only SCI-funneled
-  sources wake it.
-- Cezanne's RTC wake programming stops at its version gate. NARF has no
-  RTC alarm API, so no alarm is ever pending: Linux's "no alarm" path.
 - The 2.5 s `check` delay busy-waits (interrupts on) where Linux's
   `msleep` idles the CPU: the hooks run in an executor poll during the
   park, with no timer that could end a sleep.

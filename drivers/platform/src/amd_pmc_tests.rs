@@ -34,6 +34,8 @@ struct Fake {
     table: Option<u64>,
     table_words: [u32; (METRICS_SIZE / 4) as usize],
     fch_clears: u32,
+    /// Seconds to the RTC's alarm, taken by `rtc_alarm_off`.
+    alarm_in: Option<i64>,
 }
 impl Fake {
     fn new(info: CpuInfo, answer: u32) -> Self {
@@ -54,6 +56,7 @@ impl Fake {
             table: None,
             table_words: [0; (METRICS_SIZE / 4) as usize],
             fch_clears: 0,
+            alarm_in: None,
         }
     }
     /// (argument, message) pairs, in order.
@@ -116,6 +119,13 @@ impl Mailbox for Fake {
     }
     fn clear_fch_scratch_bit0(&mut self) {
         self.fch_clears += 1;
+    }
+    fn rtc_alarm_in(&mut self) -> Result<Option<i64>, i32> {
+        Ok(self.alarm_in)
+    }
+    fn rtc_alarm_off(&mut self) -> Result<(), i32> {
+        self.alarm_in = None;
+        Ok(())
     }
 }
 fn state(cpu: u16) -> State {
@@ -371,8 +381,8 @@ kernel_test_in!(
 /// `fwbug_list` matches every listed field by substring, in its order.
 /// `s2idle_bug_mmio` clears the FCH PM scratch byte's bit 0 at restore.
 /// Cezanne's prepare reads the SMU version for its RTC gate after the
-/// logging setup, as Linux does, and sends the hint with 1, since no RTC
-/// alarm is ever pending in NARF.
+/// logging setup, as Linux does, and sends the hint with 1 when no RTC
+/// alarm is pending.
 fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
     let dmi = |sys: &str, product: &str, board_vendor: &str, board: &str, bios: &str| Dmi {
         sys_vendor: sys.into(),
@@ -433,6 +443,52 @@ fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_quirks_follow_pmc_quirks);
+
+/// `amd_pmc_verify_czn_rtc`: from SMU 64.53 the seconds to the alarm go into the
+/// hint's upper half and the RTC's interrupt is off; an alarm that does not fit
+/// fails the hint and stays. Without a listed quirk, only Cezanne's IRQ1 may not
+/// wake the machine.
+fn amd_pmc_hands_the_rtc_alarm_to_cezanne() -> TestResult {
+    let hint = |version: u32, alarm_in: Option<i64>| {
+        let (mut mb, mut st) = pmc(cpu_id::CZN, version);
+        mb.alarm_in = alarm_in;
+        let sent = prepare(&mut mb, &mut st).map(|()| mb.messages()[mb.messages().len() - 1]);
+        (sent, mb.alarm_in)
+    };
+    let sent = |arg| Ok((arg, MSG_OS_HINT_RN));
+    if hint(0x0040_3500, Some(20)) != (sent(20 << 16 | 1), None) {
+        return TestResult::Fail("the alarm was not handed to the SMU");
+    }
+    if hint(0x0040_3400, Some(20)) != (sent(1), Some(20))
+        || hint(0x0040_3500, Some(-3)) != (sent(1), Some(-3))
+    {
+        return TestResult::Fail("an old SMU or a past alarm must leave the RTC alone");
+    }
+    for seconds in [4, 0x1_0000] {
+        let refused = (Err(PmcError::Rtc(EINVAL)), Some(seconds));
+        if hint(0x0040_3500, Some(seconds)) != refused {
+            return TestResult::Fail("an alarm the SMU cannot take must fail the hint");
+        }
+    }
+    let listed = |spurious_8042| {
+        Some(Quirk {
+            spurious_8042,
+            ..Quirk::default()
+        })
+    };
+    if !disable_8042_wakeup(cpu_id::CZN, None)
+        || disable_8042_wakeup(cpu_id::CB, None)
+        || !disable_8042_wakeup(cpu_id::CB, listed(true))
+        || disable_8042_wakeup(cpu_id::CZN, listed(false))
+    {
+        return TestResult::Fail("which machines keep IRQ1 from waking them");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_hands_the_rtc_alarm_to_cezanne
+);
 
 /// `/sys/kernel/debug/amd_pmc` texts, laid out from Linux 7.4-rc6
 /// `smu_fw_info_show`, `s0ix_stats_show` and `amd_pmc_idlemask_read`: the

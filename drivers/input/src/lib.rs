@@ -56,6 +56,8 @@ pub mod i2c_hid_transport;
 pub mod i8042;
 #[cfg(target_arch = "x86_64")]
 pub mod i8042_mouse;
+#[cfg(target_arch = "x86_64")]
+mod i8042_pm;
 pub mod iio_core;
 pub mod intel_ish;
 #[cfg(target_arch = "x86_64")]
@@ -186,9 +188,9 @@ fn register_i8042_initcalls() {
         if !init_ok {
             return InitResult::NotPresent;
         }
-        // Device-PM registration (#770): suspend disables both PS/2
-        // channels, resume re-scans + re-enables them. Covers the
-        // mouse channel too (same controller, same "i8042" entry).
+        // Device-PM registration (#770): what suspend does to both PS/2
+        // channels, and resume, which re-scans + re-enables them. Covers
+        // the mouse channel too (same controller, same "i8042" entry).
         i8042::register_device_pm();
         // Polled receive for a prompt that runs before interrupts are on.
         let _ = narf_input::register_keyboard_poller(i8042::poll);
@@ -198,6 +200,7 @@ fn register_i8042_initcalls() {
         // dispatch table is safe (just stores a fn ptr).
         let irq_ok = install_isa_irq(1, on_irq1_safe);
         narf_input::I8042_KBD_IRQ_ROUTED.store(irq_ok, core::sync::atomic::Ordering::Release);
+        i8042_pm::KBD.start(i8042_pm::keyboard_wakes_by_default());
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
@@ -225,6 +228,7 @@ fn register_i8042_initcalls() {
         // dispatch table.
         let irq_ok = install_isa_irq(12, on_irq12_safe);
         narf_input::I8042_MOUSE_IRQ_ROUTED.store(irq_ok, core::sync::atomic::Ordering::Release);
+        i8042_pm::AUX.start(false);
         let _ = writeln!(
             narf_console::Writer,
             "  i8042-mouse: init=ok irq12={} hw={} proto={}",

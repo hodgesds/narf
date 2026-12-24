@@ -1084,6 +1084,7 @@ pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
 pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */) } // From<&BusDevice>
 pub fn wakeup::platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError>;
+pub fn wakeup::platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice; // no source yet
 pub fn wakeup::pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32);
 pub fn wakeup::pm_wakeup_hard_event(device: impl Into<WakeupDevice>);
 pub fn wakeup::wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats>;
@@ -1127,8 +1128,11 @@ device capability's epoch; queries need none.
 A platform device (`WakeupDevice::Platform`) is on no bus, so the registry has
 no capability for it. The code that creates it calls
 `platform_device_init_wakeup`, which is `device_init_wakeup(dev, true)`, and
-after that only its `power/wakeup` file changes it. There are two:
-`alarmtimer.0.auto` (`power/` §3.3) and `rtc_cmos` (`drivers/` §3.13).
+after that only its `power/wakeup` file changes it.
+`platform_device_set_wakeup_capable` leaves it `disabled` until the file, or the
+driver, enables it. These are `alarmtimer.0.auto` (`power/` §3.3), `rtc_cmos`
+(`drivers/` §3.13), the ACPI buttons and lids (`drivers/` §3.16) and the PS/2
+ports `serio0` and `serio1` (`drivers/input/`).
 
 An attached source carries `struct wakeup_source`'s statistics, reset with
 the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
