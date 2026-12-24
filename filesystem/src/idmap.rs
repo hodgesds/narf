@@ -1455,6 +1455,10 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.euid()
     }
 
+    fn uid(&self) -> Option<u32> {
+        self.inner.uid()
+    }
+
     fn in_egroup(&self, gid: u32) -> bool {
         self.inner.in_egroup(gid)
     }

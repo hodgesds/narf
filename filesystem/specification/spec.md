@@ -1248,6 +1248,7 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
 fn euid(&self) -> Option<u32>;   // current_euid()
+fn uid(&self) -> Option<u32>;    // current_uid(): whose limits apply
 fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
 fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
 fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
@@ -4681,7 +4682,10 @@ firmware backend. Directory enumeration, create, unlink, `uid=`/`gid=`,
 `QueryVariableInfo`-backed `statfs`, stable inode identities, GUID
 case-insensitive lookup, and Linux's default-immutable protection for unknown
 variables are supported. `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` expose and change
-`FS_IMMUTABLE_FL`.
+`FS_IMMUTABLE_FL` through `inode_flags`/`set_inode_flags`, so the VFS asks for
+the owner and `CAP_LINUX_IMMUTABLE`; any other flag is `EOPNOTSUPP`. As a read
+calls the firmware, each user but root gets 100 reads a second, by the real uid
+of whoever opened the file, and waits for more (`efivarfs_file_read`).
 
 An efivarfs mount is rejected when EFI Runtime Services and their persistent
 memory mappings were not installed by the boot path. NARF never substitutes a

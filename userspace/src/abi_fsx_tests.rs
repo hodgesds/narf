@@ -1055,6 +1055,45 @@ fn smoke_abi_fsx_readonly_mount_refuses_writes() -> TestResult {
         if touched != Some(EROFS) {
             return finish(Err("futimens on a read-only mount must return -EROFS"));
         }
+        // `ioctl_setflags`, by the mount of the file that is open.
+        let flags = 0u32;
+        let changed = match call_open(file.as_ptr() as u64, 0) {
+            Some(fd) if fd >= 0 => {
+                let r = call(
+                    Syscall::Ioctl.raw(),
+                    a2(fd as u64, 0x4008_6602, &flags as *const u32 as u64),
+                );
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                r
+            }
+            _ => None,
+        };
+        if changed != Some(EROFS) {
+            return finish(Err(
+                "FS_IOC_SETFLAGS on a read-only mount must return -EROFS",
+            ));
+        }
+        // And `file_setattr` by the same file.
+        let attributes = [0u64; 3];
+        let set = match call_open(file.as_ptr() as u64, 0) {
+            Some(fd) if fd >= 0 => {
+                let args = SyscallArgs {
+                    arg0: fd as u64,
+                    arg1: 0,
+                    arg2: attributes.as_ptr() as u64,
+                    arg3: 24,
+                    arg4: 0x1000, // AT_EMPTY_PATH
+                    ..Default::default()
+                };
+                let r = call(Syscall::FileSetattr.raw(), args);
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                r
+            }
+            _ => None,
+        };
+        if set != Some(EROFS) {
+            return finish(Err("file_setattr on a read-only mount must return -EROFS"));
+        }
         // Opening an EXISTING file for writing is refused too.
         let opened_w = call(
             Syscall::Openat.raw(),

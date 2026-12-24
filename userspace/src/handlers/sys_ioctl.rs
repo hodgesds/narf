@@ -313,6 +313,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn euid(&self) -> Option<u32> {
         Some(read_uidgid(current_task_id()).euid)
     }
+    fn uid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).uid)
+    }
     fn in_egroup(&self, gid: u32) -> bool {
         let task = current_task_id();
         read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)
@@ -1602,18 +1605,19 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         let no_device_ioctl = t
             .description(fd)
             .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
-        // A btrfs ioctl goes by the mount that this very file was opened on.
-        let btrfs_file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC {
+        // A btrfs ioctl and FS_IOC_SETFLAGS go by the mount that this very file
+        // was opened on.
+        let mount_file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC || cmd == FS_IOC_SETFLAGS {
             t.description(fd)
         } else {
             None
         };
         t.get(fd).map(|e| {
             let status_flags = t.status_flags(fd).unwrap_or(e.status_flags);
-            (e.ops.clone(), status_flags, no_device_ioctl, btrfs_file)
+            (e.ops.clone(), status_flags, no_device_ioctl, mount_file)
         })
     });
-    let (ops, status_flags, no_device_ioctl, btrfs_file) = match entry {
+    let (ops, status_flags, no_device_ioctl, mount_file) = match entry {
         Some(Some(entry)) => entry,
         _ => {
             ctx.set_return(errno_ret(EBADF));
@@ -1781,6 +1785,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         }
         let requested = u32::from_ne_bytes(raw);
+        // `ioctl_setflags` starts with `mnt_want_write_file`.
+        if let Some(Err(errno)) = mount_file.as_deref().map(mnt_want_write_file) {
+            ctx.set_return(errno_ret(-errno));
+            return;
+        }
         // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
         // "Verify that we are the owner or have CAP_FOWNER".
         let (uid, gid) = ops.owners();
@@ -1820,7 +1829,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // did: userspace would believe a file is immutable while
             // nothing enforces it. ENOTTY is what an unsupported ioctl
             // reports.
-            Err(_) => -ENOTTY,
+            Err(narf_filesystem::FsError::Unsupported) => -ENOTTY,
+            // The filesystem's own refusal: EOPNOTSUPP for a flag that it
+            // does not have, or EROFS.
+            Err(error) => -crate::handlers::copy_fs_errno(error),
         };
         ctx.set_return(SyscallReturn::ok(result as u64));
         return;
@@ -1945,7 +1957,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         };
         if let Err(errno) =
-            btrfs_snapshot_permission(task, btrfs_file.as_deref(), &*source, &*destination)
+            btrfs_snapshot_permission(task, mount_file.as_deref(), &*source, &*destination)
         {
             ctx.set_return(errno_ret(errno));
             return;
@@ -2766,7 +2778,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // `btrfs_ioctl_subvol_setflags` asks before it reads the flags.
             if cmd == BTRFS_IOC_SUBVOL_SETFLAGS {
                 if let Err(errno) =
-                    btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &[])
+                    btrfs_ioctl_permission(task, &*ops, mount_file.as_deref(), cmd, &[])
                 {
                     ctx.set_return(errno_ret(errno));
                     return;
@@ -2883,7 +2895,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let mut subvolume = None;
             if cmd != BTRFS_IOC_SUBVOL_SETFLAGS {
-                match btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &input) {
+                match btrfs_ioctl_permission(task, &*ops, mount_file.as_deref(), cmd, &input) {
                     Ok(checked) => subvolume = checked,
                     Err(errno) => {
                         ctx.set_return(errno_ret(errno));

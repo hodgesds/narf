@@ -302,12 +302,17 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
         }
     };
     // `mnt_want_write(filepath.mnt)` before `vfs_fileattr_set`: a read-only
-    // mount is EROFS (probed on Linux 6.18).
-    if let Some(path) = path.as_deref() {
-        if let Err(errno) = mnt_want_write(path) {
-            ctx.set_return(SyscallReturn::ok(errno as u64));
-            return;
-        }
+    // mount is EROFS (probed on Linux 6.18). For a descriptor it is the mount
+    // that the file was opened on.
+    let writable = match path.as_deref() {
+        Some(path) => mnt_want_write(path),
+        None => crate::fd::with_table(current_task_id(), |t| t.description(dfd as u32))
+            .flatten()
+            .map_or(Ok(()), |file| mnt_want_write_file(&file)),
+    };
+    if let Err(errno) = writable {
+        ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
     }
     // `vfs_fileattr_set`: no `fileattr_set` op is -EOPNOTSUPP, ahead of the
     // ownership test.
@@ -344,7 +349,12 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
             // userspace would believe a file is immutable while nothing
             // enforces it. `file_getattr`/`file_setattr` map the ioctl's
             // ENOTTY to -EOPNOTSUPP, which is the answer this surface uses.
-            Err(_) => -EOPNOTSUPP,
+            Err(
+                narf_filesystem::FsError::Unsupported
+                | narf_filesystem::FsError::OperationNotSupported
+                | narf_filesystem::FsError::NotATty,
+            ) => -EOPNOTSUPP,
+            Err(error) => -copy_fs_errno(error),
         },
         // A `DirOps` directory has no flag store: rewriting the (empty) word
         // unchanged is a no-op, anything else cannot be honoured.
