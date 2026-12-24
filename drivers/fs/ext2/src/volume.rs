@@ -3495,23 +3495,48 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         };
         let mut chunk: u64 = planned_chunk(end - first);
+        // An extent tree from the end of the range backwards, as
+        // `ext4_ext_remove_space` goes, but an extent that starts in the
+        // range and reaches past it from its head. Each chunk then only
+        // shortens or removes extents, but for the one split a hole inside
+        // an extent needs. Another split can need a tree block that a full
+        // disk does not have. Looking up the last extent each time steps
+        // over holes.
+        if self.superblock.uses_extents() && inode.uses_extents() {
+            let mut stop = end;
+            while let Some((head, tail)) = self.extent_before(inode_no, inode, stop).await? {
+                let last = tail.min(stop);
+                if last <= first {
+                    break;
+                }
+                let (start, until) = if head >= first && tail > stop {
+                    (head, stop.min(head.saturating_add(chunk)))
+                } else {
+                    (first.max(last.saturating_sub(chunk)), stop)
+                };
+                let start32 = u32::try_from(start).map_err(|_| FsError::Corrupted)?;
+                let mut deferred = free_list::FreeList::default();
+                let freed = self
+                    .extent_free_range(inode_no, inode, start32, until, &mut deferred)
+                    .await?;
+                inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
+                self.release_deferred(inode_no, inode, deferred).await?;
+                if until == stop {
+                    stop = start;
+                }
+                chunk = planned_chunk(stop - first);
+                if stop > first && self.journal_due() {
+                    self.journal_commit().await?;
+                }
+            }
+            return Ok(());
+        }
         while at < end {
             let chunk_end = end.min(at.saturating_add(chunk));
             let mut deferred = free_list::FreeList::default();
-            let freed = if self.superblock.uses_extents() && inode.uses_extents() {
-                // Logical block numbers are 32-bit in an extent tree; nothing is
-                // mapped at or past 2^32.
-                match u32::try_from(at) {
-                    Ok(at32) => {
-                        self.extent_free_range(inode_no, inode, at32, chunk_end, &mut deferred)
-                            .await?
-                    }
-                    Err(_) => 0,
-                }
-            } else {
-                self.blockmap_free_range(inode, at, chunk_end, &mut deferred)
-                    .await?
-            };
+            let freed = self
+                .blockmap_free_range(inode, at, chunk_end, &mut deferred)
+                .await?;
             inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
             self.release_deferred(inode_no, inode, deferred).await?;
             at = chunk_end;

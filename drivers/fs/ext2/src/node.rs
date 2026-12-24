@@ -1948,11 +1948,13 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 // Growing is size only: the new range reads as a hole.
                 inode.size = new_size;
             }
-            if len < old_size {
+            if len <= old_size {
                 // `ext2_setsize` / `ext4_truncate` -> `block_truncate_page`:
                 // zero the rest of the block holding the new EOF. Done
                 // before the size shrinks in the cached inode so the page
-                // still fills with the pre-truncate contents.
+                // still fills with the pre-truncate contents. Also when
+                // the size stays the same: a shrink that failed here
+                // published its size.
                 if let Err(error) = self.zero_tail_after(&mut inode, len).await {
                     self.set_cached_inode(inode);
                     return Err(error);
@@ -1961,26 +1963,29 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 // EOF — BEFORE its blocks are freed, so no cached page can
                 // be written back into a block another file now owns.
                 self.mapping.remove_from(len.div_ceil(PAGE_SIZE as u64));
-                // `ext4_truncate`: release every block wholly past the new
-                // EOF. Keeping them mapped let the next extension read the
-                // pre-truncate bytes back (fsx: truncate down, then write
-                // past a hole or fallocate, then read).
-                if len != 0 {
-                    let first = len.div_ceil(self.volume.block_size() as u64);
-                    if let Err(error) = self
-                        .volume
-                        .truncate_inode_from(inode_no, &mut inode, first)
-                        .await
-                    {
-                        self.set_cached_inode(inode);
-                        return Err(error);
-                    }
+            }
+            // `ext4_truncate`: release every block wholly past the new
+            // EOF. Keeping them mapped let the next extension read the
+            // pre-truncate bytes back (fsx: truncate down, then write
+            // past a hole or fallocate, then read). Also when the size
+            // stays the same (`ext4_setattr`): blocks allocated past EOF,
+            // or left there by a shrink that failed.
+            if len != 0 && len <= old_size {
+                let first = len.div_ceil(self.volume.block_size() as u64);
+                if let Err(error) = self
+                    .volume
+                    .truncate_inode_from(inode_no, &mut inode, first)
+                    .await
+                {
+                    self.set_cached_inode(inode);
+                    return Err(error);
                 }
             }
             // `do_truncate` sets ATTR_MTIME | ATTR_CTIME: a truncate
             // moves both times, even to the size the file already has.
             inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
-            if orphaned {
+            // Also the record of an earlier shrink that failed.
+            if len <= old_size && inode.links_count != 0 {
                 if let Err(error) = self.volume.orphan_del(inode_no, &mut inode).await {
                     self.set_cached_inode(inode);
                     return Err(error);
