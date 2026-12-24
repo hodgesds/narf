@@ -125,6 +125,65 @@ kernel_test_in!(
     smoke_hrtimer_many_timers_one_base_fire_once_in_order
 );
 
+/// `hrtimer_active` through the life of a timer that restarts itself: active
+/// from the start on, in the callback too, where it is not queued, and between
+/// two expiries. Not any more after the last one, or after a cancel.
+fn smoke_hrtimer_is_active_while_it_restarts() -> TestResult {
+    #[repr(C)]
+    struct Watched {
+        timer: HrTimer,
+        fired: AtomicUsize,
+        inactive: AtomicUsize,
+    }
+    fn watch(t: &HrTimer) -> HrtimerRestart {
+        // SAFETY: only `Watched` timers use this callback; `timer` is the first
+        // field of the repr(C) struct.
+        let w = unsafe { &*(t as *const HrTimer as *const Watched) };
+        if t.is_queued() || !t.callback_running() || !t.is_active() {
+            w.inactive.fetch_add(1, Ordering::AcqRel);
+        }
+        if w.fired.fetch_add(1, Ordering::AcqRel) + 1 == 3 {
+            return HrtimerRestart::NoRestart;
+        }
+        t.forward(crate::monotonic_ns(), 100_000);
+        HrtimerRestart::Restart
+    }
+    for mode in [HrtimerMode::ABS_HARD, HrtimerMode::ABS_SOFT] {
+        let w = Box::new(Watched {
+            timer: HrTimer::new(watch, ClockId::Monotonic, mode),
+            fired: AtomicUsize::new(0),
+            inactive: AtomicUsize::new(0),
+        });
+        let unused = !w.timer.is_active();
+        let at = crate::monotonic_ns() + 1_000;
+        // SAFETY: the Box stays put; cancelled below.
+        unsafe { hrtimer_start_range_ns(&w.timer, at, 0, HrtimerMode::ABS) };
+        // Read before the count, which the last callback raises first.
+        let mut gap = false;
+        let done = expire_until(|| {
+            let active = w.timer.is_active();
+            let fired = w.fired.load(Ordering::Acquire);
+            gap |= !active && fired < 3;
+            fired == 3 && !w.timer.is_active()
+        });
+        hrtimer_cancel(&w.timer);
+        let inactive = w.inactive.load(Ordering::Acquire);
+        let far = crate::monotonic_ns() + 3_600_000_000_000;
+        // SAFETY: as above.
+        unsafe { hrtimer_start_range_ns(&w.timer, far, 0, HrtimerMode::ABS) };
+        let queued = w.timer.is_active();
+        let cancelled = hrtimer_cancel(&w.timer) && !w.timer.is_active();
+        if !unused || !done || !queued || !cancelled {
+            return TestResult::Fail("a timer is active only while it is in use");
+        }
+        if gap || inactive != 0 {
+            return TestResult::Fail("a restarting timer looked inactive");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/hrtimer", smoke_hrtimer_is_active_while_it_restarts);
+
 /// Cancel unlinks a pending timer (it never fires), restart moves the
 /// expiry, and cancel of a fired timer is a no-op.
 fn smoke_hrtimer_cancel_and_restart() -> TestResult {
