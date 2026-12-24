@@ -1325,7 +1325,8 @@ unsafe fn map_pack_page(root: PhysAddr, va: u64, phys: PhysAddr) -> Result<(), T
 /// every address space), so there is nothing for a CR3 switch to invalidate.
 ///
 /// One `invlpg_global_range` rather than 512 individual shootdown IPIs — the
-/// range hook exists precisely for this shape.
+/// range hook exists precisely for this shape. A pack is past the page ceiling,
+/// so it drops everything each CPU caches, GLOBAL entries included.
 ///
 /// # Safety
 /// `root` must be the recorded kernel root and `p`'s mapping must have been
@@ -1383,8 +1384,8 @@ unsafe fn seal_mapping(root: PhysAddr, p: &Pack) -> Result<(), TextError> {
         }
     }
 
-    // ONE ranged shootdown for the whole pack. `invlpg_global_range` walks the
-    // page count locally and broadcasts a single range request; 512 separate
+    // ONE ranged shootdown for the whole pack: `invlpg_global_range` flushes
+    // here and broadcasts a single range request; 512 separate
     // `invlpg_global` calls would be 512 IPI round-trips.
     // SAFETY: INVLPG (and the range broadcast) is always legal at CPL=0.
     unsafe {

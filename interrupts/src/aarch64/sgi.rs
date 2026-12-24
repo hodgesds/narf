@@ -28,28 +28,21 @@ use narf_arch::aarch64::sysreg;
 
 /// IPI vector for "yield to scheduler / pick up new work."
 pub const SGI_RESCHED: u8 = 0;
-/// IPI vector for "invalidate VA range" (TLB shootdown).
+/// Reserved for a TLB shootdown and never sent. The number stays taken so that
+/// the others keep theirs.
 ///
-/// Note: under ARM DDI0487 D5.10, `TLBI *E1IS` (inner-shareable)
-/// variants — `TLBI VAE1IS`, `TLBI ASIDE1IS`, `TLBI VMALLE1IS` —
-/// are broadcast in hardware to every CPU in the inner-shareable
-/// domain. The local TLBI from `narf_memory::tlb_shootdown` already
-/// covers peers in that domain, so this SGI is currently a delivery
-/// /diagnostic surface only (no tag-aware peer handler is needed).
-/// Tag-aware peer-IPI logic on aarch64 only becomes necessary if a
-/// future SoC reports a partitioned inner-shareable domain. Until
-/// then, the x86_64 path in `interrupts/src/x86_64/ipi.rs` carries
-/// the tag-aware contract for cross-CPU invalidation.
+/// Under ARM DDI0487 D5.10, the inner-shareable `TLBI *E1IS` operations are
+/// broadcast in hardware to every CPU in the inner-shareable domain, and
+/// `narf_memory::tlb_shootdown` uses no other.
 pub const SGI_TLB_SHOOTDOWN: u8 = 1;
 /// IPI vector for "another CPU panics: stop" (`IPI_CPU_STOP`).
 pub const SGI_PANIC_HALT: u8 = 2;
 /// IPI vector for the `membarrier(2)` rendezvous: execute a full memory
 /// barrier and acknowledge the CPUs waiting on it.
 ///
-/// Unlike [`SGI_TLB_SHOOTDOWN`], this one carries a real contract on
-/// aarch64. TLB invalidation rides on hardware inner-shareable broadcast,
-/// so that SGI is diagnostic only; a memory barrier on a *peer* CPU has no
-/// such hardware equivalent, and the sender genuinely has to wait for the
+/// TLB invalidation rides on hardware inner-shareable broadcast
+/// ([`SGI_TLB_SHOOTDOWN`] is never sent); a memory barrier on a *peer* CPU has
+/// no such hardware equivalent, and the sender genuinely has to wait for the
 /// handler to run. The handler and its ack protocol live in
 /// `narf_lib::smp::service_pending_barriers`; `narf_interrupts::
 /// install_membarrier_ipi` binds them to this INTID.

@@ -238,7 +238,8 @@ pub fn apic::local_timer_mode(cpu: usize) -> apic::LocalTimerMode;
 #[cfg(target_arch = "x86_64")]
 pub fn apic::local_oneshot_active() -> bool; // this CPU: TSC-deadline or TMICT
 
-pub fn install_tlb_shootdown_bridge();
+#[cfg(target_arch = "x86_64")]
+pub fn install_tlb_shootdown_bridge(); // aarch64 TLBI is broadcast in hardware
 
 #[cfg(target_arch = "x86_64")]
 pub fn install_resched_ipi(); // notification-only; no queue work in hard IRQ
@@ -589,9 +590,17 @@ receiver updates only its local record, and readers aggregate across CPUs
 only when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`,
 and `shoot_full` helpers remain all-online-peer compatibility wrappers.
 
-On aarch64, tagged memory requests use Inner Shareable TLBI operations and do
-not enter the SGI bridge. The bridge remains responsible for untagged local
-`VMALLE1` requests, which require peer execution to become system-wide.
+A sender must have flushed its own CPU and kept interrupts masked since. The
+sender is left out of the targets, so a task that moved to another CPU after
+its local flush would leave that CPU unflushed. `narf-memory`'s callers do this
+(`memory/specification/asid-pcid-isolation.md` §4.1).
+
+A receiver of an untagged range runs `narf_memory`'s
+`flush_kernel_range_local`, as the sender did. It flushes everything when the
+range is longer than Linux's page ceiling.
+
+On aarch64, memory requests use Inner Shareable TLBI operations. There is no
+SGI bridge, and SGI 1 is reserved and never sent.
 
 ITS contract (aarch64). `narf_bus::init` calls `discover_firmware` before the
 boot path runs `init_bsp`; ACPI (MADT GIC ITS / GICR / GICC + IORT) wins when
