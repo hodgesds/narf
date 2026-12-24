@@ -18,7 +18,8 @@
 //! registers its USB 2 root hub, then its USB 3 root hub when it has
 //! USB 3 ports (`xhci_pci_probe` → `usb_add_hcd` twice). Controllers are
 //! taken in probe order, so the four xHCIs of a Phoenix laptop are buses
-//! 1–8.
+//! 1–8. Each EHCI, OHCI and UHCI controller is one bus after those that
+//! are there at boot, in probe order. A bus keeps its number.
 //!
 //! **Root-hub ports** are numbered per root hub: an xHCI port's number
 //! is its position among the controller's ports of the same major
@@ -39,7 +40,7 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usb_quirks::flags as quirks;
-use crate::xhci::{PortSpeed, Xhci};
+use crate::xhci::{route_port, PortSpeed, Route, Xhci};
 
 /// Who holds an interface: a kernel class driver, or a usbfs open file
 /// (Linux `usb_driver_claim_interface` with usbfs's driver).
@@ -80,9 +81,8 @@ pub struct UsbDev {
     pub devnum: u8,
     /// xHCI root port the device's branch hangs off.
     pub root_port: u8,
-    /// xHCI route string (hub ports below the root port, one nibble
-    /// per tier).
-    pub route: u32,
+    /// The hub ports below the root port.
+    pub route: Route,
     /// Linux `devpath`: root-hub port, then hub ports (`2.3`).
     pub devpath: String,
     pub speed: PortSpeed,
@@ -140,12 +140,11 @@ impl UsbDev {
     /// the route string's deepest tier is the device's own port.
     pub fn hub_port(&self) -> Option<(u8, u8)> {
         let parent = self.parent_slot?;
-        let mut r = self.route & 0x000F_FFFF;
-        let mut port = 0u8;
-        while r & 0xf != 0 {
-            port = (r & 0xf) as u8;
-            r >>= 4;
-        }
+        let port = (0..5)
+            .map(|tier| route_port(self.route, tier))
+            .take_while(|port| *port != 0)
+            .last()
+            .unwrap_or(0);
         (port != 0).then_some((parent, port))
     }
 
@@ -373,33 +372,72 @@ fn usb3_port(xhci: &Xhci, port: u8) -> bool {
     xhci.port_protocol(port) == 3
 }
 
+/// `busmap` (`usb_register_bus`): bus N is entry N - 1, its controller and
+/// whether it is the USB 3 one. A bus keeps its number.
+static BUS_NUMBERS: IrqSafeSpinLock<Vec<(u8, bool)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The number of a controller's bus, given when it is first asked for.
+fn bus_number(controller: u8, usb3: bool) -> u8 {
+    let mut buses = BUS_NUMBERS.lock();
+    let known = buses.iter().position(|b| *b == (controller, usb3));
+    let at = known.unwrap_or_else(|| {
+        buses.push((controller, usb3));
+        buses.len() - 1
+    });
+    at as u8 + 1
+}
+
+#[doc(hidden)]
+pub fn __bus_number_for_test(controller: u8, usb3: bool) -> u8 {
+    bus_number(controller, usb3)
+}
+
 /// Every root hub, numbered as Linux numbers its buses.
 pub fn root_hubs() -> Vec<RootHub> {
     let mut controllers = crate::xhci::controllers();
     controllers.sort_by_key(|c| c.id());
     let mut out = Vec::new();
-    let mut next = 1u8;
     for c in &controllers {
         let usb3_ports = (1..=c.max_ports()).filter(|&p| usb3_port(c, p)).count() as u8;
         let usb2_ports = c.max_ports() - usb3_ports;
         out.push(RootHub {
             controller: c.id(),
-            busnum: next,
+            busnum: bus_number(c.id(), false),
             usb3: false,
             ports: usb2_ports,
         });
-        next = next.saturating_add(1);
         if usb3_ports != 0 {
             out.push(RootHub {
                 controller: c.id(),
-                busnum: next,
+                busnum: bus_number(c.id(), true),
                 usb3: true,
                 ports: usb3_ports,
             });
-            next = next.saturating_add(1);
         }
     }
+    for c in crate::legacy::controllers() {
+        out.push(RootHub {
+            controller: c.id(),
+            busnum: bus_number(c.id(), false),
+            usb3: false,
+            ports: c.max_ports(),
+        });
+    }
     out
+}
+
+/// The bus of EHCI, OHCI or UHCI controller `controller`: the published
+/// root hub's, which stays when a controller probes later.
+pub(crate) fn legacy_busnum(controller: u8) -> Option<u8> {
+    crate::usb_intf::root_hubs_of(controller)
+        .first()
+        .map(|r| r.busnum)
+        .or_else(|| {
+            root_hubs()
+                .into_iter()
+                .find(|h| h.controller == controller)
+                .map(|h| h.busnum)
+        })
 }
 
 /// The bus a device on `root_port` of `xhci` belongs to.
@@ -419,16 +457,13 @@ pub fn rh_port(xhci: &Xhci, port: u8) -> u8 {
 
 /// `devpath` for a device on root-hub port `rh_port` with xHCI route
 /// string `route`: the root-hub port, then one `.port` per tier.
-pub fn devpath(rh_port: u8, route: u32) -> String {
+pub fn devpath(rh_port: u8, route: Route) -> String {
     let mut s = format!("{rh_port}");
-    let mut r = route & 0x000F_FFFF;
-    while r != 0 {
-        let nibble = r & 0xf;
-        if nibble == 0 {
-            break;
+    for tier in 0..5 {
+        match route_port(route, tier) {
+            0 => break,
+            port => s.push_str(&format!(".{port}")),
         }
-        s.push_str(&format!(".{nibble}"));
-        r >>= 4;
     }
     s
 }
@@ -440,8 +475,14 @@ pub fn devpath(rh_port: u8, route: u32) -> String {
 /// USB 2 descriptor reports an integrated single TT (protocol 1 in
 /// `bDeviceProtocol`) and the configuration remote wakeup
 /// (`bmAttributes` 0xe0).
-/// `bcdDevice` is the kernel version.
+/// `bcdDevice` is the kernel version. An EHCI root hub has no translator,
+/// and OHCI and UHCI have a USB 1.1 root hub (`usb11_rh_dev_descriptor`,
+/// `fs_rh_config_descriptor`).
 pub fn root_hub_descriptors(hub: &RootHub) -> Vec<u8> {
+    root_hub_descriptors_for(hub, crate::usb_sysfs::hcd_of(hub.controller))
+}
+
+pub(crate) fn root_hub_descriptors_for(hub: &RootHub, hcd: crate::usb_sysfs::Hcd) -> Vec<u8> {
     let [bcd_lo, bcd_hi] = crate::usb_sysfs::ROOT_HUB_BCD_DEVICE.to_le_bytes();
     let mut d = if hub.usb3 {
         alloc::vec![
@@ -465,6 +506,16 @@ pub fn root_hub_descriptors(hub: &RootHub) -> Vec<u8> {
         d.extend_from_slice(&[0x06, 0x30, 0x00, 0x00, 0x02, 0x00]);
         // wTotalLength 0x1f with the companion.
         d[18 + 2] = 0x1f;
+    } else {
+        d[6] = u8::from(hcd.has_tt);
+        if hcd.usb11 {
+            // bcdUSB 1.10, idProduct 1.
+            d[2..4].copy_from_slice(&0x0110u16.to_le_bytes());
+            d[10..12].copy_from_slice(&1u16.to_le_bytes());
+            // wMaxPacketSize 2, bInterval 255.
+            d[18 + 22] = 2;
+            d[18 + 24] = 0xff;
+        }
     }
     d
 }
@@ -519,11 +570,7 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         root_port: 0,
         route: 0,
         devpath: String::from("0"),
-        speed: if hub.usb3 {
-            PortSpeed::Super
-        } else {
-            PortSpeed::High
-        },
+        speed: crate::usb_sysfs::hcd_of(hub.controller).root_hub_speed(hub.usb3),
         parent_slot: None,
         descriptor,
         configs: alloc::vec![blob[18..].to_vec()],
@@ -630,7 +677,7 @@ pub async fn fetch_config(xhci: &Xhci, slot: u8, index: u8) -> Option<Vec<u8>> {
 #[derive(Copy, Clone, Debug)]
 pub struct Placement {
     pub root_port: u8,
-    pub route: u32,
+    pub route: Route,
     pub speed: PortSpeed,
     pub parent_slot: Option<u8>,
     /// (Rx, Tx) lanes of the device's link (`udev->rx_lanes` /
@@ -733,8 +780,80 @@ pub async fn register(
             alts: Vec::new(),
         }),
     });
+    // The decision is final before anyone can see the device.
+    crate::usb_authorization::confirm(&dev);
     DEVICES.lock().push(dev.clone());
-    crate::usb_sysfs::publish_device(xhci, &dev);
+    crate::usb_sysfs::publish_device(xhci.bus_addr(), &dev);
+    Some(dev)
+}
+
+/// [`register`] for `usb`, a device on an EHCI, OHCI or UHCI controller at
+/// `addr`. Its supervisor has read the configuration descriptors.
+pub(crate) async fn register_legacy(
+    usb: &crate::device::USBDevice,
+    addr: narf_bus::BusAddr,
+    descriptor: [u8; 18],
+    configs: Vec<Vec<u8>>,
+    at: Placement,
+) -> Option<Arc<UsbDev>> {
+    let (controller, slot, generation) = (usb.controller_id(), usb.slot_id(), usb.generation());
+    remove(controller, slot);
+    let busnum = legacy_busnum(controller)?;
+    let devnum = alloc_devnum(busnum)?;
+    let amd = crate::usb_quirks::amd_resume_quirk(at.parent_slot.is_none(), at.speed);
+    let mut q = crate::usb_quirks::detect(&descriptor, amd);
+    let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
+    q |= crate::usb_quirks::interface_quirks(vid, &configs, q & quirks::HONOR_BNUMINTERFACES != 0);
+    crate::usb_quirks::set((controller, slot, generation), q);
+    let mut bos = None;
+    if u16::from_le_bytes([descriptor[2], descriptor[3]]) >= 0x0201 {
+        bos = crate::bos::fetch_legacy(usb, q).await;
+        if let Some(b) = bos.as_mut() {
+            b.lpm_capable = crate::bos::supports_lpm(at.speed, q, Some(b), false);
+        }
+    }
+    let string = |index: u8| crate::hid::identity::device_string(usb, index);
+    let manufacturer = string(descriptor[14]).await;
+    let product = string(descriptor[15]).await;
+    let serial = string(descriptor[16]).await;
+    let mut strings = Vec::new();
+    if q & quirks::CONFIG_INTF_STRINGS == 0 {
+        for index in string_indexes(&configs) {
+            if let Some(s) = string(index).await {
+                strings.push((index, s));
+            }
+        }
+    }
+    let dev = Arc::new(UsbDev {
+        controller,
+        slot,
+        generation,
+        busnum,
+        devnum,
+        root_port: at.root_port,
+        route: at.route,
+        devpath: devpath(at.root_port, at.route),
+        speed: at.speed,
+        parent_slot: at.parent_slot,
+        descriptor,
+        configs,
+        bos,
+        rx_lanes: at.lanes.0,
+        tx_lanes: at.lanes.1,
+        manufacturer,
+        product,
+        serial,
+        strings,
+        state: IrqSafeSpinLock::new(DevState {
+            config: 0,
+            claims: Vec::new(),
+            alts: Vec::new(),
+        }),
+    });
+    // As in [`register`].
+    crate::usb_authorization::confirm(&dev);
+    DEVICES.lock().push(dev.clone());
+    crate::usb_sysfs::publish_device(addr, &dev);
     Some(dev)
 }
 
@@ -858,7 +977,7 @@ pub struct UsbDevSpec {
     pub busnum: u8,
     pub devnum: u8,
     pub root_port: u8,
-    pub route: u32,
+    pub route: Route,
     pub devpath: String,
     pub speed: PortSpeed,
     pub descriptor: [u8; 18],

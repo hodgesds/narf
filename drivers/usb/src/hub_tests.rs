@@ -645,6 +645,39 @@ kernel_test_in!(
     smoke_hub_rejects_wrong_short_and_stalled_descriptors
 );
 
+/// Five hubs may stand in a row at every speed (Linux `MAX_TOPO_LEVEL`).
+/// The sixth is refused before it is asked anything.
+fn hub_nesting_ends_at_the_topology_limit() -> TestResult {
+    for (speed, descriptor) in [(PortSpeed::High, USB2_DESC), (PortSpeed::Super, SS_DESC)] {
+        for (route, depth, expected) in [(0x1111, 4, None), (0x1_1111, 5, Some(HubError::TooDeep))]
+        {
+            let mut firmware = HubFirmware::new(false);
+            firmware.descriptor = descriptor;
+            firmware.wanted_alternate = 0;
+            // The firmware answers as a SuperSpeed hub if it knows a depth.
+            firmware.depth = (speed == PortSpeed::Super).then_some(depth);
+            let got = narf_scheduler::block_on_spin(UsbHub::attach_transport(
+                &firmware,
+                7,
+                0,
+                0,
+                speed,
+                VIA_SS_CONFIG,
+                route,
+            ))
+            .err();
+            if got != expected {
+                return TestResult::Fail("wrong answer at the topology limit");
+            }
+            if expected.is_some() && !firmware.requests.lock().is_empty() {
+                return TestResult::Fail("a hub that is too deep was asked something");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hub", hub_nesting_ends_at_the_topology_limit);
+
 fn smoke_hub_tt_request_encodings() -> TestResult {
     // CLEAR_TT_BUFFER: bulk IN endpoint 2 of device 5 behind TT
     // port 3. wValue = dir(1<<15) | bulk(2<<11) | ep(2<<7) | 5.
