@@ -7610,7 +7610,8 @@ async fn next_dir_index<B: BlockDevice + 'static>(
         .ok_or(FsError::NoSpace)
 }
 
-/// Allocate the next ordinary subvolume/tree objectid from the root tree.
+/// Allocate the next ordinary subvolume/tree objectid from the root tree. An id
+/// is given once while the filesystem is mounted (`btrfs_get_free_objectid`).
 async fn next_subvol_id<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     root_tree: u64,
@@ -7631,11 +7632,7 @@ async fn next_subvol_id<B: BlockDevice + 'static>(
         }
         cursor.advance().await?;
     }
-    let next = max_id.checked_add(1).ok_or(FsError::NoSpace)?;
-    if next > format::LAST_FREE_OBJECTID {
-        return Err(FsError::NoSpace);
-    }
-    Ok(next)
+    vol.take_subvol_id(max_id).ok_or(FsError::NoSpace)
 }
 
 /// `struct btrfs_root_ref` followed by its name.
@@ -8398,6 +8395,7 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         });
     }
 
+    vol.retire_subvol_id(child_id);
     commit_txn(
         vol,
         gen,
@@ -8422,11 +8420,7 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         },
     )
     .await?;
-    // Tree ids are issued max+1 (`next_subvol_id`), so a later
-    // subvolume can reissue `child_id`. Forget the destroyed tree's
-    // content generations so its files' retained pages can never
-    // validate under the new tree's files (see
-    // `VolCore::prune_cache_generations`).
+    vol.note_subvol_deleted(child_id);
     vol.prune_cache_generations(child_id);
     Ok(())
 }

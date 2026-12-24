@@ -21,9 +21,9 @@ impl SocketFile {
             SO_PRIORITY => {
                 if (0..=6).contains(&val) || net_raw_or_admin() {
                     self.options.lock().ext.priority = val as u32;
-                    if let Some(id) = self.kernel_tcb_id() {
-                        let _ = narf_net::tcp::core::set_priority(id, val as u32);
-                    }
+                    self.update_tcb(|id, opts| {
+                        let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+                    });
                     OK
                 } else {
                     EPERM_R
@@ -70,9 +70,9 @@ impl SocketFile {
                 // `sk->sk_max_pacing_rate`: caps the TCP pacing rate
                 // EDT stamps are spaced by under the `fq` qdisc.
                 self.options.lock().ext.max_pacing_rate = rate;
-                if let Some(id) = self.kernel_tcb_id() {
-                    let _ = narf_net::tcp::core::set_max_pacing_rate(id, rate);
-                }
+                self.update_tcb(|id, opts| {
+                    let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
+                });
                 OK
             }
             SO_TXREHASH => {
@@ -146,9 +146,9 @@ impl SocketFile {
                     o.sndbuf = sndbuf;
                     o.ext.buf_lock |= SOCK_SNDBUF_LOCK;
                 }
-                if let Some(id) = self.kernel_tcb_id() {
-                    let _ = narf_net::tcp::core::set_buffer_limits(id, Some(sndbuf), None);
-                }
+                self.update_tcb(|id, opts| {
+                    let _ = narf_net::tcp::core::set_buffer_limits(id, Some(opts.sndbuf), None);
+                });
                 // `sk->sk_write_space(sk)`: a raised limit wakes writers.
                 self.unix_sndbuf_changed(sndbuf as usize);
                 self.bt_buffers_changed();
@@ -171,9 +171,9 @@ impl SocketFile {
                     o.rcvbuf = rcvbuf;
                     o.ext.buf_lock |= SOCK_RCVBUF_LOCK;
                 }
-                if let Some(id) = self.kernel_tcb_id() {
-                    let _ = narf_net::tcp::core::set_buffer_limits(id, None, Some(rcvbuf));
-                }
+                self.update_tcb(|id, opts| {
+                    let _ = narf_net::tcp::core::set_buffer_limits(id, None, Some(opts.rcvbuf));
+                });
                 if let Some(echo) = self.icmp_echo_socket() {
                     echo.set_rcvbuf(rcvbuf as usize);
                 }
@@ -185,9 +185,9 @@ impl SocketFile {
                 // delivered inline in the normal stream (#4124);
                 // the wired-TCB URG pointer remains the remainder.
                 self.options.lock().ext.oobinline = on;
-                if let Some(id) = self.kernel_tcb_id() {
-                    narf_net::tcp_stack::set_oobinline(id, on);
-                }
+                self.update_tcb(|id, opts| {
+                    narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
+                });
                 OK
             }
             SO_NO_CHECK => {
@@ -239,6 +239,9 @@ impl SocketFile {
                 // sk_mark: fwmark policy routing (route::fib_rules)
                 // and nft `meta mark` matching consume it (#4093).
                 self.options.lock().ext.mark = val as u32;
+                self.update_tcb(|id, opts| {
+                    let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+                });
                 OK
             }
             SO_RCVMARK | SO_RCVPRIORITY | SO_RXQ_OVFL | SO_WIFI_STATUS | SO_NOFCS

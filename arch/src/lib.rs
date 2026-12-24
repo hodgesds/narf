@@ -424,6 +424,16 @@ pub unsafe fn exit_kernel(code: u32) -> ! {
     unsafe { current::exit_qemu(code) }
 }
 
+/// Tell a hypervisor's exit device to end the virtual machine with `code`,
+/// as [`exit_kernel`] does, and return where there is no such device.
+///
+/// # Safety
+/// As [`exit_kernel`]: under a hypervisor with the device, the machine ends.
+pub unsafe fn signal_exit(code: u32) {
+    // SAFETY: forwarded caller contract.
+    unsafe { current::signal_exit(code) }
+}
+
 /// Disable interrupts on the current CPU. Stage 1 only — proper save/restore
 /// typestate comes with `frame/`'s IRQ context token.
 ///

@@ -2253,6 +2253,10 @@ pub struct FadtPm {
 
 static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
 
+/// Where a RESET_REG in system memory is mapped; 0 when it is not. Mapped when
+/// the FADT is parsed: a panic restarts through it and cannot map anything.
+static RESET_REG_VIRT: AtomicU64 = AtomicU64::new(0);
+
 /// Parse the FADT power-management surface. Idempotent; the parsed
 /// `FadtPm` is cached and returned on subsequent calls.
 ///
@@ -2377,8 +2381,59 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
             0
         },
     };
+    if pm.reset_register() == Some(ResetRegister::Memory(pm.reset_reg_addr)) {
+        // SAFETY: the reset register the firmware's FADT names, one byte of
+        // device memory that only the restart writes.
+        if let Ok(map) = unsafe {
+            narf_memory::ioremap::ioremap(
+                pm.reset_reg_addr,
+                1,
+                narf_memory::ioremap::MmioAttrs::Device,
+            )
+        } {
+            RESET_REG_VIRT.store(map.va(), Ordering::Release);
+        }
+    }
     *FADT_PM.lock() = Some(pm);
     Ok(pm)
+}
+
+/// Where a write of `reset_value` resets the machine.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResetRegister {
+    /// Physical address in system memory.
+    Memory(u64),
+    /// I/O port.
+    Port(u16),
+    /// PCI configuration space of a function on bus 0.
+    Pci {
+        device: u8,
+        function: u8,
+        offset: u8,
+    },
+}
+
+impl FadtPm {
+    /// The reset register, as `acpi_reboot` (`drivers/acpi/reboot.c`) finds it:
+    /// `None` when `ACPI_FADT_RESET_REGISTER` (flags bit 10) is clear, the
+    /// address is 0, or the address space is none it can live in. A PCI offset
+    /// past the first 256 bytes, which only ECAM reaches, is `None` too.
+    pub fn reset_register(&self) -> Option<ResetRegister> {
+        if self.flags & 1 << 10 == 0 || self.reset_reg_addr == 0 {
+            return None;
+        }
+        let address = self.reset_reg_addr;
+        match self.reset_reg_addr_space {
+            0 => Some(ResetRegister::Memory(address)),
+            1 => u16::try_from(address).ok().map(ResetRegister::Port),
+            2 => Some(ResetRegister::Pci {
+                device: (address >> 32) as u8 & 0x1f,
+                function: (address >> 16) as u8 & 7,
+                offset: u8::try_from(address & 0xffff).ok()?,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Last-parsed FADT power-management surface, if any.
@@ -2715,54 +2770,60 @@ pub fn power_button_pressed() -> bool {
     pm1_status_read() & PM1_STS_PWRBTN != 0
 }
 
-/// Reboot via FADT.RESET_REG. Returns `false` when the FADT
-/// didn't carry a reset register (set `Some` only on ACPI 2.0+
-/// revisions and platforms that opt in via the FACP fixed-feature
-/// flag), or when the address space is unsupported on this arch.
-/// On success the call doesn't return — the platform issues a
-/// hard reset within microseconds.
-///
-/// Address spaces (ACPI 6.5 §5.2.3.1):
-///   1 → System I/O   (port write, x86 outb)
-///   0 → System Memory (MMIO write)
-///   2 → PCI Config (not supported here yet — falls through to false)
+/// `acpi_reboot`: write the FADT's reset value to its reset register
+/// ([`FadtPm::reset_register`]). Returns `false` when there is no register it
+/// can write, so that the caller tries the next method. After a `true` the
+/// machine resets within microseconds, or the caller goes on as well.
 ///
 /// # Safety
 /// The platform resets immediately on the write. Caller must have
 /// drained anything that needs to land first (file syncs, etc.).
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn reboot_via_fadt() -> bool {
-    let pm = match fadt_pm() {
-        Some(p) => p,
-        None => return false,
-    };
-    if pm.reset_reg_addr == 0 {
+    use narf_arch::x86_64::io_port::{outb, outl};
+    // A panic restarts through here too, and a CPU it stopped may hold the
+    // lock: it is never held for long otherwise.
+    let pm = (0..1_000).find_map(|_| {
+        core::hint::spin_loop();
+        FADT_PM.try_lock().map(|pm| *pm)
+    });
+    let Some(Some(pm)) = pm else {
         return false;
-    }
-    match pm.reset_reg_addr_space {
-        1 => {
-            // SAFETY: address space 1 = System I/O. RESET_REG_ADDR
-            // fits in u16 by spec; outb to that port issues the
-            // reset. Returns architecturally — but the platform
-            // resets before the next instruction retires.
-            // SAFETY: Valid memory or trusted environment
+    };
+    match pm.reset_register() {
+        Some(ResetRegister::Port(port)) => {
+            // SAFETY: the port that the FADT names for a reset, and the caller
+            // wants one.
+            unsafe { outb(port, pm.reset_value) };
+            true
+        }
+        Some(ResetRegister::Memory(_)) => {
+            let register = RESET_REG_VIRT.load(Ordering::Acquire);
+            if register == 0 {
+                return false;
+            }
+            // SAFETY: `parse_fadt_pm` mapped the register here and nothing
+            // unmaps it. It is a byte wide (ACPI 6.5 §4.8.3.6).
+            unsafe { core::ptr::write_volatile(register as *mut u8, pm.reset_value) };
+            true
+        }
+        Some(ResetRegister::Pci {
+            device,
+            function,
+            offset,
+        }) => {
+            let function = u32::from(device) << 11 | u32::from(function) << 8;
+            let address = 1u32 << 31 | function | u32::from(offset & !3);
+            // SAFETY: configuration mechanism 1 on bus 0, to the register that
+            // the FADT names. No lock: the machine resets, or its owner is
+            // stopped.
             unsafe {
-                narf_arch::x86_64::io_port::outb(pm.reset_reg_addr as u16, pm.reset_value);
+                outl(0xcf8, address);
+                outb(0xcfc + u16::from(offset & 3), pm.reset_value);
             }
             true
         }
-        0 => {
-            // SAFETY: address space 0 = System Memory. We don't
-            // know the access size from the GAS without parsing
-            // bit_width; assume byte access (matches ICH/PCH and
-            // most x86 platforms).
-            // SAFETY: Valid memory or trusted environment
-            unsafe {
-                core::ptr::write_volatile(pm.reset_reg_addr as *mut u8, pm.reset_value);
-            }
-            true
-        }
-        _ => false,
+        None => false,
     }
 }
 

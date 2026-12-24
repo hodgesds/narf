@@ -259,7 +259,7 @@ impl Drop for OpenFileDescription {
             if flags & O_PATH == 0 {
                 let accmode = flags & O_ACCMODE;
                 let writable = accmode == O_WRONLY || accmode == O_RDWR;
-                crate::mqueue::notify_close(&name.path, writable, name.is_dir);
+                crate::mqueue::notify_close(&name, writable);
             }
         }
     }
@@ -1365,6 +1365,7 @@ fn fresh_table() -> FdTable {
                 names::OpenedOn::default(),
                 false,
                 false,
+                console.inode_key(),
             );
         }
     }
@@ -2495,6 +2496,9 @@ pub(crate) fn filp_close(task: u64, file: ClosedFile) -> Result<(), FsError> {
 /// [`close_files`] for a task that ended without a stack to sleep on, dropped
 /// by the executor. A file whose filesystem has to be told is closed by a
 /// kernel task, as `fput` hands one to `delayed_fput` there.
+///
+/// It may run on any CPU: it does what [`close_files`] does in a system call or
+/// an exit, on whichever CPU that is, and nobody else has the list.
 fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
     let (flush, plain): (Vec<_>, Vec<_>) = closed
         .into_iter()
@@ -2506,13 +2510,16 @@ fn close_files_deferred(task: u64, closed: Vec<ClosedFile>) {
     if flush.is_empty() {
         return;
     }
-    let _ = narf_scheduler::spawn(async move {
-        for file in flush {
-            let _ = file.ops.flush(file.owner).await;
-            release_closed(task, file);
-        }
-        crate::socket::collect_if_needed();
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            for file in flush {
+                let _ = file.ops.flush(file.owner).await;
+                release_closed(task, file);
+            }
+            crate::socket::collect_if_needed();
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+    );
 }
 
 /// `filp_flush` after `->flush`, and `fput`.

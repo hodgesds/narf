@@ -100,9 +100,9 @@ mod vulnerabilities_arm64;
 mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
-    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
-    is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
-    remove_module_kobject,
+    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, add_core_param_rw,
+    cmdline_param_values, find_module_kobject, is_builtin_module, module_kobject, param_bool_text,
+    param_set_bool, param_set_int, param_set_ulong, remove_module_kobject,
 };
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 
@@ -2804,11 +2804,14 @@ where
 
 /// Per-bond `/sys/class/net/<bond>/bonding/*` hooks (frame wires
 /// these to `narf-net` bonding show/store).
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct BondingAttrHooks {
+    /// Whether the device is a bond, from its registration on.
     pub is_bond: fn(&str) -> bool,
+    /// The files (`per_bond_attrs`), each with whether it can be written.
+    pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
-    pub store: fn(&str, &str, &[u8]) -> Result<(), i32>,
+    pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
 }
 
 static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
@@ -2819,68 +2822,34 @@ pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
     *BONDING_ATTR_HOOKS.lock() = Some(hooks);
 }
 
-/// `bonding/*` attribute names published for bond devices.
-const BONDING_ATTRS: &[&str] = &[
-    "mode",
-    "miimon",
-    "updelay",
-    "downdelay",
-    "arp_interval",
-    "arp_ip_target",
-    "arp_validate",
-    "arp_all_targets",
-    "fail_over_mac",
-    "primary_reselect",
-    "num_peer_notif",
-    "all_slaves_active",
-    "packets_per_slave",
-    "ad_lacp_rate",
-    "ad_select",
-    "tlb_dynamic_lb",
-    "xmit_hash_policy",
-    "min_links",
-    "resend_igmp",
-    "active_slave",
-    "primary",
-    "slaves",
-];
+/// The hooks, copied out: a store may create and delete interfaces, and that
+/// comes back here to publish them.
+fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
+    *BONDING_ATTR_HOOKS.lock()
+}
 
+/// `bond_prepare_sysfs_group`: the `bonding` group of a bond device.
 fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
-    let is_bond = BONDING_ATTR_HOOKS
-        .lock()
-        .as_ref()
-        .is_some_and(|hooks| (hooks.is_bond)(name));
-    if !is_bond {
+    let Some(hooks) = bonding_attr_hooks().filter(|hooks| (hooks.is_bond)(name)) else {
         return;
-    }
+    };
     let bonding = get_or_create_child(kobj, "bonding");
-    for attr in BONDING_ATTRS {
+    for &(attr, writable) in hooks.attrs {
         let bond_name = String::from(name);
-        let attr_name = *attr;
-        kobject_add_writable_attr(
-            &bonding,
-            attr_name,
-            move || {
-                BONDING_ATTR_HOOKS
-                    .lock()
-                    .as_ref()
-                    .and_then(|hooks| (hooks.show)(&bond_name, attr_name))
-                    .unwrap_or_default()
-            },
-            {
-                let bond_name = String::from(name);
-                move |buf: &[u8]| {
-                    let hooks = BONDING_ATTR_HOOKS.lock();
-                    let hooks = hooks.as_ref().ok_or(crate::FsError::NoDevice)?;
-                    (hooks.store)(&bond_name, attr_name, buf).map_err(|errno| match errno {
-                        19 => crate::FsError::NoDevice,
-                        16 => crate::FsError::Busy,
-                        95 => crate::FsError::Unsupported,
-                        _ => crate::FsError::InvalidData,
-                    })
-                }
-            },
-        );
+        let show = move || {
+            bonding_attr_hooks()
+                .and_then(|hooks| (hooks.show)(&bond_name, attr))
+                .unwrap_or_default()
+        };
+        if !writable {
+            kobject_add_attr(&bonding, attr, show);
+            continue;
+        }
+        let bond_name = String::from(name);
+        kobject_add_writable_attr(&bonding, attr, show, move |buf: &[u8]| {
+            let hooks = bonding_attr_hooks().ok_or(crate::FsError::NoDevice)?;
+            (hooks.store)(&bond_name, attr, buf)
+        });
     }
 }
 
