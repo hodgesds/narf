@@ -1383,7 +1383,9 @@ fn smoke_vt_activate_pos() -> TestResult {
         return TestResult::Fail("active VT should follow VT_ACTIVATE");
     }
     // /sys/class/tty/tty0/active must agree with VT_GETSTATE's view.
-    if crate::vt::active_sysfs() != "tty3\n" {
+    let active = crate::vt::active_sysfs();
+    crate::vt::__reset_for_test();
+    if active != "tty3\n" {
         return TestResult::Fail("sysfs active attr must be 'tty3\\n'");
     }
     TestResult::Pass
@@ -1406,22 +1408,41 @@ fn smoke_vt_activate_neg() -> TestResult {
 }
 kernel_test_in!("filesystem/vt", smoke_vt_activate_neg);
 
-fn smoke_vt_openqry_allocates_increasing() -> TestResult {
+/// `VT_OPENQRY` answers with the lowest VT that nobody has open
+/// (`vt_in_use`): the same one until somebody opens it, the next one while it is
+/// open, and it again after the close. `VT_GETSTATE` counts the same way.
+fn smoke_vt_openqry_finds_a_vt_nobody_has_open() -> TestResult {
+    use crate::console_tty::{vt_port, OpenTty};
+    use crate::vt::{in_use_mask, is_allocated, openqry};
     crate::vt::__reset_for_test();
-    // VT_OPENQRY hands out the lowest free VT and marks it allocated, so a
-    // display manager that queries repeatedly gets distinct VTs.
-    if crate::vt::openqry() != Some(1) {
-        return TestResult::Fail("first VT_OPENQRY should be VT 1");
+    let Some(first) = openqry() else {
+        return TestResult::Fail("every VT is in use");
+    };
+    if openqry() != Some(first) {
+        return TestResult::Fail("asking for a free VT used it up");
     }
-    if crate::vt::openqry() != Some(2) {
-        return TestResult::Fail("second VT_OPENQRY should be VT 2");
+    let bit = 1u16.checked_shl(first).unwrap_or(0);
+    let before = in_use_mask();
+    let files = [first; 2].map(|n| OpenTty::new(vt_port(n)));
+    let (open, during, exists) = (openqry(), in_use_mask(), is_allocated(first));
+    let [one, two] = files;
+    drop(one);
+    let still = openqry();
+    drop(two);
+    let after = openqry();
+    crate::vt::__reset_for_test();
+    if open.is_some_and(|n| n <= first) || still != open || !exists {
+        return TestResult::Fail("a VT that is open was handed out");
     }
-    if crate::vt::openqry() != Some(3) {
-        return TestResult::Fail("third VT_OPENQRY should be VT 3");
+    if after != Some(first) {
+        return TestResult::Fail("a VT stayed in use after its last close");
+    }
+    if before & bit != 0 || during != before | bit || before & 1 == 0 {
+        return TestResult::Fail("VT_GETSTATE does not count the open VTs");
     }
     TestResult::Pass
 }
-kernel_test_in!("filesystem/vt", smoke_vt_openqry_allocates_increasing);
+kernel_test_in!("filesystem/vt", smoke_vt_openqry_finds_a_vt_nobody_has_open);
 
 fn smoke_vt_owner_default_and_chown() -> TestResult {
     crate::vt::__reset_for_test();
@@ -2857,16 +2878,83 @@ fn smoke_pty_input_queue_is_bounded() -> TestResult {
         return TestResult::Fail("the room a read made was not usable");
     }
 
-    // With the slave gone nothing will ever read: an error, not a wait.
+    // With the slave closed the queue is as full as before: the next slave to
+    // be opened makes the room.
     drop(slave);
-    if !matches!(poll_once(master.write(0, b"x")), Some(Err(FsError::Io(_))))
-        || master.poll_readiness() & crate::POLL_OUT == 0
+    if !matches!(
+        poll_once(master.write(0, b"x")),
+        Some(Err(FsError::WouldBlock))
+    ) || master.poll_readiness() & crate::POLL_OUT != 0
     {
-        return TestResult::Fail("a full queue with no slave open is not an I/O error");
+        return TestResult::Fail("a full queue with no slave open does not wait");
+    }
+    let slave = PtySlave::new(Arc::clone(&pty));
+    let mut all = alloc::vec![0u8; PTY_INPUT_MAX];
+    if !matches!(poll_once(slave.read(0, &mut all)), Some(Ok(n)) if n == PTY_INPUT_MAX)
+        || !matches!(poll_once(master.write(0, b"x")), Some(Ok(1)))
+    {
+        return TestResult::Fail("a slave opened later did not make room");
     }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_input_queue_is_bounded);
+
+/// `ptmx_open` sets up the slave's line discipline with the pair: what the
+/// master writes before anybody opens the slave is echoed and waits for it.
+fn smoke_pty_input_before_the_slave_is_opened_is_kept() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    if !matches!(poll_once(master.write(0, b"early\n")), Some(Ok(6))) {
+        return TestResult::Fail("a write before the slave was opened was refused");
+    }
+    let mut buf = [0u8; 16];
+    if !matches!(poll_once(master.read(0, &mut buf)), Some(Ok(7))) || buf[..7] != *b"early\r\n" {
+        return TestResult::Fail("input was not echoed before the slave was opened");
+    }
+    let slave = PtySlave::new(pty);
+    match poll_once(slave.read(0, &mut buf)) {
+        Some(Ok(6)) if buf[..6] == *b"early\n" => TestResult::Pass,
+        _ => TestResult::Fail("the slave did not get the input written before it was opened"),
+    }
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_input_before_the_slave_is_opened_is_kept
+);
+
+/// `tty->atomic_write_lock`: one writer at a time on an end, the two ends
+/// apart, and a waiter is woken when the lock is free.
+fn smoke_pty_write_lock_is_per_end_and_wakes() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(pty);
+    let (Some(to_slave), Some(to_master)) = (master.tty_write_lock(), slave.tty_write_lock())
+    else {
+        return TestResult::Fail("a pty end has no write lock");
+    };
+    if !to_slave.try_lock() || to_slave.try_lock() || !to_master.try_lock() {
+        return TestResult::Fail("the write lock of an end is not its own");
+    }
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    to_slave.arm(0x7708, &waker);
+    to_slave.unlock();
+    to_master.unlock();
+    let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
+    to_slave.disarm(0x7708);
+    if !woke || !to_slave.is_free() || !to_slave.try_lock() {
+        return TestResult::Fail("releasing the write lock did not wake its waiter");
+    }
+    to_slave.unlock();
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pty", smoke_pty_write_lock_is_per_end_and_wakes);
 
 /// Redrawing the line (`^R`) repeats it as often as it is asked to, but one
 /// write echoes no more than the master can hold.

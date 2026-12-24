@@ -2095,6 +2095,21 @@ holds its CPU as a non-preemptible kthread would; the rescuer is started on
 mayday (task creation does not fail). `__reset_queues_for_test` forgets every
 pool with the workers it drops.
 
+### 3.7 Kernel call chains (`narf_scheduler::unwind`)
+
+```rust
+pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+```
+
+The kernel is built with frame pointers (`-C force-frame-pointers=yes`, Linux
+`CONFIG_UNWINDER_FRAME_POINTER`), and an exception entry links its handler's
+frame record to the trap frame, marked by bit 0. For an interrupt or NMI
+handler, `walk_kernel` gives the return addresses of the kernel code it
+interrupted on this CPU. It takes no lock, does not allocate and cannot fault:
+it reads the stacks of `kstack::cpu_stacks()` and the current task's own, only
+upwards in each, does not return to one it left, and stops at an address that is
+not kernel text.
+
 ### Live Linux user-thread policies
 
 ```rust

@@ -1212,11 +1212,7 @@ mod tests {
         let pending = [
             DrmSyncFile::device(Arc::new(PendingFence)),
             DrmSyncFile::vblank(far),
-            DrmSyncFile::merge(
-                &DrmSyncFile::vblank(far),
-                &DrmSyncFile::vblank(1),
-                &[0; 32],
-            ),
+            DrmSyncFile::merge(&DrmSyncFile::vblank(far), &DrmSyncFile::vblank(1), &[0; 32]),
         ];
         for file in &pending {
             if FileOps::poll_deadline(file).is_some() {
@@ -2321,9 +2317,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let dmabuf = match ops.drm_prime_export_file(handle) {
                 Ok(file) => file,
-                Err(
-                    narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported,
-                ) => {
+                Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported) => {
                     ctx.set_return(errno_ret(ENOENT));
                     return;
                 }
@@ -3149,10 +3143,17 @@ mod btrfs_tests {
             for destroy in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
                 let relay = |cmd: u32, name: &str, checked: Option<u64>| {
                     // `name` in the two forms of the argument.
-                    let at = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 { 56 } else { 8 };
+                    let at = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 {
+                        56
+                    } else {
+                        8
+                    };
                     let mut args = alloc::vec![0u8; 4096];
                     args[at..at + name.len()].copy_from_slice(name.as_bytes());
-                    matches!(relay_fs_ioctl(&file, cmd, 0, &args, 0, checked), Some(Ok(_)))
+                    matches!(
+                        relay_fs_ioctl(&file, cmd, 0, &args, 0, checked),
+                        Some(Ok(_))
+                    )
                 };
                 for name in ["checked", "other"] {
                     if find(name).is_none() && !relay(BTRFS_IOC_SUBVOL_CREATE, name, None) {

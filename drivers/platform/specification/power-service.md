@@ -48,7 +48,8 @@ running, `Some(Ok(()))` only after actual successful resume, or
 `Some(Err(SuspendError))` for refusal/failure. Each task owns its exact Arc,
 so a later request cannot replace the completion seen by an earlier reader.
 Failures are also logged to the platform console. Current capability and
-actual S3/s2idle support are validated before spawn; a refused request
+whether the state can be entered now (`s3_available` / `s2idle_available`:
+supported and armed) are validated before spawn; a refused request
 completes immediately with its error and queues no task. The same captured
 Invoke capability is rechecked by the coordinator across pending preparation.
 

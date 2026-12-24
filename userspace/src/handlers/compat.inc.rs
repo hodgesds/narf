@@ -4355,6 +4355,10 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.set_tty_fg_pgrp(pgrp)
     }
 
+    fn tty_write_lock(&self) -> Option<&narf_filesystem::devfs_pty::WriteLock> {
+        self.inner.tty_write_lock()
+    }
+
     fn tty_acquire_controlling(
         &self,
         arg: usize,
@@ -12452,7 +12456,7 @@ fn proc_stat_tty(tid: u64) -> (u64, i64) {
     // process group (tpgid). `task_ctty` resolves the boot-console default and
     // the setsid-detached state; the fg pgrp is TASK-space, rendered in the
     // reader's namespace like pgrp/session. No ctty → tty_nr 0, tpgid -1
-    // (Linux). Linux dev_t = (major << 8) | minor: tty1 (4,1); ttyS0 (4,64); pts/N
+    // (Linux). Linux dev_t = (major << 8) | minor: tty<N> (4,N); ttyS0 (4,64); pts/N
     // (136,N).
     match task_ctty(tid) {
         None => (0, -1),
@@ -14025,6 +14029,17 @@ fn tty_job_control(task: u64, ops: &dyn narf_filesystem::FileOps) -> Result<(), 
     match ops.tty_id() {
         Some(tty_id) => tty_check_change(task, tty_id, ops.tty_fg_pgrp().unwrap_or(0), SIGTTIN),
         None => Ok(()),
+    }
+}
+
+/// `n_tty_write`'s `if (L_TOSTOP(tty)) tty_check_change(tty)`: what
+/// [`tty_check_change`] says to a write to `ops`, for a tty with `TOSTOP` set.
+fn tty_tostop_control(task: u64, ops: &dyn narf_filesystem::FileOps) -> Result<(), TtyDenied> {
+    match ops.tty_id() {
+        Some(tty_id) if ops.tty_tostop() => {
+            tty_check_change(task, tty_id, ops.tty_fg_pgrp().unwrap_or(0), SIGTTOU)
+        }
+        _ => Ok(()),
     }
 }
 

@@ -196,12 +196,12 @@ impl Reassembler {
 
 // ── Dynamic CID allocator ──────────────────────────────────────────
 
-/// Allocator for dynamic L2CAP CIDs. Holds a bitmap of in-use CIDs;
-/// `alloc_le()` and `alloc_bredr()` pick the lowest free value.
+/// Allocator for one link's dynamic L2CAP CIDs. It hands them out in
+/// turn, so that one is used again as late as can be, and leaves out
+/// those its caller says are in use.
 #[derive(Debug)]
 pub struct CidAllocator {
-    le_used: [u64; 1], // 64 bits cover 0x0040..=0x007F
-    bredr_next: u16,
+    next: u16,
 }
 
 impl Default for CidAllocator {
@@ -213,42 +213,29 @@ impl Default for CidAllocator {
 impl CidAllocator {
     pub const fn new() -> Self {
         Self {
-            le_used: [0],
-            bredr_next: CID_DYNAMIC_BREDR_FIRST,
+            next: CID_DYNAMIC_LE_FIRST,
         }
     }
 
-    /// Allocate a fresh LE dynamic CID. `None` when the pool is full.
-    pub fn alloc_le(&mut self) -> Option<u16> {
-        let used = self.le_used[0];
-        for slot in 0..64u32 {
-            if used & (1 << slot) == 0 {
-                self.le_used[0] |= 1 << slot;
-                return Some(CID_DYNAMIC_LE_FIRST + slot as u16);
+    /// A dynamic CID for an LE link, or `None` when all are in use.
+    pub fn alloc_le(&mut self, in_use: impl Fn(u16) -> bool) -> Option<u16> {
+        self.alloc(CID_DYNAMIC_LE_FIRST, CID_DYNAMIC_LE_LAST, in_use)
+    }
+
+    /// A dynamic CID for a BR/EDR link, or `None` when all are in use.
+    pub fn alloc_bredr(&mut self, in_use: impl Fn(u16) -> bool) -> Option<u16> {
+        self.alloc(CID_DYNAMIC_BREDR_FIRST, CID_DYNAMIC_BREDR_LAST, in_use)
+    }
+
+    fn alloc(&mut self, first: u16, last: u16, in_use: impl Fn(u16) -> bool) -> Option<u16> {
+        for _ in first..=last {
+            let cid = self.next;
+            self.next = if cid == last { first } else { cid + 1 };
+            if !in_use(cid) {
+                return Some(cid);
             }
         }
         None
-    }
-
-    /// Free a previously-allocated LE CID. No-op for non-LE values.
-    pub fn free_le(&mut self, cid: u16) {
-        if (CID_DYNAMIC_LE_FIRST..=CID_DYNAMIC_LE_LAST).contains(&cid) {
-            let slot = cid - CID_DYNAMIC_LE_FIRST;
-            self.le_used[0] &= !(1u64 << slot);
-        }
-    }
-
-    /// Allocate a fresh BR/EDR dynamic CID. The space is huge
-    /// (0x0040..=0xFFFF) so we hand out monotonically-incrementing
-    /// values; "free" is a no-op (slot is reused at wrap).
-    pub fn alloc_bredr(&mut self) -> Option<u16> {
-        let cid = self.bredr_next;
-        if self.bredr_next == CID_DYNAMIC_BREDR_LAST {
-            self.bredr_next = CID_DYNAMIC_BREDR_FIRST;
-        } else {
-            self.bredr_next += 1;
-        }
-        Some(cid)
     }
 }
 

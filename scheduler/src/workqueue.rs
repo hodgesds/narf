@@ -1013,7 +1013,10 @@ pub unsafe fn mod_delayed_work_on(
         match try_to_grab_pending(&dw.work, Some(&dw.timer)) {
             Grab::Grabbed(was) => break was,
             Grab::Canceling => return false,
-            Grab::Retry => core::hint::spin_loop(),
+            Grab::Retry => {
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
         }
     };
     if !was {
@@ -1274,7 +1277,10 @@ pub fn cancel_delayed_work(dw: &DelayedWork) -> bool {
                 return was;
             }
             Grab::Canceling => return false,
-            Grab::Retry => core::hint::spin_loop(),
+            Grab::Retry => {
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
         }
     }
 }
