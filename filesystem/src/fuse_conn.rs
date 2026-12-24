@@ -45,8 +45,8 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use crate::fuse::*;
 use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache};
 use crate::{
-    DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageFetch, MessageOps, Mode, ModeCheck,
+    DirEntry, DirOps, FetchMessage, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
+    FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageOps, Mode, ModeCheck,
     NsOwner, Stat, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
 };
 
@@ -125,7 +125,7 @@ fn answer_sizes(opcode: FuseOpcode, body: &[u8]) -> (usize, usize) {
 }
 
 /// `len` bytes from `at` on, for which there may be no memory.
-fn fetch_bytes(at: usize, len: usize, fetch: &mut MessageFetch<'_>) -> Result<Vec<u8>, FsError> {
+fn fetch_bytes(at: usize, len: usize, fetch: &mut FetchMessage<'_>) -> Result<Vec<u8>, FsError> {
     /// The most that one call of `fetch` is asked for.
     const PIECE: usize = 1024 * 1024;
     let mut bytes = Vec::new();
@@ -299,7 +299,7 @@ impl FuseInode {
     /// `fuse_notify_store`. As there, a page that is not in the cache gets there
     /// only whole, or from its start up to the end of the file. `fetch` gives the
     /// `len` bytes to store from an offset on.
-    fn store(&self, offset: u64, len: usize, fetch: &mut MessageFetch<'_>) -> Result<(), FsError> {
+    fn store(&self, offset: u64, len: usize, fetch: &mut FetchMessage<'_>) -> Result<(), FsError> {
         let mut at = offset.min(MAX_FILE_SIZE);
         let end = at + (len as u64).min(MAX_FILE_SIZE - at);
         if end > self.size() {
@@ -439,7 +439,7 @@ impl Drop for Changing<'_> {
 /// The fixed part of a notification of `len` bytes, and how many follow it.
 fn notification_front<T: Copy>(
     len: usize,
-    fetch: &mut MessageFetch<'_>,
+    fetch: &mut FetchMessage<'_>,
 ) -> Result<(T, usize), FsError> {
     let size = core::mem::size_of::<T>();
     let rest = len.checked_sub(size).ok_or(FsError::InvalidData)?;
@@ -1639,7 +1639,7 @@ impl FuseConnection {
     /// have. It has answered it, or the connection is gone. The header decides,
     /// and is fetched once; what follows it is fetched when it is known to be
     /// asked for.
-    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError> {
+    fn write_message(&self, len: usize, fetch: &mut FetchMessage<'_>) -> Result<usize, FsError> {
         /// `-ERESTARTSYS`, which no server may answer.
         const FIRST_KERNEL_ERROR: i32 = 512;
         const EIO: i32 = 5;
@@ -1697,7 +1697,7 @@ impl FuseConnection {
         unique: u64,
         error: i32,
         len: usize,
-        fetch: &mut MessageFetch<'_>,
+        fetch: &mut FetchMessage<'_>,
     ) -> Result<Vec<u8>, FsError> {
         let (least, most) = if error != 0 || self.background_active.lock().contains(&unique) {
             // Only a success has anything after the header, and a RELEASE has
@@ -1720,7 +1720,7 @@ impl FuseConnection {
     /// `fuse_notify`: a message of the daemon's own, with its kind and the length
     /// of what follows the header. EINVAL if it is malformed, ENOENT if it is
     /// about a node that nothing here refers to.
-    fn notified(&self, kind: i32, len: usize, fetch: &mut MessageFetch<'_>) -> Result<(), FsError> {
+    fn notified(&self, kind: i32, len: usize, fetch: &mut FetchMessage<'_>) -> Result<(), FsError> {
         let sized = |valid: bool| valid.then_some(()).ok_or(FsError::InvalidData);
         match kind {
             FUSE_NOTIFY_POLL => {
@@ -2293,7 +2293,7 @@ impl MessageOps for DevFuse {
 
     /// Daemon write: parse a reply (`fuse_out_header` + body) and complete
     /// the matching in-flight request, waking its parked VFS caller.
-    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError> {
+    fn write_message(&self, len: usize, fetch: &mut FetchMessage<'_>) -> Result<usize, FsError> {
         self.mounted()?.write_message(len, fetch)
     }
 }
