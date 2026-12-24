@@ -176,19 +176,23 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open(invalid group_fd) did not return EBADF"),
         }
 
-        // Test 5: unsupported type/config -> expect EOPNOTSUPP (-95)
-        let bad_attr = PerfEventAttr {
-            type_: 9999, // invalid type
-            size: core::mem::size_of::<PerfEventAttr>() as u32,
-            ..PerfEventAttr::default()
-        };
-
-        match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-        ) {
-            Some(EOPNOTSUPP) => {}
-            _ => return Err("perf_event_open(unsupported type) did not return EOPNOTSUPP"),
+        // Test 5: a type that is no PMU's and a software event that does not
+        // exist -> expect ENOENT (-2), with which perf_init_event ends when
+        // no PMU takes the event.
+        for (type_, config) in [(9999, 0), (PERF_TYPE_SOFTWARE, 12)] {
+            let bad_attr = PerfEventAttr {
+                type_,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                config,
+                ..PerfEventAttr::default()
+            };
+            match call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            ) {
+                Some(ENOENT) => {}
+                _ => return Err("perf_event_open(unknown type) did not return ENOENT"),
+            }
         }
 
         let task_cpu_clock_attr = PerfEventAttr {

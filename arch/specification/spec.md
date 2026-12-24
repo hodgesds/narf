@@ -710,8 +710,7 @@ pub mod pmu {
     pub fn stop(c: &Counter) -> Result<(), PmuError>;
     pub fn update_period(c: &Counter, period: u64);
     pub fn restart_with_period(c: &Counter, period: u64) -> Result<(), PmuError>;
-    pub fn release(c: Counter);
-    pub fn settle(cpu: usize);
+    pub fn release(c: Counter);                  // armpmu_del, on its CPU
     pub struct Interrupt { pub handled: bool, pub user_pages: bool }
     pub fn handle_irq(overflow: impl FnOnce(u32)) -> Interrupt;
     pub fn last_overflow_period(cpu: usize, idx: usize) -> u64;

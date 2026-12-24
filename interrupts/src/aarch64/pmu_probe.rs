@@ -106,11 +106,11 @@ fn parse_irqs(
     all: CpuMask,
     cpu_of: &impl Fn(u32) -> Option<usize>,
 ) -> Option<(CpuMask, Vec<(usize, u32)>)> {
-    match irqs {
+    match *irqs {
         // "In this case we have no idea which CPUs are covered by the PMU. To
         // match our prior behaviour, we assume all CPUs in this case."
-        &[] => return Some((all, Vec::new())),
-        &[DtIrq::Ppi(intid, partition)] => {
+        [] => return Some((all, Vec::new())),
+        [DtIrq::Ppi(intid, partition)] => {
             let cpus = partition.map_or(all, |phandle| partition_cpus(blob, phandle, cpu_of));
             return Some((cpus, cpus.iter().map(|cpu| (cpu, intid)).collect()));
         }

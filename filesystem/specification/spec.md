@@ -2848,7 +2848,9 @@ from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
 description is missing or incomplete. `cpu<N>/cpu_capacity` is
 `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+registers the CPU recorded, by the first of which perf finds its event tables;
+`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online

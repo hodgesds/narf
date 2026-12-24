@@ -429,6 +429,20 @@ impl CpuPmu {
         unsafe { sysreg::write_pmuserenr_el0(userenr) };
     }
 
+    /// `armv8pmu_clear_event_idx`: the counter is nobody's any more. Touches no
+    /// register.
+    fn give_back(&self, idx: u8) {
+        let flags = self.counters[idx as usize].flags.swap(0, Ordering::AcqRel);
+        if flags & OWNED == 0 {
+            return;
+        }
+        if flags & USER != 0 {
+            self.users.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.used
+            .fetch_and(!counter_mask(idx, flags), Ordering::AcqRel);
+    }
+
     /// What `perf_pmu_disable` and `perf_pmu_enable` leave behind once an event
     /// gave its counter back: "if (enabled) armpmu->start(armpmu)", and a PMU
     /// without events stays off.
@@ -507,7 +521,8 @@ pub const fn minimum_sample_period() -> u64 {
 
 /// `armv8pmu_reset` for this CPU: "The counter and interrupt enable registers
 /// are unknown at reset", and so is the overflow status. Runs on every CPU
-/// that comes up, before its PMU interrupt is enabled.
+/// that comes up, before its PMU interrupt is enabled, and takes away what
+/// access EL0 had.
 pub fn reset_current_cpu() {
     if !available() {
         return;
@@ -522,7 +537,11 @@ pub fn reset_current_cpu() {
             pmcr |= PMCR_LP;
         }
         // SAFETY: as above.
-        unsafe { write_pmcr(pmcr) };
+        unsafe {
+            write_pmcr(pmcr);
+            // `reset_pmuserenr_el0` of __cpu_setup and cpu_do_resume.
+            sysreg::write_pmuserenr_el0(0);
+        }
     });
 }
 
@@ -756,8 +775,10 @@ enum Op {
     Stop = 1,
     /// `__perf_event_period`: stop, begin a new period, start.
     Restart = 2,
+    /// `armpmu_del`.
+    Release = 3,
     /// [`CpuPmu::settle`]; names no counter.
-    Settle = 3,
+    Settle = 4,
 }
 
 /// Run `op` on the CPU and counter of `counter`. Interrupt context there, on
@@ -781,6 +802,10 @@ fn run_op(arg: u64) -> u64 {
         }
     } else if op == Op::Stop as u8 {
         pmu.stop(idx);
+    } else if op == Op::Release as u8 {
+        pmu.stop(idx);
+        pmu.give_back(idx);
+        pmu.settle();
     } else {
         pmu.stop(idx);
         state.left.store(0, Ordering::Relaxed);
@@ -867,34 +892,30 @@ pub fn restart_with_period(counter: &Counter, period: u64) -> Result<(), PmuErro
     )
 }
 
-/// `armpmu_del`: stop the counter and give it back. After releasing a counter
-/// of another CPU the caller calls [`settle`] there, once it holds no lock.
+/// `armpmu_del`: stop the counter and give it back, on its own CPU. When this
+/// returns the counter is free there, the PMU of that CPU is off if it was the
+/// last one in use, and EL0 has no access if it was the last one EL0 reads.
 pub fn release(counter: Counter) {
-    // A counter whose CPU cannot be reached runs on without an owner, which
-    // the interrupt handler ignores, until it is allocated again.
-    let _ = stop(&counter);
-    without_interrupts(|| {
-        let Some((pmu, state)) = counter.state() else {
-            return;
-        };
-        let flags = state.flags.swap(0, Ordering::AcqRel);
-        if flags & OWNED == 0 {
-            return;
-        }
-        if flags & USER != 0 {
-            pmu.users.fetch_sub(1, Ordering::AcqRel);
-        }
-        pmu.used
-            .fetch_and(!counter_mask(counter.idx, flags), Ordering::AcqRel);
-        if current_cpu() == counter.cpu as usize {
-            pmu.settle();
-        }
-    });
+    let released = call(
+        counter.cpu as usize,
+        Op::Release,
+        counter.idx,
+        counter.serial,
+    );
+    if released == Err(PmuError::Unreachable) {
+        // The counter runs on without an owner, which the interrupt handler
+        // ignores, until it is allocated again.
+        without_interrupts(|| {
+            if let Some((pmu, _)) = counter.state() {
+                pmu.give_back(counter.idx);
+            }
+        });
+    }
 }
 
-/// Turn the PMU of `cpu` off if its last event is gone, and take EL0's access
-/// away if the last event it could read is.
-pub fn settle(cpu: usize) {
+/// Turn the PMU of `cpu` off if no event has a counter there, and take EL0's
+/// access away if it is to have none.
+fn settle(cpu: usize) {
     let _ = call(cpu, Op::Settle, 0, 0);
 }
 
@@ -1020,10 +1041,10 @@ pub fn user_access() -> bool {
 pub fn set_user_access(enabled: bool) {
     USER_ACCESS.store(enabled, Ordering::Release);
     if !enabled {
+        // on_each_cpu: also where no access shows, because a CPU may be giving
+        // it at this moment.
         for cpu in narf_lib::smp::online_bitmap().iter() {
-            if cpu_pmu(cpu).is_some_and(|pmu| pmu.user_access.load(Ordering::Acquire)) {
-                settle(cpu);
-            }
+            settle(cpu);
         }
     }
 }

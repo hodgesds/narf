@@ -411,9 +411,12 @@ fn drain_deferred_drops(cpu: usize) {
 }
 
 /// Release a counter owned by an event slot of `cpu`: directly when that is
-/// this CPU, otherwise by handing it to that CPU's mux timer.
+/// this CPU, otherwise by handing it to that CPU's mux timer. On arm64 it is
+/// released on its CPU before this returns, as `event_function_call` does: a
+/// CPU answers the call also while it waits for a lock with interrupts masked,
+/// so the caller may hold one.
 fn release_slot_counter(cpu: usize, counter: ArchCounter) {
-    if cpu == narf_lib::percpu::current_cpu() {
+    if cfg!(target_arch = "aarch64") || cpu == narf_lib::percpu::current_cpu() {
         release_local_counter(counter);
         return;
     }
@@ -544,9 +547,9 @@ static REMOTE_PMU_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(Non
 static REMOTE_PMU_MAILBOXES: [RemotePmuMailbox; narf_lib::percpu::MAX_CPUS] =
     [const { RemotePmuMailbox::new() }; narf_lib::percpu::MAX_CPUS];
 /// CPUs on which the PMU interrupt programmed a counter that user space may
-/// read. The page of its event has to follow (`armpmu_event_set_period` ->
-/// `perf_event_update_userpage`), which the pass that the interrupt asks for
-/// does ([`perf_mux_pass`]).
+/// read, and could not bring the page of its event up to date
+/// ([`refresh_user_pages`]). The pass that the interrupt asks for does
+/// ([`perf_mux_pass`]).
 #[cfg(target_arch = "aarch64")]
 static STALE_USER_PAGES: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
@@ -2916,7 +2919,6 @@ impl PerfEventFile {
                 self.retire_slot(cpu, slot);
                 self.userpage_after_switch(&state, now);
             }
-            narf_arch::aarch64::pmu::settle(cpu);
             if self.enabled.load(Ordering::Acquire) {
                 // Enabled again in between.
                 perf_mux_kick(cpu);
@@ -3554,7 +3556,7 @@ impl PerfEventFile {
     }
 
     /// Fold the final value of a counter that just left `cpu` and release it
-    /// (`armpmu_del`). The counter of another CPU has been stopped there.
+    /// (`armpmu_del`), also when `cpu` is another CPU.
     #[cfg(target_arch = "aarch64")]
     fn retire_slot(&self, cpu: usize, slot: Slot<ArchCounter>) {
         use narf_arch::aarch64::pmu;
@@ -5311,7 +5313,7 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
                     }
                 }
                 if let Some(slot) = state.task_ctx_out(cpu, tid, now) {
-                    if cpu == narf_lib::percpu::current_cpu() {
+                    if cfg!(target_arch = "aarch64") || cpu == narf_lib::percpu::current_cpu() {
                         event.retire_slot(cpu, slot);
                     } else {
                         release_slot_counter(cpu, slot.counter);
@@ -5751,7 +5753,7 @@ fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
         let _ = capture_pending_sample(cpu, counters);
         queue_sample_drain(cpu);
     });
-    if interrupt.user_pages {
+    if interrupt.user_pages && !refresh_user_pages(cpu) {
         STALE_USER_PAGES[cpu].store(true, Ordering::Release);
         perf_mux_kick(cpu);
     }
@@ -5760,6 +5762,28 @@ fn pmi_handler(_cookie: u64) -> narf_interrupts::IrqStatus {
     } else {
         narf_interrupts::IrqStatus::None
     }
+}
+
+/// `armpmu_event_set_period` -> `perf_event_update_userpage`: bring the pages
+/// of the events that user space reads on this CPU up to date, before the
+/// interrupt that programmed their counters returns to it. `false` if another
+/// CPU has the registry, which this interrupt must not wait for.
+#[cfg(target_arch = "aarch64")]
+fn refresh_user_pages(cpu: usize) -> bool {
+    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
+        return false;
+    };
+    let task = CPU_CTX_TASK[cpu].load(Ordering::Acquire);
+    for weak in registry.visible_to(task, cpu) {
+        let Some(event) = weak.upgrade() else {
+            continue;
+        };
+        if event.user_read_cnt() && event_active_on_cpu(&event, cpu) {
+            event.publish_mmap_state();
+        }
+        irq_put(cpu, event);
+    }
+    true
 }
 
 /// PMU interrupts a test lets happen before the next one turns the PMU off, so
@@ -6882,10 +6906,11 @@ impl Drop for PerfEventFile {
             drop(clock);
         }
         // Linux `perf_remove_from_context` schedules the event out on every
-        // CPU it is active on. A counter here is released now; one on another
-        // CPU goes to that CPU's mux timer, because Drop may run under the
-        // registry lock, where a synchronous cross-CPU call could deadlock.
-        // The file's own counter follows the same rule below.
+        // CPU it is active on. A counter here is released now. One on another
+        // CPU is too on arm64; on x86 it goes to that CPU's mux timer, because
+        // Drop may run under the registry lock, where the synchronous
+        // cross-CPU call of the x86 PMU could deadlock. The file's own counter
+        // follows the same rule below.
         let slots = self.sched.lock().slots.take_all();
         for (cpu, slot) in slots.iter().enumerate() {
             if let Some(slot) = *slot {
@@ -7775,7 +7800,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         return;
     }
     if !is_supported_event(&attr) {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
+        ctx.set_return(errno_ret(unsupported_event_errno(&attr)));
         return;
     }
     // Sampling and tracepoint events stage records into per-CPU rings from
@@ -7868,16 +7893,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // intel_pmu_hw_config) and apply the open-time checks Linux makes once
     // the PMU is known.
     let clock;
-    #[cfg(target_arch = "aarch64")]
-    {
-        clock = match check_event_alloc(&attr, group_leader.as_ref().and_then(as_perf_event)) {
-            Ok(clock) => clock,
-            Err(errno) => {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
-        };
-    }
     #[cfg(target_arch = "x86_64")]
     let (core_event, pmu_counter) = {
         let resolved = match resolve_core_event(&attr) {
@@ -7957,6 +7972,17 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         }
         None => None,
     };
+    // perf_event_set_clock and the group's clock come after perf_event_alloc.
+    #[cfg(target_arch = "aarch64")]
+    {
+        clock = match check_event_alloc(&attr, group_leader.as_ref().and_then(as_perf_event)) {
+            Ok(clock) => clock,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+    }
     #[cfg(target_arch = "aarch64")]
     let user_read = pmu_event.is_some_and(|event| event.config.user_read);
 
@@ -8757,6 +8783,20 @@ fn is_supported_event(attr: &PerfEventAttr) -> bool {
         // admitted into the DR-slot registry there.
         PERF_TYPE_BREAKPOINT => true,
         _ => false,
+    }
+}
+
+/// Why an event that [`is_supported_event`] does not have is refused:
+/// `perf_init_event` ends with `-ENOENT` when no PMU takes the event, which is
+/// so for a type that is no PMU's and for a software event past
+/// `PERF_COUNT_SW_MAX` (`perf_swevent_init`). What Linux has and NARF cannot
+/// count is `-EOPNOTSUPP`.
+fn unsupported_event_errno(attr: &PerfEventAttr) -> i64 {
+    match attr.type_ {
+        // PERF_COUNT_SW_CGROUP_SWITCHES is the last one.
+        PERF_TYPE_SOFTWARE if attr.config <= PERF_COUNT_SW_CGROUP_SWITCHES => EOPNOTSUPP,
+        PERF_TYPE_TRACEPOINT => EOPNOTSUPP,
+        _ => ENOENT,
     }
 }
 

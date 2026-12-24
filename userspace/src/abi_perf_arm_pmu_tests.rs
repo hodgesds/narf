@@ -9,7 +9,7 @@
 //! take, so a PMU that interrupts without end is a failure, not a hang.
 
 use super::*;
-use narf_arch::aarch64::pmu;
+use narf_arch::aarch64::{pmu, sysreg};
 use narf_filesystem::MmapBacking;
 use narf_linux_perf_uapi::{PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW};
 
@@ -106,6 +106,44 @@ fn this_cpu() -> usize {
     narf_lib::percpu::current_cpu()
 }
 
+/// The count of the event at `fd` as libperf reads it on this CPU
+/// (`perf_mmap__read_self`): `offset` and the counter that `index` names,
+/// sign-extended from a `pmc_width` of 32.
+fn user_count(fd: u32) -> Result<u64, &'static str> {
+    narf_lib::sync::without_interrupts(|| {
+        let (index, _, _, _) =
+            crate::perf_event::user_page_for_test(fd).ok_or("a PMU event has no user page")?;
+        let idx = index
+            .checked_sub(1)
+            .ok_or("the user page names no counter")?;
+        if idx >= pmu::MAX_COUNTERS as u32 || pmu::used_counters(this_cpu()) & (1u64 << idx) == 0 {
+            return Err("the user page names a counter that no event has");
+        }
+        let offset = crate::perf_event::user_page_word_for_test(fd, 16)
+            .ok_or("a PMU event has no user page")?;
+        // SAFETY: this CPU has a PMUv3 with this counter and runs at EL1;
+        // interrupts are masked, so nothing else selects a counter.
+        let raw = unsafe {
+            if idx == u32::from(pmu::CYCLE_IDX) {
+                sysreg::read_pmccntr_el0()
+            } else {
+                sysreg::write_pmselr_el0(u64::from(idx));
+                sysreg::read_pmxevcntr_el0()
+            }
+        };
+        Ok(offset.wrapping_add(raw as u32 as i32 as u64))
+    })
+}
+
+/// Whether the count that user space reads lies between two that the kernel
+/// reads.
+fn user_count_is_right(fd: u32) -> Result<bool, &'static str> {
+    let before = count_of(fd)?;
+    let user = user_count(fd)?;
+    let after = count_of(fd)?;
+    Ok((before..=after).contains(&user))
+}
+
 /// Whether `done` becomes true before the deadline.
 fn wait_until(mut done: impl FnMut() -> bool) -> bool {
     let start = narf_time::monotonic_ns();
@@ -185,17 +223,20 @@ fn smoke_abi_perf_pmuv3_overflow_record() -> TestResult {
             return Err("an event that was enabled has no counter");
         }
         set_period(fd, PERIOD)?;
-        let sampled = wait_with_interrupts(|| {
-            crate::perf_event::event_refresh_state_for_test(fd) == Some((false, 0, true))
+        // The counter goes when the event is off: at once, or with the mux
+        // timer if another CPU handed the sample over.
+        let mut sampled = false;
+        let freed = wait_with_interrupts(|| {
+            sampled = crate::perf_event::event_refresh_state_for_test(fd) == Some((false, 0, true));
+            sampled && pmu::used_counters(this_cpu()) == before
         })?;
         let (records, count) = (head(fd), count_of(fd)?);
-        let after = pmu::used_counters(this_cpu());
         drop(ring);
         close(fd);
         if !sampled || records == 0 {
             return Err("an overflow makes no sample");
         }
-        if after != before {
+        if !freed {
             return Err("an event whose refresh limit is used up keeps its counter");
         }
         if !is_count(count) {
@@ -244,7 +285,12 @@ fn smoke_abi_perf_pmuv3_programmable_overflow_record() -> TestResult {
         if !sampled {
             return Err("the overflow of an event counter makes no sample");
         }
-        if !is_count(count) || !is_count(other) {
+        if !is_count(count) {
+            return Err("the count of a sampling event is not what it counted");
+        }
+        // Read from after the start of the sampling event on, so perhaps less
+        // than a period.
+        if other == 0 || other > 1 << 40 {
             return Err("the interrupt of one event changes the count of another");
         }
         Ok(())
@@ -376,6 +422,7 @@ fn smoke_abi_perf_pmuv3_no_counter_while_off() -> TestResult {
         let before = pmu::used_counters(this_cpu());
         let sampling = PerfEventAttr {
             sample_period_or_freq: 1 << 40,
+            sample_type: 1,
             flags: DISABLED,
             ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
         };
@@ -502,10 +549,7 @@ kernel_test_in!(
 fn smoke_abi_perf_pmuv3_user_page() -> TestResult {
     const CAP_USER_RDPMC: u64 = 1 << 2;
     with_setup(|| {
-        let Some(own) = own_pmu() else {
-            return Ok(());
-        };
-        if own.caps.avoid_pmccntr {
+        if own_pmu().is_none() {
             return Ok(());
         }
         let user = PerfEventAttr {
@@ -531,18 +575,7 @@ fn smoke_abi_perf_pmuv3_user_page() -> TestResult {
             pmu::set_user_access(true);
             ioctl(fd, PERF_EVENT_IOC_DISABLE, 0)?;
             ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)?;
-            let (index, _, _, _) = page()?;
-            if index != u32::from(pmu::CYCLE_IDX) + 1 {
-                return Err("the user page does not name the counter of the event");
-            }
-            let offset =
-                crate::perf_event::user_page_word_for_test(fd, 16).ok_or("no user page")?;
-            // SAFETY: this CPU has a PMUv3 and runs at EL1.
-            let raw = unsafe { narf_arch::aarch64::sysreg::read_pmccntr_el0() };
-            // libperf: the counter is sign-extended from pmc_width.
-            let user_count = offset.wrapping_add(raw as u32 as i32 as u64);
-            let count = count_of(fd)?;
-            if user_count == 0 || user_count > count || count - user_count > 1 << 40 {
+            if !user_count_is_right(fd)? {
                 return Err("offset and the counter do not make the count");
             }
             Ok(())
@@ -554,6 +587,54 @@ fn smoke_abi_perf_pmuv3_user_page() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_pmuv3_user_page);
+
+/// `armpmu_event_set_period` -> `perf_event_update_userpage`: the PMU interrupt
+/// programs the counter for the next period, and the user page follows.
+fn smoke_abi_perf_pmuv3_user_page_after_overflow() -> TestResult {
+    with_setup(|| {
+        if own_pmu().filter(|pmu| pmu.has_irq).is_none() {
+            return Ok(());
+        }
+        let fd = open(
+            &PerfEventAttr {
+                sample_period_or_freq: PERIOD,
+                sample_type: 1,
+                flags: DISABLED,
+                bp_addr_or_config1: CONFIG1_RDPMC,
+                ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
+            },
+            0,
+            -1,
+        )?;
+        let ring = map(fd)?;
+        let access = pmu::user_access();
+        pmu::set_user_access(true);
+        let result = (|| {
+            ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)?;
+            let first = crate::perf_event::user_page_word_for_test(fd, 16);
+            // With interrupts masked from one count to the next, no period
+            // ends in between.
+            wait_with_interrupts(|| {
+                narf_lib::sync::without_interrupts(|| {
+                    head(fd) != 0
+                        && crate::perf_event::user_page_word_for_test(fd, 16) != first
+                        && user_count_is_right(fd) == Ok(true)
+                })
+            })
+        })();
+        pmu::set_user_access(access);
+        drop(ring);
+        close(fd);
+        if !result? {
+            return Err("the user page does not follow the PMU interrupt");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_pmuv3_user_page_after_overflow
+);
 
 /// `time_zero` for the counter frequencies of real machines, with a counter
 /// that started before and after the kernel's clock; and the first period of an

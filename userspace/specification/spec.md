@@ -3450,8 +3450,10 @@ On arm64 a task event is user-readable if its `config1` has the `rdpmc` bit
 has `cap_user_rdpmc` and a `pmc_width` of 32, or 64 for a `long` event. While
 `kernel.perf_user_access` is 1, `index` is the counter's number plus 1 from when
 the event gets a counter until it gives it back, and `offset` plus the counter,
-sign-extended, is the count. The PMU interrupt changes the counter, and the
-CPU's next mux timer pass, which it asks for, brings the page up to date.
+sign-extended, is the count. The PMU interrupt that programs the counter again
+brings the page up to date before it returns to user space
+(`armpmu_event_set_period`), or, when another CPU has the event registry, has
+the CPU's mux timer do it.
 `time_zero` is the clock at a user counter value of 0 for either sign of the
 distance between the counter user space reads and the kernel's
 (`user_time_zero`).
@@ -3591,7 +3593,7 @@ or that mixes two PMUs `EINVAL` (`validate_group`). `exclude_user`,
 `exclude_host` counts guests, of which there are none.
 An open takes no counter. Every event of a CPU or a task is given one by the
 scheduler of the CPU it counts on, and a failed open, a disable or a close
-leaves none behind. Disabling, reading, resetting and
+leaves none behind. Disabling, reading, resetting, closing and
 `PERF_EVENT_IOC_PERIOD` act on the counter where it is, on another CPU through
 a synchronous call; a new period begins at once, or for an event that is off
 when it next counts. The counter's own 64-bit count has every period, so a
@@ -3616,7 +3618,9 @@ are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
 An absent PMU returns `ENODEV` (`ENOENT` on aarch64), permitting upstream perf
-record/top to retry legacy cycles with software CPU/task clocks. Unsupported layouts retain
+record/top to retry legacy cycles with software CPU/task clocks. A type that is
+no PMU's and a software event past `PERF_COUNT_SW_MAX` are `ENOENT`, with which
+`perf_init_event` ends when no PMU takes an event. Unsupported layouts retain
 `EOPNOTSUPP`; a sampling per-CPU event that finds no free counter at open
 retains `EBUSY`. Counting events never fail open for lack of a counter: they
 multiplex.
