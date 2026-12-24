@@ -77,6 +77,8 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
         });
     let walk_end = refused.unwrap_or(end);
     let mut changed = false;
+    // What the files of shared memory get, once the table is unlocked.
+    let mut shared = alloc::vec::Vec::new();
     let mut table = MBIND_TABLE.lock();
     if let Some(ranges) = table.as_mut().and_then(|m| m.get_mut(&scope)) {
         let old = core::mem::take(ranges);
@@ -92,6 +94,8 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
                 updated.push((range_start, range_len, policy));
                 updated.extend(iter);
                 *ranges = updated;
+                drop(table);
+                share_home_node(scope, &shared);
                 return EOPNOTSUPP;
             }
             let overlap_start = range_start.max(start);
@@ -102,6 +106,7 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
             let mut home_policy = policy;
             home_policy.home_node = home_node;
             updated.push((overlap_start, overlap_end - overlap_start, home_policy));
+            shared.push((overlap_start, overlap_end, home_policy));
             if overlap_end < range_end {
                 updated.push((overlap_end, range_end - overlap_end, policy));
             }
@@ -109,11 +114,20 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
         }
         *ranges = updated;
     }
+    drop(table);
+    share_home_node(scope, &shared);
     if refused.is_some() {
         EINVAL
     } else if changed {
         0
     } else {
         ENOENT
+    }
+}
+
+/// `mbind_range` also hands the changed policy to `vm_ops->set_policy`.
+fn share_home_node(scope: u64, changed: &[(u64, u64, StoredPolicy)]) {
+    for &(start, end, policy) in changed {
+        crate::mapped_file::set_shared_policy(scope, start, end, Some(policy.to_range()));
     }
 }

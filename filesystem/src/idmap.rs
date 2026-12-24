@@ -1173,6 +1173,10 @@ impl FileOps for IdmappedFile {
         self.inner.is_shmem()
     }
 
+    fn shared_policy(&self) -> Option<&narf_memory::SharedPolicy> {
+        self.inner.shared_policy()
+    }
+
     fn supports_mmap_fault(&self) -> bool {
         self.inner.supports_mmap_fault()
     }

@@ -2493,10 +2493,13 @@ pub fn charge_shmem_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), 
 /// the kernel the `min` reserve, and the current task's memory cgroup is charged
 /// for it, as shmem. The caller zeroes it. A refusal has asked for reclaim, which
 /// [`crate::reclaim::wait_to_retry`] waits for. `position` is the page's place
-/// in an interleave cycle, the inode number plus the page index (Linux
-/// `shmem_get_pgoff_policy`).
-pub fn alloc_shmem_frame(position: u64) -> Result<PhysFrame, FrameAllocError> {
-    let frame = crate::mempolicy::alloc_shmem_frame(position)?;
+/// in an interleave cycle, the inode number plus the page index, and `file`
+/// the policy the file has for it (Linux `shmem_get_pgoff_policy`).
+pub fn alloc_shmem_frame(
+    file: Option<crate::RangePolicy>,
+    position: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    let frame = crate::mempolicy::alloc_shmem_frame(file, position)?;
     if let Err(error) = charge_shmem_frame_to_current(frame, 0) {
         free_frame(frame);
         return Err(error);

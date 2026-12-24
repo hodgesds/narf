@@ -50,6 +50,7 @@ struct AnonymousSharedFile {
     len: u64,
     inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
     overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
+    policy: narf_memory::SharedPolicy,
 }
 
 impl AnonymousSharedFile {
@@ -58,12 +59,14 @@ impl AnonymousSharedFile {
             len,
             inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
             overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
+            policy: narf_memory::SharedPolicy::new(),
         }
     }
 
-    fn allocate_zeroed(index: usize) -> Result<narf_memory::PhysFrame, FsError> {
-        // Where the mapping's memory policy puts it (`shmem_get_pgoff_policy`).
-        let frame = narf_memory::alloc_shared_anonymous_frame(index as u64)
+    fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
+        // Where the memory policy puts it (`shmem_get_pgoff_policy`).
+        let index = index as u64;
+        let frame = narf_memory::alloc_shared_anonymous_frame(self.policy.at(index), index)
             .map_err(|_| FsError::OutOfMemory)?;
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
@@ -85,7 +88,7 @@ impl AnonymousSharedFile {
         if existing != 0 {
             return Ok(existing);
         }
-        let frame = Self::allocate_zeroed(index)?;
+        let frame = self.allocate_zeroed(index)?;
         let candidate = frame.start_address().raw();
         match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(candidate),
@@ -104,7 +107,7 @@ impl AnonymousSharedFile {
         backing
             .reserve_slot(index)
             .map_err(|_| FsError::OutOfMemory)?;
-        let frame = Self::allocate_zeroed(index)?;
+        let frame = self.allocate_zeroed(index)?;
         let phys = frame.start_address();
         *backing
             .get_mut(index)
@@ -149,6 +152,10 @@ impl FileOps for AnonymousSharedFile {
 
     fn mmap_is_ram(&self) -> bool {
         true
+    }
+
+    fn shared_policy(&self) -> Option<&narf_memory::SharedPolicy> {
+        Some(&self.policy)
     }
 
     fn supports_mmap_fault(&self) -> bool {
@@ -917,6 +924,44 @@ pub(crate) fn interleave_position(address_space_id: u64, va: u64) -> Option<u64>
         _ => 0,
     };
     Some(inode.wrapping_add(page))
+}
+
+/// The policy at `va` of a mapping whose policies belong to its file
+/// (`shmem_get_policy`): `Some(None)` when the file has none for the page,
+/// `None` when a policy there belongs to the mapping.
+pub(crate) fn shared_policy_at(
+    address_space_id: u64,
+    va: u64,
+) -> Option<Option<narf_memory::RangePolicy>> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let mapping = find_owner(&owners, va)?;
+    let policy = mapping.ops.shared_policy()?;
+    Some(policy.at(mapping.file_offset.wrapping_add(va - mapping.base) >> 12))
+}
+
+/// Give the files mapped in `[start, end)` that keep their own policies the
+/// policy `policy` for the pages mapped there (`shmem_set_policy`).
+pub(crate) fn set_shared_policy(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+    policy: Option<narf_memory::RangePolicy>,
+) {
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return;
+    };
+    for mapping in bucket.lock().iter() {
+        let from = mapping.base.max(start);
+        let to = mapping.base.saturating_add(mapping.len).min(end);
+        if from >= to {
+            continue;
+        }
+        if let Some(shared) = mapping.ops.shared_policy() {
+            let first = mapping.file_offset.wrapping_add(from - mapping.base) >> 12;
+            shared.set(first, first.saturating_add((to - from) >> 12), policy);
+        }
+    }
 }
 
 /// Retain the actual owner for mmap identity tests, outside the futex hot path.

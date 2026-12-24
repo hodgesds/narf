@@ -450,7 +450,7 @@ fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
         let start = position();
         let cache = narf_memory::alloc_cache_frame();
         let after_cache = position();
-        let shared = narf_memory::alloc_shared_anonymous_frame(7);
+        let shared = narf_memory::alloc_shared_anonymous_frame(None, 7);
         let after_shared = position();
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         let got = cache.is_ok() && shared.is_ok();
@@ -492,7 +492,7 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
         }
         let before = narf_memory::node_free(1);
         let cache = narf_memory::alloc_cache_frame();
-        let shared = narf_memory::alloc_shared_anonymous_frame(0);
+        let shared = narf_memory::alloc_shared_anonymous_frame(None, 0);
         let after = narf_memory::node_free(1);
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         // The frames stay allocated: the ACPI parser smokes change the live
@@ -511,3 +511,81 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_mempolicy_binds_cache_and_shared_pages
 );
+
+/// `shmem_set_policy`: a policy bound to a mapping of shared memory belongs to
+/// the file. Another mapping of the same pages answers it, one of other pages
+/// does not, and it outlives the mapping it was set through.
+fn smoke_abi_mbind_shared_memory_policy_is_the_files() -> TestResult {
+    const MPOL_F_ADDR: u64 = 1 << 1;
+    with_space(|| {
+        let base = mmap(0, 4, MAP_SHARED | MAP_ANONYMOUS, u64::MAX)?;
+        // `old_len == 0` maps the same pages of the file a second time.
+        let alias = match call(
+            Syscall::Mremap.raw(),
+            a4(base, 0, 4 * PAGE, MREMAP_MAYMOVE, 0),
+        ) {
+            Some(alias) if alias > 0 => alias as u64,
+            _ => return Err("mremap could not map shared memory again"),
+        };
+        let mode_at = |va: u64| {
+            let mut mode = -1;
+            let done = get_mempolicy(&mut mode, 0, 0, va, MPOL_F_ADDR);
+            (done == Some(0)).then_some(mode)
+        };
+        if mbind(base + PAGE, 1, MPOL_BIND, NODE0) != Some(0) {
+            return Err("mbind of shared memory failed");
+        }
+        if mode_at(alias + PAGE) != Some(MPOL_BIND as i32) || mode_at(alias) != Some(0) {
+            return Err("another mapping of the file must follow its policy, by page");
+        }
+        if call(Syscall::Munmap.raw(), a1(base, 4 * PAGE)) != Some(0) {
+            return Err("munmap failed");
+        }
+        if mode_at(alias + PAGE) != Some(MPOL_BIND as i32) {
+            return Err("the file's policy must outlive the mapping it was set through");
+        }
+        if mbind(alias, 4, MPOL_DEFAULT, 0) != Some(0) || mode_at(alias + PAGE) != Some(0) {
+            return Err("MPOL_DEFAULT must take the file's policy away");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mbind_shared_memory_policy_is_the_files
+);
+
+/// `mpol_set_shared_policy` cuts what it overlaps and nothing else.
+fn smoke_shared_policy_ranges() -> TestResult {
+    let policy = |nodemask| {
+        Some(narf_memory::RangePolicy {
+            mode: MPOL_BIND as u32,
+            nodemask,
+            home_node: u32::MAX,
+        })
+    };
+    let file = narf_memory::SharedPolicy::new();
+    file.set(0, 10, policy(1));
+    file.set(20, 30, policy(2));
+    file.set(4, 6, policy(4));
+    file.set(8, 22, None);
+    let seen: [Option<u64>; 8] =
+        [0, 3, 4, 5, 6, 8, 21, 22].map(|index| file.at(index).map(|p| p.nodemask));
+    if seen
+        != [
+            Some(1),
+            Some(1),
+            Some(4),
+            Some(4),
+            Some(1),
+            None,
+            None,
+            Some(2),
+        ]
+        || file.at(30).is_some()
+    {
+        return TestResult::Fail("a new range must cut the ones it overlaps");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi", smoke_shared_policy_ranges);

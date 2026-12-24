@@ -11925,6 +11925,23 @@ impl StoredPolicy {
         nodemask: 0,
         home_node: u32::MAX,
     };
+
+    /// The form a shared-memory file keeps it in.
+    fn to_range(self) -> narf_memory::RangePolicy {
+        narf_memory::RangePolicy {
+            mode: self.mode,
+            nodemask: self.nodemask,
+            home_node: self.home_node,
+        }
+    }
+
+    fn from_range(policy: narf_memory::RangePolicy) -> Self {
+        Self {
+            mode: policy.mode,
+            nodemask: policy.nodemask,
+            home_node: policy.home_node,
+        }
+    }
 }
 
 /// Per-task default policy (set_mempolicy).
@@ -13010,8 +13027,13 @@ fn vma_policy(va: u64) -> Option<StoredPolicy> {
     vma_policy_in(mbind_scope(), va)
 }
 
-/// [`vma_policy`] in the address space `scope`.
+/// [`vma_policy`] in the address space `scope`. For shared memory the file has
+/// the policy, whoever set it (`vm_ops->get_policy`), and the mapping's own is
+/// not looked at.
 fn vma_policy_in(scope: u64, va: u64) -> Option<StoredPolicy> {
+    if let Some(shared) = crate::mapped_file::shared_policy_at(scope, va) {
+        return shared.map(StoredPolicy::from_range);
+    }
     MBIND_TABLE
         .lock()
         .as_ref()
@@ -13115,10 +13137,13 @@ fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
     let task = current_task_id();
     let policy = if !custom_mempolicy_possible() {
         StoredPolicy::DEFAULT
-    } else if let PolicyOf::Mapping { space, va } = of {
-        vma_policy_in(space, va).unwrap_or_else(|| task_policy(task))
     } else {
-        task_policy(task)
+        let own = match of {
+            PolicyOf::Mapping { space, va } => vma_policy_in(space, va),
+            PolicyOf::File { file, .. } => file.map(StoredPolicy::from_range),
+            PolicyOf::Task => None,
+        };
+        own.unwrap_or_else(|| task_policy(task))
     };
     let mode = policy.mode & !MPOL_MODE_FLAGS;
     let interleaves = matches!(
@@ -13142,7 +13167,7 @@ fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
             PolicyOf::Mapping { space, va } => {
                 crate::mapped_file::interleave_position(space, va).unwrap_or(va >> 12)
             }
-            PolicyOf::Position(position) => position,
+            PolicyOf::File { position, .. } => position,
             PolicyOf::Task => task_interleave_index(task, true),
         },
     }

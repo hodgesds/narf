@@ -2797,6 +2797,13 @@ pub trait FileOps: Send + Sync {
         false
     }
 
+    /// The memory policies of a shared-memory file, which `mbind` of any
+    /// mapping of it sets (`shmem_vm_ops.set_policy`). `None` when a policy
+    /// belongs to the mapping alone.
+    fn shared_policy(&self) -> Option<&narf_memory::SharedPolicy> {
+        None
+    }
+
     /// Whether [`FileOps::mmap_fault_async`] is a supported backing path.
     ///
     /// This is an explicit capability rather than a speculative call to

@@ -1688,17 +1688,24 @@ impl FilePage {
     ///
     /// No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
     /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
-    /// would for a full mount. `position` places the page under an interleave
-    /// policy: the inode number plus its index (`shmem_get_pgoff_policy`).
-    fn new_zeroed(position: u64) -> Result<Self, FsError> {
-        Self::alloc(position).map_err(|_| FsError::OutOfMemory)
+    /// would for a full mount. `policy` is the file's own for the page, and
+    /// `position` places it under an interleave policy: the inode number plus
+    /// its index (`shmem_get_pgoff_policy`).
+    fn new_zeroed(
+        policy: Option<narf_memory::RangePolicy>,
+        position: u64,
+    ) -> Result<Self, FsError> {
+        Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)
     }
 
     /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
     /// the task that creates it (Linux `shmem_alloc_and_add_folio`).
-    fn alloc(position: u64) -> Result<Self, narf_memory::FrameAllocError> {
+    fn alloc(
+        policy: Option<narf_memory::RangePolicy>,
+        position: u64,
+    ) -> Result<Self, narf_memory::FrameAllocError> {
         let page = Self {
-            frame: narf_memory::frame::alloc_shmem_frame(position)?,
+            frame: narf_memory::frame::alloc_shmem_frame(policy, position)?,
             mapped: false,
             fallocated: 0,
         };
@@ -1774,7 +1781,7 @@ const STEPS_PER_YIELD: usize = 32;
 /// it without the file's lock. `false`: give up with `OutOfMemory`.
 fn wait_for_page(waits: &mut u32) -> bool {
     const MAX_TRIES: u32 = 16;
-    let again = match FilePage::alloc(0) {
+    let again = match FilePage::alloc(None, 0) {
         // There is one already, unless others keep taking it first.
         Ok(_page) => *waits < MAX_TRIES,
         Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
@@ -1924,6 +1931,8 @@ struct MemFile {
     /// per-node heap-cost path the atomics above were chosen for.
     sock: bool,
     xattrs: Xattrs,
+    /// `SHMEM_I(inode)->policy`: what `mbind` gave the file's pages.
+    policy: narf_memory::SharedPolicy,
 }
 
 impl MemFile {
@@ -1959,6 +1968,7 @@ impl MemFile {
             iflags: AtomicU32::new(0),
             sock: false,
             xattrs: Xattrs::new(),
+            policy: narf_memory::SharedPolicy::new(),
         };
         if !bytes.is_empty() {
             // A seed is all-or-nothing: unlike a userspace write there is no
@@ -1991,6 +2001,7 @@ impl MemFile {
             iflags: AtomicU32::new(0),
             sock: false,
             xattrs: Xattrs::new(),
+            policy: narf_memory::SharedPolicy::new(),
         };
         let written = file
             .write_inner(0, &bytes)
@@ -2019,6 +2030,7 @@ impl MemFile {
             iflags: AtomicU32::new(0),
             sock: true,
             xattrs: Xattrs::new(),
+            policy: narf_memory::SharedPolicy::new(),
         })
     }
 
@@ -2030,7 +2042,7 @@ impl MemFile {
     }
 
     fn alloc_zero_page(&self, index: u64) -> Result<FilePage, FsError> {
-        FilePage::new_zeroed(self.ino.wrapping_add(index))
+        FilePage::new_zeroed(self.policy.at(index), self.ino.wrapping_add(index))
     }
 
     /// Write `buf` at `offset`, returning how much of it landed.
@@ -2804,6 +2816,10 @@ impl FileOps for MemFile {
 
     fn is_shmem(&self) -> bool {
         true
+    }
+
+    fn shared_policy(&self) -> Option<&narf_memory::SharedPolicy> {
+        Some(&self.policy)
     }
 
     fn supports_mmap_fault(&self) -> bool {

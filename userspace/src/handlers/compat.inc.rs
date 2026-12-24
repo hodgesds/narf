@@ -12784,7 +12784,10 @@ pub fn proc_task_info(
                 let end = base + r.len;
                 let prot = r.perms.prot_only();
                 let (numa_policy, numa_nodemask) = if detail.is_some() {
-                    let policy = resolve_policy(tid, base);
+                    // `show_numa_map`: the mapping's policy in the process
+                    // shown, else that task's.
+                    let policy =
+                        vma_policy_in(as_arc.identity(), base).unwrap_or_else(|| task_policy(tid));
                     (
                         policy.mode,
                         mpol_effective_nodemask(policy, online_mems_allowed(tid)),

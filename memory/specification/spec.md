@@ -253,7 +253,7 @@ pub(crate) fn cow::is_dma_pinned(phys: PhysAddr) -> bool;
 pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// The page of a tmpfs file or a memfd: user memory above the `min` reserve,
 /// charged to the current task's memory cgroup as shmem. Not zeroed.
-pub fn frame::alloc_shmem_frame(position: u64) -> Result<PhysFrame, FrameAllocError>;
+pub fn frame::alloc_shmem_frame(file: Option<RangePolicy>, position: u64) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
 /// After a refused allocation of user memory, with no lock held: wait for the
@@ -315,15 +315,30 @@ pub struct Mempolicy {
 pub fn mempolicy_set(policy: Mempolicy);
 pub fn mempolicy_clear();
 /// Whose policy an allocation outside a fault's published one follows: a
-/// mapping's, or the task's own at a given or at its running interleave
-/// position. The syscall layer installs the lookup.
-pub enum PolicyOf { Mapping { space: u64, va: u64 }, Position(u64), Task }
+/// mapping's, a shared-memory file's, or the task's own at its running
+/// interleave position. The syscall layer installs the lookup.
+pub enum PolicyOf {
+    Mapping { space: u64, va: u64 },
+    File { file: Option<RangePolicy>, position: u64 },
+    Task,
+}
+/// A policy as `mbind` was given it, and the ones a shared-memory file keeps
+/// by page (Linux `struct shared_policy`).
+pub struct RangePolicy { pub mode: u32, pub nodemask: u64, pub home_node: u32 }
+impl SharedPolicy {
+    pub const fn new() -> Self;
+    pub fn at(&self, index: u64) -> Option<RangePolicy>;
+    pub fn set(&self, start: u64, end: u64, policy: Option<RangePolicy>);
+}
 pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
 /// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
 pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
-/// Shared anonymous memory: the fault's policy, else the task's.
-pub fn alloc_shared_anonymous_frame(index: u64) -> Result<PhysFrame, FrameAllocError>;
+/// Shared anonymous memory: the file's policy, else the task's.
+pub fn alloc_shared_anonymous_frame(
+    file: Option<RangePolicy>,
+    index: u64,
+) -> Result<PhysFrame, FrameAllocError>;
 /// Global Linux MPOL_WEIGHTED_INTERLEAVE ratios (valid weights 1..=255).
 pub fn interleave_weight(node: usize) -> Option<u8>;
 pub fn set_interleave_weight(node: usize, weight: u8) -> Result<(), ()>;

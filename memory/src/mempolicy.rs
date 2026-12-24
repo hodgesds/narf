@@ -38,6 +38,7 @@
 //! that never sets a policy leaves the slot at `MPOL_DEFAULT`, which
 //! reproduces today's local-first behavior exactly.
 
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
@@ -668,12 +669,89 @@ pub enum PolicyOf {
     /// The mapping at `va` of address space `space`, else the task's own
     /// (`get_vma_policy`).
     Mapping { space: u64, va: u64 },
-    /// The task's own, for a page of a shared-memory file at this interleave
-    /// position (`shmem_get_pgoff_policy`).
-    Position(u64),
+    /// The policy `file` has for this page of a shared-memory file, else the
+    /// task's own, at this interleave position (`shmem_get_pgoff_policy`).
+    File {
+        file: Option<RangePolicy>,
+        position: u64,
+    },
     /// The task's own, for a page without a mapping: it takes the task's
     /// running interleave position (`interleave_nodes`).
     Task,
+}
+
+/// A policy as `mbind(2)` was given it: the mode with its flags, the user's
+/// node mask, and the home node (`u32::MAX` for none).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RangePolicy {
+    pub mode: u32,
+    pub nodemask: u64,
+    pub home_node: u32,
+}
+
+/// The policies of a shared-memory file (Linux `struct shared_policy`), by
+/// page. `mbind` of a mapping of the file sets them, every mapping of it in
+/// any process follows them, and they last as long as the file does.
+#[derive(Debug)]
+pub struct SharedPolicy {
+    /// First page → (the page after the last, the policy). Never overlapping.
+    ranges: narf_lib::sync::IrqSafeSpinLock<BTreeMap<u64, (u64, RangePolicy)>>,
+}
+
+impl SharedPolicy {
+    pub const fn new() -> Self {
+        Self {
+            ranges: narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// The policy of page `index` (`mpol_shared_policy_lookup`).
+    pub fn at(&self, index: u64) -> Option<RangePolicy> {
+        let ranges = self.ranges.lock();
+        let (_, &(end, policy)) = ranges.range(..=index).next_back()?;
+        (index < end).then_some(policy)
+    }
+
+    /// Give pages `[start, end)` the policy `policy`, or none
+    /// (`mpol_set_shared_policy`).
+    pub fn set(&self, start: u64, end: u64, policy: Option<RangePolicy>) {
+        if start >= end {
+            return;
+        }
+        let mut ranges = self.ranges.lock();
+        let before = ranges
+            .range(..start)
+            .next_back()
+            .map(|(&from, &(to, old))| (from, to, old));
+        if let Some((from, to, old)) = before.filter(|&(_, to, _)| to > start) {
+            ranges.insert(from, (start, old));
+            if to > end {
+                ranges.insert(end, (to, old));
+            }
+        }
+        loop {
+            let within = ranges
+                .range(start..end)
+                .next()
+                .map(|(&from, &(to, old))| (from, to, old));
+            let Some((from, to, old)) = within else {
+                break;
+            };
+            ranges.remove(&from);
+            if to > end {
+                ranges.insert(end, (to, old));
+            }
+        }
+        if let Some(policy) = policy {
+            ranges.insert(start, (end, policy));
+        }
+    }
+}
+
+impl Default for SharedPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The syscall layer's policy tables, which know the current task.
@@ -751,26 +829,31 @@ pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
     Ok(block)
 }
 
-/// The policy of a shared-memory page (Linux `shmem_get_pgoff_policy`): the
-/// mapping's in a page fault, else the task's, at the page's own `position`.
-fn shmem_policy(position: u64) -> Mempolicy {
-    let mut policy = active();
-    if policy == Mempolicy::DEFAULT {
-        return policy_of(PolicyOf::Position(position));
-    }
-    policy.interleave_index = position;
-    policy
-}
-
-/// The page at interleave position `position` of a tmpfs file or a memfd. The
-/// caller charges it.
-pub(crate) fn alloc_shmem_frame(position: u64) -> Result<PhysFrame, FrameAllocError> {
-    alloc_by(shmem_policy(position), Charge::ByCaller)
+/// The page at interleave position `position` of a tmpfs file or a memfd,
+/// under the policy `file` the file has for it, else the task's. The caller
+/// charges it.
+pub(crate) fn alloc_shmem_frame(
+    file: Option<RangePolicy>,
+    position: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(
+        policy_of(PolicyOf::File { file, position }),
+        Charge::ByCaller,
+    )
 }
 
 /// The page at `index` of shared anonymous memory. The caller charges it.
-pub fn alloc_shared_anonymous_frame(index: u64) -> Result<PhysFrame, FrameAllocError> {
-    alloc_by(shmem_policy(index), Charge::Kernel)
+pub fn alloc_shared_anonymous_frame(
+    file: Option<RangePolicy>,
+    index: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_by(
+        policy_of(PolicyOf::File {
+            file,
+            position: index,
+        }),
+        Charge::Kernel,
+    )
 }
 
 /// The copy a write to a shared private page at `va` makes (Linux

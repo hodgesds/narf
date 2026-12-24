@@ -155,6 +155,15 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                 ranges.push((addr, end - addr, policy));
             }
             ranges.sort_by_key(|&(start, _, _)| start);
+            drop(g);
+            // `vma_replace_policy` also hands it to `vm_ops->set_policy`:
+            // shared memory keeps it for every process that maps the file.
+            crate::mapped_file::set_shared_policy(
+                scope,
+                addr,
+                end,
+                new_policy.map(StoredPolicy::to_range),
+            );
         }
         Ok(refused.is_some())
     };
