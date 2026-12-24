@@ -24,7 +24,9 @@ use super::FileOps;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::task::Waker;
+use narf_filesystem::{InodeKey, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// `l_type` values from POSIX `struct flock`.
@@ -44,30 +46,86 @@ pub const OFFSET_MAX: i64 = i64::MAX;
 /// that builds a fresh `FileOps` per open never conflicted, and a freed
 /// object's address could be reused by an unrelated file, which then
 /// inherited a phantom holder and blocked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug)]
 pub struct FileKey {
-    pub dev: u64,
-    pub ino: u64,
+    /// Where its superblock is, which every lock's open file description holds.
+    /// 0 for a file on no mount.
+    superblock: usize,
+    /// The inode's [`InodeKey`], or `st_dev` and the inode number.
+    key: InodeKey,
     // LINUX-GAP: synthetic files that report no inode (ino == 0) cannot be
     // identified across opens, so their locks are per object. 0 otherwise.
     object: usize,
+    /// `st_dev` when the key was made, for `/proc/locks`. No part of what the key
+    /// names: an overlay file gets another one when it is copied up.
+    dev: u64,
+}
+
+impl PartialEq for FileKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for FileKey {}
+
+impl PartialOrd for FileKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FileKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let names = |file: &Self| (file.superblock, file.key, file.object);
+        names(self).cmp(&names(other))
+    }
 }
 
 impl FileKey {
-    pub fn new(object: usize, dev: u64, ino: u64) -> Self {
+    /// The open file `ops` on the superblock `active`, if it is on one.
+    pub fn of(ops: &Arc<dyn FileOps>, active: Option<&Arc<SuperActive>>) -> Self {
+        let object = Arc::as_ptr(ops) as *const () as usize;
+        let mut key = ops.inode_key();
+        let dev = ops.inode_attrs().dev;
+        let superblock = match active {
+            Some(active) if key.ino != 0 => Arc::as_ptr(active) as usize,
+            _ => {
+                key = InodeKey {
+                    dev,
+                    space: 0,
+                    ino: ops.ino(),
+                };
+                0
+            }
+        };
         Self {
+            superblock,
+            key,
+            object: if key.ino == 0 { object } else { 0 },
             dev,
-            ino,
-            object: if ino == 0 { object } else { 0 },
         }
     }
 
-    pub fn of(ops: &Arc<dyn FileOps>) -> Self {
-        Self::new(
-            Arc::as_ptr(ops) as *const () as usize,
-            ops.inode_attrs().dev,
-            ops.ino(),
-        )
+    /// The key of a file that is known by its object alone.
+    #[doc(hidden)]
+    pub fn __test_object(object: usize) -> Self {
+        let key = InodeKey {
+            dev: 0,
+            space: 0,
+            ino: 0,
+        };
+        Self {
+            superblock: 0,
+            key,
+            object,
+            dev: 0,
+        }
+    }
+
+    /// `st_dev` and `st_ino`, for `/proc/locks`.
+    pub fn numbers(&self) -> (u64, u64) {
+        (self.dev, self.key.ino)
     }
 }
 

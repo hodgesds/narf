@@ -878,7 +878,7 @@ fn smoke_userspace_fcntl_setlk_conflict() -> TestResult {
     use crate::fd::locks;
     locks::__test_reset();
     // Same key, two owners, overlapping write requests.
-    let key = locks::FileKey::new(0xDEAD_BEEF, 0, 0);
+    let key = locks::FileKey::__test_object(0xDEAD_BEEF);
     let a = locks::Lock {
         kind: locks::LockKind::Posix,
         owner: 1,

@@ -4598,7 +4598,8 @@ from the layer that was active when it was published (`mmap_pinned_file`,
 §3.6), matching Linux's pinned real file. While anybody holds a file from before its
 copy-up, every lookup of the copy, by any of its names, gives that same file with
 the same `inode_key` (Linux finds the `ovl_inode` in the inode hash), so watches,
-locks and `write_count` go by one inode. Lower-file rename and hard link copy
+locks and `write_count` go by one inode. Each name of a hard-linked lower file is an
+inode of its own there, as its copy-up breaks the link (`ovl_hash_bylower`). Lower-file rename and hard link copy
 the source up first; unlink/rmdir/rename retain a whiteout whenever a lower
 object would otherwise reappear. A directory created or moved to where a lower
 one was deleted is marked opaque, so it starts without the lower one's

@@ -16,7 +16,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -25,8 +25,8 @@ use crate::overlay_access::{LayerAccess, OverlayMounter, XATTR_NAME_CAPS};
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
-    AclType, DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
-    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
+    AclType, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
+    FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -192,6 +192,8 @@ struct OverlayMount {
     /// key of the copy: Linux's inode hash, which a lookup of the copy by any
     /// name finds the `ovl_inode` in (`ovl_get_inode`).
     copies: IrqSafeSpinLock<BTreeMap<InodeKey, Weak<OverlayFile>>>,
+    /// Whether there was one yet. Until then a lookup takes no lock.
+    has_copies: AtomicBool,
     /// Asked before anything is looked up, read or changed in a layer.
     access: LayerAccess,
 }
@@ -229,6 +231,9 @@ impl OverlayMount {
     /// The file that `upper`, which a lookup found in the upper layer, is the
     /// copy of, if anybody still holds it from before the copy-up.
     fn copied_from(&self, upper: &dyn FileOps) -> Option<Arc<OverlayFile>> {
+        if !self.has_copies.load(Ordering::Acquire) {
+            return None;
+        }
         let key = upper.inode_key();
         self.copies.lock().get(&key).and_then(Weak::upgrade)
     }
@@ -493,20 +498,27 @@ impl UpperDir {
         Some(known)
     }
 
-    /// The file `name`, which a lookup just found to be `lower` in a lower
-    /// layer, with its metadata in the upper file `metacopy` if there is one.
-    /// `None` when names changed since the lookup read `seen`.
+    /// The file `name`, which a lookup in the directory that `dir` is the key
+    /// of just found to be `lower` in a lower layer, with its metadata in the
+    /// upper file `metacopy` if there is one. `None` when names changed since
+    /// the lookup read `seen`.
     ///
     /// Every lookup returns the same [`OverlayFile`] while any of them is
     /// held, so all of them see the copy that a write, or a rename, through
     /// one of them makes (Linux keeps it in the one `ovl_inode`).
     fn file(
         self: &Arc<Self>,
+        dir: InodeKey,
         name: &str,
         lower: Arc<dyn FileOps>,
         metacopy: Option<Arc<dyn FileOps>>,
         seen: u64,
     ) -> Option<Arc<OverlayFile>> {
+        let key = match &self.mount.upper {
+            Some(_) => split_key(dir, name, lower.as_ref()),
+            // Nothing is ever copied up.
+            None => lower_key(lower.inode_key(), lower.inode_attrs().dev),
+        };
         let mut files = self.files.lock();
         let known = files.get(name).and_then(Weak::upgrade);
         if !self.mount.still_unchanged(Some(seen)) {
@@ -518,7 +530,7 @@ impl UpperDir {
             return known;
         }
         let place = (Arc::clone(self), name.to_string());
-        let file = OverlayFile::new(place, lower, metacopy);
+        let file = OverlayFile::new(key, place, lower, metacopy);
         files.insert(name.to_string(), Arc::downgrade(&file));
         Some(file)
     }
@@ -998,6 +1010,7 @@ impl OverlayFs {
             changes: AtomicU64::new(0),
             unnamed: AtomicU64::new(0),
             copies: IrqSafeSpinLock::new(BTreeMap::new()),
+            has_copies: AtomicBool::new(false),
             access,
         });
         let root_upper = UpperDir::new(Arc::clone(&mount), Place::Root, upper, None, None);
@@ -1453,11 +1466,13 @@ impl OverlayDir {
                 }),
             },
             Ok(Some(FoundFile::Lower(lower))) => {
-                let file = self.upper.file(name, lower, None, seen)?;
+                let file = self.upper.file(self.inode_key(), name, lower, None, seen)?;
                 return Some(Ok(file as Arc<dyn FileOps>));
             }
             Ok(Some(FoundFile::Metacopy { upper, lower })) => {
-                let file = self.upper.file(name, lower, Some(upper), seen)?;
+                let file = self
+                    .upper
+                    .file(self.inode_key(), name, lower, Some(upper), seen)?;
                 return Some(Ok(file as Arc<dyn FileOps>));
             }
             Ok(None) => Err(FsError::NotFound),
@@ -2066,6 +2081,30 @@ fn lower_key(key: InodeKey, layer_dev: u64) -> InodeKey {
     }
 }
 
+/// The key of the file that shows `lower`, with the name `name` in the directory
+/// `dir` of an overlay. A copy-up breaks the hard links of a lower file, so each
+/// of its names is an inode of its own from the start (`ovl_hash_bylower`).
+fn split_key(dir: InodeKey, name: &str, lower: &dyn FileOps) -> InodeKey {
+    const SPLIT: u64 = 1 << 62;
+    let attrs = lower.inode_attrs();
+    let key = lower_key(lower.inode_key(), attrs.dev);
+    if key.ino == 0 || attrs.nlink < 2 {
+        return key;
+    }
+    // FNV-1a over the inode number space, the directory and the name: the same
+    // for every lookup, whether or not the file is held between them.
+    let numbers = [key.space, dir.dev, dir.space, dir.ino].map(u64::to_le_bytes);
+    let bytes = numbers.iter().flatten().chain(name.as_bytes());
+    let space = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    InodeKey {
+        dev: key.dev | SPLIT,
+        space,
+        ..key
+    }
+}
+
 const NO_INODE_KEY: InodeKey = InodeKey {
     dev: 0,
     space: 0,
@@ -2650,6 +2689,8 @@ struct OverlayFile {
     /// removed, moved or replaced.
     place: IrqSafeSpinLock<Option<(Arc<UpperDir>, String)>>,
     lower: Arc<dyn FileOps>,
+    /// What the file is told by if its inode is not the metacopy's.
+    key: InodeKey,
     /// The upper file that has the metadata, and gets the data when the file
     /// is copied up (`metacopy=on`).
     metacopy: Option<Arc<dyn FileOps>>,
@@ -2682,6 +2723,7 @@ impl Drop for OverlayFile {
 
 impl OverlayFile {
     fn new(
+        key: InodeKey,
         place: (Arc<UpperDir>, String),
         lower: Arc<dyn FileOps>,
         metacopy: Option<Arc<dyn FileOps>>,
@@ -2691,6 +2733,7 @@ impl OverlayFile {
             mount: Arc::clone(&place.0.mount),
             place: IrqSafeSpinLock::new(Some(place)),
             lower,
+            key,
             metacopy,
             upper_file: IrqSafeSpinLock::new(None),
             copying: Mutex::new(()),
@@ -2706,6 +2749,7 @@ impl OverlayFile {
         if key.ino != 0 && copy.stat().mode.file_type == FileType::File {
             let this = Weak::clone(&self.this);
             self.mount.copies.lock().insert(key, this);
+            self.mount.has_copies.store(true, Ordering::Release);
         }
         *self.upper_file.lock() = Some(Arc::clone(copy));
     }
@@ -2965,6 +3009,8 @@ impl OverlayFile {
         let stat = self.lower.stat();
         if stat.mode.file_type == FileType::File && upper.supports_tmpfile() {
             let file = upper.tmpfile(u32::from(stat.mode.perms)).await?;
+            // Its `i_nlink` is 0, and it has no name to come.
+            file.forbid_first_link();
             self.fill(file.as_ref(), owners).await?;
             return Ok(file);
         }
@@ -3132,7 +3178,7 @@ impl FileOps for OverlayFile {
     fn inode_key(&self) -> InodeKey {
         match &self.metacopy {
             Some(upper) => upper.inode_key(),
-            None => lower_key(self.lower.inode_key(), self.lower.inode_attrs().dev),
+            None => self.key,
         }
     }
 
@@ -3275,19 +3321,6 @@ impl FileOps for OverlayFile {
 
     fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async move { self.inode().access(mask, real_ids).await })
-    }
-
-    fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {
-        Box::pin(async move { self.active().get_lock(owner, lock).await })
-    }
-
-    fn set_lock<'a>(&'a self, owner: u64, lock: FileLock, wait: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            self.ensure_copied_up()
-                .await?
-                .set_lock(owner, lock, wait)
-                .await
-        })
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {

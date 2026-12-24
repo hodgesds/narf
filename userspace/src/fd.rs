@@ -327,11 +327,15 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
 }
 
 impl OpenFileDescription {
+    /// What a lock on `ops`, the file that this description has open, is on.
+    pub(crate) fn lock_key(&self, ops: &Arc<dyn FileOps>) -> locks::FileKey {
+        locks::FileKey::of(ops, self.mount_reference().as_ref())
+    }
+
     /// This description is about to ask for a lock of its own on `file`, the
     /// file it has open, so its last close has to look for one.
     ///
-    /// The key of an overlay file changes when it is copied up. A lock under
-    /// the old key is one that nobody would find again, so it goes.
+    /// A description has one file, so the key is the one from last time.
     pub(crate) fn note_lock(&self, file: locks::FileKey) {
         let previous = self.locked_file.lock().replace(file);
         if let Some(previous) = previous.filter(|previous| *previous != file) {
@@ -2502,7 +2506,11 @@ fn release_closed(task: u64, file: ClosedFile) {
         crate::mqueue::flush_file(task, queue);
     }
     if file.record_locks {
-        locks::remove_posix(locks::FileKey::of(&file.ops), file.owner);
+        let key = match &file.description {
+            Some(description) => description.lock_key(&file.ops),
+            None => locks::FileKey::of(&file.ops, None),
+        };
+        locks::remove_posix(key, file.owner);
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);

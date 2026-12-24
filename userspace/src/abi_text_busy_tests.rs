@@ -452,9 +452,9 @@ fn smoke_abi_text_busy_overlay_copy_is_the_program() -> TestResult {
         let (old, new) = (c"/tb-overlay/p", c"/tb-overlay/moved");
         let result = run(FAKE_TASK, "/tb-overlay/p").map(|()| {
             let (old, new) = (old.as_ptr() as u64, new.as_ptr() as u64);
-            let changed = call(Syscall::Chmod.raw(), a1(old, 0o700));
+            let changed = call_chmod(old, 0o700);
             let written = opens("/tb-overlay/p", O_RDWR);
-            let moved = call(Syscall::Rename.raw(), a1(old, new));
+            let moved = call_rename(old, new);
             let written = [written, opens("/tb-overlay/moved", O_RDWR)];
             crate::handlers::__test_forget_program(FAKE_TASK);
             (changed, moved, written, opens("/tb-overlay/moved", O_RDWR))

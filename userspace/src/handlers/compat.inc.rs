@@ -20159,6 +20159,7 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
 
     for row in crate::fd::locks::snapshot() {
         let lock = row.lock;
+        let (dev, ino) = row.file.numbers();
         let pid = if lock.kind == LockKind::Ofd {
             -1
         } else {
@@ -20183,8 +20184,8 @@ pub fn proc_locks_rows() -> alloc::vec::Vec<narf_filesystem::procfs::aggregate::
             },
             exclusive: lock.ty == F_WRLCK,
             pid,
-            dev: row.file.dev,
-            ino: row.file.ino,
+            dev,
+            ino,
             start: lock.start as u64,
             // Linux's `fl_end == OFFSET_MAX`, which renders as EOF.
             end: (lock.end != OFFSET_MAX).then_some(lock.end as u64),

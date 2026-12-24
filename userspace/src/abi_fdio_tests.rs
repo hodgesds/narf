@@ -4328,7 +4328,8 @@ fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
         // path can't create a second owner).
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
+                .zip(t.description(fd as u32))
+                .map(|(e, description)| description.lock_key(&e.ops))
         })
         .flatten()
         .ok_or("fd should resolve to a file")?;
@@ -4400,7 +4401,8 @@ fn smoke_abi_fdio_getlk_reports_owner_visible_pid() -> TestResult {
         };
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
+                .zip(t.description(fd as u32))
+                .map(|(e, description)| description.lock_key(&e.ops))
         })
         .flatten()
         .ok_or("fd should resolve to a file")?;
@@ -5420,6 +5422,10 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
             inner,
             fd: AtomicU32::new(u32::MAX),
         });
+        let mount = fd::with_table(FAKE_TASK, |t| t.description(rival))
+            .flatten()
+            .and_then(|description| description.mount_reference())
+            .ok_or("rival file is on no mount")?;
         fd::with_table(FAKE_TASK, |t| {
             t.set(
                 actor,
@@ -5430,6 +5436,9 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
                     status_flags: fd::O_RDWR,
                 },
             );
+            if let Some(description) = t.description(actor) {
+                description.hold_mount(Some(mount.clone()));
+            }
         });
         let owner = fd::with_table(FAKE_TASK, |t| t.description_lock_owner(actor))
             .flatten()
@@ -5439,7 +5448,7 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
         let closed = fd::lookup(FAKE_TASK, actor).is_none();
         let competed = flock_op(rival as u64, LOCK_EX_OP | LOCK_NB_OP);
         // Also clean the orphan created by the unfixed handler on a red run.
-        let key = fd::locks::FileKey::of(&wrapper.inner);
+        let key = fd::locks::FileKey::of(&wrapper.inner, Some(&mount));
         let orphan = fd::locks::set(key, fd::locks::Lock::flock(owner, 0, fd::locks::F_UNLCK));
         debug_assert!(orphan.is_ok());
         if acquired != Some(0) || !closed {
