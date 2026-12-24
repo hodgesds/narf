@@ -20,7 +20,7 @@
 //! compile and test against it.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
@@ -31,6 +31,8 @@ mod demand_wait;
 #[path = "device_revoke.rs"]
 mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
+#[path = "guard_ranges.rs"]
+mod guard_ranges;
 #[path = "ksm_vm.rs"]
 mod ksm_vm;
 #[path = "map_count.rs"]
@@ -53,6 +55,7 @@ pub use device_revoke::{
     DeviceAliasCensus, DeviceFrameRefault, DeviceFrameRevocation, DeviceRefaultError,
     DeviceRefaultFuture, DeviceRefaultWait, MAX_DEVICE_REVOCATIONS,
 };
+use guard_ranges::GuardRanges;
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
 pub use nofault::NofaultReader;
@@ -332,6 +335,10 @@ fn past_shared_object(perms: RegionPerms) -> bool {
     perms.contains(RegionPerms::SHARED) && !perms.contains(RegionPerms::FILE_DEMAND)
 }
 
+/// How much of a range [`AddressSpace::madvise_dontneed`] releases at a time; a
+/// power of two.
+const DONTNEED_WINDOW: u64 = 256 << 20;
+
 /// `slots` (backing for the pages from `base`) with every guard-marked page
 /// zeroed. Leaf installers treat a zero slot as lazy and leave it unmapped,
 /// so a guarded SHARED page — which keeps its borrowed frame until
@@ -339,18 +346,19 @@ fn past_shared_object(perms: RegionPerms) -> bool {
 /// In a SHARED region (`shared`) a frame of a live device revocation is
 /// zeroed too: it is mapped again only by a fault after the revocation ends.
 fn guard_masked<'a>(
-    guards: &BTreeSet<u64>,
+    guards: &GuardRanges,
     base: u64,
     slots: &'a [PhysAddr],
     shared: bool,
 ) -> alloc::borrow::Cow<'a, [PhysAddr]> {
     let end = base.saturating_add((slots.len() as u64) << 12);
-    let masked = if guards.range(base..end).next().is_none() {
+    let masked = if guards.overlapping(base, end).next().is_none() {
         alloc::borrow::Cow::Borrowed(slots)
     } else {
         let mut masked = slots.to_vec();
-        for &page in guards.range(base..end) {
-            masked[((page - base) >> 12) as usize] = PhysAddr::new(0);
+        for (lo, hi) in guards.overlapping(base, end) {
+            masked[((lo - base) >> 12) as usize..((hi - base) >> 12) as usize]
+                .fill(PhysAddr::new(0));
         }
         alloc::borrow::Cow::Owned(masked)
     };
@@ -1389,14 +1397,14 @@ struct RegionTable {
     /// Kept under the same lock as `Region::phys` so the two authorities can
     /// never disagree at a visible transaction boundary.
     swap_pages: BTreeMap<u64, SwapPageState>,
-    /// Page-aligned user VAs carrying an `MADV_GUARD_INSTALL` marker — the
+    /// The user pages carrying an `MADV_GUARD_INSTALL` marker — the
     /// analogue of Linux's guard PTE marker. A guarded page has no backing
     /// (private) or no leaf (shared) and every fault on it is `GuardPage`.
     /// Keyed by VA like `swap_pages`, but unlike swap it cannot make the
     /// structural paths refuse: fork copies markers, mremap moves them and
     /// munmap drops them, exactly as Linux treats the PTE markers. Splits,
     /// merges, mprotect and MADV_DONTNEED keep VAs, so they leave it alone.
-    guard_pages: BTreeSet<u64>,
+    guard_pages: GuardRanges,
     /// Maintained Linux mm-counters (total_vm/locked_vm/data_vm/RSS). See
     /// [`RegionAcct`] for the maintenance contract. Replaces the former lazy
     /// `mapped_bytes_cache`: the cache was invalidated by every mutation, so
@@ -1719,7 +1727,7 @@ impl RegionTable {
             demand_pages: DemandClaims::try_new()?,
             cow_pages: BTreeMap::new(),
             swap_pages: BTreeMap::new(),
-            guard_pages: BTreeSet::new(),
+            guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             stack_chain_cache: Cell::new(None),
             changes: Cell::new(0),
@@ -1752,7 +1760,7 @@ impl RegionTable {
             demand_pages: DemandClaims::empty_placeholder(),
             cow_pages: BTreeMap::new(),
             swap_pages: BTreeMap::new(),
-            guard_pages: BTreeSet::new(),
+            guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             stack_chain_cache: Cell::new(None),
             changes: Cell::new(0),
@@ -1949,7 +1957,7 @@ impl RegionTable {
             // step over it.
             if let Some(i) = (first..first + count).find(|&i| {
                 region.phys.get(i).is_none_or(|p| p.raw() == 0)
-                    && !self.guard_pages.contains(&(rb + (i as u64) * 4096))
+                    && !self.guard_pages.contains(rb + (i as u64) * 4096)
             }) {
                 return Some(page + ((i - first) as u64) * 4096);
             }
@@ -1957,21 +1965,11 @@ impl RegionTable {
         None
     }
 
-    /// Remove and return the guard markers in `[lo, hi)`.
-    fn take_guards(&mut self, lo: u64, hi: u64) -> BTreeSet<u64> {
-        let mut from_lo = self.guard_pages.split_off(&lo);
-        let mut from_hi = from_lo.split_off(&hi);
-        self.guard_pages.append(&mut from_hi);
-        from_lo
-    }
-
     /// Drop the guard markers in `[lo, hi)` — the range stopped being
     /// mapped (munmap, MAP_FIXED replacement, an mremap source or a
     /// truncated tail), which takes Linux's PTE markers with it.
     fn drop_guards(&mut self, lo: u64, hi: u64) {
-        if lo < hi && !self.guard_pages.is_empty() {
-            drop(self.take_guards(lo, hi));
-        }
+        self.guard_pages.remove(lo, hi);
     }
 
     /// Move the guard markers of `[lo, hi)` by `new_lo - lo` (mremap moves
@@ -1980,8 +1978,9 @@ impl RegionTable {
         if lo >= hi || self.guard_pages.is_empty() {
             return;
         }
-        for page in self.take_guards(lo, hi) {
-            self.guard_pages.insert(page - lo + new_lo);
+        for (start, end) in self.guard_pages.take(lo, hi) {
+            self.guard_pages
+                .insert(start - lo + new_lo, end - lo + new_lo);
         }
     }
 
@@ -10613,7 +10612,7 @@ impl AddressSpace {
             // backed-page repair: a guarded SHARED page keeps its frame (the
             // data outlives the guard, as page-cache data does on Linux) but
             // must not be mapped again until MADV_GUARD_REMOVE.
-            if regions.guard_pages.contains(&(v & !0xFFF)) {
+            if regions.guard_pages.contains(v) {
                 return Err(AddressSpaceError::GuardPage);
             }
             let index = ((v - rb) >> 12) as usize;
@@ -10772,7 +10771,7 @@ impl AddressSpace {
             // `handle_pte_marker` and the PROT_NONE admission, as in
             // claim_demand_page_mode with force = false.
             if perms.prot_only().0 == 0
-                || regions.guard_pages.contains(&v)
+                || regions.guard_pages.contains(v)
                 || past_shared_object(perms)
             {
                 continue;
@@ -13664,7 +13663,21 @@ impl AddressSpace {
                 return Err(AddressSpaceError::Unmapped);
             }
         }
+        // A part at a time, so that neither the time with interrupts off nor the
+        // list of released frames grows with the length (Linux zaps in batches).
+        let mut from = lo;
+        while from < hi {
+            let to = (from | (DONTNEED_WINDOW - 1)).saturating_add(1).min(hi);
+            self.dontneed_window(from, to)?;
+            from = to;
+        }
+        Ok(())
+    }
 
+    /// [`Self::madvise_dontneed`] for `[lo, hi)`, which is mapped. The caller
+    /// holds the VMA transaction and keeps swap transitions out.
+    fn dontneed_window(&self, lo: u64, hi: u64) -> Result<(), AddressSpaceError> {
+        let mut to_release: Vec<crate::frame::PhysFrame> = Vec::new();
         // Collect the frames to free outside the lock. We stamp
         // `phys[i] = 0` AND tear down the leaf PTE while we hold the
         // lock, so a concurrent demand-fault observes a consistent
@@ -13675,8 +13688,6 @@ impl AddressSpace {
         // the same "backed bookkeeping over an absent PTE" terminal
         // state (an infinite-#PF loop before `demand_alloc_page`
         // learned to self-heal it).
-        let mut to_release: Vec<crate::frame::PhysFrame> = Vec::new();
-        let mut touched = false;
         {
             let mut g = self.regions.lock();
             if g.swap_in_transit(lo, hi) {
@@ -13705,7 +13716,6 @@ impl AddressSpace {
                 if rb >= hi || re <= lo {
                     return;
                 }
-                touched = true;
                 // LOCKED region — hint is honoured as a no-op so
                 // mlock'd pages stay resident.
                 if r.perms.contains(RegionPerms::LOCKED) {
@@ -13780,14 +13790,11 @@ impl AddressSpace {
                 .resident_pages
                 .saturating_sub(to_release.len() as u64);
         }
-        if !touched {
-            return Err(AddressSpaceError::Unmapped);
-        }
         if !to_release.is_empty() {
             // Shoot down remote TLB entries after releasing `regions` (an
             // `IrqSafeSpinLock`) and before returning frames to the buddy or
             // returning to userspace while the VMA remains live.
-            self.flush_region_broadcast(base, (hi - lo) >> 12);
+            self.flush_region_broadcast(VirtAddr::new(lo), (hi - lo) >> 12);
         }
         if !to_release.is_empty() && self.root.as_u64() != 0 {
             // `to_release` is authoritative data backing only. The batched
@@ -13836,6 +13843,7 @@ impl AddressSpace {
         let mut spans: Vec<(u64, u64)> = Vec::new();
         let mut cursor = lo;
         let mut hole = false;
+        let mut no_room = false;
         let mut invalid = huge_stop < hi;
         for r in g.overlapping(lo, hi) {
             let rb = r.base.as_u64().max(lo);
@@ -13852,13 +13860,19 @@ impl AddressSpace {
             if rb > cursor {
                 hole = true;
             }
-            match spans.last_mut() {
-                Some(last) if last.1 == rb => last.1 = re,
-                _ => spans.push((rb, re)),
+            if let Some(last) = spans.last_mut().filter(|last| last.1 == rb) {
+                last.1 = re;
+            } else if spans.try_reserve(1).is_err() {
+                no_room = true;
+                break;
+            } else {
+                spans.push((rb, re));
             }
             cursor = re;
         }
-        let result = if invalid {
+        let result = if no_room {
+            Err(AddressSpaceError::AllocationFailed)
+        } else if invalid {
             Err(AddressSpaceError::OutOfRange)
         } else if hole || cursor < hi {
             Err(AddressSpaceError::Unmapped)
@@ -13888,8 +13902,10 @@ impl AddressSpace {
     /// pages only lose their leaves (the frames belong to the page cache or a
     /// shared object, whose data comes back once the guard is removed).
     ///
-    /// Errors and partial progress follow [`Self::guard_walk`]. The markers
-    /// are installed BEFORE the pages are released, so a racing fault
+    /// Errors and partial progress follow [`Self::guard_walk`]. An address
+    /// space has at most `vm.max_map_count` separate runs of guard pages; a call
+    /// that would make more is `AllocationFailed` and changes nothing. The
+    /// markers are installed BEFORE the pages are released, so a racing fault
     /// already sees the guard and cannot repopulate a page in between.
     pub fn madvise_guard_install(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
         let (lo, hi) = Self::guard_range(base, len)?;
@@ -13900,10 +13916,15 @@ impl AddressSpace {
         let (spans, walk) = {
             let mut g = self.regions.lock();
             let (spans, walk) = Self::guard_walk(&g, lo, hi, huge_stop, false);
+            let new = spans
+                .iter()
+                .filter(|(start, end)| !g.guard_pages.joins(*start, *end))
+                .count();
+            if new != 0 && (g.guard_pages.len() + new) as u64 > max_map_count() {
+                return Err(AddressSpaceError::AllocationFailed);
+            }
             for &(start, end) in &spans {
-                for page in (start..end).step_by(4096) {
-                    g.guard_pages.insert(page);
-                }
+                g.guard_pages.insert(start, end);
                 // A marked page refuses pins from here on and loses its leaf
                 // below (Linux MADV_GUARD_INSTALL zaps the range).
                 self.notify_invalidate(start, end, crate::mmu_notifier::MmuNotifierEvent::Clear);
@@ -13966,6 +13987,14 @@ impl AddressSpace {
         let huge_stop = self.guard_huge_stop(lo, hi);
         let mut g = self.regions.lock();
         let (spans, walk) = Self::guard_walk(&g, lo, hi, huge_stop, true);
+        // Only a hole in the middle of a run makes one more of them.
+        if spans
+            .iter()
+            .any(|(start, end)| g.guard_pages.splits(*start, *end))
+            && g.guard_pages.len() as u64 >= max_map_count()
+        {
+            return Err(AddressSpaceError::AllocationFailed);
+        }
         for (start, end) in spans {
             g.drop_guards(start, end);
         }
@@ -13974,10 +14003,7 @@ impl AddressSpace {
 
     /// Whether the page at `va` carries a guard marker.
     pub fn is_guard_page(&self, va: VirtAddr) -> bool {
-        self.regions
-            .lock()
-            .guard_pages
-            .contains(&(va.as_u64() & !0xFFF))
+        self.regions.lock().guard_pages.contains(va.as_u64())
     }
 
     /// Linux-shaped lazy `madvise(MADV_FREE)`: mark the range's resident
@@ -14204,7 +14230,7 @@ impl AddressSpace {
         &self,
         regions: impl Iterator<Item = &'a Region>,
         total_pages: u64,
-        guards: &BTreeSet<u64>,
+        guards: &GuardRanges,
         cow_readonly: bool,
     ) {
         use crate::x86_64::paging::{rewrite_4kb_scatter_range, TLB_SINGLE_PAGE_FLUSH_CEILING};
@@ -14301,7 +14327,7 @@ impl AddressSpace {
         &self,
         regions: impl Iterator<Item = &'a Region>,
         _total_pages: u64,
-        guards: &BTreeSet<u64>,
+        guards: &GuardRanges,
         cow_readonly: bool,
     ) {
         use crate::aarch64::paging::rewrite_4kb_scatter_range;
@@ -14361,7 +14387,7 @@ impl AddressSpace {
         &self,
         _regions: impl Iterator<Item = &'a Region>,
         _total_pages: u64,
-        _guards: &BTreeSet<u64>,
+        _guards: &GuardRanges,
         _cow_readonly: bool,
     ) {
     }
@@ -15371,10 +15397,17 @@ impl AddressSpace {
             unsafe { self.fork_swap_pages_into(&g, &child, &mut child_regions, swap_records) }?;
             // `copy_page_range` copies guard PTE markers into the child. Only
             // markers inside a region the child actually received carry over.
-            for &page in &g.guard_pages {
-                if child_regions.containing(page).is_some() {
-                    child_regions.guard_pages.insert(page);
+            if child_regions.len() == g.len() {
+                child_regions.guard_pages = g.guard_pages.clone();
+            } else {
+                let mut copied = GuardRanges::new();
+                for (start, end) in g.guard_pages.iter() {
+                    for region in child_regions.overlapping(start, end) {
+                        let base = region.base.as_u64();
+                        copied.insert(base.max(start), base.saturating_add(region.len).min(end));
+                    }
                 }
+                child_regions.guard_pages = copied;
             }
         }
         // Every registry-owned regular alias is now retained by the child.
@@ -16604,7 +16637,7 @@ impl AddressSpace {
         let g = self.regions.lock();
         let v = page_va.as_u64();
         // Never reinstall a leaf over a guard marker.
-        if g.guard_pages.contains(&v) {
+        if g.guard_pages.contains(v) {
             return Err(AddressSpaceError::GuardPage);
         }
         // Nor over a swap entry: map_4kb overwrites any non-present leaf, so
@@ -16735,7 +16768,7 @@ impl AddressSpace {
         let g = self.regions.lock();
         let v = page_va.as_u64();
         // Never reinstall a leaf over a guard marker.
-        if g.guard_pages.contains(&v) {
+        if g.guard_pages.contains(v) {
             return Err(AddressSpaceError::GuardPage);
         }
         let region = g
@@ -16963,7 +16996,7 @@ impl AddressSpace {
             }
             // GUP fails on a guard marker (no present PTE, and the fault it
             // would take is VM_FAULT_SIGSEGV).
-            if regions.guard_pages.contains(&(address & !0xFFF)) {
+            if regions.guard_pages.contains(address) {
                 return Err(PinRefusal::NoPage);
             }
             let index = ((address - region.base.raw()) / 4096) as usize;
@@ -17430,7 +17463,7 @@ impl AddressSpace {
                 // A guard marker is copied instead of what it replaces, which
                 // MADV_GUARD_INSTALL may not have dropped here yet.
                 if child_regions.containing(page.as_u64()).is_none()
-                    || regions.guard_pages.contains(&page.as_u64())
+                    || regions.guard_pages.contains(page.as_u64())
                 {
                     continue;
                 }
@@ -17486,7 +17519,7 @@ impl AddressSpace {
     ) -> Result<SwapInClaim<'_>, AddressSpaceError> {
         let mut table = self.regions.lock();
         // A guard marker wins over any swap state (see claim_demand_page).
-        if table.guard_pages.contains(&v) {
+        if table.guard_pages.contains(v) {
             return Err(AddressSpaceError::GuardPage);
         }
         match table.swap_pages.get(&v) {

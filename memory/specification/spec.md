@@ -1320,6 +1320,8 @@ impl AddressSpace {
     /// borrowed frame but loses its leaf, and no installer (fault repair,
     /// `materialize`, mprotect, mremap) maps it until the marker is removed.
     /// Populate (mlock, MAP_POPULATE) skips guarded pages.
+    /// Markers are kept as runs of pages, whatever their length; one run more
+    /// than `vm.max_map_count` is `AllocationFailed` (ENOMEM), for both calls.
     ///
     /// Errors follow `madvise_walk_vmas`: VMAs are visited in order; a
     /// LOCK_EXEMPT (`VM_SPECIAL`) or hugetlb VMA — or, for install only, a

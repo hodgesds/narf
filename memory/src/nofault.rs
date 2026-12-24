@@ -154,7 +154,7 @@ impl<'a> NofaultReader<'a> {
         if let Some(region) = self.regions.containing(page) {
             // A guard page reads as a fault (a guarded SHARED page still owns
             // its frame, so the backing alone cannot say).
-            if !self.admits(region.perms) || self.regions.guard_pages.contains(&page) {
+            if !self.admits(region.perms) || self.regions.guard_pages.contains(page) {
                 return None;
             }
             let phys = region.backing_at(((page - region.base.as_u64()) / PAGE) as usize);
