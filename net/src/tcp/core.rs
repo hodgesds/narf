@@ -5009,22 +5009,16 @@ fn tick_delayed_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     }
 }
 
-fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let due = {
-        let t = arc.lock();
-        t.persist_deadline_cycles != 0
-            && narf_scheduler::narf_time::now_cycles() >= t.persist_deadline_cycles
-    };
-    if due {
-        fire_probe(arc);
-    }
-}
-
 /// `tcp_probe_timer` and `tcp_write_wakeup`: ask the peer for its window, or
 /// give the connection up.
-fn fire_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (action, open, err) = {
         let mut t = arc.lock();
+        let deadline = t.persist_deadline_cycles;
+        if deadline == 0 || narf_scheduler::narf_time::now_cycles() < deadline {
+            return;
+        }
+        // Taken: a second caller does not probe again.
         t.persist_deadline_cycles = 0;
         let action = recovery::probe_timer(&mut t);
         let open = recovery::receiver_room(&t, t.snd_nxt) != 0;
