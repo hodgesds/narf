@@ -1737,6 +1737,149 @@ kernel_test_in!(
     phoenix_queue_reset_cancels_its_context_and_gives_up_on_repeats
 );
 
+/// One open of a card, with a buffer mapped at `va` and one context.
+struct Client {
+    gem: crate::amdgpu_gem::GemState,
+    vm: VmState,
+    handle: u32,
+    ctx: crate::amdgpu_ctx::CtxState,
+    id: u32,
+    syncobjs: IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    lists: crate::amdgpu_bo_list::BoListTable,
+}
+impl Client {
+    fn new(card: u32, va: u64) -> Self {
+        let (gem, vm, handle) = client_space(card, va, 0x2000);
+        let ctx = crate::amdgpu_ctx::CtxState::new();
+        Self {
+            gem,
+            vm,
+            handle,
+            id: ctx.alloc(0).unwrap(),
+            ctx,
+            syncobjs: IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            lists: crate::amdgpu_bo_list::BoListTable::new(),
+        }
+    }
+    fn open(&self) -> crate::amdgpu_cs::CsOpen<'_> {
+        crate::amdgpu_cs::CsOpen {
+            vm: &self.vm,
+            gem: &self.gem,
+            ctx: &self.ctx,
+            syncobjs: &self.syncobjs,
+            bo_lists: &self.lists,
+            files: None,
+        }
+    }
+}
+/// An `AMDGPU_CS` of one 16-byte GFX IB: `drm_amdgpu_cs` and what it names.
+struct CsRequest {
+    words: Box<[u64; 3]>,
+    _chunks: Box<[u64; 1]>,
+    _chunk: Box<[u64; 2]>,
+    _ib: Box<[u32; 8]>,
+}
+impl CsRequest {
+    fn new(ctx_id: u32, va: u64) -> Self {
+        let gfx = uapi::AMDGPU_HW_IP_GFX;
+        let ib = Box::new([0, 0, va as u32, (va >> 32) as u32, 16, gfx, 0, 0]);
+        let id = u64::from(uapi::AMDGPU_CHUNK_ID_IB) | 8 << 32;
+        let chunk = Box::new([id, ib.as_ptr() as u64]);
+        let chunks = Box::new([chunk.as_ptr() as u64]);
+        Self {
+            words: Box::new([u64::from(ctx_id), 1, chunks.as_ptr() as u64]),
+            _chunks: chunks,
+            _chunk: chunk,
+            _ib: ib,
+        }
+    }
+    fn arg(&mut self) -> usize {
+        self.words.as_mut_ptr() as usize
+    }
+}
+const fn amd(nr: u32) -> u32 {
+    0xc000_0000 | (0x64 << 8) | (0x40 + nr)
+}
+
+/// The store of an ioctl's answer may have to wait for its page. Other clients
+/// and a GPU reset need the placement gate meanwhile, so neither `AMDGPU_CS`
+/// nor `GEM_CREATE` holds it there.
+fn phoenix_answers_are_stored_without_the_placement_gate() -> TestResult {
+    use crate::drm_ioctl_bridge::kernel_test_buffers::BeforeWrite;
+    const CARD: u32 = 0x9d31_0838;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    static FREE: AtomicU32 = AtomicU32::new(0);
+    fn probe() -> Result<(), FsError> {
+        if crate::amdgpu_gem::try_placement(CARD).is_some() {
+            FREE.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+    FREE.store(0, Ordering::Release);
+    let (_engine, _backend) = phoenix_engine(CARD, 52);
+    let client = Client::new(CARD, VA);
+    let mut request = CsRequest::new(client.id, VA);
+    let gem = crate::amdgpu_gem::GemState::for_card(CARD);
+    let create = amd(uapi::DRM_AMDGPU_GEM_CREATE);
+    let buffer = || [4096, 0, u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT), 0];
+    let _probe = BeforeWrite::new(probe);
+    let open = client.open();
+    let cs = crate::amdgpu_cs::dispatch_async(CARD, amd(uapi::DRM_AMDGPU_CS), request.arg(), &open);
+    assert_eq!(run(cs), Ok(0));
+    assert_eq!(FREE.load(Ordering::Acquire), 1);
+    let mut args = buffer();
+    let made = crate::amdgpu_gem::dispatch_async(create, args.as_mut_ptr() as usize, &gem);
+    assert_eq!(run(made), Some(Ok(0)));
+    assert_eq!(FREE.load(Ordering::Acquire), 2);
+    let mut args = buffer();
+    let made = crate::amdgpu_gem::dispatch(create, args.as_mut_ptr() as usize, &gem);
+    assert_eq!(made, Ok(0));
+    assert_eq!(FREE.load(Ordering::Acquire), 3);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_answers_are_stored_without_the_placement_gate
+);
+
+/// A submission that waits under the placement gate for another driver's
+/// fence lets go of the gate when a GPU reset needs it.
+fn phoenix_reset_ends_waits_under_the_placement_gate() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    struct Never;
+    impl narf_filesystem::DrmFence for Never {
+        fn is_signalled(&self) -> bool {
+            false
+        }
+        fn wait(&self, _: u64) -> bool {
+            false
+        }
+    }
+    const CARD: u32 = 0x9d31_0839;
+    let (engine, _backend) = phoenix_engine(CARD, 53);
+    let never = || alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>];
+    let now = narf_time::monotonic_ns();
+    let wait = |holds_gate| crate::amdgpu_cs::wait_kernel(CARD, never(), now, holds_gate);
+    let (mut held, mut free) = (Box::pin(wait(true)), Box::pin(wait(false)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(held.as_mut().poll(&mut cx).is_pending());
+    assert!(free.as_mut().poll(&mut cx).is_pending());
+    engine.jobs.lock().finish(FsError::Canceled);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert_eq!(
+        held.as_mut().poll(&mut cx),
+        Poll::Ready(Err(FsError::Canceled))
+    );
+    assert!(free.as_mut().poll(&mut cx).is_pending());
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_ends_waits_under_the_placement_gate
+);
+
 fn gfx11_submit_returns_at_once_while_throttle_blocked() -> TestResult {
     use crate::amdgpu_cs::Submitter as _;
     use core::task::{Context, Waker};

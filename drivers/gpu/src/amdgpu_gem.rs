@@ -1961,7 +1961,7 @@ fn note_dumb_failure<T>(card: u32, bytes: u64, result: &Result<T, FsError>) {
 /// before it is refused with `NoSpace`.
 async fn create_async(state: &GemState, arg: usize) -> Result<u64, FsError> {
     let Some(card) = state.card else {
-        return create_locked(state, arg, None);
+        return report_create(arg, create_locked(state, arg, None)?);
     };
     ensure_placement_live(card)?;
     let req = parse_create(arg)?;
@@ -2004,7 +2004,13 @@ async fn create_async(state: &GemState, arg: usize) -> Result<u64, FsError> {
                 }
             }
         };
-        return finish_create(state, arg, object);
+        // A failed insert drops the object, which returns its memory (once a
+        // clear still queued for it is done: `VramClear`).
+        let handle = state.insert(object)?;
+        // The report may have to wait for its page, and other clients and a
+        // reset need the gate.
+        drop(gate);
+        return report_create(arg, handle);
     }
 }
 
@@ -2776,8 +2782,9 @@ fn create(state: &GemState, arg: usize) -> Result<u64, FsError> {
         Some(card) => Some(try_placement_live(card)?.ok_or(FsError::Busy)?),
         None => None,
     };
-    let result = create_locked(state, arg, gate.as_ref());
+    let handle = create_locked(state, arg, gate.as_ref());
     drop(gate);
+    let result = handle.and_then(|handle| report_create(arg, handle));
     note_create_failure(state, arg, &result);
     result
 }
@@ -2991,12 +2998,12 @@ fn place_vram(
 /// synchronous path of in-kernel callers; [`create_async`] is a user
 /// open's). Admission spans heap lookup, reservation and CARD_OBJECTS
 /// publication. A card-less software object has no device placement to
-/// exclude.
+/// exclude. The caller reports the new handle ([`report_create`]).
 fn create_locked(
     state: &GemState,
     arg: usize,
     gate: Option<&PlacementGuard>,
-) -> Result<u64, FsError> {
+) -> Result<u32, FsError> {
     if state.card != gate.map(PlacementGuard::card) {
         return Err(FsError::InvalidData);
     }
@@ -3005,7 +3012,7 @@ fn create_locked(
         Some(object) => object,
         None => req.object(state.card, GemPlacement::new_system(req.byte_len)?),
     };
-    finish_create(state, arg, object)
+    state.insert(object)
 }
 
 /// `amdgpu_gem_userptr_ioctl` on `drm_amdgpu_gem_userptr { addr, size,
@@ -3105,12 +3112,8 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// Give a new buffer a handle and report it.
-fn finish_create(state: &GemState, arg: usize, object: GemObject) -> Result<u64, FsError> {
-    // A failed insert drops the object, which returns its memory (once a
-    // clear still queued for it is done: `VramClear`).
-    let handle = state.insert(object)?;
-
+/// Report the handle of a new buffer. Never under the placement gate.
+fn report_create(arg: usize, handle: u32) -> Result<u64, FsError> {
     // `drm_amdgpu_gem_create_out`: handle, _pad.
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&handle.to_le_bytes());

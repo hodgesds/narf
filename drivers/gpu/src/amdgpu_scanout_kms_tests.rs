@@ -622,6 +622,44 @@ kernel_test_in!(
     kms_prepare_copies_once_and_rechecks_master_after_wait
 );
 
+/// Setting a CRTC's OUT_FENCE_PTR stores -1 there before the request takes
+/// the placement gate: the store may have to wait for its page.
+fn kms_out_fence_is_cleared_before_the_placement_gate() -> TestResult {
+    let Ok(f) = Fixture::new(1) else {
+        return TestResult::Fail("fixture");
+    };
+    let Some(_gate) = gem::try_placement(f.index) else {
+        return TestResult::Fail("placement admission");
+    };
+    let slot = core::sync::atomic::AtomicI32::new(7);
+    let mut property = vec![0u8; 20];
+    property[..8].copy_from_slice(&(slot.as_ptr() as u64).to_le_bytes());
+    property[8..12].copy_from_slice(&CRTC_OUT_FENCE_PTR_PROP_ID.to_le_bytes());
+    property[12..16].copy_from_slice(&CRTC.to_le_bytes());
+    property[16..20].copy_from_slice(&DRM_MODE_OBJECT_CRTC.to_le_bytes());
+    let mut request = alloc::boxed::Box::pin(dispatch(
+        f.index,
+        MASTER,
+        drm_uapi::iowr(u32::from(b'd'), 0xba, 20),
+        property.as_mut_ptr() as usize,
+        &f.gem,
+        None,
+        None,
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    if !request.as_mut().poll(&mut context).is_pending() {
+        return TestResult::Fail("request did not wait for placement");
+    }
+    if slot.load(core::sync::atomic::Ordering::Acquire) != -1 {
+        return TestResult::Fail("the fence slot is written under the placement gate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    kms_out_fence_is_cleared_before_the_placement_gate
+);
+
 fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
     let Ok(f) = Fixture::new(2) else {
         return TestResult::Fail("fixture");

@@ -206,6 +206,31 @@ impl Request {
             _ => Err(FsError::Unsupported),
         }
     }
+    /// `drm_atomic_crtc_set_property`: setting OUT_FENCE_PTR stores -1 there.
+    /// Before the placement gate is taken, as the store may have to wait for
+    /// its page.
+    fn clear_out_fence(&self, mode: &ModeState, open: u64) -> Result<(), FsError> {
+        let Self::Property {
+            object,
+            kind,
+            prop: CRTC_OUT_FENCE_PTR_PROP_ID,
+            value: value @ 1..,
+        } = self
+        else {
+            return Ok(());
+        };
+        {
+            let c = mode.lock();
+            if !c.is_master(open) {
+                return Err(FsError::PermissionDenied);
+            }
+            if set_property_object(&c, *object, *kind)? != DRM_MODE_OBJECT_CRTC {
+                return Ok(());
+            }
+        }
+        // SAFETY: original checked UAPI output; guarded copy faults cleanly.
+        unsafe { copy_out(*value as usize, &(-1i32).to_le_bytes()) }
+    }
     fn test_only(&self) -> bool {
         matches!(self,Self::Atomic(a) if a.flags & 0x0100 != 0)
     }
@@ -328,19 +353,12 @@ impl Request {
                 prop,
                 value,
             } => {
-                let kind = {
+                {
                     let c = mode.lock();
                     if let Some(a) = admission {
                         a.check(&c)?;
                     }
-                    set_property_object(&c, *object, *kind)?
-                };
-                if kind == DRM_MODE_OBJECT_CRTC
-                    && *prop == CRTC_OUT_FENCE_PTR_PROP_ID
-                    && *value != 0
-                {
-                    // SAFETY: original checked UAPI output; guarded copy faults cleanly.
-                    unsafe { copy_out(*value as usize, &(-1i32).to_le_bytes())? };
+                    set_property_object(&c, *object, *kind)?;
                 }
                 atomic_commit(
                     card,
@@ -669,6 +687,8 @@ pub(crate) async fn dispatch(
             };
             return req.commit(card, &mode, &ctx, events, out, Some(&admission));
         }
+        req.clear_out_fence(&mode, open)
+            .map_err(|e| note_kms_step(nr, "out-fence", e))?;
         let gate = crate::amdgpu_gem::lock_placement_live(card)
             .await
             .map_err(|e| note_kms_step(nr, "placement-gate", e))?;

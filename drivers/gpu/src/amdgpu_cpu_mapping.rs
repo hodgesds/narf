@@ -144,6 +144,7 @@ pub(crate) fn prepare(object: &GemObject) -> Option<narf_filesystem::FsFuture<'s
         card,
         fences,
         narf_time::monotonic_ns(),
+        false,
     )))
 }
 

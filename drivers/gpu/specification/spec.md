@@ -11381,6 +11381,7 @@ the existing bounds (256 objects, 4096 properties) and guarded copies every
 nested array. Target resolution and commit use that same snapshot; no
 request header, property array, connector id or cursor handle is reread
 after migration. TEST_ONLY neither acquires placement admission nor migrates.
+Setting a CRTC's OUT_FENCE_PTR stores its -1 before admission is taken.
 SETCRTC/PAGE_FLIP/SETPLANE prepare only their named enabled framebuffer;
 atomic and plane-property requests prepare each touched plane's final
 enabled framebuffer after inheriting its current FB_ID/CRTC_ID. Disables
@@ -15256,6 +15257,10 @@ paths; only the tables differ.
   gets no fence, as in Linux. The `WAIT_FOR_SUBMIT` timeline wait is the
   only dependency wait left in the ioctl (5 s cap); kernel fences stay in
   the ioctl too (5 s cap), as residency, not submission dependencies.
+  Nobody stores to user memory under the placement gate, since the store may
+  have to wait for its page: `AMDGPU_CS` and `GEM_CREATE` let go of it before
+  they report their handle. A wait under the gate (`wait_kernel` with `holds_gate`,
+  `amdgpu_vm::relocate`) ends with `Canceled` once a reset needs the gate.
 - `amdgpu_bo_list`: `dispatch(cmd, arg, &BoListTable, &GemState)` is
   `DRM_IOCTL_AMDGPU_BO_LIST` (CREATE / UPDATE / DESTROY, entries read as
   `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki EINVAL, unknown

@@ -651,13 +651,19 @@ pub(crate) fn submitter(card: u32) -> Option<Arc<dyn Submitter>> {
         .map(|(_, s)| s.clone())
 }
 
+/// Whether a reset that keeps VRAM is about to replace `card`'s engine
+/// ([`Submitter::resetting`]).
+pub(crate) fn resetting(card: u32) -> bool {
+    submitter(card).is_some_and(|engine| engine.resetting())
+}
+
 /// `card`'s placement admission, once no reset is replacing its engine. The
 /// reset itself holds the gate from before it withdraws the old engine until
 /// the new one serves, or until it gave up.
 pub(crate) async fn lock_serving(card: u32) -> Result<crate::amdgpu_gem::PlacementGuard, FsError> {
     loop {
         let gate = crate::amdgpu_gem::lock_placement_live(card).await?;
-        if !submitter(card).is_some_and(|engine| engine.resetting()) {
+        if !resetting(card) {
             return Ok(gate);
         }
         drop(gate);
@@ -1122,16 +1128,21 @@ async fn nap() {
 }
 
 /// Wait for `fences` (a buffer's clear or move), up to five seconds from
-/// `started`; `NoDevice` once the card is lost.
+/// `started`; `NoDevice` once the card is lost. A caller that `holds_gate`
+/// (placement) stops with `Canceled` once a reset waits for it.
 pub(crate) async fn wait_kernel(
     card: u32,
     fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
     started: u64,
+    holds_gate: bool,
 ) -> Result<(), FsError> {
     let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
     for fence in fences {
         while !fence.is_signalled() {
             crate::amdgpu_gem::ensure_placement_live(card)?;
+            if holds_gate && resetting(card) {
+                return Err(FsError::Canceled);
+            }
             if poll_cap.tripped()
                 || narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000)
             {
@@ -1197,7 +1208,7 @@ async fn admit_submission<'a>(
         if pending.is_empty() {
             narf_scheduler::yield_now().await;
         } else {
-            wait_kernel(card, pending, started).await?;
+            wait_kernel(card, pending, started, false).await?;
         }
     }
 }
@@ -1437,6 +1448,10 @@ async fn dispatch_on(
     let mut admission = admit_submission(card, vm, &locked, started).await?;
     deps.append(&mut admission.implicit);
     for object in &listed {
+        if engine.resetting() {
+            // The reset needs the gate held here.
+            return Err(FsError::Canceled);
+        }
         let to_vram = object.preferred_domains() & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0;
         if object.system() == to_vram && object.cpu_visible() {
             // Failed promotion preserves the current valid placement. A
@@ -1461,6 +1476,7 @@ async fn dispatch_on(
                     .resv
                     .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
                 started,
+                true,
             )
             .await?;
         }
@@ -1517,7 +1533,9 @@ async fn dispatch_on(
             core.replace_fence(Some(fence));
         }
     }
-    // `drm_amdgpu_cs_out.handle`.
+    // `drm_amdgpu_cs_out.handle`. The store may have to wait for its page, so
+    // not under the placement gate, which other clients and a reset need.
+    drop(admission);
     // SAFETY: as above.
     unsafe { copy_out(arg, &seq.to_le_bytes())? };
     Ok(0)

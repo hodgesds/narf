@@ -638,6 +638,27 @@ impl Drop for Rebind {
 /// refuses the move `Busy`.
 pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
 
+/// Wait for `fences` under the placement gate: `Busy` once `deadline` passed,
+/// `Canceled` once a reset waits for that gate.
+async fn settle(
+    card: u32,
+    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    deadline: u64,
+) -> Result<(), FsError> {
+    for fence in fences {
+        while !fence.is_signalled() {
+            if crate::amdgpu_cs::resetting(card) {
+                return Err(FsError::Canceled);
+            }
+            if narf_time::monotonic_ns() >= deadline {
+                return Err(FsError::Busy);
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+        }
+    }
+    Ok(())
+}
+
 /// Move a BO and rebind every registered VM which maps it. Waiting occurs
 /// before releasing any address lease; cancellation leaves mappings
 /// untouched. CPU leases and unregistered VM mappings still pin backing.
@@ -727,18 +748,15 @@ pub(crate) async fn relocate(
     if engine_move {
         // Async move: wait only for KERNEL fences — a clear still landing,
         // a prior move — never for the jobs still reading the source.
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= deadline {
-                    return Err(FsError::Busy);
-                }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-            }
-        }
+        settle(
+            card,
+            object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel),
+            deadline,
+        )
+        .await?;
     } else {
         if let Some(engine) = crate::amdgpu_cs::submitter(card) {
             for ticket in jobs {
@@ -753,18 +771,15 @@ pub(crate) async fn relocate(
         } else if !jobs.is_empty() {
             return Err(FsError::NoDevice);
         }
-        for fence in object
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
-        {
-            while !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= deadline {
-                    return Err(FsError::Busy);
-                }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
-            }
-        }
+        settle(
+            card,
+            object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep),
+            deadline,
+        )
+        .await?;
     }
     // Above-BAR sources and NO_CPU_ACCESS System sources have no CPU
     // mappings. Copy with GPU leases intact; cancellation preserves all PTEs.
@@ -1573,11 +1588,7 @@ pub async fn dispatch_async(
         // Sample only after admission, retained through the actual edit.
         if let Err(error) = wait_mapping_jobs(vm, &bytes).await {
             // A reset stops the jobs that the edit waits for.
-            let reset = vm
-                .card()
-                .and_then(crate::amdgpu_cs::submitter)
-                .is_some_and(|engine| engine.resetting());
-            if reset {
+            if vm.card().is_some_and(crate::amdgpu_cs::resetting) {
                 continue;
             }
             return Some(Err(error));

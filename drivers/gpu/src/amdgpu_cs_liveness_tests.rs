@@ -186,6 +186,7 @@ fn cs_kernel_dependency_wait_refuses_terminal_card() -> TestResult {
         CARD,
         alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>],
         narf_time::monotonic_ns(),
+        false,
     ));
     assert_eq!(result, Err(FsError::NoDevice));
     drop(guard);
