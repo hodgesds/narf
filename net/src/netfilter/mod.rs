@@ -314,10 +314,13 @@ impl<'a> PktCtx<'a> {
         self.packet.to_mut()
     }
 
-    /// The state of the packet's namespace, if it has any yet. Looked up once
-    /// for all the filter's parts of a hook point.
+    /// The state of the packet's namespace, if it has any yet; `None` for the
+    /// initial one. Looked up once for all hooks of a hook point.
     fn netfilter(&mut self) -> Option<alloc::sync::Arc<namespace::NetfilterNamespace>> {
         let id = self.net_ns_id;
+        if id == 0 {
+            return None;
+        }
         self.netfilter
             .get_or_insert_with(|| namespace::lookup(id))
             .clone()

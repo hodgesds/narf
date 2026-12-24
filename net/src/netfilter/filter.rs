@@ -12,14 +12,15 @@
 //! `prerouting`, `input`, `forward`, `output` or `postrouting` is that
 //! hook's base chain and accepts by default.
 //!
-//! Filter hooks run at priority `0` so they sit *between* conntrack
-//! (`-200`) and NAT (`+100`). The chains of a hook run there in ascending
-//! priority.
+//! The chains of a hook run there in ascending priority, before or after
+//! connection tracking (`-200`) and address translation (`-100` and `100`)
+//! as their priority says.
 
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::mutex::Mutex;
@@ -30,15 +31,25 @@ use super::rules::{Chain, ElemData, Match, Rule, Table};
 use super::{
     conntrack, ipv4_is_later_fragment, ipv4_l4_offset, ipv6_transport, parse_tuple_ipv4, HookPoint,
     L3Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST, IPV4_OFF_PROTO, IPV4_OFF_SRC, NFPROTO_IPV4,
-    NFPROTO_IPV6,
+    NFPROTO_IPV6, NF_IP_PRI_CONNTRACK, NF_IP_PRI_CONNTRACK_DEFRAG, NF_IP_PRI_NAT_DST,
+    NF_IP_PRI_NAT_SRC,
 };
 use crate::nft_expr::{self, Expr, MapTarget};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 
-/// The base chains of every hook in the order they run, each as the index of
-/// its table and its own; those of IPv4 packets first, then those of IPv6
-/// ([`slot`]).
-type HookOrder = [Vec<(usize, usize)>; 2 * HookPoint::NUM];
+/// A base chain: when it runs at its hook, the index of its table and its own.
+#[derive(Clone, Copy, Debug)]
+struct Hooked {
+    priority: i32,
+    /// Of one priority the newest runs first (`nf_hook_entries_grow`).
+    registered: Reverse<u64>,
+    table: usize,
+    chain: usize,
+}
+
+/// The base chains of every hook in the order they run; those of IPv4 packets
+/// first, then those of IPv6 ([`slot`]).
+type HookOrder = [Vec<Hooked>; 2 * HookPoint::NUM];
 
 /// Where the chains that packets of family `nfproto` meet at `hook` are in a
 /// [`HookOrder`].
@@ -102,6 +113,40 @@ pub struct Ruleset {
 struct Live {
     tables: Arc<Vec<Arc<Table>>>,
     order: HookOrder,
+}
+
+impl Live {
+    /// The base chains with one of `priorities` that packets of family
+    /// `nfproto` meet at `hook`.
+    fn base_chains(
+        &self,
+        nfproto: u8,
+        hook: HookPoint,
+        priorities: &RangeInclusive<i32>,
+    ) -> &[Hooked] {
+        let chains = &self.order[slot(nfproto, hook)];
+        let from = chains.partition_point(|chain| chain.priority < *priorities.start());
+        let to = chains.partition_point(|chain| chain.priority <= *priorities.end());
+        &chains[from..to]
+    }
+
+    /// The verdict of some of the [`Self::base_chains`], which run one after
+    /// another until one drops the packet.
+    fn eval(&self, chains: &[Hooked], at: &Arrival<'_>) -> Verdict {
+        for hooked in chains {
+            let Some(table) = self.tables.get(hooked.table) else {
+                continue;
+            };
+            let Some(chain) = table.chains.get(hooked.chain) else {
+                continue;
+            };
+            match eval_base_chain(table, chain, at) {
+                Verdict::Accept => continue,
+                v => return v,
+            }
+        }
+        Verdict::Accept
+    }
 }
 
 impl Ruleset {
@@ -206,17 +251,17 @@ impl Ruleset {
                 for nfproto in table.packets() {
                     let slot = slot(*nfproto, base.hook);
                     active |= 1 << slot;
-                    order[slot].push((t, c));
+                    order[slot].push(Hooked {
+                        priority: base.priority,
+                        registered: Reverse(chain.registered),
+                        table: t,
+                        chain: c,
+                    });
                 }
             }
         }
         for chains in &mut order {
-            // `nf_hook_entries_grow`: of one priority, the newest runs first.
-            chains.sort_by_key(|&(t, c)| {
-                let chain = &self.tables[t].chains[c];
-                let priority = chain.base.map_or(0, |base| base.priority);
-                (priority, Reverse(chain.registered))
-            });
+            chains.sort_by_key(|hooked| (hooked.priority, hooked.registered));
         }
         let tables = self.tables.clone();
         (Arc::new(Live { tables, order }), active)
@@ -588,23 +633,9 @@ impl Filter {
         self.chain_mut(table, chain, |c| c.policy = v);
     }
 
-    /// The verdict of the base chains at `hook`, which run in ascending
-    /// priority until one drops the packet.
-    fn eval_hook(&self, hook: HookPoint, at: &Arrival<'_>) -> Verdict {
-        let live = self.inner.lock().live.clone();
-        for &(table, chain) in &live.order[slot(at.packet.nfproto, hook)] {
-            let Some(table) = live.tables.get(table) else {
-                continue;
-            };
-            let Some(chain) = table.chains.get(chain) else {
-                continue;
-            };
-            match eval_base_chain(table, chain, at) {
-                Verdict::Accept => continue,
-                v => return v,
-            }
-        }
-        Verdict::Accept
+    /// What a packet reads.
+    fn live(&self) -> Arc<Live> {
+        self.inner.lock().live.clone()
     }
 
     /// The tables of one moment.
@@ -711,21 +742,22 @@ pub fn nf_table_set_policy_in(net_ns_id: u64, table: &str, chain: &str, v: Verdi
 
 // ── Hooks ───────────────────────────────────────────────────────────
 
-fn filter_for(hook: HookPoint, ctx: &mut PktCtx<'_>) -> Verdict {
+/// Run the base chains at the packet's hook with one of `priorities`.
+fn filter_for(ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict {
     let ipv6 = ctx.l3_proto == L3Proto::Ipv6;
     if !any_filters(if ipv6 { NFPROTO_IPV6 } else { NFPROTO_IPV4 }) {
         return Verdict::Accept;
     }
     if ctx.net_ns_id == 0 {
         return if ipv6 {
-            filter_ipv6(filter(), conntrack::ct6(), hook, ctx)
+            filter_ipv6(filter(), conntrack::ct6(), ctx, priorities)
         } else {
-            filter_with(filter(), conntrack::ct(), hook, ctx)
+            filter_with(filter(), conntrack::ct(), ctx, priorities)
         };
     }
-    match super::namespace::lookup(ctx.net_ns_id) {
-        Some(ns) if ipv6 => filter_ipv6(&ns.filter, &ns.conntrack6, hook, ctx),
-        Some(ns) => filter_with(&ns.filter, &ns.conntrack, hook, ctx),
+    match ctx.netfilter() {
+        Some(ns) if ipv6 => filter_ipv6(&ns.filter, &ns.conntrack6, ctx, priorities),
+        Some(ns) => filter_with(&ns.filter, &ns.conntrack, ctx, priorities),
         None => Verdict::Accept,
     }
 }
@@ -779,6 +811,12 @@ struct Arrival<'a> {
     ct_state: Option<conntrack::CtState>,
 }
 
+/// Whether a chain of `priority` at `hook` comes behind connection tracking.
+/// One in front of it sees a packet of no flow (`nft_ct_get_eval`).
+fn is_tracked(hook: HookPoint, priority: i32) -> bool {
+    !matches!(hook, HookPoint::PreRouting | HookPoint::LocalOut) || priority >= NF_IP_PRI_CONNTRACK
+}
+
 /// `NF_CT_STATE_UNTRACKED_BIT`.
 const CT_STATE_UNTRACKED: u32 = 1 << 6;
 
@@ -795,10 +833,17 @@ fn ct_state_bit(state: Option<conntrack::CtState>) -> u32 {
 fn filter_with(
     filter: &Filter,
     table: &conntrack::Conntrack,
-    hook: HookPoint,
     ctx: &mut PktCtx<'_>,
+    priorities: &RangeInclusive<i32>,
 ) -> Verdict {
+    let hook = ctx.hook;
     if !filter.runs_at(NFPROTO_IPV4, hook) {
+        return Verdict::Accept;
+    }
+    // Most parts of a hook point have no chain, and need nothing of the packet.
+    let live = filter.live();
+    let chains = live.base_chains(NFPROTO_IPV4, hook, priorities);
+    if chains.is_empty() {
         return Verdict::Accept;
     }
     let packet = ctx.packet();
@@ -823,11 +868,10 @@ fn filter_with(
     } else {
         packet
     };
-    let ct_state = filter
-        .uses_conntrack(NFPROTO_IPV4)
-        .then(|| conntrack::packet_state(table, packet));
-    filter.eval_hook(
-        hook,
+    let tracked = is_tracked(hook, *priorities.end()) && filter.uses_conntrack(NFPROTO_IPV4);
+    let ct_state = tracked.then(|| conntrack::packet_state(table, packet, ctx.conntrack_id));
+    live.eval(
+        chains,
         &Arrival {
             packet: nft_expr::Packet {
                 data,
@@ -853,10 +897,16 @@ fn filter_with(
 fn filter_ipv6(
     filter: &Filter,
     table: &conntrack::Conntrack<[u8; 16]>,
-    hook: HookPoint,
     ctx: &mut PktCtx<'_>,
+    priorities: &RangeInclusive<i32>,
 ) -> Verdict {
+    let hook = ctx.hook;
     if !filter.runs_at(NFPROTO_IPV6, hook) {
+        return Verdict::Accept;
+    }
+    let live = filter.live();
+    let chains = live.base_chains(NFPROTO_IPV6, hook, priorities);
+    if chains.is_empty() {
         return Verdict::Accept;
     }
     let packet = ctx.packet();
@@ -866,12 +916,13 @@ fn filter_ipv6(
     }
     let total = IPV6_HDR_LEN + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
     let data = packet.get(..total).unwrap_or(packet);
-    let ct_state = if !filter.uses_conntrack(NFPROTO_IPV6) {
+    let tracked = is_tracked(hook, *priorities.end()) && filter.uses_conntrack(NFPROTO_IPV6);
+    let ct_state = if !tracked {
         ct_state_bit(None)
     } else if conntrack::is_untracked_ipv6(data) {
         CT_STATE_UNTRACKED
     } else {
-        ct_state_bit(Some(conntrack::packet_state(table, data)))
+        ct_state_bit(Some(conntrack::packet_state(table, data, ctx.conntrack_id)))
     };
     // `nft_set_pktinfo_ipv6`.
     let transport =
@@ -880,8 +931,8 @@ fn filter_ipv6(
             offset,
             later_fragment,
         });
-    filter.eval_hook(
-        hook,
+    live.eval(
+        chains,
         &Arrival {
             packet: nft_expr::Packet {
                 data,
@@ -899,33 +950,84 @@ fn filter_ipv6(
     )
 }
 
-pub fn filter_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::PreRouting, ctx)
-}
-pub fn filter_input(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::LocalIn, ctx)
-}
-pub fn filter_forward(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::Forward, ctx)
-}
-pub fn filter_output(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::LocalOut, ctx)
-}
-pub fn filter_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
-    filter_for(HookPoint::PostRouting, ctx)
+/// Run the chains of the packet's hook whose priority is from `FIRST` to
+/// `LAST`.
+fn filter_between<const FIRST: i32, const LAST: i32>(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_for(ctx, &(FIRST..=LAST))
 }
 
-/// Register the filter hooks at priority `0` (sits between conntrack
-/// `-200` and NAT `+100`).
+/// All chains at the packet's hook.
+fn filter_all(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_between::<{ i32::MIN }, { i32::MAX }>(ctx)
+}
+
+pub fn filter_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_all(ctx)
+}
+pub fn filter_input(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_all(ctx)
+}
+pub fn filter_forward(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_all(ctx)
+}
+pub fn filter_output(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_all(ctx)
+}
+pub fn filter_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    filter_all(ctx)
+}
+
+/// Register the filter hooks. Something else runs in between at three of the
+/// points, so a base chain runs in the part its priority is in. One with the
+/// very priority of reassembly or of tracking comes after it, one with that
+/// of address translation before it. Hooks of one priority run in the order
+/// they were registered: this comes after `conntrack`.
 pub fn register_default_hooks() {
+    use HookPoint::{Forward, LocalIn, LocalOut, PostRouting, PreRouting};
+    const FIRST: i32 = i32::MIN;
+    const LAST: i32 = i32::MAX;
+    const BEFORE_DEFRAG: i32 = NF_IP_PRI_CONNTRACK_DEFRAG - 1;
+    const BEFORE_CONNTRACK: i32 = NF_IP_PRI_CONNTRACK - 1;
+    const AFTER_NAT_DST: i32 = NF_IP_PRI_NAT_DST + 1;
+    const AFTER_NAT_SRC: i32 = NF_IP_PRI_NAT_SRC + 1;
     // The ruleset exists before a packet, which may arrive in the middle of
     // anything, first asks for it.
     let _ = filter();
-    super::nf_register_hook(HookPoint::PreRouting, 0, filter_prerouting);
-    super::nf_register_hook(HookPoint::LocalIn, 0, filter_input);
-    super::nf_register_hook(HookPoint::Forward, 0, filter_forward);
-    super::nf_register_hook(HookPoint::LocalOut, 0, filter_output);
-    super::nf_register_hook(HookPoint::PostRouting, 0, filter_postrouting);
+    for hook in [PreRouting, LocalOut] {
+        super::nf_register_hook(hook, FIRST, filter_between::<FIRST, BEFORE_DEFRAG>);
+        super::nf_register_hook(
+            hook,
+            NF_IP_PRI_CONNTRACK_DEFRAG,
+            filter_between::<NF_IP_PRI_CONNTRACK_DEFRAG, BEFORE_CONNTRACK>,
+        );
+    }
+    super::nf_register_hook(
+        PreRouting,
+        NF_IP_PRI_CONNTRACK,
+        filter_between::<NF_IP_PRI_CONNTRACK, NF_IP_PRI_NAT_DST>,
+    );
+    super::nf_register_hook(
+        PreRouting,
+        AFTER_NAT_DST,
+        filter_between::<AFTER_NAT_DST, LAST>,
+    );
+    super::nf_register_hook(
+        LocalOut,
+        NF_IP_PRI_CONNTRACK,
+        filter_between::<NF_IP_PRI_CONNTRACK, LAST>,
+    );
+    super::nf_register_hook(LocalIn, 0, filter_all);
+    super::nf_register_hook(Forward, 0, filter_all);
+    super::nf_register_hook(
+        PostRouting,
+        FIRST,
+        filter_between::<FIRST, NF_IP_PRI_NAT_SRC>,
+    );
+    super::nf_register_hook(
+        PostRouting,
+        AFTER_NAT_SRC,
+        filter_between::<AFTER_NAT_SRC, LAST>,
+    );
 }
 
 /// One-shot initializer — installs filter + conntrack + NAT hooks.
@@ -942,9 +1044,8 @@ fn eval_base_chain(table: &Table, base: &Chain, at: &Arrival<'_>) -> Verdict {
     let mut packet = at.packet;
     if base
         .base
-        .is_some_and(|place| place.priority < conntrack::HOOK_PRIORITY)
+        .is_some_and(|place| !is_tracked(place.hook, place.priority))
     {
-        // Connection tracking comes later.
         packet.ct_state = ct_state_bit(None);
     }
     let mut regs = nft_expr::Regs::default();

@@ -30,15 +30,13 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     Address, HookPoint, L3Proto, L4Proto, PktCtx, Tuple, Verdict, NFPROTO_IPV4, NFPROTO_IPV6,
+    NF_IP_PRI_CONNTRACK,
 };
 
 /// `nf_conntrack_max`: the most flows one namespace tracks, IPv4 and IPv6
 /// together. The lower bound
 /// until [`set_max_from_ram`] ran.
 static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(1024);
-
-/// `NF_IP_PRI_CONNTRACK`.
-pub(super) const HOOK_PRIORITY: i32 = -200;
 
 /// Entries one insertion looks at (`NF_CT_EVICTION_RANGE`).
 const SWEEP: usize = 8;
@@ -338,6 +336,10 @@ impl<A: Address> Conntrack<A> {
         let flows = self.flows.lock();
         let id = flows.by_tuple.get(t)?;
         flows.by_id.get(id).cloned()
+    }
+
+    fn by_id(&self, id: u64) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry<A>>>> {
+        self.flows.lock().by_id.get(&id).cloned()
     }
 
     /// [`Self::lookup`] of a flow that has not expired
@@ -878,8 +880,22 @@ pub(super) fn is_untracked_ipv6(packet: &[u8]) -> bool {
 }
 
 /// What `ct state` is for `packet` (`nft_ct_get_eval`): any packet of a flow
-/// whose responder answered, and any answer, is established.
-pub(super) fn packet_state<A: Address>(table: &Conntrack<A>, packet: &[u8]) -> CtState {
+/// whose responder answered, and any answer, is established. `flow` is the
+/// flow that an earlier hook found the packet to be of, whatever its addresses
+/// are by now.
+pub(super) fn packet_state<A: Address>(
+    table: &Conntrack<A>,
+    packet: &[u8],
+    flow: Option<u64>,
+) -> CtState {
+    if let Some(entry) = flow.and_then(|id| table.by_id(id)) {
+        // An answer was noted in it.
+        return if entry.lock().seen_reply {
+            CtState::Established
+        } else {
+            CtState::New
+        };
+    }
     let Some(tuple) = whole_tuple::<A>(packet) else {
         return CtState::Invalid;
     };
@@ -914,23 +930,26 @@ pub(super) fn packet_state<A: Address>(table: &Conntrack<A>, packet: &[u8]) -> C
     }
 }
 
-/// Run `f` on the table of namespace `net_ns_id` if anything there needs
+/// Run `f` on the table of the packet's namespace if anything there needs
 /// connection tracking: a rule that reads its state or an address
 /// translation (`nf_ct_netns_get`). It gets the [`Conntrack::make_room`] of
 /// the namespace's other table too.
-fn if_used(net_ns_id: u64, f: impl FnOnce(&Conntrack, &dyn Fn(u64) -> bool) -> Verdict) -> Verdict {
-    if net_ns_id == 0 {
+fn if_used(
+    ctx: &mut PktCtx<'_>,
+    f: impl FnOnce(&Conntrack, &dyn Fn(u64) -> bool, &mut PktCtx<'_>) -> Verdict,
+) -> Verdict {
+    if ctx.net_ns_id == 0 {
         return if super::filter::filter().uses_conntrack(NFPROTO_IPV4)
             || super::nat::nat().has_rules()
         {
-            f(&CT, &|now| CT6.make_room(now))
+            f(&CT, &|now| CT6.make_room(now), ctx)
         } else {
             Verdict::Accept
         };
     }
-    match super::namespace::lookup(net_ns_id) {
+    match ctx.netfilter() {
         Some(ns) if ns.filter.uses_conntrack(NFPROTO_IPV4) || ns.nat.has_rules() => {
-            f(&ns.conntrack, &|now| ns.conntrack6.make_room(now))
+            f(&ns.conntrack, &|now| ns.conntrack6.make_room(now), ctx)
         }
         _ => Verdict::Accept,
     }
@@ -938,19 +957,19 @@ fn if_used(net_ns_id: u64, f: impl FnOnce(&Conntrack, &dyn Fn(u64) -> bool) -> V
 
 /// [`if_used`] for IPv6 packets, whose addresses are not translated.
 fn if_used6(
-    net_ns_id: u64,
-    f: impl FnOnce(&Conntrack<[u8; 16]>, &dyn Fn(u64) -> bool) -> Verdict,
+    ctx: &mut PktCtx<'_>,
+    f: impl FnOnce(&Conntrack<[u8; 16]>, &dyn Fn(u64) -> bool, &mut PktCtx<'_>) -> Verdict,
 ) -> Verdict {
-    if net_ns_id == 0 {
+    if ctx.net_ns_id == 0 {
         return if super::filter::filter().uses_conntrack(NFPROTO_IPV6) {
-            f(&CT6, &|now| CT.make_room(now))
+            f(&CT6, &|now| CT.make_room(now), ctx)
         } else {
             Verdict::Accept
         };
     }
-    match super::namespace::lookup(net_ns_id) {
+    match ctx.netfilter() {
         Some(ns) if ns.filter.uses_conntrack(NFPROTO_IPV6) => {
-            f(&ns.conntrack6, &|now| ns.conntrack.make_room(now))
+            f(&ns.conntrack6, &|now| ns.conntrack.make_room(now), ctx)
         }
         _ => Verdict::Accept,
     }
@@ -988,12 +1007,8 @@ pub fn conntrack_hook(ctx: &mut PktCtx<'_>) -> Verdict {
 /// PRE_ROUTING and LOCAL_OUT: note the packet in the flow it belongs to.
 fn conntrack_in(ctx: &mut PktCtx<'_>) -> Verdict {
     match ctx.l3_proto {
-        L3Proto::Ipv4 => if_used(ctx.net_ns_id, |table, other| {
-            track(table, other, ctx, false)
-        }),
-        L3Proto::Ipv6 => if_used6(ctx.net_ns_id, |table, other| {
-            track(table, other, ctx, false)
-        }),
+        L3Proto::Ipv4 => if_used(ctx, |table, other, ctx| track(table, other, ctx, false)),
+        L3Proto::Ipv6 => if_used6(ctx, |table, other, ctx| track(table, other, ctx, false)),
     }
 }
 
@@ -1007,8 +1022,8 @@ fn conntrack_confirm(ctx: &mut PktCtx<'_>) -> Verdict {
         return Verdict::Accept;
     }
     match ctx.l3_proto {
-        L3Proto::Ipv4 => if_used(ctx.net_ns_id, |table, other| confirm(table, other, ctx)),
-        L3Proto::Ipv6 => if_used6(ctx.net_ns_id, |table, other| confirm(table, other, ctx)),
+        L3Proto::Ipv4 => if_used(ctx, confirm),
+        L3Proto::Ipv6 => if_used6(ctx, confirm),
     }
 }
 
@@ -1028,11 +1043,11 @@ fn confirm<A: Address>(
 }
 
 /// Register the conntrack hooks at PRE_ROUTING and LOCAL_OUT with
-/// [`HOOK_PRIORITY`], and at LOCAL_IN and
-/// POST_ROUTING last (`NF_IP_PRI_CONNTRACK_CONFIRM`).
+/// [`NF_IP_PRI_CONNTRACK`], and at LOCAL_IN and POST_ROUTING last
+/// (`NF_IP_PRI_CONNTRACK_CONFIRM`).
 pub fn register_default_hooks() {
-    super::nf_register_hook(HookPoint::PreRouting, HOOK_PRIORITY, conntrack_in);
-    super::nf_register_hook(HookPoint::LocalOut, HOOK_PRIORITY, conntrack_in);
+    super::nf_register_hook(HookPoint::PreRouting, NF_IP_PRI_CONNTRACK, conntrack_in);
+    super::nf_register_hook(HookPoint::LocalOut, NF_IP_PRI_CONNTRACK, conntrack_in);
     super::nf_register_hook(HookPoint::LocalIn, i32::MAX, conntrack_confirm);
     super::nf_register_hook(HookPoint::PostRouting, i32::MAX, conntrack_confirm);
 }

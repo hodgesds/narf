@@ -464,13 +464,10 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         Some(t) => t,
         None => return Verdict::Accept,
     };
-    let namespace = match ctx.net_ns_id {
-        0 => None,
-        id => match super::namespace::lookup(id) {
-            None => return Verdict::Accept,
-            namespace => namespace,
-        },
-    };
+    let namespace = ctx.netfilter();
+    if namespace.is_none() && ctx.net_ns_id != 0 {
+        return Verdict::Accept;
+    }
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
     let ct = namespace
         .as_ref()
@@ -538,13 +535,10 @@ pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
         Some(t) => t,
         None => return Verdict::Accept,
     };
-    let namespace = match ctx.net_ns_id {
-        0 => None,
-        id => match super::namespace::lookup(id) {
-            None => return Verdict::Accept,
-            namespace => namespace,
-        },
-    };
+    let namespace = ctx.netfilter();
+    if namespace.is_none() && ctx.net_ns_id != 0 {
+        return Verdict::Accept;
+    }
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
     if let Some((orig_ip, orig_port)) =
         nat.lookup_ingress(tuple.dst_ip, tuple.dst_port, tuple.proto)

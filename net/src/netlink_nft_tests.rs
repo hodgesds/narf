@@ -21,6 +21,7 @@ use crate::netlink_netfilter::{
     NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use crate::netlink_nft::*;
+use crate::nft_expr::Expr;
 
 const APPEND: u16 = NLM_F_CREATE | NLM_F_APPEND;
 const BATCH_BEGIN: u16 = 0x10;
@@ -1856,3 +1857,117 @@ fn nft_changes_are_told() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_changes_are_told);
+
+/// `enum nf_ip_hook_priorities`: a base chain runs before or after tracking
+/// and address translation as its priority says, and sees the packet as it is
+/// there. Before tracking every packet is of no flow (`nft_ct_get_eval`).
+fn nft_chains_run_around_tracking_and_translation() -> TestResult {
+    const REMOTE: ([u8; 4], u16) = ([10, 99, 0, 2], 1234);
+    const SERVER: ([u8; 4], u16) = ([198, 51, 100, 1], 80);
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    // NF_INET_PRE_ROUTING and NF_INET_POST_ROUTING.
+    const PRE: u32 = 0;
+    const POST: u32 = 4;
+    crate::netfilter::__reset_all_for_test();
+    filter::init_all_default_hooks();
+    let mut nft = Nft::new(0x7566_7740);
+    nft.family = NFPROTO_INET;
+    crate::netfilter::nat::nat_masquerade_add_in(nft.ns, "wan", [10, 99, 0, 0], 24, PUBLIC);
+
+    let state = |bit: u32| [ct_state(), cmp(0, &bit.to_ne_bytes())];
+    let from = |address: [u8; 4]| [load(1, 12, 4), cmp(0, &address)];
+    let to = |address: [u8; 4]| [load(1, 16, 4), cmp(0, &address)];
+    let (invalid, established, new) = (state(1), state(2), state(8));
+    // Each chain counts the packets that its matches are true of.
+    let chains: [(&str, u32, i32, Vec<Attrs>); 8] = [
+        ("untracked", PRE, -300, invalid.to_vec()),
+        ("raw", PRE, -201, established.to_vec()),
+        ("new", PRE, -200, new.to_vec()),
+        (
+            "mangle",
+            PRE,
+            -150,
+            [&established[..], &to(PUBLIC)].concat(),
+        ),
+        ("filter", PRE, 0, [&established[..], &to(REMOTE.0)].concat()),
+        ("before", POST, 0, from(REMOTE.0).to_vec()),
+        ("after", POST, 150, from(PUBLIC).to_vec()),
+        (
+            "answered",
+            POST,
+            150,
+            [&established[..], &from(PUBLIC)].concat(),
+        ),
+    ];
+    let mut messages = alloc::vec![(NFT_MSG_NEWTABLE, NLM_F_CREATE, table())];
+    for (name, hook, priority, mut exprs) in chains {
+        let hook = Some((hook, priority));
+        messages.push((NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain(name, hook, None)));
+        exprs.push(expr("counter", Attrs::new().num64(1, 0).num64(2, 0)));
+        messages.push((NFT_MSG_NEWRULE, APPEND, rule(name, &exprs)));
+    }
+    kt_assert!(nft.send(&messages).is_empty());
+    let counted = |names: &[&str]| -> Vec<u64> {
+        let tables = namespace::get(nft.ns).filter.snapshot();
+        let count = |name: &str| {
+            let chain = tables.first()?.find_chain(name)?;
+            chain
+                .rules
+                .first()?
+                .exprs
+                .iter()
+                .find_map(|expr| match expr {
+                    Expr::Counter(counter) => Some(counter.read().0),
+                    _ => None,
+                })
+        };
+        let counts = names.iter().map(|name| count(name).unwrap_or(u64::MAX));
+        counts.collect()
+    };
+
+    // Through this host, from REMOTE to the server and back.
+    let segment = |from: ([u8; 4], u16), to: ([u8; 4], u16), flags: u8| {
+        let mut packet = tcp(to.1);
+        packet[12..16].copy_from_slice(&from.0);
+        packet[16..20].copy_from_slice(&to.0);
+        packet[20..22].copy_from_slice(&from.1.to_be_bytes());
+        packet[33] = flags;
+        packet
+    };
+    let pass = |packet: &mut Vec<u8>, from: &str, to: &str| {
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, from, "", packet).with_net_ns(nft.ns);
+        let accepted = crate::netfilter::nf_dispatch(&mut ctx) == Verdict::Accept;
+        let mut ctx =
+            PktCtx::new_ipv4(HookPoint::PostRouting, from, to, packet).with_net_ns(nft.ns);
+        accepted && crate::netfilter::nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    let mut syn = segment(REMOTE, SERVER, 0x02);
+    kt_assert!(pass(&mut syn, "lan", "wan"));
+    kt_assert_eq!(&syn[12..16], &PUBLIC[..]);
+    let port = u16::from_be_bytes([syn[20], syn[21]]);
+    let sent = counted(&["untracked", "new", "before", "after", "answered"]);
+    kt_assert_eq!(sent, alloc::vec![1, 1, 1, 1, 0]);
+
+    let mut answer = segment(SERVER, (PUBLIC, port), 0x12);
+    kt_assert!(pass(&mut answer, "wan", "lan"));
+    kt_assert_eq!(&answer[16..20], &REMOTE.0[..]);
+    let seen = counted(&["untracked", "raw", "new", "mangle", "filter"]);
+    kt_assert_eq!(seen, alloc::vec![2, 0, 1, 1, 1]);
+
+    let mut ack = segment(REMOTE, SERVER, 0x10);
+    kt_assert!(pass(&mut ack, "lan", "wan"));
+    kt_assert_eq!(counted(&["after", "answered"]), alloc::vec![2, 1]);
+
+    // IPv6 packets meet the parts of a hook in the same order.
+    let packet = ipv6(6, &tcp(80)[20..]);
+    let mut ctx =
+        PktCtx::new_ipv6_ref(HookPoint::PreRouting, "lan", "", &packet).with_net_ns(nft.ns);
+    kt_assert_eq!(crate::netfilter::nf_dispatch(&mut ctx), Verdict::Accept);
+    let seen = counted(&["untracked", "raw", "new"]);
+    kt_assert_eq!(seen, alloc::vec![4, 0, 2]);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netlink_nft",
+    nft_chains_run_around_tracking_and_translation
+);
