@@ -8459,15 +8459,31 @@ pub(crate) enum SetnsVerdict {
 ///   own namespace to get them all back. The same goes for a caller whose
 ///   thread group is not empty, or whose `current->fs->users != 1`: the
 ///   capabilities are for its own root and working directory.
+///
+/// `new_user_ns` is the user namespace that the same call joins, which is then
+/// `nsset->cred->user_ns` for the other flavours.
+/// LINUX-GAP: with further namespaces, `mntns_install` looks at a copy of the
+/// root and working directory, and whoever shares them is taken along
+/// (`commit_nsset`). Here that is -EINVAL too: a root is known by its place in
+/// the mount namespace of its task, and the others stay in theirs.
 #[cfg(feature = "container")]
-pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs) -> SetnsVerdict {
+pub(crate) fn setns_install_check(
+    caller: u64,
+    held: &crate::namespaces::HeldNs,
+    new_user_ns: Option<&crate::namespaces::UserNamespace>,
+) -> SetnsVerdict {
     use crate::namespaces::HeldNs;
     // `timens_install`: `if (!current_is_single_threaded()) return -EUSERS;`
     if matches!(held, HeldNs::Time(_)) && !crate::time_ns::single_threaded(caller) {
         return SetnsVerdict::Eusers;
     }
-    // `ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)` — the caller's own.
-    let own_admin = task_capable_in_own_ns(caller, CAP_SYS_ADMIN);
+    // `ns_capable(nsset->cred->user_ns, cap)` — the caller's own, or the one it
+    // joins.
+    let own = |cap| match new_user_ns {
+        Some(user_ns) => task_ns_capable(caller, user_ns, cap),
+        None => task_capable_in_own_ns(caller, cap),
+    };
+    let own_admin = own(CAP_SYS_ADMIN);
     // Authority over the namespace being joined. The `*Global` variants are
     // the initial namespaces, owned by the initial user namespace, so the
     // question there is the host one.
@@ -8521,7 +8537,7 @@ pub(crate) fn setns_install_check(caller: u64, held: &crate::namespaces::HeldNs)
 
     let extra = match held {
         // `!ns_capable(user_ns, CAP_SYS_CHROOT)` — mount only.
-        HeldNs::Mnt(_) => task_capable_in_own_ns(caller, CAP_SYS_CHROOT),
+        HeldNs::Mnt(_) => own(CAP_SYS_CHROOT),
         _ => true,
     };
     if target_admin && own_admin && extra {

@@ -3192,7 +3192,13 @@ The `container` Cargo feature enables namespace support in both userspace and
 `narf-filesystem`; procfs must therefore never publish zero namespace limits
 in a build where the namespace syscalls are enabled.
 Opening a followed `/proc/<pid>/ns/<flavour>` magic link installs an `NsFd`
-that retains the named namespace and is accepted by `setns(2)`. An
+that retains the named namespace and is accepted by `setns(2)`. A pidfd is
+accepted too, with the `CLONE_NEW*` flags of at least one namespace and no other
+flag (`EINVAL`): the caller joins those of the process, all of them or none
+(`validate_nsset`, `commit_nsset`). It needs `PTRACE_MODE_READ_REALCREDS` access
+to the process (`EPERM`) and what each namespace asks for by itself, except that
+the user namespace joined counts as the caller's own for the others. A process
+that has exited is `ESRCH`. An
 `O_PATH|O_NOFOLLOW` open retains symlink-node semantics. Initial UTS, network,
 IPC, PID, mount, user, and enabled cgroup namespaces have stable nonzero
 identities even before a task unshares them.
@@ -3240,6 +3246,8 @@ can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
 `unshare`, `setns`) starts over with a full one and default securebits.
 `setns` into a user or a mount namespace is `EINVAL` while another task shares
 the caller's root and working directory (`CLONE_FS`), as a thread does.
+LINUX-GAP: with a pidfd, a mount namespace and any other but the user namespace,
+Linux takes those tasks along instead.
 A superblock belongs to the user namespace it was made for (`sb->s_user_ns`):
 the mounter's, or for proc and mqueue the owner of the PID or IPC namespace they
 show; sysfs, the cgroup filesystems and every type that only the host may mount
