@@ -31,6 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use narf_filesystem::write_count::WriteCount;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::process::{load_user_process_from_path, resolve_exec_file};
@@ -135,6 +136,20 @@ pub(crate) fn load_helper(
     }
 }
 
+/// `do_open_execat` -> `exe_file_deny_write_access`: the helper at the host path
+/// `path` does not run while it is open for writing (`ETXTBSY`), and is not opened for
+/// writing while this is held. A helper that is not there is told by the load.
+#[inline(never)]
+fn keep_from_writers(path: &str) -> Result<Option<Arc<WriteCount>>, i32> {
+    let path = crate::handlers::resolve_vfs_symlink_path(path, true)
+        .unwrap_or_else(|| alloc::string::String::from(path));
+    let Some((file, _)) = resolve_exec_file(&path) else {
+        return Ok(None);
+    };
+    let active = crate::handlers::mount_active_at(crate::handlers::current_task_id(), &path);
+    crate::fd::deny_write_access(&file, active.as_deref()).map_err(|errno| errno as i32)
+}
+
 /// `call_usermodehelper(argv[0], argv, envp, UMH_WAIT_EXEC)`: start the
 /// helper and return once it runs. The [`narf_power::orderly::UsermodeHelper`]
 /// installed into the power crate.
@@ -214,6 +229,9 @@ fn prepare_quietly(
 ) -> Result<PreparedHelper, i32> {
     let _kernel = WalkAsKernel::new();
     let root = init_root();
+    // Until `set_proc_exe_at` has it for as long as the helper runs.
+    let program = argv.first().ok_or(ENOENT)?;
+    let _run = keep_from_writers(&rooted_path(root.as_deref(), program))?;
     let process = load_helper(argv, envp, root.as_deref())?;
     let pid = process.pid;
     let pending = crate::user_task::prepare_user_process_initial(
@@ -468,6 +486,30 @@ mod tests {
         })
     }
     kernel_test_in!("userspace/umh", smoke_umh_ignores_the_callers_mounts);
+
+    /// `ETXTBSY` for a helper that somebody has open for writing.
+    fn smoke_umh_written_helper_does_not_run() -> TestResult {
+        let elf = exit_elf();
+        with_memfs("/umh-root", "umh-root", &[("poweroff", &elf)], || {
+            let path = "/umh-root/poweroff";
+            let task = crate::handlers::current_task_id();
+            let (file, _) = super::resolve_exec_file(path).ok_or("fixture: no helper")?;
+            let active = crate::handlers::mount_active_at(task, path);
+            let writer = crate::fd::get_write_access(&file, active.as_deref());
+            let written = super::keep_from_writers(path).err();
+            drop(writer);
+            let run = super::keep_from_writers(path);
+            let writer = crate::fd::get_write_access(&file, active.as_deref()).err();
+            if written != Some(crate::errno::ETXTBSY as i32) {
+                return Err("a helper that is written to was let run");
+            }
+            if !matches!(run, Ok(Some(_))) || writer != Some(crate::errno::ETXTBSY) {
+                return Err("a helper that starts was opened for writing");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("userspace/umh", smoke_umh_written_helper_does_not_run);
 
     /// `wait_init` installs this helper into the power crate: without it the
     /// orderly power-off cannot run the poweroff command and a power-button

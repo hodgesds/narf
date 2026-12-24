@@ -312,7 +312,9 @@ value above `INT_MAX` is `EINVAL`; other inotify-specific ioctl numbers are
 `ENOTTY`. Generic `FIONBIO` remains the VFS-wide nonblocking flag operation.
 A user has at most `fs.inotify.max_user_instances` instances
 (`inotify_init1` is `EMFILE`) and, in all of them, `max_user_watches` watches
-(`inotify_add_watch` of another file is `ENOSPC`). A watch ends when the last
+(`inotify_add_watch` of another file is `ENOSPC`). A file that no name leads to is
+watched by its inode (`mqueue::nameless_key`), and `IN_MODIFY` and `IN_ATTRIB` are
+what is reported of it. A watch ends when the last
 name of its file or directory is removed, with `IN_DELETE_SELF` if it asked for
 that, or after the first event with `IN_ONESHOT`; `IN_IGNORED` is its last event.
 LINUX-GAP: a watch or a fanotify mark is on a path. It ends also if the file is
@@ -1608,9 +1610,11 @@ reads its class: `pipe:[ino]`, `socket:[ino]`, `<nstype>:[ino]`,
 `anon_inode:<class>` with the class name Linux's creator passes to
 `anon_inode_getfile`, `/memfd:<name> (deleted)`, `/secretmem (deleted)`,
 `/dmabuf:`. The helpers that re-resolve a descriptor (`fd_path_for_task`: a
-`*at` directory, a reopen or `stat` through the magic link, `fexecve`) return
+`*at` directory, `fexecve`; a call that follows the link goes by the walk) return
 a path only while it leads to the file; one whose name was removed is reached
-as an object, like one that never had a name. Following `/proc/<pid>/fd/<n>`
+as an object, like one that never had a name. So is one that something was
+mounted over since it was opened, or that only another mount namespace has at its
+path (`leads_to`), when it is reached by a link. Following `/proc/<pid>/fd/<n>`
 names the descriptor of the task that `<pid>` is in the caller's PID namespace
 (`find_task_by_vpid`, the namespace procfs lists pids in), checked with
 `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` unless it is the caller's own
@@ -2910,6 +2914,23 @@ only the mount table says. Landlock finds the directories above by a walk of its
 own, which has to end at the inode that the call uses. The calls that change the
 mount table, which is keyed by path, keep the path alone: the value holds a
 reference on the superblock, whose shutdown would wait for it.
+Where a followed `/proc/<pid>/fd/N` or `exe` link leads to a file that no name
+leads the caller to, the open file is the place (`End::OpenFile`), listed under the
+path of the link. `resolve_file_absolute_ext`, `resolve_dir_absolute`, the path
+`stat` and the functions that ask for the mount answer for it, so `chmod`, `chown`,
+`utimensat`, `truncate`, `statfs`, `access`, `stat`, `file_getattr`, `file_setattr`,
+the xattr calls, `inotify_add_watch`, `fanotify_mark`, `swapon` and `quotactl` act on the
+file as on one with a name: its mode, the flags of the mount that it was opened on
+(`FileName::mount_flags`, also once that is mounted nowhere), and
+Landlock's rules for the directory that it is or was in count. A call that needs a name
+(`CheckedPath::follow`: the source of a `mount`, `umount2`, `open_tree`, a `#!`
+interpreter) is `ENOENT`. A mount on a file that has one on it already goes on top
+of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A handle with the inode number is made for such a file
+(`name_to_handle_at`); one that carries the path is `EOPNOTSUPP`.
+A link is known by the directory it is in. What only has the form of one, in a root
+whose `/proc` is no procfs, is the file or directory that is there (`is_on_procfs`),
+also in the middle of a path, and a link in a procfs mounted elsewhere is one all the
+same.
 `linkat(2)` checks the directory that gains the name alike for a source named
 by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
 name, a read-only mount, a source on another mount, write and search
@@ -3035,12 +3056,28 @@ is in another mount namespace. Its mode and the flags of the mount it is on coun
 either way, and so do Landlock's rules, except that a file whose directory the
 caller has not at that path gets none of the handled rights. A descriptor opened
 from a file that its name does not lead to shows that name but is never followed
-by it (`FileName::covered`). Opening the link for writing is ETXTBSY. The link of a
-task without a program, such as a kernel thread, is ENOENT, and so is that of one
-which runs an image built into the kernel. `linkat(2)` with `AT_SYMLINK_FOLLOW`
-gives the running file another name. The link is told by
-the directory that the walk ended in, so a file of that name in an ordinary
-directory is only a file.
+by it (`FileName::covered`). `O_TRUNC` empties such a file as any other. The
+attributes of a descriptor (`f*xattr`) are its own file's. Opening the link for
+writing is ETXTBSY. The link of a task without a program, such as a kernel thread, is
+ENOENT, and so is that of one which runs an image built into the kernel. `linkat(2)`
+with `AT_SYMLINK_FOLLOW` gives the running file another name. The link is told by the
+directory that the walk ended in, so a file of that name in an ordinary directory is
+only a file.
+
+A regular file is not written to and run at once (`inode->i_writecount`): the second
+of the two is `ETXTBSY`. Each open description that was opened for writing holds a
+`narf_filesystem::write_count::WriteCount` (`fd::get_write_access`), and so does each
+mapping made from one, until the last of them is gone; `truncate(2)` and an `O_TRUNC`
+open take one while they last. The open description of a running program holds the
+opposite (`fd::deny_write_access`). `execve` takes it for the program, for a `#!`
+script until its interpreter was opened, and for the ELF interpreter until that was
+loaded; `finit_module` takes it for the module. A `fork` shares it with the
+description. An exit gives it back before the parent is told
+(`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
+program may be replaced as soon as it was waited for. A usermode helper of the kernel
+is held to the same. A memfd counts from when it is opened again, not from
+`memfd_create`, and an active swap file does not run. LINUX-GAP: a file of an overlay
+that is copied up counts as another one for who looks it up from then on.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
