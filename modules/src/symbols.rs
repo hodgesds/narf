@@ -232,27 +232,28 @@ pub fn set_kernel_abi(hash: u32) {
 /// "wrong kernel" case without per-symbol bookkeeping, which is the division
 /// of labour DESIGN.md describes.
 ///
-/// Only the `kernel_abi!` surface counts. cargo-narf stamps a `.ko` with a
-/// hash over that table alone, so the frame's stack-protector pair
-/// ([`crate::kabi::RUNTIME_EXPORTS`]) is left out here too.
+/// Of the boot surface this is [`crate::kabi::table_hash`], which boot
+/// publishes and cargo-narf stamps into a `.ko`: the frame's stack-protector
+/// pair ([`crate::kabi::RUNTIME_EXPORTS`]), registered from outside the
+/// `kernel_abi!` table, is left out.
 pub fn compute_abi_hash() -> u32 {
     let g = KSYMTAB.lock();
     let mut acc: u32 = 0;
     for e in g.iter().filter(|e| !is_runtime_export(e)) {
-        // Fold name and CRC together so renaming a symbol is as visible as
-        // changing its signature.
-        let mut h: u32 = 0x811C_9DC5;
-        for b in e.name.as_bytes() {
-            h ^= *b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        for b in e.crc.to_le_bytes() {
-            h ^= b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        acc = acc.wrapping_add(h);
+        acc = acc.wrapping_add(export_hash(e.name, e.crc));
     }
     acc
+}
+
+/// One export's share of the ABI hash. Name and CRC are folded together so
+/// renaming a symbol is as visible as changing its signature.
+pub(crate) fn export_hash(name: &str, crc: u32) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for b in name.bytes().chain(crc.to_le_bytes()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
 }
 
 /// Whether `e` is the frame's compiler-runtime export, which is registered

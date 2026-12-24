@@ -546,7 +546,9 @@ pub fn register_initcalls() {
         install_bus_call_gate();
         install_module_mount_pin_hooks();
         kabi::register_all();
-        symbols::set_kernel_abi(symbols::compute_abi_hash());
+        // The table's own hash, as `cargo narf` stamps it, whatever else
+        // has been exported by now.
+        symbols::set_kernel_abi(kabi::table_hash());
         sign::install_build_trusted_signers();
         sign::install_verifier(alloc::boxed::Box::new(sign::SignatureVerifier::from_build()));
         InitResult::Ok

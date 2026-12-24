@@ -4,24 +4,18 @@
 
 //! Goodix GT9xx configuration block validation (Refs #2810).
 //!
-//! The GT9xx direct-I2C driver is a stub plus a dead codec: no
-//! probe, no IRQ, no config, no firmware. Linux `goodix.c`
-//! reads the config block, validates its checksum before
-//! trusting a single field, and derives the touch geometry
-//! (x/y maxima, touch count, trigger mode) from it; a config
-//! with a bad checksum is either rejected or rewritten from
-//! the firmware-supplied default, never parsed as-is.
-//!
 //! This module is the config codec + validation: checksum
 //! verification, field decode, and the probe decisions derived
 //! from a valid block (geometry, slot count, IRQ trigger).
-//! The I2C probe wiring slice reads the block and calls this;
-//! a corrupt config fails here, in a test, instead of
-//! producing a touchpad with mirrored axes on hardware.
+//!
+//! No driver calls it. `goodix.rs` decodes the block as Linux
+//! `goodix_read_config` does, which does not check the checksum
+//! of what it reads; Linux checks it only on a configuration
+//! about to be written to the chip (`goodix_check_cfg`).
 
 /// GT9xx config block length the codec validates. The full
 /// register block is larger; the first 186 bytes carry the
-/// checksum-covered configuration Linux validates.
+/// checksum-covered configuration.
 pub const GT9XX_CONFIG_LEN: usize = 186;
 /// Offset of the checksum byte within the config block.
 pub const GT9XX_CHECKSUM_OFFSET: usize = GT9XX_CONFIG_LEN - 2;

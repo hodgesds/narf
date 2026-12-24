@@ -174,6 +174,25 @@ macro_rules! kernel_abi {
                 }
             )*
         }
+
+        /// The ABI hash of this table alone, as cargo-narf stamps it.
+        pub fn table_hash() -> u32 {
+            const SIGNATURES: &[(&str, &str)] = &[$(
+                (
+                    stringify!($name),
+                    concat!(
+                        stringify!($name),
+                        "(",
+                        $(stringify!($aty), ",",)*
+                        ")",
+                        $("->", stringify!($ret),)?
+                    ),
+                ),
+            )*];
+            SIGNATURES.iter().fold(0, |acc: u32, (name, sig)| {
+                acc.wrapping_add(crate::symbols::export_hash(name, crc_for_signature(sig)))
+            })
+        }
     };
 }
 
@@ -6694,6 +6713,10 @@ fn smoke_kabi_reset_keeps_runtime_exports() -> TestResult {
         if crate::symbols::resolve(name, Some(crc), &mf).is_err() {
             return TestResult::Fail("reset dropped a stack-protector export");
         }
+    }
+    // cargo-narf stamps the table's own hash into a `.ko` at build time.
+    if crate::symbols::compute_abi_hash() != table_hash() {
+        return TestResult::Fail("the kernel's ABI hash is not the export table's");
     }
     TestResult::Pass
 }
