@@ -941,9 +941,9 @@ pub(crate) fn register_fd_tmpfile(
     }
 }
 
-/// `fd` was just opened through the `/proc/<pid>/fd` link of `source`, a file
-/// with no name, or one whose name is gone. `nd_jump_link` hands the open `source`'s own `f_path`,
-/// so the new file has the same name, still gone, on the same mount.
+/// `fd` was just opened through the `/proc/<pid>/{fd/N,exe}` link of `source`,
+/// which no name leads to. `nd_jump_link` hands the open `source`'s own
+/// `f_path`, so the new file has the same name, if any, on the same mount.
 pub(crate) fn register_fd_reopened(task: u64, fd: u32, source: &crate::fd::OpenFileDescription) {
     let opened = crate::fd::with_table(task, |t| t.description(fd)).flatten();
     if let Some(description) = opened {

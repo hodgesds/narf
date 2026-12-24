@@ -2983,7 +2983,7 @@ Executable magic-link stat follows Linux's retained `mm->exe_file` object
 (`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
 `proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD
 `b90c984d615e8ce2af96f5b1411a962d83fed2ad`). Exec publishes the opened
-executable object together with its display name only at image commit. The
+executable object together with the name it was started by only at image commit. The
 selected mount ID and mount-root fact are captured in the same namespace lookup
 as the normal executable inode; a pathless fd image pins its FileOps and shared
 open-description metadata in the same fd-table lookup before copying bytes.
@@ -2995,14 +2995,32 @@ chroot, including lookup relative to a proc directory fd opened before chroot.
 Ordinary pathname lookup still obeys the current root; a proc-shaped fake
 symlink cannot acquire this behavior. Ptrace filesystem-credential access
 checks apply to the target, and `AT_SYMLINK_NOFOLLOW` still describes the
-procfs symlink itself. `statx` uses the retained executable's mount facts
+procfs symlink itself.
+
+The retained executable is an open file description of its own
+(`proc_identity::ExecutableFile::opened`), which no descriptor leads to and which
+sends no close event. It is named like any file opened by path (`fd::names`): the
+name follows a rename, is relative to the reader's root and reads
+` (deleted)` once it is gone, and `umount(2)` of the mount finds it busy.
+`readlink("/proc/<pid>/exe")` and the core pattern's `%E` read it, and
+`/proc/<pid>/maps` has the name of the time of the exec. An `exe` link of any mounted procfs is an `OpenLink`
+like those in `/proc/<pid>/fd`: the walk stops at it (`PinnedTarget::MagicLink`),
+and following it needs ptrace access to the process, by the filesystem ids
+(`proc_fd_access_allowed`: EACCES), and lands on the retained file
+(`nd_jump_link`). `execve(2)` and `open(2)` go on by its name while that leads the
+caller to the same inode, and otherwise take the file itself: when the name is
+gone, was given to another file, is mounted over, or is in another mount
+namespace. Its mode, its mount's `noexec` and Landlock are asked either way. The
+link of a task without a program, such as a kernel thread, is ENOENT.
+
+`statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
 unknown retained facts stay unknown instead of being filled from the proc
 pathname. These are retained metadata snapshots, not a complete live Linux
-`struct path`: mount topology and readlink rendering do not become live object
-references. Display-path rendering and executable-object lifetime are separate: this does not implement rename/deletion updates to readlink text.
+`struct path`: mount topology does not become a live object reference.
 
-The remaining `/proc/{self,thread-self,<pid>}/{root,cwd,exe}` fallback uses
+The remaining `/proc/{self,thread-self,<pid>}/{root,cwd}` fallback, and that for
+an `exe` link without a retained executable, uses
 its rendered target pathname. Following one through `open(2)`, or through a
 path `stat` without a retained executable object, restarts the walk at that pathname, so `open("/proc/<pid>/root",
 O_DIRECTORY)` yields the task's root directory and `stat("/proc/self/cwd")`

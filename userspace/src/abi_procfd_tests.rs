@@ -1156,6 +1156,201 @@ kernel_test_in!(
     smoke_abi_procfd_exec_of_an_exe_link_needs_ptrace_access
 );
 
+/// [`with_fs`] in which `/pf/f` may be executed, and the fixture task and
+/// `OTHER` run it. It is empty, so that an exec which finds it says ENOEXEC.
+fn with_running_program(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    use narf_filesystem::procfs;
+    with_fs(|| {
+        let _before = procfs::__TestTaskHooks::save();
+        procfs::install_proc_path_hooks(
+            crate::handlers::proc_exe_path,
+            crate::handlers::proc_cwd_path,
+            crate::handlers::proc_root_path,
+        );
+        if call_chmod(c"/pf/f".as_ptr() as u64, 0o755) != Some(0) {
+            return Err("fixture: chmod failed");
+        }
+        let program = crate::handlers::resolve_file_absolute_ext("/pf/f", false)
+            .ok_or("fixture: no program")?;
+        fork_process(OTHER);
+        for task in [FAKE_TASK, OTHER] {
+            crate::handlers::set_proc_exe_with_file(task, "/pf/f", Some(program.clone()));
+        }
+        let outcome = body();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        reap_process(OTHER);
+        outcome
+    })
+}
+
+fn exec(path: &str) -> Option<i64> {
+    let path = alloc::format!("{path}\0");
+    call(Syscall::Execve.raw(), a2(path.as_ptr() as u64, 0, 0))
+}
+
+/// What the link `/proc/<who>/exe` reads.
+fn program_of(who: &str) -> Option<String> {
+    let link = alloc::format!("/proc/{who}/exe\0");
+    let mut buf = [0u8; 256];
+    let n = call_readlink(link.as_ptr() as u64, buf.as_mut_ptr() as u64, 255)?;
+    core::str::from_utf8(buf.get(..usize::try_from(n).ok()?)?)
+        .map(String::from)
+        .ok()
+}
+
+/// `mm->exe_file` is an open file: the `/proc/<pid>/exe` link goes on leading to
+/// the program, and reads where it is, once that is renamed, another file has
+/// its old name, and it is unlinked. It does so in any procfs.
+fn smoke_abi_procfd_exe_link_leads_to_the_running_file() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_running_program(|| {
+        let auth = bootstrap_mount_authority();
+        let proc = registry()
+            .mount(&auth, "/pf-proc", narf_filesystem::procfs::ProcFs)
+            .map_err(|_| "fixture: could not mount a second procfs")?;
+        let mut links = alloc::vec![
+            String::from("/proc/self/exe"),
+            String::from("/pf-proc/self/exe"),
+            String::from("/pf/exe"),
+        ];
+        links.push(alloc::format!("/proc/{OTHER}/exe"));
+        links.push(alloc::format!("/pf-proc/{OTHER}/exe"));
+        let outcome = (|| {
+            let before = open("/pf/f", O_RDONLY, "fixture: open failed")?;
+            let inode = st_ino(before);
+            close(before);
+            let inode = inode?;
+            // Whoever goes by the old name finds a file that nobody may execute.
+            let moved =
+                symlink("/proc/self/exe", "/pf/exe") && rename("/pf/f", "/pf/g") && create("/pf/f");
+            if !moved || exec("/pf/f") != Some(EACCES) {
+                return Err("fixture: could not replace the program");
+            }
+            for (name, removed) in [("/pf/g", false), ("/pf/g (deleted)", true)] {
+                if removed && !(unlink("/pf/g") && create("/pf/g") && create("/pf/g (deleted)")) {
+                    return Err("fixture: unlink failed");
+                }
+                for who in [String::from("self"), alloc::format!("{OTHER}")] {
+                    if program_of(&who).as_deref() != Some(name) {
+                        return Err("the link does not read where the program is now");
+                    }
+                }
+                for link in &links {
+                    if exec(link) != Some(ENOEXEC) {
+                        return Err("execve did not run the program that the link leads to");
+                    }
+                    let fd = open(link, O_RDONLY, "the program could not be opened")?;
+                    let (found, shown) = (st_ino(fd), link_of(fd));
+                    close(fd);
+                    if found? != inode {
+                        return Err("an open of the link found another file");
+                    }
+                    if shown? != name {
+                        return Err("the file opened through the link has another name");
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = registry().unmount(&proc, "/pf-proc");
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_leads_to_the_running_file
+);
+
+/// The link leads out of the root of the caller, and to the program under a file
+/// that is mounted over its name.
+fn smoke_abi_procfd_exe_link_does_not_go_by_the_name() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_running_program(|| {
+        let auth = bootstrap_mount_authority();
+        let link = alloc::format!("/proc/{OTHER}/exe");
+        let hidden = registry()
+            .bind_mount(&auth, "/pf/d/f", "/pf/f")
+            .map_err(|_| "fixture: could not mount a file")?;
+        let covered = [exec("/pf/f"), exec(&link), exec("/proc/self/exe")];
+        let opened = open(&link, O_RDONLY, "the program below a mount was not opened");
+        let shown = opened.and_then(link_of);
+        if let Ok(fd) = opened {
+            close(fd);
+        }
+        let _ = registry().unmount(&hidden, "/pf/f");
+        let ready = mkdir("/pf/d/proc");
+        let proc = registry()
+            .mount(&auth, "/pf/d/proc", narf_filesystem::procfs::ProcFs)
+            .map_err(|_| "fixture: could not mount a second procfs")?;
+        let chrooted = call(Syscall::Chroot.raw(), a0(c"/pf/d".as_ptr() as u64)) == Some(0);
+        let outside = [exec("/f"), exec(&link), exec("/proc/self/exe")];
+        crate::handlers::__test_root_dir_reset();
+        let _ = registry().unmount(&proc, "/pf/d/proc");
+        if covered != [Some(EACCES), Some(ENOEXEC), Some(ENOEXEC)] {
+            return Err("the link led to what is mounted over the program");
+        }
+        if shown? != "/pf/f" {
+            return Err("a file opened below a mount has lost its name");
+        }
+        if !ready || !chrooted {
+            return Err("fixture: chroot failed");
+        }
+        if outside != [Some(EACCES), Some(ENOEXEC), Some(ENOEXEC)] {
+            return Err("the link did not lead out of the caller's root");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_does_not_go_by_the_name
+);
+
+/// The mode of the program and the flags of its mount count for the link as well,
+/// with or without a name, and so does the access to its process.
+fn smoke_abi_procfd_exe_link_asks_what_a_name_asks() -> TestResult {
+    with_running_program(|| {
+        let flags = narf_filesystem::mnt_flags::NOEXEC;
+        let link = alloc::format!("/proc/{OTHER}/exe");
+        for removed in [false, true] {
+            if removed && !unlink("/pf/f") {
+                return Err("fixture: unlink failed");
+            }
+            if exec(&link) != Some(ENOEXEC) {
+                return Err("the program was not found");
+            }
+            if !narf_filesystem::registry().set_flags_at("/pf", flags) {
+                return Err("fixture: could not set the mount flags");
+            }
+            let noexec = exec(&link);
+            let _ = narf_filesystem::registry().set_flags_at("/pf", 0);
+            let _ = call(Syscall::Setfsgid.raw(), a0(957));
+            let _ = call(Syscall::Setfsuid.raw(), a0(957));
+            crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
+            let refused = [exec(&link), open(&link, O_RDONLY, "").err().map(|_| EACCES)];
+            let own = exec("/proc/self/exe");
+            crate::handlers::__test_uidgid_reset();
+            crate::handlers::__test_caps_reset();
+            if noexec != Some(EACCES) {
+                return Err("a program on a noexec mount was run through its link");
+            }
+            if refused != [Some(EACCES); 2] || own != Some(ENOEXEC) {
+                return Err("the link of another user's process was followed, or not one's own");
+            }
+        }
+        // A process that runs no program has a link to nothing.
+        crate::handlers::__test_forget_program(OTHER);
+        if exec(&link) != Some(ENOENT) || open(&link, O_RDONLY, "").is_ok() {
+            return Err("the link of a process without a program led somewhere");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_asks_what_a_name_asks
+);
+
 /// `proc_pid_get_link` asks for ptrace access whatever the system call that
 /// follows the link does with the file, so a caller without it can neither
 /// change nor look at another process's file through its descriptors.

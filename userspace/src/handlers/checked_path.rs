@@ -437,7 +437,7 @@ pub(crate) fn walk_literal_path(
     }
     // What the link leads to is not told before the way there is allowed.
     let walked = walked.follow_to_open_file(false)?;
-    if let Some(ProcFdLanding::Object(ops)) = walked.fd_landing(creds) {
+    if let Some(ProcFdLanding::Object(ops)) = walked.link_landing(creds) {
         if ops.as_dir().is_none() {
             return Err(-ENOTDIR);
         }
@@ -530,12 +530,12 @@ impl CheckedPath {
         self.follow_to_open_file(true)?.with_a_name()
     }
 
-    /// The descriptor whose link the walk ended at: `(owning task, N)`.
-    pub(crate) fn fd_link(&self) -> Option<(u64, u32)> {
+    /// The link to an open file that the walk ended at: `(owning task, link)`.
+    pub(crate) fn open_link(&self) -> Option<(u64, OpenLink)> {
         let walked = self.walked.as_deref()?;
         match &walked.target {
             Some(PinnedTarget::MagicLink { name }) if walked.remaining.is_empty() => {
-                proc_fd_link_in(&walked.dir, name)
+                proc_open_link_in(&walked.dir, name)
             }
             _ => None,
         }
@@ -549,26 +549,22 @@ impl CheckedPath {
             && !table_mount_identity_at(bare(&self.path)).is_some_and(|(_, is_root)| is_root)
     }
 
-    /// Where [`Self::fd_link`] leads.
-    pub(crate) fn fd_landing(&self, creds: PtraceCreds) -> Option<ProcFdLanding> {
-        let (owner, n) = self.fd_link()?;
-        fd_link_landing(current_task_id(), owner, n, creds)
+    /// Where [`Self::open_link`] leads.
+    pub(crate) fn link_landing(&self, creds: PtraceCreds) -> Option<ProcFdLanding> {
+        let (owner, link) = self.open_link()?;
+        open_link_landing(current_task_id(), owner, link, creds)
     }
 
-    /// `-ENOENT` at the link of a descriptor whose file has lost its name. Apart,
-    /// for the sake of the stack.
+    /// `-ENOENT` at the link to an open file that has lost its name. Apart, for
+    /// the sake of the stack.
     #[inline(never)]
     pub(crate) fn with_a_name(self) -> Result<Self, i64> {
         let lost = |walked: &PinnedResolved| {
             let Some(PinnedTarget::MagicLink { name }) = &walked.target else {
                 return false;
             };
-            let open_file = proc_fd_link_in(&walked.dir, name).and_then(|(owner, n)| {
-                crate::fd::with_table(owner, |table| {
-                    Some((table.get(n)?.ops.clone(), table.description(n)?))
-                })
-                .flatten()
-            });
+            let open_file = proc_open_link_in(&walked.dir, name)
+                .and_then(|(owner, link)| linked_file(owner, link));
             // A pipe or a socket never had one.
             open_file.is_some_and(|(ops, description)| {
                 internal_file_path(&*ops).is_some() || description.name().is_some()

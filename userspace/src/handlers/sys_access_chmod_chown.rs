@@ -192,7 +192,7 @@ fn access_path(
     let path = if walked.follows(follow) {
         let task = current_task_id();
         let creds = access_creds(eaccess);
-        let landing = walked.fd_landing(creds).or_else(|| {
+        let landing = walked.link_landing(creds).or_else(|| {
             visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds))
         });
         match landing {

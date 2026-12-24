@@ -255,7 +255,23 @@ pub struct PidExtFile {
     opened_by_admin: Option<bool>,
 }
 
+/// The thread, by its outer tid, whose `/proc/<pid>/exe` link the entry `name`
+/// of `dir` is, if it is one.
+pub fn exe_link_thread(dir: &dyn DirOps, name: &str) -> Option<u64> {
+    if name != "exe" {
+        return None;
+    }
+    let node = dir.lookup(name)?;
+    let link = node.as_any()?.downcast_ref::<PidExtFile>()?;
+    link.is_exe().then_some(link.task)
+}
+
 impl PidExtFile {
+    /// Whether this is the link to the program that runs.
+    pub fn is_exe(&self) -> bool {
+        matches!(self.field, PidExtField::Exe)
+    }
+
     /// The thread that the directory names, by its outer tid.
     pub(crate) fn thread(&self) -> u64 {
         self.task

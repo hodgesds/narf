@@ -238,14 +238,18 @@ pub(crate) fn bind_unlinked(
     insert(key, Arc::downgrade(file));
 }
 
-/// `file` was opened again through a descriptor of `source`, which has lost its
-/// name: it is, or was, in the same place.
+/// `file` was opened again through a link to `source`, whose name does not lead
+/// to it, or not for the caller: it is, or was, in the same place.
 pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescription) {
     file.hold_mount(source.mount_reference());
-    let Some(name) = source.name().filter(|name| name.deleted) else {
+    let Some(name) = source.name() else {
         return;
     };
-    let key = (!name.orphan).then(|| deleted_key(&name.path));
+    let key = if name.deleted {
+        (!name.orphan).then(|| deleted_key(&name.path))
+    } else {
+        Some(Arc::clone(&name.path))
+    };
     *file.name.lock() = Some(name);
     if let Some(key) = key {
         insert(key, Arc::downgrade(file));

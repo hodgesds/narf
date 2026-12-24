@@ -2258,7 +2258,10 @@ fn open_impl_reserved(
     // it and calling `open_impl` again would let a CLONE_FILES sibling steal
     // the lowest free number while this task is resolving the target.
     let proc_fd_magic = if mnt_len == 0 && follow_final {
-        parse_proc_fd_magic_link(task, path).or_else(|| path_owned.fd_link())
+        parse_proc_fd_magic_link(task, path)
+            .map(|(owner, n)| (owner, OpenLink::Fd(n)))
+            .or_else(|| path_owned.open_link())
+            .or_else(|| running_program_link(task, path))
     } else {
         None
     };
@@ -2266,7 +2269,7 @@ fn open_impl_reserved(
         ctx.set_return(errno_ret(ELOOP)); // -ELOOP
         return;
     }
-    if let Some((owner, n)) = proc_fd_magic {
+    if let Some((owner, link)) = proc_fd_magic {
         // `/proc/<pid>/fd/N` is the PID's descriptor N. Resolving N in the
         // caller's own table reopened whatever the caller happened to hold
         // there (its stdin, say), so a diagnostic that opened another
@@ -2277,11 +2280,7 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES)); // -EACCES
             return;
         }
-        let source = fd::with_table(owner, |table| {
-            Some((table.get(n)?.ops.clone(), table.description(n)?))
-        })
-        .flatten();
-        let Some((ops, source)) = source else {
+        let Some((ops, source)) = linked_file(owner, link) else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
             ctx.set_return(errno_ret(ENOENT));
@@ -2318,7 +2317,7 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(ELOOP));
             return;
         }
-        let named = linked_fd_path(task, owner, n).filter(|target| {
+        let named = linked_path(task, owner, link).filter(|target| {
             // An `O_PATH` open asks no permission of the file, but a walk to
             // it by name does of the filesystem it is on.
             let admitted = !opath || ops.admits_caller();
@@ -2337,7 +2336,7 @@ fn open_impl_reserved(
                 | if want_dir { 0o200000 } else { 0 }
                 | if is_link { O_NOFOLLOW } else { 0 };
             // `nd_jump_link` lands on the file: there is no way to it.
-            let start = WalkStart::at(&target, fd_inode(owner, n));
+            let start = WalkStart::at(&target, linked_inode(owner, link));
             // Asked again with the file in hand, as below.
             if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
                 ctx.set_return(errno_ret(EACCES));

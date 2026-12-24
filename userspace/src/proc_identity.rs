@@ -15,17 +15,19 @@ use narf_lib::sync::IrqSafeSpinLock;
 // Linux semantic reference (local reference HEAD
 // b90c984d615e8ce2af96f5b1411a962d83fed2ad): kernel/fork.c
 // set_mm_exe_file/get_mm_exe_file/dup_mm_exe_file. Retain the executable
-// object across rename, unlink, chroot and fork; a pathname is display data.
+// object across rename, unlink, chroot and fork; the pathname it was started
+// by is display data.
 #[derive(Clone)]
 pub(crate) struct ExecutableFile {
     pub ops: Arc<dyn narf_filesystem::FileOps>,
     pub mount_id: Option<u64>,
     pub mount_root: bool,
-    /// The reference `mm->exe_file`'s `f_path.mnt` holds on the mount the
-    /// executable was opened through: a lazily detached filesystem a
-    /// running program was exec'd from is not synced and torn down until
-    /// the program has exited or exec'd something else. Held for its drop.
-    pub _mount: Option<Arc<narf_filesystem::SuperActive>>,
+    /// `mm->exe_file` is an open file of its own. Its name follows a rename
+    /// and tells when it is gone, and its reference on the mount it was opened
+    /// through (`f_path.mnt`) keeps a lazily detached filesystem from being
+    /// synced and torn down until the program has exited or exec'd something
+    /// else.
+    pub opened: Option<crate::fd::Description>,
 }
 
 impl core::fmt::Debug for ExecutableFile {
@@ -246,7 +248,7 @@ mod tests {
                     ops: executable.clone(),
                     mount_id: Some(41),
                     mount_root: false,
-                    _mount: None,
+                    opened: None,
                 });
                 state.mappings = Some(mappings.clone());
             });
