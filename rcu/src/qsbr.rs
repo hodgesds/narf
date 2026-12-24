@@ -37,12 +37,12 @@
 use core::future::Future;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
 use crate::{params, DeferHdr};
 
@@ -74,6 +74,10 @@ pub(crate) struct CpuCell {
     /// This CPU's waiting entries. The lock is this CPU's own, except when the
     /// entries of an offline CPU are taken over ([`migrate_callbacks`]).
     bucket: IrqSafeSpinLock<DeferBucket>,
+    /// Stamped entries that were retired on this CPU while `bucket` was locked,
+    /// which an NMI can find, linked through `next`, latest first (Linux
+    /// `rdp->defer_head`).
+    staged: AtomicPtr<DeferHdr>,
 }
 
 impl CpuCell {
@@ -90,15 +94,96 @@ impl CpuCell {
         due: AtomicU64::new(u64::MAX),
         holdout: AtomicUsize::new(0),
         bucket: IrqSafeSpinLock::new(DeferBucket::new()),
+        staged: AtomicPtr::new(core::ptr::null_mut()),
     };
 
     /// Run `f` on this cell's bucket, with interrupts masked and the bucket's
-    /// lock held. `f` must not retire anything: that takes the lock again.
+    /// lock held. Not from an NMI, which may have interrupted the holder:
+    /// see [`Self::try_with_bucket`].
     fn with_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> R {
-        let mut bucket = self.bucket.lock();
+        self.use_bucket(self.bucket.lock(), f)
+    }
+
+    /// [`Self::with_bucket`], or `None` without having run `f` if the bucket is
+    /// locked.
+    fn try_with_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> Option<R> {
+        let bucket = self.bucket.try_lock()?;
+        Some(self.use_bucket(bucket, f))
+    }
+
+    fn use_bucket<R>(
+        &self,
+        mut bucket: IrqSafeSpinLockGuard<'_, DeferBucket>,
+        f: impl FnOnce(&mut DeferBucket) -> R,
+    ) -> R {
+        self.take_in_staged(&mut bucket);
         let result = f(&mut bucket);
         self.due.store(bucket.due(), Ordering::Relaxed);
+        drop(bucket);
+        self.settle();
         result
+    }
+
+    /// Leave a stamped entry for the bucket while someone else has it locked.
+    /// Takes no lock and waits for nobody, so an NMI can call it.
+    ///
+    /// # Safety
+    /// `node` is live, on no list, and becomes this cell's.
+    unsafe fn stage(&self, node: *mut DeferHdr) {
+        let mut head = self.staged.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: the caller hands over a live node, which nobody else sees
+            // before the exchange below succeeds.
+            unsafe { (*node).next = head };
+            match self.staged.compare_exchange_weak(
+                head,
+                node,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => head = now,
+            }
+        }
+        self.settle();
+    }
+
+    /// See that no staged entry stays behind (Linux's `rcu_defer_drain`, which
+    /// an irq_work runs). Every holder of the bucket's lock calls this once it
+    /// has let go, and so does whoever staged an entry. One of them moves it:
+    /// their fences leave no order in which the holder misses the entry and
+    /// [`Self::stage`] finds the lock still taken. Nobody waits here, as a lock
+    /// that is taken has a holder who will come by.
+    fn settle(&self) {
+        loop {
+            fence(Ordering::SeqCst);
+            if self.staged.load(Ordering::Relaxed).is_null() {
+                return;
+            }
+            let Some(mut bucket) = self.bucket.try_lock() else {
+                return;
+            };
+            self.take_in_staged(&mut bucket);
+            self.due.store(bucket.due(), Ordering::Relaxed);
+        }
+    }
+
+    /// Move the staged entries into `bucket`, this cell's own. They may have an
+    /// older stamp than those before them, which only makes them wait longer.
+    fn take_in_staged(&self, bucket: &mut DeferBucket) {
+        if self.staged.load(Ordering::Relaxed).is_null() {
+            return;
+        }
+        let mut node = self.staged.swap(core::ptr::null_mut(), Ordering::Acquire);
+        while !node.is_null() {
+            // SAFETY: the exchange took the whole list of live nodes away from
+            // everybody else. `next` is read before `push` rewrites it.
+            unsafe {
+                let next = (*node).next;
+                bucket.push(node);
+                node = next;
+            }
+        }
     }
 }
 
@@ -648,8 +733,7 @@ pub fn advance_epoch_if_pending() {
 }
 
 /// Run `f` on the current CPU's bucket: [`CpuCell::with_bucket`]. An interrupt
-/// handler that retires an object here has to wait. (An NMI handler must not
-/// retire anything: it could interrupt `f`.)
+/// handler that retires an object here has to wait.
 ///
 /// The CPU is looked up with interrupts masked. Looked up before, the caller
 /// could be moved in between and retire to a CPU that has gone idle since.
@@ -1099,7 +1183,9 @@ fn wake_worker(worker: usize, hook: usize) {
 /// Splice a retired node onto this CPU's reclamation list.
 ///
 /// Allocation-free and infallible — the node's header was allocated with
-/// the object it belongs to.
+/// the object it belongs to. Waits for no lock, so any context may retire: an
+/// NMI that finds the bucket locked, perhaps by the code it interrupted, stages
+/// the node beside it (Linux `CONFIG_RCU_DEFER`).
 ///
 /// # Safety
 /// `node` must point at the header of a live `crate::DeferNode<T>` that
@@ -1118,21 +1204,32 @@ pub(super) fn enqueue(node: *mut DeferHdr, may_push: bool) {
     // Masked: this is reachable from both task context and interrupt handlers
     // (one that drops an RCU-protected object retires it here), and a drain
     // changes the same bucket.
-    let grown = with_bucket(|bucket| {
+    let stamp = || {
         // Order the caller's unpublish before the epoch read: a CPU leaving
         // idle adopts the epoch and fences before its first RCU load (see
         // `exit_idle`), so either it cannot load this object any more, or this
         // read sees an epoch no older than the one it adopted.
         fence(Ordering::SeqCst);
-        // Read under the lock, so that a bucket's entries are in epoch order.
         let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
         // SAFETY: the caller hands over a live node that no new reader can
         // reach, so writing its header races nothing.
-        unsafe {
-            (*node).epoch = epoch;
-            bucket.push(node);
-        }
-        bucket.has_grown()
+        unsafe { (*node).epoch = epoch };
+    };
+    let grown = narf_lib::sync::without_interrupts(|| {
+        let cell = this_cpu();
+        let pushed = cell.try_with_bucket(|bucket| {
+            // Under the lock, so that a bucket's entries are in epoch order.
+            stamp();
+            // SAFETY: as above, and it is on no list yet.
+            unsafe { bucket.push(node) };
+            bucket.has_grown()
+        });
+        pushed.unwrap_or_else(|| {
+            stamp();
+            // SAFETY: as above. The closure that would have pushed it never ran.
+            unsafe { cell.stage(node) };
+            false
+        })
     });
     RETIRED[census_cpu()].fetch_add(1, Ordering::Relaxed);
     if grown && may_push {
@@ -1649,6 +1746,13 @@ pub fn __test_oldest_deferred_epoch_this_cpu() -> Option<u64> {
             oldest
         }
     })
+}
+
+/// Test-only: run `f` while this CPU's bucket is locked, as an NMI handler runs
+/// that interrupted the holder.
+#[doc(hidden)]
+pub fn __test_with_bucket_locked<R>(f: impl FnOnce() -> R) -> R {
+    with_bucket(|_| f())
 }
 
 /// Test-only: [`DeferBucket::visits`] of this CPU's bucket.

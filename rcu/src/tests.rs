@@ -921,6 +921,69 @@ fn smoke_rcu_retiring_a_lot_pushes_the_grace_period() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_retiring_a_lot_pushes_the_grace_period);
 
+/// An NMI may retire objects while the code it interrupted works on this CPU's
+/// list. It must not wait for that list, and the objects must be on it, with
+/// their grace period ahead of them, as soon as the interrupted code is done.
+fn smoke_rcu_nmi_retires_under_the_list_lock() -> TestResult {
+    use crate::qsbr;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const N: usize = 3;
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    crate::clear_reclaim_offload();
+    let cell = crate::Atomic::new(Canary);
+    // Nothing is allocated under the lock.
+    let mut spares = [const { None }; N];
+    for spare in &mut spares {
+        *spare = Some(crate::Owned::new(Canary));
+    }
+    let result = narf_lib::sync::without_interrupts(|| {
+        crate::sync();
+        DROPS.store(0, Ordering::Relaxed);
+        let before = qsbr::deferred_len_this_cpu();
+        let epoch = qsbr::global_epoch();
+        qsbr::__test_with_bucket_locked(|| {
+            let entry = crate::IrqEntry::enter();
+            {
+                let guard = crate::pin();
+                for spare in spares.iter_mut().filter_map(Option::take) {
+                    cell.store(spare, &guard);
+                }
+            }
+            drop(entry);
+        });
+        if qsbr::deferred_len_this_cpu() != before + N || !crate::needs_cpu() {
+            return Err("objects retired under the lock are not on the list");
+        }
+        crate::report_quiescent();
+        // Another CPU may have opened the epoch they need meanwhile.
+        if DROPS.load(Ordering::Relaxed) != 0 && qsbr::global_epoch() == epoch {
+            return Err("an object retired under the lock had no grace period");
+        }
+        crate::sync();
+        if DROPS.load(Ordering::Relaxed) != N {
+            return Err("objects retired under the lock were not destroyed once each");
+        }
+        Ok(())
+    });
+    drop(cell);
+    if let Err(why) = result {
+        return TestResult::Fail(why);
+    }
+    if DROPS.load(Ordering::Relaxed) != N + 1 {
+        return TestResult::Fail("the published object was destroyed with the retired ones");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_nmi_retires_under_the_list_lock);
+
 /// `sync` returns only after everything this CPU retired before it has been
 /// destroyed, although a report takes one batch at a time and with a worker
 /// that never runs: over many epochs, and far more than a batch.

@@ -428,8 +428,10 @@ pub fn defer_drop<T: Send + 'static>(owned: Owned<T>, _g: &ReadGuard) {
 /// quiescent point beyond the current epoch. Use when a raw `*mut T`
 /// derived from this box may still be held by another CPU that hasn't
 /// yet reached a quiescent state — freeing synchronously would let that
-/// CPU dereference freed memory. Safe in an interrupt handler, not in an NMI
-/// (the enqueue takes the CPU's own bucket lock with interrupts masked).
+/// CPU dereference freed memory. Safe in an interrupt handler. Not in an NMI,
+/// because it allocates: there, retire an object that has its header already
+/// ([`defer_drop`], [`Atomic::store`], [`Atomic::clear`]), which waits for no
+/// lock.
 ///
 /// Reclamation progress: retired entries become reclaimable only once a
 /// LATER global epoch exists and every CPU has reported quiescence under

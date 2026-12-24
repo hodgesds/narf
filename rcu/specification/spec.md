@@ -128,7 +128,7 @@ Global default per call site is chosen by the consumer; NARF picks:
   a deferred-drop list is looked up with interrupts masked, and a
   grace-period wait reports its CPU with them masked. The list has a lock
   of its own, which another CPU takes only to take over the entries of an
-  offline one (§3.7). An NMI handler must not retire anything.
+  offline one (§3.7), or by an NMI handler, which only tries it (§3.7).
 - `sync()` samples the global epoch, then awaits until every CPU has
   passed a quiescent boundary beyond that epoch. Written as:
 
@@ -374,6 +374,17 @@ interrupts user mode.
 LINUX-GAP: Linux's grace-period kthread checks the age. Here that waits for a
 report, so a CPU asks nobody because of the age while it does not itself reach
 a quiescent state.
+
+**Retiring from an NMI (Linux `CONFIG_RCU_DEFER`).** A CPU's list has a lock,
+which an NMI may find taken by the code it interrupted. Retiring an object
+therefore only tries the lock. When it is taken, the stamped entry goes on a
+lock-free list beside the bucket. Every holder of the lock moves such entries
+into the bucket when it takes the lock and looks again after it let go, and
+whoever staged one tries the lock once more. A full fence on both sides leaves
+no order in which neither sees to the entry. No context waits, and an entry is
+staged only until the holder is done, where Linux waits for an irq_work.
+`retire_box` allocates and is not for an NMI; `defer_drop`, `Atomic::store` and
+`Atomic::clear` are.
 
 **Idle CPUs (Linux `rcu_needs_cpu`).** Only the CPU that holds an entry opens
 the epoch it needs and hands it on. `needs_cpu()` tells whether any entry
