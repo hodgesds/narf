@@ -73,7 +73,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::workqueue::DelayedWork;
+use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -93,7 +93,10 @@ pub use sysfs::{
 };
 
 #[cfg(any(test, feature = "kernel-test"))]
-pub use monitor::{__mii_monitor_for_test, __set_manual_works_for_test, __works_pending_for_test};
+pub use monitor::{
+    __free_workqueues_for_test, __mii_monitor_for_test, __set_manual_works_for_test,
+    __works_pending_for_test,
+};
 
 /// `enum bond_mode` (include/uapi/linux/if_bonding.h).
 pub const BOND_MODE_ROUNDROBIN: u8 = 0;
@@ -338,6 +341,8 @@ struct BondDev {
     name: String,
     ifindex: u32,
     state: IrqSafeSpinLock<BondState>,
+    /// `bond->wq`, ordered: one work of this bond at a time.
+    wq: &'static Workqueue,
     mii_work: DelayedWork,
     mcast_work: DelayedWork,
 }
@@ -346,6 +351,12 @@ impl BondDev {
     /// The bond's own device; `None` once it left the registry.
     fn dev(&self) -> Option<NetIfaceSnapshot> {
         iface::lookup_ifindex(self.ifindex)
+    }
+}
+
+impl Drop for BondDev {
+    fn drop(&mut self) {
+        monitor::free_workqueue(self.wq);
     }
 }
 
@@ -479,7 +490,6 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
         return Err(EEXIST);
     }
-    monitor::ensure_workqueue();
     ensure_notifier();
     // `bond_init`: "Ensure valid dev_addr", a random one until the first
     // slave's replaces it.
@@ -532,6 +542,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             rx_syncing: false,
             rx_changed: false,
         }),
+        wq: monitor::alloc_workqueue(),
         mii_work: monitor::mii_work(),
         mcast_work: monitor::mcast_work(),
     });

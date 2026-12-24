@@ -6,11 +6,11 @@
 //! monitor (`bond_mii_monitor`) and the resending of IGMP joins
 //! (`bond_resend_igmp_join_requests_delayed`).
 //!
-//! All bonds share one ordered workqueue, where Linux gives each its own. A
-//! queued work holds a strong reference on its [`BondDev`], taken when it is
-//! queued and given back by the work function or by the cancel that took it
-//! off its timer. Nothing waits for a running work: it checks `open` under
-//! the state lock, and only tries rtnl.
+//! Each bond has an ordered workqueue, as in Linux, so that no bond waits for
+//! another one's works. A queued work holds a strong reference on its
+//! [`BondDev`], taken when it is queued and given back by the work function or
+//! by the cancel that took it off its timer. Nothing waits for a running
+//! work: it checks `open` under the state lock, and only tries rtnl.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -32,16 +32,28 @@ use crate::iface;
 use crate::netdev_notifier as nn;
 use crate::rtnl::rtnl_trylock;
 
-static BOND_WQ: IrqSafeSpinLock<Option<&'static Workqueue>> = IrqSafeSpinLock::new(None);
+/// Workqueues of bonds that are gone. NARF does not free a workqueue, so the
+/// next bond takes one of these, and there are never more than there were
+/// bonds at one time.
+static FREE_WQS: IrqSafeSpinLock<Vec<&'static Workqueue>> = IrqSafeSpinLock::new(Vec::new());
 
-/// `alloc_ordered_workqueue` of `bond_init`, once. Called in task context,
-/// with rtnl held, before the first bond exists.
-pub(super) fn ensure_workqueue() {
-    if BOND_WQ.lock().is_some() {
-        return;
-    }
-    let wq = workqueue::alloc_ordered_workqueue("bonding", 0);
-    *BOND_WQ.lock() = Some(wq);
+/// `alloc_ordered_workqueue` of `bond_init`. Task context.
+pub(super) fn alloc_workqueue() -> &'static Workqueue {
+    let free = FREE_WQS.lock().pop();
+    free.unwrap_or_else(|| workqueue::alloc_ordered_workqueue("bonding", 0))
+}
+
+/// `destroy_workqueue` of `bond_uninit`, when the last reference on the bond
+/// is gone and with it the last work.
+pub(super) fn free_workqueue(wq: &'static Workqueue) {
+    FREE_WQS.lock().push(wq);
+}
+
+/// Workqueues that no bond has (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __free_workqueues_for_test() -> usize {
+    FREE_WQS.lock().len()
 }
 
 /// `INIT_DELAYED_WORK(&bond->mii_work, bond_mii_monitor)`.
@@ -75,16 +87,13 @@ fn queue(bond: &Arc<BondDev>, dw: &DelayedWork, delay_jiffies: u64) {
     if manual() {
         return;
     }
-    let Some(wq) = *BOND_WQ.lock() else {
-        return;
-    };
     let s = bond.state.lock();
     if !s.open {
         return;
     }
     // SAFETY: `dw` lives in the `Arc` allocation of `bond`, which the
     // reference a pending work holds (taken below) keeps in place.
-    if unsafe { workqueue::queue_delayed_work(wq, dw, delay_jiffies) } {
+    if unsafe { workqueue::queue_delayed_work(bond.wq, dw, delay_jiffies) } {
         // SAFETY: the caller holds a strong reference, so the count is not
         // zero even if the work ran and gave this one back already.
         unsafe { Arc::increment_strong_count(Arc::as_ptr(bond)) };

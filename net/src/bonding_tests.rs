@@ -1202,6 +1202,26 @@ fn smoke_bond_delete_with_works_pending() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_delete_with_works_pending);
 
+/// The workqueue of a deleted bond serves the next one.
+fn smoke_bond_workqueues_are_used_again() -> TestResult {
+    result((|| {
+        const ROUNDS: usize = 8;
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        bonding::__reset_for_test();
+        let before = bonding::__free_workqueues_for_test();
+        for _ in 0..ROUNDS {
+            newlink(&bond_data(bonding::BOND_MODE_ACTIVEBACKUP)).map_err(|_| "newlink")?;
+            bonding::__reset_for_test();
+        }
+        // A work of an earlier test may give one back meanwhile.
+        if before == 0 || bonding::__free_workqueues_for_test() >= before + ROUNDS {
+            return Err("every bond made a workqueue of its own");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_workqueues_are_used_again);
+
 /// A bond stays in its network namespace and goes with it.
 fn smoke_bond_namespace() -> TestResult {
     const OTHER_NS: u64 = 0xb0d2;

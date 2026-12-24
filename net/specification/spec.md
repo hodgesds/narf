@@ -3184,9 +3184,10 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
   spinlock over the parameters and slaves, never held over a transmit, an
   interface setter, a notifier or the proc and sysfs hooks. Works
-  (`mii_work`, `mcast_work`, one ordered workqueue "bonding") only try rtnl
-  and come back after a jiffy; a pending work holds a reference on its
-  bond, and none is queued once the bond is closed.
+  (`mii_work`, `mcast_work`) run on the bond's own ordered workqueue, only
+  try rtnl and come back after a jiffy; a pending work holds a reference on
+  its bond, and none is queued once the bond is closed. A workqueue is
+  never freed: a new bond takes the one of a bond that is gone.
 - `DeviceControl::configure` of a bond or MACsec device does not wait for
   `rtnl_lock`: a receive mode comes from the receive path or with a lock
   held. It tries rtnl; while another owner has it the registry keeps the
