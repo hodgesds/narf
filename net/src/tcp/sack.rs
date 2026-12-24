@@ -182,8 +182,15 @@ impl SackBook {
     }
 }
 
+/// Most ranges the scoreboard keeps. The peer chooses them; one past the
+/// limit is forgotten, which costs a needless retransmission at worst.
+pub const MAX_SCOREBOARD_BLOCKS: usize = 128;
+
 /// Sender-side SACK book: ranges the receiver has acknowledged
-/// (via incoming SACK options) that we shouldn't retransmit.
+/// (via incoming SACK options) that we shouldn't retransmit. They are
+/// disjoint and in sequence order, and stay until the cumulative ACK
+/// passes them (`TCPCB_SACKED_ACKED` on Linux's segments): an ACK names the
+/// three or four latest ranges only.
 #[derive(Clone, Debug, Default)]
 pub struct SenderScoreboard {
     pub blocks: Vec<SackBlock>,
@@ -194,9 +201,68 @@ impl SenderScoreboard {
         Self { blocks: Vec::new() }
     }
 
-    /// Replace scoreboard from an incoming SACK option.
+    /// Add the ranges of an incoming SACK option.
     pub fn update_from(&mut self, blocks: &[SackBlock]) {
-        self.blocks = blocks.iter().copied().take(MAX_SACK_BLOCKS).collect();
+        for b in blocks.iter().take(MAX_SACK_BLOCKS) {
+            self.add(*b);
+        }
+    }
+
+    fn add(&mut self, new: SackBlock) {
+        // Neither empty nor backwards.
+        if (new.right.wrapping_sub(new.left) as i32) <= 0 {
+            return;
+        }
+        let mut merged = new;
+        self.blocks.retain(|b| {
+            let apart = !seq_overlaps_or_adjacent(b.left, b.right, merged.left, merged.right);
+            if !apart {
+                merged.left = seq_min(b.left, merged.left);
+                merged.right = seq_max(b.right, merged.right);
+            }
+            apart
+        });
+        if self.blocks.len() >= MAX_SCOREBOARD_BLOCKS {
+            return;
+        }
+        let at = self
+            .blocks
+            .iter()
+            .position(|b| (b.left.wrapping_sub(merged.left) as i32) > 0)
+            .unwrap_or(self.blocks.len());
+        self.blocks.insert(at, merged);
+    }
+
+    /// The range `seq` falls in.
+    pub fn block_at(&self, seq: u32) -> Option<SackBlock> {
+        self.blocks.iter().copied().find(|b| b.contains(seq))
+    }
+
+    /// Whether all of `[left, right)` was SACKed.
+    pub fn covers(&self, left: u32, right: u32) -> bool {
+        self.block_at(left)
+            .is_some_and(|b| (b.right.wrapping_sub(right) as i32) >= 0)
+    }
+
+    /// Bytes from `seq`, which is not SACKed, to the next range that is.
+    pub fn run_from(&self, seq: u32) -> Option<u32> {
+        self.blocks
+            .iter()
+            .map(|b| b.left.wrapping_sub(seq))
+            .filter(|&gap| (gap as i32) > 0)
+            .min()
+    }
+
+    /// SACKed bytes in `[from, to)`.
+    pub fn sacked_in(&self, from: u32, to: u32) -> u32 {
+        self.blocks.iter().fold(0u32, |sum, b| {
+            let left = seq_max(b.left, from);
+            let right = seq_min(b.right, to);
+            match right.wrapping_sub(left) as i32 {
+                n if n > 0 => sum.saturating_add(n as u32),
+                _ => sum,
+            }
+        })
     }
 
     /// `true` iff `seq` falls inside any scoreboarded block.
@@ -312,6 +378,29 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/sack", book_keeps_mru_order);
+
+    /// An ACK names a few ranges; the ones before it stay known.
+    fn scoreboard_remembers_and_merges() -> narf_kernel_test::TestResult {
+        let block = |left, right| SackBlock { left, right };
+        let mut s = SenderScoreboard::new();
+        s.update_from(&[block(3000, 4000)]);
+        s.update_from(&[block(1000, 2000)]);
+        narf_kernel_test::kt_assert!(s.covers(3000, 4000) && s.covers(1200, 2000));
+        narf_kernel_test::kt_assert!(!s.covers(1000, 3500));
+        narf_kernel_test::kt_assert_eq!(s.sacked_in(1500, 3500), 1000);
+        narf_kernel_test::kt_assert_eq!(s.run_from(2000), Some(1000));
+        narf_kernel_test::kt_assert_eq!(s.run_from(4000), None);
+        s.update_from(&[block(2000, 3000)]);
+        narf_kernel_test::kt_assert_eq!(s.blocks.len(), 1);
+        narf_kernel_test::kt_assert!(s.covers(1000, 4000));
+        // The peer cannot make it grow without end.
+        for i in 0..1_000u32 {
+            s.update_from(&[block(10_000 + i * 10, 10_001 + i * 10)]);
+        }
+        narf_kernel_test::kt_assert_eq!(s.blocks.len(), MAX_SCOREBOARD_BLOCKS);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/sack", scoreboard_remembers_and_merges);
 
     fn scoreboard_pruning() -> narf_kernel_test::TestResult {
         let mut s = SenderScoreboard::new();

@@ -2817,6 +2817,21 @@ sent, and never bytes that were not sent before. One probe is outstanding at
 a time; an ACK past the probed data without a D-SACK for it shows that the
 probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
 
+Congestion states are Linux's (`recovery::CaState`, reported as
+`tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and
+`tcp_fastretrans_alert` moves between them. The sender remembers every range
+the peer SACKed, at most 128, until SND.UNA passes it; SACKed data takes no
+room in the congestion window. RACK resends every segment it finds lost, not
+the oldest only, as far as the window allows; with SACK the window comes down
+over a round trip (`tcp_cwnd_reduction`).
+
+After a timeout the sender resends from SND.UNA (go-back-N) and passes over
+what was SACKed. With `tcp_frto` it first tests whether the timeout was
+spurious (`tcp_process_loss`): the first ACK that advances is answered with
+new data, and an ACK of data that was never resent ends the recovery. That,
+an echoed timestamp from before the retransmission, or a D-SACK for every
+retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
+
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection
 only after `2 * tcp_rto_max_ms` without any ACK. The separate zero-window

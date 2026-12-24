@@ -64,13 +64,15 @@ use crate::txq::TxRefusal;
 
 use super::congestion::{
     default_cc, install as install_cc, seq_geq, seq_gt, seq_leq, seq_lt, AckSample, Bbr, Cc,
-    CcError, CcState, CongestionControl, Cubic, LossEvent, Reno,
+    CcError, CcState, CongestionControl, Cubic, Reno,
 };
 use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
     DEFAULT_WSCALE, MIN_MSS,
 };
-use super::recovery::{self, AckFlags, CaState, LossProbe, LossState, RtoAction, XmitTimer};
+use super::recovery::{
+    self, AckFlags, CaState, LossProbe, LossState, Rexmit, RtoAction, XmitTimer,
+};
 use super::retransmit::{OutSeg, RttEstimator};
 
 // ── RX→TX in-guest latency instrument (boot flag `rxtx_hist`) ───────────
@@ -1268,11 +1270,14 @@ impl Tcb {
 
     /// Effective send window from RFC 9293 §3.10.7.4 — min of
     /// peer's advertised window and our congestion window, minus
-    /// what's already in flight.
+    /// what's already in flight. SACKed data takes no room in the
+    /// congestion window (`tcp_packets_in_flight`).
     pub fn usable_send_window(&self) -> u32 {
-        let cap = core::cmp::min(self.snd_wnd, self.cong.effective_cwnd());
-        let in_flight = self.snd_nxt.wrapping_sub(self.snd_una);
-        cap.saturating_sub(in_flight)
+        let cwnd = self
+            .cong
+            .effective_cwnd()
+            .saturating_sub(recovery::in_flight(self));
+        recovery::receiver_room(self, self.snd_nxt).min(cwnd)
     }
 
     /// `true` once we transition into a state where the user
@@ -2179,13 +2184,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
     }
     Some(TcpInfoSnapshot {
         state: tcp_state_code(t.state),
-        ca_state: if t.rto_count > 0 {
-            4
-        } else if t.cong.in_recovery {
-            3
-        } else {
-            0
-        },
+        ca_state: t.loss.ca_state as u8,
         retransmits: t.rto_count.min(u8::MAX as u32) as u8,
         probes: t.keepalive_probes_sent,
         backoff: t.rtt.backoff_count.min(u8::MAX as u32) as u8,
@@ -4565,6 +4564,7 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u3
     }
     let first = t.retx_queue.is_empty();
     t.retx_queue.insert(at, seg);
+    recovery::count_prr_out(t, seq_len);
     recovery::new_data_sent(t, first);
 }
 
@@ -4604,7 +4604,9 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
         .saturating_sub(off)
         .min(send_mss(t) as usize)
         .min(sent)
-        .min(room);
+        .min(room)
+        // Up to the next range the peer already has.
+        .min(t.scoreboard.run_from(seq).unwrap_or(u32::MAX) as usize);
     let mut payload = Vec::with_capacity(n);
     for i in off..off + n {
         payload.push(if i < a.len() { a[i] } else { b[i - a.len()] });
@@ -4631,18 +4633,16 @@ fn seg_xmit_ns(sent_at_cycles: u64, now_cycles: u64, now_ns: u64) -> u64 {
     ))
 }
 
-/// Arm the RACK timer (`tcp_rack_mark_lost`) when the head segment was
+/// Arm the RACK timer (`tcp_rack_mark_lost`) when a missing segment was
 /// sent before the most recently ACKed/SACKed segment but the
 /// reordering window has not yet elapsed. Called after every ACK/SACK
 /// that advances RACK state. Whether it was armed.
 fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) -> bool {
-    let Some(head) = t.retx_queue.front() else {
-        return false;
-    };
-    if t.scoreboard.is_sacked(t.snd_una) || t.rtt.min_rtt_ns == 0 {
-        return false;
-    }
-    if seg_xmit_ns(head.sent_at_cycles, now_cycles, now_ns) >= t.rack.xmit_time_ns {
+    let waiting = t.retx_queue.iter().any(|f| {
+        seg_xmit_ns(f.sent_at_cycles, now_cycles, now_ns) < t.rack.xmit_time_ns
+            && !t.scoreboard.covers(f.seq, f.end_seq())
+    });
+    if !waiting || t.rtt.min_rtt_ns == 0 {
         return false;
     }
     let Some(deadline_ns) = t.rack.loss_deadline_ns(t.rtt.min_rtt_ns) else {
@@ -4654,60 +4654,43 @@ fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) -> bool {
     true
 }
 
-/// Is the head of the unacknowledged range RACK-lost now (RFC 8985
-/// §6.2 step 2, Linux `tcp_rack_mark_lost` for the head segment — the
-/// one `fast_retransmit` resends; later lost segments are caught on
-/// the next ACK/timer round as they become the head)?
-fn rack_head_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> bool {
-    if t.rtt.min_rtt_ns == 0 || t.scoreboard.is_sacked(t.snd_una) {
-        return false;
+/// The first segment RACK finds lost (RFC 8985 §6.2 step 2, Linux
+/// `tcp_rack_detect_loss`): not SACKed, sent before a segment that was
+/// delivered, and the reordering window is over. Its sequence number.
+fn next_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> Option<u32> {
+    if t.rtt.min_rtt_ns == 0 {
+        return None;
     }
-    match t.retx_queue.front() {
-        Some(head) => t.rack.is_lost(
-            seg_xmit_ns(head.sent_at_cycles, now_cycles, now_ns),
-            now_ns,
-            t.rtt.min_rtt_ns,
-        ),
-        None => false,
-    }
-}
-
-/// Enter fast recovery for a RACK-declared loss, as dupack detection
-/// does (Linux `tcp_fastretrans_alert` from `tcp_rack_mark_lost`):
-/// one cwnd reduction per recovery episode, then resend the head.
-fn rack_enter_loss(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    {
-        let mut t = arc.lock();
-        if !t.cong.in_recovery {
-            let now = narf_scheduler::narf_time::now_cycles();
-            let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
-            let nxt = t.snd_nxt;
-            let tcb: &mut Tcb = &mut t;
-            tcb.cc.on_loss(
-                &mut tcb.cong,
-                LossEvent::FastRetransmit {
-                    snd_nxt: nxt,
-                    now_cycles: now,
-                    cycles_per_ms: cpm,
-                },
-            );
-        }
-    }
-    fast_retransmit(arc);
+    t.retx_queue
+        .iter()
+        .find(|f| {
+            t.rack.is_lost(
+                seg_xmit_ns(f.sent_at_cycles, now_cycles, now_ns),
+                now_ns,
+                t.rtt.min_rtt_ns,
+            ) && !t.scoreboard.covers(f.seq, f.end_seq())
+        })
+        .map(|f| f.seq)
 }
 
 /// `tcp_rack_reo_timeout`: the reordering window is over.
 fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let lost = {
-        let t = arc.lock();
-        rack_head_lost(
-            &t,
-            narf_scheduler::narf_time::now_cycles(),
-            narf_scheduler::narf_time::monotonic_ns(),
-        )
+        let mut t = arc.lock();
+        let now = narf_scheduler::narf_time::now_cycles();
+        let lost = t.loss.ca_state != CaState::Loss
+            && next_lost(&t, now, narf_scheduler::narf_time::monotonic_ns()).is_some();
+        if lost && t.loss.ca_state != CaState::Recovery {
+            recovery::enter_recovery(&mut t);
+            if !t.cc.has_cong_control() && t.opts.sack_active {
+                let mss = t.cong.mss;
+                recovery::cwnd_reduction(&mut t, mss, true, false);
+            }
+        }
+        lost
     };
     if lost {
-        rack_enter_loss(arc);
+        retransmit_lost(arc);
     }
     let mut t = arc.lock();
     if t.loss.timer != XmitTimer::Rto {
@@ -5152,6 +5135,8 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     loop {
         let (chunks, seq, fin_flag, tso_arg, old_high, probe) = {
             let mut t = arc.lock();
+            // What a timeout left to resend comes before new data.
+            let resend = recovery::resend_run(&mut t);
             let old_high = t.snd_high;
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
@@ -5189,7 +5174,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // Nagle/cork: hold partial segments while data outstanding.
             let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
             let small = unsent < mss;
-            if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && !probe {
+            // Neither a retransmission nor a probe waits for more data.
+            let hold = resend == 0 && !probe && !t.loss.nagle_off;
+            if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && hold {
                 break;
             }
             if unsent == 0 {
@@ -5209,6 +5196,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             } else {
                 let mut chunks: Vec<Vec<u8>> = Vec::new();
                 let mut remaining = unsent.min(usable);
+                if resend != 0 {
+                    // New data goes in segments of its own.
+                    remaining = remaining.min(resend);
+                }
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
                     let take = remaining.min(seg_cap);
@@ -5357,6 +5348,7 @@ fn pump_send_queued_once(
     loop {
         let marked = {
             let mut t = arc.lock();
+            let resend = recovery::resend_run(&mut t);
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
             let usable = usable_window(&t, probe, mss);
@@ -5378,14 +5370,20 @@ fn pump_send_queued_once(
             }
             let unsent = t.send_buf.unsent_len() as u32;
             let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
-            if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && !probe {
+            // Neither a retransmission nor a probe waits for more data.
+            let hold = resend == 0 && !probe && !t.loss.nagle_off;
+            if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && hold {
                 return;
             }
             let fin_only = unsent == 0;
             if fin_only && !(t.fin_sent && t.snd_nxt == t.fin_seq) {
                 return;
             }
-            let take = unsent.min(usable).min(seg_cap);
+            let mut take = unsent.min(usable).min(seg_cap);
+            if resend != 0 {
+                // New data goes in segments of its own.
+                take = take.min(resend);
+            }
             if !fin_only {
                 let throttled = t.tx_bind.as_ref().is_some_and(|bind| {
                     let limit = crate::txq::tsq_limit(
@@ -7233,211 +7231,261 @@ fn handle_ack(
             t.persist_backoff_ns = PERSIST_INITIAL_NS;
         }
     }
-    // Cumulative ACK math.
-    let mut acked_tstamps = Vec::new();
+    let now = narf_scheduler::narf_time::now_cycles();
+    let now_ns = narf_scheduler::narf_time::monotonic_ns();
+    let mut flags = AckFlags {
+        advanced: ack_in_range && ack != prior_una,
+        not_dup: !dup_candidate || (ack_in_range && ack != prior_una),
+        tsecr: parsed
+            .timestamps
+            .map(|(_, tsecr)| tsecr)
+            .filter(|&tsecr| t.opts.timestamps_active && tsecr != 0),
+        ..AckFlags::default()
+    };
     // Segments this ACK/SACK newly acknowledges, for RACK advance
     // (RFC 8985 §6.2 step 1): (transmit time ns, end sequence).
     let mut rack_acked: Vec<(u64, u32)> = Vec::new();
-    if seq_lt(t.snd_una, ack) && seq_leq(ack, snd_max) {
-        let acked = ack.wrapping_sub(t.snd_una);
-        let prior_snd_una = t.snd_una;
+    // "it's ambiguous whether the retransmission or the original was
+    // sacked" (`tcp_rack_advance`): a resent segment counts only if the
+    // answer is not quicker than any round trip and echoes no older time.
+    let min_rtt_ns = t.rtt.min_rtt_ns;
+    let tsecr_rtt_ns = recovery::tsecr_rtt_ns(&t, flags.tsecr);
+    let rack_seg = |f: &OutSeg| {
+        let since = narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(f.sent_at_cycles));
+        // The timestamp clock ticks in milliseconds.
+        let original = tsecr_rtt_ns.is_some_and(|rtt| rtt > since.saturating_add(2_000_000));
+        (!f.retransmitted || (since >= min_rtt_ns && !original))
+            .then(|| (now_ns.saturating_sub(since), f.end_seq()))
+    };
+    // `tcp_sacktag_write_queue`, before the cumulative part: what was
+    // already SACKed is not delivered again when SND.UNA passes it.
+    let mut delivered = 0u32;
+    let mut sack_rtt_ns = None;
+    let blocks: Vec<SackBlock> = match t.opts.sack_active {
+        true => parsed.sack_iter().collect(),
+        false => Vec::new(),
+    };
+    let dsack = recovery::check_dsack(&mut t, &blocks, ack, &mut flags);
+    if let Some((block, segs)) = dsack {
+        recovery::note_dsack(&mut t, block, segs);
+    }
+    if ack_in_range {
+        // `tcp_is_sackblock_valid`: past SND.UNA and no further than what
+        // was sent.
+        let high = t.snd_high;
+        let fresh: Vec<SackBlock> = blocks[usize::from(dsack.is_some())..]
+            .iter()
+            .copied()
+            .filter(|b| seq_lt(ack, b.left) && seq_lt(b.left, b.right) && seq_leq(b.right, high))
+            .collect();
+        for b in &fresh {
+            recovery::fragment(&mut t, b.left);
+            recovery::fragment(&mut t, b.right);
+        }
+        let high_seq = t.loss.high_seq;
+        for f in t.retx_queue.iter() {
+            let covered = fresh
+                .iter()
+                .any(|b| seq_leq(b.left, f.seq) && seq_leq(f.end_seq(), b.right));
+            if !covered || t.scoreboard.covers(f.seq, f.end_seq()) {
+                continue;
+            }
+            // SACKed segments advance RACK exactly as cumulatively ACKed
+            // ones do (RFC 8985 §6.2: "ACKed or SACKed").
+            rack_acked.extend(rack_seg(f));
+            delivered = delivered.saturating_add(f.len);
+            flags.data_sacked = true;
+            if !f.retransmitted {
+                flags.orig_acked |= seq_leq(f.end_seq(), high_seq);
+                sack_rtt_ns.get_or_insert(narf_scheduler::narf_time::cycles_to_ns(
+                    now.wrapping_sub(f.sent_at_cycles),
+                ));
+            }
+        }
+        t.scoreboard.update_from(&fresh);
+    }
+    // Cumulative ACK math.
+    let mut acked_tstamps = Vec::new();
+    let mut rtt_ns = None;
+    let mut retrans_acked = false;
+    if flags.advanced {
         t.snd_una = ack;
-        t.bytes_acked = t.bytes_acked.saturating_add(u64::from(acked));
+        t.bytes_acked = t
+            .bytes_acked
+            .saturating_add(u64::from(ack.wrapping_sub(prior_una)));
         // `icsk_clean_acked` (`tls_tcp_clean_acked`).
         if let Some(tls) = t.tls_tx.as_ref() {
             tls.clean_acked(ack);
         }
         // `tcp_clean_rtx_queue` → `tcp_ack_tstamp`.
         if t.tstamp.is_some() {
-            acked_tstamps = super::tstamp::ack_tstamps(&mut t, prior_snd_una, ack);
+            acked_tstamps = super::tstamp::ack_tstamps(&mut t, prior_una, ack);
         }
         if seq_lt(t.snd_nxt, ack) {
             // The ACK covers data sent before an RTO rewind: resume after it.
             t.snd_nxt = ack;
         }
         // Release ack'd bytes from send buffer + cong control.
-        let from_buf = t.send_buf.ack(ack);
-        let bytes_acked = acked;
-        let now = narf_scheduler::narf_time::now_cycles();
-        let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
-        t.cong.cycles_per_ms = cpm;
-        // RTT sample on the first non-retransmitted segment whose
-        // entire range was just ack'd.
-        // After a go-back-N rewind the queue also holds the re-sent copies
-        // behind older, higher records, so it is not sorted by sequence:
-        // release every fully ACKed record, not just a run at the front.
-        let mut sample = None;
+        t.send_buf.ack(ack);
+        t.cong.cycles_per_ms = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
+        // `tcp_clean_rtx_queue`: release the records, or their acknowledged
+        // part.
         let mut released = 0u32;
-        let now_ns = narf_scheduler::narf_time::monotonic_ns();
-        t.retx_queue.retain(|f| {
-            if seq_leq(f.end_seq(), ack) {
-                rack_acked.push((seg_xmit_ns(f.sent_at_cycles, now, now_ns), f.end_seq()));
-                released = released.saturating_add(f.len);
-                if !f.retransmitted && sample.is_none() {
-                    sample = Some(f.sent_at_cycles);
+        let tcb: &mut Tcb = &mut t;
+        let scoreboard = &tcb.scoreboard;
+        let high_seq = tcb.loss.high_seq;
+        tcb.retx_queue.retain_mut(|f| {
+            if !seq_leq(f.end_seq(), ack) {
+                if seq_lt(f.seq, ack) {
+                    let cut = ack.wrapping_sub(f.seq);
+                    f.seq = ack;
+                    f.len -= cut;
+                    released = released.saturating_add(cut);
+                    delivered = delivered.saturating_add(cut);
                 }
-                false
-            } else {
-                true
+                return true;
             }
+            released = released.saturating_add(f.len);
+            let sacked = scoreboard.covers(f.seq, f.end_seq());
+            if !sacked {
+                rack_acked.extend(rack_seg(f));
+                delivered = delivered.saturating_add(f.len);
+            }
+            if f.retransmitted {
+                retrans_acked = true;
+            } else if !sacked {
+                flags.orig_acked |= seq_leq(f.end_seq(), high_seq);
+                rtt_ns.get_or_insert(narf_scheduler::narf_time::cycles_to_ns(
+                    now.wrapping_sub(f.sent_at_cycles),
+                ));
+            }
+            false
         });
         t.flightsize = t.flightsize.saturating_sub(released);
-        let mut sample_rtt_ns = None;
-        if let Some(sent_at) = sample {
-            let rtt_ns = narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(sent_at));
-            if rtt_ns > 0 {
-                let high = t.snd_high;
-                t.rtt.sample_acked(rtt_ns, ack, high);
-                sample_rtt_ns = Some(rtt_ns);
-            }
-        }
+        t.scoreboard.prune_below(ack);
         t.cong.clear_dup_acks();
-        {
-            let inflight = t.flightsize;
-            let tcb: &mut Tcb = &mut t;
-            tcb.cc.on_ack_sample(
-                &mut tcb.cong,
-                AckSample {
-                    acked_bytes: bytes_acked,
-                    rtt_ns: sample_rtt_ns,
-                    inflight,
-                    now_ns,
-                    now_cycles: now,
-                },
-            );
-        }
-        t.cong.clear_recovery_if_passed(ack);
-        // `tcp_check_space` → `tcp_new_space`: a writer that ran out of
-        // buffer gets room for twice the congestion window
-        // (`tcp_sndbuf_expand`), unless it pinned SO_SNDBUF or the window is
-        // still full (`tcp_should_expand_sndbuf`; Linux tests that after
-        // the ACK released new data, here it is before `pump_send`). A fixed
-        // 256 KiB buffer otherwise bounds the flight, and so the rate, at
-        // 256 KiB per RTT.
-        if sndbuf_full
-            && !t.sndbuf_locked
-            && t.snd_nxt.wrapping_sub(t.snd_una) < t.cong.effective_cwnd()
-        {
-            let mss = send_mss(&t);
-            let cwnd = t.cong.effective_cwnd();
-            if let Some(limit) = super::autotune::sndbuf_for(cwnd, mss, t.send_buf.limit) {
-                t.send_buf.limit = limit;
-            }
-        }
         t.rto_count = 0;
-        if t.loss.ca_state == CaState::Loss && seq_geq(ack, t.loss.high_seq) {
-            // What the timeout found missing has arrived.
-            t.loss.ca_state = CaState::Open;
-            t.loss.retrans_stamp = None;
-        }
         t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;
         t.tcp_timer_reduce();
-        let _ = from_buf;
-        // Scoreboard prune.
-        t.scoreboard.prune_below(ack);
-    } else if dup_candidate
-        && ack == t.snd_una
-        && !t.retx_queue.is_empty()
-        && t.loss.ca_state != CaState::Loss
-    {
-        // Duplicate ACK — fast retransmit machinery.
-        let fast_retransmit_now = t.cong.on_dup_ack();
-        if fast_retransmit_now {
-            // Fast retransmit + enter fast recovery.
-            let now = narf_scheduler::narf_time::now_cycles();
-            let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
-            let nxt = t.snd_nxt;
-            {
-                let tcb: &mut Tcb = &mut t;
-                tcb.cc.on_loss(
-                    &mut tcb.cong,
-                    LossEvent::FastRetransmit {
-                        snd_nxt: nxt,
-                        now_cycles: now,
-                        cycles_per_ms: cpm,
-                    },
-                );
-            }
-            drop(t);
-            fast_retransmit(arc);
-            return;
-        }
     }
-    // Apply incoming SACK option to the scoreboard.
-    let sack_blocks: Vec<SackBlock> = parsed.sack_iter().collect();
-    let mut flags = AckFlags {
-        advanced: ack != prior_una && ack_in_range,
-        not_dup: !dup_candidate || ack != prior_una,
-        ..AckFlags::default()
-    };
-    let dsack = recovery::check_dsack(&mut t, &sack_blocks, ack, &mut flags);
-    let sack_blocks = &sack_blocks[usize::from(dsack.is_some())..];
-    if !sack_blocks.is_empty() && ack_in_range {
-        flags.data_sacked = sack_blocks.iter().any(|b| {
-            !t.scoreboard.is_sacked(b.left) || !t.scoreboard.is_sacked(b.right.wrapping_sub(1))
-        });
-        t.scoreboard.update_from(sack_blocks);
-        // SACKed segments advance RACK exactly as cumulatively ACKed
-        // ones do (RFC 8985 §6.2: "ACKed or SACKed").
-        let now_cycles = narf_scheduler::narf_time::now_cycles();
-        let now_ns = narf_scheduler::narf_time::monotonic_ns();
-        for f in t.retx_queue.iter() {
-            let sacked = sack_blocks
-                .iter()
-                .any(|b| seq_geq(f.seq, b.left) && seq_leq(f.end_seq(), b.right));
-            if sacked {
-                rack_acked.push((
-                    seg_xmit_ns(f.sent_at_cycles, now_cycles, now_ns),
-                    f.end_seq(),
-                ));
-            }
-        }
+    // `tcp_ack_update_rtt`: Karn's rule for an ACK of resent data, then a
+    // SACKed segment's time, then the echoed timestamp.
+    let head_since = t
+        .retx_queue
+        .front()
+        .map(|head| narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(head.sent_at_cycles)));
+    let sample_rtt_ns = rtt_ns
+        .filter(|_| !retrans_acked)
+        .or(sack_rtt_ns)
+        .or(tsecr_rtt_ns.filter(|_| flags.advanced))
+        .filter(|&rtt| rtt > 0);
+    if let Some(rtt) = sample_rtt_ns.filter(|_| ack_in_range) {
+        let high = t.snd_high;
+        t.rtt.sample_acked(rtt, ack, high);
+    }
+    // Duplicate ACK — fast retransmit machinery.
+    flags.dupack = dup_candidate
+        && ack_in_range
+        && ack == prior_una
+        && !flags.dsack
+        && !t.retx_queue.is_empty();
+    if flags.dupack {
+        flags.dupthresh = t.cong.on_dup_ack();
     }
     // RACK (RFC 8985 §6.2): advance on the newly ACKed/SACKed
-    // segments, then declare the head lost if it was sent earlier
-    // and the reordering window has elapsed; otherwise arm the RACK
-    // timer for when it may become lost.
-    if ack_in_range {
-        if t.loss.ca_state == CaState::Recovery && !t.cong.in_recovery {
-            t.loss.ca_state = CaState::Open;
-        }
-        recovery::process_tlp_ack(&mut t, ack, &flags);
-        recovery::update_open_state(&mut t);
+    // segments; one sent earlier is lost if the reordering window has
+    // elapsed.
+    for (xmit_ns, end_seq) in &rack_acked {
+        t.rack.on_ack(*xmit_ns, *end_seq, now_ns);
     }
-    let mut set_timer = flags.advanced;
-    let rack_lost = if rack_acked.is_empty() {
-        false
-    } else {
-        let now_ns = narf_scheduler::narf_time::monotonic_ns();
-        for (xmit_ns, end_seq) in &rack_acked {
-            t.rack.on_ack(*xmit_ns, *end_seq, now_ns);
-        }
-        let now_cycles = narf_scheduler::narf_time::now_cycles();
-        if rack_head_lost(&t, now_cycles, now_ns) {
-            true
-        } else {
-            set_timer &= !arm_rack_timer(&mut t, now_cycles, now_ns);
-            false
-        }
-    };
-    // "If needed, reset TLP/RTO timer when RACK doesn't set."
-    if set_timer {
+    flags.rack_lost = !rack_acked.is_empty() && next_lost(&t, now, now_ns).is_some();
+    let mut rexmit = Rexmit::None;
+    if ack_in_range {
+        recovery::process_tlp_ack(&mut t, ack, &flags);
+    }
+    // `tcp_ack_is_dubious`. An old ACK matters for its D-SACK only.
+    let dubious =
+        !flags.not_dup || flags.data_sacked || flags.dsack || t.loss.ca_state != CaState::Open;
+    if dubious && (ack_in_range || flags.dsack) {
+        rexmit = recovery::fastretrans_alert(&mut t, &flags);
+    }
+    // "If needed, reset TLP/RTO timer when RACK doesn't set." The other
+    // case: a segment sent after the head's last transmission was SACKed.
+    let set_timer = flags.advanced
+        || sack_rtt_ns.is_some_and(|rtt| head_since.is_some_and(|since| rtt > since));
+    let reo = rexmit == Rexmit::None
+        && !rack_acked.is_empty()
+        && t.loss.ca_state != CaState::Loss
+        && arm_rack_timer(&mut t, now, now_ns);
+    if set_timer && !reo {
         recovery::set_xmit_timer(&mut t);
+    }
+    // `tcp_cong_control`.
+    if !t.cc.has_cong_control() && recovery::in_cwnd_reduction(&t) {
+        // Without SACK the window of fast recovery stands for what the
+        // duplicate ACKs say has left the network.
+        if t.opts.sack_active || t.loss.ca_state == CaState::Cwr {
+            let lost = rexmit == Rexmit::Lost;
+            recovery::cwnd_reduction(&mut t, delivered, lost, flags.advanced);
+        }
+    } else if flags.advanced {
+        let sample = AckSample {
+            acked_bytes: ack.wrapping_sub(prior_una),
+            rtt_ns: sample_rtt_ns,
+            inflight: t.flightsize,
+            now_ns,
+            now_cycles: now,
+        };
+        let tcb: &mut Tcb = &mut t;
+        tcb.cc.on_ack_sample(&mut tcb.cong, sample);
+    }
+    // `tcp_check_space` → `tcp_new_space`: a writer that ran out of
+    // buffer gets room for twice the congestion window
+    // (`tcp_sndbuf_expand`), unless it pinned SO_SNDBUF or the window is
+    // still full (`tcp_should_expand_sndbuf`; Linux tests that after
+    // the ACK released new data, here it is before `pump_send`). A fixed
+    // 256 KiB buffer otherwise bounds the flight, and so the rate, at
+    // 256 KiB per RTT.
+    if flags.advanced
+        && sndbuf_full
+        && !t.sndbuf_locked
+        && t.snd_nxt.wrapping_sub(t.snd_una) < t.cong.effective_cwnd()
+    {
+        let mss = send_mss(&t);
+        let cwnd = t.cong.effective_cwnd();
+        if let Some(limit) = super::autotune::sndbuf_for(cwnd, mss, t.send_buf.limit) {
+            t.send_buf.limit = limit;
+        }
     }
     let writable_after = t.user_can_write();
     drop(t);
-    if rack_lost {
-        super::tstamp::report_acked(acked_tstamps);
-        if !writable_before && writable_after {
-            crate::readiness::notify(id as u64);
-        }
-        rack_enter_loss(arc);
-        return;
-    }
     super::tstamp::report_acked(acked_tstamps);
     if !writable_before && writable_after {
         crate::readiness::notify(id as u64);
+    }
+    // `tcp_xmit_recovery`.
+    match rexmit {
+        Rexmit::None => {}
+        Rexmit::Lost => {
+            retransmit_lost(arc);
+            pump_send(arc);
+        }
+        Rexmit::New => {
+            let high = {
+                let mut t = arc.lock();
+                t.loss.nagle_off = true;
+                t.snd_high
+            };
+            pump_send(arc);
+            let mut t = arc.lock();
+            t.loss.nagle_off = false;
+            if t.snd_high == high {
+                recovery::frto_failed(&mut t);
+                drop(t);
+                pump_send(arc);
+            }
+        }
     }
 }
 
@@ -7461,18 +7509,41 @@ pub(crate) fn may_update_send_window(
         || (snd_wl1 == ack_seq && (new_wnd > snd_wnd || new_wnd == 0))
 }
 
-fn fast_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    // Retransmit the head of the unacknowledged range unless the peer
-    // already SACKed it. This is the RFC 6675 selective-retx path.
-    let seq = {
-        let mut t = arc.lock();
-        if t.retx_queue.is_empty() || t.scoreboard.is_sacked(t.snd_una) {
-            return;
+/// `tcp_xmit_retransmit_queue`: resend what is lost, as far as the window
+/// allows and one segment in any case. After a timeout the go-back-N sender
+/// does it.
+fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let mut budget = {
+        let t = arc.lock();
+        if t.loss.ca_state == CaState::Loss {
+            0
+        } else {
+            let room = t.cong.cwnd.saturating_sub(recovery::in_flight(&t));
+            (room / send_mss(&t)).max(1)
         }
-        t.loss.ca_state = CaState::Recovery;
-        t.snd_una
     };
-    resend_segment(arc, seq, false);
+    let mut first = true;
+    while budget > 0 {
+        let seq = {
+            let t = arc.lock();
+            let now = narf_scheduler::narf_time::now_cycles();
+            let lost = next_lost(&t, now, narf_scheduler::narf_time::monotonic_ns());
+            // Three duplicate ACKs, or a partial one, condemn the head
+            // before its reordering window is over.
+            lost.or(
+                (first && !t.retx_queue.is_empty() && !t.scoreboard.is_sacked(t.snd_una))
+                    .then_some(t.snd_una),
+            )
+        };
+        let Some(seq) = seq else {
+            break;
+        };
+        if !resend_segment(arc, seq, false) {
+            break;
+        }
+        first = false;
+        budget -= 1;
+    }
 }
 
 /// Resend one MSS at `seq` (fast retransmit, RACK loss, or a tail loss

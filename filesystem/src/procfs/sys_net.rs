@@ -45,6 +45,7 @@
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `tcp_retries1`, `tcp_retries2` | `net::tcp::recovery` retransmit timer  |
 //! | `tcp_early_retrans`            | ditto, tail loss probes                |
+//! | `tcp_frto`                     | ditto, spurious timeouts               |
 //! | `tcp_orphan_retries`           | ditto                                  |
 //! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
 //! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
@@ -130,7 +131,7 @@ static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
 // Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
 pub use narf_lib::sysctl::ipv4::{
-    TCP_EARLY_RETRANS, TCP_MTU_PROBING, TCP_ORPHAN_RETRIES, TCP_RETRIES1, TCP_RETRIES2,
+    TCP_EARLY_RETRANS, TCP_FRTO, TCP_MTU_PROBING, TCP_ORPHAN_RETRIES, TCP_RETRIES1, TCP_RETRIES2,
     TCP_RTO_MAX_MS, TCP_RTO_MIN_US, TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES,
     TCP_THIN_LINEAR_TIMEOUTS,
 };
@@ -586,6 +587,12 @@ pub fn register_all() {
         read: || read_atomic(&TCP_EARLY_RETRANS),
         // `extra2 = SYSCTL_FOUR`.
         write: Some(|s| write_u8_minmax(&TCP_EARLY_RETRANS, s, 0, 4)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_frto",
+        read: || read_atomic(&TCP_FRTO),
+        write: Some(|s| write_u8_minmax(&TCP_FRTO, s, 0, 255)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {

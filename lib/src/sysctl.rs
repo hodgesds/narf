@@ -263,6 +263,10 @@ pub mod ipv4 {
     /// Default 3.
     pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
 
+    /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
+    /// spurious (RFC 5682). Default 2.
+    pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
+
     /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
     /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
     pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
@@ -492,6 +496,7 @@ pub mod ipv4 {
         TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
         TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
         TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+        TCP_FRTO.store(2, Ordering::Relaxed);
         TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
         TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
         TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);

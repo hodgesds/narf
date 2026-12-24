@@ -3471,6 +3471,7 @@ fn sack_conn(name: &'static str, local: [u8; 4], port: u16) -> (u32, [u8; 4], us
         t.opts.sack_active = true;
         t.nagle_enabled = false;
         t.cong.cwnd = 1 << 20;
+        t.cc = alloc::boxed::Box::new(crate::tcp::congestion::Reno);
         t.rtt.sample(10_000_000);
     });
     let mss = __with_tcb(id, tcp_core::send_mss).unwrap_or(0) as usize;
@@ -3867,3 +3868,231 @@ fn smoke_orphan_gives_up_sooner() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_orphan_gives_up_sooner);
+
+/// A connection with five full segments in flight and SACK; `(id, MSS)`.
+/// Sequence numbers start at 0x10000.
+fn five_in_flight(name: &'static str, local: [u8; 4], port: u16) -> (u32, u32) {
+    let (id, _, mss) = sack_conn(name, local, port);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 5 * mss as u32);
+    let _ = send(id, &pattern(5 * mss));
+    let _ = drain();
+    hold_timer(id);
+    (id, mss as u32)
+}
+
+/// Inject the peer's ACK of 0x10000 + `ack`.
+fn ack_of(id: u32, ack: u32, options: Vec<u8>) {
+    let Some((local, port, peer)) = __with_tcb(id, |t| (t.local_addr, t.local_port, t.remote_addr))
+    else {
+        return;
+    };
+    inject(Seg {
+        flags: FLAG_ACK,
+        ack: 0x10000 + ack,
+        options,
+        ..syn(local, port, peer, 80, 0x20000)
+    });
+    hold_timer(id);
+}
+
+/// The transmit timer waits for [`force_rto`], however slowly the test runs.
+fn hold_timer(id: u32) {
+    let _ = __with_tcb_mut(id, |t| {
+        if t.retx_deadline_cycles != 0 {
+            t.retx_deadline_cycles = u64::MAX / 2;
+        }
+    });
+}
+
+/// `tcpi_ca_state` and the counters of the RTO path: what the timeout
+/// resends passes over what the peer SACKed (`tcp_timeout_mark_lost`,
+/// `tcp_xmit_retransmit_queue`).
+fn smoke_rto_does_not_resend_sacked_data() -> TestResult {
+    use crate::tcp::mib::{self, Mib};
+    const PORT: u16 = 40_220;
+    let local = [10, 88, 0, 1];
+    let (id, mss) = five_in_flight("rtosack", local, PORT);
+    let state = |id| tcp_core::tcp_info(id).map(|i| i.ca_state);
+    if state(id) != Some(CaState::Open as u8) {
+        return TestResult::Fail("not Open while nothing is wrong");
+    }
+    // The second and third segment arrived.
+    let sack = || sack_option(0x10000 + mss, 0x10000 + 3 * mss);
+    ack_of(id, 0, sack());
+    if state(id) != Some(CaState::Disorder as u8) {
+        return TestResult::Fail("a SACKed segment did not lead to Disorder");
+    }
+    let _ = drain();
+    let timeouts = mib::get(0, Mib::Timeouts);
+    let _ = __with_tcb_mut(id, |t| t.loss.timer = XmitTimer::Rto);
+    force_rto(id);
+    if data_sent() != [(0x10000, mss as usize)] || state(id) != Some(CaState::Loss as u8) {
+        return TestResult::Fail("the timeout did not resend the head alone");
+    }
+    if mib::get(0, Mib::Timeouts) != timeouts + 1 {
+        return TestResult::Fail("TCPTimeouts did not count the timeout");
+    }
+    // The head arrives. No new data is queued, so F-RTO falls back to
+    // resending; the SACKed two are not among it.
+    ack_of(id, 3 * mss, Vec::new());
+    if data_sent().first() != Some(&(0x10000 + 3 * mss, mss as usize)) {
+        return TestResult::Fail("resending did not go on after the SACKed range");
+    }
+    ack_of(id, 5 * mss, Vec::new());
+    if state(id) != Some(CaState::Open as u8) {
+        return TestResult::Fail("recovery did not end when all was acknowledged");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_rto_does_not_resend_sacked_data);
+
+/// Resending skips a SACKed range in the middle too.
+fn smoke_go_back_n_skips_sacked_ranges() -> TestResult {
+    const PORT: u16 = 40_221;
+    let local = [10, 89, 0, 1];
+    let (id, mss) = five_in_flight("gbnsack", local, PORT);
+    ack_of(id, 0, sack_option(0x10000 + 2 * mss, 0x10000 + 3 * mss));
+    let _ = drain();
+    let _ = __with_tcb_mut(id, |t| t.loss.timer = XmitTimer::Rto);
+    force_rto(id);
+    let _ = __with_tcb_mut(id, |t| {
+        t.loss.frto = false;
+        t.cong.cwnd = 1 << 20;
+    });
+    let _ = drain();
+    ack_of(id, mss, Vec::new());
+    let mut seqs: Vec<u32> = data_sent()
+        .iter()
+        .map(|(seq, _)| (seq - 0x10000) / mss)
+        .collect();
+    seqs.dedup();
+    if seqs != [1, 3, 4] {
+        return TestResult::Fail("want segments 1, 3 and 4 resent, not the SACKed 2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_go_back_n_skips_sacked_ranges);
+
+/// F-RTO (`tcp_process_loss`): after a timeout the first ACK that advances
+/// is answered with new data, and an ACK of data that was never resent then
+/// shows that the timeout was spurious. The window comes back.
+fn smoke_frto_undoes_a_spurious_timeout() -> TestResult {
+    use crate::tcp::mib::{self, Mib};
+    const PORT: u16 = 40_222;
+    let local = [10, 90, 0, 1];
+    let (id, mss) = five_in_flight("frto", local, PORT);
+    // More to send, held back by the congestion window.
+    let _ = send(id, &pattern(4 * mss as usize));
+    let _ = drain();
+    let spurious = mib::get(0, Mib::SpuriousRtos);
+    let _ = __with_tcb_mut(id, |t| t.loss.timer = XmitTimer::Rto);
+    force_rto(id);
+    let cut = __with_tcb(id, |t| (t.cong.cwnd, t.cong.ssthresh < 5 * mss));
+    if cut != Some((mss, true)) || data_sent().len() != 1 {
+        return TestResult::Fail("setup: the timeout did not reduce the window");
+    }
+    // The ACK of the first segment: two segments of new data.
+    ack_of(id, mss, Vec::new());
+    let new = data_sent();
+    if new.first() != Some(&(0x10000 + 5 * mss, mss as usize)) || new.len() != 2 {
+        return TestResult::Fail("F-RTO did not send two segments of new data");
+    }
+    // The ACKs of the original flight were only late.
+    ack_of(id, 2 * mss, Vec::new());
+    let Some((state, cwnd, ssthresh, resends)) = __with_tcb(id, |t| {
+        (
+            t.loss.ca_state,
+            t.cong.cwnd,
+            t.cong.ssthresh,
+            t.total_retrans,
+        )
+    }) else {
+        return TestResult::Fail("connection vanished");
+    };
+    if state != CaState::Open || cwnd < 5 * mss || ssthresh != u32::MAX {
+        return TestResult::Fail("the spurious timeout was not undone");
+    }
+    if resends != 1 || data_sent().iter().any(|(seq, _)| *seq < 0x10000 + 5 * mss) {
+        return TestResult::Fail("data of the original flight was resent after the undo");
+    }
+    if mib::get(0, Mib::SpuriousRtos) != spurious + 1 {
+        return TestResult::Fail("TCPSpuriousRTOs did not count it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_frto_undoes_a_spurious_timeout);
+
+/// F-RTO step 3.a: a SACK of the new data instead means the flight is gone.
+/// It is resent, and the new data is not.
+fn smoke_frto_confirms_a_genuine_timeout() -> TestResult {
+    const PORT: u16 = 40_223;
+    let local = [10, 91, 0, 1];
+    let (id, mss) = five_in_flight("frtoreal", local, PORT);
+    let _ = send(id, &pattern(4 * mss as usize));
+    let _ = __with_tcb_mut(id, |t| t.loss.timer = XmitTimer::Rto);
+    force_rto(id);
+    ack_of(id, mss, Vec::new());
+    let _ = drain();
+    ack_of(id, mss, sack_option(0x10000 + 5 * mss, 0x10000 + 6 * mss));
+    if __with_tcb(id, |t| (t.loss.ca_state, t.loss.frto)) != Some((CaState::Loss, false)) {
+        return TestResult::Fail("a SACK of new data did not confirm the loss");
+    }
+    if data_sent().first() != Some(&(0x10000 + mss, mss as usize)) {
+        return TestResult::Fail("the lost flight was not resent from its start");
+    }
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 1 << 20);
+    ack_of(id, 2 * mss, Vec::new());
+    let seqs: Vec<u32> = data_sent()
+        .iter()
+        .map(|(seq, _)| (seq - 0x10000) / mss)
+        .collect();
+    if !seqs.contains(&4) || seqs.contains(&5) || seqs.contains(&6) {
+        return TestResult::Fail("want the old flight resent and the new data left alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_frto_confirms_a_genuine_timeout);
+
+/// A timestamp from before the retransmission (`tcp_packet_delayed`), or a
+/// D-SACK for every retransmission (`tcp_try_undo_dsack`), undoes the
+/// reduction.
+fn smoke_undo_by_timestamp_and_dsack() -> TestResult {
+    const PORT: u16 = 40_224;
+    let local = [10, 92, 0, 1];
+    // Timestamps: the timeout, then an ACK that echoes an older clock.
+    let (id, mss) = five_in_flight("undots", local, PORT);
+    let _ = __with_tcb_mut(id, |t| {
+        t.opts.timestamps_active = true;
+        t.loss.timer = XmitTimer::Rto;
+    });
+    force_rto(id);
+    let Some(stamp) = __with_tcb(id, |t| t.loss.retrans_ts) else {
+        return TestResult::Fail("connection vanished");
+    };
+    ack_of(id, 5 * mss, ts_option(1, stamp.wrapping_sub(50)));
+    if __with_tcb(id, |t| (t.loss.ca_state, t.cong.ssthresh)) != Some((CaState::Open, u32::MAX)) {
+        return TestResult::Fail("an older echoed timestamp did not undo the timeout");
+    }
+
+    // D-SACK: three duplicate ACKs from reordering, one retransmission,
+    // which the peer then reports as a duplicate.
+    let (id, mss) = five_in_flight("undots", local, PORT);
+    for i in 2..5 {
+        ack_of(id, 0, sack_option(0x10000 + mss, 0x10000 + i * mss));
+    }
+    let recovery = __with_tcb(id, |t| (t.loss.ca_state, t.total_retrans));
+    if recovery != Some((CaState::Recovery, 1)) {
+        return TestResult::Fail("setup: three duplicate ACKs did not start recovery");
+    }
+    ack_of(id, 5 * mss, sack_option(0x10000, 0x10000 + mss));
+    let Some((state, cwnd, ssthresh)) =
+        __with_tcb(id, |t| (t.loss.ca_state, t.cong.cwnd, t.cong.ssthresh))
+    else {
+        return TestResult::Fail("connection vanished");
+    };
+    if state != CaState::Open || cwnd < 5 * mss || ssthresh != u32::MAX {
+        return TestResult::Fail("a D-SACK for the only retransmission did not undo recovery");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_undo_by_timestamp_and_dsack);

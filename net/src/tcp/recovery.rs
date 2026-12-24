@@ -32,11 +32,11 @@ use core::sync::atomic::Ordering;
 
 use crate::pkt_tcp::FLAG_FIN;
 
-use super::congestion::{seq_gt, seq_lt};
+use super::congestion::{seq_gt, seq_lt, LossEvent};
 use super::core::{send_mss, tsval_now, Tcb};
 use super::mib::{self, Mib};
 use super::retransmit::{RttEstimator, RTO_INITIAL_NS, RTO_MIN_NS};
-use super::sack::SackBlock;
+use super::sack::{SackBlock, SenderScoreboard};
 use super::state_machine::TcpState;
 
 /// `TCP_TIMEOUT_MIN_US`: the least a loss-probe or reordering timer waits.
@@ -118,6 +118,23 @@ pub struct LossState {
     pub tlp_new_data: bool,
     /// `dsack_dups`: segments the peer reported as duplicates.
     pub dsack_dups: u32,
+    /// `undo_marker`: SND.UNA when the recovery began, while it may still
+    /// turn out to have been needless.
+    pub undo_marker: Option<u32>,
+    /// `undo_retrans`: this recovery's retransmissions the peer has not
+    /// reported as duplicates; -1 before the first.
+    pub undo_retrans: i32,
+    /// `prr_delivered`, `prr_out`: bytes delivered and sent since the window
+    /// reduction began (RFC 6937).
+    pub prr_delivered: u32,
+    pub prr_out: u32,
+    /// `frto`: the timeout is not yet known to have been genuine (RFC 5682).
+    pub frto: bool,
+    /// F-RTO sent new data from here on; what lies below counts as lost and
+    /// is not in flight.
+    lost_below: Option<u32>,
+    /// `TCP_NAGLE_OFF`: send small segments too.
+    pub nagle_off: bool,
 }
 
 impl LossState {
@@ -140,6 +157,13 @@ impl LossState {
             tlp_retrans: false,
             tlp_new_data: false,
             dsack_dups: 0,
+            undo_marker: None,
+            undo_retrans: -1,
+            prr_delivered: 0,
+            prr_out: 0,
+            frto: false,
+            lost_below: None,
+            nagle_off: false,
         }
     }
 }
@@ -390,6 +414,28 @@ pub(crate) struct AckFlags {
     pub dsack: bool,
     /// `FLAG_DSACK_TLP`: the D-SACK names the tail loss probe.
     pub dsack_tlp: bool,
+    /// `FLAG_ORIG_SACK_ACKED`: it (S)ACKed data sent before the recovery and
+    /// never resent.
+    pub orig_acked: bool,
+    /// `num_dupack`: a duplicate ACK.
+    pub dupack: bool,
+    /// The third one in a row (`tcp_newreno_mark_lost`'s `reordering`).
+    pub dupthresh: bool,
+    /// RACK finds a segment lost.
+    pub rack_lost: bool,
+    /// The echoed timestamp, if the connection uses them and it is not 0.
+    pub tsecr: Option<u32>,
+}
+
+/// What an ACK in recovery calls for (`REXMIT_*`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Rexmit {
+    /// `REXMIT_NONE`.
+    None,
+    /// `REXMIT_LOST`: resend what is lost.
+    Lost,
+    /// `REXMIT_NEW`: F-RTO's test, new data instead of a retransmission.
+    New,
 }
 
 /// `tcp_check_dsack` and `tcp_dsack_seen`: whether the first SACK block of an
@@ -434,6 +480,8 @@ fn init_cwnd_reduction(t: &mut Tcb) {
     t.loss.high_seq = t.snd_high;
     t.loss.tlp_high_seq = None;
     t.loss.prior_cwnd = t.cong.cwnd;
+    t.loss.prr_delivered = 0;
+    t.loss.prr_out = 0;
     t.cong.bytes_acked_in_window = 0;
     recalc_ssthresh(t);
 }
@@ -449,24 +497,451 @@ fn end_cwnd_reduction(t: &mut Tcb) {
     if t.cc.has_cong_control() {
         return;
     }
-    if t.cong.ssthresh != INFINITE_SSTHRESH && t.loss.ca_state == CaState::Cwr {
+    // "Reset cwnd to ssthresh in CWR or Recovery (unless it's undone)".
+    if t.cong.ssthresh != INFINITE_SSTHRESH
+        && (t.loss.ca_state == CaState::Cwr || t.loss.undo_marker.is_some())
+    {
         t.cong.cwnd = t.cong.ssthresh.max(t.cong.mss);
     }
 }
 
-/// `tcp_try_to_open` for the two states without a reduction.
-pub(crate) fn update_open_state(t: &mut Tcb) {
-    if t.loss.ca_state <= CaState::Disorder {
+/// `tcp_in_cwnd_reduction`.
+pub(crate) fn in_cwnd_reduction(t: &Tcb) -> bool {
+    matches!(t.loss.ca_state, CaState::Cwr | CaState::Recovery)
+}
+
+/// `tcp_cwnd_reduction`: proportional rate reduction. The window comes down
+/// to the threshold over a round trip as data leaves the network, instead of
+/// at once.
+pub(crate) fn cwnd_reduction(t: &mut Tcb, delivered: u32, lost: bool, advanced: bool) {
+    if delivered == 0 || t.loss.prior_cwnd == 0 {
+        return;
+    }
+    let mss = send_mss(t);
+    let flight = in_flight(t);
+    let ssthresh = t.cong.ssthresh;
+    t.loss.prr_delivered = t.loss.prr_delivered.saturating_add(delivered);
+    let (done, out) = (t.loss.prr_delivered, t.loss.prr_out);
+    let send = if flight > ssthresh {
+        let share = (u64::from(ssthresh) * u64::from(done))
+            .div_ceil(u64::from(t.loss.prior_cwnd))
+            .min(u64::from(u32::MAX)) as u32;
+        share.saturating_sub(out)
+    } else {
+        let mut send = done.saturating_sub(out).max(delivered);
+        if advanced && !lost {
+            send = send.saturating_add(mss);
+        }
+        send.min(ssthresh - flight)
+    };
+    // Whole segments; the rest is still owed at the next ACK. "Force a fast
+    // retransmit upon entering fast recovery".
+    let least = if out == 0 { mss } else { 0 };
+    let send = (send / mss * mss).max(least);
+    t.cong.cwnd = flight.saturating_add(send).max(mss);
+}
+
+/// `tcp_enter_cwr`: the local queue dropped a segment (`NET_XMIT_DROP`, or
+/// ECN's echo in Linux). One reduction until what is in flight now is
+/// acknowledged, and nothing is resent for it.
+pub(crate) fn enter_cwr(t: &mut Tcb) {
+    t.loss.prior_ssthresh = 0;
+    if t.loss.ca_state < CaState::Cwr {
+        t.loss.undo_marker = None;
+        init_cwnd_reduction(t);
+        t.loss.ca_state = CaState::Cwr;
+    }
+}
+
+/// `tcp_init_undo`.
+fn init_undo(t: &mut Tcb) {
+    t.loss.undo_marker = Some(t.snd_una);
+    // "Retransmission still in flight may cause DSACKs later", a loss
+    // probe's too: every record that was resent.
+    let out = t.retx_queue.iter().filter(|r| r.retransmitted).count();
+    t.loss.undo_retrans = match out {
+        0 => -1,
+        n => n.min(i32::MAX as usize) as i32,
+    };
+}
+
+/// `tcp_enter_recovery`: fast recovery begins.
+pub(crate) fn enter_recovery(t: &mut Tcb) {
+    // `tcp_retrans_stamp_cleanup`.
+    if !any_retrans_done(t) {
+        t.loss.retrans_stamp = None;
+    }
+    let counter = match t.opts.sack_active {
+        true => Mib::SackRecovery,
+        false => Mib::RenoRecovery,
+    };
+    stat(t, counter);
+    t.loss.prior_ssthresh = 0;
+    init_undo(t);
+    if in_cwnd_reduction(t) {
+        // The window is coming down already, and once is enough.
+        t.cong.in_recovery = true;
+        t.cong.recover_point = t.loss.high_seq;
+    } else {
+        t.loss.prior_ssthresh = current_ssthresh(t);
+        t.loss.high_seq = t.snd_high;
+        t.loss.tlp_high_seq = None;
+        t.loss.prior_cwnd = t.cong.cwnd;
+        t.loss.prr_delivered = 0;
+        t.loss.prr_out = 0;
+        let event = LossEvent::FastRetransmit {
+            snd_nxt: t.snd_high,
+            now_cycles: now_cycles(),
+            cycles_per_ms: ns_to_cycles(1_000_000).max(1),
+        };
+        t.cc.on_loss(&mut t.cong, event);
+    }
+    t.loss.ca_state = CaState::Recovery;
+}
+
+/// `tcp_set_ca_state(sk, TCP_CA_Open)`.
+fn set_open(t: &mut Tcb) {
+    t.loss.ca_state = CaState::Open;
+    t.loss.lost_below = None;
+    t.loss.frto = false;
+    t.cong.in_recovery = false;
+}
+
+/// `tcp_any_retrans_done`: something resent is still outstanding. A tail
+/// loss probe is not counted (`retrans_out`).
+fn any_retrans_done(t: &Tcb) -> bool {
+    t.retx_queue
+        .iter()
+        .any(|r| r.retransmitted && Some(r.end_seq()) != t.loss.tlp_high_seq)
+}
+
+/// `tcp_is_non_sack_preventing_reopen`: "Hold old state until something
+/// *above* high_seq is ACKed. For Reno it is MUST to prevent false fast
+/// retransmits (RFC2582). SACK TCP is safe."
+fn non_sack_preventing_reopen(t: &mut Tcb) -> bool {
+    if t.snd_una != t.loss.high_seq || t.opts.sack_active {
+        return false;
+    }
+    if !any_retrans_done(t) {
+        t.loss.retrans_stamp = None;
+    }
+    true
+}
+
+/// `tcp_packet_delayed`: the ACK echoes a timestamp from before the first
+/// retransmission, so the original caused it (RFC 3522, Eifel).
+fn packet_delayed(t: &Tcb, flags: &AckFlags) -> bool {
+    if t.loss.retrans_stamp.is_some() {
+        return flags
+            .tsecr
+            .is_some_and(|ts| (ts.wrapping_sub(t.loss.retrans_ts) as i32) < 0);
+    }
+    // Nothing was resent yet, except where the stamp was cleared above.
+    t.opts.sack_active || seq_lt(t.snd_una, t.loss.high_seq)
+}
+
+/// `tcp_may_undo`.
+fn may_undo(t: &Tcb, flags: &AckFlags) -> bool {
+    t.loss.undo_marker.is_some() && (t.loss.undo_retrans == 0 || packet_delayed(t, flags))
+}
+
+/// `tcp_undo_cwnd_reduction`: the loss was none, take the window back.
+fn undo_cwnd_reduction(t: &mut Tcb, unmark_loss: bool) {
+    if unmark_loss {
+        // Nothing is to be resent any more.
+        advance_to(t, t.snd_high);
+    }
+    if t.loss.prior_ssthresh != 0 {
+        // `tcp_reno_undo_cwnd`.
+        t.cong.cwnd = t.cong.cwnd.max(t.loss.prior_cwnd);
+        t.cong.ssthresh = t.cong.ssthresh.max(t.loss.prior_ssthresh);
+    }
+    t.loss.undo_marker = None;
+}
+
+/// `tcp_try_undo_recovery`: everything outstanding when the recovery began
+/// is acknowledged. Whether the state is held all the same.
+fn try_undo_recovery(t: &mut Tcb, flags: &AckFlags) -> bool {
+    if may_undo(t, flags) {
+        let counter = match t.loss.ca_state {
+            CaState::Loss => Mib::LossUndo,
+            _ => Mib::FullUndo,
+        };
+        undo_cwnd_reduction(t, false);
+        stat(t, counter);
+    }
+    if non_sack_preventing_reopen(t) {
+        return true;
+    }
+    set_open(t);
+    false
+}
+
+/// `tcp_try_undo_dsack`: every retransmission was a duplicate.
+fn try_undo_dsack(t: &mut Tcb) -> bool {
+    if t.loss.undo_marker.is_none() || t.loss.undo_retrans != 0 {
+        return false;
+    }
+    undo_cwnd_reduction(t, false);
+    stat(t, Mib::DsackUndo);
+    true
+}
+
+/// `tcp_try_undo_loss`.
+fn try_undo_loss(t: &mut Tcb, flags: &AckFlags, frto_undo: bool) -> bool {
+    if !frto_undo && !may_undo(t, flags) {
+        return false;
+    }
+    undo_cwnd_reduction(t, true);
+    stat(t, Mib::LossUndo);
+    if frto_undo {
+        stat(t, Mib::SpuriousRtos);
+    }
+    t.rto_count = 0;
+    if non_sack_preventing_reopen(t) {
+        return true;
+    }
+    if frto_undo || t.opts.sack_active {
+        set_open(t);
+    }
+    true
+}
+
+/// `tcp_try_undo_partial`: whether to send new data only, because the hole
+/// was filled by a late original while a retransmission is still out.
+fn try_undo_partial(t: &mut Tcb, flags: &AckFlags) -> bool {
+    if t.loss.undo_marker.is_none() || !packet_delayed(t, flags) {
+        return false;
+    }
+    if any_retrans_done(t) {
+        return true;
+    }
+    t.loss.retrans_stamp = None;
+    undo_cwnd_reduction(t, true);
+    stat(t, Mib::PartialUndo);
+    t.cong.in_recovery = false;
+    try_keep_open(t);
+    false
+}
+
+/// `tcp_try_to_open`.
+fn try_to_open(t: &mut Tcb) {
+    if !any_retrans_done(t) {
+        t.loss.retrans_stamp = None;
+    }
+    if t.loss.ca_state != CaState::Cwr {
+        t.cong.in_recovery = false;
         try_keep_open(t);
     }
+}
+
+/// `tcp_process_loss`: an ACK after a retransmission timeout.
+fn process_loss(t: &mut Tcb, flags: &AckFlags) -> Rexmit {
+    let recovered = !seq_lt(t.snd_una, t.loss.high_seq);
+    if flags.advanced && try_undo_loss(t, flags, false) {
+        return Rexmit::None;
+    }
+    if t.loss.frto {
+        // "Step 3.b. A timeout is spurious if not all data are lost, i.e.,
+        // never-retransmitted data are (s)acked."
+        if flags.orig_acked && try_undo_loss(t, flags, true) {
+            return Rexmit::None;
+        }
+        if seq_gt(t.snd_high, t.loss.high_seq) {
+            if flags.data_sacked || flags.dupack {
+                // "Step 3.a. loss was real".
+                t.loss.frto = false;
+                rewind(t);
+            }
+        } else if flags.advanced && !recovered {
+            t.loss.high_seq = t.snd_high;
+            // "Step 2.b. Try send new data".
+            let queued = t
+                .send_buf
+                .unacked_head_seq
+                .wrapping_add(t.send_buf.len() as u32);
+            if seq_gt(queued, t.snd_high) && receiver_room(t, t.snd_high) != 0 {
+                t.loss.lost_below = Some(t.snd_high);
+                advance_to(t, t.snd_high);
+                return Rexmit::New;
+            }
+            t.loss.frto = false;
+        }
+    }
+    if recovered {
+        try_undo_recovery(t, flags);
+        return Rexmit::None;
+    }
+    Rexmit::Lost
+}
+
+/// F-RTO's new data could not be sent: "fall back to the conventional
+/// recovery" (`tcp_xmit_recovery`).
+pub(crate) fn frto_failed(t: &mut Tcb) {
+    if t.loss.ca_state == CaState::Loss && t.loss.frto {
+        t.loss.frto = false;
+        rewind(t);
+    }
+}
+
+/// `tcp_fastretrans_alert`: the congestion state machine, run for an ACK
+/// that is not plain progress. The caller has moved SND.UNA.
+pub(crate) fn fastretrans_alert(t: &mut Tcb, flags: &AckFlags) -> Rexmit {
+    let sack = t.opts.sack_active;
+    // "D. Check state exit conditions. State can be terminated when
+    // high_seq is ACKed."
+    if t.loss.ca_state == CaState::Open {
+        t.loss.retrans_stamp = None;
+    } else if !seq_lt(t.snd_una, t.loss.high_seq) {
+        match t.loss.ca_state {
+            // "CWR is to be held something *above* high_seq is ACKed".
+            CaState::Cwr if t.snd_una != t.loss.high_seq => {
+                end_cwnd_reduction(t);
+                set_open(t);
+            }
+            CaState::Recovery => {
+                if try_undo_recovery(t, flags) {
+                    if !t.cc.has_cong_control() {
+                        // Take back the three segments the duplicate ACKs
+                        // stood for.
+                        t.cong.cwnd = t.cong.cwnd.min(t.cong.ssthresh);
+                    }
+                    return Rexmit::None;
+                }
+                end_cwnd_reduction(t);
+            }
+            _ => {}
+        }
+    }
+    // "E. Process state."
+    let lost = match t.loss.ca_state {
+        CaState::Recovery => {
+            if flags.advanced && try_undo_partial(t, flags) {
+                return Rexmit::None;
+            }
+            if try_undo_dsack(t) {
+                try_to_open(t);
+            }
+            // `tcp_newreno_mark_lost`: a partial ACK shows the next hole.
+            let lost = flags.rack_lost || (!sack && flags.advanced);
+            if t.loss.ca_state == CaState::Recovery {
+                return match lost {
+                    true => Rexmit::Lost,
+                    false => Rexmit::None,
+                };
+            }
+            lost
+        }
+        CaState::Loss => {
+            let rexmit = process_loss(t, flags);
+            if t.loss.ca_state != CaState::Open {
+                return rexmit;
+            }
+            flags.rack_lost
+        }
+        _ => {
+            if t.loss.ca_state <= CaState::Disorder {
+                try_undo_dsack(t);
+            }
+            flags.rack_lost || flags.dupthresh
+        }
+    };
+    if !lost || t.retx_queue.is_empty() {
+        try_to_open(t);
+        return Rexmit::None;
+    }
+    enter_recovery(t);
+    Rexmit::Lost
+}
+
+/// The part of `tcp_check_dsack` that counts down to an undo: `segs`
+/// retransmissions of this recovery were needless.
+pub(crate) fn note_dsack(t: &mut Tcb, block: SackBlock, segs: u32) {
+    let Some(marker) = t.loss.undo_marker else {
+        return;
+    };
+    if t.loss.undo_retrans > 0 && seq_gt(block.right, marker) {
+        let segs = segs.min(i32::MAX as u32) as i32;
+        t.loss.undo_retrans = (t.loss.undo_retrans - segs).max(0);
+    }
+}
+
+// ── What is in flight, and resending after a timeout ────────────────
+
+/// `tcp_packets_in_flight` in bytes: sent, not SACKed, and not lost. After
+/// a timeout that is what was resent since.
+pub(crate) fn in_flight(t: &Tcb) -> u32 {
+    let sent = |from: u32, to: u32| {
+        to.wrapping_sub(from)
+            .saturating_sub(t.scoreboard.sacked_in(from, to))
+    };
+    match t.loss.lost_below {
+        // F-RTO: new data past what is lost, and perhaps resending again.
+        Some(lost) if seq_gt(lost, t.snd_una) => match seq_lt(t.snd_nxt, lost) {
+            true => sent(t.snd_una, t.snd_nxt).saturating_add(sent(lost, t.snd_high)),
+            false => sent(lost, t.snd_nxt),
+        },
+        _ => sent(t.snd_una, t.snd_nxt),
+    }
+}
+
+/// Resend from SND.UNA on.
+fn rewind(t: &mut Tcb) {
+    t.send_buf.rewind_for_retransmit();
+    t.snd_nxt = t.snd_una;
+    t.rewind_epoch = t.rewind_epoch.wrapping_add(1);
+}
+
+/// Take everything up to `to` as sent.
+fn advance_to(t: &mut Tcb, to: u32) {
+    if !seq_lt(t.snd_nxt, to) {
+        return;
+    }
+    // The FIN is not in the buffer.
+    let data_end = match t.fin_sent && seq_gt(to, t.fin_seq) {
+        true => t.fin_seq,
+        false => to,
+    };
+    let sent = data_end.wrapping_sub(t.send_buf.unacked_head_seq) as usize;
+    t.send_buf.sent_offset = sent.min(t.send_buf.len());
+    t.snd_nxt = to;
+    t.rewind_epoch = t.rewind_epoch.wrapping_add(1);
+}
+
+/// Pass over what need not be resent: ranges the peer SACKed, and data sent
+/// after the timeout. Returns how many bytes from `snd_nxt` on are to be
+/// resent; 0 when new data is next.
+pub(crate) fn resend_run(t: &mut Tcb) -> u32 {
+    while seq_lt(t.snd_nxt, t.snd_high) {
+        let end = match t.loss.ca_state {
+            CaState::Loss => t.loss.high_seq,
+            _ => t.snd_high,
+        };
+        if !seq_lt(t.snd_nxt, end) {
+            advance_to(t, t.snd_high);
+            break;
+        }
+        let Some(block) = t.scoreboard.block_at(t.snd_nxt) else {
+            let run = end.wrapping_sub(t.snd_nxt);
+            return t
+                .scoreboard
+                .run_from(t.snd_nxt)
+                .map_or(run, |gap| gap.min(run));
+        };
+        let to = match seq_lt(block.right, t.snd_high) {
+            true => block.right,
+            false => t.snd_high,
+        };
+        advance_to(t, to);
+    }
+    0
 }
 
 /// `tcp_try_keep_open`: Open, or Disorder while something is still SACKed,
 /// duplicated or resent.
 fn try_keep_open(t: &mut Tcb) {
     let left_out = !t.scoreboard.blocks.is_empty() || t.cong.dup_ack_count != 0;
-    let resent = t.retx_queue.iter().any(|r| r.retransmitted);
-    let state = match left_out || resent {
+    let state = match left_out || any_retrans_done(t) {
         true => CaState::Disorder,
         false => CaState::Open,
     };
@@ -740,6 +1215,17 @@ fn enter_loss(t: &mut Tcb) {
         let (now, cpm) = (now_cycles(), ns_to_cycles(1_000_000).max(1));
         t.cc.on_rto(&mut t.cong, t.flightsize, now, cpm);
         t.cong.ssthresh = ssthresh;
+        init_undo(t);
+    }
+    // "F-RTO RFC5682 sec 3.1 step 1: retransmit SND.UNA if no previous loss
+    // recovery is underway except recurring timeout(s) on the same SND.UNA".
+    t.loss.frto = sysctl::TCP_FRTO.load(Ordering::Relaxed) != 0
+        && (t.loss.ca_state < CaState::Recovery || t.rto_count != 0);
+    t.loss.lost_below = None;
+    if t.scoreboard.is_sacked(t.snd_una) {
+        // `tcp_timeout_mark_lost`: the receiver threw away what it had
+        // SACKed, or it would have acknowledged it.
+        t.scoreboard = SenderScoreboard::new();
     }
     t.cong.cwnd = t.cong.mss;
     t.cong.bytes_acked_in_window = 0;
@@ -750,9 +1236,7 @@ fn enter_loss(t: &mut Tcb) {
     t.loss.tlp_high_seq = None;
     // RTO recovery entry clears RACK state (RFC 8985 §6.1).
     t.rack.reset();
-    t.send_buf.rewind_for_retransmit();
-    t.snd_nxt = t.snd_una;
-    t.rewind_epoch = t.rewind_epoch.wrapping_add(1);
+    rewind(t);
 }
 
 /// `tcp_current_ssthresh`.
@@ -776,8 +1260,11 @@ pub(crate) fn init_rtt() -> RttEstimator {
     rtt
 }
 
+/// Most records the peer's SACK edges may cut the queue into.
+const MAX_FRAGMENTS: usize = 512;
+
 /// `tcp_fragment`: cut the record that holds `at` in two there.
-fn fragment(t: &mut Tcb, at: u32) {
+pub(crate) fn fragment(t: &mut Tcb, at: u32) {
     let Some(i) = t
         .retx_queue
         .iter()
@@ -785,6 +1272,9 @@ fn fragment(t: &mut Tcb, at: u32) {
     else {
         return;
     };
+    if t.retx_queue.len() >= MAX_FRAGMENTS {
+        return;
+    }
     let mut head = t.retx_queue[i];
     let mut tail = head;
     head.len = at.wrapping_sub(head.seq);
@@ -810,9 +1300,22 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
             r.sent_at_cycles = now;
         }
     }
-    if !probe && t.loss.retrans_stamp.is_none() {
+    if probe {
+        return;
+    }
+    if t.loss.retrans_stamp.is_none() {
         t.loss.retrans_stamp = Some(now);
         t.loss.retrans_ts = tsval_now();
+    }
+    let segs = end.wrapping_sub(start).div_ceil(send_mss(t)) as i32;
+    t.loss.undo_retrans = t.loss.undo_retrans.max(0).saturating_add(segs);
+    count_prr_out(t, end.wrapping_sub(start));
+}
+
+/// `tp->prr_out`: bytes sent during a window reduction.
+pub(crate) fn count_prr_out(t: &mut Tcb, bytes: u32) {
+    if in_cwnd_reduction(t) {
+        t.loss.prr_out = t.loss.prr_out.saturating_add(bytes);
     }
 }
 
@@ -867,8 +1370,10 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     }
     t.rto_count = 0;
     t.loss.total_rto = 0;
-    t.loss.ca_state = CaState::Open;
+    set_open(t);
     t.loss.retrans_stamp = None;
+    t.loss.undo_marker = None;
+    t.loss.prior_ssthresh = 0;
     t.loss.high_seq = t.snd_high;
 }
 
