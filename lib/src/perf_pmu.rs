@@ -32,11 +32,9 @@ use crate::sync::IrqSafeSpinLock;
 /// `PERF_TYPE_MAX`: the types below are fixed by the interface.
 pub const PERF_TYPE_MAX: u32 = 6;
 
-/// The dynamic types of `kprobe` and `uprobe`, which NARF hands out itself
-/// because more than one crate names them.
-pub const PROBE_TYPES: [u32; 2] = [6, 7];
-/// The same, with that of the `cpu_atom` PMU of a hybrid part.
-const TAKEN_TYPES: [u32; 3] = [PROBE_TYPES[0], PROBE_TYPES[1], 8];
+/// The type of the `cpu_atom` PMU of a hybrid part, which is not one of the
+/// registry's.
+const CPU_ATOM_TYPE: u32 = 8;
 
 /// `PERF_CPU_HRTIMER`, in ms: how long an oversubscribed PMU's events wait for
 /// their turn.
@@ -250,7 +248,7 @@ impl Registry {
     /// `idr_alloc(&pmu_idr, .., PERF_TYPE_MAX, 0)`: the lowest free type.
     fn free_type(&self) -> u32 {
         (PERF_TYPE_MAX..)
-            .find(|id| !TAKEN_TYPES.contains(id) && self.pmus.iter().all(|pmu| pmu.type_id != *id))
+            .find(|id| *id != CPU_ATOM_TYPE && self.pmus.iter().all(|pmu| pmu.type_id != *id))
             .unwrap_or(u32::MAX)
     }
 
@@ -310,18 +308,19 @@ mod tests {
         let first = registry.register(description("a"));
         let second = registry.register(description("b"));
         let again = registry.register(description("a"));
+        let third = registry.register(description("c"));
         if first.type_id() == second.type_id() || again.type_id() != first.type_id() {
             return TestResult::Fail("two PMUs have one type, or one PMU has two");
         }
-        for pmu in [&first, &second] {
-            if pmu.type_id() < PERF_TYPE_MAX || TAKEN_TYPES.contains(&pmu.type_id()) {
+        for pmu in [&first, &second, &third] {
+            if pmu.type_id() < PERF_TYPE_MAX || pmu.type_id() == CPU_ATOM_TYPE {
                 return TestResult::Fail("a registered PMU took a type that is spoken for");
             }
         }
         if registry
             .find(second.type_id())
             .is_none_or(|pmu| pmu.name() != "b")
-            || registry.find(TAKEN_TYPES[0]).is_some()
+            || registry.find(CPU_ATOM_TYPE).is_some()
             || registry.find(u32::MAX).is_some()
         {
             return TestResult::Fail("a PMU is not found by its type, or an unknown type is");

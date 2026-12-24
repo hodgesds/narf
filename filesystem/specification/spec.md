@@ -4441,7 +4441,7 @@ projection completes. This lets independently registered DRM and block
 devices share one coldplug window without replaying incomplete early-boot
 kobjects or dropping the graphical master before systemd-udevd starts.
 The perf discovery projection is
-`/sys/bus/event_source/devices/{<core PMUs>,software,narf_trace,kprobe,uprobe}`
+`/sys/bus/event_source/devices/{<core PMUs>,software,narf_trace}`
 (`populate_perf_event_sources`) and a directory for each PMU in the registry
 (`narf_lib::perf_pmu`), which appears when the PMU registers
 (`publish_perf_pmu`): `type`, `perf_event_mux_interval_ms`, the `format`,

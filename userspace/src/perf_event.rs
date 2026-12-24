@@ -1893,6 +1893,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         leads_traces: AtomicBool::new(false),
         software_clock: None,
         core_event: None,
+        extra_event: None,
         user_read: false,
         topdown_group: AtomicBool::new(false),
         topdown_saved: IrqSafeSpinLock::new((0, 0)),
@@ -8084,7 +8085,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             crate::handlers::capable(CAP_PERFMON) || crate::handlers::capable(CAP_SYS_ADMIN),
             false,
             false,
-            false,
         )
     };
     if let Err(errno) = branches::check_attr(&mut attr, may_see_kernel) {
@@ -8467,11 +8467,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         return;
     }
     if attr.type_ == PERF_TYPE_TRACEPOINT {
-        // perf_tp_event_init, perf_trace_init.
-        if attr.sample_type & PERF_SAMPLE_BRANCH_STACK != 0 {
-            ctx.set_return(errno_ret(EOPNOTSUPP));
-            return;
-        }
+        // perf_trace_init. A branch stack was refused above, as by
+        // perf_tp_event_init before it.
         if !trace::exists(attr.config) {
             ctx.set_return(errno_ret(EINVAL));
             return;

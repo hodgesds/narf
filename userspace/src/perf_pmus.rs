@@ -83,8 +83,9 @@ pub(super) fn resolve_clock(attr: &mut PerfEventAttr) -> Result<(), i64> {
 }
 
 /// Whether `perf_init_event` finds a PMU for `attr.type`: one of the fixed
-/// types, `kprobe` and `uprobe`, a core PMU of a hybrid part, or one that is
-/// registered. An event of any other type is `ENOENT`.
+/// types (software, tracepoint and breakpoint events and the CPUs' own), a core
+/// PMU of a hybrid part, or one that is registered. An event of any other type
+/// is `ENOENT`.
 pub(super) fn type_exists(type_: u32) -> bool {
     #[cfg(target_arch = "x86_64")]
     if narf_arch::x86_64::pmu_hybrid::topology()
@@ -93,9 +94,7 @@ pub(super) fn type_exists(type_: u32) -> bool {
     {
         return true;
     }
-    type_ < perf_pmu::PERF_TYPE_MAX
-        || perf_pmu::PROBE_TYPES.contains(&type_)
-        || perf_pmu::find(type_).is_some()
+    type_ < perf_pmu::PERF_TYPE_MAX || perf_pmu::find(type_).is_some()
 }
 
 /// The walk of a context's flexible groups, of each PMU for itself

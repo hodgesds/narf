@@ -75,16 +75,16 @@ reports them as `<not supported>` rather than fabricated counts.
 Gaps:
 
 - `perf_check_permission` is enforced: `perf_event_paranoid` gates
-  kernel-inclusive (> 1), CPU-wide (> 0) and `PERF_SAMPLE_RAW` (> -1)
-  events for callers without `CAP_PERFMON`/`CAP_SYS_ADMIN`, and a named
-  task needs ptrace access; refusals are `EACCES`.
+  kernel-inclusive (> 1) and CPU-wide (> 0) events for callers without
+  `CAP_PERFMON`/`CAP_SYS_ADMIN`, and a named task needs ptrace access;
+  refusals are `EACCES`. `PERF_SAMPLE_RAW` of a tracepoint (> -1) is `EPERM`
+  (`perf_trace_event_perm`).
 - Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch stacks
   (`PERF_SAMPLE_BRANCH_STACK`) on other CPUs than AMD's from Zen 4 on,
   `PERF_SAMPLE_REGS_INTR`,
   `context_switch`/`namespaces`/`inherit_stat`/
   `exclude_idle` attr flags, kprobe/uprobe PMUs, Intel's uncore PMUs, PEBS,
-  Intel PT, and
-  deferred user callchains (`defer_callchain`). Kernel and user frame-pointer
+  Intel PT, and deferred user callchains (`defer_callchain`). Kernel and user frame-pointer
   callchains and DWARF via `STACK_USER`+`REGS_USER` work.
 
 ## Accuracy findings

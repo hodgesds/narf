@@ -718,9 +718,8 @@ registers for good, with its name, the attributes of its `format`, `events` and
 `caps` directories, the kind of context its events live in (`task_ctx_nr`), what
 the open refuses for it, and, if several CPUs share it, the CPUs that count for
 the others. It gets the lowest type from `PERF_TYPE_MAX` on that no other PMU
-has, those that NARF hands out itself included (6 `kprobe`, 7 `uprobe`, 8
-`cpu_atom`). One that registers a second time keeps its type. `filesystem/`
-publishes the directories, `userspace/` runs the events.
+has, 8 being that of `cpu_atom`. One that registers a second time keeps its type.
+`filesystem/` publishes the directories, `userspace/` runs the events.
 `MuxInterval` is `perf_event_mux_interval_ms`: 1 ms at first, any `i32` from 1
 on.
 

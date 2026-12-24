@@ -49,16 +49,12 @@ pub(super) fn add_common_attrs(devices: &Arc<Kobject>) {
     use narf_lib::perf_pmu::{ATOM_MUX_INTERVAL, CORE_MUX_INTERVAL};
     static SOFTWARE: MuxInterval = MuxInterval::new();
     static NARF_TRACE: MuxInterval = MuxInterval::new();
-    static KPROBE: MuxInterval = MuxInterval::new();
-    static UPROBE: MuxInterval = MuxInterval::new();
-    let intervals: [(&str, &'static MuxInterval); 7] = [
+    let intervals: [(&str, &'static MuxInterval); 5] = [
         ("cpu", &CORE_MUX_INTERVAL),
         ("cpu_core", &CORE_MUX_INTERVAL),
         ("cpu_atom", &ATOM_MUX_INTERVAL),
         ("software", &SOFTWARE),
         ("narf_trace", &NARF_TRACE),
-        ("kprobe", &KPROBE),
-        ("uprobe", &UPROBE),
     ];
     for (name, interval) in intervals {
         if let Some(dir) = devices.get_child(name) {
