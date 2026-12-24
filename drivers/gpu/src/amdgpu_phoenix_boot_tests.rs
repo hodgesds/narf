@@ -593,6 +593,8 @@ const RLC_SAFE_AT: u64 = (RLC_BASE + RLC_SAFE_MODE * 4) as u64;
 const RLC_CNTL_AT: u64 = (RLC_BASE + crate::amdgpu_cp_rdna3::RLC_CNTL * 4) as u64;
 const RLC_PG_AT: u64 = (RLC_BASE + crate::amdgpu_cp_rdna3::RLC_PG_CNTL * 4) as u64;
 const RLC_DELAY_AT: u64 = (RLC_BASE + RLC_PG_DELAY_3 * 4) as u64;
+/// Register writes in order, as (address, value).
+type RlcWrites = [(u64, u32)];
 struct RlcModel {
     words: alloc::collections::BTreeMap<u64, u32>,
     writes: alloc::vec::Vec<(u64, u32)>,
@@ -755,7 +757,7 @@ fn phoenix_power_gating_enters_safe_mode_only_under_cg_mask() -> TestResult {
             io: RlcModel::new(cntl, 1),
             cg_flags: phoenix_cg_flags(&BootOptions::parse(&cmdline)),
         };
-        let (gate, ungate): (&[(u64, u32)], &[(u64, u32)]) = if safe {
+        let (gate, ungate): (&RlcWrites, &RlcWrites) = if safe {
             (
                 &[
                     (RLC_SAFE_AT, 3),
