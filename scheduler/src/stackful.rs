@@ -2115,6 +2115,8 @@ unsafe fn try_direct_handoff(
             }
         };
 
+        crate::core_sched::switched_to(cpu, &target.cell);
+
         let root_sched = crate::current_sched_snapshot(cpu);
         // The root's slot stays in its executor's frame while the target
         // runs, so no run-queue scan finds it. Keep what a wake-preemption
@@ -5410,6 +5412,8 @@ unsafe fn yield_current_stackful_from(
     // SAFETY: p is the live current task and ctx its exclusive context save
     // slot; both remain pinned across the complete switch round trip.
     let direct = if masked_trap_park
+        // An evicted CPU picks again, whoever is next.
+        || crate::core_sched::must_leave(cpu)
         || unsafe { &*p }
             .user_scheduling
             .as_ref()
@@ -5797,7 +5801,8 @@ pub unsafe fn maybe_resched_syscall_exit() {
     // SAFETY: p is pinned by this CPU's in-flight own-stack poll.
     let deferred_resched = unsafe { consume_syscall_exit_hint(&(*p).need_resched) }
         | crate::user_policy::take_request(cpu)
-        | policy_resched;
+        | policy_resched
+        | crate::core_sched::must_leave(cpu);
     // Both hints are cold in the ordinary syscall path.  Avoid an
     // unconditional RMW when they are clear: the per-CPU byte arrays share
     // cache lines, so `swap(false)` made independent CPUs contend on every
@@ -5933,8 +5938,11 @@ pub unsafe fn finish_user_return() {
         unsafe { narf_arch::disable_interrupts() };
         let deferred = narf_lib::deferred_wake::has_pending_local();
         let mut notified = crate::wake_notification_pending(cpu);
-        let requested =
-            crate::need_resched_pending(cpu) || task.need_resched.load(Ordering::Acquire);
+        // The last word on who is in user mode beside whom (`core_sched`): with
+        // interrupts masked, an eviction after this load interrupts user mode.
+        let requested = crate::need_resched_pending(cpu)
+            || task.need_resched.load(Ordering::Acquire)
+            || crate::core_sched::must_leave(cpu);
         let reconsider_at = task.wake_preempt_at.load(Ordering::Acquire);
         let reconsider = reconsider_at != 0 && narf_time::now_cycles() >= reconsider_at;
         if !deferred && !notified && !requested && !reconsider {
@@ -5983,6 +5991,105 @@ pub unsafe fn finish_user_return() {
         // SAFETY: same completed own-stack return boundary as this function.
         unsafe { maybe_resched_syscall_exit() };
         // A switch can migrate this task. Re-read CPU and current ownership.
+    }
+}
+
+/// The part of [`finish_user_return`] for a task that enters user mode without
+/// returning to it: its first entry, and the entry into the program of an exec.
+/// A task that was evicted from its core since it was dispatched
+/// (`core_sched`) picks again first.
+///
+/// Returns with interrupts masked, and the caller enters user mode without
+/// unmasking them: an eviction from here on interrupts user mode.
+///
+/// # Safety
+/// As [`finish_user_return`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub unsafe fn settle_core_before_user_entry() {
+    loop {
+        // SAFETY: the caller goes on to an entry that restores the user's
+        // interrupt state.
+        unsafe { narf_arch::disable_interrupts() };
+        let cpu = this_cpu();
+        if !crate::core_sched::must_leave(cpu)
+            || !USE_OWN_STACK.load(Ordering::Acquire)
+            || CURRENT_STACKFUL_TASK.inner[cpu]
+                .load(Ordering::Acquire)
+                .is_null()
+        {
+            return;
+        }
+        // SAFETY: on the task's own stack with no lock held, per the contract.
+        unsafe {
+            narf_arch::enable_interrupts();
+            maybe_resched_syscall_exit();
+        }
+    }
+}
+
+/// Whether the current task has to pass through the executor before it runs
+/// guest code: the scheduler's part of Linux `xfer_to_guest_mode_work_pending`,
+/// which `kvm_vcpu_exit_request` asks with interrupts masked right before the
+/// entry. A request that comes after that ends the guest's turn by its
+/// interrupt. The caller then leaves for the executor and says so with
+/// [`resched_requests_served`], or it would be told to go for ever.
+///
+/// A wake that nobody has looked at yet counts too, and a timer softirq that
+/// has not run: Linux takes in both on the way out of the interrupt that brings
+/// them, here the executor does. That interrupt is over, so nothing else would
+/// end the guest's turn for them.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn guest_entry_must_wait() -> bool {
+    let cpu = this_cpu();
+    let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
+    if p.is_null() {
+        // Nothing to switch from: a kernel test, or a boot without own stacks.
+        return false;
+    }
+    crate::core_sched::must_leave(cpu)
+        || crate::need_resched_pending(cpu)
+        || crate::user_policy::request_pending(cpu)
+        || crate::wake_notification_pending(cpu)
+        || narf_lib::deferred_wake::has_pending_local()
+        || narf_time::softirq_pending_local()
+        // SAFETY: the in-flight own-stack poll pins the current task.
+        || unsafe { (*p).need_resched.load(Ordering::Acquire) }
+}
+
+/// The current task is on its way to the executor, which is what those asked for
+/// whom [`guest_entry_must_wait`] speaks (Linux `__schedule` clears
+/// `TIF_NEED_RESCHED`). What comes after this call counts again. The mark of an
+/// eviction stays: only the next pick clears it.
+pub fn resched_requests_served() {
+    let cpu = this_cpu();
+    crate::clear_need_resched(cpu);
+    let _ = crate::user_policy::take_request(cpu);
+}
+
+/// Take in the wakes that this CPU has been told of since its executor last did,
+/// for a task that is about to ask [`guest_entry_must_wait`]. The mark of a wake
+/// outlasts it when the task is queued already, for up to a round of the
+/// executor, and would keep the guest out all that time. A wake that does bring
+/// work has the executor pick again, as any interrupt during the guest's turn
+/// does.
+///
+/// Called on the task's own stack, with interrupts enabled and no lock held.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(never)]
+pub fn settle_wakes_before_guest() {
+    if CURRENT_STACKFUL_TASK.inner[this_cpu()]
+        .load(Ordering::Acquire)
+        .is_null()
+    {
+        return;
+    }
+    if narf_lib::deferred_wake::has_pending_local() {
+        narf_lib::deferred_wake::drain_and_wake();
+    }
+    // A foreign waker may have yielded, so not before.
+    let cpu = this_cpu();
+    if crate::wake_notification_pending(cpu) && fold_user_return_wakes(cpu) {
+        crate::resched_current();
     }
 }
 
@@ -7074,6 +7181,73 @@ pub mod tests {
         "scheduler/stackful",
         smoke_rt_irq_does_not_promote_ordinary_wakes_after_rt
     );
+
+    /// A guest is not entered over a wake that came right before the entry, on
+    /// this CPU's list or in its deferred queue. One whose task is queued
+    /// already keeps the guest out only until it is looked at.
+    fn smoke_guest_entry_waits_for_wakes() -> TestResult {
+        /// What [`guest_entry_must_wait`] said: with a wake on the list, after
+        /// it was looked at, with a deferred wake, and after that one.
+        fn ask() -> Option<[bool; 4]> {
+            crate::activate_pending_wakes(this_cpu());
+            resched_requests_served();
+            if guest_entry_must_wait() {
+                return None;
+            }
+            crate::notify_wake_cpu(this_cpu() as u32);
+            let listed = guest_entry_must_wait();
+            settle_wakes_before_guest();
+            let settled = guest_entry_must_wait();
+            let queued = narf_lib::deferred_wake::try_push_one(Waker::noop().clone()).is_ok();
+            let deferred = queued && guest_entry_must_wait();
+            settle_wakes_before_guest();
+            let last = guest_entry_must_wait();
+            // Another CPU's timer can come due with interrupts masked here
+            // (`timer_migration`); then the answers say nothing about wakes.
+            if narf_time::softirq_pending_local() {
+                return None;
+            }
+            Some([listed, settled, deferred, last])
+        }
+
+        crate::__reset_queues_for_test();
+        // One dispatch, or the mark of a cookie that another test has just made
+        // would keep the guest out (`core_sched::must_leave`).
+        crate::spawn_with_spec(
+            async {},
+            crate::TaskSpec {
+                affinity: crate::affinity::Affinity::pinned(crate::affinity::CpuId(
+                    this_cpu() as u32
+                )),
+                ..crate::TaskSpec::default()
+            },
+        );
+        crate::run_until_empty();
+        let task = KernelTask::new(core::future::pending::<()>());
+        let task_ptr = &*task as *const KernelTask as *mut KernelTask;
+        // An interrupt may leave something else to do before they are masked.
+        let answers = (0..64).find_map(|_| {
+            narf_lib::deferred_wake::drain_and_wake();
+            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            narf_lib::sync::without_interrupts(|| {
+                let cpu = this_cpu();
+                let previous = CURRENT_STACKFUL_TASK.inner[cpu].swap(task_ptr, Ordering::AcqRel);
+                let answers = ask();
+                CURRENT_STACKFUL_TASK.inner[cpu].store(previous, Ordering::Release);
+                answers
+            })
+        });
+        crate::__reset_queues_for_test();
+        match answers {
+            Some([true, false, true, false]) => TestResult::Pass,
+            Some([false, ..] | [_, _, false, _]) => {
+                TestResult::Fail("a guest would be entered over a wake")
+            }
+            Some(_) => TestResult::Fail("a wake that was looked at keeps the guest out"),
+            None => TestResult::Fail("the CPU always had something else to do"),
+        }
+    }
+    kernel_test_in!("scheduler/stackful", smoke_guest_entry_waits_for_wakes);
 
     /// Slice not expired → no preempt. Set tsc_started=now and
     /// slice_cycles huge; try_preempt should observe insufficient

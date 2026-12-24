@@ -1917,7 +1917,10 @@ normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
 shared scheduler quota group per level; members charge it collectively
 and throttle for the rest of the period when quota (+burst carry) is
 spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
-`cpu.stat` and `cpu.stat.local`. `cpu.idle` on any ancestor demotes
+`cpu.stat` and `cpu.stat.local`. Every `cpu.stat` has Linux's
+`core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
+idle while the members ran, with the same best effort as `usage_usec`.
+`cpu.idle` on any ancestor demotes
 fair-class picks below non-idle fair peers. Detach restores the default
 config; a member's nice/RT priority is never rewritten by cpu policy.
 

@@ -1189,6 +1189,11 @@ control the architecture does not have returns `ENODEV`.
   branch line reads `always disabled` where STIBP is on, `always enabled`
   where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
   `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
+`PR_SCHED_CORE` is Linux's `sched_core_share_pid` with all four commands and the
+scopes thread, thread group and process group: `ENODEV` where no core has more
+than one thread, then `EINVAL`, `ESRCH` and `EPERM`
+(`PTRACE_MODE_READ_REALCREDS`, asked of every task of a group before any
+changes) in Linux's order. `scheduler/` §3.3.1 says what a cookie does.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.
