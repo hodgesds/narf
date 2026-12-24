@@ -353,18 +353,16 @@ Twelve-bit half-range comparison handles wrap, duplicates, old frames,
 bounded future-window movement and native compressed single-TID BAR.
 Only ordered original MPDUs enter CCMP/PN/A-MSDU admission. Native AR9002
 rate/width/GI/STBC/error status is validated on every descriptor, consistent
-with Linux's per-MPDU preprocessing. FIRST/MORE aggregation context must
-match current unicast peer/TID/rate/STBC coding, at most8191 captured MPDU/FCS/delimiter
-bytes,64 MPDUs and100ms of retained context. This is a bounded host admission
-extent, not an invented total-PHY-length field for unreported null delimiters.
-Missing/invalid/closed-port descriptors retire that context; no stale PHY or
-header is supplied to a later orphan member. Split buffers, HT40, SGI20,
+with Linux's per-MPDU preprocessing. As in `ath_rx_tasklet`, no subframe depends
+on another one of its A-MPDU: a CRC error, another coding or a missing first
+subframe costs that descriptor alone, since the MAC has acknowledged the others
+and the peer will not repeat them. Aggregated data of a TID without a session is
+delivered as it came (`ieee80211_rx_reorder_ampdu`, `dont_reorder`). Split
+buffers, HT40, SGI20,
 extra streams, delimiter errors and unsupported crypto images remain closed.
-The whole3839-byte A-MSDU can compose with A-MPDU only when the actual
-ADDBA request/response enables it. Normal ACK and unicast BlockAck policy
-use the original header; the explicit shared BlockAck aggregate method is
-called only for an original that a session has put in order, even if that
-session has ended since.
+A whole3839-byte A-MSDU is accepted inside an A-MPDU, whether or not the ADDBA
+exchange named it: mac80211 does not check that bit on receive. Normal ACK and
+unicast BlockAck policy use the original header.
 Multicast normal-ACK GTK traffic retains the existing independent path.
 
 Native progress/idle drives100ms reorder-hole release. Nonzero inactivity is

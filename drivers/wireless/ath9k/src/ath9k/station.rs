@@ -190,9 +190,6 @@ struct Entry {
 struct Incoming {
     frame: Mpdu,
     admitted: bool,
-    /// It came through the reorder buffer or the stage of a Block Ack session.
-    /// It stays valid when that session ends, as in mac80211.
-    ordered: bool,
     epoch: u64,
 }
 struct Attempt {
@@ -1333,7 +1330,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 }
                 if let (Some(peer), Some(_)) = (peer, &mut self.ba) {
                     if frame.bytes().first() == Some(&0x84) {
-                        self.ba.as_mut().ok_or(Error::State)?.discard_ppdu();
                         if self.receive_open() {
                             let released = self.ba.as_mut().ok_or(Error::State)?.bar(
                                 frame.bytes(),
@@ -1350,11 +1346,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 }
                 if self.phase != Phase::Passive {
                     let admitted = self.receive_open();
-                    if !admitted {
-                        if let Some(ba) = &mut self.ba {
-                            ba.discard_ppdu();
-                        }
-                    }
                     if admitted
                         || (self.security.is_some() && plaintext_eapol(frame.bytes()))
                         || matches!(self.phase, Phase::Authentication | Phase::Association)
@@ -1373,10 +1364,9 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         } else {
                             super::rx_ba::Route::Pass
                         };
-                        let mut item = Incoming {
+                        let item = Incoming {
                             frame,
                             admitted,
-                            ordered: false,
                             epoch: self.epoch,
                         };
                         match route {
@@ -1385,7 +1375,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 self.queue_originals(vec![item])?;
                             }
                             super::rx_ba::Route::Ordered { tid, sequence } => {
-                                item.ordered = true;
                                 let batch = self.ba.as_mut().ok_or(Error::State)?.push(
                                     tid,
                                     sequence,
@@ -1398,7 +1387,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                                 sequence,
                                 generation,
                             } => {
-                                item.ordered = true;
                                 self.ba.as_mut().ok_or(Error::State)?.stage(
                                     generation,
                                     sequence,
@@ -1409,8 +1397,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         }
                     }
                 }
-            } else if let Some(ba) = &mut self.ba {
-                ba.discard_ppdu();
             }
         }
         self.rx_idle = idle;
@@ -1506,7 +1492,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             let Some(Incoming {
                 frame,
                 admitted,
-                ordered,
                 epoch,
             }) = self.incoming.pop_front()
             else {
@@ -1523,7 +1508,6 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.incoming.push_back(Incoming {
                     frame,
                     admitted,
-                    ordered,
                     epoch,
                 });
                 continue;
@@ -1721,15 +1705,9 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             .try_reserve(narf_wireless::amsdu::MAX_SUBFRAMES)
                             .map_err(|_| Error::State)?;
                         let batch = if let Some(security) = &mut self.security {
-                            if frame.bytes()[24] & 0xf0 == 0xe0 {
-                                if ordered {
-                                    security.receive_amsdu_block_ack(&frame).ok().flatten()
-                                } else {
-                                    None
-                                }
-                            } else {
-                                security.receive_amsdu(&frame).ok().flatten()
-                            }
+                            // Linux looks at the Ack Policy only to choose
+                            // between reordering and plain delivery.
+                            security.receive_amsdu_block_ack(&frame).ok().flatten()
                         } else if frame.bytes()[1] & 0x40 == 0 {
                             narf_wireless::amsdu::decode(
                                 &frame.bytes()[26..],

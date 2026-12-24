@@ -567,20 +567,10 @@ pub(super) struct Mpdu {
     pub rate: usize,
     pub rssi: i8,
     pub stbc: bool,
-    aggregation: Aggregation,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Aggregation {
-    pub aggregate: bool,
-    pub first: bool,
-    pub more: bool,
 }
 impl Mpdu {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
-    }
-    pub(super) fn aggregation(&self) -> Aggregation {
-        self.aggregation
     }
 }
 impl narf_wireless::station_security::RawFrame for Mpdu {
@@ -682,11 +672,6 @@ pub(super) fn receive_monitor(words: &[u32; WORDS], payload: &[u8]) -> Result<Op
         rate,
         rssi: (words[8] >> 24) as i8,
         stbc: words[7] & 8 != 0,
-        aggregation: Aggregation {
-            aggregate: status & (1 << 17) != 0,
-            more: status & (1 << 16) != 0,
-            first: status & (1 << 29) != 0,
-        },
     }))
 }
 fn receive_inner(
@@ -738,17 +723,14 @@ fn receive_inner(
         return Ok(None);
     }
     let bytes = &payload[..length - 4];
-    let aggregation = Aggregation {
-        aggregate: status & (1 << 17) != 0,
-        more: status & (1 << 16) != 0,
-        first: status & (1 << 29) != 0,
-    };
+    // AR_RxAggr, AR_RxMoreAggr and AR_RxFirstAggr only describe the A-MPDU.
+    let aggregated = status & 0x2003_0000 != 0;
     if ba
         && bytes.len() == 20
         && bytes[..2] == [0x84, 0]
         && rate < 12
         && status & 2 != 0
-        && aggregation == Aggregation::default()
+        && !aggregated
     {
         let mut copy = Vec::new();
         copy.try_reserve_exact(bytes.len())
@@ -759,7 +741,6 @@ fn receive_inner(
             rate,
             rssi: (words[8] >> 24) as i8,
             stbc,
-            aggregation,
         }));
     }
     if length < 28 {
@@ -790,7 +771,7 @@ fn receive_inner(
         && bytes[1] & !0x20 == 2
         && rate < 12
         && !stbc
-        && aggregation == Aggregation::default();
+        && !aggregated;
     let legacy = match (fc >> 2) & 3 {
         0 => fc & 0x4300 == 0,
         2 => fc & 0x03f0 == 0x0200 || qos || ps_null,
@@ -813,7 +794,6 @@ fn receive_inner(
         rate,
         rssi: (words[8] >> 24) as i8,
         stbc,
-        aggregation,
     }))
 }
 

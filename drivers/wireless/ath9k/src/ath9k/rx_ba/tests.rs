@@ -343,46 +343,53 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_ack_idle_admission_delba_and_cancel_retire_originals
 );
-fn smoke_ar9285_rx_ba_native_invalid_phy_ppdu_tid_and_key_reply_never_seed_context() -> TestResult {
+/// `ath_rx_tasklet` drops a subframe with a CRC error and passes the others: the
+/// MAC has put them into its Block Ack, so the peer repeats only the bad one.
+fn smoke_ar9285_rx_ba_bad_subframe_costs_only_itself() -> TestResult {
     let _policy = ht::tests::Policy::install();
     let mut f = fixture(true, 64);
     begin(&mut f, 15, 1, 64, 0, true);
-    let (wire, expected) = raw(&f, 1, 15, 1, 0x60, None);
-    inject(&f, &wire, AGGR | FIRST | MORE);
+    let (first, first_ethernet) = raw(&f, 1, 15, 1, 0x60, None);
+    let (second, second_ethernet) = raw(&f, 2, 15, 2, 0x60, None);
+    let (third, third_ethernet) = raw(&f, 3, 15, 3, 0x60, None);
+    inject(&f, &first, AGGR | FIRST | MORE);
     let d = f.model.last_rx.get().unwrap();
-    f.model.put(d + 28, 1).unwrap();
-    assert!(f.radio.poll().unwrap().is_empty());
-    inject(&f, &wire, AGGR);
-    assert!(f.radio.poll().unwrap().is_empty());
+    // AR_RxDone and AR_CRCErr without AR_RxFrameOK.
+    f.model.put(d + 48, 5 | AGGR | FIRST | MORE).unwrap();
+    inject(&f, &second, AGGR | MORE);
+    inject(&f, &third, AGGR);
+    if !f.radio.poll().unwrap().is_empty() {
+        return TestResult::Fail("a frame passed the hole that the bad subframe left");
+    }
+    inject(&f, &first, AGGR | FIRST);
+    if f.radio.poll().unwrap() != vec![first_ethernet, second_ethernet, third_ethernet] {
+        return TestResult::Fail("a bad subframe took the rest of its A-MPDU along");
+    }
+    // What arrives while a key reply holds the port closed is not delivered.
     f.peer.lock().hold_group = true;
     let group = f.peer.lock().group_rekey();
     f.model.inject(&group, 0).unwrap();
     f.radio.poll().unwrap();
-    inject(&f, &wire, AGGR | FIRST | MORE);
+    let (fourth, fourth_ethernet) = raw(&f, 4, 15, 4, 0x60, None);
+    inject(&f, &fourth, AGGR | FIRST | MORE);
     assert!(f.radio.poll().unwrap().is_empty());
     f.model.complete(true).unwrap();
     f.radio.poll().unwrap();
-    inject(&f, &wire, AGGR);
-    assert!(f.radio.poll().unwrap().is_empty());
-    inject(&f, &wire, AGGR | FIRST);
-    if f.radio.poll().unwrap() != vec![expected] {
-        return TestResult::Fail("closed-port/invalid PHY FIRST seeded native PPDU or advanced PN");
+    inject(&f, &fourth, AGGR);
+    if f.radio.poll().unwrap() != vec![fourth_ethernet] {
+        return TestResult::Fail("the last subframe needed the others of its A-MPDU");
     }
-    let (other, _) = raw(&f, 2, 14, 2, 0x60, None);
+    // `ieee80211_rx_reorder_ampdu` without a session: deliver, do not reorder.
+    let (other, ethernet) = raw(&f, 2, 14, 2, 0x60, None);
     inject(&f, &other, AGGR | FIRST | MORE);
-    assert!(f.radio.poll().unwrap().is_empty());
-    let (next, expected) = raw(&f, 2, 15, 2, 0x60, None);
-    inject(&f, &next, AGGR);
-    assert!(f.radio.poll().unwrap().is_empty());
-    inject(&f, &next, AGGR | FIRST);
-    if f.radio.poll().unwrap() != vec![expected] {
-        return TestResult::Fail("foreign TID PPDU context authorized orphan LAST");
+    if f.radio.poll().unwrap() != vec![ethernet] {
+        return TestResult::Fail("aggregated data without a session was dropped");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_native_invalid_phy_ppdu_tid_and_key_reply_never_seed_context
+    smoke_ar9285_rx_ba_bad_subframe_costs_only_itself
 );
 fn smoke_ar9285_rx_ba_original_full3839_amsdu_normal_and_block_ack_are_ordered_atomically(
 ) -> TestResult {
@@ -425,7 +432,7 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_original_full3839_amsdu_normal_and_block_ack_are_ordered_atomically
 );
-fn smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp() -> TestResult {
+fn smoke_ar9285_rx_ba_stbc1_whole3839_each_subframe_by_its_own_status() -> TestResult {
     let _policy = ht::tests::Policy::install();
     for protected in [false, true] {
         for ack in [0, 0x60] {
@@ -459,19 +466,15 @@ fn smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp() -> T
                 return TestResult::Fail("source-backed STBC1 FIRST was not delivered");
             }
             let (fourth, _) = raw(&f, 4, 15, 4, ack, Some(&body));
-            inject(&f, &fourth, AGGR); // Native coding changes inside the PPDU.
-            if !f.radio.poll().unwrap().is_empty() {
-                return TestResult::Fail("mixed STBC coding context reached PN");
-            }
-            inject(&f, &fourth, AGGR); // The rejected member also retired context.
-            f.model.put(f.model.last_rx.get().unwrap() + 28, 8).unwrap();
-            if !f.radio.poll().unwrap().is_empty() {
-                return TestResult::Fail("orphan LAST reused old STBC context");
+            // Linux judges each MPDU by its own status, not by its neighbours.
+            inject(&f, &fourth, AGGR);
+            if f.radio.poll().unwrap() != expected {
+                return TestResult::Fail("a good subframe was dropped for another's coding");
             }
             inject(&f, &fourth, AGGR | FIRST);
             f.model.put(f.model.last_rx.get().unwrap() + 28, 8).unwrap();
-            if f.radio.poll().unwrap() != expected {
-                return TestResult::Fail("mixed/orphan coding committed CCMP PN or BA sequence");
+            if !f.radio.poll().unwrap().is_empty() {
+                return TestResult::Fail("a repeated subframe was delivered twice");
             }
         }
     }
@@ -479,7 +482,7 @@ fn smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp() -> T
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp
+    smoke_ar9285_rx_ba_stbc1_whole3839_each_subframe_by_its_own_status
 );
 fn smoke_ar9285_rx_ba_native_tu_activity_bar_refresh_and_delba_receipt_are_real() -> TestResult {
     let _policy = ht::tests::Policy::install();
@@ -625,8 +628,7 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_close
 );
-fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_and_unnegotiated_amsdu_stay_closed(
-) -> TestResult {
+fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed() -> TestResult {
     let _policy = ht::tests::Policy::install();
     let mut f = fixture(true, 64);
     let valid = addba(3, 1, 64, 0, false);
@@ -649,22 +651,23 @@ fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_and_unnegotiated_amsdu_stay
         return TestResult::Fail("HT buffer>64 did not receive real decline");
     }
     begin(&mut f, 3, 1, 64, 0, false);
-    let (body, _) = ht::tests::aggregate_body(OWN);
-    let (bad, _) = raw(&f, 1, 3, 1, 0x60, Some(&body));
-    inject(&f, &bad, AGGR | FIRST);
-    if !f.radio.poll().unwrap().is_empty() {
-        return TestResult::Fail("A-MSDU inside AMPDU bypassed actual ADDBA negotiation");
+    // mac80211 does not hold the peer to the A-MSDU bit of the agreement.
+    let (body, frames) = ht::tests::aggregate_body(OWN);
+    let (aggregate, _) = raw(&f, 1, 3, 1, 0x60, Some(&body));
+    inject(&f, &aggregate, AGGR | FIRST);
+    if f.radio.poll().unwrap() != frames {
+        return TestResult::Fail("an A-MSDU inside an A-MPDU was dropped");
     }
-    let (valid, expected) = raw(&f, 1, 3, 1, 0x60, None);
+    let (valid, expected) = raw(&f, 2, 3, 2, 0x60, None);
     inject(&f, &valid, AGGR | FIRST);
     if f.radio.poll().unwrap() != vec![expected] {
-        return TestResult::Fail("unnegotiated subframe drop advanced sequence/PN");
+        return TestResult::Fail("the frame after an A-MSDU was dropped");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_native_foreign_malformed_addba_and_unnegotiated_amsdu_stay_closed
+    smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed
 );
 fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage() -> TestResult {
     let _policy = ht::tests::Policy::install();

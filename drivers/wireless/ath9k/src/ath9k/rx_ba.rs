@@ -17,7 +17,6 @@ use narf_capabilities::{Cap, CapError, CapOp, NoopOp, Read};
 use narf_firmware::FirmwareBlob;
 use narf_wireless::reorder::Reorder;
 const HOLE_NS: u64 = 100_000_000;
-const MAX_PPDU: usize = 8191; // LocalHt AMPDU factor0, not a BA-disable bit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub identity: [u8; 32],
@@ -213,7 +212,6 @@ struct Agreement {
 struct Session<T> {
     agreement: Agreement,
     reorder: Reorder<T>,
-    generation: u64,
     last_rx: u64,
 }
 struct Teardown {
@@ -226,16 +224,6 @@ struct Pending<T> {
     reorder: Reorder<T>,
     ready: Vec<T>,
     epoch: u64,
-}
-#[derive(Clone, Copy)]
-struct Ppdu {
-    tid: u8,
-    rate: usize,
-    stbc: bool,
-    bytes: usize,
-    members: usize,
-    started: u64,
-    generation: u64,
 }
 pub(super) struct Reply {
     pub bytes: Vec<u8>,
@@ -251,7 +239,6 @@ pub(super) struct Owner<T> {
     sessions: Vec<Option<Session<T>>>,
     pending: Option<Pending<T>>,
     serial: u64,
-    ppdu: Option<Ppdu>,
     window: u8,
     teardowns: Vec<Option<Teardown>>,
 }
@@ -270,7 +257,6 @@ impl<T> Owner<T> {
             sessions,
             pending: None,
             serial: 0,
-            ppdu: None,
             window,
             teardowns,
         })
@@ -372,7 +358,6 @@ impl<T> Owner<T> {
             return Err(Error::State);
         }
         if p.epoch != epoch {
-            self.ppdu = None;
             return Ok(Vec::new());
         }
         if self.sessions[usize::from(p.agreement.tid)].is_some() {
@@ -386,7 +371,6 @@ impl<T> Owner<T> {
         self.sessions[usize::from(p.agreement.tid)] = Some(Session {
             agreement: p.agreement,
             reorder: p.reorder,
-            generation: ticket,
             last_rx: now,
         });
         Ok(p.ready)
@@ -408,9 +392,11 @@ impl<T> Owner<T> {
         {
             self.pending = None;
         }
-        self.ppdu = None;
         true
     }
+    /// `ath_rx_tasklet` hands every good MPDU up by itself, and
+    /// `ieee80211_rx_reorder_ampdu` never looks at its neighbours: the MAC has
+    /// acknowledged it, so the peer will not send it again.
     pub(super) fn route(
         &mut self,
         f: &Mpdu,
@@ -420,13 +406,7 @@ impl<T> Owner<T> {
         epoch: u64,
     ) -> Route {
         let b = f.bytes();
-        let flags = f.aggregation();
         if b.first() != Some(&0x88) {
-            self.ppdu = None;
-            if flags.aggregate || flags.first || flags.more {
-                self.ppdu = None;
-                return Route::Drop;
-            }
             return Route::Pass;
         }
         if b.len() < 26
@@ -437,92 +417,24 @@ impl<T> Owner<T> {
             || !matches!(b[24] & 0x70, 0 | 0x60)
             || b[25] != 0
         {
-            self.ppdu = None;
             return Route::Drop;
         }
         if b[4] & 1 != 0 {
-            self.ppdu = None;
-            return if !flags.aggregate && !flags.first && !flags.more && b[24] & 0x60 == 0 {
-                Route::Pass
-            } else {
-                Route::Drop
-            };
+            return Route::Pass;
         }
         let tid = b[24] & 15;
-        let target = if let Some(session) = self.sessions[usize::from(tid)].as_ref() {
-            Some((session.agreement, session.generation, true))
-        } else {
-            self.pending
-                .as_ref()
-                .filter(|p| p.agreement.tid == tid && p.epoch == epoch)
-                .map(|p| (p.agreement, p.ticket, false))
-        };
-        let Some((agreement, generation, active)) = target else {
-            self.ppdu = None;
-            if flags.aggregate || flags.first || flags.more || b[24] & 0x60 != 0 {
-                self.ppdu = None;
-                return Route::Drop;
-            }
-            return Route::Pass;
-        };
-        if !flags.aggregate {
-            self.ppdu = None;
-            if flags.first || flags.more {
-                return Route::Drop;
-            }
-        } else {
-            if f.rate < 12 || b[24] & 0x80 != 0 && !agreement.amsdu {
-                self.ppdu = None;
-                return Route::Drop;
-            }
-            // Captured MPDU+FCS+delimiter extent. The final member need not
-            // carry inter-member padding; null delimiters are not payload.
-            let cost = if flags.more {
-                (b.len() + 8).next_multiple_of(4)
-            } else {
-                b.len() + 8
-            };
-            let mut ppdu = if flags.first {
-                Ppdu {
-                    tid,
-                    rate: f.rate,
-                    stbc: f.stbc,
-                    bytes: 0,
-                    members: 0,
-                    started: now,
-                    generation,
-                }
-            } else {
-                let Some(p) = self.ppdu else {
-                    return Route::Drop;
-                };
-                p
-            };
-            if ppdu.tid != tid
-                || ppdu.generation != generation
-                || ppdu.rate != f.rate
-                || ppdu.stbc != f.stbc
-                || now < ppdu.started
-                || now - ppdu.started >= HOLE_NS
-                || ppdu.bytes + cost > MAX_PPDU
-                || ppdu.members >= 64
-            {
-                self.ppdu = None;
-                return Route::Drop;
-            }
-            ppdu.bytes += cost;
-            ppdu.members += 1;
-            self.ppdu = flags.more.then_some(ppdu);
-        }
         let sequence = u16::from_le_bytes([b[22], b[23]]) >> 4;
-        if active {
-            self.sessions[usize::from(tid)].as_mut().unwrap().last_rx = now;
-            Route::Ordered { tid, sequence }
-        } else {
-            Route::Pending {
+        if let Some(session) = self.sessions[usize::from(tid)].as_mut() {
+            session.last_rx = now;
+            return Route::Ordered { tid, sequence };
+        }
+        match &self.pending {
+            Some(p) if p.agreement.tid == tid && p.epoch == epoch => Route::Pending {
                 sequence,
-                generation,
-            }
+                generation: p.ticket,
+            },
+            // No session: mac80211 delivers the frame as it came.
+            _ => Route::Pass,
         }
     }
     pub(super) fn stage(
@@ -567,12 +479,6 @@ impl<T> Owner<T> {
             .map_err(|_| Error::Memory)
     }
     pub(super) fn expire(&mut self, now: u64, own: [u8; 6], ap: [u8; 6]) -> Result<Vec<T>, Error> {
-        if self
-            .ppdu
-            .is_some_and(|p| now < p.started || now - p.started >= HOLE_NS)
-        {
-            self.ppdu = None;
-        }
         let mut result = Vec::new();
         for tid in 0..16 {
             if result.len() >= 64 {
@@ -591,7 +497,6 @@ impl<T> Owner<T> {
                     ticket,
                     bytes: Some(bytes),
                 });
-                self.ppdu = None;
             }
             let Some(session) = self.sessions[tid].as_mut() else {
                 continue;
@@ -624,7 +529,6 @@ impl<T> Owner<T> {
         ap: [u8; 6],
         now: u64,
     ) -> Result<Option<Vec<T>>, Error> {
-        self.ppdu = None;
         if f.len() != 20 || f[..2] != [0x84, 0] || f[4..10] != own || f[10..16] != ap {
             return Ok(None);
         }
@@ -636,7 +540,6 @@ impl<T> Owner<T> {
         let Some(session) = self.sessions[usize::from(control >> 12)].as_mut() else {
             return Ok(Some(Vec::new()));
         };
-        self.ppdu = None;
         session.last_rx = now;
         session
             .reorder
@@ -644,11 +547,7 @@ impl<T> Owner<T> {
             .map(Some)
             .map_err(|_| Error::Memory)
     }
-    pub(super) fn discard_ppdu(&mut self) {
-        self.ppdu = None;
-    }
     pub(super) fn key_epoch(&mut self, now: u64) -> Result<(), Error> {
-        self.ppdu = None;
         self.pending = None;
         for s in self.sessions.iter_mut().flatten() {
             let head = s.reorder.head().ok_or(Error::State)?;
@@ -665,7 +564,6 @@ impl<T> Owner<T> {
         Ok(())
     }
     pub(super) fn retire(&mut self) {
-        self.ppdu = None;
         self.pending = None;
         for s in &mut self.sessions {
             *s = None;
