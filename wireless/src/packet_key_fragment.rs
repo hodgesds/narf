@@ -253,6 +253,14 @@ impl Default for Reassembly {
         }
     }
 }
+impl Reassembly {
+    /// On the heap. Not inlined, so that a large caller, such as the receive
+    /// step of a driver, does not hold it in its stack frame.
+    #[inline(never)]
+    pub fn boxed() -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::default()
+    }
+}
 /// A complete authenticated DATA or robust-management body with the first
 /// original MAC header. Protected/MoreFrag/fragment number are cleared only
 /// after every fragment's MIC, key-color and consecutive PN proof succeeded.

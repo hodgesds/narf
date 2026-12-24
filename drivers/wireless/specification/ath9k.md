@@ -284,19 +284,22 @@ status38 for the delayed policy or a buffer over64, as in
 enqueue alone creates no delivered response or BA agreement.
 
 Native capture records receive-time data admission. Ciphertext seen before
-M4 or during a pending key reply cannot acquire authorization from a later
-receipt and does not advance PN. Actual `ReplyReady`, terminal key receipt
-and close retire decoded/queued data and monotonic receive epochs. Fresh
-current source/policy/port/epoch checks gate IPC allocation/publication and
-each unlocked stack callback, including a fully reopened rekey between two
-callbacks. Initial authorization precedes carrier; an established rekey
-preserves physical carrier while withholding DATA. Ordinary pending TX
+the initial M4 cannot acquire authorization from a later receipt and does not
+advance PN: opening the port and close retire decoded/queued data and the
+receive epoch. A later key exchange drops nothing received, as in mac80211:
+frames read before and during it wait for the reply and are delivered behind it,
+Block Ack sessions and their buffers stay (`ieee80211_pairwise_rekey` with
+software crypto), a frame under a replaced key fails its MIC, and the stack may
+queue frames to send meanwhile. Only the sender's repeats under the old key end.
+Current source/policy/epoch checks gate IPC allocation/publication and
+each unlocked stack callback. Initial authorization precedes carrier; an
+established rekey preserves physical carrier. Ordinary pending TX
 credit does not close receive authorization. All radio/state/ring/publication
 locks are released before actual stack callbacks. The IRQ-masked1ms service,
 NULL tail/buf_hold and published mapping retention remain unchanged.
 Fresh RX continues while an ordinary native DATA TX owns its descriptor;
-ADDBA replies wait for that credit, and an actual EAPOL rekey can immediately
-close receive and retain its reply until the DATA receipt frees native TX.
+ADDBA replies wait for that credit, and so does the reply of an actual EAPOL
+rekey, which holds receive until it is out.
 Open QoS DATA has independent TID sequence counters, including wrap;
 management/ADDBA replies do not consume them. Secured QoS uses the shared
 per-TID sequence owner preserved across key replies.
@@ -348,13 +351,12 @@ ACK plus queue idle and a fresh RX-idle fence precede activation. A pending
 proposal can stage at most64 opaque originals against its explicit SSN and
 captured receive epoch, only after the proposal and while the controlled port
 was already open. Neither crypto/PN nor delivery occurs before the positive
-receipt; DELBA, key/epoch/source loss, failure and cancellation discard the
-stage. Pre-M4, closed-port and pre-proposal captures are never staged. This
+receipt; a DELBA of the peer, source loss, failure and cancellation discard the
+stage. Pre-M4 and pre-proposal captures are never staged. This
 preserves a legitimate first burst queued before the1ms worker sees TX ACK.
-A duplicate
-unchanged request may receive another success without resetting sequence,
-buffers or timer. A changed live request is declined until explicit teardown,
-and so is a request for another TID while a proposal is pending.
+A later fragment ends the proposal, as it ends a session: what was staged is
+delivered in order, what follows is appended to it, and the DELBA goes out behind
+the response. A request for another TID while a proposal is pending is declined.
 
 Sixteen heap-backed TID owners hold at most64 complete original MPDUs each.
 Twelve-bit half-range comparison handles wrap, duplicates, old frames,
@@ -382,8 +384,8 @@ by the existing 1ms worker rather than a claimed IRQ path. Current policy,
 power/readbacks and both signed sources still gate descriptor/copy/doorbell,
 receipt and final publication. Pending key replies take priority; CPU teardown
 ownership survives the held reply without authorizing DATA. Incoming peer
-DELBA, key replies, peer loss and terminal close retire opaque ownership;
-key replies preserve the actual protocol sequence head while dropping buffers.
+DELBA, peer loss and terminal close retire opaque ownership; key replies do not.
+A DELBA goes out after the frames that were read before it are delivered.
 No timer, Drop or cancellation implicitly delivers buffered data.
 
 This recipient continuation creates no TX BA or native TX A-MPDU; §3.3

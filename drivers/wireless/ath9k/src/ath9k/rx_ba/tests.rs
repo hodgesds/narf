@@ -365,7 +365,8 @@ fn smoke_ar9285_rx_ba_bad_subframe_costs_only_itself() -> TestResult {
     if f.radio.poll().unwrap() != vec![first_ethernet, second_ethernet, third_ethernet] {
         return TestResult::Fail("a bad subframe took the rest of its A-MPDU along");
     }
-    // What arrives while a key reply holds the port closed is not delivered.
+    // What arrives while a key reply is out waits for it: mac80211 goes on with
+    // data and with its sessions, and a group key touches neither.
     f.peer.lock().hold_group = true;
     let group = f.peer.lock().group_rekey();
     f.model.inject(&group, 0).unwrap();
@@ -374,16 +375,24 @@ fn smoke_ar9285_rx_ba_bad_subframe_costs_only_itself() -> TestResult {
     inject(&f, &fourth, AGGR | FIRST | MORE);
     assert!(f.radio.poll().unwrap().is_empty());
     f.model.complete(true).unwrap();
-    f.radio.poll().unwrap();
-    inject(&f, &fourth, AGGR);
     if f.radio.poll().unwrap() != vec![fourth_ethernet] {
-        return TestResult::Fail("the last subframe needed the others of its A-MPDU");
+        return TestResult::Fail("a frame that came during a key exchange was lost");
+    }
+    inject(&f, &fourth, AGGR);
+    if !f.radio.poll().unwrap().is_empty() {
+        return TestResult::Fail("a frame that came during a key exchange came twice");
     }
     // `ieee80211_rx_reorder_ampdu` without a session: deliver, do not reorder.
     let (other, ethernet) = raw(&f, 2, 14, 2, 0x60, None);
     inject(&f, &other, AGGR | FIRST | MORE);
     if f.radio.poll().unwrap() != vec![ethernet] {
         return TestResult::Fail("aggregated data without a session was dropped");
+    }
+    // Its DELBA goes out behind it.
+    f.radio.poll().unwrap();
+    let delbas = f.peer.lock().delbas.clone();
+    if delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0xe0, 38, 0] {
+        return TestResult::Fail("aggregated data without a session got no DELBA");
     }
     TestResult::Pass
 }
@@ -820,7 +829,52 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_fragments_are_put_together
 );
-fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage() -> TestResult {
+/// mac80211 has the session before the answer to its ADDBA is out, so a later
+/// fragment ends it then too, and never passes what came before it.
+fn smoke_ar9285_rx_ba_later_fragment_ends_a_proposal_in_order() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(false, 64);
+    f.peer.lock().hold_ba = true;
+    f.model.inject(&addba(5, 1, 64, 0, false), 0).unwrap();
+    f.radio.poll().unwrap();
+    let (whole, ethernet) = raw(&f, 1, 5, 1, 0, None);
+    inject(&f, &whole, 0);
+    let mut expected = vec![ethernet];
+    let mut early = f.radio.poll().unwrap();
+    // The first fragmented frame loses its later piece, the next one passes.
+    for n in 2..=3u16 {
+        let (wire, ethernet) = raw(&f, n, 5, u64::from(n), 0, None);
+        let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+        first[1] |= 4;
+        last[22] |= 1;
+        last.extend_from_slice(&wire[46..]);
+        inject(&f, &first, 0);
+        inject(&f, &last, 0);
+        early.extend(f.radio.poll().unwrap());
+        if n == 3 {
+            expected.push(ethernet);
+        }
+    }
+    if !early.is_empty() {
+        return TestResult::Fail("data of a proposed session passed the answer to its ADDBA");
+    }
+    f.peer.lock().hold_ba = false;
+    f.model.complete(true).unwrap();
+    let mut received = f.radio.poll().unwrap();
+    for _ in 0..3 {
+        received.extend(f.radio.poll().unwrap());
+    }
+    let delbas = f.peer.lock().delbas.clone();
+    if received != expected || delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0x50, 38, 0] {
+        return TestResult::Fail("a later fragment did not end the proposed session in order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_later_fragment_ends_a_proposal_in_order
+);
+fn smoke_ar9285_rx_ba_pending_first_burst_delba_drops_and_group_key_keeps() -> TestResult {
     let _policy = ht::tests::Policy::install();
     for key_change in [false, true] {
         let mut f = fixture(true, 64);
@@ -837,16 +891,17 @@ fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage(
             assert!(f.radio.poll().unwrap().is_empty());
             f.model.complete(true).unwrap();
             if !f.radio.poll().unwrap().is_empty() || f.peer.lock().group_replies != 1 {
-                return TestResult::Fail("key marker authenticated/published stale proposal stage");
+                return TestResult::Fail("staged data did not wait for the group key reply");
             }
             f.model.complete(true).unwrap();
-            assert!(f.radio.poll().unwrap().is_empty());
-            let (fresh, _) = raw(&f, 2, 15, 1, 0x60, None);
-            inject(&f, &fresh, AGGR | FIRST);
+            // mac80211 keeps its sessions, and what they hold, over a group key.
             if f.radio.poll().unwrap() != vec![expected] {
-                return TestResult::Fail(
-                    "retired stage consumed sequence/PN across current group key epoch",
-                );
+                return TestResult::Fail("a group key exchange lost the data of a new session");
+            }
+            let (fresh, next) = raw(&f, 2, 15, 2, 0x60, None);
+            inject(&f, &fresh, AGGR | FIRST);
+            if f.radio.poll().unwrap() != vec![next] {
+                return TestResult::Fail("a group key exchange ended a new session");
             }
         } else {
             f.model.inject(&peer_delba(15), 0).unwrap();
@@ -871,7 +926,7 @@ fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage(
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage
+    smoke_ar9285_rx_ba_pending_first_burst_delba_drops_and_group_key_keeps
 );
 fn smoke_ar9285_rx_ba_current_recipient_session_preserves_native_group_key_path() -> TestResult {
     let _policy = ht::tests::Policy::install();

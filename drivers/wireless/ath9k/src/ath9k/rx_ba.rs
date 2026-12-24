@@ -243,6 +243,8 @@ struct Pending<T> {
     ready: Vec<T>,
     epoch: u64,
     started: bool,
+    /// A later fragment has ended it: what follows is not put in order.
+    ended: bool,
 }
 pub(super) struct Reply {
     pub bytes: Vec<u8>,
@@ -354,7 +356,12 @@ impl<T> Owner<T> {
         let current = self.sessions[index]
             .as_ref()
             .map(|session| session.agreement)
-            .or_else(|| self.pending.as_ref().map(|pending| pending.agreement))
+            .or_else(|| {
+                self.pending
+                    .as_ref()
+                    .filter(|pending| !pending.ended)
+                    .map(|pending| pending.agreement)
+            })
             .filter(|current| current.tid == agreement.tid && current.dialog == agreement.dialog);
         if let Some(current) = current {
             if current.timeout != agreement.timeout {
@@ -399,8 +406,11 @@ impl<T> Owner<T> {
         {
             return Err(Error::State);
         }
-        let mut ready = Vec::new();
-        ready.try_reserve_exact(64).map_err(|_| Error::Memory)?;
+        // The replaced proposal's frames that no longer wait for others.
+        let mut ready = self.pending.take().map(|p| p.ready).unwrap_or_default();
+        ready
+            .try_reserve(64usize.saturating_sub(ready.len()))
+            .map_err(|_| Error::Memory)?;
         self.serial = ticket;
         self.pending = Some(Pending {
             ticket,
@@ -409,6 +419,7 @@ impl<T> Owner<T> {
             ready,
             epoch,
             started: false,
+            ended: false,
         });
         Ok(Some(Reply {
             bytes: response(own, ap, agreement),
@@ -429,6 +440,9 @@ impl<T> Owner<T> {
         }
         if p.epoch != epoch {
             return Ok(Vec::new());
+        }
+        if p.ended {
+            return Ok(p.ready);
         }
         if self.sessions[usize::from(p.agreement.tid)].is_some() {
             return Err(Error::State);
@@ -493,6 +507,23 @@ impl<T> Owner<T> {
             // A later fragment ends the session, and is lost, so that the next
             // fragmented frame passes (`ieee80211_rx_reorder_ampdu`,
             // `ieee80211_iface_process_skb`). The first one stays in order.
+            // mac80211 has the session before its answer is out.
+            if let Some(p) = self
+                .pending
+                .as_mut()
+                .filter(|p| p.agreement.tid == tid && p.epoch == epoch)
+            {
+                if p.ended {
+                    return Route::Pending {
+                        sequence: u16::from_le_bytes([b[22], b[23]]) >> 4,
+                        generation: p.ticket,
+                    };
+                }
+                p.ended = true;
+                p.reorder.clear();
+                let _ = self.refuse(tid, own, ap);
+                return Route::Drop;
+            }
             if self.sessions[usize::from(tid)].take().is_none() {
                 return Route::Pass;
             }
@@ -510,7 +541,7 @@ impl<T> Owner<T> {
         }
         match &mut self.pending {
             Some(p) if p.agreement.tid == tid && p.epoch == epoch => {
-                if precedes(&mut p.started, sequence, p.reorder.head()) {
+                if !p.ended && precedes(&mut p.started, sequence, p.reorder.head()) {
                     return Route::Pass;
                 }
                 Route::Pending {
@@ -542,6 +573,10 @@ impl<T> Owner<T> {
             .ok_or(Error::State)?;
         if p.ready.len() + p.reorder.buffered() >= 64 {
             // The peer keeps sending until it has our response. Drop the frame.
+            return Ok(());
+        }
+        if p.ended {
+            p.ready.push(item);
             return Ok(());
         }
         let mut output = p
@@ -644,22 +679,6 @@ impl<T> Owner<T> {
             .advance(seq >> 4, now)
             .map(Some)
             .map_err(|_| Error::Memory)
-    }
-    pub(super) fn key_epoch(&mut self, now: u64) -> Result<(), Error> {
-        self.pending = None;
-        for s in self.sessions.iter_mut().flatten() {
-            let head = s.reorder.head().ok_or(Error::State)?;
-            s.reorder.clear();
-            if !s
-                .reorder
-                .advance(head, now)
-                .map_err(|_| Error::State)?
-                .is_empty()
-            {
-                return Err(Error::State);
-            }
-        }
-        Ok(())
     }
     pub(super) fn retire(&mut self) {
         self.pending = None;
