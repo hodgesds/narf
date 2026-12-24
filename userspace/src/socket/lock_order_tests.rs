@@ -5,11 +5,13 @@
 // net/ipv4/ip_sockglue.c (do_ip_getsockopt)
 // Linux kernel credits: see LICENSES.md.
 
-//! A socket's `state` is taken before its `options`, on every path.
+//! A socket's `state` is taken before its `options`, on every path, and not at
+//! all by what a packet asks a TCP socket.
 
 use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_net::xfrm::sock::XfrmSock;
 
 use super::{
     inet6_dgram, SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_INET6,
@@ -17,7 +19,7 @@ use super::{
     NETLINK_ROUTE, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_NETLINK, SOL_SOCKET,
     TCP_FASTOPEN_NO_COOKIE, TCP_INFO, TCP_WINDOW_CLAMP,
 };
-use crate::lock_order_test::{order_of, Order};
+use crate::lock_order_test::{on_lock_wait, order_of, Order};
 
 fn verdict(result: Result<(), &'static str>) -> TestResult {
     match result {
@@ -205,4 +207,33 @@ fn smoke_udp6_lookup_does_not_nest_options_and_state() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_udp6_lookup_does_not_nest_options_and_state
+);
+
+/// A packet asks the sockets with an IPsec policy for their bindings. A TCP
+/// socket has none, and says so without its `state`: a listener that closes
+/// sends with that lock held.
+fn smoke_xfrm_binding_of_a_tcp_socket_takes_no_lock() -> TestResult {
+    let tcp = SocketFile::with_protocol(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    let mut waited = false;
+    let binding = narf_lib::sync::without_interrupts(|| {
+        let mut state = Some(tcp.state.lock());
+        on_lock_wait(
+            || {
+                waited = true;
+                state = None;
+            },
+            || tcp.xfrm_binding(),
+        )
+    });
+    if waited {
+        return TestResult::Fail("the binding of a TCP socket waited for its state");
+    }
+    if binding.is_some() {
+        return TestResult::Fail("a TCP socket has a binding");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_xfrm_binding_of_a_tcp_socket_takes_no_lock
 );

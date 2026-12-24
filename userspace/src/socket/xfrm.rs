@@ -15,6 +15,11 @@ use narf_net::xfrm::sock::{SockBinding, XfrmSock};
 
 impl XfrmSock for SocketFile {
     fn xfrm_binding(&self) -> Option<SockBinding> {
+        // Only datagram sockets have one here. A TCP listener that closes
+        // resets its connections with `state` held, and would wait for itself.
+        if self.kind != SOCK_DGRAM {
+            return None;
+        }
         let net_ns_id = self.net_ns_id();
         let state = self.state.lock();
         let (family, proto, addr, port) = match &*state {
