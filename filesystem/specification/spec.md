@@ -3894,6 +3894,10 @@ of its own of a page that fork or KSM shares, and refuse device/PFN mappings. Fa
 on a later remap or COW split.
 
 `dma_buf` is the generic dma-buf core, mirroring Linux `drivers/dma-buf/`.
+`dma_buf::dma_buf_inode() -> InodeId` numbers a new dma-buf file, and
+`dma_buf::is_dma_buf_file(&dyn FileOps) -> bool` recognises one by it: every
+exporter's `FileOps::inode_attrs` returns such an inode.
+
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
 `dma_buf_ioctl`, which implements `DMA_BUF_IOCTL_SYNC` (START waits,
