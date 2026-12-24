@@ -160,6 +160,12 @@ pub const fn set_feature_device_remote_wakeup() -> Setup {
     set_feature(RT_RECIP_DEVICE, FEATURE_DEVICE_REMOTE_WAKEUP, 0)
 }
 
+/// CLEAR_FEATURE(DEVICE_REMOTE_WAKEUP): the device no longer wakes the
+/// host (`usb_disable_remote_wakeup`).
+pub const fn clear_feature_device_remote_wakeup() -> Setup {
+    clear_feature(RT_RECIP_DEVICE, FEATURE_DEVICE_REMOTE_WAKEUP, 0)
+}
+
 pub const fn set_configuration(config: u8) -> Setup {
     Setup {
         bm_request_type: RT_DIR_OUT | RT_TYPE_STANDARD | RT_RECIP_DEVICE,

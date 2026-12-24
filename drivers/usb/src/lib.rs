@@ -63,6 +63,7 @@ pub mod rndis;
 pub mod roles;
 pub mod serial;
 mod supervisor_wait;
+mod system_sleep;
 pub mod uac;
 pub mod uac_card;
 pub mod uas;
@@ -155,6 +156,12 @@ pub fn register_initcalls() {
             serial::devfs_bridge::lookup_tty_usb,
             serial::devfs_bridge::enumerate_tty_usb,
         );
+        InitResult::Ok
+    });
+    // The USB buses sleep after every class driver has prepared, and wake
+    // before the first one resumes. So this registers before the classes.
+    narf_init::register(Stage::Subsys, "usb-bus-pm", || {
+        system_sleep::register();
         InitResult::Ok
     });
     // Suspend/resume state replay for the serial classes (#763):
@@ -611,6 +618,10 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // pump_all calls all operate on the same `&Xhci` borrow.
             let c: &xhci::Xhci = &controller;
             let hubs = HUBS.of(c.id());
+            // Waits here through a system suspend, which waits for this
+            // cycle to end first.
+            let working = c.begin_hub_work().await;
+            let slept = c.take_port_check();
             // Kicks and port events this cycle's wait looks past: any that
             // land while the cycle runs end that wait at once.
             let cycle_kicks = c.supervisor_kicks();
@@ -680,7 +691,9 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 while mask != 0 {
                     let p = mask.trailing_zeros() as u8;
                     mask &= mask - 1;
-                    if !connected_root.contains(&p) {
+                    // hub_activate(HUB_RESUME): a device that is not
+                    // enabled after a sleep has to be found again.
+                    if !connected_root.contains(&p) || (slept && c.root_port_dropped(p)) {
                         gone.push(p);
                     }
                 }
@@ -913,7 +926,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     while scan != 0 {
                         let dp = scan.trailing_zeros() as u8;
                         scan &= scan - 1;
-                        if !connected.contains(&dp) {
+                        if !connected.contains(&dp) || walk.dropped & (1u64 << dp) != 0 {
                             let child_route =
                                 xhci::Topology::for_downstream(*route, *tier, dp).route_string;
                             if let Some(slot) = c.slot_for_route(*root_port, child_route) {
@@ -944,7 +957,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         continue;
                     }
                     let dpb = 1u64 << (dp as u32 & 63);
-                    if (bound_mask | new_bound_bits) & dpb != 0 {
+                    if ((bound_mask & !cleared_bits) | new_bound_bits) & dpb != 0 {
                         continue;
                     }
                     if hub_fail_count.get(&(*hub_slot, dp)).copied().unwrap_or(0)
@@ -1119,9 +1132,11 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 retry_at_ns: recovery_retry_at,
             };
             let mut seen_kicks = cycle_kicks;
+            drop(working);
             loop {
                 let deadline = supervisor_wait::next_deadline(narf_time::monotonic_ns(), &needs);
                 let woke = supervisor_wait::park(c, seen_kicks, deadline).await;
+                let _working = c.begin_hub_work().await;
                 seen_kicks = c.supervisor_kicks();
                 pump_bound_devices(c);
                 // A hub's status-change transfer completed: walk its
@@ -1129,13 +1144,14 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 if attach::hub_status_changed(c).await {
                     break;
                 }
-                // A root port changed, a deadline came, or the controller
-                // needs (or had) a reset: run a cycle. Any other kick was
-                // work for the pumps, done above.
+                // A root port changed, a deadline came, the system slept, or
+                // the controller needs (or had) a reset: run a cycle. Any
+                // other kick was work for the pumps, done above.
                 if woke == supervisor_wait::Woke::Deadline
                     || c.port_status_events() != cycle_port_events
                     || c.needs_recovery()
                     || c.recovery_epoch() != last_epoch
+                    || c.port_check_pending()
                 {
                     break;
                 }

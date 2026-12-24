@@ -921,6 +921,12 @@ pub(crate) fn note_pump(
     }
 }
 
+/// The slot of every bound boot keyboard on `controller`.
+pub(crate) fn boot_keyboard_slots(controller: u8) -> alloc::vec::Vec<u8> {
+    let keyboards = KEYBOARDS.of(controller).lock();
+    keyboards.iter().map(|k| k.slot_id).collect()
+}
+
 /// Snapshot the hub contexts of every live HID binding on `controller` across
 /// the pumped classes (boot keyboards here, plus mouse /
 /// touchpad / consumer), sorted and deduplicated — a composite
