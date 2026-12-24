@@ -232,6 +232,39 @@ fn smoke_cgroup_procs_roundtrip() -> TestResult {
 }
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_procs_roundtrip);
 
+/// `cgroup_procs_write_start`: a kernel task bound to a CPU does not move
+/// (-EINVAL), by either file.
+fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
+    let root = root_dir();
+    let name = "t_bound";
+    let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let task = narf_scheduler::spawn_with_spec(
+        core::future::pending::<()>(),
+        narf_scheduler::TaskSpec::unthrottled(),
+    );
+    let id = task.raw().to_string();
+    let refused = ["cgroup.procs", "cgroup.threads"].map(|file| {
+        child.lookup(file).is_some_and(|f| {
+            matches!(
+                poll_once(f.write(0, id.as_bytes())),
+                Some(Err(FsError::InvalidData))
+            )
+        })
+    });
+    narf_scheduler::__reset_queues_for_test();
+    let _ = poll_once(root.rmdir(name));
+    if refused != [true, true] {
+        return TestResult::Fail("a bound kernel task was let into a cgroup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_refuses_a_bound_kernel_task
+);
+
 // ── 4. cgroup.events populated tracking ─────────────────────────────
 
 fn smoke_cgroup_events_populated() -> TestResult {
