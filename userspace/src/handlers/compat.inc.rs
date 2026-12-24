@@ -11483,7 +11483,8 @@ fn executable_at(
         Some((id, root, active)) => (Some((id, root)), Some(active)),
         None => (None, None),
     };
-    // Linux would not start a program that is written to. This one runs already.
+    // This one runs already. Who starts it (`umh`) asked before, and nobody writes to
+    // the program that the system boots with.
     let run = crate::fd::deny_write_access(&ops, active.as_deref());
     opened_executable(ops, path, mount, active, run.ok().flatten())
 }

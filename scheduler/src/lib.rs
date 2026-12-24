@@ -756,7 +756,6 @@ fn take_live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
 fn mmput(space: &Arc<AddressSpace>) {
     if space.scheduler_detach_user_task() {
         let start = narf_time::monotonic_ns();
-        space.release_unused();
         space.exit_mmap();
         note_exit_mmap_ns(narf_time::monotonic_ns().saturating_sub(start));
     }

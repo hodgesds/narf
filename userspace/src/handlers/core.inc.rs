@@ -3265,6 +3265,14 @@ fn open_impl_reserved(
     // checking its just-created mode could reject `open(O_CREAT, 000)`
     // after the pathname had become visible.
     if !created {
+        // `do_open`: `O_TRUNC` wants to write to the mount before `may_open`.
+        if flags & 0o1000 != 0
+            && ops.stat().mode.file_type == narf_filesystem::FileType::File
+            && mnt_want_write(path).is_err()
+        {
+            ctx.set_return(errno_ret(EROFS));
+            return;
+        }
         if let Err(errno) = may_open_inode(task, &*ops, want_r, may_write) {
             ctx.set_return(errno_ret(errno));
             return;
@@ -3306,8 +3314,7 @@ fn open_impl_reserved(
             );
             if !special {
                 let active = mount_active_at(task, path);
-                let truncates = flags & 0o1000 != 0;
-                ctx.set_return(errno_ret(read_only_mount_errno(&ops, active, truncates)));
+                ctx.set_return(errno_ret(read_only_mount_errno(&ops, active, flags)));
                 return;
             }
         }
@@ -3715,16 +3722,21 @@ fn truncate_on_open(
 
 /// What an open for writing on a read-only mount says. `do_dentry_open` asks for the
 /// file (`get_write_access`) and then for the mount, but the superblock comes first
-/// (`sb_permission`), and for `O_TRUNC` the mount does too (`do_open`).
+/// (`sb_permission`) and then the flags of the inode (`may_open`), and for `O_TRUNC`
+/// the mount comes before all of these (`do_open`).
 #[inline(never)]
 fn read_only_mount_errno(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
-    truncates: bool,
+    flags: u64,
 ) -> i64 {
+    const O_TRUNC: u64 = 0o1000;
     let read_only = narf_filesystem::sb_flags::RDONLY;
-    if truncates || (active.as_ref()).is_some_and(|sb| sb.sb_flags() & read_only != 0) {
+    if flags & O_TRUNC != 0 || (active.as_ref()).is_some_and(|sb| sb.sb_flags() & read_only != 0) {
         return EROFS;
+    }
+    if inode_flags_refuse_open(&**ops, flags, true, true) {
+        return EPERM;
     }
     crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
 }
@@ -3762,13 +3774,17 @@ fn may_reopen(
     if kind == FileType::Dir && may_write {
         return Err(EISDIR);
     }
-    may_open_inode(task, ops, want_r, may_write)?;
     let mnt = name.as_ref().map_or(0, |name| name.mount_flags());
+    // As there: `O_TRUNC` wants to write to the mount before `may_open`.
+    if truncates && kind == FileType::File && mnt & narf_filesystem::mnt_flags::READONLY != 0 {
+        return Err(EROFS);
+    }
+    may_open_inode(task, ops, want_r, may_write)?;
     if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
         // The mount that it was opened on, which the path need not lead to.
         if mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             let active = source.mount_reference();
-            return Err(read_only_mount_errno(file, active, truncates));
+            return Err(read_only_mount_errno(file, active, flags));
         }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();

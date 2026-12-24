@@ -3054,10 +3054,10 @@ script until its interpreter was opened, and for the ELF interpreter until that 
 loaded; `finit_module` takes it for the module. A `fork` shares it with the
 description. An exit gives it back before the parent is told
 (`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
-program may be replaced as soon as it was waited for. A memfd counts from when it is opened again, not from `memfd_create`, and
-an active swap file does not run. LINUX-GAP: a file of an overlay that is copied up
-counts as another one from then on, and a program that the kernel starts runs though
-its file is open for writing.
+program may be replaced as soon as it was waited for. A usermode helper of the kernel
+is held to the same. A memfd counts from when it is opened again, not from
+`memfd_create`, and an active swap file does not run. LINUX-GAP: a file of an overlay
+that is copied up counts as another one for who looks it up from then on.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;

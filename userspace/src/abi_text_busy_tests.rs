@@ -349,9 +349,16 @@ fn smoke_abi_text_busy_mapping_keeps_the_file_open() -> TestResult {
             let mapped = map(fd);
             close(fd);
             let busy = open_to_run("/tb/p");
-            aspace.release_unused();
+            aspace.scheduler_attach_user_task();
+            let reader = aspace.mmget_not_zero();
+            let others = aspace.scheduler_detach_user_task();
+            let read = open_to_run("/tb/p");
+            drop(reader);
             let ended = open_to_run("/tb/p");
-            if mapped.is_none() || [busy, ended] != [Some(ETXTBSY), Some(0)] {
+            if mapped.is_none()
+                || others
+                || [busy, read, ended] != [Some(ETXTBSY), Some(ETXTBSY), Some(0)]
+            {
                 return Err("a mapping of a process that ended keeps the file open");
             }
             if found != [Some(ETXTBSY), Some(0), Some(0), Some(0)] {

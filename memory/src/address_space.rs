@@ -8367,6 +8367,7 @@ impl AddressSpace {
     /// together with the tables that map them. Returns the base pages removed.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn exit_mmap(&self) -> usize {
+        self.release_unused();
         if self.root.as_u64() == 0 {
             return 0;
         }
