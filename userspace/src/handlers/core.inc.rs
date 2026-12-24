@@ -4989,10 +4989,9 @@ pub mod linux_compat {
 ///
 /// A filesystem that tracks them gets them reported as they are: `chmod` must
 /// move ctime without moving mtime, or `tar`, `rsync` and incremental-backup
-/// tooling cannot tell a re-permissioned file from a rewritten one. ctime tells
-/// whether it does, for nobody can set it: 0 is a time that `touch -d @0` gives
-/// the other two. Without them mtime stands in for all three, converted from
-/// monotonic cycles by the wall-clock calibration.
+/// tooling cannot tell a re-permissioned file from a rewritten one. For any
+/// other, mtime stands in for all three, converted from monotonic cycles by the
+/// wall-clock calibration.
 pub(crate) fn shown_times(
     s: narf_filesystem::Stat,
     attrs: &narf_filesystem::InodeAttrs,
@@ -5001,7 +5000,7 @@ pub(crate) fn shown_times(
     narf_filesystem::WallNs,
     narf_filesystem::WallNs,
 ) {
-    if attrs.ctime_ns != 0 {
+    if attrs.has_times {
         return (attrs.atime_ns, attrs.mtime_ns, attrs.ctime_ns);
     }
     let mtime = if attrs.mtime_ns != 0 {
@@ -5009,12 +5008,7 @@ pub(crate) fn shown_times(
     } else {
         narf_time::cycles_to_ns(s.mtime_cycles).into()
     };
-    let atime = if attrs.atime_ns != 0 {
-        attrs.atime_ns
-    } else {
-        mtime
-    };
-    (atime, mtime, mtime)
+    (mtime, mtime, mtime)
 }
 
 // Build a Linux-shaped struct stat from a `narf_filesystem::Stat` plus the
@@ -11382,7 +11376,8 @@ fn xattr_remove_core(
 // scripts don't regress. tar -x, cp -p, and make's newer-than checks
 // are the consumers that need the real store.
 //
-// LINUX-GAP: that takes in FAT, FUSE and 9p, which Linux stores times on.
+// LINUX-GAP: that takes in FAT, FUSE and 9p, and devfs, sysfs and the other
+// kernel filesystems, which all keep the times they are given on Linux.
 
 /// Wall-clock now as ns since the epoch (the UTIME_NOW value).
 fn wall_now_ns() -> narf_filesystem::WallNs {
@@ -11532,20 +11527,19 @@ pub(crate) fn do_utimes(
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
-        let ops = if dfd < 0 {
+        let file = if dfd < 0 {
             None
         } else {
             fd::with_table(task, |t| {
-                let entry = t.get(dfd as u32)?;
                 if t.status_flags(dfd as u32).unwrap_or(0) & crate::fd::O_PATH != 0 {
                     return None;
                 }
-                Some(entry.ops.clone())
+                Some((t.get(dfd as u32)?.ops.clone(), t.description(dfd as u32)?))
             })
             .flatten()
         };
-        match ops {
-            Some(ops) => utimes_fd(ctx, task, dfd as u32, ops, times),
+        match file {
+            Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
             None => ctx.set_return(errno_ret(EBADF)),
         }
         return;
@@ -11574,9 +11568,12 @@ pub(crate) fn do_utimes(
         } else if dfd >= 0 {
             // LOOKUP_EMPTY names the descriptor itself; unlike `fdget`, a
             // path lookup accepts an O_PATH descriptor.
-            let ops = fd::with_table(task, |t| t.get(dfd as u32).map(|e| e.ops.clone())).flatten();
-            match ops {
-                Some(ops) => utimes_fd(ctx, task, dfd as u32, ops, times),
+            let file = fd::with_table(task, |t| {
+                Some((t.get(dfd as u32)?.ops.clone(), t.description(dfd as u32)?))
+            })
+            .flatten();
+            match file {
+                Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
                 None => ctx.set_return(errno_ret(EBADF)),
             }
             return;
@@ -11650,7 +11647,10 @@ fn utimes_fd(
     ctx: &mut dyn TrapContext,
     task: u64,
     fd: u32,
-    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    (ops, description): (
+        alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        alloc::sync::Arc<fd::OpenFileDescription>,
+    ),
     times: UtimesSpec,
 ) {
     let (atime, mtime, touch) = match utimes_request(times) {
@@ -11660,13 +11660,19 @@ fn utimes_fd(
             return;
         }
     };
+    if let Err(errno) = mnt_want_write_file(&description) {
+        ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
+    }
     // Only inodes whose ownership NARF models faithfully are gated: an
     // anonymous object (pipe, socket, eventfd) reports the default (0, 0)
-    // owner, which would wrongly refuse its own creator.
-    let modelled = matches!(
-        ops.stat().mode.file_type,
-        narf_filesystem::FileType::File | narf_filesystem::FileType::Dir
-    );
+    // owner, which would wrongly refuse its own creator. One that keeps times
+    // has an owner, whatever its type.
+    let modelled = ops.inode_attrs().has_times
+        || matches!(
+            ops.stat().mode.file_type,
+            narf_filesystem::FileType::File | narf_filesystem::FileType::Dir
+        );
     let target = XattrTarget::File(ops);
     if modelled {
         if let Err(errno) = utimes_permission(&target, touch, task) {

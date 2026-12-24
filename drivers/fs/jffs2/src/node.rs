@@ -125,6 +125,7 @@ impl Jffs2Node {
             atime_ns: secs_ns(st.atime).into(),
             ctime_ns: secs_ns(st.ctime).into(),
             mtime_ns: secs_ns(st.mtime).into(),
+            has_times: true,
             tracked: true,
         }
     }

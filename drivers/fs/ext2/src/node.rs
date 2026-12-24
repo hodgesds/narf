@@ -335,6 +335,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             atime_ns: inode.map_or(0, |i| i.atime_ns()),
             ctime_ns: inode.map_or(0, |i| i.ctime_ns()),
             mtime_ns: inode.map_or(0, |i| i.mtime_ns()),
+            has_times: inode.is_some(),
             // `ext4_iget` → `set_nlink(i_links_count)`: 0 for an unlinked
             // file still open, 1 for a directory past `dir_nlink`'s limit.
             nlink: inode.map_or(0, |i| u32::from(i.links_count)),
@@ -1374,20 +1375,19 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
         // On a journaled volume the inode goes to the journal with the
         // write, so the metadata is ordered against the data. On a
-        // non-journaled volume there is no ordering to keep: an allocating
-        // write must not force synchronous metadata I/O — the inode is
-        // marked datasync-dirty and `->write_inode` persists it through
-        // writeback, like the data. So does a write that only moves the
-        // times (`generic_update_time`): they move once a tick, too often to
-        // wait for the disk. A failed write still persists synchronously: its
-        // partial allocation must be owned on disk, not left to a cached inode
-        // the restore below would roll back.
-        let deferred = (allocated || !resized) && result.is_ok() && !self.volume.journaling();
+        // non-journaled volume there is no ordering to keep: a write must
+        // not force synchronous metadata I/O, least of all for the times,
+        // which move once a tick (`generic_update_time`). The inode is marked
+        // dirty and `->write_inode` persists it through writeback, like the
+        // data. A failed write still persists synchronously: its partial
+        // allocation must be owned on disk, not left to a cached inode the
+        // restore below would roll back.
+        let deferred = result.is_ok() && !self.volume.journaling();
         let persisted = if !(allocated || resized || times_moved) {
             Ok(())
         } else if deferred {
             self.set_cached_inode(inode);
-            self.wb.mark_dirty(if allocated {
+            self.wb.mark_dirty(if allocated || resized {
                 I_DIRTY_DATASYNC
             } else {
                 I_DIRTY_SYNC
@@ -1603,7 +1603,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
 
     /// `->write_inode`: persist the cached inode. The cached inode is the
     /// freshest known state — `write(2)` publishes size and block map to
-    /// it per chunk, and on a non-journaled volume an allocating write
+    /// it per chunk, and on a non-journaled volume a write
     /// leaves it ahead of disk until this runs — so writing it back cannot
     /// regress any field, including times a mapping store updated, which
     /// fault context cannot persist itself (see `note_mapped_store`).
@@ -1732,8 +1732,8 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// wait for them (`file_write_and_wait_range`), then make the inode
     /// durable and flush the device's volatile cache.
     ///
-    /// Without a journal the inode step is `sync_inode_metadata`: an
-    /// allocating write defers size and block map to writeback, and writing
+    /// Without a journal the inode step is `sync_inode_metadata`: a
+    /// write defers size and block map to writeback, and writing
     /// the pages alone leaves the on-disk inode pointing at the old tree.
     /// Then everything commits, as for a directory or other non-regular
     /// file (`ext4_force_commit`).

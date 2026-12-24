@@ -148,6 +148,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
             atime_ns: self.mtime_ns,
             ctime_ns: self.mtime_ns,
             mtime_ns: self.mtime_ns,
+            has_times: true,
             ..Default::default()
         }
     }

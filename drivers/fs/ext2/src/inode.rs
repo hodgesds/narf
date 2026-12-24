@@ -88,6 +88,30 @@ fn extra_field_fits(buf: &[u8], off: usize) -> bool {
     off + 4 <= EXT4_GOOD_OLD_INODE_SIZE + extra_isize && off + 4 <= buf.len()
 }
 
+/// `__ext4_mark_inode_dirty`: give an inode that an older kernel made the
+/// `i_extra_isize` of a new one, so that its times have nanoseconds and go past
+/// 2038. LINUX-GAP: one with extended attributes in its body keeps its size;
+/// `ext4_expand_extra_isize_ea` moves them.
+pub(crate) fn expand_extra_isize(buf: &mut [u8], want: u16) {
+    if want == 0 {
+        return;
+    }
+    let old = usize::from(u16::from_le_bytes([buf[128], buf[129]]));
+    let (from, to) = (
+        EXT4_GOOD_OLD_INODE_SIZE + old,
+        EXT4_GOOD_OLD_INODE_SIZE + usize::from(want),
+    );
+    if from >= to || to > buf.len() {
+        return;
+    }
+    let magic = super::volume::xattr::XATTR_MAGIC.to_le_bytes();
+    if buf[from..].starts_with(&magic) {
+        return;
+    }
+    buf[from..to].fill(0);
+    buf[128..130].copy_from_slice(&want.to_le_bytes());
+}
+
 fn read_time_extra(buf: &[u8], off: usize, seconds: u32) -> Option<TimeExtra> {
     extra_field_fits(buf, off).then(|| TimeExtra {
         seconds,
@@ -116,7 +140,7 @@ const TIME_MAX: i64 = i32::MAX as i64;
 
 /// A time as an inode keeps it. [`InodeTime::new`] holds it to what the
 /// volume can store, so what `stat` shows now is what it shows after a
-/// remount.
+/// remount, unless a small `i_extra_isize` leaves this one inode less room.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct InodeTime {
     secs: i64,

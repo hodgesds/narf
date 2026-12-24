@@ -407,11 +407,16 @@ pub struct InodeAttrs {
     /// mtime: a `chmod` moves ctime and leaves mtime alone.
     pub ctime_ns: WallNs,
     /// `st_mtim` in wall-clock nanoseconds since the epoch, exactly as the
-    /// filesystem stores it. When non-zero it takes precedence over
+    /// filesystem stores it. With [`Self::has_times`], or when it is not 0, it
+    /// takes precedence over
     /// [`Stat::mtime_cycles`], whose ns→cycles→ns round trip is not exact:
     /// an on-disk whole second came back a few nanoseconds short, and
     /// fontconfig's cache check compares `st_mtim` to the nanosecond.
     pub mtime_ns: WallNs,
+    /// Whether the three times are the inode's own, whatever their values: 0
+    /// is a time that `touch -d @0` gives, and an image can hold it in every
+    /// inode. Without it `stat` reports mtime for all three.
+    pub has_times: bool,
     /// Whether this filesystem fills the struct at all. Without it a real
     /// `nlink` of 0 (an unlinked `O_TMPFILE` inode) is indistinguishable
     /// from "not tracked".

@@ -7531,9 +7531,12 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
     };
     match narf_filesystem::mount_flags_of(id) {
         Some(flags) if flags & narf_filesystem::mnt_flags::READONLY == 0 => Ok(()),
-        // LINUX-GAP: a mount that was detached (`umount -l`) took its flags with
-        // it. Linux still knows them, and lets a file on a writable one change
-        // the filesystem.
+        // A mount that was detached (`umount -l`) took its flags with it. A file
+        // open for writing shows that it was writable, for on Linux a mount
+        // turns read-only only when no such file is left.
+        // LINUX-GAP: here one turns read-only even so. And Linux still knows
+        // the flags, and lets any file on a writable one change the filesystem.
+        None if crate::fd::opened_for_writing(file.status_flags()) => Ok(()),
         _ => Err(-EROFS),
     }
 }

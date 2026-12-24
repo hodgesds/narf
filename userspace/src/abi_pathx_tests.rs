@@ -4823,6 +4823,74 @@ fn smoke_abi_pathx_utimensat_every_inode_type() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_pathx_utimensat_every_inode_type);
 
+/// `futimens(fd, times)` works, and `fstat` shows them.
+fn futimens_shows(fd: u64, times: [(i64, i64); 2]) -> Result<(), &'static str> {
+    let raw = times.map(|(sec, nsec)| [sec, nsec]);
+    if call(Syscall::Utimensat.raw(), a3(fd, 0, raw.as_ptr() as u64, 0)) != Some(0) {
+        return Err("futimens failed");
+    }
+    let mut sb = [0u8; STAT_SIZE];
+    match call(Syscall::Fstat.raw(), a1(fd, sb.as_mut_ptr() as u64)) {
+        Some(0) if stat_times(&sb) == times => Ok(()),
+        _ => Err("fstat does not show the times that futimens set"),
+    }
+}
+
+/// `may_setattr` asks for the owner of any inode that a descriptor names, and
+/// not only of a file or a directory.
+fn smoke_abi_pathx_utimensat_fd_checks_the_owner() -> TestResult {
+    const O_PATH: u64 = 0o10000000;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const S_IFIFO: u64 = 0o010000;
+    with_memfs("/p2", "p2", &[("f", b"hi")], || {
+        let fifo = b"/p2/p\0";
+        let made = call(
+            Syscall::Mknodat.raw(),
+            a3(AT_FDCWD, fifo.as_ptr() as u64, S_IFIFO | 0o600, 0),
+        );
+        if made != Some(0) {
+            return Err("mknod of a FIFO failed");
+        }
+        let fd = match call_open(fifo.as_ptr() as u64, O_PATH) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open(O_PATH) of a FIFO failed"),
+        };
+        let times = [[1_600_000_000i64, 0], [1_600_000_000, 0]];
+        let set = |times: u64| {
+            let empty = b"\0";
+            call(
+                Syscall::Utimensat.raw(),
+                a3(fd, empty.as_ptr() as u64, times, AT_EMPTY_PATH),
+            )
+        };
+        if set(times.as_ptr() as u64) != Some(0) {
+            return Err("the owner could not set a FIFO's times");
+        }
+        // Through an open one too.
+        let open = match call_open(fifo.as_ptr() as u64, 0o2 | 0o4000) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open of a FIFO failed"),
+        };
+        let new = [(1_600_000_001i64, 2i64), (1_700_000_000, 3)];
+        futimens_shows(open, new)?;
+        if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
+            return Err("setresuid failed");
+        }
+        if set(times.as_ptr() as u64) != Some(EPERM) {
+            return Err("a stranger's explicit times were not -EPERM");
+        }
+        if set(0) != Some(EACCES) {
+            return Err("a stranger's touch was not -EACCES");
+        }
+        // A memfd belongs to whoever made it.
+        match call(Syscall::MemfdCreate.raw(), a1(c"t".as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => futimens_shows(fd as u64, new),
+            _ => Err("memfd_create failed"),
+        }
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_pathx_utimensat_fd_checks_the_owner);
+
 /// A file whose filesystem answers a timestamp change with `self.0`.
 struct TimesAnswer(narf_filesystem::FsError);
 

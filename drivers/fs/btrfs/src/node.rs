@@ -715,6 +715,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             atime_ns: self.inode().atime_ns(),
             ctime_ns: self.inode().ctime_ns(),
             mtime_ns: self.inode().mtime_ns(),
+            has_times: true,
             ..Default::default()
         }
     }

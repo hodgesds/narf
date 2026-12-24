@@ -496,6 +496,7 @@ impl<B: BlockDevice + 'static> FatNode<B> {
             atime_ns: t.atime_ns.into(),
             ctime_ns: t.mtime_ns.into(),
             mtime_ns: t.mtime_ns.into(),
+            has_times: true,
             ..Default::default()
         }
     }

@@ -1042,6 +1042,19 @@ fn smoke_abi_fsx_readonly_mount_refuses_writes() -> TestResult {
         if created != Some(EROFS) {
             return finish(Err("O_CREAT on a read-only mount must return -EROFS"));
         }
+        // So does a new time, through a descriptor as by path.
+        let read_only = call(
+            Syscall::Openat.raw(),
+            a3(AT_FDCWD, file.as_ptr() as u64, 0, 0),
+        );
+        let touched = read_only.and_then(|fd| {
+            let touched = call(Syscall::Utimensat.raw(), a3(fd as u64, 0, 0, 0));
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            touched
+        });
+        if touched != Some(EROFS) {
+            return finish(Err("futimens on a read-only mount must return -EROFS"));
+        }
         // Opening an EXISTING file for writing is refused too.
         let opened_w = call(
             Syscall::Openat.raw(),
@@ -7085,6 +7098,7 @@ fn smoke_abi_fsx_stat_reports_exact_mtime_ns() -> TestResult {
     ] {
         let attrs = narf_filesystem::InodeAttrs {
             mtime_ns: ns,
+            has_times: true,
             ..Default::default()
         };
         if crate::handlers::__test_linux_stat_mtim(stat, attrs) != (sec, nsec) {

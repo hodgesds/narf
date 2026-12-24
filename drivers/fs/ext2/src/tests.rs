@@ -1263,8 +1263,7 @@ kernel_test_in!(
 
 /// A `write(2)` that allocates on a non-journaled volume does not persist
 /// the inode synchronously: the on-disk size and block count stay stale
-/// until writeback, and a sync then persists them. (The times-only case
-/// above still persists at once.)
+/// until writeback, and a sync then persists them.
 fn smoke_ext2_allocating_write_defers_inode_to_writeback() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1298,6 +1297,9 @@ fn smoke_ext2_allocating_write_defers_inode_to_writeback() -> TestResult {
     // In stat at once...
     if file.stat().size != 8193 {
         return TestResult::Fail("the extending write did not grow the file");
+    }
+    if file.inode_attrs().mtime_ns == before.mtime_ns() {
+        return TestResult::Fail("the extending write did not move mtime");
     }
     // ...but not on disk: the inode write went through writeback.
     let on_disk = match poll_once(volume.read_inode(12)) {
@@ -9068,9 +9070,10 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
 
     use crate::volume::Ext2Volume;
 
+    type Time = (i64, u32);
     // (inode size, time given, time stored)
     const LAST: i64 = (3 << 32) + i32::MAX as i64;
-    let cases: [(u16, (i64, u32), (i64, u32)); 9] = [
+    let cases: [(u16, Time, Time); 9] = [
         (
             256,
             (1_700_000_000, 123_456_789),
@@ -9102,11 +9105,12 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
         let root = volume.root();
         if !matches!(poll_once(root.mkdir("dir")), Some(Ok(_)))
             || !matches!(poll_once(root.symlink("link", "data")), Some(Ok(_)))
+            || !matches!(poll_once(root.create_socket("sock", 0o600)), Some(Ok(_)))
         {
-            return TestResult::Fail("could not make a directory and a symlink");
+            return TestResult::Fail("could not make a directory, a symlink and a socket");
         }
         let times = |a: InodeAttrs| -> (WallNs, WallNs) { (a.atime_ns, a.mtime_ns) };
-        for name in ["data", "dir", "link"] {
+        for name in ["data", "dir", "link", "sock"] {
             let Some(Ok(node)) = poll_once(root.lookup_async(name)) else {
                 return TestResult::Fail("lookup failed");
             };
@@ -9149,7 +9153,12 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
         let Some(Ok(again)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
             return TestResult::Fail("remount failed");
         };
-        for (name, mtime) in [("data", want), ("dir", other), ("link", want)] {
+        for (name, mtime) in [
+            ("data", want),
+            ("dir", other),
+            ("link", want),
+            ("sock", want),
+        ] {
             let Some(Ok(node)) = poll_once(again.root().lookup_async(name)) else {
                 return TestResult::Fail("lookup after the remount failed");
             };
@@ -9162,10 +9171,102 @@ fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_set_times_reaches_the_disk);
 
+/// An inode that an older kernel made in a large slot, without room for the
+/// `*_extra` words, gets it at its first change (`__ext4_mark_inode_dirty`),
+/// unless its extended attributes are there.
+fn smoke_ext4_old_inode_gets_room_for_nanoseconds() -> TestResult {
+    use crate::inode::expand_extra_isize;
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{wall_ns, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let mut raw = [0xAAu8; 256];
+    raw[128..132].fill(0);
+    let xattrs = {
+        let mut raw = raw;
+        raw[128..132].copy_from_slice(&[4, 0, 0, 0]);
+        raw[132..136].copy_from_slice(&crate::volume::xattr::XATTR_MAGIC.to_le_bytes());
+        raw
+    };
+    let mut kept = xattrs;
+    expand_extra_isize(&mut kept, 32);
+    if kept != xattrs {
+        return TestResult::Fail("extended attributes in the inode were overwritten");
+    }
+    expand_extra_isize(&mut raw, 32);
+    if raw[128..130] != [32, 0] || raw[130..160] != [0; 30] || raw[160..] != [0xAA; 96] {
+        return TestResult::Fail("the room for the extra fields was not made");
+    }
+
+    // The same on a volume that asks for nothing (`s_want_extra_isize` 0).
+    let mut image = build_ext4_extent_image_sized(b"data", 256);
+    put_u16(&mut image, 1024 + 350, 0);
+    put_u16(&mut image, 5 * 1024 + 11 * 256 + 128, 0);
+    let device = RamBlockDevice::from_image(512, image);
+    let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("ext4 fixture did not mount");
+    };
+    let Some(Ok(new)) = poll_once(volume.root().create("new")) else {
+        return TestResult::Fail("create failed");
+    };
+    let Some(Ok(old)) = poll_once(volume.root().lookup_async("data")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    // An attribute that comes first leaves the room too.
+    if !matches!(poll_once(old.set_xattr("user.k", b"v", 0)), Some(Ok(()))) {
+        return TestResult::Fail("setxattr failed");
+    }
+    let want = wall_ns(4_102_444_800, 7);
+    for file in [&new, &old] {
+        if !matches!(
+            poll_once(file.set_times_async(Some(want), Some(want))),
+            Some(Ok(()))
+        ) {
+            return TestResult::Fail("set_times failed");
+        }
+        match poll_once(volume.read_inode(file.ino() as u32)) {
+            Some(Ok(inode)) if inode.mtime_ns() == want && inode.atime_ns() == want => {}
+            _ => return TestResult::Fail("an inode had no room for nanoseconds"),
+        }
+    }
+    match poll_once(old.get_xattr("user.k")) {
+        Some(Ok(value)) if value == b"v" => TestResult::Pass,
+        _ => TestResult::Fail("the attribute was lost"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_old_inode_gets_room_for_nanoseconds
+);
+
 /// The times ext4 stamps itself have nanoseconds too (`current_time`), and a
 /// run of writes within one tick changes them once, as on Linux.
 fn smoke_ext4_stamps_have_nanoseconds() -> TestResult {
     use crate::inode::{Inode, InodeTime};
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    let device = RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"data", 256));
+    let mounted = poll_once(crate::volume::Ext2Volume::mount(device, DomainId::DRIVER_0));
+    let Some(Ok(volume)) = mounted else {
+        return TestResult::Fail("ext4 fixture did not mount");
+    };
+    let Some(Ok(file)) = poll_once(volume.root().create("new")) else {
+        return TestResult::Fail("create failed");
+    };
+    let mut stamps = alloc::vec![file.inode_attrs().mtime_ns];
+    for mode in [0o600, 0o640] {
+        if !matches!(poll_once(file.set_perms(mode)), Some(Ok(()))) {
+            return TestResult::Fail("chmod failed");
+        }
+        stamps.push(file.inode_attrs().ctime_ns);
+    }
+    if stamps.iter().all(|ns| ns % 1_000_000_000 == 0) {
+        return TestResult::Fail("ext4 stamps whole seconds");
+    }
 
     let at = |ns| InodeTime::new(narf_filesystem::wall_ns(1_700_000_000, ns), 256);
     let mut inode = Inode::new_regular(0o644);
@@ -11702,6 +11803,9 @@ fn smoke_ext4_inode_blocks_high_half_follows_huge_file() -> TestResult {
             _ => return TestResult::Fail("lookup of `data` failed"),
         };
         let wrote = poll_once(file.write(4, b"more"));
+        if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("syncfs failed");
+        }
         drop(file);
         drop(volume);
         let high = {

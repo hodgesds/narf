@@ -672,14 +672,39 @@ fn smoke_minix_mkdir_then_rmdir() -> TestResult {
     if poll_once(root.mkdir("sub")).and_then(|r| r.ok()).is_none() {
         return TestResult::Fail("mkdir failed");
     }
-    if poll_once(root.lookup_dir_async("sub"))
-        .and_then(|r| r.ok())
-        .is_none()
-    {
+    let Some(Ok(sub)) = poll_once(root.lookup_dir_async("sub")) else {
         return TestResult::Fail("created dir not found");
+    };
+    // Its times, held to the unsigned seconds of the format.
+    let day = 86_400 * 1_000_000_000;
+    if !matches!(
+        poll_once(sub.set_dir_times_async(Some(-day), Some(day))),
+        Some(Ok(()))
+    ) || (sub.inode_attrs().atime_ns, sub.dir_mtime_ns()) != (0, day)
+    {
+        return TestResult::Fail("a directory's times were not set");
     }
     if poll_once(root.rmdir("sub")).and_then(|r| r.ok()).is_none() {
         return TestResult::Fail("rmdir failed");
+    }
+    // The directory is still open, and its number has a new tenant.
+    let Some(Ok(next)) = poll_once(root.mkdir("next")) else {
+        return TestResult::Fail("mkdir after rmdir failed");
+    };
+    if next.ino() != sub.ino() {
+        return TestResult::Fail("the freed inode number was not used again");
+    }
+    let made = next.dir_mtime_ns();
+    if !matches!(
+        poll_once(sub.set_dir_times_async(None, Some(2 * day))),
+        Some(Ok(()))
+    ) || sub.dir_mtime_ns() != 2 * day
+    {
+        return TestResult::Fail("a removed directory's times were not set");
+    }
+    match poll_once(volume.read_inode(next.ino() as u32)) {
+        Some(Ok(inode)) if narf_filesystem::WallNs::from(inode.mtime_ns()) == made => {}
+        _ => return TestResult::Fail("a removed directory wrote over the next one"),
     }
     match poll_once(root.lookup_async("sub")) {
         Some(Err(FsError::NotFound)) => {}
@@ -795,7 +820,7 @@ fn smoke_minix_dir_reports_mtime() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup_dir sub failed"),
     };
-    if looked_up.dir_mtime_ns() != (sub.dir_mtime_ns()).into() {
+    if looked_up.dir_mtime_ns() != sub.dir_mtime_ns() {
         return TestResult::Fail("looked-up subdirectory mtime differs from created");
     }
     if volume.root().dir_mtime_ns() != want.into() {

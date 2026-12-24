@@ -343,6 +343,7 @@ impl UbifsNode {
             atime_ns: ts_ns(self.inode.atime),
             ctime_ns: ts_ns(self.inode.ctime),
             mtime_ns: ts_ns(self.inode.mtime),
+            has_times: true,
             tracked: true,
         }
     }

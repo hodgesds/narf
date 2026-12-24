@@ -1260,6 +1260,28 @@ fn smoke_exfat_write_path_round_trip() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("mkdir failed"),
     };
+    // A directory's times, held to 1980 and later.
+    let first = narf_filesystem::wall_ns(315_532_800, 0);
+    match poll_once(sub.set_dir_times_async(Some(-1), Some(when.into()))) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("set_dir_times failed"),
+    }
+    if (sub.inode_attrs().atime_ns, sub.dir_mtime_ns()) != (first, when.into()) {
+        return TestResult::Fail("a directory's times were not set");
+    }
+    // A file that was removed while it is open still takes new times.
+    let gone = match poll_once(sub.create("gone.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create before unlink failed"),
+    };
+    match poll_once(sub.unlink("gone.txt")) {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("unlink of an open file failed"),
+    }
+    match poll_once(gone.set_times_async(None, Some(when.into()))) {
+        Some(Ok(())) if gone.inode_attrs().mtime_ns == when.into() => {}
+        _ => return TestResult::Fail("a removed file refused new times"),
+    }
     let inner = match poll_once(sub.create("inner.txt")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("nested create failed"),

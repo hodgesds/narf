@@ -865,7 +865,7 @@ type LayerTimes = (WallNs, WallNs);
 
 /// The times `attrs` has, if its filesystem keeps them.
 fn exact_times(attrs: InodeAttrs) -> Option<LayerTimes> {
-    (attrs.ctime_ns != 0).then_some((attrs.atime_ns, attrs.mtime_ns))
+    attrs.has_times.then_some((attrs.atime_ns, attrs.mtime_ns))
 }
 
 fn dir_times(dir: &dyn DirOps) -> Option<LayerTimes> {
@@ -890,6 +890,7 @@ fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
         atime_ns: attrs.atime_ns,
         ctime_ns: attrs.ctime_ns,
         mtime_ns: attrs.mtime_ns,
+        has_times: attrs.has_times,
         ..InodeAttrs::default()
     }
 }

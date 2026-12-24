@@ -2458,6 +2458,7 @@ impl FileOps for MemFile {
             atime_ns: self.times.atime(),
             ctime_ns: self.times.ctime(),
             mtime_ns: self.times.mtime(),
+            has_times: true,
             tracked: true,
         }
     }
@@ -2967,6 +2968,7 @@ impl FileOps for MemSymlink {
             atime_ns: self.times.atime(),
             ctime_ns: self.times.ctime(),
             mtime_ns: self.times.mtime(),
+            has_times: true,
             tracked: true,
         }
     }
@@ -3084,6 +3086,7 @@ impl FileOps for MemSpecial {
             atime_ns: self.times.atime(),
             ctime_ns: self.times.ctime(),
             mtime_ns: self.times.mtime(),
+            has_times: true,
             tracked: true,
         }
     }
@@ -3169,6 +3172,7 @@ impl FileOps for MemFifo {
             atime_ns: self.times.atime(),
             ctime_ns: self.times.ctime(),
             mtime_ns: self.times.mtime(),
+            has_times: true,
             tracked: true,
         }
     }
@@ -4052,6 +4056,7 @@ impl DirOps for MemDir {
             atime_ns: self.times.atime(),
             ctime_ns: self.times.ctime(),
             mtime_ns: self.times.mtime(),
+            has_times: true,
             tracked: true,
         }
     }

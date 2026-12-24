@@ -1835,16 +1835,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut buf = vec![0u8; inode_size];
         let mut before = None;
         if fresh {
-            if inode_size >= 130 {
-                let extra = self
-                    .superblock
-                    .want_extra_isize
-                    .min((inode_size - 128) as u16);
+            let extra = self.superblock.new_extra_isize();
+            if extra != 0 {
                 buf[128..130].copy_from_slice(&extra.to_le_bytes());
             }
         } else {
             self.read_byte_range(inode_byte_off, &mut buf).await?;
             before = Some(buf.clone());
+            super::inode::expand_extra_isize(&mut buf, self.superblock.new_extra_isize());
         }
         let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(inode.blocks)?;
         // `ext4_update_inode`: the first file past 2 GiB turns the volume's

@@ -319,6 +319,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             atime_ns: t.atime_ns.into(),
             ctime_ns: t.mtime_ns.into(),
             mtime_ns: t.mtime_ns.into(),
+            has_times: true,
             ..Default::default()
         }
     }
@@ -1208,7 +1209,15 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> Result<(), FsError> {
         let (atime_ns, mtime_ns) = (atime_ns.map(clamp_ns), mtime_ns.map(clamp_ns));
-        self.refresh_locked().await?;
+        match self.refresh_locked().await {
+            // Removed while it is open: the times change for those who hold
+            // it, and there is no entry to store them in.
+            Err(FsError::NotFound) if self.state.lock().deleted => {
+                self.show_times(atime_ns, mtime_ns);
+                return Ok(());
+            }
+            refreshed => refreshed?,
+        }
         if self.state.lock().entry_index.is_none() {
             return Ok(()); // root times are the mount time
         }
@@ -1248,6 +1257,12 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         finalize_set_checksum(&mut bytes);
         self.write_dir_bytes(&clusters, entry_index, &bytes).await?;
         self.volume.sync_flush().await?;
+        self.show_times(atime_ns, mtime_ns);
+        Ok(())
+    }
+
+    /// Take new times over into the node, at the resolution exFAT stores.
+    fn show_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) {
         let mut g = self.state.lock();
         if let Some(mtime) = mtime_ns {
             g.times.mtime_ns = mtime - mtime % 10_000_000;
@@ -1256,7 +1271,6 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         if let Some(atime) = atime_ns {
             g.times.atime_ns = atime - atime % 2_000_000_000;
         }
-        Ok(())
     }
 
     async fn set_perms_locked(&self, perms: u16) -> Result<(), FsError> {

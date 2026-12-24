@@ -119,6 +119,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             atime_ns: inode.map_or(0, |i| i.atime_ns().into()),
             ctime_ns: inode.map_or(0, |i| i.ctime_ns().into()),
             mtime_ns: inode.map_or(0, |i| i.mtime_ns().into()),
+            has_times: inode.is_some(),
             tracked: inode.is_some(),
         }
     }
@@ -611,9 +612,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             inode.mode &= !0o6000;
         }
         inode.ctime = Self::now_secs();
-        self.volume.write_inode(self.ino, &inode).await?;
-        self.inode.store(inode);
-        Ok(())
+        self.store_attrs(inode).await
     }
 
     /// `minix_setattr` mode half: replace the low 12 bits, keep
@@ -622,9 +621,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         let mut inode = self.ensure_inode().await?;
         inode.mode = (inode.mode & mode::IFMT) | (perms & 0o7777);
         inode.ctime = Self::now_secs();
-        self.volume.write_inode(self.ino, &inode).await?;
-        self.inode.store(inode);
-        Ok(())
+        self.store_attrs(inode).await
     }
 
     /// `utimensat` on a whole-second format: store atime/mtime
@@ -648,7 +645,15 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             inode.mtime = secs(ns);
         }
         inode.ctime = Self::now_secs();
-        self.volume.write_inode(self.ino, &inode).await?;
+        self.store_attrs(inode).await
+    }
+
+    /// Write back an inode whose attributes changed. One that was removed while
+    /// it is open has no slot on disk, and changes for those who hold it.
+    async fn store_attrs(&self, inode: Inode) -> Result<(), FsError> {
+        if !self.inode.is_freed() {
+            self.volume.write_inode(self.ino, &inode).await?;
+        }
         self.inode.store(inode);
         Ok(())
     }

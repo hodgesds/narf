@@ -119,12 +119,14 @@ impl NinepNode {
 
     /// Device plus the cached stat times.
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
-        let t = (*self.times.lock()).unwrap_or_default();
+        let times = *self.times.lock();
+        let t = times.unwrap_or_default();
         narf_filesystem::InodeAttrs {
             dev: self.session.dev(),
             atime_ns: t.atime_ns.into(),
             ctime_ns: t.ctime_ns.into(),
             mtime_ns: t.mtime_ns.into(),
+            has_times: times.is_some(),
             ..Default::default()
         }
     }

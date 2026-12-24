@@ -173,6 +173,7 @@ impl<B: BlockDevice + 'static> UdfNode<B> {
             atime_ns: times.atime_ns,
             ctime_ns: times.ctime_ns,
             mtime_ns: times.mtime_ns,
+            has_times: true,
             ..Default::default()
         }
     }

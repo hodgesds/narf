@@ -14687,7 +14687,15 @@ fn smoke_btrfs_setattr_model() -> TestResult {
         Some(Ok(n)) => n,
         _ => return TestResult::Fail("lookup dir failed"),
     };
-    let _ = d;
+    // Its times are the whole range of a `btrfs_timespec`.
+    let old = narf_filesystem::wall_ns(-315_619_200, 5);
+    if !matches!(
+        poll_once(d.set_dir_times_async(Some(0), Some(old))),
+        Some(Ok(()))
+    ) || (d.inode_attrs().atime_ns, d.dir_mtime_ns()) != (0, old)
+    {
+        return TestResult::Fail("a directory's times were not set");
+    }
     if !matches!(poll_once(dnode.set_perms(0o2775)), Some(Ok(())))
         || !matches!(poll_once(dnode.set_owners(5, 5)), Some(Ok(())))
         || dnode.stat().mode.perms != 0o2775
