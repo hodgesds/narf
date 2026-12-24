@@ -931,6 +931,12 @@ impl PmuCounter {
         matches!(self.kind, CounterKind::Extra(extra) if extra.shows_count())
     }
 
+    /// Whether this is a register that counts by itself: there is nothing to stop
+    /// and nothing to give back.
+    pub fn runs_by_itself(&self) -> bool {
+        matches!(self.kind, CounterKind::Extra(ExtraCounter::Free(_)))
+    }
+
     /// The fixed counter number of a fixed or slots counter.
     fn fixed_index(&self) -> Option<u8> {
         matches!(self.kind, CounterKind::Fixed | CounterKind::Slots)
@@ -1301,9 +1307,6 @@ pub unsafe fn alloc_counter_filtered(
     os: bool,
     usr: bool,
 ) -> Result<PmuCounter, PmuError> {
-    if !os && !usr {
-        return Err(PmuError::UnsupportedEvent);
-    }
     let backend = detect().ok_or(PmuError::NoPmu)?;
     // Validate the vendor-specific mapping before looking for a free slot.
     // Otherwise an unsupported event can incorrectly report EBUSY merely
@@ -1415,9 +1418,6 @@ pub unsafe fn alloc_event(
     usr: bool,
     user_rdpmc: bool,
 ) -> Result<PmuCounter, PmuError> {
-    if !os && !usr {
-        return Err(PmuError::UnsupportedEvent);
-    }
     let backend = detect().ok_or(PmuError::NoPmu)?;
     if backend.vendor == PmuVendor::Amd {
         // SAFETY: forwarded caller contract.

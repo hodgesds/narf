@@ -24,7 +24,8 @@
 //!
 //! Registrants today: the IRQ wake window
 //! (`narf_interrupts::wake::set_suspend_window`, Linux
-//! `suspend_device_irqs` shape), registered from
+//! `suspend_device_irqs` shape), and perf on the boot CPU
+//! (`narf_lib::perf::cpu_down`), registered from
 //! [`register_builtin_ops`]. Timekeeping and the IRQ mask
 //! snapshot stay hand-sequenced inside the platform steps for
 //! the reasons recorded there (AML may sleep and needs the
@@ -125,6 +126,17 @@ fn irq_wake_window_resume() {
     narf_interrupts::wake::set_suspend_window(false);
 }
 
+/// The boot CPU leaves its perf counters, which a sleep state may clear, while
+/// it can still fold them. Its events only wait: nothing unplugs it.
+fn perf_suspend() -> Result<(), i32> {
+    narf_lib::perf::cpu_down(narf_lib::percpu::current_cpu(), false);
+    Ok(())
+}
+
+fn perf_resume() {
+    narf_lib::perf::cpu_up(narf_lib::percpu::current_cpu());
+}
+
 /// Register the built-in syscore ops. Called from the power
 /// initcalls; idempotent by name.
 pub fn register_builtin_ops() {
@@ -132,6 +144,11 @@ pub fn register_builtin_ops() {
         name: "irq-wake-window",
         suspend: irq_wake_window_suspend,
         resume: irq_wake_window_resume,
+    });
+    let _ = register_syscore_ops(SyscoreOps {
+        name: "perf",
+        suspend: perf_suspend,
+        resume: perf_resume,
     });
 }
 

@@ -967,11 +967,12 @@ fn smoke_abi_bpf_task_fd_query_pos() -> TestResult {
             return Err("BPF_TASK_FD_QUERY did not report fd_type TRACEPOINT");
         }
 
-        // An event without one has none to tell of.
-        let _ = call(Syscall::Close.raw(), a0(ev as u64));
-        let ev = open_tracepoint_event().ok_or("could not open another tracepoint event")?;
-        let mut q = task_fd_query_attr(FAKE_TASK as u32, ev);
-        if bpf_mut(BPF_TASK_FD_QUERY, &mut q) != Some(EOPNOTSUPP) {
+        // Another event has none.
+        let bare = open_tracepoint_event().ok_or("could not open a second tracepoint event")?;
+        let mut q = task_fd_query_attr(FAKE_TASK as u32, bare);
+        let answer = bpf_mut(BPF_TASK_FD_QUERY, &mut q);
+        let _ = call(Syscall::Close.raw(), a0(bare as u64));
+        if answer != Some(EOPNOTSUPP) {
             return Err("query on an event with no program was not ENOTSUP");
         }
 
@@ -1071,8 +1072,9 @@ fn smoke_abi_perf_set_bpf_pos() -> TestResult {
         {
             return Err("SET_BPF on a tracepoint event was refused");
         }
-        // An event has one program until it is closed
-        // (perf_event_attach_bpf_prog), and -1 is no descriptor.
+        // `perf_event_attach_bpf_prog`: "if (event->prog) goto unlock;" with
+        // -EEXIST. An event keeps its program until it is closed: -1 is no
+        // descriptor (`bpf_prog_get`).
         for (fd, errno) in [(prog_fd as u64, EEXIST), (u64::from(u32::MAX), EBADF)] {
             if call(
                 Syscall::Ioctl.raw(),
@@ -1125,15 +1127,16 @@ kernel_test_in!("syscall_abi", smoke_abi_perf_set_bpf_neg);
 /// context, and its load asked for less.
 fn smoke_abi_perf_set_bpf_takes_tracing_programs_only() -> TestResult {
     with_setup(|| {
+        // An event for each: one that has a program takes no other.
         let attach = |config: u64, ty: u32| {
-            let ev = open_event_of_type(PERF_TYPE_TRACEPOINT_, config)?;
             let fd = load_prog(ty, &ret_imm(1)).filter(|fd| *fd >= 0)?;
+            let ev = open_event_of_type(PERF_TYPE_TRACEPOINT_, config)?;
             let set = call(
                 Syscall::Ioctl.raw(),
                 a2(ev as u64, PERF_EVENT_IOC_SET_BPF, fd as u64),
             );
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
-            // The event drops the program that it still has.
+            // The event drops the program that it has.
             let _ = call(Syscall::Close.raw(), a0(ev as u64));
             set
         };
@@ -1222,7 +1225,8 @@ kernel_test_in!("syscall_abi", smoke_abi_perf_bpf_program_drops_hits);
 /// that left its privileged loader, inherited across `fork` (`FD_CLOEXEC` is
 /// consumed only on the exec path) or passed deliberately over `SCM_RIGHTS`,
 /// let a task attach it to a tracepoint it opened without the privilege that
-/// running a program takes.
+/// running a program takes. The gate comes before anything is said about the
+/// descriptor.
 fn smoke_abi_perf_set_bpf_requires_privilege() -> TestResult {
     with_setup(|| {
         // Set up privileged, exactly as the legitimate loader would.
@@ -1244,6 +1248,13 @@ fn smoke_abi_perf_set_bpf_requires_privilege() -> TestResult {
         ) != Some(EACCES)
         {
             return Err("unprivileged SET_BPF was not refused");
+        }
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(ev as u64, PERF_EVENT_IOC_SET_BPF, u64::from(u32::MAX)),
+        ) != Some(EACCES)
+        {
+            return Err("SET_BPF looked at a descriptor before the privilege");
         }
 
         // Privileged again: the same calls work, so this is a privilege gate

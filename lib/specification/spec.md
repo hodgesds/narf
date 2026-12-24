@@ -466,6 +466,10 @@ resolved it. It counts for the CPU, for the calling task through the hook, and
 for perf if `task` is not 0. A fault is major if its page had to be read, or if
 it waited for another task to read it.
 
+`perf::with_event_address(addr, body)` gives what `body` notes with
+`perf::note_sw_event` an address, which the hook of that function finds in
+`perf::event_address()` (0 without one). `body` runs with interrupts masked.
+
 Vector mapping: `TIMER` = timer-wheel expiry, `HRTIMER` = soft hrtimer expiry,
 `NET_RX` = a `WorkKind::SoftIrq` task poll, `SCHED` = a policy-requested
 migration, `RCU` = an RCU callback batch; `HI`, `NET_TX`, `BLOCK`, `IRQ_POLL`
@@ -674,7 +678,32 @@ Scans over per-CPU state stop at `cpu_id_bound()`, not `MAX_CPUS`.
 Per-CPU state that is large per CPU is allocated at boot or on first use
 for `cpu_id_bound()` CPUs rather than declared as a `[T; MAX_CPUS]` static.
 
-### 3.16 Perf sampling limits (`perf_limits`)
+### 3.16 The panicking CPU (`panic_cpu`)
+
+Linux's `panic_cpu` (`kernel/panic.c`). `console/` runs the panic path; the
+crates below it ask here.
+
+```rust
+pub fn try_start() -> bool;        // panic_try_start
+pub fn in_progress() -> bool;      // panic_in_progress
+pub fn on_this_cpu() -> bool;      // panic_on_this_cpu
+pub fn on_other_cpu() -> bool;     // panic_on_other_cpu
+pub fn begin_stop();               // masked lock spins on other CPUs stop
+pub fn self_stop() -> !;           // panic_smp_self_stop
+pub fn self_stopped() -> CpuMask;
+pub fn set_lost_lock_hook(hook: fn());
+```
+
+- After `begin_stop`, a CPU that spins on an `IrqSafeSpinLock` or an
+  `IrqSafeTicketSpinLock`, or in another wait that runs the lock spin hook,
+  parks there. With interrupts masked it cannot take the interrupt that stops
+  the others. The check is one load in every 256 spins.
+- A lock the panicking CPU finds held for 2^22 spins belongs to a stopped CPU
+  or to the code that the panic interrupted. Then the lost-lock hook runs, and
+  `console/` gives up the step that wants the lock. Linux has no such bound:
+  its panic path deadlocks there.
+
+### 3.17 Perf sampling limits (`perf_limits`)
 
 ```rust
 pub const HZ: u64;                        // the timer's, 1000
@@ -703,7 +732,7 @@ write of either value is served at a time, and an average that was over an
 allowed length which a write has replaced meanwhile changes nothing. What the
 interrupt uses is atomic.
 
-### 3.17 Performance monitoring units (`perf_pmu`)
+### 3.18 Performance monitoring units (`perf_pmu`)
 
 ```rust
 pub fn register(description: PmuDescription) -> Arc<Pmu>;
@@ -723,7 +752,7 @@ has, 8 being that of `cpu_atom`. One that registers a second time keeps its type
 `MuxInterval` is `perf_event_mux_interval_ms`: 1 ms at first, any `i32` from 1
 on.
 
-### 3.18 Static tracepoints (`tracepoint`)
+### 3.19 Static tracepoints (`tracepoint`)
 
 `tracepoint` holds the events that the kernel reports to a tracer, with Linux's
 names, fields and print formats (`include/trace/events/*.h`):

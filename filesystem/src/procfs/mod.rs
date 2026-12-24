@@ -1701,6 +1701,13 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         None
     }
 
+    /// The network namespace a file belongs to that is in the `/proc/net` of
+    /// that one alone (`proc_create_data(..., net->proc_net)` for a device).
+    /// The others neither list nor find it.
+    fn net_ns_id(&self) -> Option<u64> {
+        None
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         slice_read(&self.read(), offset, buf)
     }
@@ -3516,6 +3523,12 @@ pub struct ProcDynamicDir {
     pub path_components: Vec<String>,
 }
 
+/// Whether the caller's `/proc/net` has `file` ([`ProcFile::net_ns_id`]).
+fn in_callers_net(file: &dyn ProcFile) -> bool {
+    file.net_ns_id()
+        .is_none_or(|owner| net::callers_net_ns_id() == Some(owner))
+}
+
 impl DirOps for ProcDynamicDir {
     fn ino(&self) -> u64 {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
@@ -3529,6 +3542,7 @@ impl DirOps for ProcDynamicDir {
         path.push(name);
         let ino = registry_ino(&path);
         match lookup_registry(&path) {
+            Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
             Some(ProcNodeSnapshot::File(file)) => {
                 let file = file.net_view(None).unwrap_or(file);
                 Some(Arc::new(ProcDynFile { file, ino }))
@@ -3553,7 +3567,18 @@ impl DirOps for ProcDynamicDir {
 
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
-        let children = list_registry_dir(&comps);
+        let mut children = list_registry_dir(&comps);
+        if comps.len() > 1 && comps[0] == "net" {
+            // A directory of per-device files (`net/bonding`).
+            children.retain(|(name, _)| {
+                let mut path = comps.clone();
+                path.push(name);
+                match lookup_registry(&path) {
+                    Some(ProcNodeSnapshot::File(file)) => in_callers_net(file.as_ref()),
+                    _ => true,
+                }
+            });
+        }
         // DirEntry holds &'static str for name; we need to leak the
         // String — the same approach ProcRoot::iter uses for pid names.
         let entries: Vec<DirEntry> = children

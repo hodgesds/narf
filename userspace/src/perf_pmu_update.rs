@@ -58,25 +58,17 @@ fn expired(timer: &HrTimer) -> HrtimerRestart {
         }
         return HrtimerRestart::NoRestart;
     }
-    // As in the mux timer: whoever has the registry may be waiting for this CPU.
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
-        timer.forward(narf_time::monotonic_ns(), PERF_MUX_RETRY_NS);
-        return HrtimerRestart::Restart;
-    };
     let mut counting = false;
-    for weak in registry.context(cpu, None) {
-        let Some(event) = weak.upgrade() else {
-            continue;
-        };
+    let contexts = context::lock(cpu, NO_TASK);
+    for event in contexts.of_cpu() {
         if event.extra_event.is_some_and(|extra| extra.hw.wraps())
-            && event.sched.lock().slots[cpu].is_some()
+            && event_active_on_cpu(event, cpu)
         {
-            event.fold_on(cpu);
+            cross_cpu::in_interrupt(|| cross_cpu::until(|| event.try_fold_on(cpu)));
             counting = true;
         }
-        irq_put(cpu, event);
     }
-    drop(registry);
+    drop(contexts);
     if !counting {
         ACTIVE[cpu].store(false, Ordering::Release);
         return HrtimerRestart::NoRestart;

@@ -100,9 +100,8 @@ pub(super) fn types() -> Vec<FileSystemType> {
     types.push(FileSystemType::new("fusectl", |_| {
         Ok(Arc::new(crate::MemFs::new("fusectl")))
     }));
-    types.push(FileSystemType::new("pstore", |_| {
-        Ok(Arc::new(crate::MemFs::new("pstore")))
-    }));
+    // pstore is real too, and keeps its place.
+    types.push(FileSystemType::new("pstore", crate::pstore::mount));
     types.push(FileSystemType::new("hugetlbfs", |_| {
         Ok(Arc::new(crate::MemFs::new("hugetlbfs")))
     }));

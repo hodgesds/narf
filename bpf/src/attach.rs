@@ -25,7 +25,7 @@
 //!
 //! Registration goes through `HandlerTable::register`, **not**
 //! `install_probe_observer`: that is a single `AtomicUsize` slot already
-//! claimed by perf's tracepoint events (`userspace::perf_event::trace`), and taking it
+//! claimed by `userspace::perf_event`'s trace events, and taking it
 //! would silently break `perf record` on tracepoints.
 
 use alloc::sync::Arc;

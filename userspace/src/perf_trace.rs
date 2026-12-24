@@ -87,8 +87,6 @@ pub(super) struct TraceEvent {
     monotonic: bool,
     /// Not a group's member, so the one that a throttle is reported for.
     leads: bool,
-    /// Enabled, by itself or as a member of a group whose leader is off.
-    pub(super) armed: AtomicBool,
     /// `PERF_EVENT_STATE_ACTIVE` where it is found.
     enabled: AtomicBool,
     /// The budget of `PERF_EVENT_IOC_REFRESH` is used up: stopped, until the
@@ -150,7 +148,6 @@ pub(super) fn open(
         sigtrap: has(PERF_ATTR_FLAG_SIGTRAP),
         monotonic,
         leads,
-        armed: AtomicBool::new(false),
         enabled: AtomicBool::new(false),
         spent: AtomicBool::new(false),
         count: AtomicU64::new(0),
@@ -262,6 +259,8 @@ impl TraceEvent {
 struct Node {
     scope: Scope,
     event: Arc<TraceEvent>,
+    /// The part of the event's count that was counted here.
+    hits: Arc<AtomicU64>,
 }
 
 /// A program of a tracepoint (`event->tp_event->prog_array`).
@@ -288,7 +287,15 @@ static PROGRAM_BUCKETS: [Bucket<Program>; PROGRAM_BUCKET_COUNT] =
 struct Entry {
     trace: Arc<TraceEvent>,
     file: Weak<PerfEventFile>,
-    scopes: Vec<Scope>,
+    /// Where hits find it, and what each place has counted ([`Node::hits`]). A
+    /// task is credited with its part when it leaves the event ([`untrack`]).
+    places: Vec<(Scope, Arc<AtomicU64>)>,
+}
+
+impl Entry {
+    fn place(&self, scope: Scope) -> Option<usize> {
+        self.places.iter().position(|&(known, _)| known == scope)
+    }
 }
 
 /// The published tracepoint events by id. Who holds the lock writes the
@@ -363,7 +370,7 @@ fn quiesce() {
 pub(super) fn publish(file: &Arc<PerfEventFile>) {
     let target = file.target_task();
     let scope = if file.is_cgroup_event() || target == u64::MAX {
-        Scope::Cpu(file.target_cpu as usize)
+        Scope::Cpu(file.target_cpu() as usize)
     } else {
         Scope::Task(target)
     };
@@ -383,36 +390,80 @@ fn add(file: &Arc<PerfEventFile>, scope: Scope) {
     let entry = events.entry(file.id).or_insert_with(|| Entry {
         trace: Arc::clone(trace),
         file: Arc::downgrade(file),
-        scopes: Vec::new(),
+        places: Vec::new(),
     });
-    if entry.scopes.contains(&scope) {
+    if entry.place(scope).is_some() {
         return;
     }
-    entry.scopes.push(scope);
+    let hits = Arc::new(AtomicU64::new(0));
+    entry.places.push((scope, Arc::clone(&hits)));
     let old = edit(event_bucket(trace.config, scope), |list| {
         list.push(Node {
             scope,
             event: Arc::clone(trace),
+            hits,
         });
     });
     drop(events);
     drop(old);
 }
 
-/// `task` does not have the event `id` in its context any more.
+/// `task` does not have the event `id` in its context any more, and is credited
+/// with what it counted. For a caller that holds none of the event's locks.
 pub(super) fn untrack(task: u64, id: u64) {
     let scope = Scope::Task(task);
     let mut events = EVENTS.lock();
     let Some(entry) = events.get_mut(&id) else {
         return;
     };
-    let Some(at) = entry.scopes.iter().position(|&known| known == scope) else {
+    let Some(at) = entry.place(scope) else {
         return;
     };
-    entry.scopes.swap_remove(at);
+    let (_, hits) = entry.places.swap_remove(at);
     let old = remove_node(entry.trace.config, scope, id);
+    let file = entry.file.upgrade();
     drop(events);
     drop(old);
+    if let Some(file) = file {
+        // No hit adds to it any more.
+        file.credit(task, hits.load(Ordering::Acquire));
+    }
+}
+
+/// `task` leaves its perf context ("task_ctx_sched_out"): nothing it does from
+/// here on is for the events there.
+pub(super) fn leave(task: u64) {
+    let scope = Scope::Task(task);
+    let ids: Vec<u64> = EVENTS
+        .lock()
+        .iter()
+        .filter(|(_, entry)| entry.place(scope).is_some())
+        .map(|(&id, _)| id)
+        .collect();
+    for id in ids {
+        untrack(task, id);
+    }
+}
+
+/// What `task` counted of the event `id` and has not been credited with yet.
+pub(super) fn hits_of(task: u64, id: u64) -> u64 {
+    let events = EVENTS.lock();
+    let Some(entry) = events.get(&id) else {
+        return 0;
+    };
+    entry.place(Scope::Task(task)).map_or(0, |at| {
+        let (_, hits) = &entry.places[at];
+        hits.load(Ordering::Acquire)
+    })
+}
+
+/// `_perf_event_reset` of the parts of the tasks.
+pub(super) fn forget_hits(id: u64) {
+    if let Some(entry) = EVENTS.lock().get(&id) {
+        for (_, hits) in &entry.places {
+            hits.store(0, Ordering::Release);
+        }
+    }
 }
 
 fn remove_node(config: u64, scope: Scope, id: u64) -> Option<Vec<Node>> {
@@ -427,7 +478,7 @@ pub(super) fn forget(id: u64) {
     let Some(entry) = events.remove(&id) else {
         return;
     };
-    for &scope in &entry.scopes {
+    for &(scope, _) in &entry.places {
         // The entry still has the event, so no list is the last to do.
         drop(remove_node(entry.trace.config, scope, id));
     }
@@ -785,7 +836,7 @@ fn hand_on(hit: &mut Hit<'_>) {
     for node in unsafe { list_of(event_bucket(hit.config, here)) } {
         let event = &node.event;
         if node.scope == here && event.config == hit.config && event.is_here(hit) {
-            hit.give(event, cgroup);
+            hit.give(node, cgroup);
         }
     }
     if hit.current.task != 0 {
@@ -847,19 +898,20 @@ impl Hit<'_> {
                 continue;
             }
             if !other {
-                self.give(event, cgroup);
+                self.give(node, cgroup);
             } else if !event.sigtrap {
                 // __perf_tp_event_target_task. It makes no sample:
                 // perf_swevent_event goes on only if "event->state ==
                 // PERF_EVENT_STATE_ACTIVE", and the events of a task that does
                 // not run are not.
-                let _ = self.counts_for(event);
+                let _ = self.counts_for(node);
             }
         }
     }
 
     /// `perf_tp_event_match`, and the count of `perf_swevent_event`.
-    fn counts_for(&self, event: &TraceEvent) -> bool {
+    fn counts_for(&self, node: &Node) -> bool {
+        let event = &node.event;
         if !event.enabled.load(Ordering::Acquire)
             || event.spent.load(Ordering::Acquire)
             || (event.exclude_kernel && !self.user_mode)
@@ -877,13 +929,15 @@ impl Hit<'_> {
             }
         }
         event.count.fetch_add(self.count, Ordering::AcqRel);
+        node.hits.fetch_add(self.count, Ordering::AcqRel);
         true
     }
 
     /// `perf_swevent_event` for an event that is active here.
-    fn give(&mut self, event: &TraceEvent, cgroup: u64) {
+    fn give(&mut self, node: &Node, cgroup: u64) {
+        let event = &node.event;
         if !event.sampling {
-            let _ = self.counts_for(event);
+            let _ = self.counts_for(node);
             return;
         }
         let max = LIMITS.max_samples_per_tick();
@@ -891,7 +945,7 @@ impl Hit<'_> {
         if throttled.1 {
             self.stage(event, cgroup, 0, 0, UNTHROTTLE);
         }
-        if throttled.0 || !self.counts_for(event) {
+        if throttled.0 || !self.counts_for(node) {
             return;
         }
         let (samples, period, throttle) = {
@@ -1495,9 +1549,12 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     context.period = period;
     for index in 0..samples {
         notify |= event.sample_record(&context, task, identity, cpu, raw, cgroup);
-        deliver_sigtrap(&event, task);
+        deliver_sigtrap(&event, task, 0);
         let spent = flags & SPENT != 0 && index + 1 == samples;
         event.finish_overflow(spent);
+        if spent {
+            breakpoint::settle();
+        }
         notify |= spent;
     }
     notify

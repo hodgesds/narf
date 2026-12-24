@@ -20,7 +20,7 @@ use super::{
 use crate::FsError;
 
 /// `DEVICE_ATTR_RW(perf_event_mux_interval_ms)`.
-fn add_mux_interval_attr(dir: &Kobject, interval: &'static MuxInterval) {
+pub(super) fn add_mux_interval_attr(dir: &Kobject, interval: &'static MuxInterval) {
     kobject_add_writable_attr(
         dir,
         "perf_event_mux_interval_ms",
@@ -43,8 +43,9 @@ fn store_mux_interval(interval: &MuxInterval, buf: &[u8]) -> Result<(), FsError>
 }
 
 /// `perf_event_mux_interval_ms` of a PMU that is not in the registry. The CPUs'
-/// own PMUs have an interval that the perf core uses; nothing waits for a turn
-/// on the others, where Linux keeps the value too.
+/// own PMUs have an interval that the perf core uses (each of arm64's its own,
+/// which its directory gets with the rest); nothing waits for a turn on the
+/// others, where Linux keeps the value too.
 pub(super) fn add_common_attrs(devices: &Arc<Kobject>) {
     use narf_lib::perf_pmu::{ATOM_MUX_INTERVAL, CORE_MUX_INTERVAL};
     static SOFTWARE: MuxInterval = MuxInterval::new();

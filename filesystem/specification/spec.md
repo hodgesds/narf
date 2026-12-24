@@ -812,7 +812,8 @@ where files on it are still open.
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
 short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
-read-write, matching Linux (`efivarfs::efivars_writable`).
+read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
+the same function before it writes or erases a record.
 
 ### 3.0e Synchronous waits
 
@@ -890,6 +891,11 @@ pub fn resolve_directory_dentry_async(
     root: Arc<Dentry>,
     path: &str,
 ) -> FsFuture<'_, Arc<Dentry>>;
+
+// Which inode is at path, by the dentry cache alone; None if that lacks any of
+// the way. Never waits.
+pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>;
+pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>;
 
 pub fn resolve_absolute_single_mount(
     abs: &str,
@@ -1329,7 +1335,7 @@ pub mod dma_buf {
     // dynamic_importers(), invalidate_mappings() -> notified count
     // dma_buf_poll: poll_readiness() -> u32, arm_readiness(id, interest,
     // &Waker) -> Poll<u32>, arm_readiness_persistent(..) -> u32,
-    // disarm_readiness(id)
+    // disarm_readiness(id); the fence callback's task runs on any CPU
     pub trait DmaBufAttachOps: Send + Sync { fn invalidate_mappings(&self); }
     pub enum DmaDataDirection { Bidirectional, ToDevice, FromDevice }
     // from_sync_flags(flags) -> Option<Self>, cpu_reads(), cpu_writes()
@@ -1577,11 +1583,12 @@ other transfer by a caller that did not block makes no wake call and takes no
 lock. A caller that blocked earlier in the syscall relays one exclusive waiter
 on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
 Callers that may have re-executed after a park pass `slept = true`. The wake of
-the peer on an empty or full edge is a synchronous one (`WF_SYNC`) for every
-size, issued through `narf_scheduler::SyncWakes` once the locks of the pipe are
-released, so that the scheduler can place the peer; relays are plain targeted
-wakes. Like Linux's with `NEXT_BUDDY` off, none asks the scheduler to preempt the
-waker.
+the blocked peer and a relay are synchronous ones (`WF_SYNC`,
+`wake_up_interruptible_sync_poll`) for every size, issued through
+`narf_scheduler::SyncWakes` once the locks of the pipe are released, so that the
+scheduler can place the waiter. Like Linux's with `NEXT_BUDDY` off, none asks the
+scheduler to preempt the waker. Poll and epoll observers are woken under those
+locks (scheduler spec §3.1).
 `FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
 close wake every affected blocker.
 
@@ -1925,7 +1932,10 @@ normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
 shared scheduler quota group per level; members charge it collectively
 and throttle for the rest of the period when quota (+burst carry) is
 spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
-`cpu.stat` and `cpu.stat.local`. `cpu.idle` on any ancestor demotes
+`cpu.stat` and `cpu.stat.local`. Every `cpu.stat` has Linux's
+`core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
+idle while the members ran, with the same best effort as `usage_usec`.
+`cpu.idle` on any ancestor demotes
 fair-class picks below non-idle fair peers. Detach restores the default
 config; a member's nice/RT priority is never rewritten by cpu policy.
 
@@ -1940,8 +1950,11 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(fn(&str))`; the boot-installed
-notifier queues the event for watches on the absolute `cgroup.events` path.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
+of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
+`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
+inode numbers of the directory and the file) and queues the event for watches at
+that path that are on that filesystem and inode.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
@@ -2526,7 +2539,12 @@ pointers from the start dentry up to that root. `..` pops the chain
 and is a no-op at the pinned root; at a mount root it follows up to
 the mountpoint dentry (`MountLink.mountpoint`) and re-seeds the chain
 from the covering mount (`mount_by_id(parent)`), and past a detached
-mount root it is a no-op. Reaching a mountpoint dentry switches to
+mount root it is a no-op. It is one too at the root of the mount
+namespace and at a root that was it (`mnt_flags::PIVOTED`: made by
+`pivot_root`, or of the first process), wherever the pinned root is and
+whichever way the walk came. After a `..` the walk goes on to what is
+mounted on the directory it led to, as `step_into` does, and under
+`RESOLVE_NO_XDEV` neither may leave the mount. Reaching a mountpoint dentry switches to
 that mount's root (`mount_to_follow_down`). The attachment is identified by
 both the covering mount and the mountpoint dentry. After a pivot, a copy
 of the covered tmpfs reached under `put_old` therefore still exposes its
@@ -2663,9 +2681,9 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
   every mount but the root of what it got on the mount it is on. Binds, clones
   and further snapshots keep both, except that the root of a bind or clone is
   not `LOCKED`. A root that `pivot_root` installed is on what the old one was
-  on, so as on Linux it is `LOCKED` in a nested user namespace. LINUX-GAP: the
-  first mount of a table is on nothing and is not `LOCKED`; on Linux it is on
-  the rootfs, and is.
+  on, so as on Linux it is `LOCKED` in a nested user namespace. The first mount
+  of a table is on nothing here, but `LOCKED` as on Linux, where it is on the
+  rootfs.
   - `change_flags_at(path, recursive, change)` gives mounts new `MNT_*` flags.
     It is `OperationNotPermitted`, with nothing changed, where that would
     change a locked one (`mnt_flags::may_change`).
@@ -2674,13 +2692,21 @@ where nothing is mounted. `share_group(from, to)` is `do_set_group`.
   - `clone_mount_tree` that is not recursive is `InvalidData` where a mount at
     or below the source is `LOCKED` to it (`has_locked_children`), and a
     recursive one `OperationNotPermitted` where one is unbindable besides.
-  - `attach_old_root` moves the lock of the old root to the new one, and marks
+  - `attach_old_root` copies what is on the old root, not what it covers. It
+    moves the lock of the old root to the new one, and marks
     every entry that is not in the new root `mnt_flags::LEFT_BEHIND`: it is no
     mount of the namespace any more, nor of a snapshot of it. The mark is not
     shown to user space, and a bind or clone does not have it. LINUX-GAP: there,
     mounts outside the old root stay in the namespace. `leave_outside(root)`
     marks what is outside the root of the first process, as it is on no mount
     table on Linux.
+  - `namespace_root()` is the path of the root of the mount namespace, and
+    `namespace_root_mount()` the topmost mount there, which is what Linux finds
+    from `mnt_ns->root` by following down. It is `/`; `leave_outside` puts it at
+    the root of the first process, `attach_old_root` at the new root if the old
+    one was there, and a copy of the namespace has it in the same place.
+    `root_above(path)` is the deepest root, of now or before, that `path` begins
+    in: no `..` in a path that is worked out by name leads out of it.
   - `already_visible(fs_type, flags)` is `mnt_already_visible`, for a new mount
     of proc or sysfs. It skips what is `LEFT_BEHIND`. LINUX-GAP: the always
     empty directories, which may be covered, are known by their path.
@@ -2908,7 +2934,9 @@ from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
 description is missing or incomplete. `cpu<N>/cpu_capacity` is
 `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+registers the CPU recorded, by the first of which perf finds its event tables;
+`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -4357,12 +4385,14 @@ built-in parameters and loadable modules:
 ```rust
 pub fn add_builtin_param(module: &str, param: &'static str, mode: u16, show);
 pub fn add_builtin_param_rw(module: &str, param: &'static str, mode: u16, show, store);
+pub fn add_core_param_rw(param: &'static str, mode: u16, show, store); // module `kernel`
 pub fn module_kobject(name: &str) -> Arc<Kobject>;   // + write-only (0200) `uevent`
 pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>>;
 pub fn remove_module_kobject(name: &str) -> bool;    // false for a built-in
 pub fn is_builtin_module(name: &str) -> bool;
 pub fn param_set_int(buf) -> Result<i32, FsError>;   // kstrtoint(.., 0)
 pub fn param_set_bool(buf) -> Result<bool, FsError>; // kstrtobool, empty = true
+pub fn param_set_ulong(buf) -> Result<u64, FsError>; // kstrtoul(.., 0)
 pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
 ```
 
@@ -4375,13 +4405,18 @@ line through the store, as `parse_args` does at boot
 every match in order; a refusal prints "Booting kernel: `v' invalid for
 parameter `m.p'"). Published today: `usbcore`
 (`autosuspend`, `authorized_default`, `quirks`), `pcie_aspm` (`policy`) and
-`snd_hda_intel` (`power_save`, `power_save_controller`).
+`snd_hda_intel` (`power_save`, `power_save_controller`), and `kernel` (`panic`,
+`panic_print`, `panic_console_replay`: Linux's `core_param`s, which have no
+module name on the command line) with `printk.console_no_auto_verbose`, both
+over what the panic path reads (`console/` §3.2).
 `/sys/kernel/` carries `kernel/ksysfs.c`'s `address_bits` and
 `cpu_byteorder`, and `fscaps` once userspace installs it
 (`install_fscaps_hook(fn() -> bool)`, the exec path's `file_caps_enabled`).
 `rcu_expedited` and `rcu_normal` (0644, `"%d\n"`, `kstrtoint(.., 0)` or
 `EINVAL`) are rcu §3.3's grace-period mode; `/sys/module/rcupdate/parameters/`
 mirrors them and `rcu_normal_after_boot` read-only.
+`/sys/module/rcutree/parameters/` shows and sets the parameters of rcu §3.7
+with the types, limits and modes of `kernel/rcu/tree.c`.
 `/sys/kernel/irq/<n>/` (`kernel/irq/irqdesc.c` `irq_attrs`: `per_cpu_count`,
 `chip_name`, `hwirq`, `type`, `wakeup`, `name`, `actions`) exists for each
 vector that has `/proc/irq/<n>/` and is added and removed with it, from
@@ -4491,9 +4526,14 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
-On aarch64, `cpu` publishes `format/event` (the 16-bit architectural event
-number) and `events/*` aliases for cycles, instructions, cache-miss,
-branch and branch-miss only when the corresponding PMCEID bit is set.
+On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
+its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
+no `cpu`) with its `type`, `perf_event_mux_interval_ms`, `cpus` (the CPUs it
+counts on), `format/{event,long,
+rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
+of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
+bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
+as on Linux without a branch record buffer in use.
 `narf_trace` publishes Linux tracepoint type 2 and a 64-bit `id` config
 field for authoritative typed-event or dynamic-probe IDs.
 
@@ -4560,6 +4600,9 @@ The address column is masked and the reference count reports native socket
 ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_private_table` registers such a table with mode
 0600 (`/proc/net/vlan/config`).
+`procfs::net::register_named_table` registers the file of one device
+(`/proc/net/bonding/<bond>`) with the device's network namespace
+(`ProcFile::net_ns_id`); readers in another one neither list nor find it.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
@@ -4677,6 +4720,46 @@ memory mappings were not installed by the boot path. NARF never substitutes a
 volatile in-memory store for firmware persistence. The audited behavior and
 the boot/runtime-service dependency are tracked in
 `filesystem/EFIVARFS_LINUX_COMPAT_AUDIT.md`.
+
+pstore (`filesystem/src/pstore.rs`, Linux `fs/pstore` with
+`drivers/firmware/efi/efi-pstore.c`) keeps the end of the log over a restart.
+Its `kmsg_dump` dumper (`console/` §3.2) writes the newest `kmsg_bytes` of the
+log into EFI variables under `LINUX_EFI_CRASH_GUID`, each with the attributes
+`NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS`, at most `record_size`
+bytes and the name `dump-type0-<part>-<count>-<time>-<C|D>`. The data is the
+line `<Reason>#<count> Part<part>` and then whole log records. Part 1 is the
+newest. The text of a record is up to 100/60 of `record_size` long and is
+written as a raw deflate stream (`C`). When that does not fit, the first
+`record_size` bytes are written plain (`D`), as Linux does. `kmsg_bytes` counts
+the bytes written. The compressor's state (about 320 KiB) and its text buffer
+are allocated at registration. Each stream ends in a full flush and an empty
+last block, which leaves the state ready for the next one, since resetting it
+may take 64 KiB of stack. The dump allocates nothing, only tries its buffer's lock, uses the
+non-blocking EFI calls, and goes on after a failed write. It writes nothing
+
+- under `narf.disks=root-ro`;
+- when `QueryVariableInfo` fails, or would find less than 5 KiB free
+  afterwards (`EFI_MIN_RESERVE`). Firmware without the call gets variables of
+  at most 64 KiB (`check_var_size`);
+- without EFI Runtime Services, or once a firmware fault turned them off.
+
+`mount -t pstore` shows one superblock (`get_tree_single`): a root directory
+of mode 0750 with a 0444 file `<type>-efi_pstore-<id>` per record, where `id`
+is `(time * 100 + part) * 1000 + count` and the times are the record's.
+Records are read at the first mount, NARF's and Linux's alike, also under the
+two older name forms. Compressed (`-C`) log records are inflated; one that
+cannot be keeps its bytes and gets the suffix `.enc.z`. `unlink` erases the
+variable. Under `root-ro` the mount is read-only. `kmsg_bytes=` is a mount and
+remount option. A mount without a backend is empty.
+
+Parameters: `pstore.backend=` (only `efi_pstore` exists), `pstore.kmsg_bytes=`
+(10240), `pstore.compress=` (`deflate`; `none` writes plain records, any other
+value is `deflate` too), `efi_pstore.record_size=` (1024, also the minimum),
+`efi_pstore.pstore_disable=`, all 0444 in `/sys/module/<module>/parameters`,
+`printk.always_kmsg_dump=` (0644) and `pstore.update_ms=` (0600, -1).
+LINUX-GAP: `update_ms` is kept and shown only. Linux looks that often for the
+record of an oops that the system survived, and here an oops always panics.
+There is no console, ftrace or pmsg record, and no ERST or ramoops backend.
 
 ### 3.10 Overlay filesystem compatibility
 
@@ -4862,6 +4945,17 @@ pub fn parse_dointvec_minmax(v: &str, min: i64, max: i64) -> Result<i64, FsError
 the caller's pid namespace and perform the capability check. Before the hooks
 are installed it reads `0` and refuses writes.
 
+`kernel.panic` and `kernel.panic_on_oops` (0644, `proc_dointvec`) are
+`narf_console::panic_timeout` and `panic_on_oops`, which the panic path reads
+(`console/` §3.2). `kernel.panic_print` is the mask of what a panic prints
+besides, `kernel.panic_sys_info` the same mask as Linux's names, and
+`kernel.kernel_sys_info` the mask that counts while that one is 0.
+
+The files of the lockup detectors (`kernel.watchdog`, `nmi_watchdog`,
+`soft_watchdog`, `watchdog_thresh`, `softlockup_panic`, `hardlockup_panic`)
+exist only in a kernel built with the detectors (`observability/` §3.5), as in
+Linux without `CONFIG_LOCKUP_DETECTOR`.
+
 ### 3.14 Kernel symbols: `/proc/kallsyms` and `kernel.kptr_restrict`
 
 `/proc/kallsyms` (0444) renders the image's symbol table
@@ -4914,6 +5008,10 @@ impl PerfCallchainUser {
 `kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
 `callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
 is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
+
+`kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
+boots 0) lets user space read the counters of events that ask for it
+(`userspace/` §3.1, `armv8_pmu_sysctl_table`).
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata

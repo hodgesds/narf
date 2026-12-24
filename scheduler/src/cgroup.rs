@@ -809,6 +809,33 @@ pub fn cgroup_cycles_for(pids: &[u64]) -> u64 {
     total
 }
 
+/// Cycles that SMT siblings were forced idle by core scheduling while tasks
+/// whose raw ids appear in `pids` ran (Linux `CPUTIME_FORCEIDLE`). As
+/// best-effort as [`cgroup_cycles_for`].
+pub fn cgroup_forced_idle_for(pids: &[u64]) -> u64 {
+    let of = |slot: &crate::TaskSlot| {
+        if pids.contains(&slot.id.0) {
+            slot.awake.core_forced_idle.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    };
+    let mut total: u64 = 0;
+    for q in READY.iter() {
+        for slot in q.lock().iter().flatten() {
+            total = total.saturating_add(of(slot));
+        }
+    }
+    for q in PARKED.iter() {
+        if let Some(parked) = q.lock().as_ref() {
+            for entry in parked.values() {
+                total = total.saturating_add(of(&entry.slot));
+            }
+        }
+    }
+    total
+}
+
 // ── Hook indirection ────────────────────────────────────────────────
 //
 // `fn(u64, <payload>) -> bool` pointers stored as `usize`, mirroring

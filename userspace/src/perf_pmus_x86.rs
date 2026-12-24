@@ -24,7 +24,9 @@ use narf_arch::x86_64::pmu_extra::{self, FreeEvents, MsrEvent};
 use narf_arch::x86_64::pmu_ibs::{self, IbsModel, IbsRequest, IbsUnit};
 use narf_arch::x86_64::pmu_uncore::{self, Uncore, UncorePmu};
 use narf_lib::perf_pmu::{self, Pmu, PmuAttr, PmuCaps, PmuContext, PmuDescription};
-use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_HOST, PERF_COUNT_HW_CPU_CYCLES};
+use narf_linux_perf_uapi::{
+    PERF_ATTR_FLAG_EXCLUDE_GUEST, PERF_ATTR_FLAG_EXCLUDE_HV, PERF_COUNT_HW_CPU_CYCLES,
+};
 
 use super::super::*;
 use scope::Scope;
@@ -549,10 +551,7 @@ fn event_init(
             // validate_group: "Grouping of IBS events is not possible since IBS
             // can have only one event active at any point in time."
             let alone = leader.is_none_or(|leader| !group_has_pmu(leader, type_id));
-            // perf_allow_kernel
-            let unprivileged = narf_filesystem::procfs::sys_kernel::perf_event_paranoid() > 1
-                && !crate::handlers::capable(CAP_PERFMON)
-                && !crate::handlers::capable(CAP_SYS_ADMIN);
+            let unprivileged = attr_rules::allow(attr_rules::Guarded::Kernel).is_err();
             let (event, period) = ibs_event_init(unit, model, attr, alone, unprivileged)?;
             (pmu_extra::ExtraEvent::Ibs(event), period)
         }
@@ -701,6 +700,7 @@ fn check_pmu(
     attr: &PerfEventAttr,
     cpu_context: bool,
 ) -> Result<(), i64> {
+    attr_rules::check_sampled_state(attr)?;
     if caps.no_exclude && attr.flags & ANY_EXCLUDE != 0 {
         return Err(EINVAL);
     }
@@ -734,11 +734,19 @@ impl PerfEventFile {
         now: u64,
     ) -> bool {
         if !self.enabled.load(Ordering::Acquire)
-            || !sched::event_filter_match(self.target_cpu, &CpuMask::FULL, cpu)
+            || !sched::event_filter_match(self.target_cpu(), &CpuMask::FULL, cpu)
         {
             return true;
         }
         let mut state = self.sched.lock();
+        // As in `event_sched_in`: it was turned off, the CPU goes down, or the
+        // task that `CPU_CTX_TASK` still names has left.
+        if !self.enabled.load(Ordering::Acquire)
+            || hotplug::is_down(cpu)
+            || (self.target_task() != u64::MAX && !state.ctx_in(cpu))
+        {
+            return true;
+        }
         if state.slots[cpu].is_some()
             || !state.covers(cpu)
             || cpu != narf_lib::percpu::current_cpu()
@@ -783,7 +791,8 @@ impl PerfEventFile {
         let interrupts = pmu_ibs::lvt_offset().is_some_and(|offset| unsafe {
             narf_interrupts::x86_64::apic::program_current_eilvt_nmi(offset)
         });
-        if !interrupts || ensure_pmi_route().is_err() || !PMI_NMI.load(Ordering::Acquire) {
+        if !interrupts || cross_cpu::ensure_pmi_route().is_err() || !PMI_NMI.load(Ordering::Acquire)
+        {
             return false;
         }
         let slot = x86_sample_slot(counter);
@@ -811,21 +820,18 @@ impl PerfEventFile {
 }
 
 /// "Don't allow group of multiple hw events from different pmus": a new event
-/// of a registered PMU (`extra`) or, with `core`, of a core one, and the group
-/// it joins.
+/// of a registered PMU (`extra`) or, with `core`, of a core one, and the leader
+/// of the group it joins.
 pub(in crate::perf_event) fn check_group(
     extra: Option<&ExtraEvent>,
     core: bool,
-    leader: Option<&PerfEventFile>,
+    leader: &PerfEventFile,
 ) -> Result<(), i64> {
     let own = match extra {
         Some(extra) if extra.context == PmuContext::Software => return Ok(()),
         Some(extra) => extra.type_id,
         None if core => PERF_TYPE_RAW,
         None => return Ok(()),
-    };
-    let Some(leader) = leader else {
-        return Ok(());
     };
     let other = |event: &PerfEventFile| event.hardware_type().is_some_and(|type_| type_ != own);
     let members = leader.member_files();

@@ -82,21 +82,6 @@ pub(super) fn resolve_clock(attr: &mut PerfEventAttr) -> Result<(), i64> {
     Ok(())
 }
 
-/// Whether `perf_init_event` finds a PMU for `attr.type`: one of the fixed
-/// types (software, tracepoint and breakpoint events and the CPUs' own), a core
-/// PMU of a hybrid part, or one that is registered. An event of any other type
-/// is `ENOENT`.
-pub(super) fn type_exists(type_: u32) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if narf_arch::x86_64::pmu_hybrid::topology()
-        .pmu_by_type(type_)
-        .is_some()
-    {
-        return true;
-    }
-    type_ < perf_pmu::PERF_TYPE_MAX || perf_pmu::find(type_).is_some()
-}
-
 /// The walk of a context's flexible groups, of each PMU for itself
 /// (`struct perf_event_pmu_context`): a PMU without a free counter does not keep
 /// the groups of another waiting.
@@ -142,7 +127,10 @@ pub(super) fn mux_interval_ns(cpu: usize) -> u64 {
             return perf_pmu::ATOM_MUX_INTERVAL.ns();
         }
     }
-    let _ = cpu;
+    #[cfg(target_arch = "aarch64")]
+    if let Some(pmu) = narf_arch::aarch64::pmu::pmus().find(|pmu| pmu.cpus.contains(cpu)) {
+        return pmu.mux_interval.ns();
+    }
     perf_pmu::CORE_MUX_INTERVAL.ns()
 }
 
@@ -195,8 +183,7 @@ mod tests {
                 config,
                 ..PerfEventAttr::default()
             };
-            if !type_exists(type_)
-                || resolve_clock(&mut attr).is_err()
+            if resolve_clock(&mut attr).is_err()
                 || attr.type_ != PERF_TYPE_SOFTWARE
                 || attr.config != config
             {
@@ -218,16 +205,4 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/perf_pmus", smoke_perf_clock_pmus);
-
-    /// idr_find(&pmu_idr, type): the fixed types and the registered ones.
-    fn smoke_perf_unknown_pmu_type() -> TestResult {
-        if (0..perf_pmu::PERF_TYPE_MAX).any(|type_| !type_exists(type_)) {
-            return TestResult::Fail("a fixed PMU type is unknown");
-        }
-        if type_exists(9999) || type_exists(u32::MAX) {
-            return TestResult::Fail("a type that no PMU has was found");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("userspace/perf_pmus", smoke_perf_unknown_pmu_type);
 }

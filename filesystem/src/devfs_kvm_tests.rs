@@ -8,6 +8,7 @@
 
 use core::future::Future;
 use core::pin::pin;
+use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -19,7 +20,8 @@ use narf_virt::host::{Vm, KVM_RUN_AGAIN};
 use narf_virt::memslot::{MemslotRegistry, NoPinValidator};
 use narf_virt::vcpu::{linear_address_bits, Exit, NoBackend, Vcpu, VcpuBackend};
 
-use crate::devfs_kvm::run_until_exit;
+use crate::devfs_kvm::{has_to_leave_kernel, host_wants_cpu, run_until_exit};
+use crate::killable::{replace_kill_hooks, KillHooks};
 
 /// A guest that sends `vector` to vCPU 1 `left` times and then exits.
 struct SendsIpis {
@@ -235,3 +237,40 @@ kernel_test_in!(
     "filesystem/devfs",
     smoke_kvm_run_goes_on_after_a_host_interrupt
 );
+
+/// A signal or a freeze that arrives after a turn of `KVM_RUN` has begun keeps
+/// the guest from being entered: it is seen with interrupts masked right before
+/// the entry, and it ends the run as one that was there before does.
+fn smoke_kvm_no_entry_over_a_signal() -> TestResult {
+    const TASK: u64 = 0x6b76;
+    /// 1: a signal, 2: a fatal one, 3: the system freezes its tasks.
+    static WAITS: AtomicU8 = AtomicU8::new(0);
+    static HOOKS: KillHooks = KillHooks {
+        current: || TASK,
+        pending: |task| task == TASK && WAITS.load(SeqCst) == 2,
+        interrupted: |task| task == TASK && matches!(WAITS.load(SeqCst), 1 | 2),
+        freezing: || WAITS.load(SeqCst) == 3,
+        interruptible: |_| {},
+        arm: |_, _| {},
+        disarm: |_| {},
+        owner: || 0,
+    };
+
+    WAITS.store(0, SeqCst);
+    let previous = replace_kill_hooks(Some(&HOOKS));
+    let quiet = !has_to_leave_kernel();
+    let seen = [1, 2, 3].map(|waits| {
+        WAITS.store(waits, SeqCst);
+        has_to_leave_kernel() && narf_lib::sync::without_interrupts(host_wants_cpu)
+    });
+    WAITS.store(0, SeqCst);
+    replace_kill_hooks(previous);
+    if !quiet {
+        return TestResult::Fail("KVM_RUN would end without a signal");
+    }
+    if seen != [true; 3] {
+        return TestResult::Fail("a guest would be entered over a signal or a freeze");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/devfs", smoke_kvm_no_entry_over_a_signal);

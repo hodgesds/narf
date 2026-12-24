@@ -101,6 +101,15 @@ move only the CPUs in `mask`, require every CPU in the mask to be online,
 and consult no state outside it. Re-applying the policy a CPU already runs
 is a no-op success, so enable/disable may repeat without limit.
 
+On aarch64 `sgi::install_defaults` installs the console's panic-stop hook:
+`SGI_PANIC_HALT` to every other online CPU, each of which masks interrupts,
+acknowledges and halts, with a wait of at most 1 s (Linux `smp_send_stop`,
+`IPI_CPU_STOP`). A CPU that spins on a lock with interrupts masked stops in
+the spin (`lib/` §3.16). LINUX-GAP: no pseudo-NMI follows for a CPU that loops
+with interrupts masked for another reason, so it is reported as still running.
+x86_64 stops them all by NMI (`x86_64::panic_stop`). Both read the clock for
+the wait before they stop the CPU that may be updating it.
+
 CPU masks handed to `apic::send_fixed_ipi` (reschedule, TLB shootdown,
 membarrier) and the panic-stop / stall NMIs name **logical** CPUs; each
 target is resolved to its APIC ID through `narf_acpi::apic_id_of_cpu`
@@ -233,7 +242,8 @@ pub fn apic::local_timer_mode(cpu: usize) -> apic::LocalTimerMode;
 #[cfg(target_arch = "x86_64")]
 pub fn apic::local_oneshot_active() -> bool; // this CPU: TSC-deadline or TMICT
 
-pub fn install_tlb_shootdown_bridge();
+#[cfg(target_arch = "x86_64")]
+pub fn install_tlb_shootdown_bridge(); // aarch64 TLBI is broadcast in hardware
 
 #[cfg(target_arch = "x86_64")]
 pub fn install_resched_ipi(); // notification-only; no queue work in hard IRQ
@@ -267,7 +277,13 @@ pub struct ipi::ShootdownCpuStats { pub kernel_requests: u64, pub tagged_request
 pub fn ipi::cpu_stats(cpu: u32) -> ipi::ShootdownCpuStats;
 
 #[cfg(target_arch = "aarch64")]
-pub fn gic::configure_pmu_ppi(intid: u32) -> Result<(), ()>;
+pub fn gic::set_pmu_irq(cpu: usize, intid: u32) -> Result<(), ()>; // per_cpu(cpu_irq)
+#[cfg(target_arch = "aarch64")]
+pub fn gic::pmu_irq(cpu: usize) -> Option<u32>;
+#[cfg(target_arch = "aarch64")]
+pub fn gic::enable_pmu_irq();                    // this CPU's, after its PMU's reset
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn pmu_probe::probe(dtb: Option<u64>) -> usize; // registers the PMUs
 #[cfg(target_arch = "aarch64")]
 pub fn gic::gicd_typer() -> u32;
 
@@ -584,9 +600,17 @@ receiver updates only its local record, and readers aggregate across CPUs
 only when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`,
 and `shoot_full` helpers remain all-online-peer compatibility wrappers.
 
-On aarch64, tagged memory requests use Inner Shareable TLBI operations and do
-not enter the SGI bridge. The bridge remains responsible for untagged local
-`VMALLE1` requests, which require peer execution to become system-wide.
+A sender must have flushed its own CPU and kept interrupts masked since. The
+sender is left out of the targets, so a task that moved to another CPU after
+its local flush would leave that CPU unflushed. `narf-memory`'s callers do this
+(`memory/specification/asid-pcid-isolation.md` §4.1).
+
+A receiver of an untagged range runs `narf_memory`'s
+`flush_kernel_range_local`, as the sender did. It flushes everything when the
+range is longer than Linux's page ceiling.
+
+On aarch64, memory requests use Inner Shareable TLBI operations. There is no
+SGI bridge, and SGI 1 is reserved and never sent.
 
 ITS contract (aarch64). `narf_bus::init` calls `discover_firmware` before the
 boot path runs `init_bsp`; ACPI (MADT GIC ITS / GICR / GICC + IORT) wins when
@@ -614,9 +638,18 @@ submission is bounded (~1 s per wait) and reports `GITS_CREADR.Stalled` as
 `ItsError::CmdStalled`. MSI-X (`narf_bus::msix`) and the Navi48 MSI route
 translate the PCI RID through `pci_device_id` before mapping.
 
-The PMU route accepts only private INTIDs 16–31, enables the current CPU's
-redistributor immediately, and is inherited by subsequent per-CPU GIC
-initialisation. Its input must come from firmware discovery.
+**PMU interrupts (aarch64).** Once the secondary CPUs are up,
+`pmu_probe::probe` registers the PMUs that firmware describes and enables their
+interrupts. With ACPI (`arm_pmu_acpi_probe`) the CPUs of one `MIDR_EL1` make one
+PMU, `armv8_pmuv3_N`, and the interrupt of each is its GICC's performance
+interrupt, where 0 is none. In a devicetree (`arm_pmu_platform.c`) each enabled
+node with a `compatible` of `armv8_pmu_of_device_ids` is one, named as there;
+its interrupt is a PPI of all CPUs or of a GIC partition, or one SPI for each
+CPU in `interrupt-affinity`. A node with several PPIs, with PPIs and SPIs, or
+with two SPIs for one CPU registers nothing. A PMU whose node has no interrupt
+counts and cannot sample; no default is assumed. Every CPU resets its PMU in
+its GIC initialisation and then enables its interrupt (`arm_perf_starting_cpu`),
+level-triggered. perf installs one handler per interrupt number, once.
 
 **Oneshot level INTx** (`oneshot::Line`, x86_64). For a device whose
 interrupt source only its owning task can clear (Linux

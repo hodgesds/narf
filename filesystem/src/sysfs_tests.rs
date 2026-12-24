@@ -2349,6 +2349,46 @@ fn smoke_sysfs_cpumask_pb_format() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs/cpu", smoke_sysfs_cpumask_pb_format);
 
+/// The files of an Arm PMUv3: `cpus`, the six format fields, the events its
+/// PMCEID registers name, and the four numbers of `caps`.
+#[cfg(target_arch = "aarch64")]
+fn check_arm_pmu_dir(
+    dir: &crate::sysfs::Kobject,
+    pmu: &narf_arch::aarch64::pmu::ArmPmu,
+) -> Result<(), &'static str> {
+    use narf_arch::aarch64::pmu_events::{EVENT_ATTRS, FORMAT_ATTRS};
+    let child = |name: &str| dir.get_child(name).ok_or("an Arm PMU lacks a directory");
+    if dir.attr_show("cpus") != Some(alloc::format!("{}\n", pmu.cpus.list())) {
+        return Err("cpus does not list the CPUs of the PMU");
+    }
+    let format = child("format")?;
+    for (name, field) in &FORMAT_ATTRS {
+        if format.attr_show(name).as_deref() != Some(*field) {
+            return Err("a format field of the Arm PMU is wrong");
+        }
+    }
+    let events = child("events")?;
+    for (name, id) in &EVENT_ATTRS {
+        let expected = pmu
+            .caps
+            .event_visible(*id)
+            .then(|| alloc::format!("event=0x{id:04x}\n"));
+        if events.attr_show(name) != expected {
+            return Err("an event alias does not match PMCEID");
+        }
+    }
+    let caps = child("caps")?;
+    if caps.attr_show("slots") != Some(alloc::format!("0x{:08x}\n", pmu.caps.slots()))
+        || caps.attr_show("bus_slots").is_none()
+        || caps.attr_show("bus_width").is_none()
+        || caps.attr_show("threshold_max").is_none()
+        || caps.attr_show("branches").is_some()
+    {
+        return Err("caps of the Arm PMU is wrong");
+    }
+    Ok(())
+}
+
 /// Linux perf discovers PMU type numbers and raw-event bitfields through
 /// `/sys/bus/event_source/devices`. No core PMU has a `cpumask`: perf's
 /// `pmu_is_uncore` would take it for an uncore PMU and force system-wide
@@ -2365,9 +2405,15 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
         Some(devices) => devices,
         None => return TestResult::Fail("perf event-source devices directory missing"),
     };
+    #[cfg(target_arch = "x86_64")]
     let core_pmus: Vec<_> = ["cpu", "cpu_core", "cpu_atom"]
         .into_iter()
         .filter_map(|name| devices.get_child(name))
+        .collect();
+    // One for each PMU that firmware describes, under its own name.
+    #[cfg(target_arch = "aarch64")]
+    let core_pmus: Vec<_> = narf_arch::aarch64::pmu::pmus()
+        .filter_map(|pmu| devices.get_child(&pmu.name))
         .collect();
     if core_pmus.iter().any(|pmu| pmu.has_attr("cpumask")) {
         return TestResult::Fail("a core PMU publishes cpumask, which perf reads as uncore");
@@ -2388,7 +2434,7 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
             || (eax & 0xff != 0 && (eax >> 8) & 0xff > 1 && eax >> 24 >= 7)
     };
     #[cfg(target_arch = "aarch64")]
-    let expect_core_pmu = true;
+    let expect_core_pmu = narf_arch::aarch64::pmu::pmus().next().is_some();
     if core_pmus.is_empty() == expect_core_pmu {
         return TestResult::Fail("core PMU presence does not follow the detected PMU");
     }
@@ -2398,12 +2444,23 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
             None => return TestResult::Fail("core PMU format directory missing"),
         };
         #[cfg(target_arch = "x86_64")]
-        let format_valid = format.attr_show("event").as_deref() == Some("config:0-7\n")
-            && format.attr_show("umask").is_some();
+        let format_valid = matches!(
+            format.attr_show("event").as_deref(),
+            // Intel's, and AMD's.
+            Some("config:0-7\n" | "config:0-7,32-35\n")
+        ) && format.attr_show("umask").is_some();
         #[cfg(target_arch = "aarch64")]
         let format_valid = format.attr_show("event").as_deref() == Some("config:0-15\n")
             && format.attr_show("umask").is_none();
-        if cpu.attr_show("type").as_deref() != Some("4\n") || !format_valid {
+        // PERF_TYPE_RAW, or a type of `pmu_idr`.
+        #[cfg(target_arch = "x86_64")]
+        let type_valid = cpu.attr_show("type").as_deref() == Some("4\n");
+        #[cfg(target_arch = "aarch64")]
+        let type_valid = cpu
+            .attr_show("type")
+            .and_then(|text| text.trim_end().parse::<u32>().ok())
+            .is_some_and(|type_| narf_arch::aarch64::pmu::pmu_by_type(type_).is_some());
+        if !type_valid || !format_valid {
             return TestResult::Fail("core PMU discovery attributes invalid");
         }
     }
@@ -2416,25 +2473,13 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
         return TestResult::Fail("software PMU type missing");
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        let Some(cpu) = devices.get_child("cpu") else {
-            return TestResult::Fail("aarch64 cpu PMU missing");
-        };
-        let events = match cpu.get_child("events") {
-            Some(events) => events,
-            None => return TestResult::Fail("aarch64 PMU events directory missing"),
-        };
-        for (name, event) in [
-            ("cycles", 0x11u16),
-            ("instructions", 0x08),
-            ("cache-misses", 0x03),
-            ("branch-instructions", 0x0c),
-            ("branch-misses", 0x10),
-        ] {
-            let advertised = events.attr_show(name).is_some();
-            if advertised != narf_arch::aarch64::pmu::event_supported(event) {
-                return TestResult::Fail("aarch64 PMU alias does not match PMCEID");
-            }
+    for pmu in narf_arch::aarch64::pmu::pmus() {
+        let verdict = devices
+            .get_child(&pmu.name)
+            .ok_or("an Arm PMU has no directory")
+            .and_then(|dir| check_arm_pmu_dir(&dir, pmu));
+        if let Err(what) = verdict {
+            return TestResult::Fail(what);
         }
     }
     TestResult::Pass

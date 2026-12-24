@@ -79,6 +79,8 @@ pub mod keyring;
 mod killable_wait;
 pub mod landlock;
 pub mod loader;
+#[cfg(feature = "kernel-test")]
+mod lock_order_test;
 mod locked_vm;
 pub mod lsm;
 mod mapped_file;
@@ -204,6 +206,7 @@ mod abi_faultaround_tests;
 mod abi_fdio2_tests;
 mod abi_fdio_tests;
 mod abi_filemap_tests;
+mod abi_fsnotify_ns_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
 mod abi_futex_pi_tests;
@@ -239,6 +242,7 @@ mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;
 // The mounter is the owner of a user namespace.
@@ -319,13 +323,16 @@ pub use handlers::StatBuf;
 pub use pipe::{pipe_pair, PipeRead, PipeWrite};
 
 /// The last user of an address space is gone, or is about to be: its mappings no
-/// longer keep a file open for writing.
-pub fn release_mapped_file_writers(address_space_id: u64) {
+/// longer keep a file open for writing. Whether that user must also unmap it
+/// before it goes on (`mapped_file::closes_promptly`).
+pub fn release_mapped_file_writers(address_space_id: u64) -> bool {
     mapped_file::release_writers(address_space_id);
+    mapped_file::closes_promptly(address_space_id)
 }
 
 /// Retire file-backed VMA ownership after memory has invalidated the last
-/// translations belonging to an address space.
+/// translations belonging to an address space. May run twice for one: when its
+/// last user has gone, and with its last reference.
 pub fn drop_mapped_file_address_space(address_space_id: u64) {
     mapped_file::drop_address_space(address_space_id);
     // `mseal` seals are keyed by the same identity. An entry that outlived

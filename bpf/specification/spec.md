@@ -914,6 +914,10 @@ descriptor. `PERF_EVENT_IOC_SET_BPF` takes `TRACEPOINT` for the tracepoints that
 tracefs lists, and `RAW_TRACEPOINT` and `TRACING` for those of `narf-tracing`;
 another is `EINVAL`.
 
+`prog::set_unload_hook(fn(&BpfProg))` installs what is called with a program when
+its last reference goes, wherever that is; perf events hear of an unloaded program
+through it.
+
 **4.11 — The verifier fails closed.** Any construct it cannot prove safe is
 rejected. `VerifyError` carries an instruction index wherever one exists.
 

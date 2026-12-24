@@ -33,7 +33,8 @@ poll and epoll registrations (`sync_file_poll`'s one fence callback), and
 publishes no re-poll deadline. It becomes readable after every leaf has
 terminated. The watch waits for a time-based leaf with a timer at its signal
 time, and for a device leaf with its completion hint, rechecking every 1 ms
-(the only wake for a fence without a hint).
+(the only wake for a fence without a hint). It runs on any CPU, as Linux runs
+the callback wherever the fence signals.
 
 #### Shared L3 cache allocation
 
@@ -303,6 +304,27 @@ such a task can make therefore has the one number that Linux gives it on that
 architecture. A filter that names a private number to allow it does not get it
 back.
 
+An inotify watch and a fanotify mark tell of what is used at the path they were
+made on, in any mount namespace, if it is on the mount that the caller had there,
+on a namespace copy of that mount, or on another mount of the superblock and the
+very inode that the path led to for the caller. That another filesystem or
+another part of the same one has the path elsewhere does not concern them. An
+open file is used on the mount that it was opened on. What a mount shows at its
+mountpoint alone, such as a file that is bound to itself, is in the directory above
+the mount if the same object is there without it, and a watch on that directory is
+told. What the kernel changes in `cgroup.events` is told by superblock and inode.
+A rename tells the two directories (`IN_MOVED_FROM`, `IN_MOVED_TO`, with one
+cookie) and what was moved (`IN_MOVE_SELF`).
+LINUX-GAP: a use of the object by another path does not reach them, and a use of
+another object that took the path on the same mount does. The last close of a
+file on another mount reaches a watch on its directory only if the dentry cache
+leads to that directory. Two mounts that `mount(2)` made of devtmpfs, sysfs,
+securityfs or cgroup2 are two superblocks, so a watch on one is not told of a use
+by the other.
+A fanotify event has the pid of the process that caused it, or with
+`FAN_REPORT_TID` the tid of the thread, in the reader's PID namespace. In a group
+made without CAP_SYS_ADMIN it is 0 for a process other than the reader.
+
 An inotify descriptor implements `FIONREAD` / `TIOCINQ` (`0x541b`), returning
 the bounded `int` byte count of its unread serialized event records. This is
 the size a caller must be able to read without splitting an event; it remains
@@ -437,7 +459,19 @@ old root's procfs is at `/oldroot/proc`, and `/proc/self/fd/N` read through it
 names files relative to the caller's new root. The mount table is path-keyed,
 so the attachment copies each entry (filesystem, root, flags, peer group,
 source); the originals stay at their old paths outside the new root, where
-only a descriptor opened before the pivot still reaches them.
+only a descriptor opened before the pivot still reaches them. If the old root
+was the root of the mount namespace, the new one is from then on
+(`VfsRegistry::namespace_root`): no `..` leads out of it, neither from a
+working directory nor from a descriptor outside the root of the task, and a
+host path below it is walked from there. Nor does one lead out of a root that a
+further pivot left, for whoever is still in it. Both names are followed through
+links. The refusals are Linux's: `EBUSY` for
+a `new_root` or `put_old` on the mount of the old root, then `EINVAL` for an old
+or a new root that is no mount point, a `put_old` that is not below `new_root`
+and a `new_root` that is not below the old one.
+`setns` into a mount namespace makes that root the root and the working
+directory of the caller, as `mntns_install` does, also when it is the
+namespace the caller is in.
 Mount listings — `/proc/<pid>/mountinfo`, `/proc/<pid>/mounts`, `listmount`
 and `statmount` — show the mounts the reader's root reaches, each once, with
 mount points relative to that root and unique ids in attachment order. After
@@ -460,6 +494,7 @@ A directory descriptor opened inside that old root follows it to `put_old`:
 `fchdir` to it lands at its `put_old` location while the attachment is
 mounted, as bubblewrap's `fchdir` back to the old root after its second
 `pivot_root(".", ".")`, before `umount2(".", MNT_DETACH)`, requires.
+`fchdir` to any other directory outside the root of the task goes there too.
 
 `narf_user_runtime::execve` does not return on success and returns the kernel's
 positive Linux errno on failure. `narf-libc::execve` publishes that exact value
@@ -935,7 +970,7 @@ A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
 that refuses splits (a perf ring) and that the tail cuts fails the call with
 the break unchanged, checked under `mapped_file::with_unsplittable_lock`
 (see "Unsplittable mappings" in §3.2); one wholly inside the tail is unmapped
-and its owner row retired under that lock, which closes the ring. Other file
+and its owner row retired under that lock, and the ring closes after it. Other file
 mappings inside a shrunk tail keep their owner rows until the address space
 goes: retiring them needs the break update and the owner rows in one
 transaction, which the memory crate does not offer yet.
@@ -1167,6 +1202,11 @@ control the architecture does not have returns `ENODEV`.
   branch line reads `always disabled` where STIBP is on, `always enabled`
   where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
   `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
+`PR_SCHED_CORE` is Linux's `sched_core_share_pid` with all four commands and the
+scopes thread, thread group and process group: `ENODEV` where no core has more
+than one thread, then `EINVAL`, `ESRCH` and `EPERM`
+(`PTRACE_MODE_READ_REALCREDS`, asked of every task of a group before any
+changes) in Linux's order. `scheduler/` §3.3.1 says what a cookie does.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.
@@ -1427,6 +1467,9 @@ before it collects and copies out events, as Linux `ep_poll` removes its wait
 entry before `ep_send_events`: an event that arrives while the task copies its
 events out wakes another sleeper, and no return path, a faulting copy-out
 included, leaves the node queued.
+The stall watchdog runs from the timer interrupt and asks no file whether it is
+ready, which may sleep or take what it reports: it reads the level that a file's
+wait queue publishes, and whether an epoll's ready list is empty.
 The task's record of a blocking wait's epoll descriptor, which the park
 routing, the stall watchdog and the park census read as "parked in
 `epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`
@@ -1476,9 +1519,10 @@ the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 exclusive. The peer's publication selects one such waiter per event, wakes
 it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
+preempt the waker), for every transfer size and after the cell's lock is
+released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
-a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
+a woken waiter hands the wake on in the same way (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
 next sleeper is woken only if data or room is still there. Poll and epoll
 keep their keyed, non-exclusive registrations and are woken by every event.
@@ -2160,6 +2204,10 @@ process is the process's: its parent, or the tracer of any of its threads under
 that thread's id, takes it once with `WCONTINUED`; SIGCHLD tells only the parent
 and the leader's tracer, as on Linux. `PTRACE_DETACH` resumes it
 with the signal in `data`, which must be 0 to 64 (`EIO`).
+Lock order: `TASKLIST`, then the reports of stops and continues that wait for a
+parent (`PENDING_STOPCONT`), the ptrace registry (`PTRACE_STATE`), the stop lock
+of the process (`siglock`), and the sets of pending signals. A report is made,
+or taken back, and a thread is woken, only after the registry is unlocked.
 `PTRACE_GETSIGMASK` and `PTRACE_SETSIGMASK` take the size of a sigset, 8, in
 `addr` (`EINVAL`). A thread in sigsuspend, ppoll and the like shows the mask that
 it goes back to, and a new mask, without SIGKILL and SIGSTOP, replaces that one.
@@ -2257,6 +2305,8 @@ length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
 write that fails is undone. The breakpoints are the thread's until exec or
 exit, tracer or no, and the scheduler arms them on the CPU that runs it and
 takes them off when it stops; an NMI and a kernel-mode #DB run with DR7 clear.
+They share the four registers with perf events (§3.1): one for which none is left
+is `ENOSPC`.
 A #DB from user mode reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
 for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
 for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
@@ -3161,7 +3211,9 @@ A user namespace whose level is above 32 has no children: creating one is
 `ENOSPC`. So is one more than `user.max_user_namespaces` for the user who
 creates it, or for the owner of a namespace around, whose count it is in too; a
 namespace counts until its last reference goes. A creator whose effective uid or
-gid has no mapping in its own namespace gets `EPERM`.
+gid has no mapping in its own namespace gets `EPERM`, and so does one whose root
+is not the root of its mount namespace (`current_chrooted`): the topmost mount
+where the first process, a `pivot_root` or a mount moved over `/` put it.
 User namespace creation grants capabilities only in the new namespace. Every
 other namespace created by the same `clone(2)`, `clone3(2)`, or `unshare(2)`
 call — mount, UTS, IPC, PID, network, and cgroup — is owned by that new user
@@ -3287,14 +3339,15 @@ are validated against a real per-task capability table.
 With `linux-compat`, the slow syscall table exposes Linux
 `perf_event_open(2)`. The returned fd implements the counting subset of the
 Linux perf-event ABI: `read(2)` according to `attr.read_format` and
-`PERF_EVENT_IOC_{ENABLE,DISABLE,RESET,ID}`. Group members opened against a
-perf-event leader participate in group-format reads and group-flag lifecycle
-ioctls. `enable_on_exec` events are registered weakly by target task and the
-shared successful `execve`/`execveat` commit path activates the leader and all
-members; failed exec attempts do not activate them. The process group-dead
-observer stops task-targeted leader groups before the monitoring process reads
-their terminal values. This is a compatibility adapter over `observability/`
-PMU authority, not an independent counter subsystem.
+`PERF_EVENT_IOC_{ENABLE,DISABLE,RESET,ID}`. A read with `PERF_FORMAT_GROUP` and
+an ioctl with `PERF_IOC_FLAG_GROUP` are about the whole group from its leader on,
+whichever member they are made on (`perf_read_group`, `perf_event_for_each`). A
+member is on or off for itself, and counts only while its leader is on too.
+`enable_on_exec` events are registered weakly by target task and the first
+successful `execve`/`execveat` commit enables them, once
+(`event_enable_on_exec`); failed exec attempts enable none. This is a
+compatibility adapter over `observability/` PMU authority, not an independent
+counter subsystem.
 
 The open flags are Linux's `PERF_FLAG_ALL`: `PERF_FLAG_FD_OUTPUT` sends the
 new event's records to the ring of the event `group_fd` names, as
@@ -3335,10 +3388,18 @@ union, `inherit_thread` without `inherit`, `remove_on_exec` with
 `enable_on_exec`, `sigtrap` without `remove_on_exec`, the sample rate, a
 period with bit 63 set). Then the descriptor is reserved
 (`get_unused_fd_flags`, `EMFILE`), and the open installs at that number;
-every later failure gives it back. Then the group fd (`EBADF`), the task
+every later failure gives it back. Then the group fd (`EBADF`, or `ENODEV` for
+an event whose task has exited), the task
 (`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
 task, the event's memory (`ENOMEM`), and what the event's PMU refuses
-(`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
+(`perf_event_alloc`): `ENOENT` if no PMU takes the event, `EOPNOTSUPP` for a
+branch stack, for registers past the ordinary ones and for a `precise_ip` above
+the PMU's (0), and `EINVAL` for a period or config that it cannot have. Then the
+clock, the cgroup, the right to profile the task (`EACCES`), a CPU that is off
+(`ENODEV`), the group (`EINVAL`) and the size of its reads (`E2BIG`). Of the
+paranoid levels, `perf_allow_kernel` and `perf_allow_cpu` answer `EACCES` and
+`perf_allow_tracepoint`, for the raw samples of a tracepoint other than a task's
+system calls, `EPERM`. No NARF PMU has an AUX area: `aux_output` and
 `aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
 `PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
 and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
@@ -3355,11 +3416,10 @@ NARF's LSMs are the capability checker and Landlock (`lsm.rs`), and like
 Linux's commoncap and Landlock neither implements it, so Linux too returns 0
 for that set.
 
-For task targets, `PERF_COUNT_SW_CPU_CLOCK` derives exact time from the
-target's user and syscall CPU-time ledgers. For per-CPU targets it derives
-exact user time from scheduler continuation brackets and exact non-idle time
-from the per-CPU idle ledger; kernel-only time is their difference.
-`PERF_COUNT_SW_TASK_CLOCK` uses the corresponding per-task ledgers. Matching
+For task targets, `PERF_COUNT_SW_CPU_CLOCK` and `PERF_COUNT_SW_TASK_CLOCK` derive
+exact time from the target's user and syscall CPU-time ledgers. For per-CPU
+targets both are the time that passed on the CPU while the event was on, idle or
+not (`cpu_clock_event_update`, `task_clock_event_update`). Matching
 Linux, privilege exclusion flags do not split software CPU/task clocks:
 `cpu-clock`, `cpu-clock:u`, and `cpu-clock:k` (likewise `task-clock`) count the
 same scheduled time. Hardware `exclude_kernel` and
@@ -3382,6 +3442,32 @@ scheduled-time semantics above. Disable and final close cancel timers before
 their stable storage is freed. `PERF_EVENT_IOC_PERIOD` on a clock takes
 nanoseconds, also when the event was opened with a frequency, and works on a
 running one: its timer starts a whole interval of the new period at once.
+Page faults, context switches, migrations, alignment faults and cgroup switches
+count and sample (`perf_swevent.rs`, Linux `perf_swevent_event`): an occurrence in
+a mode that the event excludes is not counted, every period of them makes a
+sample with the registers and the address of the fault, and a frequency adjusts
+the period as `perf_adjust_period` does. `EMULATION_FAULTS` and `BPF_OUTPUT` open
+and stay 0: NARF emulates no instruction and has no program that writes them.
+
+`PERF_TYPE_BREAKPOINT` events use the debug registers on x86_64
+(`perf_breakpoint.rs`), shared with ptrace. A breakpoint is checked as
+`hw_breakpoint_parse` does; a kernel address is always `EINVAL`, as for one on
+Linux's lists of addresses that must not trap. The register is reserved at open
+and given back at close: `ENOSPC` when a CPU's own breakpoints and those of the
+task, ptrace's included, would be more than four on any CPU that the event can be
+on (`max_bp_pinned_slots`). ptrace's breakpoints find the same count, and
+`ENOSPC`. A hit counts, samples by period with the breakpoint's address as
+`PERF_SAMPLE_ADDR`, and with `sigtrap` raises SIGTRAP before the task goes on; it
+is no SIGTRAP otherwise. `PERF_EVENT_IOC_MODIFY_ATTRIBUTES` changes the address,
+type, length, `disabled` and `sig_data` of such an event and nothing else;
+`sig_data` changes even if the rest is refused (`perf_event_modify_copy_attr`).
+The registers of a CPU change only while none of its breakpoints is armed and its
+#DB handler is not going through them. They hold the breakpoints of the CPU's own
+events and of those of the task that runs there, are empty while the CPU is down,
+and are loaded again when it is back (`debugreg::restore`, Linux
+`hw_breakpoint_restore`). With `inherit`, each task's hits count for it when it
+leaves the CPU. On aarch64 the type is `ENOENT`.
+
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's
 observable error state, for which `read(2)` returns EOF. Only a group leader
@@ -3402,7 +3488,7 @@ page's `aux_offset`/`aux_size` do not describe (below the data area, another
 offset or size, not a power of two, a ring with no mapping left), `EPERM` past
 the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
-remains zero because direct userspace PMU reads are unavailable.
+is 0 while user space cannot read the event's counter (below).
 
 An open event costs its descriptor (`RLIMIT_NOFILE`) and its memory: the
 event, its scheduling state for every CPU id the firmware reported and, for a
@@ -3423,17 +3509,15 @@ space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
 `kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
 `pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
 Admission and charge are one step under one lock. `mmap` of an event,
-`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, `poll` (`perf_poll`
-reads `event->rb` and takes `rb->poll` under it) and the close of the
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events and the close of the
 ring's last mapping hold the event's `mmap_mutex` (a sleeping lock, Linux
-`event->mmap_mutex`). That close runs under the VMA transaction's spinlock,
-or wherever an address space's last reference drops, where nothing may
-sleep, so it only tries the mutex; when it is held, the holder takes the
-ring off before it lets go, as Linux's close waits for the mutex and then
-takes it off. Until then the ring is still the event's: a `poll` that
-holds the mutex finds it, as Linux's does while that close waits. The
-readiness level that wakeups publish without the mutex counts such a ring
-as gone. A later `mmap` of
+`event->mmap_mutex`). That close runs after the unmap has let go of the VMA
+transaction and of the owner rows (§3.2), or where an address space's last
+reference drops and nothing may sleep, so it only tries the mutex; when it is
+held, the holder takes the ring off before it lets go, as Linux's close waits
+for the mutex and then takes it off. `poll` does not take the mutex: it counts
+a ring without mappings as gone, which is what Linux's finds after that close. A
+later `mmap` of
 the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
 since v6.14 charges every repeat again but gives back once; NARF keeps the
 pre-v6.14 behaviour). An event sent to another's ring with
@@ -3520,9 +3604,21 @@ counter can refuse user `RDPMC` by itself (Intel with
 `CPUID.(7,1):EAX[8]` and `CPUID.(0x23,0):EBX[2]`), a counter is put on with
 `RDPMC_USER_DISABLE` (event select bit 37, or bit 33 of the fixed counter's
 `IA32_FIXED_CTR_CTRL` field) unless the mode is 2, or the mode is 1 and the
-event belongs to a task (`intel_pmu_update_rdpmc_user_disable`). arm64
-offers no user counter access
-(`perf_user_access` is 0 and NARF has no such sysctl).
+event belongs to a task (`intel_pmu_update_rdpmc_user_disable`).
+
+On arm64 a task event is user-readable if its `config1` has the `rdpmc` bit
+(`__armv8_pmuv3_map_event`; `EINVAL` for a CPU event, `EOPNOTSUPP` with the
+`long` bit where the counters are 32 bits wide, except for CPU cycles). Its page
+has `cap_user_rdpmc` and a `pmc_width` of 32, or 64 for a `long` event. While
+`kernel.perf_user_access` is 1, `index` is the counter's number plus 1 from when
+the event gets a counter until it gives it back, and `offset` plus the counter,
+sign-extended, is the count. The PMU interrupt that programs the counter again
+brings the page up to date before it returns to user space
+(`armpmu_event_set_period`), or, when another CPU has the list of the CPU's or
+the task's events, has the CPU's mux timer do it.
+`time_zero` is the clock at a user counter value of 0 for either sign of the
+distance between the counter user space reads and the kernel's
+(`user_time_zero`).
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -3555,7 +3651,15 @@ has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
 of an event that is on, and the close of an event's descriptor have them in the
 ring before they return. An exiting thread's events leave its CPU first, then
 what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
-events' `POLLHUP` (`perf_event_exit_task_context`).
+events' `POLLHUP` (`perf_event_exit_task_context`). This is the first step of a
+thread's exit, before the wake of who joins it (`mm_release`) and before
+`exit_files`, so a process that is killed closes its perf
+events and every other file, with what a wait in `poll`, `select` or
+`epoll_wait` held, before it is a zombie. From that step on
+`perf_event_open` on the thread is `ESRCH` (`TASK_TOMBSTONE`): the exit marks the
+task and then looks for its events, and an open publishes its event and then
+reads the mark. No tracepoint that the thread hits after that step counts for
+its own events.
 A tracepoint hit counts in the events it is for right where it happens
 (`perf_trace.rs`, `perf_tp_event`): the events of its CPU, a cgroup's only while
 the task is in that cgroup or one below it, and those of the running task; the
@@ -3569,21 +3673,42 @@ one, or the CPU itself does when its ring is a quarter full and it holds no lock
 any more (`deferred_wake::Work::TraceRecords`, or the exit of a system call).
 Reading the samples makes no reason to read again. A sample that finds the ring
 full is counted as lost for its event.
-On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
-and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
-system-wide hardware event.
+What one CPU does to a counter of another (`perf_cross_cpu.rs`: a read, a
+disable, a close, and the check of an event at open) goes there with
+`narf_lib::smp_call`, Linux `smp_call_function_single`, in both x2APIC and
+xAPIC mode. The function runs with interrupts masked and maybe on top of a wait
+that has a lock, so it takes each lock that such code can hold only if it is
+free and otherwise changes nothing and has the caller call again.
 Committed exec, comm-change, fork/clone-process, mmap, and thread-exit paths
 emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
 `perf_iterate_sb` sends them: to the CPU-wide events of the CPU the record is
 made on and to the current task's events whose CPU is -1 or that CPU, each
 only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
 not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
-and removes its `remove_on_exec` ones before it makes the COMM and MMAP
-records (`perf_event_exec`). A program that is not dumpable, like one that gives
+and ends its `remove_on_exec` ones before it makes the COMM record and then the
+MMAP records of the new image (`perf_event_exec`). An event that ends so keeps
+its count, polls `POLLHUP`, leaves its group and leads none any more
+(`perf_event_exit_event` with `DETACH_GROUP`); the siblings of a leader are then
+events of their own. A program that is not dumpable, like one that gives
 its user other ids, ends every event on the task as its exit would
 (`perf_event_exit_task`): each keeps its count. `FORK`
-and `EXIT` (one per exiting thread) go to every event that asked for COMM,
+and `EXIT` (one per exiting thread; the thread of an exec that goes on as the
+main thread does not exit) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
+The other side-band records are in `perf_records.rs`. `context_switch` gives a
+task's event a `PERF_RECORD_SWITCH` each time the task leaves a CPU, with
+`MISC_SWITCH_OUT` and, if it was preempted, `MISC_SWITCH_OUT_PREEMPT`, or comes to
+one; a CPU's event gets `PERF_RECORD_SWITCH_CPU_WIDE` with the ids of the task on
+the other side, 0 for the idle task. The record of a task that left the CPU is
+made when the next one is known, with the time at which it left. `namespaces`
+gives `PERF_RECORD_NAMESPACES` at fork, `unshare` and `setns`. `ksymbol` and
+`bpf_event` give a record for each BPF program that is loaded or goes. With
+`inherit` and `inherit_stat`, a thread that inherited the event leaves its own
+count in a `PERF_RECORD_READ` when it exits, or its counts for the whole group
+with `PERF_FORMAT_GROUP`. `text_poke` is accepted, and nothing makes its record:
+no NARF code is patched while it runs.
+All of them name tasks by their numbers in the pid namespace of the task that
+opened the event (`perf_event_pid`, `perf_event_tid`), 0 for a task outside it.
 Variable records are eight-byte aligned;
 `sample_id_all` appends the selected TID/TIME/ID/STREAM_ID/CPU/IDENTIFIER
 identity fields in Linux order. A record wakes the ring's readers as
@@ -3592,8 +3717,10 @@ more bytes (half the data area, or with the `watermark` attribute its
 `wakeup_watermark`, at most the data area), and for an event without
 `watermark` whose `wakeup_events` is set, every that many samples. A wakeup
 sets `rb->poll` to `POLLIN | POLLRDNORM` and wakes every event attached to
-the ring (`ring_buffer_wakeup`); `poll` takes `rb->poll` (Linux
-`atomic_xchg`), so it reports one `POLLIN` per wakeup, not a level. An event
+the ring (`ring_buffer_wakeup`); a `poll` or `epoll_wait` that returns it takes
+`rb->poll` (Linux `atomic_xchg`), so it reports one `POLLIN` per wakeup, not a
+level. A wait looks at its files more than once before it returns, and a look
+takes nothing (`FileOps::acknowledge_poll_readiness`). An event
 polls `POLLHUP` while no ring is attached (none mapped yet, or its last
 mapping gone) and once its task has exited with no task still inheriting it
 (`is_event_hup`), and `POLLERR` when pinned and in error. The O_ASYNC owners
@@ -3624,6 +3751,9 @@ different record clock (`use_clockid`), opposite `write_backward`, a source with
 that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
 records go nowhere and the event may map a ring of its own.
+`PERF_EVENT_IOC_SET_BPF` gives a tracepoint event one program for as long as it is
+open: `EEXIST` for a second one, `EBADF` for a number that is no descriptor (-1
+too), `EINVAL` for what is no program of a type for tracing.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
 Its argument adds real-overflow credits (`event_limit`) and enables the event;
 each hardware overflow or admitted timer sample consumes one credit. The
@@ -3640,8 +3770,11 @@ Sample records also serialize `ADDR`, `CALLCHAIN`, `RAW`, `REGS_USER`,
 `DATA_PAGE_SIZE`, and `WEIGHT_STRUCT` in Linux
 field order. In particular, `ID`, `STREAM_ID`, `CPU` and `PERIOD` precede the
 variable-length `READ` and `CALLCHAIN` blocks, regardless of sample-bit order.
+`RAW` is a 32-bit size and the data, and the size takes in the padding to a
+multiple of eight; a sample without raw data has the size 4 and four zeros.
 Counting PMUs provide no sampled memory address or load/store
-metadata, so those fields carry Linux's unavailable value (`0`).
+metadata, so those fields carry Linux's unavailable value: `PERF_MEM_NA` for
+`DATA_SRC` and 0 for the others.
 A call chain is Linux's `get_perf_callchain`: for a sample of the kernel,
 `PERF_CONTEXT_KERNEL`, the interrupted IP and the return addresses that
 `narf_scheduler::unwind::walk_kernel` finds; then, for every task that has a user
@@ -3679,7 +3812,7 @@ space or does not fit a record's 16-bit size; bytes past `dyn_size`, which could
 not be read, are zero. An empty dump omits the `dyn_size` word, as in Linux.
 Sample headers identify user versus kernel context through `misc`, and their
 CPU field identifies the captured source CPU even when another CPU drains it.
-Sample and COMM/MMAP/FORK/EXIT records export Linux process/thread IDs;
+Records export Linux process/thread IDs;
 private scheduler TaskIds remain internal to event matching and memory lookup.
 `CODE_PAGE_SIZE` is resolved against the sampled
 task's registered address-space mapping and reports its real 4 KiB, 2 MiB, or
@@ -3694,19 +3827,42 @@ event with a frequency takes a new frequency, up to
 event that does not sample, 0, a frequency above the limit, a period with its
 top bit set, and one that the CPU's `limit_period` hook would lengthen; `EFAULT`
 for a bad pointer.
-On aarch64, fixed-period `PERF_COUNT_HW_CPU_CYCLES` sampling uses the
-architectural 64-bit cycle counter, a firmware-discovered level-sensitive
-PMUv3 PPI, and the same deferred mmap-ring producer. The end-to-end QEMU gate
-requires a real PMCCNTR overflow, GICv3 dispatch, PMOVS acknowledgement, and
-visible mmap sample. Instructions, cache misses, branch instructions, branch
-misses, and raw architectural event numbers are admitted only when the
-corresponding PMCEID bit proves that the PMUv3 implementation supports them.
-Their programmable-counter overflows use the same PPI and deferred producer.
+On aarch64 an event is one of an `ArmPmu` (`armpmu_event_init`,
+`__armv8_pmuv3_map_event`). `perf_event_open` finds it by the PMU's own type, by
+the type in the upper half of a hardware or cache `config`, or, as
+`perf_init_event` does, by asking every PMU, the last registered first.
+Hardware and cache events come from Linux's maps, those of the CPU model
+included, and are `ENOENT` when PMCEID does not name them; numbers out of range
+are `EINVAL`; a raw event is taken as given except CHAIN (`EINVAL`). An event of
+a CPU that is not the PMU's is `ENOENT`, one with a branch stack `EOPNOTSUPP`,
+sampling on a PMU without an interrupt `EOPNOTSUPP`, a threshold above
+`threshold_max` `EINVAL`, and a group that the counters could never hold at once
+or that mixes two PMUs `EINVAL` (`validate_group`). `exclude_user`,
+`exclude_kernel` and `exclude_hv` become the U, P and NSH filters;
+`exclude_host` counts guests, of which there are none.
+An open takes no counter. Every event of a CPU or a task is given one by the
+scheduler of the CPU it counts on, and a failed open, a disable or a close
+leaves none behind. Disabling, reading, resetting, closing and
+`PERF_EVENT_IOC_PERIOD` act on the counter where it is, on another CPU through
+a synchronous call. The counter's own 64-bit count has every period, so a
+sample adds none. The PMU interrupt has its handler from the first open on
+(`arm_pmu.c` requests it when it registers the PMU). It is an ordinary
+interrupt, as on Linux unless booted with `irqchip.gicv3_pseudo_nmi=1`: an
+overflow while interrupts are masked, which in NARF includes system calls, is
+sampled where they are unmasked. Periods, frequencies, the throttle and their
+records are those of x86_64 below: any period from 1 to 2^63 - 1 is taken, and
+`armpmu_event_set_period` loads a long one in parts. The page of an event that
+user space reads is brought up to date after every interrupt, tick or new period
+that programmed its counter.
 Successful `mmap(2)` commits emit `PERF_RECORD_MMAP` or `MMAP2` for executable
-and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`. File mappings
-carry the fd's recorded path and stable filesystem inode; anonymous mappings
-are named `//anon`. MMAP2 reports the actual single NARF VFS device namespace
-as 0:0 and generation zero because the VFS does not yet version inode
+and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`, and so does an
+`mprotect(2)` for each mapping whose protection it changed
+(`perf_event_mmap` in `mprotect_fixup`). The record of a mapping that is not
+executable has `MISC_MMAP_DATA`. File mappings
+carry the path, device and inode that `/proc/<pid>/maps` has; anonymous mappings
+are named `//anon`. With `build_id`, an MMAP2 of an ELF file that has a GNU build
+id carries that in their place (`MISC_MMAP_BUILD_ID`). The generation is zero
+because the VFS does not version inode
 identities. Request-only controls such as `MAP_FIXED` are not leaked as VMA
 flags. The ELF loader retains the exact committed PT_LOAD address, rounded
 length, file offset, protection, and PIE/interpreter bias until the shared
@@ -3715,11 +3871,11 @@ main-stack VMA is emitted as `[stack]`; guard and kernel-private TLS mappings
 are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
-An absent PMU returns `ENODEV`, permitting upstream perf record/top to retry
-legacy cycles with software CPU/task clocks. Unsupported layouts retain
-`EOPNOTSUPP`; a sampling per-CPU event that finds no free counter at open
-retains `EBUSY`. Counting events never fail open for lack of a counter: they
-multiplex.
+An absent PMU returns `ENOENT`, permitting upstream perf record/top to retry
+legacy cycles with software CPU/task clocks. So do a type that is no PMU's and a
+software event past `PERF_COUNT_SW_MAX`, since `perf_init_event` ends with it when
+no PMU takes an event. Unsupported layouts retain `EOPNOTSUPP`. No event fails
+open for lack of a free counter: it multiplexes.
 
 Hardware events are scheduled the way Linux `kernel/events/core.c` schedules
 perf contexts. Each event keeps, under its scheduling lock (Linux
@@ -3736,11 +3892,9 @@ and releases every counter (`perf_event_context_sched_out`), so migration
 carries the accumulated value while never reusing an origin CPU's MSR identity.
 PMU slot allocation, sampling overflow state, and LVT-PC routing are per
 logical CPU; the switch-in path installs the shared PMI vector in each
-destination CPU before arming its first sampled counter. On x86_64, counting
-`pid == -1` events form the CPU context of their CPU: they hold no counter from
-open, are scheduled by that CPU, and multiplex like task events, so an
-oversubscribed CPU no longer returns `EBUSY`. A sampling `pid == -1` event, and
-any aarch64 one, still owns its counter from open to close.
+destination CPU before arming its first sampled counter. `pid == -1` events
+form the CPU context of their CPU: they hold no counter from open, are scheduled
+by that CPU, and multiplex like task events, whether they count or sample.
 Rotation is Linux `perf_mux_hrtimer_handler`: one pinned hard-IRQ hrtimer per
 CPU, armed when a context on it has a waiting flexible group and ticking every
 `perf_event_mux_interval_ms` of its core PMU (`PERF_CPU_HRTIMER`, 1000/HZ = 1 ms,
@@ -3749,34 +3903,73 @@ flexible groups of the CPU context and of the task context switched in there
 out, moves the first to the tail (`rotate_ctx`) and schedules them in again,
 independently of user-mode returns, so a task running in the kernel also
 rotates. The same timer, started with no delay, is how another CPU asks this
-one to schedule an event in (an enable) or out (a disable or close from a
-context holding locks); the callback takes the registry only with `try_lock`
-and retries, because a peer holding it may be waiting on this CPU's IPI.
-Published events are listed by context (`EventRegistry`): by CPU for the events
-of a CPU and those of its cgroups, and by task for the events opened on a task
-or inherited by it, as Linux reaches them from the CPU's `cpuctx` and
-`task->perf_event_ctxp`. The hooks of a context switch, a page fault, an
-`mmap`, a fork, an exec and an exit walk the events of the task that made them
-and those of its CPU. How many a hook walks is bounded by the events on the
-task, each of which holds a descriptor and charged memory, and by the CPU and
-cgroup events of its CPU, which need `CAP_PERFMON` while
-`kernel.perf_event_paranoid > 0`. All lists share one lock, where Linux has one
-for each context, so a hook can wait for one about another task. A task that no
-event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
-CPU or a cgroup) does not take the lock, except when its process exits while a
-task event exists and when a thread that is not the main one execs.
+one to schedule an event in: an open or an enable publishes the event, drops
+every lock, starts the timer of each CPU that has the event's context, or runs
+one of its tasks, and waits up to a millisecond until the pass is over
+(`perf_install_in_context`, `perf_event_enable`). A task that runs gets an event
+opened on it there and then (`perf_task_install`): the open makes every CPU pass
+a barrier and then looks at what each runs, so a task that is not found running
+sees the event at its next switch in. A CPU that is asked between two tasks looks
+again a millisecond later.
+The scheduler's hooks, which also make the switch records and load the debug
+registers, the software events and the timer find events by context
+(`perf_context.rs`), as Linux does in the CPU's `cpuctx` and in
+`task->perf_event_ctxp`. Each CPU has a list of its own events and those of its
+cgroups, under its own lock. The events that track a task, opened on it or
+inherited by it, are in one of 256 lists, by a hash of the task's id, each with
+its own lock. A context switch takes the lock of its CPU and of its task, and so
+waits only for a CPU that changes or walks the same two; it walks the events of
+that task and the cgroup events of that CPU. No occurrence of a software event
+is passed over because a lock is taken. An entry holds no reference: an event
+leaves the lists, waiting for their locks, before any of it goes, so a hook or
+an interrupt never has the last reference to an event and never runs its
+destructor. The locks go in the order registry, CPU, task, event; none is taken
+in an NMI, and no list's is held while memory is allocated.
+What an open, a close, an `mmap`, a fork, an exec, an exit or the sample drain
+does goes by the registry of all events (`EventRegistry`), which lists them by
+the same contexts under one lock of its own. They walk the events of the task
+that made them and those of its CPU. How many a hook walks is bounded by the
+events on the task, each of which holds a descriptor and charged memory, and by
+the CPU and cgroup events of its CPU, which need `CAP_PERFMON` while
+`kernel.perf_event_paranoid > 0`. A task that no event can concern (none tracks
+it, by `PERF_TASK_FILTER`, and there is none of a CPU or a cgroup) takes no lock
+at all, except when a thread that is not the main one execs.
+A CPU that stops folds and gives back every counter first and gets none until it
+runs again (`perf_hotplug.rs`, which the kernel calls through
+`narf_lib::perf::cpu_down` and `cpu_up`). A CPU that is unplugged, as each
+secondary CPU is in a suspend to RAM or to disk, also ends its own events and
+those of its cgroups (`perf_event_exit_cpu`): they are off, leave their context
+and their group for good, keep their count, and count nothing if they are
+enabled again. An event of a task counts again as soon as its task runs, there
+or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
+CPU, the events only pause. An event for a CPU that is down is `ENODEV`. On
+aarch64 the PMU of a CPU that runs again is reset before any event gets a
+counter there (`cpu_pm_pmu_notify`, `arm_perf_starting_cpu`).
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);
 inherited descendants running concurrently add their own intervals, as Linux
-sums child events. `PERF_EVENT_IOC_RESET` zeroes the count only.
+sums child events. A child inherits a group as `inherit_task_group` says: by the
+leader's `inherit`, only as a thread with `inherit_thread`, and not a `sigtrap`
+event when the clone clears the signal handlers. All tasks of an inherited event
+share it, and it also keeps what each task counted (`TaskCounts`): for a
+`PERF_SAMPLE_READ`, which holds the sampled task's own count and so needs
+`PERF_SAMPLE_TID` (`EINVAL`), and for the `PERF_RECORD_READ` that a child leaves
+after its `PERF_RECORD_EXIT` with `inherit_stat`. When the parent exits its
+children go on counting, and the event polls `POLLHUP` with the last of them.
+`PERF_EVENT_IOC_RESET` zeroes the count of the event and of its live children;
+the times and what exited children counted (`child_count`) stay.
 `enable_on_exec`, `inherit`, `PERF_FORMAT_TOTAL_TIME_{ENABLED,RUNNING}` and
 `PERF_FORMAT_GROUP` (the leader's times) follow from this. `read(2)` first
 folds every counter the event (and, for a group read, each sibling) owns on
-another CPU there, through the remote-PMU IPI mailbox (`perf_event_read`);
-`PERF_EVENT_IOC_DISABLE` reads, disables, then schedules the counters out the
-same way. Close releases a counter on another CPU through that CPU's mux
-timer. Sampling events carry the exact hardware `period_left` across rotation
+another CPU there (`__perf_event_read`). `PERF_EVENT_IOC_DISABLE`, a close and
+an exit stop the event's counters on every CPU, with a disabled leader's whole
+group, before they return (`__perf_event_disable`, `__perf_remove_from_context`).
+If a CPU does not answer, its counter belongs to no event from then on, and its
+mux timer gives it back; on aarch64 the counter is free at once, and the next
+event that gets it stops it first. A leader's list of siblings holds no reference: a
+sibling leaves it before it goes away, so no interrupt drops the last one.
+Sampling events carry the exact hardware `period_left` across rotation
 and migration; the first overflow after resume reports that shortened period,
 then reloads the configured full period.
 
@@ -3843,8 +4036,8 @@ online CPU that reaches the same counters, whichever was asked for (`event->cpu`
 A CPU that does not reach the controller is `ENODEV`, a group with more events than
 the PMU has counters `EINVAL`. The timer that `power` has looks at these too, and
 sets a memory controller's counter back before it reaches its end. Groups of
-different PMUs do not wait for each other's counters. An event stays with the CPU
-that counts it when that one goes off.
+different PMUs do not wait for each other's counters. An event ends
+with the CPU that counts it when that one is unplugged.
 
 `cstate_core`, `cstate_pkg` (`cstate_die` with several dies in a package) and
 `cstate_module` (`intel/cstate.c`) have the idle-state residencies that an Intel CPU
@@ -3899,7 +4092,11 @@ it: a period may be as short as asked for, because an event that has
 until the next tick, or until its leader is scheduled in again or gets a new
 period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
 `PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
-trailer) in the order of the samples. `max_samples_per_tick` is
+trailer) in the order of the samples. The tick is `TICK_NSEC`: aarch64, whose
+periodic timer is slower, has a pinned hard-IRQ hrtimer for it on each CPU, which
+runs from an overflow there to the next tick, and on while an event is throttled
+or one with a frequency has a counter there. A tick that comes late does not put
+off the next one. `max_samples_per_tick` is
 `kernel.perf_event_max_sample_rate` over the tick rate, and
 `perf_sample_event_took` lowers both when the overflow interrupts take more of
 the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
@@ -3931,23 +4128,21 @@ is sent (`TRACE_SIGNAL_*`), and `signal:signal_deliver` which action is taken.
 `_wait`, `_exit` and `_free` follow a task's life. All pids are of the first pid
 namespace.
 `PERF_EVENT_IOC_SET_FILTER` takes the filter language of
-`kernel/trace/trace_events_filter.c` (`EINVAL` for what is no tracepoint, `EEXIST`
-for a second one). `PERF_EVENT_IOC_SET_BPF` attaches a program to the event's
+`kernel/trace/trace_events_filter.c` (`EINVAL` for what is no tracepoint, since no
+PMU has address filters, `EEXIST` for a second one). `PERF_EVENT_IOC_SET_BPF` attaches a program to the event's
 tracepoint: a hit is counted and sampled only if bit 0 is set in what each of
 the tracepoint's programs returns for it.
 `PERF_EVENT_IOC_QUERY_BPF` lists the programs' ids. A tracepoint event in a group
-is on only while the group's leader is.
+is on only while the group's leader is. What each task of an event that children
+inherit has counted is kept with the place where its hits find the event, until
+the task leaves the event (`trace::untrack`).
 Linux's kprobe and uprobe PMUs do not exist here, as in a kernel without
 `CONFIG_KPROBE_EVENTS` and `CONFIG_UPROBE_EVENTS`.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
-queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`.
+queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`, and
+`TRAP_PERF_FLAG_ASYNC` in `si_perf_flags` if the task has SIGTRAP blocked
+(`send_sig_perf`).
 `exclude_guest` is accepted because NARF never executes nested guest context.
-The `ksymbol` and `bpf_event` record selectors are also accepted as empty
-domains: NARF has neither a runtime kernel-symbol loader nor a BPF VM, so no
-such lifecycle event can occur. A software-dummy event selecting only that
-empty BPF sideband domain may also request watermark wakeups: with no possible
-records, every watermark has the same observable empty-ring semantics. This
-does not suppress an implemented event.
 The adapter must not synthesize plausible values for an unavailable hardware
 event. The audited command matrix and remaining gaps live in
 `observability/PERF_LINUX_COMPAT_AUDIT.md`.
@@ -3983,17 +4178,21 @@ ledgers), and `PERF_COUNT_SW_PAGE_FAULTS`, `PERF_COUNT_SW_CONTEXT_SWITCHES`,
 `PERF_COUNT_SW_CPU_MIGRATIONS`, `PERF_COUNT_SW_PAGE_FAULTS_MIN`,
 `PERF_COUNT_SW_PAGE_FAULTS_MAJ`, `PERF_COUNT_SW_ALIGNMENT_FAULTS`,
 `PERF_COUNT_SW_CGROUP_SWITCHES` (per-CPU counters in `narf_lib::perf` for
-CPU-wide events, direct attribution to task-bound events through the
-`note_sw_event` hook — fault entry for page faults, trap-handler heal sites
-for minor/major, the switch hook for context switches, migrations and cgroup
-switches). A cgroup switch is a context switch between tasks of different
+CPU-wide events, direct attribution to task-bound events, and to CPU-wide ones
+with `exclude_user` or `exclude_kernel`, through the `note_sw_event` hook — fault
+entry for page faults, trap-handler heal sites for minor/major, the switch hook
+for context switches, migrations and cgroup switches). A cgroup switch is a context switch between tasks of different
 cgroups, counted for the outgoing one; the idle task is in the root, and moving
-a task counts nothing (`perf_event_task_sched_out`). All seven are counting-only:
-sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
+a task counts nothing (`perf_event_task_sched_out`). A migration is the
+scheduler's own: the first switch-in after the task's slice began on another CPU
+than the last one counts it, on the new CPU (`perf_event_task_migrate`). All
+seven sample too (§3.1).
+A minor or major fault that demand paging resolved has no registers and no
+address in its sample, since the resolution may have slept.
+`PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY
-map type, no `bpf_perf_event_output` helper); both still decline as
-EOPNOTSUPP. On aarch64 a major fault on a swapped page has no counting site
+map type, no `bpf_perf_event_output` helper); both open and stay 0. On aarch64 a major fault on a swapped page has no counting site
 yet (swap-in batching lives only in the x86_64 demand path).
 Hardware events require a real programmable PMU. Task-scoped events follow
 scheduler execution across CPUs; per-CPU events count on their named CPU.
@@ -4006,7 +4205,12 @@ not invalidate mapped frames. The owner reference is keyed by a stable
 address-space incarnation rather than PID: a real fork copies the bucket,
 `CLONE_VM` processes share it without duplication, and task migration is
 irrelevant. It mirrors `MAP_FIXED` region splitting and is released by
-`munmap(2)` or final address-space teardown after leaf invalidation. This
+`munmap(2)` or at the end of `exit_mmap`, with the address space's last user,
+after leaf invalidation. An operation only puts the owner rows it takes off
+aside while it holds its locks, and lets go of them (`remove_vma`: the file, a
+driver's buffer, a perf ring) after it released them and before it returns
+(`mapped_file::release_retired`). An `exec` leaves the unmapping of the old image
+to a worker, unless it maps something that a driver takes back. This
 registry lives in userspace compatibility code so address-space regions do not
 gain a filesystem dependency.
 
@@ -4523,7 +4727,12 @@ not arise from truncating an IPv6 address into the IPv4 table. The
 reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
-guard. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
+guard; connected stream sockets and raw sockets have one too. A datagram bind
+reads the option, and looks whether the socket is bound, with
+`INET6_DGRAM_BOUND` locked, and stores the port before it unlocks. The option is
+checked and stored with that lock and `state` held, so neither comes in the
+middle of the other. A connect autobinds first, and then checks the option
+against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
 UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
 `::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
 connect/send with `ENETUNREACH`.
@@ -4534,6 +4743,22 @@ reservation space. This mirrors Linux's `udp_v4_get_port` and
 while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
+
+**Lock order of a socket.** `lock_sock` of Linux is two spinlocks here. A
+socket's `state` (what it is bound and connected to, its queues) is taken
+before its `options` (what `setsockopt` stored), never with `options` held.
+The bound UDP sockets of a family (`INET_DGRAM_BOUND`, `INET6_DGRAM_BOUND`)
+come before both; TCP's listeners, and then its bind records, come after
+`state` and before `options`. A path that needs one lock after the other lets
+go of the first. An option that goes by the connection, such as `TCP_INFO`,
+`IP_MTU`, `IPV6_V6ONLY` or `TCP_WINDOW_CLAMP` with 0, looks at `state` first and
+keeps it until the value is read or stored, so that no `connect` or `listen`
+comes in between. An option that a TCB has a copy of is stored in `options`
+first; then `state` is locked and the TCB that it names, if any, gets what
+`options` says (`SocketFile::update_tcb`). A connect keeps `state` locked from
+the copy of the options until the TCB is in it, so an option set meanwhile is in
+that copy or finds the TCB. A listener's TCB gets its options the same way. A
+kTLS context's transmit side is taken before its receive side.
 
 `AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
 caller’s transport header and payload on the selected IPv4 route. A raw UDP
@@ -4566,20 +4791,31 @@ requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
-`SIOCGIFHWADDR`, and `SIOCGIFINDEX`. `SIOCGIFNAME` consumes `ifr_ifindex` and
+`SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
+device transmit queue length in `ifr_qlen`. `SIOCGIFNAME` consumes `ifr_ifindex` and
 writes the matching NUL-terminated interface name; an absent or nonpositive
 index is `ENODEV`. The other getters consume the interface name. Each consumes
 and returns the native
 64-bit 40-byte `struct ifreq`, resolves the interface in the socket's network
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
-`SIOCSIFFLAGS`, `SIOCSIFMTU`, and `SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
+`SIOCSIFHWADDR` invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
 return `EINVAL`.
+
+The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
+netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
+prefix to a new address, preserves the prefix on a repeated address, and
+removes the primary on `0.0.0.0`. `SIOCSIFNETMASK` changes its prefix and
+connected route. Both getters report the configured binding. Reading either
+field or setting the mask without an address returns `EADDRNOTAVAIL`.
+A wrong sockaddr family, multicast address, or noncontiguous mask returns
+`EINVAL` without changing the binding.
 
 Device-backed MTU/MAC changes invoke the driver's `iface::DeviceControl`
 callback before publishing new metadata. A busy hardware transaction returns
@@ -4649,6 +4885,12 @@ value is `< 1` or `>= pid_max`, `EEXIST` when it is in use; it does not move
 the cyclic cursor. In a child pid namespace whose init has exited, allocation
 is `ENOMEM` after the per-level `EINVAL`/`EEXIST`/`EAGAIN` checks, as Linux's
 `PIDNS_ADDING` test is.
+
+Two tables map a task to its pid namespace and to the one of its future
+children (`task_active_pid_ns`, `nsproxy->pid_ns_for_children`). Each has a
+spinlock, and neither is taken with the other one held. A task that has no
+entry in the second table is looked up in the first after the second is
+unlocked. A namespace that an entry held is let go of with both unlocked.
 
 `/proc/sys/kernel/ns_last_pid` (mode 0666) reads `cursor - 1` of the caller's
 active pid namespace; a write requires `CAP_SYS_ADMIN` or
@@ -4796,9 +5038,12 @@ SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
 socket's channels: LOW (the default) to FIPS on L2CAP, SDP to HIGH on RFCOMM,
 anything else EINVAL. Listeners, connects and accepted sockets carry it. A
-connected L2CAP socket reads its link's level and key length; asking it for
-more than it opened with is EOPNOTSUPP unless the link gives that level
-already, as the link is not authenticated again under an open channel.
+connected L2CAP socket reads its channel's level, which is what it asked for
+last or what the link got since, and the link's key length. Asking it for
+more with `BT_SECURITY` has the link secured again, and what the socket sends
+waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
+`L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
+is EINVAL, though the level is kept.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time

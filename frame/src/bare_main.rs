@@ -403,9 +403,10 @@ async fn rcu_reclaim_kthread(worker: usize) {
         })
         .await;
 
-        // `run_offloaded_reclaim_for` clears this queue's coalescing bit before it
-        // takes the list. A concurrent publisher therefore invokes the hook
-        // again, leaving this worker's work bit set for the next loop.
+        // `run_offloaded_reclaim_for` runs for a few milliseconds at most. It
+        // invokes the hook again if callbacks are left, and so does a publisher
+        // that comes while it runs, which leaves this worker's work bit set for
+        // the next loop.
         let _ = narf_rcu::run_offloaded_reclaim_for(worker);
         // Under sustained publication the work bit can stay set indefinitely.
         // Finish this poll so the CPU can report a real QSBR boundary between
@@ -1325,6 +1326,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     if let Some(level) = narf_boot::args().console_loglevel() {
         console::klog::set_console_loglevel(level);
     }
+    // From here on a panic knows whether `panic=` wants a restart, and how.
+    console::panic_setup(narf_boot::args().tokens());
+    narf_power::reboot::install_panic_restart();
 
     let _ = writeln!(
         console::Writer,
@@ -2162,12 +2166,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     source,
                     narf_interrupts::aarch64::timer_ppi()
                 );
-                // Install the unified `narf_memory::tlb_shootdown::shootdown`
-                // → SGI fan-out hook on aarch64 too.
-                narf_interrupts::install_tlb_shootdown_bridge();
-                // membarrier(2)'s cross-CPU barrier SGI. Unlike the shootdown
-                // SGI this one is load-bearing on aarch64: inner-shareable TLBI
-                // broadcasts in hardware, a peer's memory barrier does not.
+                // membarrier(2)'s cross-CPU barrier SGI. A TLB shootdown needs
+                // none on aarch64: inner-shareable TLBI broadcasts in hardware,
+                // a peer's memory barrier does not.
                 narf_interrupts::install_membarrier_ipi();
             }
             Err(e) => {
@@ -4023,20 +4024,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     n_pcie,
                     n_mmio
                 );
-                if let Some(dtb) = info.dtb_phys {
-                    // SAFETY: the bus walker already validated this live,
-                    // identity-mapped firmware blob.
-                    if let Some(ppi) = unsafe { narf_bus::aarch64::discover_pmu_ppi(dtb) } {
-                        if narf_interrupts::aarch64::gic::configure_pmu_ppi(ppi).is_ok() {
-                            let _ = writeln!(
-                                console::Writer,
-                                "  pmu: firmware-routed PPI {} enabled",
-                                ppi
-                            );
-                        }
-                    }
-                }
-
                 // PCIe BAR self-allocator. NARF on QEMU virt boots
                 // via `-kernel` without firmware, so PCIe BARs come
                 // up unassigned (read as 0). Initialise the MMIO
@@ -4260,6 +4247,22 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     started,
                     narf_lib::smp::online_count()
                 );
+                // The PMUs, once each CPU type can be asked what it has.
+                // SAFETY: BSP, GIC up, `start_aps` has returned; the DTB was
+                // validated by boot/aarch64.
+                let _ = unsafe {
+                    narf_interrupts::aarch64::pmu_probe::probe(info.dtb_phys.map(|p| p.raw()))
+                };
+                for pmu in narf_arch::aarch64::pmu::pmus() {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  pmu: {} on CPUs {}, {} event counters{}",
+                        pmu.name,
+                        pmu.cpus.list(),
+                        pmu.caps.counters,
+                        if pmu.has_irq { "" } else { ", no interrupt" }
+                    );
+                }
                 // `boot.S` leaves a 2 GiB identity window in TTBR0 (Device at
                 // 0x0, Normal RAM at 0x4000_0000) that nothing replaces
                 // outside a user address space or a domain root, so
@@ -6898,7 +6901,15 @@ fn run_async_demo() -> ! {
     // The OOM reaper is likewise persistent and boot-preallocated. Enqueue and
     // final address-space task detach only set a bit and wake this task; they
     // never allocate a fresh kernel stack while the reserve is exhausted.
-    let oom_reaper_tid = narf_scheduler::spawn_stackful(oom_reaper_kthread());
+    //
+    // It runs on any CPU, as in Linux, so that a boot CPU that is stuck cannot
+    // keep a victim's memory. The kswapd workers make the same `reap_all` pass
+    // on their CPUs, and `reap_all` lets one pass run at a time.
+    let oom_reaper_tid = narf_scheduler::spawn_stackful_with_spec(
+        oom_reaper_kthread(),
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions::default(),
+    );
     narf_userspace::handlers::set_proc_comm(oom_reaper_tid.raw(), "oom_reaper");
     narf_memory::oom::set_reaper_wake_hook(oom_reaper_kick);
 

@@ -97,7 +97,8 @@ static SHARED_FRAME_HOOKS: IrqSafeSpinLock<Option<SharedFrameHooks>> = IrqSafeSp
 type AddressSpaceDropHook = fn(u64);
 static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
     IrqSafeSpinLock::new(None);
-static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
+type AddressSpaceUnusedHook = fn(u64) -> bool;
+static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceUnusedHook>> =
     IrqSafeSpinLock::new(None);
 type AddressSpaceForkHook = fn(u64, u64);
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
@@ -285,14 +286,16 @@ fn is_external_shared(perms: RegionPerms) -> bool {
 }
 
 /// Install the callback which retires ownership metadata kept above the
-/// memory crate when an address space reaches its last reference.
+/// memory crate when nothing is mapped in an address space any more: at the end
+/// of [`AddressSpace::exit_mmap`], and again at its last reference.
 pub fn install_address_space_drop_hook(hook: AddressSpaceDropHook) {
     *ADDRESS_SPACE_DROP_HOOK.lock() = Some(hook);
 }
 
 /// Install the callback which gives back what an address space holds on files for
-/// its users alone ([`AddressSpace::release_unused`]).
-pub fn install_address_space_unused_hook(hook: AddressSpaceDropHook) {
+/// its users alone ([`AddressSpace::release_unused`]). It says whether the
+/// address space must be torn down before its last user goes on.
+pub fn install_address_space_unused_hook(hook: AddressSpaceUnusedHook) {
     *ADDRESS_SPACE_UNUSED_HOOK.lock() = Some(hook);
 }
 
@@ -1024,8 +1027,8 @@ struct DeferredFlush {
 
 impl DeferredFlush {
     /// Drain threshold in 4 KiB pages: one tag-wide broadcast per this much
-    /// quarantined memory. 512 pages (2 MiB) matches the ranged-flush
-    /// ceiling — past it a single flush was already tag-wide, so batching
+    /// quarantined memory. 512 pages (2 MiB) is well past the longest ranged
+    /// flush, so a single unmap of that size is tag-wide as well and batching
     /// N unmaps into one costs no extra invalidation breadth. Charged with
     /// the pages of the unmapped mappings, never with the invalidation
     /// span: a span is at least one 512-page granule whenever the unmap
@@ -3735,8 +3738,9 @@ impl AddressSpace {
     /// The caller was the last user (`mm_users`), or is the only one and will not
     /// use this address space again: what its mappings hold for a user goes now, and
     /// not with the last reference. Does nothing while there are others. No lock may
-    /// be held.
-    pub fn release_unused(&self) {
+    /// be held. Returns whether the caller must run [`Self::exit_mmap`] itself, and
+    /// not leave it for later.
+    pub fn release_unused(&self) -> bool {
         let state = self
             .membarrier_task_state
             .load(core::sync::atomic::Ordering::Acquire);
@@ -3744,10 +3748,32 @@ impl AddressSpace {
             .address_space_id
             .load(core::sync::atomic::Ordering::Acquire);
         if state >> LIVE_USER_TASKS_SHIFT > 1 || id == 0 {
-            return;
+            return false;
         }
         // Not called under its lock, like the drop hook.
         let hook = *ADDRESS_SPACE_UNUSED_HOOK.lock();
+        hook.is_some_and(|hook| hook(id))
+    }
+
+    /// Run the drop hook: nothing is mapped here any more, so what the mappings
+    /// held can go (Linux `exit_mmap`'s `remove_vma`). No lock may be held, since a
+    /// file or a driver's buffer may go for good.
+    fn release_owners(&self) {
+        let id = self
+            .address_space_id
+            .load(core::sync::atomic::Ordering::Acquire);
+        if id == 0 {
+            return;
+        }
+        // Copy the hook out and drop the guard BEFORE calling it. As
+        // `if let Some(hook) = *ADDRESS_SPACE_DROP_HOOK.lock()` the guard
+        // lived through the call, so `mapped_file::drop_address_space` —
+        // which drops every file owner, i.e. arbitrary destructors — ran
+        // holding this GLOBAL IrqSafeSpinLock with IRQs masked. Once
+        // teardown moved into a stackful reclaim task, a destructor that
+        // cooperatively yielded parked with the lock held and every CPU
+        // tearing down another address space spun on it forever.
+        let hook = *ADDRESS_SPACE_DROP_HOOK.lock();
         if let Some(hook) = hook {
             hook(id);
         }
@@ -8408,6 +8434,12 @@ impl AddressSpace {
                 );
             }
         }
+        // Passive holders keep this struct; what its mappings held must not
+        // stay with it. A region that is still here keeps its owner until Drop.
+        let empty = self.regions.lock().iter().next().is_none();
+        if empty && self.huge_regions.lock().is_empty() {
+            self.release_owners();
+        }
         pages
     }
 
@@ -9608,9 +9640,7 @@ impl AddressSpace {
     /// conservative residency history. A tag-0 root is cached only by the CPUs
     /// whose CR3 holds it, which includes a CPU that keeps it loaded after its
     /// task stopped running (lazy TLB); those are the CPUs the remote half
-    /// reaches. Ranged
-    /// invalidation covers small spans; a tag-wide invalidation is used past
-    /// the ceiling (mirroring Linux's `tlb_single_page_flush_ceiling`). Callers
+    /// reaches. `tlb_shootdown` makes a long range tag-wide. Callers
     /// MUST have already torn down / rewritten the covered leaves and must call
     /// this before frame reuse.
     fn flush_region_broadcast(&self, base: VirtAddr, pages: u64) {
@@ -9624,19 +9654,14 @@ impl AddressSpace {
     fn flush_region_broadcast_tables(&self, base: VirtAddr, pages: u64, freed_tables: bool) {
         #[cfg(target_arch = "x86_64")]
         {
-            const FULL_FLUSH_PAGE_CEILING: u64 = 512;
             if pages == 0 || !self.needs_remote_tlb_invalidation() {
                 return;
             }
-            let req = if pages > FULL_FLUSH_PAGE_CEILING {
-                crate::tlb_shootdown::ShootdownRequest::for_tag(self.translation_tag())
-            } else {
-                crate::tlb_shootdown::ShootdownRequest::for_range(
-                    self.translation_tag(),
-                    base.as_u64(),
-                    pages,
-                )
-            };
+            let req = crate::tlb_shootdown::ShootdownRequest::for_range(
+                self.translation_tag(),
+                base.as_u64(),
+                pages,
+            );
             if freed_tables {
                 crate::tlb_shootdown::shootdown_owned_freeing_tables(self.root.as_u64(), req);
             } else {
@@ -9657,25 +9682,17 @@ impl AddressSpace {
     /// on the writer CPU.
     #[cfg(target_arch = "x86_64")]
     fn flush_range_all_cpus(&self, base: VirtAddr, pages: u64) {
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
         if pages == 0 {
             return;
         }
-        if pages > FULL_FLUSH_PAGE_CEILING {
-            crate::tlb_shootdown::shootdown_owned(
-                self.root.as_u64(),
-                crate::tlb_shootdown::ShootdownRequest::for_tag(self.translation_tag()),
-            );
-        } else {
-            crate::tlb_shootdown::shootdown_owned(
-                self.root.as_u64(),
-                crate::tlb_shootdown::ShootdownRequest::for_range(
-                    self.translation_tag(),
-                    base.as_u64(),
-                    pages,
-                ),
-            );
-        }
+        crate::tlb_shootdown::shootdown_owned(
+            self.root.as_u64(),
+            crate::tlb_shootdown::ShootdownRequest::for_range(
+                self.translation_tag(),
+                base.as_u64(),
+                pages,
+            ),
+        );
     }
 
     /// Reclaim the resident private anonymous frames of this address
@@ -13330,6 +13347,29 @@ impl AddressSpace {
             .collect()
     }
 
+    /// The mappings of base pages that `[base, base+len)` touches, in address
+    /// order.
+    pub fn regions_metadata_intersecting(
+        &self,
+        base: VirtAddr,
+        len: u64,
+    ) -> alloc::vec::Vec<RegionMetadata> {
+        let lo = base.as_u64();
+        let Some(hi) = lo.checked_add(len) else {
+            return alloc::vec::Vec::new();
+        };
+        self.regions
+            .lock()
+            .overlapping(lo, hi)
+            .map(|r| RegionMetadata {
+                base: r.base,
+                len: r.len,
+                perms: r.perms,
+                kernel_page_kb: 4,
+            })
+            .collect()
+    }
+
     /// `mprotect_range` **without** the W^X end-state rejection.
     ///
     /// Not public: the only caller is `wx::jit_mprotect`, which has already
@@ -14222,7 +14262,7 @@ impl AddressSpace {
         guards: &BTreeSet<u64>,
         cow_readonly: bool,
     ) {
-        use crate::x86_64::paging::rewrite_4kb_scatter_range;
+        use crate::x86_64::paging::{rewrite_4kb_scatter_range, TLB_SINGLE_PAGE_FLUSH_CEILING};
         if self.root.as_u64() == 0 {
             return;
         }
@@ -14238,9 +14278,8 @@ impl AddressSpace {
         // A nonzero lifetime PCID can remain cached on any CPU where this AS
         // ran. Tag 0 flushes on context switch and needs remote invalidation
         // only while CLONE_VM permits concurrent execution.
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
         let broadcast = self.needs_remote_tlb_invalidation();
-        let use_full_flush = broadcast && total_pages > FULL_FLUSH_PAGE_CEILING;
+        let use_full_flush = broadcast && total_pages > TLB_SINGLE_PAGE_FLUSH_CEILING;
         for r in regions {
             // Fork rematerialize (`cow_readonly`) only re-marks the COW regions
             // clone_for_fork touched; every other region's perms are unchanged,
@@ -14424,7 +14463,7 @@ impl AddressSpace {
         let root_live = self.root.as_u64() != 0;
 
         #[cfg(target_arch = "x86_64")]
-        const FULL_FLUSH_PAGE_CEILING: u64 = 512;
+        use crate::x86_64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING;
         #[cfg(target_arch = "x86_64")]
         let broadcast = self.needs_remote_tlb_invalidation();
         #[cfg(target_arch = "x86_64")]
@@ -14445,7 +14484,7 @@ impl AddressSpace {
             changed_pages += changed;
             // Per-run remote invalidation up to the ceiling; past it, the
             // single full flush after the walk covers every restricted leaf.
-            if broadcast && changed != 0 && changed_pages <= FULL_FLUSH_PAGE_CEILING {
+            if broadcast && changed != 0 && changed_pages <= TLB_SINGLE_PAGE_FLUSH_CEILING {
                 crate::tlb_shootdown::shootdown_owned(
                     self.root.as_u64(),
                     crate::tlb_shootdown::ShootdownRequest::for_range(
@@ -14599,7 +14638,7 @@ impl AddressSpace {
         }
 
         #[cfg(target_arch = "x86_64")]
-        if broadcast && changed_pages > FULL_FLUSH_PAGE_CEILING {
+        if broadcast && changed_pages > TLB_SINGLE_PAGE_FLUSH_CEILING {
             crate::tlb_shootdown::shootdown_owned(
                 self.root.as_u64(),
                 crate::tlb_shootdown::ShootdownRequest::for_tag(self.translation_tag()),
@@ -17164,12 +17203,16 @@ impl AddressSpace {
             // A lifetime-scoped nonzero ASID keeps this address space's cached
             // translations across switches. Pool exhaustion falls back to
             // ASID 0 and the local full-invalidation path.
-            // SAFETY: `new_for_user` created `self.root` as a live L0 table;
-            // TTBR1 carries the executing kernel across this low-half switch.
-            // SAFETY: Valid memory or trusted environment
-            unsafe {
-                crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
-            }
+            // Interrupts stay off, as on x86_64: that invalidation is local, so
+            // it must run on the CPU whose TTBR0 was written.
+            narf_lib::sync::without_interrupts(|| {
+                // SAFETY: `new_for_user` created `self.root` as a live L0
+                // table; TTBR1 carries the executing kernel across this
+                // low-half switch.
+                unsafe {
+                    crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
+                }
+            });
             Ok(())
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -17907,24 +17950,9 @@ impl Drop for AddressSpace {
         // release above, but belong to the address space rather than to any
         // particular PID (CLONE_VM may give several processes the same mm).
         // Call with no VMA/shared-owner lock held so dropping a filesystem
-        // object cannot invert either transaction order.
-        let address_space_id = self
-            .address_space_id
-            .load(core::sync::atomic::Ordering::Acquire);
-        if address_space_id != 0 {
-            // Copy the hook out and drop the guard BEFORE calling it. As
-            // `if let Some(hook) = *ADDRESS_SPACE_DROP_HOOK.lock()` the guard
-            // lived through the call, so `mapped_file::drop_address_space` —
-            // which drops every file owner, i.e. arbitrary destructors — ran
-            // holding this GLOBAL IrqSafeSpinLock with IRQs masked. Once
-            // teardown moved into a stackful reclaim task, a destructor that
-            // cooperatively yielded parked with the lock held and every CPU
-            // tearing down another address space spun on it forever.
-            let hook = *ADDRESS_SPACE_DROP_HOOK.lock();
-            if let Some(hook) = hook {
-                hook(address_space_id);
-            }
-        }
+        // object cannot invert either transaction order. `exit_mmap` did this
+        // already for an address space whose last user it unmapped completely.
+        self.release_owners();
     }
 }
 

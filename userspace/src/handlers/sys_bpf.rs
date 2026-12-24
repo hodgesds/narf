@@ -727,6 +727,9 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             };
         }
     };
+    // "Upon success of bpf_prog_alloc_id(), the BPF prog is effectively publicly
+    // exposed ... perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_LOAD, 0)".
+    crate::perf_event::on_bpf_load(&prog);
 
     let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         alloc::sync::Arc::new(ProgFile::new(prog));

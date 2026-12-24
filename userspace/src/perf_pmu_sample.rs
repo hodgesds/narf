@@ -16,6 +16,7 @@
 use narf_arch::x86_64::pmu_ibs::IbsSample;
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::pmu_lbr::{BranchStack, MAX_BRANCHES};
+use narf_linux_perf_uapi::PERF_MEM_NA;
 #[cfg(not(target_arch = "x86_64"))]
 const MAX_BRANCHES: usize = 1;
 
@@ -24,9 +25,6 @@ const MAX_BRANCHES: usize = 1;
 const RAW_BYTES: usize = 4 * IbsSample::RAW_WORDS;
 #[cfg(not(target_arch = "x86_64"))]
 const RAW_BYTES: usize = 8;
-
-/// `PERF_MEM_NA`.
-const MEM_NA: u64 = 1 | (1 << 5) | (1 << 19) | (1 << 24) | (1 << 26) | (0xf << 33);
 
 const HAS_IP: u32 = 1 << 0;
 const HAS_MEMORY: u32 = 1 << 1;
@@ -132,7 +130,7 @@ impl PmuSample {
         if self.known & HAS_MEMORY != 0 {
             self.data_src
         } else {
-            MEM_NA
+            PERF_MEM_NA
         }
     }
 
