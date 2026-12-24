@@ -667,7 +667,8 @@ impl<P: Platform> Drop for Grant<'_, P> {
         st.bounce_used = 0;
         // SAFETY: as above.
         let stage = unsafe { st.stage.bytes() };
-        if stage.len() == STAGE_BYTES {
+        // The host may round the region up (both of ours do, to a page).
+        if stage.len() >= STAGE_BYTES {
             stage[..ST_ZERO].fill(0);
             stage[ST_MISC..].fill(0);
         }
