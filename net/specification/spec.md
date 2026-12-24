@@ -3095,13 +3095,13 @@ name `bond%d`, driver info "bonding" 5.4.0, carrier off, no address until
 `IFLA_ADDRESS` or the first slave). `IFLA_INFO_DATA` (`bonding::parse_data`,
 `bond_policy`) holds `IFLA_BOND_MODE`, `IFLA_BOND_MIIMON`,
 `IFLA_BOND_ACTIVE_SLAVE`, `IFLA_BOND_PRIMARY`,
-`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP` and
-`IFLA_BOND_MIN_LINKS`; options for machinery that does not exist (ARP
-monitoring, LACP parameters, peer notifiers, up/down delays) are
--EOPNOTSUPP except at their no-op defaults, and modes `802.3ad` /
-`balance-tlb` / `balance-alb` are -EOPNOTSUPP (no LACP or load/ARP
-balancing yet; an out-of-range mode is -EINVAL). A mode change needs the
-bond down with no slaves (-EBUSY otherwise).
+`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP`,
+`IFLA_BOND_MIN_LINKS`, and the delay, peer notifier, `fail_over_mac` and
+LACP rate / selection options, which are stored and reported. All seven
+modes are accepted; an out-of-range mode is -EINVAL. ARP monitoring
+(except at its off defaults), `use_carrier` 0 and any attribute not
+listed in `parse_data` are -EOPNOTSUPP. A mode change needs the bond down
+with no slaves (-EBUSY otherwise).
 
 - Enslave / release (`bonding::enslave` / `release_slave`, from
   `IFLA_MASTER` in `RTM_NEWLINK` / `RTM_SETLINK`; index 0 is `nomaster`,
@@ -3132,10 +3132,13 @@ bond down with no slaves (-EBUSY otherwise).
   `RTM_DELLINK` releases every slave, then unregisters.
 - `ip -d link show`: `bond_fill_info` (`IFLA_BOND_MODE`, `ACTIVE_SLAVE`,
   `MIIMON`, `PRIMARY`, `XMIT_HASH_POLICY`, `RESEND_IGMP`, `MIN_LINKS`,
-  and the fixed defaults of the unimplemented options).
-- Not yet: sysfs `bonding/*` and `/sys/class/net/bonding_masters`,
-  `/proc/net/bonding/<dev>`, ARP monitoring, `fail_over_mac`, peer
-  notifiers, 802.3ad/tlb/alb (remainder of #4060).
+  the stored delay, peer notifier, `fail_over_mac` and LACP options, and
+  the off defaults of ARP monitoring).
+- Not yet: ARP monitoring, and a timer for `bond_tick` (periodic LACPDUs,
+  up/down delays) and peer notifications after failover (remainder of
+  #4060). An 802.3ad bond therefore spreads its traffic by hash and records
+  the partner, but sends no LACPDU, so a switch that waits for one does not
+  aggregate its ports.
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 

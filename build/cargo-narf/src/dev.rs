@@ -9627,6 +9627,9 @@ fn kernel_test_timeout_secs() -> u64 {
 /// whole phase's 2400 s — and the other groups still run and report.
 /// A healthy split run totals ≈880 s of guest time plus eleven short
 /// boots, well inside the kernel-test job's 60-minute limit.
+///
+/// The btrfs group has grown since: it needs about 1300 s on GitHub's
+/// x86_64 runners, so the CI workflow sets 1800 there.
 fn kernel_test_group_timeout_secs() -> u64 {
     std::env::var("XTASK_QEMU_GROUP_TIMEOUT_SECS")
         .ok()

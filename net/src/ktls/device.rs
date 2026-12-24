@@ -173,6 +173,7 @@ pub trait TlsDevOps: Send + Sync {
     ) -> Result<(), i32>;
 }
 
+#[derive(Clone)]
 struct OpsEntry {
     ns: u64,
     ifindex: u32,
@@ -190,14 +191,34 @@ pub fn set_tlsdev_ops(name: &str, ops: Arc<dyn TlsDevOps>) -> bool {
     let Some(dev) = crate::iface::lookup(name) else {
         return false;
     };
-    ensure_notifier();
-    let mut g = OPS.lock();
-    g.retain(|e| !(e.ns == dev.net_ns_id && e.ifindex == dev.ifindex));
-    g.push(OpsEntry {
-        ns: dev.net_ns_id,
-        ifindex: dev.ifindex,
-        ops,
-    });
+    let all = {
+        let mut g = OPS.lock();
+        g.retain(|e| !(e.ns == dev.net_ns_id && e.ifindex == dev.ifindex));
+        g.push(OpsEntry {
+            ns: dev.net_ns_id,
+            ifindex: dev.ifindex,
+            ops,
+        });
+        g.clone()
+    };
+    // After the ops are in place: the registration replays NETDEV_REGISTER
+    // for this device too, which is refused if it advertises TLS offload
+    // without ops.
+    if !ensure_notifier() {
+        // A device without ops refused the replay. Its rollback sent the
+        // devices before it a NETDEV_UNREGISTER, which dropped their ops.
+        let present = crate::iface::snapshot_every_namespace();
+        let mut g = OPS.lock();
+        for e in all {
+            let gone = !present
+                .iter()
+                .any(|d| d.net_ns_id == e.ns && d.ifindex == e.ifindex);
+            let kept = g.iter().any(|o| o.ns == e.ns && o.ifindex == e.ifindex);
+            if !gone && !kept {
+                g.push(e);
+            }
+        }
+    }
     true
 }
 
@@ -262,10 +283,23 @@ static TLS_DEV_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
     priority: 0,
 };
 
-fn ensure_notifier() {
+/// Register the notifier once. A registration that an existing device's
+/// replay refused is tried again with the next ops, because without the
+/// notifier no context would follow its device down. Returns whether the
+/// notifier is registered.
+fn ensure_notifier() -> bool {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
-    if !REGISTERED.swap(true, Ordering::AcqRel) {
-        let _ = nn::register_netdevice_notifier(&TLS_DEV_NOTIFIER);
+    if REGISTERED.load(Ordering::Acquire) {
+        return true;
+    }
+    match nn::register_netdevice_notifier(&TLS_DEV_NOTIFIER) {
+        Ok(()) => {
+            REGISTERED.store(true, Ordering::Release);
+            true
+        }
+        // Another CPU is registering it. Whether that succeeds is not known
+        // yet, so the next caller asks again.
+        Err(e) => e == errno::EEXIST as i32,
     }
 }
 

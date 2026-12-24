@@ -269,9 +269,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   returns control and no in-guest watchdog can preempt it; in one boot a
   single hang burns the phase's whole 2400 s cap and every later test's
   result is lost. Each split boot is capped by
-  `XTASK_QEMU_GROUP_TIMEOUT_SECS` (default 900, ≈2.25× the slowest
-  group's measured guest time — the btrfs subtree at ≈400 s on x86_64
-  TCG). Groups are the `--subsystem` entries when one is given, else a
+  `XTASK_QEMU_GROUP_TIMEOUT_SECS` (default 900; the slowest group, the
+  btrfs subtree on x86_64 TCG, needs about 1300 s on GitHub's runners,
+  so the CI workflow sets 1800). Groups are the `--subsystem` entries when one is given, else a
   fixed partition of the suite whose final group is the exact complement
   of the others, so coverage is unchanged; caller excludes apply to every
   group. A boot killed at the cap, or one that dies without a summary,

@@ -2331,7 +2331,7 @@ pub(crate) fn swap_in_batch_owned(
     };
     let mut frames = Vec::with_capacity(requests.len());
     for memcg in memcgs {
-        match crate::frame::alloc_swapped_in(memcg, frames.is_empty()) {
+        match crate::frame::alloc_swapped_in(memcg, frames.len()) {
             Ok(frame) => frames.push(frame),
             // The caller needs the first page. The others are read ahead, and
             // a cgroup close to its limit, or a limit below a batch, must not
@@ -2752,7 +2752,7 @@ pub unsafe fn move_swap_batch(
     // write target tier as one vector. Frames never publish.
     let mut frames = Vec::with_capacity(n);
     for _ in 0..n {
-        match crate::mempolicy::alloc_frame_policied_uncharged(crate::frame::local_node()) {
+        match crate::mempolicy::alloc_frame_policied_uncharged(crate::frame::local_node(), 0) {
             Ok(frame) => frames.push(frame),
             Err(error) => {
                 for frame in frames {

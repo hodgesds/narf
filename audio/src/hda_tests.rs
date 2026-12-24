@@ -320,6 +320,8 @@ fn smoke_hda_writer_submit_round_trip() -> TestResult {
     drop(reader);
 
     // Exercise the same hardware through actual per-open devfs instances.
+    // The test boot runs no timer interrupt on this CPU, so a wait that halts
+    // never sees the end of the capture's 2 ms sleep; these waits poll.
     use narf_filesystem::FsInstance;
     narf_drivers_sound::sound_fs_initcall();
     let Some(card) = narf_drivers_sound::list_cards()
@@ -339,8 +341,8 @@ fn smoke_hda_writer_submit_round_trip() -> TestResult {
         Ok(Some(file)) => file,
         _ => return TestResult::Fail("HDA devfs playback open"),
     };
-    if narf_scheduler::block_on(playback.write(0, &silence)) != Ok(silence.len())
-        || narf_scheduler::block_on(playback.flush(0)).is_err()
+    if narf_scheduler::block_on_spin(playback.write(0, &silence)) != Ok(silence.len())
+        || narf_scheduler::block_on_spin(playback.flush(0)).is_err()
     {
         return TestResult::Fail("HDA devfs playback/drain");
     }
@@ -352,7 +354,7 @@ fn smoke_hda_writer_submit_round_trip() -> TestResult {
         Ok(Some(file)) => file,
         _ => return TestResult::Fail("HDA devfs capture open"),
     };
-    if !matches!(narf_scheduler::block_on(capture.read(0, &mut captured)), Ok(n) if n > 0 && n % 4 == 0)
+    if !matches!(narf_scheduler::block_on_spin(capture.read(0, &mut captured)), Ok(n) if n > 0 && n % 4 == 0)
     {
         return TestResult::Fail("HDA devfs capture DMA progress");
     }

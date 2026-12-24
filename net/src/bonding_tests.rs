@@ -307,18 +307,17 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
         bonding::__reset_for_test();
         iface::unregister(BOND);
         let ops = rtnl_link_ops_get("bond").ok_or("bond kind not registered")?;
-        // 802.3ad / tlb / alb: -EOPNOTSUPP, never a silent substitute.
-        for mode in [
-            bonding::BOND_MODE_8023AD,
-            bonding::BOND_MODE_TLB,
-            bonding::BOND_MODE_ALB,
-        ] {
-            if (ops.validate)(&req(BOND), Some(&bond_data(mode))) != Err(95) {
-                return Err("unsupported mode not -EOPNOTSUPP");
+        // Every mode has a transmit path (`bonding.rs`; 802.3ad sends no
+        // LACPDU yet). The next number is no mode.
+        for mode in bonding::BOND_MODE_ROUNDROBIN..=bonding::BOND_MODE_ALB {
+            if (ops.validate)(&req(BOND), Some(&bond_data(mode))) != Ok(()) {
+                return Err("a bonding mode was refused");
             }
         }
-        if (ops.validate)(&req(BOND), Some(&bond_data(9))) != Err(22) {
-            return Err("out-of-range mode not -EINVAL");
+        for mode in [bonding::BOND_MODE_ALB + 1, 9] {
+            if (ops.validate)(&req(BOND), Some(&bond_data(mode))) != Err(22) {
+                return Err("out-of-range mode not -EINVAL");
+            }
         }
         // ARP monitoring options are refused, not stored and ignored.
         let mut data = Vec::new();
@@ -329,6 +328,16 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
         );
         if (ops.validate)(&req(BOND), Some(&data)) != Err(95) {
             return Err("arp_interval not -EOPNOTSUPP");
+        }
+        // Off is what every bond has.
+        let mut data = Vec::new();
+        attr(
+            &mut data,
+            bonding::IFLA_BOND_ARP_INTERVAL,
+            &0u32.to_ne_bytes(),
+        );
+        if (ops.validate)(&req(BOND), Some(&data)) != Ok(()) {
+            return Err("arp_interval 0 was refused");
         }
         Ok(())
     })())

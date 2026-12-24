@@ -4695,7 +4695,8 @@ fn tick_rack_tlp(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // RFC 8985 §7.3: probe with a retransmission of the last
             // segment (new data, when the sender has it cwnd-blocked,
             // is not sent here — the probe still elicits the ACK/SACK
-            // RACK needs). The RTO deadline is left as armed.
+            // RACK needs). The RTO is armed anew from the probe
+            // (`tcp_send_loss_probe`: `tcp_rearm_rto`).
             retransmit_tail(arc);
         }
     }
@@ -4713,13 +4714,24 @@ fn write_err(t: &Tcb) -> i32 {
 
 /// Fire the RTO if the deadline has passed. Resends the oldest
 /// unacked segment and applies the exponential back-off.
+///
+/// Linux has one timer for the RTO and the loss probe (`icsk_pending`), so
+/// a tick that comes late, with both due, runs only the earlier one.
 pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let now = narf_scheduler::narf_time::now_cycles();
-    let do_fire = {
-        let t = arc.lock();
-        t.retx_deadline_cycles != 0 && now >= t.retx_deadline_cycles && !t.retx_queue.is_empty()
+    let rto_due = |t: &Tcb| {
+        t.retx_deadline_cycles != 0
+            && narf_scheduler::narf_time::now_cycles() >= t.retx_deadline_cycles
+            && !t.retx_queue.is_empty()
     };
+    {
+        let mut t = arc.lock();
+        if rto_due(&t) && t.retx_deadline_cycles <= t.tlp_deadline_cycles {
+            t.tlp_deadline_cycles = 0;
+        }
+    }
     tick_rack_tlp(arc);
+    // Asked after the probe, which arms the RTO anew when it is sent.
+    let do_fire = rto_due(&arc.lock());
     if do_fire {
         fire_retransmit(arc);
     }

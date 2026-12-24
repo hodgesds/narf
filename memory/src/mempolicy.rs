@@ -115,7 +115,7 @@ static INTERLEAVE_AUTO: AtomicBool = AtomicBool::new(true);
 static INTERLEAVE_CONFIG_LOCK: narf_lib::sync::IrqSafeSpinLock<()> =
     narf_lib::sync::IrqSafeSpinLock::new(());
 
-/// Task-owned interleave sequence position published for the active fault.
+/// Interleave position published for the active fault: its page number.
 static ACTIVE_INTERLEAVE_INDEX: [AtomicU64; MAX_TRACKED_CPUS] =
     [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
 
@@ -139,7 +139,8 @@ pub struct Mempolicy {
     pub allowed: u64,
     /// Distance anchor for MPOL_BIND (`u32::MAX` = lowest masked node).
     pub home_node: u32,
-    /// Task-owned sequence position for ordinary and weighted interleave.
+    /// Position in the cycle of ordinary and weighted interleave: the page
+    /// number for a page fault, the task's sequence for hugetlb mappings.
     pub interleave_index: u64,
 }
 
@@ -612,20 +613,26 @@ fn alloc_bind(mask: u64, home_node: u32, charge: Charge) -> Result<PhysFrame, Fr
 /// Allocate honoring the **current CPU's active policy**. This is the
 /// entry point the demand-paging fault path uses.
 pub fn alloc_frame_policied(local: usize) -> Result<PhysFrame, FrameAllocError> {
-    alloc_policied(local, Charge::CurrentTask)
+    alloc_policied(local, 0, Charge::CurrentTask)
 }
 
 /// [`alloc_frame_policied`] for a page whose memory-cgroup charge the caller
-/// made, or makes, itself.
+/// made, or makes, itself. `ahead` is the page's distance from the faulting
+/// one: a page read ahead has its own place in an interleave cycle (Linux
+/// `swap_vma_readahead` counts `ilx` on).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) fn alloc_frame_policied_uncharged(local: usize) -> Result<PhysFrame, FrameAllocError> {
-    alloc_policied(local, Charge::ByCaller)
+pub(crate) fn alloc_frame_policied_uncharged(
+    local: usize,
+    ahead: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    alloc_policied(local, ahead, Charge::ByCaller)
 }
 
-fn alloc_policied(local: usize, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
-    let policy = active();
+fn alloc_policied(local: usize, ahead: u64, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let mut policy = active();
     if policy == Mempolicy::DEFAULT {
         return u_alloc_on(local, charge);
     }
+    policy.interleave_index = policy.interleave_index.wrapping_add(ahead);
     alloc_with(policy, local, charge)
 }
