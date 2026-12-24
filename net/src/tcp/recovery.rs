@@ -1976,7 +1976,8 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     let now = now_cycles();
     let delivered = t.loss.delivered;
     for r in t.retx_queue.iter_mut() {
-        if seq_lt(r.seq, end) && seq_gt(r.end_seq(), start) {
+        // What the peer has is neither lost nor resent.
+        if seq_lt(r.seq, end) && seq_gt(r.end_seq(), start) && !r.sacked {
             r.retransmitted = true;
             r.sent_at_cycles = now;
             r.spread_cycles = 0;

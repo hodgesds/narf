@@ -4614,3 +4614,33 @@ fn smoke_shared_record_is_no_round_trip() -> TestResult {
     }
 }
 kernel_test_in!("net/tcp/robust", smoke_shared_record_is_no_round_trip);
+
+/// A retransmission marks what it carries (`tcp_retransmit_skb`), except what
+/// the peer SACKed: that is neither lost nor resent, or it would count in
+/// what is in flight.
+fn smoke_retransmission_leaves_sacked_marks_alone() -> TestResult {
+    const PORT: u16 = 40_235;
+    let local = [10, 114, 0, 1];
+    let (id, mss) = five_in_flight("tcpmarks", local, PORT);
+    ack_of(id, 0, sack_option(0x10000 + mss, 0x10000 + 2 * mss));
+    let marks = __with_tcb_mut(id, |t| {
+        crate::tcp::recovery::note_retransmit(t, 0x10000, 0x10000 + 3 * mss, false);
+        t.retx_queue
+            .iter()
+            .map(|r| (r.lost, r.resent, r.retransmitted, r.sacked))
+            .collect::<Vec<_>>()
+    });
+    let (resent, fresh) = ((true, true, true, false), (false, false, false, false));
+    let sacked = (false, false, false, true);
+    if marks != Some(vec![resent, sacked, resent, fresh, fresh]) {
+        return TestResult::Fail("want the SACKed segment left as it was");
+    }
+    if __with_tcb(id, crate::tcp::recovery::in_flight) != Some(4 * mss) {
+        return TestResult::Fail("want all but the SACKed segment in flight");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_retransmission_leaves_sacked_marks_alone
+);

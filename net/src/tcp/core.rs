@@ -4786,7 +4786,7 @@ fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             }
         }
         LossProbe::Tail(seq) => {
-            let sent = resend_segment(arc, seq, true);
+            let sent = resend_segment(arc, Some(seq));
             recovery::loss_probe_sent(&mut arc.lock(), sent);
         }
     }
@@ -4937,6 +4937,13 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // Data, a FIN, or both: resend the head of the unacknowledged range.
     let (seq, end, payload, fin, ack, window, opt_bytes) = {
         let mut t = arc.lock();
+        let head = t.retx_queue.front();
+        if head.is_none_or(|head| !head.needs_resend()) {
+            // Another CPU was quicker: an ACK for it, or one that had it
+            // resent.
+            recovery::rto_sent(&mut t, una, false);
+            return;
+        }
         let (seq, payload, fin) = retransmit_head(&t);
         if payload.is_empty() && fin == 0 {
             recovery::rearm_rto(&mut t);
@@ -7498,29 +7505,28 @@ pub(crate) fn may_update_send_window(
 /// the congestion window allows. The next ACK goes on where it stops.
 fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     for _ in 0..MAX_OUTSTANDING {
-        let (next, counter) = {
-            let t = arc.lock();
-            let counter = match t.loss.ca_state {
-                CaState::Loss => super::mib::Mib::SlowStartRetrans,
-                _ => super::mib::Mib::FastRetrans,
-            };
-            (recovery::next_resend(&t), counter)
-        };
-        let Some(seq) = next else {
-            return;
-        };
-        if !resend_segment(arc, seq, false) {
+        if !resend_segment(arc, None) {
             return;
         }
-        super::mib::count(&arc.lock(), counter, 1);
     }
 }
 
-/// Resend one MSS at `seq`: a lost segment, or the last one as a tail loss
-/// `probe`. Whether the device took it.
-fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, probe: bool) -> bool {
-    let (seq, end, payload, fin, window, ack, opt_bytes) = {
+/// Resend one MSS: from `tail` on as a tail loss probe, or without that the
+/// oldest lost segment the congestion window has room for. Whether there was
+/// one and the device took it.
+fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
+    let probe = tail.is_some();
+    let (seq, end, payload, fin, window, ack, opt_bytes, counter) = {
         let mut t = arc.lock();
+        // Chosen and marked without letting go of the lock, or two CPUs that
+        // process ACKs send the same segment.
+        let Some(seq) = tail.or_else(|| recovery::next_resend(&t)) else {
+            return false;
+        };
+        let counter = match t.loss.ca_state {
+            CaState::Loss => super::mib::Mib::SlowStartRetrans,
+            _ => super::mib::Mib::FastRetrans,
+        };
         let (seq, payload, fin) = retransmit_at(&t, seq);
         if payload.is_empty() && fin == 0 {
             return false;
@@ -7539,7 +7545,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, probe: bool) -> boo
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
-        (seq, end, payload, fin, window, t.rcv_nxt, opts)
+        (seq, end, payload, fin, window, t.rcv_nxt, opts, counter)
     };
     let iface = iface_for_tcb(&arc.lock());
     let sent = iface.is_some_and(|iface| {
@@ -7568,6 +7574,8 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, probe: bool) -> boo
     });
     if !sent {
         recovery::retransmit_refused(&mut arc.lock(), seq, end, probe);
+    } else if !probe {
+        super::mib::count(&arc.lock(), counter, 1);
     }
     sent
 }
