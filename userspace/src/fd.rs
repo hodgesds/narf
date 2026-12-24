@@ -2328,10 +2328,16 @@ impl FileOps for ConsoleFile {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                let target = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
+                let target = u32::try_from(arg).map_err(|_| FsError::NoDeviceAddress)?;
                 narf_filesystem::vt::activate(target)
                     .map(|()| 0)
-                    .map_err(|()| FsError::InvalidData)
+                    .map_err(|()| FsError::NoDeviceAddress)
+            }
+            narf_filesystem::devfs_pty::VT_LOCKSWITCH => {
+                narf_filesystem::vt::lock_switch(true).map(|()| 0)
+            }
+            narf_filesystem::devfs_pty::VT_UNLOCKSWITCH => {
+                narf_filesystem::vt::lock_switch(false).map(|()| 0)
             }
             VT_WAITACTIVE => {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
@@ -2341,7 +2347,7 @@ impl FileOps for ConsoleFile {
                 // already active; the async wait lives in the devfs
                 // `ioctl_user` path.
                 if !(1..=narf_filesystem::vt::MAX_VT as usize).contains(&arg) {
-                    Err(FsError::InvalidData)
+                    Err(FsError::NoDeviceAddress)
                 } else if narf_filesystem::vt::active_vt() as usize == arg {
                     Ok(0)
                 } else {

@@ -526,6 +526,11 @@ fn smoke_pty_ctrl_c_raises_fg_pgrp_signal() -> TestResult {
     if n != 0 {
         return TestResult::Fail("^C should be consumed, not readable by the slave");
     }
+    // `n_tty_receive_signal_char` echoes it.
+    let mut echo = [0u8; 4];
+    if poll_once(master.read(0, &mut echo)) != Some(Ok(2)) || &echo[..2] != b"^C" {
+        return TestResult::Fail("^C was not echoed as ^C");
+    }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_ctrl_c_raises_fg_pgrp_signal);

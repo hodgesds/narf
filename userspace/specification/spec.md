@@ -1091,7 +1091,11 @@ the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
 caller's terminal is `ENOTTY`. `vhangup(2)` and `TIOCVHANGUP` on a console tty
 hang up the files open on it and end its session as on a pty. When a session
 leader exits, the files still open on its console are hung up as well, and the
-foreground process group gets `SIGHUP`.
+foreground process group gets `SIGHUP`. Ctrl+Alt+Del on a virtual terminal
+restarts the machine, or sends `SIGINT` to init after
+`reboot(LINUX_REBOOT_CMD_CAD_OFF)`. `/proc/sys/kernel/ctrl-alt-del` (0644) shows and
+sets which, and `/proc/sys/kernel/cad_pid` (0600) names the process that gets the
+signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs

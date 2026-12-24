@@ -2356,6 +2356,16 @@ fn smoke_input_key_to_ascii_us_layout() -> TestResult {
         (K::Escape, none, Some(0x1b)),
         (K::LeftShift, none, None),
         (K::F1, none, None),
+        (K::C, M::CTRL, Some(0x03)),
+        (K::C, M::CTRL | M::SHIFT, Some(0x03)),
+        (K::Z, M::CTRL | caps, Some(0x1a)),
+        (K::Backslash, M::CTRL, Some(0x1c)),
+        (K::Enter, M::CTRL, Some(b'\n')),
+        (K::Backspace, M::CTRL, Some(0x08)),
+        (K::Slash, M::CTRL, Some(0x7f)),
+        (K::Slash, M::CTRL | M::SHIFT, None),
+        (K::Tab, M::CTRL, None),
+        (K::Key1, M::CTRL, None),
     ];
     for &(code, mods, want) in &cases {
         if key_to_ascii(code, mods) != want {

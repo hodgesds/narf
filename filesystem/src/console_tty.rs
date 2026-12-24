@@ -100,9 +100,10 @@ pub struct TtyPort {
     /// `ttyS0`, which those readers treat the same way.
     winsize: IrqSafeSpinLock<WinSize>,
     discipline: IrqSafeSpinLock<LineState>,
-    /// A VT's typed characters that no read has taken through the line
-    /// discipline yet (the `tty_port`'s flip buffers): what was pressed while
-    /// the VT was in the foreground. Always empty for a UART.
+    /// Typed characters that no read has taken through the line discipline yet
+    /// (the `tty_port`'s flip buffers). For a VT, what was pressed while the VT
+    /// was in the foreground. For `ttyS0`, what [`Self::take_serial_input`] took
+    /// out of the byte ring, ahead of what is in there. Empty for another UART.
     keys: IrqSafeSpinLock<VecDeque<u8>>,
     output: IrqSafeSpinLock<OutputState>,
     /// Foreground process group (job control), 0 when unset. Shared by every
@@ -318,21 +319,36 @@ impl TtyPort {
         self.opost_out(core::slice::from_ref(&b));
     }
 
-    /// An ISIG character: raise its signal at this port's foreground process
-    /// group (Linux `isig` -> `kill_pgrp(tty->pgrp)`). Returns true iff the
-    /// byte was consumed as a signal.
-    fn raise_signal(&self, b: u8) -> bool {
+    /// `isig`: if `b` is a signal character under `t`, its signal goes to this
+    /// tty's foreground process group, and the answer is true: the character is
+    /// taken, whether or not the group has a process left.
+    ///
+    /// A console that no session has yet has no such group, and a shell that init
+    /// started there still wants its ^C. The signal then goes to the group of the
+    /// last reader, if this is the console that it read.
+    fn raise_signal(&self, t: &Termios, b: u8) -> bool {
+        // The hooks know a signal by its default character.
+        let b = match crate::devfs_pty::signal_for_cc(t, b) {
+            Some(2) => 0x03,
+            Some(3) => 0x1C,
+            Some(_) => 0x1A,
+            None => return false,
+        };
         let pgrp = self.fg_pgrp();
+        if pgrp == 0 {
+            if LAST_READ.load(Ordering::Acquire) == self.tty_id() {
+                signal_hook_consumes(b);
+            }
+            return true;
+        }
         let raw = SIGNAL_PGRP_HOOK.load(Ordering::Acquire);
-        if pgrp != 0 && raw != 0 {
+        if raw != 0 {
             // SAFETY: stored from a `fn(u64, u8) -> bool` by
             // `install_signal_pgrp_hook`.
             let hook: fn(u64, u8) -> bool = unsafe { core::mem::transmute(raw) };
-            if hook(pgrp, b) {
-                return true;
-            }
+            hook(pgrp, b);
         }
-        signal_hook_consumes(b)
+        true
     }
 
     /// Pull the device's next input byte: the UART's received bytes for
@@ -345,7 +361,11 @@ impl TtyPort {
     /// wakeup semantics are weaker than `ttyS0`'s, by construction.
     fn next_input_byte(&self) -> Option<u8> {
         match self.kind {
-            PortKind::Serial => narf_input::pop_ascii_byte(),
+            PortKind::Serial => {
+                // Under the one lock: bytes that move over keep their place.
+                let mut taken = self.keys.lock();
+                taken.pop_front().or_else(narf_input::pop_ascii_byte)
+            }
             PortKind::SerialPort(uart, _) => uart.read_byte(),
             PortKind::Vt(_) => self.keys.lock().pop_front(),
         }
@@ -422,7 +442,67 @@ impl TtyPort {
                 continue;
             }
             ntty::feed_byte(state, &t, b, &mut |c| self.echo_byte(c), &mut |x| {
-                self.raise_signal(x)
+                self.raise_signal(&t, x)
+            });
+        }
+    }
+
+    /// Move the bytes that the UART received for `ttyS0` to [`Self::keys`],
+    /// where [`Self::signal_chars`] can look at them.
+    fn take_serial_input(&self) {
+        {
+            let mut keys = self.keys.lock();
+            while keys.len() < VT_KEYS_MAX {
+                let Some(b) = narf_input::pop_ascii_byte() else {
+                    break;
+                };
+                keys.push_back(b);
+            }
+        }
+        // There is room for what waits in the UART, which wakes this again.
+        self.refill();
+    }
+
+    /// Run what was typed through the line discipline up to the last character
+    /// that sends a signal, if there is one. The rest waits for a read, as
+    /// [`Self::pump`] explains; what is before such a character is dropped by it,
+    /// unless `NOFLSH` is set. Without a foreground process group it all waits.
+    pub(crate) fn signal_chars(&self) {
+        let t = *self.termios.lock().get_or_insert_with(Termios::default);
+        if !t.isig() || t.extproc() || self.fg_pgrp() == 0 {
+            return;
+        }
+        if self.kind == PortKind::Serial {
+            self.take_serial_input();
+        }
+        let signals = |b: u8| {
+            let b = if t.istrip() { b & 0x7F } else { b };
+            crate::devfs_pty::signal_for_cc(&t, b).is_some()
+        };
+        let mut state = self.discipline.lock();
+        let vlnext = t.cc(crate::devfs_pty::VLNEXT);
+        let quotes = t.icanon() && t.iexten() && vlnext != 0;
+        let mut literal = state.lnext;
+        let mut end = 0;
+        for (i, &b) in self.keys.lock().iter().enumerate() {
+            if core::mem::replace(&mut literal, false) {
+                continue;
+            }
+            if signals(b) {
+                end = i + 1;
+            }
+            literal = quotes && b == vlnext;
+        }
+        for _ in 0..end {
+            let Some(b) = self.next_input_byte() else {
+                break;
+            };
+            // `NOFLSH` lets the input pile up. As much is kept as a read finds.
+            if state.held() >= ntty::N_TTY_BUF_SIZE - 1 && !signals(b) {
+                continue;
+            }
+            ntty::feed_byte(&mut state, &t, b, &mut |c| self.echo_byte(c), &mut |x| {
+                self.raise_signal(&t, x)
             });
         }
     }
@@ -445,6 +525,7 @@ impl TtyPort {
             return Some(0);
         }
         self.refill();
+        LAST_READ.store(self.tty_id(), Ordering::Release);
         let mut state = self.discipline.lock();
         if hung_up() {
             return Some(0);
@@ -465,6 +546,7 @@ impl TtyPort {
             return 0;
         }
         self.refill();
+        LAST_READ.store(self.tty_id(), Ordering::Release);
         let mut state = self.discipline.lock();
         self.pump(&mut state, buf.len());
         self.refill();
@@ -600,7 +682,10 @@ impl TtyPort {
     /// FIONREAD and `poll(2)` readiness.
     pub fn readable_bytes(&self) -> usize {
         let queued = match self.kind {
-            PortKind::Serial => narf_input::pending_bytes(),
+            PortKind::Serial => {
+                let taken = self.keys.lock();
+                taken.len() + narf_input::pending_bytes()
+            }
             PortKind::Vt(_) => {
                 self.refill();
                 self.keys.lock().len()
@@ -649,6 +734,9 @@ fn ends_canonical_line(t: &Termios, b: u8) -> bool {
             .into_iter()
             .any(|i| t.cc(i) != 0 && t.cc(i) == b)
 }
+
+/// The [`TtyPort::tty_id`] of the console tty that was read last.
+static LAST_READ: AtomicU32 = AtomicU32::new(0);
 
 /// VT 1's tty, `/dev/tty1`: the foreground VT at boot.
 pub static VT: TtyPort = TtyPort::new(PortKind::Vt(1));
@@ -738,9 +826,9 @@ const VT_KEYS_MAX: usize = narf_input::BYTE_RING_CAPACITY;
 ///
 /// Linux's keyboard handler puts each key into `vc_cons[fg_console]`'s tty
 /// when it arrives (`put_queue`). NARF's keyboard drivers queue the event, and
-/// it reaches its VT here: before a VT tty is read or polled, and before
-/// anything that decides where a key goes changes (the VT in the foreground,
-/// its keyboard mode).
+/// it reaches its VT here: when [`keyboard_work`] runs, before a VT tty is read
+/// or polled, and before anything that decides where a key goes changes (the VT
+/// in the foreground, its keyboard mode).
 pub(crate) fn route_keys() {
     crate::vt::with_active(deliver_keys);
 }
@@ -751,13 +839,19 @@ pub(crate) fn deliver_keys(active: u32) {
         return;
     }
     // `kbd_keycode`: the keyboard is off, its keys type nothing here.
-    let off = crate::vt::kbd_mode(active) == crate::vt::K_OFF;
+    let mode = crate::vt::kbd_mode(active);
+    let off = mode == crate::vt::K_OFF;
+    let translates = matches!(mode, crate::vt::K_XLATE | crate::vt::K_UNICODE);
     let mut keys = vt_port(active).keys.lock();
     // What is queued now: a key that comes later wakes the readers again.
     for _ in 0..narf_input::pending_keys() {
         let Some(k) = narf_input::pop_key() else {
             break;
         };
+        if let Some(act) = act_key(&k).filter(|_| translates) {
+            ACT_KEYS.lock().push(act);
+            continue;
+        }
         if off || !k.pressed || keys.len() >= VT_KEYS_MAX {
             continue;
         }
@@ -765,6 +859,110 @@ pub(crate) fn deliver_keys(active: u32) {
             keys.push_back(b);
         }
     }
+}
+
+/// What a key asks for that types nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActKey {
+    /// A switch to another VT.
+    Switch(SwitchKey),
+    /// `Boot`: Ctrl+Alt+Del.
+    Boot,
+}
+
+/// Where a key asks to switch to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwitchKey {
+    /// `Console_<n>`.
+    To(u32),
+    /// `Decr_Console`.
+    Previous,
+    /// `Incr_Console`.
+    Next,
+}
+
+/// Such keys, until [`keyboard_work`] acts on them.
+static ACT_KEYS: IrqSafeSpinLock<Vec<ActKey>> = IrqSafeSpinLock::new(Vec::new());
+
+/// What `defkeymap.map` has on a key: Alt+Fn and Ctrl+Alt+Fn for VT n, Alt+Left
+/// and Alt+Right for the VTs beside this one, and Ctrl+Alt+Del.
+fn act_key(k: &narf_input::KeyEvent) -> Option<ActKey> {
+    use narf_input::{KeyCode, Modifiers};
+    let held = |modifier| k.modifiers.contains(modifier);
+    if !k.pressed || !held(Modifiers::ALT) || held(Modifiers::SHIFT) {
+        return None;
+    }
+    match k.code {
+        KeyCode::Left if !held(Modifiers::CTRL) => {
+            return Some(ActKey::Switch(SwitchKey::Previous));
+        }
+        KeyCode::Right if !held(Modifiers::CTRL) => return Some(ActKey::Switch(SwitchKey::Next)),
+        KeyCode::Delete | KeyCode::KpDot if held(Modifiers::CTRL) => return Some(ActKey::Boot),
+        _ => {}
+    }
+    let code = k.code as u32;
+    let first = KeyCode::F1 as u32;
+    // F11 and F12 are not next to the others.
+    let n = match k.code {
+        KeyCode::F11 => 11,
+        KeyCode::F12 => 12,
+        _ if (first..first + 10).contains(&code) => code - first + 1,
+        _ => return None,
+    };
+    Some(ActKey::Switch(SwitchKey::To(n)))
+}
+
+/// What the keyboard handler does with a key whether or not anybody reads: the
+/// key goes to the VT in the foreground, an INTR, QUIT or SUSP character signals
+/// that VT's foreground process group (`n_tty_receive_signal_char`), a switch key
+/// switches (`set_console`, `console_callback`), and Ctrl+Alt+Del calls its hook.
+/// The signal characters of `ttyS0` act here too.
+pub fn keyboard_work() {
+    let (active, acts) = crate::vt::with_active(|active| {
+        deliver_keys(active);
+        (active, core::mem::take(&mut *ACT_KEYS.lock()))
+    });
+    vt_port(active).signal_chars();
+    SERIAL.signal_chars();
+    let switches = acts.iter().filter_map(|act| match *act {
+        ActKey::Switch(to) => Some(to),
+        ActKey::Boot => None,
+    });
+    crate::vt::activate_by_keys(active, switches);
+    if acts.contains(&ActKey::Boot) {
+        ctrl_alt_del();
+    }
+}
+
+/// `fn()` of the syscall layer: [`install_ctrl_alt_del_hook`].
+static CTRL_ALT_DEL_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what Ctrl+Alt+Del does (`ctrl_alt_del`): restart the machine, or
+/// signal init. It is called with no lock held.
+pub fn install_ctrl_alt_del_hook(hook: fn()) {
+    CTRL_ALT_DEL_HOOK.store(hook as usize, Ordering::Release);
+}
+
+fn ctrl_alt_del() {
+    let raw = CTRL_ALT_DEL_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: stored from a `fn()` by `install_ctrl_alt_del_hook`.
+        let hook: fn() = unsafe { core::mem::transmute(raw) };
+        hook();
+    }
+}
+
+/// Run [`keyboard_work`] whenever console input arrives, from now on. Once, at
+/// boot. Returns the task's id.
+pub fn spawn_keyboard_task() -> narf_scheduler::TaskId {
+    /// Not a task's id, which is what other waiters use.
+    const WAITER: u64 = u64::MAX;
+    narf_scheduler::spawn(core::future::poll_fn(|cx| {
+        // Queue first: a key that arrives while this works wakes it again.
+        let _ = narf_input::CONSOLE_INPUT_WAIT.arm(WAITER, crate::POLL_IN, cx.waker(), || 0);
+        keyboard_work();
+        core::task::Poll::Pending
+    }))
 }
 
 /// The UART's tty (`/dev/ttyS0`).
@@ -1515,6 +1713,59 @@ narf_kernel_test::kernel_test_in!(
     "filesystem/console",
     smoke_console_keys_go_to_the_foreground_vt
 );
+
+/// Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right switch VTs when the key arrives,
+/// with nobody reading, to a VT that was opened before (`set_console`), unless
+/// the keyboard of the VT is off. They type nothing.
+fn smoke_console_keys_switch_vts() -> narf_kernel_test::TestResult {
+    use narf_input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+    use narf_kernel_test::TestResult;
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+    crate::vt::__reset_for_test();
+    __test_reset_raw();
+    crate::vt::allocate(2);
+    crate::vt::allocate(12);
+    let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+    let push = |code, modifiers| {
+        let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
+            code,
+            pressed: true,
+            modifiers,
+        }));
+    };
+    let press = |code, modifiers| {
+        push(code, modifiers);
+        keyboard_work();
+        crate::vt::active_vt()
+    };
+    let seen = [
+        press(KeyCode::F2, Modifiers::ALT),
+        press(KeyCode::F3, Modifiers::ALT), // never opened
+        press(KeyCode::F12, ctrl_alt),
+        press(KeyCode::Right, Modifiers::ALT), // round to the first
+        press(KeyCode::Left, Modifiers::ALT),
+        press(KeyCode::Left, Modifiers::ALT),
+        press(KeyCode::F1, Modifiers::EMPTY),
+    ];
+    let _ = crate::vt::set_kbd_mode(2, crate::vt::K_OFF);
+    let off = press(KeyCode::F1, Modifiers::ALT);
+    // Two before the task runs count from each other: from 2 by 12 to 1.
+    let _ = crate::vt::set_kbd_mode(2, crate::vt::K_UNICODE);
+    push(KeyCode::Right, Modifiers::ALT);
+    let twice = press(KeyCode::Right, Modifiers::ALT);
+    let typed = [1, 2, 12].map(|n| vt_port(n).keys.lock().len());
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    if seen != [2, 2, 12, 1, 12, 2, 2] || twice != 1 {
+        return TestResult::Fail("a key did not switch to its VT");
+    }
+    if off != 2 || typed != [0; 3] {
+        return TestResult::Fail("a switch key worked with K_OFF, or typed something");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/console", smoke_console_keys_switch_vts);
 
 /// `tcflush(TCIFLUSH)` drops what was typed and not read, the part of a line
 /// that is being edited too, on that VT alone.

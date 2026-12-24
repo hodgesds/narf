@@ -7049,6 +7049,9 @@ fn boot_userspace_init() {
     sigaction_init();
     signal_init();
     narf_userspace::handlers::init_per_task_state();
+    // Alt+Fn, and ^C on a console, act when the key arrives.
+    let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
+    narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
     // Install the process OOM policy so the kswapd pump can kill the
     // highest-badness process (and the reaper reclaim it) once in-kernel
     // reclaim can no longer hold the free pool above the emergency watermark.

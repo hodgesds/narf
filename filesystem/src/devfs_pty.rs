@@ -191,6 +191,10 @@ pub const VT_GETSTATE: u32 = 0x5603;
 pub const VT_ACTIVATE: u32 = 0x5606;
 /// `ioctl(fd, VT_WAITACTIVE, vtnum)` — block until VT `vtnum` is active.
 pub const VT_WAITACTIVE: u32 = 0x5607;
+/// `ioctl(fd, VT_LOCKSWITCH)` — no VT switch until [`VT_UNLOCKSWITCH`].
+pub const VT_LOCKSWITCH: u32 = 0x560B;
+/// `ioctl(fd, VT_UNLOCKSWITCH)` — VT switches work again.
+pub const VT_UNLOCKSWITCH: u32 = 0x560C;
 /// `ioctl(fd, VT_SETMODE, &vt_mode)` — install the VT switching mode (logind
 /// sets `VT_PROCESS` on a session's VT so it is signalled on switch requests).
 pub const VT_SETMODE: u32 = 0x5602;
@@ -548,12 +552,13 @@ impl Default for Termios {
     fn default() -> Self {
         // Cooked-mode default matching Linux's `n_tty_set_termios` initial
         // state: ICRNL|IXON in, OPOST|ONLCR out, CS8|CREAD control,
-        // ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN local, sane control chars.
+        // ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN local
+        // (`tty_std_termios`), sane control chars.
         let mut raw = [0u8; TERMIOS_WIRE_LEN];
         raw[0..4].copy_from_slice(&0x0000_0500u32.to_ne_bytes()); // c_iflag: ICRNL|IXON
         raw[4..8].copy_from_slice(&0x0000_0005u32.to_ne_bytes()); // c_oflag: OPOST|ONLCR
         raw[8..12].copy_from_slice(&0x0000_00bfu32.to_ne_bytes()); // c_cflag: B38400|CS8|CREAD
-        raw[12..16].copy_from_slice(&0x0000_803bu32.to_ne_bytes()); // c_lflag
+        raw[12..16].copy_from_slice(&0x0000_8a3bu32.to_ne_bytes()); // c_lflag
                                                                     // c_cc[] begins at offset 17 (after c_line@16). Indices:
                                                                     // VINTR=0 VQUIT=1 VERASE=2 VKILL=3 VEOF=4 VTIME=5 VMIN=6.
                                                                     // Exactly Linux's `INIT_C_CC` (`include/linux/termios_internal.h:21`).
@@ -2100,7 +2105,7 @@ pub fn install_pty_signal_hook(hook: fn(u64, u32) -> bool) {
 /// Map an input byte to the signal its `c_cc` entry generates under ISIG:
 /// VINTR→SIGINT, VQUIT→SIGQUIT, VSUSP→SIGTSTP. `None` for non-signal bytes
 /// (and for an unset `c_cc[]` slot, which is 0).
-fn signal_for_cc(t: &Termios, b: u8) -> Option<u32> {
+pub(crate) fn signal_for_cc(t: &Termios, b: u8) -> Option<u32> {
     if b == 0 {
         None
     } else if b == t.cc(0) {
