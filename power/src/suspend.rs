@@ -193,8 +193,9 @@ async fn suspend_async_entry(
 /// needs interrupts, and undo both. The caller has claimed the transition, and
 /// `enter` leaves the phase at `Idle` on every edge, as this does.
 ///
-/// The order is hibernation's: the freezable workqueues freeze only once the
-/// preparation, which may queue work, is done.
+/// The freezable workqueues freeze with the tasks (`suspend_freeze_processes`),
+/// before the preparation: that takes down the bus of a disk that writeback
+/// writes to, and what it queues itself waits for the resume.
 pub(crate) async fn suspend_frozen(
     state: crate::system_pm::SystemSleepState,
     enter: impl FnOnce() -> Result<(), SuspendError>,
@@ -206,10 +207,17 @@ pub(crate) async fn suspend_frozen(
         set_phase(SuspendPhase::Idle);
         return Err(SuspendError::Aborted);
     }
+    if crate::freezer::freeze_kernel_threads().await.is_err() {
+        suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);
+        crate::freezer::thaw_processes();
+        set_phase(SuspendPhase::Idle);
+        return Err(SuspendError::Aborted);
+    }
     // suspend_prepare: `if (suspend_test(TEST_FREEZER)) goto Finish`
     // — thaw and report success, nothing else ran.
     if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Freezer) {
         set_phase(SuspendPhase::ThawingUserspace);
+        crate::freezer::thaw_kernel_threads();
         crate::freezer::thaw_processes();
         set_phase(SuspendPhase::Idle);
         return Ok(());
@@ -218,14 +226,14 @@ pub(crate) async fn suspend_frozen(
     let result = if !transition.succeeded() {
         suspend_stats::prepare_failed(&transition);
         Err(SuspendError::Aborted)
-    } else if crate::freezer::freeze_kernel_threads().await.is_err() {
+    } else if crate::freezer::wait_for_aml().await.is_err() {
         suspend_stats::dpm_save_failed_step(SuspendStep::Freeze);
         Err(SuspendError::Aborted)
     } else {
         let result = enter();
-        crate::freezer::thaw_kernel_threads();
         // `enter` has released the claim.
         let _ = transition.resume().await;
+        crate::freezer::thaw_kernel_threads();
         crate::freezer::thaw_processes();
         return result;
     };
@@ -235,6 +243,7 @@ pub(crate) async fn suspend_frozen(
     let _ = transition.resume().await;
     set_phase(SuspendPhase::ResumingDrivers);
     set_phase(SuspendPhase::ThawingUserspace);
+    crate::freezer::thaw_kernel_threads();
     crate::freezer::thaw_processes();
     set_phase(SuspendPhase::Idle);
     result

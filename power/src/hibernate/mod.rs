@@ -190,20 +190,23 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     freezer::freeze_processes()
         .await
         .map_err(HibernateError::Freeze)?;
+    // `hibernation_snapshot` freezes them before it prepares any device, which
+    // may take down the bus of a disk that writeback writes to.
+    if let Err(e) = freezer::freeze_kernel_threads().await {
+        freezer::thaw_processes();
+        return Err(HibernateError::Freeze(e));
+    }
     let transition = system_pm::prepare_async_system_pm_for(SystemSleepState::S4).await;
     let result = if transition.succeeded() {
-        match freezer::freeze_kernel_threads().await {
-            Ok(()) => {
-                let result = snapshot_and_write(cap, &file, tpm.as_ref());
-                freezer::thaw_kernel_threads();
-                result
-            }
+        match freezer::wait_for_aml().await {
+            Ok(()) => snapshot_and_write(cap, &file, tpm.as_ref()),
             Err(e) => Err(HibernateError::Freeze(e)),
         }
     } else {
         Err(HibernateError::Devices)
     };
     let _ = transition.resume().await;
+    freezer::thaw_kernel_threads();
     freezer::thaw_processes();
     if result.is_ok() {
         // The image has done its job; a later boot must not restore it

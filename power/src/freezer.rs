@@ -200,6 +200,19 @@ pub async fn freeze_kernel_threads_within(timeout_ns: u64) -> Result<(), FreezeE
     })
 }
 
+/// The part of [`freeze_kernel_threads`] about AML once more, after the devices'
+/// asynchronous preparation, which evaluates methods itself and lets other
+/// tasks run (`acpi_os_wait_events_complete` in `acpi_pm_prepare`).
+pub async fn wait_for_aml() -> Result<(), FreezeError> {
+    let busy = || narf_aml::sync::evaluating().then_some(());
+    wait_for(freeze_timeout_ns(), busy)
+        .await
+        .map_err(|refusal| match refusal {
+            Refusal::Timeout(()) => FreezeError::WorkqueuesBusy,
+            Refusal::Wakeup => FreezeError::Wakeup,
+        })
+}
+
 /// `thaw_kernel_threads`: start the workqueue work the freeze held.
 pub fn thaw_kernel_threads() {
     narf_scheduler::workqueue::thaw_workqueues();
