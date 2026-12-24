@@ -159,15 +159,6 @@ mod x86 {
         )
     }
 
-    /// `mxcsr_feature_mask`: the MXCSR bits the CPU has, which an FXSAVE or
-    /// XSAVE of the image recorded (`0xffbf` if none did yet).
-    fn mxcsr_mask(area: &[u8]) -> u32 {
-        match get_u32(area, 28) {
-            0 => 0xffbf,
-            mask => mask,
-        }
-    }
-
     /// `__copy_xstate_to_uabi_buf`: what a debugger sees of the image `area`,
     /// with the components a mode takes and the init state of those not in
     /// use. PKRU is the thread's (`pkru`), which the image may not hold.
@@ -200,13 +191,13 @@ mod x86 {
         // The init state: FCW 0x37f, MXCSR 0x1f80, the rest 0.
         out[0..2].copy_from_slice(&0x037fu16.to_ne_bytes());
         out[24..28].copy_from_slice(&0x1f80u32.to_ne_bytes());
-        out[28..32].copy_from_slice(&mxcsr_mask(area).to_ne_bytes());
+        out[28..32].copy_from_slice(&xsave::mxcsr_mask().to_ne_bytes());
         if xfeatures & FP != 0 {
             out[0..24].copy_from_slice(&area[0..24]);
             out[32..160].copy_from_slice(&area[32..160]);
         }
         if xfeatures & (SSE | YMM) != 0 {
-            out[24..32].copy_from_slice(&area[24..32]);
+            out[24..28].copy_from_slice(&area[24..28]);
         }
         if xfeatures & SSE != 0 {
             out[160..416].copy_from_slice(&area[160..416]);
@@ -369,13 +360,14 @@ mod x86 {
     }
 
     /// `xfpregs_set`: the whole legacy region and nothing else, with an MXCSR
-    /// the CPU has.
+    /// the CPU has. That is the CPU's own say (`mxcsr_feature_mask`), not the
+    /// image's.
     pub(in crate::ptrace) fn set_fx(pid: u64, new: &[u8]) -> Result<(), i64> {
         if new.len() != FXSAVE_BYTES {
             return Err(EINVAL);
         }
         crate::user_task::with_task_fpu(pid_to_tid(pid), |area| {
-            if get_u32(new, 24) & !mxcsr_mask(area) != 0 {
+            if get_u32(new, 24) & !xsave::mxcsr_mask() != 0 {
                 return Err(EINVAL);
             }
             area[..FXSAVE_BYTES].copy_from_slice(new);
@@ -401,7 +393,7 @@ mod x86 {
         let mut pkru = None;
         crate::user_task::with_task_fpu(pid_to_tid(pid), |area| {
             if xfeatures & (FP | SSE | YMM) != 0 {
-                if get_u32(buf, 24) & !mxcsr_mask(area) != 0 {
+                if get_u32(buf, 24) & !xsave::mxcsr_mask() != 0 {
                     return Err(EINVAL);
                 }
                 if xfeatures & FP == 0 {

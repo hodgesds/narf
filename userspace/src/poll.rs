@@ -155,8 +155,9 @@ fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> 
 }
 
 /// Parse a user `pollfd` array at `ptr` with `nfds` entries into
-/// a kernel `Vec<PollFd>`. Returns `None` on null/zero-length input
-/// or on any import failure (which the caller reports as -EFAULT).
+/// a kernel `Vec<PollFd>`. A null or zero-length input or a failed copy
+/// is EFAULT, and an array the heap cannot hold is ENOMEM
+/// (`do_sys_poll`).
 ///
 /// The import goes through the fault-guarded user copy
 /// (`handlers::copy_from_user_vec`), never a bare dereference.
@@ -175,18 +176,20 @@ fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> 
 /// currently-active user address space; the guarded copy re-checks
 /// the range itself, so this is the same contract
 /// `handlers::validate_user_range` enforces.
-pub unsafe fn parse_pollfds(ptr: *const u8, nfds: usize) -> Option<Vec<PollFd>> {
+pub unsafe fn parse_pollfds(ptr: *const u8, nfds: usize) -> Result<Vec<PollFd>, i64> {
     if ptr.is_null() || nfds == 0 {
-        return None;
+        return Err(EFAULT);
     }
-    let len = nfds.checked_mul(8)?;
+    let len = nfds.checked_mul(8).ok_or(EFAULT)?;
     // SAFETY: `copy_from_user_vec` range-validates the `len` bytes and
     // runs the transfer inside the fault-guarded copy (SMAP bracket +
     // recoverable probe on x86_64, probe-armed byte loop on aarch64),
     // so a validated-but-unmapped page returns Err instead of
     // faulting the kernel — Linux's extable-fixup -EFAULT semantics.
-    let bytes = unsafe { crate::handlers::copy_from_user_vec(ptr as u64, len) }.ok()?;
-    let mut out = Vec::with_capacity(nfds);
+    let bytes = unsafe { crate::handlers::copy_from_user_vec(ptr as u64, len) }
+        .map_err(|errno| errno as i64)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(nfds).map_err(|_| ENOMEM)?;
     for chunk in bytes.chunks_exact(8) {
         out.push(PollFd {
             fd: i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
@@ -194,7 +197,7 @@ pub unsafe fn parse_pollfds(ptr: *const u8, nfds: usize) -> Option<Vec<PollFd>> 
             revents: 0,
         });
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Write `revents` back to the user `pollfd` array at `ptr`.
@@ -1152,9 +1155,9 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
         // inside the user half, which is exactly the contract
         // `parse_pollfds` documents.
         match unsafe { parse_pollfds(ptr, nfds) } {
-            Some(v) => v,
-            None => {
-                ctx.set_return(to_ret(EFAULT));
+            Ok(v) => v,
+            Err(errno) => {
+                ctx.set_return(to_ret(errno));
                 return;
             }
         }

@@ -861,13 +861,14 @@ impl core::ops::BitOr for RegionPerms {
 ///
 /// Normal and externally shared mappings take their authority directly from
 /// the POSIX WRITE bit.  Fork-private mappings additionally remain read-only
-/// while their particular backing frame has more than one COW owner.  A zero
+/// while their particular backing frame has more than one COW owner.  A page
+/// pinned for a device has one, whatever its reference count is.  A zero
 /// backing slot is independently demand-allocated in each address space and
 /// therefore needs no split.
 #[inline]
 fn user_page_writable(perms: RegionPerms, phys: PhysAddr) -> bool {
     let cow_count = if perms.contains(RegionPerms::COW) && phys.raw() != 0 {
-        crate::frame::cow::count(phys)
+        crate::frame::cow::sharers(phys)
     } else {
         0
     };
@@ -2488,6 +2489,12 @@ enum HoldFor {
     Write,
 }
 
+/// How often a pin makes its page this process's own before it gives up. GUP
+/// faults the page in again as often as it finds it shared. Every round that
+/// fails took another thread's fork, merge, writeback or unfinished COW copy
+/// of this page, so a bound is enough.
+const PIN_ROUNDS: u32 = 1024;
+
 /// Why [`AddressSpace::pin_user_page`] and its variants take no pin.
 #[derive(Debug)]
 enum PinRefusal {
@@ -2496,6 +2503,8 @@ enum PinRefusal {
     /// A write pin of a page that the process may not write as it is mapped
     /// now: a read-only mapping, a COW-shared page or a clean file page.
     NotWritable,
+    /// A read pin of a private page that a fork or a merge shares.
+    Shared,
 }
 
 impl UserPagePin {
@@ -3495,6 +3504,13 @@ impl AddressSpace {
     /// paging layer can't legally install — x86_64 `map_4kb` returns
     /// `NonCanonical` for such a VA, which `materialize` treats as a
     /// can't-happen invariant violation and panics on.
+    ///
+    /// On x86_64 this is Linux's `TASK_SIZE_MAX`, one page below 1 << 47: an
+    /// instruction that ended at 1 << 47 would have a return address that is
+    /// not canonical, which `sysretq` and `iretq` fault on.
+    #[cfg(not(target_arch = "aarch64"))]
+    pub const USER_HALF_END: u64 = 0x0000_7FFF_FFFF_F000;
+    #[cfg(target_arch = "aarch64")]
     pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
     /// Floor of the window where a *user-directed* fixed mapping may
@@ -9968,7 +9984,7 @@ impl AddressSpace {
             let cow_counts = region
                 .perms
                 .contains(RegionPerms::COW)
-                .then(|| crate::frame::cow::count_batch(slots));
+                .then(|| crate::frame::cow::sharers_batch(slots));
             // SAFETY: caller guarantees a live root and validated disjoint region;
             // the scatter list is authoritative backing and the paging helper
             // serialises the complete run with one per-root lock acquisition.
@@ -9998,7 +10014,7 @@ impl AddressSpace {
             let cow_counts = region
                 .perms
                 .contains(RegionPerms::COW)
-                .then(|| crate::frame::cow::count_batch(slots));
+                .then(|| crate::frame::cow::sharers_batch(slots));
             // SAFETY: same contract as the x86_64 implementation; the helper
             // holds the root lock and publishes the complete scatter run once.
             unsafe {
@@ -14223,7 +14239,7 @@ impl AddressSpace {
                     } else {
                         r.perms
                             .contains(RegionPerms::COW)
-                            .then(|| crate::frame::cow::count_batch(slots))
+                            .then(|| crate::frame::cow::sharers_batch(slots))
                     };
                     // SAFETY: region ownership remains stable under the caller's
                     // region lock. The helper skips zero lazy sentinels, holds the
@@ -14301,7 +14317,7 @@ impl AddressSpace {
                 } else {
                     r.perms
                         .contains(RegionPerms::COW)
-                        .then(|| crate::frame::cow::count_batch(slots))
+                        .then(|| crate::frame::cow::sharers_batch(slots))
                 };
                 // SAFETY: region ownership stays stable under the caller's region
                 // lock. The helper performs one complete break-before-make
@@ -14459,10 +14475,11 @@ impl AddressSpace {
                         let selected = if page.raw() == 0 {
                             false
                         } else {
-                            // Sample both markers before retain: their
-                            // release publishes its owner decrement before
-                            // clearing the marker, so no unprotected mapping
-                            // is missed.
+                            // Sample both markers before retain, the pin
+                            // first: a pin on its way out becomes a hold, and
+                            // a hold publishes its owner decrement before it
+                            // clears its marker, so no unprotected mapping is
+                            // missed.
                             let pinned = crate::frame::cow::is_dma_pinned(*page);
                             let got = crate::frame::cow::is_got(*page);
                             if pinned {
@@ -14856,7 +14873,7 @@ impl AddressSpace {
                 let cow_counts = r
                     .perms
                     .contains(RegionPerms::COW)
-                    .then(|| crate::frame::cow::count_batch(slice));
+                    .then(|| crate::frame::cow::sharers_batch(slice));
 
                 let window_base = crate::VirtAddr::new(r.base.as_u64() + ((first as u64) << 12));
                 // Batched PTE install: ONE root-lock acquisition + ONE 4-level walk
@@ -14918,6 +14935,11 @@ impl AddressSpace {
                             }
                             Err(MapError::EncounteredHugePage) => {
                                 failed = Some(AddressSpaceError::Overlap);
+                                break;
+                            }
+                            // No memory for a page table.
+                            Err(MapError::FrameExhausted) => {
+                                failed = Some(AddressSpaceError::AllocationFailed);
                                 break;
                             }
                             Err(MapError::NonCanonical) => {
@@ -15018,7 +15040,7 @@ impl AddressSpace {
                 let cow_counts = r
                     .perms
                     .contains(RegionPerms::COW)
-                    .then(|| crate::frame::cow::count_batch(slice));
+                    .then(|| crate::frame::cow::sharers_batch(slice));
                 let window_base = crate::VirtAddr::new(r.base.as_u64() + ((first as u64) << 12));
                 // Batched PTE install: ONE root-lock + ONE table walk per 512-page
                 // group, versus per-page. Mirrors the x86_64 counterpart and the
@@ -15068,6 +15090,11 @@ impl AddressSpace {
                                 } else {
                                     crate::rmap::add(p, self.root, v);
                                 }
+                            }
+                            // No memory for a page table.
+                            Err(MapError::NoFrame) => {
+                                failed = Some(AddressSpaceError::AllocationFailed);
+                                break;
                             }
                             Err(MapError::NonCanonical) => {
                                 failed = Some(AddressSpaceError::OutOfRange);
@@ -15593,7 +15620,9 @@ impl AddressSpace {
                 .phys
                 .get(page_idx)
                 .ok_or(AddressSpaceError::OutOfRange)?;
-            if crate::frame::cow::count(old_phys) <= 1 {
+            // A pinned page is this mapping's alone. A copy would part the
+            // process from what the device writes.
+            if crate::frame::cow::sharers(old_phys) <= 1 {
                 return Ok(());
             }
             if regions.cow_pages.contains_key(&v) {
@@ -15649,7 +15678,10 @@ impl AddressSpace {
                 let page_idx = ((v - region.base.as_u64()) >> 12) as usize;
                 splittable(region.perms) && region.phys.get(page_idx).copied() == Some(old_phys)
             });
-            if owns_ticket && current_matches {
+            // A page of a mapping without the COW mark can be pinned while a
+            // forced write copies it. The writer then retries in place.
+            let pinned = crate::frame::cow::is_dma_pinned(old_phys);
+            if owns_ticket && current_matches && !pinned {
                 // Linux wp_page_copy's MMU_NOTIFY_CLEAR: the page is about to
                 // translate to its private copy. Same region-lock hold as the
                 // backing update, before the old frame's references drop.
@@ -16829,8 +16861,28 @@ impl AddressSpace {
     ///
     /// For a device or a guest (`FOLL_PIN`): fork copies the page for the
     /// child, and the pin keeps showing what the process has at the address.
+    /// A private page that fork or KSM shares is copied first, also for a
+    /// device that only reads (`gup_must_unshare`): the process's next write
+    /// would go to a copy that the device doesn't see.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin> {
-        self.pin_page(vaddr, HoldFor::Read).ok()
+        for _ in 0..PIN_ROUNDS {
+            match self.pin_page(vaddr, HoldFor::Read) {
+                Ok(pin) => return Some(pin),
+                Err(PinRefusal::Shared) => {}
+                Err(PinRefusal::NoPage | PinRefusal::NotWritable) => return None,
+            }
+            // SAFETY: `pin_page` reports a shared page only for a live root,
+            // which `self` keeps, and such a page came from the allocator
+            // through a fork or a merge, so both and the direct map are up.
+            if unsafe { self.cow_split_mode(vaddr, true) }.is_err() {
+                return None;
+            }
+            // SAFETY: as above. Without a leaf the next access faults the
+            // copy in, so what this returns doesn't matter.
+            let _ = unsafe { self.remap_page(vaddr) };
+            core::hint::spin_loop();
+        }
+        None
     }
 
     /// [`Self::pin_user_page`] for a holder that keeps the bytes and not the
@@ -16857,11 +16909,7 @@ impl AddressSpace {
     /// As [`Self::user_page_writable_or_resolve`].
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn pin_user_page_for_write(&self, vaddr: VirtAddr) -> Option<UserPagePin> {
-        // GUP faults the page in again as often as it finds it shared. Every
-        // round that fails took another thread's fork, merge, writeback or
-        // unfinished COW copy of this page, so a bound is enough.
-        const ROUNDS: u32 = 1024;
-        for _ in 0..ROUNDS {
+        for _ in 0..PIN_ROUNDS {
             // SAFETY: the caller's contract.
             if !unsafe { self.user_page_writable_or_resolve(vaddr) } {
                 return None;
@@ -16876,7 +16924,7 @@ impl AddressSpace {
             match self.pin_page(vaddr, HoldFor::Write) {
                 Ok(pin) => return Some(pin),
                 Err(PinRefusal::NotWritable) => core::hint::spin_loop(),
-                Err(PinRefusal::NoPage) => return None,
+                Err(PinRefusal::NoPage | PinRefusal::Shared) => return None,
             }
         }
         None
@@ -16911,6 +16959,17 @@ impl AddressSpace {
             // The rule the hardware leaf follows.
             if write && !user_page_writable(region.perms, phys) {
                 return Err(PinRefusal::NotWritable);
+            }
+            // `cow::sharers` takes a pinned page for this mapping's alone, so
+            // a pin starts only on such a page. A space without a root shares
+            // no page.
+            if hold == HoldFor::Read
+                && self.root.raw() != 0
+                && region.perms.contains(RegionPerms::COW)
+                && !region.perms.contains(RegionPerms::SHARED)
+                && crate::frame::cow::sharers(phys) > 1
+            {
+                return Err(PinRefusal::Shared);
             }
             // A pinned page is never a clean MADV_FREE page: the device may
             // write it without setting the leaf's DIRTY bit, so drop the

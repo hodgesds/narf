@@ -138,8 +138,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // Preserve AF_PACKET's packet_snd errnos and datagram atomicity instead
     // of translating them through the narrower FileOps error enum/chunk loop.
     if let Some(packet) = crate::socket::packet::packet_socket_of(endpoint.ops.as_ref()) {
+        // Clamped as in `writev`: a frame that long is `packet_snd`'s
+        // -EMSGSIZE.
         // SAFETY: the complete source range was validated above.
-        let payload = match unsafe { copy_from_user_vec(user_ptr, count) } {
+        let payload = match unsafe { copy_from_user_vec(user_ptr, count.min(MAX_USER_COPY)) } {
             Ok(payload) => payload,
             Err(e) => {
                 ctx.set_return(errno_ret(e as i64));

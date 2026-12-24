@@ -238,14 +238,17 @@ pub fn map_into(addr_space: &AddressSpace) -> Option<u64> {
     for &f in &img.vdso_frames {
         let _ = narf_memory::frame::cow::inc_ref(f);
     }
-    addr_space
-        .map_region(Region {
-            base: VirtAddr::new(VDSO_VADDR),
-            len: vdso_len,
-            perms: VDSO_CODE_PERMS,
-            phys: img.vdso_frames.clone().into(),
-        })
-        .ok()?;
+    let mapped = addr_space.map_region(Region {
+        base: VirtAddr::new(VDSO_VADDR),
+        len: vdso_len,
+        perms: VDSO_CODE_PERMS,
+        phys: img.vdso_frames.clone().into(),
+    });
+    if mapped.is_err() {
+        // No region holds the references that were taken for this one.
+        narf_memory::frame::free_phys_batch(&img.vdso_frames);
+        return None;
+    }
     Some(VDSO_VADDR)
 }
 

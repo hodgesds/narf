@@ -42,12 +42,11 @@
 //! `process.rs` integrate the result independently and keeps
 //! the loader pure-ELF.
 
-use alloc::vec::Vec;
-
 use narf_memory::{
-    AddressSpace, AddressSpaceError, FrameAllocError, PhysAddr, Region, RegionPerms, VirtAddr,
+    AddressSpace, AddressSpaceError, FrameAllocError, PhysAddr, RegionPerms, VirtAddr,
 };
 
+use crate::new_frames::NewFrames;
 use crate::ExecImage;
 
 /// User vaddr at which per-task TLS blocks are staged. Disjoint from
@@ -67,6 +66,12 @@ pub const TLS_REGION_BASE: u64 = 0x0000_4090_0000_0000;
 /// downstream relibc fields (`stack_canary`, the `errno` slot) on
 /// natural alignment without us having to import their layout.
 const TCB_RESERVE: u64 = 16;
+
+/// Largest mapping, TCB and alignment included, that [`stage_tls`] makes. Linux
+/// leaves PT_TLS to the program's own startup code, and has no limit here;
+/// what the kernel lays out ahead of that serves programs with a few small
+/// variables.
+const MAX_STAGED_BYTES: u64 = 1024 * 1024;
 
 /// Errors `stage_tls` can surface. None of these are recoverable
 /// from the caller's perspective — a process can't run if its TLS
@@ -91,6 +96,8 @@ pub enum TlsError {
     /// alignment overflowed `u64`. Defensive — a sane ELF would
     /// never hit this.
     AlignOverflow,
+    /// The block is larger than `stage_tls` lays out (`is_staged`).
+    TooLarge,
     /// `template.file_off + template.file_size` exceeded the input
     /// `bytes` length. The ELF parser already rejects this, but
     /// re-check here to keep `stage_tls` self-contained.
@@ -166,6 +173,28 @@ pub fn block_displacement_from_tp(template: &crate::TlsTemplate) -> Option<i64> 
     }
 }
 
+/// Bytes of the page-rounded mapping that holds the block of `template` and its
+/// TCB, or `None` if that overflows.
+fn mapping_bytes(template: &crate::TlsTemplate) -> Option<u64> {
+    // Both variants need image + TCB; which one comes first is the variant
+    // (see `block_displacement_from_tp`). Variant I rounds the TCB reserve up
+    // to the template's alignment so the block itself lands aligned, so it can
+    // need a few more bytes than variant II's plain `TCB_RESERVE` tail.
+    let block_disp = block_displacement_from_tp(template)?;
+    let tcb_to_block = if block_disp > 0 { block_disp as u64 } else { 0 };
+    let total_bytes = align_up(template.mem_size, template.align)?
+        .checked_add(core::cmp::max(TCB_RESERVE, tcb_to_block))?;
+    // Page-round the mapping; sub-page TLS blocks are common (ours
+    // is typically <128 bytes) but we map at page granularity.
+    align_up(total_bytes, 4096)
+}
+
+/// Whether [`stage_tls`] lays out a block for `template`. A program with a
+/// larger one sets up its TLS itself, as every program does on Linux.
+pub(crate) fn is_staged(template: &crate::TlsTemplate) -> bool {
+    mapping_bytes(template).is_some_and(|bytes| bytes <= MAX_STAGED_BYTES)
+}
+
 /// Allocate + populate a per-task TLS block in `address_space` from
 /// `image.tls`, copying the initial template image out of `bytes`,
 /// and return the **fs_base user vaddr** the caller will plant into
@@ -207,48 +236,26 @@ pub unsafe fn stage_tls<S: crate::elf::ExecBytes + ?Sized>(
     // accessors assume `fs_base` is `template.align`-aligned.
     let mem_size_aligned =
         align_up(template.mem_size, template.align).ok_or(TlsError::AlignOverflow)?;
-    // Both variants need image + TCB; which one comes first is the variant
-    // (see `block_displacement_from_tp`). Variant I rounds the TCB reserve up
-    // to the template's alignment so the block itself lands aligned, so it can
-    // need a few more bytes than variant II's plain `TCB_RESERVE` tail.
     let block_disp = block_displacement_from_tp(template).ok_or(TlsError::AlignOverflow)?;
-    let tcb_to_block = if block_disp > 0 { block_disp as u64 } else { 0 };
-    let total_bytes = mem_size_aligned
-        .checked_add(core::cmp::max(TCB_RESERVE, tcb_to_block))
-        .ok_or(TlsError::AlignOverflow)?;
-    // Page-round the mapping; sub-page TLS blocks are common (ours
-    // is typically <128 bytes) but we map at page granularity.
-    let mapped_bytes = align_up(total_bytes, 4096).ok_or(TlsError::AlignOverflow)?;
-    let pages = mapped_bytes >> 12;
-
-    // Allocate per-page phys frames. `alloc_frame` zeroes nothing,
-    // so we walk each page and zero it via the identity map — that
-    // also handles the `mem_size - file_size` BSS-style tail of the
-    // TLS image without a separate zero-fill pass.
-    let mut phys_list: Vec<PhysAddr> = Vec::with_capacity(pages as usize);
-    for _ in 0..pages {
-        let f = narf_memory::alloc_frame()?;
-        let p = f.start_address();
-        // SAFETY: identity-mapped low 4 GiB; freshly allocated frame
-        // is exclusively ours until we hand it to `map_region`.
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            core::ptr::write_bytes(p.kernel_mut_ptr::<u8>(), 0, 4096);
-        }
-        phys_list.push(p);
+    let mapped_bytes = mapping_bytes(template).ok_or(TlsError::AlignOverflow)?;
+    if mapped_bytes > MAX_STAGED_BYTES {
+        return Err(TlsError::TooLarge);
     }
 
+    // The pages come zeroed, which also handles the `mem_size - file_size`
+    // BSS-style tail of the TLS image.
     let region_base = TLS_REGION_BASE;
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(region_base),
-            len: mapped_bytes,
-            // TLS block is read+write; the dynamic-TLS code in relibc /
-            // glibc patches the TCB at runtime, so we don't get away
-            // with read-only here even if the initial image were const.
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            phys: phys_list.into(),
-        })
+    let pages = (mapped_bytes >> 12) as usize;
+    let mut frames = NewFrames::default();
+    for index in 0..pages {
+        frames.add(index)?;
+    }
+    // TLS block is read+write; the dynamic-TLS code in relibc /
+    // glibc patches the TCB at runtime, so we don't get away
+    // with read-only here even if the initial image were const.
+    let perms = RegionPerms::READ | RegionPerms::WRITE;
+    frames
+        .map(address_space, region_base, pages, perms)
         .map_err(TlsError::Map)?;
 
     // SAFETY: AS came from `new_for_user`; map_region succeeded so
@@ -278,7 +285,7 @@ pub unsafe fn stage_tls<S: crate::elf::ExecBytes + ?Sized>(
 
     // Copy `file_size` bytes from the ELF into the TLS image area.
     // The remaining `mem_size - file_size` bytes (BSS-style tail)
-    // are already zero from the per-page write_bytes above.
+    // are zero, as the pages came.
     let root = address_space.root;
     // Read the template through the image source in bounded chunks rather than
     // indexing a whole-file buffer. A TLS template is typically well under a

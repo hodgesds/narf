@@ -97,9 +97,10 @@ modelled), plus FCW 0x037f /
 MXCSR 0x1f80, XCR0 = 1, DR6 0xffff0ff0 / DR7 0x400. The
 XSAVE2 `extra[]` tail is not stored or transferred.
 The SVM backend applies XSAVE/XCRS on entry (stored image
-synced into the guest XSAVE area, live XCR0/image synced
-back after exit; out-of-mask XCR0 and compacted-format
-images are `EINVAL` at `KVM_RUN`), while DEBUGREGS remains
+synced into the guest XSAVE area with its MXCSR held to
+the bits the CPU has, live XCR0/image synced back after
+exit; out-of-mask XCR0 and compacted-format images are
+`EINVAL` at `KVM_RUN`), while DEBUGREGS remains
 stored-only. The caps below stay 0 until the cap path is
 host-aware — a stateless answer cannot know whether the
 host mask/gate allow entry).

@@ -355,6 +355,25 @@ pub unsafe extern "C" fn aarch64::enter_user_mode_resume_at_top(
     state: *const aarch64::UserState, kernel_stack_top: u64,
 ) -> !;
 
+/// The one `iretq` that returns to user mode, jumped to with the frame at RSP
+/// and the user's GS base live. `frame/` knows its fault by its address.
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "C" fn x86_64::user_mode::narf_iretq_to_user() -> !;
+/// The si_code of the exception the live FPU registers hold and do not mask:
+/// #XM's for `simd`, else #MF's. `None` if there is none.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::sse::fp_exception(simd: bool) -> Option<i32>;
+/// The MXCSR bits this CPU has, read by `xsave::init_task_fpu`.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::xsave::mxcsr_mask() -> u32;
+
+/// What EL0 may use without a trap (SCTLR_EL1, CNTKCTL_EL1, PMUSERENR_EL0),
+/// written by each CPU before it runs a user task, and whether it is so.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn aarch64::el0_access::init_current_cpu();
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn aarch64::el0_access::is_current_cpu_initialised() -> bool;
+
 /// Current-CPU speculative-execution policy. Remote changes require an
 /// IPI/rendezvous that executes this function on the target CPU.
 pub enum speculation::Policy { Disabled, Protected }

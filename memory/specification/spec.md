@@ -45,6 +45,19 @@ the following 2 GiB remains the frame-backed valloc heap. Aligned 2 MiB
 non-RAM spans use large leaves, while unaligned spans and any span intersecting
 known System RAM use 4 KiB leaves. This keeps the WC-to-WB RAM clamp exact.
 
+**Heap requests above the largest buddy block (32 MiB, Linux `kvmalloc`).**
+They are served from the valloc heap alone, as physically scattered pages, and
+counted in `LargeDetail::vmalloc_live` / `vmalloc_frames`. One request may take
+at most a quarter of the valloc heap (512 MiB). It must leave an eighth of the
+valloc heap (256 MiB) free for the other users, and leave the zone it draws
+from above its `high` watermark plus the lowmem reserve. A request over one of
+these bounds fails without taking a page; when another CPU takes the memory
+meanwhile, the pages already taken are given back. Such a buffer has no
+contiguous physical range: a device needs `alloc_pages_on` or a mapping of each
+page. The same is true of any heap buffer above 4 KiB when no contiguous block
+was free (`vmalloc::is_valloc_ptr`). A protection domain's slab does not use
+the valloc heap and still refuses these sizes.
+
 **Guarded kernel stacks (`kstack`, Linux `CONFIG_VMAP_STACK`).** Every kernel
 task stack (and each aarch64 CPU's overflow stack) is a `KernelStack`: zeroed
 order-0 frames mapped virtually contiguous in top-level slot
@@ -200,6 +213,11 @@ pub fn watermark_high_zone(zone: Zone) -> u64;
 pub fn zone_free(zone: Zone) -> usize;
 pub fn zone_total(zone: Zone) -> usize;
 pub fn lowmem_reserve_pages() -> u64;
+/// One uninitialised order-0 user page for a system call that prepares it outside a
+/// page fault (`execve`'s new program): in `User` context, so refused before
+/// the kernel's reserve and charged to the caller's memory cgroup. On
+/// `ReservePressure` it waits for the ticket and tries again, as a fault does.
+pub fn reclaim::alloc_user_frame_waiting() -> Result<PhysFrame, FrameAllocError>;
 /// Return independently owned frames; buddy batches COW shard acquisition and
 /// bounded no-allocation cache/zone publication, while alternative allocators
 /// retain the scalar default.
@@ -213,6 +231,10 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]);
 pub fn cow::inc_ref_batch(frames: &[PhysAddr]);
 /// Return counts in input order while locking each touched shard once.
 pub fn cow::count_batch(frames: &[PhysAddr]) -> Vec<u32>;
+/// The count that decides whether a private page is written in place: one for
+/// a pinned page, which is a single mapping's, and `count` otherwise.
+pub(crate) fn cow::sharers(phys: PhysAddr) -> u32;
+pub(crate) fn cow::sharers_batch(frames: &[PhysAddr]) -> Vec<u32>;
 /// Internal physical lifetime holds, separate from fork's COW transition.
 pub(crate) fn cow::pin_ref(phys: PhysAddr);
 pub(crate) fn cow::unpin_ref(phys: PhysAddr);
@@ -723,11 +745,18 @@ impl UserPagePin {
 /// parent's leaf exclusive (and writable if it was), so a DMA/GPU pin
 /// keeps aliasing the parent's memory and never a frame shared with the child,
 /// even across a later mprotect(PROT_WRITE).
+/// A pinned private page belongs to one mapping (Linux PageAnonExclusive). A
+/// pin of a page that fork or KSM still shares copies it first, also for a
+/// device that only reads (gup_must_unshare), and nothing starts sharing a
+/// pinned page. So its write faults, remote writes and further pins use the
+/// page itself, whatever its reference count is (cow::sharers): a copy would
+/// part the process from what the device reads and writes.
 /// A page held with get_user_page (FOLL_GET, a vmsplice'd pipe buffer) is not
 /// copied: fork shares it and write-protects the parent's leaf, whatever the
 /// frame's owner count was. The holder is one more owner, so a write on either
 /// side goes to a copy and the holder keeps the page as it was
-/// (wp_can_reuse_anon_folio). Everything below holds for it as for a pin.
+/// (wp_can_reuse_anon_folio). On a page that is pinned as well, the pin
+/// decides. Everything below holds for it as for a pin.
 /// LINUX-GAP: this is for base pages. A held private huge page is still copied
 /// for the child, and the parent's leaf stays writable; Linux copies on the
 /// parent's write while the child has the page mapped (hugetlb_wp).
@@ -1094,6 +1123,10 @@ impl AddressSpace {
     pub fn is_compat32_layout(&self) -> bool;
     /// Linux `mm->mmap_base` (bottom-up): fixed for the address space's life.
     pub fn mmap_floor(&self) -> u64;
+    /// End of what a user address space can map: TASK_SIZE_MAX on x86_64,
+    /// (1 << 47) - 4096, so that no return address is non-canonical; 1 << 47
+    /// on aarch64.
+    pub const USER_HALF_END: u64;
     pub const COMPAT32_TASK_SIZE: u64;       // 0xFFFF_E000
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
     pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below the 8 MiB stack reservation
@@ -1145,7 +1178,8 @@ impl AddressSpace {
         max_pages: usize,
     );
     /// Materialize every recorded base-page region; used for exec build and
-    /// callers that explicitly require eager population.
+    /// callers that explicitly require eager population. No memory for a page
+    /// table is `AllocationFailed`.
     pub unsafe fn materialize(&self) -> Result<(), AddressSpaceError>;
     /// Duplicate region ownership for fork-style COW. Present parent leaves
     /// whose frames become newly shared are write-protected before return.
@@ -1372,7 +1406,9 @@ impl AddressSpace {
         -> usize;
     /// Retain resident readable RAM under its mapping lock. Returns None for
     /// holes, lazy pages, unreadable mappings and special/device mappings.
-    /// The caller faults lazy pages through guarded user access first.
+    /// The caller faults lazy pages through guarded user access first. A
+    /// private page that fork or KSM shares is copied first, which fires a
+    /// `Clear` to MMU notifiers.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
     /// pin_user_page without the pin (FOLL_GET), for a holder of the bytes
     /// and not of the address: vmsplice. Fork shares the page.

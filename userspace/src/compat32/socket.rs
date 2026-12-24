@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use super::conv;
 use super::stage::{self, Stage};
 use super::table::{call_native, forward_args, succeeded};
-use crate::errno::{to_ret, EINVAL, EMSGSIZE};
+use crate::errno::{to_ret, EINVAL, EMSGSIZE, ENOBUFS, ENOMEM};
 use crate::syscall::{Ia32Abi, Syscall, SyscallArgs, SyscallReturn, TrapContext};
 
 const UIO_MAXIOV: u32 = 1024;
@@ -46,6 +46,9 @@ const COMPAT_MMSGHDR: usize = 32;
 /// Header bytes of a native and a compat `cmsghdr`.
 const CMSG_HDR: usize = 16;
 const COMPAT_CMSG_HDR: usize = 12;
+/// Room for the control messages `crate::socket::sock_control_fits` takes
+/// whatever `net.core.optmem_max` is.
+const CMSG_STACK_ROOM: usize = 64;
 
 fn args(arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> SyscallArgs {
     SyscallArgs {
@@ -122,16 +125,48 @@ fn native_iovecs(m: &CompatMsghdr) -> Result<Vec<u8>, i64> {
     Ok(out)
 }
 
-/// `cmsghdr_from_user_compat_to_kern`: the native control buffer for the
-/// compat control messages `m` sends. Each record must hold its header and
-/// fit in the buffer (EINVAL), and a non-empty buffer must carry at least
-/// one record (EINVAL); the data is copied as it is.
-fn native_cmsgs(m: &CompatMsghdr) -> Result<Vec<u8>, i64> {
+/// The first pass of `cmsghdr_from_user_compat_to_kern`: how many bytes of
+/// the control buffer `m` sends its records span, from their lengths alone.
+/// Each record must hold its header and fit in the buffer (EINVAL), there
+/// must be at least one (EINVAL), and `sock_kmalloc` must take the native
+/// form of all of them (ENOMEM). So the span is below the native size, and
+/// that is below `net.core.optmem_max`, whatever `msg_controllen` says.
+fn cmsg_span(m: &CompatMsghdr) -> Result<usize, i64> {
     let len = m.controllen as usize;
-    if len == 0 {
+    let mut off = 0usize;
+    let mut native = 0usize;
+    while off + COMPAT_CMSG_HDR <= len {
+        let mut cmlen = [0u8; 4];
+        conv::read_user(u64::from(m.control) + off as u64, &mut cmlen)?;
+        let cmlen = u32::from_le_bytes(cmlen) as usize;
+        if cmlen < COMPAT_CMSG_HDR || cmlen > len - off {
+            return Err(EINVAL);
+        }
+        native += (CMSG_HDR + cmlen - COMPAT_CMSG_HDR).next_multiple_of(8);
+        if !crate::socket::sock_control_fits(native) {
+            return Err(ENOMEM);
+        }
+        off += cmlen.next_multiple_of(4);
+    }
+    if off == 0 {
+        return Err(EINVAL);
+    }
+    Ok(off.min(len))
+}
+
+/// `cmsghdr_from_user_compat_to_kern`: the native control buffer for the
+/// compat control messages `m` sends, checked as [`cmsg_span`] does; the
+/// data is copied as it is. A `msg_controllen` past INT_MAX is ENOBUFS
+/// (`____sys_sendmsg`).
+fn native_cmsgs(m: &CompatMsghdr) -> Result<Vec<u8>, i64> {
+    if m.controllen == 0 {
         return Ok(Vec::new());
     }
-    let mut raw = alloc::vec![0u8; len];
+    if m.controllen > i32::MAX as u32 {
+        return Err(ENOBUFS);
+    }
+    let len = cmsg_span(m)?;
+    let mut raw = crate::handlers::try_zeroed_staging(len)?;
     conv::read_user(u64::from(m.control), &mut raw)?;
     let mut out = Vec::new();
     let mut off = 0usize;
@@ -246,9 +281,9 @@ fn native_control_room(cap: u32) -> usize {
 /// for a receive, the control buffer's.
 fn stage_msghdr(stage: &mut Stage, m: &CompatMsghdr, send: bool) -> Result<(u64, u64), i64> {
     let iov = native_iovecs(m)?;
+    let ctrl = if send { native_cmsgs(m)? } else { Vec::new() };
     let iov_at = stage.put(&iov)?;
     let (ctrl_at, ctrl_len) = if send {
-        let ctrl = native_cmsgs(m)?;
         (
             if ctrl.is_empty() {
                 0
@@ -273,10 +308,12 @@ fn stage_msghdr(stage: &mut Stage, m: &CompatMsghdr, send: bool) -> Result<(u64,
 }
 
 /// Stage bytes for one compat msghdr's native form: header, iovecs and
-/// control room.
+/// control room. [`native_cmsgs`] builds less than `net.core.optmem_max`
+/// bytes, or what always fits, however long the caller's buffer is.
 fn stage_bytes(m: &CompatMsghdr, send: bool) -> usize {
     let ctrl = if send {
-        m.controllen as usize * 2 + 16
+        let most = narf_filesystem::procfs::sys_net::optmem_max() + CMSG_STACK_ROOM;
+        (m.controllen as usize * 2 + 16).min(most)
     } else {
         native_control_room(m.controllen)
     };
@@ -295,7 +332,10 @@ fn finish_recv(
 ) -> Result<(), i64> {
     let hdr = stage::read_back(native_at, MSGHDR)?;
     let namelen = get_u32(&hdr, 8);
-    let native_ctrl_len = get_u64(&hdr, 40) as usize;
+    // The header is on the caller's stack, so its length may have changed
+    // since the native handler wrote it. That handler never writes more than
+    // the control room it was given.
+    let native_ctrl_len = get_u64(&hdr, 40).min(native_control_room(m.controllen) as u64) as usize;
     let mut flags = get_u32(&hdr, 48);
     let mut ctrl_len = 0u32;
     if ctrl_at != 0 && native_ctrl_len != 0 {

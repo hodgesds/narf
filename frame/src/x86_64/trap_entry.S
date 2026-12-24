@@ -8,7 +8,8 @@
  * One stub per CPU exception vector (0..=31). Each stub:
  *   - For vectors that do NOT push an error code (CPU won't), push 0 first.
  *   - Push the vector number.
- *   - Jump to `common_trap` (NMI, #MC and #DB to entries of their own).
+ *   - Jump to `common_trap` (NMI, #MC and #DB to entries of their own, and
+ *     #NP, #SS and #GP through `iret_fault_trap`).
  *
  * `common_trap`:
  *   - Sanitise the live RFLAGS for the kernel context (`cld` so
@@ -63,6 +64,17 @@ int_\vec:
     .size   int_\vec, . - int_\vec
 .endm
 
+/* The stub of #NP, #SS and #GP, which a return to user mode can raise at its
+ * `iretq`: the CPU pushed the error, and iret_fault_trap sorts those out. */
+.macro TRAP_STUB_IRET, vec
+    .global int_\vec
+    .type   int_\vec, @function
+int_\vec:
+    push \vec
+    jmp iret_fault_trap
+    .size   int_\vec, . - int_\vec
+.endm
+
 /* Restore the general-purpose registers in reverse push order. */
 .macro POP_GPRS
     pop r15
@@ -93,9 +105,9 @@ TRAP_STUB_NOERR 7
 TRAP_STUB_ERR   8
 TRAP_STUB_NOERR 9
 TRAP_STUB_ERR   10
-TRAP_STUB_ERR   11
-TRAP_STUB_ERR   12
-TRAP_STUB_ERR   13
+TRAP_STUB_IRET  11
+TRAP_STUB_IRET  12
+TRAP_STUB_IRET  13
 TRAP_STUB_ERR   14
 TRAP_STUB_NOERR 15
 TRAP_STUB_NOERR 16
@@ -347,6 +359,8 @@ common_trap:
     test qword ptr [rsp + 8], 0x3
     jz 2f
     swapgs
+    /* The one `iretq` to user mode, whose fault is the user's. */
+    jmp narf_iretq_to_user
 2:
 
     /* Return from interrupt. Reads the CPU-pushed [rip, cs, rflags,
@@ -364,8 +378,64 @@ common_trap:
     wrmsr
     POP_GPRS
     add rsp, 16
+    test qword ptr [rsp + 8], 0x3
+    jnz narf_iretq_to_user             /* the base put back is the user's */
     iretq
 .size common_trap, . - common_trap
+
+/* Entry of #NP, #SS and #GP.
+ *
+ * `narf_iretq_to_user` (arch/src/x86_64/user_mode.rs), where every return to
+ * user mode ends that is not a SYSRET, raises one of these when the frame it
+ * is at cannot be loaded: a RIP that is not canonical, a stack segment whose
+ * TLS slot is gone. The exception comes from CPL0 with the user's GS base and
+ * registers already live, but it is the user's: nothing of the kernel is left
+ * to go back to. So it is made what it would be had the user taken it as its
+ * first instruction (Linux `error_bad_iret` and `fixup_bad_iret`): back to the
+ * kernel's GS, and the frame the `iretq` was at becomes the interrupted
+ * context, on top of the task's kernel stack (gs:[8]), where the CPU would
+ * have pushed it. The rest is an ordinary exception from CPL3, which sends
+ * the signal of its vector and may sleep.
+ *
+ * Any other #NP, #SS or #GP goes on as it came. The test costs these three
+ * vectors alone.
+ *
+ * The copy may overlap its source, which is never above it on the same stack:
+ * the words go from the highest to the lowest. The exception's own frame is
+ * below both. */
+.type   iret_fault_trap, @function
+iret_fault_trap:
+    test qword ptr [rsp + 24], 0x3     /* CS */
+    jnz common_trap
+    push rax
+    lea rax, [rip + narf_iretq_to_user]
+    cmp rax, qword ptr [rsp + 24]      /* rip */
+    je .Lbad_iret
+    pop rax
+    jmp common_trap
+
+.Lbad_iret:
+    swapgs
+    lfence                             /* no speculation past the branch on the
+                                        * user's GS base (FENCE_SWAPGS) */
+    push rcx
+    mov rax, rsp
+    /* From rax: saved rcx, saved rax, vector, error code, rip, cs, rflags,
+     * rsp, ss. That rsp is where the `iretq` found its frame. */
+    mov rcx, qword ptr [rax + 56]
+    mov rsp, gs:[8]
+    and rsp, -16
+    push qword ptr [rcx + 32]          /* ss */
+    push qword ptr [rcx + 24]          /* rsp */
+    push qword ptr [rcx + 16]          /* rflags */
+    push qword ptr [rcx + 8]           /* cs */
+    push qword ptr [rcx]               /* rip */
+    push qword ptr [rax + 24]          /* error code */
+    push qword ptr [rax + 16]          /* vector */
+    mov rcx, qword ptr [rax]
+    mov rax, qword ptr [rax + 8]
+    jmp .Lgs_entry_done
+.size iret_fault_trap, . - iret_fault_trap
 
 /* Entry of the NMI, the #MC and, through debug_trap, of a #DB taken at CPL0
  * (Linux `paranoid_entry` with FSGSBASE). Each can land at CPL0 while the

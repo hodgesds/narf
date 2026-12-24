@@ -1523,15 +1523,15 @@ fn smoke_userspace_synchronous_signal_delivery() -> TestResult {
     let rewrote = default_sync_signal_delivery(&mut ctx, 14, SyncFaultInfo::default());
     let delivered = ctx.delivered;
 
-    // Mapping-less vector should return false without touching
-    // deliver_signal.
+    // Mapping-less vector (15 is reserved) should return false without
+    // touching deliver_signal.
     let mut ctx2 = FakeCtx {
         args: SyscallArgs::default(),
         ret: None,
         delivered: None,
         last_si_addr: 0,
     };
-    let rewrote_unknown = default_sync_signal_delivery(&mut ctx2, 9, SyncFaultInfo::default());
+    let rewrote_unknown = default_sync_signal_delivery(&mut ctx2, 15, SyncFaultInfo::default());
     let unknown_delivered = ctx2.delivered;
 
     __test_clear_global();

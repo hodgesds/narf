@@ -932,8 +932,21 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             interleave_index: 0,
         };
         let count = (len / page_size) as usize;
-        let mut policies = alloc::vec::Vec::with_capacity(count);
-        for _ in 0..(len / page_size) {
+        // `hugetlb_reserve_pages`: reserve the whole mapping up front, which
+        // may gather surplus pages under nr_overcommit_hugepages, then take
+        // the pages against that reservation. It comes before anything is
+        // allocated per page: a request beyond the pool is ENOMEM here.
+        if narf_memory::hugetlb::reserve_pages(size, count).is_err() {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
+        let mut policies = alloc::vec::Vec::new();
+        if policies.try_reserve_exact(count).is_err() {
+            narf_memory::hugetlb::unreserve_pages(size, count);
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
+        for _ in 0..count {
             if matches!(
                 policy.mode,
                 narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
@@ -941,13 +954,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 policy.interleave_index = task_interleave_index(task, true);
             }
             policies.push(policy);
-        }
-        // `hugetlb_reserve_pages`: reserve the whole mapping up front, which
-        // may gather surplus pages under nr_overcommit_hugepages, then take
-        // the pages against that reservation.
-        if narf_memory::hugetlb::reserve_pages(size, count).is_err() {
-            ctx.set_return(errno_ret(ENOMEM));
-            return;
         }
         let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
             size,

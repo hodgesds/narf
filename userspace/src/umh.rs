@@ -19,8 +19,8 @@
 //!   as `kthreadd`'s children are;
 //! - the call returns `Ok` once the image is loaded and the task published,
 //!   `Err(errno)` if it could not be: `ENOENT` for a missing program,
-//!   `ENOEXEC` for one that is not a loadable executable, `EAGAIN` with no
-//!   free pid.
+//!   `ENOEXEC` for one that is not a loadable executable, `ENOMEM` for want of
+//!   memory, `EAGAIN` with no free pid.
 //!
 //! The users are `narf_power`'s orderly power-off (`run_cmd`), installed by
 //! [`crate::handlers::wait_init`], the core dumper, and `request_key(2)`, which
@@ -39,6 +39,7 @@ const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 const EAGAIN: i32 = 11;
 const ENOEXEC: i32 = 8;
+const ENOMEM: i32 = 12;
 
 /// PID 1's filesystem root (`None` = the global root): the root a helper
 /// runs in, as Linux's runs in `init_fs`.
@@ -123,9 +124,13 @@ pub(crate) fn load_helper(
     // mapping and frame allocator are live, as for every execve.
     match unsafe { load_user_process_from_path(&path, argv, envp, &[], root, pid) } {
         Ok(p) => Ok(p),
-        Err(_) => {
+        Err(e) => {
             crate::release_pid(pid);
-            Err(ENOEXEC)
+            Err(if e.is_out_of_memory() {
+                ENOMEM
+            } else {
+                ENOEXEC
+            })
         }
     }
 }

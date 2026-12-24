@@ -151,24 +151,33 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         return;
     };
 
-    let mut page_bytes = alloc::vec![0u8; count * 8];
-    // SAFETY: copy_from_user range-validates the pointer array.
-    if unsafe { copy_from_user(&mut page_bytes, pages_ptr) }.is_err() {
-        ctx.set_return(errno_ret(EFAULT));
-        return;
-    }
-    let mut node_bytes = if nodes_ptr != 0 {
-        let mut bytes = alloc::vec![0u8; count * 4];
-        // SAFETY: copy_from_user range-validates the target-node array.
-        if unsafe { copy_from_user(&mut bytes, nodes_ptr) }.is_err() {
-            ctx.set_return(errno_ret(EFAULT));
+    // SAFETY: range-validates the pointer array.
+    let page_bytes = match unsafe { copy_from_user_vec(pages_ptr, count * 8) } {
+        Ok(bytes) => bytes,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno as i64));
             return;
         }
-        Some(bytes)
+    };
+    let mut node_bytes = if nodes_ptr != 0 {
+        // SAFETY: range-validates the target-node array.
+        match unsafe { copy_from_user_vec(nodes_ptr, count * 4) } {
+            Ok(bytes) => Some(bytes),
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno as i64));
+                return;
+            }
+        }
     } else {
         None
     };
-    let mut statuses = alloc::vec![0u8; count * 4];
+    let mut statuses = match try_zeroed_staging(count * 4) {
+        Ok(statuses) => statuses,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     let mut not_moved = 0u64;
     for i in 0..count {
         let off = i * 8;

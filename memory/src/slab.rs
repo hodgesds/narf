@@ -57,6 +57,8 @@ pub mod domain;
 pub mod site_audit;
 pub(crate) use central::FrameState;
 #[cfg(feature = "kernel-test")]
+mod large_tests;
+#[cfg(feature = "kernel-test")]
 mod retention_tests;
 
 /// Local `usize` view of `PAGE_SIZE` (which the rest of the crate
@@ -980,8 +982,8 @@ static LARGE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static LARGE_LIVE_BY_ORDER: [AtomicUsize; MAX_ORDER as usize + 1] =
     [const { AtomicUsize::new(0) }; MAX_ORDER as usize + 1];
 
-/// Live LARGE allocations served by the scattered vmalloc fallback, and the
-/// order-0 frames backing them.
+/// Live LARGE allocations served by scattered vmalloc pages, and the order-0
+/// frames backing them.
 static LARGE_VMALLOC_LIVE: AtomicUsize = AtomicUsize::new(0);
 static LARGE_VMALLOC_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
@@ -1562,7 +1564,15 @@ fn alloc_large(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     }
     // Find the smallest buddy order that fits n_pages.
     // order N covers 1 << N pages.
-    let order = pages_to_order(n_pages)?;
+    let Ok(order) = pages_to_order(n_pages) else {
+        // Larger than any buddy block. Linux `kvmalloc` serves such a request
+        // from `vmalloc` alone, and so does this: the pages are scattered, so
+        // the buffer has no single physical address (`from_kernel_ptr`
+        // refuses it on x86_64; `vmalloc::is_valloc_ptr` tells it apart).
+        // `valloc_large` bounds the request and keeps a reserve of free
+        // memory and of the window.
+        return note_scattered(crate::vmalloc::valloc_large(layout.size()), n_pages);
+    };
     // Fast path: a physically-contiguous buddy block, preferring
     // the allocating CPU's node (alloc_pages_on falls back by
     // distance). Hard-coding node 0 put every large kernel
@@ -1583,7 +1593,13 @@ fn alloc_large(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     // which only needs enough free pages, not a contiguous run. This keeps a
     // large kernel allocation (e.g. a big `Vec`) from panicking the whole
     // kernel when the pool is fragmented but not empty.
-    let p = crate::vmalloc::valloc(layout.size()).ok_or(SlabError::NoMemory)?;
+    note_scattered(crate::vmalloc::valloc(layout.size()), n_pages)
+}
+
+/// Account a scattered (vmalloc) large allocation of `n_pages` frames;
+/// `None` is an allocation failure.
+fn note_scattered(ptr: Option<NonNull<u8>>, n_pages: usize) -> Result<NonNull<u8>, SlabError> {
+    let p = ptr.ok_or(SlabError::NoMemory)?;
     LARGE_IN_USE.fetch_add(1, Ordering::Relaxed);
     // The scattered path takes `n_pages` order-0 frames, not `1 << order` —
     // that is the whole point of the fallback, so it must not be accounted
@@ -1652,7 +1668,7 @@ unsafe fn dealloc_large(ptr: NonNull<u8>, layout: Layout) {
 }
 
 /// Smallest buddy order that fits `n_pages`. Returns Err when the
-/// requested page count exceeds MAX_ORDER (1 << 10 = 4 MiB).
+/// requested page count exceeds the largest block (`1 << MAX_ORDER` pages).
 fn pages_to_order(n_pages: usize) -> Result<u8, SlabError> {
     if n_pages == 0 {
         return Ok(0);
@@ -1772,9 +1788,10 @@ pub struct ClassDetail {
 pub struct LargeDetail {
     /// Contiguous allocations alive per buddy order.
     pub live_by_order: [usize; MAX_ORDER as usize + 1],
-    /// Scattered vmalloc-fallback allocations alive.
+    /// Scattered (vmalloc) allocations alive: requests above the largest
+    /// block, and smaller ones that found no contiguous block.
     pub vmalloc_live: usize,
-    /// Order-0 frames backing the vmalloc-fallback allocations.
+    /// Order-0 frames backing the scattered allocations.
     pub vmalloc_frames: usize,
     /// All frames held by large allocations.
     pub frames: usize,

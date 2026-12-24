@@ -1327,6 +1327,21 @@ fn get(ctx: &dyn IoctlContext, address: u64, out: &mut [u8]) -> Result<(), i32> 
     ctx.read(address, out).map_err(|_| EFAULT)
 }
 
+/// A zeroed transfer buffer; one the heap cannot serve is ENOMEM, as a
+/// failed `kmalloc` is.
+fn zeroed(len: usize) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+fn get_vec(ctx: &dyn IoctlContext, address: u64, len: usize) -> Result<Vec<u8>, i32> {
+    let mut out = zeroed(len)?;
+    get(ctx, address, &mut out)?;
+    Ok(out)
+}
+
 fn put(ctx: &dyn IoctlContext, address: u64, bytes: &[u8]) -> Result<(), i32> {
     ctx.write(address, bytes).map_err(|_| EFAULT)
 }
@@ -1527,11 +1542,7 @@ impl Shared {
         let is_in = ep & 0x80 != 0;
         let mut out = Vec::new();
         if !is_in && len != 0 {
-            out = alloc::vec![0u8; len];
-            if let Err(e) = get(ctx, data, &mut out) {
-                uncharge(charge_bytes);
-                return Err(e);
-            }
+            out = get_vec(ctx, data, len).inspect_err(|_| uncharge(charge_bytes))?;
         }
         let submit = Submit {
             userurb: 0,
@@ -1925,11 +1936,7 @@ impl Shared {
         charge(charge_bytes)?;
         let mut out = Vec::new();
         if !is_in && length != 0 {
-            out = alloc::vec![0u8; length];
-            if let Err(e) = get(ctx, buffer, &mut out) {
-                uncharge(charge_bytes);
-                return Err(e);
-            }
+            out = get_vec(ctx, buffer, length).inspect_err(|_| uncharge(charge_bytes))?;
         }
         let mut urb_flags = 0;
         if allow_short && flags & URB_SHORT_NOT_OK != 0 {
@@ -1942,7 +1949,11 @@ impl Shared {
             // A control URB runs to completion here (EP0 is serialised by
             // the controller); it is reapable as soon as this returns.
             let dr = setup.unwrap_or_default();
-            let mut data = if is_in { alloc::vec![0u8; length] } else { out };
+            let mut data = if is_in {
+                zeroed(length).inspect_err(|_| uncharge(charge_bytes))?
+            } else {
+                out
+            };
             let r = self.control(dr, &mut data).await;
             let (status, actual) = match r {
                 Ok(n) => {

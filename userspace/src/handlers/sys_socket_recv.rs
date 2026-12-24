@@ -82,7 +82,13 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    let mut buf = alloc::vec![0u8; buf_len];
+    let mut buf = match try_zeroed_staging(buf_len) {
+        Ok(buf) => buf,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     // Linux `sock_recvmsg` sleeps inside the protocol's receive
     // (`unix_stream_data_wait`, `__skb_wait_for_more_packets`,
     // `sk_wait_data`) and takes the data once woken. It does not return to
@@ -830,7 +836,13 @@ pub(super) fn tcp_recv_waitall(
 ) -> Option<Result<usize, crate::socket::SockError>> {
     const CHUNK: usize = 1 << 20;
     let mut done = sock_progress_take(ctx, sock).min(len);
-    let mut buf = alloc::vec![0u8; core::cmp::min(CHUNK, len.saturating_sub(done)).max(1)];
+    let Ok(mut buf) = try_zeroed_staging(core::cmp::min(CHUNK, len - done).max(1)) else {
+        return Some(if done > 0 {
+            Ok(done)
+        } else {
+            Err(crate::socket::SockError::NoMemory)
+        });
+    };
     while done < len {
         let want = core::cmp::min(buf.len(), len - done);
         match narf_net::tcp_stack::recv_errno(tcb, &mut buf[..want]) {

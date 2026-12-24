@@ -1361,6 +1361,37 @@ fn smoke_abi_creds_getrandom_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_creds_getrandom_neg);
 
+/// A request of more than one staging chunk fills the whole buffer
+/// (`get_random_bytes_user` loops until the iterator is empty).
+fn smoke_abi_creds_getrandom_fills_a_large_buffer() -> TestResult {
+    with_setup(|| {
+        const CHUNK: usize = 64 * 1024;
+        let len = 2 * CHUNK + 33;
+        let mut buf = alloc::vec![0u8; len + 1];
+        let r = call(
+            Syscall::GetRandom.raw(),
+            a2(buf.as_mut_ptr() as u64, len as u64, 0),
+        );
+        if r != Some(len as i64) {
+            return Err("getrandom did not return the full length");
+        }
+        // A 256-bit all-zero draw is not a real concern.
+        for at in [0, CHUNK, 2 * CHUNK] {
+            if buf[at..at + 32].iter().all(|&b| b == 0) {
+                return Err("getrandom left part of the buffer unfilled");
+            }
+        }
+        if buf[len] != 0 {
+            return Err("getrandom wrote past the buffer");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_creds_getrandom_fills_a_large_buffer
+);
+
 // ─────────────────────────────────────────────────────────────────────
 // Capability enforcement — security/commoncap.c + kernel/sys.c
 //

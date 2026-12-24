@@ -105,8 +105,9 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
     // produces (SO_PEERGROUPS: NGROUPS_MAX gids). SO_PEERCRED is staged at
     // full width so its pid can be namespace-translated before truncation.
     const GETSOCKOPT_MAX_STAGE: usize = 65536 * 4;
+    const UCRED_LEN: usize = core::mem::size_of::<crate::socket::Ucred>();
     let stage_len = if level == crate::socket::SOL_SOCKET && name == crate::socket::SO_PEERCRED {
-        core::cmp::max(in_len, 12)
+        UCRED_LEN
     } else {
         core::cmp::min(in_len, GETSOCKOPT_MAX_STAGE)
     };

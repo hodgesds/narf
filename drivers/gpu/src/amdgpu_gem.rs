@@ -3011,9 +3011,8 @@ fn create_locked(
 /// `amdgpu_gem_userptr_ioctl` on `drm_amdgpu_gem_userptr { addr, size,
 /// flags, handle }`: page-aligned range, known flags, writable mappings
 /// only with REGISTER (EACCES), ANONONLY refusing file/shared mappings
-/// (EPERM). Every page is faulted in (resolving COW for a writable one) and
-/// pinned now, VALIDATE or not; the GTT-only buffer cannot be CPU mapped,
-/// exported or migrated.
+/// (EPERM). Every page is faulted in (resolving COW) and pinned now, VALIDATE
+/// or not; the GTT-only buffer cannot be CPU mapped, exported or migrated.
 fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
     use uapi::{
         AMDGPU_GEM_USERPTR_ANONONLY as ANONONLY, AMDGPU_GEM_USERPTR_READONLY as READONLY,

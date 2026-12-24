@@ -52,6 +52,8 @@ pub mod stress_coverage;
 mod threads_user;
 #[cfg(target_arch = "x86_64")]
 mod timer_strand;
+#[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
+mod trap_user;
 
 mod frame_canary;
 pub mod stress_sweep;

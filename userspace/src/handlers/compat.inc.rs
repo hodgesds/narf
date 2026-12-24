@@ -5007,6 +5007,12 @@ fn do_execve_resolved(
             ctx.set_return(errno_ret(EPERM));
             return;
         }
+        // The file may well be a program: a shell must not go on to read it as
+        // a script, as it does for ENOEXEC.
+        Err(e) if e.is_out_of_memory() => {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         Err(_) => {
             // Malformed ELF (bad magic, unsupported class, etc.) → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
@@ -6072,7 +6078,8 @@ fn copy_user_strarr(
     budget: &mut u64,
 ) -> Result<alloc::vec::Vec<alloc::string::String>, i64> {
     let slot_len: u64 = if compat { 4 } else { 8 };
-    let mut out = alloc::vec::Vec::with_capacity(count as usize);
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(count as usize).map_err(|_| ENOMEM)?;
     for i in 0..count {
         let slot_ptr = arr_ptr.checked_add(i * slot_len).ok_or(EFAULT)?;
         let mut slot_bytes = [0u8; 8];
@@ -6531,6 +6538,17 @@ pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u
             Err(v) => v,
         })
     }
+}
+
+/// A zeroed kernel buffer of `len` bytes to stage a user copy in. A length
+/// the heap cannot serve is -ENOMEM to the caller, as a failed `kvmalloc` is
+/// on Linux; `vec![0u8; len]` would end in the kernel's allocation-error
+/// path. The caller clamps `len` to what the call can transfer.
+pub(crate) fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, i64> {
+    let mut staging = alloc::vec::Vec::new();
+    staging.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    staging.resize(len, 0);
+    Ok(staging)
 }
 
 /// Allocate a kernel `Vec<u8>` of `len` bytes and fill it from userspace
@@ -17430,10 +17448,17 @@ pub fn vector_to_signum(vector: u64) -> Option<u32> {
         1 => Some(SIGTRAP),  // #DB debug / single step
         3 => Some(SIGTRAP),  // #BP breakpoint
         4 => Some(SIGFPE),   // #OF overflow
+        5 => Some(SIGSEGV),  // #BR bounds
         6 => Some(SIGILL),   // #UD undefined opcode
+        9 => Some(SIGFPE),   // coprocessor segment overrun
+        10 => Some(SIGSEGV), // #TS invalid TSS
+        11 => Some(SIGBUS),  // #NP segment not present
+        12 => Some(SIGBUS),  // #SS stack segment
         13 => Some(SIGSEGV), // #GP general protection
         14 => Some(SIGSEGV), // #PF page fault
+        16 => Some(SIGFPE),  // #MF x87 floating point
         17 => Some(SIGBUS),  // #AC alignment check
+        19 => Some(SIGFPE),  // #XM SIMD floating point
         SYNC_HW_BREAKPOINT => Some(SIGTRAP),
         _ => None,
     }
@@ -17535,6 +17560,11 @@ pub fn sync_signal_hook() -> Option<SyncSignalHook> {
 ///                                 si_addr = trapping RIP.
 ///   #BP (3)         → SIGTRAP, si_code = TRAP_BRKPT (1),
 ///                                 si_addr = trapping RIP.
+///   #MF/#XM (16/19) → SIGFPE,  si_code = the exception that is raised and
+///                                 not masked (`fpu__exception_code`),
+///                                 si_addr = trapping RIP.
+///   #BR/#TS (5/10)  → SIGSEGV, #NP/#SS (11/12) → SIGBUS, 9 → SIGFPE:
+///                                 si_code = SI_KERNEL, si_addr = 0.
 ///
 /// A tracer may put another signal in the place of the fault's, and that one's
 /// frame may be as impossible to write. The SIGSEGV for that is forced in the
@@ -17701,6 +17731,11 @@ fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
         0 => (1 /* FPE_INTDIV */, info.addr),
         4 => (2 /* FPE_INTOVF */, info.addr),
         3 => (1 /* TRAP_BRKPT */, info.addr),
+        // On x86 the FPU says which exception it was, and
+        // `deliver_sync_signal` puts that in its place.
+        16 | 19 => (14 /* FPE_FLTUNK */, info.addr),
+        // `do_error_trap` without a code: `force_sig`.
+        5 | 9..=12 => (0x80 /* SI_KERNEL */, 0),
         SYNC_HW_BREAKPOINT => (4 /* TRAP_HWBKPT */, info.addr),
         // SI_KERNEL (0x80), not 0: a fault must keep a POSITIVE si_code so the
         // arch siginfo builder writes `si_addr` at the union offset 16 (a
@@ -17731,6 +17766,38 @@ fn smoke_sync_fault_debug_exceptions_are_sigtrap() -> narf_kernel_test::TestResu
 narf_kernel_test::kernel_test_in!(
     "userspace/signals",
     smoke_sync_fault_debug_exceptions_are_sigtrap
+);
+
+/// Every exception an x86 program can raise has Linux's signal (`exc_bounds`,
+/// `exc_segment_not_present`, `exc_stack_segment`, `math_error`, ...), so none
+/// of them reaches the kernel's own failure path.
+fn smoke_sync_fault_every_user_exception_has_a_signal() -> narf_kernel_test::TestResult {
+    let info = SyncFaultInfo {
+        addr: 0x40_2000,
+        bus: false,
+        pkey: None,
+    };
+    for (vector, signum, code, addr) in [
+        (5u64, SIGSEGV, 0x80, 0u64),
+        (9, SIGFPE, 0x80, 0),
+        (10, SIGSEGV, 0x80, 0),
+        (11, SIGBUS, 0x80, 0),
+        (12, SIGBUS, 0x80, 0),
+        (16, SIGFPE, 14, info.addr),
+        (19, SIGFPE, 14, info.addr),
+    ] {
+        if vector_to_signum(vector) != Some(signum) {
+            return narf_kernel_test::TestResult::Fail("an exception has not Linux's signal");
+        }
+        if sync_fault_si(vector, &info) != (code, addr) {
+            return narf_kernel_test::TestResult::Fail("an exception has not Linux's siginfo");
+        }
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "userspace/signals",
+    smoke_sync_fault_every_user_exception_has_a_signal
 );
 
 /// The task a synchronous fault belongs to: Linux's `current`. A fault
@@ -17777,6 +17844,17 @@ pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Op
     None
 }
 
+/// The `si_code` of the floating-point exception the current task just took
+/// (`simd`: #XM, else #MF), from its own FPU registers.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+fn current_fp_exception(simd: bool) -> Option<i32> {
+    let _ = narf_scheduler::stackful::materialize_current_user_fpu();
+    // SAFETY: CPL0 on the task that took the exception, whose registers the
+    // call above made live; they stay so until it sleeps.
+    unsafe { narf_arch::x86_64::sse::fp_exception(simd) }
+}
+
 /// One round of [`default_sync_signal_delivery`].
 fn deliver_sync_signal(
     ctx: &mut dyn TrapContext,
@@ -17786,19 +17864,25 @@ fn deliver_sync_signal(
     // An x86 #DB says why it trapped in DR6, read first (`exc_debug_user`):
     // a step, a hardware breakpoint, an icebp, or nothing that raises a
     // signal.
+    // Likewise a floating-point exception in the FPU's own registers, and
+    // one of which nothing is left there is spurious: the instruction is
+    // executed again (`math_error`).
     #[cfg(target_arch = "x86_64")]
-    let db_code = if vector == 1 {
-        match crate::ptrace::debugreg::user_trap_now(ctx) {
+    let own_code = match vector {
+        1 => match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
             None => return SyncDelivery::Answered(true),
-        }
-    } else {
-        None
+        },
+        16 | 19 => match current_fp_exception(vector == 19) {
+            Some(code) => Some(code),
+            None => return SyncDelivery::Answered(true),
+        },
+        _ => None,
     };
     #[cfg(target_arch = "x86_64")]
     let sync_fault_si = |vector: u64, info: &SyncFaultInfo| {
         let (code, addr) = sync_fault_si(vector, info);
-        (db_code.unwrap_or(code), addr)
+        (own_code.unwrap_or(code), addr)
     };
     let signum = if vector == 14 && info.bus {
         SIGBUS
@@ -19081,7 +19165,8 @@ fn parse_scm_send_ancillary(
     if ctrl_len > MAX_USER_COPY {
         return Err(EINVAL);
     }
-    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOMEM)?;
+    // `____sys_sendmsg` reports a failed `sock_kmalloc` as ENOBUFS.
+    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOBUFS)?;
     // SAFETY: ctrl sized to ctrl_len; copy_from_user range-validates + SMAP.
     if unsafe { copy_from_user(&mut ctrl, ctrl_ptr) }.is_err() {
         return Err(EFAULT);

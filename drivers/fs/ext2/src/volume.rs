@@ -48,10 +48,13 @@ mod file_data;
 mod free_list;
 pub(crate) mod fscrypt;
 pub(crate) mod jbd;
+pub(crate) mod map_seq;
 pub(crate) mod orphan;
 pub mod sb_state;
 pub(crate) mod uninit;
 pub(crate) mod xattr;
+
+use map_seq::MapError;
 
 /// Cap → DmaBuffer pair owned by an Ext2Volume. The cap is minted
 /// once at `mount()` via `narf_io::register_with_cap` and is the
@@ -344,9 +347,6 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// Writes of inodes, counted per bucket of inode numbers
     /// ([`Self::note_inode_write`]).
     inode_writes: [core::sync::atomic::AtomicU64; 64],
-    /// Extents moved from one tree block to another, counted per
-    /// `inode_no % 64` ([`Self::note_extents_move`]).
-    extent_moves: [core::sync::atomic::AtomicU64; 64],
     /// Unlinked inodes whose last node has dropped and which are not yet
     /// released (Linux's deferred `iput_final`), each with the cached
     /// inode its node dropped with: a write after unlink defers its inode
@@ -460,6 +460,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// Changes to directories' entries, so a lookup or readdir that one
     /// overlapped reads again (`dir_seq.rs`).
     dir_changes: dir_seq::DirChanges,
+    /// Changes to files' block maps in progress, which an unlocked read
+    /// must not take for damage or for holes (`map_seq.rs`).
+    map_changes: map_seq::MapChanges,
 }
 
 /// Counts a task in [`Ext2Volume::prewrite_ordered`], also when its future
@@ -1070,7 +1073,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             ordered: IrqSafeSpinLock::new(Vec::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_writes: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
-            extent_moves: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
             orphans: IrqSafeSpinLock::new(Vec::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
             large_file: core::sync::atomic::AtomicBool::new(
@@ -1102,6 +1104,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             registration: IrqSafeSpinLock::new(None),
             prewriting: core::sync::atomic::AtomicUsize::new(0),
             dir_changes: dir_seq::DirChanges::default(),
+            map_changes: map_seq::MapChanges::default(),
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;
@@ -1888,21 +1891,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Some(node) = self.icache_get(inode_no) {
             node.note_transaction(self.journal_running_tid(), true);
         }
-    }
-
-    /// How often extents of inode `inode_no` moved between tree blocks.
-    pub(crate) fn extent_moves(&self, inode_no: u32) -> u64 {
-        self.extent_moves[inode_no as usize % 64].load(core::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Extents of `inode_no` are in their new tree block, which the inode
-    /// leads to, and are about to leave the old one. A page is read in
-    /// without a lock (Linux has `i_data_sem`): one that began from the
-    /// inode as it was before would find a hole in the old block, and goes
-    /// again when the count has changed.
-    pub(super) fn note_extents_move(&self, inode_no: u32) {
-        self.extent_moves[inode_no as usize % 64]
-            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// The live node of `inode_no`, if any (no I/O).
@@ -3628,12 +3616,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     (first.max(last.saturating_sub(chunk)), stop)
                 };
                 let start32 = u32::try_from(start).map_err(|_| FsError::Corrupted)?;
+                // Until the inode is written and the blocks are free.
+                let change = self.map_move(inode_no);
                 let mut deferred = free_list::FreeList::default();
                 let freed = self
                     .extent_free_range(inode_no, inode, start32, until, &mut deferred)
                     .await?;
                 inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
                 self.release_deferred(inode_no, inode, deferred).await?;
+                drop(change);
                 if until == stop {
                     stop = start;
                 }
@@ -3646,12 +3637,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         while at < end {
             let chunk_end = end.min(at.saturating_add(chunk));
+            let change = self.map_move(inode_no);
             let mut deferred = free_list::FreeList::default();
             let freed = self
                 .blockmap_free_range(inode, at, chunk_end, &mut deferred)
                 .await?;
             inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
             self.release_deferred(inode_no, inode, deferred).await?;
+            drop(change);
             at = chunk_end;
             if freed == 0 {
                 chunk = chunk.saturating_mul(2);
@@ -3831,7 +3824,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// freed, or read as the next level of the map, only when it lies in
     /// the data zone ([`Self::check_block_validity`]).
     async fn check_mapped_block(&self, inode: &Inode, block: u64) -> Result<(), FsError> {
-        self.check_block_validity(inode, block).await.map(|_| ())
+        match self.check_block_validity(inode, block) {
+            Ok(_) => Ok(()),
+            Err(failed) => Err(self.record_map_error(failed).await),
+        }
     }
 
     /// Free the entries of the `level`-deep indirect block `block` that map
@@ -4076,9 +4072,32 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// ext4-with-EXTENTS reads the i_block[60] region as an extent
     /// tree root; ext2/3 walks the legacy 12-direct + 3-indirect
     /// pointer chain.
+    ///
+    /// Damage on the way is recorded in the superblock, so the map must not
+    /// change meanwhile: the caller holds `inode_update_lock`, or reads a
+    /// directory, whose map only grows at its end. A page fill uses
+    /// [`Self::map_block_unlocked`].
     pub async fn map_block(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
-        let physical = self.map_block_unchecked(inode, logical).await?;
-        self.check_block_validity(inode, physical).await
+        match self.map_block_unlocked(inode, logical, false).await {
+            Ok(physical) => Ok(physical),
+            Err(failed) => Err(self.record_map_error(failed).await),
+        }
+    }
+
+    /// [`Self::map_block`] for a caller that holds no lock: damage is only
+    /// reported to it, for [`Self::map_read_done`] to judge. With `allocated`,
+    /// an uninitialized (preallocated, unwritten) extent answers with its
+    /// physical block rather than as a hole: where the block *is*, not what
+    /// a read returns. `bmap` answers through this, as Linux's swap-file
+    /// setup (`iomap_swapfile_activate`) accepts unwritten extents.
+    pub(crate) async fn map_block_unlocked(
+        &self,
+        inode: &Inode,
+        logical: u64,
+        allocated: bool,
+    ) -> Result<u64, MapError> {
+        let physical = self.map_block_unchecked(inode, logical, allocated).await?;
+        self.check_block_validity(inode, physical)
     }
 
     /// `check_block_validity`, run on every block `ext4_map_blocks`
@@ -4086,21 +4105,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `ext4_inode_block_valid` accepts (past `s_first_data_block`, inside
     /// the filesystem, outside the system zone), or the mapping is
     /// EFSCORRUPTED. A hole (0) passes.
-    async fn check_block_validity(&self, inode: &Inode, physical: u64) -> Result<u64, FsError> {
+    fn check_block_validity(&self, inode: &Inode, physical: u64) -> Result<u64, MapError> {
         if physical == 0 || self.is_journal_inode(inode) {
             return Ok(physical);
         }
         if self.extent_limits(inode.ino).block_valid(physical, 1) {
             return Ok(physical);
         }
-        self.fs_error(sb_state::ErrorSite {
-            func: "check_block_validity",
-            ino: inode.ino,
-            block: physical,
-            errno: 0,
+        Err(MapError {
+            error: FsError::Corrupted,
+            site: Some(sb_state::ErrorSite {
+                func: "check_block_validity",
+                ino: inode.ino,
+                block: physical,
+                errno: 0,
+            }),
         })
-        .await;
-        Err(FsError::Corrupted)
     }
 
     /// Whether `inode` is this volume's internal journal.
@@ -4144,7 +4164,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 None => Some(()),
             };
             for logical in 0..blocks {
-                let physical = self.map_block_unchecked(&journal, logical).await?;
+                let physical = match self.map_block_unchecked(&journal, logical, false).await {
+                    Ok(physical) => physical,
+                    Err(failed) => return Err(self.record_map_error(failed).await),
+                };
                 run = match run {
                     Some((start, len)) if physical != 0 && physical == start + len => {
                         Some((start, len + 1))
@@ -4165,13 +4188,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
-    /// [`Self::map_block`] without the block-validity check.
-    async fn map_block_unchecked(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
+    /// [`Self::map_block_unlocked`] without the block-validity check.
+    async fn map_block_unchecked(
+        &self,
+        inode: &Inode,
+        logical: u64,
+        allocated: bool,
+    ) -> Result<u64, MapError> {
         if inode.is_special() {
-            return Err(FsError::InvalidPath);
+            return Err(FsError::InvalidPath.into());
         }
         if self.superblock.uses_extents() && inode.uses_extents() {
-            return self.map_block_extents(inode, logical).await;
+            return self.map_block_extents(inode, logical, allocated).await;
         }
         // Legacy ext2/3 indirect-block walk.
         let p = self.pointers_per_block() as u64;
@@ -4206,36 +4234,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let leaf = self.read_indirect(inode, middle, l1).await?;
             return Ok(self.read_indirect(inode, leaf, l0).await? as u64);
         }
-        Err(FsError::Io(narf_block::BlockError::InvalidRange))
+        Err(FsError::Io(narf_block::BlockError::InvalidRange).into())
     }
 
     /// ext4 extent-tree dispatch for `map_block`. Serialises the
     /// inode's 60-byte i_block region as the extent root and walks
     /// the tree, fetching index-child blocks via `read_block` as
     /// the walker descends.
-    async fn map_block_extents(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
-        self.map_block_extents_as(inode, logical, false).await
-    }
-
-    /// [`Self::map_block`], but an uninitialized (preallocated, unwritten)
-    /// extent answers with its physical block rather than as a hole: where
-    /// the block *is*, not what a read returns. `bmap` answers through this,
-    /// as Linux's swap-file setup (`iomap_swapfile_activate`) accepts
-    /// unwritten extents.
-    pub async fn map_block_allocated(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
-        if self.extent_mapped(inode) {
-            let physical = self.map_block_extents_as(inode, logical, true).await?;
-            return self.check_block_validity(inode, physical).await;
-        }
-        self.map_block(inode, logical).await
-    }
-
-    async fn map_block_extents_as(
+    async fn map_block_extents(
         &self,
         inode: &Inode,
         logical: u64,
         unwritten_is_mapped: bool,
-    ) -> Result<u64, FsError> {
+    ) -> Result<u64, MapError> {
         use super::extent::{ExtentWalk, LookupOutcome};
         // Serialise inode.block[15] as 60 bytes (15 × u32 LE).
         let mut node_buf = alloc::vec![0u8; 60];
@@ -4247,7 +4258,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // limits depth to 5 (root + 4 index levels); 8 is paranoid.
         let mut depth_budget = 8u32;
         let logical32 = if logical > u32::MAX as u64 {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+            return Err(FsError::Io(narf_block::BlockError::InvalidRange).into());
         } else {
             logical as u32
         };
@@ -4280,16 +4291,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     // `extent_path` already do; returning Corrupted
                     // silently left s_error_count at 0 for a
                     // structurally damaged tree.
-                    if inode.ino != 0 {
-                        self.fs_error(sb_state::ErrorSite {
+                    return Err(MapError {
+                        error: FsError::Corrupted,
+                        site: (inode.ino != 0).then_some(sb_state::ErrorSite {
                             func: "__ext4_ext_check",
                             ino: inode.ino,
                             block: node_block,
                             errno: narf_lib::errno::EUCLEAN,
-                        })
-                        .await;
-                    }
-                    return Err(FsError::Corrupted);
+                        }),
+                    });
                 }
                 LookupOutcome::DeeperLookupRequired { child_block, .. } => {
                     depth_budget = depth_budget
@@ -4310,14 +4320,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                             &child,
                         )
                     {
-                        self.fs_error(sb_state::ErrorSite {
-                            func: "__ext4_ext_check",
-                            ino: inode.ino,
-                            block: child_block,
-                            errno: narf_lib::errno::EFSBADCRC,
-                        })
-                        .await;
-                        return Err(FsError::BadChecksum);
+                        return Err(MapError {
+                            error: FsError::BadChecksum,
+                            site: Some(sb_state::ErrorSite {
+                                func: "__ext4_ext_check",
+                                ino: inode.ino,
+                                block: child_block,
+                                errno: narf_lib::errno::EFSBADCRC,
+                            }),
+                        });
                     }
                     node_block = child_block;
                     node_buf = child;
@@ -4337,15 +4348,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode: &Inode,
         block_no: u32,
         index: u64,
-    ) -> Result<u32, FsError> {
+    ) -> Result<u32, MapError> {
         if block_no == 0 {
             return Ok(0);
         }
         if index >= self.pointers_per_block() as u64 {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+            return Err(FsError::Io(narf_block::BlockError::InvalidRange).into());
         }
         if u64::from(block_no) > self.superblock.total_blocks() {
-            return Err(FsError::Corrupted);
+            return Err(FsError::Corrupted.into());
         }
         let off = (index as usize) * 4;
         // Indirect blocks are ordinary bdev-mapping pages: a sequential walk
@@ -4358,14 +4369,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 (blk != 0 && !limits.block_valid(u64::from(blk), 1)).then_some(blk)
             });
             if let Some(blk) = bad {
-                self.fs_error(sb_state::ErrorSite {
-                    func: "ext4_get_branch",
-                    ino: inode.ino,
-                    block: u64::from(blk),
-                    errno: 0,
-                })
-                .await;
-                return Err(FsError::Corrupted);
+                return Err(MapError {
+                    error: FsError::Corrupted,
+                    site: Some(sb_state::ErrorSite {
+                        func: "ext4_get_branch",
+                        ino: inode.ino,
+                        block: u64::from(blk),
+                        errno: 0,
+                    }),
+                });
             }
         }
         Ok(u32::from_le_bytes([

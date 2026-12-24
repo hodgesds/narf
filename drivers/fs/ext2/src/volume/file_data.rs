@@ -21,6 +21,7 @@ use narf_filesystem::{FileFolio, FsError, PAGE_SIZE};
 use narf_filesystem::fscrypt::InodeKey;
 
 use super::super::inode::Inode;
+use super::map_seq::MapError;
 use super::Ext2Volume;
 
 impl<B: BlockDevice + 'static> Ext2Volume<B> {
@@ -34,13 +35,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// every block of the page holding file bytes is read whole and
     /// decrypted under its logical block number; holes stay zero, as
     /// fscrypt never encrypts them.
+    ///
+    /// Takes no lock: [`Self::map_read_done`] judges the result.
     pub(crate) async fn read_file_page(
         &self,
         inode: &Inode,
         page: u64,
         dst: &mut [u8],
         key: Option<&InodeKey>,
-    ) -> Result<(), FsError> {
+    ) -> Result<(), MapError> {
         debug_assert_eq!(dst.len(), PAGE_SIZE);
         let bs = self.block_size() as u64;
         let size = inode.size;
@@ -54,7 +57,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let bsz = bs as usize;
             for at in (0..valid).step_by(bsz) {
                 let logical = (start + at as u64) / bs;
-                let phys = self.map_block(inode, logical).await?;
+                let phys = self.map_block_unlocked(inode, logical, false).await?;
                 if phys == 0 {
                     dst[at..at + bsz].fill(0);
                     continue;
@@ -73,7 +76,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let logical = abs / bs;
             let in_block = abs % bs;
             let chunk = ((bs - in_block) as usize).min(valid - cursor);
-            let phys = self.map_block(inode, logical).await?;
+            let phys = self.map_block_unlocked(inode, logical, false).await?;
             if phys == 0 {
                 if let Some((dev, at, len)) = run.take() {
                     self.read_byte_range(dev, &mut dst[at..at + len]).await?;

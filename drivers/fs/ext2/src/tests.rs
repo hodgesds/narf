@@ -1569,6 +1569,9 @@ pub(crate) struct GatedCountingBlock {
     /// clears; consumed by that one write, so later writes pass.
     pub(crate) hold_next_write: core::sync::atomic::AtomicBool,
     pub(crate) write_held: core::sync::atomic::AtomicBool,
+    /// Every write waits for one more poll, so that a test can look in
+    /// before each of them.
+    pub(crate) step_writes: core::sync::atomic::AtomicBool,
     pub(crate) reads: core::sync::atomic::AtomicUsize,
     writes: core::sync::atomic::AtomicUsize,
     flushes: core::sync::atomic::AtomicUsize,
@@ -1582,6 +1585,7 @@ impl GatedCountingBlock {
             held: core::sync::atomic::AtomicBool::new(false),
             hold_next_write: core::sync::atomic::AtomicBool::new(false),
             write_held: core::sync::atomic::AtomicBool::new(false),
+            step_writes: core::sync::atomic::AtomicBool::new(false),
             reads: core::sync::atomic::AtomicUsize::new(0),
             writes: core::sync::atomic::AtomicUsize::new(0),
             flushes: core::sync::atomic::AtomicUsize::new(0),
@@ -1618,7 +1622,17 @@ impl narf_block::BlockDevice for GatedCountingBlock {
         if gated {
             self.reads.fetch_add(1, Ordering::Relaxed);
         }
+        let mut step = matches!(request.op, narf_block::BlockOp::Write { .. })
+            && self.step_writes.load(Ordering::Acquire);
         async move {
+            core::future::poll_fn(|_| {
+                if core::mem::take(&mut step) {
+                    core::task::Poll::Pending
+                } else {
+                    core::task::Poll::Ready(())
+                }
+            })
+            .await;
             if gated {
                 core::future::poll_fn(|_| {
                     let held = if gated_write {
@@ -11057,6 +11071,272 @@ fn smoke_ext4_page_read_during_a_leaf_split() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_page_read_during_a_leaf_split);
+
+/// A page read that a change to the file's extent tree overlaps is not
+/// mistaken for damage: not when a write in front of the first extent moves
+/// the first key of a leaf, not when `INSERT_RANGE` moves every key, and not
+/// when a truncate frees the leaf and another file gets its block. The read
+/// goes again, and nothing is recorded in the superblock.
+fn smoke_ext4_page_read_during_a_tree_change_is_no_damage() -> TestResult {
+    use crate::volume::Ext2Volume;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+    const PAGE: u64 = 4096;
+    const INSERT_RANGE: u32 = 0x20;
+    #[derive(PartialEq)]
+    enum Change {
+        WriteInFront,
+        Insert,
+        Truncate,
+    }
+    for change in [Change::WriteInFront, Change::Insert, Change::Truncate] {
+        let device = GatedCountingBlock::new(roomy_ext4_extent_image());
+        let mount = || match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => Some(volume),
+            _ => None,
+        };
+        let Some(volume) = mount() else {
+            return TestResult::Fail("mount failed");
+        };
+        let Some(Ok(file)) = poll_once(volume.root().create("f")) else {
+            return TestResult::Fail("create failed");
+        };
+        // Every other block from 40 on: a tree with leaves of its own.
+        for block in (40..60u64).step_by(2) {
+            if !matches!(
+                poll_once(file.write(block * 1024, &[5; 1024])),
+                Some(Ok(1024))
+            ) {
+                return TestResult::Fail("write failed");
+            }
+        }
+        if !matches!(poll_once(volume.root().syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("sync failed");
+        }
+        drop((file, volume));
+        let Some(volume) = mount() else {
+            return TestResult::Fail("remount failed");
+        };
+        let Some(Ok(file)) = poll_once(volume.root().lookup_async("f")) else {
+            return TestResult::Fail("lookup failed");
+        };
+        // The leaf is in the cache for the read below.
+        if !matches!(poll_once(file.read(48 * 1024, &mut [0])), Some(Ok(1))) {
+            return TestResult::Fail("read failed");
+        }
+        // Blocks 40..44: data, hole, data, hole. The first read waits.
+        let mut got = [0u8; 4096];
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        device.held.store(true, Ordering::Release);
+        {
+            let mut read = file.read(10 * PAGE, &mut got);
+            if read.as_mut().poll(&mut cx).is_ready() {
+                return TestResult::Fail("the read did not wait for the device");
+            }
+            // It goes on only when it is polled again.
+            device.held.store(false, Ordering::Release);
+            let changed = match change {
+                Change::WriteInFront => {
+                    matches!(poll_once(file.write(38 * 1024, &[6; 1024])), Some(Ok(1024)))
+                }
+                Change::Insert => {
+                    matches!(
+                        poll_once(file.fallocate(INSERT_RANGE, 0, PAGE)),
+                        Some(Ok(()))
+                    )
+                }
+                Change::Truncate => {
+                    matches!(poll_once(file.truncate(0)), Some(Ok(())))
+                        && matches!(poll_once(volume.root().create("other")), Some(Ok(other))
+                        if matches!(
+                            poll_once(other.write(0, &[0xF3; 64 * 1024])),
+                            Some(Ok(_))
+                        ))
+                        && matches!(poll_once(volume.root().syncfs()), Some(Ok(())))
+                }
+            };
+            if !changed {
+                return TestResult::Fail("the change to the tree failed");
+            }
+            if !matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(_))) {
+                return TestResult::Fail("the read took a changing tree for damage");
+            }
+        }
+        if change == Change::WriteInFront
+            && (got[..1024] != [5; 1024] || got[2048..3072] != [5; 1024])
+        {
+            return TestResult::Fail("the page has the wrong bytes");
+        }
+        if volume.errors_seen.load(Ordering::Relaxed) {
+            return TestResult::Fail("damage was recorded on a healthy volume");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_page_read_during_a_tree_change_is_no_damage
+);
+
+/// A read that meets damage while the file's map is changing waits for the
+/// change to end and looks again. Damage that is still there is recorded.
+fn smoke_ext4_damage_is_judged_after_a_map_change() -> TestResult {
+    use crate::volume::Ext2Volume;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+    let device = narf_block::ram::RamBlockDevice::from_image(512, {
+        let mut image = roomy_ext4_extent_image();
+        // The extent of "data" points past the end of the volume.
+        put_u32(&mut image, DATA_IBLOCK + 20, 5000);
+        image
+    });
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let Some(Ok(file)) = poll_once(volume.root().lookup_async("data")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    let recorded = || volume.errors_seen.load(Ordering::Relaxed);
+    struct Count(core::sync::atomic::AtomicU32);
+    impl alloc::task::Wake for Count {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let woken = alloc::sync::Arc::new(Count(core::sync::atomic::AtomicU32::new(0)));
+    let waker = core::task::Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut byte = [0];
+    let mut read = file.read(0, &mut byte);
+    let change = volume.map_change(file.ino() as u32);
+    if read.as_mut().poll(&mut cx).is_ready() || recorded() {
+        return TestResult::Fail("the read did not wait for the change");
+    }
+    // Polled again meanwhile, it still waits only once.
+    if read.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("the read did not go on waiting");
+    }
+    drop(change);
+    if woken.0.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the end of the change was to wake the read once");
+    }
+    if !matches!(
+        read.as_mut().poll(&mut cx),
+        Poll::Ready(Err(narf_filesystem::FsError::Corrupted))
+    ) || !recorded()
+    {
+        return TestResult::Fail("damage that stays was not recorded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_damage_is_judged_after_a_map_change
+);
+
+/// A look at the block map before every single write of a change to it: what
+/// it finds is where the block was before the change or is after it, or it
+/// waits, and nothing is recorded as damage.
+fn smoke_ext4_block_map_reads_at_every_step_of_a_change() -> TestResult {
+    use crate::volume::Ext2Volume;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::{FileOps, FsInstance};
+    use narf_lib::id::DomainId;
+    const KEEP_SIZE: u32 = 0x01;
+    const PUNCH_HOLE: u32 = 0x02;
+    const COLLAPSE_RANGE: u32 = 0x08;
+    const INSERT_RANGE: u32 = 0x20;
+    /// The blocks of the file: every other one, in more than one leaf.
+    const BLOCKS: core::ops::Range<u64> = 40..260;
+    let changes: [(&str, u32, u64, u64); 8] = [
+        ("a block in front of a full leaf", KEEP_SIZE, 38, 1),
+        ("a block in front of a leaf with room", KEEP_SIZE, 36, 1),
+        ("a block in the middle", KEEP_SIZE, 141, 1),
+        ("INSERT_RANGE", INSERT_RANGE, 0, 4),
+        ("COLLAPSE_RANGE", COLLAPSE_RANGE, 0, 4),
+        ("COLLAPSE_RANGE inside a leaf", COLLAPSE_RANGE, 60, 4),
+        ("a hole in front", PUNCH_HOLE | KEEP_SIZE, 40, 60),
+        ("a hole over a leaf", PUNCH_HOLE | KEEP_SIZE, 100, 156),
+    ];
+    let look = |file: &dyn FileOps, cx: &mut Context<'_>| -> Option<Vec<Option<u64>>> {
+        (BLOCKS.start..BLOCKS.end)
+            .step_by(2)
+            .map(|block| match file.bmap(block, 1024).as_mut().poll(cx) {
+                Poll::Ready(Ok(at)) => Some(Some(at)),
+                Poll::Ready(Err(_)) => None,
+                Poll::Pending => Some(None),
+            })
+            .collect()
+    };
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let device = GatedCountingBlock::new(roomy_ext4_extent_image());
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let Some(Ok(file)) = poll_once(volume.root().create("f")) else {
+        return TestResult::Fail("create failed");
+    };
+    for block in BLOCKS.step_by(2) {
+        if !matches!(
+            poll_once(file.write(block * 1024, &[5; 1024])),
+            Some(Ok(1024))
+        ) {
+            return TestResult::Fail("write failed");
+        }
+    }
+    if !matches!(poll_once(volume.root().syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
+    }
+    for (what, mode, first, len) in changes {
+        let Some(before) = look(&*file, &mut cx) else {
+            return TestResult::Fail("bmap failed");
+        };
+        let mut seen = Vec::new();
+        device.step_writes.store(true, Ordering::Release);
+        {
+            let mut change = file.fallocate(mode, first * 1024, len * 1024);
+            loop {
+                match change.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(())) => break,
+                    Poll::Ready(Err(_)) => return TestResult::Fail(what),
+                    Poll::Pending => seen.push(look(&*file, &mut cx)),
+                }
+            }
+        }
+        device.step_writes.store(false, Ordering::Release);
+        let Some(after) = look(&*file, &mut cx) else {
+            return TestResult::Fail("bmap failed");
+        };
+        let sound = |looked: &Option<Vec<Option<u64>>>| {
+            looked.as_ref().is_some_and(|looked| {
+                looked
+                    .iter()
+                    .enumerate()
+                    .all(|(i, at)| at.is_none() || *at == before[i] || *at == after[i])
+            })
+        };
+        if seen.len() < 3 || before.contains(&None) || after.contains(&None) {
+            return TestResult::Fail("the change was to take several writes");
+        }
+        if !seen.iter().all(sound) || volume.errors_seen.load(Ordering::Relaxed) {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_block_map_reads_at_every_step_of_a_change
+);
 
 /// A block that becomes written joins the written extents next to it
 /// (`ext4_ext_try_to_merge`): fallocated space written once, forwards,

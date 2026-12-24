@@ -75,4 +75,6 @@ pub unsafe fn init_traps() {
     unsafe {
         narf_arch::aarch64::sysreg::write_vbar_el1(vbar);
     }
+    // SAFETY: EL1 on the boot CPU, before any user task.
+    unsafe { narf_arch::aarch64::el0_access::init_current_cpu() };
 }

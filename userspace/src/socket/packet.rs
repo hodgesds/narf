@@ -689,14 +689,14 @@ impl SocketFile {
         sock.sendmsg(data, None).map_err(i64::from)
     }
 
-    /// `sock_read_iter` → `packet_recvmsg(flags = 0)`: the head frame,
-    /// truncated to `buf`. `Err(EAGAIN)` on an empty queue (the caller
-    /// blocks or not per `O_NONBLOCK`).
-    pub(crate) fn packet_read(&self, buf: &mut [u8]) -> Result<usize, i64> {
+    /// `sock_read_iter` → `packet_recvmsg(flags = 0)`: the head frame, cut
+    /// to the `len` bytes the caller has room for. The frame sizes the
+    /// result, so a large `len` costs nothing. `Err(EAGAIN)` on an empty
+    /// queue (the caller blocks or not per `O_NONBLOCK`).
+    pub(crate) fn packet_read(&self, len: usize) -> Result<Vec<u8>, i64> {
         let sock = self.packet_sock().ok_or(errno::EBADF)?;
-        let record = sock.recv(false).map_err(i64::from)?;
-        let n = record.data.len().min(buf.len());
-        buf[..n].copy_from_slice(&record.data[..n]);
-        Ok(n)
+        let mut frame = sock.recv(false).map_err(i64::from)?.data;
+        frame.truncate(len);
+        Ok(frame)
     }
 }

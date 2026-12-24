@@ -209,7 +209,7 @@ fn build_unresolved_named_elf(strtab: &[u8]) -> alloc::vec::Vec<u8> {
 fn build_minimal_elf_for_execve() -> alloc::vec::Vec<u8> {
     // Same ELF shape used by smoke_userspace_load_user_process_*:
     // one PT_LOAD R|X segment, entry at 0x80_0000_1111.
-    let mut bytes: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(64 + 56 + 0x1000);
+    let mut bytes: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(0x2000);
     bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     bytes.extend_from_slice(&2u16.to_le_bytes()); // e_type ET_EXEC
     bytes.extend_from_slice(&0x3Eu16.to_le_bytes()); // e_machine x86_64
@@ -227,13 +227,13 @@ fn build_minimal_elf_for_execve() -> alloc::vec::Vec<u8> {
                                                   // PT_LOAD program header.
     bytes.extend_from_slice(&1u32.to_le_bytes()); // p_type PT_LOAD
     bytes.extend_from_slice(&5u32.to_le_bytes()); // p_flags R|X
-    bytes.extend_from_slice(&(64u64 + 56).to_le_bytes()); // p_offset
+    bytes.extend_from_slice(&0x1000u64.to_le_bytes()); // p_offset
     bytes.extend_from_slice(&0x0000_0080_0000_1000u64.to_le_bytes()); // p_vaddr
     bytes.extend_from_slice(&0x0000_0080_0000_1000u64.to_le_bytes()); // p_paddr
     bytes.extend_from_slice(&0x1000u64.to_le_bytes()); // p_filesz
     bytes.extend_from_slice(&0x1000u64.to_le_bytes()); // p_memsz
     bytes.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
-    bytes.resize(64 + 56 + 0x1000, 0);
+    bytes.resize(0x2000, 0);
     bytes
 }
 

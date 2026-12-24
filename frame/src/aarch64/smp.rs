@@ -424,6 +424,8 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
     unsafe {
         narf_arch::aarch64::sysreg::write_vbar_el1(vbar);
     }
+    // SAFETY: EL1, and this CPU is not online yet, so runs no user task.
+    unsafe { narf_arch::aarch64::el0_access::init_current_cpu() };
     // 2b. This CPU's overflow and IRQ stacks (TPIDR_EL1), before it can
     //     run a task on a guarded stack or unmask IRQs.
     crate::aarch64::trap::init_percpu_stacks();

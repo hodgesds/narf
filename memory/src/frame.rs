@@ -3792,7 +3792,7 @@ static NORMAL_HAS_RAM: AtomicBool = AtomicBool::new(true);
 /// later adds RAM above 4 GiB does not move the default; that is
 /// conservative (a Dma32 frame serves every consumer) and matches the
 /// pre-zoning allocator, which drew from one pool.
-fn default_zone() -> buddy::Zone {
+pub(crate) fn default_zone() -> buddy::Zone {
     if buddy::early_ceiling_frame() != u64::MAX || !NORMAL_HAS_RAM.load(Ordering::Acquire) {
         buddy::Zone::Dma32
     } else {
@@ -5548,34 +5548,38 @@ pub mod cow {
 
     const FLAT_COUNT_MASK: u64 = 0xFFFF_FFFF;
 
-    type PinMap = alloc::collections::BTreeMap<u64, u32>;
-    type SpillPins = [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS];
-    static SPILL_PINS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
-    static SPILL_GETS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
-
-    fn spill_add(table: &SpillPins, key: u64) {
-        let mut guard = table[ref_shard(key)].lock();
-        *guard
-            .get_or_insert_with(PinMap::new)
-            .entry(key)
-            .or_default() += 1;
+    /// The holds on a frame without a flat slot.
+    #[derive(Clone, Copy, Default)]
+    struct SpillHolds {
+        pins: u32,
+        gets: u32,
     }
+    type HoldMap = alloc::collections::BTreeMap<u64, SpillHolds>;
+    static SPILL_HOLDS: [IrqSafeSpinLock<Option<HoldMap>>; REFCOUNT_SHARDS] =
+        [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
 
-    fn spill_sub(table: &SpillPins, key: u64) {
-        let mut guard = table[ref_shard(key)].lock();
-        let map = guard.as_mut().expect("registered user-page pin");
-        let count = map.get_mut(&key).expect("registered user-page pin");
-        *count -= 1;
-        if *count == 0 {
+    /// Change the holds of `key` in one step. Allocates only for the first.
+    fn spill_update(key: u64, change: impl FnOnce(&mut SpillHolds)) {
+        let mut guard = SPILL_HOLDS[ref_shard(key)].lock();
+        let map = guard.get_or_insert_with(HoldMap::new);
+        let holds = map.entry(key).or_default();
+        change(holds);
+        if holds.pins == 0 && holds.gets == 0 {
             map.remove(&key);
         }
     }
 
-    fn spill_has(table: &SpillPins, key: u64) -> bool {
-        table[ref_shard(key)]
+    fn spill_holds(key: u64) -> SpillHolds {
+        SPILL_HOLDS[ref_shard(key)]
             .lock()
             .as_ref()
-            .is_some_and(|map| map.contains_key(&key))
+            .and_then(|map| map.get(&key).copied())
+            .unwrap_or_default()
+    }
+
+    /// One hold less, of which there has to be one.
+    fn one_less(holds: &mut u32) {
+        *holds = holds.checked_sub(1).expect("registered user-page hold");
     }
 
     #[inline]
@@ -5619,6 +5623,9 @@ pub mod cow {
     /// One hold without a pin in `FlatCowSlot::node_plus_one`, and all of them.
     const GET_UNIT: u32 = NODE_MASK + 1;
     const GET_MASK: u32 = !(PAGE_TABLE_BIT | NODE_MASK);
+    /// Where [`get_ref`] refuses: half of what fits. The rest is for pins on
+    /// their way out ([`unpin_ref`]), which can't be refused.
+    const GET_LIMIT: u32 = 1 << 30;
 
     /// Mark or unmark `key` as a page-table frame in its flat slot, in O(1).
     /// `false` when the frame has no flat slot (hot-plugged RAM, or before
@@ -5658,21 +5665,30 @@ pub mod cow {
         if let Some(pins) = flat_pins(phys.raw()) {
             pins.fetch_add(1, Ordering::Release);
         } else {
-            spill_add(&SPILL_PINS, phys.raw());
+            spill_update(phys.raw(), |holds| holds.pins += 1);
         }
     }
 
-    /// Release the physical owner before withdrawing the pin marker. A fork
-    /// which sees no marker must also see the completed owner decrement;
-    /// otherwise it could mistake a remaining pin for an already-COW mapping.
+    /// Undo [`pin_ref`]. The pin becomes a hold without one, and that is then
+    /// released like any other.
+    ///
+    /// So the pin is gone before its owner count is. Any other owner may be
+    /// the one that returns the frame, and the next user of the frame must not
+    /// find the marker of a pin that ended: [`sharers`] takes it for an
+    /// exclusive page. A fork that comes in between sees the hold, which has
+    /// it write-protect the page as a plain owner count might not.
     pub(crate) fn unpin_ref(phys: PhysAddr) {
-        super::free_frame(super::PhysFrame::new(phys));
-        if let Some(pins) = flat_pins(phys.raw()) {
-            let previous = pins.fetch_sub(1, Ordering::AcqRel);
+        if let Some(slot) = flat_entry(phys.raw()) {
+            slot.node_plus_one.fetch_add(GET_UNIT, Ordering::AcqRel);
+            let previous = slot.pins.fetch_sub(1, Ordering::AcqRel);
             assert_ne!(previous, 0, "unbalanced user-page pin");
         } else {
-            spill_sub(&SPILL_PINS, phys.raw());
+            spill_update(phys.raw(), |holds| {
+                holds.gets += 1;
+                one_less(&mut holds.pins);
+            });
         }
+        put_ref(phys);
     }
 
     /// [`pin_ref`] for a holder that only reads and does not need the page to
@@ -5684,7 +5700,7 @@ pub mod cow {
             let counted =
                 slot.node_plus_one
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-                        if word & GET_MASK == GET_MASK {
+                        if word & GET_MASK >= GET_LIMIT {
                             None
                         } else {
                             Some(word + GET_UNIT)
@@ -5694,20 +5710,22 @@ pub mod cow {
                 return false;
             }
         } else {
-            spill_add(&SPILL_GETS, phys.raw());
+            spill_update(phys.raw(), |holds| holds.gets += 1);
         }
         inc_ref(phys);
         true
     }
 
-    /// Undo [`get_ref`], in the order of [`unpin_ref`].
+    /// Undo [`get_ref`]. Releases the owner before the marker: a fork which
+    /// sees no marker must also see the completed owner decrement; otherwise it
+    /// could mistake a remaining hold for an already-COW mapping.
     pub(crate) fn put_ref(phys: PhysAddr) {
         super::free_frame(super::PhysFrame::new(phys));
         if let Some(slot) = flat_entry(phys.raw()) {
             let previous = slot.node_plus_one.fetch_sub(GET_UNIT, Ordering::AcqRel);
             assert_ne!(previous & GET_MASK, 0, "unbalanced user-page hold");
         } else {
-            spill_sub(&SPILL_GETS, phys.raw());
+            spill_update(phys.raw(), |holds| one_less(&mut holds.gets));
         }
     }
 
@@ -5721,7 +5739,7 @@ pub mod cow {
     pub(crate) fn is_dma_pinned(phys: PhysAddr) -> bool {
         match flat_pins(phys.raw()) {
             Some(pins) => pins.load(Ordering::Acquire) != 0,
-            None => spill_has(&SPILL_PINS, phys.raw()),
+            None => spill_holds(phys.raw()).pins != 0,
         }
     }
 
@@ -5729,7 +5747,7 @@ pub mod cow {
     pub(crate) fn is_got(phys: PhysAddr) -> bool {
         match flat_entry(phys.raw()) {
             Some(slot) => slot.node_plus_one.load(Ordering::Acquire) & GET_MASK != 0,
-            None => spill_has(&SPILL_GETS, phys.raw()),
+            None => spill_holds(phys.raw()).gets != 0,
         }
     }
 
@@ -6342,6 +6360,43 @@ pub mod cow {
         counts
     }
 
+    /// The owners that a write to a private page must not reach: [`count`],
+    /// but one for a page that is pinned.
+    ///
+    /// A pinned private page belongs to one mapping (Linux `PageAnonExclusive`
+    /// on a `FOLL_PIN` page). Pinning unshares it first, and fork, KSM,
+    /// migration and reclaim leave a pinned page alone. What else [`count`]
+    /// has are holds on that same page, and the mapping writes to it in place
+    /// so that both sides of the pin keep seeing the same memory
+    /// (`wp_can_reuse_anon_folio`). A page held only with [`get_ref`] counts
+    /// its holder: that one keeps the bytes and gets the old page.
+    ///
+    /// The caller holds the region lock of the mapping, which excludes a new
+    /// pin of its page. A pin that ends meanwhile may cost a needless copy.
+    pub(crate) fn sharers(phys: PhysAddr) -> u32 {
+        exclusive_if_pinned(phys, count(phys))
+    }
+
+    /// [`sharers`] for every frame of `frames`, in the same order.
+    pub(crate) fn sharers_batch(frames: &[PhysAddr]) -> Vec<u32> {
+        let mut counts = count_batch(frames);
+        for (count, phys) in counts.iter_mut().zip(frames) {
+            *count = exclusive_if_pinned(*phys, *count);
+        }
+        counts
+    }
+
+    /// Looks for a pin only at more than one owner: a page that is not shared
+    /// needs no second look, nor the lock of a hot-plugged frame's marker.
+    #[inline]
+    fn exclusive_if_pinned(phys: PhysAddr, count: u32) -> u32 {
+        if count > 1 && is_dma_pinned(phys) {
+            1
+        } else {
+            count
+        }
+    }
+
     /// Test hook — drop every recorded refcount. Tests that
     /// exercise inc/dec sequences should call this to start from
     /// a clean slate.
@@ -6657,6 +6712,18 @@ pub fn zone_free(zone: buddy::Zone) -> usize {
         free += 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed);
     }
     free
+}
+
+/// Frames [`alloc_frame`] can hand out before the zone it draws from is down
+/// to its `high` watermark plus the lowmem reserve (the sum Linux's
+/// `__zone_watermark_ok` compares with); every free frame while both are
+/// unset. The refill gate in [`alloc_order0_on`] refuses at `min` plus the
+/// same reserve, so this reaches 0 first. Lock-free, a snapshot.
+pub(crate) fn frames_above_high_watermark() -> usize {
+    let zone = default_zone();
+    let floor = crate::reclaim::watermark_high_zone(zone)
+        .saturating_add(crate::reclaim::lowmem_reserve_pages());
+    zone_free(zone).saturating_sub(floor as usize)
 }
 
 /// Managed base pages in (`node`, `zone`). Lock-free ([`ZoneCounters`]).

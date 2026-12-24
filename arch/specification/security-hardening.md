@@ -183,7 +183,8 @@ in CR4 / EFER:
 | CR4.PAE          | 1                              |
 | CR4.PGE          | 1 (global pages; perf)         |
 | CR4.OSFXSR       | 1 (XMM context save)           |
-| CR4.OSXMMEXCPT   | 1                              |
+| CR4.OSXMMEXCPT   | 1 (SIMD exceptions are #XM)    |
+| CR0.NE, CR0.MP   | 1 (x87 exceptions are #MF)     |
 | CR4.OSXSAVE      | 1                              |
 | CR4.SMEP         | 1 if CPUID supports            |
 | CR4.SMAP         | 1 if CPUID supports            |

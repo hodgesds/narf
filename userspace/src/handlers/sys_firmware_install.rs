@@ -61,14 +61,13 @@ pub(crate) fn sys_firmware_install(ctx: &mut dyn TrapContext) {
 
     // Copy firmware bytes from user memory into a kernel-owned Vec
     // under the SMAP bracket before passing into sys_install.
-    let mut kbuf = alloc::vec![0u8; bytes_len];
-    // SAFETY: `bytes_ptr` is the user blob pointer; copy_from_user range-validates
-    // it and SMAP-brackets the read of `bytes_len` (<= MAX_BLOB_BYTES) bytes into `kbuf`.
-    // SAFETY: Valid memory or trusted environment
-    if unsafe { copy_from_user(&mut kbuf, bytes_ptr) }.is_err() {
+    // SAFETY: `bytes_ptr` is the user blob pointer; copy_from_user_vec
+    // range-validates it and SMAP-brackets the read of `bytes_len`
+    // (<= MAX_BLOB_BYTES) bytes.
+    let Ok(kbuf) = (unsafe { copy_from_user_vec(bytes_ptr, bytes_len) }) else {
         ctx.set_return(SyscallReturn::invalid_op());
         return;
-    }
+    };
     // sys_install takes a raw pointer + len; feed it our kernel copy.
     // SAFETY: `kbuf.as_ptr()`/`bytes_len` describe the kernel-owned Vec just filled
     // above, valid and readable for `bytes_len` bytes for the duration of the call.

@@ -209,7 +209,27 @@ eager page-in inside execve, matching Linux's `binfmt_elf`, which maps with
 is demand-paged the same way when it comes from the filesystem, writable
 segments included: Linux never relocates any interpreter — ld.so relocates
 itself in bootstrap — so no kernel pass writes its pages before first
-touch.
+touch. A segment under 64 KiB, and every segment of an image without a file, is
+copied instead.
+
+The numbers in ELF headers do not size kernel memory. A `PT_LOAD` that ends past
+the user half is `ImageWindowOverflow`; one that is copied must lie inside the
+image (`ByteCopyOutOfBounds`), and one of a file must have its bytes at the same
+offset in the page as its address (`MisalignedSegment`, `elf_map`'s `EINVAL`),
+all before memory is taken. The segments of an image without a file (a memfd) may
+not add up to more than twice its size (`ByteCopyOutOfBounds`). `PT_INTERP` is the first such header and holds 2 to
+`PATH_MAX` bytes that end in a NUL. At most 64 KiB of the first `PT_DYNAMIC` is
+read. `stage_tls` lays out a TLS block of at most 1 MiB, TCB and alignment
+included; a program with a larger template gets the block of one without
+`PT_TLS`, and sets up its own as on Linux.
+
+The pages of copied segments, the stack and the TLS block are user memory
+(memory §3 `alloc_user_frame_waiting`). `NewFrames` owns them until the region
+does, so a load that fails at any point gives all of them back, and the caller of
+`execve` runs on as it was. The errno is `ENOMEM` when memory was short
+(`ProcessLoadError::is_out_of_memory`), `EPERM` below `mmap_min_addr`, that of
+the interpreter's lookup, and otherwise `ENOEXEC`. A usermode helper (`umh`) that
+fails to load gives `ENOMEM` for the same errors.
 
 Blocking poll/ppoll and select/pselect distinguish providers with a durable
 readiness arm or broadcast notification from silent legacy providers (such
@@ -1493,6 +1513,21 @@ reused. Independent `O_APPEND` opens share an inode/FileOps append lock held
 across EOF selection and write, while their ordinary positions remain
 independent.
 
+In the calls below, the length a program passes does not size a staging buffer
+by itself. It is first cut to what the call can transfer: `PATH_MAX` for
+`readlink`, the 12-byte `struct ucred` for `getsockopt(SO_PEERCRED)` and 256 KiB
+for every other option, the queued frame for a read from an `AF_PACKET` socket,
+the pages the pool reserved for `mmap(MAP_HUGETLB)`. `getrandom` stages 64 KiB
+at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
+`bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
+use a buffer whose allocation can fail with `ENOMEM`.
+
+The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
+registered buffers. A buffer has a non-null base in the user half and 1 byte to
+1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
+`EINVAL`, and they are dropped when it exits. A send copies at most 16 MiB of a
+registered buffer, as `send(2)` does.
+
 The native send-family preserves Linux validation and errno ordering.
 Fallible socket queue growth reports `ENOMEM` without publishing a partial
 stream write, ancillary record, or datagram.
@@ -1500,8 +1535,9 @@ stream write, ancillary record, or datagram.
 `sendmsg(2)` and `sendmmsg(2)` reject the kernel-only compat-control flag
 before distinguishing `EBADF` from `ENOTSOCK`, then import the complete native
 message header, address, iovec array, ancillary data, and payload without
-discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE` and an
-unrepresentable ancillary length returns `ENOBUFS`. `sendmmsg` resolves its
+discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE`. An
+ancillary length above `INT_MAX`, or one above 36 bytes that is not below
+`net.core.optmem_max`, returns `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
@@ -1840,6 +1876,11 @@ it, the disposition is reset to default and the signal unblocked before ptrace
 sees it, so the task takes the default action instead of re-running the
 faulting instruction. The fault is charged to the user task running on the
 faulting CPU, whatever current-task lookup is installed.
+Every exception an x86_64 program can raise has Linux's signal: #BR and #TS
+SIGSEGV, #NP and #SS SIGBUS, #MF and #XM SIGFPE with the `si_code` of the
+exception the FPU holds (a spurious one retries the instruction). A handler,
+entry point or restored RIP that is not canonical is a SIGSEGV at that address.
+`rt_sigreturn` takes the arithmetic flags, TF and DF from the frame, not IF.
 Queued-signal syscalls import the complete native kernel `siginfo` prefix before
 publishing pending state. `rt_sigqueueinfo` and `rt_tgsigqueueinfo` require a
 readable non-null info pointer and preserve Linux's `EFAULT`-before-argument
@@ -2008,7 +2049,8 @@ components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
 `EOPNOTSUPP`). An i386 thread's view has `user_regs_struct32` for
 `NT_PRSTATUS`, the i387 `NT_PRFPREG` (108 bytes, written whole),
 `NT_PRXFPREG`, `NT_X86_XSTATE`, `NT_386_TLS` and `NT_386_IOPERM`. A legacy
-region written must have an MXCSR the CPU has (`EINVAL`). PTRACE_GETFPREGS and
+region written must have an MXCSR the CPU has (`EINVAL`; the CPU's own mask
+decides, not the one in an image). PTRACE_GETFPREGS and
 PTRACE_SETFPREGS are the 64-bit legacy region; PTRACE_GET_THREAD_AREA and
 PTRACE_SET_THREAD_AREA a TLS descriptor (`EIO` for a negative slot, `EINVAL`
 out of 12..14), which also sets the FS or GS base a selector names;
@@ -2696,8 +2738,8 @@ competing with a live page claim parks its own-stack continuation, without
 holding mm locks, until that claim is published or cancelled. SIGKILL ends
 the wait without cancelling the owner's I/O; a caller without a parkable
 task fails explicitly instead of spinning the executor.
-Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
-the caller's `bufsiz`; they never treat `st_size` as the target length.
+Linux `readlink(2)` and `readlinkat(2)` stage at most `min(bufsiz, PATH_MAX)`
+bytes; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
 Every system call that takes a path needs search permission on every directory
@@ -4523,7 +4565,8 @@ compat32::tls::current_segments()`) and FS/GS bases. CLONE_SETTLS from an
 i386 call (`in_ia32_syscall()`, `set_new_tls`) installs the `struct
 user_desc` at `tls` through `compat32::tls::clone_settls` — an explicit
 slot, no allocation — and fails the clone with its EINVAL/EFAULT before any
-child state is built; from a 64-bit call `tls` stays the FS base.
+child state is built; from a 64-bit call `tls` stays the FS base, and one at
+or above `TASK_SIZE_MAX` is EPERM.
 
 **Events and nodes.** epoll_create (254), epoll_create1 (329), epoll_ctl
 (255), epoll_wait (256), epoll_pwait (319), epoll_pwait2 (441), eventfd
@@ -4559,7 +4602,9 @@ recvmmsg (337, `old_timespec32`) and recvmmsg_time64 (417) convert `struct
 compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
 `compat_cmsghdr` control messages (`compat32::socket`):
 
-- Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`.
+- Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`: the
+  record lengths are read first, and native records that would reach
+  `net.core.optmem_max` are `ENOMEM`. `msg_controllen` alone allocates nothing.
 - Coming out, it follows `put_cmsg_compat`, narrowing the old SCM_TIMESTAMP*
   payloads, and `scm_detach_fds_compat`. A cut SCM_RIGHTS record sets
   MSG_CTRUNC, and the fds that did not fit are closed again.
