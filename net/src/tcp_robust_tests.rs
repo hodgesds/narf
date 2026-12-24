@@ -4096,3 +4096,43 @@ fn smoke_undo_by_timestamp_and_dsack() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_undo_by_timestamp_and_dsack);
+
+/// A segment the local queue drops is congestion (`tcp_enter_cwr`): CWR, one
+/// reduction however many are dropped, until something sent after it is
+/// acknowledged.
+fn smoke_local_drop_enters_cwr_once() -> TestResult {
+    use ::core::sync::atomic::Ordering;
+    const PORT: u16 = 40_225;
+    let local = [10, 93, 0, 1];
+    let (id, _, mss) = sack_conn("tcpcwr", local, PORT);
+    let mss = mss as u32;
+    iface::register("tcpcwr", [0x02, 0, 0, 0, 0, 0x31], refusable_send);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20 * mss);
+    CAPTURE_REFUSES.store(true, Ordering::SeqCst);
+    let _ = send(id, &pattern(mss as usize));
+    let first = __with_tcb(id, |t| (t.loss.ca_state, t.cong.ssthresh));
+    let _ = send(id, &pattern(mss as usize));
+    CAPTURE_REFUSES.store(false, Ordering::SeqCst);
+    let second = __with_tcb(id, |t| (t.loss.ca_state, t.cong.ssthresh));
+    if first != Some((CaState::Cwr, 10 * mss)) || second != first {
+        return TestResult::Fail("local drops: want CWR and a single reduction");
+    }
+    if tcp_core::tcp_info(id).map(|i| i.ca_state) != Some(2) {
+        return TestResult::Fail("tcpi_ca_state does not report CWR");
+    }
+    hold_timer(id);
+    let high = __with_tcb(id, |t| t.loss.high_seq).unwrap_or(0) - 0x10000;
+    let _ = send(id, &pattern(100));
+    // Up to what was in flight when it began: still CWR.
+    ack_of(id, high, Vec::new());
+    if __with_tcb(id, |t| t.loss.ca_state) != Some(CaState::Cwr) {
+        return TestResult::Fail("CWR ended at high_seq, not above it");
+    }
+    let end = __with_tcb(id, |t| t.snd_high).unwrap_or(0) - 0x10000;
+    ack_of(id, end, Vec::new());
+    match __with_tcb(id, |t| (t.loss.ca_state, t.cong.cwnd)) {
+        Some((CaState::Open, cwnd)) if (10 * mss..12 * mss).contains(&cwnd) => TestResult::Pass,
+        _ => TestResult::Fail("CWR did not end at the reduced window"),
+    }
+}
+kernel_test_in!("net/tcp/robust", smoke_local_drop_enters_cwr_once);

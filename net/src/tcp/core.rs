@@ -841,10 +841,24 @@ fn emit_tcb_frame_on(
             .xmit_frame_info(f, meta, info)
             .map_err(|()| TxRefusal::Dropped),
     };
-    if result == Err(TxRefusal::Busy) {
-        if let Some(wstamp) = wstamp_before {
-            arc.lock().wstamp_ns = wstamp;
+    match result {
+        Err(TxRefusal::Busy) => {
+            if let Some(wstamp) = wstamp_before {
+                arc.lock().wstamp_ns = wstamp;
+            }
         }
+        // `__tcp_transmit_skb`: `if (err > 0) tcp_enter_cwr(sk)`, whatever
+        // the segment was. A handshake has no window to reduce.
+        Err(TxRefusal::Dropped) => {
+            let mut t = arc.lock();
+            if !matches!(
+                t.state,
+                TcpState::SynSent | TcpState::SynReceived | TcpState::TimeWait | TcpState::Closed
+            ) {
+                recovery::enter_cwr(&mut t);
+            }
+        }
+        Ok(()) => {}
     }
     result
 }

@@ -2825,6 +2825,10 @@ room in the congestion window. RACK resends every segment it finds lost, not
 the oldest only, as far as the window allows; with SACK the window comes down
 over a round trip (`tcp_cwnd_reduction`).
 
+A segment the local queue or device drops puts the connection in CWR
+(`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
+The segment itself counts as in flight and is repaired as any lost one.
+
 After a timeout the sender resends from SND.UNA (go-back-N) and passes over
 what was SACKed. With `tcp_frto` it first tests whether the timeout was
 spurious (`tcp_process_loss`): the first ACK that advances is answered with
