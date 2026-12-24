@@ -1847,14 +1847,18 @@ record is synthesized when PHYST is absent: source-valid RXD rate/BW0 and
 the retained channel owner remain the factual inputs, and PHY evidence is
 `None`. No first-only PPDU context or cross-MPDU PHY carry is introduced.
 
-Native ReplyReady, exact terminal security reply and local close advance a
-monotone receive epoch. Publication tokens retain that exact generation;
+While the station joins, native ReplyReady and the exact terminal security reply
+advance a monotone receive epoch; local close always does. A rekey of an open
+link does not: Linux software crypto keeps the Block Ack sessions
+(`ieee80211_pairwise_rekey`), so sessions, reordered and queued frames and the
+receive ring stay. Data that arrives while the reply is on the air waits in the
+queue of 64 frames; what a replaced pairwise key had encrypted fails its MIC.
+Publication tokens retain that exact generation;
 changed generations retire queued RX IPC too. Before each unlocked stack
 callback the driver refreshes the actual retained owner/current controlled
 port, then drops owner/ring/admission locks and rechecks the token inside
-current source/PCI invocation. An old batch is discarded after a callback
-drives rekey, including a fully reopened new epoch, without closing that
-legitimate current station. Receive authorization is independent of ordinary
+current source/PCI invocation. The rest of a batch is dropped if a callback
+drives a rekey whose reply is still on the air then. Receive authorization is independent of ordinary
 TX credit, so a reentrant held ordinary packet does not masquerade as key
 closure or invalidate the rest of the received aggregate.
 
@@ -1993,9 +1997,9 @@ expiry runs at100ms even when
 RX is idle; negotiated nonzero inactivity is separately measured in1024us
 TUs. Timeout zero creates no inactivity timer. Inactivity retires host
 admission before a native30-byte recipient DELBA/CCX; a peer's recipient
-DELBA cannot tear down an RX session. ReplyReady, actual terminal key receipt,
-peer loss, local close and current-source loss discard all buffered originals,
-proposals and queued output under the existing receive/publication epochs.
+DELBA cannot tear down an RX session. Peer loss, local close and current-source
+loss discard all buffered originals, proposals and queued output under the
+existing receive/publication epochs. A rekey does not.
 An exact original plaintext unicast EAPOL from the bound authenticator remains
 private protocol input if M3 was copied before the terminal M2 receipt retires
 the data epoch. It still requires the actual shared Supplicant phase/MIC/replay
@@ -2015,7 +2019,7 @@ a BAR or DELBA behind queued data, a BAR behind a replaced agreement and a DELBA
 across a retired receive epoch;
 signed asset refusal/retry/H fallback; every preceding source, R/policy loss,
 cancel/uncertain payload and retained DMA; and a genuine held group-key reply
-retiring an old window. Two additional native reply-epoch regressions, one per chip, inject a real
+that leaves the window as it was. Two additional native reply-epoch regressions, one per chip, inject a real
 M3 and protected DATA before M2 CCX, require the actual held M4 continuation,
 and then retry that identical DATA/PN only after the genuine M4 receipt.
 

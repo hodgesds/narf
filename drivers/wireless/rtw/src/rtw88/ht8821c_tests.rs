@@ -611,12 +611,12 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8821c",
     smoke_rtw8821ce_rx_ba_current_sources_cancel_and_uncertain_dma
 );
-fn smoke_rtw8821ce_rx_ba_real_group_reply_retires_old_key_window() -> TestResult {
+fn smoke_rtw8821ce_rx_ba_group_rekey_keeps_the_session() -> TestResult {
     check(crate::rtw88::rx_ba_tests::key_epoch::<Case>)
 }
 kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8821c",
-    smoke_rtw8821ce_rx_ba_real_group_reply_retires_old_key_window
+    smoke_rtw8821ce_rx_ba_group_rekey_keeps_the_session
 );
 fn smoke_rtw8821ce_ht_native_wpa2_lgi_sgi_dhcp_ip() -> TestResult {
     check(|| cases::composition::<Case>(true))

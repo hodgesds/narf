@@ -1365,6 +1365,20 @@ impl State {
         }
         result
     }
+    /// Forget what was received before the port opened for the first time.
+    /// A later key exchange drops nothing: `ieee80211_pairwise_rekey` leaves
+    /// the Block Ack sessions alone when software does the crypto, as here,
+    /// and a group key never touches them. A frame under a replaced key fails
+    /// its MIC.
+    fn retire_joining(&mut self) -> Result<(), Error> {
+        if self.established {
+            return Ok(());
+        }
+        self.admission.retire_receive()?;
+        self.rx_ba.clear();
+        self.ordered.clear();
+        Ok(())
+    }
     /// A reply in flight, its uncommitted receipt or an uncommitted peer:
     /// queued input waits for it.
     fn receive_blocked(&self) -> bool {
@@ -1503,8 +1517,13 @@ impl State {
                     if self.incoming.len() >= 64 {
                         continue;
                     }
-                    let admitted =
-                        self.established && self.security.as_ref().is_none_or(Security::port_open);
+                    // Linux keeps receiving while it answers a rekey. The frame
+                    // waits in the queue until the reply is out.
+                    let admitted = self.established
+                        && self
+                            .security
+                            .as_ref()
+                            .is_none_or(|s| s.port_open() || s.pending_frame().is_some());
                     let captured = self
                         .peer
                         .as_ref()
@@ -1528,10 +1547,8 @@ impl State {
                     return Err(Error::State);
                 }
                 publication.invoke(|| Ok(security.reply_delivered(receipt.bytes.len())))??;
-                self.admission.retire_receive()?;
-                self.rx_ba.clear();
+                self.retire_joining()?;
                 self.tx_ba.after_key();
-                self.ordered.clear();
             }
             if self.receive_open() {
                 io.station_publication()?.invoke(|| {
@@ -1963,17 +1980,17 @@ impl State {
                                 }
                             }
                             station_security::Rx::ReplyReady => {
-                                self.admission.retire_receive()?;
-                                self.received.clear();
-                                self.incoming.clear();
-                                self.ordered.clear();
-                                self.rx_ba.clear();
+                                self.retire_joining()?;
+                                if !self.established {
+                                    self.received.clear();
+                                    self.incoming.clear();
+                                    self.decline = None;
+                                }
                                 self.tx_ba.stop(
                                     self.own,
                                     self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                                     now,
                                 );
-                                self.decline = None;
                                 if self.established && !handshake_active {
                                     self.deadline = now.saturating_add(5000);
                                 }

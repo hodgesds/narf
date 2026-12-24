@@ -650,10 +650,10 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8822c",
     smoke_rtw8822ce_rx_ba_current_sources_cancel_and_uncertain_dma
 );
-fn smoke_rtw8822ce_rx_ba_real_group_reply_retires_old_key_window() -> TestResult {
+fn smoke_rtw8822ce_rx_ba_group_rekey_keeps_the_session() -> TestResult {
     result(crate::rtw88::rx_ba_tests::key_epoch::<Case>)
 }
 kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8822c",
-    smoke_rtw8822ce_rx_ba_real_group_reply_retires_old_key_window
+    smoke_rtw8822ce_rx_ba_group_rekey_keeps_the_session
 );

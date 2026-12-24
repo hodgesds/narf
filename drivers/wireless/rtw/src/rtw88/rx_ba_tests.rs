@@ -845,7 +845,7 @@ pub(super) fn key_epoch<F: Fixture>() -> Result<(), &'static str> {
     let (f, _) = fixture::<F>(true)?;
     agreement(&f, 0, 5, 0, 64, 0)?;
     f.peer().lock().data_sequence = 1;
-    let (_, held) = raw(&f, 51)?;
+    let (first, held) = raw(&f, 51)?;
     f.inject(&held, 19, 0);
     f.pump();
     if !f.received().is_empty() {
@@ -860,22 +860,37 @@ pub(super) fn key_epoch<F: Fixture>() -> Result<(), &'static str> {
     f.peer().lock().hold_data = true;
     f.pump();
     if !f.received().is_empty() {
-        return Err("buffered old BA data escaped during group reply");
+        return Err("buffered BA data passed its hole during the group reply");
     }
     if !f.controls().held.load(Ordering::Acquire) {
         return Err("real group reply not held");
     }
+    // Linux keeps receiving while the reply is on the air.
+    f.peer().lock().data_sequence = 2;
+    let (second, wire) = raw(&f, 52)?;
+    f.inject(&wire, 19, 0);
+    f.pump();
     f.controls().release.store(true, Ordering::Release);
     f.peer().lock().hold_data = false;
     f.pump();
     f.advance_ms(101);
     f.pump();
-    if !f.received().is_empty() || !f.device().link_up() {
-        return Err("old BA buffer survived key/reply epoch");
+    // `ieee80211_key_replace` leaves the sessions alone for a group key.
+    if f.received() != vec![first, second] || !f.device().link_up() {
+        return Err("a group rekey dropped the frames of a live session");
     }
-    // Old agreement is gone: no old BAR may manufacture a new session.
-    f.inject(&bar(0, 0), 0, 0);
+    f.peer().lock().data_sequence = 4;
+    let (later, wire) = raw(&f, 53)?;
+    f.inject(&wire, 19, 0);
     f.pump();
+    if !f.received().is_empty() {
+        return Err("a group rekey ended the session without a DELBA");
+    }
+    f.inject(&bar(0, 4), 0, 0);
+    f.pump();
+    if f.received() != vec![later] || !f.device().link_up() {
+        return Err("the session no longer took a BAR after a group rekey");
+    }
     Ok(())
 }
 pub(super) fn pre_m4_denial<F: Fixture>() -> Result<(), &'static str> {
