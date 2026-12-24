@@ -422,6 +422,152 @@ kernel_test_in!(
     smoke_scheduler_reader_on_woken_cpu_holds_grace_period
 );
 
+/// Preemptible kernel tasks take read guards and preempt-disable guards in a
+/// loop, on more tasks than there are CPUs, so that the timer keeps switching
+/// them and idle CPUs keep pulling them over. A guard must count on the CPU
+/// its holder runs on: there, not on the CPU the task was moved from, it keeps
+/// the timer and the grace period away. The tasks also retire objects and wait
+/// for grace periods, and every object must be dropped exactly once.
+fn smoke_scheduler_guards_count_on_the_cpu_a_moved_task_runs_on() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const MOVES: usize = 200;
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static MOVED: AtomicUsize = AtomicUsize::new(0);
+    static UNCOUNTED_READERS: AtomicUsize = AtomicUsize::new(0);
+    static UNCOUNTED_HOLDERS: AtomicUsize = AtomicUsize::new(0);
+    static RETIRED: AtomicUsize = AtomicUsize::new(0);
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    static FINISHED: AtomicUsize = AtomicUsize::new(0);
+
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = narf_time::monotonic_ns() + ns;
+        while !done() {
+            // The workers' grace periods wait for this CPU, too.
+            narf_rcu::report_quiescent();
+            if narf_time::monotonic_ns() >= deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        true
+    }
+
+    async fn worker(index: u64) {
+        while !STOP.load(Ordering::Relaxed) {
+            // Long enough to be preempted; then sleep, so that a CPU goes idle
+            // and takes over a preempted task that waits elsewhere.
+            let until = narf_time::monotonic_ns() + 3_000_000 + index * 700_000;
+            let mut cpu = narf_lib::percpu::current_cpu();
+            let mut round = 0u32;
+            while narf_time::monotonic_ns() < until {
+                for _ in 0..32 {
+                    let guard = narf_rcu::pin();
+                    if narf_rcu::reader_nesting() == 0 {
+                        UNCOUNTED_READERS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(guard);
+                    let guard = crate::stackful::preempt_disable();
+                    if crate::stackful::preempt_count() == 0 {
+                        UNCOUNTED_HOLDERS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(guard);
+                }
+                round += 1;
+                if round % 64 == 0 {
+                    RETIRED.fetch_add(1, Ordering::Relaxed);
+                    narf_rcu::retire_box(Box::new(Canary));
+                    let _ = narf_rcu::sync_until(narf_time::monotonic_ns() + 20_000);
+                }
+                let now = narf_lib::percpu::current_cpu();
+                if now != cpu {
+                    cpu = now;
+                    MOVED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            narf_time::sleep_ms(1).await;
+        }
+        FINISHED.fetch_add(1, Ordering::Release);
+    }
+
+    let me = narf_lib::percpu::current_cpu();
+    let peers = (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap()).without(me);
+    let count = peers.iter().count();
+    if count < 2 {
+        return TestResult::Skip("needs two other CPUs to move tasks between");
+    }
+    STOP.store(false, Ordering::Relaxed);
+    for counter in [
+        &MOVED,
+        &UNCOUNTED_READERS,
+        &UNCOUNTED_HOLDERS,
+        &RETIRED,
+        &DROPPED,
+        &FINISHED,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+    let mut affinity = crate::Affinity::any();
+    affinity.allowed = crate::affinity::CpuSet::from_mask(peers);
+    let tasks = count * 2;
+    let steal = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
+    for index in 0..tasks {
+        crate::spawn_stackful_with_spec(
+            worker(index as u64),
+            crate::TaskSpec {
+                affinity,
+                ..crate::TaskSpec::kernel_any()
+            },
+            crate::StackfulOptions {
+                slice_cycles: narf_time::ns_to_cycles(500_000),
+                ..crate::StackfulOptions::default()
+            },
+        );
+    }
+    let failed = || {
+        UNCOUNTED_READERS.load(Ordering::Relaxed) + UNCOUNTED_HOLDERS.load(Ordering::Relaxed) != 0
+    };
+    wait_for(5_000_000_000, || {
+        failed() || MOVED.load(Ordering::Relaxed) >= MOVES
+    });
+    STOP.store(true, Ordering::Relaxed);
+    let finished = wait_for(5_000_000_000, || FINISHED.load(Ordering::Acquire) == tasks);
+    crate::STEAL_ENABLED.store(steal, Ordering::Release);
+    let moved = MOVED.load(Ordering::Relaxed);
+    let all_dropped = finished
+        && wait_for(2_000_000_000, || {
+            let _ = narf_rcu::sync_until(narf_time::monotonic_ns() + 1_000_000);
+            DROPPED.load(Ordering::Relaxed) >= RETIRED.load(Ordering::Relaxed)
+        });
+    if UNCOUNTED_READERS.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("a read guard was not counted on the CPU its holder runs on");
+    }
+    if UNCOUNTED_HOLDERS.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("a preempt-disable guard was not counted on its holder's CPU");
+    }
+    if !finished {
+        return TestResult::Fail("the tasks did not finish");
+    }
+    if !all_dropped || DROPPED.load(Ordering::Relaxed) != RETIRED.load(Ordering::Relaxed) {
+        return TestResult::Fail("a retired object was lost or dropped twice");
+    }
+    if moved == 0 {
+        return TestResult::Skip("no task was moved while it ran");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/rcu_idle",
+    smoke_scheduler_guards_count_on_the_cpu_a_moved_task_runs_on
+);
+
 fn smoke_scheduler_drives_future() -> TestResult {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static COUNT: AtomicUsize = AtomicUsize::new(0);

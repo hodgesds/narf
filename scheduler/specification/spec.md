@@ -2201,7 +2201,9 @@ contract.
   The type discipline above covers `async fn` state machines only: a
   stackful continuation is switched as a stack, so a `ReadGuard` or a
   `PreemptGuard` live in one of its frames crosses the switch unseen. Both are
-  counted on the CPU that took them and released on the CPU that drops them.
+  counted on the CPU that took them until they are dropped. Taking one masks
+  interrupts for the CPU lookup and the count, so that the timer cannot move
+  the caller in between.
   A sleeping task may be resumed by any allowed CPU (wake-time placement, a
   ready-queue steal, an idle pull of a staged wake), so the scheduler checks
   at the switch itself:

@@ -590,19 +590,31 @@ impl Drop for PreemptGuard {
 /// dropped. Calls nest; timer/IRQ delivery itself remains enabled.
 #[inline]
 pub fn preempt_disable() -> PreemptGuard {
-    let cpu = this_cpu();
-    let previous = PREEMPT_DEPTH[cpu].fetch_add(1, Ordering::Acquire);
-    assert!(previous != u32::MAX, "scheduler preempt-disable overflow");
-    PreemptGuard {
-        cpu,
-        _not_send: PhantomData,
-    }
+    // Masked for the lookup and the count alone. The timer could move the
+    // caller between the two, and the count would hold the CPU it left. It does
+    // not switch a CPU that is counted, so from there on the caller stays.
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = this_cpu();
+        let previous = PREEMPT_DEPTH[cpu].fetch_add(1, Ordering::Acquire);
+        assert!(previous != u32::MAX, "scheduler preempt-disable overflow");
+        PreemptGuard {
+            cpu,
+            _not_send: PhantomData,
+        }
+    })
 }
 
 /// Current CPU's nesting depth, exposed for assertions and diagnostics.
+///
+/// A caller that is itself preemptible can be moved between the lookup and the
+/// load, and see another CPU's depth. So only zero is taken at face value.
 #[inline]
 pub fn preempt_count() -> u32 {
-    PREEMPT_DEPTH[this_cpu()].load(Ordering::Acquire)
+    let depth = || PREEMPT_DEPTH[this_cpu()].load(Ordering::Acquire);
+    match depth() {
+        0 => 0,
+        _ => narf_lib::sync::without_interrupts(depth),
+    }
 }
 
 #[inline]
@@ -613,14 +625,14 @@ fn preempt_enabled() -> bool {
 /// A stackful continuation gave up its CPU while holding state that belongs
 /// to that CPU.
 ///
-/// Two kinds of state are counted per CPU and released on whichever CPU the
-/// holder happens to be running on: QSBR read guards (`narf_rcu::pin`) and
-/// preempt-disable depth ([`preempt_disable`]). A continuation that parks or
-/// yields with either held leaves its CPU pinned or unpreemptible while other
-/// tasks run there, and, once an idle CPU takes the sleeping task, releases
-/// on the wrong CPU. `ReadGuard` and [`PreemptGuard`] are `!Send`, which
-/// protects `async fn` state machines; a stackful continuation is switched as
-/// a stack and is never checked by the compiler.
+/// Two kinds of state are counted on the CPU that took them: QSBR read guards
+/// (`narf_rcu::pin`) and preempt-disable depth ([`preempt_disable`]). A
+/// continuation that parks or yields with either held leaves its CPU pinned or
+/// unpreemptible while other tasks run there, and, once an idle CPU takes the
+/// sleeping task, runs without that protection itself. `ReadGuard` and
+/// [`PreemptGuard`] are `!Send`, which protects `async fn` state machines; a
+/// stackful continuation is switched as a stack and is never checked by the
+/// compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParkViolation {
     /// Task that gave up the CPU.
