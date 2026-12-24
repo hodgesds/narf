@@ -14,6 +14,11 @@ impl SocketFile {
         let on = val != 0;
         let short = value.len() < 4;
         let ns = self.net_ns_id();
+        if name == super::IPV6_MTU_DISCOVER && !short && (0..=IPV6_PMTUDISC_OMIT).contains(&val) {
+            if let Some(id) = self.kernel_tcb_id() {
+                narf_net::tcp::core::set_pmtudisc6(id, val as u32);
+            }
+        }
         let mut o = self.options.lock();
         let r = match name {
             super::IPV6_UNICAST_HOPS => {
