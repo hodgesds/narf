@@ -1393,6 +1393,10 @@ fn build_get_in(
                 Err(errno) => out.push(build_error(errno, seq, pid, req)),
             }
         }
+        stats::RTM_GETSTATS => {
+            let reply = stats::get(net_ns_id, req, seq, strict);
+            out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
@@ -3795,6 +3799,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 mod dump;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+#[path = "netlink_route/stats.rs"]
+pub mod stats;
 #[path = "netlink_route/tc.rs"]
 mod tc;
 

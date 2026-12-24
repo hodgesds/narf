@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use super::main::bond_sync_rx_mode;
 use super::options::{bond_opt_set, Input, Opt};
 use super::{
-    ad, arp, bond_by_name, valid_ether_addr, BondDev, BOND_MODE_8023AD, EADDRNOTAVAIL, EINVAL,
-    ENODEV, ERANGE,
+    ad, arp, bond_by_name, bond_of_ifindex, valid_ether_addr, BondDev, BOND_MODE_8023AD,
+    EADDRNOTAVAIL, EINVAL, ENODEV, ERANGE,
 };
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq};
@@ -458,5 +458,50 @@ pub(super) fn bond_fill_slave_info(bond: &str, slave: &str) -> Option<Vec<u8>> {
     }
     let prio = sl.ad.port_priority;
     put_u16(&mut out, IFLA_BOND_SLAVE_ACTOR_PORT_PRIO, prio);
+    Some(out)
+}
+
+/// `bond_fill_linkxstats` and `bond_3ad_stats_fill`: what the state machines
+/// of bond `dev`, or of the slave `dev`, sent and received. The nest is empty
+/// in the other modes.
+pub(super) fn bond_fill_linkxstats(dev: &str, slave: bool) -> Option<Vec<u8>> {
+    const LINK_XSTATS_TYPE_BOND: u16 = 2;
+    const BOND_XSTATS_3AD: u16 = 1;
+    let bond = if slave {
+        bond_of_ifindex(iface::ifindex_of(dev)?)?
+    } else {
+        bond_by_name(dev)?
+    };
+    let (ad, stats) = {
+        let s = bond.state.lock();
+        let stats = if slave {
+            s.slaves.iter().find(|sl| sl.name == dev)?.ad.stats
+        } else {
+            s.ad.stats
+        };
+        (s.params.mode == BOND_MODE_8023AD, stats)
+    };
+    let mut nest = Vec::new();
+    if ad {
+        let mut counters = Vec::new();
+        // BOND_3AD_STAT_*, from 0 on. The bond never sends a marker of its
+        // own (`marker_tx`).
+        for (kind, count) in (0u16..).zip([
+            stats.lacpdu_rx,
+            stats.lacpdu_tx,
+            stats.lacpdu_unknown_rx,
+            stats.lacpdu_illegal_rx,
+            stats.marker_rx,
+            0,
+            stats.marker_resp_rx,
+            stats.marker_resp_tx,
+            stats.marker_unknown_rx,
+        ]) {
+            put_attr(&mut counters, kind, &count.to_ne_bytes());
+        }
+        put_attr(&mut nest, BOND_XSTATS_3AD, &counters);
+    }
+    let mut out = Vec::new();
+    put_attr(&mut out, LINK_XSTATS_TYPE_BOND, &nest);
     Some(out)
 }

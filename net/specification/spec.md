@@ -1460,6 +1460,10 @@ with `NLMSG_ERROR`; a successful doit's reply precedes its `NLM_F_ACK`.
 Non-dump `RTM_GETLINK` resolves one interface by positive ifindex or else
 `IFLA_IFNAME`, returning a non-multipart reply, `ENODEV` when the named
 interface is absent, or `EINVAL` when neither selector is present.
+`RTM_GETSTATS` (`netlink_route::stats`, one device by ifindex or a dump)
+answers `RTM_NEWSTATS` with what the `filter_mask` asks for (none: `EINVAL`):
+`IFLA_STATS_LINK_64`, and `IFLA_STATS_LINK_XSTATS` / `_XSTATS_SLAVE` of the
+device's or its master's kind (`bond`). Offload statistics are not there.
 Non-dump `RTM_GETROUTE` runs the output lookup for `RTA_DST` (absent:
 0.0.0.0, the loopback route, as `inet_rtm_getroute`), with `RTA_OIF` as the
 output device (only its routes count, else on-link there; an unknown index
@@ -3296,7 +3300,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
   and procfs show the LACP identities of both ends to a reader with
   `CAP_NET_ADMIN` only, and so does netlink for the actor's settings
-  (`RtnlSlaveOps::admin_info`).
+  (`RtnlSlaveOps::admin_info`). `RTM_GETSTATS` has the LACPDU and marker
+  counters of an 802.3ad bond and of each slave (`bond_fill_linkxstats`).
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 

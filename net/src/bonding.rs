@@ -664,6 +664,7 @@ pub static BOND_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
         IFLA_BOND_AD_USER_PORT_KEY,
         IFLA_BOND_AD_ACTOR_SYSTEM,
     ],
+    fill_linkxstats: netlink::bond_fill_linkxstats,
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {

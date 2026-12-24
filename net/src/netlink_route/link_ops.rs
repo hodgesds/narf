@@ -98,6 +98,9 @@ pub struct RtnlSlaveOps {
     /// The attributes `ops->fill_info` leaves out for a reader without
     /// `capable(CAP_NET_ADMIN)`.
     pub admin_info: &'static [u16],
+    /// `ops->fill_linkxstats(skb, dev, prividx, attr)`: the statistics of a
+    /// device of this kind, or with `true` of a slave of one.
+    pub fill_linkxstats: fn(&str, bool) -> Option<Vec<u8>>,
 }
 
 /// The kinds that have them.
@@ -113,6 +116,18 @@ fn master_of(ifindex: u32) -> Option<(String, &'static RtnlLinkOps)> {
     let master = crate::iface::lookup_ifindex(master)?.name;
     let ops = ops_of(&master)?;
     Some((master, ops))
+}
+
+/// `IFLA_STATS_LINK_XSTATS` of device `name`; `None` for a kind without.
+pub fn linkxstats(name: &str) -> Option<Vec<u8>> {
+    let ops = slave_ops_of(ops_of(name)?.kind)?;
+    (ops.fill_linkxstats)(name, false)
+}
+
+/// `IFLA_STATS_LINK_XSTATS_SLAVE` of device `name`: from its master's kind.
+pub fn linkxstats_slave(name: &str, ifindex: u32) -> Option<Vec<u8>> {
+    let ops = slave_ops_of(master_of(ifindex)?.1.kind)?;
+    (ops.fill_linkxstats)(name, true)
 }
 
 /// `rtnl_changelink` with `IFLA_INFO_SLAVE_DATA`: it goes to the kind of

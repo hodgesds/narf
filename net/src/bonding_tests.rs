@@ -2546,3 +2546,76 @@ fn smoke_bond_ioctls() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_ioctls);
+
+/// `RTM_GETSTATS`: the LACP counters of an 802.3ad bond and of its slaves
+/// (`ip link xstats type bond`), and the errors of a bad request.
+fn smoke_bond_xstats() -> TestResult {
+    use crate::netlink_route::{self as rt, stats as st};
+
+    const XSTATS: u32 = 1 << (st::IFLA_STATS_LINK_XSTATS - 1);
+    const XSTATS_SLAVE: u32 = 1 << (st::IFLA_STATS_LINK_XSTATS_SLAVE - 1);
+    const LINK_64: u32 = 1 << (st::IFLA_STATS_LINK_64 - 1);
+
+    // One request with these flags; its replies.
+    fn ask(flags: u16, ifindex: u32, filter: u32) -> Vec<Vec<u8>> {
+        let mut msg = alloc::vec![0u8; 28];
+        msg[0] = 28;
+        msg[4..6].copy_from_slice(&st::RTM_GETSTATS.to_ne_bytes());
+        msg[6..8].copy_from_slice(&flags.to_ne_bytes());
+        msg[20..24].copy_from_slice(&ifindex.to_ne_bytes());
+        msg[24..28].copy_from_slice(&filter.to_ne_bytes());
+        rt::build_replies(&msg).unwrap_or_default()
+    }
+
+    // `(lacpdu_rx, lacpdu_tx)` in the message of the device `ifindex`.
+    fn counters(replies: &[Vec<u8>], ifindex: u32, attr: u16) -> Option<(u64, u64)> {
+        let ifindex = ifindex.to_ne_bytes();
+        let message = replies
+            .iter()
+            .find(|m| m.get(20..24) == Some(&ifindex[..]))?;
+        let bond = find_attr(&find_attr(message.get(28..)?, attr)?, 2)?;
+        let ad = find_attr(&bond, 1)?;
+        let counter = |kind: u16| -> Option<u64> {
+            Some(u64::from_ne_bytes(find_attr(&ad, kind)?.try_into().ok()?))
+        };
+        Some((counter(0)?, counter(1)?))
+    }
+
+    result((|| {
+        setup_lacp(&[])?;
+        lacp_ticks(30)?;
+        let index = |name: &str| iface::ifindex_of(name).ok_or("a device is gone");
+        let (bond, s0, s1) = (index(BOND)?, index(S0)?, index(S1)?);
+        let one = ask(1, bond, XSTATS);
+        let total = counters(&one, bond, st::IFLA_STATS_LINK_XSTATS).ok_or("no bond xstats")?;
+        // A dump has the slaves' too.
+        let all = ask(1 | 0x300, 0, XSTATS | XSTATS_SLAVE | LINK_64);
+        let slave = |ifindex: u32| counters(&all, ifindex, st::IFLA_STATS_LINK_XSTATS_SLAVE);
+        let (a, b) = (slave(s0).ok_or("no s0")?, slave(s1).ok_or("no s1")?);
+        if a.0 == 0 || a.1 == 0 || total != (a.0 + b.0, a.1 + b.1) {
+            return Err("the bond's LACPDU counters are not the sum of its slaves'");
+        }
+        if counters(&all, bond, st::IFLA_STATS_LINK_XSTATS_SLAVE).is_some() {
+            return Err("a bond without a master has slave statistics");
+        }
+        // `struct rtnl_link_stats64`.
+        let link = ask(1, s0, LINK_64);
+        let stats = link.first().and_then(|m| find_attr(m.get(28..)?, 1));
+        if stats.map(|s| s.len()) != Some(200) {
+            return Err("IFLA_STATS_LINK_64 is not struct rtnl_link_stats64");
+        }
+        let errno = |replies: Vec<Vec<u8>>| {
+            let raw = replies.first()?.get(16..20)?.try_into().ok()?;
+            Some(i32::from_ne_bytes(raw))
+        };
+        if errno(ask(1, 0, XSTATS)) != Some(-22)
+            || errno(ask(1, 0x7fff_fff0, XSTATS)) != Some(-19)
+            || errno(ask(1, bond, 0)) != Some(-22)
+            || errno(ask(1 | 0x300, 0, 0)) != Some(-22)
+        {
+            return Err("a bad request was not refused");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_xstats);

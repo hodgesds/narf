@@ -38,6 +38,8 @@ use super::{
     RTN_LOCAL, RTN_UNICAST,
 };
 
+use super::stats::{self, RTM_GETSTATS};
+
 pub const ERANGE: i32 = 34;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
 pub const NLMSGERR_ATTR_OFFS: u16 = 2;
@@ -582,6 +584,8 @@ enum Dumpit {
     Mdb,
     /// `rtm_dump_nexthop`.
     Nexthop,
+    /// `rtnl_stats_dump`.
+    Stats,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -612,6 +616,7 @@ fn registered(msg_type: u16, family: u8) -> Option<Dumpit> {
         (RTM_GETADDRLABEL, AF_INET6) => Dumpit::AddrLabel,
         (RTM_GETMDB, AF_BRIDGE) => Dumpit::Mdb,
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => Dumpit::Nexthop,
+        (RTM_GETSTATS, 0) => Dumpit::Stats,
         _ => return None,
     })
 }
@@ -638,6 +643,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETADDRLABEL
             | RTM_GETMDB
             | RTM_GETNEXTHOP
+            | RTM_GETSTATS
     )
 }
 
@@ -731,6 +737,7 @@ pub fn run(
         Dumpit::AddrLabel => dump_addrlabel(&mut dump),
         Dumpit::Mdb => dump_mdb(&mut dump),
         Dumpit::Nexthop => dump_nexthop(&mut dump),
+        Dumpit::Stats => dump_stats(&mut dump),
     };
     let errno = match result {
         Ok(()) => 0,
@@ -907,6 +914,21 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             continue;
         }
         d.push(build_newlink(link, d.seq, 0, d.net_admin), flags);
+    }
+    d.links = links;
+    Ok(())
+}
+
+/// `rtnl_stats_dump`.
+fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
+    let (_, filter) = stats::valid_req(d.req, d.strict, true).map_err(|(errno, msg)| {
+        d.extack.set(msg);
+        errno
+    })?;
+    let links = core::mem::take(&mut d.links);
+    for link in &links {
+        let message = stats::fill(link, filter, d.seq, NLM_F_MULTI);
+        d.push(message, 0);
     }
     d.links = links;
     Ok(())
