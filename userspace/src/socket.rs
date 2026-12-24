@@ -1508,6 +1508,8 @@ pub struct SocketFile {
     /// `NETLINK_S_CONGESTED`: messages were lost, and what was queued before
     /// them has not all been read.
     netlink_congested: AtomicBool,
+    /// The dump that this socket reads (`nlk->cb`).
+    netlink_dump: IrqSafeSpinLock<Option<netlink_queue::RunningDump>>,
     /// Sockets whose unicast to this one waits for room (`nlk->wait`).
     netlink_send_waiters: IrqSafeSpinLock<send_room::SendWaiters>,
     /// Membership in the KERNEL uevent multicast group (group 1) for a
@@ -2677,6 +2679,7 @@ impl SocketFile {
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
             netlink_congested: AtomicBool::new(false),
+            netlink_dump: IrqSafeSpinLock::new(None),
             netlink_send_waiters: IrqSafeSpinLock::new(send_room::SendWaiters::default()),
             netlink_uevent_subscribed: AtomicBool::new(false),
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
@@ -3404,6 +3407,7 @@ impl SocketFile {
         if flags & MSG_PEEK == 0 {
             self.netlink_uncharge(packet.payload.len());
         }
+        self.fill_from_netlink_dump();
         let n = buf.len().min(packet.payload.len());
         buf[..n].copy_from_slice(&packet.payload[..n]);
         // Report the ORIGINATING group, not a hardcoded 0. Linux's
@@ -3462,6 +3466,7 @@ impl SocketFile {
         if !peek {
             self.netlink_uncharge(len);
         }
+        self.fill_from_netlink_dump();
         self.netlink_user_recv_creds
             .lock()
             .remove(&crate::handlers::current_task_id());
@@ -8896,12 +8901,13 @@ impl SocketFile {
                     crate::handlers::xdp_prog_fd_resolver,
                 );
                 let admin = self.netlink_admin.lock().clone();
-                for request in netlink_queue::requests(buf, false) {
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
                     // Replies and the multicasts of the mutations that
                     // succeeded, link messages built from the devices
                     // themselves.
-                    let (mut msgs, notifications) =
-                        match narf_net::netlink_route::build_replies_and_notifications_in(
+                    let (mut msgs, notifications) = match answer {
+                        Some(answer) => (answer, Vec::new()),
+                        None => narf_net::netlink_route::build_replies_and_notifications_in(
                             self.net_ns_id(),
                             request,
                             admin.as_ref(),
@@ -8911,12 +8917,11 @@ impl SocketFile {
                                 strict_check: self.netlink_strict_check.load(Ordering::Acquire),
                                 net_admin: self.netlink_net_admin(),
                             },
-                        ) {
-                            Ok(out) => out,
-                            Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                        };
+                        )
+                        .unwrap_or_default(),
+                    };
                     Self::stamp_netlink_reply_portid(&mut msgs, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(msgs) {
+                    if let Err(error) = self.queue_netlink_replies(request, msgs) {
                         return SocketOpResult::Err(error);
                     }
                     for (group, message) in notifications {
@@ -9024,30 +9029,31 @@ impl SocketFile {
                 narf_net::netlink_generic::install_unicast_sink(Self::unicast_netlink_generic);
                 let admin = self.netlink_admin.lock().clone();
                 let endpoint = Arc::new(GenericReplyEndpoint::capture(self, dest_portid));
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = match narf_net::netlink_generic::build_replies_with_endpoint(
-                        request,
-                        narf_net::netlink_generic::ReplyOptions {
-                            ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
-                            cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
-                        },
-                        narf_net::netlink_generic::RequestContext {
-                            net_ns_id: self.net_ns_id(),
-                            admin: admin.as_ref(),
-                            init_net_admin: self.netlink_init_net_admin(),
-                            net_admin: self.netlink_net_admin(),
-                            // Derived per op by the generic-netlink layer.
-                            capable: false,
-                            portid: dest_portid,
-                            ack_cookie: None,
-                        },
-                        endpoint.clone(),
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies = match answer {
+                        Some(answer) => answer,
+                        None => narf_net::netlink_generic::build_replies_with_endpoint(
+                            request,
+                            narf_net::netlink_generic::ReplyOptions {
+                                ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
+                                cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                            },
+                            narf_net::netlink_generic::RequestContext {
+                                net_ns_id: self.net_ns_id(),
+                                admin: admin.as_ref(),
+                                init_net_admin: self.netlink_init_net_admin(),
+                                net_admin: self.netlink_net_admin(),
+                                // Derived per op by the generic-netlink layer.
+                                capable: false,
+                                portid: dest_portid,
+                                ack_cookie: None,
+                            },
+                            endpoint.clone(),
+                        )
+                        .unwrap_or_default(),
                     };
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9149,17 +9155,17 @@ impl SocketFile {
                         |_| None
                     },
                 };
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = match narf_net::netlink_diag::build_replies_in_with(
-                        self.net_ns_id(),
-                        request,
-                        &user,
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies = answer.unwrap_or_else(|| {
+                        narf_net::netlink_diag::build_replies_in_with(
+                            self.net_ns_id(),
+                            request,
+                            &user,
+                        )
+                        .unwrap_or_default()
+                    });
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9214,17 +9220,18 @@ impl SocketFile {
                 }
                 let dest_portid = self.ensure_netlink_portid();
                 let admin = self.netfilter_admin.lock().clone();
-                for request in netlink_queue::requests(buf, true) {
-                    let mut replies = match narf_net::netlink_netfilter::build_replies_authorized(
-                        self.net_ns_id(),
-                        request,
-                        admin.as_ref(),
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, true) {
+                    let mut replies = answer.unwrap_or_else(|| {
+                        narf_net::netlink_netfilter::build_replies_authorized(
+                            self.net_ns_id(),
+                            request,
+                            admin.as_ref(),
+                        )
+                        // A batch with a malformed message.
+                        .unwrap_or_default()
+                    });
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9278,13 +9285,12 @@ impl SocketFile {
                     return result;
                 }
                 let dest_portid = self.ensure_netlink_portid();
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = match narf_net::netlink_audit::build_replies(request) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                // `audit_receive` looks at every message itself.
+                for (request, _) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies =
+                        narf_net::netlink_audit::build_replies(request).unwrap_or_default();
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9347,10 +9353,11 @@ impl SocketFile {
                 };
                 // Registry work (self-tests on a template instantiation
                 // included) runs before the state lock is taken.
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = narf_net::netlink_crypto::build_replies(request, ctx);
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies = answer
+                        .unwrap_or_else(|| narf_net::netlink_crypto::build_replies(request, ctx));
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }

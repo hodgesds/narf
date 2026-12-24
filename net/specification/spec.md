@@ -2135,7 +2135,11 @@ user-to-user port-ID delivery, but a send to kernel port ID zero returns
 messages use port ID zero. A send may contain
 multiple `NLMSG_ALIGN`-framed requests; replies preserve request order and
 sequence numbers. `NLM_F_ACK` requests receive `NLMSG_ERROR` with error zero
-after successful handling, while malformed framing fails with `EINVAL`.
+after successful handling. As in `netlink_rcv_skb`, a message with an invalid
+`nlmsg_len` ends the datagram without an answer, and the send still succeeds;
+a message that is no request, or a control message, is acknowledged if it asks
+for that and ignored otherwise. A generic-netlink message without a whole
+`genlmsghdr` is answered with `EINVAL` if its family exists.
 `SIOCINQ`/`FIONREAD` reports the complete size of the next queued route or
 generic-netlink datagram without consuming it.
 `MSG_PEEK` copies the next queued route or generic-netlink datagram without

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.1-rc5): net/unix/af_unix.c (unix_dgram_sendmsg,
 // unix_writable), net/netlink/af_netlink.c (netlink_attachskb,
-// netlink_overrun, netlink_dump)
+// netlink_overrun, netlink_dump, netlink_rcv_skb)
 // Linux kernel credits: see LICENSES.md.
 
 //! How much may wait in the queue of a socket, and that the sender goes on
@@ -530,57 +530,114 @@ fn reply(kind: u16, flags: u16) -> Vec<u8> {
     message
 }
 
-/// The kernel's replies are charged as well. A dump that starts with room is
-/// there whole. What comes while there is none is lost, and the socket is told
-/// so.
+/// The kernel's replies are charged as well. What comes while there is no room
+/// is lost, and the socket is told so. But a dump goes on as it is read, until
+/// its end, and the socket has no other one until then.
 fn smoke_netlink_replies_are_limited_and_a_dump_is_whole() -> TestResult {
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
     const RTM_NEWLINK: u16 = 16;
+    const RTM_GETLINK: u16 = 18;
     const NLM_F_MULTI: u16 = 2;
+    const NLM_F_REQUEST_DUMP: u16 = 0x301;
+    const EBUSY: i32 = 16;
+    const ENOBUFS: i32 = 105;
     let run = || -> Result<(), &'static str> {
         let socket = netlink(NETLINK_ROUTE, RCVBUF)?;
         let mut dump = vec![reply(RTM_NEWLINK, NLM_F_MULTI); 2 * HELD];
         dump.push(reply(NLMSG_DONE, NLM_F_MULTI));
-        let ack = || vec![reply(NLMSG_ERROR, 0)];
-        let mut buf = [0u8; 16];
-
-        check(
-            socket.queue_netlink_replies(dump.clone()).is_ok(),
-            "a dump was refused",
-        )?;
-        for want in &dump {
+        let ack = vec![reply(NLMSG_ERROR, 0)];
+        let request = reply(RTM_GETLINK, NLM_F_REQUEST_DUMP);
+        let queue = |replies: &[Vec<u8>]| {
             check(
-                receive(&socket, &mut buf).ok() == Some(16) && buf[..] == want[..],
-                "a dump is not whole",
-            )?;
-        }
+                socket
+                    .queue_netlink_replies(&request, replies.to_vec())
+                    .is_ok(),
+                "a request failed because its reply was lost",
+            )
+        };
+        let next = || -> Result<Vec<u8>, SockError> {
+            let mut buf = vec![0u8; 64];
+            let len = receive(&socket, &mut buf)?;
+            buf.truncate(len);
+            Ok(buf)
+        };
+        let read = |wanted: &[Vec<u8>]| -> Result<(), &'static str> {
+            for want in wanted {
+                check(
+                    socket.netlink_rmem.load(Ordering::Relaxed) <= HELD * SMALL,
+                    "more is queued than SO_RCVBUF",
+                )?;
+                check(
+                    next().as_ref() == Ok(want),
+                    "a reply is missing or comes too early",
+                )?;
+            }
+            Ok(())
+        };
 
+        // An acknowledgement that was asked for as well does not come.
+        queue(&[&dump[..], &ack[..]].concat())?;
+        read(&dump)?;
         check(
-            socket.queue_netlink_replies(dump.clone()).is_ok()
-                && socket.queue_netlink_replies(ack()).is_ok()
-                && socket.queue_netlink_replies(dump.clone()).is_ok(),
-            "a request failed because its reply was lost",
+            next() == Err(SockError::WouldBlock),
+            "a dump is acknowledged after its end",
         )?;
+
+        // Four messages of a dump are more than half of SO_RCVBUF, and six
+        // messages all of it.
+        queue(&dump)?;
+        queue(&ack)?;
+        queue(&dump)?;
+        queue(&ack)?;
         check(
-            matches!(receive(&socket, &mut buf), Err(SockError::NoBufs)),
+            next() == Err(SockError::NoBufs),
             "the socket was not told of a lost reply",
         )?;
-        for want in &dump {
-            check(
-                receive(&socket, &mut buf).ok() == Some(16) && buf[..] == want[..],
-                "what was queued before the loss is not whole",
-            )?;
-        }
+        read(&dump[..4])?;
+        read(&ack)?;
+        let busy = next().map_err(|_| "a second dump got no answer")?;
         check(
-            matches!(receive(&socket, &mut buf), Err(SockError::WouldBlock)),
+            busy.len() == 36
+                && busy[4..6] == NLMSG_ERROR.to_ne_bytes()
+                && busy[16..20] == (-EBUSY).to_ne_bytes()
+                && busy[20..] == request[..],
+            "a second dump is not EBUSY",
+        )?;
+        read(&dump[4..])?;
+        check(
+            next() == Err(SockError::WouldBlock),
             "a reply was queued beyond SO_RCVBUF",
         )?;
+
+        // A dump that finds no room at all starts when there is some.
+        let acks = vec![reply(NLMSG_ERROR, 0); HELD];
+        queue(&acks)?;
+        queue(&dump)?;
         check(
-            socket.queue_netlink_replies(ack()).is_ok()
-                && receive(&socket, &mut buf).ok() == Some(16)
-                && buf[..] == reply(NLMSG_ERROR, 0)[..],
-            "no reply arrives after everything was read",
+            next() == Err(SockError::NoBufs),
+            "the socket was not told that its dump waits",
+        )?;
+        read(&acks)?;
+        read(&dump)?;
+
+        // The first message may not fill SO_RCVBUF. An answer may.
+        queue(&acks[1..])?;
+        queue(&dump)?;
+        read(&acks[1..])?;
+        let refused = next().map_err(|_| "a dump that waits got no answer")?;
+        check(
+            refused.len() == 36
+                && refused[4..6] == NLMSG_ERROR.to_ne_bytes()
+                && refused[16..20] == (-ENOBUFS).to_ne_bytes(),
+            "a dump that waits is not ENOBUFS",
+        )?;
+        read(&dump)?;
+        queue(&ack)?;
+        read(&ack)?;
+        check(
+            next() == Err(SockError::WouldBlock) && socket.netlink_dump.lock().is_none(),
+            "something is left of a dump that was read",
         )
     };
     verdict(run())
@@ -588,4 +645,75 @@ fn smoke_netlink_replies_are_limited_and_a_dump_is_whole() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_netlink_replies_are_limited_and_a_dump_is_whole
+);
+
+/// `netlink_rcv_skb`: a send does not learn of a malformed message, which ends
+/// the datagram. The messages before it are handled, and what is no request is
+/// only acknowledged.
+fn smoke_netlink_datagram_ends_at_a_malformed_message() -> TestResult {
+    const KIND: u16 = 0x20;
+    const NLM_F_ACK: u16 = 4;
+    const NLM_F_CAPPED: u16 = 0x100;
+    let run = |protocol| -> Result<(), &'static str> {
+        let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, protocol);
+        let message = |flags: u16, seq: u32| {
+            let mut message = reply(KIND, flags);
+            message[8..12].copy_from_slice(&seq.to_ne_bytes());
+            message
+        };
+        let mut short = message(NLM_F_ACK, 2);
+        short[0..4].copy_from_slice(&15u32.to_ne_bytes());
+        let mut long = message(NLM_F_ACK, 2);
+        long[0..4].copy_from_slice(&64u32.to_ne_bytes());
+        let mut buf = [0u8; 64];
+        for bad in [&short[..], &long[..], &short[..15], &b""[..]] {
+            check(
+                bad.is_empty() || send(&socket, bad, None).ok() == Some(bad.len() as u64),
+                "a malformed message made the send fail",
+            )?;
+            check(
+                receive(&socket, &mut buf) == Err(SockError::WouldBlock),
+                "a malformed message was answered",
+            )?;
+            let mut datagram = message(0, 0);
+            datagram.extend(message(NLM_F_ACK, 1));
+            datagram.extend(bad);
+            if bad.len() == 16 {
+                datagram.extend(message(NLM_F_ACK, 3));
+            }
+            check(
+                send(&socket, &datagram, None).ok() == Some(datagram.len() as u64),
+                "a malformed message at the end made the send fail",
+            )?;
+            check(
+                receive(&socket, &mut buf) == Ok(36)
+                    && buf[6..8] == NLM_F_CAPPED.to_ne_bytes()
+                    && buf[8..12] == 1u32.to_ne_bytes()
+                    && buf[16..20] == [0; 4]
+                    && buf[20..36] == message(NLM_F_ACK, 1)[..],
+                "the message before a malformed one was not acknowledged",
+            )?;
+            check(
+                receive(&socket, &mut buf) == Err(SockError::WouldBlock),
+                "more was answered than the one message that asks for it",
+            )?;
+        }
+        Ok(())
+    };
+    verdict(
+        [
+            NETLINK_ROUTE,
+            super::NETLINK_GENERIC,
+            super::NETLINK_SOCK_DIAG,
+            super::NETLINK_NETFILTER,
+            super::NETLINK_CRYPTO,
+            super::NETLINK_XFRM,
+        ]
+        .into_iter()
+        .try_for_each(run),
+    )
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_netlink_datagram_ends_at_a_malformed_message
 );
