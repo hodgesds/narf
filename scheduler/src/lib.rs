@@ -5179,6 +5179,17 @@ impl TaskSpec {
         }
     }
 
+    /// Like [`unthrottled`](Self::unthrottled), bound to the boot CPU. For a
+    /// task that needs that CPU, with the reason at the call: suspend and
+    /// reboot, ACPI events whose firmware expects it, a device whose driver
+    /// cannot run on two CPUs at once.
+    pub const fn boot_cpu() -> Self {
+        Self {
+            affinity: Affinity::pinned(crate::affinity::CpuId::BOOT),
+            ..Self::kernel_any()
+        }
+    }
+
     /// Like `unthrottled()` but eligible to run on ANY online CPU
     /// (`Affinity::any()`) instead of BOOT-pinned. Use this ONLY for
     /// kernel-side tasks that have been audited SMP-safe: leaf tasks
@@ -7721,6 +7732,21 @@ where
         stackful::StackfulAdapter::new(f),
         TaskSpec::unthrottled().with_work_kind(WorkKind::KernelThread),
     )
+}
+
+/// [`spawn`] on the boot CPU ([`TaskSpec::boot_cpu`]).
+#[track_caller]
+pub fn spawn_on_boot_cpu<F: Future<Output = ()> + Send + 'static>(f: F) -> TaskId {
+    spawn_with_spec(f, TaskSpec::boot_cpu())
+}
+
+/// [`spawn_stackful`] on the boot CPU ([`TaskSpec::boot_cpu`]).
+#[track_caller]
+pub fn spawn_stackful_on_boot_cpu<F>(f: F) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_with_spec(stackful::StackfulAdapter::new(f), TaskSpec::boot_cpu())
 }
 
 /// Options for tuning a stackful task's preemption behaviour.
