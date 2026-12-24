@@ -1727,8 +1727,11 @@ pub struct TaskSpec {
     preferred cache on a CPU that is too small for it, nor is it taken by one
     while its own cache has an idle CPU for it (`task_misfits_asym_cpu`, within
     the limits of a refusal above). A thread that is too big for its CPU goes to
-    a bigger one first (*Misfit*, `llc_balance`). The capacity of a cache is what
-    its CPUs have left (`capacity_of`).
+    a bigger one first (*Misfit*, `llc_balance`), and for its cache only to a CPU
+    that is not smaller (`capacity_greater`). Linux lets it go to a smaller one
+    as well, from where the balancing of misfits brings it back, so that it goes
+    to and fro. The capacity of a cache is what its CPUs have left
+    (`capacity_of`).
   - NUMA balancing comes first (`get_pref_llc`): a thread whose memory was found
     on another node than that of the preferred cache has no preferred cache. The
     process layer tells the scheduler that node with

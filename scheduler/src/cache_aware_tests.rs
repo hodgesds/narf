@@ -332,21 +332,29 @@ kernel_test_in!(
 );
 
 /// `task_misfits_asym_cpu`: a thread does not leave a CPU that is big enough for
-/// a smaller one, whatever its process prefers.
+/// one that is not, whatever its process prefers. Unlike in Linux, one that fits
+/// no CPU does not go to a smaller one either: it would be a misfit there and
+/// come back at once.
 fn smoke_cache_aware_thread_stays_where_it_fits() -> TestResult {
     let capacity = |cpu: usize| -> u64 {
         match cpu {
             0..=3 => 1024,
+            // A little pressure does not make a CPU a smaller one.
+            8 => 980,
             _ => 400,
         }
     };
-    let there = CpuMask::from_u64(0b1111_0000);
+    let big = CpuMask::from_u64(0b1111);
+    let small = CpuMask::from_u64(0b1111_0000);
     // Fits everywhere, fits the big CPUs only, fits none.
-    for (src, util, expected) in [
-        (0, 100, there),
-        (0, 600, CpuMask::EMPTY),
-        (0, 1000, there),
-        (4, 600, there),
+    for (src, util, there, expected) in [
+        (0, 100, small, small),
+        (0, 600, small, CpuMask::EMPTY),
+        (0, 1000, small, CpuMask::EMPTY),
+        (0, 1000, CpuMask::single(8), CpuMask::single(8)),
+        (4, 600, small, small),
+        (4, 600, big, big),
+        (4, 1000, big, big),
     ] {
         if fitting(there, src, util, &capacity) != expected {
             return TestResult::Fail("not the CPUs that the thread fits");

@@ -26,7 +26,8 @@
 //! are first ([`can_migrate_llc`]), so a process spreads out when its cache is
 //! full. Where NUMA balancing wants a thread on another node than that of the
 //! preferred cache, the node wins ([`preferred_cache`]), and so does a CPU that
-//! is big enough for it where another is not ([`fitting`]).
+//! is big enough for it where another is not, or not smaller where none is
+//! ([`fitting`]).
 //!
 //! This needs no performance counter: only the time that threads ran, how many
 //! ran at once, and the utilisation of the CPUs.
@@ -42,6 +43,10 @@
 //!   cache is idle and may run the thread, which is then woken for it, and for
 //!   at most 10 ms ([`may_hold`]). Linux refuses for as long as the averages say
 //!   so.
+//! - The preference takes no thread to a smaller CPU that it does not fit, also
+//!   when it does not fit its own either ([`fitting`]). Linux lets the
+//!   preference decide then; the balancing of misfits would bring the thread
+//!   back to a bigger CPU, and so on in turns.
 //! - LINUX-GAP: `exceed_llc_capacity` drops the preference when NUMA balancing
 //!   found more pages in use than the cache holds. NARF's sampler counts one
 //!   page where Linux counts a window of them, so its sum is no size, and the
@@ -56,7 +61,7 @@ use narf_memory::sched_cache::SchedCacheGroup;
 use narf_memory::AddressSpace;
 
 use crate::affinity::CpuId;
-use crate::cpu_capacity::{capacity_of, fits_capacity};
+use crate::cpu_capacity::{capacity_greater, capacity_of, fits_capacity};
 use crate::cputime::TaskCputime;
 use crate::priority::SchedClass;
 use crate::topology::{self, ActivePush, CpuView, SchedTopology};
@@ -580,15 +585,26 @@ fn can_migrate_task(
 }
 
 /// `task_misfits_asym_cpu`: those of `cpus` that are big enough for a task of
-/// `src` with the estimated utilisation `util`, or all of them if `src` is too
-/// small for it itself. "Doing so would turn the task into a misfit on the
-/// destination, trading a cache-locality gain for a capacity loss."
+/// `src` with the estimated utilisation `util`. "Doing so would turn the task
+/// into a misfit on the destination, trading a cache-locality gain for a
+/// capacity loss."
+///
+/// Of a task that does not fit `src` either, those that are not smaller than
+/// `src` (`capacity_greater`). Linux takes them all, because "the move cannot
+/// make things worse". On a smaller CPU it does, and the next pass for a misfit
+/// ([`SchedTopology::misfit_target`]) would undo it.
 fn fitting(cpus: CpuMask, src: usize, util: u64, capacity_of: &dyn Fn(usize) -> u64) -> CpuMask {
-    let fits = |cpu: usize| fits_capacity(util, capacity_of(cpu));
-    if !fits(src) {
-        return cpus;
-    }
-    cpus.iter().filter(|&cpu| fits(cpu)).collect()
+    let own = capacity_of(src);
+    let fits_own = fits_capacity(util, own);
+    let suits = |cpu: usize| {
+        let capacity = capacity_of(cpu);
+        if fits_own {
+            fits_capacity(util, capacity)
+        } else {
+            !capacity_greater(own, capacity)
+        }
+    };
+    cpus.iter().filter(|&cpu| suits(cpu)).collect()
 }
 
 /// How long idle CPUs of other caches are kept from a task that an idle CPU of
