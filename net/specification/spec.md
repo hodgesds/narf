@@ -1751,56 +1751,93 @@ handler return `ENOENT`.
 `NETLINK_NETFILTER` accepts IPv4 conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
 status, timeout, and flow ID from the canonical conntrack table. Dumps end
-with `NLMSG_DONE`; aligned requests may be batched and `NLM_F_ACK` produces a
-zero-error acknowledgement after a successful query. Non-dump point queries
+with `NLMSG_DONE`; one datagram may hold several requests and `NLM_F_ACK`
+produces a zero-error acknowledgement after a successful query. Non-dump point queries
 select an entry by `CTA_ID` or complete `CTA_TUPLE_ORIG`, return a
 non-multipart record, and report `ENOENT` when the canonical table has no
-match. Creating or deleting nftables tables, chains, rules, sets and set
-elements requires a delegated namespace-matched `NetfilterAdminHandle` with
-ruleset rights; missing, revoked, cross-namespace, or rights-attenuated
-authority returns `EPERM`, and nothing gives a program such a handle yet. A
-table or chain is deleted with what it contains, or under `NLM_F_NONREC` only
-when empty (`EBUSY`); a chain or set that a rule refers to is `EBUSY`.
+match. A dump of family `NFPROTO_UNSPEC` or IPv4 lists the table, one of
+another family nothing. A dump ends with `NLMSG_DONE` and has no
+acknowledgement behind it (`netlink_dump_start`).
+
+nf_tables messages (`net/src/netlink_nft.rs`) change the ruleset in a batch
+only: outside one a change, and inside one a `GET`, is `EINVAL`
+(`nfnetlink_rcv_msg`, `nfnetlink_rcv_batch`). Changes require a
+namespace-matched `NetfilterAdminHandle` with ruleset rights; missing, revoked,
+cross-namespace, or rights-attenuated authority returns `EPERM` for the whole
+datagram. The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`
+change a private copy of the ruleset, which replaces the ruleset at the end as
+one new generation; a batch that changes nothing makes none. After an error in
+any message, or without the end, nothing is changed. The answers are errors, of
+every message that has one, and the acknowledgements asked for. A batch in
+which another begins, or a message is cut short, is not answered.
+`NFNL_BATCH_GENID` of another generation is `ERESTART`, and a subsystem other
+than nf_tables in the batch's header `EOPNOTSUPP`.
+
+Attributes are checked as `nla_parse_deprecated` does with the policies of
+`nf_tables_api.c`: a value too short, or a name or user data too long (255 and
+256 bytes), is `ERANGE`, an unknown flag `EINVAL`. A rule has at most
+`NFT_RULE_MAXEXPRS` (128) expressions. An expression reads only registers that
+an expression before it in the rule has stored (`ENODATA`). Tables, chains,
+sets and rules have handles, and a chain, set or table is found by handle or
+name.
+
+A table or chain is deleted with what it contains, or under `NLM_F_NONREC` only
+when empty (`EBUSY`); a chain that something jumps to or a set that a rule
+looks into is `EBUSY`. `NFT_MSG_DESTROY*` is the same without `ENOENT`.
 `NFT_MSG_DELTABLE` of family `NFPROTO_UNSPEC` or without a name deletes every
 table it matches (`nft_flush`), and `NFT_MSG_DELRULE` without a handle every
 rule of the chain, or without a chain every rule of the table. Creating a
 table, chain or set that already exists returns `EEXIST` under `NLM_F_EXCL`,
 `EOPNOTSUPP` under `NLM_F_REPLACE`, and otherwise is an update
-(`nf_tables_newtable` / `nf_tables_newchain`). nf_tables requests for a family
-other than IPv4 return `EOPNOTSUPP` (`nft_supported_family`), except that
-`NFPROTO_UNSPEC` in a dump or `NFT_MSG_DELTABLE` is the IPv4 ruleset.
+(`nf_tables_newtable` / `nf_tables_newchain`). A new table of a family without
+hooks here is `EOPNOTSUPP` (`nft_supported_family`).
 
 A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
 in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
 (`nft_chain_parse_hook`; a missing number or priority or a type other than
 `filter` is `ENOENT`, an unknown hook or a device `EOPNOTSUPP`). A chain
 without a hook never runs by itself, whatever its name, and a policy on it is
-`EOPNOTSUPP`. An update changes the policy only. Of the base chains of a hook
-all must accept a packet; NARF runs them between connection tracking (-200)
-and address translation (+100) whatever their priority. `NFT_MSG_NEWRULE`
-needs `NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule
-last with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION`. A
-jump goes to an existing (`ENOENT`) regular (`EOPNOTSUPP`) chain that does not
-lead back (`EMLINK`).
+`EOPNOTSUPP`. An update changes the policy, or, by handle, the name. Of the
+base chains of a hook all must accept a packet; of one priority the newest runs
+first (`nf_hook_entries_grow`). NARF runs them between connection tracking
+(-200) and address translation (+100) whatever their priority; one below -200
+sees every packet as `ct state invalid`. `NFT_MSG_NEWRULE` needs
+`NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule last
+with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION` or
+`NFTA_RULE_POSITION_ID`. A jump goes to an existing (`ENOENT`) regular
+(`EOPNOTSUPP`) chain. The jumps from a base chain go through at most 16 chains,
+itself included (`NFT_JUMP_STACK_SIZE`); a rule or element that makes them go
+further, or back into a chain, is `EMLINK` (`nft_chain_validate`).
 
-Rules are made of `payload` (IPv4 addresses and protocol, transport ports),
-`meta` (`len`, `iif`, `oif`, `l4proto`), `ct state`, `bitwise` masks, `cmp`,
-`range`, `lookup`, `counter` and verdicts. An expression, set kind (intervals,
-maps, timeouts, concatenations, anonymous sets, sets with expressions of their
-own) or operand size that would not be evaluated exactly as written is refused
-with `EOPNOTSUPP`. A rule that reads a port does not match a packet without a
-transport header; a packet too short for one still meets the other rules and
-the policy.
+A rule is a list of expressions that work on 64 bytes of registers
+(`net/src/nft_expr.rs`): `immediate`, `payload` loads from the network and
+transport headers, `meta` (`length`, `protocol`, `iif`, `oif`, `iifname`,
+`oifname`, `nfproto`, `l4proto`), `ct state`, `bitwise` masks, `byteorder`,
+`cmp`, `range`, `lookup`, `counter`, `limit` and verdicts. Another expression
+that Linux has, or another key or operator, is refused with `EOPNOTSUPP`, an
+unknown name with `ENOENT`. An expression that reads what a packet has not,
+like the ports of a later fragment, does not match. A listing gives a rule's
+expressions, user data and counts back as they are; `NFT_MSG_GETRULE_RESET`
+sets the counts to zero.
+
+A set has keys of 1 to 64 bytes and may be anonymous, constant, a map or a
+verdict map, and hold ranges, each as the element where it begins and the one
+where it ends (`NFT_SET_ELEM_INTERVAL_END`). An element that is there already
+is an error only under `NLM_F_EXCL` or with other data (`EEXIST`), as is a range
+that overlaps another; one that is not there cannot be deleted (`ENOENT`). More
+elements than `NFTA_SET_DESC_SIZE` are `ENFILE`. An anonymous set gets the first
+free name of its pattern, belongs to one rule (`EBUSY`) and goes with it; a
+batch that leaves one without a rule is `EINVAL`. A constant or anonymous set in
+use changes no more (`EBUSY`). Timeouts, sets that rules add to, objects,
+expressions of elements and ranges of concatenated keys are `EOPNOTSUPP`, and so
+are flowtables, stateful objects, tables with flags, notifications
+(`NLM_F_ECHO`), chain counters and chains bound to a rule.
+
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
-`NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. Table and chain records
-carry the low 16 bits of their snapshot's generation in `nfgenmsg.res_id`.
-The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a
-private copy of the ruleset, which replaces the ruleset at the end as one new
-generation. After an error in any of them, or without the end, nothing is
-changed. A batch is answered with errors and acknowledgements only
-(`nfnetlink_rcv_batch`). Conntrack mutations plus unsupported
-nfnetlink subsystems return `EOPNOTSUPP`; Linux netlink does not grant ambient
-filter/NAT authority.
+`NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. All records carry the low 16
+bits of their snapshot's generation in `nfgenmsg.res_id`. Conntrack mutations
+return `EOPNOTSUPP` and unknown nfnetlink subsystems `EINVAL`; Linux netlink
+does not grant ambient filter/NAT authority.
 
 Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave

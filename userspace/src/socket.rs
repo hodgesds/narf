@@ -8970,14 +8970,11 @@ impl SocketFile {
                 let dest_portid = self.ensure_netlink_portid();
                 let admin = self.netfilter_admin.lock().clone();
                 for request in netlink_queue::requests(buf, true) {
-                    let mut replies = match narf_net::netlink_netfilter::build_replies_authorized(
+                    let mut replies = narf_net::netlink_netfilter::build_replies_authorized(
                         self.net_ns_id(),
                         request,
                         admin.as_ref(),
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                    );
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
                     if let Err(error) = self.queue_netlink_replies(replies) {
                         return SocketOpResult::Err(error);

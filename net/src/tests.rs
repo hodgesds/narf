@@ -55,42 +55,29 @@ kernel_test_in!(
 
 fn smoke_netfilter_nft_table_mutation_requires_authority() -> TestResult {
     use crate::netfilter::{NetfilterAdminHandle, NetfilterRights};
+    use crate::netlink_netfilter::{build_replies_authorized, build_replies_in};
+    use crate::netlink_nft_tests::{batch, errors, message, table};
 
-    let mut body = alloc::vec![2u8, 0, 0, 0];
-    let name = b"filter\0";
-    let attr_len = (4 + name.len()) as u16;
-    body.extend_from_slice(&attr_len.to_ne_bytes());
-    body.extend_from_slice(&1u16.to_ne_bytes());
-    body.extend_from_slice(name);
-    body.resize((body.len() + 3) & !3, 0);
-    let message_len = 16 + body.len();
-    let mut request = alloc::vec::Vec::new();
-    request.extend_from_slice(&(message_len as u32).to_ne_bytes());
-    request.extend_from_slice(&(10u16 << 8).to_ne_bytes());
-    request.extend_from_slice(&(1u16 | 4u16).to_ne_bytes());
-    request.extend_from_slice(&901u32.to_ne_bytes());
-    request.extend_from_slice(&0u32.to_ne_bytes());
-    request.extend_from_slice(&body);
-
-    let denied =
-        crate::netlink_netfilter::build_replies_in(901, &request).expect("valid nft request");
-    if i32::from_ne_bytes(denied[0][16..20].try_into().unwrap()) != -1 {
+    crate::netfilter::namespace::remove(901);
+    // NFT_MSG_NEWTABLE of family NFPROTO_IPV4, with NLM_F_ACK.
+    let request = batch(&[message(0, 4, 2, 901, &table())]);
+    // `nfnetlink_rcv` refuses the datagram, not each message in it.
+    if errors(&build_replies_in(901, &request)) != [(0, 1)] {
         return TestResult::Fail("unauthorized nft mutation was not denied");
     }
-    let admin = NetfilterAdminHandle::mint(901, NetfilterRights::RULESET);
-    let allowed = crate::netlink_netfilter::build_replies_authorized(901, &request, Some(&admin))
-        .expect("authorized nft request");
-    if i32::from_ne_bytes(allowed[0][16..20].try_into().unwrap()) != 0 {
+    let admin = NetfilterAdminHandle::mint(901, NetfilterRights::ALL);
+    if errors(&build_replies_authorized(901, &request, Some(&admin))) != [(901, 0)] {
         return TestResult::Fail("authorized nft mutation failed");
     }
     if crate::netfilter::namespace::get(901)
         .filter
         .snapshot()
         .iter()
-        .all(|table| table.name != "filter")
+        .all(|table| table.name != "t")
     {
         return TestResult::Fail("authorized nft table was not installed");
     }
+    crate::netfilter::namespace::remove(901);
     TestResult::Pass
 }
 kernel_test_in!(

@@ -2,23 +2,21 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Rule-list types — match predicate + verdict, organised into tables
-//! and chains, modeled (loosely) after nftables.
+//! Tables, chains, rules and sets of nftables
+//! (`net/netfilter/nf_tables_api.c`), and the match predicate of rules that
+//! come from inside the kernel.
 //!
-//! Linux ref: `net/netfilter/nf_tables_api.c` for the table/chain
-//! hierarchy, `nf_tables_core.c:nft_do_chain()` for the dispatch
-//! loop. We don't implement the full expression language — just the
-//! 5-tuple + iface + conntrack-state predicate matrix that covers
-//! the common filter/NAT use cases.
+//! A ruleset is copied to be changed while packets still read it, so what a
+//! copy need not change is shared: rules, and the elements of sets.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::conntrack::CtState;
-use super::{HookPoint, Tuple, Verdict};
+use super::{HookPoint, Tuple, Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6};
+use crate::nft_expr::{self, Data, Expr};
 
 /// Direction relative to the interface a packet is leaving or
 /// arriving on. Useful for the `iifname` / `oifname` distinction
@@ -118,45 +116,19 @@ impl Match {
     }
 }
 
-/// Packets and bytes a rule's `counter` expression saw. Every copy of the
-/// ruleset shares it, so replacing the ruleset loses no count.
-#[derive(Debug, Default)]
-pub struct RuleCounter {
-    packets: AtomicU64,
-    bytes: AtomicU64,
-}
-
-impl RuleCounter {
-    /// `nft_counter_do_eval`.
-    pub fn add(&self, bytes: u32) {
-        self.packets.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(u64::from(bytes), Ordering::Relaxed);
-    }
-
-    /// `(packets, bytes)` so far.
-    pub fn read(&self) -> (u64, u64) {
-        (
-            self.packets.load(Ordering::Relaxed),
-            self.bytes.load(Ordering::Relaxed),
-        )
-    }
-}
-
-/// One rule: a match predicate paired with the verdict to apply on
-/// match. Rules installed through nfnetlink (#4097) have a `handle` and
-/// carry their nft expression list instead: the expression evaluator
-/// decides (payload/meta/cmp/range/lookup/counter/verdict) and
-/// `m`/`verdict` are the rendered summary.
-#[derive(Clone, Debug)]
+/// A rule of nftables is a list of expressions and has a `handle`. A rule of
+/// the in-kernel API has none and is a match predicate with the verdict to
+/// apply on match.
+#[derive(Debug)]
 pub struct Rule {
     pub m: Match,
     pub verdict: Verdict,
-    /// nft expressions (empty for internal 5-tuple rules).
-    pub exprs: Vec<crate::nft_expr::Expr>,
-    /// nfnetlink rule handle (0 = internal rule).
+    /// nftables expressions; empty for an in-kernel rule.
+    pub exprs: Vec<Expr>,
+    /// The handle in its table; 0 for an in-kernel rule.
     pub handle: u64,
-    /// Counter expression accounting (packets / bytes matched).
-    pub counter: Arc<RuleCounter>,
+    /// `NFTA_RULE_USERDATA`: comments of the program that made the rule.
+    pub userdata: Vec<u8>,
 }
 
 impl Rule {
@@ -166,30 +138,28 @@ impl Rule {
             verdict,
             exprs: Vec::new(),
             handle: 0,
-            counter: Arc::default(),
+            userdata: Vec::new(),
+        }
+    }
+
+    /// A rule of nftables.
+    pub fn nft(handle: u64, exprs: Vec<Expr>, userdata: Vec<u8>) -> Self {
+        Self {
+            exprs,
+            handle,
+            userdata,
+            ..Self::new(Match::any(), Verdict::Accept)
         }
     }
 
     /// Whether the rule reads connection-tracking state, which is then
     /// needed for the namespace's packets (`nf_ct_netns_get`).
     pub fn uses_conntrack(&self) -> bool {
-        use crate::nft_expr::{Expr, Field};
         self.m.ct_state.is_some()
-            || self.exprs.iter().any(|expr| {
-                matches!(
-                    expr,
-                    Expr::Cmp {
-                        field: Field::CtState,
-                        ..
-                    } | Expr::Range {
-                        field: Field::CtState,
-                        ..
-                    } | Expr::Lookup {
-                        field: Field::CtState,
-                        ..
-                    }
-                )
-            })
+            || self
+                .exprs
+                .iter()
+                .any(|expr| matches!(expr, Expr::CtState { .. }))
     }
 }
 
@@ -207,118 +177,283 @@ pub struct BaseHook {
 #[derive(Clone, Debug)]
 pub struct Chain {
     pub name: String,
+    pub handle: u64,
     pub base: Option<BaseHook>,
+    /// Orders the base chains of one hook and priority by age.
+    pub registered: u64,
     pub policy: Verdict,
-    pub rules: Vec<Rule>,
+    pub rules: Vec<Arc<Rule>>,
+    /// Rules and set elements that jump here (`nft_chain::use`, which counts
+    /// the chain's own rules too).
+    pub jumps: u32,
+    /// `NFTA_CHAIN_USERDATA`.
+    pub userdata: Vec<u8>,
 }
 
 impl Chain {
-    pub fn new(name: String, base: Option<BaseHook>) -> Self {
+    pub fn new(name: String, handle: u64, base: Option<BaseHook>) -> Self {
         Self {
             name,
+            handle,
             base,
+            registered: 0,
             policy: Verdict::Accept,
             rules: Vec::new(),
+            jumps: 0,
+            userdata: Vec::new(),
         }
     }
 
     /// Append a rule.
     pub fn append(&mut self, r: Rule) {
-        self.rules.push(r);
+        self.rules.push(Arc::new(r));
     }
 
-    /// Walk rules, return the first matching verdict or the policy.
-    pub fn eval(
-        &self,
-        t: &Tuple,
-        iface_in: &str,
-        iface_out: &str,
-        ct_state: Option<CtState>,
-    ) -> Verdict {
-        self.eval_packet(
-            t,
-            iface_in,
-            iface_out,
-            ct_state,
-            &crate::nft_expr::Packet::default(),
-            &|_, _| false,
-        )
-    }
-
-    /// [`Self::eval`] with the full nft packet facts (iif/oif/len/
-    /// mark) and set membership for expression rules (#4097).
-    /// Expression rules evaluate through `nft_expr`; a rule whose
-    /// expressions reach no terminal verdict continues, exactly as
-    /// Linux `nft_do_chain`.
-    pub fn eval_packet(
-        &self,
-        t: &Tuple,
-        iface_in: &str,
-        iface_out: &str,
-        ct_state: Option<CtState>,
-        packet: &crate::nft_expr::Packet,
-        in_set: &dyn Fn(u32, u64) -> bool,
-    ) -> Verdict {
-        for r in &self.rules {
-            if r.handle == 0 {
-                if r.m.matches(t, iface_in, iface_out, ct_state) {
-                    return r.verdict;
-                }
-                continue;
-            }
-            match crate::nft_expr::eval_rule_with_sets(&r.exprs, packet, in_set) {
-                Some(crate::nft_expr::Verdict::Accept) => return Verdict::Accept,
-                Some(crate::nft_expr::Verdict::Drop) => return Verdict::Drop,
-                Some(crate::nft_expr::Verdict::Continue) | None => {}
-            }
-        }
-        self.policy
+    /// Where the rule with `handle` is.
+    pub fn position(&self, handle: u64) -> Option<usize> {
+        self.rules.iter().position(|rule| rule.handle == handle)
     }
 }
 
-/// One nft set: named element collection (`NFT_MSG_NEWSET`).
+/// `NFT_DATA_VALUE_MAXLEN`: the longest key.
+pub const KEY_BYTES: usize = 64;
+
+/// `NFT_SET_ANONYMOUS`: the set belongs to the one rule that uses it.
+pub const NFT_SET_ANONYMOUS: u32 = 1;
+/// `NFT_SET_CONSTANT`: no element comes or goes once a rule uses the set.
+pub const NFT_SET_CONSTANT: u32 = 2;
+/// `NFT_SET_INTERVAL`: an element is where a range begins or ends.
+pub const NFT_SET_INTERVAL: u32 = 4;
+/// `NFT_SET_MAP`.
+pub const NFT_SET_MAP: u32 = 8;
+
+/// An element's key, zeroes behind its last byte, and whether the element
+/// begins a range (every one does in a set without ranges). In this order the
+/// end of a range comes before one that begins at the same key.
+pub type ElemKey = ([u8; KEY_BYTES], bool);
+
+/// What a map has for a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElemData {
+    Value(Data),
+    Verdict(nft_expr::Verdict),
+}
+
+/// An element of a set.
+#[derive(Clone, Debug, Default)]
+pub struct Elem {
+    pub data: Option<ElemData>,
+    /// `NFTA_SET_ELEM_USERDATA`.
+    pub userdata: Option<Arc<[u8]>>,
+}
+
+/// A set or map (`struct nft_set`).
 #[derive(Clone, Debug)]
 pub struct NftSet {
     pub name: String,
-    /// Filter-wide set id referenced by lookup expressions.
-    pub id: u32,
-    /// `NFTA_SET_KEY_TYPE` (nft data type of elements).
-    pub key_type: u32,
-    /// `NFTA_SET_KEY_LEN`.
-    pub key_len: u32,
-    /// `NFTA_SET_FLAGS`.
+    pub handle: u64,
     pub flags: u32,
-    pub elements: BTreeSet<u64>,
+    pub key_type: u32,
+    /// Bytes in a key, 1 to [`KEY_BYTES`].
+    pub key_len: u32,
+    /// Type and length of what a map has for a key.
+    pub data_type: u32,
+    pub data_len: u32,
+    /// `NFTA_SET_POLICY`.
+    pub policy: u32,
+    /// `NFTA_SET_DESC_SIZE`: the most elements, 0 for no limit.
+    pub size: u32,
+    /// `NFTA_SET_DESC_CONCAT`: the lengths of a key's parts.
+    pub fields: Vec<u8>,
+    /// `NFTA_SET_USERDATA`.
+    pub userdata: Vec<u8>,
+    /// Rules that look into the set.
+    pub bindings: u32,
+    /// Shared by the copies of the set, until one of them gains or loses an
+    /// element.
+    pub elements: Arc<BTreeMap<ElemKey, Elem>>,
 }
 
-/// A table — collection of chains, in the spirit of nftables tables.
+/// `key` as an [`ElemKey`] has it. It is at most [`KEY_BYTES`] long.
+pub fn padded_key(key: &[u8]) -> [u8; KEY_BYTES] {
+    let mut padded = [0; KEY_BYTES];
+    padded[..key.len()].copy_from_slice(key);
+    padded
+}
+
+impl NftSet {
+    /// The element for `key`: with ranges, the one that begins the range
+    /// around it (`nft_rbtree_lookup`).
+    pub fn lookup(&self, key: &[u8]) -> Option<&Elem> {
+        let key = (padded_key(key), true);
+        if self.flags & NFT_SET_INTERVAL == 0 {
+            return self.elements.get(&key);
+        }
+        self.elements
+            .range(..=key)
+            .next_back()
+            .filter(|((_, begins), _)| *begins)
+            .map(|(_, elem)| elem)
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.flags & NFT_SET_ANONYMOUS != 0
+    }
+}
+
+/// A table: the chains and sets of one family. Both are in the order of
+/// their handles, which is that of their creation.
 #[derive(Clone, Debug)]
 pub struct Table {
+    /// `NFPROTO_*`.
+    pub family: u8,
     pub name: String,
-    pub chains: Vec<Chain>,
-    pub sets: Vec<NftSet>,
+    pub handle: u64,
+    /// `hgenerator`: the last handle given to a chain, rule or set.
+    last_handle: u64,
+    /// `NFTA_TABLE_USERDATA`.
+    pub userdata: Vec<u8>,
+    pub chains: Vec<Arc<Chain>>,
+    pub sets: Vec<Arc<NftSet>>,
 }
 
 impl Table {
-    pub fn new(name: String) -> Self {
+    pub fn new(family: u8, name: String, handle: u64) -> Self {
         Self {
+            family,
             name,
+            handle,
+            last_handle: 0,
+            userdata: Vec::new(),
             chains: Vec::new(),
             sets: Vec::new(),
         }
     }
 
+    /// The families of the packets its base chains see.
+    pub fn packets(&self) -> &'static [u8] {
+        match self.family {
+            NFPROTO_INET => &[NFPROTO_IPV4, NFPROTO_IPV6],
+            NFPROTO_IPV6 => &[NFPROTO_IPV6],
+            _ => &[NFPROTO_IPV4],
+        }
+    }
+
+    /// `nf_tables_alloc_handle`.
+    pub fn next_handle(&mut self) -> u64 {
+        self.last_handle += 1;
+        self.last_handle
+    }
+
+    pub fn find_chain(&self, name: &str) -> Option<&Arc<Chain>> {
+        self.chains.iter().find(|chain| chain.name == name)
+    }
+
+    /// Where the chain with `handle` is.
+    pub fn chain_index(&self, handle: u64) -> Option<usize> {
+        self.chains
+            .binary_search_by_key(&handle, |chain| chain.handle)
+            .ok()
+    }
+
+    /// The chain with `handle`, to change it.
+    pub fn chain_mut(&mut self, handle: u64) -> Option<&mut Chain> {
+        let index = self.chain_index(handle)?;
+        self.chains.get_mut(index).map(Arc::make_mut)
+    }
+
+    pub fn find_set(&self, name: &str) -> Option<&Arc<NftSet>> {
+        self.sets.iter().find(|set| set.name == name)
+    }
+
+    /// The set with `handle`, to change it.
+    pub fn set_mut(&mut self, handle: u64) -> Option<&mut NftSet> {
+        let index = self
+            .sets
+            .binary_search_by_key(&handle, |set| set.handle)
+            .ok()?;
+        self.sets.get_mut(index).map(Arc::make_mut)
+    }
+
     /// Get-or-create a chain for in-kernel rules: one named after a hook is
     /// that hook's base chain.
     pub fn chain(&mut self, name: &str) -> &mut Chain {
-        let idx = self.chains.iter().position(|c| c.name == name);
-        match idx {
-            Some(i) => &mut self.chains[i],
+        let index = match self.chains.iter().position(|c| c.name == name) {
+            Some(index) => index,
             None => {
                 let base =
                     HookPoint::from_chain_name(name).map(|hook| BaseHook { hook, priority: 0 });
-                self.chains.push(Chain::new(name.into(), base));
-                self.chains.last_mut().unwrap()
+                let handle = self.next_handle();
+                self.chains
+                    .push(Arc::new(Chain::new(name.into(), handle, base)));
+                self.chains.len() - 1
+            }
+        };
+        Arc::make_mut(&mut self.chains[index])
+    }
+
+    /// Count the jump that `verdict` makes, or no longer makes.
+    pub fn count_jump(&mut self, verdict: nft_expr::Verdict, gone: bool) {
+        if let nft_expr::Verdict::Jump { chain, .. } = verdict {
+            if let Some(chain) = self.chain_mut(chain) {
+                chain.jumps = if gone {
+                    chain.jumps.saturating_sub(1)
+                } else {
+                    chain.jumps.saturating_add(1)
+                };
+            }
+        }
+    }
+
+    /// Count what `rule` refers to (`nft_rule_expr_activate`).
+    pub fn bind(&mut self, rule: &Rule) {
+        for expr in &rule.exprs {
+            match expr {
+                Expr::Verdict(verdict) => self.count_jump(*verdict, false),
+                Expr::Lookup { set, .. } => {
+                    if let Some(set) = self.set_mut(*set) {
+                        set.bindings = set.bindings.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `rule` is gone, and with it the anonymous sets it had
+    /// (`nft_rule_expr_deactivate`).
+    pub fn unbind(&mut self, rule: &Rule) {
+        for expr in &rule.exprs {
+            match expr {
+                Expr::Verdict(verdict) => self.count_jump(*verdict, true),
+                Expr::Lookup { set: handle, .. } => {
+                    let Some(set) = self.set_mut(*handle) else {
+                        continue;
+                    };
+                    set.bindings = set.bindings.saturating_sub(1);
+                    if set.bindings == 0 && set.is_anonymous() {
+                        self.remove_set(*handle);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Take a set out, with the jumps its elements make (`nft_map_deactivate`).
+    pub fn remove_set(&mut self, handle: u64) {
+        let Ok(index) = self.sets.binary_search_by_key(&handle, |set| set.handle) else {
+            return;
+        };
+        let set = self.sets.remove(index);
+        self.uncount_elements(set.elements.values());
+    }
+
+    /// Take back the jumps of `elements`, which are gone.
+    pub fn uncount_elements<'a>(&mut self, elements: impl Iterator<Item = &'a Elem>) {
+        for elem in elements {
+            if let Some(ElemData::Verdict(verdict)) = elem.data {
+                self.count_jump(verdict, true);
             }
         }
     }

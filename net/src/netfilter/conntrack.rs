@@ -34,6 +34,9 @@ use super::{parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Tuple, Verdict};
 /// until [`set_max_from_ram`] ran.
 static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(1024);
 
+/// `NF_IP_PRI_CONNTRACK`.
+pub(super) const HOOK_PRIORITY: i32 = -200;
+
 /// Entries one insertion looks at (`NF_CT_EVICTION_RANGE`).
 const SWEEP: usize = 8;
 
@@ -780,12 +783,11 @@ fn conntrack_confirm(ctx: &mut PktCtx<'_>) -> Verdict {
 }
 
 /// Register the conntrack hooks at PRE_ROUTING and LOCAL_OUT with
-/// priority -200 (matches `NF_IP_PRI_CONNTRACK` in Linux
-/// `include/uapi/linux/netfilter_ipv4.h:51`), and at LOCAL_IN and
+/// [`HOOK_PRIORITY`], and at LOCAL_IN and
 /// POST_ROUTING last (`NF_IP_PRI_CONNTRACK_CONFIRM`).
 pub fn register_default_hooks() {
-    super::nf_register_hook(HookPoint::PreRouting, -200, conntrack_in);
-    super::nf_register_hook(HookPoint::LocalOut, -200, conntrack_in);
+    super::nf_register_hook(HookPoint::PreRouting, HOOK_PRIORITY, conntrack_in);
+    super::nf_register_hook(HookPoint::LocalOut, HOOK_PRIORITY, conntrack_in);
     super::nf_register_hook(HookPoint::LocalIn, i32::MAX, conntrack_confirm);
     super::nf_register_hook(HookPoint::PostRouting, i32::MAX, conntrack_confirm);
 }

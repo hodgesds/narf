@@ -44,6 +44,13 @@ pub use namespace::{
     NetfilterAdminCap, NetfilterAdminHandle, NetfilterAuthorityError, NetfilterRights,
 };
 
+/// `NFPROTO_*` (`include/uapi/linux/netfilter.h`): the families of packets
+/// and rules.
+pub const NFPROTO_UNSPEC: u8 = 0;
+pub const NFPROTO_INET: u8 = 1;
+pub const NFPROTO_IPV4: u8 = 2;
+pub const NFPROTO_IPV6: u8 = 10;
+
 /// Hook point identifiers. Matches `enum nf_inet_hooks` in Linux
 /// `include/uapi/linux/netfilter.h:42-49`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
