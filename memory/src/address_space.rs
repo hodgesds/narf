@@ -583,8 +583,10 @@ fn file_fault_frames_batch(address_space_id: u64, first_vaddr: u64, out: &mut [u
 
 /// The `AddressSpaceError` a failed file fault surfaces as. `NoMemory` asks the
 /// fault path to wait for reclaim and retry (`VM_FAULT_OOM`); with no reclaim
-/// to wait for it stays unresolved, as an exhausted anonymous fault does.
-fn file_fault_error(error: FileFaultError) -> AddressSpaceError {
+/// to wait for it stays unresolved, as an exhausted anonymous fault does. The
+/// page at `va` of address space `space` was refused, whose memory policy says
+/// which node has to make room.
+fn file_fault_error(space: u64, va: u64, error: FileFaultError) -> AddressSpaceError {
     match error {
         FileFaultError::NoOwner => AddressSpaceError::Unmapped,
         FileFaultError::Bus => AddressSpaceError::Bus,
@@ -593,9 +595,8 @@ fn file_fault_error(error: FileFaultError) -> AddressSpaceError {
             if let Some(ticket) = crate::memcg::request_reclaim_if_full() {
                 return AddressSpaceError::ReclaimPressure(ticket);
             }
-            let node = crate::frame::local_node();
             crate::reclaim::request_reclaim_ticket(
-                node,
+                crate::mempolicy::pressure_node(space, va),
                 1,
                 crate::reclaim::user_pressure_arms_oom(),
             )
@@ -11681,7 +11682,7 @@ impl AddressSpace {
                 Ok(phys) => PhysAddr::new(phys),
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
-                    return Err(file_fault_error(error));
+                    return Err(file_fault_error(self.identity(), v, error));
                 }
             }
         } else {
@@ -12237,7 +12238,7 @@ impl AddressSpace {
                 Ok(phys) => PhysAddr::new(phys),
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
-                    return Err(file_fault_error(error));
+                    return Err(file_fault_error(self.identity(), v, error));
                 }
             }
         } else {

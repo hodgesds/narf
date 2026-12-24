@@ -148,7 +148,8 @@ pub struct Mempolicy {
     pub nodemask: u64,
     /// Hard allocation boundary (for example `cpuset.mems.effective`).
     pub allowed: u64,
-    /// Distance anchor for MPOL_BIND (`u32::MAX` = lowest masked node).
+    /// Distance anchor for MPOL_BIND and MPOL_PREFERRED_MANY (`u32::MAX` = the
+    /// CPU's own node).
     pub home_node: u32,
     /// Position in the cycle of ordinary and weighted interleave: the page's
     /// place in its mapping, or the task's sequence for a page without one.
@@ -236,13 +237,13 @@ fn first_node(mask: u64) -> Option<usize> {
 pub fn nearest_node(mask: u64, anchor: usize) -> Option<usize> {
     (0..MAX_NUMA_NODES)
         .filter(|node| (mask >> node) & 1 != 0)
-        .min_by_key(|&node| {
-            (
-                node != anchor,
-                frame::node_distance(anchor.min(MAX_NUMA_NODES - 1), node),
-                node,
-            )
-        })
+        .min_by_key(|&node| distance_key(anchor, node))
+}
+
+/// What orders nodes by how near they are to `anchor`.
+fn distance_key(anchor: usize, node: usize) -> (bool, u32, usize) {
+    let from = anchor.min(MAX_NUMA_NODES - 1);
+    (node != anchor, frame::node_distance(from, node), node)
 }
 
 /// Resolve an ordinary interleave sequence position.
@@ -458,8 +459,12 @@ fn alloc_with(
     if allowed == 0 {
         return Err(FrameAllocError::Exhausted);
     }
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
     match policy.mode {
-        MPOL_BIND => alloc_bind(policy.nodemask & allowed, policy.home_node, charge),
+        MPOL_BIND => alloc_bind(policy.nodemask & allowed, anchor, charge),
         MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE => {
             let mask = if policy.nodemask == 0 {
                 allowed
@@ -498,13 +503,7 @@ fn alloc_with(
             }
         }
         MPOL_PREFERRED_MANY => {
-            let preferred = policy.nodemask & allowed;
-            let anchor = if policy.home_node == u32::MAX {
-                local
-            } else {
-                policy.home_node as usize
-            };
-            alloc_preferred_many(preferred, allowed, anchor, charge)
+            alloc_preferred_many(policy.nodemask & allowed, allowed, anchor, charge)
         }
         // DEFAULT and LOCAL mean local-first, but never outside cpuset.mems.
         _ if unconstrained => u_alloc_on(local, charge),
@@ -512,42 +511,101 @@ fn alloc_with(
     }
 }
 
+/// The node of `nodes` with memory that is nearest to `anchor`.
+fn node_to_reclaim(nodes: u64, anchor: usize) -> Option<usize> {
+    nearest_node(nodes & frame::online_node_mask(), anchor)
+}
+
+/// None of `nodes` has a page left. Ask the reclaimer of the one nearest to
+/// `anchor` for one: the error carries the ticket to wait for it with
+/// ([`crate::reclaim::wait_to_retry`], or a page fault's own wait), where Linux
+/// reclaims from the policy's nodes inside the allocation. Without memory on
+/// any of them there is nothing to wait for.
+fn nodes_full(nodes: u64, anchor: usize, charge: Charge) -> FrameAllocError {
+    // A copy-on-write break has other nodes to go to, so nobody dies for it.
+    let kill = !matches!(charge, Charge::CowBreak) && crate::reclaim::user_pressure_arms_oom();
+    node_to_reclaim(nodes, anchor)
+        .and_then(|node| crate::reclaim::request_reclaim_ticket(node, 1, kill))
+        .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
+}
+
+/// The node whose reclaimer is to make room for the page at `va` of address
+/// space `space`, which a file could not get: the policy's nearest node, since
+/// a page freed anywhere else would not help the next try.
+pub(crate) fn pressure_node(space: u64, va: u64) -> usize {
+    let policy = policy_of(PolicyOf::Mapping { space, va });
+    let local = frame::local_node();
+    let nodes = if policy.mode == MPOL_BIND {
+        policy.nodemask & policy.allowed
+    } else {
+        policy.allowed
+    };
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
+    node_to_reclaim(nodes, anchor).unwrap_or_else(|| frame::reclaim_node(local))
+}
+
+/// `nodes` in the order Linux's zonelist of `anchor` has them: `anchor` itself,
+/// then by distance.
+fn nodes_by_distance(nodes: u64, anchor: usize, order: &mut [usize; MAX_NUMA_NODES]) -> &[usize] {
+    let mut count = 0usize;
+    for node in 0..MAX_NUMA_NODES {
+        if (nodes >> node) & 1 != 0 {
+            order[count] = node;
+            count += 1;
+        }
+    }
+    let order = &mut order[..count];
+    order.sort_unstable_by_key(|&node| distance_key(anchor, node));
+    order
+}
+
+/// Take a page from the first of `nodes` that has one. Each is given with the
+/// node a hit or a miss is counted against.
+fn alloc_first(
+    nodes: impl Iterator<Item = (usize, usize)>,
+    anchor: usize,
+    charge: Charge,
+) -> Result<PhysFrame, FrameAllocError> {
+    let mut full = 0u64;
+    let mut pressure = None;
+    for (node, preferred) in nodes {
+        match u_alloc_strict(node, preferred, charge) {
+            Ok(frame) => return Ok(frame),
+            // The task's memory cgroup has no room, which is so on every node.
+            Err(FrameAllocError::ReservePressure(ticket)) if ticket.memcg => {
+                return Err(FrameAllocError::ReservePressure(ticket));
+            }
+            // This node's zone is down to its reserve. Another node may have
+            // its memory in the other zone.
+            Err(error @ FrameAllocError::ReservePressure(_)) => {
+                pressure = pressure.or(Some(error));
+            }
+            Err(_) => {}
+        }
+        full |= 1 << node;
+    }
+    Err(pressure.unwrap_or_else(|| nodes_full(full, anchor, charge)))
+}
+
+/// The nodes of `preferred`, then the rest of `allowed`, each nearest first
+/// (`alloc_pages_preferred_many`).
 fn alloc_preferred_many(
     preferred: u64,
     allowed: u64,
     anchor: usize,
     charge: Charge,
 ) -> Result<PhysFrame, FrameAllocError> {
-    let mut candidates = [0usize; MAX_NUMA_NODES];
-    let mut count = 0usize;
-    for node in 0..MAX_NUMA_NODES {
-        if (preferred >> node) & 1 != 0 {
-            candidates[count] = node;
-            count += 1;
-        }
-    }
-    candidates[..count].sort_unstable_by_key(|&node| (frame::node_distance(anchor, node), node));
-    for &node in &candidates[..count] {
-        match u_alloc_strict(node, node, charge) {
-            Ok(frame) => return Ok(frame),
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-    }
-    for node in 0..MAX_NUMA_NODES {
-        if (allowed >> node) & 1 != 0 && (preferred >> node) & 1 == 0 {
-            match u_alloc_strict(node, anchor, charge) {
-                Ok(frame) => return Ok(frame),
-                Err(error @ FrameAllocError::ReservePressure(_)) => {
-                    return Err(error);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    Err(FrameAllocError::Exhausted)
+    let (mut first, mut rest) = ([0usize; MAX_NUMA_NODES], [0usize; MAX_NUMA_NODES]);
+    let first = nodes_by_distance(preferred, anchor, &mut first);
+    let rest = nodes_by_distance(allowed & !preferred, anchor, &mut rest);
+    let nodes = first
+        .iter()
+        .map(|&node| (node, node))
+        .chain(rest.iter().map(|&node| (node, anchor)));
+    alloc_first(nodes, anchor, charge)
 }
 
 /// Allocate on `preferred` when allowed, then try the remaining allowed
@@ -557,85 +615,23 @@ fn alloc_preferred_within(
     allowed: u64,
     charge: Charge,
 ) -> Result<PhysFrame, FrameAllocError> {
-    if preferred < MAX_NUMA_NODES && (allowed >> preferred) & 1 != 0 {
-        match u_alloc_strict(preferred, preferred, charge) {
-            Ok(frame) => return Ok(frame),
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-    }
-    let mut rest = [0usize; MAX_NUMA_NODES];
-    let mut count = 0usize;
-    for node in 0..MAX_NUMA_NODES {
-        if node != preferred && (allowed >> node) & 1 != 0 {
-            rest[count] = node;
-            count += 1;
-        }
-    }
-    rest[..count].sort_unstable_by_key(|&node| (frame::node_distance(preferred, node), node));
-    for &node in &rest[..count] {
-        {
-            match u_alloc_strict(node, preferred, charge) {
-                Ok(frame) => return Ok(frame),
-                Err(error @ FrameAllocError::ReservePressure(_)) => {
-                    return Err(error);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    Err(FrameAllocError::Exhausted)
+    let mut order = [0usize; MAX_NUMA_NODES];
+    let nodes = nodes_by_distance(allowed, preferred, &mut order);
+    alloc_first(
+        nodes.iter().map(|&node| (node, preferred)),
+        preferred,
+        charge,
+    )
 }
 
-/// MPOL_BIND: try only nodes set in `mask`, nearest-first by distance
-/// from the lowest masked node. Never spills outside the mask.
-fn alloc_bind(mask: u64, home_node: u32, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
-    let Some(first) = first_node(mask) else {
-        // An empty BIND mask allocates nowhere; it must not
-        // degrade to anywhere (MPOL_F_STATIC_NODES relies on it).
-        return Err(FrameAllocError::Exhausted);
-    };
-    let anchor = if home_node == u32::MAX {
-        first
-    } else {
-        (home_node as usize).min(MAX_NUMA_NODES - 1)
-    };
-    let mut candidates = [0usize; MAX_NUMA_NODES];
-    let mut count = 0usize;
-    for node in 0..MAX_NUMA_NODES {
-        if (mask >> node) & 1 != 0 {
-            candidates[count] = node;
-            count += 1;
-        }
-    }
-    for i in 1..count {
-        let mut j = i;
-        while j > 0 {
-            let a = candidates[j - 1];
-            let b = candidates[j];
-            let da = frame::node_distance(anchor, a);
-            let db = frame::node_distance(anchor, b);
-            if db < da || (db == da && b < a) {
-                candidates.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-    }
-    let preferred = candidates[0];
-    for &node in &candidates[..count] {
-        match u_alloc_strict(node, preferred, charge) {
-            Ok(frame) => return Ok(frame),
-            Err(error @ FrameAllocError::ReservePressure(_)) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-    }
-    Err(FrameAllocError::Exhausted)
+/// MPOL_BIND: only the nodes set in `mask`, the nearest to `anchor` first: the
+/// home node, or the CPU's own (`policy_nodemask`). An empty mask allocates
+/// nowhere; it must not degrade to anywhere (MPOL_F_STATIC_NODES relies on it).
+fn alloc_bind(mask: u64, anchor: usize, charge: Charge) -> Result<PhysFrame, FrameAllocError> {
+    let mut order = [0usize; MAX_NUMA_NODES];
+    let nodes = nodes_by_distance(mask, anchor, &mut order);
+    let preferred = nodes.first().copied().unwrap_or(anchor);
+    alloc_first(nodes.iter().map(|&node| (node, preferred)), anchor, charge)
 }
 
 /// Allocate honoring the **current CPU's active policy**. This is the
@@ -861,12 +857,19 @@ pub fn alloc_shared_anonymous_frame(
 
 /// The copy a write to a shared private page at `va` makes (Linux
 /// `folio_prealloc` → `vma_alloc_folio`). With nothing left on the nodes the
-/// policy allows it comes from any node: Linux would run its OOM killer
-/// there, and refusing the write would kill the writer with SIGSEGV.
+/// policy allows, the write waits for one reclaim cycle there and tries once
+/// more; then the copy comes from any node. Linux would go on to its OOM killer
+/// there, and refusing the write would kill the writer with SIGSEGV. Call it
+/// with no lock held.
 pub(crate) fn alloc_cow_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
     let policy = policy_of(PolicyOf::Mapping { space, va });
-    alloc_by(policy, Charge::CowBreak)
-        .or_else(|_| u_alloc_on(frame::local_node(), Charge::CowBreak))
+    let mut copy = alloc_by(policy, Charge::CowBreak);
+    if let Err(error) = copy {
+        if crate::reclaim::wait_to_retry(error, 0) {
+            copy = alloc_by(policy, Charge::CowBreak);
+        }
+    }
+    copy.or_else(|_| u_alloc_on(frame::local_node(), Charge::CowBreak))
 }
 
 /// One page of a batch that fills a mapping ahead of its faults: each goes
@@ -886,3 +889,30 @@ pub(crate) fn with_mapping_policy<R>(space: u64, va: u64, fault: impl FnOnce() -
     clear_active();
     result
 }
+
+/// A binding with every node full names the node to wait for, so that a fault
+/// waits for room there and tries again. Nodes without memory give nothing to
+/// wait for.
+#[cfg(feature = "kernel-test")]
+fn smoke_mempolicy_full_binding_waits_for_its_node() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let node = frame::online_node_mask().trailing_zeros() as usize;
+    let ticket = match nodes_full(1 << node, node, Charge::CurrentTask) {
+        FrameAllocError::ReservePressure(ticket) => ticket,
+        _ => return TestResult::Fail("a full node with memory gave no ticket"),
+    };
+    // Nobody waits for it here.
+    let _ = crate::reclaim::take_reclaim_request(node);
+    if ticket.node != node || ticket.memcg {
+        return TestResult::Fail("the ticket is for another node, or for a cgroup");
+    }
+    let empty = MAX_NUMA_NODES - 1;
+    if frame::node_total(empty) == 0
+        && nodes_full(1 << empty, node, Charge::CurrentTask) != FrameAllocError::Exhausted
+    {
+        return TestResult::Fail("a node without memory was asked for some");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory", smoke_mempolicy_full_binding_waits_for_its_node);

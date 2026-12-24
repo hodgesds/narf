@@ -1777,19 +1777,6 @@ const STEP_PAGES: usize = 16;
 /// After how many steps a long `fallocate` lets other tasks run.
 const STEPS_PER_YIELD: usize = 32;
 
-/// Wait until there may be a page for a file again, `waits` times so far. Call
-/// it without the file's lock. `false`: give up with `OutOfMemory`.
-fn wait_for_page(waits: &mut u32) -> bool {
-    const MAX_TRIES: u32 = 16;
-    let again = match FilePage::alloc(None, 0) {
-        // There is one already, unless others keep taking it first.
-        Ok(_page) => *waits < MAX_TRIES,
-        Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
-    };
-    *waits += 1;
-    again
-}
-
 struct FileData {
     len: u64,
     pages: BTreeMap<u64, FilePage>,
@@ -2043,6 +2030,28 @@ impl MemFile {
 
     fn alloc_zero_page(&self, index: u64) -> Result<FilePage, FsError> {
         FilePage::new_zeroed(self.policy.at(index), self.ino.wrapping_add(index))
+    }
+
+    /// The first of pages `[first, stop)` that the file has not could not be
+    /// had. Wait until there may be memory for it again where the memory policy
+    /// puts it, `waits` times so far. Call it without the file's lock. `false`:
+    /// give up with `OutOfMemory`.
+    fn wait_for_page(&self, first: u64, stop: u64, waits: &mut u32) -> bool {
+        const MAX_TRIES: u32 = 16;
+        let mut index = first;
+        for (&page, _) in self.data.lock().pages.range(first..stop) {
+            if page != index {
+                break;
+            }
+            index += 1;
+        }
+        let again = match FilePage::alloc(self.policy.at(index), self.ino.wrapping_add(index)) {
+            // There is one already, unless others keep taking it first.
+            Ok(_page) => *waits < MAX_TRIES,
+            Err(error) => narf_memory::reclaim::wait_to_retry(error, *waits),
+        };
+        *waits += 1;
+        again
     }
 
     /// Write `buf` at `offset`, returning how much of it landed.
@@ -2437,7 +2446,13 @@ impl FileOps for MemFile {
             let mut waits = 0;
             loop {
                 match self.write_inner(offset, buf) {
-                    Err(FsError::OutOfMemory) if wait_for_page(&mut waits) => {}
+                    // Nothing was written, so it is the first page.
+                    Err(FsError::OutOfMemory)
+                        if self.wait_for_page(
+                            offset / PAGE_SIZE,
+                            offset / PAGE_SIZE + 1,
+                            &mut waits,
+                        ) => {}
                     done => return done,
                 }
             }
@@ -2739,7 +2754,7 @@ impl FileOps for MemFile {
                         next = step;
                         waits = 0;
                     }
-                    Err(FsError::OutOfMemory) if wait_for_page(&mut waits) => {}
+                    Err(FsError::OutOfMemory) if self.wait_for_page(next, step, &mut waits) => {}
                     Err(error) => {
                         self.remove_pages(first, step, |page| page.fallocated == call);
                         return Err(error);

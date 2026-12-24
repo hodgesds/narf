@@ -2746,8 +2746,11 @@ is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write
 copies, pages that `mlock` and `MAP_POPULATE` fill, and shared anonymous and
 tmpfs pages (the mapping's policy, else the task's), and page-cache pages (the
-task's own policy only, as in Linux). A copy-on-write break whose nodes are all
-full takes a page from any node, where Linux would run its OOM killer. A range
+task's own policy only, as in Linux). When every node a binding or
+`cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
+nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
+wait for it and try again, up to 16 times. A copy-on-write break waits for one
+cycle, then takes a page from any node, where Linux would run its OOM killer. A range
 policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 (`shmem_set_policy`): every process that maps the file follows it, reads it
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
