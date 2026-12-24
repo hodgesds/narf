@@ -1059,11 +1059,13 @@ fn smoke_nvme_aer_drain_drops_orphan_admin_completion() -> TestResult {
         return TestResult::Fail("post_aer_commands failed");
     }
     // Slot 0: an orphan (CID 7 — neither the AER, CID 0, nor anything
-    // waited for). Slot 1: the AER's completion.
+    // waited for) whose word would read as a changed namespace if it were
+    // an event. Slot 1: the AER's completion, a Firmware Activation Starting
+    // notice.
     // SAFETY: `cq_admin` is a live 4 KiB coherent page; slots 0..1.
     unsafe {
-        stage_cqe(fake.cq_admin, 0, 7, 0, IO_STRAY_SENTINEL);
-        stage_cqe(fake.cq_admin, 1, 0, 0, AER_EVENT);
+        stage_cqe(fake.cq_admin, 0, 7, 0, AER_EVENT);
+        stage_cqe(fake.cq_admin, 1, 0, 0, AER_EVENT | 1 << 8);
     }
     let strays0 = super::stray_cqe_drops();
     let drain = ctrl.drain_aer_events();
