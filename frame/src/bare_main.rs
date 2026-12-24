@@ -6843,7 +6843,15 @@ fn run_async_demo() -> ! {
     // The OOM reaper is likewise persistent and boot-preallocated. Enqueue and
     // final address-space task detach only set a bit and wake this task; they
     // never allocate a fresh kernel stack while the reserve is exhausted.
-    let oom_reaper_tid = narf_scheduler::spawn_stackful(oom_reaper_kthread());
+    //
+    // It runs on any CPU, as in Linux, so that a boot CPU that is stuck cannot
+    // keep a victim's memory. The kswapd workers make the same `reap_all` pass
+    // on their CPUs, and `reap_all` lets one pass run at a time.
+    let oom_reaper_tid = narf_scheduler::spawn_stackful_with_spec(
+        oom_reaper_kthread(),
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions::default(),
+    );
     narf_userspace::handlers::set_proc_comm(oom_reaper_tid.raw(), "oom_reaper");
     narf_memory::oom::set_reaper_wake_hook(oom_reaper_kick);
 

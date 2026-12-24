@@ -2884,8 +2884,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   admits passive strong owners (active-mm handoff, process metadata, `/proc`
   snapshots) without mistaking them for executable threads. A live victim is
   kept on the bounded queue without consuming retries and its one-to-zero
-  transition wakes the boot-preallocated reaper. Only a post-quiescence
-  `try_lock` collision consumes the bounded retry budget. The queue is a
+  transition wakes the boot-preallocated reaper, which runs on any CPU. Only a
+  post-quiescence `try_lock` collision consumes the bounded retry budget. The queue is a
   pre-reserved `VecDeque`: front pop and back requeue are O(1), a serialized
   pass holds at most one victim outside it, and the reserved extra slot makes
   requeue allocation-free even if selection fills the logical backlog.
