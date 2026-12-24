@@ -501,6 +501,18 @@ impl PsockSocket for SocketFile {
         true
     }
 
+    fn psock_rx_progress(&self) {
+        if let Some((rx, _)) = self.loopback_rings() {
+            // What the other end could not send into this one's psock. From
+            // the work item, as it is another socket's backlog.
+            if let Some(writer) = rx.psock.writer_psock() {
+                skmsg::schedule(&writer, 0);
+            }
+        } else if let Some(tcb) = self.kernel_tcb_id() {
+            narf_net::tcp_bpf::rx_progress(tcb);
+        }
+    }
+
     fn psock_detach(&self, psock: &Psock) {
         {
             let mut g = self.psock.psock.lock();

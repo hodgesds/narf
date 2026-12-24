@@ -37,6 +37,9 @@ impl PsockSocket for BpfSock {
     fn psock_set_rx(&self, psock: Option<&Arc<Psock>>) -> bool {
         tcp_bpf::set_rx(self.tcb, psock.is_some())
     }
+    fn psock_rx_progress(&self) {
+        tcp_bpf::rx_progress(self.tcb);
+    }
     fn psock_detach(&self, psock: &Psock) {
         tcp_bpf::detach(self.tcb, psock);
     }
@@ -99,6 +102,20 @@ fn link(p: &Arc<Psock>, m: &Arc<CountMap>, progs: &PsockProgs) -> Result<(), &'s
     let weak: Weak<dyn PsockMap> = weak;
     p.link(weak, alloc::vec![0; 4], progs)
         .map_err(|_| "link refused")
+}
+
+/// Fixed buffers of 64 KiB, so that how much waits in TCP is known.
+fn small_buffers(c: &Conn) -> Result<(), &'static str> {
+    for id in [c.client, c.server] {
+        tcp_core::set_buffer_limits(id, Some(64 * 1024), Some(128 * 1024))
+            .map_err(|()| "set_buffer_limits failed")?;
+    }
+    Ok(())
+}
+
+/// The client was told that the server takes no more.
+fn window_closed(c: &Conn) -> bool {
+    __with_tcb(c.client, |t| t.snd_wnd == 0).unwrap_or(false)
 }
 
 /// What a reader of connection `tcb` gets now.
@@ -208,9 +225,10 @@ fn judged(
         "a redirect to the ingress of a kernel-TCP socket was lost",
     )?;
 
-    // More than the psock and TCP's window hold, with a reader that starts
-    // once `ingress_msg` is full.
+    // More than the psock and TCP's buffers hold, with a reader that starts
+    // once all of them are full and TCP's window has closed.
     prog.pick.store(false, Ordering::Relaxed);
+    small_buffers(c)?;
     let data = pattern(1_200_000, 0x5EED);
     let mut sent = 0;
     let mut got: Vec<u8> = Vec::with_capacity(data.len());
@@ -223,7 +241,7 @@ fn judged(
                 _ => break,
             }
         }
-        reading |= tcp_bpf::queued(c.server) >= PSOCK_BACKLOG_MAX;
+        reading |= window_closed(c) && tcp_bpf::queued(c.server) >= PSOCK_BACKLOG_MAX;
         if !reading {
             return false;
         }
@@ -312,3 +330,218 @@ fn smoke_sockmap_reset_leaves_map() -> TestResult {
     finish(reset_leaves_map())
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_reset_leaves_map);
+
+/// A second connection to the listener of `c`.
+fn open_second(c: &Conn) -> Result<Conn, &'static str> {
+    let client = connect(SERVER_IP, SERVER_PORT).map_err(|_| "connect failed")?;
+    let server = accept_one(c.listener)?;
+    Ok(Conn {
+        listener: c.listener,
+        client,
+        server,
+    })
+}
+
+/// A proxy: what the first connection receives is redirected out of the
+/// second, whose peer does not read at first. The first one's window closes,
+/// and nothing of the stream is lost once the reader starts.
+fn slow_redirect() -> Result<(), &'static str> {
+    reset();
+    let from = open()?;
+    let to = open_second(&from)?;
+    settle();
+    small_buffers(&from)?;
+    small_buffers(&to)?;
+    let from_sock = Arc::new(BpfSock { tcb: from.server });
+    let to_sock = Arc::new(BpfSock { tcb: to.server });
+    let (fp, tp) = (psock_on(&from_sock), psock_on(&to_sock));
+    let map = Arc::new(CountMap {
+        unlinked: AtomicU32::new(0),
+    });
+    let prog = Arc::new(Forward(Redirect {
+        target: tp.clone(),
+        ingress: false,
+    }));
+    let progs = PsockProgs {
+        skb_verdict: Some(prog),
+        ..PsockProgs::default()
+    };
+    let r = (|| {
+        link(&tp, &map, &PsockProgs::default())?;
+        link(&fp, &map, &progs)?;
+        let data = pattern(1_200_000, 0xF0F0);
+        let mut sent = 0;
+        let mut got: Vec<u8> = Vec::with_capacity(data.len());
+        let mut reading = false;
+        let mut buf = alloc::vec![0u8; 8192];
+        let done = run_until(BUDGET_BULK, || {
+            while sent < data.len() {
+                match send(from.client, &data[sent..]) {
+                    Ok(n) if n > 0 => sent += n,
+                    _ => break,
+                }
+            }
+            reading |= window_closed(&from) && window_closed_by_client(&to);
+            if !reading {
+                return false;
+            }
+            while let Ok(n) = recv(to.client, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got.len() >= data.len()
+        });
+        check(reading, "a slow target did not close the source's window")?;
+        check(done, "the redirected stream stalled")?;
+        check(got == data, "the redirected stream was changed")?;
+        check(
+            fp.stats().drops == 0 && tp.stats().drops == 0,
+            "a redirect to a slow target was dropped",
+        )
+    })();
+    crate::skmsg::release(&fp);
+    crate::skmsg::release(&tp);
+    r
+}
+
+/// Redirects everything it judges.
+#[derive(Debug)]
+struct Forward(Redirect);
+
+impl PsockProg for Forward {
+    fn prog_id(&self) -> u32 {
+        2
+    }
+    fn run_msg(&self, _msg: &mut SkMsg, _meta: &SkMeta) -> u32 {
+        SK_PASS
+    }
+    fn run_skb_verdict(&self, skb: &mut SkSkb, _meta: &SkMeta) -> u32 {
+        skb.redir = Some(self.0.clone());
+        SK_PASS
+    }
+    fn run_skb_parser(&self, head: &[u8], _meta: &SkMeta) -> i64 {
+        head.len() as i64
+    }
+}
+
+/// The server was told that the client takes no more.
+fn window_closed_by_client(c: &Conn) -> bool {
+    __with_tcb(c.server, |t| t.snd_wnd == 0).unwrap_or(false)
+}
+
+fn smoke_sockmap_slow_redirect_over_tcp() -> TestResult {
+    finish(slow_redirect())
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_slow_redirect_over_tcp);
+
+/// A socket that sends nothing until `open` is set, and loses what it sends.
+struct Gate {
+    open: AtomicBool,
+}
+
+impl PsockSocket for Gate {
+    fn psock_ingress(&self, data: &[u8]) -> Option<usize> {
+        Some(data.len())
+    }
+    fn psock_egress(&self, data: &[u8], _depth: u32) -> Result<usize, i32> {
+        Ok(if self.open.load(Ordering::Relaxed) {
+            data.len()
+        } else {
+            0
+        })
+    }
+    fn psock_meta(&self) -> SkMeta {
+        SkMeta::default()
+    }
+    fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
+        true
+    }
+    fn psock_detach(&self, _psock: &Psock) {}
+}
+
+/// The peer's FIN is reported after the last byte that is for this reader:
+/// while a message waits unjudged in the psock a read is `EAGAIN` and poll
+/// does not say readable; then the message comes, then the end of stream.
+fn eof_after_backlog() -> Result<(), &'static str> {
+    reset();
+    let c = open()?;
+    settle();
+    let sock = Arc::new(BpfSock { tcb: c.server });
+    let p = psock_on(&sock);
+    let gate = Arc::new(Gate {
+        open: AtomicBool::new(false),
+    });
+    let weak: Weak<Gate> = Arc::downgrade(&gate);
+    let (full, filler) = (
+        Psock::new(weak.clone(), 1, false),
+        Psock::new(weak, 2, false),
+    );
+    let map = Arc::new(CountMap {
+        unlinked: AtomicU32::new(0),
+    });
+    let redirect = Redirect {
+        target: full.clone(),
+        ingress: false,
+    };
+    let prog = Arc::new(Verdict {
+        pick: AtomicBool::new(true),
+        redir: IrqSafeSpinLock::new(Some(redirect.clone())),
+    });
+    let judge = PsockProgs {
+        skb_verdict: Some(prog.clone()),
+        ..PsockProgs::default()
+    };
+    let forward = PsockProgs {
+        skb_verdict: Some(Arc::new(Forward(redirect))),
+        ..PsockProgs::default()
+    };
+    let r = (|| {
+        link(&full, &map, &PsockProgs::default())?;
+        link(&filler, &map, &forward)?;
+        link(&p, &map, &judge)?;
+        let chunk = alloc::vec![0u8; 64 * 1024];
+        while full.backlog_bytes() < PSOCK_BACKLOG_MAX {
+            check(
+                crate::skmsg::rx_input(&filler, &chunk, 0) == Some(chunk.len()),
+                "the target did not fill",
+            )?;
+        }
+        for msg in [&b"Redirect"[..], b"mine"] {
+            send(c.client, msg).map_err(|_| "send failed")?;
+            settle();
+        }
+        shutdown(c.client, Shutdown::Write).map_err(|_| "shutdown failed")?;
+        settle();
+        check(
+            read_all(c.server) == Err(EAGAIN),
+            "end of stream before the last message",
+        )?;
+        check(
+            !tcp_core::readable(c.server) && !tcp_core::poll_state(c.server).readable,
+            "poll reported what a read does not give",
+        )?;
+        gate.open.store(true, Ordering::Relaxed);
+        crate::skmsg::pump(&full);
+        check(tcp_core::readable(c.server), "the last message was lost")?;
+        check(
+            read_all(c.server) == Ok(b"mine".to_vec()),
+            "the last message was not read",
+        )?;
+        check(
+            tcp_core::readable(c.server) && read_all(c.server) == Ok(Vec::new()),
+            "no end of stream after the last message",
+        )
+    })();
+    *prog.redir.lock() = None;
+    for psock in [&p, &filler, &full] {
+        crate::skmsg::release(psock);
+    }
+    r
+}
+
+fn smoke_sockmap_eof_after_backlog() -> TestResult {
+    finish(eof_after_backlog())
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_eof_after_backlog);

@@ -2931,10 +2931,15 @@ pub fn poll_state(id: u32) -> PollState {
         p.err |= err;
     }
     // `sk_is_readable`: what a sockmap verdict or redirect left to read.
-    let queued = crate::tcp_bpf::queued(id);
-    if queued != 0 {
-        p.readable = true;
-        p.rcv_bytes = p.rcv_bytes.saturating_add(queued);
+    if let Some((queued, blocked)) = crate::tcp_bpf::poll(id) {
+        if blocked {
+            p.readable = false;
+            p.rcv_bytes = 0;
+        }
+        if queued != 0 {
+            p.readable = true;
+            p.rcv_bytes = p.rcv_bytes.saturating_add(queued);
+        }
     }
     p
 }
@@ -3158,8 +3163,10 @@ pub fn readable(id: u32) -> bool {
     if let Some((readable, _, _)) = crate::xfrm::espintcp::poll(id) {
         return readable;
     }
-    if crate::tcp_bpf::queued(id) != 0 {
-        return true;
+    match crate::tcp_bpf::poll(id) {
+        Some((queued, _)) if queued != 0 => return true,
+        Some((_, true)) => return false,
+        _ => {}
     }
     match lookup_tcb(id) {
         Some(arc) => arc.lock().user_can_read(),
