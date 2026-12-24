@@ -430,13 +430,18 @@ impl PixFormat {
     }
 
     /// Maximum image size in bytes (`v4l2_pix_format.sizeimage`).
+    ///
+    /// 2 bytes a pixel for a compressed format; `image_size` also looks at
+    /// what the camera says. No frame is longer than [`MAX_FRAME_BYTES`].
+    ///
+    /// [`MAX_FRAME_BYTES`]: crate::uvc::MAX_FRAME_BYTES
     pub fn sizeimage(&self) -> u32 {
-        match self.fourcc {
-            V4L2_PIX_FMT_YUYV => self.width * self.height * 2,
-            V4L2_PIX_FMT_NV12 => self.width * self.height * 3 / 2,
-            // Compressed: upper bound at 2 bytes/pixel.
-            _ => self.width * self.height * 2,
-        }
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        let bytes = match self.fourcc {
+            V4L2_PIX_FMT_NV12 => pixels.saturating_mul(3) / 2,
+            _ => pixels.saturating_mul(2),
+        };
+        bytes.min(u64::from(crate::uvc::MAX_FRAME_BYTES)) as u32
     }
 }
 
@@ -445,6 +450,9 @@ impl PixFormat {
 pub struct FrameSize {
     pub width: u32,
     pub height: u32,
+    /// The most bytes the camera says a frame has, 0 if it does not (UVC
+    /// `dwMaxVideoFrameBufferSize`).
+    pub max_frame_bytes: u32,
     /// `(numerator, denominator)` seconds-per-frame, e.g. `(1, 30)` = 30 fps.
     /// For a continuous range this holds just the frame's default.
     pub intervals: Vec<(u32, u32)>,
@@ -812,12 +820,14 @@ pub fn default_formats() -> Vec<FmtEntry> {
                 FrameSize {
                     width: 640,
                     height: 480,
+                    max_frame_bytes: 0,
                     intervals: vec![(1, 30), (1, 15)],
                     continuous: None,
                 },
                 FrameSize {
                     width: 1280,
                     height: 720,
+                    max_frame_bytes: 0,
                     intervals: vec![(1, 30)],
                     continuous: None,
                 },
@@ -831,12 +841,14 @@ pub fn default_formats() -> Vec<FmtEntry> {
                 FrameSize {
                     width: 1280,
                     height: 720,
+                    max_frame_bytes: 0,
                     intervals: vec![(1, 30)],
                     continuous: None,
                 },
                 FrameSize {
                     width: 1920,
                     height: 1080,
+                    max_frame_bytes: 0,
                     intervals: vec![(1, 30)],
                     continuous: None,
                 },
@@ -1065,6 +1077,7 @@ pub fn uvc_to_v4l2_formats(formats: &[crate::uvc::StreamFormat]) -> Vec<FmtEntry
             sizes.push(FrameSize {
                 width: fm.width as u32,
                 height: fm.height as u32,
+                max_frame_bytes: fm.max_frame_bytes,
                 intervals,
                 continuous,
             });
@@ -1441,14 +1454,14 @@ fn enum_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 /// `fmt.pix` begins at **offset 8**, not 4: the `v4l2_format` union is
 /// 8-byte aligned because `v4l2_window` (a union member) holds pointers, so
 /// the `__u32 type` is followed by 4 bytes of padding.
-fn write_pix_format(b: &mut [u8], fmt: &PixFormat) {
+fn write_pix_format(b: &mut [u8], fmt: &PixFormat, sizeimage: u32) {
     wr_u32(b, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
     wr_u32(b, 8, fmt.width); // pix.width
     wr_u32(b, 12, fmt.height); // pix.height
     wr_u32(b, 16, fmt.fourcc); // pix.pixelformat
     wr_u32(b, 20, V4L2_FIELD_NONE); // pix.field
     wr_u32(b, 24, fmt.bytesperline()); // pix.bytesperline
-    wr_u32(b, 28, fmt.sizeimage()); // pix.sizeimage
+    wr_u32(b, 28, sizeimage); // pix.sizeimage
     wr_u32(b, 32, V4L2_COLORSPACE_SRGB); // pix.colorspace
 }
 
@@ -1456,14 +1469,14 @@ fn write_pix_format(b: &mut [u8], fmt: &PixFormat) {
 /// plane (UVC is single-planar). `pix_mp` begins at offset 8 like `pix`; its
 /// `plane_fmt[0]` is at offset 28 (`sizeimage`,`bytesperline`) and `num_planes`
 /// at offset 188.
-fn write_pix_format_mplane(b: &mut [u8], fmt: &PixFormat) {
+fn write_pix_format_mplane(b: &mut [u8], fmt: &PixFormat, sizeimage: u32) {
     wr_u32(b, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE); // type
     wr_u32(b, 8, fmt.width); // pix_mp.width
     wr_u32(b, 12, fmt.height); // pix_mp.height
     wr_u32(b, 16, fmt.fourcc); // pix_mp.pixelformat
     wr_u32(b, 20, V4L2_FIELD_NONE); // pix_mp.field
     wr_u32(b, 24, V4L2_COLORSPACE_SRGB); // pix_mp.colorspace
-    wr_u32(b, 28, fmt.sizeimage()); // plane_fmt[0].sizeimage
+    wr_u32(b, 28, sizeimage); // plane_fmt[0].sizeimage
     wr_u32(b, 32, fmt.bytesperline()); // plane_fmt[0].bytesperline
     b[188] = 1; // num_planes
 }
@@ -1479,16 +1492,34 @@ fn g_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     if btype != V4L2_BUF_TYPE_VIDEO_CAPTURE && !is_mplane(btype) {
         return errno(EINVAL);
     }
-    let fmt = dev.lock().format;
+    let (fmt, sizeimage) = {
+        let g = dev.lock();
+        (g.format, image_size(&g.formats, &g.format))
+    };
     for byte in b.iter_mut() {
         *byte = 0;
     }
     if is_mplane(btype) {
-        write_pix_format_mplane(b, &fmt);
+        write_pix_format_mplane(b, &fmt, sizeimage);
     } else {
-        write_pix_format(b, &fmt);
+        write_pix_format(b, &fmt, sizeimage);
     }
     0
+}
+
+/// `sizeimage` of `fmt`, and the length of a buffer for it: for a compressed
+/// format as much as the camera says a frame has, if that is more than
+/// [`PixFormat::sizeimage`].
+fn image_size(formats: &[FmtEntry], fmt: &PixFormat) -> u32 {
+    let told = formats
+        .iter()
+        .filter(|f| f.compressed && f.fourcc == fmt.fourcc)
+        .flat_map(|f| &f.sizes)
+        .filter(|s| (s.width, s.height) == (fmt.width, fmt.height))
+        .map(|s| s.max_frame_bytes)
+        .max()
+        .unwrap_or(0);
+    fmt.sizeimage().max(told.min(crate::uvc::MAX_FRAME_BYTES))
 }
 
 /// Resolve a requested (fourcc,w,h) to the closest supported format.
@@ -1540,6 +1571,7 @@ fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) ->
         return errno(EBUSY);
     }
     let adjusted = resolve_format(&g.formats, req_fourcc, req_w, req_h);
+    let sizeimage = image_size(&g.formats, &adjusted);
     if commit {
         g.format = adjusted;
     }
@@ -1548,9 +1580,9 @@ fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) ->
         *byte = 0;
     }
     if is_mplane(btype) {
-        write_pix_format_mplane(b, &adjusted);
+        write_pix_format_mplane(b, &adjusted, sizeimage);
     } else {
-        write_pix_format(b, &adjusted);
+        write_pix_format(b, &adjusted, sizeimage);
     }
     0
 }
@@ -1639,7 +1671,7 @@ fn reqbufs(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     if count > 0 {
         // Clamp to a sane maximum (vb2 caps at VB2_MAX_FRAME = 32).
         count = count.min(32);
-        let sizeimage = g.format.sizeimage() as usize;
+        let sizeimage = image_size(&g.formats, &g.format) as usize;
         let pages = sizeimage.div_ceil(PAGE).max(1);
         let buf_bytes = (pages * PAGE) as u32;
         for i in 0..count as usize {

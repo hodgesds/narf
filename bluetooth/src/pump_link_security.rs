@@ -35,7 +35,8 @@ use narf_filesystem::bluetooth::{
 };
 
 use super::{
-    BtRegisterStatus, Connection, OutboundKind, OutboundState, PumpCore, SmpSession, TX_QUEUE_LIMIT,
+    BtRegisterStatus, Connection, OutboundKind, OutboundState, PumpCore, SmpSession,
+    MAX_SERVICE_CHANNELS,
 };
 use crate::bond_store::FULL_KEY_SIZE;
 use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
@@ -71,9 +72,6 @@ const ENCRYPTED_AES_CCM: u8 = 0x02;
 /// HCI Unknown HCI Command: a controller without Read Encryption Key
 /// Size.
 const STATUS_UNKNOWN_COMMAND: u8 = 0x01;
-/// Most dynamic channels one BR/EDR link has open: as many as the LE CID
-/// range (0x0040..=0x007F) allows an LE link.
-const MAX_LINK_CHANNELS: usize = 64;
 
 /// The encryption of one link, as services see it.
 #[derive(Debug, Default)]
@@ -349,7 +347,6 @@ impl PumpCore {
             (BT_SECURITY_LOW, 0)
         };
         Some(BtLinkState {
-            tx_ready: conn.tx_queued < TX_QUEUE_LIMIT,
             sec_level,
             key_size,
         })
@@ -634,24 +631,64 @@ impl PumpCore {
                 *read = None;
             }
         }
+        for (_, link) in self.security_commands.iter_mut() {
+            if *link == Some(handle) {
+                *link = None;
+            }
+        }
     }
 
-    /// A Command Status refused one of the commands that secure a link,
-    /// so no completion event will come for it.
+    /// The controller was reset (§7.3.2) and answers none of the commands
+    /// from before.
+    pub(super) fn on_controller_reset(&mut self) {
+        self.key_size_reads.clear();
+        self.security_commands.clear();
+    }
+
+    /// Remember which link a command that secures one is for: its Command
+    /// Status names none (§7.7.15). Linux looks at the command it sent for
+    /// this too (`hci_cs_auth_requested`, `hci_cs_set_conn_encrypt`).
+    pub(super) fn note_security_command(&mut self, cmd: &crate::hci::Command) {
+        if !matches!(
+            cmd.opcode,
+            op::HCI_AUTHENTICATION_REQUESTED
+                | op::HCI_SET_CONNECTION_ENCRYPTION
+                | op::HCI_LE_START_ENCRYPTION
+        ) {
+            return;
+        }
+        if let [lo, hi, ..] = cmd.params[..] {
+            let handle = u16::from_le_bytes([lo, hi]) & 0x0FFF;
+            self.security_commands.push_back((cmd.opcode, Some(handle)));
+        }
+    }
+
+    /// A Command Status came for one of the commands that secure a link.
+    /// When it refuses the command, no completion event will come, and the
+    /// link it was for fails. Statuses come in the order of the commands;
+    /// one more than were sent here is for a raw socket's command and may
+    /// be about any link at that step, so that all of those fail.
     pub(super) fn on_security_command_refused(&mut self, opcode: u16, status: u8) {
+        let sent = self
+            .security_commands
+            .iter()
+            .position(|(o, _)| *o == opcode)
+            .and_then(|i| self.security_commands.remove(i));
         if status == 0 {
             return;
         }
         self.on_key_size_read(opcode, status, &[]);
+        let concerns = |handle: u16| sent.is_none_or(|(_, link)| link == Some(handle));
         if opcode == op::HCI_LE_START_ENCRYPTION {
             for conn_idx in 0..self.connections.len() {
-                if self.connections[conn_idx].cipher.starting {
+                let conn = &self.connections[conn_idx];
+                if conn.cipher.starting && concerns(conn.handle) {
                     self.le_encryption_refused(conn_idx);
                 }
             }
             return;
         }
-        for handle in self.classic_security_refused(opcode, status) {
+        for handle in self.classic_security_refused(opcode, status, concerns) {
             self.link_security_settled(handle);
         }
     }
@@ -1166,17 +1203,21 @@ impl PumpCore {
         // A peer must not reuse the source CID of an open channel; no
         // classic result code this stack sends names that case.
         let channels = &self.connections[conn_idx].channels;
+        let services = channels
+            .iter()
+            .filter(|c| match c {
+                Channel::BrEdr(c) => !matches!(c.service, ChannelService::Generic { .. }),
+                Channel::Le(_) => false,
+            })
+            .count();
         if channels.iter().any(|c| c.peer_cid() == source_cid)
-            || channels.len() >= MAX_LINK_CHANNELS
+            || (listener.kind != ServerKind::Generic && services >= MAX_SERVICE_CHANNELS)
             || self.backlog_full(ServiceSpace::BrEdr, psm, &listener)
         {
             return refuse(l2cap::CONN_RESULT_REFUSED_NO_RESOURCES, out);
         }
-        // The BR/EDR allocator wraps and reuses CIDs without tracking the
-        // open set: refuse rather than aliasing an open channel.
-        let local_cid = match self.connections[conn_idx].cid_alloc.alloc_bredr() {
-            Some(cid) if self.connections[conn_idx].channel_pos(cid).is_none() => cid,
-            _ => return refuse(l2cap::CONN_RESULT_REFUSED_NO_RESOURCES, out),
+        let Some(local_cid) = self.alloc_cid(conn_idx) else {
+            return refuse(l2cap::CONN_RESULT_REFUSED_NO_RESOURCES, out);
         };
         let mut channel = BrEdrChannel::new(local_cid, source_cid, psm, listener.kind);
         channel.sec_level = listener.sec_level;

@@ -124,6 +124,11 @@ impl LoopbackTransport {
         })
     }
 
+    /// Set the largest msize the server agrees to.
+    pub fn set_server_msize(&self, msize: u32) {
+        self.inner.lock().server_msize = msize;
+    }
+
     /// Set the stat(5) `atime` / `mtime` the server reports for the child
     /// `name`, or for the root directory when `name` is `None`. Returns
     /// `false` if no such child exists.

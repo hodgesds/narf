@@ -754,6 +754,7 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
 /// failure aborts the power-on; POWERED stays off.
 fn power_on_apply(index: u16) -> Result<(), u8> {
     issue(index, op::HCI_RESET, &[])?;
+    crate::pump::note_controller_reset(index as usize);
     issue(
         index,
         op::HCI_SET_EVENT_MASK,

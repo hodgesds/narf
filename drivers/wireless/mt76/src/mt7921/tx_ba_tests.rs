@@ -459,26 +459,23 @@ fn close() -> Result<(), &'static str> {
     {
         return Err("midstream hardware sequence was guessed or reset");
     }
-    let mut exhausted = joined(6, false, false)?;
-    for _ in 0..255 {
-        if !exhausted.station.tx_ba.begin_connection()
-            || exhausted.station.tx_ba.start(OWN, AP, 6) != Ok(true)
-        {
-            return Err("bounded native dialog inventory fixture");
+    // The dialog token is a `u8` that wraps (`dialog_token_allocator`), so a long
+    // connection goes on starting sessions.
+    let mut old = joined(6, false, false)?;
+    for _ in 0..256 {
+        if !old.station.tx_ba.begin_connection() || old.station.tx_ba.start(OWN, AP, 6) != Ok(()) {
+            return Err("a used token kept a request back");
         }
-        exhausted.station.tx_ba.fallback();
+        old.station.tx_ba.fallback();
     }
-    if !exhausted.station.tx_ba.begin_connection() {
-        return Err("clean exhausted-dialog peer fixture");
+    if !old.station.tx_ba.begin_connection() {
+        return Err("peer after 256 requests");
     }
-    let before = exhausted.backend.frames.len();
-    if run(exhausted.negotiate_transmit_ba()) != Ok(false)
-        || exhausted.backend.frames.len() != before
-        || !matches!(exhausted.state, State::Associated { .. })
-    {
-        return Err("dialog exhaustion reused an old token or broke fresh non-BA association");
+    let before = old.backend.frames.len();
+    establish(&mut old)?;
+    if old.backend.frames[before].1.get(24..27) != Some(&[3, 0, 1][..]) {
+        return Err("the token after 255 and 0 is not 1");
     }
-    run(exhausted.send_ethernet(&frame(0))).map_err(|_| "exhausted-dialog non-BA data")?;
     Ok(())
 }
 fn mt76_tx_ba_native_close_precedes_keys_and_midstream_sequence_is_not_guessed() -> TestResult {
@@ -537,6 +534,46 @@ fn late_control() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// More frames than one pass takes. mac80211 never stops receive for an
+/// originator setup (agg-tx.c), so they neither end it nor get lost.
+fn busy_ring() -> Result<(), &'static str> {
+    const FRAMES: u16 = 70;
+    let mut session = joined(6, false, false)?;
+    for n in 0..FRAMES {
+        let mut f = vec![0; 24];
+        f[..2].copy_from_slice(&[8, 2]);
+        f[4..10].copy_from_slice(&OWN);
+        f[10..16].copy_from_slice(&AP);
+        f[16..22].copy_from_slice(&AP);
+        f[22..24].copy_from_slice(&(n << 4).to_le_bytes());
+        f.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1, 2, 3]);
+        session.backend.tx_ba_late_rx.push_back(descriptor(&f));
+    }
+    if run(session.negotiate_transmit_ba()) != Ok(true) || !session.station.tx_ba.active() {
+        return Err("a busy receive ring ended the originator setup");
+    }
+    let mut received = 0;
+    for _ in 0..2 * FRAMES {
+        if session
+            .receive_ethernet()
+            .map_err(|_| "receive after a busy ring")?
+            .is_some()
+        {
+            received += 1;
+        }
+    }
+    if received != FRAMES {
+        return Err("frames of a busy receive ring were lost");
+    }
+    Ok(())
+}
+fn mt76_tx_ba_busy_receive_ring_keeps_the_setup_and_every_frame() -> TestResult {
+    busy_ring().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/tx_ba",
+    mt76_tx_ba_busy_receive_ring_keeps_the_setup_and_every_frame
+);
 fn mt76_tx_ba_actual_rx_idle_drains_data_ahead_of_peer_close_before_activation() -> TestResult {
     late_control().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }

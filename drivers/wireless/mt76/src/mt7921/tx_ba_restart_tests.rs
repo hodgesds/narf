@@ -52,6 +52,28 @@ fn txs(pid: u8, tid: u8, sn: u16) -> Vec<u8> {
     .flat_map(u32::to_le_bytes)
     .collect()
 }
+/// The answer to a request comes in with the packets, and takes effect in the
+/// control pass after that.
+fn settle(session: &mut NativeSession) -> Result<(), &'static str> {
+    let step = session
+        .step_network(None)
+        .map_err(|_| "packet step for an answer")?;
+    if !step.received.is_empty() {
+        return Err("an answer was taken for data");
+    }
+    run(Box::pin(session.service_keys())).map_err(|_| "control pass for an answer")
+}
+/// A downlink frame that is not in any session's order.
+fn downlink(sequence: u16) -> Vec<u8> {
+    let mut f = vec![0; 24];
+    f[..2].copy_from_slice(&[8, 2]);
+    f[4..10].copy_from_slice(&[2, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    f[10..16].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    f[16..22].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    f[22..24].copy_from_slice(&(sequence << 4).to_le_bytes());
+    f.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1, 2, 3]);
+    descriptor(&f)
+}
 fn restart() -> Result<(), &'static str> {
     for secure in [false, true] {
         for tid in 0..8 {
@@ -128,6 +150,7 @@ fn restart() -> Result<(), &'static str> {
             let next = (observed + 1) & 4095;
             session.backend.tx_status.push_back(txs(3, tid, observed));
             run(Box::pin(session.service_keys())).map_err(|_| "native SN-based ADDBA restart")?;
+            settle(&mut session)?;
             if !session.station.tx_ba.active_tid(tid)
                 || !session.station.tx_ba.active_tid(other)
                 || session.station.tx_restart.is_some()
@@ -158,6 +181,131 @@ fn restart() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// `mt76_connac2_tx_check_aggr` and `ieee80211_start_tx_ba_session`: traffic
+/// starts a session per TID, and a request that fails is repeated.
+fn on_traffic() -> Result<(), &'static str> {
+    let mut session = joined(false)?;
+    session.station.tx_ba_on_traffic = true;
+    if session.start_ethernet(&frame(2)) != Err(Error::Busy) || !session.keys_pending() {
+        return Err("the first frame of a TID did not ask for a session");
+    }
+    run(Box::pin(session.service_keys())).map_err(|_| "request on traffic")?;
+    settle(&mut session)?;
+    if !session.station.tx_ba.active_tid(2)
+        || session.station.tx_ba.active_tid(0)
+        || session.keys_pending()
+    {
+        return Err("traffic did not start the session of its own TID");
+    }
+    run(session.send_ethernet(&frame(2))).map_err(|_| "data of a started session")?;
+    if session.backend.data_aggregation.last() != Some(&true) {
+        return Err("data of a started session was not aggregated");
+    }
+    // No answer. Only the frames of the TID wait for it (`ieee80211_agg_stop_txq`).
+    session.backend.tx_ba_offer = None;
+    let step = session
+        .step_network(Some(&frame(4)))
+        .map_err(|_| "first frame of another TID")?;
+    if step.transmitted || !step.again {
+        return Err("another TID did not ask for its own session");
+    }
+    // Without an ACK either: mac80211 ignores the status of the request.
+    session.backend.unacked_status.push_back(1);
+    run(Box::pin(session.service_keys())).map_err(|_| "request without an answer")?;
+    let sent = session.backend.data_tids.len();
+    let second = {
+        let mut frame = frame(4);
+        frame[59] = 0x64;
+        frame
+    };
+    for (n, bytes) in [&frame(4), &second, &frame(5)].into_iter().enumerate() {
+        session.backend.packets.push_back(downlink(n as u16));
+        let step = session
+            .step_network(Some(bytes))
+            .map_err(|_| "step during the wait for an answer")?;
+        if !step.transmitted
+            || step.received.len() != 1
+            || session.backend.data_tids.len() != sent + usize::from(n == 2)
+        {
+            return Err("the wait for an answer held back more than the frames of its TID");
+        }
+        session.poll_data_tx().map_err(|_| "data of another TID")?;
+        run(Box::pin(session.service_keys())).map_err(|_| "control pass during the wait")?;
+    }
+    if session.backend.data_tids.last() != Some(&5)
+        || session.backend.data_aggregation.last() != Some(&false)
+        || session.keys_pending()
+        || session
+            .service_deadline()
+            .is_none_or(|at| at > session.backend.now_ns() + 1_000_000_000)
+    {
+        return Err("the wait for an answer has no end or stopped the other TIDs");
+    }
+    // `ADDBA_RESP_INTERVAL` later the request ends with a DELBA. One of the
+    // frames that waited goes out in order, then the next one asks again.
+    let ticks = session.backend.ticks.get();
+    session.backend.ticks.set(ticks + 1_000_000_000);
+    if !session.keys_pending() {
+        return Err("an unanswered request never ends");
+    }
+    let before = session.backend.frames.len();
+    run(Box::pin(session.service_keys())).map_err(|_| "end of an unanswered request")?;
+    if session.station.tx_ba.active_tid(4)
+        || !matches!(session.state, State::Associated { .. })
+        || session.backend.frames.len() != before + 1
+        || session.backend.frames[before].1.get(24..30) != Some(&[3, 2, 0, 0x48, 37, 0][..])
+    {
+        return Err("a request without an answer started a session or ended the link");
+    }
+    let step = session
+        .step_network(None)
+        .map_err(|_| "frames that waited")?;
+    if !step.again
+        || session.backend.frames.last().map(|(_, bytes)| bytes) != Some(&frame(4))
+        || session.station.tx_ba_wanted != Some(4)
+    {
+        return Err("a failed request lost a frame, changed their order or was not repeated");
+    }
+    session.poll_data_tx().map_err(|_| "first frame's status")?;
+    // The next request needs the sequence number that the hardware uses.
+    session.station.tx_ba_on_traffic = false;
+    session.station.tx_ba_wanted = None;
+    session
+        .step_network(None)
+        .map_err(|_| "last frame that waited")?;
+    session.poll_data_tx().map_err(|_| "last frame's status")?;
+    if session.backend.frames.last().map(|(_, bytes)| bytes) != Some(&second)
+        || !session.station.tx_ba_waiting.is_empty()
+    {
+        return Err("a frame that waited for an answer was lost");
+    }
+    session.station.tx_ba_on_traffic = true;
+    // After four requests in a row the TID waits 15 seconds.
+    let now = session.backend.now_ns();
+    let agreement = session.station.tx_ba.get_mut(4).map_err(|_| "TID 4")?;
+    while agreement.may_request(now) {
+        agreement.count_request(now);
+    }
+    if agreement.may_request(now + 14_999_999_999) || !agreement.may_request(now + 15_000_000_000) {
+        return Err("the pause after a burst of requests is not 15 seconds");
+    }
+    for _ in 0..12 {
+        agreement.count_request(now);
+    }
+    if agreement.may_request(u64::MAX) {
+        return Err("requests without success never end");
+    }
+    session.station.tx_ba_wanted = None;
+    run(session.send_ethernet(&frame(4))).map_err(|_| "data without a session")?;
+    Ok(())
+}
+fn mt76_traffic_starts_an_originator_session_per_tid_and_repeats_it() -> TestResult {
+    on_traffic().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/tx_ba",
+    mt76_traffic_starts_an_originator_session_per_tid_and_repeats_it
+);
 fn mt76_midstream_restart_uses_real_native_sequence_all_tids_without_invented_packets() -> TestResult
 {
     restart().map_or_else(TestResult::Fail, |()| TestResult::Pass)
@@ -168,6 +316,22 @@ kernel_test_in!(
 );
 
 fn errors() -> Result<(), &'static str> {
+    // A status that is there counts, however late the station looks at it.
+    {
+        let mut session = joined(true)?;
+        run(session.send_ethernet(&frame(3))).map_err(|_| "traffic before a late look")?;
+        run(Box::pin(session.request_transmit_ba_restart_tid(3)))
+            .map_err(|_| "sample request before a late look")?;
+        run(session.send_ethernet(&frame(3))).map_err(|_| "sample before a late look")?;
+        let ticks = session.backend.ticks.get();
+        session.backend.ticks.set(ticks + 3_000_000_000);
+        session.backend.tx_status.push_back(txs(3, 3, 123));
+        run(Box::pin(session.service_keys())).map_err(|_| "late look at a status")?;
+        settle(&mut session)?;
+        if !session.station.tx_ba.active_tid(3) {
+            return Err("a status that was there cost the session");
+        }
+    }
     for timeout in [false, true] {
         let mut session = joined(true)?;
         let epoch = session.receive_epoch;
@@ -183,12 +347,18 @@ fn errors() -> Result<(), &'static str> {
         } else {
             session.backend.tx_status.push_back(txs(3, 2, 123));
         }
-        let error = if timeout {
-            Error::Timeout
-        } else {
-            Error::MalformedEvent
-        };
-        if run(Box::pin(session.service_keys())) != Err(error)
+        let result = run(Box::pin(session.service_keys()));
+        if timeout {
+            // A lost TX status costs the session, not the link (mt76
+            // `mt76_tx_status_skb_get`, `MT_TX_STATUS_SKB_TIMEOUT`).
+            if result != Ok(())
+                || !matches!(session.state, State::Associated { .. })
+                || session.station.tx_restart.is_some()
+                || session.station.tx_ba.active_tid(3)
+            {
+                return Err("a missing TXS ended the link or invented a sequence");
+            }
+        } else if result != Err(Error::MalformedEvent)
             || !matches!(session.state, State::Failed { .. })
             || session.receive_current(epoch) != Ok(false)
             || session.backend.receive_open
@@ -265,6 +435,7 @@ fn final_fragment() -> Result<(), &'static str> {
     }
     session.backend.tx_status.push_back(txs(3, 5, 0x73));
     run(Box::pin(session.service_keys())).map_err(|_| "fragment actual SN ADDBA")?;
+    settle(&mut session)?;
     if !session.station.tx_ba.active_tid(5) {
         return Err("final-fragment native sequence did not activate BA");
     }

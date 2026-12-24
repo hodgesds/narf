@@ -2999,6 +2999,7 @@ fn smoke_power_state_freeze_end_to_end() -> TestResult {
     let result = smoke_power_state_freeze_end_to_end_body();
     #[cfg(not(feature = "kernel-test"))]
     let result = TestResult::Skip("requires scoped async-PM kernel fixture");
+    narf_power::s2idle::__test_reset();
     narf_power::device_pm::__reset_for_test();
     for entry in &saved {
         match &entry.ops {
@@ -3091,6 +3092,7 @@ fn smoke_power_state_freeze_end_to_end_body() -> TestResult {
         Some(k) => k,
         None => return TestResult::Fail("/sys/power kobject missing after populate"),
     };
+    narf_power::s2idle::__test_arm_s2idle();
     match kobj.attr_store("state", b"freeze\n") {
         Some(Err(narf_filesystem::FsError::NoDevice)) => {}
         _ => return TestResult::Fail("unwired freeze store was not refused with NoDevice"),
@@ -3114,8 +3116,7 @@ fn smoke_power_state_freeze_end_to_end_body() -> TestResult {
         }),
     );
 
-    // Arm the park and model the wake source.
-    narf_power::s2idle::__test_arm_s2idle();
+    // Model the wake source.
     narf_power::s2idle::__test_set_park_step_hook(Some(composition_park_step_latch));
 
     // The userspace write — `echo freeze > /sys/power/state` at
@@ -3158,34 +3159,38 @@ fn smoke_power_state_freeze_end_to_end_body() -> TestResult {
         return TestResult::Fail("phase did not return to Idle after the freeze cycle");
     }
 
-    // The hook's other half: `mem` queues Suspend — never Freeze —
-    // and the platform executor runs the S3 core. Unarmed here, so
-    // the core walks the phases and declines; the queue/executor
-    // contract is what is pinned. Skipped where S3 does not parse.
-    if narf_power::suspend::s3_supported() {
-        match kobj.attr_store("state", b"mem\n") {
-            Some(Ok(())) => {}
-            _ => return TestResult::Fail("mem store refused with the composition installed"),
-        }
-        if service::pending_actions() != 1 {
-            return TestResult::Fail("mem store did not queue the Suspend action");
-        }
+    // `mem` is s2idle here: S3 is not armed. A request that was queued
+    // before the state went away, and the actions of the lid and the
+    // buttons, end at the executor: no task, no hook, no device.
+    match kobj.attr_store("state", b"mem\n") {
+        Some(Ok(())) => {}
+        _ => return TestResult::Fail("mem store refused with the composition installed"),
+    }
+    if service::pending_actions() != 4 {
+        return TestResult::Fail("mem did not queue the variant mem_sleep names");
+    }
+    narf_power::s2idle::__test_reset();
+    for action in [
+        narf_power::service::PowerAction::Freeze,
+        narf_power::service::PowerAction::Suspend,
+    ] {
+        service::request_action(action);
         if service::pump_pending() != 1 {
-            return TestResult::Fail("pump did not execute the queued suspend");
+            return TestResult::Fail("pump did not hand the queued action to the executor");
         }
-        let Some(request) = crate::power_service::last_sleep_request() else {
-            return TestResult::Fail("mem executor retained no observable request");
-        };
-        if !drive_composition_until(|| request.result().is_some())
-            || request.result() != Some(Err(narf_power::SuspendError::NotImplemented))
-            || entered.load(core::sync::atomic::Ordering::Acquire) != 2
-            || resumed.load(core::sync::atomic::Ordering::Acquire) != 2
-        {
-            return TestResult::Fail("unarmed mem request lost async hooks or observable refusal");
+        let refused = crate::power_service::last_sleep_request()
+            .is_some_and(|r| r.result() == Some(Err(narf_power::SuspendError::NotImplemented)));
+        if !refused || entered.load(core::sync::atomic::Ordering::Acquire) != 1 {
+            return TestResult::Fail("a state that cannot be entered was not refused at once");
         }
-        if narf_power::suspend::current_phase() != narf_power::SuspendPhase::Idle {
-            return TestResult::Fail("phase did not return to Idle after the mem cycle");
+    }
+    for state in [&b"freeze\n"[..], b"mem\n"] {
+        if kobj.attr_store("state", state) != Some(Err(narf_filesystem::FsError::InvalidData)) {
+            return TestResult::Fail("a store of an unavailable state was not EINVAL");
         }
+    }
+    if service::pending_actions() != 0 {
+        return TestResult::Fail("a refused store queued an action");
     }
 
     // Clean up the test seams. The composition itself stays
@@ -3222,6 +3227,7 @@ fn smoke_spawned_sleep_rechecks_captured_invoke_after_pending_prepare() -> TestR
         }),
     );
     let cap = Cap::<narf_power::Power, Invoke>::bootstrap();
+    narf_power::s2idle::__test_arm_s2idle();
     let request = crate::power_service::schedule_sleep(PowerAction::Freeze, cap);
     struct Cleanup {
         cap: Cap<narf_power::Power, Invoke>,
@@ -3235,6 +3241,7 @@ fn smoke_spawned_sleep_rechecks_captured_invoke_after_pending_prepare() -> TestR
             }
             self.allow.store(true, Ordering::Release);
             let _ = drive_composition_until(|| self.request.result().is_some());
+            narf_power::s2idle::__test_reset();
         }
     }
     let _cleanup = Cleanup {
@@ -5814,7 +5821,7 @@ fn smoke_intel_adl_admission_refuses_bind() -> TestResult {
         let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
         match intel_adl_admission::probe(mk(intel_adl_admission::ADMISSION_VENDOR, did, class), cap)
         {
-            Err(ProbeError::Other(reason)) => {
+            Err(ProbeError::NotDriven(reason)) => {
                 let Some(admission) = intel_adl_admission::admission_for(did) else {
                     return TestResult::Fail("adl admission entry vanished");
                 };

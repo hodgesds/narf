@@ -157,8 +157,10 @@ pub mod writeback;
 mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
+mod devfs_kvm_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
+mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
@@ -396,7 +398,9 @@ pub struct InodeAttrs {
     /// `st_nlink`. An `O_TMPFILE` inode legitimately reports 0 — Linux
     /// creates it with `inode->i_nlink == 0` and `linkat` is what raises
     /// it — so this is reported whenever the filesystem tracks links at
-    /// all, which [`InodeAttrs::tracked`] records.
+    /// all, which [`InodeAttrs::tracked`] records. A filesystem that is not
+    /// `tracked`, as it shows the count by `statx_async` alone, still says here
+    /// how many names a file has, or 0 (overlayfs asks).
     pub nlink: u32,
     /// `st_dev` — the filesystem's anonymous device number
     /// (`get_anon_bdev`). Distinguishing mounts is what makes `rename`
@@ -1150,6 +1154,8 @@ impl<T: core::any::Any + Send + Sync> MmapLifetime for T {}
 /// both under one lock, preventing reconfiguration between an ownership
 /// lookup and a frame lookup.
 pub struct MmapBacking {
+    /// One physical address for each page. For a `MAP_SHARED` mapping 0 is a
+    /// page the device has nothing for: an access there is `SIGBUS`.
     pub frames: Vec<u64>,
     pub lifetime: Option<Arc<dyn MmapLifetime>>,
     /// Memory type the device asks for its user leaves — the typed form of
@@ -1715,24 +1721,35 @@ pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
     pos: u64,
     max: usize,
 ) -> Result<Vec<ReaddirEntry>, FsError> {
-    let first = pos.max(DIR_POS_FIRST);
-    if first >= DIR_POS_MAX {
+    let Some(ordinal) = dir_ordinal(pos) else {
         return Ok(Vec::new());
-    }
-    let ordinal = usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX);
+    };
     let entries = match dir.enumerate_async(ordinal, max).await {
         Err(FsError::Unsupported) => dir.enumerate(ordinal, max),
         other => other?,
     };
-    Ok(entries
+    Ok(entries_from_ordinal(ordinal, entries))
+}
+
+/// The ordinal that [`readdir_by_ordinal`] lists from at position `pos`;
+/// `None` past the last position.
+pub fn dir_ordinal(pos: u64) -> Option<usize> {
+    let first = pos.max(DIR_POS_FIRST);
+    (first < DIR_POS_MAX).then(|| usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX))
+}
+
+/// `entries`, the first of them the `ordinal`-th of its directory, with the
+/// positions of [`readdir_by_ordinal`].
+pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) -> Vec<ReaddirEntry> {
+    entries
         .into_iter()
-        .zip(first + 1..)
+        .zip(DIR_POS_FIRST + ordinal as u64 + 1..)
         .map(|((name, file_type), next)| ReaddirEntry {
             name,
             file_type,
             next: next.min(DIR_POS_MAX),
         })
-        .collect())
+        .collect()
 }
 
 /// What an open directory keeps between reads — Linux's `file->private_data`
@@ -2189,6 +2206,13 @@ pub trait FileOps: Send + Sync {
     /// (0, 0) — owned by root. ext2 / minix / virtiofs override.
     fn owners(&self) -> (u32, u32) {
         (0, 0)
+    }
+
+    /// Whether the calling task gets what the mode gives the owner although it
+    /// is not the owner (`net_ctl_permissions`: CAP_NET_ADMIN over the
+    /// namespace that a `net.*` sysctl belongs to).
+    fn grants_owner_mode(&self) -> bool {
+        false
     }
 
     /// Update `st_uid` / `st_gid`. Default returns Unsupported;
@@ -3019,8 +3043,8 @@ pub trait FileOps: Send + Sync {
     }
 
     /// If this fd is a terminal a process can have as its controlling tty,
-    /// return its stable id: [`TTY_ID_CONSOLE`] for the boot console, or
-    /// the `/dev/pts/<N>` index for a PTY slave. `None` for non-ttys. Used
+    /// return its stable id: [`tty_id_vt`] or [`tty_id_serial`] for a console
+    /// tty, or the `/dev/pts/<N>` index for a PTY slave. `None` for non-ttys. Used
     /// by the job-control SIGTTIN/SIGTTOU check to match the fd against the
     /// caller's controlling terminal. Default: not a tty.
     fn tty_id(&self) -> Option<u32> {
@@ -3055,6 +3079,15 @@ pub trait FileOps: Send + Sync {
     /// object is not a tty.
     fn tty_acquire_controlling(&self, _arg: usize, _readable: bool) -> Result<bool, FsError> {
         Ok(false)
+    }
+
+    /// The lock that a `write(2)` to this tty holds from its first byte to
+    /// its last. `Some` also says that [`Self::write`] may take a part of the
+    /// buffer and that a blocking `write(2)` waits for room for the rest
+    /// (`iterate_tty_write`, `n_tty_write`). Default: `None`, for a file that
+    /// is no pty.
+    fn tty_write_lock(&self) -> Option<&devfs_pty::WriteLock> {
+        None
     }
 
     /// True when this tty has `TOSTOP` set (background writes raise
@@ -3336,8 +3369,7 @@ pub fn fs_inode_can_poll(file_type: FileType) -> bool {
 
 // ── Controlling-tty ids ─────────────────────────────────────────
 
-/// Stable [`FileOps::tty_id`] for the VT console tty (`/dev/tty0`,
-/// `/dev/ttyN`, and `/dev/console` when the console is a VT). A reserved
+/// Stable [`FileOps::tty_id`] for VT 1's tty, `/dev/tty1`. A reserved
 /// high value so it never collides with a `/dev/pts/<N>` PTY index (those
 /// count up from 0). The userspace controlling-tty table uses the same value
 /// (`handlers::CTTY_CONSOLE`).
@@ -3362,14 +3394,40 @@ pub const fn tty_id_serial(n: u32) -> u32 {
     TTY_ID_SERIAL0 - n
 }
 
-/// True for the kernel console ttys (the VT tty and the UART's tty),
+/// The ids of the VTs from 2 on follow this one.
+const TTY_ID_VT_BASE: u32 = 0xFFFF_FE00;
+
+/// Stable [`FileOps::tty_id`] for VT `n`'s tty, `/dev/tty<n>`
+/// (`1..=vt::MAX_VT`). The block is far below the UARTs', and as far above
+/// the `/dev/pts/<N>` indices.
+pub const fn tty_id_vt(n: u32) -> u32 {
+    if n == 1 {
+        TTY_ID_CONSOLE
+    } else {
+        TTY_ID_VT_BASE + n
+    }
+}
+
+/// The VT whose tty has the id `id`.
+pub const fn vt_of_tty_id(id: u32) -> Option<u32> {
+    if id == TTY_ID_CONSOLE {
+        Some(1)
+    } else if id > TTY_ID_VT_BASE + 1 && id <= TTY_ID_VT_BASE + vt::MAX_VT {
+        Some(id - TTY_ID_VT_BASE)
+    } else {
+        None
+    }
+}
+
+/// True for the kernel console ttys (the VTs' and the UART's tty),
 /// as opposed to PTYs. This covers the probed-UART ttys too: a
 /// `ttyS1` fd must take the console path in `/dev/tty` opens, PTY
 /// job-control filtering and console-reader accounting, exactly like
 /// `ttyS0` — it is a console tty, just not a registered `console=`
 /// console (see [`console_tty`] docs).
 pub const fn is_console_tty_id(id: u32) -> bool {
-    id == TTY_ID_CONSOLE || (id <= TTY_ID_SERIAL0 && id >= TTY_ID_SERIAL0 - MAX_EXTRA_SERIAL_TTYS)
+    vt_of_tty_id(id).is_some()
+        || (id <= TTY_ID_SERIAL0 && id >= TTY_ID_SERIAL0 - MAX_EXTRA_SERIAL_TTYS)
 }
 
 // ── POSIX poll(2) event bits ────────────────────────────────────
@@ -3696,7 +3754,9 @@ pub trait DirOps: Send + Sync {
     ///   position is therefore NOT an ordinal: it must survive the removal
     ///   of the entries before it (POSIX `readdir`, Linux btrfs
     ///   `DIR_INDEX` offsets, tmpfs `simple_offset`, ext2/FAT byte offsets).
-    /// - Fewer than `max` entries means the listing is exhausted.
+    /// - Fewer than `max` entries means the listing is exhausted, or that
+    ///   the directory is damaged after them: the call at the last `next`
+    ///   returns the error.
     /// - Any position a `next` named stays valid after the entry it followed
     ///   is removed (`telldir`/`seekdir` round-trip).
     ///
@@ -4133,6 +4193,20 @@ pub trait DirOps: Send + Sync {
 
 // ── FsInstance ─────────────────────────────────────────────────────
 
+/// [`FsInstance::inode_identity`] of the filesystems whose nodes are global, so
+/// that every mount shows the same ones. No object has such an address.
+/// LINUX-GAP: proc is one superblock for each PID namespace, and sysfs one for
+/// each network namespace.
+pub mod shared_inodes {
+    pub const DEVTMPFS: usize = 1;
+    pub const SYSFS: usize = 2;
+    pub const PROC: usize = 3;
+    pub const CGROUP2: usize = 4;
+    pub const DEBUGFS: usize = 5;
+    pub const SECURITYFS: usize = 6;
+    pub const MQUEUE: usize = 7;
+}
+
 /// One mounted filesystem.
 pub trait FsInstance: Send + Sync + 'static {
     /// The filesystem and the ID mapping of an ID-mapped mount
@@ -4175,6 +4249,16 @@ pub trait FsInstance: Send + Sync + 'static {
     /// adapters that forward a source filesystem override it.
     fn backing_identity(&self) -> usize {
         self as *const Self as *const () as usize
+    }
+
+    /// What the [`InodeKey`]s of its inodes are unique in: filesystem objects that
+    /// say the same show the same inodes, and are one superblock on Linux.
+    /// Differs from [`Self::backing_identity`] where every mount is an object with
+    /// a state of its own over shared inodes: the subvolumes of a btrfs, and
+    /// pseudo filesystems whose nodes are global ([`shared_inodes`]). An address
+    /// that `self` keeps from being used again, or one of those numbers.
+    fn inode_identity(&self) -> usize {
+        self.backing_identity()
     }
 
     /// Whether every mount of this filesystem is read-only regardless of the
@@ -9800,6 +9884,9 @@ impl FsInstance for BindMount {
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
+    fn kill_sb(&self) {
+        self.source.kill_sb();
+    }
     fn name(&self) -> &str {
         // POSIX `mount(2)` / `proc(5)` both report bind mounts with
         // their source FS name; matches Linux's /proc/mounts shape
@@ -9808,6 +9895,9 @@ impl FsInstance for BindMount {
     }
     fn backing_identity(&self) -> usize {
         self.backing_identity
+    }
+    fn inode_identity(&self) -> usize {
+        self.source.inode_identity()
     }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
@@ -9915,11 +10005,17 @@ impl FsInstance for FileMount {
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
     }
+    fn kill_sb(&self) {
+        self.source.kill_sb();
+    }
     fn name(&self) -> &str {
         &self.fs_name
     }
     fn backing_identity(&self) -> usize {
         self.backing_identity
+    }
+    fn inode_identity(&self) -> usize {
+        self.source.inode_identity()
     }
     fn root_file(&self) -> Option<Arc<dyn FileOps>> {
         Some(self.file.clone())

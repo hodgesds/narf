@@ -521,7 +521,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `rfcomm_check_security`): SDP is open to any BR/EDR link; every
   other BR/EDR service needs encryption with a key of at least 7
   bytes, read with Read Encryption Key Size (Vol 4 Part E §7.5.7)
-  after each Encryption Change. LOW asks nothing of an LE link;
+  after each Encryption Change. A Command Status that refuses an
+  authentication or encryption command fails the link the command was
+  sent for, and no other; an HCI_Reset leaves none of them waiting. LOW asks nothing of an LE link;
   MEDIUM asks for encryption, HIGH for a key from an authenticated
   pairing, FIPS also for P-256 and 16 bytes. A BR/EDR request that
   comes before a paired link is encrypted, or before its key length
@@ -552,7 +554,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   requests are refused with Insufficient Encryption or Insufficient
   Authentication. When encryption stops, HIGH and FIPS channels are
   closed. `pump::link_state` reports a link's level, key length and
-  whether its transmit queue has room.
+  whether it is there at all.
   `pump::take_pending_channel` / `pending_channel` claim/peek the
   oldest unclaimed peer-opened channel for a listener's PSM;
   `pump::send_channel` sends one SDU (LE CoC: K-frame segmentation
@@ -574,16 +576,31 @@ identity and complete firmware/protocol enable before generic HCI commands.
   when a Generic channel opens, data lands on a
   socket-claimable channel or a link ends, and after every step that
   did work, once its core is back in the slot, so parked poll/accept
-  waiters re-run their readiness scan. Queue limits: a channel, DLC or SCO link
-  holds at most Linux's default `sk_rcvbuf` (212,992 bytes, each
-  frame charged 576 beside its length) for its reader. An LE channel
-  gets credits only for what fits; a DLC stops its peer with MSC FC
-  at the limit, resumes it on read, and is closed at twice the
-  limit; other channels drop and count (`frames_dropped_rx_full`).
-  Socket sends report Busy while the link has as much queued for
-  transmission, with a channel event when it is down to half; a link
-  on which the pump's own answers reach twice that is disconnected
-  (a socket's SDU does not count towards it). Outbound opens
+  waiters re-run their readiness scan. Queue limits: a channel or SCO link
+  holds at most its socket's `SO_RCVBUF` for the reader, each frame
+  charged 576 beside its length. An LE channel gets credits only for
+  what fits; other channels drop and count (`frames_dropped_rx_full`).
+  A DLC counts bytes alone, as Linux does: at `SO_RCVBUF` (or 8 times
+  that with the charge) it stops its peer with MSC FC, and resumes it
+  once a quarter or less is left. A peer that sends 425,984 of charge
+  more all the same loses the DLC. The session sends its own MSC when a
+  DLC opens. A read takes one frame from these queues
+  (`pump::read_channel`, `read_rfcomm`, `read_sco`), and the rest go on
+  counting. A socket's send reports Busy while what it has queued for
+  transmission reaches its `SO_SNDBUF`, with what waits for a peer that
+  has stopped the DLC (MSC FC, FCOff). `pump::channel_ready` is what
+  a poll asks: data to read, and less than half of `SO_SNDBUF` in use; a
+  channel event follows when a send buffer is down to that. New sockets
+  have `net.core.{r,w}mem_default`, RFCOMM ones 50,800 bytes;
+  `pump::set_buffers` gives a channel its socket's sizes. Sizes and
+  closes that come while a pump step has the core are kept and done when
+  it is over, before anything else, and a socket that found the core gone
+  is told to look again. A link on which
+  the pump's own answers reach 425,984 is disconnected. A link has at
+  most 64 channels to the SDP and RFCOMM services; a socket's channels
+  are bounded by its backlog. CIDs are handed out in turn, but none that
+  is open or that a socket still names, also from an earlier link with
+  the same handle. Outbound opens
   (#1532): `pump::connect_secured` (`connect` at level LOW) /
   `connect_ready` / `cancel_connect` (registered
   as the filesystem broker's `bt_connect` / `bt_connect_ready` /
@@ -606,7 +623,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   it issues Setup Synchronous Connection at once (8 kHz TX/RX,
   0xFFFF max latency, the socket's BT_VOICE setting, retransmission
   effort 0x02, all eSCO packet types), otherwise it pages first
-  (the peer must be discovered; NARF never pages blind) — and
+  (with R2 and no clock offset if no inquiry has reported it) — and
   `pump::sco_connect_status` polls the outcome: Pending while in
   flight, Connected once the Synchronous Connection Complete
   lands the link (MTU = the controller's SCO MTU, else 60),

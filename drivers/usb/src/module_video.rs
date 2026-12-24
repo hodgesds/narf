@@ -66,6 +66,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EAGAIN: i32 = -11;
+const ENOMEM: i32 = -12;
 const ETIMEDOUT: i32 = -110;
 
 /// `narf_usb_video_request` op: start streaming the request's format.
@@ -300,7 +301,8 @@ pub(crate) fn done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> 
     .unwrap_or(0)
 }
 
-/// Deliver one whole frame to the node's readers.
+/// Deliver one whole frame to the node's readers. `-ENOMEM`, and the frame is
+/// lost, when there is no memory for the copy: it can be 32 MiB.
 pub(crate) fn frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     if let Err(e) = owned(owner, token, node, |_| Ok(())) {
         return e;
@@ -308,7 +310,11 @@ pub(crate) fn frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     let Some(dev) = devfs_bridge::get_device(node as usize) else {
         return ENODEV;
     };
-    let copy = data.to_vec();
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(data.len()).is_err() {
+        return ENOMEM;
+    }
+    copy.extend_from_slice(data);
     dev.lock().deliver_frame(copy);
     0
 }

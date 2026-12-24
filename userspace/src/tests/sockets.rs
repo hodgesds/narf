@@ -2621,6 +2621,10 @@ struct FakeBt {
     connect_levels: alloc::vec::Vec<u8>,
     /// What the fake reports of any link.
     link: narf_filesystem::bluetooth::BtLinkState,
+    /// Whether any channel takes another send.
+    writable: bool,
+    /// Buffer sizes sockets gave their channel: (handle, CID, DLCI, sizes).
+    buffers: alloc::vec::Vec<(u16, u16, u8, narf_filesystem::bluetooth::BtBuffers)>,
 }
 
 impl FakeBt {
@@ -2653,10 +2657,11 @@ impl FakeBt {
             sco_mtu: 64,
             connect_levels: alloc::vec::Vec::new(),
             link: narf_filesystem::bluetooth::BtLinkState {
-                tx_ready: true,
                 sec_level: narf_filesystem::bluetooth::BT_SECURITY_MEDIUM,
                 key_size: 16,
             },
+            writable: true,
+            buffers: alloc::vec::Vec::new(),
         }
     }
 }
@@ -2801,10 +2806,41 @@ fn fake_bt_drain_channel(
     Some(out)
 }
 
-fn fake_bt_channel_rx_pending(_dev: u16, handle: u16, cid: u16) -> bool {
+fn fake_bt_channel_ready(
+    _dev: u16,
+    handle: u16,
+    cid: u16,
+    dlci: u8,
+) -> Option<narf_filesystem::bluetooth::BtChannelReady> {
     let fake = FAKE_BT.lock();
-    fake.open.iter().any(|(h, c)| *h == handle && *c == cid)
-        && fake.rx.iter().any(|(h, c, _)| *h == handle && *c == cid)
+    let dlc = (handle, cid, dlci);
+    let (open, readable) = if dlci == 0 {
+        (
+            fake.open.contains(&(handle, cid)),
+            fake.rx.iter().any(|(h, c, _)| (*h, *c) == (handle, cid)),
+        )
+    } else {
+        (
+            fake.open_rfcomm.contains(&dlc),
+            fake.rx_rfcomm
+                .iter()
+                .any(|(h, c, d, _)| (*h, *c, *d) == dlc),
+        )
+    };
+    open.then_some(narf_filesystem::bluetooth::BtChannelReady {
+        readable,
+        writable: fake.writable,
+    })
+}
+
+fn fake_bt_set_buffers(
+    _dev: u16,
+    handle: u16,
+    cid: u16,
+    dlci: u8,
+    buffers: narf_filesystem::bluetooth::BtBuffers,
+) {
+    FAKE_BT.lock().buffers.push((handle, cid, dlci, buffers));
 }
 
 fn fake_bt_disconnect_channel(_dev: u16, handle: u16, cid: u16) -> bool {
@@ -2881,17 +2917,6 @@ fn fake_bt_drain_rfcomm(
         }
     });
     Some(out)
-}
-
-fn fake_bt_rfcomm_rx_pending(_dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
-    let fake = FAKE_BT.lock();
-    fake.open_rfcomm
-        .iter()
-        .any(|(h, c, d)| *h == handle && *c == cid && *d == dlci)
-        && fake
-            .rx_rfcomm
-            .iter()
-            .any(|(h, c, d, _)| *h == handle && *c == cid && *d == dlci)
 }
 
 fn fake_bt_close_rfcomm(_dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
@@ -3169,7 +3194,6 @@ fn install_fake_bt_bridge() -> FakeBtBridge {
         fake_bt_pending_channel,
         fake_bt_send_channel,
         fake_bt_drain_channel,
-        fake_bt_channel_rx_pending,
         fake_bt_disconnect_channel,
     );
     narf_filesystem::bluetooth::install_bt_rfcomm_handlers(
@@ -3177,8 +3201,11 @@ fn install_fake_bt_bridge() -> FakeBtBridge {
         fake_bt_pending_rfcomm,
         fake_bt_send_rfcomm,
         fake_bt_drain_rfcomm,
-        fake_bt_rfcomm_rx_pending,
         fake_bt_close_rfcomm,
+    );
+    narf_filesystem::bluetooth::install_bt_channel_handlers(
+        fake_bt_channel_ready,
+        fake_bt_set_buffers,
     );
     narf_filesystem::bluetooth::install_bt_connect_handlers(
         fake_bt_connect,
@@ -3818,11 +3845,11 @@ fn smoke_bt_socket_security_level() -> TestResult {
     }
 
     // A full transmit queue is not writable.
-    FAKE_BT.lock().link.tx_ready = false;
+    FAKE_BT.lock().writable = false;
     if child.poll_readiness() & narf_filesystem::POLL_OUT != 0 {
         return TestResult::Fail("a full transmit queue should not poll writable");
     }
-    FAKE_BT.lock().link.tx_ready = true;
+    FAKE_BT.lock().writable = true;
     if child.poll_readiness() & narf_filesystem::POLL_OUT == 0 {
         return TestResult::Fail("an empty transmit queue should poll writable");
     }
@@ -3840,6 +3867,63 @@ fn smoke_bt_socket_security_level() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace", smoke_bt_socket_security_level);
+
+/// A Bluetooth socket starts with `net.core.{w,r}mem_default`, an RFCOMM
+/// one with Linux's own size. What it sets before it connects and after
+/// reaches its channel.
+fn smoke_bt_socket_buffer_sizes() -> TestResult {
+    use crate::socket::{
+        SocketFile, SocketOp, SocketOpResult, AF_BLUETOOTH, BTPROTO_L2CAP, BTPROTO_RFCOMM,
+        SOCK_STREAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+    };
+    use narf_filesystem::bluetooth::{BtBuffers, BtConnectStatus, RFCOMM_SOCKET_BUFFER};
+    use narf_filesystem::procfs::sys_net::{rmem_default, wmem_default};
+    let _bridge = install_fake_bt_bridge();
+    let get = |s: &alloc::sync::Arc<SocketFile>, name| {
+        let mut out = [0u8; 4];
+        let _ = s.dispatch_op(SocketOp::GetSockOpt {
+            level: SOL_SOCKET,
+            name,
+            buf: &mut out,
+        });
+        u32::from_ne_bytes(out) as usize
+    };
+    let set = |s: &alloc::sync::Arc<SocketFile>, name, value: u32| {
+        let _ = s.dispatch_op(SocketOp::SetSockOpt {
+            level: SOL_SOCKET,
+            name,
+            value: &value.to_ne_bytes(),
+        });
+    };
+    let l2cap = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_L2CAP);
+    let rfcomm = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM);
+    if get(&l2cap, SO_SNDBUF) != wmem_default()
+        || get(&l2cap, SO_RCVBUF) != rmem_default()
+        || get(&rfcomm, SO_SNDBUF) != RFCOMM_SOCKET_BUFFER
+        || get(&rfcomm, SO_RCVBUF) != RFCOMM_SOCKET_BUFFER
+    {
+        return TestResult::Fail("a new socket has the wrong buffer sizes");
+    }
+
+    set(&l2cap, SO_RCVBUF, 5_000);
+    let peer = [1, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+    let open = BtConnectStatus::Open((0x0041, 0x0040, 0x0041, peer));
+    fake_bt_script_connect(0, peer, 0x0080, true, false, open);
+    let addr = bt_l2cap_addr(0x0080, [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5], 1);
+    if !matches!(
+        l2cap.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(_)
+    ) {
+        return TestResult::Fail("connect should complete");
+    }
+    set(&l2cap, SO_SNDBUF, 6_000);
+    let sizes = |snd, rcv| (0x0041u16, 0x0040u16, 0u8, BtBuffers { snd, rcv });
+    if FAKE_BT.lock().buffers != [sizes(wmem_default(), 10_000), sizes(12_000, 10_000)] {
+        return TestResult::Fail("the channel did not get the socket's buffer sizes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_bt_socket_buffer_sizes);
 
 /// #1532: L2CAP LE CoC connect — first call EINPROGRESS, readiness
 /// flips when the peer answers, the retry completes into the
@@ -4066,7 +4150,7 @@ fn smoke_bt_connect_refused_failed() -> TestResult {
     ) {
         return TestResult::Fail("failed connect should be ENETUNREACH");
     }
-    // Undiscovered BR/EDR peer: same mapping. The scripted peer
+    // BR/EDR peer that cannot be reached: same mapping. The scripted peer
     // must carry addr type 0 (BR/EDR) to match the connect below;
     // phases 1-2 used type 1 (LE).
     peer[0] = 0;
@@ -4076,14 +4160,14 @@ fn smoke_bt_connect_refused_failed() -> TestResult {
         0x1001,
         false,
         false,
-        narf_filesystem::bluetooth::BtConnectStatus::UnknownPeer,
+        narf_filesystem::bluetooth::BtConnectStatus::Failed,
     );
     let addr = bt_l2cap_addr(0x1001, peer6, 0);
     if !matches!(
         s.dispatch_op(crate::socket::SocketOp::Connect { addr }),
         crate::socket::SocketOpResult::Err(crate::socket::SockError::NetUnreach)
     ) {
-        return TestResult::Fail("unknown-peer connect should be ENETUNREACH");
+        return TestResult::Fail("failed BR/EDR connect should be ENETUNREACH");
     }
     // A failed open leaves no pending state: a fresh connect
     // starts cleanly (EINPROGRESS, not a stale refusal).

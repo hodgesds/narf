@@ -403,7 +403,7 @@ impl Peer {
             if frame.len() == 30 && frame[24..26] == [3, 2] {
                 if !self.ht_active
                     || u16::from_le_bytes([frame[26], frame[27]]) & 0xfff != 0
-                    || frame[28..30] != [39, 0]
+                    || !matches!(frame[28..30], [38 | 39, 0])
                 {
                     return Err("native recipient DELBA");
                 }
@@ -421,7 +421,7 @@ impl Peer {
             if self.ht.is_none()
                 || frame.len() != 33
                 || frame[24..26] != [3, 1]
-                || frame[27..29] != [37, 0]
+                || !matches!(frame[27..29], [37 | 38, 0])
             {
                 return Err("native ADDBA decline");
             }

@@ -13,15 +13,15 @@
 //! case-insensitive UTF-16 comparison without re-reading it; the
 //! bitmap location is cached for the allocator.
 //!
-//! Write support is gated at mount (the `write_barrier` verdict):
-//! a volume that is dirty, whose boot-region or up-case checksum
-//! does not verify, that has no allocation bitmap, that is longer
-//! than its device, or that sits on a read-only device mounts
-//! read-only rather than risking further damage. On a writable
+//! A volume whose boot-region checksum does not verify, or that has
+//! no allocation bitmap, does not mount; one on a read-only device
+//! mounts read-only. On a writable
 //! volume the first mutation sets `VolumeDirty` in both boot sectors and flushes before touching
 //! anything else; `sync` clears it (and restamps `PercentInUse`)
 //! after a flush, so a power cut mid-write leaves the volume
-//! marked for fsck instead of silently torn. Allocation zeroes new
+//! marked for fsck instead of silently torn. A volume that was dirty
+//! when it was mounted is written too, and stays marked, as on Linux.
+//! Allocation zeroes new
 //! clusters and flushes before the bitmap/FAT publish them, and
 //! freeing happens only after the dirent that referenced the
 //! clusters is tombstoned and flushed — a cut leaks clusters, it
@@ -39,7 +39,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_block::{BlockDevice, BlockOp, BlockRequest, LbaRange, QosHint};
+use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::{DirOps, FsError, FsInstance};
@@ -54,6 +54,18 @@ use super::dir::{
 use super::fat::{self, FatEntry};
 use super::upcase::UpcaseTable;
 
+/// The largest sector (§3.1.13).
+const MAX_SECTOR_BYTES: usize = 4096;
+
+/// VolumeFlags (§3.1.13): the second of two FATs is the active one.
+const ACTIVE_FAT: u16 = 1 << 0;
+/// VolumeFlags: the volume was not unmounted after its last change.
+const VOLUME_DIRTY: u16 = 1 << 1;
+
+/// How many clusters of a contiguous file are listed on a device that holds
+/// fewer: a volume can claim more than its device has.
+const MAX_LISTED_PAST_DEVICE: u32 = 1 << 20;
+
 /// Cap → DmaBuffer pair owned by an ExfatVolume. Mirrors the
 /// `VolumeIo` pattern from the FAT driver. The cap is minted ONCE
 /// at `mount()` via `narf_io::register_with_cap`; never call
@@ -64,12 +76,42 @@ struct VolumeIo {
     /// Owning `Write` cap; reads derive a `Read` cap on the fly
     /// (which doesn't bump the registry epoch).
     cap: Cap<DmaBuffer, Write>,
+    /// The volume's sector size, which can be larger than the device's block
+    /// (`exfat_calibrate_blocksize`). Sector numbers are the volume's
+    /// everywhere above the request itself.
     lbs: usize,
+    /// Device blocks in one sector.
+    blocks_per_sector: u32,
 }
 
 impl VolumeIo {
     fn buffer(&self) -> Option<Arc<DmaBuffer>> {
         resolve_cap(&self.cap)
+    }
+
+    /// The request for the sector `lba`. `InvalidRange` for one past the end
+    /// of `device`: a volume can be longer than the device it is on.
+    fn request<B: BlockDevice>(
+        &self,
+        device: &B,
+        op: BlockOp,
+        lba: u64,
+    ) -> Result<BlockRequest, FsError> {
+        let ratio = u64::from(self.blocks_per_sector);
+        if lba >= device.capacity_blocks() / ratio {
+            return Err(FsError::Io(BlockError::InvalidRange));
+        }
+        Ok(BlockRequest {
+            op,
+            lba: lba * ratio,
+            blocks: self.blocks_per_sector,
+            buffer: self
+                .cap
+                .derive::<Read>()
+                .map_err(|_| FsError::Io(BlockError::PermissionDenied))?,
+            qos: QosHint::Latency,
+            user_tag: 0,
+        })
     }
 }
 
@@ -90,8 +132,8 @@ pub struct ExfatVolume<B: BlockDevice> {
     pub sectors_per_cluster: u32,
     pub bytes_per_cluster: u32,
     /// Heap clusters that lie whole on the device
-    /// ([`ExfatBootSector::clusters_on_device`]): lists of clusters are never
-    /// longer.
+    /// ([`ExfatBootSector::clusters_on_device`]): a chain is never longer,
+    /// and no other cluster is allocated.
     clusters_on_device: u32,
     /// Cached up-case table (decompressed). REQUIRED for correct
     /// case-insensitive name comparison — populated during mount.
@@ -123,9 +165,7 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// §7.1 Allocation Bitmap location, cached at mount.
     pub bitmap_first_cluster: u32,
     pub bitmap_len: u64,
-    /// The mount-time `write_barrier` verdict: false mounts the
-    /// volume read-only (dirty, checksum failure, no bitmap, a heap
-    /// past the end of the device, or a read-only device).
+    /// Whether the device can be written.
     pub writable: bool,
     /// `errors=remount-ro` poison: set on the first critical I/O
     /// error during a mutation; writes then refuse with `ReadOnly`.
@@ -133,6 +173,9 @@ pub struct ExfatVolume<B: BlockDevice> {
     /// Whether this mount has `VolumeDirty` set on disk. Set by
     /// the first mutation, cleared by `sync`.
     dirty_on_disk: AtomicBool,
+    /// Whether the volume was dirty when it was mounted: only fsck
+    /// clears that (`exfat_sb_info::vol_flags_persistent`).
+    mounted_dirty: bool,
     /// Content-generation counters for the generic page cache (the
     /// FAT construction, #668/#681). A key's value is assigned on
     /// first read and bumped ahead of every content mutation of
@@ -165,8 +208,7 @@ pub struct ExfatVolume<B: BlockDevice> {
 /// Root-directory metadata gathered at mount.
 struct RootMetadata {
     upcase: UpcaseTable,
-    upcase_checksum_ok: bool,
-    bitmap: Option<(u32, u64)>,
+    bitmap: (u32, u64),
 }
 
 /// One exFAT file's `MAP_SHARED` identity. Every lookup mints a
@@ -250,10 +292,14 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         opts: crate::mount_opts::ExfatOpts,
     ) -> Result<Arc<Self>, FsError> {
         let lbs = device.logical_block_size() as usize;
-        let buffer = alloc_coherent(lbs, domain)
+        let buffer = alloc_coherent(lbs.max(MAX_SECTOR_BYTES), domain)
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
         let cap = register_with_cap(buffer);
-        let io = VolumeIo { cap, lbs };
+        let mut io = VolumeIo {
+            cap,
+            lbs,
+            blocks_per_sector: 1,
+        };
 
         // §3.1 Main Boot Sector.
         let mut boot_bytes = vec![0u8; lbs];
@@ -261,9 +307,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
         // §3.1.19 — trailing 0xAA55.
         if u16::from_le_bytes([boot_bytes[510], boot_bytes[511]]) != BOOT_SIGNATURE {
-            unregister(io.cap);
-            core::mem::forget(io);
-            return Err(FsError::Unsupported);
+            return Err(FsError::InvalidData);
         }
 
         let boot: ExfatBootSector =
@@ -274,60 +318,53 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             // SAFETY: Valid MMIO bounds or trusted driver environment
             unsafe { core::ptr::read_unaligned(boot_bytes.as_ptr() as *const ExfatBootSector) };
 
-        // TexFAT (NumberOfFats=2 / ActiveFat) and MediaFailure are
-        // not modelled: reading the first FAT of a TexFAT volume
-        // whose active FAT is the second silently yields stale
-        // chains (#3687). Refuse rather than trust them. VolumeDirty
-        // alone still mounts, but read-only (the write_barrier
-        // verdict): a torn volume needs fsck, not more writes, and
-        // SetChecksum verification guards torn entry sets on read.
-        let volume_flags = boot.volume_flags;
-        if boot.number_of_fats != 1 || volume_flags & 0b101 != 0 {
-            unregister(io.cap);
-            core::mem::forget(io);
-            return Err(FsError::Unsupported);
+        if !boot.has_exfat_signature() || !boot.is_zeroed_bpb() {
+            return Err(FsError::InvalidData);
         }
 
-        if !boot.has_exfat_signature() {
-            unregister(io.cap);
-            core::mem::forget(io);
-            return Err(FsError::Unsupported);
+        // Of two FATs the first is used and the second written along
+        // with it, as on Linux. When VolumeFlags says that the second is
+        // the active one, the first has stale chains (#3687): refuse
+        // rather than trust them.
+        let volume_flags = boot.volume_flags;
+        match boot.number_of_fats {
+            2 if volume_flags & ACTIVE_FAT != 0 => return Err(FsError::Unsupported),
+            1 | 2 => {}
+            _ => return Err(FsError::InvalidData),
         }
+
         if !boot.shifts_in_range() {
             return Err(FsError::InvalidData);
         }
 
-        // Sanity: bytes-per-sector reported by the boot sector
-        // must match what the device returned. Refusing the mount
-        // is safer than guessing.
         let bytes_per_sector = boot.bytes_per_sector();
         let sectors_per_cluster = boot.sectors_per_cluster();
         let bytes_per_cluster = boot.bytes_per_cluster();
-        if bytes_per_sector as usize != lbs {
-            unregister(io.cap);
-            core::mem::forget(io);
-            return Err(FsError::Unsupported);
-        }
-
         if !boot.regions_in_range() {
             return Err(FsError::InvalidData);
         }
-        let clusters_on_device = boot.clusters_on_device(device.capacity_blocks());
+        // `exfat_calibrate_blocksize`: a sector smaller than the device's
+        // block is `-EIO`; with a larger one the boot sector is read again,
+        // whole.
+        if (bytes_per_sector as usize) < lbs {
+            return Err(FsError::Io(BlockError::IOError));
+        }
+        if bytes_per_sector as usize > lbs {
+            io.blocks_per_sector = (bytes_per_sector as usize / lbs) as u32;
+            io.lbs = bytes_per_sector as usize;
+            boot_bytes.resize(io.lbs, 0);
+            Self::read_sector_into(&*device, &io, 0, &mut boot_bytes).await?;
+        }
+        let device_sectors = device.capacity_blocks() / u64::from(io.blocks_per_sector);
+        let clusters_on_device = boot.clusters_on_device(device_sectors);
 
-        // Walk the root directory once at mount to find the
-        // up-case table (§7.2) and the allocation bitmap (§7.1),
-        // and verify the boot-region checksum (§3.4). Together
-        // with VolumeDirty these decide writability.
+        // Verify the boot-region checksum (§3.4), then walk the root
+        // directory once to find the up-case table (§7.2) and the
+        // allocation bitmap (§7.1).
+        Self::verify_boot_checksum(&*device, &io, &boot_bytes).await?;
         let root_meta = Self::load_root_metadata(&*device, &io, &boot).await?;
-        let boot_checksum_ok = Self::verify_boot_checksum(&*device, &io, &boot_bytes).await;
-        let volume_dirty = volume_flags & 0x0002 != 0;
-        let writable = !volume_dirty
-            && root_meta.upcase_checksum_ok
-            && boot_checksum_ok
-            && root_meta.bitmap.is_some()
-            && clusters_on_device == boot.cluster_count
-            && !device.is_read_only();
-        let (bitmap_first_cluster, bitmap_len) = root_meta.bitmap.unwrap_or((0, 0));
+        let writable = !device.is_read_only();
+        let (bitmap_first_cluster, bitmap_len) = root_meta.bitmap;
 
         Ok(Arc::new_cyclic(|self_weak| ExfatVolume {
             device,
@@ -352,6 +389,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             writable,
             poisoned: AtomicBool::new(false),
             dirty_on_disk: AtomicBool::new(false),
+            mounted_dirty: volume_flags & VOLUME_DIRTY != 0,
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -365,8 +403,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// write-through, so after the first flush the on-disk state
     /// is exactly the in-memory state and the volume is clean; a
     /// later mutation re-sets the dirty bit before touching
-    /// anything. A volume that mounted dirty (read-only) is never
-    /// marked clean here: only fsck earns that.
+    /// anything. A volume that mounted dirty is never marked clean
+    /// here: only fsck earns that.
     pub async fn sync(&self) -> Result<(), FsError> {
         self.device.flush_result().await.map_err(FsError::Io)?;
         if self.dirty_on_disk.load(Ordering::Relaxed) {
@@ -376,7 +414,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                 }
                 _ => 0xFF,
             };
-            self.write_volume_flags(false, percent).await?;
+            self.write_volume_flags(self.mounted_dirty, percent).await?;
             self.device.flush_result().await.map_err(FsError::Io)?;
             self.dirty_on_disk.store(false, Ordering::Relaxed);
         }
@@ -389,7 +427,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         self.device.flush_result().await.map_err(FsError::Io)
     }
 
-    /// Gate every mutation: refuse on a read-only verdict or an
+    /// Gate every mutation: refuse on a read-only device or an
     /// `errors=remount-ro` poison, and on the first mutation of
     /// the mount set `VolumeDirty` (both boot sectors) and flush
     /// it durable before anything else moves, bumping the writable
@@ -426,9 +464,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             }
             let mut flags = u16::from_le_bytes([sector[106], sector[107]]);
             if dirty {
-                flags |= 0x0002;
+                flags |= VOLUME_DIRTY;
             } else {
-                flags &= !0x0002;
+                flags &= !VOLUME_DIRTY;
             }
             sector[106..108].copy_from_slice(&flags.to_le_bytes());
             sector[112] = percent;
@@ -439,9 +477,11 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
     /// Apply the `errors=` policy to a mutation's result: an I/O
     /// error poisons the volume read-only under `remount-ro` and
-    /// panics under `panic`, as Linux's `exfat_error` does.
+    /// panics under `panic`, as Linux's `exfat_error` does. A
+    /// cluster past the end of the device (`InvalidRange`) fails
+    /// that one operation only: nothing on the disk is damaged.
     pub fn mutation_result<T>(&self, result: Result<T, FsError>) -> Result<T, FsError> {
-        if let Err(FsError::Io(_)) = result {
+        if matches!(result, Err(FsError::Io(error)) if error != BlockError::InvalidRange) {
             match self.opts.errors {
                 crate::mount_opts::ErrorsPolicy::Panic => {
                     panic!("exfat: critical I/O error (errors=panic)")
@@ -548,36 +588,15 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         self.boot.heap_sector(cluster).unwrap_or(u64::MAX / 2)
     }
 
-    /// `EIO` for a sector past the end of the device: a volume can be longer
-    /// than the device it is on.
-    fn sector_on_device(&self, lba: u64) -> Result<(), FsError> {
-        if lba >= self.device.capacity_blocks() {
-            return Err(FsError::Io(narf_block::BlockError::IOError));
-        }
-        Ok(())
-    }
-
     /// Read one sector into `dst`. `dst.len()` must equal the
-    /// volume's logical block size.
+    /// volume's sector size.
     pub async fn read_sector(&self, lba: u64, dst: &mut [u8]) -> Result<(), FsError> {
         let lbs = self.io.lock().lbs;
         if dst.len() != lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
-        // Snapshot the cap (it's `Copy`); we cannot hold the
-        // spinlock across the await.
-        self.sector_on_device(lba)?;
-        let cap = { self.io.lock().cap };
-        let req = BlockRequest {
-            op: BlockOp::Read,
-            lba,
-            blocks: 1,
-            buffer: cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
+        // Built under the spinlock, which cannot be held across the await.
+        let req = self.io.lock().request(&*self.device, BlockOp::Read, lba)?;
         let completion = self.device.submit(req).await;
         completion.result.map_err(FsError::Io)?;
 
@@ -602,7 +621,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if src.len() != lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
-        self.sector_on_device(lba)?;
+        let req = self
+            .io
+            .lock()
+            .request(&*self.device, BlockOp::Write { fua: false }, lba)?;
         // Stage into the DMA buffer.
         {
             let buf = self
@@ -616,17 +638,6 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             let dst = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), lbs) };
             dst.copy_from_slice(src);
         }
-        let cap = { self.io.lock().cap };
-        let req = BlockRequest {
-            op: BlockOp::Write { fua: false },
-            lba,
-            blocks: 1,
-            buffer: cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
         let completion = self.device.submit(req).await;
         completion.result.map_err(FsError::Io)?;
         narf_block::stats::account_write(lbs as u64);
@@ -645,20 +656,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         if dst.len() != io.lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
-        if lba >= device.capacity_blocks() {
-            return Err(FsError::Io(narf_block::BlockError::IOError));
-        }
-        let req = BlockRequest {
-            op: BlockOp::Read,
-            lba,
-            blocks: 1,
-            buffer: io
-                .cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
+        let req = io.request(device, BlockOp::Read, lba)?;
         let completion = device.submit(req).await;
         completion.result.map_err(FsError::Io)?;
         let buf = io
@@ -772,11 +770,12 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
     /// Walk the root directory at mount time looking for the
     /// up-case table entry (§7.2) and the allocation bitmap entry
-    /// (§7.1), verifying the up-case table's §7.2.3 checksum. A
-    /// volume with no up-case entry falls back to the ASCII-only
-    /// table and reports the checksum as failed, which keeps it
-    /// read-only: name hashes computed against a guessed table
-    /// cannot be trusted for creating entries.
+    /// (§7.1). A volume with no up-case entry, or whose table does
+    /// not verify, gets the recommended table, as with Linux
+    /// `exfat_create_upcase_table`: every formatter writes that one,
+    /// so the names already there were hashed with it. A volume with
+    /// no bitmap is `InvalidData`, and one whose bitmap is too short
+    /// for its clusters `EIO` (Linux `exfat_load_bitmap`).
     async fn load_root_metadata(
         device: &B,
         io: &VolumeIo,
@@ -789,7 +788,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let lbs = io.lbs;
         let mut sector_buf = vec![0u8; lbs];
         let mut bitmap: Option<(u32, u64)> = None;
-        let mut upcase: Option<(UpcaseTable, bool)> = None;
+        let mut upcase: Option<UpcaseTable> = None;
 
         // Scan up to a safe bound (both entries sit very early in
         // the root directory on every well-formed exFAT volume).
@@ -798,7 +797,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let mut sectors_scanned: u32 = 0;
         let mut sector_in_cluster: u32 = 0;
 
-        while sectors_scanned < MAX_SECTORS_TO_SCAN {
+        'scan: while sectors_scanned < MAX_SECTORS_TO_SCAN {
             let lba = boot.heap_sector(cluster).ok_or_else(io_err)? + sector_in_cluster as u64;
             Self::read_sector_into(device, io, lba, &mut sector_buf).await?;
 
@@ -807,13 +806,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                 let off = slot * DIR_ENTRY_SIZE;
                 let etype = sector_buf[off];
                 if etype == entry_type::END_OF_DIRECTORY {
-                    let (table, ok) =
-                        upcase.unwrap_or_else(|| (UpcaseTable::ascii_fallback(), false));
-                    return Ok(RootMetadata {
-                        upcase: table,
-                        upcase_checksum_ok: ok,
-                        bitmap,
-                    });
+                    break 'scan;
                 }
                 if etype == entry_type::ALLOCATION_BITMAP && bitmap.is_none() {
                     // SAFETY: 32-byte packed layout from §7.1; the
@@ -841,7 +834,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                     let first_cluster = entry.first_cluster;
                     let data_length = entry.data_length;
                     let stored_checksum = entry.table_checksum;
-                    let (table, ok) = Self::read_upcase_stream(
+                    let table = Self::read_upcase_stream(
                         device,
                         io,
                         boot,
@@ -850,16 +843,10 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                         stored_checksum,
                     )
                     .await?;
-                    upcase = Some((table, ok));
+                    upcase = Some(table.unwrap_or_else(UpcaseTable::recommended));
                 }
-                if bitmap.is_some() {
-                    if let Some((table, ok)) = upcase {
-                        return Ok(RootMetadata {
-                            upcase: table,
-                            upcase_checksum_ok: ok,
-                            bitmap,
-                        });
-                    }
+                if bitmap.is_some() && upcase.is_some() {
+                    break 'scan;
                 }
             }
 
@@ -875,11 +862,13 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                 }
             }
         }
-        let (table, ok) = upcase.unwrap_or_else(|| (UpcaseTable::ascii_fallback(), false));
+        let (first, len) = bitmap.ok_or(FsError::InvalidData)?;
+        if len < u64::from(boot.cluster_count).div_ceil(8) {
+            return Err(io_err());
+        }
         Ok(RootMetadata {
-            upcase: table,
-            upcase_checksum_ok: ok,
-            bitmap,
+            upcase: upcase.unwrap_or_else(UpcaseTable::recommended),
+            bitmap: (first, len),
         })
     }
 
@@ -887,8 +876,12 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// checksum over sectors 0..11 (excluding the VolumeFlags and
     /// PercentInUse bytes of sector 0, which change without
     /// invalidating it) repeated through sector 11. A mismatch
-    /// keeps the volume read-only.
-    async fn verify_boot_checksum(device: &B, io: &VolumeIo, sector0: &[u8]) -> bool {
+    /// refuses the mount (Linux `exfat_verify_boot_region`).
+    async fn verify_boot_checksum(
+        device: &B,
+        io: &VolumeIo,
+        sector0: &[u8],
+    ) -> Result<(), FsError> {
         let lbs = io.lbs;
         let mut checksum: u32 = 0;
         let feed = |bytes: &[u8], skip: &[usize], checksum: &mut u32| {
@@ -904,29 +897,22 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         feed(sector0, &[106, 107, 112], &mut checksum);
         let mut buf = vec![0u8; lbs];
         for lba in 1..11u64 {
-            if Self::read_sector_into(device, io, lba, &mut buf)
-                .await
-                .is_err()
-            {
-                return false;
-            }
+            Self::read_sector_into(device, io, lba, &mut buf).await?;
             feed(&buf, &[], &mut checksum);
         }
-        if Self::read_sector_into(device, io, 11, &mut buf)
-            .await
-            .is_err()
-        {
-            return false;
-        }
+        Self::read_sector_into(device, io, 11, &mut buf).await?;
         buf.chunks_exact(4)
             .all(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == checksum)
+            .then_some(())
+            .ok_or(FsError::InvalidData)
     }
 
-    /// Slurp the up-case table stream from the cluster heap by
-    /// walking the FAT, returning the decompressed table and
-    /// whether its §7.2.3 checksum matches the entry's stored
-    /// value. (Pre-Arc helper used at mount time.) A stream longer than any
-    /// table gives the ASCII fallback, as a table that does not verify.
+    /// The up-case table whose stream starts at `start_cluster`, or
+    /// `None` when it does not verify ([`UpcaseTable::load`]). (Pre-Arc
+    /// helper used at mount time.) No more is read than the longest
+    /// table has. A stream that runs past the end of the device is
+    /// `EIO`, as is one of no bytes, whose length Linux takes for the
+    /// largest there is.
     async fn read_upcase_stream(
         device: &B,
         io: &VolumeIo,
@@ -934,15 +920,18 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         start_cluster: u32,
         data_length: u64,
         stored_checksum: u32,
-    ) -> Result<(UpcaseTable, bool), FsError> {
+    ) -> Result<Option<UpcaseTable>, FsError> {
         let lbs = io.lbs;
         let bps = boot.bytes_per_sector();
         let spc = boot.sectors_per_cluster();
-        let bytes_per_cluster = (bps as u64) * (spc as u64);
-
-        if data_length > super::upcase::MAX_STREAM_BYTES {
-            return Ok((UpcaseTable::ascii_fallback(), false));
+        let device_sectors = device.capacity_blocks() / u64::from(io.blocks_per_sector);
+        let last_sector = boot
+            .heap_sector(start_cluster)
+            .and_then(|first| first.checked_add(data_length.checked_sub(1)? / u64::from(bps)));
+        if last_sector.is_none_or(|last| last >= device_sectors) {
+            return Err(FsError::Io(BlockError::IOError));
         }
+        let data_length = data_length.min(super::upcase::MAX_STREAM_BYTES);
         let mut bytes = vec![0u8; data_length as usize];
         let mut written: u64 = 0;
         let mut cluster = start_cluster;
@@ -968,10 +957,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                     _ => break,
                 }
             }
-            let _ = bytes_per_cluster;
         }
-        let ok = super::upcase::upcase_checksum(&bytes) == stored_checksum;
-        Ok((UpcaseTable::decompress(&bytes), ok))
+        bytes.truncate(written as usize);
+        Ok(UpcaseTable::load(&bytes, stored_checksum))
     }
 
     // ── Bitmap allocator (§7.1) ─────────────────────────────────
@@ -1017,7 +1005,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// Write a FAT entry — used when extending a cluster chain.
     /// §3.3: each FAT entry is a 4-byte little-endian cluster
     /// number; `value` may be a next-cluster pointer or one of the
-    /// §3.3.1 sentinels (`FAT_END_OF_CHAIN`, `FAT_BAD_CLUSTER`).
+    /// §3.3.1 sentinels (`FAT_END_OF_CHAIN`, `FAT_BAD_CLUSTER`). A
+    /// second FAT gets the same sector (`exfat_mirror_bh`).
     pub async fn write_fat_entry(&self, cluster: u32, value: u32) -> Result<(), FsError> {
         let (sector, byte_in_sector) =
             fat::entry_location(self.boot.fat_offset, self.bytes_per_sector, cluster);
@@ -1025,7 +1014,12 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let mut buf = vec![0u8; lbs];
         self.read_sector(sector, &mut buf).await?;
         buf[byte_in_sector..byte_in_sector + 4].copy_from_slice(&value.to_le_bytes());
-        self.write_sector(sector, &buf).await
+        self.write_sector(sector, &buf).await?;
+        if self.boot.number_of_fats == 2 {
+            let mirror = sector + u64::from(self.boot.fat_length);
+            self.write_sector(mirror, &buf).await?;
+        }
+        Ok(())
     }
 
     /// Allocate `n` contiguous clusters from the §7.1 Allocation
@@ -1036,7 +1030,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     ///
     /// On exFAT bit 0 of the bitmap corresponds to cluster 2 (the
     /// first valid data cluster per §3.1.10). Returns
-    /// `FsError::NoSpace` when no run of `n` clusters is free.
+    /// `FsError::NoSpace` when no run of `n` clusters is free on the
+    /// device.
     pub async fn alloc_clusters(&self, n: u32) -> Result<u32, FsError> {
         if n == 0 {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
@@ -1046,7 +1041,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             .await?
             .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
         let bytes_per_cluster = self.bytes_per_cluster as u64;
-        let cluster_count = self.boot.cluster_count;
+        let cluster_count = self.clusters_on_device;
         // Stream the bitmap one cluster at a time.
         let mut buf = vec![0u8; self.bytes_per_cluster as usize];
         let mut run_start: Option<u32> = None;
@@ -1241,8 +1236,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// the FAT chain from `first_cluster` (a zero `data_length`
     /// walks the whole chain, which is how directories and the
     /// root are enumerated). Bounded by the heap clusters the device
-    /// holds and range checked, so a corrupt FAT cannot loop or
-    /// escape the heap.
+    /// holds (a contiguous extent by `MAX_LISTED_PAST_DEVICE`, if
+    /// that is more) and range checked, so a corrupt FAT cannot loop
+    /// or escape the heap.
     pub async fn chain_clusters(
         &self,
         first_cluster: u32,
@@ -1259,10 +1255,11 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
         let want = data_length.div_ceil(u64::from(self.bytes_per_cluster));
         let mut clusters = Vec::new();
         if no_fat_chain {
-            // The clusters from `first_cluster` to the end of the heap.
-            let available = self
-                .clusters_on_device
-                .saturating_sub(first_cluster - FIRST_CLUSTER);
+            // The clusters from `first_cluster` to the end of the heap. Some
+            // can be past the end of the device: they are listed, so that the
+            // file can be removed, and are `EIO` to read and write.
+            let available = (self.boot.cluster_count - (first_cluster - FIRST_CLUSTER))
+                .min(self.clusters_on_device.max(MAX_LISTED_PAST_DEVICE));
             let count = u32::try_from(want.max(1))
                 .ok()
                 .filter(|&count| count <= available)
@@ -1298,7 +1295,9 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
     /// flushed before the bitmap and FAT publish them, and flushed
     /// again after — the `write_barrier::publish_order` contract.
     /// The caller links the list into a file/dir chain and only
-    /// then publishes the dirent. `NoSpace` allocates nothing.
+    /// then publishes the dirent. `NoSpace` allocates nothing; it is
+    /// also the answer when the only free clusters are past the end of
+    /// the device, where nothing can be stored.
     pub async fn alloc_cluster_list(&self, n: u32) -> Result<Vec<u32>, FsError> {
         if n == 0 {
             return Ok(Vec::new());
@@ -1307,7 +1306,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             .locate_bitmap()
             .await?
             .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
-        let cluster_count = self.boot.cluster_count;
+        let cluster_count = self.clusters_on_device;
         let mut free: Vec<u32> = Vec::new();
         let mut buf = vec![0u8; self.bytes_per_cluster as usize];
         let mut bm_cluster = bm_first;
@@ -1380,11 +1379,15 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
             self.write_fat_entry(cluster, fat::FAT_FREE).await?;
         }
         if self.opts.discard {
+            let ratio = u64::from(self.io.lock().blocks_per_sector);
             for &cluster in clusters {
+                if cluster - FIRST_CLUSTER >= self.clusters_on_device {
+                    continue;
+                }
                 self.device
                     .discard(LbaRange {
-                        start: self.first_sector_of_cluster(cluster),
-                        blocks: u64::from(self.sectors_per_cluster),
+                        start: self.first_sector_of_cluster(cluster) * ratio,
+                        blocks: u64::from(self.sectors_per_cluster) * ratio,
                     })
                     .await;
             }
@@ -1491,54 +1494,11 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
 
 // ── exFAT write-path gates (#3687) ──────────────────────────────────
 // The write path is wired behind these gates: volume lock held
-// (`write_lock`), dirty/TexFAT state honoured, entry-set, upcase
-// and boot checksums verified, barrier before the dirent that
-// publishes new data, and allocated clusters zeroed before they
-// are reachable. A volume that fails a gate mounts read-only —
-// power loss then cannot corrupt through exFAT. This module is
-// the pure decision record the mount and allocator follow.
+// (`write_lock`), entry-set and boot checksums verified, barrier
+// before the dirent that publishes new data, and allocated
+// clusters zeroed before they are reachable. This module is the
+// pure record of the order that the allocator follows.
 pub mod write_barrier {
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub struct MountFacts {
-        pub volume_locked: bool,
-        pub volume_dirty: bool,
-        pub texfat: bool,
-        pub entry_checksum_ok: bool,
-        pub upcase_checksum_ok: bool,
-        pub boot_checksum_ok: bool,
-        pub errors_remount_ro: bool,
-        pub had_io_error: bool,
-    }
-
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub enum WriteVerdict {
-        Writable,
-        ReadOnlyDirty,
-        ReadOnlyTexFat,
-        ReadOnlyChecksum,
-        ReadOnlyError,
-        RefuseUnlocked,
-    }
-
-    pub fn write_verdict(facts: MountFacts) -> WriteVerdict {
-        if !facts.volume_locked {
-            return WriteVerdict::RefuseUnlocked;
-        }
-        if facts.texfat {
-            return WriteVerdict::ReadOnlyTexFat;
-        }
-        if facts.volume_dirty {
-            return WriteVerdict::ReadOnlyDirty;
-        }
-        if !facts.entry_checksum_ok || !facts.upcase_checksum_ok || !facts.boot_checksum_ok {
-            return WriteVerdict::ReadOnlyChecksum;
-        }
-        if facts.errors_remount_ro && facts.had_io_error {
-            return WriteVerdict::ReadOnlyError;
-        }
-        WriteVerdict::Writable
-    }
-
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum Step {
         AllocClusters,
@@ -1589,37 +1549,6 @@ pub mod write_barrier {
     #[cfg(test)]
     mod tests {
         use super::*;
-        fn ok() -> MountFacts {
-            MountFacts {
-                volume_locked: true,
-                volume_dirty: false,
-                texfat: false,
-                entry_checksum_ok: true,
-                upcase_checksum_ok: true,
-                boot_checksum_ok: true,
-                errors_remount_ro: true,
-                had_io_error: false,
-            }
-        }
-        #[test]
-        fn verdict_gates() {
-            assert_eq!(write_verdict(ok()), WriteVerdict::Writable);
-            let mut f = ok();
-            f.volume_locked = false;
-            assert_eq!(write_verdict(f), WriteVerdict::RefuseUnlocked);
-            f = ok();
-            f.texfat = true;
-            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyTexFat);
-            f = ok();
-            f.volume_dirty = true;
-            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyDirty);
-            f = ok();
-            f.upcase_checksum_ok = false;
-            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyChecksum);
-            f = ok();
-            f.had_io_error = true;
-            assert_eq!(write_verdict(f), WriteVerdict::ReadOnlyError);
-        }
         #[test]
         fn ordering_and_free_rules() {
             assert_eq!(publish_order()[1], Step::ZeroClusters);

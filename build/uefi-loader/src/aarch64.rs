@@ -65,6 +65,12 @@ const MAX_SPAN_ENTRIES: usize = 32;
 /// Most staged file ranges (one per hole × segment overlap) deferred past
 /// ExitBootServices. A hole normally sits inside a single segment.
 const MAX_HOLE_FILLS: usize = 16;
+/// Most allocations [`Claimed`] accounts for: the free runs, the staged
+/// ranges, the DTB, the memory map, and what [`allocate_outside_span`] tries
+/// for the page tables and for the post-EBS block.
+const MAX_CLAIMS: usize = MAX_SPAN_HOLES + 1 + MAX_HOLE_FILLS + 2 + 2 * OUTSIDE_SPAN_TRIES;
+/// Allocations [`allocate_outside_span`] tries before it gives up.
+const OUTSIDE_SPAN_TRIES: usize = 8;
 const EFI_DTB_TABLE_GUID: uefi::Guid = guid!("b1b621d5-f19c-41a5-830b-d9152c69aae0");
 /// ACPI 2.0+ (XSDT) and ACPI 1.0 (RSDT) configuration-table GUIDs
 /// (UEFI specification, `EFI_ACPI_20_TABLE_GUID` /
@@ -118,6 +124,49 @@ impl SpanPartition {
 
     fn holes(&self) -> &[(u64, u64)] {
         &self.holes[..self.hole_count]
+    }
+}
+
+/// The pages this loader took from the firmware. Dropping it returns them, so
+/// a boot that is refused on any path leaves the memory, the kernel's fixed
+/// load range above all, to the firmware's next boot option. A started kernel
+/// keeps them: `load_and_start` forgets this before ExitBootServices.
+struct Claimed {
+    /// Address and page count of each allocation.
+    runs: [(u64, usize); MAX_CLAIMS],
+    count: usize,
+}
+
+impl Claimed {
+    const fn new() -> Self {
+        Self {
+            runs: [(0, 0); MAX_CLAIMS],
+            count: 0,
+        }
+    }
+
+    /// Allocate `pages` LOADER_DATA pages and return their address.
+    fn allocate(&mut self, at: AllocateType, pages: usize) -> Result<u64, LoadError> {
+        let run = self.runs.get_mut(self.count).ok_or(LoadError::Allocation)?;
+        let start = boot::allocate_pages(at, MemoryType::LOADER_DATA, pages)
+            .map_err(|_| LoadError::Allocation)?
+            .as_ptr() as u64;
+        *run = (start, pages);
+        self.count += 1;
+        Ok(start)
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        for &(start, pages) in &self.runs[..self.count] {
+            if let Some(pointer) = ptr::NonNull::new(start as *mut u8) {
+                // SAFETY: `allocate` got exactly these pages in one
+                // allocation, boot services are still there, and nothing
+                // uses the pages once `load_and_start` returns.
+                let _ = unsafe { boot::free_pages(pointer, pages) };
+            }
+        }
     }
 }
 
@@ -354,8 +403,11 @@ fn load_and_start() -> Result<(), LoadError> {
         .set_position(RegularFile::END_OF_FILE)
         .map_err(|_| LoadError::FileSystem)?;
     let kernel_size = kernel.get_position().map_err(|_| LoadError::FileSystem)?;
-    verify_kernel_hash(&mut kernel, kernel_size)?;
+    let expected_hash = expected_kernel_hash()?;
 
+    // Nothing vouches for these two reads yet: they are bounds-checked and
+    // say where the kernel goes. `load_hashed` reads the file once more, all
+    // of it, and refuses unless the digest and these bytes match.
     let mut elf_header = [0u8; ELF_HEADER_SIZE];
     read_exact_at(&mut kernel, 0, &mut elf_header)?;
     let header = parse_elf_header(&elf_header, kernel_size)?;
@@ -410,9 +462,18 @@ fn load_and_start() -> Result<(), LoadError> {
     // ranges merged, so runtime-services, ACPI-reclaim, reserved
     // and MMIO ranges are excluded by construction rather than
     // handed to the allocator and cut back out by reservations.
+    let mut claimed = Claimed::new();
     let (dtb, dtb_size) = match (dtb_source, firmware_dtb_size) {
         (DtbSource::Firmware(source), Some(size)) => (
-            relocate_dtb(&map, source, size, DTB_SLACK, page_start, page_end)?,
+            relocate_dtb(
+                &mut claimed,
+                &map,
+                source,
+                size,
+                DTB_SLACK,
+                page_start,
+                page_end,
+            )?,
             size,
         ),
         (DtbSource::SynthesizeForAcpi, None) => {
@@ -435,7 +496,8 @@ fn load_and_start() -> Result<(), LoadError> {
             }
             let mut blob = [0u8; SYNTH_DTB_MAX_SIZE];
             let size = synthesize_dtb(&ranges[..range_count], &mut blob)?;
-            let dest = allocate_dtb_home(&map, size + DTB_SLACK, page_start, page_end)?;
+            let dest =
+                allocate_dtb_home(&mut claimed, &map, size + DTB_SLACK, page_start, page_end)?;
             // SAFETY: the destination is freshly allocated LOADER_DATA
             // exclusively owned by this loader, sized for the blob
             // plus slack; the source is the stack buffer just built.
@@ -475,7 +537,14 @@ fn load_and_start() -> Result<(), LoadError> {
     // failing. The kernel-side alternative — relocating the map after
     // the handoff — cannot work: the kernel would have to read the map
     // through the same window it sits outside of.
-    let low_mmap = reserve_low_mmap_buffer(&map, page_start, page_end, dtb, dtb_size + DTB_SLACK);
+    let low_mmap = reserve_low_mmap_buffer(
+        &mut claimed,
+        &map,
+        page_start,
+        page_end,
+        dtb,
+        dtb_size + DTB_SLACK,
+    );
     if low_mmap.is_none() {
         #[cfg(not(test))]
         uefi::println!(
@@ -575,22 +644,16 @@ fn load_and_start() -> Result<(), LoadError> {
     for &(run_start, run_end) in partition.free_runs() {
         let pages = usize::try_from((run_end - run_start) / PAGE_SIZE)
             .map_err(|_| LoadError::Arithmetic)?;
-        let allocation = boot::allocate_pages(
-            AllocateType::Address(run_start),
-            MemoryType::LOADER_DATA,
-            pages,
-        )
-        .map_err(|_| {
-            print_overlapping_map(&map, page_start, page_end);
-            LoadError::Allocation
-        })?;
-        if allocation.as_ptr() as u64 != run_start {
+        let allocation = claimed
+            .allocate(AllocateType::Address(run_start), pages)
+            .inspect_err(|_| print_overlapping_map(&map, page_start, page_end))?;
+        if allocation != run_start {
             return Err(LoadError::Allocation);
         }
     }
-    // Stage each hole's file-backed bytes before ExitBootServices: the
-    // pages are firmware-owned until then, so they cannot be written yet,
-    // and the filesystem is gone afterwards.
+    // Make room to stage each hole's file-backed bytes before
+    // ExitBootServices: the pages are firmware-owned until then, so they
+    // cannot be written yet, and the filesystem is gone afterwards.
     let mut fills: [HoleFill; MAX_HOLE_FILLS] = [EMPTY_HOLE_FILL; MAX_HOLE_FILLS];
     let mut fill_count = 0usize;
     for &(hole_start, hole_end) in partition.holes() {
@@ -614,54 +677,52 @@ fn load_and_start() -> Result<(), LoadError> {
                 .checked_add(PAGE_SIZE as usize - 1)
                 .ok_or(LoadError::Arithmetic)?
                 / PAGE_SIZE as usize;
-            let staging =
-                boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
-                    .map_err(|_| LoadError::Allocation)?;
-            // SAFETY: the staging pages were just allocated for this fill
-            // and are exclusively owned by this loader.
-            let buffer = unsafe { slice::from_raw_parts_mut(staging.as_ptr(), len) };
-            read_exact_at(
-                &mut kernel,
-                segment.file_offset + (file_start - segment.physical),
-                buffer,
-            )?;
+            let staging = claimed.allocate(AllocateType::AnyPages, pages)?;
             fills[fill_count] = HoleFill {
                 dest: file_start,
-                staging: staging.as_ptr() as u64,
+                staging,
                 len,
             };
             fill_count += 1;
         }
     }
 
-    for segment in elf.segments() {
-        let zero_len = usize::try_from(segment.memory_size - segment.file_size)
-            .map_err(|_| LoadError::Arithmetic)?;
-        // Copy the file-backed bytes, skipping firmware-occupied holes:
-        // those bytes were staged above and are written after
-        // ExitBootServices, once the firmware has released the pages.
-        let seg_start = segment.physical;
-        let seg_end = seg_start + segment.file_size;
-        let mut cursor = seg_start;
-        for &(hole_start, hole_end) in partition.holes() {
-            if hole_end <= seg_start || hole_start >= seg_end {
-                continue;
-            }
-            let skip_start = hole_start.max(seg_start);
-            let skip_end = hole_end.min(seg_end);
-            if skip_start > cursor {
-                copy_segment_piece(&mut kernel, segment, cursor, skip_start)?;
-            }
-            cursor = skip_end.max(cursor);
-        }
-        if cursor < seg_end {
-            copy_segment_piece(&mut kernel, segment, cursor, seg_end)?;
-        }
-        // The p_memsz - p_filesz tail is zeroed AFTER ExitBootServices — see
-        // the allocation comment above. Part of it may still belong to
-        // firmware right now.
-        let _ = zero_len;
-    }
+    // Load the segments, skipping firmware-occupied holes: those bytes are
+    // staged and written after ExitBootServices, once the firmware has
+    // released the pages. The p_memsz - p_filesz tails are zeroed after
+    // ExitBootServices too (see the allocation comment above): part of them
+    // may still belong to firmware right now.
+    kernel.set_position(0).map_err(|_| LoadError::FileSystem)?;
+    let plan = LoadPlan {
+        segments: elf.segments(),
+        holes: partition.holes(),
+        fills: &fills[..fill_count],
+    };
+    load_hashed(
+        kernel_size,
+        &expected_hash,
+        &[
+            (0, &elf_header[..]),
+            (
+                header.program_headers_offset,
+                &program_headers[..table_size],
+            ),
+        ],
+        |buffer| kernel.read(buffer).map_err(|_| LoadError::FileSystem),
+        |position, chunk| {
+            plan.place(position, chunk, |address, bytes| {
+                // SAFETY: `place` names only the segments' file-backed
+                // bytes: outside the holes they are in the free runs
+                // claimed above, which parse_program_headers and
+                // partition_load_span proved cover them, and inside one in
+                // the staging pages allocated for it. This loader owns both
+                // and `bytes` is on its stack.
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len())
+                };
+            });
+        },
+    )?;
 
     // Linux's arm64 stub publishes the TPM event log once the kernel image
     // is placed, before ExitBootServices (efi_stub_common, efi-stub.c).
@@ -681,13 +742,14 @@ fn load_and_start() -> Result<(), LoadError> {
     // hole pages read-only, which own tables sidestep entirely.
     // EFI_MEMORY_ATTRIBUTE_PROTOCOL would be the firmware-mediated
     // alternative, but AAVMF does not provide it.
-    let identity_tables = build_identity_tables(&map, page_start, page_end).inspect_err(|_| {
-        uefi::println!(
-            "NARF UEFI loader: cannot build identity page tables for load span {:#x}-{:#x}",
-            page_start,
-            page_end
-        );
-    })?;
+    let identity_tables = build_identity_tables(&mut claimed, &map, page_start, page_end)
+        .inspect_err(|_| {
+            uefi::println!(
+                "NARF UEFI loader: cannot build identity page tables for load span {:#x}-{:#x}",
+                page_start,
+                page_end
+            );
+        })?;
 
     // Package the post-EBS phase's state and stack outside the load
     // span (see PostEbsState): the hole fills overwrite the firmware
@@ -695,7 +757,7 @@ fn load_and_start() -> Result<(), LoadError> {
     // may read this frame.
     let post_ebs_pages = (core::mem::size_of::<PostEbsState>() + POST_EBS_STACK_SIZE)
         .div_ceil(PAGE_SIZE as usize);
-    let post_ebs_base = allocate_outside_span(post_ebs_pages, page_start, page_end)?;
+    let post_ebs_base = allocate_outside_span(&mut claimed, post_ebs_pages, page_start, page_end)?;
     let post_ebs_state = post_ebs_base as *mut PostEbsState;
     let post_ebs_stack_top = post_ebs_base + (post_ebs_pages as u64 * PAGE_SIZE);
     // SAFETY: fresh LOADER_DATA allocation outside the span, sized
@@ -723,6 +785,8 @@ fn load_and_start() -> Result<(), LoadError> {
     drop(kernel);
     drop(root);
     drop(protocol);
+    // Nothing can refuse the boot any more: the pages are the kernel's.
+    core::mem::forget(claimed);
     // SAFETY: filesystem protocols and all pool-backed objects were dropped;
     // loaded pages and the firmware-owned DTB intentionally remain live.
     let memory_map = unsafe { boot::exit_boot_services(None) };
@@ -1126,23 +1190,43 @@ fn expected_kernel_hash() -> Result<[u8; 64], LoadError> {
     Ok(binding.digest)
 }
 
-fn verify_kernel_hash(file: &mut RegularFile, size: u64) -> Result<(), LoadError> {
-    let expected = expected_kernel_hash()?;
-    file.set_position(0).map_err(|_| LoadError::FileSystem)?;
-    let mut remaining = size;
+/// Read the kernel file once, from its first byte to `size`, hash every byte
+/// and give the same bytes to `place` with their file position, so that what
+/// was loaded is what was hashed whatever the medium answers to another
+/// read. `used` are the parts read earlier to plan the load, with their
+/// position: they must be the file's too. On an error the loaded bytes are
+/// nothing to run.
+fn load_hashed(
+    size: u64,
+    expected: &[u8; 64],
+    used: &[(u64, &[u8])],
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, LoadError>,
+    mut place: impl FnMut(u64, &[u8]),
+) -> Result<(), LoadError> {
+    let mut position = 0u64;
     let mut buffer = [0u8; KERNEL_HASH_BUFFER_SIZE];
     let mut hasher = Blake2b512::new();
-    while remaining != 0 {
-        let wanted = usize::try_from(remaining.min(buffer.len() as u64))
+    while position < size {
+        let wanted = usize::try_from((size - position).min(buffer.len() as u64))
             .map_err(|_| LoadError::Arithmetic)?;
-        let read = file
-            .read(&mut buffer[..wanted])
-            .map_err(|_| LoadError::FileSystem)?;
-        if read == 0 {
+        let count = read(&mut buffer[..wanted])?;
+        if count == 0 || count > wanted {
             return Err(LoadError::FileSystem);
         }
-        hasher.update(&buffer[..read]);
-        remaining -= read as u64;
+        let chunk = &buffer[..count];
+        hasher.update(chunk);
+        for &(offset, bytes) in used {
+            let from = position.max(offset);
+            let to = (position + count as u64).min(offset + bytes.len() as u64);
+            if from < to
+                && chunk[(from - position) as usize..(to - position) as usize]
+                    != bytes[(from - offset) as usize..(to - offset) as usize]
+            {
+                return Err(LoadError::KernelIntegrity);
+            }
+        }
+        place(position, chunk);
+        position += count as u64;
     }
     let actual = hasher.finalize();
     let mut different = 0u8;
@@ -1153,6 +1237,54 @@ fn verify_kernel_hash(file: &mut RegularFile, size: u64) -> Result<(), LoadError
         return Err(LoadError::KernelIntegrity);
     }
     Ok(())
+}
+
+/// Where the kernel's file-backed bytes go: to their segment's physical
+/// address, or into the staging pages of a fill inside a firmware-owned hole.
+struct LoadPlan<'a> {
+    segments: &'a [LoadSegment],
+    /// In ascending order, as [`partition_load_span`] makes them.
+    holes: &'a [(u64, u64)],
+    fills: &'a [HoleFill],
+}
+
+impl LoadPlan<'_> {
+    /// Call `put` with an address and bytes for every place `chunk`, found
+    /// at `position` in the file, belongs at. Bytes no segment loads have
+    /// none.
+    fn place(&self, position: u64, chunk: &[u8], mut put: impl FnMut(u64, &[u8])) {
+        for segment in self.segments {
+            let from = position.max(segment.file_offset);
+            let to = (position + chunk.len() as u64).min(segment.file_offset + segment.file_size);
+            if from >= to {
+                continue;
+            }
+            let bytes = &chunk[(from - position) as usize..(to - position) as usize];
+            let start = segment.physical + (from - segment.file_offset);
+            let end = start + (to - from);
+            let part = |from: u64, to: u64| &bytes[(from - start) as usize..(to - start) as usize];
+            let mut cursor = start;
+            for &(hole_start, hole_end) in self.holes {
+                if hole_end <= cursor || hole_start >= end {
+                    continue;
+                }
+                if hole_start > cursor {
+                    put(cursor, part(cursor, hole_start));
+                }
+                cursor = hole_end.min(end);
+            }
+            if cursor < end {
+                put(cursor, part(cursor, end));
+            }
+            for fill in self.fills {
+                let from = start.max(fill.dest);
+                let to = end.min(fill.dest + fill.len as u64);
+                if from < to {
+                    put(fill.staging + (from - fill.dest), part(from, to));
+                }
+            }
+        }
+    }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, LoadError> {
@@ -1234,6 +1366,7 @@ fn find_dtb_relocation(
 /// reserved past the DTB's `totalsize` for the `/chosen` EFI properties
 /// written after ExitBootServices.
 fn relocate_dtb(
+    claimed: &mut Claimed,
     map: &impl MemoryMap,
     dtb: usize,
     dtb_size: usize,
@@ -1241,7 +1374,7 @@ fn relocate_dtb(
     page_start: u64,
     page_end: u64,
 ) -> Result<usize, LoadError> {
-    let dest = allocate_dtb_home(map, dtb_size + slack, page_start, page_end)?;
+    let dest = allocate_dtb_home(claimed, map, dtb_size + slack, page_start, page_end)?;
     // SAFETY: the source is the firmware DTB, valid through
     // ExitBootServices; the destination is freshly allocated LOADER_DATA
     // exclusively owned by this loader.
@@ -1272,6 +1405,7 @@ fn relocate_dtb(
 /// allocation and hole-fill staging means neither can reuse it.
 /// No home is a loud refusal, not a silent boot.
 fn allocate_dtb_home(
+    claimed: &mut Claimed,
     map: &impl MemoryMap,
     needed: usize,
     page_start: u64,
@@ -1302,10 +1436,7 @@ fn allocate_dtb_home(
         align_up(needed as u64, PAGE_SIZE).ok_or(LoadError::Arithmetic)? / PAGE_SIZE,
     )
     .map_err(|_| LoadError::Arithmetic)?;
-    let allocation =
-        boot::allocate_pages(AllocateType::Address(dest), MemoryType::LOADER_DATA, pages)
-            .map_err(|_| LoadError::Allocation)?;
-    if allocation.as_ptr() as u64 != dest {
+    if claimed.allocate(AllocateType::Address(dest), pages)? != dest {
         return Err(LoadError::Allocation);
     }
     usize::try_from(dest).map_err(|_| LoadError::Arithmetic)
@@ -1653,6 +1784,7 @@ fn find_low_mmap_home(
 /// machines with more than 2 GiB of RAM, exactly as today, while a
 /// failed boot costs the machine.
 fn reserve_low_mmap_buffer(
+    claimed: &mut Claimed,
     map: &impl MemoryMap,
     page_start: u64,
     page_end: u64,
@@ -1676,9 +1808,7 @@ fn reserve_low_mmap_buffer(
         EFI_MMAP_WINDOW_END,
     )?;
     let pages = usize::try_from(align_up(needed as u64, PAGE_SIZE)? / PAGE_SIZE).ok()?;
-    let allocation =
-        boot::allocate_pages(AllocateType::Address(home), MemoryType::LOADER_DATA, pages).ok()?;
-    if allocation.as_ptr() as u64 != home {
+    if claimed.allocate(AllocateType::Address(home), pages).ok()? != home {
         return None;
     }
     Some((home, pages.checked_mul(PAGE_SIZE as usize)?))
@@ -1884,14 +2014,16 @@ fn is_ram_type(ty: MemoryType) -> bool {
 
 /// Allocate `pages` LOADER_DATA pages outside `[page_start,
 /// page_end)`. AnyPages normally lands high in RAM; if it lands in
-/// the span's unclaimed .bss tail, leak that allocation and try
+/// the span's unclaimed .bss tail, keep that allocation and try
 /// again rather than freeing it for the next attempt to return.
-fn allocate_outside_span(pages: usize, page_start: u64, page_end: u64) -> Result<u64, LoadError> {
-    for _ in 0..8 {
-        let allocation =
-            boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
-                .map_err(|_| LoadError::Allocation)?;
-        let base = allocation.as_ptr() as u64;
+fn allocate_outside_span(
+    claimed: &mut Claimed,
+    pages: usize,
+    page_start: u64,
+    page_end: u64,
+) -> Result<u64, LoadError> {
+    for _ in 0..OUTSIDE_SPAN_TRIES {
+        let base = claimed.allocate(AllocateType::AnyPages, pages)?;
         let end = base + pages as u64 * PAGE_SIZE;
         if end <= page_start || base >= page_end {
             return Ok(base);
@@ -1911,6 +2043,7 @@ fn allocate_outside_span(pages: usize, page_start: u64, page_end: u64) -> Result
 /// EDK2 AArch64 builds use 4 KiB; anything else is refused loudly
 /// here rather than faulting silently after ExitBootServices.
 fn build_identity_tables(
+    claimed: &mut Claimed,
     map: &impl MemoryMap,
     page_start: u64,
     page_end: u64,
@@ -1938,7 +2071,7 @@ fn build_identity_tables(
         .map_err(|_| LoadError::Arithmetic)?;
     // The tables must survive the hole fills and .bss zeroing, so
     // they cannot sit inside the load span.
-    let tables = allocate_outside_span(pages, page_start, page_end)?;
+    let tables = allocate_outside_span(claimed, pages, page_start, page_end)?;
     // SAFETY: `tables` is a fresh LOADER_DATA allocation of `pages`
     // pages, exclusively owned, outside the load span.
     let entries = unsafe { slice::from_raw_parts_mut(tables as *mut u64, pages * 512) };
@@ -2108,26 +2241,6 @@ fn read_ctr_el0() -> u64 {
     value
 }
 
-/// Copy one hole-free piece of a segment's file-backed bytes to its
-/// physical address.
-fn copy_segment_piece(
-    kernel: &mut RegularFile,
-    segment: &LoadSegment,
-    from: u64,
-    to: u64,
-) -> Result<(), LoadError> {
-    let len = usize::try_from(to - from).map_err(|_| LoadError::Arithmetic)?;
-    // SAFETY: the caller only passes pieces inside the segment's
-    // file-backed range, which parse_program_headers proved lies in the
-    // allocated range exclusively owned by this loader.
-    let destination = unsafe { slice::from_raw_parts_mut(from as *mut u8, len) };
-    read_exact_at(
-        kernel,
-        segment.file_offset + (from - segment.physical),
-        destination,
-    )
-}
-
 const fn align_down(value: u64, alignment: u64) -> u64 {
     value & !(alignment - 1)
 }
@@ -2244,6 +2357,113 @@ mod tests {
             expected_kernel_hash(),
             Err(LoadError::MissingKernelTrust)
         ));
+    }
+
+    fn segment(file_offset: u64, physical: u64, file_size: u64) -> LoadSegment {
+        LoadSegment {
+            file_offset,
+            physical,
+            file_size,
+            memory_size: file_size,
+            flags: 0,
+        }
+    }
+
+    /// Load `file`, handed out `step` bytes a read, over a plan with a
+    /// firmware hole, and return the bytes by address.
+    fn load(
+        file: &[u8],
+        expected: &[u8; 64],
+        used: &[(u64, &[u8])],
+        step: usize,
+    ) -> Result<std::collections::BTreeMap<u64, u8>, LoadError> {
+        let segments = [segment(100, 0x1000, 9000), segment(9500, 0x8000, 300)];
+        // The hole takes 0x1800..0x2000 of the first segment.
+        let holes = [(0x1800, 0x2000)];
+        let fills = [HoleFill {
+            dest: 0x1800,
+            staging: 0x10_0000,
+            len: 0x800,
+        }];
+        let plan = LoadPlan {
+            segments: &segments,
+            holes: &holes,
+            fills: &fills,
+        };
+        let mut memory = std::collections::BTreeMap::new();
+        let mut at = 0usize;
+        load_hashed(
+            file.len() as u64,
+            expected,
+            used,
+            |buffer| {
+                let count = buffer.len().min(step).min(file.len() - at);
+                buffer[..count].copy_from_slice(&file[at..at + count]);
+                at += count;
+                Ok(count)
+            },
+            |position, chunk| {
+                plan.place(position, chunk, |address, bytes| {
+                    for (i, &byte) in bytes.iter().enumerate() {
+                        let old = memory.insert(address + i as u64, byte);
+                        assert_eq!(old, None, "written twice");
+                    }
+                });
+            },
+        )?;
+        Ok(memory)
+    }
+
+    fn digest_of(file: &[u8]) -> [u8; 64] {
+        let mut digest = [0u8; 64];
+        digest.copy_from_slice(&Blake2b512::digest(file));
+        digest
+    }
+
+    #[test]
+    fn loads_the_bytes_it_hashed_around_a_hole() {
+        let file: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for step in [KERNEL_HASH_BUFFER_SIZE, 777] {
+            let memory = load(&file, &digest_of(&file), &[(0, &file[..64])], step).unwrap();
+            assert_eq!(memory.len(), 9300);
+            for (&address, &byte) in &memory {
+                let offset = match address {
+                    0x10_0000.. => 100 + (address - 0x10_0000) + 0x800,
+                    0x8000.. => 9500 + (address - 0x8000),
+                    0x1800..0x2000 => panic!("a byte landed in the firmware's hole"),
+                    _ => 100 + (address - 0x1000),
+                };
+                assert_eq!(byte, file[offset as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_bytes_other_than_the_bound_kernels() {
+        let file: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let digest = digest_of(&file);
+        // In a header, in a segment, in its hole, in the second one, and in
+        // the part no segment loads.
+        for at in [3, 150, 100 + 0x900, 9600, 9999] {
+            let mut other = file.clone();
+            other[at] ^= 1;
+            assert_eq!(
+                load(&other, &digest, &[(0, &file[..64])], 4096).unwrap_err(),
+                LoadError::KernelIntegrity
+            );
+        }
+        // The headers the load was planned with were not this file's.
+        let mut planned = file[64..176].to_vec();
+        planned[111] ^= 1;
+        assert_eq!(
+            load(&file, &digest, &[(0, &file[..64]), (64, &planned[..])], 100).unwrap_err(),
+            LoadError::KernelIntegrity
+        );
+        // The file ends early.
+        assert_eq!(
+            load_hashed(10, &digest, &[], |_| Ok(0), |_, _| {}).unwrap_err(),
+            LoadError::FileSystem
+        );
     }
 
     fn conventional(start: u64, end: u64) -> MapEntry {

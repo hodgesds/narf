@@ -315,7 +315,7 @@ pub fn pci_ops_have_wakeup(device_id: u16) -> bool {
 /// above [`ATH11K_PCI_ACCESS_ALWAYS_OFF`] is preceded by `wakeup`
 /// (`mhi_device_get_sync`) and, if that succeeded, followed by `release`
 /// (`mhi_device_put`); a failed wakeup still performs the access. `bus`
-/// reaches the MHI registers (the DEV_WAKE doorbell, MHISTATUS).
+/// reaches the MHI registers (the DEV_WAKE doorbell).
 pub fn pcic_access<B: MhiBus, R>(
     init_done: bool,
     wake: Option<&DevWake>,
@@ -568,6 +568,9 @@ impl MhiBus for Bar0Mhi {
     fn irqs_pending(&self) -> bool {
         MHI_IRQ_PENDING.load(Ordering::Acquire) != 0
     }
+    fn intvec_pending(&self) -> bool {
+        MHI_IRQ_PENDING.load(Ordering::Acquire) & 1 != 0
+    }
     fn hif_power(&self, step: HifPower) {
         use core::fmt::Write as _;
         let io = Bar0Io(&self.io);
@@ -764,6 +767,13 @@ pub fn hif_start() {
 /// `ath11k_pci_start`'s ASPM half: `ath11k_pci_aspm_restore`, except
 /// with a single MSI vector, where Linux leaves ASPM off ("MHI register
 /// reading in M2 causes system hang").
+///
+/// With ASPM on, the device enters M2 when it is idle. That is safe with one
+/// vector per user because the MHI registers are then read only for the MHI
+/// state interrupt (`MhiController::service_interrupts`) and a wake from M2
+/// waits for the M0 event in host memory (`DevWake::device_get_sync`). With
+/// one shared vector every CE and DP interrupt would lead to such a read. Do
+/// not add a periodic MHI register read without leaving ASPM off here.
 pub fn aspm_restore() {
     use core::fmt::Write as _;
     let multi = ASPM_RESTORE.lock().as_ref().map(|a| a.multi_msi);
@@ -1014,7 +1024,8 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
     if st.events_without_irq != 0 {
         let _ = writeln!(
             crate::ath11k::platform::Console,
-            "  ath11k: warning: MHI events arrived without MSI; running on polling"
+            "  ath11k: warning: MHI events arrived without MSI; running on polling; \
+             a firmware crash may go unnoticed"
         );
     }
     Ok((ctrl, api))
@@ -1287,7 +1298,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             chip.display_name,
             error
         );
-        return Err(narf_bus::ProbeError::Other(
+        return Err(narf_bus::ProbeError::NotDriven(
             "ath11k family runtime is not implemented",
         ));
     }

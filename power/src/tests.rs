@@ -650,28 +650,95 @@ fn smoke_s3_arm_resume_refuses_without_s3() -> TestResult {
 }
 kernel_test_in!("power/suspend", smoke_s3_arm_resume_refuses_without_s3);
 
-fn smoke_s3_suspend_unarmed_walks_phases() -> TestResult {
-    // On a platform where S3 isn't armed, suspend() must:
-    //   - return NotImplemented
-    //   - leave PHASE back at Idle
-    //   - run resume fan-out so paired drivers see a clean cycle
-    use crate::{suspend, Power, SuspendPhase};
+/// Poll `fut` once.
+fn poll_once<T>(fut: impl core::future::Future<Output = T>) -> core::task::Poll<T> {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    fut.as_mut().poll(&mut cx)
+}
+
+/// `enter_state`'s `!valid_state`: a state that is not armed is refused by
+/// both of its entries at once, with the transition unclaimed and no device
+/// called.
+fn smoke_unarmed_sleep_states_touch_nothing() -> TestResult {
+    use crate::{s2idle, suspend, SuspendError, SuspendPhase};
+    use core::sync::atomic::Ordering::SeqCst;
+    use core::task::Poll;
     use narf_capabilities::{Cap, Invoke};
 
-    // Isolate from the boot's real devices: NVMe refuses system suspend.
-    let _pm_registry = crate::device_pm::__test_isolate_registry();
-    suspend::__test_reset();
-    let cap: Cap<Power, Invoke> = Cap::bootstrap();
-    match suspend::suspend(&cap) {
-        Err(suspend::SuspendError::NotImplemented) => {}
-        _ => return TestResult::Fail("suspend should surface NotImplemented unarmed"),
+    let _pm_registry = s2idle_fixture_reset();
+    crate::pm_debug::__reset_for_test();
+    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let refused: Result<(), SuspendError> = Err(SuspendError::NotImplemented);
+    if suspend::suspend(&cap) != refused
+        || poll_once(suspend::suspend_async(&cap)) != Poll::Ready(refused)
+    {
+        return TestResult::Fail("an unarmed S3 was not refused at once");
     }
-    if suspend::current_phase() != SuspendPhase::Idle {
-        return TestResult::Fail("phase did not return to Idle after unarmed suspend");
+    if s2idle::suspend_to_idle(&cap) != refused
+        || poll_once(s2idle::suspend_to_idle_async(&cap)) != Poll::Ready(refused)
+    {
+        return TestResult::Fail("an unarmed s2idle was not refused at once");
+    }
+    if S2IDLE_DEV_SUSPENDS.load(SeqCst) != 0 || S2IDLE_DEV_RESUMES.load(SeqCst) != 0 {
+        return TestResult::Fail("a refused sleep state called a device");
+    }
+    if suspend::current_phase() != SuspendPhase::Idle || s2idle::stats().attempts != 0 {
+        return TestResult::Fail("a refused sleep state began the transition");
+    }
+    // `enter_state` answers -EINVAL.
+    if crate::suspend_stats::suspend_errno(SuspendError::NotImplemented) != -22 {
+        return TestResult::Fail("an unavailable state must record -EINVAL");
     }
     TestResult::Pass
 }
-kernel_test_in!("power/suspend", smoke_s3_suspend_unarmed_walks_phases);
+kernel_test_in!("power/suspend", smoke_unarmed_sleep_states_touch_nothing);
+
+/// `enter_state`: suspend-to-idle has no step for `pm_test` `processors` and
+/// `core`. Both entries refuse them with -EAGAIN, armed or not, before the
+/// transition is claimed or a device is called.
+#[cfg(target_arch = "x86_64")]
+fn smoke_s2idle_refuses_late_pm_test_levels() -> TestResult {
+    use crate::pm_debug::{self, PmTestLevel};
+    use crate::{s2idle, suspend, suspend_stats, SuspendError, SuspendPhase};
+    use core::sync::atomic::Ordering::SeqCst;
+    use core::task::Poll;
+    use narf_capabilities::{Cap, Invoke};
+
+    let _pm_registry = s2idle_fixture_reset();
+    pm_debug::__reset_for_test();
+    let saved = suspend_stats::snapshot();
+    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let refused: Result<(), SuspendError> = Err(SuspendError::UnsupportedTest);
+    let mut all_refused = true;
+    for armed in [false, true] {
+        if armed {
+            s2idle::__test_arm_s2idle();
+        }
+        for level in [PmTestLevel::Processors, PmTestLevel::Core] {
+            pm_debug::set_test_level(level);
+            all_refused &= s2idle::suspend_to_idle(&cap) == refused
+                && poll_once(s2idle::suspend_to_idle_async(&cap)) == Poll::Ready(refused);
+        }
+    }
+    let errno = suspend_stats::snapshot().last_failed_errno();
+    let attempts = s2idle::stats().attempts;
+    pm_debug::__reset_for_test();
+    s2idle::__test_reset();
+    suspend_stats::__restore_for_test(saved);
+    if !all_refused || errno != -11 {
+        return TestResult::Fail("s2idle under a late pm_test level must be -EAGAIN");
+    }
+    if S2IDLE_DEV_SUSPENDS.load(SeqCst) != 0
+        || attempts != 0
+        || suspend::current_phase() != SuspendPhase::Idle
+    {
+        return TestResult::Fail("a refused pm_test level began the transition");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("power/suspend", smoke_s2idle_refuses_late_pm_test_levels);
 
 // ── s2idle fixtures ─────────────────────────────────────────────────
 //
@@ -734,11 +801,13 @@ fn s2idle_hook_record_phase() {
 
 /// Park-step hook: try to start a second sleep transition from
 /// inside the park (must be refused — the transition is claimed),
-/// then latch a wake event so the outer park can exit.
+/// then latch a wake event so the outer park can exit. The bounded
+/// entry reaches the claim on aarch64 too, where the production one
+/// refuses the state first.
 fn s2idle_hook_reenter() {
     use narf_capabilities::{Cap, Invoke};
     let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
-    match crate::s2idle::suspend_to_idle(&cap) {
+    match crate::s2idle::__test_suspend_to_idle_bounded(&cap, 1).0 {
         Err(crate::SuspendError::AlreadySuspending) => {
             S2IDLE_HOOK_REENTRANT.store(1, core::sync::atomic::Ordering::SeqCst);
         }
@@ -750,14 +819,14 @@ fn s2idle_hook_reenter() {
 }
 
 fn smoke_s2idle_unarmed_walks_phases() -> TestResult {
-    // Unarmed s2idle mirrors unarmed S3 exactly: NotImplemented,
-    // phase back at Idle, and the counting device saw a paired
-    // suspend + resume (the ping-pong cycle).
+    // A transition whose gate closed after its entry looked: the core
+    // does not park. NotImplemented, phase back at Idle, and the
+    // counting device saw a paired suspend + resume.
     use narf_capabilities::{Cap, Invoke};
 
     let _pm_registry = s2idle_fixture_reset();
     let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
-    match crate::s2idle::suspend_to_idle(&cap) {
+    match crate::s2idle::__test_suspend_to_idle_bounded(&cap, 1).0 {
         Err(crate::SuspendError::NotImplemented) => {}
         _ => return TestResult::Fail("unarmed s2idle should surface NotImplemented"),
     }
@@ -961,9 +1030,9 @@ fn smoke_s2idle_reentrant_request_refused() -> TestResult {
     // second request issued from inside the park is refused with
     // AlreadySuspending, and the outer park still completes. The
     // outer entry is the bounded test entry (shared-machinery
-    // coverage on aarch64, as in smoke_s2idle_wake_event_resumes);
-    // the re-entrant call inside the hook uses the production
-    // entry and is refused at the claim, before any other gate.
+    // coverage on aarch64, as in smoke_s2idle_wake_event_resumes),
+    // and so is the re-entrant call inside the hook, which is
+    // refused at the claim.
     use narf_capabilities::{Cap, Invoke};
 
     let _pm_registry = s2idle_fixture_reset();
@@ -989,14 +1058,37 @@ fn smoke_s2idle_supported_on_x86_64() -> TestResult {
     // The inverse of the aarch64 pin below: x86_64 has a wake
     // source deliverable under the park mask (the ACPI SCI,
     // exempted via the installed-vector allowlist), so s2idle
-    // reports supported there, and the sysfs trigger's view
-    // agrees. If the predicate is ever narrowed by accident,
-    // this fixture is what says so.
+    // reports supported there. `freeze` is offered only while
+    // it can be entered: once armed, or for a `pm_test` run. If
+    // the predicate is ever narrowed by accident, this fixture
+    // is what says so.
+    use crate::pm_debug::{self, PmTestLevel};
+    use crate::sleep_request::SleepState;
+    let _pm_registry = s2idle_fixture_reset();
+    pm_debug::__reset_for_test();
     if !crate::s2idle::s2idle_supported() {
         return TestResult::Fail("s2idle must report supported on x86_64");
     }
-    if !crate::sleep_request::SleepState::Freeze.supported() {
-        return TestResult::Fail("freeze must report supported on x86_64");
+    let unarmed = SleepState::Freeze.supported() || SleepState::Mem.supported();
+    pm_debug::set_test_level(PmTestLevel::Devices);
+    let testing = SleepState::Freeze.supported() && SleepState::Mem.supported();
+    pm_debug::__reset_for_test();
+    // Only the bare word arms it.
+    crate::s2idle::boot_apply_s2idle_validated_flag(
+        "quiet S2IDLE_VALIDATED=0 NO_S2IDLE_VALIDATED ro",
+    );
+    let other_flags = SleepState::Freeze.supported();
+    crate::s2idle::boot_apply_s2idle_validated_flag("quiet S2IDLE_VALIDATED ro");
+    let armed = SleepState::Freeze.supported() && SleepState::Mem.supported();
+    crate::s2idle::__test_reset();
+    if unarmed || other_flags {
+        return TestResult::Fail("a sleep state was offered that cannot be entered");
+    }
+    if !testing {
+        return TestResult::Fail("a pm_test level must offer the state it tests");
+    }
+    if !armed {
+        return TestResult::Fail("S2IDLE_VALIDATED must offer freeze and mem");
     }
     TestResult::Pass
 }
@@ -3097,11 +3189,10 @@ fn smoke_arm_s3_resume_refuses_without_armed_real_sleep() -> TestResult {
     use crate::suspend::{__test_reset, arm_s3_resume, SuspendError};
     use crate::Power;
     use narf_capabilities::{Cap, Invoke};
-    // Isolate from the boot's real devices: NVMe refuses system
-    // suspend, and the orchestrator's device fan-out runs before
-    // the arm check — its failure would surface as Aborted and
-    // mask the refusal this smoke pins. Same isolation as
-    // smoke_s3_suspend_unarmed_walks_phases.
+    // Isolate from the boot's real devices: the orchestrator's
+    // device fan-out runs before the arm check, and a device that
+    // fails there would surface as Aborted and mask the refusal
+    // this smoke pins.
     let _pm_registry = crate::device_pm::__test_isolate_registry();
     __test_reset();
     let cap: Cap<Power, Invoke> = Cap::bootstrap();
@@ -3585,9 +3676,12 @@ fn smoke_production_s3_sentinel_default_off_opt_in_flip() -> TestResult {
         return TestResult::Fail("cmdline scan didn't flip the sentinel");
     }
 
-    // A cmdline without the token doesn't flip it.
+    // A cmdline without the bare word doesn't flip it.
     __test_reset_production_s3();
-    if boot_apply_s3_validated_flag("ro console=ttyS0 quiet") {
+    if boot_apply_s3_validated_flag("ro console=ttyS0 quiet")
+        || boot_apply_s3_validated_flag("ro S3_VALIDATED=0 quiet")
+        || boot_apply_s3_validated_flag("ro NO_S3_VALIDATED quiet")
+    {
         return TestResult::Fail("cmdline scan reported true without the token");
     }
     if production_s3_enabled() {
@@ -3673,7 +3767,9 @@ fn suspend_busy_driver_aborts_and_rolls_back() -> TestResult {
         smoke_pm_record_a_resume,
     );
     let cap = narf_capabilities::Cap::<crate::Power, narf_capabilities::Invoke>::bootstrap();
-    let outcome = suspend::suspend(&cap);
+    // Past the entry, which refuses S3 where it is not armed.
+    let outcome = suspend::claim_suspend_transition()
+        .and_then(|()| suspend::suspend_devices_and_enter_claimed(&cap));
     let phase = suspend::current_phase();
     let prepared = PM_SEQ.load(TestOrdering::Acquire);
     let busy = PM_FAIL_FLAG.load(TestOrdering::Acquire);

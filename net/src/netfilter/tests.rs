@@ -292,3 +292,97 @@ kernel_test_in!(
     "net/netfilter/conntrack",
     ct_state_firewall_admits_answers_only
 );
+
+/// `enum nf_ip_hook_priorities`: a base chain runs before or after tracking
+/// and address translation as its priority says, and sees the packet as it is
+/// there.
+fn chains_run_around_tracking_and_translation() -> TestResult {
+    use super::rules::BaseHook;
+    use crate::nft_expr::{CmpOp, Expr, Field};
+
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    let ns = Ns::new(0x7566_7803);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    let state = namespace::get(ns.0);
+    let address = |field: Field, address: [u8; 4]| Expr::Cmp {
+        field,
+        mask: u128::MAX,
+        op: CmpOp::Eq,
+        value: u128::from(u32::from_be_bytes(address)),
+    };
+    let established = Expr::Cmp {
+        field: Field::CtState,
+        mask: u128::MAX,
+        op: CmpOp::Eq,
+        value: u128::from(u32::from_be_bytes(2u32.to_ne_bytes())),
+    };
+    let created = state.filter.update(|ruleset| ruleset.create_table("t"));
+    kt_assert!(created.is_ok());
+    // A chain that counts the packets `matches` are true of.
+    let count = |name: &str, hook: HookPoint, priority: i32, matches: &[Expr]| {
+        let mut exprs = matches.to_vec();
+        exprs.push(Expr::Counter);
+        state.filter.update(|ruleset| {
+            let base = Some(BaseHook { hook, priority });
+            ruleset
+                .create_chain("t", name, base, Verdict::Accept)
+                .and_then(|chain| {
+                    ruleset.add_rule(
+                        "t",
+                        chain,
+                        exprs,
+                        Vec::new(),
+                        super::filter::RulePlace::Tail,
+                    )
+                })
+                .is_ok()
+        })
+    };
+    let counted = |name: &str| {
+        let tables = state.filter.snapshot();
+        let rule = tables
+            .first()
+            .and_then(|table| table.chain(name)?.rules.first());
+        rule.map_or(u64::MAX, |rule| rule.counter.read().0)
+    };
+    let (pre, post) = (HookPoint::PreRouting, HookPoint::PostRouting);
+    let to = |address_of: [u8; 4]| address(Field::Daddr4, address_of);
+    let from = |address_of: [u8; 4]| address(Field::Saddr4, address_of);
+    let ct = || established.clone();
+    kt_assert!(count("raw", pre, -300, &[ct()]));
+    kt_assert!(count("mangle", pre, -150, &[ct(), to(PUBLIC)]));
+    kt_assert!(count("filter", pre, 0, &[ct(), to(REMOTE)]));
+    kt_assert!(count("before", post, 0, &[from(REMOTE)]));
+    kt_assert!(count("after", post, 150, &[from(PUBLIC)]));
+    kt_assert!(count("answered", post, 150, &[ct(), from(PUBLIC)]));
+
+    // Through this host, from `REMOTE` to the server and back.
+    let pass = |packet: &mut Vec<u8>, from: &str, to: &str| {
+        let mut ctx = PktCtx::new_ipv4(pre, from, "", packet).with_net_ns(ns.0);
+        let accepted = super::nf_dispatch(&mut ctx) == Verdict::Accept;
+        let mut ctx = PktCtx::new_ipv4(post, from, to, packet).with_net_ns(ns.0);
+        accepted && super::nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    let mut syn = tcp((REMOTE, 1234), (SERVER, 80), SYN);
+    kt_assert!(pass(&mut syn, "lan", "wan"));
+    kt_assert_eq!(&syn[12..16], &PUBLIC[..]);
+    let port = u16::from_be_bytes([syn[20], syn[21]]);
+    kt_assert_eq!((counted("before"), counted("after")), (1, 1));
+    kt_assert_eq!(counted("answered"), 0);
+
+    let mut answer = tcp((SERVER, 80), (PUBLIC, port), SYN | ACK);
+    kt_assert!(pass(&mut answer, "wan", "lan"));
+    kt_assert_eq!(&answer[16..20], &REMOTE[..]);
+    kt_assert_eq!(counted("raw"), 0);
+    kt_assert_eq!((counted("mangle"), counted("filter")), (1, 1));
+
+    let mut ack = tcp((REMOTE, 1234), (SERVER, 80), ACK);
+    kt_assert!(pass(&mut ack, "lan", "wan"));
+    kt_assert_eq!(counted("answered"), 1);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/filter",
+    chains_run_around_tracking_and_translation
+);

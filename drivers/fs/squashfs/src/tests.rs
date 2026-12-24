@@ -503,3 +503,68 @@ kernel_test_in!(
     "drivers/fs/squashfs",
     smoke_squashfs_index_table_past_the_image_is_refused
 );
+
+/// A directory is decoded as its metadata is read: what comes before damage is
+/// listed and found. As with Linux `squashfs_readdir`, the listing then ends
+/// without an error. A name whose place in the order is before the last of
+/// those entries is not there; any other is `EIO`.
+fn smoke_squashfs_damaged_directory_lists_what_comes_before() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::{FsError, FsInstance, DIR_POS_FIRST};
+
+    // The fixture's directory table, up to the root directory's third entry of
+    // five: a header of 12 bytes for each directory, 8 bytes and the name for
+    // each entry.
+    const TABLE: &[u8; 88] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\
+        G\x00\x00\x00\x02\x00\x07\x00data.txt\
+        \x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\
+        \x00\x00\x00\x00\x03\x00\x08\x00data-link\
+        '\x00\x01\x00\x02\x00\x08\x00hello.txt\
+        g\x00\x02\x00\x01\x00\x05\x00nested";
+    let mut image = FIXTURE.to_vec();
+    let mut start = [0u8; 8];
+    start.copy_from_slice(&image[72..80]);
+    let start = u64::from_le_bytes(start) as usize;
+    // An uncompressed metadata block with that part, then one that is empty,
+    // which no metadata block is. Both fit where the compressed table was.
+    image[start..start + 2].copy_from_slice(&(0x8000 | TABLE.len() as u16).to_le_bytes());
+    image[start + 2..start + 90].copy_from_slice(TABLE);
+    image[start + 90..start + 92].fill(0);
+
+    let volume = match mount_image(image) {
+        Ok(volume) => volume,
+        Err(_) => return TestResult::Fail("the image did not mount"),
+    };
+    let root = volume.root();
+    let entries = match poll_once(root.readdir_async(DIR_POS_FIRST, 64)) {
+        Some(Ok(entries)) => entries,
+        _ => return TestResult::Fail("the entries before the damage were not listed"),
+    };
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    if names != ["data-link", "hello.txt", "nested"] {
+        return TestResult::Fail("wrong entries before the damage");
+    }
+    if poll_once(root.readdir_async(entries[2].next, 64)) != Some(Ok(Vec::new())) {
+        return TestResult::Fail("the listing did not end at the damage");
+    }
+    if !matches!(poll_once(root.lookup_async("hello.txt")), Some(Ok(_))) {
+        return TestResult::Fail("an entry before the damage was not found");
+    }
+    if !matches!(
+        poll_once(root.lookup_async("absent")),
+        Some(Err(FsError::NotFound))
+    ) {
+        return TestResult::Fail("a name that sorts before the damage was not ENOENT");
+    }
+    if !matches!(
+        poll_once(root.lookup_async("pipe")),
+        Some(Err(FsError::Io(BlockError::IOError)))
+    ) {
+        return TestResult::Fail("a name after the damage was not EIO");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/squashfs",
+    smoke_squashfs_damaged_directory_lists_what_comes_before
+);

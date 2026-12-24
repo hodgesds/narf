@@ -497,6 +497,13 @@ impl TaskNuma {
         }
     }
 
+    /// `numa_preferred_nid`.
+    pub(crate) fn preferred(&self) -> Option<u32> {
+        let state = self.state.lock();
+        let node = state.as_ref().and_then(|state| state.preferred);
+        node.and_then(|node| u32::try_from(node).ok())
+    }
+
     pub(crate) fn summary(&self) -> Summary {
         let slot = self.state.lock();
         let Some(state) = slot.as_ref() else {

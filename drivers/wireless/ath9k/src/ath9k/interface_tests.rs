@@ -1037,8 +1037,7 @@ kernel_test_in!(
     "drivers/wireless/ath9k/ht",
     smoke_ar9285_ht20_native_final_allocation_and_callback_source_fences
 );
-fn smoke_ar9285_ht20_native_same_drain_group_reply_retires_aggregate_and_keeps_carrier(
-) -> TestResult {
+fn smoke_ar9285_ht20_native_same_drain_group_reply_keeps_aggregate_and_carrier() -> TestResult {
     let _policy = crate::ath9k::ht::tests::Policy::install();
     let h = Harness::new_ht(true, 255);
     h.join();
@@ -1066,19 +1065,21 @@ fn smoke_ar9285_ht20_native_same_drain_group_reply_retires_aggregate_and_keeps_c
     h.device.drain();
     h.model.complete(true).unwrap();
     h.pump();
-    if !h.received().is_empty() || !h.device.radio.try_lock().unwrap().receive_open() {
-        return TestResult::Fail("late group receipt published preauthorized ciphertext");
+    // mac80211 goes on with data while a group key is replaced. Here it waits
+    // for the reply: neither what came before the exchange nor during it is lost.
+    if h.received().len() != 6 || !h.device.radio.try_lock().unwrap().receive_open() {
+        return TestResult::Fail("a group key exchange lost received data");
     }
     h.model.inject(&closed_wire, 0).unwrap();
     h.pump();
-    if h.received().len() != 3 || !h.device.link_up() {
-        return TestResult::Fail("closed-port capture advanced PN or fresh epoch failed");
+    if !h.received().is_empty() || !h.device.link_up() {
+        return TestResult::Fail("data received during a group key exchange came twice");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/ht",
-    smoke_ar9285_ht20_native_same_drain_group_reply_retires_aggregate_and_keeps_carrier
+    smoke_ar9285_ht20_native_same_drain_group_reply_keeps_aggregate_and_carrier
 );
 type HtCallback = Arc<dyn Fn(&mut [u8]) + Send + Sync>;
 static HT_CALLBACK: IrqSafeSpinLock<Option<HtCallback>> = IrqSafeSpinLock::new(None);
@@ -1159,16 +1160,9 @@ fn smoke_ar9285_ht20_native_reentrant_aggregate_rekey_epoch_and_ordinary_tx_cred
         narf_net::iface::install_rx_handler(ht_callback);
         h.model.inject(&wire, 0).unwrap();
         h.device.drain();
-        if !okay.load(Ordering::Acquire)
-            || !h.device.link_up()
-            || *seen.lock()
-                != if mode == 0 {
-                    expected
-                } else {
-                    vec![expected[0].clone()]
-                }
-        {
-            return TestResult::Fail("reentrant stack callback escaped key epoch or confused ordinary TX with receive port");
+        // A group key ends nothing that is on its way to the stack.
+        if !okay.load(Ordering::Acquire) || !h.device.link_up() || *seen.lock() != expected {
+            return TestResult::Fail("a reentrant callback lost the rest of its aggregate");
         }
         h.peer.lock().hold_data = false;
         if h.model.tx.get().is_some() {
@@ -1178,10 +1172,8 @@ fn smoke_ar9285_ht20_native_reentrant_aggregate_rekey_epoch_and_ordinary_tx_cred
         let (fresh, _) = aggregate_for(&h, 10);
         h.model.inject(&fresh, 0).unwrap();
         h.pump();
-        if seen.lock().len() != if mode == 0 { 6 } else { 4 } {
-            return TestResult::Fail(
-                "fresh current receive epoch could not publish original aggregate",
-            );
+        if seen.lock().len() != 6 {
+            return TestResult::Fail("no aggregate after a reentrant callback");
         }
     }
     TestResult::Pass
@@ -1356,13 +1348,15 @@ fn smoke_ar9285_native_ht_rx_ba_receive_runs_during_held_data_then_waits_for_rek
         };
         h.model.inject(&group, 0).unwrap();
         h.device.drain();
+        // The stack may go on sending: its frame waits for the reply.
         if !h.device.link_up()
             || h.device.radio.try_lock().unwrap().receive_open()
             || h.peer.lock().group_replies != 0
-            || h.device.enqueue(&up, narf_net::TxMeta::plain()).is_ok()
+            || h.device.enqueue(&up, narf_net::TxMeta::plain()).is_err()
+            || h.model.tx.get() != Some(pending)
         {
             return TestResult::Fail(
-                "actual rekey did not close RX while ordinary TX held, or forged free TX credit",
+                "actual rekey did not hold RX while ordinary TX held, or refused a frame to send",
             );
         }
         h.model.complete(true).unwrap();
@@ -1378,12 +1372,13 @@ fn smoke_ar9285_native_ht_rx_ba_receive_runs_during_held_data_then_waits_for_rek
         assert!(h.received().is_empty());
         h.model.complete(true).unwrap();
         h.pump();
+        if h.received() != vec![down] || !h.device.link_up() {
+            return TestResult::Fail("data received during a group key exchange was lost");
+        }
         h.model.inject(&closed, 0).unwrap();
         h.pump();
-        if !h.received().contains(&down) || !h.device.link_up() {
-            return TestResult::Fail(
-                "closed rekey capture consumed BA sequence/PN or late native receipt failed",
-            );
+        if !h.received().is_empty() || !h.device.link_up() {
+            return TestResult::Fail("data received during a group key exchange came twice");
         }
     }
     TestResult::Pass

@@ -497,6 +497,12 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits
   independently of readiness, so seedrng can size its saved seed.
+- `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
+  `boot_id` (one per boot, drawn at the first read) are pool output, as in
+  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
+  for identifiers only. While the pool is unseeded it answers from a hash
+  chain over the clocks, the device timings and the CPU's random
+  instruction, which is not credited and never reaches the pool.
 
 ### 3.0b Inode timestamps
 
@@ -589,7 +595,9 @@ attribute with a mode other than the default 0444 (0644 with a store)
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
-root, so the open path's mode check keeps a 0400 attribute root-only.
+root, so the open path's mode check keeps a 0400 attribute root-only. A write
+to an attribute whose declared mode has no write bit is `PermissionDenied`
+even when it has a store, which is then the boot command line's alone.
 
 `sysfs::publish_dmi(&RawTable)` projects an SMBIOS table as Linux's
 `dmi-id.c` and `dmi_scan.c::dmi_init` do, and the built-in `dmi` provider
@@ -1115,7 +1123,7 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
   cannot name its inodes. Landlock rules are kept by this key.
 - `write_count::WriteCount` is one open for writing or one run of a regular file
-  (`i_writecount`), by its `InodeKey` in a table that its `SuperActive` has. A file
+  (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
@@ -1554,9 +1562,12 @@ ring or a read that drains it publishes the level without waking anyone; any
 other transfer by a caller that did not block makes no wake call and takes no
 lock. A caller that blocked earlier in the syscall relays one exclusive waiter
 on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
-Callers that may have re-executed after a park pass `slept = true`. Wakes are
-plain targeted wakes for every size: like Linux's `WF_SYNC` pipe wakeup with
-`NEXT_BUDDY` off, they never ask the scheduler to preempt the waker.
+Callers that may have re-executed after a park pass `slept = true`. The wake of
+the peer on an empty or full edge is a synchronous one (`WF_SYNC`) for every
+size, issued through `narf_scheduler::SyncWakes` once the locks of the pipe are
+released, so that the scheduler can place the peer; relays are plain targeted
+wakes. Like Linux's with `NEXT_BUDDY` off, none asks the scheduler to preempt the
+waker.
 `FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
 close wake every affected blocker.
 
@@ -1572,6 +1583,11 @@ from the caller's table; process_id supplies its Linux thread-group ID.
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
+Any number of loop devices may stand on one another: a request goes on in a
+task of its own where the stack of its submitter runs low, charged to the same
+process, and is an I/O error when there is no memory for a stack or when it has
+been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
+takes only a file that gives the device the same number of sectors.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
@@ -1597,7 +1613,9 @@ to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 
 `mmap_backing` returns physical frames and an optional `Arc<dyn MmapLifetime>`
 together. Providers with replaceable storage must acquire both under the same
-lock. `MmapBacking { frames, lifetime, memory_type }`: `memory_type:
+lock. `MmapBacking { frames, lifetime, memory_type }`: a 0 in `frames` of a
+`MAP_SHARED` mapping is a page the device has nothing for, where an access is
+`SIGBUS`; `memory_type:
 narf_memory::MemoryType` is the device's typed request for its user leaves
 (Linux `pgprot_writecombine` / `pgprot_noncached` on `vm_page_prot`);
 `WriteBack` keeps today's mapping. `sys_mmap` records it in the VMA and the
@@ -1762,9 +1780,12 @@ system-wide by `tty_id()` / `as_pty_master_id()` (`pty_by_id`, `pty_index`),
 since indices repeat across instances. Boot mounts one instance at
 `/dev/pts` with systemd's `mode=620,gid=5` (`boot_devpts`).
 A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
-buffer plus Linux's 8192-byte flip-buffer limit): a master write returns the
-count it had room for, then `FsError::WouldBlock` until the slave reads
-(`POLL_OUT` returns with 256 bytes of room), or `EIO` when no slave is open.
+buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
+not: `FileOps::write` on the master returns the count it had room for, then
+`FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
+`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
+written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1773,6 +1794,17 @@ back to matching `/dev/pts` `d_ino` against `fstat` of the terminal.
 `pts_index_under(dir, pty_id)` is the pty's index when `dir` is the root of
 the instance it lives on (`devpts_mntget`'s superblock test), which is how
 the syscall layer names a `TIOCGPTPEER` slave.
+A hangup of the slave (the master's close, `TIOCVHANGUP` with `CAP_SYS_ADMIN`
+on the slave, `pty_vhangup(id)` for `vhangup(2)`) ends every `PtySlave` opened
+before it: reads return 0, writes and ioctls `EIO` (`TIOCSPGRP` `ENOTTY`), poll
+reports everything, `tty_id()` is `None`. It drops the queued input, resets the
+termios, takes the terminal from its session through the hook of
+`install_pty_hangup_hook(fn(pty id, session, foreground group))`, and leaves a
+slave that can be opened again unless the master is closed. The master reports
+the hangup once the last of those files is closed. `TIOCVHANGUP` on the master
+hangs up the master's own file only. `pty_release_session(id, session)` clears
+the control record for a session that gives the terminal up and returns the
+foreground group it had.
 The Linux open path treats `/dev/tty` as the caller's controlling-terminal
 multiplexer: it selects the recorded console or PTY slave, preserves the 5:0
 path-node identity, and reports `ENXIO` for a detached session. `O_PATH`
@@ -1784,10 +1816,28 @@ activation sends its release signal and waits for `VT_RELDISP` acceptance
 before publishing the active VT, notifying sysfs, and signalling acquisition.
 A completed switch also notifies the installed VT-switch repaint hook
 (`narf_console::notify_vt_switch`) with the new active VT, after the VT
-state lock is released, so the framebuffer console redraws its character
-grid over the previous scanout owner's pixels; with no hook installed the
-notification is a no-op.
-Rejection leaves the old VT active. A dead controller reverts to VT_AUTO.
+state lock is released, so the framebuffer console paints that VT's own
+character grid over the previous VT's text or scanout owner's pixels; with no
+hook installed the notification is a no-op. Output of a VT in the background, or
+in `KD_GRAPHICS`, changes the VT's grid only (`narf_console::write_vt_raw`), and
+`KD_TEXT` paints the foreground VT again. A text VT that comes to the foreground
+takes the framebuffer from a program that has it
+(`narf_console::fb_release_from_user`).
+Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
+its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
+is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
+tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
+that nobody has open and `VT_GETSTATE` the VTs in use.
+Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
+device 4:n): termios, window size, line discipline, foreground group, and
+through its id the session. Queued key events go to the VT in the foreground
+before a VT tty is read or polled, and before the foreground VT or its keyboard
+mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+`/dev/console` when that is `tty0`, name the foreground VT when they are opened,
+and the open file stays with that VT (`FileOps::open_instance`);
+`console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
+`tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
+its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
@@ -1813,11 +1863,15 @@ process/PTY transaction and publishes session plus foreground group together;
 record to the Linux-compat syscall policy. A console tty implements
 `tty_acquire_controlling` and `tty_fg_pgrp` over its port; which session holds
 it lives with the syscall layer's tables, reached through the hooks of
-`console_tty::install_ctty_hooks` (acquire, is-it-the-caller's, detach, session
-id). Other objects retain the default `None`/`false` behavior. The VT ioctls
-that switch, answer a switch or set the display mode (`VT_ACTIVATE`,
-`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`) need `console_tty::may_switch_vt`: the terminal is the caller's
-controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
+`console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
+is-it-the-caller's, detach, session id). Other objects retain the default
+`None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
+`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
+`CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
+`KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
+`CAP_SYS_TTY_CONFIG` itself. `KDSKBMETA` needs neither.
 
 With `linux-compat`, `MqueueFs::new(ipc_namespace_id)` exposes the same live
 queue objects used by `mq_open`/`mq_unlink`/send/receive/notify/getsetattr.
@@ -1902,10 +1956,12 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. `rmdir` ends a cgroup for good, however long a mount or a descriptor
-still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
-leaves the task charged where it was, whatever the limits there; moving a task
-that exits meanwhile is `ESRCH`.
+perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
+`PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
+descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
+refused move leaves the task charged where it was, whatever the limits there;
+moving a task that exits meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -2273,6 +2329,8 @@ pub struct ReaddirEntry { pub name: String, pub file_type: FileType, pub next: u
 pub trait DirOps {
     // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
     // up to `max` entries, each with the position that resumes after it.
+    // Fewer than `max` entries may mean that damage follows: the call at the
+    // position after them returns the error.
     fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
     // The same for an open directory whose per-open state is `stream`
     // (`file->private_data`); default: `readdir_async`.
@@ -3107,6 +3165,7 @@ pub trait FsInstance: Send + Sync {
     fn root(&self) -> Arc<dyn DirOps>;
     fn name(&self) -> &str;
     fn backing_identity(&self) -> usize;
+    fn inode_identity(&self) -> usize;         // default: backing_identity()
     async fn statfs(&self) -> Result<FsStat, FsError>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
     fn show_options(&self) -> String;          // default: ""
@@ -3194,6 +3253,10 @@ records absent page slots and first access resolves the canonical cache page.
 `backing_identity` identifies the backing filesystem object rather than a
 mount attachment. Bind-mount adapters preserve their source value so a VFS
 consumer can recognise aliases of the same `(filesystem, inode)` pair.
+`inode_identity` says what `InodeKey`s are unique in. It is the same as
+`backing_identity`, except where every mount is an object of its own over the same
+inodes: the views of a btrfs, and devtmpfs, sysfs, proc, cgroup2, debugfs,
+securityfs and mqueue. Advisory locks and `write_count` go by it.
 
 ### 3.7 Page cache (optional per fs)
 
@@ -4476,6 +4539,11 @@ reference. Each open keeps it through namespace changes and target exit.
 Renderers receive the selected network table ID, including zero for the
 initial namespace. Reads at offset zero refresh the table. Short reads
 at subsequent offsets continue the same snapshot.
+A `net.*` sysctl with a value for each network namespace is bound the same way
+when a lookup finds it. `ProcFile::owners` names its owner, and
+`FileOps::grants_owner_mode` gives open(2) and access(2) by a task that
+administers the namespace the owner's mode bits (`net_ctl_permissions`).
+`ProcFile::write_at` tells a file at which offset it is written.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
@@ -4595,7 +4663,11 @@ first descendant mutation. Regular-file copy-up is chunked and preserves
 data, owner, mode, mtime (unless the upper layer cannot store one), and
 supported xattrs. Copy-up never retargets an existing mapping: a VMA faults
 from the layer that was active when it was published (`mmap_pinned_file`,
-§3.6), matching Linux's pinned real file. Lower-file rename and hard link copy
+§3.6), matching Linux's pinned real file. While anybody holds a file from before its
+copy-up, every lookup of the copy, by any of its names, gives that same file with
+the same `inode_key` (Linux finds the `ovl_inode` in the inode hash), so watches,
+locks and `write_count` go by one inode. Each name of a hard-linked lower file is an
+inode of its own there, as its copy-up breaks the link (`ovl_hash_bylower`). Lower-file rename and hard link copy
 the source up first; unlink/rmdir/rename retain a whiteout whenever a lower
 object would otherwise reappear. A directory created or moved to where a lower
 one was deleted is marked opaque, so it starts without the lower one's
@@ -4800,7 +4872,19 @@ pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else I
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
 pub fn set_perf_event_mlock_kb(kb: i32);
+pub fn perf_event_max_stack() -> i32;    // live kernel.perf_event_max_stack; boots 127
+pub fn perf_event_max_contexts_per_stack() -> i32; // boots 8
+pub struct PerfCallchainUser;            // an event that samples call chains
+impl PerfCallchainUser {
+    pub fn new(max_stack: i32) -> Option<Self>; // None (EOVERFLOW) above the limit
+    pub fn max_contexts(&self) -> i32;
+}
 ```
+
+`kernel.perf_event_max_stack` (0 to 655360) and
+`kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
+`callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
+is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata

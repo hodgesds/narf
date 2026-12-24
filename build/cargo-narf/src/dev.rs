@@ -40,6 +40,7 @@ mod btrfs_crash;
 mod btrfs_cycles;
 mod btrfs_host;
 mod btrfs_interop;
+mod build_commit;
 mod bzimage_image;
 /// `cachyos-gate`: the pre-hardware validation matrix for the installed
 /// CachyOS root (docs/BOOTING_ON_CACHYOS.md, "Pre-hardware validation gate").
@@ -7107,6 +7108,13 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         // targets; modules resolve them through KSYMTAB.
         "-Z",
         "stack-protector=strong",
+        // A frame record in every function (Linux
+        // CONFIG_FRAME_POINTER's KBUILD_RUSTFLAGS), which perf's
+        // kernel call chains and the panic backtrace follow
+        // (scheduler/src/unwind.rs). Without it LLVM uses RBP / X29
+        // as an ordinary register on both kernel targets.
+        "-C",
+        "force-frame-pointers=yes",
         // Compiler frame accounting for the stack-frame budget gate
         // (dev/frame_budget.rs): LLVM records every function's frame
         // size in a non-alloc .stack_sizes section. Both arches, so
@@ -7937,6 +7945,12 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
                 "cargo narf: kernel symbol table -> {} symbols, {} names ({} bytes)",
                 ksyms.symbols, ksyms.names, ksyms.total
             );
+            // The boot header, which names the commit, is x86_64's.
+            if matches!(args.arch, Arch::X86_64) && args.package == "narf-frame" {
+                let commit = build_commit::commit(root)?;
+                build_commit::set(&elf, commit.as_deref())
+                    .with_context(|| format!("patching the build commit into {}", elf.display()))?;
+            }
             if matches!(args.arch, Arch::Aarch64) {
                 // Written on every link — 0 unless asked — so an image patched
                 // for one run never carries its slide into the next.
@@ -11438,6 +11452,7 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("inode_identity_glibc", "inode-identity-ok"),
         ("tty_poll_timeout_smoke", "tty-poll-timeout-ok"),
         ("tty_poll_timeout_glibc", "tty-poll-timeout-ok"),
+        ("pty_write_smoke", "pty-write-ok"),
         ("pty_wake_smoke", "pty-wake-ok"),
         ("pty_wake_glibc", "pty-wake-ok"),
         ("proc_fd_magiclink_smoke", "proc-fd-magiclink-ok"),
@@ -11466,6 +11481,7 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("tiocgptpeer_glibc", "tiocgptpeer-ok"),
         ("pts_chown_smoke", "pts-chown-ok"),
         ("pts_chown_glibc", "pts-chown-ok"),
+        ("pty_session_smoke", "pty-session-ok"),
         ("devpts_instances_smoke", "devpts-instances-ok"),
         ("devpts_instances_glibc", "devpts-instances-ok"),
         ("overmount_pseudo_smoke", "overmount-pseudo-ok"),

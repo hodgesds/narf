@@ -17,11 +17,14 @@
 //!   List from PIO).
 //!   <https://datatracker.ietf.org/doc/html/rfc4861>
 //!
+//! - RFC 4191 — Default Router Preferences and More-Specific Routes.
+//!   <https://datatracker.ietf.org/doc/html/rfc4191>
+//!
 //! Stage-1 scope: a single ordered `Vec` of entries. Longest-prefix
 //! search is O(N), trivially adequate for the dozen-entry tables that
 //! arise from a couple of on-link prefixes plus a default route. The
-//! search is bounded by `prefix_len` (longer first) so the first
-//! match wins.
+//! table is ordered by `prefix_len` (longer first) and metric, so the
+//! search ends with the first group of routes that has one to use.
 //!
 //! Special cases:
 //! - `fe80::/10`: always `Direct(iface)`. Link-local traffic is never
@@ -30,11 +33,15 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv6 as sysctl;
+use narf_scheduler::narf_time::monotonic_ns;
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
@@ -85,9 +92,17 @@ pub const PREF_HIGH: u8 = 1;
 pub const PREF_LOW: u8 = 3;
 
 /// The default routers, and as many on-link prefixes, one interface keeps
-/// from Router Advertisements. It is `max_addresses`' default: an interface
-/// takes an address from no more prefixes than that.
+/// from Router Advertisements at least. It is `max_addresses`' default: an
+/// interface takes an address from no more prefixes than that, and one that
+/// may have more addresses keeps more of these ([`learned_limit`]).
+///
+/// LINUX-GAP: Linux has no such limit, and any station on the link can
+/// advertise as many as it likes.
 pub const MAX_LEARNED: usize = 16;
+
+/// `rtr_probe_interval`: a router that did not answer is asked again after a
+/// minute, if a packet would have gone to it.
+const ROUTER_PROBE_NS: u64 = 60_000_000_000;
 
 #[derive(Clone, Debug)]
 struct NamespacedRoute {
@@ -96,9 +111,30 @@ struct NamespacedRoute {
     /// From a Router Advertisement (`RTF_ADDRCONF`). Another advertisement
     /// changes or removes it, and changes no route that is not one.
     learned: bool,
+    /// When the gateway last left a question for its address unanswered, or
+    /// was asked again; `None` once it has answered (`NUD_FAILED`).
+    silent_since: Option<u64>,
+    /// [`ask_silent_routers`] is to ask the gateway again.
+    ask: bool,
 }
 
 impl NamespacedRoute {
+    fn new(net_ns_id: u64, route: Route, learned: bool) -> Self {
+        Self {
+            net_ns_id,
+            route,
+            learned,
+            silent_since: None,
+            ask: false,
+        }
+    }
+
+    fn goes_through(&self, net_ns_id: u64, iface: &str, gateway: &[u8; 16]) -> bool {
+        self.net_ns_id == net_ns_id
+            && self.route.iface == iface
+            && self.route.gateway.as_ref() == Some(gateway)
+    }
+
     /// The route an advertisement of `prefix/prefix_len` through `gateway`
     /// installed (`addrconf_get_prefix_route`, `rt6_get_dflt_router`).
     fn is_learned(
@@ -125,19 +161,30 @@ static ROUTES: IrqSafeSpinLock<Vec<NamespacedRoute>> = IrqSafeSpinLock::new(Vec:
 const REDIRECT_IDLE_NS: u64 = 60_000_000_000;
 
 /// A better first hop for one destination (`rt6_do_redirect`).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Redirect {
     iface: String,
-    /// The gateway of the destination's route when the redirect came. The
-    /// redirect ends when the route has another one.
+    /// The gateway of the route the redirect belongs to: packets that would
+    /// go to another one are not redirected.
     router: [u8; 16],
     /// The neighbour to send to; the destination itself when it is on-link.
     target: [u8; 16],
     used_ns: u64,
 }
 
+impl Redirect {
+    /// `rt6_age_examine_exception`.
+    fn in_use(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.used_ns) < REDIRECT_IDLE_NS
+    }
+}
+
+/// The routers whose redirects for one destination are kept at once; a
+/// further one replaces the oldest.
+const MAX_REDIRECTORS: usize = 4;
+
 // Lock order: never held together with `ROUTES`.
-static REDIRECTS: IrqSafeSpinLock<ExceptionTable<Redirect>> =
+static REDIRECTS: IrqSafeSpinLock<ExceptionTable<Vec<Redirect>>> =
     IrqSafeSpinLock::new(ExceptionTable::new());
 /// Whether `REDIRECTS` holds anything: a lookup takes its lock only then.
 static REDIRECTED: AtomicBool = AtomicBool::new(false);
@@ -162,14 +209,9 @@ pub fn add_in(net_ns_id: u64, route: Route) {
             && r.route.prefix_len == route.prefix_len
             && r.route.iface == route.iface)
     });
-    insert_sorted(
-        &mut g,
-        NamespacedRoute {
-            net_ns_id,
-            route,
-            learned: false,
-        },
-    );
+    insert_sorted(&mut g, NamespacedRoute::new(net_ns_id, route, false));
+    drop(g);
+    forget_orphaned_redirects();
 }
 
 /// Add `entry` behind the routes that are as good.
@@ -189,11 +231,23 @@ fn sort(routes: &mut [NamespacedRoute]) {
     });
 }
 
+/// How many default routers, and on-link prefixes, `iface` keeps from
+/// advertisements: as many as it takes addresses (`max_addresses`, where 0 is
+/// no limit), and never less than [`MAX_LEARNED`].
+fn learned_limit(iface: &str) -> usize {
+    match usize::try_from(sysctl::max_addresses(iface)) {
+        Ok(0) => usize::MAX,
+        Ok(n) => n.max(MAX_LEARNED),
+        Err(_) => MAX_LEARNED,
+    }
+}
+
 /// Install or refresh a route a Router Advertisement gave. It stands beside
 /// a configured route to the same prefix instead of replacing it. Returns
-/// false, and installs nothing, when the interface has [`MAX_LEARNED`] of
+/// false, and installs nothing, when the interface has [`learned_limit`] of
 /// its kind (default routers or on-link prefixes) already.
 pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
+    let limit = learned_limit(&route.iface);
     {
         let mut g = ROUTES.lock();
         if let Some(r) = g.iter_mut().find(|r| {
@@ -218,25 +272,17 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
                     && r.route.gateway.is_some() == route.gateway.is_some()
             })
             .count();
-        if held >= MAX_LEARNED {
+        if held >= limit {
             return false;
         }
-        insert_sorted(
-            &mut g,
-            NamespacedRoute {
-                net_ns_id,
-                route,
-                learned: true,
-            },
-        );
+        insert_sorted(&mut g, NamespacedRoute::new(net_ns_id, route, true));
     }
     super::timer::arm_gc();
     true
 }
 
-/// The neighbours `failed` did not answer. A learned route through one goes
-/// behind those that are as good, so that the next advertised router is tried
-/// (`find_rr_leaf`), and a redirect to one ends.
+/// The neighbours `failed` did not answer. A route through one is used only
+/// while there is no other (`rt6_check_neigh`), and a redirect to one ends.
 pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
     if failed.is_empty() {
         return;
@@ -249,26 +295,57 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
             })
             .is_ok()
     };
-    let through_failed = |r: &NamespacedRoute| {
-        r.learned
-            && r.route
-                .gateway
-                .is_some_and(|gateway| has_failed(r.net_ns_id, &r.route.iface, &gateway))
-    };
-    {
-        let mut g = ROUTES.lock();
-        if g.iter().any(through_failed) {
-            g.sort_by_key(through_failed);
-            sort(&mut g);
+    let now = monotonic_ns();
+    for r in ROUTES.lock().iter_mut() {
+        let gateway = r.route.gateway.as_ref();
+        if gateway.is_some_and(|gateway| has_failed(r.net_ns_id, &r.route.iface, gateway)) {
+            r.silent_since = Some(now);
         }
     }
-    if REDIRECTED.load(Ordering::Relaxed) {
-        forget_redirects(|ns, r| has_failed(ns, &r.iface, &r.target));
+    forget_redirects(|ns, _, r| has_failed(ns, &r.iface, &r.target));
+}
+
+/// The neighbour `gateway` has an address: routes through it are as good as
+/// others again.
+pub(crate) fn neighbour_answered(net_ns_id: u64, iface: &str, gateway: &[u8; 16]) {
+    for r in ROUTES.lock().iter_mut() {
+        if r.silent_since.is_some() && r.goes_through(net_ns_id, iface, gateway) {
+            r.silent_since = None;
+            r.ask = false;
+        }
     }
 }
 
-/// Remove the route [`learn_in`] installed: its router or prefix was
-/// advertised with a lifetime of 0.
+static ASK_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(ask_silent_routers), false);
+
+/// `rt6_probe_deferred`: ask the routers a lookup marked for their address.
+fn ask_silent_routers(_: WorkRef) {
+    let mut routers = Vec::new();
+    for r in ROUTES.lock().iter_mut() {
+        if core::mem::take(&mut r.ask) {
+            if let Some(gateway) = r.route.gateway {
+                routers.push((r.net_ns_id, r.route.iface.clone(), gateway));
+            }
+        }
+    }
+    for (net_ns_id, iface, gateway) in routers {
+        if let Some(source) = super::addrs::pick_source_in(net_ns_id, &iface, &gateway) {
+            crate::ipv6_stack::start_neighbor_resolution(net_ns_id, &iface, source, gateway);
+        }
+    }
+}
+
+/// `rt6_clean_tohost`: the neighbour `addr` is a router no longer. The default
+/// route it advertised ends, and so does every redirect to it as a router.
+pub(crate) fn clean_tohost_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
+    forget_learned_in(net_ns_id, &[0; 16], 0, iface, Some(*addr));
+    forget_redirects(|ns, dst, r| {
+        ns == net_ns_id && r.iface == iface && &r.target == addr && dst != addr
+    });
+}
+
+/// Remove the route [`learn_in`] installed, and what its router redirected:
+/// its router or prefix was advertised with a lifetime of 0.
 pub(crate) fn forget_learned_in(
     net_ns_id: u64,
     prefix: &[u8; 16],
@@ -279,6 +356,7 @@ pub(crate) fn forget_learned_in(
     ROUTES
         .lock()
         .retain(|r| !r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway));
+    forget_orphaned_redirects();
 }
 
 /// Remove a route by `(prefix, prefix_len, iface)`. Returns true iff a
@@ -296,7 +374,12 @@ pub fn remove_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8, iface: &str)
             && r.route.prefix_len == prefix_len
             && r.route.iface == iface)
     });
-    g.len() != before
+    let removed = g.len() != before;
+    drop(g);
+    if removed {
+        forget_orphaned_redirects();
+    }
+    removed
 }
 
 /// Snapshot every route. Diagnostic use.
@@ -367,9 +450,13 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
 /// Walk routes and drop any whose deadline has elapsed. Returns whether a
 /// route that expires is left.
 pub fn age_tick(now_ns: u64) -> bool {
-    let mut g = ROUTES.lock();
-    g.retain(|r| r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns);
-    g.iter().any(|r| r.route.valid_deadline_ns != 0)
+    let left = {
+        let mut g = ROUTES.lock();
+        g.retain(|r| r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns);
+        g.iter().any(|r| r.route.valid_deadline_ns != 0)
+    };
+    forget_orphaned_redirects();
+    left
 }
 
 /// Test whether the first `prefix_len` bits of `addr` match `prefix`.
@@ -395,7 +482,9 @@ pub fn match_prefix(addr: &[u8; 16], prefix: &[u8; 16], prefix_len: u8) -> bool 
 /// Look up a route for `dst`. `scope_iface` is the caller-supplied
 /// scope-id for link-local destinations; `None` means "any iface".
 ///
-/// Returns the most specific match. Link-local routes are honoured
+/// Returns the most specific match that has not expired and whose router
+/// answers; among several of the same metric, the one of the highest router
+/// preference. Link-local routes are honoured
 /// even without a matching entry in the table — the iface is taken
 /// from `scope_iface`. Multicast is similarly direct.
 pub fn lookup(dst: &[u8; 16], scope_iface: Option<&str>) -> NextHop {
@@ -443,14 +532,88 @@ pub fn lookup_in(net_ns_id: u64, dst: &[u8; 16], scope_iface: Option<&str>) -> N
     }
 }
 
-/// The interface and gateway of the most specific route to `dst`.
+/// `fib6_table_lookup`: the interface and gateway of the route to `dst`.
 fn table_lookup(net_ns_id: u64, dst: &[u8; 16]) -> Option<(String, Option<[u8; 16]>)> {
-    let g = ROUTES.lock();
-    g.iter()
-        .filter(|route| route.net_ns_id == net_ns_id)
-        .map(|route| &route.route)
-        .find(|r| match_prefix(dst, &r.prefix, r.prefix_len))
-        .map(|r| (r.iface.clone(), r.gateway))
+    let mut ask = false;
+    let found = {
+        let mut g = ROUTES.lock();
+        choose(&mut g, net_ns_id, dst, &mut ask)
+            .map(|at| (g[at].route.iface.clone(), g[at].route.gateway))
+    };
+    if ask {
+        // Asking looks for a route itself, and the caller may hold locks.
+        // SAFETY: the delayed work is a static.
+        unsafe {
+            workqueue::queue_delayed_work(workqueue::system_power_efficient_wq(), &ASK_WORK, 1)
+        };
+    }
+    found
+}
+
+/// The place of the route to `dst`: one through a router that does not answer
+/// only if there is no other, not even a less specific one. A router
+/// itself does not look at that (`net->ipv6.devconf_all->forwarding`).
+fn choose(
+    routes: &mut [NamespacedRoute],
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    ask: &mut bool,
+) -> Option<usize> {
+    let now = monotonic_ns();
+    let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
+        find_rr_leaf(routes, net_ns_id, dst, now, Some(ask))
+    } else {
+        None
+    };
+    answering.or_else(|| find_rr_leaf(routes, net_ns_id, dst, now, None))
+}
+
+/// `rt6_select` for one prefix length after the other: of the routes with the
+/// lowest metric, else of all others, the first of the highest preference that
+/// has not expired. With `ask`, one whose router is silent does not count, and
+/// `ask` is set if that router is to be asked again (`rt6_probe`).
+fn find_rr_leaf(
+    routes: &mut [NamespacedRoute],
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    now_ns: u64,
+    mut ask: Option<&mut bool>,
+) -> Option<usize> {
+    // The routes compared with each other: their prefix length, and their
+    // metric while they are the first of that length.
+    let mut group: Option<(u8, Option<u32>)> = None;
+    // The place and the score of the best so far.
+    let mut best: Option<(usize, u8)> = None;
+    for (at, r) in routes.iter_mut().enumerate() {
+        let (len, metric) = (r.route.prefix_len, r.route.metric);
+        if r.net_ns_id != net_ns_id || !match_prefix(dst, &r.route.prefix, len) {
+            continue;
+        }
+        group = match group {
+            Some((l, m)) if l == len && m.is_none_or(|m| m == metric) => group,
+            Some(_) if best.is_some() => break,
+            Some((l, _)) if l == len => Some((len, None)),
+            _ => Some((len, Some(metric))),
+        };
+        // `fib6_check_expired`.
+        if r.route.valid_deadline_ns != 0 && now_ns >= r.route.valid_deadline_ns {
+            continue;
+        }
+        if let (Some(ask), Some(since)) = (ask.as_deref_mut(), r.silent_since) {
+            if now_ns.saturating_sub(since) >= ROUTER_PROBE_NS {
+                r.silent_since = Some(now_ns);
+                r.ask = true;
+                *ask = true;
+            }
+            continue;
+        }
+        // `IPV6_DECODE_PREF`: 1 low, 2 medium, 3 high.
+        let score = r.route.pref ^ 2;
+        if best.is_none_or(|(_, highest)| score > highest) {
+            best = Some((at, score));
+        }
+    }
+    best.map(|(at, _)| at)
 }
 
 /// Where a redirect sends packets for `dst`, whose route leads to `router`.
@@ -458,26 +621,30 @@ fn redirected(net_ns_id: u64, dst: &[u8; 16], iface: &str, router: &[u8; 16]) ->
     if !REDIRECTED.load(Ordering::Relaxed) {
         return None;
     }
-    let now = narf_scheduler::narf_time::monotonic_ns();
+    let now = monotonic_ns();
     let key = (net_ns_id, *dst);
     let mut table = REDIRECTS.lock();
-    let redirect = table.get_mut(&key)?;
-    if now.saturating_sub(redirect.used_ns) < REDIRECT_IDLE_NS
-        && redirect.iface == iface
-        && &redirect.router == router
+    let redirects = table.get_mut(&key)?;
+    redirects.retain(|r| r.in_use(now));
+    if let Some(r) = redirects
+        .iter_mut()
+        .find(|r| r.iface == iface && &r.router == router)
     {
-        redirect.used_ns = now;
-        return Some(redirect.target);
+        r.used_ns = now;
+        return Some(r.target);
     }
-    table.remove(&key);
-    REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+    if redirects.is_empty() {
+        table.remove(&key);
+        REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+    }
     None
 }
 
 /// `from` says that `target` is the better first hop for `dst`
-/// (`ip6_route_redirect`, `rt6_do_redirect`). Only the router that packets
-/// for `dst` go to now can say so (RFC 4861 §8.1). Returns whether the
-/// redirect was taken.
+/// (`ip6_route_redirect`, `rt6_do_redirect`). Only a router that packets for
+/// `dst` can go to may say so (RFC 4861 §8.1): the gateway of a route to it,
+/// or where such a route's gateway has redirected them. The redirect holds for
+/// the packets of that route. Returns whether the redirect was taken.
 pub(crate) fn redirect_in(
     net_ns_id: u64,
     iface: &str,
@@ -485,35 +652,149 @@ pub(crate) fn redirect_in(
     dst: [u8; 16],
     target: [u8; 16],
 ) -> bool {
-    let from_first_hop = matches!(
-        lookup_in(net_ns_id, &dst, None),
-        NextHop::Gateway { iface: out, gateway } if out == iface && gateway == from
-    );
-    if !from_first_hop {
-        return false;
-    }
-    let Some((_, Some(router))) = table_lookup(net_ns_id, &dst) else {
-        return false;
-    };
+    let now = monotonic_ns();
+    // The gateways on `iface`, the most specific route's first.
+    let routers: Vec<[u8; 16]> = ROUTES
+        .lock()
+        .iter()
+        .filter(|r| r.net_ns_id == net_ns_id && r.route.iface == iface)
+        .map(|r| &r.route)
+        .filter(|r| r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
+        .filter(|r| match_prefix(&dst, &r.prefix, r.prefix_len))
+        .filter_map(|r| r.gateway)
+        .collect();
+    let key = (net_ns_id, dst);
     let mut table = REDIRECTS.lock();
-    table.insert(
-        (net_ns_id, dst),
-        Redirect {
+    let mut kept = table.get_mut(&key).map(core::mem::take).unwrap_or_default();
+    kept.retain(|r| r.in_use(now));
+    let router = routers.into_iter().find(|router| {
+        *router == from
+            || kept
+                .iter()
+                .any(|r| r.iface == iface && r.router == *router && r.target == from)
+    });
+    if let Some(router) = router {
+        kept.retain(|r| r.iface != iface || r.router != router);
+        if kept.len() >= MAX_REDIRECTORS {
+            kept.remove(0);
+        }
+        kept.push(Redirect {
             iface: String::from(iface),
             router,
             target,
-            used_ns: narf_scheduler::narf_time::monotonic_ns(),
-        },
-    );
-    REDIRECTED.store(true, Ordering::Relaxed);
-    true
+            used_ns: now,
+        });
+        table.insert(key, kept);
+    } else if kept.is_empty() {
+        table.remove(&key);
+    } else if let Some(redirects) = table.get_mut(&key) {
+        *redirects = kept;
+    }
+    REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+    router.is_some()
 }
 
-/// Forget the redirects `gone` picks by namespace and content.
-fn forget_redirects(gone: impl Fn(u64, &Redirect) -> bool) {
+/// Forget the redirects `gone` picks by namespace, destination and content.
+fn forget_redirects(gone: impl Fn(u64, &[u8; 16], &Redirect) -> bool) {
+    if !REDIRECTED.load(Ordering::Relaxed) {
+        return;
+    }
     let mut table = REDIRECTS.lock();
-    table.retain(|(net_ns_id, _), redirect| !gone(*net_ns_id, redirect));
+    table.retain(|(net_ns_id, dst), redirects| {
+        redirects.retain(|r| !gone(*net_ns_id, dst, r));
+        !redirects.is_empty()
+    });
     REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+}
+
+/// A route takes the redirects of its router with it (`fib6_del_route`).
+fn forget_orphaned_redirects() {
+    if !REDIRECTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut routers: Vec<(u64, String, [u8; 16])> = ROUTES
+        .lock()
+        .iter()
+        .filter_map(|r| Some((r.net_ns_id, r.route.iface.clone(), r.route.gateway?)))
+        .collect();
+    routers.sort_unstable();
+    forget_redirects(|ns, _, r| {
+        routers
+            .binary_search_by(|(net_ns_id, iface, router)| {
+                (*net_ns_id, iface.as_str(), router).cmp(&(ns, r.iface.as_str(), &r.router))
+            })
+            .is_err()
+    });
+}
+
+/// `rt6_nh_dump_exceptions`: each destination that a route of `net_ns_id`
+/// does not treat like the others, as a route of its own (`RTF_CACHE`), with
+/// its path MTU if that is known.
+pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<(Route, Option<u32>)> {
+    let now = monotonic_ns();
+    let mut routes: Vec<NamespacedRoute> = ROUTES
+        .lock()
+        .iter()
+        .filter(|r| r.net_ns_id == net_ns_id)
+        .cloned()
+        .collect();
+    let redirected: Vec<([u8; 16], Vec<Redirect>)> = REDIRECTS
+        .lock()
+        .iter_in(net_ns_id)
+        .map(|(dst, redirects)| (*dst, redirects.clone()))
+        .collect();
+    let cached = |route: &Route, dst: [u8; 16], gateway, expires_ns| Route {
+        prefix: dst,
+        prefix_len: 128,
+        gateway,
+        valid_deadline_ns: expires_ns,
+        ..route.clone()
+    };
+    // Each destination's, with the gateway of the route they belong to.
+    type Cached = (Option<[u8; 16]>, Route, Option<u32>);
+    let mut found: BTreeMap<[u8; 16], Vec<Cached>> = BTreeMap::new();
+    for (dst, redirects) in redirected {
+        for redirect in redirects.iter().filter(|r| r.in_use(now)) {
+            let from = routes.iter().map(|r| &r.route).find(|r| {
+                r.iface == redirect.iface
+                    && r.gateway == Some(redirect.router)
+                    && match_prefix(&dst, &r.prefix, r.prefix_len)
+            });
+            if let Some(from) = from {
+                let gateway = (redirect.target != dst).then_some(redirect.target);
+                found.entry(dst).or_default().push((
+                    from.gateway,
+                    cached(from, dst, gateway, 0),
+                    None,
+                ));
+            }
+        }
+    }
+    for (dst, mtu, expires_ns) in crate::ipv6_stack::path_mtus_in(net_ns_id) {
+        let Some(at) = choose(&mut routes, net_ns_id, &dst, &mut false) else {
+            continue;
+        };
+        let from = &routes[at].route;
+        let of_dst = found.entry(dst).or_default();
+        if let Some((_, route, known)) = of_dst
+            .iter_mut()
+            .find(|(router, route, _)| *router == from.gateway && route.iface == from.iface)
+        {
+            route.valid_deadline_ns = expires_ns;
+            *known = Some(mtu);
+        } else {
+            of_dst.push((
+                from.gateway,
+                cached(from, dst, from.gateway, expires_ns),
+                Some(mtu),
+            ));
+        }
+    }
+    found
+        .into_values()
+        .flatten()
+        .map(|(_, route, mtu)| (route, mtu))
+        .collect()
 }
 
 /// Redirects held in `net_ns_id`.
@@ -524,18 +805,63 @@ pub(crate) fn redirects_held_in(net_ns_id: u64) -> usize {
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTES.lock().retain(|route| route.net_ns_id != net_ns_id);
-    forget_redirects(|ns, _| ns == net_ns_id);
+    forget_redirects(|ns, _, _| ns == net_ns_id);
 }
 
 /// Drop every route out of an interface that is unregistered.
 pub(crate) fn remove_interface(iface: &str) {
     ROUTES.lock().retain(|entry| entry.route.iface != iface);
-    forget_redirects(|_, redirect| redirect.iface == iface);
+    forget_redirects(|_, _, redirect| redirect.iface == iface);
 }
 
 /// Reset the table. Test-only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
     ROUTES.lock().clear();
-    forget_redirects(|_, _| true);
+    forget_redirects(|_, _, _| true);
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod silent_router_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    /// `rt6_probe`: a router that did not answer is asked again when a packet
+    /// would have gone to it, once a minute.
+    fn smoke_v6_silent_router_is_asked_again() -> TestResult {
+        const NS: u64 = 1;
+        const SINCE: u64 = 5;
+        let route = Route {
+            prefix: [0; 16],
+            prefix_len: 0,
+            gateway: Some([0xfe; 16]),
+            iface: String::from("v6-ask"),
+            metric: 1024,
+            valid_deadline_ns: 0,
+            protocol: RTPROT_RA,
+            pref: PREF_MEDIUM,
+        };
+        let mut routes = [NamespacedRoute::new(NS, route, true)];
+        routes[0].silent_since = Some(SINCE);
+        for (now, due) in [
+            (SINCE + ROUTER_PROBE_NS - 1, false),
+            (SINCE + ROUTER_PROBE_NS, true),
+            (SINCE + ROUTER_PROBE_NS + 1, false),
+        ] {
+            let mut ask = false;
+            let found = find_rr_leaf(&mut routes, NS, &[0x20; 16], now, Some(&mut ask));
+            if found.is_some() {
+                return TestResult::Fail("a silent router counted as one that answers");
+            }
+            if ask != due || core::mem::take(&mut routes[0].ask) != due {
+                return TestResult::Fail("a silent router is not asked again once a minute");
+            }
+        }
+        if find_rr_leaf(&mut routes, NS, &[0x20; 16], SINCE, None) != Some(0) {
+            return TestResult::Fail("the only router is not used");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ipv6_limits", smoke_v6_silent_router_is_asked_again);
 }

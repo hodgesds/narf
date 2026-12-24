@@ -888,6 +888,7 @@ fn smoke_userspace_primary_render_nodes_and_context_namespaces() -> TestResult {
     {
         let file = crate::drm_devfs_bridge::DriDir
             .lookup(&name)
+            .and_then(crate::drm_devfs_bridge::open_node)
             .expect("DRM device node");
         let user = User::new();
         let mut cx = Context::from_waker(Waker::noop());

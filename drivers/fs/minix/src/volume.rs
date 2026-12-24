@@ -32,13 +32,14 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_block::{BlockDevice, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::{DirOps, FsError, FsInstance};
 use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::superblock::Superblock;
@@ -88,8 +89,8 @@ pub struct MinixVolume<B: BlockDevice> {
     /// `IrqSafeSpinLock` this replaces could only ever be held for
     /// the synchronous copy span, which left the window between
     /// submit and copy unserialised. No higher-level serialiser
-    /// covers the window: `MinixNode::read` takes no lock
-    /// (`node.rs`), the VFS dispatches `FileOps::read` with no
+    /// covers the window: `update` does for the operations of a node
+    /// alone, the VFS dispatches `FileOps::read` with no
     /// volume lock, and `BlockDevice::submit` carries no
     /// serialisation contract. Callers that only need `lbs`
     /// (`read_block` / `write_block`) take the lock briefly and
@@ -110,8 +111,8 @@ pub struct MinixVolume<B: BlockDevice> {
     /// safe; an `IrqSafeSpinLock` could never cover an await span.
     ///
     /// Lock order is total, `block_rmw` before `io`: `block_rmw` is
-    /// only ever acquired when no other volume lock is held (each
-    /// site takes it as its first lock action), and while it is held
+    /// only ever acquired when no other volume lock but `update` is
+    /// held (each site takes it as its first lock action), and while it is held
     /// the only other lock acquired is `io`, taken inside
     /// `read_sector` / `write_sector` (across the submit+copy await
     /// span since #1987 turned `io` into an async mutex) — `io` is
@@ -134,6 +135,13 @@ pub struct MinixVolume<B: BlockDevice> {
     /// `rmw` → `io` stays total and neither can ever be held while
     /// acquiring `block_rmw`.
     block_rmw: Mutex<()>,
+    /// Held by each operation on a node for as long as it uses the inode it
+    /// read: a change writes the whole inode back, and a zone that one
+    /// operation frees may be another's by the next. Taken before
+    /// `block_rmw`, and never while the caller waits for a mapped page.
+    update: Mutex<()>,
+    /// Inodes without a link, to be freed under `update`.
+    orphans: Arc<Orphans>,
     /// Serialises the sub-LBS read-modify-write sequence in
     /// `write_block` (#1989): a MINIX block smaller than LBS is
     /// written by reading the enclosing sector, patching one
@@ -194,10 +202,19 @@ pub struct MinixVolume<B: BlockDevice> {
     /// through one must be visible to the other — a per-node copy
     /// is never revalidated and goes stale the moment another
     /// open writes or truncates (#962). Weak, like the anchors:
-    /// an inode no open references gives its cell up, and
-    /// `free_inode` drops the entry outright so a recycled inode
-    /// number mints a fresh cell for its new tenant.
+    /// an inode no open references gives its cell up. A freed inode
+    /// loses it, so the next one with its number mints a fresh one.
     inode_cells: IrqSafeSpinLock<BTreeMap<u64, Weak<InodeCell>>>,
+}
+
+/// The inodes that lost their last link.
+#[derive(Debug)]
+struct Orphans {
+    /// Those that nothing uses any more, to be freed.
+    queue: IrqSafeSpinLock<Vec<(u32, super::inode::Inode)>>,
+    /// All that are still allocated, whether they are in use or in the queue
+    /// (`s_remove_count`).
+    count: AtomicUsize,
 }
 
 /// Content-generation counters for one volume. Values are NOT
@@ -263,30 +280,47 @@ pub struct MmapAnchor {
 /// cache this replaces used.
 #[derive(Debug)]
 pub struct InodeCell {
+    ino: u32,
     inode: IrqSafeSpinLock<Option<super::inode::Inode>>,
-    /// The inode's number was freed, so its slot on disk is not this inode's
-    /// any more.
-    freed: core::sync::atomic::AtomicBool,
+    /// Its last link went. The number and the zones stay the inode's until
+    /// the last node lets go of this cell.
+    orphaned: AtomicBool,
+    /// It is in the queue, or was.
+    queued: AtomicBool,
+    orphans: Arc<Orphans>,
+}
+
+impl Drop for InodeCell {
+    /// `iput_final` -> `minix_evict_inode`. Dropping cannot do I/O, so the
+    /// next change of the volume, or its sync, frees the inode.
+    fn drop(&mut self) {
+        self.queue_orphan();
+    }
 }
 
 impl InodeCell {
-    fn new() -> Self {
+    fn new(ino: u32, inode: Option<super::inode::Inode>, orphans: &Arc<Orphans>) -> Self {
         Self {
-            inode: IrqSafeSpinLock::new(None),
-            freed: core::sync::atomic::AtomicBool::new(false),
+            ino,
+            inode: IrqSafeSpinLock::new(inode),
+            orphaned: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
+            orphans: orphans.clone(),
         }
     }
 
-    fn seeded(inode: super::inode::Inode) -> Self {
-        Self {
-            inode: IrqSafeSpinLock::new(Some(inode)),
-            freed: core::sync::atomic::AtomicBool::new(false),
+    /// Leave the inode to be freed, if it lost its last link.
+    fn queue_orphan(&self) {
+        if self.is_orphaned() && !self.queued.swap(true, Ordering::AcqRel) {
+            if let Some(inode) = self.get() {
+                self.orphans.queue.lock().push((self.ino, inode));
+            }
         }
     }
 
-    /// Whether a removed file or directory is left with this cell alone.
-    pub fn is_freed(&self) -> bool {
-        self.freed.load(core::sync::atomic::Ordering::Acquire)
+    /// Whether the file or directory was removed (`IS_DEADDIR`).
+    pub fn is_orphaned(&self) -> bool {
+        self.orphaned.load(Ordering::Acquire)
     }
 
     /// The cached decode, if any node (or `write_inode`) has
@@ -357,7 +391,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             Some(sb) => sb,
             None => {
                 // Drop io explicitly — its Drop will unregister.
-                return Err(FsError::Unsupported);
+                return Err(FsError::InvalidData);
             }
         };
         if !sb.is_valid() {
@@ -371,6 +405,11 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             self_weak: self_weak.clone(),
             io: Mutex::new(io),
             block_rmw: Mutex::new(()),
+            update: Mutex::new(()),
+            orphans: Arc::new(Orphans {
+                queue: IrqSafeSpinLock::new(Vec::new()),
+                count: AtomicUsize::new(0),
+            }),
             rmw: Mutex::new(()),
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             root_inode: IrqSafeSpinLock::new(None),
@@ -443,7 +482,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         if cells.len() >= 256 && cells.len().is_power_of_two() {
             cells.retain(|_, cell| cell.strong_count() != 0);
         }
-        let cell = Arc::new(InodeCell::new());
+        let cell = Arc::new(InodeCell::new(ino, None, &self.orphans));
         cells.insert(key, Arc::downgrade(&cell));
         cell
     }
@@ -462,7 +501,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         if cells.len() >= 256 && cells.len().is_power_of_two() {
             cells.retain(|_, cell| cell.strong_count() != 0);
         }
-        let cell = Arc::new(InodeCell::seeded(inode));
+        let cell = Arc::new(InodeCell::new(ino, Some(inode), &self.orphans));
         cells.insert(key, Arc::downgrade(&cell));
         cell
     }
@@ -989,23 +1028,119 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         self.alloc_bitmap_bit(imap_start, n, self.sb.ninodes).await
     }
 
-    /// Free inode `ino`.
+    /// Free inode `ino`, which nothing uses. A node that is left over goes on
+    /// with a cell that says so, and the next file of this number has its own.
     pub async fn free_inode(&self, ino: u32) -> Result<(), FsError> {
         let imap_start = self.sb.imap_first_block();
         let n = self.sb.imap_blocks;
-        // The number can have its next tenant as soon as the bit is
-        // clear: drop its cell entry first, so that the tenant mints a
-        // fresh cell instead of inheriting this file's decode. Nodes
-        // still holding the freed inode open keep their Arc to the old
-        // cell — their unlinked file keeps its last published state,
-        // exactly the snapshot semantics an open of a deleted file has
-        // today.
-        let cell = self.inode_cells.lock().remove(&u64::from(ino));
-        if let Some(cell) = cell.and_then(|cell| cell.upgrade()) {
-            cell.freed
-                .store(true, core::sync::atomic::Ordering::Release);
-        }
+        self.inode_cells.lock().remove(&u64::from(ino));
         self.free_bitmap_bit(imap_start, n, ino).await
+    }
+
+    /// Keep other operations out while this one looks at an inode.
+    pub(crate) async fn lock_reads(&self) -> MutexGuard<'_, ()> {
+        self.update.lock().await
+    }
+
+    /// Keep other operations out while this one changes the volume, and free
+    /// first what was removed and is not open any more.
+    pub(crate) async fn lock_updates(&self) -> MutexGuard<'_, ()> {
+        let guard = self.update.lock().await;
+        self.free_orphans().await;
+        guard
+    }
+
+    /// The last link of `ino` is gone, as `inode`, already on disk, says. The
+    /// inode is freed at once if nothing holds a node of it: an open file, or
+    /// a dentry until its grace period ends. The caller holds `update`.
+    pub(crate) async fn orphan_inode(&self, ino: u32, inode: super::inode::Inode) {
+        let cell = self.inode_cell(ino);
+        cell.store(inode);
+        self.orphans.count.fetch_add(1, Ordering::AcqRel);
+        if cell.orphaned.swap(true, Ordering::AcqRel) {
+            // A damaged count of links, less than there were names.
+            self.orphans.count.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(cell);
+        self.free_orphans().await;
+    }
+
+    /// A function of its own so that the queue is not locked over an await.
+    fn pop_orphan(&self) -> Option<(u32, super::inode::Inode)> {
+        self.orphans.queue.lock().pop()
+    }
+
+    /// Free the inodes that wait for it. The caller holds `update`. One that
+    /// cannot be freed stays allocated, for `fsck.minix` to find.
+    async fn free_orphans(&self) {
+        while !self.is_read_only() {
+            let Some((ino, inode)) = self.pop_orphan() else {
+                break;
+            };
+            let _ = self.evict_inode(ino, inode).await;
+            self.orphans.count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// `minix_evict_inode`: free the zones, then clear and free the inode.
+    async fn evict_inode(&self, ino: u32, mut inode: super::inode::Inode) -> Result<(), FsError> {
+        use super::inode::mode;
+        self.bump_cache_generation(ino);
+        // A device inode has its number in `i_zone[0]`, and no zone.
+        if !matches!(inode.mode & mode::IFMT, mode::IFCHR | mode::IFBLK) {
+            self.truncate_inode(&mut inode).await?;
+        }
+        // `minix_clear_inode`.
+        inode.nlinks = 0;
+        inode.mode = 0;
+        self.write_inode(ino, &inode).await?;
+        self.free_inode(ino).await
+    }
+
+    fn is_read_only(&self) -> bool {
+        use narf_filesystem::sb_flags;
+        let Some(volume) = self.self_weak.upgrade() else {
+            return false;
+        };
+        let volume: Arc<dyn FsInstance> = volume;
+        sb_flags::of(&volume) & sb_flags::RDONLY != 0
+    }
+
+    /// Whether an inode that lost its last link is still allocated
+    /// (`s_remove_count`).
+    fn has_open_unlinked(&self) -> bool {
+        self.orphans.count.load(Ordering::Acquire) != 0
+    }
+
+    /// `sync_filesystem`: every write went to the device already, so free what
+    /// waits for it, once dentries that are gone have let go of it, and flush
+    /// the device's cache.
+    pub(crate) async fn sync(&self) -> Result<(), FsError> {
+        if self.has_open_unlinked() {
+            narf_rcu::sync_async().await;
+        }
+        let _update = self.lock_updates().await;
+        self.flush().await
+    }
+
+    /// The inode as whoever has it open sees it, or as it is on disk.
+    pub(crate) async fn current_inode(&self, ino: u32) -> Result<super::inode::Inode, FsError> {
+        match self.live_inode_cell(ino).and_then(|cell| cell.get()) {
+            Some(inode) => Ok(inode),
+            None => self.read_inode(ino).await,
+        }
+    }
+
+    /// `sbi->s_link_max`.
+    pub(crate) fn max_links(&self) -> u16 {
+        match self.sb.version {
+            super::MinixVersion::V1 => 250,
+            super::MinixVersion::V2 | super::MinixVersion::V3 => 65530,
+        }
+    }
+
+    pub(crate) async fn flush(&self) -> Result<(), FsError> {
+        self.device.flush_result().await.map_err(FsError::Io)
     }
 
     /// Allocate a fresh zone. Returns the absolute zone number.
@@ -1017,11 +1152,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         let zmap_start = self.sb.zmap_first_block();
         let n = self.sb.zmap_blocks;
         // Max bitmap ordinal = data zones available.
-        let max_data_zones = self
-            .sb
-            .nzones
-            .saturating_sub(self.sb.first_data_zone)
-            .saturating_add(1);
+        let max_data_zones = self.sb.nzones.saturating_sub(self.sb.first_data_zone);
         let ordinal = self.alloc_bitmap_bit(zmap_start, n, max_data_zones).await?;
         // Bit `k` → absolute zone `first_data_zone + k - 1` (the
         // "-1" because the bitmap counts from bit 1, with bit 0
@@ -1034,12 +1165,14 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         Ok(abs)
     }
 
-    /// Free zone `zone_no` (absolute zone number).
+    /// Free zone `zone_no` (absolute zone number). As in
+    /// `minix_free_block`, a damaged pointer to no data zone frees
+    /// nothing and is no error, so that the zones after it still go.
     pub async fn free_zone(&self, zone_no: u32) -> Result<(), FsError> {
         let zmap_start = self.sb.zmap_first_block();
         let n = self.sb.zmap_blocks;
-        if zone_no < self.sb.first_data_zone {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        if !(self.sb.first_data_zone..self.sb.nzones).contains(&zone_no) {
+            return Ok(());
         }
         let ordinal = zone_no - self.sb.first_data_zone + 1;
         self.free_bitmap_bit(zmap_start, n, ordinal).await
@@ -1626,6 +1759,7 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
     /// `minix_count_free_inodes`), and the version's name length.
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
         alloc::boxed::Box::pin(async move {
+            let _update = self.lock_updates().await;
             let sb = &self.sb;
             let zone_bits = sb.nzones.saturating_sub(sb.first_data_zone) + 1;
             let free_zones = self
@@ -1645,6 +1779,42 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
                 name_len: sb.name_len.bytes() as u32,
                 fragment_size: sb.block_size,
             })
+        })
+    }
+
+    /// `evict_inodes`. No file, working directory or mapping is left, but a
+    /// dentry that is gone holds its node until the CPU that dropped it gets
+    /// to free it, and the sync that comes next is the last chance to write.
+    /// A node that is used after all, by an overlay, finds its file gone.
+    fn kill_sb(&self) {
+        let cells: Vec<_> = {
+            let cells = self.inode_cells.lock();
+            cells.values().filter_map(Weak::upgrade).collect()
+        };
+        for cell in cells {
+            cell.queue_orphan();
+        }
+    }
+
+    /// `minix_reconfigure`, after `sb_prepare_remount_readonly`: a file that
+    /// was removed while it is open is EBUSY, for its last close writes.
+    /// minix has no options, and ignores any. LINUX-GAP: a dentry that
+    /// another CPU has yet to free counts as an open file.
+    fn reconfigure_sb_async<'a>(
+        &'a self,
+        sb_flags: u64,
+        sb_mask: u64,
+        _options: &'a str,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        use narf_filesystem::sb_flags::RDONLY;
+        alloc::boxed::Box::pin(async move {
+            if sb_mask & sb_flags & RDONLY != 0 && !self.is_read_only() {
+                let _ = self.sync().await;
+                if self.has_open_unlinked() {
+                    return Err(FsError::Busy);
+                }
+            }
+            Ok(())
         })
     }
 

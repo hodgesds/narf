@@ -93,12 +93,14 @@ impl Transfer {
 /// Publish `transfer` into a pipe's durable readiness cell whose current
 /// level is `add` (bits to set) / `clear` (bits to clear). Callers hold their
 /// publication lock so a delayed older transfer cannot overwrite a newer level.
+/// The peer to wake goes into `wakes`, which they drop after that lock.
 pub fn publish(
     cell: &narf_lib::readiness::Readiness,
     add: u32,
     clear: u32,
     transfer: Transfer,
     poll_usage: bool,
+    wakes: &mut narf_scheduler::SyncWakes,
 ) {
     // A wake event is an explicit wait-queue wakeup: it reaches ordinary
     // observers and one exclusive blocker even when the level did not rise.
@@ -121,14 +123,16 @@ pub fn publish(
     // waker: it only moves the wakee's slot onto the waker's CPU (when the
     // wakee is eligible and the CPU has capacity) and publishes a next-buddy
     // hint, so a streaming writer keeps filling the ring until it blocks
-    // (#2710). Non-edge transfers — same-level poll-observer notifies and
+    // (#2710). It runs once the caller has dropped its lock and interrupts
+    // are on again, because a wake with interrupts masked is not placed on an
+    // idle CPU. Non-edge transfers — same-level poll-observer notifies and
     // relays — keep the plain wake. No size gate: Linux issues the same
     // WF_SYNC wake for every transfer size, and the no-preemption property
     // above (not size) is what protects streaming.
     let sync_handoff = transfer.wake_peer;
     let _ = cell.set_event_with_continuation(add, clear, notify, continuation, |id, waker| {
         if sync_handoff {
-            narf_scheduler::wake_urgent_task(waker, id);
+            wakes.add(id, waker);
         } else {
             waker.wake_by_ref();
         }

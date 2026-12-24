@@ -1362,8 +1362,8 @@ fn smoke_abi_packet_raw_send_and_write() -> TestResult {
 kernel_test_in!("syscall_abi/packet", smoke_abi_packet_raw_send_and_write);
 
 /// `sock_read_iter` / `sock_write_iter` take any length up to MAX_RW_COUNT:
-/// a read gets the head frame however much room it offers, and a write is
-/// judged by the device's MTU or by what it can read from its buffer.
+/// a read gets the head frame however much room it offers, and a write or send
+/// is judged by the device's MTU before anything is read from its buffer.
 fn smoke_abi_packet_read_and_write_of_any_length() -> TestResult {
     const HUGE: u64 = 0x7000_0000;
     // Unmapped user address, as in the guarded-copy cases.
@@ -1405,16 +1405,40 @@ fn smoke_abi_packet_read_and_write_of_any_length() -> TestResult {
             "a short read(2) gets the head of the frame",
         )?;
         iov[0..8].copy_from_slice(&UNMAPPED_USER.to_ne_bytes());
-        iov[8..16].copy_from_slice(&HUGE.to_ne_bytes());
-        // The staging copy may fail first when memory is short.
-        let refused = |r: Option<i64>| matches!(r, Some(EFAULT) | Some(ENOMEM));
+        let mut msg = [0u8; 56];
+        msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        for (len, want) in [(HUGE, EMSGSIZE), (frame.len() as u64, EFAULT)] {
+            iov[8..16].copy_from_slice(&len.to_ne_bytes());
+            expect(
+                sys(Syscall::Writev, a2(fd, iov.as_ptr() as u64, 1)) == Some(want),
+                "writev(2) of an unreadable vector: EMSGSIZE past the MTU, else EFAULT",
+            )?;
+            expect(
+                sys(Syscall::Write, a2(fd, UNMAPPED_USER, len)) == Some(want),
+                "write(2) of an unreadable buffer: EMSGSIZE past the MTU, else EFAULT",
+            )?;
+            expect(
+                sys(Syscall::SocketSend, a5(fd, UNMAPPED_USER, len, 0, 0, 0)) == Some(want),
+                "send(2) of an unreadable buffer: EMSGSIZE past the MTU, else EFAULT",
+            )?;
+            expect(
+                sys(Syscall::SocketSendMsg, a2(fd, msg.as_ptr() as u64, 0)) == Some(want),
+                "sendmsg(2) of an unreadable buffer: EMSGSIZE past the MTU, else EFAULT",
+            )?;
+        }
+        // `import_ubuf` refuses an address outside the user half before that.
         expect(
-            refused(sys(Syscall::Writev, a2(fd, iov.as_ptr() as u64, 1))),
-            "writev(2) of a large unreadable vector is EFAULT",
+            sys(Syscall::SocketSend, a5(fd, 1 << 63, HUGE, 0, 0, 0)) == Some(EFAULT),
+            "send(2) of a buffer outside the user half is EFAULT",
         )?;
+        close(fd);
+        // `dev_hard_header` comes before the copy too.
+        let fd = open_packet(SOCK_DGRAM, ETH_P_TEST)?;
+        bind_ll(fd, ETH_P_TEST, ifindex)?;
         expect(
-            refused(sys(Syscall::Write, a2(fd, UNMAPPED_USER, HUGE))),
-            "write(2) of a large unreadable buffer is EFAULT",
+            sys(Syscall::SocketSend, a5(fd, UNMAPPED_USER, 8, 0, 0, 0)) == Some(EINVAL),
+            "a datagram without a destination is EINVAL before EFAULT",
         )?;
         close(fd);
         nic_down();
@@ -3208,6 +3232,75 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_af_xdp_umem_is_memory_the_caller_may_write
 );
+
+/// `xdp_umem_account_pages`: the pages of a UMEM count for the caller's user.
+/// -ENOBUFS if they are more than `RLIMIT_MEMLOCK` lets it have, which charges
+/// nothing. They are given back with the socket, and `CAP_IPC_LOCK` is charged
+/// nothing.
+fn smoke_abi_af_xdp_umem_counts_against_memlock() -> TestResult {
+    const SOL_XDP: u64 = 283;
+    const XDP_UMEM_REG: u64 = 4;
+    const RLIMIT_MEMLOCK: usize = 8;
+    const CAP_IPC_LOCK_BIT: u64 = 1 << 14;
+    const PAGE: u64 = 4096;
+    /// A user that nothing else locks memory for.
+    const UID: u32 = 990_211;
+    // Without an address the UMEM is the kernel's memory alone.
+    fn register(fd: u64, pages: u64) -> Option<i64> {
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&(pages * PAGE).to_ne_bytes());
+        reg[16..20].copy_from_slice(&2048u32.to_ne_bytes());
+        setsockopt(fd, SOL_XDP, XDP_UMEM_REG, &reg)
+    }
+    let run = || {
+        crate::handlers::__test_set_caps(
+            FAKE_TASK,
+            u64::MAX & !CAP_IPC_LOCK_BIT,
+            u64::MAX & !CAP_IPC_LOCK_BIT,
+        );
+        if !crate::handlers::__test_set_rlimit(FAKE_TASK, RLIMIT_MEMLOCK, 3 * PAGE, 3 * PAGE) {
+            return Err("RLIMIT_MEMLOCK could not be set");
+        }
+        let user = crate::locked_vm::UserStruct::of(UID);
+        let (first, second) = (open(44, SOCK_RAW, 0)?, open(44, SOCK_RAW, 0)?);
+        expect(
+            register(first, 2) == Some(0) && user.locked_vm() == 2,
+            "a UMEM within RLIMIT_MEMLOCK",
+        )?;
+        expect(
+            register(second, 2) == Some(ENOBUFS) && user.locked_vm() == 2,
+            "a UMEM past RLIMIT_MEMLOCK is ENOBUFS and charges nothing",
+        )?;
+        close(first);
+        expect(
+            user.locked_vm() == 0,
+            "a closed socket gives its pages back",
+        )?;
+        expect(
+            register(second, 3) == Some(0) && user.locked_vm() == 3,
+            "a UMEM of all of RLIMIT_MEMLOCK",
+        )?;
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let third = open(44, SOCK_RAW, 0)?;
+        expect(
+            register(third, 4) == Some(0) && user.locked_vm() == 3,
+            "CAP_IPC_LOCK is not limited and not charged",
+        )?;
+        close(second);
+        close(third);
+        expect(
+            user.locked_vm() == 0,
+            "the last socket gives its pages back",
+        )
+    };
+    with_setup(|| {
+        crate::cred::update(FAKE_TASK, |cred| cred.ids.uid = UID);
+        let result = run();
+        crate::cred::update(FAKE_TASK, |cred| cred.ids.uid = 0);
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_af_xdp_umem_counts_against_memlock);
 
 /// A `BPF_PROG_TYPE_SOCKET_FILTER` program in NARF's socket-filter context
 /// (word 2 is `__sk_buff.protocol`): keep 20 bytes of IPv4, drop the rest.

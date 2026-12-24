@@ -19,6 +19,10 @@
 //! (`suspend_set_ops`), except that a firmware declaring low-power S0 idle
 //! with an attached LPS0 device defaults to `s2idle`
 //! (`drivers/acpi/x86/s2idle.c::lps0_device_attach`).
+//!
+//! LINUX-GAP: Linux always lists `s2idle`. Here a variant counts only while it
+//! can be entered ([`crate::s2idle::s2idle_available`] says why); with none,
+//! nothing is listed and `mem` is not a state either.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -46,11 +50,11 @@ impl MemSleep {
     }
 
     /// Whether the platform offers this variant (`mem_sleep_states[i]`
-    /// non-NULL).
+    /// non-NULL): it can be entered now.
     pub fn supported(self) -> bool {
         match self {
-            MemSleep::S2idle => crate::s2idle::s2idle_supported(),
-            MemSleep::Deep => crate::suspend::s3_supported(),
+            MemSleep::S2idle => crate::s2idle::s2idle_available(),
+            MemSleep::Deep => crate::suspend::s3_available(),
         }
     }
 
@@ -85,20 +89,25 @@ pub fn default_mem_sleep() -> MemSleep {
         return state;
     }
     let low_power_s0 = narf_acpi::fadt_pm().is_some_and(|fadt| fadt.low_power_s0);
-    if MemSleep::Deep.supported() && !(low_power_s0 && crate::lps0::attached()) {
+    let prefer_s2idle = low_power_s0 && crate::lps0::attached() && MemSleep::S2idle.supported();
+    if MemSleep::Deep.supported() && !prefer_s2idle {
         MemSleep::Deep
     } else {
         MemSleep::S2idle
     }
 }
 
-/// `mem_sleep_current`.
+/// `mem_sleep_current`. A written choice that is no longer offered gives way
+/// to the default.
 pub fn current() -> MemSleep {
-    match CURRENT.load(Ordering::Acquire) {
-        1 => MemSleep::S2idle,
-        2 => MemSleep::Deep,
-        _ => default_mem_sleep(),
-    }
+    let chosen = match CURRENT.load(Ordering::Acquire) {
+        1 => Some(MemSleep::S2idle),
+        2 => Some(MemSleep::Deep),
+        _ => None,
+    };
+    chosen
+        .filter(|state| state.supported())
+        .unwrap_or_else(default_mem_sleep)
 }
 
 /// `mem_sleep_store`'s update: only an offered variant can be chosen

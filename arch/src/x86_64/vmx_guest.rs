@@ -41,10 +41,13 @@
 //!   hardware CR0/CR4 carry the VMX fixed bits (NE, VMXE),
 //!   which the guest never sees.
 //! - **State the VMCS does not hold**: CR2, the SYSCALL MSRs
-//!   (`STAR`/`LSTAR`/`CSTAR`/`SFMASK`), `KERNEL_GS_BASE`,
-//!   `TSC_AUX` and XSAVE state are swapped by software around
+//!   (`STAR`/`LSTAR`/`CSTAR`/`SFMASK`), `KERNEL_GS_BASE`
+//!   and XSAVE state are swapped by software around
 //!   entry with interrupts masked (Linux uses the user-return
-//!   notifier for the MSRs; this is the eager form). DR0-DR3/
+//!   notifier for the MSRs; this is the eager form). `TSC_AUX`,
+//!   which names the CPU to host code that runs in an NMI,
+//!   changes with the entry and the exit themselves
+//!   ([`write_tsc_aux_lists`]). DR0-DR3/
 //!   DR6/DR7 are emulated in software behind MOV-DR exiting.
 //! - **Events**: one pending injection slot; an event the
 //!   CPU was delivering when it exited (IDT-vectoring info)
@@ -54,6 +57,11 @@
 //!   interrupt or NMI window. Host NMIs and machine checks
 //!   that exit are re-raised on the host before interrupts
 //!   are re-enabled (`vmx_do_nmi_irqoff`/`kvm_machine_check`).
+//!   The guest's #AC and #DB exit too and are injected again
+//!   (`handle_exception_nmi`): their delivery can raise them
+//!   again, and the exits are where host interrupts get in.
+//!   An interrupt or NMI that such an exception interrupted
+//!   goes back to the caller's queue, to follow it.
 //! - **Exits** ([`dispatch_exit`]): CPUID through the
 //!   caller's table plus the runtime bits Linux patches
 //!   (`OSXSAVE`, `OSPKE`) and the features this backend does
@@ -84,16 +92,17 @@ use core::arch::asm;
 use core::cell::Cell;
 
 use super::guest_spec::{GuestEntry, VcpuTag, ENTER_LAUNCH};
-use super::svm::XsaveAreas;
+use super::svm::{hypercall_eperm, XsaveAreas};
 use super::vmx::{
     self, field, pin, proc_primary, proc_secondary, BasicExitReason, ControlCaps,
     CrAccessQualification, CrFixedBits, EptViolationQualification, ExitReason, IoQualification,
     MovDrQualification, VmxCapabilityMsrs,
 };
 use super::vmx_run::{
-    vmclear, vmptrld, vmread, vmwrite, vmx_enter, vmx_succeeded, Controls, GuestRegs, HostState,
-    PinnedPage, VmxError,
+    vmclear, vmptrld, vmread, vmwrite, vmx_enter, vmx_succeeded, Controls, GuestRegs, HostGdtr,
+    HostState, PinnedPage, VmxError,
 };
+use super::xsave::xcr0_valid;
 use super::{cpuid, cr, msr};
 
 // ---------------------------------------------------------------------
@@ -189,6 +198,7 @@ pub mod vector {
     pub const UD: u8 = 6;
     pub const DF: u8 = 8;
     pub const GP: u8 = 13;
+    pub const AC: u8 = 17;
     pub const MC: u8 = 18;
 }
 
@@ -275,7 +285,14 @@ pub const DR7_RESET: u64 = 0x400;
 /// VMCS copy keeps these clear: hardware DR0-DR3 hold host
 /// values, so an armed guest breakpoint would fire on host
 /// addresses. The guest's value lives in software.
-const DR7_HW_MASKED: u64 = 0xFF | (1 << 8) | (1 << 9) | (1 << 13);
+const DR7_HW_MASKED: u64 = 0xFF | (1 << 8) | (1 << 9) | DR7_GD;
+/// DR7.GD, general detect: a #DB clears it.
+const DR7_GD: u64 = 1 << 13;
+/// DR6 bits 0-3, the breakpoints a #DB reports.
+const DR6_TRAP_BITS: u64 = 0xF;
+/// Pending-debug-exceptions bit 12, "enabled breakpoint",
+/// which DR6 does not have.
+const PENDING_DBG_ENABLED_BREAKPOINT: u64 = 1 << 12;
 
 /// Physical-address bits of a paging entry (51:12).
 const PTE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -297,7 +314,9 @@ pub struct GuestControls {
     /// `INVVPID` keeps guest-physical mappings that a
     /// memslot change invalidates.
     pub vpid: bool,
-    /// `RDTSCP` enabled for the guest (TSC_AUX swapped).
+    /// `RDTSCP` and `RDPID` enabled for the guest. The CPU
+    /// then loads the guest's TSC_AUX with the VM entry and the
+    /// host's with the VM exit ([`write_tsc_aux_lists`]).
     pub rdtscp: bool,
     /// `INVPCID` enabled for the guest.
     pub invpcid: bool,
@@ -1250,7 +1269,46 @@ impl EventInjection {
     }
 }
 
-/// Guest MSRs the VMCS does not hold, swapped by software.
+/// Where the VM-exit list starts in the page of
+/// [`write_tsc_aux_lists`]; the VM-entry list is at its start.
+const EXIT_LIST_OFFSET: usize = core::mem::size_of::<MsrListEntry>();
+
+/// One entry of a VM-entry or VM-exit MSR-load list (SDM "VM-Exit
+/// Controls for MSRs").
+#[repr(C, align(16))]
+struct MsrListEntry {
+    index: u32,
+    reserved: u32,
+    value: u64,
+}
+
+/// Fill the page of the two MSR-load lists, each one entry long:
+/// the CPU loads `guest` into TSC_AUX as part of the VM entry and
+/// `host` as part of the VM exit. The host reads its CPU number
+/// from TSC_AUX where nothing else names it yet, in an NMI too, so
+/// it never runs with the guest's.
+///
+/// # Safety
+/// `page` is a writable mapping of a page the caller owns, which no
+/// CPU is using as an MSR list.
+pub unsafe fn write_tsc_aux_lists(page: *mut u8, guest: u32, host: u32) {
+    for (offset, value) in [(0, guest), (EXIT_LIST_OFFSET, host)] {
+        // SAFETY: caller contract; both entries are inside the
+        // page and aligned like it.
+        unsafe {
+            page.add(offset)
+                .cast::<MsrListEntry>()
+                .write_volatile(MsrListEntry {
+                    index: guest_msr::TSC_AUX,
+                    reserved: 0,
+                    value: u64::from(value),
+                });
+        }
+    }
+}
+
+/// Guest MSRs the VMCS does not hold. Software swaps all but
+/// `tsc_aux` ([`write_tsc_aux_lists`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SoftMsrs {
     pub star: u64,
@@ -1351,7 +1409,7 @@ pub enum Dispatch {
 /// on the guest.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostFeatures {
-    /// Host has RDTSCP / IA32_TSC_AUX (swap it).
+    /// Host has RDTSCP / IA32_TSC_AUX.
     pub rdtscp: bool,
 }
 
@@ -1390,14 +1448,18 @@ pub struct GuestVcpu {
     xsave: Option<XsaveAreas>,
     fixed: CrFixedBits,
     controls: GuestControls,
-    host: HostFeatures,
     vpid: u16,
     eptp: u64,
     primary_caps: ControlCaps,
+    /// The page of [`write_tsc_aux_lists`]; there is one exactly
+    /// if `controls.rdtscp`.
+    msr_lists: Option<PinnedPage>,
     launched: bool,
     interrupt_window: bool,
     nmi_window: bool,
     pending_event: Option<EventInjection>,
+    /// See [`Self::take_displaced`].
+    displaced: Option<EventInjection>,
     pending_io: Option<IoExit>,
     last_insn_len: u32,
     flush_pending: bool,
@@ -1408,6 +1470,9 @@ pub struct GuestVcpu {
 impl GuestVcpu {
     /// `vmcs_pa` is the 4 KiB VMCS region the caller owns.
     /// `vpid` is ignored (0) when the controls lack VPID.
+    /// `msr_lists` is a page the caller owns and keeps pinned
+    /// for the vCPU's life; without it the guest has no RDTSCP.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         vmcs_pa: u64,
         controls: GuestControls,
@@ -1416,6 +1481,7 @@ impl GuestVcpu {
         host: HostFeatures,
         vpid: u16,
         xsave: Option<XsaveAreas>,
+        msr_lists: Option<PinnedPage>,
     ) -> Result<Self, VmxError> {
         if vmcs_pa == 0 || vmcs_pa & 0xFFF != 0 {
             return Err(VmxError::InvalidConfig("VMCS region misaligned"));
@@ -1423,13 +1489,20 @@ impl GuestVcpu {
         if controls.vpid && vpid == 0 {
             return Err(VmxError::InvalidConfig("VPID 0 is reserved for the host"));
         }
+        let mut controls = controls;
+        let msr_lists = msr_lists.filter(|_| controls.rdtscp && host.rdtscp);
+        if msr_lists.is_none() {
+            // The guest's RDTSCP would read the host's TSC_AUX.
+            controls.rdtscp = false;
+            controls.controls.secondary &= !proc_secondary::ENABLE_RDTSCP;
+        }
         Ok(Self {
             vmcs_pa,
             regs: GuestRegs::default(),
             cr2: 0,
             state: VcpuState::Ready,
             tpr: 0,
-            guest_xcr0: 0b11,
+            guest_xcr0: super::xsave::XSAVE_X87,
             msrs: SoftMsrs::default(),
             db: [0; 4],
             dr6: DR6_RESET,
@@ -1439,14 +1512,15 @@ impl GuestVcpu {
             xsave,
             fixed,
             controls,
-            host,
             vpid: if controls.vpid { vpid } else { 0 },
             eptp: 0,
             primary_caps,
+            msr_lists,
             launched: false,
             interrupt_window: false,
             nmi_window: false,
             pending_event: None,
+            displaced: None,
             pending_io: None,
             last_insn_len: 0,
             flush_pending: true,
@@ -1476,6 +1550,7 @@ impl GuestVcpu {
     pub fn reset(&mut self) {
         self.state = VcpuState::Ready;
         self.pending_event = None;
+        self.displaced = None;
         self.pending_io = None;
         self.interrupt_window = false;
         self.nmi_window = false;
@@ -1514,6 +1589,44 @@ impl GuestVcpu {
         }
         self.pending_event = Some(EventInjection::exception(vector, error_code));
         true
+    }
+
+    /// Hand an intercepted exception back to the guest. It
+    /// takes the place of the event whose delivery it
+    /// interrupted. If that is an exception or a software
+    /// interrupt, RIP still names the instruction that raised
+    /// it, so it comes back by itself (Linux
+    /// `kvm_multiple_exception`). An external interrupt or NMI
+    /// does not, so it is kept for [`Self::take_displaced`].
+    fn reflect_exception(&mut self, vector: u8, error_code: Option<u32>) {
+        self.displaced = self
+            .pending_event
+            .replace(EventInjection::exception(vector, error_code))
+            .filter(|e| matches!(e.kind(), intr_info::TYPE_EXT_INTR | intr_info::TYPE_NMI));
+    }
+
+    /// The interrupt or NMI whose delivery the last exit's
+    /// exception interrupted. The exception is on its way to
+    /// the guest; the caller queues this one again, to follow
+    /// it (Linux `kvm_check_and_inject_events` delivers a
+    /// pending exception before an interrupt).
+    pub fn take_displaced(&mut self) -> Option<EventInjection> {
+        self.displaced.take()
+    }
+
+    /// Record in the guest's debug registers what a #DB with
+    /// this exit qualification leaves there (Linux
+    /// `kvm_deliver_exception_payload`): the qualification has
+    /// the bits DR6 keeps active low the other way round.
+    fn record_debug_exception(&mut self, vmcs: &mut dyn VmcsAccess, qualification: u64) {
+        self.dr6 &= !DR6_TRAP_BITS;
+        self.dr6 |= DR6_RESET | qualification;
+        self.dr6 ^= qualification & DR6_RESET;
+        self.dr6 &= !PENDING_DBG_ENABLED_BREAKPOINT;
+        if self.dr7 & DR7_GD != 0 {
+            let dr7 = self.dr7 & !DR7_GD;
+            self.set_dr7(vmcs, dr7);
+        }
     }
 
     /// Whether an external interrupt can be injected now:
@@ -1601,16 +1714,31 @@ impl GuestVcpu {
         // IA32E is re-derived by write_guest_state; start from
         // the adjusted base.
         vmcs.write(field::VM_ENTRY_CONTROLS, u64::from(c.entry));
+        // One entry in either load list, TSC_AUX. The guest
+        // changes it only through an exit, so nothing is stored.
+        let listed = u64::from(self.msr_lists.is_some());
+        if let Some(page) = self.msr_lists {
+            vmcs.write(field::VM_ENTRY_MSR_LOAD_ADDRESS, page.phys);
+            vmcs.write(
+                field::VM_EXIT_MSR_LOAD_ADDRESS,
+                page.phys + EXIT_LIST_OFFSET as u64,
+            );
+        }
         vmcs.write(field::VM_EXIT_MSR_STORE_COUNT, 0);
-        vmcs.write(field::VM_EXIT_MSR_LOAD_COUNT, 0);
-        vmcs.write(field::VM_ENTRY_MSR_LOAD_COUNT, 0);
+        vmcs.write(field::VM_EXIT_MSR_LOAD_COUNT, listed);
+        vmcs.write(field::VM_ENTRY_MSR_LOAD_COUNT, listed);
         vmcs.write(field::VM_ENTRY_INTERRUPTION_INFORMATION, 0);
         vmcs.write(field::VM_ENTRY_EXCEPTION_ERROR_CODE, 0);
         vmcs.write(field::VM_ENTRY_INSTRUCTION_LENGTH, 0);
         // Machine checks during the guest exit and are re-
         // raised on the host (Linux intercepts #MC for the
-        // same reason); everything else is the guest's.
-        vmcs.write(field::EXCEPTION_BITMAP, 1 << vector::MC);
+        // same reason). #AC and #DB are the guest's but exit
+        // too (see the module header). Everything else goes
+        // straight to the guest.
+        vmcs.write(
+            field::EXCEPTION_BITMAP,
+            (1 << vector::MC) | (1 << vector::AC) | (1 << vector::DB),
+        );
         vmcs.write(field::PAGE_FAULT_ERROR_CODE_MASK, 0);
         vmcs.write(field::PAGE_FAULT_ERROR_CODE_MATCH, 0);
         vmcs.write(field::CR3_TARGET_COUNT, 0);
@@ -1741,9 +1869,9 @@ impl GuestVcpu {
     ///
     /// Around `VMLAUNCH`/`VMRESUME`, with host interrupts
     /// masked: guest XSAVE state and XCR0 swapped in (and
-    /// back), the SYSCALL MSRs, `KERNEL_GS_BASE` and
-    /// `TSC_AUX` swapped, guest CR2 loaded (and saved), host
-    /// DR7/`DEBUGCTL` restored (VM exit resets them), host
+    /// back), the SYSCALL MSRs and `KERNEL_GS_BASE` swapped,
+    /// guest CR2 loaded (and saved), host
+    /// DR7/`DEBUGCTL`/GDTR restored (VM exit resets them), host
     /// CR3/CR4/FS/GS bases refreshed in the VMCS, and the
     /// speculation barriers of `guest_spec::GuestEntry`. A host NMI
     /// or #MC that caused the exit is re-raised before
@@ -1755,7 +1883,8 @@ impl GuestVcpu {
     /// current and fully programmed ([`Self::setup_vmcs`],
     /// [`write_guest_state`]); EPT tables and every memslot
     /// page they map are pinned; XSAVE areas meet their
-    /// contract; caller pinned to this CPU.
+    /// contract, and `CR0.TS` is clear if there are any;
+    /// caller pinned to this CPU.
     pub unsafe fn run_once(&mut self) -> Result<(), VmxError> {
         if self.state != VcpuState::Ready {
             return Ok(());
@@ -1803,8 +1932,7 @@ impl GuestVcpu {
         }
 
         let saved_flags = save_flags_cli();
-        // SAFETY: CPL 0 and pinned; the host's TSC_AUX is still
-        // loaded.
+        // SAFETY: CPL 0 and pinned.
         let entry = unsafe { GuestEntry::begin(self.tag) };
         // SAFETY: CPL 0 MSR reads of architectural MSRs.
         let (host_fs, host_gs) = unsafe {
@@ -1816,6 +1944,7 @@ impl GuestVcpu {
         vmcs.write(field::HOST_FS_BASE, host_fs);
         vmcs.write(field::HOST_GS_BASE, host_gs);
 
+        let host_gdtr = HostGdtr::read();
         let host_dr7 = read_dr7();
         // SAFETY: DEBUGCTL exists on every VMX-capable CPU.
         let host_debugctl = unsafe { msr::rdmsr(guest_msr::DEBUGCTL) };
@@ -1824,11 +1953,16 @@ impl GuestVcpu {
         if let Some(x) = xsave {
             // SAFETY: XsaveAreas contract; guest XCR0 was
             // validated against the host mask.
+            host_xcr0 = unsafe { x.enter_guest(self.guest_xcr0) };
+        }
+        if let Some(page) = self.msr_lists {
+            // SAFETY: the page is the caller's for the vCPU's
+            // life, and the CPU reads it only in `vmx_enter`
+            // below. TSC_AUX exists: `new` keeps the page only
+            // if the host has RDTSCP.
             unsafe {
-                host_xcr0 = super::xsave::read_xcr0();
-                super::xsave::xsave(x.host, x.host_mask);
-                super::xsave::write_xcr0(self.guest_xcr0);
-                super::xsave::xrstor(x.guest, self.guest_xcr0);
+                let host = msr::rdmsr(guest_msr::TSC_AUX);
+                write_tsc_aux_lists(page.virt, self.msrs.tsc_aux as u32, host as u32);
             }
         }
         // SAFETY: CPL 0; interrupts masked so no host path
@@ -1845,16 +1979,14 @@ impl GuestVcpu {
         // SAFETY: CPL 0, on the CPU `begin` ran on; interrupts are
         // still masked.
         unsafe { entry.finish() };
+        // SAFETY: CPL 0, on the CPU it was read on.
+        unsafe { host_gdtr.load() };
         self.cr2 = read_cr2();
         // SAFETY: mirror of swap_msrs_in.
         unsafe { self.swap_msrs_out(host_msrs) };
         if let Some(x) = xsave {
             // SAFETY: mirror of the entry swap.
-            unsafe {
-                super::xsave::xsave(x.guest, self.guest_xcr0);
-                super::xsave::write_xcr0(host_xcr0);
-                super::xsave::xrstor(x.host, x.host_mask);
-            }
+            unsafe { x.leave_guest(self.guest_xcr0, host_xcr0) };
         }
         if host_dr7 != DR7_RESET {
             write_dr7(host_dr7);
@@ -1897,8 +2029,7 @@ impl GuestVcpu {
     /// # Safety
     /// CPL 0, interrupts masked.
     unsafe fn swap_msrs_in(&self) -> SoftMsrs {
-        // SAFETY: caller contract; architectural MSRs (TSC_AUX
-        // only when the host has RDTSCP).
+        // SAFETY: caller contract; architectural MSRs.
         unsafe {
             let host = SoftMsrs {
                 star: msr::rdmsr(guest_msr::STAR),
@@ -1906,13 +2037,9 @@ impl GuestVcpu {
                 cstar: msr::rdmsr(guest_msr::CSTAR),
                 sfmask: msr::rdmsr(guest_msr::SFMASK),
                 kernel_gs_base: msr::rdmsr(guest_msr::KERNEL_GS_BASE),
-                tsc_aux: if self.host.rdtscp {
-                    msr::rdmsr(guest_msr::TSC_AUX)
-                } else {
-                    0
-                },
                 // PV registrations are guest state, not host
-                // MSRs to swap.
+                // MSRs to swap, and TSC_AUX changes with the
+                // entry and the exit themselves.
                 ..SoftMsrs::default()
             };
             msr::wrmsr(guest_msr::STAR, self.msrs.star);
@@ -1920,9 +2047,6 @@ impl GuestVcpu {
             msr::wrmsr(guest_msr::CSTAR, self.msrs.cstar);
             msr::wrmsr(guest_msr::SFMASK, self.msrs.sfmask);
             msr::wrmsr(guest_msr::KERNEL_GS_BASE, self.msrs.kernel_gs_base);
-            if self.host.rdtscp {
-                msr::wrmsr(guest_msr::TSC_AUX, self.msrs.tsc_aux & 0xFFFF_FFFF);
-            }
             host
         }
     }
@@ -1941,9 +2065,6 @@ impl GuestVcpu {
             msr::wrmsr(guest_msr::CSTAR, host.cstar);
             msr::wrmsr(guest_msr::SFMASK, host.sfmask);
             msr::wrmsr(guest_msr::KERNEL_GS_BASE, host.kernel_gs_base);
-            if self.host.rdtscp {
-                msr::wrmsr(guest_msr::TSC_AUX, host.tsc_aux);
-            }
         }
     }
 }
@@ -2023,11 +2144,10 @@ pub fn write_host_state(vmcs: &mut dyn VmcsAccess, host: &HostState) {
 // Exit dispatch.
 // ---------------------------------------------------------------------
 
-/// Advance RIP past an emulated instruction (Linux
-/// `kvm_skip_emulated_instruction`): truncated to 32 bits
-/// outside 64-bit mode, STI/MOV-SS shadow cleared, and a
-/// single-step trap owed if RFLAGS.TF is set.
-pub fn skip_instruction(vmcs: &mut dyn VmcsAccess, len: u32) {
+/// Advance RIP past an instruction (Linux
+/// `skip_emulated_instruction`): truncated to 32 bits outside
+/// 64-bit mode, STI/MOV-SS shadow cleared.
+fn advance_rip(vmcs: &mut dyn VmcsAccess, len: u32) {
     let rip = vmcs.read(field::GUEST_RIP).wrapping_add(u64::from(len));
     let long = vmcs.read(field::GUEST_IA32_EFER) & efer::LMA != 0
         && vmcs.read(field::GUEST_CS_ACCESS_RIGHTS) & (1 << 13) != 0;
@@ -2037,6 +2157,13 @@ pub fn skip_instruction(vmcs: &mut dyn VmcsAccess, len: u32) {
     if intr & shadow != 0 {
         vmcs.write(field::GUEST_INTERRUPTIBILITY_STATE, intr & !shadow);
     }
+}
+
+/// Advance RIP past an emulated instruction (Linux
+/// `kvm_skip_emulated_instruction`): [`advance_rip`], and a
+/// single-step trap owed if RFLAGS.TF is set.
+pub fn skip_instruction(vmcs: &mut dyn VmcsAccess, len: u32) {
+    advance_rip(vmcs, len);
     if vmcs.read(field::GUEST_RFLAGS) & RFLAGS_TF != 0 {
         let dbg = vmcs.read(field::GUEST_PENDING_DEBUG_EXCEPTIONS);
         vmcs.write(field::GUEST_PENDING_DEBUG_EXCEPTIONS, dbg | PENDING_DBG_BS);
@@ -2294,11 +2421,6 @@ fn set_efer(vmcs: &mut dyn VmcsAccess, value: u64) -> bool {
     true
 }
 
-const fn canonical(addr: u64) -> bool {
-    let top = addr >> 47;
-    top == 0 || top == 0x1_FFFF
-}
-
 /// Emulate one RDMSR/WRMSR against the allowlist (the same
 /// set the SVM dispatch emulates, plus TSC_AUX when the
 /// guest has RDTSCP). Unlisted MSRs, denied writes and
@@ -2365,11 +2487,11 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             vcpu.msrs.star = value;
             true
         }
-        guest_msr::LSTAR if canonical(value) => {
+        guest_msr::LSTAR if cpuid::is_canonical(value) => {
             vcpu.msrs.lstar = value;
             true
         }
-        guest_msr::CSTAR if canonical(value) => {
+        guest_msr::CSTAR if cpuid::is_canonical(value) => {
             vcpu.msrs.cstar = value;
             true
         }
@@ -2377,7 +2499,7 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             vcpu.msrs.sfmask = value;
             true
         }
-        guest_msr::KERNEL_GS_BASE if canonical(value) => {
+        guest_msr::KERNEL_GS_BASE if cpuid::is_canonical(value) => {
             vcpu.msrs.kernel_gs_base = value;
             true
         }
@@ -2385,11 +2507,11 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             vcpu.msrs.tsc_aux = value;
             true
         }
-        guest_msr::FS_BASE if canonical(value) => {
+        guest_msr::FS_BASE if cpuid::is_canonical(value) => {
             vmcs.write(field::GUEST_FS_BASE, value);
             true
         }
-        guest_msr::GS_BASE if canonical(value) => {
+        guest_msr::GS_BASE if cpuid::is_canonical(value) => {
             vmcs.write(field::GUEST_GS_BASE, value);
             true
         }
@@ -2397,12 +2519,20 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             vmcs.write(field::GUEST_IA32_SYSENTER_CS, value & 0xFFFF);
             true
         }
-        guest_msr::SYSENTER_ESP if canonical(value) => {
-            vmcs.write(field::GUEST_IA32_SYSENTER_ESP, value);
+        // Made canonical rather than refused (Linux
+        // `__kvm_set_msr`), and VM entry checks that they are.
+        guest_msr::SYSENTER_ESP => {
+            vmcs.write(
+                field::GUEST_IA32_SYSENTER_ESP,
+                cpuid::canonical_address(value),
+            );
             true
         }
-        guest_msr::SYSENTER_EIP if canonical(value) => {
-            vmcs.write(field::GUEST_IA32_SYSENTER_EIP, value);
+        guest_msr::SYSENTER_EIP => {
+            vmcs.write(
+                field::GUEST_IA32_SYSENTER_EIP,
+                cpuid::canonical_address(value),
+            );
             true
         }
         guest_msr::PAT if pat_valid(value) => {
@@ -2502,6 +2632,9 @@ pub fn guest_cpuid(
                 ebx &= !(1 << 10);
             }
             ecx &= !(1 << 5);
+            if !controls.rdtscp {
+                ecx &= !(1 << 22); // RDPID
+            }
             if ecx & (1 << 3) != 0 && cr4_v & cr4::PKE != 0 {
                 ecx |= 1 << 4;
             } else {
@@ -2576,9 +2709,37 @@ fn complete_interrupts(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, nmi_unbl
     });
 }
 
+/// An intercepted #DB, back to the guest (Linux
+/// `handle_exception_nmi`).
+fn reflect_debug_exception(
+    vcpu: &mut GuestVcpu,
+    vmcs: &mut dyn VmcsAccess,
+    kind: u32,
+    qualification: u64,
+    insn_len: u32,
+) {
+    if kind == intr_info::TYPE_PRIV_SOFT_EXCEPTION {
+        // INT1 is a trap, but the exit is on the instruction.
+        advance_rip(vmcs, insn_len);
+    } else {
+        // VM entry checks that a guest which is single-stepping
+        // under a STI or MOV-SS shadow has the trap pending.
+        let shadow = u64::from(intr_state::STI | intr_state::MOV_SS);
+        if vmcs.read(field::GUEST_RFLAGS) & RFLAGS_TF != 0
+            && vmcs.read(field::GUEST_INTERRUPTIBILITY_STATE) & shadow != 0
+        {
+            let dbg = vmcs.read(field::GUEST_PENDING_DEBUG_EXCEPTIONS);
+            vmcs.write(field::GUEST_PENDING_DEBUG_EXCEPTIONS, dbg | PENDING_DBG_BS);
+        }
+    }
+    vcpu.record_debug_exception(vmcs, qualification);
+    vcpu.reflect_exception(vector::DB, None);
+}
+
 /// Decode and dispatch the exit recorded in the VMCS after
 /// [`GuestVcpu::run_once`]. Internal exits (CPUID, MSR,
-/// CR/DR, XSETBV, denied instructions, host NMI/#MC) are
+/// CR/DR, XSETBV, denied instructions, host NMI/#MC, the
+/// guest's #AC/#DB, a hypercall from a guest program) are
 /// handled and answer [`Dispatch::Reenter`].
 pub fn dispatch_exit(
     vcpu: &mut GuestVcpu,
@@ -2615,6 +2776,13 @@ pub fn dispatch_exit(
             let vec = (exit_info & intr_info::VECTOR_MASK) as u8;
             if kind == intr_info::TYPE_NMI || vec == vector::MC {
                 // Re-raised on the host inside run_once.
+                Dispatch::Reenter
+            } else if vec == vector::DB {
+                reflect_debug_exception(vcpu, vmcs, kind, qual, insn_len);
+                Dispatch::Reenter
+            } else if vec == vector::AC {
+                let code = vmcs.read(field::VM_EXIT_INTERRUPTION_ERROR_CODE) as u32;
+                vcpu.reflect_exception(vector::AC, Some(code));
                 Dispatch::Reenter
             } else {
                 unhandled
@@ -2680,6 +2848,13 @@ pub fn dispatch_exit(
             Dispatch::Reenter
         }
         BasicExitReason::Vmcall => {
+            if guest_cpl(vmcs) != 0 {
+                // Hypercalls are the guest kernel's (Linux
+                // `kvm_emulate_hypercall`).
+                vcpu.regs.rax = hypercall_eperm(long_mode_64(vmcs));
+                skip_instruction(vmcs, insn_len);
+                return Dispatch::Reenter;
+            }
             let r = vcpu.regs;
             let exit = Exit::Hypercall {
                 nr: r.rax,
@@ -2887,23 +3062,6 @@ pub fn dispatch_exit(
     }
 }
 
-/// XCR0 rules (Linux `__kvm_set_xcr`): x87 mandatory, AVX
-/// needs SSE, the AVX-512 group all-or-none and needs AVX,
-/// nothing outside the host mask.
-pub const fn xcr0_valid(value: u64, host_mask: u64) -> bool {
-    const SSE: u64 = 1 << 1;
-    const AVX: u64 = 1 << 2;
-    const AVX512: u64 = 0b111 << 5;
-    if value & 1 == 0 || value & !host_mask != 0 {
-        return false;
-    }
-    if value & AVX != 0 && value & SSE == 0 {
-        return false;
-    }
-    let group = value & AVX512;
-    !(group != 0 && (group != AVX512 || value & AVX == 0))
-}
-
 // ---------------------------------------------------------------------
 // Live probe: a real-mode guest end to end.
 // ---------------------------------------------------------------------
@@ -2918,6 +3076,7 @@ pub struct ProbePages {
     pub ept_pd: PinnedPage,
     pub ept_pt: PinnedPage,
     pub guest_ram: PinnedPage,
+    pub msr_lists: PinnedPage,
 }
 
 /// What the probe saw.
@@ -3096,6 +3255,7 @@ unsafe fn run_real_mode_probe_inner(pages: ProbePages) -> Result<ProbeOutcome, V
         HostFeatures::probe(),
         1,
         None,
+        Some(pages.msr_lists),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -3282,6 +3442,10 @@ mod tests {
             HostFeatures { rdtscp: true },
             1,
             None,
+            Some(PinnedPage {
+                virt: core::ptr::null_mut(),
+                phys: 0x7000,
+            }),
         )
         .unwrap()
     }
@@ -3445,9 +3609,14 @@ mod tests {
             0
         );
         // The P1 entry-field mistake must not recur: the
-        // MSR counts are written zero.
+        // MSR counts are written, and the load lists have
+        // TSC_AUX alone.
         assert!(vmcs.contains(field::VM_EXIT_MSR_STORE_COUNT));
-        assert_eq!(vmcs.read(field::VM_ENTRY_MSR_LOAD_COUNT), 0);
+        assert_eq!(vmcs.read(field::VM_EXIT_MSR_STORE_COUNT), 0);
+        assert_eq!(vmcs.read(field::VM_ENTRY_MSR_LOAD_COUNT), 1);
+        assert_eq!(vmcs.read(field::VM_EXIT_MSR_LOAD_COUNT), 1);
+        assert_eq!(vmcs.read(field::VM_ENTRY_MSR_LOAD_ADDRESS), 0x7000);
+        assert_eq!(vmcs.read(field::VM_EXIT_MSR_LOAD_ADDRESS), 0x7010);
     }
 
     #[test]
@@ -3563,7 +3732,7 @@ mod tests {
         dispatch_exit(&mut v, &mut vmcs, &env);
         assert_eq!(v.msrs.lstar, 0xFFFF_FFFF_1234_5678);
         // Non-canonical LSTAR: #GP.
-        v.regs.rdx = 0x0001_0000;
+        v.regs.rdx = 0x8000_0000;
         exit(&mut vmcs, 32, 0, 2);
         dispatch_exit(&mut v, &mut vmcs, &env);
         assert!(v.pending_event().is_some());
@@ -3624,6 +3793,10 @@ mod tests {
         .unwrap();
         let (_, _, _, edx) = guest_cpuid(&env, lean, 0x8000_0001, 0, 0);
         assert_eq!(edx, 0);
+        // RDPID goes with RDTSCP.
+        env.cpuid = (0, 0, 1 << 22, 0);
+        assert_eq!(guest_cpuid(&env, c, 7, 0, 0).2, 1 << 22);
+        assert_eq!(guest_cpuid(&env, lean, 7, 0, 0).2, 0);
     }
 
     #[test]
