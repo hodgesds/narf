@@ -3731,6 +3731,7 @@ dependencies = [
  "narf-drivers-wwan-core",
  "narf-lib",
  "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]

@@ -784,7 +784,9 @@ async fn bring_up(device: Arc<USBDevice>) -> Result<(), WwanError> {
                     Ok(Some(_)) if note[0] == 0xA1 && note[1] == NOTIFY_RESPONSE_AVAILABLE => {
                         drain_notifications(&record).await;
                     }
-                    Ok(_) => narf_scheduler::yield_now().await,
+                    // Asleep in between: a loop of yields would keep a whole
+                    // CPU busy while the modem has nothing to say.
+                    Ok(_) => narf_time::sleep_ms(5).await,
                     Err(_) => break,
                 }
             }
