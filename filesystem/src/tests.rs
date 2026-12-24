@@ -4392,7 +4392,6 @@ fn fuse_served<T>(
     mut future: crate::FsFuture<'_, T>,
     answer: &dyn Fn(&[u8]) -> Option<alloc::vec::Vec<u8>>,
 ) -> Result<T, &'static str> {
-    use core::future::Future;
     use core::task::{Context, Poll, Waker};
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..100 {
@@ -4542,7 +4541,6 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
-    use core::future::Future;
     use core::task::{Context, Waker};
 
     const NODE: u64 = 3;
@@ -4699,6 +4697,7 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
         if conn.complete_reply(&late).is_err() || early.as_mut().poll(&mut cx).is_pending() {
             return Err("FUSE_GETATTR did not end");
         }
+        drop(early);
         if retrieved(0, PAGE as u32)? != PAGE || retrieved(3 * PAGE, 100)? != 100 {
             return Err("an answer from before a store undid it");
         }
@@ -4756,7 +4755,6 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
     use alloc::task::Wake;
     use alloc::vec::Vec;
     use core::cell::Cell;
-    use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -6423,7 +6421,6 @@ fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FsError, FsInstance};
     use alloc::sync::Arc;
-    use core::future::Future;
     use core::task::{Context, Poll, Waker};
     const EIO: Result<alloc::vec::Vec<u8>, FsError> =
         Err(FsError::Io(narf_block::BlockError::IOError));
