@@ -493,9 +493,10 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         let t = self.state.lock().times;
         narf_filesystem::InodeAttrs {
             dev: self.volume.dev,
-            atime_ns: t.atime_ns,
-            ctime_ns: t.mtime_ns,
-            mtime_ns: t.mtime_ns,
+            atime_ns: t.atime_ns.into(),
+            ctime_ns: t.mtime_ns.into(),
+            mtime_ns: t.mtime_ns.into(),
+            has_times: true,
             ..Default::default()
         }
     }
@@ -1616,8 +1617,8 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
 
     /// The directory entry's write date/time, exactly (2 s resolution);
     /// the root has no entry and is the epoch, as on Linux.
-    fn dir_mtime_ns(&self) -> u64 {
-        self.state.lock().times.mtime_ns
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
+        self.state.lock().times.mtime_ns.into()
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {

@@ -644,7 +644,7 @@ fn smoke_iso9660_file_exact_mtime() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("lookup TEST.TXT failed"),
     };
-    let want = 1_700_000_000u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(1_700_000_000, 0);
     let attrs = file.inode_attrs();
     if attrs.mtime_ns != want {
         return TestResult::Fail("file mtime is not the GMT-corrected recording date");
@@ -652,7 +652,7 @@ fn smoke_iso9660_file_exact_mtime() -> TestResult {
     if attrs.atime_ns != want || attrs.ctime_ns != want {
         return TestResult::Fail("file atime/ctime differ from the recording date");
     }
-    if file.stat().mtime_cycles != narf_time::ns_to_cycles(want) {
+    if file.stat().mtime_cycles != narf_filesystem::wall_ns_to_cycles(want) {
         return TestResult::Fail("Stat::mtime_cycles does not derive from the exact mtime");
     }
     TestResult::Pass
@@ -671,7 +671,7 @@ fn smoke_iso9660_dir_exact_mtime() -> TestResult {
         return TestResult::Fail("dated image did not mount");
     };
     let root = volume.root();
-    let root_want = 1_650_000_123u64 * 1_000_000_000;
+    let root_want = narf_filesystem::wall_ns(1_650_000_123, 0);
     if root.dir_mtime_ns() != root_want || root.inode_attrs().mtime_ns != root_want {
         return TestResult::Fail("root mtime is not its \".\" record's date");
     }
@@ -679,7 +679,7 @@ fn smoke_iso9660_dir_exact_mtime() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup_dir SUB failed"),
     };
-    let want = 1_622_548_800u64 * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(1_622_548_800, 0);
     if sub.dir_mtime_ns() != want || sub.inode_attrs().mtime_ns != want {
         return TestResult::Fail("SUB mtime is not its \".\" record's date");
     }
@@ -696,7 +696,7 @@ kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_dir_exact_mtime);
 /// applies only within ±52 quarter-hours (13 h) and is otherwise ignored;
 /// a leap day and the last representable year (1900 + 255) decode through
 /// `mktime64`; an all-zero date goes through `mktime64`'s month wrap to
-/// 1899-11-30 (negative, so the unsigned ns form clamps to 0). Negative: a
+/// 1899-11-30, before the epoch. Negative: a
 /// directory whose "." record is shorter than a record header fails with
 /// EIO, as `isofs_read_inode` does, instead of reporting a time.
 fn smoke_iso9660_timezone_edges() -> TestResult {
@@ -719,7 +719,10 @@ fn smoke_iso9660_timezone_edges() -> TestResult {
     if iso_date_seconds(&iso_date(2155, 12, 31, 23, 59, 59, 0)) != 5_869_583_999 {
         return TestResult::Fail("year 2155 decoded wrong");
     }
-    if iso_date_seconds(&[0; 7]) != -25_599 * 86_400 || recording_time_ns(&[0; 7]) != 0 {
+    let zero = -25_599 * 86_400;
+    if iso_date_seconds(&[0; 7]) != zero
+        || recording_time_ns(&[0; 7]) != narf_filesystem::wall_ns(zero, 0)
+    {
         return TestResult::Fail("all-zero date did not follow mktime64's month wrap");
     }
 

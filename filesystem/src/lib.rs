@@ -346,6 +346,36 @@ pub const FS_APPEND_FL: u32 = 0x0000_0020;
 /// (`fs/file_attr.c::fileattr_set_prepare`).
 pub const FS_PRIVILEGED_FL: u32 = FS_IMMUTABLE_FL | FS_APPEND_FL;
 
+/// A wall-clock time in nanoseconds since the epoch, negative before it.
+/// Linux keeps an inode's times in a `timespec64`: ext4 reaches 1901 to 2446
+/// and btrfs takes any 64-bit second, which 64 bits of nanoseconds cannot
+/// hold.
+pub type WallNs = i128;
+
+const NS_PER_SEC: WallNs = 1_000_000_000;
+
+/// The [`WallNs`] of a `timespec64`. `nanos` counts forward from `secs`,
+/// before the epoch too.
+#[must_use]
+pub fn wall_ns(secs: i64, nanos: u32) -> WallNs {
+    WallNs::from(secs) * NS_PER_SEC + WallNs::from(nanos)
+}
+
+/// `(tv_sec, tv_nsec)` of a [`WallNs`], with `tv_nsec` in 0..1e9.
+#[must_use]
+pub fn wall_ns_split(ns: WallNs) -> (i64, u32) {
+    let secs = ns.div_euclid(NS_PER_SEC);
+    let secs = secs.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+    (secs, ns.rem_euclid(NS_PER_SEC) as u32)
+}
+
+/// A [`WallNs`] for [`Stat::mtime_cycles`], which starts at the epoch and is
+/// not exact; [`InodeAttrs::mtime_ns`] carries the time itself.
+#[must_use]
+pub fn wall_ns_to_cycles(ns: WallNs) -> u64 {
+    narf_time::ns_to_cycles(ns.clamp(0, u64::MAX.into()) as u64)
+}
+
 /// Inode attributes Linux reports in `struct stat` that [`Stat`] does not
 /// carry.
 ///
@@ -372,16 +402,21 @@ pub struct InodeAttrs {
     /// across them EXDEV, `find -xdev` prune, and `du -x` stop.
     pub dev: u64,
     /// `st_atim` in wall-clock nanoseconds since the epoch.
-    pub atime_ns: u64,
+    pub atime_ns: WallNs,
     /// `st_ctim` in wall-clock nanoseconds since the epoch. Distinct from
     /// mtime: a `chmod` moves ctime and leaves mtime alone.
-    pub ctime_ns: u64,
+    pub ctime_ns: WallNs,
     /// `st_mtim` in wall-clock nanoseconds since the epoch, exactly as the
-    /// filesystem stores it. When non-zero it takes precedence over
+    /// filesystem stores it. With [`Self::has_times`], or when it is not 0, it
+    /// takes precedence over
     /// [`Stat::mtime_cycles`], whose ns→cycles→ns round trip is not exact:
     /// an on-disk whole second came back a few nanoseconds short, and
     /// fontconfig's cache check compares `st_mtim` to the nanosecond.
-    pub mtime_ns: u64,
+    pub mtime_ns: WallNs,
+    /// Whether the three times are the inode's own, whatever their values: 0
+    /// is a time that `touch -d @0` gives, and an image can hold it in every
+    /// inode. Without it `stat` reports mtime for all three.
+    pub has_times: bool,
     /// Whether this filesystem fills the struct at all. Without it a real
     /// `nlink` of 0 (an unlinked `O_TMPFILE` inode) is indistinguishable
     /// from "not tracked".
@@ -2059,12 +2094,18 @@ pub trait FileOps: Send + Sync {
 
     /// Set the file's access/modification times, in wall-clock
     /// nanoseconds since the epoch (`None` = leave unchanged — the
-    /// utimensat UTIME_OMIT slot). Backing for utime/utimes/utimensat.
+    /// utimensat UTIME_OMIT slot), and ctime to now. A time the filesystem
+    /// cannot store becomes the nearest it can (`timestamp_truncate`).
+    /// Backing for utime/utimes/utimensat.
     /// The default `Unsupported` keeps synthetic filesystems
     /// (procfs/devfs/sysfs) on their pre-mtime behavior; the syscall
     /// layer treats that as a lenient no-op success, like the old
     /// validate-only stubs, so `touch` on /dev nodes keeps working.
-    fn set_times(&self, _atime_ns: Option<u64>, _mtime_ns: Option<u64>) -> Result<(), FsError> {
+    fn set_times(
+        &self,
+        _atime_ns: Option<WallNs>,
+        _mtime_ns: Option<WallNs>,
+    ) -> Result<(), FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -2073,8 +2114,8 @@ pub trait FileOps: Send + Sync {
     /// the default runs the synchronous hook.
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
     }
@@ -3722,6 +3763,15 @@ pub trait DirOps: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// [`FileOps::set_times_async`] for the directory inode.
+    fn set_dir_times_async<'a>(
+        &'a self,
+        _atime_ns: Option<WallNs>,
+        _mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+
     /// Commit directory entries and metadata (`data_only` models
     /// `fdatasync(2)` on an open directory descriptor).
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
@@ -4038,7 +4088,7 @@ pub trait DirOps: Send + Sync {
     /// `FileOps::stat` — path resolution hands back `DirOps` — so the stat
     /// path synthesised a zero. Every directory therefore looked like the
     /// epoch to `ls -l`, `make` and `rsync`.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> WallNs {
         0
     }
 
