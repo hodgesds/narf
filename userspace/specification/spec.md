@@ -1136,6 +1136,14 @@ sender's effective identity at send time. `SO_PEERCRED` snapshots connection
 identity at `connect`/`listen`/`socketpair`. Stored credentials are
 host-absolute and are translated into the receiving task's PID/user namespace,
 with unmapped uid/gid values reported as the overflow id.
+Files sent with `SCM_RIGHTS` and not received yet are counted for the sending
+user, in all namespaces. A `sendmsg` with rights while that user has more in
+flight than the task's `RLIMIT_NOFILE` is `ETOOMANYREFS`, unless the task has
+CAP_SYS_RESOURCE or CAP_SYS_ADMIN. Closing a socket closes the files in its
+queue without nesting one close in another. AF_UNIX sockets that only the
+queues of each other hold are found when the last descriptor of one in flight
+is closed, or before a send is refused with `ETOOMANYREFS`, and their queues are
+emptied (`unix_gc`).
 Invalid SCM_RIGHTS descriptors fail `sendmsg` with `EBADF` without sending the
 payload. A received descriptor retains the sender's file status flags, including
 `O_NONBLOCK`; sender fd-slot flags are not copied, and `FD_CLOEXEC` is set only

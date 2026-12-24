@@ -19120,7 +19120,6 @@ fn parse_scm_send_ancillary(
                                 ops,
                                 status_flags,
                                 description: Some(description),
-                                counted: false,
                             })
                         })
                         .flatten()

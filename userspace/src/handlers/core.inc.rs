@@ -22750,6 +22750,8 @@ pub(crate) fn user_ns_limits(task: u64) -> crate::ucounts::Limits {
             limit(RLIMIT_NPROC)
         },
         limit(RLIMIT_SIGPENDING),
+        // Never counted below the initial namespace.
+        i64::MAX,
     ]
 }
 
