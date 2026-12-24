@@ -307,6 +307,9 @@ fn smoke_perf_software_clock_irq_queue_reports_loss() -> TestResult {
             .mmap_backing(0, 2 * 4096)
             .map_err(|_| "software loss mmap failed")?;
         let frames = ring.frames.clone();
+        // What earlier tests left in this CPU's ring. A drain does nothing
+        // while no event is open, so it comes after the open.
+        crate::perf_event::drain_irq_samples();
         let _ = call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -321,7 +324,13 @@ fn smoke_perf_software_clock_irq_queue_reports_loss() -> TestResult {
             || read_word(frames[1], 16) != 6
             || read_word(frames[0], 1024) != 24 + 64 * 16
         {
-            return Err("software timer ring overflow lost attribution or record count");
+            let msg = alloc::format!(
+                "software timer ring overflow lost attribution or record count \
+                 (first record {header:#x}, {} lost, {} bytes)",
+                read_word(frames[1], 16),
+                read_word(frames[0], 1024)
+            );
+            return Err(alloc::boxed::Box::leak(msg.into_boxed_str()));
         }
         let _ = call(
             Syscall::Ioctl.raw(),
