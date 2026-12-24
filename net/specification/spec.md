@@ -2221,6 +2221,7 @@ protocol_be)` is `packet_do_bind` (`ENODEV`; a down device leaves the hook
 off with `sk_err = ENETDOWN`); `recv(peek)` reports a pending `sk_err` first,
 then the head `PacketRecord` (`EAGAIN` when empty); `sendmsg(data, sockaddr)`
 is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
+`check_send(len, name)` is what they judge before they copy the data;
 `mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop`;
 `take_statistics`, `take_error`, `inq`, `poll_mask`, `readiness` (a durable
 cell set on every enqueue, error and device event), `set_filter`,
