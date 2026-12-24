@@ -170,10 +170,10 @@ procfs hexadecimal values. For example, state `0A` is listening and `01`
 is established. The OpenSSH authentication log records successful logins.
 
 A failure before the root mounts can leave no file. A later panic leaves
-the last committed batch on disk. The final panic report bypasses the
-kernel log buffer. The optional
-`narf.bootlog=<token>` setting selects a separate panic sink on a marked
-FAT USB stick.
+the last committed batch on disk. The end of the log, with the panic report,
+is saved in EFI variables; see
+[Reading a saved panic](REPORTING_BUGS.md#reading-a-saved-panic). The optional
+`narf.bootlog=<token>` setting also writes it to a marked FAT USB stick.
 
 Use the actual filesystem UUID and a root filesystem supported by NARF. This
 preserves the existing installed-root compatibility limits. See

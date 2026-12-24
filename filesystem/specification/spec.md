@@ -790,7 +790,8 @@ where files on it are still open.
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
 short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
 `ro`) only under `narf.disks=root-ro`; every other policy mounts it
-read-write, matching Linux (`efivarfs::efivars_writable`).
+read-write, matching Linux (`efivarfs::efivars_writable`). pstore (§3.9) asks
+the same function before it writes or erases a record.
 
 ### 3.0e Synchronous waits
 
@@ -4577,6 +4578,39 @@ memory mappings were not installed by the boot path. NARF never substitutes a
 volatile in-memory store for firmware persistence. The audited behavior and
 the boot/runtime-service dependency are tracked in
 `filesystem/EFIVARFS_LINUX_COMPAT_AUDIT.md`.
+
+pstore (`filesystem/src/pstore.rs`, Linux `fs/pstore` with
+`drivers/firmware/efi/efi-pstore.c`) keeps the end of the log over a restart.
+Its `kmsg_dump` dumper (`console/` §3.2) writes the newest `kmsg_bytes` of the
+log into EFI variables under `LINUX_EFI_CRASH_GUID`, each with the attributes
+`NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS`, at most `record_size`
+bytes and the name `dump-type0-<part>-<count>-<time>-D`. The data is the line
+`<Reason>#<count> Part<part>` and then whole log records. Part 1 is the
+newest. The dump allocates nothing, only tries its buffer's lock, uses the
+non-blocking EFI calls, and goes on after a failed write. It writes nothing
+
+- under `narf.disks=root-ro`;
+- when `QueryVariableInfo` fails, or would find less than 5 KiB free
+  afterwards (`EFI_MIN_RESERVE`). Firmware without the call gets variables of
+  at most 64 KiB (`check_var_size`);
+- without EFI Runtime Services, or once a firmware fault turned them off.
+
+`mount -t pstore` shows one superblock (`get_tree_single`): a root directory
+of mode 0750 with a 0444 file `<type>-efi_pstore-<id>` per record, where `id`
+is `(time * 100 + part) * 1000 + count` and the times are the record's.
+Records are read at the first mount, NARF's and Linux's alike, also under the
+two older name forms. Compressed (`-C`) log records are inflated; one that
+cannot be keeps its bytes and gets the suffix `.enc.z`. `unlink` erases the
+variable. Under `root-ro` the mount is read-only. `kmsg_bytes=` is a mount and
+remount option. A mount without a backend is empty.
+
+Parameters: `pstore.backend=` (only `efi_pstore` exists), `pstore.kmsg_bytes=`
+(10240), `efi_pstore.record_size=` (1024, also the minimum),
+`efi_pstore.pstore_disable=`, all 0444 in `/sys/module/<module>/parameters`,
+and `printk.always_kmsg_dump=` (0644). LINUX-GAP: records are written
+uncompressed, as with `pstore.compress=none`; there is no `pstore.compress`,
+`pstore.update_ms`, console, ftrace or pmsg record, and no ERST or ramoops
+backend.
 
 ### 3.10 Overlay filesystem compatibility
 
