@@ -7,7 +7,7 @@
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-24. account_mm_sched, __update_mm_sched,
 // fraction_mm_sched, task_cache_work, update_avg_scale, invalid_llc_nr,
-// fits_llc_nr, get_sched_cache_scale, can_migrate_llc,
+// fits_llc_nr, get_sched_cache_scale, get_pref_llc, can_migrate_llc,
 // can_migrate_llc_task, fits_llc_capacity and llc_balance are adapted from that
 // file. The run time is sampled by the tick, the scan runs there as well, and
 // the preference for a larger cache and the limits of a refusal are NARF's own.
@@ -23,7 +23,8 @@
 //! ([`push_target`]), and an idle CPU of another cache leaves a waiting thread
 //! to an idle CPU of its own ([`Pull`]). Both look at how busy the two caches
 //! are first ([`can_migrate_llc`]), so a process spreads out when its cache is
-//! full.
+//! full. Where NUMA balancing wants a thread on another node than that of the
+//! preferred cache, the node wins ([`preferred_cache`]).
 //!
 //! This needs no performance counter: only the time that threads ran, how many
 //! ran at once, and the utilisation of the CPUs.
@@ -42,8 +43,7 @@
 //! - LINUX-GAP: `exceed_llc_capacity` drops the preference when NUMA balancing
 //!   found more pages in use than the cache holds. NARF's sampler counts one
 //!   page where Linux counts a window of them, so its sum is no size, and the
-//!   check is left out, as in Linux without NUMA balancing. `get_pref_llc` does
-//!   not compare with the preferred NUMA node either.
+//!   check is left out, as in Linux without NUMA balancing.
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -529,6 +529,18 @@ fn can_migrate_llc(
     }
 }
 
+/// `get_pref_llc`: a CPU of the cache that suits a task of `group` whose memory
+/// NUMA balancing found on `node`. "Don't assign preferred LLC if it conflicts
+/// with NUMA balancing."
+fn preferred_cache(
+    topology: &SchedTopology,
+    group: &SchedCacheGroup,
+    node: Option<u32>,
+) -> Option<usize> {
+    let cpu = group.preferred()?;
+    (node.is_none() || node == topology.node_of(cpu)).then_some(cpu)
+}
+
 /// `can_migrate_llc_task` for a task of `group` that suits the cache of
 /// `preferred`. `usage` tells how busy the caches of `src` and `dst` are, and
 /// `task` the utilisation of the task.
@@ -642,7 +654,8 @@ impl Pull {
         let verdict = slot.awake.mm.with(|space| {
             let group = space.sched_cache_group()?;
             let topology = topology::current();
-            let preferred = group.preferred()?;
+            let node = time.and_then(|time| time.numa_preferred());
+            let preferred = preferred_cache(topology, group, node)?;
             Some(can_migrate_task(
                 topology,
                 group,
@@ -692,11 +705,13 @@ pub(crate) fn push_target(
     if !active() {
         return None;
     }
+    let mut node = None;
+    crate::cputime::with_current_task(|task| node = task.numa_preferred());
     let slot = crate::ACTIVE_USER_AS[src].slot.try_lock()?;
     let space = slot.as_ref()?;
     let group = space.sched_cache_group()?;
     let topology = topology::current();
-    let preferred = group.preferred()?;
+    let preferred = preferred_cache(topology, group, node)?;
     let threads = space.scheduler_user_tasks();
     push_to_preferred(
         topology,

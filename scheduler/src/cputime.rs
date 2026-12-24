@@ -149,6 +149,8 @@ pub struct TaskCputime {
     weight: AtomicU32,
     /// Dispatches on another CPU than the one before (`se.nr_migrations`).
     migrations: AtomicU64,
+    /// `numa_preferred_nid` plus one; zero for none.
+    numa_preferred: AtomicU32,
     /// When it last came to a CPU, in TSC cycles (`se.exec_start`).
     exec_start_cycles: AtomicU64,
     /// Its virtual runtime as of the last pick, in cycles (`se.vruntime`).
@@ -205,6 +207,7 @@ impl TaskCputime {
             fair: AtomicBool::new(true),
             weight: AtomicU32::new(crate::pelt::nice_weight(0)),
             migrations: AtomicU64::new(0),
+            numa_preferred: AtomicU32::new(0),
             exec_start_cycles: AtomicU64::new(0),
             vruntime_cycles: AtomicU64::new(0),
             #[cfg(target_arch = "x86_64")]
@@ -294,6 +297,21 @@ impl TaskCputime {
     /// real-time or deadline one.
     pub fn set_fair(&self, fair: bool) {
         self.fair.store(fair, Ordering::Relaxed);
+    }
+
+    /// Tell the scheduler on which node NUMA balancing wants the task (Linux
+    /// `sched_setnuma`). `None` where its memory is not sampled.
+    pub fn set_numa_preferred(&self, node: Option<u32>) {
+        let value = node.map_or(0, |node| node.saturating_add(1));
+        if self.numa_preferred.load(Ordering::Relaxed) != value {
+            self.numa_preferred.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// `p->numa_preferred_nid`.
+    #[inline]
+    pub(crate) fn numa_preferred(&self) -> Option<u32> {
+        self.numa_preferred.load(Ordering::Relaxed).checked_sub(1)
     }
 
     /// How much a fair task counts among the others on its CPU: its

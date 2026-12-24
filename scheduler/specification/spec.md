@@ -1650,13 +1650,18 @@ pub struct TaskSpec {
     few milliseconds; for the 70 ms after that any CPU may take the thread. A
     CPU that does not reschedule keeps nothing. Linux refuses as long as the
     averages say so (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
+  - NUMA balancing comes first (`get_pref_llc`): a thread whose memory was found
+    on another node than that of the preferred cache has no preferred cache. The
+    process layer tells the scheduler that node with
+    `TaskCputime::set_numa_preferred` (`p->numa_preferred_nid`) when a pass of
+    faults ends, when a thread starts and when one takes over its process.
   - On a node whose caches differ in size, a process with more memory resident
     than its cache holds prefers the largest cache that its running threads fit
     in and whose best core is not ranked lower. Not in Linux;
     `sched/llc_size_bias_pct` of 0 turns it off.
   - The switch and the values are in `sched/llc_balancing/`. Not taken over:
     the limit by the pages that NUMA balancing saw in use
-    (`exceed_llc_capacity`) and the comparison with the preferred node.
+    (`exceed_llc_capacity`).
 - Runtime affinity updates are published in a task-identity registry so
   a currently-polled slot cannot miss them. A parked slot whose queue is
   excluded is moved immediately; a running cooperative continuation is

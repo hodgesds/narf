@@ -207,7 +207,7 @@ fn smoke_cache_aware_push() -> TestResult {
             util,
             capacity: 4096,
         };
-        let preferred = group.preferred()?;
+        let preferred = preferred_cache(&model, &group, None)?;
         push_to_preferred(
             &model,
             &group,
@@ -251,6 +251,40 @@ fn smoke_cache_aware_push() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/cache_aware", smoke_cache_aware_push);
+
+/// `get_pref_llc`: the node on which NUMA balancing wants a thread comes before
+/// the cache that suits its process.
+fn smoke_cache_aware_numa_node_wins() -> TestResult {
+    let model = two_caches(32 * MIB, 32 * MIB);
+    model.set_nodes(|cpu| (cpu < 8).then_some(cpu as u32 / 4));
+    let Some(group) = group() else {
+        return TestResult::Skip("no memory");
+    };
+    if preferred_cache(&model, &group, None).is_some() {
+        return TestResult::Fail("a preference out of nothing");
+    }
+    group.set_preferred(Some(5));
+    if preferred_cache(&model, &group, None) != Some(5)
+        || preferred_cache(&model, &group, Some(1)) != Some(5)
+    {
+        return TestResult::Fail("the preference was dropped without a conflict");
+    }
+    if preferred_cache(&model, &group, Some(0)).is_some() {
+        return TestResult::Fail("the cache outweighed the preferred node");
+    }
+    let time = crate::cputime::TaskCputime::new();
+    if time.numa_preferred().is_some() {
+        return TestResult::Fail("a new task prefers a node");
+    }
+    for node in [Some(0), Some(3), None] {
+        time.set_numa_preferred(node);
+        if time.numa_preferred() != node {
+            return TestResult::Fail("the scheduler does not see the node");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/cache_aware", smoke_cache_aware_numa_node_wins);
 
 /// A thread waits for its cache only while a CPU there is idle and may run it,
 /// and not for long, however often it is dispatched meanwhile.

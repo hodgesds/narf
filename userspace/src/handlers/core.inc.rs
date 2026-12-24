@@ -12099,7 +12099,9 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
                 rss_pages,
             };
             let visible = task_to_linux_tid_raw(task).unwrap_or(task);
-            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus)
+            let wait = t.numa.fault(task, visible, &touch, numa_nearest_with_cpus);
+            t.cputime.set_numa_preferred(t.numa.preferred());
+            wait
         })
         .flatten();
         if let Some(period_ms) = wait {
@@ -12467,6 +12469,7 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
     };
     if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
         child.numa.start_thread(&parent.numa);
+        child.cputime.set_numa_preferred(child.numa.preferred());
         // `init_numa_balancing` of a new thread: stagger when scans start.
         let users = thread_group_live_count(task_to_pid_raw(parent_task).unwrap_or(parent_task));
         let rss = current_address_space().map_or(0, |space| space.memory_stats().resident_pages);
@@ -19197,6 +19200,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
     to.numa.take_over(&from.numa);
+    to.cputime.set_numa_preferred(to.numa.preferred());
     mount_ns_inherit(task, leader);
     #[cfg(feature = "container")]
     crate::namespaces::inherit_into_child(task, leader);
