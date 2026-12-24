@@ -16740,6 +16740,11 @@ extent/pitch, native atomic commits and hardware frame-count vblank sampling.
 No overlays, hardware cursor, scaling, new modes, gamma, HDR, VRR or color
 controls are advertised. Userspace must preserve explicit modifier negotiation
 (`DRM_CAP_ADDFB2_MODIFIERS` and the primary's LINEAR-only `IN_FORMATS` blob).
+ADDFB2 validates the framebuffer's own format, layout and backing size, without
+requiring the inherited display's extent or pitch. Small cursor framebuffers
+may be created even though this card has no hardware cursor plane. Atomic and
+legacy primary-plane admission still require the exact inherited extent/pitch
+before acquiring a scanout pin or changing hardware.
 The CachyOS native wrapper enables KWin modifier support; disabling it makes
 KWin ignore the blob and request implicit layouts that this owner cannot scan.
 ADDFB2 failures log the command layout, BO size/tiling and validation error
