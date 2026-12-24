@@ -91,6 +91,7 @@ mod pci_bus;
 pub mod pci_dev;
 mod pci_hooks;
 mod pci_resource_lines;
+mod rcutree;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
