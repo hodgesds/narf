@@ -16,6 +16,13 @@ const MAX_CONTROL_INPUT: usize = 1502;
 pub const MAX_PACKET: usize = 12 + 16 + MAX_CONTROL;
 pub const QUEUE_DEPTH: usize = 32;
 const RECEIVE_BUDGET: usize = 16;
+/// Received Ethernet frames held for the interface: room for the 64 frames
+/// one `interface::Device::step` drains (`RX_STEP_BUDGET`) and one more poll.
+/// Handing a frame up polls as well, so a longer backlog on the bus can still
+/// overfill the queue, which then drops its oldest frames. LINUX-GAP:
+/// `brcmf_sdio_readframes` hands each frame to `netif_rx` as it is read and
+/// has no queue of its own.
+const DATA_QUEUE_DEPTH: usize = 64 + RECEIVE_BUDGET;
 
 #[path = "runtime_ap.rs"]
 mod ap;
@@ -369,7 +376,7 @@ impl<T: PacketTransport> Runtime<T> {
                         self.vif.push_data(if_idx, body.to_vec());
                         return Ok(());
                     }
-                    if self.data.len() == QUEUE_DEPTH {
+                    if self.data.len() == DATA_QUEUE_DEPTH {
                         self.data.pop_front();
                     }
                     self.data.push_back(body.to_vec());

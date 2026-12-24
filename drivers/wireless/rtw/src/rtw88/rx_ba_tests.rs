@@ -604,8 +604,19 @@ pub(super) fn assets_and_fallback<F: Fixture>() -> Result<(), &'static str> {
     f.pump();
     // Process each request with its own management receipt, not a model ACK.
     f.pump();
-    if f.peer().lock().ba_controls.len() != 1 {
-        return Err("R allowed an excluded TID or absent peer A-MSDU permission");
+    // TID7 is outside the record's TID mask and stays declined. TID0 without
+    // the peer's A-MSDU bit gets a session: mac80211 agg-rx.c
+    // `__ieee80211_start_rx_ba_session` never looks at that bit, and
+    // `ieee80211_send_addba_resp` answers with our own A-MSDU capability.
+    let admitted = {
+        let p = f.peer().lock();
+        p.ba_controls.len() == 2
+            && p.ba_controls
+                .last()
+                .is_some_and(|b| b[24..29] == [3, 1, 13, 0, 0] && b[29..31] == [0xc3, 0])
+    };
+    if !admitted {
+        return Err("R allowed an excluded TID or refused one without peer A-MSDU permission");
     }
     let mut expected = Vec::new();
     for size in [1514, 1514, 783] {

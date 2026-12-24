@@ -4207,7 +4207,7 @@ fn smoke_ath11k_qca6390_rx_wbm_err_null_q_desc() -> TestResult {
 
     let (n, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
     let s = &r.dp.stats;
-    check!(n == 5, "five buffers reaped (the bad-rbm one is not)");
+    check!(n == 6, "five buffers reaped + bad-rbm entry charged");
     check!(rx.len() == 1, "one MSDU delivered");
     check!(
         rx[0].frame == eth_frame(0x0800, &[9; 12]) && rx[0].from_err_path && rx[0].tid == 6,
@@ -4437,8 +4437,8 @@ fn smoke_ath11k_dp_service_multi_pdev() -> TestResult {
     check!(err.produce(&io, &e), "rxdma err entry");
     let n = dp.process_rxdma_err_for(&mut hal, &io, 1, 0, 64);
     check!(
-        n == 2,
-        "Linux returns processed + 1 (quota-- post-decrement)"
+        n == 1,
+        "one entry consumed; Linux's quota-- phantom +1 is not reproduced"
     );
     check!(dp.stats.rxdma_error[3] == 1, "rxdma_error[DECRYPT]");
     check!(ids(&dp, 1).len() == 15, "pdev 1 buffer freed and reposted");
