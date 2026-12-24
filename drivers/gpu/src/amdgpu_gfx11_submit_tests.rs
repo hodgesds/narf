@@ -1248,7 +1248,7 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     assert_eq!(vm.last_jobs(), [lost, lost]);
     assert_eq!(unmap(), Err(FsError::Busy));
     engine.jobs.lock().hang(0);
-    Navi31Submitter::unregister_for_reset(CARD);
+    Navi31Submitter::withdraw_for_reset(CARD);
     assert!(!engine.retired(lost));
     let next = start(13);
     assert!(next.retired(lost) && next.signalled(lost));
@@ -1264,7 +1264,7 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     drop((vm, gem));
     assert!(next.poll_clients());
     assert_ne!(crate::amdgpu_cs::deferred(CARD), 0);
-    Navi31Submitter::unregister_for_reset(CARD);
+    Navi31Submitter::withdraw_for_reset(CARD);
     let last = start(14);
     assert!(last.poll_clients());
     assert_eq!(crate::amdgpu_cs::deferred(CARD), 0);
@@ -1370,7 +1370,7 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     let mut submission = Box::pin(cs(&mut late));
     assert!(submission.as_mut().poll(&mut cx).is_pending());
     let gate = crate::amdgpu_gem::try_placement(CARD).unwrap();
-    Navi31Submitter::unregister_for_reset(CARD);
+    Navi31Submitter::withdraw_for_reset(CARD);
     crate::amdgpu_fence_navi22::notify_all();
     assert!(submission.as_mut().poll(&mut cx).is_pending());
     crate::amdgpu_platform::count_phoenix_recovery(false);
@@ -1532,7 +1532,7 @@ fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
     assert_eq!(hung, ticket);
     // The reset that follows keeps the blame and cancels the rest.
     engine.jobs.lock().hang(0);
-    Navi31Submitter::unregister_for_reset(CARD);
+    Navi31Submitter::withdraw_for_reset(CARD);
     assert_eq!(engine.error(ticket), Some(FsError::TimedOut));
     assert_eq!(engine.error(later), Some(FsError::Canceled));
     assert_eq!(
@@ -1540,6 +1540,7 @@ fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
         (Some(FsError::TimedOut), Some(FsError::Canceled))
     );
     assert_eq!(engine.check_hang(&mut watched, 2), Verdict::Gone);
+    Navi31Submitter::unregister(CARD);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -1841,6 +1842,91 @@ fn phoenix_answers_are_stored_without_the_placement_gate() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/phoenix-client",
     phoenix_answers_are_stored_without_the_placement_gate
+);
+
+/// INFO answers from memory over a reset, as in Linux: the queues that are
+/// about to be replaced still name their rings and `accel_working` stays set.
+/// Without a next owner neither does.
+fn phoenix_info_keeps_answering_during_a_reset() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use crate::amdgpu_info::available_rings;
+    const CARD: u32 = 0x9d31_083c;
+    let ips = [
+        uapi::AMDGPU_HW_IP_GFX,
+        uapi::AMDGPU_HW_IP_COMPUTE,
+        uapi::AMDGPU_HW_IP_DMA,
+    ];
+    let rings = || ips.map(|ip| available_rings(Some(CARD), ip, 0));
+    let (engine, _backend) = phoenix_engine(CARD, 56);
+    assert!(ready(CARD));
+    assert_eq!(rings(), [1, 1, 0]);
+    engine.jobs.lock().finish(FsError::Canceled);
+    for _ in 0..2 {
+        assert!(ready(CARD));
+        assert_eq!(rings(), [1, 1, 0]);
+        let gfx = engine.ring_for(uapi::AMDGPU_HW_IP_GFX, 0, 0).unwrap();
+        assert_eq!(engine.max_ibs(gfx), MAX_IBS_GFX as u32);
+        Navi31Submitter::withdraw_for_reset(CARD);
+    }
+    assert!(crate::amdgpu_cs::resetting(CARD));
+    Navi31Submitter::unregister(CARD);
+    assert!(!ready(CARD) && !crate::amdgpu_cs::resetting(CARD));
+    assert_eq!(rings(), [0; 3]);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_info_keeps_answering_during_a_reset
+);
+
+/// GEM_WAIT_IDLE goes by the buffer's reservation whether or not queues run
+/// (`dma_resv_wait_timeout`): another driver's pending fence keeps it busy
+/// during and after a reset. A job that the reset ended does not.
+fn phoenix_wait_idle_sees_foreign_fences_during_a_reset() -> TestResult {
+    use narf_filesystem::dma_buf::DmaResvUsage;
+    struct Foreign(AtomicBool);
+    impl narf_filesystem::DrmFence for Foreign {
+        fn is_signalled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+    const CARD: u32 = 0x9d31_083d;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    let (engine, _backend) = phoenix_engine(CARD, 57);
+    let client = Client::new(CARD, VA);
+    // drm_amdgpu_gem_wait_idle: the handle and an absolute timeout that is
+    // over. Out: whether the wait timed out.
+    let busy = || {
+        let mut args = [u64::from(client.handle), 0];
+        let arg = args.as_mut_ptr() as usize;
+        let open = client.open();
+        let idle = amd(uapi::DRM_AMDGPU_GEM_WAIT_IDLE);
+        run(crate::amdgpu_cs::dispatch_async(CARD, idle, arg, &open)).map(|_| args[0] as u32)
+    };
+    let object = client.gem.object(client.handle).unwrap();
+    assert_eq!(busy(), Ok(0));
+    let fence = Arc::new(Foreign(AtomicBool::new(false)));
+    object
+        .dma_buf()
+        .resv
+        .add_fence(fence.clone(), DmaResvUsage::Write);
+    assert_eq!(busy(), Ok(1));
+    engine.jobs.lock().finish(FsError::Canceled);
+    assert_eq!(busy(), Ok(1));
+    Navi31Submitter::withdraw_for_reset(CARD);
+    assert_eq!(busy(), Ok(1));
+    Navi31Submitter::unregister(CARD);
+    assert_eq!(busy(), Ok(1));
+    fence.0.store(true, Ordering::Release);
+    assert_eq!(busy(), Ok(0));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_wait_idle_sees_foreign_fences_during_a_reset
 );
 
 /// A reset that lost VRAM after all (`vram_lost_counter`) ends every context

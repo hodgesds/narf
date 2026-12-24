@@ -1712,7 +1712,9 @@ async fn rebuild_graphics(
 /// [`recover`] but rebuild-only: the Phoenix coordinator has no `rearm`
 /// (the rings' host write pointers live in contexts with no reset API), so
 /// the spent coordinator is always retired, quarantined, and a new one built.
-/// Closes the IH service, KMS, INFO and client admission before resetting.
+/// Closes the IH service, KMS and client admission before resetting. INFO keeps
+/// answering from its record, and the client VRAM heap stays, as the caller
+/// holds the gate that allocations need. Both go only if no new queues serve.
 /// Rebuild retains the spent owner and publishes a fresh queue epoch.
 /// Unlike Raphael's reset, the Phoenix PMFW message needs no device.
 async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
@@ -1730,12 +1732,22 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     if let Some(old) = display.graphics_phoenix.as_ref() {
         old.withdraw_clients();
     }
-    if let Some(card) = crate::amdgpu_phoenix_client::drm_card() {
-        crate::amdgpu_info_phoenix::withdraw(card);
-        crate::amdgpu_gfx11_submit::Navi31Submitter::unregister_for_reset(card);
-        crate::amdgpu_gem::unregister_vram_heap(card);
+    let card = crate::amdgpu_phoenix_client::drm_card();
+    if let Some(card) = card {
+        crate::amdgpu_gfx11_submit::Navi31Submitter::withdraw_for_reset(card);
         crate::amdgpu_vm::unregister_table_heap(card);
     }
+    let result = reset_phoenix(display).await;
+    if let Some(card) = card.filter(|&card| crate::amdgpu_cs::resetting(card)) {
+        crate::amdgpu_info_phoenix::withdraw(card);
+        crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
+        crate::amdgpu_gem::unregister_vram_heap(card);
+    }
+    result
+}
+/// The reset of [`recover_phoenix`], with every client withdrawn.
+async fn reset_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
+    use core::fmt::Write as _;
     // 1. Quiesce.
     crate::amdgpu_navi22_tdr::stop();
     let Display {

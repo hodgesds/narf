@@ -15219,7 +15219,9 @@ paths; only the tables differ.
   entities without recorded submissions.
   `AMDGPU_GEM_WAIT_IDLE` waits for the buffer's reservation fences, and for
   the open's last jobs (`VmState::last_jobs`) only on a `VM_ALWAYS_VALID`
-  buffer (Linux's shared root reservation); unknown handles ENOENT.
+  buffer (Linux's shared root reservation); unknown handles ENOENT. It does so
+  with or without a submitter, and a job that ended with an error counts as
+  ended.
   `dispatch_async(card, cmd, arg, &CsOpen { vm, gem, ctx, syncobjs,
   bo_lists, files })` also answers `AMDGPU_WAIT_FENCES` (all/any, count 0
   EINVAL, all stops at the first timeout, any reports `first_signaled`,
@@ -16692,7 +16694,8 @@ Only then does it register the bound PCI identity's amdgpu DRM card and the
 common GFX11 submitter. The platform publishes that late card's PCI sysfs
 ancestry, primary/render devnum links and replayable udev ADD events after
 INFO/KMS preparation; a missing PCI projection withdraws the queues. `ACCEL_WORKING` requires that published identity,
-installed preamble and a live nonterminal engine. Failure does not advertise
+installed preamble and an engine that is live, or that a reset is about to
+replace. Failure does not advertise
 acceleration or return the transferred queue backing to the allocator.
 
 The exact layout gate is GC11.0.1, NBIF7.7.0/7.7.1, OSSSYS6.0.0/6.0.1,
@@ -16770,7 +16773,7 @@ and Raphael have (`claim_automatic_recovery`). With `amdgpu.gpu_recovery=0`,
 after the budget or after a failed reset the queues stay withdrawn, one line
 says so, and the display goes on. The hung job's
 context gets `TimedOut`, every other unfinished job `Canceled`
-(`unregister_for_reset`). The rebuilt owner adopts the client VRAM heap of the
+(`withdraw_for_reset`). The rebuilt owner adopts the client VRAM heap of the
 one it replaces: the carve-out survives a mode 2 reset, and client buffers and
 page tables stay in it.
 
@@ -16789,6 +16792,11 @@ made during the reset waits for its end (`Submitter::resetting`,
 `amdgpu_cs::lock_serving`) and goes to the new queues. A CS whose job was
 queued is not made again, even if its answer could not be stored. SIGKILL ends every such
 wait with `Interrupted`, also one for the gate alone (`lock_placement_live`).
+Everything that needs no queue goes on during the reset, as in Linux. The ended
+submitter stays registered, INFO answers from its record (identity, rings,
+`ACCEL_WORKING`, heap usage, timestamps), and `GEM_WAIT_IDLE` waits for the
+fences of the buffer's reservation. The record, the submitter and the client
+heap are withdrawn only when a reset ends without new queues.
 LINUX-GAP: jobs still queued in software when the ring hangs are canceled with
 those on the ring. Linux runs them after the reset.
 

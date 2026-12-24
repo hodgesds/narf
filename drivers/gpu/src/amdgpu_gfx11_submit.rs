@@ -1002,10 +1002,12 @@ pub(crate) fn abandon(error: FsError) {
 }
 
 /// Current native Phoenix readiness, including terminal/lost-device state.
+/// Queues that a reset is about to replace count as ready: `accel_working`
+/// stays set over a reset in Linux.
 pub(crate) fn ready(card: u32) -> bool {
     current()
         .filter(|s| s.card == card && s.die == Gfx11Die::Phoenix && s.preamble_installed())
-        .is_some_and(|s| s.progress().is_some())
+        .is_some_and(|s| s.resetting() || s.progress().is_some())
 }
 
 /// One job's inputs to [`Navi31Submitter::encode_and_emit`]: the VMID
@@ -1110,15 +1112,18 @@ impl Navi31Submitter {
 
     /// Stop accepting submissions for DRM card `card`.
     pub fn unregister(card: u32) {
+        crate::amdgpu_cs::unregister_submitter(card);
         Self::withdraw(card, FsError::NoDevice);
     }
-    /// [`unregister`](Self::unregister) for a GPU reset: the device comes
-    /// back, so unfinished jobs end canceled instead of losing their device.
-    pub(crate) fn unregister_for_reset(card: u32) {
+    /// Close the queues for a GPU reset: the device comes back, so unfinished
+    /// jobs end canceled instead of losing their device. The submitter stays
+    /// registered, so that new work waits for the next one
+    /// ([`resetting`](crate::amdgpu_cs::Submitter::resetting)) and INFO still
+    /// names the rings. The caller has it replaced or unregistered.
+    pub(crate) fn withdraw_for_reset(card: u32) {
         Self::withdraw(card, FsError::Canceled);
     }
     fn withdraw(card: u32, error: FsError) {
-        crate::amdgpu_cs::unregister_submitter(card);
         if let Some(submitter) = current().filter(|s| s.card == card) {
             let _ = submitter.progress();
             submitter.backend.withdraw();
@@ -1915,7 +1920,8 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         submission_ring(&submission.ibs).map(|_| ())
     }
     fn ring_for(&self, ip_type: u32, ip_instance: u32, ring: u32) -> Option<u32> {
-        if self.jobs.lock().terminal.is_some() {
+        // During a reset INFO answers as before it, like Linux.
+        if !self.resetting() && self.jobs.lock().terminal.is_some() {
             return None;
         }
         ring_id(ip_type, ip_instance, ring)

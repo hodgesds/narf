@@ -1217,9 +1217,10 @@ async fn admit_submission<'a>(
 
 /// `AMDGPU_CS`, `AMDGPU_WAIT_CS`, `AMDGPU_GEM_WAIT_IDLE`,
 /// `AMDGPU_WAIT_FENCES` and `AMDGPU_FENCE_TO_HANDLE` on DRM card `card`.
-/// CS and WAIT_IDLE need a registered submitter (`Unsupported` without one
-/// sends them to the synchronous paths). Fence queries also resolve retained
-/// context jobs while a reset has unregistered or replaced the submitter.
+/// CS needs a registered submitter (`Unsupported` without one sends it to the
+/// synchronous path). WAIT_IDLE looks at the buffer's reservation without one.
+/// Fence queries also resolve retained context jobs while a reset has
+/// unregistered or replaced the submitter.
 ///
 /// A CS that meets a reset which keeps VRAM waits for its end and goes to the
 /// new submitter, so only a context that lost a job sees an error. A CS whose
@@ -1269,9 +1270,6 @@ async fn dispatch_on(
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_WAIT_CS {
         return wait_cs(card, engine, arg, open).await;
     }
-    let Some(engine) = engine else {
-        return Err(FsError::Unsupported);
-    };
     let (vm, gem, ctx) = (open.vm, open.gem, open.ctx);
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_WAIT_IDLE {
         // `drm_amdgpu_gem_wait_idle_in { handle, flags, timeout }`.
@@ -1284,12 +1282,13 @@ async fn dispatch_on(
         // READ usage): every job that listed it, from any open sharing it
         // through PRIME. A VM_ALWAYS_VALID buffer shares the VM root's
         // reservation, which every job of this address space fences — its
-        // last job per ring here.
+        // last job per ring here. As in Linux a job that failed has ended.
         let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
         let mut idle = true;
-        if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0 {
+        let always_valid = object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0;
+        if let Some(engine) = engine.filter(|_| always_valid) {
             for ticket in vm.last_jobs() {
-                idle &= engine.wait(ticket, timeout).await?;
+                idle &= engine.wait(ticket, timeout).await.unwrap_or(true);
             }
         }
         for fence in object
@@ -1315,6 +1314,9 @@ async fn dispatch_on(
     if nr != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_CS {
         return Err(FsError::Unsupported);
     }
+    let Some(engine) = engine else {
+        return Err(FsError::Unsupported);
+    };
     // Terminal recovery can retain admission forever. Refuse before user
     // dependency waits as well, and recheck on each polling iteration.
     crate::amdgpu_gem::ensure_placement_live(card)?;
