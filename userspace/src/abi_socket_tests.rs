@@ -2954,6 +2954,97 @@ kernel_test_in!(
     smoke_abi_socket_sendmsg_control_is_bounded_by_optmem_max
 );
 
+/// `sock_kmalloc` and `sk_filter_charge` count what the socket holds already
+/// (`sk_omem_alloc`): an attached filter leaves less for control messages, a
+/// filter for which there is no room is ENOMEM, and both are possible again
+/// once the filter is gone.
+fn smoke_abi_socket_option_memory_is_one_limit() -> TestResult {
+    const SOL_SOCKET: u64 = 1;
+    const SO_ATTACH_FILTER: u64 = 26;
+    const SO_DETACH_FILTER: u64 = 27;
+    /// `BPF_RET | BPF_K` of all bytes.
+    const ACCEPT: [u8; 8] = [0x06, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    const SO_MEMINFO: u64 = 55;
+    /// `bpf_prog_size(4096)`.
+    const LARGEST: usize = 72 + 4096 * 8;
+    let max = &narf_filesystem::procfs::sys_net::OPTMEM_MAX;
+    let saved = max.load(core::sync::atomic::Ordering::Relaxed);
+    let result = with_setup(|| {
+        max.store(100_000, core::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = socketpair_fds()?;
+        let filter = ACCEPT.repeat(4096);
+        let mut fprog = [0u8; 16];
+        fprog[8..].copy_from_slice(&(filter.as_ptr() as u64).to_ne_bytes());
+        let mut setsockopt = |name: u64, insns: u16| {
+            fprog[..2].copy_from_slice(&insns.to_ne_bytes());
+            call(
+                Syscall::SocketSetSockOpt.raw(),
+                SyscallArgs {
+                    arg0: tx,
+                    arg1: SOL_SOCKET,
+                    arg2: name,
+                    arg3: fprog.as_ptr() as u64,
+                    arg4: 16,
+                    arg5: 0,
+                },
+            )
+        };
+        let payload = b"m";
+        let mut iov = [0u8; 16];
+        iov[..8].copy_from_slice(&(payload.as_ptr() as u64).to_ne_bytes());
+        iov[8..].copy_from_slice(&1u64.to_ne_bytes());
+        // One record of a level AF_UNIX skips, as long as the buffer.
+        let mut control = alloc::vec![0u8; 100_000];
+        control[8..12].copy_from_slice(&9999i32.to_ne_bytes());
+        let mut send_with = |len: usize| {
+            control[..8].copy_from_slice(&(len as u64).to_ne_bytes());
+            let mut msg = [0u8; 56];
+            msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+            msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+            msg[32..40].copy_from_slice(&(control.as_ptr() as u64).to_ne_bytes());
+            msg[40..48].copy_from_slice(&(len as u64).to_ne_bytes());
+            call(Syscall::SocketSendMsg.raw(), a2(tx, msg.as_ptr() as u64, 0))
+        };
+        let left = 100_000 - LARGEST;
+        if setsockopt(SO_ATTACH_FILTER, 4096) != Some(0) {
+            return Err("a filter within optmem_max was refused");
+        }
+        // SK_MEMINFO_OPTMEM.
+        let mut meminfo = [0u8; 36];
+        sockopt_get(tx, SOL_SOCKET, SO_MEMINFO, &mut meminfo)?;
+        if meminfo[24..28] != (LARGEST as u32).to_ne_bytes() {
+            return Err("SO_MEMINFO does not report the filter");
+        }
+        if send_with(left) != Some(ENOBUFS) || send_with(left - 8) != Some(1) {
+            return Err("control messages are not limited by what the filter leaves");
+        }
+        // The old filter counts until the new one is in its place.
+        if setsockopt(SO_ATTACH_FILTER, 4096) != Some(0) {
+            return Err("a filter could not be replaced within optmem_max");
+        }
+        max.store(60_000, core::sync::atomic::Ordering::Relaxed);
+        if setsockopt(SO_ATTACH_FILTER, 4096) != Some(ENOMEM) {
+            return Err("a filter past optmem_max is not ENOMEM");
+        }
+        if setsockopt(SO_DETACH_FILTER, 0) != Some(0)
+            || send_with(60_000 - 8) != Some(1)
+            || setsockopt(SO_ATTACH_FILTER, 4096) != Some(0)
+        {
+            return Err("a detached filter still counts");
+        }
+        for fd in [tx, rx] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        Ok(())
+    });
+    max.store(saved, core::sync::atomic::Ordering::Relaxed);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_option_memory_is_one_limit
+);
+
 /// Exercise both inline scratch and heap fallbacks while preserving scatter
 /// order, all descriptor imports before I/O, and SCM_RIGHTS identity/flags.
 fn smoke_abi_socket_message_scratch_boundaries() -> TestResult {
@@ -6682,6 +6773,58 @@ fn smoke_abi_socket_recvmmsg_batched_roundtrip() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_socket_recvmmsg_batched_roundtrip
+);
+
+/// `do_recvmmsg`: an error after a message was received does not take that away.
+/// It is what the next receive returns, or `SO_ERROR`, and it takes no message.
+fn smoke_abi_socket_recvmmsg_keeps_a_later_error() -> TestResult {
+    const SO_ERROR: u64 = 4;
+    with_setup(|| {
+        let (tx, rx) = make_pair(SOCK_DGRAM | SOCK_NONBLOCK)?;
+        let mut buf = [0u8; 1];
+        let mut iov = [0u8; 16];
+        iov[0..8].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
+        iov[8..16].copy_from_slice(&1u64.to_ne_bytes());
+        // The second message has more iovecs than UIO_MAXIOV.
+        let mut batch = [0u8; 128];
+        for (at, iovlen) in [(0, 1u64), (64, 1025)] {
+            batch[at + 16..at + 24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+            batch[at + 24..at + 32].copy_from_slice(&iovlen.to_ne_bytes());
+        }
+        let batch = batch.as_mut_ptr() as u64;
+        let receive = |vlen: u64| call(Syscall::Recvmmsg.raw(), a4(rx, batch, vlen, 0, 0));
+        for round in 0..3 {
+            for byte in [b"a", b"b"] {
+                if call(
+                    Syscall::SocketSend.raw(),
+                    a3(tx, byte.as_ptr() as u64, 1, 0),
+                ) != Some(1)
+                {
+                    return Err("a datagram was not sent");
+                }
+            }
+            if receive(2) != Some(1) {
+                return Err("recvmmsg did not stop at a bad message");
+            }
+            let kept = match round {
+                0 => receive(1),
+                1 => call(Syscall::SocketRecvMsg.raw(), a2(rx, batch, 0)),
+                _ => Some(-i64::from(sockopt_get_int(rx, SOL_SOCKET, SO_ERROR)?)),
+            };
+            if kept != Some(EMSGSIZE_ERR) {
+                return Err("the error after a received message was lost");
+            }
+            if receive(1) != Some(1) || receive(1) != Some(EAGAIN) {
+                return Err("the message after an error is not received once");
+            }
+        }
+        sockopt_close(&[tx, rx]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_recvmmsg_keeps_a_later_error
 );
 
 fn smoke_abi_socket_sendmmsg_partial_prefix() -> TestResult {

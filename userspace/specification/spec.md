@@ -1638,15 +1638,27 @@ stream write, ancillary record, or datagram.
 before distinguishing `EBADF` from `ENOTSOCK`, then import the complete native
 message header, address, iovec array, ancillary data, and payload without
 discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE`. An
-ancillary length above `INT_MAX`, or one above 36 bytes that is not below
-`net.core.optmem_max`, returns `ENOBUFS`. `sendmmsg` resolves its
+ancillary length above `INT_MAX`, or one above 36 bytes for which the socket
+has no option memory left, returns `ENOBUFS`. The option memory of a socket
+(`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
+messages and `AF_ALG` keys of the calls being served; all of it stays below
+`net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
+`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
+`recvmmsg` returns the number of messages that it received before an error, and
+the socket keeps the error: the next `recvmmsg` returns it before it looks at a
+message, as do `SO_ERROR` and the next receive on a UDP, AF_UNIX datagram or
+seqpacket, or netlink socket.
 `sendto(2)` retains a non-null address with length zero so the protocol returns
 `EINVAL`; `sendmsg(2)` instead treats a zero `msg_namelen` as no address. A
 nonzero short sockaddr is copied before its protocol length check, so an
-unreadable byte returns `EFAULT` rather than `EINVAL`. `recvfrom(2)` imports a
+unreadable byte returns `EFAULT` rather than `EINVAL`. An `AF_PACKET` socket
+judges the device and the length of a frame before its data (`packet_snd`): a
+write or send past the MTU is `EMSGSIZE` also if its buffer cannot be read, and a
+datagram without a destination `EINVAL`.
+`recvfrom(2)` imports a
 non-empty destination buffer before descriptor lookup, making `EFAULT` precede
 `EBADF` when both arguments are invalid.
 `sendfile(2)` imports and later writes back its optional 64-bit offset even
@@ -4831,8 +4843,13 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
 `compat_cmsghdr` control messages (`compat32::socket`):
 
 - Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`: the
-  record lengths are read first, and native records that would reach
-  `net.core.optmem_max` are `ENOMEM`. `msg_controllen` alone allocates nothing.
+  record lengths are read first, and native records for which the socket has no
+  option memory left (`net.core.optmem_max`) are `ENOMEM`. `msg_controllen`
+  alone allocates nothing.
+- sendmmsg converts a message when the ones before it have been sent. For it and
+  recvmmsg a message that cannot be converted ends the call, which returns how
+  many came before, or the error if it is the first and the descriptor is a
+  socket. After a recvmmsg that received something the socket keeps the error.
 - Coming out, it follows `put_cmsg_compat`, narrowing the old SCM_TIMESTAMP*
   payloads, and `scm_detach_fds_compat`. A cut SCM_RIGHTS record sets
   MSG_CTRUNC, and the fds that did not fit are closed again.

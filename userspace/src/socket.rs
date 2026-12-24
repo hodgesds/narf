@@ -46,6 +46,7 @@ mod inet_port;
 mod inet_raw;
 mod ktls;
 mod netlink_queue;
+mod optmem;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
 mod scm;
@@ -1277,6 +1278,8 @@ pub struct SocketFile {
     /// SO_BROADCAST) push down into the kernel TCP/UDP stack when
     /// the socket actually wires up; the rest are passive storage.
     options: IrqSafeSpinLock<SockOptions>,
+    /// What calls being served take of `sk_omem_alloc` (`socket/optmem.rs`).
+    optmem_in_calls: core::sync::atomic::AtomicUsize,
     /// O_NONBLOCK — flipped by sys_fcntl(F_SETFL). recv/send/accept/
     /// connect short-circuit to WouldBlock instead of yielding.
     nonblock: AtomicBool,
@@ -2602,6 +2605,7 @@ impl SocketFile {
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
+            optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
             pending_error: IrqSafeSpinLock::new(None),
             inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
             inet_err_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -3854,6 +3858,14 @@ impl SocketFile {
     /// can report it. Used by connect/send failure paths.
     pub fn set_pending_error(&self, e: SockError) {
         *self.pending_error.lock() = Some(e);
+    }
+
+    /// `do_recvmmsg`: a call that received something ended with `errno`, which
+    /// is for the next receive or `SO_ERROR` (`sk_err`).
+    pub(crate) fn keep_recvmmsg_error(&self, errno: i64) {
+        if errno != errno::EAGAIN {
+            self.set_pending_error(SockError::Stack(errno as i32));
+        }
     }
 
     /// Queue an extended error for `MSG_ERRQUEUE` (IP_RECVERR) and wake pollers
@@ -6698,6 +6710,13 @@ impl SocketFile {
                     return self
                         .recv_netlink_user(buf, flags)
                         .unwrap_or(SocketOpResult::Err(SockError::WouldBlock));
+                }
+                SocketOp::Recv { buf, flags }
+            }
+            SocketOp::Recv { buf, flags } if self.is_unix() && self.kind != SOCK_STREAM => {
+                // Likewise, for an error that `recvmmsg` left.
+                if let Some(error) = self.take_pending_error() {
+                    return SocketOpResult::Err(error);
                 }
                 SocketOp::Recv { buf, flags }
             }
@@ -9846,6 +9865,9 @@ impl SocketFile {
             if o.ext.filter_locked {
                 return SocketOpResult::Err(SockError::PermDenied);
             }
+            if !self.optmem_has_room(&o, optmem::filter_size(program.insns().len())) {
+                return SocketOpResult::Err(SockError::NoMemory);
+            }
             o.classic_filter = Some(Arc::new(program));
             o.bpf_filter = None;
             return SocketOpResult::Ok(0);
@@ -9866,8 +9888,12 @@ impl SocketFile {
                 Ok(prog) => prog,
                 Err(e) => return SocketOpResult::Err(SockError::Stack(e)),
             };
-            // `__sk_attach_prog`: the new filter replaces the old one.
+            // `__sk_attach_prog`: the new filter replaces the old one, once
+            // there is option memory for both (`sk_filter_charge`).
             let mut o = self.options.lock();
+            if !self.optmem_has_room(&o, optmem::filter_size(prog.len())) {
+                return SocketOpResult::Err(SockError::NoMemory);
+            }
             o.bpf_filter = Some(prog);
             o.classic_filter = None;
             return SocketOpResult::Ok(0);
@@ -16287,15 +16313,6 @@ fn autobind_name() -> Vec<u8> {
             return name;
         }
     }
-}
-
-/// May a send carry `len` bytes of control messages (`____sys_sendmsg`)? Up
-/// to `sizeof(ctl)` bytes stay on the stack there; more come from
-/// `sock_kmalloc`, which keeps a socket below `net.core.optmem_max`.
-pub(crate) fn sock_control_fits(len: usize) -> bool {
-    /// `unsigned char ctl[sizeof(struct cmsghdr) + 20]`.
-    const STACK_CONTROL: usize = 36;
-    len <= STACK_CONTROL || len < narf_filesystem::procfs::sys_net::optmem_max()
 }
 
 // ── ZC fast-path: registered buffer pool ────────────────────────

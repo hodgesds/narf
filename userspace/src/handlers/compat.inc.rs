@@ -6368,7 +6368,7 @@ fn copy_user_path_raw(ptr: u64, len: usize) -> Option<alloc::string::String> {
 // multi-gigabyte kernel allocation.
 
 /// 16 MiB per-call cap.
-const MAX_USER_COPY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_USER_COPY: usize = 16 * 1024 * 1024;
 
 /// First address above the user half of the canonical VA space.
 ///
