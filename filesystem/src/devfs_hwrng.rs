@@ -144,7 +144,6 @@ impl FileOps for DevHwRng {
 fn devfs_hwrng_node_reads_current_source() -> narf_kernel_test::TestResult {
     use crate::killable::{replace_kill_hooks, KillHooks};
     use alloc::string::String;
-    use core::future::Future;
     use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use core::task::Context;
     use narf_kernel_test::TestResult;
