@@ -5582,7 +5582,13 @@ pub fn online_cpu_set() -> CpuSet {
 /// soon as it is observed, and normal affinity validation, stealing, and CPU
 /// lifecycle checks remain authoritative when the task is admitted.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
-    select_balanced_cpu(allowed, first, None)
+    select_balanced_cpu(allowed, first, None, None)
+}
+
+/// [`select_fork_cpu`] for a task that shares the memory of its parent, which
+/// NUMA balancing prefers to have on `node` (`p->numa_preferred_nid`).
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>) -> Option<CpuId> {
+    select_balanced_cpu(allowed, first, node, None)
 }
 
 /// What the task that execs adds to the averages of its CPU.
@@ -5596,7 +5602,12 @@ struct ExecLoad {
 /// `select_fallback_rq` when its answer is not allowed. `exec` is the load of
 /// the running task when that task itself is to be placed (`WF_EXEC`).
 #[inline(never)]
-fn select_balanced_cpu(allowed: CpuSet, first: CpuId, exec: Option<ExecLoad>) -> Option<CpuId> {
+fn select_balanced_cpu(
+    allowed: CpuSet,
+    first: CpuId,
+    numa_preferred: Option<u32>,
+    exec: Option<ExecLoad>,
+) -> Option<CpuId> {
     let eligible = match schedulable_cpu_bits(allowed) {
         active if active.is_empty() => allowed.intersection(online_cpu_set()).mask(),
         active => active,
@@ -5612,6 +5623,7 @@ fn select_balanced_cpu(allowed: CpuSet, first: CpuId, exec: Option<ExecLoad>) ->
         first: first.0 as usize,
         // A child has its parent's policy.
         idle_policy: current_is_sched_idle(here),
+        numa_preferred,
         run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
     });
     if eligible.contains(cpu) {
@@ -5626,13 +5638,14 @@ fn select_balanced_cpu(allowed: CpuSet, first: CpuId, exec: Option<ExecLoad>) ->
 
 /// Linux `sched_exec`: a task that is about to replace its program has the
 /// least memory and cache to lose, so it goes on on the CPU that suits it best
-/// now. Returns whether it moved.
+/// now. `node` is the one that holds most of its memory, if NUMA balancing
+/// knows it. Returns whether it moved.
 ///
 /// The running task calls this for itself, on its own kernel stack, at a point
 /// where it could sleep: a move is a trip through the executor.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
-pub fn sched_exec() -> bool {
+pub fn sched_exec(node: Option<u32>) -> bool {
     if !user_task_smp_enabled() || narf_lib::smp::online_count() < 2 {
         return false;
     }
@@ -5652,7 +5665,8 @@ pub fn sched_exec() -> bool {
     };
     let (load, util) = stackful::current_contribution();
     let first = CpuId(here as u32);
-    match select_balanced_cpu(affinity.allowed, first, Some(ExecLoad { load, util })) {
+    let exec = Some(ExecLoad { load, util });
+    match select_balanced_cpu(affinity.allowed, first, node, exec) {
         Some(target) if target != first => stackful::migrate_current(target.0),
         _ => false,
     }
@@ -5660,7 +5674,7 @@ pub fn sched_exec() -> bool {
 
 /// Without own-stack tasks there is no running task that could move.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub fn sched_exec() -> bool {
+pub fn sched_exec(_node: Option<u32>) -> bool {
     false
 }
 
@@ -5709,7 +5723,8 @@ fn balance_run_queue(
                     nr = queue.len();
                 } else {
                     for slot in queue.iter().take(BALANCE_QUEUE_SCAN) {
-                        if slot_is_dispatchable(slot, now) {
+                        if slot.awake.executor_runnable() && !user_policy::throttled_hint(slot, now)
+                        {
                             nr += 1;
                             idle += usize::from(slot_is_sched_idle(slot));
                         }

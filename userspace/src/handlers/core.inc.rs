@@ -933,15 +933,21 @@ pub(crate) fn cond_resched() -> bool {
 #[track_caller]
 fn sched_exec() {
     if narf_scheduler::stackful::current_stackful_waker().is_some() {
-        yield_at_this_site(narf_scheduler::sched_exec);
+        let node = numa_preferred_node();
+        yield_at_this_site(|| narf_scheduler::sched_exec(node));
     }
+}
+
+/// `current->numa_preferred_nid`.
+fn numa_preferred_node() -> Option<u32> {
+    crate::task::with_task_local(current_task_id(), |task| task.numa.preferred()).flatten()
 }
 
 /// Run `switch`, which may take the calling task off its CPU and bring it
 /// back, here or on another one. While it is off, `/proc/<pid>/stack` names
 /// the caller. Returns what `switch` does.
 #[track_caller]
-fn yield_at_this_site(switch: fn() -> bool) -> bool {
+fn yield_at_this_site(switch: impl FnOnce() -> bool) -> bool {
     let caller = core::panic::Location::caller();
     let uctx = crate::user_task::current_user_task();
     if let Some(uctx) = uctx {
@@ -15829,7 +15835,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // it. The generic AP-only user-task preference could stall a burst when
     // every AP is held by a parent entering __WCLONE wait4 and no child is
     // queued on the idle BSP, so every online allowed CPU counts.
-    if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed) {
+    if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed, share_vm) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {

@@ -489,6 +489,14 @@ impl SchedTopology {
         }
     }
 
+    /// Linux `cpu_to_node(cpu)`; `None` when it is unknown.
+    #[inline]
+    pub fn node_of(&self, cpu: usize) -> Option<u32> {
+        self.node_id
+            .get(cpu)
+            .and_then(|id| id.load(Ordering::Relaxed).checked_sub(1))
+    }
+
     /// Linux `node_distance` between the nodes of two CPUs. A CPU whose node
     /// is unknown is local to the others like it and remote from the rest.
     #[inline]

@@ -196,8 +196,11 @@ pub fn online_cpu_set() -> CpuSet;
 /// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
 /// allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
+/// The same for a task whose memory NUMA balancing found on `node`.
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
+    -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
-pub fn sched_exec() -> bool;
+pub fn sched_exec(node: Option<u32>) -> bool;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
 /// Whether the kernel bound the task to its CPUs (`PF_NO_SETAFFINITY`).
 pub fn task_affinity_is_bound(task: TaskId) -> bool;
@@ -1487,7 +1490,8 @@ pub struct TaskSpec {
   room, the one with the lowest load. It stays in its own group when no other
   is better, and across nodes also while the imbalance is at most two CPUs and
   the node runs no more than `imb_numa_nr` tasks (an eighth of a node with one
-  cache, else its number of caches). In a group
+  cache, else its number of caches); a node on which NUMA balancing found most
+  of the task's memory is taken, or kept, while there is room. In a group
   (`sched_balance_find_dst_group_cpu`) it takes a CPU that only has
   `SCHED_IDLE` tasks, else the idle CPU with the lowest exit latency, else the
   one with the lowest load.

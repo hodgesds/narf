@@ -71,6 +71,9 @@ pub(crate) struct Request<'a> {
     pub first: usize,
     /// Linux `task_has_idle_policy(p)`.
     pub idle_policy: bool,
+    /// Linux `p->numa_preferred_nid`, where NUMA balancing found most of the
+    /// task's memory.
+    pub numa_preferred: Option<u32>,
     pub run_queue: &'a dyn Fn(usize) -> RunQueue,
 }
 
@@ -342,26 +345,37 @@ impl Request<'_> {
                     && idlest.avg_load < local.avg_load + imbalance
                     && 100 * local.avg_load > pct * idlest.avg_load
             }
-            GroupType::HasSpare => {
-                self.leaves_node(cpu, level, span, &local, &idlest)
-                    && local.idle_cpus < idlest.idle_cpus
-            }
+            GroupType::HasSpare => self
+                .numa_choice(cpu, level, span, &local, &idlest)
+                .unwrap_or(local.idle_cpus < idlest.idle_cpus),
         };
         go.then_some(idlest.span)
     }
 
     /// The `SD_NUMA` part of `sched_balance_find_dst_group` for groups with
-    /// spare capacity: whether the imbalance is one to act on.
-    fn leaves_node(
+    /// spare capacity: whether to leave the own group, or `None` when the
+    /// number of idle CPUs decides.
+    fn numa_choice(
         &self,
         cpu: usize,
         level: Level,
         span: &CpuMask,
         local: &Group,
         idlest: &Group,
-    ) -> bool {
+    ) -> Option<bool> {
         if !matches!(level, Level::Numa(_)) {
-            return true;
+            return None;
+        }
+        // "If there is spare capacity at NUMA, try to select the preferred
+        // node."
+        if self.numa_preferred.is_some() {
+            if self.topology.node_of(cpu) == self.numa_preferred {
+                return Some(false);
+            }
+            let there = idlest.span.first();
+            if there.and_then(|cpu| self.topology.node_of(cpu)) == self.numa_preferred {
+                return Some(true);
+            }
         }
         let mut allowance = self.imb_numa_nr(cpu, span.count() as u32);
         // A task bound to some CPUs may have fewer of them here.
@@ -369,7 +383,11 @@ impl Request<'_> {
             allowance = allowance.min((local.span & self.allowed).count() as u32);
         }
         let imbalance = local.idle_cpus.abs_diff(idlest.idle_cpus);
-        adjust_numa_imbalance(imbalance, local.nr_running.saturating_add(1), allowance) != 0
+        let running = local.nr_running.saturating_add(1);
+        match adjust_numa_imbalance(imbalance, running, allowance) {
+            0 => Some(false),
+            _ => None,
+        }
     }
 
     /// Linux `sched_balance_find_dst_group_cpu`: a CPU that only has
@@ -467,6 +485,17 @@ mod tests {
 
     /// Place a task of `cpu` when the CPUs of `busy` run one normal task each.
     fn place(cpu: usize, busy: u64, allowed: CpuMask, domain: u64) -> usize {
+        place_near(cpu, busy, allowed, domain, None)
+    }
+
+    /// [`place`] for a task that NUMA balancing wants on `node`.
+    fn place_near(
+        cpu: usize,
+        busy: u64,
+        allowed: CpuMask,
+        domain: u64,
+        node: Option<u32>,
+    ) -> usize {
         let queues = |at: usize| match (busy >> at) & 1 {
             0 => RunQueue::default(),
             _ => RunQueue {
@@ -483,6 +512,7 @@ mod tests {
             cpu,
             first: 1,
             idle_policy: false,
+            numa_preferred: node,
             run_queue: &queues,
         })
     }
@@ -504,6 +534,12 @@ mod tests {
         let far = CpuMask::single(12);
         if place(0, 0b1, far, ALL) != 12 {
             return TestResult::Fail("affinity did not reach the other node");
+        }
+        // With room on both, the node that holds the task's memory wins.
+        if place_near(0, 0b1, any, ALL, Some(1)) != 8
+            || place_near(0, 0b1_0011, any, ALL, Some(0)) >= 8
+        {
+            return TestResult::Fail("the preferred node did not decide");
         }
         // Beyond node_reclaim_distance, no fork or exec balancing.
         two_nodes(40);
@@ -565,6 +601,7 @@ mod tests {
                 cpu: 0,
                 first: 0,
                 idle_policy,
+                numa_preferred: None,
                 run_queue: &|cpu| queues[cpu],
             }
             .find_cpu(0, &group)

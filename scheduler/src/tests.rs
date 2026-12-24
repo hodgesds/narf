@@ -977,6 +977,10 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                             v.eligibility == crate::BudgetEligibility::Throttled
                                 && v.replenish_at_cycles.is_some_and(|at| at > now)
                         });
+                        // Placement's look at the same group agrees.
+                        let later = now.saturating_add(narf_time::ns_to_cycles(100_000_000));
+                        throttled &= crate::cgroup::cgroup_quota_exhausted_hint(slot, now)
+                            && !crate::cgroup::cgroup_quota_exhausted_hint(slot, later);
                         replenished = crate::cgroup::cgroup_quota_view(
                             slot,
                             now.saturating_add(narf_time::ns_to_cycles(100_000_000)),
