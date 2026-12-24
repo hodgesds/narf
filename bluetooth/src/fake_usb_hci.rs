@@ -627,6 +627,7 @@ fn reset_all() {
     crate::transport::__test_reset();
     crate::controller::__test_reset_controllers();
     crate::pump::__test_reset();
+    crate::mgmt::__test_reset();
 }
 
 /// Scan a Read Version return-params block for the IMAGE_TYPE TLV
@@ -921,6 +922,10 @@ fn smoke_fake_usb_hci_e2e_attach_firmware_bringup_pump() -> TestResult {
             return TestResult::Fail(e);
         }
     };
+
+    // Userspace makes the controller bondable before it pairs.
+    let _ = crate::mgmt::handle(&[0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
+    crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
 
     // Peer connects (LE), then speaks ATT and SMP — the same
     // conversation the pump's HCI-seam test drives, now over the

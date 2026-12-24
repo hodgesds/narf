@@ -1496,8 +1496,16 @@ impl<B: Bus> Runtime<B> {
         } else {
             (14..=1514).contains(&length)
         };
-        if !admitted_length || offset.checked_add(length).is_none_or(|end| end > RX_BYTES) {
+        if offset.checked_add(length).is_none_or(|end| end > RX_BYTES) {
             return Err(Error::Bounds);
+        }
+        if !admitted_length {
+            // The descriptor stays inside its buffer: how long a packet is
+            // was its sender's choice. The packet is dropped, the buffer
+            // goes back to the firmware and the device stays up.
+            slot.posted = false;
+            data.dropped += 1;
+            return Ok(());
         }
         let mut frame = vec![0; length];
         slot.memory.sync_from_device(offset, length);
@@ -1519,11 +1527,17 @@ impl<B: Bus> Runtime<B> {
             // before matching native mode/channel readback and activation.
             return Ok(());
         }
+        // The Ethernet header is packet content too, never a statement about
+        // the device: Linux hands every type and length to `eth_type_trans`.
+        // This shell carries Ethernet II, so an 802.3 length frame (bridge
+        // spanning tree, LLC) and a frame without a unicast source are
+        // dropped like any other packet nobody here takes.
         if u16::from_be_bytes([frame[12], frame[13]]) < 0x600
             || frame[6..12] == [0; 6]
             || frame[6] & 1 != 0
         {
-            return Err(Error::Protocol);
+            data.dropped += 1;
+            return Ok(());
         }
         if data.monitor.is_some() {
             return Ok(());

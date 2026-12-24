@@ -1755,24 +1755,67 @@ with `NLMSG_DONE`; aligned requests may be batched and `NLM_F_ACK` produces a
 zero-error acknowledgement after a successful query. Non-dump point queries
 select an entry by `CTA_ID` or complete `CTA_TUPLE_ORIG`, return a
 non-multipart record, and report `ENOENT` when the canonical table has no
-match. Creating or deleting nftables tables and empty chains requires a
-delegated namespace-matched `NetfilterAdminHandle` with ruleset rights;
-missing, revoked, cross-namespace, or rights-attenuated authority returns
-`EPERM`, and deleting a non-empty object returns `EBUSY`. Creating a table or
-chain that already exists returns `EEXIST` under `NLM_F_EXCL`, `EOPNOTSUPP`
-under `NLM_F_REPLACE`, and otherwise succeeds as a no-op update
-(`nf_tables_newtable` / `nf_tables_newchain`). nf_tables requests for a
-family other than IPv4 return `EOPNOTSUPP` (`nft_supported_family`), except
-that `NFPROTO_UNSPEC` table/chain dumps list the IPv4 ruleset.
+match. Creating or deleting nftables tables, chains, rules, sets and set
+elements requires a delegated namespace-matched `NetfilterAdminHandle` with
+ruleset rights; missing, revoked, cross-namespace, or rights-attenuated
+authority returns `EPERM`, and nothing gives a program such a handle yet. A
+table or chain is deleted with what it contains, or under `NLM_F_NONREC` only
+when empty (`EBUSY`); a chain or set that a rule refers to is `EBUSY`.
+`NFT_MSG_DELTABLE` of family `NFPROTO_UNSPEC` or without a name deletes every
+table it matches (`nft_flush`), and `NFT_MSG_DELRULE` without a handle every
+rule of the chain, or without a chain every rule of the table. Creating a
+table, chain or set that already exists returns `EEXIST` under `NLM_F_EXCL`,
+`EOPNOTSUPP` under `NLM_F_REPLACE`, and otherwise is an update
+(`nf_tables_newtable` / `nf_tables_newchain`). nf_tables requests for a family
+other than IPv4 return `EOPNOTSUPP` (`nft_supported_family`), except that
+`NFPROTO_UNSPEC` in a dump or `NFT_MSG_DELTABLE` is the IPv4 ruleset.
+
+A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
+in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
+(`nft_chain_parse_hook`; a missing number or priority or a type other than
+`filter` is `ENOENT`, an unknown hook or a device `EOPNOTSUPP`). A chain
+without a hook never runs by itself, whatever its name, and a policy on it is
+`EOPNOTSUPP`. An update changes the policy only. Of the base chains of a hook
+all must accept a packet; NARF runs them between connection tracking (-200)
+and address translation (+100) whatever their priority. `NFT_MSG_NEWRULE`
+needs `NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule
+last with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION`. A
+jump goes to an existing (`ENOENT`) regular (`EOPNOTSUPP`) chain that does not
+lead back (`EMLINK`).
+
+Rules are made of `payload` (IPv4 addresses and protocol, transport ports),
+`meta` (`len`, `iif`, `oif`, `l4proto`), `ct state`, `bitwise` masks, `cmp`,
+`range`, `lookup`, `counter` and verdicts. An expression, set kind (intervals,
+maps, timeouts, concatenations, anonymous sets, sets with expressions of their
+own) or operand size that would not be evaluated exactly as written is refused
+with `EOPNOTSUPP`. A rule that reads a port does not match a packet without a
+transport header; a packet too short for one still meets the other rules and
+the policy.
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
 `NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. Table and chain records
 carry the low 16 bits of their snapshot's generation in `nfgenmsg.res_id`.
-An nfnetlink transaction beginning with `NFNL_MSG_BATCH_BEGIN` returns
-`EOPNOTSUPP` without applying its enclosed mutations. Rule-expression and
-conntrack mutations plus unsupported nfnetlink subsystems return
-`EOPNOTSUPP`; Linux netlink does not grant ambient filter/NAT authority.
-A batch is answered with errors and acknowledgements only
-(`nfnetlink_rcv_batch`).
+The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a
+private copy of the ruleset, which replaces the ruleset at the end as one new
+generation. After an error in any of them, or without the end, nothing is
+changed. A batch is answered with errors and acknowledgements only
+(`nfnetlink_rcv_batch`). Conntrack mutations plus unsupported
+nfnetlink subsystems return `EOPNOTSUPP`; Linux netlink does not grant ambient
+filter/NAT authority.
+
+Flows are tracked only in a namespace where a rule reads `ct state` or a
+masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
+the packet alone. A flow gets its entry when its first packet has passed
+LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
+or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP request, any other protocol.
+`ct state` is `established` for every packet of a flow whose responder answered
+and for every answer, `related` for an ICMP error to the sender of the packet
+of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
+that may begin a flow, and `invalid` otherwise. Expired entries are not found,
+and each insertion looks at eight entries and drops the expired ones. A
+namespace tracks at most `nf_conntrack_max` flows, sized by RAM as in
+`nf_conntrack_init_start`; when it is full the longest-idle unassured entry of
+those eight makes room, and with none the packet is dropped (`early_drop`).
+Assured flows are never evicted.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
@@ -1894,9 +1937,12 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
-listener with a device binding. Passive opens inherit that binding, and
-accept-queue selection stays within listeners with the same binding.
+`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` and
+`listen6_on_in(ns, addr, port, backlog, oif)` publish an IPv4 or IPv6 listener
+with a device binding: only segments that arrive on that device
+(`handle_segment_on`, `handle_segment6_on`: `dif`) match it. Passive opens
+inherit that binding, and accept-queue selection stays within listeners with
+the same binding.
 Passive-open children are bounded and owned until accepted: a listener
 holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
 (further SYNs are dropped for the peer to retransmit; no SYN cookies),
@@ -1928,6 +1974,10 @@ of the peer's window once it has shrunk that to end before it
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
+An active open without a bound port walks 32768-60999 from an offset keyed by
+the namespace, both addresses and the remote port, and advances it by a small
+random step (`__inet_hash_connect`, RFC 6056 §3.3.4). UDP's own allocator
+(`udp_sock`) starts each search at a random port of the same range.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link
@@ -1964,8 +2014,12 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. ICMPv6 Packet Too Big
-messages monotonically reduce the namespace-scoped destination cache.
+socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+message sets the last one when it quotes a packet that a UDP socket of the
+namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`) or a WireGuard
+device's, and reports an MTU of at least 1280 that is smaller than the known
+one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
+destinations per namespace; the oldest makes room.
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -1990,7 +2044,14 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_csum_at`) follows the same rule.
+reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+queues are keyed by (namespace, saddr, daddr, id), and by the arrival
+interface for a link-local or multicast destination. Overlapping fragments
+discard the datagram (RFC 5722); a packet that is whole despite its Fragment
+header is not queued (RFC 6946). Over `IPV6_FRAG_HIGH_THRESH` (4 MiB per
+namespace) every fragment is refused. After 60 s a queue is freed by the IPv6
+timer or the namespace's next fragment, sending ICMPv6 Time Exceeded code 1 by
+the interface the fragments came from when offset 0 had arrived.
 `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
 
@@ -2564,6 +2625,7 @@ socket layer parks the task.
 pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
+pub fn listen6_on_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize, oif: u32) -> Result<u32, ()>;
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
 pub fn send_errno_sockc(id: u32, buf: &[u8],
@@ -3910,6 +3972,10 @@ References (public-only, all IETF documents):
   that has not answered within 3 s loses its queue and its `Incomplete` entry
   by the next IPv6 packet that has to wait, or by the neighbour table's
   periodic collection.
+- `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
+  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace a message arrived in and deliver to that namespace's sockets
+  only (`raw_v6_match`).
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
@@ -3955,6 +4021,42 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- Neighbour discovery is taken only with hop limit 255 and unfragmented
+  (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
+  neighbour table and creates none; it replaces a known address only with the
+  Override flag (`__neigh_update`). An entry is created when a packet needs the
+  neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
+  Advertisement or an accepted Redirect that carries the sender's or target's
+  link-layer address. A neighbour is asked three times, a second apart, and
+  removed without an answer; an address not confirmed for 30 s is asked for
+  again five seconds after its next use. The table holds at most
+  `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
+  that holds the most loses the one of least use. With 128 or more, idle ones
+  that are no default router leave after 60 s. `connect(2)` to an unknown
+  neighbour asks for it before it fails with `EHOSTUNREACH`, and so does a TCP
+  segment that is to be answered, whose retransmission is answered then.
+- `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
+  current first hop of its destination, to another router on the link or to the
+  destination itself, while the interface does not forward and
+  `net.ipv6.conf.<dev>.accept_redirects` is not 0. It is kept beside the FIB,
+  for at most 5120 destinations per namespace, until the destination's route
+  has another gateway or no packet has used it for 60 s.
+- Routes from Router Advertisements stand beside configured ones; a
+  configured route to the same prefix and interface replaces them until the
+  next advertisement. An interface keeps `route::MAX_LEARNED` = 16 default
+  routers and as many on-link prefixes, each until its lifetime ends; lifetime
+  0 removes it. Among routes that are as good, the one learned first is used
+  until its router does not answer three solicitations
+  (`route::neighbours_failed`); then it goes behind the others. The router
+  preference (RFC 4191) is reported and does not influence the choice. SLAAC
+  stops at `net.ipv6.conf.<dev>.max_addresses` addresses
+  (16), refreshes the lifetimes of those it has without changing their state
+  (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
+  prefix is still preferred. A new address is tentative until its duplicate
+  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4): one probe within a
+  second, with a nonce (RFC 7527), and a second for an answer. Another node's
+  probe or advertisement for the address removes it. Expired routes and addresses leave within 30 s
+  (`ip6_rt_gc_interval`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

@@ -1272,6 +1272,14 @@ kernel_test_in!("net/e2e", smoke_e2e_proc_net_tcp_shows_connections);
 //   `ip_rcv` → `ip_rcv_core` PRE_ROUTING hook.
 
 fn smoke_e2e_netfilter_conntrack_tracks_flow() -> TestResult {
+    let result = conntrack_tracks_flow();
+    crate::netfilter::filter::__reset_for_test();
+    crate::netfilter::conntrack::__reset_for_test();
+    result
+}
+kernel_test_in!("net/e2e", smoke_e2e_netfilter_conntrack_tracks_flow);
+
+fn conntrack_tracks_flow() -> TestResult {
     const IFACE: &str = "e2e-ct9";
     const LOCAL_IP: [u8; 4] = [10, 0, 9, 1];
     const GW: [u8; 4] = [10, 0, 9, 1];
@@ -1286,6 +1294,16 @@ fn smoke_e2e_netfilter_conntrack_tracks_flow() -> TestResult {
     // link order (which changes with feature selection).
     crate::netfilter::__reset_all_for_test();
     crate::netfilter::conntrack::register_default_hooks();
+    // Flows are tracked for the sake of rules that read their state.
+    crate::netfilter::filter::nf_table_add(
+        "e2e",
+        "input",
+        crate::netfilter::rules::Match {
+            ct_state: Some(crate::netfilter::conntrack::CtState::Established),
+            ..crate::netfilter::rules::Match::any()
+        },
+        crate::netfilter::Verdict::Accept,
+    );
 
     let _listen_id = match listen(LOCAL_IP, SERVER_PORT, 4) {
         Ok(id) => id,
@@ -1381,7 +1399,6 @@ fn smoke_e2e_netfilter_conntrack_tracks_flow() -> TestResult {
 
     TestResult::Pass
 }
-kernel_test_in!("net/e2e", smoke_e2e_netfilter_conntrack_tracks_flow);
 
 // ── Smoke 10: iface unregister cleanup ─────────────────────────────────────
 //

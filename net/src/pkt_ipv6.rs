@@ -274,6 +274,8 @@ pub const ND_OPT_TARGET_LINK_LAYER_ADDR: u8 = 2;
 pub const ND_OPT_PREFIX_INFORMATION: u8 = 3;
 pub const ND_OPT_REDIRECTED_HEADER: u8 = 4;
 pub const ND_OPT_MTU: u8 = 5;
+/// RFC 3971 §5.3.2, in a DAD probe by RFC 7527.
+pub const ND_OPT_NONCE: u8 = 14;
 
 /// Neighbor Discovery option header. Each option is `Type (1) | Length (1
 /// in 8-byte units) | Value (Length*8 - 2 bytes)`.

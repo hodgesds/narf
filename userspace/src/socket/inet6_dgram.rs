@@ -62,22 +62,31 @@ fn conflicts(map: &Inet6DgramMap, ns: u64, port: u16, addr: [u8; 16], me: &Socke
     })
 }
 
-fn alloc_port(map: &Inet6DgramMap, ns: u64, me: &SocketFile) -> Option<u16> {
+/// Pick an ephemeral port no socket in `ns` conflicts on, of either family,
+/// and reserve it for `me` at `addr`.
+fn alloc_port(
+    map: &Inet6DgramMap,
+    ns: u64,
+    me: &Arc<SocketFile>,
+    addr: inet_port::BindAddr,
+) -> Option<u16> {
     use crate::ephemeral_port::{alloc, free, SocketProto, EPHEMERAL_COUNT};
     let mut rejected = Vec::new();
     for _ in 0..EPHEMERAL_COUNT {
-        let port = alloc(AF_INET6, 0, SocketProto::Udp)?;
-        if conflicts(map, ns, port, UNSPEC, me) {
+        let Some(port) = alloc(0, SocketProto::Udp) else {
+            break;
+        };
+        if conflicts(map, ns, port, UNSPEC, me) || inet_port::reserve(me, port, addr).is_err() {
             rejected.push(port);
         } else {
             for p in rejected {
-                free(AF_INET6, 0, SocketProto::Udp, p);
+                free(0, SocketProto::Udp, p);
             }
             return Some(port);
         }
     }
     for p in rejected {
-        free(AF_INET6, 0, SocketProto::Udp, p);
+        free(0, SocketProto::Udp, p);
     }
     None
 }
@@ -376,21 +385,12 @@ impl SocketFile {
         {
             return Ok(());
         }
-        let port = alloc_port(map, self.net_ns_id(), self).ok_or(SockError::WouldBlock)?;
         let v6only = self.options.lock().ipv6_v6only;
-        if inet_port::reserve(
-            self,
-            port,
-            inet_port::BindAddr::V6 {
-                addr: UNSPEC,
-                v6only,
-            },
-        )
-        .is_err()
-        {
-            crate::ephemeral_port::free(AF_INET6, 0, crate::ephemeral_port::SocketProto::Udp, port);
-            return Err(SockError::WouldBlock);
-        }
+        let addr = inet_port::BindAddr::V6 {
+            addr: UNSPEC,
+            v6only,
+        };
+        let port = alloc_port(map, self.net_ns_id(), self, addr).ok_or(SockError::WouldBlock)?;
         self.install_inet6_binding(UNSPEC, port, 0, false);
         map.entry((self.net_ns_id(), port))
             .or_default()
@@ -444,8 +444,9 @@ impl SocketFile {
         let ns = self.net_ns_id();
         let mut guard = INET6_DGRAM_BOUND.lock();
         let map = guard.get_or_insert_with(BTreeMap::new);
+        let bind_addr = inet_port::BindAddr::V6 { addr: ip, v6only };
         let port = if requested_port == 0 {
-            match alloc_port(map, ns, self) {
+            match alloc_port(map, ns, self, bind_addr) {
                 Some(p) => p,
                 None => return SocketOpResult::Err(SockError::AddrInUse),
             }
@@ -453,20 +454,11 @@ impl SocketFile {
             if conflicts(map, ns, requested_port, ip, self) {
                 return SocketOpResult::Err(SockError::AddrInUse);
             }
+            if let Err(e) = inet_port::reserve(self, requested_port, bind_addr) {
+                return SocketOpResult::Err(e);
+            }
             requested_port
         };
-        if let Err(e) = inet_port::reserve(self, port, inet_port::BindAddr::V6 { addr: ip, v6only })
-        {
-            if requested_port == 0 {
-                crate::ephemeral_port::free(
-                    AF_INET6,
-                    0,
-                    crate::ephemeral_port::SocketProto::Udp,
-                    port,
-                );
-            }
-            return SocketOpResult::Err(e);
-        }
         self.install_inet6_binding(ip, port, effective_scope, requested_port != 0);
         if scope_id != 0 {
             self.options.lock().bindtodevice_index = scope_id;
@@ -616,7 +608,7 @@ impl SocketFile {
                     }
                 }
             }
-            crate::ephemeral_port::free(AF_INET6, 0, crate::ephemeral_port::SocketProto::Udp, port);
+            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
             inet_port::release(self, port);
         }
     }
@@ -1096,10 +1088,31 @@ impl SocketFile {
             }
         }
         if port != 0 && !port_locked {
-            crate::ephemeral_port::free(AF_INET6, 0, crate::ephemeral_port::SocketProto::Udp, port);
+            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
         }
         inet_port::release(self, port);
     }
+}
+
+/// Whether a socket here sends from `(local_ip, local_port)` to
+/// `(peer_ip, peer_port)`.
+pub(super) fn sends(
+    net_ns_id: u64,
+    local_ip: [u8; 16],
+    local_port: u16,
+    peer_ip: [u8; 16],
+    peer_port: u16,
+    in_ifindex: u32,
+) -> bool {
+    let found = {
+        let guard = INET6_DGRAM_BOUND.lock();
+        guard.as_ref().and_then(|map| {
+            lookup(
+                map, net_ns_id, peer_ip, peer_port, local_ip, local_port, in_ifindex,
+            )
+        })
+    };
+    found.is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

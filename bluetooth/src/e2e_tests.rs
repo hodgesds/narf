@@ -403,11 +403,11 @@ kernel_test_in!(
 
 struct E2eCrypto;
 impl smp::SmpCrypto for E2eCrypto {
-    fn p256_keygen(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
-        ([0x11; 32], [0x22; 32], [0x33; 32])
+    fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+        Some(([0x11; 32], [0x22; 32], [0x33; 32]))
     }
-    fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> [u8; 32] {
-        [0x44; 32]
+    fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+        Some([0x44; 32])
     }
     fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
         // Deterministic — not a real MAC, but stable for state-machine
@@ -421,8 +421,8 @@ impl smp::SmpCrypto for E2eCrypto {
         }
         out
     }
-    fn rand128(&self) -> [u8; 16] {
-        [0x55; 16]
+    fn rand128(&self) -> Option<[u8; 16]> {
+        Some([0x55; 16])
     }
 }
 

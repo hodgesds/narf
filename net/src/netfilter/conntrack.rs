@@ -12,30 +12,42 @@
 //!   may rewrite this so it differs from `invert(original)`)
 //! - A state machine — `NEW` until a reply is seen, then `ESTABLISHED`.
 //!   TCP tracks a richer state derived from header flags.
-//! - An expiry deadline; entries idle past it are evicted.
+//! - An expiry deadline; an entry idle past it is gone.
 //!
-//! Hash table is bounded at `MAX_ENTRIES` (4096 by default) with LRU
-//! eviction. The map is keyed by the tuple in *both* directions
-//! (original and reply), so lookup from either side finds the same
-//! entry — matches `__nf_conntrack_find()` in
+//! A flow is tracked only in a namespace whose ruleset reads connection
+//! state or translates addresses, and gets its entry when its first packet
+//! has passed the filters (`nf_conntrack_confirm`). The table is bounded by
+//! `nf_conntrack_max`, sized by RAM. The map is keyed by the tuple in
+//! *both* directions (original and reply), so lookup from either side finds
+//! the same entry — matches `__nf_conntrack_find()` in
 //! `net/netfilter/nf_conntrack_core.c:790`.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Tuple, Verdict};
 
-/// Maximum tracked entries. LRU evicts beyond this.
-pub const MAX_ENTRIES: usize = 4096;
+/// `nf_conntrack_max`: the most flows one namespace tracks. The lower bound
+/// until [`set_max_from_ram`] ran.
+static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(1024);
+
+/// Entries one insertion looks at (`NF_CT_EVICTION_RANGE`).
+const SWEEP: usize = 8;
 
 /// Default expiry deadlines per protocol (nanoseconds).
 pub const UDP_DEFAULT_EXPIRY_NS: u64 = 30 * 1_000_000_000;
+/// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
+pub const UDP_STREAM_EXPIRY_NS: u64 = 120 * 1_000_000_000;
 pub const ICMP_DEFAULT_EXPIRY_NS: u64 = 30 * 1_000_000_000;
 pub const TCP_SYN_SENT_EXPIRY_NS: u64 = 120 * 1_000_000_000;
-pub const TCP_ESTABLISHED_EXPIRY_NS: u64 = 5 * 60 * 1_000_000_000;
+pub const TCP_SYN_RECV_EXPIRY_NS: u64 = 60 * 1_000_000_000;
+pub const TCP_ESTABLISHED_EXPIRY_NS: u64 = 5 * 24 * 3600 * 1_000_000_000;
+/// `TCP_CONNTRACK_UNACK`: a connection picked up in the middle of which only
+/// one side was seen.
+pub const TCP_UNACK_EXPIRY_NS: u64 = 5 * 60 * 1_000_000_000;
 pub const TCP_FIN_WAIT_EXPIRY_NS: u64 = 120 * 1_000_000_000;
 pub const TCP_TIME_WAIT_EXPIRY_NS: u64 = 120 * 1_000_000_000;
 pub const TCP_CLOSE_EXPIRY_NS: u64 = 10 * 1_000_000_000;
@@ -74,6 +86,28 @@ const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 const TCP_FIN: u8 = 0x01;
 
+/// `UDP_CT_UNREPLIED` flows become streams after this long.
+const UDP_STREAM_AFTER_NS: u64 = 2 * 1_000_000_000;
+
+/// `nf_conntrack_init_start`: the default `nf_conntrack_max` of a machine
+/// with `ram_bytes` of memory.
+pub(super) fn max_for_ram(ram_bytes: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    if ram_bytes > 4 * GIB {
+        262_144
+    } else if ram_bytes > GIB {
+        65_536
+    } else {
+        // 1/16384 of memory in 8-byte hash buckets, and an entry a bucket.
+        ((ram_bytes / 16384 / 8) as usize).max(1024)
+    }
+}
+
+/// Size the tables for `ram_bytes` of memory, at boot.
+pub fn set_max_from_ram(ram_bytes: u64) {
+    MAX_ENTRIES.store(max_for_ram(ram_bytes), Ordering::Relaxed);
+}
+
 /// One tracked flow.
 #[derive(Debug)]
 pub struct ConntrackEntry {
@@ -87,6 +121,13 @@ pub struct ConntrackEntry {
     pub state: CtState,
     /// TCP sub-state (only meaningful for TCP flows).
     pub tcp_state: Option<TcpCtState>,
+    /// `IPS_SEEN_REPLY`: the responder answered.
+    pub seen_reply: bool,
+    /// `IPS_ASSURED`: a full exchange was seen, so the entry is never given
+    /// up to make room.
+    pub assured: bool,
+    /// When the flow began, in monotonic ns.
+    created_ns: u64,
     /// Last-touch timestamp in monotonic ns.
     pub last_seen_ns: u64,
     /// Expiry deadline in monotonic ns. `last_seen_ns + per-state-ns`.
@@ -112,6 +153,9 @@ impl ConntrackEntry {
             reply: original.invert(),
             state,
             tcp_state,
+            seen_reply: false,
+            assured: false,
+            created_ns: now_ns,
             last_seen_ns: now_ns,
             expires_at_ns: now_ns + expiry,
         }
@@ -127,7 +171,9 @@ impl ConntrackEntry {
         self.last_seen_ns = now_ns;
         let exp = match L4Proto::from_u8(self.original.proto) {
             L4Proto::Tcp => match self.tcp_state {
-                Some(TcpCtState::SynSent | TcpCtState::SynRecv) => TCP_SYN_SENT_EXPIRY_NS,
+                Some(TcpCtState::SynSent) => TCP_SYN_SENT_EXPIRY_NS,
+                Some(TcpCtState::SynRecv) => TCP_SYN_RECV_EXPIRY_NS,
+                Some(TcpCtState::Established) if !self.seen_reply => TCP_UNACK_EXPIRY_NS,
                 Some(TcpCtState::Established) => TCP_ESTABLISHED_EXPIRY_NS,
                 Some(TcpCtState::FinWait | TcpCtState::CloseWait | TcpCtState::LastAck) => {
                     TCP_FIN_WAIT_EXPIRY_NS
@@ -136,6 +182,7 @@ impl ConntrackEntry {
                 Some(TcpCtState::Close) => TCP_CLOSE_EXPIRY_NS,
                 None => TCP_ESTABLISHED_EXPIRY_NS,
             },
+            L4Proto::Udp if self.assured => UDP_STREAM_EXPIRY_NS,
             L4Proto::Udp => UDP_DEFAULT_EXPIRY_NS,
             L4Proto::Icmp => ICMP_DEFAULT_EXPIRY_NS,
             L4Proto::Other(_) => UDP_DEFAULT_EXPIRY_NS,
@@ -144,151 +191,203 @@ impl ConntrackEntry {
     }
 }
 
+/// The flows of a table, under its one lock (then an entry's).
+#[derive(Debug)]
+struct Flows {
+    /// Tuple → Entry id. Both `original` and `reply` tuples are keyed
+    /// to the same id so a lookup from either side finds the flow.
+    by_tuple: BTreeMap<Tuple, u64>,
+    /// Entry storage, oldest flow first.
+    by_id: BTreeMap<u64, Arc<IrqSafeSpinLock<ConntrackEntry>>>,
+    next_id: u64,
+    /// Where the next [`Self::sweep`] begins.
+    cursor: u64,
+}
+
+impl Flows {
+    const fn new() -> Self {
+        Self {
+            by_tuple: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            next_id: 1,
+            cursor: 0,
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        let Some(entry) = self.by_id.remove(&id) else {
+            return;
+        };
+        let (original, reply) = {
+            let e = entry.lock();
+            (e.original, e.reply)
+        };
+        for tuple in [original, original.invert(), reply] {
+            if self.by_tuple.get(&tuple) == Some(&id) {
+                self.by_tuple.remove(&tuple);
+            }
+        }
+    }
+
+    /// Look at the next few entries, dropping the expired ones and, when the
+    /// table holds `max`, one more that is not assured: the one idle for
+    /// longest (`early_drop`, `gc_worker`). Every insertion pays for one
+    /// sweep, so expired entries go as new ones come, at a fixed cost.
+    fn sweep(&mut self, now_ns: u64, max: usize) {
+        let mut expired = [None; SWEEP];
+        let mut spare: Option<(u64, u64)> = None;
+        let mut last = None;
+        let window = self
+            .by_id
+            .range(self.cursor..)
+            .chain(self.by_id.range(..self.cursor));
+        for (slot, (id, entry)) in expired.iter_mut().zip(window) {
+            last = Some(*id);
+            let e = entry.lock();
+            if e.expires_at_ns <= now_ns {
+                *slot = Some(*id);
+            } else if !e.assured && spare.is_none_or(|(seen, _)| e.last_seen_ns < seen) {
+                spare = Some((e.last_seen_ns, *id));
+            }
+        }
+        self.cursor = last.map_or(0, |id| id + 1);
+        for id in expired.into_iter().flatten() {
+            self.remove(id);
+        }
+        if self.by_id.len() >= max {
+            if let Some((_, id)) = spare {
+                self.remove(id);
+            }
+        }
+    }
+}
+
 /// Connection-tracking table.
 #[derive(Debug)]
 pub struct Conntrack {
-    /// Tuple → Entry id. Both `original` and `reply` tuples are keyed
-    /// to the same id so a lookup from either side finds the flow.
-    by_tuple: IrqSafeSpinLock<BTreeMap<Tuple, u64>>,
-    /// Entry storage.
-    by_id: IrqSafeSpinLock<BTreeMap<u64, Arc<IrqSafeSpinLock<ConntrackEntry>>>>,
-    next_id: AtomicU64,
-    /// Hard cap on simultaneous entries.
+    flows: IrqSafeSpinLock<Flows>,
+    /// Hard cap on simultaneous entries; 0 is `nf_conntrack_max`.
     max_entries: usize,
 }
 
 impl Conntrack {
     pub const fn new(max_entries: usize) -> Self {
         Self {
-            by_tuple: IrqSafeSpinLock::new(BTreeMap::new()),
-            by_id: IrqSafeSpinLock::new(BTreeMap::new()),
-            next_id: AtomicU64::new(1),
+            flows: IrqSafeSpinLock::new(Flows::new()),
             max_entries,
         }
+    }
+
+    /// A table bounded by `nf_conntrack_max`.
+    pub const fn sized_by_ram() -> Self {
+        Self::new(0)
     }
 
     /// Look up an entry by tuple. Honors both original and reply
     /// directions — matches `__nf_conntrack_find()`.
     pub fn lookup(&self, t: &Tuple) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry>>> {
-        let id = *self.by_tuple.lock().get(t)?;
-        self.by_id.lock().get(&id).cloned()
+        let flows = self.flows.lock();
+        let id = flows.by_tuple.get(t)?;
+        flows.by_id.get(id).cloned()
+    }
+
+    /// [`Self::lookup`] of a flow that has not expired
+    /// (`nf_conntrack_find_get`).
+    fn find(&self, t: &Tuple, now_ns: u64) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry>>> {
+        let mut flows = self.flows.lock();
+        let id = *flows.by_tuple.get(t)?;
+        let entry = flows.by_id.get(&id)?.clone();
+        let expired = entry.lock().expires_at_ns <= now_ns;
+        if expired {
+            flows.remove(id);
+            return None;
+        }
+        Some(entry)
     }
 
     /// Number of tracked flows.
     pub fn len(&self) -> usize {
-        self.by_id.lock().len()
+        self.flows.lock().by_id.len()
     }
 
     /// True when no flows are currently tracked.
     pub fn is_empty(&self) -> bool {
-        self.by_id.lock().is_empty()
-    }
-
-    /// Evict the least-recently-seen entry. Called only when at capacity
-    /// (`len == max_entries`), so the O(n) scan over `by_id` is off the
-    /// per-packet path. Picks the entry with the smallest `last_seen_ns`
-    /// (every packet refreshes its entry's `last_seen_ns` via
-    /// `refresh_expiry`, so this is a true LRU without a separate
-    /// per-packet-maintained list). Conntrack is best-effort, so evicting
-    /// an approximately-oldest flow is always safe (it re-tracks on its
-    /// next packet).
-    fn evict_oldest(&self) {
-        let victim_id = {
-            let by = self.by_id.lock();
-            by.iter()
-                .min_by_key(|(_, e)| e.lock().last_seen_ns)
-                .map(|(id, _)| *id)
-        };
-        let Some(victim_id) = victim_id else {
-            return;
-        };
-        let entry = self.by_id.lock().remove(&victim_id);
-        if let Some(e) = entry {
-            let g = e.lock();
-            let orig = g.original;
-            let reply = g.reply;
-            drop(g);
-            let mut by = self.by_tuple.lock();
-            by.remove(&orig);
-            by.remove(&reply);
-        }
+        self.flows.lock().by_id.is_empty()
     }
 
     /// Insert a new flow originating from `original`. Returns the new
     /// entry's Arc. If a same-tuple entry already exists, returns the
-    /// existing one (no double-insert).
-    pub fn insert_new(&self, original: Tuple, now_ns: u64) -> Arc<IrqSafeSpinLock<ConntrackEntry>> {
-        if let Some(e) = self.lookup(&original) {
-            return e;
+    /// existing one (no double-insert). `None` when the table is full and
+    /// no entry nearby may be given up (`__nf_conntrack_alloc`).
+    pub fn insert_new(
+        &self,
+        original: Tuple,
+        now_ns: u64,
+    ) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry>>> {
+        if let Some(e) = self.find(&original, now_ns) {
+            return Some(e);
         }
-        // Evict the oldest entry if at capacity.
-        if self.by_id.lock().len() >= self.max_entries {
-            self.evict_oldest();
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let max = match self.max_entries {
+            0 => MAX_ENTRIES.load(Ordering::Relaxed),
+            max => max,
+        };
         let entry = Arc::new(IrqSafeSpinLock::new(ConntrackEntry::new(
-            id, original, now_ns,
+            0, original, now_ns,
         )));
+        let mut flows = self.flows.lock();
+        // Another CPU may have inserted the flow since.
+        if let Some(e) = flows
+            .by_tuple
+            .get(&original)
+            .and_then(|id| flows.by_id.get(id))
         {
-            let reply = entry.lock().reply;
-            let mut by = self.by_tuple.lock();
-            by.insert(original, id);
-            by.insert(reply, id);
+            return Some(e.clone());
         }
-        self.by_id.lock().insert(id, entry.clone());
-        entry
+        flows.sweep(now_ns, max);
+        if flows.by_id.len() >= max {
+            return None;
+        }
+        let id = flows.next_id;
+        flows.next_id += 1;
+        entry.lock().id = id;
+        flows.by_tuple.insert(original, id);
+        // A flow the other way that has this reply tuple keeps it.
+        flows.by_tuple.entry(original.invert()).or_insert(id);
+        flows.by_id.insert(id, entry.clone());
+        Some(entry)
     }
 
-    /// Update the per-tuple index after NAT changes the reply tuple.
-    /// Removes the old reply key and inserts the new one.
-    pub fn update_reply_tuple(&self, id: u64, old_reply: Tuple, new_reply: Tuple) {
-        let mut by = self.by_tuple.lock();
-        by.remove(&old_reply);
-        by.insert(new_reply, id);
+    /// Find entry `id` by the reply tuple NAT gave it as well. The reply to
+    /// the original tuple stays: it is what a reply looks like once its
+    /// destination was restored.
+    pub fn add_reply_tuple(&self, id: u64, reply: Tuple) {
+        self.flows.lock().by_tuple.insert(reply, id);
     }
 
     /// Walk every entry's expiry and evict the stale ones. Returns
     /// the number of entries removed.
     pub fn reap_expired(&self, now_ns: u64) -> usize {
-        let stale_ids: alloc::vec::Vec<u64> = {
-            let by = self.by_id.lock();
-            by.iter()
-                .filter_map(|(id, e)| {
-                    let g = e.lock();
-                    if g.expires_at_ns <= now_ns {
-                        Some(*id)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        let n = stale_ids.len();
-        for id in stale_ids {
-            let entry = self.by_id.lock().remove(&id);
-            if let Some(e) = entry {
-                let g = e.lock();
-                let orig = g.original;
-                let reply = g.reply;
-                drop(g);
-                let mut by = self.by_tuple.lock();
-                by.remove(&orig);
-                by.remove(&reply);
-            }
+        let mut flows = self.flows.lock();
+        let stale: alloc::vec::Vec<u64> = flows
+            .by_id
+            .iter()
+            .filter(|(_, e)| e.lock().expires_at_ns <= now_ns)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &stale {
+            flows.remove(*id);
         }
-        n
+        stale.len()
     }
 
-    /// Reset the table — wipe entries, LRU, and id counter.
+    /// Reset the table — wipe entries and id counter.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
-        self.by_tuple.lock().clear();
-        self.by_id.lock().clear();
-        self.next_id.store(1, Ordering::Relaxed);
+        *self.flows.lock() = Flows::new();
     }
 }
 
-static CT: Conntrack = Conntrack::new(MAX_ENTRIES);
+static CT: Conntrack = Conntrack::sized_by_ram();
 
 pub fn ct() -> &'static Conntrack {
     &CT
@@ -303,7 +402,7 @@ pub fn __reset_for_test() {
 /// Snapshot of one conntrack entry for `/proc/net/nf_conntrack`.
 /// Linux's `ct_seq_show` emits one line per entry; we copy minimal
 /// data out of the locked entry so the render loop doesn't hold
-/// the global table lock.
+/// the table's lock.
 #[derive(Clone, Debug)]
 pub struct ConntrackSnapshot {
     pub id: u64,
@@ -339,56 +438,75 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<ConntrackSnapshot> {
 }
 
 fn snapshot_from(table: &Conntrack) -> alloc::vec::Vec<ConntrackSnapshot> {
-    let by_id = table.by_id.lock();
-    let mut out = alloc::vec::Vec::with_capacity(by_id.len());
     let now = narf_scheduler::narf_time::monotonic_ns();
-    for entry in by_id.values() {
-        let e = entry.lock();
-        let l4_num = e.original.proto;
-        let l4_name = match super::L4Proto::from_u8(l4_num) {
-            super::L4Proto::Tcp => "tcp",
-            super::L4Proto::Udp => "udp",
-            super::L4Proto::Icmp => "icmp",
-            super::L4Proto::Other(_) => "other",
-        };
-        let state_str = match (l4_name, e.state, e.tcp_state) {
-            ("tcp", _, Some(TcpCtState::SynSent)) => "SYN_SENT",
-            ("tcp", _, Some(TcpCtState::SynRecv)) => "SYN_RECV",
-            ("tcp", _, Some(TcpCtState::Established)) => "ESTABLISHED",
-            ("tcp", _, Some(TcpCtState::FinWait)) => "FIN_WAIT",
-            ("tcp", _, Some(TcpCtState::CloseWait)) => "CLOSE_WAIT",
-            ("tcp", _, Some(TcpCtState::LastAck)) => "LAST_ACK",
-            ("tcp", _, Some(TcpCtState::TimeWait)) => "TIME_WAIT",
-            ("tcp", _, Some(TcpCtState::Close)) => "CLOSE",
-            (_, CtState::Established, _) => "ESTABLISHED",
-            (_, CtState::New, _) => "NEW",
-            (_, CtState::Related, _) => "RELATED",
-            (_, CtState::Invalid, _) => "INVALID",
-        };
-        let timeout = (e.expires_at_ns.saturating_sub(now) / 1_000_000_000) as u32;
-        out.push(ConntrackSnapshot {
-            id: e.id,
-            l3proto: "ipv4",
-            l3proto_num: 2,
-            l4proto: l4_name,
-            l4proto_num: l4_num,
-            timeout,
-            state: state_str,
-            orig_src: e.original.src_ip,
-            orig_dst: e.original.dst_ip,
-            orig_sport: e.original.src_port,
-            orig_dport: e.original.dst_port,
-            reply_src: e.reply.src_ip,
-            reply_dst: e.reply.dst_ip,
-            reply_sport: e.reply.src_port,
-            reply_dport: e.reply.dst_port,
-            assured: e.state == CtState::Established,
-            use_count: 1,
-        });
+    let mut out = alloc::vec::Vec::new();
+    let mut next = 0u64;
+    // A few entries at a time: packets wait for the table's lock.
+    loop {
+        let page: alloc::vec::Vec<_> = table
+            .flows
+            .lock()
+            .by_id
+            .range(next..)
+            .take(64)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        if page.is_empty() {
+            return out;
+        }
+        for entry in &page {
+            let e = entry.lock();
+            next = e.id + 1;
+            if e.expires_at_ns > now {
+                out.push(snapshot_entry(&e, now));
+            }
+        }
     }
-    out
 }
 
+fn snapshot_entry(e: &ConntrackEntry, now: u64) -> ConntrackSnapshot {
+    let l4_num = e.original.proto;
+    let l4_name = match super::L4Proto::from_u8(l4_num) {
+        super::L4Proto::Tcp => "tcp",
+        super::L4Proto::Udp => "udp",
+        super::L4Proto::Icmp => "icmp",
+        super::L4Proto::Other(_) => "other",
+    };
+    let state_str = match (l4_name, e.state, e.tcp_state) {
+        ("tcp", _, Some(TcpCtState::SynSent)) => "SYN_SENT",
+        ("tcp", _, Some(TcpCtState::SynRecv)) => "SYN_RECV",
+        ("tcp", _, Some(TcpCtState::Established)) => "ESTABLISHED",
+        ("tcp", _, Some(TcpCtState::FinWait)) => "FIN_WAIT",
+        ("tcp", _, Some(TcpCtState::CloseWait)) => "CLOSE_WAIT",
+        ("tcp", _, Some(TcpCtState::LastAck)) => "LAST_ACK",
+        ("tcp", _, Some(TcpCtState::TimeWait)) => "TIME_WAIT",
+        ("tcp", _, Some(TcpCtState::Close)) => "CLOSE",
+        (_, CtState::Established, _) => "ESTABLISHED",
+        (_, CtState::New, _) => "NEW",
+        (_, CtState::Related, _) => "RELATED",
+        (_, CtState::Invalid, _) => "INVALID",
+    };
+    let timeout = (e.expires_at_ns.saturating_sub(now) / 1_000_000_000) as u32;
+    ConntrackSnapshot {
+        id: e.id,
+        l3proto: "ipv4",
+        l3proto_num: 2,
+        l4proto: l4_name,
+        l4proto_num: l4_num,
+        timeout,
+        state: state_str,
+        orig_src: e.original.src_ip,
+        orig_dst: e.original.dst_ip,
+        orig_sport: e.original.src_port,
+        orig_dport: e.original.dst_port,
+        reply_src: e.reply.src_ip,
+        reply_dst: e.reply.dst_ip,
+        reply_sport: e.reply.src_port,
+        reply_dport: e.reply.dst_port,
+        assured: e.assured,
+        use_count: 1,
+    }
+}
 /// Advance a TCP entry's sub-state based on inbound flags + direction.
 /// `is_reply` is true when the packet matches the reply tuple (or
 /// equivalently, originated from the responder).
@@ -402,6 +520,10 @@ pub fn tcp_advance(
     let cur = e.tcp_state.unwrap_or(TcpCtState::SynSent);
     let new = next_tcp_state(cur, flags, is_reply);
     e.tcp_state = Some(new);
+    e.seen_reply |= is_reply;
+    e.assured |= e.seen_reply
+        && new == TcpCtState::Established
+        && matches!(cur, TcpCtState::SynRecv | TcpCtState::Established);
     e.state = match new {
         TcpCtState::Established => CtState::Established,
         TcpCtState::SynSent | TcpCtState::SynRecv => CtState::New,
@@ -463,67 +585,207 @@ fn next_tcp_state(cur: TcpCtState, flags: u8, is_reply: bool) -> TcpCtState {
     }
 }
 
-/// Apply the conntrack hook at PRE_ROUTING (and again at LOCAL_OUT) —
-/// looks the packet up by tuple, creates the entry if missing,
-/// advances TCP state, refreshes UDP/ICMP expiry, and tags
-/// `ctx.conntrack_id` for downstream hooks.
-pub fn conntrack_hook(ctx: &mut PktCtx<'_>) -> Verdict {
-    let tuple = match parse_tuple_ipv4(ctx.packet()) {
-        Some(t) => t,
-        None => return Verdict::Accept,
+/// The TCP flags of `packet`, whose protocol is TCP. `None` when its header
+/// is cut short.
+fn tcp_flags(packet: &[u8]) -> Option<u8> {
+    // TCP flags are byte 13 of the TCP header, which starts after IHL words.
+    let l4 = super::ipv4_l4_offset(packet)?;
+    packet.get(l4 + 13).copied()
+}
+
+/// Whether a packet of no known flow may begin one. For TCP that is a SYN,
+/// or an ACK of a connection older than the table (`tcp_new` with
+/// `nf_conntrack_tcp_loose`); for ICMP a request (`icmp_new`).
+fn begins_flow(tuple: &Tuple, flags: Option<u8>) -> bool {
+    match L4Proto::from_u8(tuple.proto) {
+        L4Proto::Tcp => flags.is_some_and(|flags| {
+            if flags & TCP_SYN != 0 {
+                flags & (TCP_ACK | TCP_RST) == 0
+            } else {
+                flags & TCP_ACK != 0 && flags & (TCP_RST | TCP_FIN) == 0
+            }
+        }),
+        L4Proto::Icmp => matches!(tuple.src_port >> 8, 8 | 13 | 15 | 17),
+        L4Proto::Udp | L4Proto::Other(_) => true,
+    }
+}
+
+/// `nf_conntrack_in`: find the packet's flow, note the packet in it and tag
+/// `ctx.conntrack_id` for downstream hooks. With `create`, a flow's first
+/// packet gets its entry, or is dropped when the table is full.
+fn track(table: &Conntrack, ctx: &mut PktCtx<'_>, create: bool) -> Verdict {
+    // A later fragment has no ports to tell its flow by.
+    if super::ipv4_is_later_fragment(ctx.packet()) {
+        return Verdict::Accept;
+    }
+    let Some(tuple) = parse_tuple_ipv4(ctx.packet()) else {
+        return Verdict::Accept;
     };
+    let tcp = L4Proto::from_u8(tuple.proto) == L4Proto::Tcp;
+    let flags = if tcp { tcp_flags(ctx.packet()) } else { None };
     let now = narf_scheduler::narf_time::monotonic_ns();
-    let namespace = (ctx.net_ns_id != 0).then(|| super::namespace::get(ctx.net_ns_id));
-    let table = namespace
+    let mut found = table.find(&tuple, now);
+    // `nf_conntrack_tcp_packet`: a SYN over a closed connection is a new
+    // flow that uses its ports again.
+    let syn = flags.is_some_and(|f| f & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN);
+    let closed = found
         .as_ref()
-        .map_or(&CT, |namespace| &namespace.conntrack);
-    let entry = table
-        .lookup(&tuple)
-        .unwrap_or_else(|| table.insert_new(tuple, now));
-    let id = entry.lock().id;
-    ctx.conntrack_id = Some(id);
+        .map(|entry| {
+            let e = entry.lock();
+            (e.id, e.tcp_state)
+        })
+        .filter(|(_, state)| matches!(state, Some(TcpCtState::TimeWait | TcpCtState::Close)));
+    if let (true, Some((id, _))) = (syn, closed) {
+        table.flows.lock().remove(id);
+        found = None;
+    }
+    let entry = match found {
+        Some(entry) => entry,
+        None if !create || !begins_flow(&tuple, flags) => return Verdict::Accept,
+        None => {
+            let Some(entry) = table.insert_new(tuple, now) else {
+                return Verdict::Drop;
+            };
+            if tcp && !syn {
+                entry.lock().tcp_state = Some(TcpCtState::Established);
+            }
+            entry
+        }
+    };
 
     // Direction: matches original if `tuple == entry.original`.
-    let original = entry.lock().original;
-    let is_reply = tuple != original;
-
-    // Update state.
-    match L4Proto::from_u8(tuple.proto) {
-        L4Proto::Tcp => {
-            // TCP flags are byte 13 of the TCP header, which starts after
-            // IHL words — and a later fragment carries no TCP header at all.
-            let flags_off = super::ipv4_l4_offset(ctx.packet()).map_or(usize::MAX, |o| o + 13);
-            if !super::ipv4_is_later_fragment(ctx.packet()) && ctx.packet().len() > flags_off {
-                let flags = ctx.packet()[flags_off];
-                tcp_advance(&entry, flags, is_reply, now);
-            }
+    let is_reply = {
+        let e = entry.lock();
+        ctx.conntrack_id = Some(e.id);
+        tuple != e.original
+    };
+    if let Some(flags) = flags {
+        tcp_advance(&entry, flags, is_reply, now);
+    } else if !tcp {
+        let mut e = entry.lock();
+        if is_reply {
+            e.seen_reply = true;
+            e.state = CtState::Established;
         }
-        L4Proto::Udp => {
-            let mut e = entry.lock();
-            if is_reply && e.state == CtState::New {
-                e.state = CtState::Established;
-            }
-            e.refresh_expiry(now);
-        }
-        L4Proto::Icmp => {
-            let mut e = entry.lock();
-            if is_reply && e.state == CtState::New {
-                e.state = CtState::Established;
-            }
-            e.refresh_expiry(now);
-        }
-        L4Proto::Other(_) => {
-            let mut e = entry.lock();
-            e.refresh_expiry(now);
-        }
+        // `nf_conntrack_udp_packet`: a stream, past one exchange.
+        e.assured |= tuple.proto == L4Proto::Udp.as_u8()
+            && e.seen_reply
+            && now > e.created_ns + UDP_STREAM_AFTER_NS;
+        e.refresh_expiry(now);
     }
     Verdict::Accept
 }
 
+/// The flow an ICMP error reports on: the one of the packet it quotes
+/// (`nf_conntrack_inet_error`).
+fn quoted_tuple(packet: &[u8], tuple: &Tuple) -> Option<Tuple> {
+    if tuple.proto != L4Proto::Icmp.as_u8() || !matches!(tuple.src_port >> 8, 3 | 4 | 5 | 11 | 12) {
+        return None;
+    }
+    let l4 = super::ipv4_l4_offset(packet)?;
+    parse_tuple_ipv4(packet.get(l4 + 8..)?)
+}
+
+/// What `ct state` is for `packet` (`nft_ct_get_eval`): any packet of a flow
+/// whose responder answered, and any answer, is established.
+pub(super) fn packet_state(table: &Conntrack, packet: &[u8]) -> CtState {
+    if super::ipv4_is_later_fragment(packet) {
+        return CtState::Invalid;
+    }
+    let Some(tuple) = parse_tuple_ipv4(packet) else {
+        return CtState::Invalid;
+    };
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    if let Some(entry) = table.find(&tuple, now) {
+        let e = entry.lock();
+        return if e.seen_reply || tuple != e.original {
+            CtState::Established
+        } else {
+            CtState::New
+        };
+    }
+    if let Some(quoted) = quoted_tuple(packet, &tuple) {
+        // The error goes to the sender of the packet it quotes, the way an
+        // answer to that packet goes.
+        let known = quoted.src_ip == tuple.dst_ip && table.find(&quoted.invert(), now).is_some();
+        return if known {
+            CtState::Related
+        } else {
+            CtState::Invalid
+        };
+    }
+    let flags = if L4Proto::from_u8(tuple.proto) == L4Proto::Tcp {
+        tcp_flags(packet)
+    } else {
+        None
+    };
+    if begins_flow(&tuple, flags) {
+        CtState::New
+    } else {
+        CtState::Invalid
+    }
+}
+
+/// Run `f` on the table of namespace `net_ns_id` if anything there needs
+/// connection tracking: a rule that reads its state or an address
+/// translation (`nf_ct_netns_get`).
+fn if_used(net_ns_id: u64, f: impl FnOnce(&Conntrack) -> Verdict) -> Verdict {
+    if net_ns_id == 0 {
+        return if super::filter::filter().uses_conntrack() || super::nat::nat().has_rules() {
+            f(&CT)
+        } else {
+            Verdict::Accept
+        };
+    }
+    match super::namespace::lookup(net_ns_id) {
+        Some(ns) if ns.filter.uses_conntrack() || ns.nat.has_rules() => f(&ns.conntrack),
+        _ => Verdict::Accept,
+    }
+}
+
+/// Track a packet at once: [`conntrack_in`] and [`conntrack_confirm`] in
+/// one, whether or not a rule needs it.
+pub fn conntrack_hook(ctx: &mut PktCtx<'_>) -> Verdict {
+    if ctx.net_ns_id == 0 {
+        return track(&CT, ctx, true);
+    }
+    let namespace = super::namespace::get(ctx.net_ns_id);
+    track(&namespace.conntrack, ctx, true)
+}
+
+/// PRE_ROUTING and LOCAL_OUT: note the packet in the flow it belongs to.
+fn conntrack_in(ctx: &mut PktCtx<'_>) -> Verdict {
+    if_used(ctx.net_ns_id, |table| track(table, ctx, false))
+}
+
+/// LOCAL_IN and POST_ROUTING, after every filter (`nf_conntrack_confirm`): a
+/// flow whose first packet got this far has its entry from now on. A packet
+/// that was dropped leaves none.
+fn conntrack_confirm(ctx: &mut PktCtx<'_>) -> Verdict {
+    // Address translation made, or found, the entry before it changed the
+    // packet.
+    if ctx.conntrack_id.is_some() {
+        return Verdict::Accept;
+    }
+    if_used(ctx.net_ns_id, |table| {
+        let known = parse_tuple_ipv4(ctx.packet()).is_some_and(|tuple| {
+            let now = narf_scheduler::narf_time::monotonic_ns();
+            table.find(&tuple, now).is_some()
+        });
+        if known {
+            return Verdict::Accept;
+        }
+        track(table, ctx, true)
+    })
+}
+
 /// Register the conntrack hooks at PRE_ROUTING and LOCAL_OUT with
 /// priority -200 (matches `NF_IP_PRI_CONNTRACK` in Linux
-/// `include/uapi/linux/netfilter_ipv4.h:51`).
+/// `include/uapi/linux/netfilter_ipv4.h:51`), and at LOCAL_IN and
+/// POST_ROUTING last (`NF_IP_PRI_CONNTRACK_CONFIRM`).
 pub fn register_default_hooks() {
-    super::nf_register_hook(HookPoint::PreRouting, -200, conntrack_hook);
-    super::nf_register_hook(HookPoint::LocalOut, -200, conntrack_hook);
+    super::nf_register_hook(HookPoint::PreRouting, -200, conntrack_in);
+    super::nf_register_hook(HookPoint::LocalOut, -200, conntrack_in);
+    super::nf_register_hook(HookPoint::LocalIn, i32::MAX, conntrack_confirm);
+    super::nf_register_hook(HookPoint::PostRouting, i32::MAX, conntrack_confirm);
 }

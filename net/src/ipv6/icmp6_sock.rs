@@ -46,6 +46,8 @@ pub struct Icmp6Msg {
 
 #[derive(Debug)]
 struct Sock {
+    /// `sock_net(sk)`: only messages received in this namespace reach it.
+    net_ns_id: u64,
     /// 256-bit type filter where bit `t` set means "block type t"
     /// (Linux `struct icmp6_filter` semantics: 0 = pass, 1 = block).
     /// Default `[0u32; 8]` passes all types.
@@ -60,10 +62,16 @@ static SOCKS: IrqSafeSpinLock<BTreeMap<u32, Arc<IrqSafeSpinLock<Sock>>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// Open a new ICMPv6 socket. Returns its id.
+/// Open a new ICMPv6 socket in the initial network namespace.
 pub fn open(echo_id: u16) -> u32 {
+    open_in(0, echo_id)
+}
+
+/// Open a new ICMPv6 socket in namespace `net_ns_id`. Returns its id.
+pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let s = Sock {
+        net_ns_id,
         filter: [0u32; 8],
         queue: VecDeque::new(),
         echo_id,
@@ -71,6 +79,14 @@ pub fn open(echo_id: u16) -> u32 {
     };
     SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
     id
+}
+
+/// Move a socket to namespace `net_ns_id`.
+pub fn set_net_ns(id: u32, net_ns_id: u64) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        sock.lock().net_ns_id = net_ns_id;
+    }
 }
 
 /// Close a socket; drop its queue.
@@ -118,17 +134,20 @@ pub fn set_filter(id: u32, types: &[u8]) -> bool {
     true
 }
 
-/// Deliver an inbound ICMPv6 message whose device and hop limit are not
-/// known (ifindex 0, hop limit 255).
-pub fn on_rx(src_ip: [u8; 16], dst_ip: [u8; 16], typ: u8, code: u8, body: &[u8]) {
-    on_rx_on(0, 255, src_ip, dst_ip, typ, code, body);
+/// Deliver an inbound ICMPv6 message of namespace `net_ns_id` whose device
+/// and hop limit are not known (ifindex 0, hop limit 255).
+pub fn on_rx(net_ns_id: u64, src_ip: [u8; 16], dst_ip: [u8; 16], typ: u8, code: u8, body: &[u8]) {
+    on_rx_on(net_ns_id, 0, 255, src_ip, dst_ip, typ, code, body);
 }
 
-/// Deliver an inbound ICMPv6 message that arrived on `ifindex` with IPv6
-/// hop limit `hop_limit` to whichever socket matches (`rawv6_rcv`). The
-/// socket layer reports both as `rawv6_recvmsg` / `ip6_datagram_recv_ctl`
-/// do. Called from `ipv6_stack::handle_icmp6`.
+/// Deliver an inbound ICMPv6 message that arrived on `ifindex`, a device of
+/// namespace `net_ns_id`, with IPv6 hop limit `hop_limit` to whichever of
+/// that namespace's sockets matches (`rawv6_rcv`, `raw_v6_match`). The
+/// socket layer reports device and hop limit as `rawv6_recvmsg` /
+/// `ip6_datagram_recv_ctl` do. Called from `ipv6_stack::handle_icmp6`.
+#[allow(clippy::too_many_arguments)]
 pub fn on_rx_on(
+    net_ns_id: u64,
     ifindex: u32,
     hop_limit: u8,
     src_ip: [u8; 16],
@@ -149,6 +168,10 @@ pub fn on_rx_on(
     };
     for arc in &socks {
         let mut g = arc.lock();
+        // `net_eq(net, sock_net(sk))`.
+        if g.net_ns_id != net_ns_id {
+            continue;
+        }
         let w = (typ / 32) as usize;
         let b = 1u32 << (typ % 32);
         let blocked = (g.filter[w] & b) != 0;

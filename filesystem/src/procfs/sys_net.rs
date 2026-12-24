@@ -31,6 +31,8 @@
 //! | `ipv6/conf/<dev>/accept_ra`    | `net::ipv6_stack` RA processing        |
 //! | `ipv6/conf/<dev>/autoconf`     | ditto, SLAAC on a PIO                  |
 //! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
+//! | `ipv6/conf/<dev>/max_addresses` | ditto, how many addresses it may add  |
+//! | `ipv6/conf/<dev>/accept_redirects` | `net::ipv6::ndp::on_redirect`      |
 //!
 //! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
 //! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
@@ -60,8 +62,8 @@
 //! - `tcp_congestion_control` / `tcp_cong_alg_name()` — no caller outside
 //!   tests; the TCP stack does not select its algorithm from this.
 //! - `ip_local_port_range` / `ephemeral_port_range()` — no caller outside
-//!   tests. `tcp::core::fresh_local_port` is a bare incrementing counter and
-//!   `udp_sock` has its own `UDP_EPHEMERAL_MIN/MAX` constants.
+//!   tests. `tcp::core` and `udp_sock` in `narf-net` and `ephemeral_port` in
+//!   `narf-userspace` use the default range as constants.
 //! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — stored in
 //!   `narf_lib::sysctl::ipv6` with the per-device keys (#2034); the
 //!   forwarding datapath that reads it is the remaining lane.
@@ -186,7 +188,8 @@ static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
 
 static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
 // `conf.{all,default,<dev>}.{accept_ra, autoconf, use_tempaddr,
-// disable_ipv6, addr_gen_mode, hop_limit, mtu}` live in
+// disable_ipv6, addr_gen_mode, hop_limit, mtu, forwarding,
+// accept_redirects, max_addresses}` live in
 // `narf_lib::sysctl::ipv6`, where the IPv6 stack reads them.
 
 fn read_i32(v: i32) -> String {
@@ -863,6 +866,16 @@ pub fn register_all() {
         "net/ipv6/conf/all/forwarding",
         "net/ipv6/conf/default/forwarding",
         V6::Forwarding
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/accept_redirects",
+        "net/ipv6/conf/default/accept_redirects",
+        V6::AcceptRedirects
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/max_addresses",
+        "net/ipv6/conf/default/max_addresses",
+        V6::MaxAddresses
     );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",

@@ -233,9 +233,10 @@ pub struct Tcb {
     /// IPv4 next hop `remote_mac` belongs to (the route's gateway, or the
     /// peer itself on-link — `rt_nexthop`).
     pub nexthop: [u8; 4],
-    /// `sk_bound_dev_if` of an IPv4 connection: its segments leave through
-    /// this device and its next hop is that device's neighbour; 0 routes
-    /// each segment by destination.
+    /// `sk_bound_dev_if`: only segments that arrive on this device match the
+    /// socket; 0 is any device. An IPv4 connection's segments also leave
+    /// through it, with that device's neighbour as next hop; 0, and IPv6,
+    /// route each segment by destination.
     pub oif: u32,
     /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` through
     /// `rt_tos2priority`): every segment's `skb->priority`
@@ -1351,8 +1352,6 @@ fn tcb_shard(id: u32) -> usize {
 }
 
 static NEXT_TCB_ID: AtomicU32 = AtomicU32::new(1);
-/// Rotating start offset into `ip_local_port_range` for [`pick_local_port`].
-static NEXT_LOCAL_PORT: AtomicU32 = AtomicU32::new(0);
 
 // ── Fast TCB lookup indexes (off the global by-id TCB_TABLE lock) ────
 //
@@ -1648,31 +1647,76 @@ fn fresh_tcb_id() -> u32 {
 pub const LOCAL_PORT_LOW: u16 = 32768;
 pub const LOCAL_PORT_HIGH: u16 = 60999;
 
+/// `INET_TABLE_PERTURB_SIZE`.
+const PORT_PERTURB_SIZE: usize = 1 << 16;
+/// `table_perturb` (net/ipv4/inet_hashtables.c): how far each group of
+/// destinations has moved through the port range. A destination's place in
+/// the range is its keyed hash plus this, so a zeroed table gives nothing
+/// away.
+static PORT_PERTURB: [AtomicU32; PORT_PERTURB_SIZE] =
+    [const { AtomicU32::new(0) }; PORT_PERTURB_SIZE];
+
 /// Pick the local port for an active open, Linux `__inet_hash_connect`:
-/// walk `ip_local_port_range` from a rotating offset and take the first port
-/// whose 4-tuple with this destination is unused — a TIME-WAIT connection
-/// counts as in use (`tcp_tw_reuse` only applies to loopback) — and that no
-/// listener holds. `None` when the range is exhausted for this destination:
-/// connect() fails with EADDRNOTAVAIL.
+/// walk `ip_local_port_range` from an offset that belongs to this
+/// destination and take the first port whose 4-tuple with it is unused — a
+/// TIME-WAIT connection counts as in use (`tcp_tw_reuse` only applies to
+/// loopback) — and that no listener holds. `None` when the range is
+/// exhausted for this destination: connect() fails with EADDRNOTAVAIL.
 ///
-/// The old allocator was a bare counter cast to u16: after 16384 connects it
-/// wrapped through port 0 and the well-known ports and handed out tuples
-/// still held by TIME-WAIT connections, whose index entry the new connection
-/// then overwrote — and the TIME-WAIT expiry removed the NEW connection's
-/// index entry, leaving it unreachable.
-fn pick_local_port(mut in_use: impl FnMut(u16) -> bool) -> Option<u16> {
+/// `port_offset` is the keyed hash of the addresses and the remote port
+/// ([`ipv4_port_offset`] / [`ipv6_port_offset`]). Its high half is where the
+/// walk starts and its low half selects the table entry that advances it by
+/// a random step, so the ports one peer sees do not tell the ports used
+/// towards another (RFC 6056 §3.3.4).
+fn pick_local_port(port_offset: u64, mut in_use: impl FnMut(u16) -> bool) -> Option<u16> {
     let span = u32::from(LOCAL_PORT_HIGH - LOCAL_PORT_LOW) + 1;
-    let start = NEXT_LOCAL_PORT.fetch_add(1, Ordering::Relaxed);
+    let perturb = &PORT_PERTURB[port_offset as usize & (PORT_PERTURB_SIZE - 1)];
+    let offset = perturb
+        .load(Ordering::Relaxed)
+        .wrapping_add((port_offset >> 32) as u32)
+        % span;
     for i in 0..span {
-        let port = LOCAL_PORT_LOW + ((start.wrapping_add(i)) % span) as u16;
+        let port = LOCAL_PORT_LOW + ((offset + i) % span) as u16;
         if !in_use(port) {
-            // Resume after this port next time, as Linux advances its
-            // per-destination offset.
-            NEXT_LOCAL_PORT.fetch_add(i, Ordering::Relaxed);
+            // Resume after this port next time, past a random few when the
+            // walk was short.
+            let step = i.max(crate::ip_output::get_random_u32_below(8)) + 1;
+            perturb.fetch_add(step, Ordering::Relaxed);
             return Some(port);
         }
     }
     None
+}
+
+/// `secure_ipv4_port_ephemeral` (net/core/secure_seq.c): the keyed hash
+/// [`pick_local_port`] starts from. The word count keeps it apart from
+/// [`secure_tcp_seq`] under the same key.
+fn ipv4_port_offset(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], dport: u16) -> u64 {
+    crate::ip_output::siphash24(
+        tcp_seq_key(),
+        &[
+            u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
+            u64::from(dport),
+            net_ns_id,
+            0,
+        ],
+    )
+}
+
+/// `secure_ipv6_port_ephemeral`.
+fn ipv6_port_offset(net_ns_id: u64, saddr: [u8; 16], daddr: [u8; 16], dport: u16) -> u64 {
+    let [s0, s1] = addr6_words(&saddr);
+    let [d0, d1] = addr6_words(&daddr);
+    crate::ip_output::siphash24(
+        tcp_seq_key(),
+        &[s0, s1, d0, d1, u64::from(dport), net_ns_id, 0],
+    )
+}
+
+/// An IPv6 address as two hash words.
+fn addr6_words(addr: &[u8; 16]) -> [u64; 2] {
+    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+    [word(&addr[..8]), word(&addr[8..])]
 }
 
 /// Serialises an active open's port choice with its index insertion.
@@ -1680,10 +1724,22 @@ static CONNECT_BIND_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// IPv4 port choice for `connect`: see [`pick_local_port`].
 fn pick_local_port4(net_ns_id: u64, local: [u8; 4], remote: [u8; 4], rport: u16) -> Option<u16> {
-    pick_local_port(|port| {
-        conn_index_lookup(conn_key(net_ns_id, remote, rport, local, port)).is_some()
-            || !listen_index_group(net_ns_id, local, port).is_empty()
+    pick_local_port(ipv4_port_offset(net_ns_id, local, remote, rport), |port| {
+        local_port4_in_use(net_ns_id, local, remote, rport, port)
     })
+}
+
+/// Whether `port` cannot be `local`'s end of a new connection to
+/// `remote:rport`.
+fn local_port4_in_use(
+    net_ns_id: u64,
+    local: [u8; 4],
+    remote: [u8; 4],
+    rport: u16,
+    port: u16,
+) -> bool {
+    conn_index_lookup(conn_key(net_ns_id, remote, rport, local, port)).is_some()
+        || !listen_index_group(net_ns_id, local, port).is_empty()
 }
 
 #[doc(hidden)]
@@ -1709,7 +1765,18 @@ pub fn __secure_tcpv6_seq_for_test(
 
 #[doc(hidden)]
 pub fn __pick_local_port_with_for_test(in_use: impl FnMut(u16) -> bool) -> Option<u16> {
-    pick_local_port(in_use)
+    pick_local_port(0, in_use)
+}
+
+#[doc(hidden)]
+pub fn __local_port4_in_use_for_test(
+    net_ns_id: u64,
+    local: [u8; 4],
+    remote: [u8; 4],
+    rport: u16,
+    port: u16,
+) -> bool {
+    local_port4_in_use(net_ns_id, local, remote, rport, port)
 }
 
 #[doc(hidden)]
@@ -1724,7 +1791,7 @@ pub fn __pick_local_port4_for_test(
 
 /// IPv6 port choice for `connect`: see [`pick_local_port`].
 fn pick_local_port6(net_ns_id: u64, local: [u8; 16], remote: [u8; 16], rport: u16) -> Option<u16> {
-    pick_local_port(|port| {
+    pick_local_port(ipv6_port_offset(net_ns_id, local, remote, rport), |port| {
         conn_index6_lookup((net_ns_id, remote, rport, local, port)).is_some()
             || !listen_index6_group(net_ns_id, local, port).is_empty()
     })
@@ -2103,7 +2170,6 @@ pub fn __reset_for_test() {
         }
     }
     NEXT_TCB_ID.store(1, Ordering::Relaxed);
-    NEXT_LOCAL_PORT.store(0, Ordering::Relaxed);
 }
 
 /// Snapshot of one TCB's fields-of-interest. Used to render
@@ -2455,9 +2521,21 @@ pub fn listen6_in(
     local_port: u16,
     backlog: usize,
 ) -> Result<u32, ()> {
+    listen6_on_in(net_ns_id, local_addr, local_port, backlog, 0)
+}
+
+/// Publish an IPv6 listener with its current SO_BINDTODEVICE selection.
+pub fn listen6_on_in(
+    net_ns_id: u64,
+    local_addr: [u8; 16],
+    local_port: u16,
+    backlog: usize,
+    oif: u32,
+) -> Result<u32, ()> {
     let id = fresh_tcb_id();
     let backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
-    let tcb = Tcb::new_listener6(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    let mut tcb = Tcb::new_listener6(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    tcb.oif = oif;
     Ok(install_tcb(tcb).0)
 }
 
@@ -2884,7 +2962,7 @@ pub fn connect6_start_in(
     }
     let local_addr = crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr)
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
-    let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor)
+    let mac = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, local_addr, neighbor)
         .ok_or(errno::EHOSTUNREACH as i32)?;
     let id = fresh_tcb_id();
     let (id, arc) = {
@@ -5866,7 +5944,10 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     send_stateless_rst(net_ns_id, 0, dif, src, dst, &hdr, payload_len);
 }
 
-pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8]) {
+/// An IPv6 segment that arrived on device `dif`; 0 when that is not known.
+/// `inet6_lookup_listener` and `inet6_match` compare the device a socket is
+/// bound to.
+pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8], dif: u32) {
     let (hdr, _) = match TcpHeader::decode(segment) {
         Ok(header) => header,
         Err(_) => return,
@@ -5875,9 +5956,9 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
     let listener = || {
         listen_index6_group(net_ns_id, dst, hdr.dst_port)
             .into_iter()
-            .next()
+            .find(|listen| bound_dev_matches(listen, dif))
     };
-    if let Some(arc) = conn_index6_lookup(key) {
+    if let Some(arc) = conn_index6_lookup(key).filter(|arc| bound_dev_matches(arc, dif)) {
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
@@ -5895,10 +5976,7 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         }
         return;
     }
-    if let Some(listener) = listen_index6_group(net_ns_id, dst, hdr.dst_port)
-        .into_iter()
-        .next()
-    {
+    if let Some(listener) = listener() {
         accept_into_listen6(&listener, src, dst, &hdr, segment);
         return;
     }
@@ -5938,7 +6016,8 @@ fn send_stateless_rst6(
     let Some(iface) = iface::lookup_in(net_ns_id, &iface_name) else {
         return;
     };
-    let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor) else {
+    // An unknown neighbour is asked for; the peer's retransmission finds it.
+    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
         return;
     };
     let frame = build_frame6(
@@ -6152,8 +6231,9 @@ fn accept_into_listen6(
 ) {
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
+            let net_ns_id = listen_arc.lock().net_ns_id;
             send_stateless_rst6(
-                listen_arc.lock().net_ns_id,
+                net_ns_id,
                 src,
                 dst,
                 hdr,
@@ -6168,9 +6248,10 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (net_ns_id, priority, max_pacing_rate, timers) = {
+    let (oif, net_ns_id, priority, max_pacing_rate, timers) = {
         let l = listen_arc.lock();
         (
+            l.oif,
             l.net_ns_id,
             l.priority,
             l.max_pacing_rate,
@@ -6183,7 +6264,8 @@ fn accept_into_listen6(
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
         crate::ipv6::route::NextHop::Unreachable => return,
     };
-    let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor) else {
+    // An unknown neighbour is asked for; the peer's retransmission finds it.
+    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
         return;
     };
     // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
@@ -6194,6 +6276,7 @@ fn accept_into_listen6(
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
+    child.oif = oif;
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
     timers.apply(&mut child);
@@ -6842,13 +6925,12 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     // with one listener per worker thread, each its own kernel TCB)
     // installs several distinct Listen TCBs on the same port. The index
     // returns them in a deterministic order for a stable listener set.
-    let group = if ipv6 {
+    let mut group = if ipv6 {
         listen_index6_group(net_ns_id, local_addr6, local_port)
     } else {
-        let mut group = listen_index_group(net_ns_id, local_addr, local_port);
-        group.retain(|listener| listener.lock().oif == oif);
-        group
+        listen_index_group(net_ns_id, local_addr, local_port)
     };
+    group.retain(|listener| listener.lock().oif == oif);
     let listen_arc = match group.len() {
         // The listener is gone (closed mid-handshake, purge already
         // claimed or about to claim this child): reset and reap it

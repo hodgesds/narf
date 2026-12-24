@@ -4138,7 +4138,8 @@ pub fn unregister_module_pci_drivers(owner: u64) {
 
 #[doc(hidden)]
 /// Test-only: look up a module-registered thunk, so a smoke can confirm the
-/// registration round-trip reaches the module's probe.
+/// registration round-trip reaches the module's probe. A real module's thunk
+/// is called through the call gate, never bare.
 pub fn __module_thunk_for_test(vendor: u16, device: u16) -> Option<ModuleProbeFn> {
     MODULE_THUNKS
         .lock()

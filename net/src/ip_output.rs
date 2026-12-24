@@ -268,7 +268,7 @@ pub fn get_random_u16() -> u16 {
 
 /// `__get_random_u32_below(ceil)` (`drivers/char/random.c`): Lemire's
 /// multiply-shift with the rejection step, so the result is uniform.
-fn get_random_u32_below(ceil: u32) -> u32 {
+pub fn get_random_u32_below(ceil: u32) -> u32 {
     if ceil <= 1 {
         return 0;
     }

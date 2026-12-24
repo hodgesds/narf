@@ -1197,6 +1197,68 @@ kernel_test_in!(
     "drivers/wireless/brcmfmac",
     smoke_brcmf_full_receive_queue_keeps_eapol
 );
+/// What a packet holds is its sender's choice and never ends the transport
+/// (Linux hands it to `eth_type_trans`): each buffer below is retired and
+/// reposted, and the ordinary packet behind them is delivered.
+fn smoke_brcmf_rx_packet_content_never_ends_the_transport() -> TestResult {
+    let (bus, s) = model();
+    let mut owner = runtime::Runtime::attach(booted(bus)).unwrap();
+    owner.enable_data().unwrap();
+    let good = ethernet();
+    // An 802.3 length frame: a bridge's spanning-tree packet over LLC.
+    let mut bridge = good.to_vec();
+    bridge[..6].copy_from_slice(&[1, 0x80, 0xc2, 0, 0, 0]);
+    bridge[12..17].copy_from_slice(&[0, 0x26, 0x42, 0x42, 3]);
+    // A full-size packet that kept its 802.1Q tag.
+    let mut tagged = vec![0xa5; 1518];
+    tagged[..12].copy_from_slice(&good[..12]);
+    tagged[12..18].copy_from_slice(&[0x81, 0, 0, 5, 8, 0]);
+    let mut nobody = good.to_vec();
+    nobody[6..12].fill(0);
+    let mut group = good.to_vec();
+    group[6] |= 1;
+    let packets = [
+        bridge,
+        tagged,
+        good[..13].to_vec(),
+        nobody,
+        group,
+        good.to_vec(),
+    ];
+    let posted = word(&s.lock(), H2DW + 4) & 0xffff;
+    {
+        let mut st = s.lock();
+        let posts = pointer(&st, RINGS + 16 + 8);
+        let completions = pointer(&st, RINGS + 4 * 16 + 8);
+        for (slot, packet) in packets.iter().enumerate() {
+            let post = st.dma.get(&posts).unwrap()[slot * 32..(slot + 1) * 32].to_vec();
+            let body = u64::from_le_bytes(post[24..32].try_into().unwrap());
+            st.dma.get_mut(&body).unwrap()[256..256 + packet.len()].copy_from_slice(packet);
+            let entry = &mut st.dma.get_mut(&completions).unwrap()[slot * 32..(slot + 1) * 32];
+            entry[0] = 0x12;
+            entry[4..8].copy_from_slice(&post[4..8]);
+            entry[14..16].copy_from_slice(&(packet.len() as u16).to_le_bytes());
+            entry[16..20].copy_from_slice(&[0, 1, 1, 0]);
+        }
+        put(&mut st, D2HW + 8, &(packets.len() as u16).to_le_bytes());
+    }
+    let polled = owner.poll();
+    if polled != Ok(packets.len()) || owner.is_failed() || !s.lock().dma_enable {
+        return TestResult::Fail("packet content ended a healthy transport");
+    }
+    let reposted = word(&s.lock(), H2DW + 4) & 0xffff;
+    if reposted != posted + packets.len() as u32 {
+        return TestResult::Fail("a dropped packet kept its receive buffer");
+    }
+    if owner.pop_received().as_deref() != Some(good.as_slice()) || owner.pop_received().is_some() {
+        return TestResult::Fail("ordinary packet lost, or a refused one delivered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac",
+    smoke_brcmf_rx_packet_content_never_ends_the_transport
+);
 fn smoke_brcmf_control_pressure_cannot_starve_data_completion() -> TestResult {
     let (bus, s) = model();
     let mut owner = runtime::Runtime::attach(booted(bus)).unwrap();

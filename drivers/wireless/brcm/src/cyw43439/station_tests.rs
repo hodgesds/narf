@@ -44,6 +44,7 @@ pub(in crate::cyw43439) struct Bus {
     wide_started: bool,
     bandwidth: u32,
     refuse_vndr_ie: bool,
+    malformed_beacon: bool,
     wme_ac_sta: Option<[u8; 16]>,
 }
 impl Bus {
@@ -78,6 +79,7 @@ impl Bus {
             wide_started: false,
             bandwidth: 1,
             refuse_vndr_ie: false,
+            malformed_beacon: false,
             wme_ac_sta: Some([0; 16]),
         }
     }
@@ -514,6 +516,12 @@ impl PacketTransport for Bus {
                 old[..4].copy_from_slice(&12u32.to_le_bytes());
                 old[8..10].copy_from_slice(&id.wrapping_sub(1).to_le_bytes());
                 self.event(69, 0, 0, &old, maximum);
+                if self.malformed_beacon {
+                    let mut record = scan_result(id, false);
+                    // Its SSID element runs past the end of the beacon.
+                    record[12 + 128 + 1] = 0xff;
+                    self.event(69, 8, 0, &record, maximum);
+                }
                 self.event(
                     69,
                     8,
@@ -1059,6 +1067,30 @@ fn smoke_cyw_scan_wire_bounds_and_offsets() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/cyw43439/station",
     smoke_cyw_scan_wire_bounds_and_offsets
+);
+
+/// One beacon that does not parse is left out of the scan. The networks
+/// around it are reported and the card stays up.
+fn smoke_cyw_scan_skips_a_beacon_that_does_not_parse() -> TestResult {
+    let mut bus = Bus::new();
+    bus.malformed_beacon = true;
+    let Some(Ok(mut station)) = ready(Station::initialize(
+        alloc::boxed::Box::new(Runtime::new(bus)),
+        &[1],
+        domain(),
+    )) else {
+        return TestResult::Fail("scan fixture initialization");
+    };
+    if !matches!(ready(station.scan(scan_request())), Some(Ok(found)) if found.len() == 1)
+        || station.runtime.is_failed()
+    {
+        return TestResult::Fail("malformed beacon ended the scan or the session");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/station",
+    smoke_cyw_scan_skips_a_beacon_that_does_not_parse
 );
 
 fn smoke_cyw_single_band_profile_rejects_firmware_five_ghz_aliases() -> TestResult {

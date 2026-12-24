@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use narf_capabilities::{Cap, CapKind, CapType, Invoke};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::conntrack::{Conntrack, MAX_ENTRIES};
+use super::conntrack::Conntrack;
 use super::filter::Filter;
 use super::nat::Nat;
 
@@ -97,7 +97,7 @@ impl NetfilterNamespace {
         Self {
             id,
             filter: Filter::new(),
-            conntrack: Conntrack::new(MAX_ENTRIES),
+            conntrack: Conntrack::sized_by_ram(),
             nat: Nat::new(),
         }
     }
@@ -117,6 +117,12 @@ pub fn get(id: u64) -> Arc<NetfilterNamespace> {
         .entry(id)
         .or_insert_with(|| Arc::new(NetfilterNamespace::new(id)))
         .clone()
+}
+
+/// The state of `id`, if it has any yet: nothing is created for a namespace
+/// that never configured netfilter.
+pub(crate) fn lookup(id: u64) -> Option<Arc<NetfilterNamespace>> {
+    NAMESPACES.lock().get(&id).cloned()
 }
 
 pub(crate) fn remove(id: u64) {

@@ -292,3 +292,148 @@ kernel_test_in!(
     "drivers/wireless/ath10k/coexistence",
     smoke_ath10k_obss_restart_old_start_and_drop_never_reopen_retained_owner
 );
+/// More networks than one scan report holds do not keep the station from
+/// joining, also when the AP itself is not among those in the report. They do
+/// not show a clear channel either, so the join takes 20 MHz.
+fn smoke_ath10k_obss_preflight_joins_at_20_among_more_networks_than_a_report_holds() -> TestResult {
+    for (v, d) in BAND_DIALECTS {
+        let result = (|| {
+            let h = harness(v, d, true, 2412, 2432);
+            h.model(|m| m.coexistence.as_mut().unwrap().crowded = true);
+            h.join()?;
+            service(&h)?;
+            let width = h
+                .device
+                .radio
+                .try_lock()
+                .unwrap()
+                .prepared_peer()
+                .ok_or("crowded OBSS peer missing")?
+                .bandwidth_mhz;
+            if width != 20 || h.model(|m| m.coexistence.as_ref().unwrap().restart) {
+                return Err("incomplete OBSS inventory permitted a 40 MHz owner");
+            }
+            traffic(&h)
+        })();
+        if let Err(e) = result {
+            return TestResult::Fail(e);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/coexistence",
+    smoke_ath10k_obss_preflight_joins_at_20_among_more_networks_than_a_report_holds
+);
+/// The restart to 20 MHz names a DTIM period of 1 when the last beacon of the
+/// AP has no TIM that parses.
+fn smoke_ath10k_obss_restart_without_a_usable_tim_keeps_the_link() -> TestResult {
+    let result = (|| {
+        let h = harness(4, Dialect::Tlv, true, 2412, 2432);
+        h.join()?;
+        service(&h)?;
+        h.model(|m| {
+            // Count 2 of period 2.
+            let tim = [5, 4, 2, 2, 0, 0];
+            let offer = m.data.as_mut().unwrap().ht_offer.as_mut().unwrap();
+            offer.extend_from_slice(&tim);
+            offer.extend_from_slice(&tim);
+            m.coexistence.as_mut().unwrap().periodic = true;
+        });
+        h.device
+            .radio
+            .try_lock()
+            .unwrap()
+            .expire_coexistence_for_test();
+        service(&h)?;
+        h.pump();
+        service(&h)?;
+        if !h.model(|m| m.coexistence.as_ref().unwrap().scans == 2) {
+            return Err("second OBSS scan did not refresh the AP's beacon");
+        }
+        trigger(&h);
+        service(&h)?;
+        let width = h
+            .device
+            .radio
+            .try_lock()
+            .unwrap()
+            .prepared_peer()
+            .ok_or("narrowed native peer")?
+            .bandwidth_mhz;
+        if width != 20 || h.closed() || !h.device.link_up() {
+            return Err("unusable TIM ended the link instead of naming DTIM 1");
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/coexistence",
+    smoke_ath10k_obss_restart_without_a_usable_tim_keeps_the_link
+);
+/// Beacons and Public Actions are not authenticated, not even with PMF. What
+/// they carry beside the AP's channel and width leaves the link as it was.
+fn smoke_ath10k_beacon_and_public_action_content_leaves_the_link_up() -> TestResult {
+    for (v, d) in BAND_DIALECTS {
+        let result = (|| {
+            let h = harness(v, d, true, 2412, 2432);
+            h.join()?;
+            service(&h)?;
+            // A legacy station joined the BSS: other HT capabilities and
+            // another HT protection mode, the same channel and width.
+            h.model(|m| {
+                let f = m.data.as_mut().unwrap();
+                let ie = f.ht_offer.as_mut().unwrap();
+                ie[2] = 0x2e;
+                ie[32] = 3;
+                let beacon = f.beacon();
+                super::super::super::management_frame(m, beacon);
+            });
+            h.pump();
+            // Two ERP elements that disagree.
+            h.model(|m| {
+                let mut beacon = m.data.as_ref().unwrap().beacon();
+                beacon.extend_from_slice(&[42, 1, 2, 42, 1, 0]);
+                super::super::super::management_frame(m, beacon);
+            });
+            h.pump();
+            // Coexistence reports without, with an empty and with a repeated
+            // element.
+            for elements in [&[0u8; 0][..], &[72, 0], &[72, 1, 4, 72, 1, 4]] {
+                let mut frame = vec![0xd0, 0, 0, 0];
+                frame.extend_from_slice(&OWN);
+                frame.extend_from_slice(&AP);
+                frame.extend_from_slice(&AP);
+                frame.extend_from_slice(&[0, 0, 4, 0]);
+                frame.extend_from_slice(elements);
+                h.model(|m| super::super::super::management_frame(m, frame));
+                h.pump();
+            }
+            service(&h)?;
+            let width = h
+                .device
+                .radio
+                .try_lock()
+                .unwrap()
+                .prepared_peer()
+                .ok_or("native peer lost")?
+                .bandwidth_mhz;
+            if h.closed() || !h.device.link_up() || width != 40 {
+                return Err("unauthenticated frame content changed the association");
+            }
+            traffic(&h)
+        })();
+        if let Err(e) = result {
+            return TestResult::Fail(e);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/coexistence",
+    smoke_ath10k_beacon_and_public_action_content_leaves_the_link_up
+);

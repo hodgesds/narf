@@ -201,6 +201,107 @@ kernel_test_in!(
     smoke_ath10k_associated_scan_drop_retains_exact_stop_and_native_peer_teardown
 );
 
+/// One worker pass of a station that closed for good asks for recovery.
+fn worker_asks_for_recovery(h: &Harness) -> bool {
+    matches!(
+        drive(h.device.cleanup_worker_step()),
+        Poll::Ready(Err(radio::Error::Failed))
+    )
+}
+/// A link lost while a scan runs: the worker stops the scan, retires the peer
+/// and then asks for recovery instead of leaving the radio closed.
+fn smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop() -> TestResult {
+    let result = (|| {
+        let h = Harness::new_scan(4, Dialect::Tlv, true, true);
+        h.join()?;
+        if !matches!(
+            drive(h.device.cleanup_worker_step()),
+            Poll::Ready(Ok(false))
+        ) {
+            return Err("an open station ended its worker");
+        }
+        arm(&h, Dialect::Tlv, 0, true, &[2437]);
+        let mut operation = Box::pin(h.device.scan(request(true, &[2437])));
+        hold(&h, operation.as_mut())?;
+        h.policy.lock().as_mut().unwrap().rules.clear();
+        h.pump();
+        if !h.closed() || !matches!(drive(operation.as_mut()), Poll::Ready(Err(_))) {
+            return Err("lost link left the associated scan running");
+        }
+        drop(operation);
+        h.model(|m| teardown_tests::arm_data_disconnect(m, false));
+        if !worker_asks_for_recovery(&h)
+            || !h.model(|m| teardown_tests::data_disconnect_completed(m))
+        {
+            return Err("link lost during a scan did not ask for recovery after the stop");
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop
+);
+
+/// After a completed disconnect the worker asks for a fresh generation, which
+/// the next join needs.
+fn smoke_ath10k_completed_disconnect_asks_for_recovery() -> TestResult {
+    let result = (|| {
+        let h = Harness::new(4, Dialect::Tlv, true);
+        h.join()?;
+        h.model(|m| teardown_tests::arm_data_disconnect(m, false));
+        if !matches!(drive(h.device.disassociate()), Poll::Ready(Ok(())))
+            || !worker_asks_for_recovery(&h)
+        {
+            return Err("completed disconnect did not ask for recovery");
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_completed_disconnect_asks_for_recovery
+);
+
+/// A join to a network that is not there fails before it has a peer. That
+/// asks for recovery too; only a retired generation ends the worker without.
+fn smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired() -> TestResult {
+    let result = (|| {
+        let h = Harness::new(4, Dialect::Tlv, true);
+        h.scan()?;
+        let mut absent = h.request();
+        absent.bssid[5] ^= 1;
+        if !matches!(
+            drive(h.device.associate_for_test(absent, [0x73; 32])),
+            Poll::Ready(Err(_))
+        ) || !worker_asks_for_recovery(&h)
+        {
+            return Err("join without a peer did not ask for recovery");
+        }
+        h.device.retire_host();
+        if !matches!(drive(h.device.cleanup_worker_step()), Poll::Ready(Ok(true))) {
+            return Err("retired generation asked for recovery again");
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired
+);
+
 fn smoke_ath10k_associated_scan_disassociate_defers_delete_to_retained_worker() -> TestResult {
     let result = (|| {
         let h = Harness::new_scan(4, Dialect::Tlv, true, true);

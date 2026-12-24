@@ -898,9 +898,26 @@ removal starts. NARF performs the same sequence as a generation swap:
 - `Generation::supervise`, spawned after the first publication, checks
   every 100 ms for `Fullmac::transport_failed` (FWHALT, lost power, any
   fatal protocol/access error; broader than Linux, which resets only on
-  FWHALT or a debugfs request) and recovers, up to `MAX_RESETS` (64).
+  FWHALT or a debugfs request) and recovers, up to `MAX_RESETS` (64) times
+  in a row without a completed scan, association or AP start. A generation
+  that worked starts the count again (`Lifecycle::worked`; `brcmfmac.ko`
+  counts scans and associations the same way), so only a firmware that never
+  works ends terminal, not a card whose joins keep failing.
+- Packet content is not such an error. An RX completion is checked against
+  its posted buffer (id, interface, offset plus length); a packet of another
+  size than 14..=1514 octets, an 802.3 length frame (bridge spanning tree,
+  LLC) or one without a unicast source is counted and dropped, its buffer
+  reposted, and the transport stays up. Linux passes such frames to
+  `eth_type_trans`. The SDIO data channel does the same, also for the
+  firmware event EtherType. A captured MPDU without a complete MAC header,
+  down to a radiotap header alone, is dropped from the monitor. A scan result
+  whose beacon does not parse is skipped.
 
 Smokes: `smoke_brcmf_fwhalt_reset_reboots_replays_and_rejoins_same_netdev`,
+`smoke_brcmf_working_generation_restarts_the_reset_budget`,
+`smoke_brcmf_rx_packet_content_never_ends_the_transport`,
+`smoke_cyw_f2_packet_content_never_ends_the_session`,
+`smoke_brcmf_monitor_native_drops_captures_without_a_mac_header`,
 `smoke_brcmf_remove_racing_reset_never_republishes`,
 `smoke_brcmf_reset_failures_stay_terminal_or_pinned`.
 

@@ -39,7 +39,6 @@ pub(super) struct Profile {
     pub(super) vht: Option<Vht>,
     local: LocalPhy,
     offered: Offer,
-    coexistence_narrowed: bool,
     /// Our advertised VHT Supported Channel Width Set bits (`vht_cap_info`
     /// & 0xc): 0 below 160 MHz, 4 for 160, 8 for 160 and 80+80.
     width_set: u32,
@@ -330,7 +329,6 @@ impl Profile {
             vht,
             local,
             offered,
-            coexistence_narrowed: false,
             width_set,
         }))
     }
@@ -495,20 +493,38 @@ impl Profile {
             n => 1 << (n - 3),
         }
     }
+    /// Whether a beacon of the associated BSS still describes the channel
+    /// this station runs on: its primary channel and, while the station uses
+    /// more than 20 MHz, the secondary channel, the width and the VHT
+    /// segments. No retained native transition follows a change there.
+    ///
+    /// As in mac80211 `ieee80211_config_bw`, nothing else in a beacon bears
+    /// on the association: an AP changes its HT protection mode whenever a
+    /// legacy station comes or goes, and the capabilities were settled by the
+    /// association response. A beacon is not authenticated, so elements that
+    /// do not parse, or a missing HT Operation, say nothing about the channel.
     pub(super) fn matches_beacon(self, ies: &[u8]) -> bool {
-        ApElements::parse(ies).is_ok_and(|p| {
-            p.ht_capability() == Some(self.offered.ht().peer_capability_body())
-                && (p.ht_operation() == Some(self.offered.ht().operation().body())
-                    || self.coexistence_narrowed && p.ht_operation().is_some_and(|op| {
-                        let old = self.offered.ht().operation().body();
-                        op[0] == old[0] && op[1] & 7 == 0
-                    }))
-                // An HT-only profile never bound the AP's VHT elements.
-                && self.offered.vht().is_none_or(|v| {
-                    p.vht_capability() == Some(v.peer_capability_body())
-                        && p.vht_operation() == Some(v.operation_body())
-                })
-        })
+        let Ok(p) = ApElements::parse(ies) else {
+            return true;
+        };
+        let Some(op) = p.ht_operation() else {
+            return true;
+        };
+        let old = self.offered.ht().operation().body();
+        // Of the VHT Operation only the segments in use count: an AP that
+        // widens to 160 MHz around an 80 MHz station does not move it.
+        let segments = || {
+            let (Some(used), Some(offered)) = (self.vht, self.offered.vht()) else {
+                return true;
+            };
+            let (op, old) = (p.vht_operation(), offered.operation_body());
+            if used.wide.is_some() {
+                op.is_some_and(|op| op[..3] == old[..3])
+            } else {
+                !used.eighty || op.is_some_and(|op| op[0] != 0 && op[1] == old[1])
+            }
+        };
+        op[0] == old[0] && (self.secondary.is_none() || op[1] & 7 == old[1] & 7 && segments())
     }
     pub(super) fn coexistence_twenty(mut self, primary: u16) -> Result<Self, Error> {
         if primary >= 3000 || self.secondary.is_none() || self.vht.is_some() {
@@ -519,7 +535,6 @@ impl Profile {
         self.capabilities &= !0x42;
         self.short_gi = self.capabilities & 0x20 != 0;
         self.receive_sgi40 = false;
-        self.coexistence_narrowed = true;
         Ok(self)
     }
     pub(super) fn accepts(self, descriptor: &[u8]) -> bool {
