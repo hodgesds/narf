@@ -317,3 +317,24 @@ fn smoke_pelt_tells_what_is_left_of_a_cpu() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/pelt", smoke_pelt_tells_what_is_left_of_a_cpu);
+
+/// `arch_scale_freq_capacity`: the highest frequency where nothing measures it,
+/// and no news when the hook could not tell, so that the last one stays.
+fn smoke_pelt_keeps_the_last_frequency() -> TestResult {
+    fn cannot_tell(_cpu: usize) -> Option<u32> {
+        None
+    }
+    let hook = FREQUENCY_HOOK.swap(0, Ordering::AcqRel);
+    let without = measured_frequency(0);
+    set_frequency_hook(cannot_tell);
+    let untold = measured_frequency(0);
+    FREQUENCY_HOOK.store(hook, Ordering::Release);
+    if without != Some(CAPACITY) {
+        return TestResult::Fail("a CPU that nothing measures is not at its highest frequency");
+    }
+    if untold.is_some() {
+        return TestResult::Fail("a hook that could not tell the frequency changed it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/pelt", smoke_pelt_keeps_the_last_frequency);

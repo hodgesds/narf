@@ -653,10 +653,13 @@ pub fn set_frequency_hook(measure: fn(usize) -> Option<u32>) {
     FREQUENCY_HOOK.store(measure as usize, Ordering::Release);
 }
 
+/// `arch_scale_freq_capacity`: the frequency of `cpu`, always the highest where
+/// nothing measures it. `None` if the hook could not tell this time: the last one
+/// then stays, as Linux's `arch_freq_scale` does.
 pub(crate) fn measured_frequency(cpu: usize) -> Option<u32> {
     let hook = FREQUENCY_HOOK.load(Ordering::Acquire);
     if hook == 0 {
-        return None;
+        return Some(CAPACITY);
     }
     // SAFETY: the only value but 0 is a function of this type, from
     // `set_frequency_hook`.

@@ -1960,7 +1960,9 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   clock falls behind by is made up when the CPU becomes idle, unless it was fully
   used (`lost_idle_time`). A task's run loses its share of that, its wait is
   scaled by the current frequency, and its sleep gets back what the CPU made up.
-  Without a hook, and on aarch64, nothing is scaled.
+  Without a hook, and on aarch64, the frequency always counts as the highest. A
+  hook that cannot tell in one tick leaves the last one in force. The capacity of
+  the CPU comes on top (§3, "CPUs of unequal capacity").
 - A new task starts with its full load and, once it comes to a CPU, with the use
   that the tasks there have for its weight, but at most half of what they leave
   (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages.
