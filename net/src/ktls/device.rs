@@ -122,8 +122,12 @@ pub const TLS_DEVICE_RESYNC_ASYNC_LOGMAX: usize = 13;
 const RX_DEV_DEGRADED: u32 = 1 << 0;
 /// `TLS_TX_SYNC_SCHED`: the driver asked for a TX resync.
 const TX_SYNC_SCHED: u32 = 1 << 1;
-/// `TLS_RX_DEV_CLOSED`: RX offload was released before the device.
-const RX_DEV_CLOSED: u32 = 1 << 2;
+
+/// The driver holds the RX context (bit [`OffloadDir`]): `rx_conf ==
+/// TLS_HW` without `TLS_RX_DEV_CLOSED`.
+const DEV_CTX_RX: u32 = 1 << OffloadDir::Rx as u32;
+/// The driver holds the TX context.
+const DEV_CTX_TX: u32 = 1 << OffloadDir::Tx as u32;
 
 /// `struct tlsdev_ops`, plus NARF's transmit step.
 ///
@@ -173,11 +177,19 @@ pub trait TlsDevOps: Send + Sync {
     ) -> Result<(), i32>;
 }
 
-#[derive(Clone)]
 struct OpsEntry {
     ns: u64,
     ifindex: u32,
     ops: Arc<dyn TlsDevOps>,
+    /// Changes when the device goes down or gets other ops, so that
+    /// [`TlsDevCtx::attach`] notices it (`device_offload_lock`).
+    epoch: u64,
+}
+
+/// A value no [`OpsEntry::epoch`] had before.
+fn next_epoch() -> u64 {
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
 static OPS: IrqSafeSpinLock<Vec<OpsEntry>> = IrqSafeSpinLock::new(Vec::new());
@@ -191,55 +203,45 @@ pub fn set_tlsdev_ops(name: &str, ops: Arc<dyn TlsDevOps>) -> bool {
     let Some(dev) = crate::iface::lookup(name) else {
         return false;
     };
-    let all = {
-        let mut g = OPS.lock();
-        g.retain(|e| !(e.ns == dev.net_ns_id && e.ifindex == dev.ifindex));
-        g.push(OpsEntry {
-            ns: dev.net_ns_id,
-            ifindex: dev.ifindex,
-            ops,
-        });
-        g.clone()
-    };
-    // After the ops are in place: the registration replays NETDEV_REGISTER
-    // for this device too, which is refused if it advertises TLS offload
-    // without ops.
-    if !ensure_notifier() {
-        // A device without ops refused the replay. Its rollback sent the
-        // devices before it a NETDEV_UNREGISTER, which dropped their ops.
-        let present = crate::iface::snapshot_every_namespace();
-        let mut g = OPS.lock();
-        for e in all {
-            let gone = !present
-                .iter()
-                .any(|d| d.net_ns_id == e.ns && d.ifindex == e.ifindex);
-            let kept = g.iter().any(|o| o.ns == e.ns && o.ifindex == e.ifindex);
-            if !gone && !kept {
-                g.push(e);
-            }
-        }
-    }
+    let mut g = OPS.lock();
+    g.retain(|e| !(e.ns == dev.net_ns_id && e.ifindex == dev.ifindex));
+    g.push(OpsEntry {
+        ns: dev.net_ns_id,
+        ifindex: dev.ifindex,
+        ops,
+        epoch: next_epoch(),
+    });
     true
 }
 
-/// Remove `name`'s ops; contexts bound to it are moved to software first
-/// (as for `NETDEV_DOWN`). Returns whether ops were registered.
+/// Remove `name`'s ops and move the contexts bound to it to software (as
+/// for `NETDEV_DOWN`). Returns whether ops were registered.
 pub fn clear_tlsdev_ops(name: &str) -> bool {
     let Some(dev) = crate::iface::lookup(name) else {
         return false;
     };
-    tls_device_down(dev.net_ns_id, dev.ifindex);
-    let mut g = OPS.lock();
-    let before = g.len();
-    g.retain(|e| !(e.ns == dev.net_ns_id && e.ifindex == dev.ifindex));
-    g.len() != before
+    remove_ops(dev.net_ns_id, dev.ifindex)
 }
 
-fn ops_for(ns: u64, ifindex: u32) -> Option<Arc<dyn TlsDevOps>> {
+/// The ops go first: an offload under way then finds them gone in
+/// [`TlsDevCtx::attach`], or its context is among those moved here.
+fn remove_ops(ns: u64, ifindex: u32) -> bool {
+    let removed = {
+        let mut g = OPS.lock();
+        let before = g.len();
+        g.retain(|e| !(e.ns == ns && e.ifindex == ifindex));
+        g.len() != before
+    };
+    tls_device_down(ns, ifindex);
+    removed
+}
+
+/// The device's ops and their [`OpsEntry::epoch`].
+fn ops_for(ns: u64, ifindex: u32) -> Option<(Arc<dyn TlsDevOps>, u64)> {
     OPS.lock()
         .iter()
         .find(|e| e.ns == ns && e.ifindex == ifindex)
-        .map(|e| e.ops.clone())
+        .map(|e| (e.ops.clone(), e.epoch))
 }
 
 /// Whether `dev` has registered [`TlsDevOps`].
@@ -269,9 +271,7 @@ fn tls_dev_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             nn::NOTIFY_DONE
         }
         nn::NETDEV_UNREGISTER => {
-            tls_device_down(dev.net_ns_id, dev.ifindex);
-            OPS.lock()
-                .retain(|e| !(e.ns == dev.net_ns_id && e.ifindex == dev.ifindex));
+            remove_ops(dev.net_ns_id, dev.ifindex);
             nn::NOTIFY_DONE
         }
         _ => nn::NOTIFY_DONE,
@@ -283,23 +283,15 @@ static TLS_DEV_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
     priority: 0,
 };
 
-/// Register the notifier once. A registration that an existing device's
-/// replay refused is tried again with the next ops, because without the
-/// notifier no context would follow its device down. Returns whether the
-/// notifier is registered.
-fn ensure_notifier() -> bool {
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
-    if REGISTERED.load(Ordering::Acquire) {
-        return true;
-    }
+/// `tls_device_init`: register the notifier, once at network init, before
+/// any device can advertise TLS offload. A second call changes nothing
+/// (`EEXIST`). Linux's `tls_register` fails on any other error; NARF has no
+/// module to refuse, so it says that offload will not follow the devices.
+pub fn tls_device_init() {
     match nn::register_netdevice_notifier(&TLS_DEV_NOTIFIER) {
-        Ok(()) => {
-            REGISTERED.store(true, Ordering::Release);
-            true
-        }
-        // Another CPU is registering it. Whether that succeeds is not known
-        // yet, so the next caller asks again.
-        Err(e) => e == errno::EEXIST as i32,
+        Ok(()) => {}
+        Err(e) if e == narf_lib::errno::EEXIST as i32 => {}
+        Err(e) => narf_console::klog!("tls: netdevice notifier not registered: errno {}", e),
     }
 }
 
@@ -308,33 +300,20 @@ fn ensure_notifier() -> bool {
 /// more resyncs; decrypted bytes still in flight are re-encrypted), and
 /// the driver's contexts are deleted. Returns how many contexts moved.
 pub fn tls_device_down(ns: u64, ifindex: u32) -> usize {
+    // Before the walk: an offload that is not listed yet sees it.
+    for e in OPS.lock().iter_mut() {
+        if e.ns == ns && e.ifindex == ifindex {
+            e.epoch = next_epoch();
+        }
+    }
     let ctxs: Vec<Arc<TlsDevCtx>> = {
         let mut live = LIVE.lock();
         live.retain(|w| w.strong_count() > 0);
         live.iter().filter_map(Weak::upgrade).collect()
     };
-    let mut moved = 0;
-    for ctx in ctxs {
-        let bound = {
-            let mut b = ctx.bound.lock();
-            match b.as_ref() {
-                Some(d) if d.ns == ns && d.ifindex == ifindex => b.take(),
-                _ => None,
-            }
-        };
-        let Some(dev) = bound else { continue };
-        ctx.flags.fetch_or(RX_DEV_DEGRADED, Ordering::AcqRel);
-        if ctx.tx_hw.load(Ordering::Acquire) {
-            dev.ops.tls_dev_del(&dev.name, &ctx, OffloadDir::Tx);
-        }
-        if ctx.rx_hw.load(Ordering::Acquire)
-            && ctx.flags.load(Ordering::Acquire) & RX_DEV_CLOSED == 0
-        {
-            dev.ops.tls_dev_del(&dev.name, &ctx, OffloadDir::Rx);
-        }
-        moved += 1;
-    }
-    moved
+    ctxs.iter()
+        .filter(|ctx| ctx.device_down(ns, ifindex))
+        .count()
 }
 
 /// The connection a context belongs to (what a driver reads from the
@@ -426,6 +405,12 @@ pub struct TlsDevCtx {
     ns: u64,
     flow: TlsFlow,
     bound: IrqSafeSpinLock<Option<Bound>>,
+    /// `sk->sk_destruct == tls_device_sk_destruct`: a direction has been
+    /// offloaded once.
+    attached: AtomicBool,
+    /// The directions the driver holds a context for ([`DEV_CTX_RX`],
+    /// [`DEV_CTX_TX`]). Whoever clears a bit calls `tls_dev_del` for it.
+    dev_ctx: AtomicU32,
     flags: AtomicU32,
     tx_hw: AtomicBool,
     rx_hw: AtomicBool,
@@ -507,6 +492,8 @@ impl TlsDevCtx {
             ns,
             flow,
             bound: IrqSafeSpinLock::new(None),
+            attached: AtomicBool::new(false),
+            dev_ctx: AtomicU32::new(0),
             flags: AtomicU32::new(0),
             tx_hw: AtomicBool::new(false),
             rx_hw: AtomicBool::new(false),
@@ -556,45 +543,109 @@ impl TlsDevCtx {
         self.flags.load(Ordering::Acquire) & RX_DEV_DEGRADED != 0
     }
 
-    fn bind(self: &Arc<Self>, dev: &NetIfaceSnapshot, feature: u64) -> Result<Bound, i32> {
-        if let Some(b) = self.bound.lock().as_ref() {
-            // The other direction is offloaded through this device already.
-            if b.ns == dev.net_ns_id && b.ifindex == dev.ifindex {
-                return Ok(b.clone());
-            }
-            return Err(errno::EINVAL as i32);
-        }
-        let features = crate::iface::active_features(&dev.name).unwrap_or(0);
+    /// The device's side of an offload: `feature` must be active and the
+    /// ops there. The epoch is read before the caller checks that the
+    /// device is up, for [`Self::attach`].
+    fn bind(dev: &NetIfaceSnapshot, feature: u64) -> Result<(Bound, u64), i32> {
         let ops = ops_for(dev.net_ns_id, dev.ifindex);
-        let (true, Some(ops)) = (features & feature != 0, ops) else {
+        let features = crate::iface::active_features(&dev.name).unwrap_or(0);
+        let (true, Some((ops, epoch))) = (features & feature != 0, ops) else {
             return Err(errno::EOPNOTSUPP as i32);
         };
-        Ok(Bound {
-            ns: dev.net_ns_id,
-            ifindex: dev.ifindex,
-            name: dev.name.clone(),
-            ops,
-        })
+        Ok((
+            Bound {
+                ns: dev.net_ns_id,
+                ifindex: dev.ifindex,
+                name: dev.name.clone(),
+                ops,
+            },
+            epoch,
+        ))
     }
 
-    fn attach(self: &Arc<Self>, b: Bound) {
-        *self.bound.lock() = Some(b);
-        let mut live = LIVE.lock();
-        live.retain(|w| w.strong_count() > 0);
-        if !live
-            .iter()
-            .any(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(self)))
-        {
-            live.push(Arc::downgrade(self));
+    /// The checks of `tls_set_device_offload{,_rx}` under
+    /// `device_offload_lock`: `EINVAL` for a device that is down;
+    /// `EOPNOTSUPP` when the other direction was offloaded through another
+    /// device or its device went down (`tls_device_can_attach`).
+    fn may_attach(&self, dev: &NetIfaceSnapshot) -> Result<(), i32> {
+        if !crate::iface::by_index_in(dev.net_ns_id, dev.ifindex).is_some_and(|d| d.link_up) {
+            return Err(errno::EINVAL as i32);
         }
+        let same = || {
+            self.bound
+                .lock()
+                .as_ref()
+                .is_some_and(|b| b.ns == dev.net_ns_id && b.ifindex == dev.ifindex)
+        };
+        if self.attached.load(Ordering::Acquire) && !same() {
+            return Err(errno::EOPNOTSUPP as i32);
+        }
+        Ok(())
+    }
+
+    /// `tls_device_attach` of the directions `added` (`tls_dev_add` took
+    /// them). Linux holds `device_offload_lock` from its check that the
+    /// device is up to here, so a device going down waits and then finds
+    /// the context. NARF calls the driver without a lock: `epoch`, read
+    /// before that check, differs if the device went down since, and its
+    /// `tls_device_down` may have missed this context, so it is run here.
+    fn attach(self: &Arc<Self>, b: Bound, epoch: u64, added: u32) {
+        let (ns, ifindex) = (b.ns, b.ifindex);
+        self.dev_ctx.fetch_or(added, Ordering::AcqRel);
+        self.attached.store(true, Ordering::Release);
+        *self.bound.lock() = Some(b);
+        {
+            let mut live = LIVE.lock();
+            live.retain(|w| w.strong_count() > 0);
+            if !live
+                .iter()
+                .any(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(self)))
+            {
+                live.push(Arc::downgrade(self));
+            }
+        }
+        if ops_for(ns, ifindex).is_none_or(|(_, now)| now != epoch) {
+            self.device_down(ns, ifindex);
+        }
+    }
+
+    /// `tls_device_down` for one context; false when it is not bound to
+    /// the device.
+    fn device_down(self: &Arc<Self>, ns: u64, ifindex: u32) -> bool {
+        let bound = {
+            let mut b = self.bound.lock();
+            match b.as_ref() {
+                Some(d) if d.ns == ns && d.ifindex == ifindex => b.take(),
+                _ => None,
+            }
+        };
+        let Some(dev) = bound else { return false };
+        self.flags.fetch_or(RX_DEV_DEGRADED, Ordering::AcqRel);
+        self.dev_del(&dev, DEV_CTX_TX);
+        self.dev_del(&dev, DEV_CTX_RX);
+        true
+    }
+
+    /// `tls_dev_del` of one direction, if the driver still has it.
+    fn dev_del(self: &Arc<Self>, dev: &Bound, bit: u32) {
+        if self.dev_ctx.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+            return;
+        }
+        let dir = if bit == DEV_CTX_TX {
+            OffloadDir::Tx
+        } else {
+            OffloadDir::Rx
+        };
+        dev.ops.tls_dev_del(&dev.name, self, dir);
     }
 
     /// `tls_set_device_offload`: offload TX of a socket whose egress
     /// device is `dev`. `crypto_info` is the validated `TLS_TX` struct,
     /// `write_seq` TCP's next unwritten sequence number. Errors as Linux:
     /// `EEXIST` already offloaded, `EOPNOTSUPP` no TLS TX feature (or
-    /// ops) on the device or not TLS 1.2, `EINVAL` not an offloadable
-    /// cipher or device down, else the driver's errno. On an error the
+    /// ops) on the device, not TLS 1.2, or RX offloaded elsewhere
+    /// (`tls_device_can_attach`), `EINVAL` not an offloadable cipher or
+    /// device down, else the driver's errno. On an error the
     /// caller falls back to software (`do_tls_setsockopt_conf`).
     pub fn set_tx_offload(
         self: &Arc<Self>,
@@ -605,7 +656,7 @@ impl TlsDevCtx {
         if self.tx.lock().is_some() {
             return Err(errno::EEXIST as i32);
         }
-        let b = self.bind(dev, NETIF_F_HW_TLS_TX)?;
+        let (b, epoch) = Self::bind(dev, NETIF_F_HW_TLS_TX)?;
         let (version, cipher) = super::info_header(crypto_info).ok_or(errno::EINVAL as i32)?;
         if version != TLS_1_2_VERSION {
             return Err(errno::EOPNOTSUPP as i32);
@@ -625,9 +676,7 @@ impl TlsDevCtx {
         salt.copy_from_slice(&crypto_info[desc.salt_offset()..desc.rec_seq_offset()]);
         let mut rec_seq = [0u8; 8];
         rec_seq.copy_from_slice(&crypto_info[desc.rec_seq_offset()..desc.rec_seq_offset() + 8]);
-        if !crate::iface::by_index_in(dev.net_ns_id, dev.ifindex).is_some_and(|d| d.link_up) {
-            return Err(errno::EINVAL as i32);
-        }
+        self.may_attach(dev)?;
         // The start marker: a zero-length record ending where offload
         // starts, so earlier bytes bypass the fallback.
         let mut records = VecDeque::new();
@@ -649,7 +698,7 @@ impl TlsDevCtx {
             *self.tx.lock() = None;
             return Err(e);
         }
-        self.attach(b);
+        self.attach(b, epoch, DEV_CTX_TX);
         self.tx_hw.store(true, Ordering::Release);
         stats::inc(self.ns, stats::Stat::TxDevice);
         stats::inc(self.ns, stats::Stat::CurrTxDevice);
@@ -673,13 +722,11 @@ impl TlsDevCtx {
         if self.rx.lock().is_some() {
             return Err(errno::EEXIST as i32);
         }
-        let b = self.bind(dev, NETIF_F_HW_TLS_RX)?;
+        let (b, epoch) = Self::bind(dev, NETIF_F_HW_TLS_RX)?;
         if !super::cipher_desc(cipher).is_some_and(|d| d.offloadable()) {
             return Err(errno::EOPNOTSUPP as i32);
         }
-        if !crate::iface::by_index_in(dev.net_ns_id, dev.ifindex).is_some_and(|d| d.link_up) {
-            return Err(errno::EINVAL as i32);
-        }
+        self.may_attach(dev)?;
         *self.rx.lock() = Some(RxOffload {
             resync_type: SyncType::DriverReq,
             nh_reset: true,
@@ -696,7 +743,7 @@ impl TlsDevCtx {
             *self.rx.lock() = None;
             return Err(e);
         }
-        self.attach(b);
+        self.attach(b, epoch, DEV_CTX_RX);
         self.rx_hw.store(true, Ordering::Release);
         stats::inc(self.ns, stats::Stat::RxDevice);
         stats::inc(self.ns, stats::Stat::CurrRxDevice);
@@ -1207,14 +1254,11 @@ impl TlsDevCtx {
         }
         let bound = self.bound.lock().clone();
         if let Some(b) = bound {
-            if self.flags.load(Ordering::Acquire) & RX_DEV_CLOSED == 0 {
-                b.ops.tls_dev_del(&b.name, self, OffloadDir::Rx);
-            }
+            self.dev_del(&b, DEV_CTX_RX);
             if !self.tx_offloaded() {
                 *self.bound.lock() = None;
             }
         }
-        self.flags.fetch_or(RX_DEV_CLOSED, Ordering::AcqRel);
         *self.rx.lock() = None;
         stats::dec(self.ns, stats::Stat::CurrRxDevice);
     }
@@ -1227,7 +1271,7 @@ impl TlsDevCtx {
         }
         let bound = self.bound.lock().clone();
         if let Some(b) = bound {
-            b.ops.tls_dev_del(&b.name, self, OffloadDir::Tx);
+            self.dev_del(&b, DEV_CTX_TX);
             if !self.rx_offloaded() {
                 *self.bound.lock() = None;
             }
