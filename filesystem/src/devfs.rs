@@ -1632,8 +1632,8 @@ impl FileOps for DevConsole {
             KDGETMODE, KDGKBMODE, KDSETMODE, KDSIGACCEPT, KDSKBMODE, TCFLSH, TCGETS, TCGETS2,
             TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC, TIOCGPGRP,
             TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSWINSZ, VT_ACTIVATE,
-            VT_GETMODE, VT_GETSTATE, VT_LOCKSWITCH, VT_OPENQRY, VT_RELDISP, VT_SETMODE,
-            VT_UNLOCKSWITCH, VT_WAITACTIVE,
+            VT_DISALLOCATE, VT_GETMODE, VT_GETSTATE, VT_LOCKSWITCH, VT_OPENQRY, VT_RELDISP,
+            VT_SETMODE, VT_UNLOCKSWITCH, VT_WAITACTIVE,
         };
         if self.hung_up() {
             return Err(crate::devfs_pty::hung_up_tty_ioctl(cmd));
@@ -1669,6 +1669,7 @@ impl FileOps for DevConsole {
                 && matches!(
                     cmd,
                     VT_ACTIVATE
+                        | VT_DISALLOCATE
                         | VT_GETMODE
                         | VT_GETSTATE
                         | VT_LOCKSWITCH
@@ -1892,6 +1893,7 @@ impl FileOps for DevConsole {
                     Err(crate::FsError::WouldBlock)
                 }
             }
+            VT_DISALLOCATE => crate::vt::disallocate(arg).map(|()| 0),
             VT_GETMODE => {
                 let m = crate::vt::get_mode(this_vt);
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_mode *`) itself.
@@ -2436,7 +2438,7 @@ impl DirOps for DevDir {
             return Some(Arc::new(crate::devfs_rtc::DevRtcSecondary { id }));
         }
         if let Some((kind, vt)) = crate::devfs_vt::parse_vcs(name) {
-            return Some(Arc::new(crate::devfs_vt::DevVcs { kind, vt }));
+            return Some(Arc::new(crate::devfs_vt::DevVcs::new(kind, vt)));
         }
         providers::lookup(name)
             .or_else(|| crate::devfs_loop::lookup_loop_file(name))

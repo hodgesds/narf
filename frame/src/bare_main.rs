@@ -848,6 +848,7 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
         narf_graphics::console::prepare_vt,
         narf_graphics::console::write_vt,
     );
+    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -4749,6 +4750,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         narf_graphics::console::prepare_vt,
                         narf_graphics::console::write_vt,
                     );
+                    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -5076,6 +5078,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     narf_graphics::console::prepare_vt,
                     narf_graphics::console::write_vt,
                 );
+                console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \

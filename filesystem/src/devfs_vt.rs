@@ -25,13 +25,16 @@
 //! con_font_op`, `drivers/tty/vt/vc_screen.c`.
 //!
 //! LINUX-GAP: NARF's console driver has no loadable font, so every font
-//! operation ends where dummycon's does (-ENOSYS); `/dev/vcs*` exist for
-//! allocated VTs but are not connected to the text the framebuffer console
-//! keeps for each VT, so they read as empty.
+//! operation ends where dummycon's does (-ENOSYS). `/dev/vcs*` show the text the
+//! framebuffer console keeps for each VT, and are empty without one. Its cells
+//! are one byte and have no attributes: every attribute reads as 0x07, and a
+//! written one is ignored. They send no `SIGIO`.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::console_tty::{vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
@@ -354,22 +357,225 @@ pub(crate) fn vcs_names() -> Vec<alloc::string::String> {
     out
 }
 
-/// A `/dev/vcs*` node.
+/// A `/dev/vcs*` node, or a file that is open on it.
 #[derive(Debug)]
 pub(crate) struct DevVcs {
-    pub(crate) kind: VcsKind,
-    pub(crate) vt: u32,
+    kind: VcsKind,
+    vt: u32,
+    /// `vcs_poll_data::event` of an open file: the generation of the text
+    /// (`narf_console::vt_text_generation`) that was read last. [`UNPOLLED`]
+    /// until the first poll, which reports a change for want of knowing better.
+    seen: AtomicU64,
+}
+
+/// See [`DevVcs::seen`]. Neither is a generation, which has 32 bits.
+const UNPOLLED: u64 = u64::MAX;
+const UNSEEN: u64 = 1 << 32;
+
+/// Bytes in front of the cells of `/dev/vcsa*`: rows, columns, and the cursor's
+/// column and row.
+const VCSA_HEADER: usize = 4;
+
+impl DevVcs {
+    pub(crate) const fn new(kind: VcsKind, vt: u32) -> Self {
+        Self {
+            kind,
+            vt,
+            seen: AtomicU64::new(UNPOLLED),
+        }
+    }
+
+    /// `vcs_vc`: the VT, for minor 0 the one in the foreground now. A VT that was
+    /// forgotten since the open has nothing to show.
+    fn vt(&self) -> Result<u32, FsError> {
+        match self.vt {
+            0 => Ok(crate::vt::active_vt()),
+            vt if crate::vt::is_allocated(vt) => Ok(vt),
+            _ => Err(FsError::NoDeviceAddress),
+        }
+    }
+
+    /// `vcs_size`: how long the file is now. Empty without a framebuffer
+    /// console.
+    fn size(&self) -> usize {
+        let cells = narf_console::vt_text_size().map(|(cols, rows)| cols as usize * rows as usize);
+        match (cells, self.kind) {
+            (None, _) => 0,
+            (Some(cells), VcsKind::Text) => cells,
+            (Some(cells), VcsKind::Unicode) => cells * 4,
+            (Some(cells), VcsKind::Attr) => VCSA_HEADER + cells * 2,
+        }
+    }
+
+    /// The file of VT `vt` as it is now: [`Self::size`] bytes.
+    fn contents(&self, vt: u32) -> Vec<u8> {
+        let Some(text) = narf_console::vt_text(vt) else {
+            return Vec::new();
+        };
+        let chars = text.chars.iter().map(|&c| if c == 0 { b' ' } else { c });
+        match self.kind {
+            VcsKind::Text => chars.collect(),
+            VcsKind::Unicode => chars.flat_map(|c| u32::from(c).to_ne_bytes()).collect(),
+            VcsKind::Attr => {
+                let clamp = |n: u32| n.min(0xFF) as u8;
+                let (col, row) = text.cursor;
+                [text.rows, text.cols, col, row]
+                    .map(clamp)
+                    .into_iter()
+                    .chain(chars.flat_map(|c| [c, 0x07]))
+                    .collect()
+            }
+        }
+    }
+
+    /// `vcs_write` of `buf` at `offset`, which is not past the end of a file of
+    /// `size` bytes, to VT `vt`.
+    fn store(&self, vt: u32, size: usize, offset: usize, buf: &[u8]) -> usize {
+        let buf = &buf[..buf.len().min(size - offset)];
+        if self.kind == VcsKind::Text {
+            narf_console::write_vt_text(vt, offset, buf);
+            return buf.len();
+        }
+        let at = |pos: usize| pos.checked_sub(offset).and_then(|i| buf.get(i)).copied();
+        // The size of the screen cannot be written. The cursor can, but not
+        // through the file of the VT in the foreground (`!viewed`).
+        if self.vt != 0 && (at(2).is_some() || at(3).is_some()) {
+            if let Some(text) = narf_console::vt_text(vt) {
+                let col = at(2).map_or(text.cursor.0, u32::from);
+                let row = at(3).map_or(text.cursor.1, u32::from);
+                narf_console::set_vt_cursor(vt, col, row);
+            }
+        }
+        // The characters are at the even offsets.
+        let first = offset.max(VCSA_HEADER).next_multiple_of(2);
+        let cells: Vec<u8> = (first..offset + buf.len())
+            .step_by(2)
+            .filter_map(at)
+            .collect();
+        if !cells.is_empty() {
+            narf_console::write_vt_text(vt, (first - VCSA_HEADER) / 2, &cells);
+        }
+        buf.len()
+    }
 }
 
 impl FileOps for DevVcs {
-    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        // The VT's text is out of reach here (module LINUX-GAP).
-        Box::pin(async { Ok(0) })
+    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+        Some(Arc::new(Self::new(self.kind, self.vt)))
     }
 
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // `vcs_write` stops at the end of the screen, which is 0 bytes here.
-        Box::pin(async { Ok(0) })
+    /// `vcs_poll`: `POLLPRI` when the text changed since it was read, or was never
+    /// read, and `POLLHUP` once the VT is forgotten. There is always something to
+    /// read and room to write.
+    fn poll_readiness(&self) -> u32 {
+        const DEFAULT: u32 = crate::POLL_IN | crate::POLL_OUT;
+        let seen =
+            match self
+                .seen
+                .compare_exchange(UNPOLLED, UNSEEN, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => UNSEEN,
+                Err(seen) => seen,
+            };
+        if self.vt().is_err() {
+            DEFAULT | crate::POLL_ERR | crate::POLL_HUP
+        } else if seen != u64::from(narf_console::vt_text_generation(self.vt)) {
+            DEFAULT | crate::POLL_PRI
+        } else {
+            DEFAULT
+        }
+    }
+
+    fn readiness_notifies(&self) -> bool {
+        true
+    }
+
+    fn arm_readiness(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        Some(narf_console::VT_TEXT_WAIT.arm(id, interest, waker, || self.poll_readiness()))
+    }
+
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        Some(
+            narf_console::VT_TEXT_WAIT
+                .arm_persistent(id, interest, waker, || self.poll_readiness()),
+        )
+    }
+
+    fn disarm_readiness(&self, id: u64) -> bool {
+        narf_console::VT_TEXT_WAIT.disarm(id);
+        true
+    }
+
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            // "To use a u32 at a time, position and count have to be aligned."
+            if self.kind == VcsKind::Unicode && (offset | buf.len() as u64) & 3 != 0 {
+                return Err(FsError::InvalidData);
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.seen.load(Ordering::Acquire) != UNPOLLED {
+                let now = narf_console::vt_text_generation(self.vt);
+                self.seen.store(u64::from(now), Ordering::Release);
+            }
+            let contents = self.contents(self.vt()?);
+            let rest = usize::try_from(offset)
+                .ok()
+                .and_then(|at| contents.get(at..))
+                .unwrap_or(&[]);
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        })
+    }
+
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            if self.kind == VcsKind::Unicode {
+                return Err(FsError::OperationNotSupported);
+            }
+            let vt = self.vt()?;
+            let size = self.size();
+            match usize::try_from(offset) {
+                Ok(at) if at <= size => Ok(self.store(vt, size, at, buf)),
+                _ => Err(FsError::InvalidData),
+            }
+        })
+    }
+
+    /// `vcs_lseek`: `fixed_size_llseek` over what the file holds now, for its
+    /// size is not in its inode.
+    fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>> {
+        const ENXIO: i64 = 6;
+        const EINVAL: i64 = 22;
+        if self.vt().is_err() {
+            return Some(Err(ENXIO));
+        }
+        let size = self.size() as i64;
+        let to = match whence {
+            0 => Some(offset),
+            1 => i64::try_from(pos)
+                .ok()
+                .and_then(|pos| pos.checked_add(offset)),
+            2 => size.checked_add(offset),
+            _ => None,
+        };
+        Some(
+            to.filter(|to| (0..=size).contains(to))
+                .map(|to| to as u64)
+                .ok_or(EINVAL),
+        )
     }
 
     fn stat(&self) -> Stat {

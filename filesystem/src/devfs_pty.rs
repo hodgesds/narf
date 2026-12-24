@@ -191,6 +191,8 @@ pub const VT_GETSTATE: u32 = 0x5603;
 pub const VT_ACTIVATE: u32 = 0x5606;
 /// `ioctl(fd, VT_WAITACTIVE, vtnum)` — block until VT `vtnum` is active.
 pub const VT_WAITACTIVE: u32 = 0x5607;
+/// `ioctl(fd, VT_DISALLOCATE, vtnum)` — free the memory of an unused VT.
+pub const VT_DISALLOCATE: u32 = 0x5608;
 /// `ioctl(fd, VT_LOCKSWITCH)` — no VT switch until [`VT_UNLOCKSWITCH`].
 pub const VT_LOCKSWITCH: u32 = 0x560B;
 /// `ioctl(fd, VT_UNLOCKSWITCH)` — VT switches work again.

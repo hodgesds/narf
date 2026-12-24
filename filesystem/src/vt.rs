@@ -476,6 +476,41 @@ pub(crate) fn allocate(vt: u32) {
     STATE.lock().allocated.insert(vt);
 }
 
+/// `VT_DISALLOCATE`: forget VT `n` and its text, or with 0 every VT that can be
+/// forgotten (`vt_disallocate`, `vt_disallocate_all`). `Busy` for one that is
+/// open or in the foreground. VT 1 always stays.
+pub fn disallocate(n: usize) -> Result<(), crate::FsError> {
+    let forget = |vt: u32| {
+        {
+            // An open counts first and allocates then, under this lock: what is
+            // opened from here on is allocated afterwards.
+            let mut state = STATE.lock();
+            if state.active == vt || crate::console_tty::vt_in_use(vt) {
+                return Err(crate::FsError::Busy);
+            }
+            if vt == 1 {
+                return Ok(());
+            }
+            state.allocated.remove(&vt);
+            state.modes.remove(&vt);
+            state.controllers.remove(&vt);
+            state.graphics.remove(&vt);
+        }
+        narf_console::free_vt(vt);
+        Ok(())
+    };
+    if n > MAX_VT as usize {
+        return Err(crate::FsError::NoDeviceAddress);
+    }
+    if n != 0 {
+        return forget(n as u32);
+    }
+    for vt in 2..=MAX_VT {
+        let _ = forget(vt);
+    }
+    Ok(())
+}
+
 /// Whether VT `vt` is allocated — Linux's `vc_cons_allocated`, which is what
 /// makes `/dev/vcsN` exist (`vcs_make_sysfs` runs from `con_install`). VT 1
 /// is the boot console and always allocated; others once somebody has opened

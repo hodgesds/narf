@@ -17482,9 +17482,12 @@ pub fn wait_init() {
     if !SYSRQ_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_scheduler::sleep_pumps::register(sysrq_pump);
         // `wake_up_klogd`'s irq_work: a printk can commit a record from any
-        // context, so the `/dev/kmsg` poller wake runs from the executor's
-        // pump (idle, or at least every ~1 ms when busy).
-        narf_scheduler::sleep_pumps::register(narf_console::klog::flush_kmsg_wakeups);
+        // context, so the wake of the `/dev/kmsg` and `/dev/vcs*` pollers runs
+        // from the executor's pump (idle, or at least every ~1 ms when busy).
+        narf_scheduler::sleep_pumps::register(|| {
+            narf_console::klog::flush_kmsg_wakeups();
+            narf_console::flush_vt_text_wakeups();
+        });
     }
     // The orderly power-off (power button with no logind, thermal trip)
     // runs `kernel.poweroff_cmd` through this usermode helper, as Linux
