@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The side-band records, groups seen from a member, sampling on what the
+//! kernel does itself, hardware breakpoints and the ioctls that change an open
+//! event, against Linux `kernel/events/core.c` (`perf_event_switch_output`,
+//! `perf_event_namespaces_output`, `perf_event_ksymbol_output`,
+//! `perf_event_bpf_output`, `perf_event_read_event`, `perf_read_group`,
+//! `perf_event_for_each`, `perf_swevent_event`, `_perf_ioctl`) and
+//! `kernel/events/hw_breakpoint.c`.
+
+use super::*;
+use narf_filesystem::MmapBacking;
+use narf_linux_perf_uapi::{
+    PERF_ATTR_FLAG_CONTEXT_SWITCH, PERF_ATTR_FLAG_INHERIT_STAT, PERF_ATTR_FLAG_KSYMBOL,
+    PERF_ATTR_FLAG_NAMESPACES, PERF_RECORD_BPF_EVENT, PERF_RECORD_KSYMBOL,
+    PERF_RECORD_MISC_SWITCH_OUT, PERF_RECORD_NAMESPACES, PERF_RECORD_READ, PERF_RECORD_SAMPLE,
+    PERF_RECORD_SWITCH, PERF_RECORD_SWITCH_CPU_WIDE, PERF_SAMPLE_ADDR, PERF_SAMPLE_IP,
+};
+
+const PERF_EVENT_IOC_SET_FILTER: u64 = 0x4008_2406;
+const PERF_EVENT_IOC_QUERY_BPF: u64 = 0xc008_240a;
+const PERF_EVENT_IOC_MODIFY_ATTRIBUTES: u64 = 0x4008_240b;
+const PERF_IOC_FLAG_GROUP: u64 = 1;
+
+fn attr_of(type_: u32, config: u64, flags: u64) -> PerfEventAttr {
+    PerfEventAttr {
+        type_,
+        size: core::mem::size_of::<PerfEventAttr>() as u32,
+        config,
+        flags,
+        ..PerfEventAttr::default()
+    }
+}
+
+fn dummy(flags: u64) -> PerfEventAttr {
+    attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_DUMMY, flags)
+}
+
+fn open(attr: &PerfEventAttr, pid: i32, cpu: i32, group: i32) -> Option<i64> {
+    call(
+        Syscall::PerfEventOpen.raw(),
+        a3(
+            attr as *const _ as u64,
+            pid as u64,
+            cpu as u64,
+            group as u64,
+        ),
+    )
+}
+
+fn open_fd(attr: &PerfEventAttr, pid: i32, cpu: i32, group: i32) -> Result<u64, &'static str> {
+    match open(attr, pid, cpu, group) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("perf_event_open failed"),
+    }
+}
+
+fn ioctl(fd: u64, command: u64, arg: u64) -> Option<i64> {
+    call(Syscall::Ioctl.raw(), a2(fd, command, arg))
+}
+
+fn close(fd: u64) {
+    let _ = call(Syscall::Close.raw(), a0(fd));
+}
+
+fn read_words<const N: usize>(fd: u64) -> Option<[u64; N]> {
+    let mut words = [0u64; N];
+    let size = core::mem::size_of_val(&words) as u64;
+    (call(Syscall::Read.raw(), a2(fd, words.as_mut_ptr() as u64, size)) == Some(size as i64))
+        .then_some(words)
+}
+
+fn map(fd: u64) -> Result<MmapBacking, &'static str> {
+    crate::fd::with_table(FAKE_TASK, |t| {
+        t.get(fd as u32).map(|entry| entry.ops.clone())
+    })
+    .flatten()
+    .ok_or("perf fd was absent from the fd table")?
+    .mmap_backing(0, 3 * 4096)
+    .map_err(|_| "perf mmap failed")
+}
+
+/// The word at `offset` of page `page` of a ring.
+fn word(ring: &MmapBacking, page: usize, offset: u64) -> u64 {
+    // SAFETY: `ring` holds its pages; `offset` is an aligned word of one.
+    unsafe {
+        core::ptr::read_volatile(
+            narf_memory::PhysAddr::new(ring.frames[page] + offset).kernel_ptr::<u64>(),
+        )
+    }
+}
+
+fn head(ring: &MmapBacking) -> u64 {
+    word(ring, 0, 1024)
+}
+
+/// The type, `misc` and size of the record at `offset`.
+fn header(ring: &MmapBacking, offset: u64) -> (u32, u16, u64) {
+    let header = word(ring, 1, offset);
+    (header as u32, (header >> 32) as u16, header >> 48)
+}
+
+/// A context switch is a `PERF_RECORD_SWITCH` to an event of the task and a
+/// `PERF_RECORD_SWITCH_CPU_WIDE`, with who is on the other side, to one of the
+/// CPU.
+fn smoke_abi_perf_switch_records() -> TestResult {
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let attr = dummy(PERF_ATTR_FLAG_CONTEXT_SWITCH);
+        let own = open_fd(&attr, 0, -1, -1)?;
+        let own_ring = map(own)?;
+        crate::perf_event::on_task_switch(FAKE_TASK, false);
+        crate::perf_event::on_task_switch(FAKE_TASK, true);
+        crate::perf_event::drain_irq_samples();
+        let (out, back) = (header(&own_ring, 0), header(&own_ring, 8));
+        if (out.0, out.2) != (PERF_RECORD_SWITCH, 8)
+            || out.1 & PERF_RECORD_MISC_SWITCH_OUT == 0
+            || back != (PERF_RECORD_SWITCH, 0, 8)
+        {
+            return Err("a task's switches are not two PERF_RECORD_SWITCH");
+        }
+        drop(own_ring);
+        close(own);
+
+        let wide = open_fd(&attr, -1, cpu, -1)?;
+        let wide_ring = map(wide)?;
+        // No switch of the scheduler's own comes in between.
+        narf_lib::sync::without_interrupts(|| {
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_task_switch(FAKE_TASK + 1, true);
+        });
+        crate::perf_event::drain_irq_samples();
+        let mut at = 0;
+        let mut found = false;
+        while at < head(&wide_ring) && at < 4096 {
+            let (kind, misc, size) = header(&wide_ring, at);
+            if (kind, size) != (PERF_RECORD_SWITCH_CPU_WIDE, 16) {
+                return Err("a CPU's switch is not a PERF_RECORD_SWITCH_CPU_WIDE");
+            }
+            let other = word(&wide_ring, 1, at + 8) >> 32;
+            found |= misc & PERF_RECORD_MISC_SWITCH_OUT != 0
+                && other == u64::from((FAKE_TASK + 1) as u32);
+            at += size;
+        }
+        drop(wide_ring);
+        close(wide);
+        if !found {
+            return Err("the task that came was not in the record of the one that left");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_switch_records);
+
+/// `perf_event_namespaces_output` has the device and inode of each of the seven
+/// namespaces.
+fn smoke_abi_perf_namespaces_record() -> TestResult {
+    with_setup(|| {
+        let fd = open_fd(&dummy(PERF_ATTR_FLAG_NAMESPACES), 0, -1, -1)?;
+        let ring = map(fd)?;
+        crate::perf_event::on_namespaces(FAKE_TASK);
+        let found = (header(&ring, 0), word(&ring, 1, 16), head(&ring));
+        drop(ring);
+        close(fd);
+        if found != ((PERF_RECORD_NAMESPACES, 0, 136), 7, 136) {
+            return Err("PERF_RECORD_NAMESPACES is not laid out as Linux's");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_namespaces_record);
+
+/// Loading a program tells `attr.ksymbol` and `attr.bpf_event` events of it, in
+/// that order.
+fn smoke_abi_perf_bpf_records() -> TestResult {
+    const BPF_PROG_LOAD: u64 = 5;
+    const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
+    with_setup(|| {
+        let fd = open_fd(
+            &dummy(PERF_ATTR_FLAG_KSYMBOL | PERF_ATTR_FLAG_BPF_EVENT),
+            0,
+            -1,
+            -1,
+        )?;
+        let ring = map(fd)?;
+        // r0 = 0; exit
+        let mut insns = [0u8; 16];
+        insns[0] = 0xb7;
+        insns[8] = 0x95;
+        let license = b"GPL\0";
+        let mut load = [0u8; 160];
+        load[..4].copy_from_slice(&BPF_PROG_TYPE_RAW_TRACEPOINT.to_le_bytes());
+        load[4..8].copy_from_slice(&2u32.to_le_bytes());
+        load[8..16].copy_from_slice(&(insns.as_ptr() as u64).to_le_bytes());
+        load[16..24].copy_from_slice(&(license.as_ptr() as u64).to_le_bytes());
+        let program = match call(
+            Syscall::Bpf.raw(),
+            a2(BPF_PROG_LOAD, load.as_ptr() as u64, load.len() as u64),
+        ) {
+            Some(program) if program >= 0 => program as u64,
+            _ => return Err("BPF_PROG_LOAD of a trivial program failed"),
+        };
+        let symbol = header(&ring, 0);
+        let event = header(&ring, symbol.2);
+        // PERF_BPF_EVENT_PROG_LOAD
+        let kind = word(&ring, 1, symbol.2 + 8) as u16;
+        close(program);
+        drop(ring);
+        close(fd);
+        if symbol.0 != PERF_RECORD_KSYMBOL
+            || (event.0, event.2) != (PERF_RECORD_BPF_EVENT, 24)
+            || kind != 1
+        {
+            return Err("a loaded program did not make a KSYMBOL and a BPF_EVENT record");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_bpf_records);
+
+/// With `attr.inherit_stat` a thread that inherited the event leaves what it
+/// counted in a `PERF_RECORD_READ` when it exits.
+fn smoke_abi_perf_read_record() -> TestResult {
+    with_setup(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let child = FAKE_TASK + 1;
+        let attr = attr_of(
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_PAGE_FAULTS_MAJ,
+            PERF_ATTR_FLAG_INHERIT | PERF_ATTR_FLAG_INHERIT_STAT,
+        );
+        let fd = open_fd(&attr, 0, cpu, -1)?;
+        let ring = map(fd)?;
+        crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
+        narf_lib::perf::note_sw_event(child, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+        narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+        crate::perf_event::on_thread_exit(child, child);
+        let found = (header(&ring, 0), word(&ring, 1, 16));
+        let total = read_words::<1>(fd);
+        drop(ring);
+        close(fd);
+        if found != ((PERF_RECORD_READ, 0, 24), 1) {
+            return Err("a thread's count is not in a PERF_RECORD_READ");
+        }
+        if total != Some([2]) {
+            return Err("the event lost what its child counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_read_record);
+
+/// A software event with a period samples what it counts, with the address and
+/// the registers of what caused it, and one that excludes that mode does not
+/// count it (`perf_exclude_event`).
+fn smoke_abi_perf_software_events_sample() -> TestResult {
+    const IP: u64 = 0x1234_5000;
+    const ADDR: u64 = 0x7000;
+    with_setup(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let sampled = PerfEventAttr {
+            sample_period_or_freq: 2,
+            sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_ADDR,
+            ..attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_ALIGNMENT_FAULTS, 0)
+        };
+        let kernel_only = attr_of(
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_ALIGNMENT_FAULTS,
+            PERF_ATTR_FLAG_EXCLUDE_USER,
+        );
+        let fd = open_fd(&sampled, 0, -1, -1)?;
+        let kernel_fd = open_fd(&kernel_only, 0, -1, -1)?;
+        let ring = map(fd)?;
+        let state = narf_interrupts::InterruptedUserState {
+            user: true,
+            abi: 1,
+            ip: IP,
+            sp: 0,
+            regs: [0; 34],
+        };
+        for _ in 0..5 {
+            narf_interrupts::with_interrupted_state(IP, Some(&state), || {
+                narf_lib::perf::with_event_address(ADDR, || {
+                    narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_ALIGNMENT_FAULTS);
+                });
+            });
+        }
+        crate::perf_event::drain_irq_samples();
+        let samples = head(&ring);
+        let first = (header(&ring, 0), word(&ring, 1, 8), word(&ring, 1, 16));
+        let counts = (read_words::<1>(fd), read_words::<1>(kernel_fd));
+        drop(ring);
+        close(kernel_fd);
+        close(fd);
+        if counts != (Some([5]), Some([0])) {
+            return Err("a software event counted what it excludes, or not what it takes");
+        }
+        // PERF_RECORD_MISC_USER
+        if samples != 48 || first != ((PERF_RECORD_SAMPLE, 2, 24), IP, ADDR) {
+            return Err("a software event did not sample every second occurrence");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_software_events_sample
+);
+
+/// `perf_event_read_group` starts with the leader whichever member is read, and
+/// `PERF_IOC_FLAG_GROUP` on a member acts on the whole group. A member stays off
+/// for as long as its leader is.
+fn smoke_abi_perf_group_from_a_member() -> TestResult {
+    with_setup(|| {
+        let format = PerfEventAttr {
+            read_format: PERF_FORMAT_GROUP | PERF_FORMAT_ID,
+            ..dummy(0)
+        };
+        let leader = open_fd(&format, 0, -1, -1)?;
+        let member = open_fd(&format, 0, -1, leader as i32)?;
+        let id = |fd: u64| -> Option<u64> {
+            let mut id = 0u64;
+            (ioctl(fd, PERF_EVENT_IOC_ID, core::ptr::from_mut(&mut id) as u64) == Some(0))
+                .then_some(id)
+        };
+        let (Some(leader_id), Some(member_id)) = (id(leader), id(member)) else {
+            return Err("PERF_EVENT_IOC_ID failed");
+        };
+        let expected = Some([2, 0, leader_id, 0, member_id]);
+        if read_words::<5>(leader) != expected || read_words::<5>(member) != expected {
+            return Err("a group read does not start with the leader");
+        }
+        let runs = |fd: u64| crate::perf_event::sample_fd_for_test(fd as u32, FAKE_TASK, 0x4000);
+        if ioctl(member, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP) != Some(0)
+            || runs(leader)
+            || runs(member)
+        {
+            return Err("PERF_IOC_FLAG_GROUP on a member did not disable the group");
+        }
+        if ioctl(member, PERF_EVENT_IOC_ENABLE, 0) != Some(0) || runs(member) {
+            return Err("a member counts while its leader is off");
+        }
+        if ioctl(leader, PERF_EVENT_IOC_ENABLE, 0) != Some(0) || !runs(leader) || !runs(member) {
+            return Err("an enabled member did not start with its leader");
+        }
+        close(member);
+        close(leader);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_group_from_a_member
+);
+
+/// What `_perf_ioctl` answers for a filter, a query and a change that the event
+/// does not take.
+fn smoke_abi_perf_ioctl_errnos() -> TestResult {
+    with_setup(|| {
+        let software = open_fd(&dummy(0), 0, -1, -1)?;
+        let filter = b"common_pid != 0\0";
+        let text = filter.as_ptr() as u64;
+        if ioctl(software, PERF_EVENT_IOC_SET_FILTER, text) != Some(EINVAL) {
+            return Err("SET_FILTER of a software event is not EINVAL");
+        }
+        let query = [4u32, 0, 0, 0, 0, 0];
+        if ioctl(software, PERF_EVENT_IOC_QUERY_BPF, query.as_ptr() as u64) != Some(EINVAL) {
+            return Err("QUERY_BPF of an event that is no tracepoint is not EINVAL");
+        }
+        let other = attr_of(0, 0, 0);
+        let same = dummy(0);
+        let change = |attr: &PerfEventAttr| {
+            ioctl(
+                software,
+                PERF_EVENT_IOC_MODIFY_ATTRIBUTES,
+                attr as *const _ as u64,
+            )
+        };
+        if change(&other) != Some(EINVAL) || change(&same) != Some(EOPNOTSUPP) {
+            return Err("MODIFY_ATTRIBUTES took an event that is no breakpoint");
+        }
+        close(software);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_ioctl_errnos);
+
+/// Hardware breakpoints: what is refused and with which errno, that four fit
+/// and are given back, what a hit counts, and `PERF_EVENT_IOC_MODIFY_ATTRIBUTES`.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_breakpoints() -> TestResult {
+    use narf_linux_perf_uapi::{
+        HW_BREAKPOINT_W, HW_BREAKPOINT_X, PERF_ATTR_FLAG_DISABLED, PERF_TYPE_BREAKPOINT,
+    };
+    with_setup(|| {
+        let watch = |bp_type: u32, addr: u64, len: u64| PerfEventAttr {
+            bp_type,
+            bp_addr_or_config1: addr,
+            bp_len_or_config2: len,
+            ..attr_of(PERF_TYPE_BREAKPOINT, 0, 0)
+        };
+        for (attr, what) in [
+            (watch(0, 0x1_0000, 8), "an empty breakpoint was accepted"),
+            (
+                watch(HW_BREAKPOINT_W, 0x1_0001, 8),
+                "a breakpoint across an alignment boundary was accepted",
+            ),
+            (
+                watch(HW_BREAKPOINT_X, 0x1_0000, 1),
+                "an instruction breakpoint of another length than long was accepted",
+            ),
+            (
+                watch(HW_BREAKPOINT_W, 0xffff_8000_0000_0000, 8),
+                "a breakpoint on a kernel address was accepted",
+            ),
+        ] {
+            if open(&attr, 0, -1, -1) != Some(EINVAL) {
+                return Err(what);
+            }
+        }
+        let write = open_fd(&watch(HW_BREAKPOINT_W, 0x1_0000, 8), 0, -1, -1)?;
+        let execute = open_fd(&watch(HW_BREAKPOINT_X, 0x2_0000, 8), 0, -1, -1)?;
+        // The event's number in the registers is its place among the task's.
+        let state = narf_scheduler::UserState::default();
+        let hit = |numbers: u8, step: bool| {
+            narf_lib::sync::without_interrupts(|| {
+                crate::perf_event::on_user_breakpoints(numbers, step, &state)
+            })
+        };
+        // A write traps after the access and an instruction before it; a step
+        // that comes with an instruction breakpoint puts it off.
+        let resumes = (hit(1, false), hit(2, false), hit(2, true));
+        if resumes != (false, true, false) {
+            return Err("RF is not set for just the instruction breakpoint");
+        }
+        let counts = (read_words::<1>(write), read_words::<1>(execute));
+        if counts != (Some([1]), Some([1])) {
+            return Err("a breakpoint did not count its hits");
+        }
+        let modified = watch(HW_BREAKPOINT_W, 0x3_0000, 4);
+        let differs = PerfEventAttr {
+            sample_type: PERF_SAMPLE_IP,
+            ..modified
+        };
+        let change = |attr: &PerfEventAttr| {
+            ioctl(
+                write,
+                PERF_EVENT_IOC_MODIFY_ATTRIBUTES,
+                attr as *const _ as u64,
+            )
+        };
+        if change(&differs) != Some(EINVAL) || change(&modified) != Some(0) {
+            return Err("a change of more than the breakpoint was taken, or one of it refused");
+        }
+        let _ = hit(1, false);
+        if read_words::<1>(write) != Some([2]) {
+            return Err("a changed breakpoint stopped counting");
+        }
+        let disabled = PerfEventAttr {
+            flags: PERF_ATTR_FLAG_DISABLED,
+            ..watch(HW_BREAKPOINT_W, 0x4_0000, 8)
+        };
+        let more = [
+            open_fd(&disabled, 0, -1, -1)?,
+            open_fd(&disabled, 0, -1, -1)?,
+        ];
+        if open(&disabled, 0, -1, -1) != Some(-crate::errno::ENOSPC) {
+            return Err("a fifth breakpoint of a task was not ENOSPC");
+        }
+        close(more[0]);
+        let again = open_fd(&disabled, 0, -1, -1)?;
+        for fd in [again, more[1], execute, write] {
+            close(fd);
+        }
+        if narf_lib::sync::without_interrupts(|| {
+            crate::perf_event::on_user_breakpoints(0xf, false, &state)
+        }) {
+            return Err("a closed breakpoint is still installed");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_breakpoints);

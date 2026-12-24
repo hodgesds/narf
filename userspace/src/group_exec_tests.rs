@@ -529,7 +529,7 @@ fn read_perf(fd: u64) -> Result<u64, &'static str> {
 /// Every task-bound event with a task in this group, as the switch hook's
 /// filter counts them.
 fn perf_gates() -> [u32; 2] {
-    [THREAD, LEADER].map(|task| crate::perf_event::__test_perf_switch_gates(task).2)
+    [THREAD, LEADER].map(|task| crate::perf_event::__test_perf_switch_gates(task).1)
 }
 
 /// What `task` ran for, on its own clock.

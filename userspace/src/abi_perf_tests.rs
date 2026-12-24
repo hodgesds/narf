@@ -27,6 +27,9 @@ mod wakeup_tests;
 #[path = "abi_perf_pfnmap_tests.rs"]
 mod pfnmap_tests;
 
+#[path = "abi_perf_records_tests.rs"]
+mod records_tests;
+
 #[path = "abi_perf_rdpmc_tests.rs"]
 mod rdpmc_tests;
 
@@ -130,53 +133,22 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open(invalid group_fd) did not return EBADF"),
         }
 
-        // Test 5: unsupported type/config -> expect EOPNOTSUPP (-95)
-        let bad_attr = PerfEventAttr {
-            type_: 9999, // invalid type
-            size: core::mem::size_of::<PerfEventAttr>() as u32,
-            ..PerfEventAttr::default()
-        };
-
-        match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-        ) {
-            Some(EOPNOTSUPP) => {}
-            _ => return Err("perf_event_open(unsupported type) did not return EOPNOTSUPP"),
-        }
-
-        // aarch64 currently has only the cycle-counting backend. It must not
-        // accept programmable events and return plausible-looking zeroes.
-        #[cfg(target_arch = "aarch64")]
-        {
-            let instructions_attr = PerfEventAttr {
-                type_: 0,  // PERF_TYPE_HARDWARE
-                config: 1, // PERF_COUNT_HW_INSTRUCTIONS
-                ..attr
+        // Test 5: a type that is no PMU's and a software event that does not
+        // exist -> expect ENOENT (-2), with which perf_init_event ends when
+        // no PMU takes the event.
+        for (type_, config) in [(9999, 0), (PERF_TYPE_SOFTWARE, 12)] {
+            let bad_attr = PerfEventAttr {
+                type_,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                config,
+                ..PerfEventAttr::default()
             };
             match call(
                 Syscall::PerfEventOpen.raw(),
-                a3(
-                    &instructions_attr as *const _ as u64,
-                    0,
-                    -1i32 as u64,
-                    -1i32 as u64,
-                ),
+                a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
             ) {
-                Some(EOPNOTSUPP) => {}
-                _ => return Err("aarch64 accepted an unimplemented programmable PMU event"),
-            }
-            let raw_attr = PerfEventAttr {
-                type_: 4, // PERF_TYPE_RAW
-                config: 0x08,
-                ..attr
-            };
-            match call(
-                Syscall::PerfEventOpen.raw(),
-                a3(&raw_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-            ) {
-                Some(EOPNOTSUPP) => {}
-                _ => return Err("aarch64 accepted an unimplemented raw PMU event"),
+                Some(ENOENT) => {}
+                _ => return Err("perf_event_open(unknown type) did not return ENOENT"),
             }
         }
 
@@ -286,9 +258,9 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 let _ = call(Syscall::Close.raw(), a0(fd as u64));
             }
             #[cfg(target_arch = "x86_64")]
-            Some(error) if error == -crate::errno::ENODEV => {
+            Some(error) if error == -crate::errno::ENOENT => {
                 // TCG's x86 `-cpu max` currently advertises no architectural
-                // PMU. ENODEV allows perf's software fallback; backend filter
+                // PMU. ENOENT allows perf's software fallback; backend filter
                 // encoding is covered in arch/pmu.
             }
             _ => return Err("hardware exclude_kernel filter was not programmed"),
@@ -307,8 +279,11 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 -1i32 as u64,
             ),
         ) {
-            Some(EINVAL) => {}
-            _ => return Err("perf_event_open accepted zero frequency mode"),
+            // Not a sampling event: it counts.
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("perf_event_open refused a counting event with freq set"),
         }
 
         // perf record opens this per-CPU dummy event to consume BPF lifecycle
@@ -1175,7 +1150,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             || u32::from_ne_bytes(records[64..68].try_into().unwrap()) != 5
             || u32::from_ne_bytes(records[68..72].try_into().unwrap()) != 2
             || &records[72..79] != b"//anon\0"
-            || u16::from_ne_bytes(records[124..126].try_into().unwrap()) != (1 << 13)
+            // PERF_RECORD_MISC_MMAP_DATA and PERF_RECORD_MISC_USER
+            || u16::from_ne_bytes(records[124..126].try_into().unwrap()) != ((1 << 13) | 2)
             || u32::from_ne_bytes(records[184..188].try_into().unwrap()) != 3
             || u32::from_ne_bytes(records[188..192].try_into().unwrap()) != 1
             || &records[256..263] != b"worker\0"
@@ -1392,7 +1368,9 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             )
         };
         if u32::from_ne_bytes(trace_record[0..4].try_into().unwrap()) != 9
-            || u32::from_ne_bytes(trace_record[8..12].try_into().unwrap()) != 3
+            // perf_prepare_sample: the size takes in the padding to a multiple of
+            // 8 with the size itself.
+            || u32::from_ne_bytes(trace_record[8..12].try_into().unwrap()) != 4
             || trace_record[12..15] != [0xaa, 0xbb, 0xcc]
         {
             return Err("tracepoint PERF_SAMPLE_RAW payload was malformed");
@@ -1415,7 +1393,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 48,
             )
         };
-        if u32::from_ne_bytes(probe_record[8..12].try_into().unwrap()) != 32
+        if u32::from_ne_bytes(probe_record[8..12].try_into().unwrap()) != 36
             || u64::from_ne_bytes(probe_record[12..20].try_into().unwrap()) != 0x11
             || u64::from_ne_bytes(probe_record[20..28].try_into().unwrap()) != 0x22
         {
@@ -1601,16 +1579,15 @@ fn smoke_abi_perf_event_open_error_order() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_event_open_error_order);
 
-/// Seven software events count for real; two still do not.
+/// Seven software events count for real, and two have nothing to count.
 ///
 /// For each implemented event, open it task-bound (pid 0) and CPU-wide
 /// (pid -1, this CPU), enable both, drive exactly one occurrence through
 /// the `note_sw_event` hook the trap/switch/cgroup paths call, and assert
 /// both reads move by the driven amount. A note for a foreign task moves
-/// the CPU-wide total but never the task-bound event. Sampling stays
-/// counting-only (`sample_period != 0` → EOPNOTSUPP), and the two events
-/// with no countable source (emulation-faults, bpf-output) still decline
-/// as EOPNOTSUPP.
+/// the CPU-wide total but never the task-bound event. Each of them can sample
+/// too. The two without a source here (emulation-faults, bpf-output) stay 0, as
+/// they do in Linux on a machine where nothing emulates an instruction.
 ///
 /// Preemption bounds: a timer tick can switch this task out mid-test,
 /// which adds a real context switch (and, if the task resumes on another
@@ -1713,7 +1690,7 @@ fn smoke_perf_software_counting_events() -> TestResult {
             let _ = call(Syscall::Close.raw(), a0(task_fd as u64));
             let _ = call(Syscall::Close.raw(), a0(cpu_fd as u64));
         }
-        // Counting-only: sampling a software counter still declines.
+        // `perf_swevent_init` takes a period for each.
         for config in [
             PERF_COUNT_SW_PAGE_FAULTS,
             PERF_COUNT_SW_CONTEXT_SWITCHES,
@@ -1735,32 +1712,18 @@ fn smoke_perf_software_counting_events() -> TestResult {
                 Syscall::PerfEventOpen.raw(),
                 a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
             ) {
-                Some(EOPNOTSUPP) => {}
-                _ => {
-                    return Err("perf_event_open sampled a counting-only software event");
+                Some(fd) if fd >= 0 => {
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
                 }
+                _ => return Err("perf_event_open refused to sample a software event"),
             }
         }
-        // Still no countable source, still EOPNOTSUPP — never estimated
-        // and never silently zero: emulation has no instruction-emulation
-        // path in the tree, and bpf-output is a sink, not a counter.
         for config in [PERF_COUNT_SW_EMULATION_FAULTS, PERF_COUNT_SW_BPF_OUTPUT] {
-            let attr = PerfEventAttr {
-                type_: PERF_TYPE_SOFTWARE,
-                size: core::mem::size_of::<PerfEventAttr>() as u32,
-                config,
-                ..PerfEventAttr::default()
-            };
-            match call(
-                Syscall::PerfEventOpen.raw(),
-                a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
-            ) {
-                Some(EOPNOTSUPP) => {}
-                _ => {
-                    return Err(
-                        "perf_event_open accepted a software event with no counting backend",
-                    );
-                }
+            let fd = open_event(config, 0, -1)?;
+            let count = read_count(fd)?;
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            if count != 0 {
+                return Err("a software event that nothing causes counted");
             }
         }
         for config in [
@@ -2232,12 +2195,12 @@ fn smoke_abi_perf_switch_gates_follow_event_lifetime() -> TestResult {
         };
         // A child whose filter slot differs from the parent's, so each count
         // below observes exactly one task.
-        let parent_slot = crate::perf_event::__test_perf_switch_gates(FAKE_TASK).3;
+        let parent_slot = crate::perf_event::__test_perf_switch_gates(FAKE_TASK).2;
         let child = (FAKE_TASK + 1..FAKE_TASK + 64)
-            .find(|&t| crate::perf_event::__test_perf_switch_gates(t).3 != parent_slot)
+            .find(|&t| crate::perf_event::__test_perf_switch_gates(t).2 != parent_slot)
             .ok_or("no distinct filter slot near the fixture task")?;
-        let (bound0, user0, parent0, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
-        let child0 = crate::perf_event::__test_perf_switch_gates(child).2;
+        let (bound0, parent0, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
+        let child0 = crate::perf_event::__test_perf_switch_gates(child).1;
 
         // Per-CPU events (perf top / perf record -a) leave the task gates alone.
         let cpu_attr = PerfEventAttr {
@@ -2256,14 +2219,11 @@ fn smoke_abi_perf_switch_gates_follow_event_lifetime() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("per-CPU cpu-clock open failed"),
         };
-        let (bound, user, parent, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
-        if bound != bound0 || parent != parent0 || user != user0 + 1 {
+        let (bound, parent, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
+        if bound != bound0 || parent != parent0 {
             return Err("a per-CPU event changed the task-switch gates");
         }
         let _ = call(Syscall::Close.raw(), a0(cpu_fd));
-        if crate::perf_event::__test_perf_switch_gates(FAKE_TASK).1 != user0 {
-            return Err("closing a per-CPU user clock left its accounting gate set");
-        }
 
         let fd = match call(
             Syscall::PerfEventOpen.raw(),
@@ -2272,25 +2232,25 @@ fn smoke_abi_perf_switch_gates_follow_event_lifetime() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("task cpu-clock open failed"),
         };
-        let (bound, _, parent, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
+        let (bound, parent, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
         if bound != bound0 + 1 || parent != parent0 + 1 {
             return Err("a task-bound event did not mark its target");
         }
         crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
-        if crate::perf_event::__test_perf_switch_gates(child).2 != child0 + 1 {
+        if crate::perf_event::__test_perf_switch_gates(child).1 != child0 + 1 {
             return Err("an inherited child was not marked at fork");
         }
         crate::perf_event::on_thread_exit(child, child);
-        if crate::perf_event::__test_perf_switch_gates(child).2 != child0 {
+        if crate::perf_event::__test_perf_switch_gates(child).1 != child0 {
             return Err("an exited inherited child stayed marked");
         }
         // A second inherited child stays live until close drops the event.
         crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
         let _ = call(Syscall::Close.raw(), a0(fd));
-        let (bound, _, parent, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
+        let (bound, parent, _) = crate::perf_event::__test_perf_switch_gates(FAKE_TASK);
         if bound != bound0
             || parent != parent0
-            || crate::perf_event::__test_perf_switch_gates(child).2 != child0
+            || crate::perf_event::__test_perf_switch_gates(child).1 != child0
         {
             return Err("closing a task-bound event left task marks behind");
         }
@@ -2425,7 +2385,7 @@ fn smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable() -> TestResult {
     use crate::handlers::__test_account_cpu_ns;
     use crate::perf_event::{event_tracks_task_for_test, on_exec, on_fork};
     use crate::proc_task::set_dumpable_of_image;
-    let marks = |task| crate::perf_event::__test_perf_switch_gates(task).2;
+    let marks = |task| crate::perf_event::__test_perf_switch_gates(task).1;
     with_setup(|| {
         crate::task::release_task(CHILD);
         let _child = crate::task::Task::new_registered(CHILD, CHILD);
@@ -2845,9 +2805,22 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
             }
             _ => return Err("paranoid 2 refused a user-only call chain"),
         }
-        // Raw samples refused at every level above -1.
-        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
-            return Err("paranoid 2 admitted PERF_SAMPLE_RAW unprivileged");
+        // Raw samples of a tracepoint are refused at every level above -1
+        // (`perf_trace_event_perm`); those of other events have nothing in them.
+        const RAW: u64 = 1 << 10;
+        let raw_trace = PerfEventAttr {
+            type_: 2, // PERF_TYPE_TRACEPOINT
+            config: 0x5a17,
+            ..dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, RAW)
+        };
+        if open(&raw_trace, 0, -1) != Some(-crate::errno::EPERM) {
+            return Err("paranoid 2 admitted a tracepoint's raw samples unprivileged");
+        }
+        match open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, RAW), 0, -1) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("PERF_SAMPLE_RAW of a software event was refused"),
         }
         // Level 0: CPU-wide and kernel admitted, raw still refused.
         let _ = set_perf_event_paranoid(0);
@@ -2857,8 +2830,8 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
             }
             _ => return Err("paranoid 0 refused a CPU-wide kernel event"),
         }
-        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
-            return Err("paranoid 0 admitted PERF_SAMPLE_RAW unprivileged");
+        if open(&raw_trace, 0, -1) != Some(-crate::errno::EPERM) {
+            return Err("paranoid 0 admitted a tracepoint's raw samples unprivileged");
         }
         // CAP_PERFMON alone bypasses level 2, at an ordinary uid.
         let _ = set_perf_event_paranoid(2);

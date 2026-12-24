@@ -9,8 +9,8 @@
 //! with explicit timestamps and a simulated counter pool.
 
 use crate::perf_event::sched::{
-    event_filter_match, group_needs_sched_in, initially_enabled, mux_handler_rearms,
-    rotated_pass_selects, FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
+    event_filter_match, group_needs_sched_in, mux_handler_rearms, rotated_pass_selects,
+    FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
@@ -184,22 +184,8 @@ fn perf_flexible_merge_and_rotation() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", perf_flexible_merge_and_rotation);
 
-/// The CLI opens a metric group leader disabled=1, siblings disabled=0,
-/// and enables only the leader: a slot sibling starts enabled (INACTIVE,
-/// scheduled with its group), or system-wide leaders rotate alone
-/// through the counters and members count exactly zero. A non-slot
-/// sibling has no group scheduling to wait behind and stays disabled
-/// until enabled, and disabled=1 always starts disabled.
-fn perf_sibling_starts_enabled() -> TestResult {
-    if initially_enabled(true, true, true)
-        || initially_enabled(true, false, true)
-        || !initially_enabled(false, true, true)
-        || !initially_enabled(false, false, true)
-        || initially_enabled(false, false, false)
-        || !initially_enabled(false, true, false)
-    {
-        return TestResult::Fail("sibling initial enabled state is wrong");
-    }
+/// When the mux timer goes on.
+fn perf_mux_handler_rearm() -> TestResult {
     // The mux handler re-arms when the pass left a group waiting, and
     // when a restart landed during a pass that found nothing waiting;
     // only the quiet pass with no restart stops the timer.
@@ -212,7 +198,7 @@ fn perf_sibling_starts_enabled() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("syscall_abi/perf", perf_sibling_starts_enabled);
+kernel_test_in!("syscall_abi/perf", perf_mux_handler_rearm);
 
 /// A metric group end to end on a simulated counter pool: the leader
 /// opens disabled=1, the sibling disabled=0, and only the leader is
@@ -223,11 +209,7 @@ kernel_test_in!("syscall_abi/perf", perf_sibling_starts_enabled);
 /// leader is already ACTIVE is still added by a later pass, even after
 /// a waiting group cleared `can_add_hw`.
 fn perf_group_leader_and_sibling_both_count() -> TestResult {
-    let leader_enabled = initially_enabled(true, true, true);
-    let sibling_enabled = initially_enabled(false, false, true);
-    if leader_enabled || !sibling_enabled {
-        return TestResult::Fail("metric group open states are wrong");
-    }
+    let sibling_enabled = true;
     // The leader enable makes the whole group schedulable: the sibling
     // needs no enable of its own, and a disabled sibling never blocks.
     if !group_needs_sched_in(false, [(sibling_enabled, false)])
@@ -413,7 +395,7 @@ mod x86 {
     }
     kernel_test_in!("syscall_abi/perf", perf_topdown_group_rules);
 
-    /// With no PMU (QEMU TCG) every core-PMU type opens as ENODEV, which
+    /// With no PMU (QEMU TCG) every core-PMU type opens as ENOENT, which
     /// perf's evsel__fallback turns into cpu-clock; software types are not
     /// core-PMU events.
     fn perf_core_routing_without_pmu() -> TestResult {
@@ -425,9 +407,9 @@ mod x86 {
             config,
             ..Default::default()
         };
-        if crate::perf_event::resolve_core_errno_for_test(&attr(0, 0)) != Some(crate::errno::ENODEV)
+        if crate::perf_event::resolve_core_errno_for_test(&attr(0, 0)) != Some(crate::errno::ENOENT)
             || crate::perf_event::resolve_core_errno_for_test(&attr(4, 0x3c))
-                != Some(crate::errno::ENODEV)
+                != Some(crate::errno::ENOENT)
             || crate::perf_event::resolve_core_errno_for_test(&attr(1, 0)).is_some()
         {
             return TestResult::Fail("core-PMU routing without a PMU");
