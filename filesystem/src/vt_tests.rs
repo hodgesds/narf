@@ -137,12 +137,36 @@ kernel_test_in!(
     smoke_vt_process_handoff_waits_for_release
 );
 
+/// `change_console`: a VT in graphics mode that nobody controls is not left.
+/// The request is accepted, and has no effect until the VT is in text mode.
+fn smoke_vt_in_graphics_mode_is_not_left() -> TestResult {
+    let _hooks = Hooks::install();
+    let _ = set_kd_mode(1, KD_GRAPHICS);
+    if activate(2).is_err() || active_vt() != 1 {
+        return TestResult::Fail("a switch left a VT_AUTO VT in graphics mode");
+    }
+    let _ = set_kd_mode(1, KD_TEXT);
+    if activate(2).is_err() || active_vt() != 2 {
+        return TestResult::Fail("a VT back in text mode could not be left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt/process",
+    smoke_vt_in_graphics_mode_is_not_left
+);
+
 fn smoke_vt_dead_controllers_revert_to_auto() -> TestResult {
     let _hooks = Hooks::install();
     let _ = set_mode(1, process_mode(10, 11));
+    let _ = set_kd_mode(1, KD_GRAPHICS);
+    let _ = set_kbd_mode(1, K_OFF);
     DEAD.store(100, Ordering::Relaxed);
     if activate(2).is_err() || active_vt() != 2 || get_mode(1).mode != VT_AUTO {
         return TestResult::Fail("dead release controller blocked switch");
+    }
+    if kd_mode(1) != KD_TEXT || kbd_mode(1) != K_UNICODE {
+        return TestResult::Fail("a dead controller left its VT in graphics mode or deaf");
     }
     let _ = set_mode(3, process_mode(12, 13));
     if activate(3).is_err() || active_vt() != 3 || get_mode(3).mode != VT_AUTO {

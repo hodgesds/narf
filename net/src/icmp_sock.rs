@@ -1058,6 +1058,7 @@ pub fn deliver_error_in(
                     errno: errno as u32,
                     info,
                     offender_ip: from_ip,
+                    payload: orig_l4[8..].to_vec(),
                 });
             }
         }

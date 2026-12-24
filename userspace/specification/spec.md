@@ -158,7 +158,10 @@ administration permission for hardware binding and truthful `XDP_OPTIONS`.
 `XDP_UMEM_REG` takes a range that is all memory the caller may write
 (`xdp_umem_pin_pages`), faults it in and keeps its contents; `EFAULT` if the
 first page is not such memory and `ENOMEM` if a later one is not, after which
-the socket still has no UMEM.
+the socket still has no UMEM. Its pages count against the `RLIMIT_MEMLOCK` of
+the caller's user (`xdp_umem_account_pages`, `ENOBUFS`; not with
+`CAP_IPC_LOCK`) and are charged to the caller's memory cgroup, until the socket
+and every mapping of them is gone.
 
 `AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
 `EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
@@ -1042,11 +1045,12 @@ of its processes is stopped gets `SIGHUP` and `SIGCONT`
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
-session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
-acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a tty other than
-`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`,
-by path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+session acquires it. Each `/dev/tty<n>` is a terminal of its own, recorded
+under `narf_filesystem::tty_id_vt(n)`. `CAP_SYS_ADMIN` acquires a console tty
+through an unreadable fd, and with a `TIOCSCTTY` argument of 1 one that another
+session holds, whose processes then have no terminal. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`, by
+path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
 caller's terminal is `ENOTTY`. When a session leader exits, the foreground
@@ -1082,6 +1086,14 @@ them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
 or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
 `si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
 mapping that nothing can access.
+
+A blocking `write(2)` or `writev(2)` to either end of a pty waits until all of
+it is written; `O_NONBLOCK`, a signal, a hangup or a fault ends it with the
+count so far, or, when that is 0, with `EAGAIN`, the restart of an interrupted
+call, `EIO` or `EFAULT`. One such call at a time writes to an end. A write to
+any tty with `TOSTOP` set asks first whether the caller's group may change it
+(`tty_check_change`), a pty for each 2048 bytes, the part that is copied in and
+written at once.
 
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the
@@ -4292,10 +4304,14 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   drops the arriving datagram.
 - `recv` supports `MSG_PEEK`, `MSG_TRUNC` (and sets it in `msg_flags`), and
   `MSG_DONTWAIT`; `MSG_ERRQUEUE` reads the error queue (`ip_recv_error`:
-  ICMP / local errors and timestamp reports), `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
+  ICMP errors with the payload they quote, local errors and timestamp reports),
+  `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
   `SHUT_RD`. A connected socket whose datagram reaches no local socket gets
   `ECONNREFUSED` once, from the next `recv`/`send`/`SO_ERROR`, and polls
-  `POLLERR`.
+  `POLLERR`. A soft ICMP error (host or network unreachable, time exceeded)
+  reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
+  (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
+  queue makes the next one there the pending one (`sock_dequeue_err_skb`).
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned
@@ -4577,9 +4593,12 @@ channel-open exchange is #889's — and stays EOPNOTSUPP; SCO has no
 transport (#817) and its listen/accept behavior is unchanged. Poll
 reports POLL_IN on a listener with a pending channel and on a channel
 socket with staged data (local queue or pump peek), POLL_OUT on a
-channel socket while its link's transmit queue has room; the pump
-publishes a channel event when a socket-claimable channel opens, data
-lands or a full transmit queue drains, waking parked waiters.
+channel socket while less than half of its SO_SNDBUF is in use (Linux
+`sock_writeable`); the pump publishes a channel
+event when a socket-claimable channel opens, data lands or a send buffer
+drains, waking parked waiters. AF_BLUETOOTH sockets start with
+`net.core.{w,r}mem_default`, RFCOMM ones with 50,800 bytes, and
+SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 
 `SOL_BLUETOOTH`/`BT_SECURITY` (`struct bt_security`), `SOL_L2CAP`/`L2CAP_LM`
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the

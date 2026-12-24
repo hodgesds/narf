@@ -1011,7 +1011,7 @@ pub fn set_mtu (admin: &AdminHandle, mtu: u32) -> Result<(), AdminError>;
 pub fn set_mac (admin: &AdminHandle, mac: [u8; 6]) -> Result<(), AdminError>;
 pub fn add_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
-pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
+pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv4_route(admin: &AdminHandle, route: Ipv4Route) -> Result<(), AdminError>;
 pub fn del_ipv4_route(admin: &AdminHandle, route: Ipv4RouteKey) -> Result<(), AdminError>;
@@ -1315,7 +1315,9 @@ interface-bound `AdminHandle`, which authorizes exactly that interface.
 `RTM_NEWADDR`/`RTM_DELADDR` plus `RTM_NEWROUTE`/`RTM_DELROUTE` invoke the
 typed operations in §3.3. An IPv4 `RTM_NEWADDR` passes its IFA_F_* flags
 (`ifa_flags`, replaced by the IFA_FLAGS attribute when present) to
-`AdminHandle::add_ipv4_flags`; IFA_F_NOPREFIXROUTE adds the address without
+`AdminHandle::add_ipv4_flags`, an IPv6 one passes them with the lifetimes of
+IFA_CACHEINFO and IFA_RT_PRIORITY to `AdminHandle::add_ipv6`;
+IFA_F_NOPREFIXROUTE adds the IPv4 address without
 the kernel's metric-0 prefix route (`fib_add_ifaddr`, via
 `iface::add_addr_with` / `ifaddr::iface_add_addr_with`), and removing an
 address removes only the kernel's own prefix route (metric 0,
@@ -2058,7 +2060,8 @@ and reports success without blocking. Learning the neighbor MAC patches and
 transmits every queued frame after releasing the queue lock. A frame the full
 queue drops is not reported to the sender. Interface unregister, interface
 movement between network namespaces, and network namespace teardown discard
-their pending frames; resolution giving up discards them too.
+their pending frames. Resolution giving up discards them too, and the socket
+hears of it as of an ICMP host unreachable (`arp_error_report`).
 ICMP errors quoting a UDP datagram reach sockets bound to the exact source
 address or to `INADDR_ANY` (`__udp4_lib_lookup`), and Parameter Problem is
 delivered like Destination Unreachable and Time Exceeded.
@@ -2075,10 +2078,15 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
 socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
-namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`) or a WireGuard
-device's, and reports an MTU of at least 1280 that is smaller than the known
+namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
+device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
+`tcp_v6_err`) or one of the last 64 ICMPv6 messages above 1280 bytes that are
+no echo replies, and
+reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
-destinations per namespace; the oldest makes room.
+destinations per namespace; the oldest makes room. An IPv6 TCP connection
+sends segments that fit it and its device's MTU, and sends those on their way
+again in the new size without counting a timeout (`tcp_v6_mtu_reduced`).
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -2108,8 +2116,8 @@ queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
 header is not queued (RFC 6946). Over `IPV6_FRAG_HIGH_THRESH` (4 MiB per
-namespace) every fragment is refused. After 60 s a queue is freed by the IPv6
-timer or the namespace's next fragment, sending ICMPv6 Time Exceeded code 1 by
+namespace) every fragment is refused. A queue is freed 60 s after its first
+fragment, sending ICMPv6 Time Exceeded code 1 by
 the interface the fragments came from when offset 0 had arrived.
 `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
@@ -3984,17 +3992,32 @@ References (public-only, all IETF documents):
   neighbour's queue and emitted when the Neighbor Advertisement updates the
   cache. The queues have the limits of the IPv4 ones
   (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
-  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). A neighbour
-  that has not answered within 3 s loses its queue and its `Incomplete` entry
-  by the next IPv6 packet that has to wait, or by the neighbour table's
-  periodic collection.
+  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). TCP
+  segments and forwarded packets wait there too (`neigh_output6`). When the
+  third solicitation has gone unanswered for a second the packets are dropped
+  (`ndisc_error_report`): a UDP socket hears of an unreachable address
+  (`EHOSTUNREACH`, a soft error), `connect(2)` fails with `EHOSTUNREACH`, the
+  raw ICMPv6 sockets read a Destination Unreachable code 3 about an ICMPv6
+  message, and the sender of a forwarded packet gets one. The packets of a
+  neighbour that makes room for another are freed without a word
+  (`neigh_destroy`). `connect6_start_in` to an address of this host is
+  `ECONNREFUSED`: its caller has looked for a listener there.
+- ICMPv6 errors that quote a UDP datagram reach the AF_INET6 socket that sent
+  it (`install_udp6_error_hook`, `__udp6_lib_err`) with the errno of
+  `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
+  what it quotes of the datagram's payload, else reported to a connected socket
+  if the error is a hard one.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
   namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
   only (`raw_v6_match`).
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
-  multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
+  multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
+  otherwise), sends a message above the path MTU in fragments (with
+  `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
+  `EMSGSIZE`; `Icmp6Mtu`: from `IPV6_PMTUDISC_PROBE` on the device's MTU counts
+  and not the path's),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one
@@ -4044,13 +4067,14 @@ References (public-only, all IETF documents):
   neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
   Advertisement or an accepted Redirect that carries the sender's or target's
   link-layer address. A neighbour is asked three times, a second apart, and
-  removed without an answer; an address not confirmed for 30 s is asked for
-  again five seconds after its next use. The table holds at most
+  is `NUD_FAILED` without an answer; an address not confirmed for 30 s is asked
+  for again five seconds after its next use. One work, due at the earliest of
+  their deadlines, asks again, gives up, ends address lifetimes and frees
+  incomplete reassemblies. The table holds at most
   `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
   that holds the most loses the one of least use. With 128 or more, idle ones
-  that are no default router leave after 60 s. `connect(2)` to an unknown
-  neighbour asks for it before it fails with `EHOSTUNREACH`, and so does a TCP
-  segment that is to be answered, whose retransmission is answered then.
+  that are no default router leave after 60 s, and failed ones at the next
+  collection.
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and
@@ -4078,9 +4102,25 @@ References (public-only, all IETF documents):
   (16), refreshes the lifetimes of those it has without changing their state
   (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
   prefix is still preferred. A new address is tentative until its duplicate
-  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4): one probe within a
-  second, with a nonce (RFC 7527), and a second for an answer. Another node's
-  probe or advertisement for the address removes it. Expired routes and addresses leave within 30 s
+  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4):
+  `net.ipv6.conf.<dev>.dad_transmits` (1) probes from within a second on, a
+  second apart, with a nonce (RFC 7527), and a second for an answer. A tentative
+  address is neither a source nor local (`is_local_in`). Another node's
+  probe or advertisement for an address with a lifetime removes it; another
+  random one replaces a temporary one while `use_tempaddr` is above 0, and
+  after the third taken one the device gives up temporary addresses
+  (`use_tempaddr` -1). An address configured by
+  hand (`addrs::configure_in`) is checked in the same way once the link is
+  ready; a duplicate without an end stays, unused, as
+  `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
+  it is given, and its prefix gets an on-link route (metric 256 or
+  IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
+  it (`check_cleanup_prefix_route`); there is none with `IFA_F_NOPREFIXROUTE`,
+  or beside a route that somebody else installed for the prefix and interface.
+  There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
+  where `accept_dad` is below 1 for the device and for `all`; 2 is as 1. The
+  end of a detection, and an autoconfigured address that needs none, is
+  announced to `RTNLGRP_IPV6_IFADDR`. Expired routes leave within 30 s
   (`ip6_rt_gc_interval`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,

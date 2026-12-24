@@ -199,8 +199,8 @@ Linux's `vc_cols`/`vc_rows` reaching `tty_do_resize` through `vc_do_resize`.
 `narf_graphics::install_fb_console` publishes every new console's grid; the
 userspace crate installs `narf_filesystem::console_tty::grid_changed` as the
 hook at syscall init, which makes the grid the `TIOCGWINSZ` answer of
-`/dev/console`, `/dev/ttyN` and fds 0/1/2 and raises SIGWINCH on the
-foreground process group when it changed. The hook is called right away with
+every `/dev/ttyN` (and of `/dev/console` and fds 0/1/2 when those are one) and
+raises SIGWINCH on the foreground process group of each whose size changed. The hook is called right away with
 the current grid, so installing it after the console came up loses nothing.
 Without a framebuffer console the tty keeps 80x24.
 
