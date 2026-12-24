@@ -47,11 +47,9 @@ fn parent_rotated_cpu(
 /// `clone(2)`/`clone3(2)` share it, `CLONE_THREAD` included (Linux
 /// `wake_up_new_task`: WF_FORK whatever the flags).
 ///
-/// The rotation only supplies the *preferred* CPU. Placement itself goes
-/// through `select_fork_cpu_prefer_current`, which load-balances: the
-/// parent's CPU wins only when strictly least-loaded after discounting
-/// the about-to-park parent, minimum-load ties spread via the rotating
-/// preference, and a genuinely less-loaded CPU wins outright.
+/// The rotation only breaks ties. Placement itself goes through
+/// `select_fork_cpu`, which balances over the nodes, caches and cores as Linux
+/// does and stays on the parent's CPU when no other place is better.
 pub(super) fn fork_cpu(allowed: narf_scheduler::CpuSet) -> Option<narf_scheduler::CpuId> {
     let candidates = allowed.intersection(narf_scheduler::online_cpu_set()).mask();
     let current_cpu = narf_lib::percpu::current_cpu() as u32;
@@ -62,7 +60,7 @@ pub(super) fn fork_cpu(allowed: narf_scheduler::CpuSet) -> Option<narf_scheduler
         None => round_robin_cpu(candidates, NEXT_FORK_CPU.fetch_add(1, Ordering::Relaxed)),
     };
     let preferred = rotated.unwrap_or(narf_scheduler::CpuId(current_cpu));
-    narf_scheduler::select_fork_cpu_prefer_current(allowed, preferred).or(rotated)
+    narf_scheduler::select_fork_cpu(allowed, preferred).or(rotated)
 }
 
 /// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and

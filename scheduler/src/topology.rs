@@ -106,7 +106,7 @@
 //! applies it for every caller.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
@@ -143,6 +143,15 @@ struct LlcShared {
     scan_busy_ns: AtomicU64,
     scan_total_ns: AtomicU64,
 }
+
+/// NUMA nodes the distance table names (Linux `CONFIG_NODES_SHIFT` 6). A node
+/// above that keeps the distances the ACPI SLIT defaults to.
+const MAX_NODES: usize = 64;
+
+/// Linux `LOCAL_DISTANCE`, `REMOTE_DISTANCE` and `RECLAIM_DISTANCE`.
+const LOCAL_DISTANCE: u32 = 10;
+const REMOTE_DISTANCE: u32 = 20;
+const RECLAIM_DISTANCE: u32 = 30;
 
 /// `nr_idle_scan` of an LLC whose utilisation is not known yet: no bound.
 const NOT_MEASURED: u32 = u32::MAX;
@@ -254,6 +263,13 @@ pub struct SchedTopology {
     llc: [AtomicCpuMask; MAX_CPUS],
     /// The CPUs of this CPU's NUMA node. Empty when the node is unknown.
     node: [AtomicCpuMask; MAX_CPUS],
+    /// The number of this CPU's NUMA node plus one; zero when it is unknown.
+    node_id: [AtomicU32; MAX_CPUS],
+    /// Linux `node_distance(from, to)` at `from * MAX_NODES + to`; zero when
+    /// the firmware gave none.
+    distance: [AtomicU8; MAX_NODES * MAX_NODES],
+    /// Linux `node_reclaim_distance`; zero for `RECLAIM_DISTANCE`.
+    reclaim_distance: AtomicU32,
     /// Every CPU that ever called [`Self::register`]: with the firmware's
     /// CPU count, bounds the scans that would otherwise walk all
     /// `MAX_CPUS` ids.
@@ -295,6 +311,16 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
     // The SRAT map is keyed through the MADT, which a later CPU start may
     // have completed: rebuild rather than extend.
     TOPOLOGY.set_nodes(|cpu| narf_acpi::cpu_node(cpu as u32));
+    TOPOLOGY.set_node_distances(|from, to| u32::from(narf_acpi::node_distance(from, to)));
+    // Linux `init_amd_zen_common`: two hops are near enough on Zen.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::ident::{read, Vendor};
+        let ident = read();
+        if ident.vendor == Vendor::Amd && ident.family >= 0x17 {
+            TOPOLOGY.reclaim_distance.store(32, Ordering::Release);
+        }
+    }
 }
 
 /// Record one identity and link the CPUs that share it. Concurrent
@@ -343,6 +369,9 @@ impl SchedTopology {
             smt: [const { AtomicCpuMask::new() }; MAX_CPUS],
             llc: [const { AtomicCpuMask::new() }; MAX_CPUS],
             node: [const { AtomicCpuMask::new() }; MAX_CPUS],
+            node_id: [const { AtomicU32::new(0) }; MAX_CPUS],
+            distance: [const { AtomicU8::new(0) }; MAX_NODES * MAX_NODES],
+            reclaim_distance: AtomicU32::new(0),
             registered: AtomicCpuMask::new(),
             priority: [const { AtomicI32::new(0) }; MAX_CPUS],
             shared: [const {
@@ -435,6 +464,62 @@ impl SchedTopology {
                 .and_then(|node| spans.iter().find(|(n, _)| *n == node))
                 .map_or(CpuMask::EMPTY, |(_, span)| *span);
             mask.store(&span, Ordering::Release);
+            let id = node_of(cpu).and_then(|node| node.checked_add(1));
+            self.node_id[cpu].store(id.unwrap_or(0), Ordering::Release);
+        }
+    }
+
+    /// Record how far the nodes that hold CPUs are from each other, as
+    /// `node_distance` tells it. Bring-up and test entry point, after
+    /// [`Self::set_nodes`]. Placement reads this copy, so it takes no lock.
+    pub fn set_node_distances(&self, node_distance: impl Fn(u32, u32) -> u32) {
+        let mut nodes = 0u64;
+        for id in &self.node_id {
+            let node = id.load(Ordering::Acquire).wrapping_sub(1) as usize;
+            if node < MAX_NODES {
+                nodes |= 1u64 << node;
+            }
+        }
+        let present = |node: &usize| (nodes >> *node) & 1 != 0;
+        for from in (0..MAX_NODES).filter(present) {
+            for to in (0..MAX_NODES).filter(present) {
+                let distance = node_distance(from as u32, to as u32).clamp(1, 255);
+                self.distance[from * MAX_NODES + to].store(distance as u8, Ordering::Release);
+            }
+        }
+    }
+
+    /// Linux `node_distance` between the nodes of two CPUs. A CPU whose node
+    /// is unknown is local to the others like it and remote from the rest.
+    #[inline]
+    pub fn node_distance(&self, from: usize, to: usize) -> u32 {
+        let node = |cpu: usize| {
+            self.node_id
+                .get(cpu)
+                .map_or(0, |id| id.load(Ordering::Relaxed) as usize)
+        };
+        let (from, to) = (node(from), node(to));
+        if (1..=MAX_NODES).contains(&from) && (1..=MAX_NODES).contains(&to) {
+            let at = (from - 1) * MAX_NODES + (to - 1);
+            let distance = self.distance[at].load(Ordering::Relaxed);
+            if distance != 0 {
+                return u32::from(distance);
+            }
+        }
+        if from == to {
+            LOCAL_DISTANCE
+        } else {
+            REMOTE_DISTANCE
+        }
+    }
+
+    /// Linux `node_reclaim_distance`: fork and exec balancing does not reach
+    /// nodes that are further away (`sd_init`).
+    #[inline]
+    pub fn node_reclaim_distance(&self) -> u32 {
+        match self.reclaim_distance.load(Ordering::Relaxed) {
+            0 => RECLAIM_DISTANCE,
+            distance => distance,
         }
     }
 
@@ -1021,6 +1106,13 @@ impl SchedTopology {
         for mask in self.smt.iter().chain(&self.llc).chain(&self.node) {
             mask.store(&CpuMask::EMPTY, Ordering::SeqCst);
         }
+        for id in &self.node_id {
+            id.store(0, Ordering::SeqCst);
+        }
+        for distance in &self.distance {
+            distance.store(0, Ordering::SeqCst);
+        }
+        self.reclaim_distance.store(0, Ordering::SeqCst);
         self.registered.store(&CpuMask::EMPTY, Ordering::SeqCst);
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);

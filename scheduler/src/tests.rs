@@ -1080,72 +1080,47 @@ fn smoke_scheduler_cpu_set_membership() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_scheduler_cpu_set_membership);
 
-fn smoke_scheduler_fork_cpu_tie_policy() -> TestResult {
-    use crate::{choose_fork_cpu, CpuId};
+/// What fork and exec placement reads of a run queue (Linux
+/// `update_sg_wakeup_stats`): the CPU that asks counts its caller, unless the
+/// caller is the task to be placed, and a queue that holds only `SCHED_IDLE`
+/// tasks is told apart. The choice itself is tested in `fork_balance`.
+fn smoke_scheduler_fork_balance_counts_run_queues() -> TestResult {
+    use crate::{SchedClass, TaskSpec};
 
-    let cpu0 = CpuId(0);
-    let cpu1 = CpuId(1);
-    let cpu2 = CpuId(2);
-    let cpu3 = CpuId(3);
-
-    // A saturated tie stays with the forking task for cache locality.
-    if choose_fork_cpu(cpu0, 1, cpu1, Some(1), cpu2, Some(1), false) != cpu1 {
-        return TestResult::Fail("saturated fork placement did not retain current CPU");
+    crate::__reset_queues_for_test();
+    let me = narf_lib::percpu::current_cpu();
+    let now = narf_time::now_cycles();
+    let empty = crate::balance_run_queue(me, me, None, now);
+    if empty.nr_running != 1 || empty.sched_idle {
+        return TestResult::Fail("the forking CPU did not count its caller");
     }
-    // Any idle candidate wins over a busy current CPU; the rotating preference
-    // breaks the minimum-load tie so setup bursts still spread.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), false) != cpu2 {
-        return TestResult::Fail("idle fork placement did not honor rotating preference");
+    let own = crate::ExecLoad {
+        load: u64::MAX,
+        util: u64::MAX,
+    };
+    let exec = crate::balance_run_queue(me, me, Some(own), now);
+    if exec.nr_running != 0 || exec.load != 0 || exec.util != 0 {
+        return TestResult::Fail("the task that execs counted against its own CPU");
     }
-    // A preferred CPU that is not minimum-loaded cannot override the best CPU.
-    if choose_fork_cpu(cpu0, 1, cpu1, Some(2), cpu2, Some(2), false) != cpu0 {
-        return TestResult::Fail("fork placement selected a busier CPU");
+    let local = |class| TaskSpec {
+        affinity: crate::Affinity::pinned(crate::CpuId(me as u32)),
+        class,
+        ..TaskSpec::unthrottled()
+    };
+    let _ = crate::spawn_with_spec(async {}, local(SchedClass::Idle));
+    let idle = crate::balance_run_queue(me, me, Some(own), narf_time::now_cycles());
+    let _ = crate::spawn_with_spec(async {}, local(SchedClass::Batch));
+    let mixed = crate::balance_run_queue(me, me, Some(own), narf_time::now_cycles());
+    crate::__reset_queues_for_test();
+    if idle.nr_running != 1 || !idle.sched_idle {
+        return TestResult::Fail("a queue of SCHED_IDLE tasks was not recognised");
     }
-    // An affinity-excluded current or preferred CPU has no recorded load.
-    if choose_fork_cpu(cpu0, 1, cpu1, None, cpu2, None, false) != cpu0 {
-        return TestResult::Fail("fork placement escaped its sampled candidates");
+    if mixed.nr_running != 2 || mixed.sched_idle {
+        return TestResult::Fail("an ordinary task did not make the queue busy");
     }
-    // Fork load balancing (`prefer_current`): the load on the parent CPU is
-    // the forking parent itself, so it does not count against that CPU —
-    // but the parent CPU wins only when strictly least-loaded after that
-    // discount. On an idle tie the rotating preference breaks the tie and
-    // the burst spreads instead of collapsing onto the parent.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), true) != cpu2 {
-        return TestResult::Fail(
-            "idle-tie fork placement did not spread to the rotating preference",
-        );
-    }
-    // A strictly least-loaded parent CPU still keeps its child.
-    if choose_fork_cpu(cpu0, 2, cpu1, Some(1), cpu2, Some(2), true) != cpu1 {
-        return TestResult::Fail("fork placement left a strictly least-loaded parent CPU");
-    }
-    // A fork burst spreads across idle CPUs instead of collapsing onto the
-    // parent: thread the evolving loads through successive placements,
-    // modelling what the placement snapshot sees as children land.
-    let burst = [
-        choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), true),
-        choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu0, Some(0), true),
-        choose_fork_cpu(cpu3, 0, cpu1, Some(1), cpu3, Some(0), true),
-    ];
-    if burst[0] == burst[1] || burst[1] == burst[2] || burst[0] == burst[2] || burst.contains(&cpu1)
-    {
-        return TestResult::Fail(
-            "fork burst collapsed onto the parent CPU instead of spreading across idle CPUs",
-        );
-    }
-    // ...but a parent CPU with genuinely queued work besides the parent
-    // still spreads to the idle CPU.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(2), cpu2, Some(0), true) != cpu2 {
-        return TestResult::Fail("parent-local fork placement kept a child on a busy parent CPU");
-    }
-    // An affinity-excluded parent CPU cannot take the child either way.
-    if choose_fork_cpu(cpu0, 0, cpu1, None, cpu2, Some(0), true) != cpu2 {
-        return TestResult::Fail("parent-local fork placement escaped its sampled candidates");
-    }
-
     TestResult::Pass
 }
-kernel_test_in!("scheduler", smoke_scheduler_fork_cpu_tie_policy);
+kernel_test_in!("scheduler", smoke_scheduler_fork_balance_counts_run_queues);
 
 fn smoke_scheduler_steal_disabled_returns_clean() -> TestResult {
     // With work-stealing off (the default), an empty BSP queue causes
@@ -9204,10 +9179,11 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         if !user_stays {
             return TestResult::Fail("user task spread off the spawning CPU with user SMP off");
         }
-        if c0 == c1 {
-            return TestResult::Fail(
-                "successive kernel_any target_cpu calls collapsed onto one CPU",
-            );
+        // Nothing was queued in between, so CPU 1 is the idle CPU both times:
+        // Linux `sched_balance_find_dst_group` leaves the busy CPU of the
+        // spawner for it and does not alternate back.
+        if (c0, c1) != (1, 1) {
+            return TestResult::Fail("kernel_any did not go to the idle CPU");
         }
         if sent_one != sent_before || sent_two != sent_before + 1 {
             return TestResult::Fail("local multi-slot backlog did not kick idle puller");

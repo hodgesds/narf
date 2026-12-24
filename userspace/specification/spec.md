@@ -2565,11 +2565,10 @@ never charges another task through this pointer: an expected TID must match.
 Every new task, a `CLONE_THREAD` sibling as much as a process child, is placed
 by the scheduler's non-blocking allowed-queue load snapshot, including running
 and staged-wake work (Linux `wake_up_new_task` passes `WF_FORK` for both).
-A per-parent cursor rotates the preferred queue across the allowed mask;
-that preference wins ties and a one-task load difference (the still-running
-forking parent), so a burst of siblings stays distributed even if earlier
-children park during setup, and helper forks cannot consume another parent's
-sequence. The same rotation is the fallback if no queue snapshot is available.
+A per-parent cursor rotates the CPU at which that search starts across the
+allowed mask, which decides between equal CPUs, so a burst of siblings stays
+distributed even if earlier children park during setup, and helper forks
+cannot consume another parent's sequence. The same rotation is the fallback if no queue snapshot is available.
 Fork/clone children inherit the parent's live FP/SIMD image on both
 architectures. On x86_64 this includes x87 control/data plus the boot-enabled
 XMM/YMM/ZMM xstate, matching Linux `fpu_clone`; fork also snapshots live

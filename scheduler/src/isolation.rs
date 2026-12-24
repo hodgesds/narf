@@ -10,7 +10,8 @@
 //! balancer neither pulls work onto it nor takes work off it; tasks get
 //! there only by their affinity. Here that means the idle steal, the idle
 //! puller kicks, active balance and realtime pull all leave these CPUs out,
-//! as thief and as victim. Placement by affinity is unchanged: a task whose
+//! as thief and as victim, and fork and exec placement neither picks them nor
+//! moves a task away from one. Placement by affinity is unchanged: a task whose
 //! cpuset is the partition still runs on its CPUs.
 //!
 //! The cpuset controller publishes the set ([`set_isolated_cpus`]);

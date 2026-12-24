@@ -193,11 +193,9 @@ pub fn clear_task_mems_allowed(task: u64);
 pub fn install_memory_pid_resolver(resolve: fn(task: u64) -> Option<u64>);
 pub fn install_process_task_resolver(resolve: fn(pid: u64) -> Option<u64>);
 pub fn online_cpu_set() -> CpuSet;
-/// Best-effort initial placement for a new process child. Samples allowed,
-/// online run queues without blocking. The current CPU wins a saturated
-/// least-load tie; otherwise a caller-provided rotating preference wins a
-/// minimum-load tie.
-pub fn select_fork_cpu(allowed: CpuSet, preferred: CpuId) -> Option<CpuId>;
+/// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
+/// allowed, online run queues without blocking; `first` breaks ties.
+pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
 pub fn set_task_affinity(task: TaskId, requested: CpuSet)
     -> Result<(), SetAffinityError>;
@@ -1304,9 +1302,8 @@ pub struct TaskSpec {
 - **Hints, not guarantees.** The executor honours `Affinity.preferred`
   for initial placement when possible; when `Affinity.preferred` is `None`
   and SMP work-stealing is enabled across multiple schedulable CPUs, initial
-  placement spreads across the least-loaded allowed online CPUs (using
-  `select_fork_cpu` with a rotating round-robin tie-breaker for zero-load
-  ties; a `WorkKind::UserThread` only once user SMP is enabled). A completed
+  placement balances like a fork (`select_fork_cpu` with a rotating
+  tie-breaker; a `WorkKind::UserThread` only once user SMP is enabled). A completed
   poll remains on its current CPU while that CPU is allowed, and a local
   enqueue that leaves a migratable task queued behind another wakes an idle
   allowed peer via `kick_idle_puller`. Work-stealing may move a task
@@ -1463,21 +1460,30 @@ pub struct TaskSpec {
   this CPU handed out last (Linux `__set_cpus_allowed_ptr_locked`,
   `cpumask_any_and_distribute`), so a group moved into a cpuset is spread over
   its CPUs.
-- Fork placement, for a new process and a new thread alike (Linux
-  `wake_up_new_task` passes `WF_FORK` for both), may take a non-blocking
-  snapshot of every allowed, online run queue. Its load includes dispatchable queued slots, staged wake
-  inbox entries, and the currently executing task. A contended queue is
-  conservatively busy. The caller's per-parent rotating preference wins a tie
-  or a one-task load difference, accounting for the parent which is still
-  executing the fork burst. This retains sibling distribution toward genuinely
-  idle CPUs when earlier children park during setup and disappear from
-  instantaneous runnable load. With SMT, an unloaded CPU whose whole core is
-  unloaded comes before one beside a loaded sibling (Linux
-  `sched_balance_find_dst_group`, `group_has_spare`: the group with the most
-  idle CPUs), and the rotating preference breaks ties among those when it
-  names a CPU on a fully idle core; otherwise the lowest-numbered fully
-  idle core wins. Fork placement does not read core priorities (`update_pick_idlest`:
-  `group_asym_packing` is "not used in the slow wakeup path").
+- **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
+  `select_task_rq_fair`, for a new process and a new thread alike
+  (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
+  spawns. It goes down the scheduling domains of the CPU that forks
+  (`sched_balance_find_dst_cpu`): the nodes within `node_reclaim_distance`
+  (30, on AMD Zen 32), the node, the last-level cache, the core. At each level
+  it compares the groups one level below (`sched_balance_find_dst_group`): the
+  one with the most idle CPUs wins, then the least used one; when none has
+  room, the one with the lowest load. It stays in its own group when no other
+  is better, and across nodes also while the imbalance is at most two CPUs and
+  the node runs no more than `imb_numa_nr` tasks (an eighth of a node with one
+  cache, else its number of caches). In a group
+  (`sched_balance_find_dst_group_cpu`) it takes a CPU that only has
+  `SCHED_IDLE` tasks, else the idle CPU with the lowest exit latency, else the
+  one with the lowest load.
+  A CPU counts its running task, its dispatchable queued tasks and the staged
+  ones; a throttled task does not count. The load and utilisation are the
+  CPU's PELT averages. A contended queue is conservatively busy. No global lock
+  is taken and nothing is allocated. Linux breaks a tie between idle CPUs at
+  random; here the caller's rotation does (per parent for user forks), which
+  keeps a burst of siblings spread when earlier children park during setup.
+  Core priorities are not read (`update_pick_idlest`: `group_asym_packing` is
+  "not used in the slow wakeup path"). A CPU of an isolated partition has no
+  domain: what is forked there starts there.
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.

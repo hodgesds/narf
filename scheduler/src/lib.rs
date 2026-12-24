@@ -102,6 +102,7 @@ mod cputime_tests;
 pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
+mod fork_balance;
 pub mod isolation;
 pub mod loadavg;
 pub mod numa;
@@ -5517,160 +5518,160 @@ pub fn online_cpu_set() -> CpuSet {
     CpuSet::from_mask(narf_lib::smp::online_bitmap())
 }
 
-/// Select a CPU for a newly forked task using a non-blocking snapshot of each
-/// allowed online run queue. This mirrors Linux's `WF_FORK` load placement:
-/// use an idle/less-loaded CPU when one is available. The current CPU wins a
-/// saturated least-load tie to preserve fork/exit/wait cache locality;
-/// otherwise `preferred` breaks a minimum-load tie. Callers rotate that
-/// preference across siblings so a burst of children that park during setup
-/// does not collapse onto the first idle CPU.
+/// Select a CPU for a new task: Linux `select_task_rq` with `WF_FORK`, for a
+/// child of the task that runs here. `None` when no allowed CPU is online.
+///
+/// The search ([`fork_balance`]) goes from the nodes over the caches and cores
+/// to the idlest CPU, and stays with this CPU unless another place is really
+/// better. `first` breaks a tie between equal CPUs: callers rotate it across
+/// siblings, so a burst of children that park during setup does not collapse
+/// onto the first idle CPU. A child on an isolated CPU stays there, which has
+/// no scheduling domain to balance in.
 ///
 /// The result is only a soft initial-placement hint. Queue state can change as
 /// soon as it is observed, and normal affinity validation, stealing, and CPU
 /// lifecycle checks remain authoritative when the task is admitted.
-pub fn select_fork_cpu(allowed: CpuSet, preferred: CpuId) -> Option<CpuId> {
-    select_fork_cpu_inner(allowed, preferred, false)
+pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
+    select_balanced_cpu(allowed, first, None)
 }
 
-/// Fork-placement variant for a forking parent: the parent is about to
-/// wait for (or yield to) the child, so the parent's CPU is discounted by
-/// the about-to-park parent itself — but it wins only when strictly
-/// least-loaded after that discount; minimum-load ties spread via the
-/// rotating preference, see [`choose_fork_cpu`]. Generic spawns keep
-/// [`select_fork_cpu`].
-pub fn select_fork_cpu_prefer_current(allowed: CpuSet, preferred: CpuId) -> Option<CpuId> {
-    select_fork_cpu_inner(allowed, preferred, true)
+/// What the task that execs adds to the averages of its CPU.
+#[derive(Copy, Clone)]
+struct ExecLoad {
+    load: u64,
+    util: u64,
 }
 
-fn select_fork_cpu_inner(allowed: CpuSet, preferred: CpuId, prefer_current: bool) -> Option<CpuId> {
-    // A contended queue is conservatively busy for this best-effort
-    // placement snapshot. The inbox is disjoint from READY until its owner
-    // drains it, and CURRENT_TASK accounts for the slot removed while it
-    // is executing, matching Linux rq->nr_running's three constituents.
-    let load_of = |cpu: usize| {
-        let queued = READY[cpu]
-            .try_lock()
-            .and_then(|ready| ready.as_ref().map(VecDeque::len))
-            .unwrap_or(usize::MAX / 4);
-        queued
-            .saturating_add(WAKE_INBOX_LEN[cpu].load(Ordering::Acquire))
-            .saturating_add(PARKED_WAKE_INBOX[cpu].len.load(Ordering::Acquire))
-            .saturating_add(usize::from(cpu_running_task(CpuId(cpu as u32))))
+/// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`], and
+/// `select_fallback_rq` when its answer is not allowed. `exec` is the load of
+/// the running task when that task itself is to be placed (`WF_EXEC`).
+#[inline(never)]
+fn select_balanced_cpu(allowed: CpuSet, first: CpuId, exec: Option<ExecLoad>) -> Option<CpuId> {
+    let eligible = match schedulable_cpu_bits(allowed) {
+        active if active.is_empty() => allowed.intersection(online_cpu_set()).mask(),
+        active => active,
     };
-    let eligible = allowed.intersection(online_cpu_set()).mask();
-    // Isolated CPUs take a new task only when its affinity leaves nothing
-    // else (Linux's fork balance walks the domains, which leave them out).
-    let eligible = match isolation::balanced(eligible) {
-        balanced if balanced.is_empty() => eligible,
-        balanced => balanced,
-    };
-    let mut best: Option<(CpuId, usize)> = None;
-    let mut preferred_load = None;
-    let current = CpuId(narf_lib::percpu::current_cpu() as u32);
-    let mut current_load = None;
-    let mut unloaded = CpuMask::EMPTY;
-    for cpu in eligible.iter() {
-        let load = load_of(cpu);
-        if load == 0 {
-            unloaded.set(cpu);
-        }
-        let candidate = CpuId(cpu as u32);
-        if candidate == preferred {
-            preferred_load = Some(load);
-        }
-        if candidate == current {
-            current_load = Some(load);
-        }
-        let replace = best.is_none_or(|(_, selected_load)| load < selected_load);
-        if replace {
-            best = Some((candidate, load));
-        }
-    }
-    let (mut best_cpu, best_load) = best?;
-    // With SMT, an unloaded CPU whose whole core is unloaded comes before one
-    // beside a loaded sibling: Linux's fork and exec placement descends into
-    // the group with the most idle CPUs (`sched_balance_find_dst_group`,
-    // `group_has_spare`), which at the multi-core level is a core. The
-    // rotating preference breaks the tie only when it names a CPU on a fully
-    // idle core; otherwise the lowest-numbered fully idle core wins below.
+    let here = narf_lib::percpu::current_cpu();
+    let now = narf_time::now_cycles();
     let topology = topology::current();
-    if !unloaded.is_empty() && topology.smt_active() {
-        let loaded = |cpu: usize| {
-            if eligible.contains(cpu) {
-                !unloaded.contains(cpu)
-            } else {
-                cpu_schedulable(cpu) && load_of(cpu) != 0
-            }
-        };
-        let mut idle_cores = CpuMask::EMPTY;
-        for cpu in unloaded.iter() {
-            if !topology.shares_loaded_core(cpu, &loaded) {
-                idle_cores.set(cpu);
-            }
-        }
-        if let Some(first_idle_core) = idle_cores.first() {
-            let on_idle_core = |cpu: CpuId| idle_cores.contains(cpu.0 as usize);
-            if !on_idle_core(best_cpu) {
-                best_cpu = CpuId(first_idle_core as u32);
-            }
-            if !on_idle_core(preferred) {
-                preferred_load = None;
-            }
-        }
+    let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
+        topology,
+        domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
+        allowed: allowed.mask(),
+        cpu: here,
+        first: first.0 as usize,
+        // A child has its parent's policy.
+        idle_policy: current_is_sched_idle(here),
+        run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
+    });
+    if eligible.contains(cpu) {
+        return Some(CpuId(cpu as u32));
     }
-    Some(choose_fork_cpu(
-        best_cpu,
-        best_load,
-        current,
-        current_load,
-        preferred,
-        preferred_load,
-        prefer_current,
-    ))
+    // `select_fallback_rq`: an allowed CPU of the same node, else any.
+    (eligible & topology.node_span(here))
+        .first()
+        .or_else(|| eligible.first())
+        .map(|cpu| CpuId(cpu as u32))
 }
 
-#[inline]
-fn choose_fork_cpu(
-    best_cpu: CpuId,
-    best_load: usize,
-    current: CpuId,
-    current_load: Option<usize>,
-    preferred: CpuId,
-    preferred_load: Option<usize>,
-    prefer_current: bool,
-) -> CpuId {
-    // Fork load balancing (Linux `wake_up_new_task` / `select_task_rq`
-    // with `SD_BALANCE_FORK`: the idlest CPU in the idlest group wins, via
-    // `find_idlest_cpu`). The forking parent is the task running on
-    // `current` right now, so `current_load` counts it — and the parent is
-    // about to park, so do not count the parent itself as load against its
-    // own CPU. The parent CPU wins only when strictly least-loaded after
-    // that discount; a minimum-load tie spreads via the rotating
-    // `preferred` below, and a genuinely less-loaded CPU wins outright.
-    // Only fork callers that opt in via `select_fork_cpu_prefer_current`
-    // take this branch, so generic spawns are unaffected.
-    if prefer_current {
-        if let Some(current_load) = current_load {
-            if current_load.saturating_sub(1) < best_load {
-                return current;
+/// Queued tasks looked at one by one for their policy and budget. Those beyond
+/// count as ordinary tasks, so a long queue bounds the time its lock is held.
+const BALANCE_QUEUE_SCAN: usize = 32;
+
+/// `task_has_idle_policy`, or a task of a `cpu.idle` cgroup, which
+/// `cfs_rq->h_nr_idle` counts as well.
+fn slot_is_sched_idle(slot: &TaskSlot) -> bool {
+    slot.spec.class == SchedClass::Idle || slot.spec.cgroup.idle
+}
+
+/// [`slot_is_sched_idle`] for the task that runs on `cpu`, as it was
+/// dispatched.
+fn current_is_sched_idle(cpu: usize) -> bool {
+    let (Some(sched), Some(current)) = (CURRENT_SCHED.get(cpu), CURRENT_TASK.get(cpu)) else {
+        return false;
+    };
+    let current = current.load(Ordering::Acquire);
+    current != TaskId::NONE.raw()
+        && sched.id.load(Ordering::Relaxed) == current
+        && (sched.class_rank.load(Ordering::Relaxed) == SchedClass::Idle.rank()
+            || sched.cgroup_idle.load(Ordering::Relaxed))
+}
+
+/// `cpu`'s run queue as fork and exec placement counts it (Linux
+/// `update_sg_wakeup_stats`): the running task, the queued ones, and those
+/// staged for it. A throttled task is not on Linux's queue and does not count.
+/// The CPU that asks (`here`) is running the caller, whether that is a task or
+/// not, unless the caller is the task to be placed (`exec`).
+fn balance_run_queue(
+    cpu: usize,
+    here: usize,
+    exec: Option<ExecLoad>,
+    now: u64,
+) -> fork_balance::RunQueue {
+    let (mut nr, mut idle) = (0usize, 0usize);
+    match READY[cpu].try_lock() {
+        // Someone is changing it: busy, for this best-effort snapshot.
+        None => nr = 1,
+        Some(ready) => {
+            if let Some(queue) = ready.as_ref() {
+                if class_fifo_uniform(cpu) {
+                    // Neither a policy nor a budget to look for.
+                    nr = queue.len();
+                } else {
+                    for slot in queue.iter().take(BALANCE_QUEUE_SCAN) {
+                        if slot_is_dispatchable(slot, now) {
+                            nr += 1;
+                            idle += usize::from(slot_is_sched_idle(slot));
+                        }
+                    }
+                    nr += queue.len().saturating_sub(BALANCE_QUEUE_SCAN);
+                }
             }
         }
     }
-    // When every CPU is occupied and the parent's CPU is already one of
-    // the least-loaded choices, a generic spawn keeps the cache-local
-    // shape and does not rotate merely to break an equal-load tie. (For
-    // fork callers the strictly-least-loaded case already returned above,
-    // so a minimum-load tie falls through to the rotating preference and
-    // a fork burst spreads.) When a genuinely idle CPU exists, continue
-    // spreading a burst and use the parent's rotating preference only
-    // when that CPU is itself tied for the minimum load.
-    if best_load != 0 && current_load == Some(best_load) {
-        current
-    } else if preferred_load == Some(best_load) {
-        preferred
-    } else {
-        best_cpu
+    nr = nr
+        .saturating_add(WAKE_INBOX_LEN[cpu].load(Ordering::Acquire))
+        .saturating_add(PARKED_WAKE_INBOX[cpu].len.load(Ordering::Acquire));
+    let (mut load, mut util) = pelt::QUEUES[cpu].averages(now);
+    let runs = match exec {
+        Some(own) if cpu == here => {
+            // `cpu_load_without`, `cpu_util_without`.
+            load = load.saturating_sub(own.load);
+            util = util.saturating_sub(own.util);
+            false
+        }
+        _ => cpu == here || cpu_running_task(CpuId(cpu as u32)),
+    };
+    if runs {
+        nr += 1;
+        idle += usize::from(current_is_sched_idle(cpu));
     }
+    fork_balance::RunQueue {
+        nr_running: nr.min(u32::MAX as usize) as u32,
+        sched_idle: nr != 0 && idle == nr,
+        load,
+        util,
+        exit_latency: IDLE_EXIT_LATENCY[cpu]
+            .0
+            .load(Ordering::Relaxed)
+            .wrapping_sub(1),
+    }
+}
+
+/// `idle_get_state(rq)->exit_latency` of one CPU, in microseconds plus one;
+/// zero while it is in no idle state. The CPU writes it on every idle entry
+/// and exit, so each has a cache line of its own.
+#[repr(align(64))]
+struct IdleExitLatency(AtomicU32);
+static IDLE_EXIT_LATENCY: [IdleExitLatency; narf_lib::percpu::MAX_CPUS] =
+    [const { IdleExitLatency(AtomicU32::new(0)) }; narf_lib::percpu::MAX_CPUS];
+
+/// Linux `idle_set_state`: `cpu`, this CPU, enters the state of `plan`, or
+/// leaves it.
+#[inline]
+fn note_idle_state(cpu: usize, plan: Option<&narf_power_core::executor::IdlePlan>) {
+    let latency = plan.map_or(0, |plan| plan.state().exit_latency_us.saturating_add(1));
+    IDLE_EXIT_LATENCY[cpu].0.store(latency, Ordering::Relaxed);
 }
 
 /// Return a live task's effective affinity mask: the user mask
@@ -6229,9 +6230,9 @@ fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
 
 /// Pick the CPU index a task with `spec` should land on. Honours
 /// `affinity.preferred` when the named CPU is online; when unpreferred and SMP
-/// work-stealing is active with multiple schedulable CPUs, spreads across the
-/// least-loaded allowed CPUs (breaking zero-load ties round-robin) instead of
-/// piling onto the spawning CPU. Falls back to the current CPU, then CPU 0.
+/// work-stealing is active with multiple schedulable CPUs, balances like a fork
+/// ([`select_fork_cpu`], breaking ties round-robin) instead of piling onto the
+/// spawning CPU. Falls back to the current CPU, then any allowed one.
 ///
 /// Out of line: every generic `spawn*` instance calls this, and inlining the
 /// load scan into each would grow every spawning caller's stack frame.
@@ -6248,8 +6249,8 @@ fn target_cpu(spec: &TaskSpec) -> usize {
         let schedulable = schedulable_cpu_bits(spec.affinity.allowed);
         if schedulable.count() > 1 {
             let seq = NEXT_KERNEL_CPU.fetch_add(1, Ordering::Relaxed) as usize;
-            if let Some(preferred) = nth_set_cpu(&schedulable, seq) {
-                if let Some(chosen) = select_fork_cpu(CpuSet::from_mask(schedulable), preferred) {
+            if let Some(first) = nth_set_cpu(&schedulable, seq) {
+                if let Some(chosen) = select_fork_cpu(spec.affinity.allowed, first) {
                     return chosen.0 as usize;
                 }
             }
@@ -10746,12 +10747,14 @@ pub fn run_until_empty() {
                     note_idle_core(cpu);
                     refresh_idle_scan(cpu, idle_t0);
                     let idle = cputime::idle_enter();
+                    note_idle_state(cpu, Some(&idle_plan));
                     // SAFETY: IRQs are masked and the final wake check passed;
                     // a polling plan waits on this CPU's idle word, which a
                     // waker changes instead of sending an IPI.
                     let entered = unsafe {
                         narf_power_core::executor::enter_idle(idle_plan, &IDLE_WORD[cpu].0, armed)
                     };
+                    note_idle_state(cpu, None);
                     cputime::idle_exit(idle);
                     entered
                 };
@@ -12455,11 +12458,13 @@ pub fn run_forever() -> ! {
                 note_idle_core(cpu);
                 refresh_idle_scan(cpu, idle_t0);
                 let idle = cputime::idle_enter();
+                note_idle_state(cpu, Some(&idle_plan));
                 // SAFETY: IRQs are masked and the final wake check passed;
                 // see run_until_empty for the polling wake word.
                 let entered = unsafe {
                     narf_power_core::executor::enter_idle(idle_plan, &IDLE_WORD[cpu].0, armed)
                 };
+                note_idle_state(cpu, None);
                 cputime::idle_exit(idle);
                 entered
             };
