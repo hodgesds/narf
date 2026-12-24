@@ -39,7 +39,7 @@
 //! task that made the call, as softirqs are, and hold no seat of their own.
 //!
 //! All of it is off until the first cookie is made (Linux `sched_core_get`) and
-//! again after the last is gone: one relaxed load ([`enabled`]).
+//! again some time after the last is gone: one relaxed load ([`enabled`]).
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -57,6 +57,11 @@ const SLICE_PARTS: u64 = 2;
 
 /// A forced idle CPU looks again after this long whatever its siblings do.
 const RECHECK_NS: u64 = 100_000_000;
+
+/// Core scheduling stays on for this long after the last cookie. Turning it on
+/// interrupts every CPU, and a loop that makes and drops a cookie must not do so
+/// each time (Linux leaves the last `sched_core_put` to a work item).
+const LINGER_NS: u64 = 1_000_000_000;
 
 /// How a task competes for the core.
 #[derive(Clone, Copy, Debug)]
@@ -595,6 +600,8 @@ static TABLE: AtomicPtr<Table> = AtomicPtr::new(core::ptr::null_mut());
 static COOKIES: AtomicUsize = AtomicUsize::new(0);
 static FLIP: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
+/// When core scheduling may go off while there is no cookie, in cycles.
+static OFF_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Linux `sched_core_enabled`: some task has a cookie.
 #[inline]
@@ -663,20 +670,64 @@ fn live_cpus() -> usize {
 
 /// A table for the topology as it is, unless the present one will do.
 fn new_table() -> Option<Box<Table>> {
-    let nr = live_cpus();
-    let known = table().is_some_and(|table| table.describes(nr, &live_siblings));
-    (!known).then(|| Box::new(Table::new(nr, &live_siblings)))
+    (!up_to_date(None)).then(|| Box::new(Table::new(live_cpus(), &live_siblings)))
+}
+
+/// Whether `new`, or without it the table in place, is that of the topology as
+/// it is.
+fn up_to_date(new: Option<&Table>) -> bool {
+    let current = |table: &Table| table.describes(live_cpus(), &live_siblings);
+    match new {
+        Some(new) => current(new),
+        None => table().is_some_and(current),
+    }
 }
 
 /// A CPU has started and published its core.
 pub(crate) fn topology_changed() {
-    if !enabled() {
+    let mut built: Option<Box<Table>> = None;
+    loop {
+        {
+            // Whoever turns core scheduling on compares under this lock too: the
+            // second of the two sees what the first one published. A table is
+            // built without the lock, so another CPU may have started since.
+            let _flip = FLIP.lock();
+            if !enabled() || up_to_date(None) {
+                return;
+            }
+            if built.is_some() && up_to_date(built.as_deref()) {
+                if let Some(built) = built.take() {
+                    install(built);
+                    restart_all();
+                }
+                return;
+            }
+        }
+        built = new_table();
+    }
+}
+
+/// Turn core scheduling off if no cookie has existed for [`LINGER_NS`] at `now`.
+/// A dispatch asks, for only a dispatch costs more while it is on.
+#[cold]
+#[inline(never)]
+fn retire(now: u64) {
+    let _flip = FLIP.lock();
+    if !enabled() || COOKIES.load(Ordering::SeqCst) != 0 || now < OFF_AT.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(table) = new_table() {
-        let _flip = FLIP.lock();
-        install(table);
-        restart_all();
+    ENABLED.store(false, Ordering::SeqCst);
+    // Nothing is held back from here on.
+    if let Some(table) = table() {
+        let forced = (0..table.cpus.len())
+            .filter(|&cpu| {
+                // The lock orders this after a refusal that saw the feature on.
+                table
+                    .with_core(cpu, |core, at| core.seats[at].state == State::Waiting)
+                    .unwrap_or(false)
+            })
+            .collect::<CpuMask>();
+        kick(&forced);
     }
 }
 
@@ -689,17 +740,23 @@ pub(crate) struct CoreCookie {
 impl CoreCookie {
     /// Linux `sched_core_alloc_cookie`.
     pub(crate) fn alloc() -> Arc<Self> {
-        // Memory is allocated before the lock.
-        let table = if enabled() { None } else { new_table() };
-        {
+        loop {
+            // Memory is allocated before the lock and freed after it.
+            let built = if enabled() { None } else { new_table() };
             let _flip = FLIP.lock();
-            if COOKIES.fetch_add(1, Ordering::SeqCst) == 0 {
-                if let Some(table) = table {
-                    install(table);
+            if !enabled() {
+                if !up_to_date(built.as_deref()) {
+                    // A CPU has started since.
+                    continue;
+                }
+                if let Some(built) = built {
+                    install(built);
                 }
                 ENABLED.store(true, Ordering::SeqCst);
                 restart_all();
             }
+            COOKIES.fetch_add(1, Ordering::SeqCst);
+            break;
         }
         Arc::new(Self {
             id: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
@@ -716,20 +773,11 @@ impl Drop for CoreCookie {
     fn drop(&mut self) {
         let _flip = FLIP.lock();
         if COOKIES.fetch_sub(1, Ordering::SeqCst) == 1 {
-            ENABLED.store(false, Ordering::SeqCst);
-            // Nothing is held back from here on.
-            if let Some(table) = table() {
-                let forced = (0..table.cpus.len())
-                    .filter(|&cpu| {
-                        // The lock orders this after a refusal that saw the
-                        // feature on.
-                        table
-                            .with_core(cpu, |core, at| core.seats[at].state == State::Waiting)
-                            .unwrap_or(false)
-                    })
-                    .collect::<CpuMask>();
-                kick(&forced);
-            }
+            let linger = narf_time::ns_to_cycles(LINGER_NS);
+            OFF_AT.store(
+                narf_time::now_cycles().saturating_add(linger),
+                Ordering::Relaxed,
+            );
         }
     }
 }
@@ -752,6 +800,15 @@ pub fn core_sched_available() -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn start(cpu: usize, slot: &TaskSlot, wait: bool) -> Result<(), u64> {
+    if COOKIES.load(Ordering::Relaxed) == 0 {
+        let now = narf_time::now_cycles();
+        if now >= OFF_AT.load(Ordering::Relaxed) {
+            retire(now);
+        }
+        if !enabled() {
+            return Ok(());
+        }
+    }
     let Some(table) = table() else {
         return Ok(());
     };
@@ -1356,6 +1413,8 @@ mod tests {
         fn new() -> Option<Self> {
             let here = narf_lib::percpu::current_cpu();
             let other = (live_cpus()..narf_lib::percpu::MAX_CPUS).next()?;
+            // What an earlier test left on.
+            retire(u64::MAX);
             if enabled() {
                 return None;
             }
@@ -1416,6 +1475,7 @@ mod tests {
     impl Drop for Pair {
         fn drop(&mut self) {
             self.cookie = None;
+            retire(u64::MAX);
             TABLE.store(self.before, Ordering::SeqCst);
             crate::clear_need_resched(self.here);
         }
