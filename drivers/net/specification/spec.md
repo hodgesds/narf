@@ -961,6 +961,11 @@ except r8169.
 
 - **r8169, rtl8126, rtl8127** (`rtl_set_rx_mode`): the accept bits of RxConfig
   and the 64-bit hash in MAR0.
+- **e1000, e1000e** (`e1000_set_rx_mode`, `e1000e_set_rx_mode`): RCTL.UPE and
+  MPE, further unicast addresses in the exact-match slots (14, or 11 on a PCH
+  part, less what its management engine locks), groups in the hash table (4096
+  bits, 1024 on a PCH part). More addresses than slots set UPE. A promiscuous
+  device filters no VLANs.
 
 ### Wired module bring-up (RTL8125 / RTL8127 / ConnectX-3 / vmxnet3)
 
