@@ -1043,6 +1043,17 @@ pub(crate) fn alloc_demand_frame(space: u64, va: u64) -> Result<PhysFrame, Frame
     )
 }
 
+/// The anonymous page at `va` of address space `space` that a system call fills
+/// without a fault. It asks for the policy here: the published one belongs to
+/// the CPU, and a system call can be moved to another one meanwhile.
+pub(crate) fn alloc_filled_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+    let policy = match policy_of(PolicyOf::Mapping { space, va }) {
+        Mempolicy::DEFAULT => active(),
+        policy => policy,
+    };
+    alloc_by(policy, Charge::CurrentTask)
+}
+
 /// Run `fault`, which demand-allocates the page at `va` of address space
 /// `space`, under that mapping's policy, as the page-fault path does.
 pub(crate) fn with_mapping_policy<R>(space: u64, va: u64, fault: impl FnOnce() -> R) -> R {

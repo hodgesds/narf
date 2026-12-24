@@ -11710,7 +11710,13 @@ impl AddressSpace {
                 }
             }
         } else {
-            let frame = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+            let allocated = if fault_task == 0 {
+                crate::mempolicy::alloc_filled_frame(self.identity(), v)
+            } else {
+                // The fault published the policy.
+                crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
+            };
+            let frame = match allocated {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
@@ -12266,7 +12272,13 @@ impl AddressSpace {
                 }
             }
         } else {
-            let frame = match crate::mempolicy::alloc_frame_policied(crate::frame::local_node()) {
+            let allocated = if fault_task == 0 {
+                crate::mempolicy::alloc_filled_frame(self.identity(), v)
+            } else {
+                // The fault published the policy.
+                crate::mempolicy::alloc_frame_policied(crate::frame::local_node())
+            };
+            let frame = match allocated {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.cancel_demand_page(v, ticket);
