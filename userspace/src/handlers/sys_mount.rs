@@ -134,11 +134,9 @@ fn target_is_non_dir(path: &str) -> bool {
 /// asked what is there now, not where the walk ended.
 fn walk_mount_path(name: &str) -> Result<alloc::string::String, i64> {
     let task = current_task_id();
-    if let Some(landed) = walk_fd_link(task, name)? {
-        return Ok(landed.into_path());
-    }
     let walked = walk_path(task, name, WalkStart::default())?;
-    if walked.starts_with("/proc/") {
+    let is_fd_link = matches!(walked.link_at_end(), Some((_, OpenLink::Fd(_))));
+    if walked.starts_with("/proc/") && walked.is_in_procfs() && !is_fd_link {
         return Ok(walked.into_path());
     }
     Ok(walked.follow()?.into_path())

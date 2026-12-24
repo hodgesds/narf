@@ -245,23 +245,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         // AT_SYMLINK_NOFOLLOW → describe the symlink itself (S_IFLNK),
         // not its target; otherwise follow like plain stat.
-        let mut follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
-        // A followed /proc/<pid>/fd/N magic link jumps to the fd's own file
-        // and stops there (`nd_jump_link`), so an O_PATH|O_NOFOLLOW fd on a
-        // symlink describes that symlink. See `proc_fd_magic_target`.
-        if follow_final {
-            match walk_fd_link(task, &resolve_from_pin_user(task, &effective)) {
-                Ok(Some(target)) => {
-                    walked = target;
-                    follow_final = false;
-                }
-                Ok(None) => {}
-                Err(errno) => {
-                    ctx.set_return(SyscallReturn::ok(errno as u64));
-                    return;
-                }
-            }
-        }
+        let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
         // A followed `/proc/<pid>/ns/<flavour>` link describes the nsfs
         // inode (see `stat_linux_path`).
         #[cfg(feature = "container")]

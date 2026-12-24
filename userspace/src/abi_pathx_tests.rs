@@ -5501,15 +5501,15 @@ fn smoke_abi_pathx_newfstatat_proc_self_fd_magic_symlink() -> TestResult {
             }
             _ => return Err("newfstatat(/proc/self/fd/N) should return 0"),
         }
-        // A descriptor the table does not hold → -EBADF (the anonymous/bad-fd arm
-        // that `stat_linux_fd` handles).
+        // A descriptor the table does not hold is no entry of the directory
+        // (`proc_lookupfd_common`).
         let bad = b"/proc/self/fd/9999\0";
         match call(
             Syscall::Newfstatat.raw(),
             a3(AT_FDCWD, bad.as_ptr() as u64, sb.as_mut_ptr() as u64, 0),
         ) {
-            Some(v) if v == EBADF => Ok(()),
-            _ => Err("newfstatat(/proc/self/fd/9999) should return -EBADF for a nonexistent fd"),
+            Some(v) if v == ENOENT_E => Ok(()),
+            _ => Err("newfstatat(/proc/self/fd/9999) should return -ENOENT for a nonexistent fd"),
         }
     })
 }

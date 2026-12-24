@@ -20,8 +20,9 @@
 //! of the path (`current_mount_flags_at`, `current_mount_id_at`,
 //! `current_fs_arc_at`, ...) is answered for the one the walk ended on.
 //!
-//! There is no place for a path on procfs, where nobody moves a directory, and
-//! none where the walk had no dentry to start from.
+//! There is no place for a path on procfs, where nobody moves a directory, but for
+//! the link to an open file that no name leads to: its place is that file. Nor is
+//! there one where the walk had no dentry to start from.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -35,6 +36,7 @@ use narf_filesystem::{
 
 #[allow(unused_imports)]
 use super::*;
+use crate::fd::Description;
 
 /// The way from a directory that a walk ended at to the one above it.
 enum Above {
@@ -60,6 +62,12 @@ enum End {
     },
     /// The walk stopped before the last component, so no such file was there.
     Nothing,
+    /// A `/proc/<pid>` link to an open file that no name leads to: its own is
+    /// gone or covered, or it never had one. The path is that of the link.
+    OpenFile {
+        file: Arc<dyn FileOps>,
+        opened: Description,
+    },
 }
 
 /// Where the walk of `path` ended.
@@ -126,6 +134,14 @@ impl Place {
         Some(End::Directory { dir, above })
     }
 
+    /// The open file that the walk landed on, where no name leads to it.
+    pub(super) fn open_file(&self) -> Option<(&Arc<dyn FileOps>, &Description)> {
+        match &self.end {
+            End::OpenFile { file, opened } => Some((file, opened)),
+            _ => None,
+        }
+    }
+
     /// The directory that the last component is in, and that component. `None`
     /// if there is no such directory.
     ///
@@ -163,6 +179,10 @@ impl Place {
             },
             End::Directory { above, .. } => (self.mount.id, matches!(above, Above::MountRoot)),
             End::Nothing => (self.mount.id, false),
+            End::OpenFile { opened, .. } => opened
+                .name()
+                .and_then(|name| name.mount_id.map(|id| (id, name.mount_root)))
+                .unwrap_or((self.mount.id, false)),
         }
     }
 
@@ -181,12 +201,24 @@ impl Place {
 
     /// The filesystem of the mount that the path leads to.
     pub(super) fn mount_fs(&self) -> Arc<dyn FsInstance> {
+        if let Some((_, opened)) = self.open_file() {
+            let superblock = opened.mount_reference();
+            if let Some(fs) = superblock.as_deref().and_then(SuperActive::filesystem) {
+                return Arc::clone(fs);
+            }
+        }
         self.mount_link(self.mount_identity().0).fs
     }
 
     /// [`Self::mount_identity`] with a reference on the superblock of the mount.
     pub(super) fn mount_reference(&self) -> (u64, bool, Arc<SuperActive>) {
         let (id, is_root) = self.mount_identity();
+        let superblock = self
+            .open_file()
+            .and_then(|(_, opened)| opened.mount_reference());
+        if let Some(superblock) = superblock {
+            return (id, is_root, superblock);
+        }
         (id, is_root, self.mount_link(id).active)
     }
 
@@ -194,6 +226,12 @@ impl Place {
     /// changed them since the walk.
     pub(super) fn mount_flags(&self) -> u64 {
         use narf_filesystem::{mnt_flags, sb_flags};
+        if let Some((_, opened)) = self.open_file() {
+            let superblock = opened.mount_reference();
+            let read_only = superblock.is_some_and(|sb| sb.sb_flags() & sb_flags::RDONLY != 0);
+            return mount_flags_of_name(opened.name().as_ref())
+                | if read_only { mnt_flags::READONLY } else { 0 };
+        }
         let (id, _) = self.mount_identity();
         let ns = current_mount_namespace();
         let table = match ns.as_ref() {
@@ -239,7 +277,7 @@ impl Place {
                     Some(resolve(self.fs(), Arc::clone(dir), name, (id, false)))
                 }
             },
-            End::Nothing => None,
+            End::Nothing | End::OpenFile { .. } => None,
         }
     }
 }
@@ -301,6 +339,14 @@ pub(super) fn place_of(path: &str) -> Option<Arc<Place>> {
         .rev()
         .find(|place| place.path == path)
         .cloned()
+}
+
+/// The open file that the walk of `path` landed on, if the calling task has it
+/// checked and no name leads there: what the lookup of the path is to find.
+pub(crate) fn open_file_at(path: &str) -> Option<(Arc<dyn FileOps>, Description)> {
+    let place = place_of(path)?;
+    let (file, opened) = place.open_file()?;
+    Some((Arc::clone(file), Arc::clone(opened)))
 }
 
 /// The place of `path`, for a lookup of the directory that its last component
@@ -450,20 +496,6 @@ pub(crate) fn walk_literal_path(
     }
 }
 
-/// `user_path_at` of a followed `/proc/<pid>/fd/N` link, `link` in the caller's
-/// view: the walk lands on the file and goes no further. `None` if `link` is
-/// none, or names a file without a path.
-pub(crate) fn walk_fd_link(task: u64, link: &str) -> Result<Option<CheckedPath>, i64> {
-    let Some((owner, n)) = proc_fd_link_owner(task, link) else {
-        return Ok(None);
-    };
-    let Some(target) = proc_fd_magic_target(task, link).map_err(|errno| -errno)? else {
-        return Ok(None);
-    };
-    let start = WalkStart::at(&target, fd_inode(owner, n));
-    walk_path(task, &target, start).map(Some)
-}
-
 /// The errno of a walk that was refused, or could not be carried out. It looked
 /// no further, so whatever lies behind was not checked.
 fn refused_walk(walked: Option<&PinnedResolved>) -> Result<(), i64> {
@@ -522,13 +554,6 @@ impl CheckedPath {
     /// [`Self::follow_to_open_file`].
     pub(crate) fn follow(self) -> Result<Self, i64> {
         self.follow_to_open_file(false)?.with_a_name()
-    }
-
-    /// [`Self::follow`] for a call that describes what it finds: it stops at a
-    /// `/proc/<pid>/exe` link, which leads to the running file and not to
-    /// whatever has its name.
-    pub(crate) fn follow_for_stat(self) -> Result<Self, i64> {
-        self.follow_to_open_file(true)?.with_a_name()
     }
 
     /// The link to an open file that the walk ended at: `(owning task, link)`.
@@ -602,10 +627,11 @@ impl CheckedPath {
         Ok(self)
     }
 
-    /// [`Self::follow`] for a call that knows a path which is still the link of
-    /// a descriptor or of a program, and acts on the open file. `-ENOENT` where
-    /// there is none. `stop_at_exe` is what
-    /// [`Self::follow_for_stat`] is about.
+    /// [`Self::follow`] for a call that acts on the file and does not need a name
+    /// for it. Where the walk ends at the link to an open file that no name leads
+    /// to, looking the path up finds that file. `-ENOENT` where the link leads to
+    /// none. With `stop_at_exe` it stops at a `/proc/<pid>/exe` link, for a caller
+    /// that tells the mount of the running file from that of the link.
     pub(crate) fn follow_to_open_file(self, stop_at_exe: bool) -> Result<Self, i64> {
         let followed = match self.landing(stop_at_exe)? {
             Landing::Here => self,
@@ -615,7 +641,33 @@ impl CheckedPath {
         if followed.leads_nowhere() {
             return Err(-ENOENT);
         }
-        Ok(followed)
+        followed.at_open_file()
+    }
+
+    /// Where the walk ended at a link to an open file, that is its place, unless
+    /// a name leads there as well.
+    #[inline(never)]
+    fn at_open_file(mut self) -> Result<Self, i64> {
+        let Some((owner, link)) = self.open_link().filter(|_| self.listed.is_none()) else {
+            return Ok(self);
+        };
+        let task = current_task_id();
+        match open_link_landing(task, owner, link, self.creds) {
+            Some(ProcFdLanding::Refused) => return Err(-EACCES),
+            Some(ProcFdLanding::Object(_)) => {}
+            _ => return Ok(self),
+        }
+        let mount = self.walked.as_deref().map(|walked| walked.mount.clone());
+        let Some((mount, (file, opened))) = mount.zip(linked_file(owner, link)) else {
+            return Err(-ENOENT);
+        };
+        let place = Place {
+            path: String::from(bare(&self.path)),
+            mount,
+            end: End::OpenFile { file, opened },
+        };
+        self.listed = Some(Listed::new(task, place));
+        Ok(self)
     }
 
     /// Whether the walk ended at a link to an open file, and there is none: a
