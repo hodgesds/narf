@@ -3125,6 +3125,7 @@ fn smoke_tx_ack_before_record_leaves_no_stale_retransmit_timer() -> TestResult {
             seq: 0x10000,
             len: 300,
             sent_at_cycles: 1,
+            spread_cycles: 0,
             retransmitted: false,
             lost: false,
             resent: false,
@@ -4533,3 +4534,83 @@ fn smoke_locally_dropped_segment_stays_unsent() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_locally_dropped_segment_stays_unsent);
+
+/// Past 256 records segments share one (`share_record`), so when exactly an
+/// acknowledged one was sent is not known. Its age by the newest segment of
+/// the record, almost nothing here, once passed for the round trip: the least
+/// round trip collapsed, and a segment that was only late counted as lost.
+fn smoke_shared_record_is_no_round_trip() -> TestResult {
+    const PORT: u16 = 40_234;
+    const SEGMENTS: u32 = 300;
+    const RECORDS: usize = 256;
+    const RTT_NS: u64 = 10_000_000_000;
+    let local = [10, 113, 0, 1];
+    let (id, _, _) = sack_conn("tcpshare", local, PORT);
+    let _ = __with_tcb_mut(id, |t| {
+        t.opts.peer_mss = 536;
+        t.cong.mss = 536;
+        t.opts.peer_wscale = 7;
+        t.snd_wnd = 65_535 << 7;
+        // However slowly the test runs, the segments go out close together.
+        t.rtt.srtt_ns = 100 * RTT_NS;
+        t.rtt.rto_ns = 10 * RTT_NS;
+    });
+    let mss = __with_tcb(id, tcp_core::send_mss).unwrap_or(1);
+    if send(id, &pattern((SEGMENTS * mss) as usize)).is_err()
+        || data_sent().len() != SEGMENTS as usize
+    {
+        return TestResult::Fail("setup: want 300 segments in flight");
+    }
+    // One round trip ago; the last record was filled from then until now.
+    let shared = __with_tcb_mut(id, |t| {
+        age(t, RECORDS - 1, RTT_NS / 1_000_000);
+        t.rtt.srtt_ns = RTT_NS;
+        t.rtt.min_rtt_ns = RTT_NS;
+        // It has seen reordering: three SACKed segments are no proof.
+        t.rack.reord_seen = 1;
+        let records = t.retx_queue.len();
+        let back = t.retx_queue.back_mut()?;
+        back.sent_at_cycles = narf_scheduler::narf_time::now_cycles();
+        back.spread_cycles = narf_scheduler::narf_time::ns_to_cycles(RTT_NS);
+        Some((records, back.len / mss))
+    });
+    hold_timer(id);
+    if shared.flatten() != Some((RECORDS, SEGMENTS + 1 - RECORDS as u32)) {
+        return TestResult::Fail("setup: want the last 45 segments in one record");
+    }
+    // The last segment with a record of its own is late.
+    let late = RECORDS as u32 - 2;
+    ack_of(id, late * mss, Vec::new());
+    let next = 0x10000 + (late + 1) * mss;
+    ack_of(id, late * mss, sack_option(next, next + mss));
+    if !data_sent().is_empty() {
+        return TestResult::Fail("a late segment was resent as soon as a shared record was SACKed");
+    }
+    if __with_tcb(id, |t| (t.loss.ca_state, t.loss.timer))
+        != Some((CaState::Disorder, XmitTimer::Reo))
+    {
+        return TestResult::Fail("want the reordering timer to wait for the late segment");
+    }
+    // It arrives, then the record is acknowledged in parts.
+    ack_of(id, (late + 3) * mss, Vec::new());
+    let rtt = |id| __with_tcb(id, |t| (t.rtt.min_rtt_ns, t.rtt.srtt_ns));
+    let before = rtt(id);
+    ack_of(id, (late + 10) * mss, Vec::new());
+    if before.map(|(min, _)| min) != Some(RTT_NS) || rtt(id) != before {
+        return TestResult::Fail("part of a shared record gave a round trip");
+    }
+    ack_of(id, SEGMENTS * mss, Vec::new());
+    let done = __with_tcb(id, |t| {
+        (
+            t.loss.ca_state,
+            t.retx_queue.len(),
+            t.flightsize,
+            t.total_retrans,
+        )
+    });
+    match done {
+        Some((CaState::Open, 0, 0, 0)) => TestResult::Pass,
+        _ => TestResult::Fail("want nothing in flight and nothing resent"),
+    }
+}
+kernel_test_in!("net/tcp/robust", smoke_shared_record_is_no_round_trip);

@@ -223,15 +223,19 @@ impl RttEstimator {
 /// `seq` is the segment's sequence number, `len` is the payload
 /// length consumed in sequence space (FIN/SYN add their phantom
 /// byte), `sent_at_cycles` is the cycles count at the last transmission
-/// (`tcp_skb_timestamp_us`: RTT measurement, RACK and the RTO's start), and
-/// `retransmitted` flags whether Karn's algorithm forbids using this
-/// segment for an RTT sample (`TCPCB_EVER_RETRANS`). `lost` and `resent` are
-/// Linux's marks: lost and not resent is what recovery still has to send.
+/// (`tcp_skb_timestamp_us`: RTT measurement, RACK and the RTO's start; of the
+/// newest part where segments share the record), and `retransmitted` flags
+/// whether Karn's algorithm forbids using this segment for an RTT sample
+/// (`TCPCB_EVER_RETRANS`). `lost` and `resent` are Linux's marks: lost and not
+/// resent is what recovery still has to send.
 #[derive(Copy, Clone, Debug)]
 pub struct OutSeg {
     pub seq: u32,
     pub len: u32,
     pub sent_at_cycles: u64,
+    /// How long before `sent_at_cycles` the oldest part was sent; 0 for a
+    /// record of one transmission.
+    pub spread_cycles: u64,
     pub retransmitted: bool,
     /// `TCPCB_LOST`: found lost by RACK, duplicate ACKs or a timeout.
     pub lost: bool,
@@ -252,6 +256,14 @@ impl OutSeg {
     #[inline]
     pub fn needs_resend(&self) -> bool {
         self.lost && !self.resent
+    }
+
+    /// It holds segments sent one after the other, so it says when each was
+    /// sent only within [`Self::spread_cycles`]: no round trip is measured
+    /// with it.
+    #[inline]
+    pub fn shared(&self) -> bool {
+        self.spread_cycles != 0
     }
 
     /// End of the sequence-space range this segment covers

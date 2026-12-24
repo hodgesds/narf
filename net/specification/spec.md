@@ -2961,6 +2961,11 @@ found in three ways, and `tcp_xmit_retransmit_queue` then resends what is
 lost, oldest first, as far as the congestion window allows, ahead of new data.
 `SND.NXT` never goes back.
 
+Past 256 records, segments sent within an eighth of a round trip share one, up
+to 64 KiB, as they share an skb in Linux; past 1024 records all do. Such a
+record gives no RTT sample. RACK counts its age from the newest segment and the
+round trip of a delivered part from the oldest, so it never finds a loss early.
+
 - With SACK, RACK (`tcp_rack_detect_loss`): a segment is lost when one sent
   after it arrived and it has been out for the round trip of the last
   delivered segment and a reordering window. Each segment is judged by its own

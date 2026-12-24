@@ -170,11 +170,15 @@ pub const KEEPALIVE_CNT: u8 = 9;
 /// `net.ipv4.tcp_invalid_ratelimit` default (500 ms): the shortest gap
 /// between two replies to unacceptable segments on one connection.
 pub const TCP_INVALID_RATELIMIT_NS: u64 = 500_000_000;
-/// Max outstanding segments we remember per connection for the
-/// retransmit queue. Bounded to keep the per-connection memory
-/// footprint predictable; oversize sends back-pressure via
-/// `tcp_send` returning short writes.
+/// Records the retransmit queue holds with one segment each. Past that,
+/// segments sent close together share a record, as they share an skb in
+/// Linux: the memory and the walk over the queue stay small however large the
+/// window is.
 pub const MAX_OUTSTANDING: usize = 256;
+/// Records after which segments share one whatever their distance in time.
+pub(crate) const MAX_RECORDS: usize = 1024;
+/// Most bytes in a shared record (`GSO_LEGACY_MAX_SIZE`).
+const MAX_SHARED_LEN: u32 = 65_536;
 
 // ── Setsockopt option keys ──────────────────────────────────────────
 //
@@ -4637,29 +4641,15 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     let now = narf_scheduler::narf_time::now_cycles();
     t.flightsize = t.flightsize.saturating_add(seq_len);
     recovery::count_prr_out(t, seq_len);
-    // Bounded queue, to keep per-TCB memory predictable. At the cap, fold
-    // the segment into the newest record when contiguous: the coverage (and
-    // so the flightsize and what loss recovery resends) is preserved, only
-    // the round trips and the loss detection get coarser. The record is as
-    // old as its newest part, or RACK would find that lost before its time.
-    // Silently dropping the oldest record instead leaked its bytes from
-    // `flightsize` and lost the only timer coverage for them.
-    if t.retx_queue.len() >= MAX_OUTSTANDING {
-        if let Some(back) = t.retx_queue.back_mut() {
-            let plain = !back.sacked && !back.lost && !back.retransmitted;
-            if back.end_seq() == seq && back.flags & FLAG_SYN == 0 && plain {
-                back.len = back.len.saturating_add(seq_len);
-                back.flags |= flags;
-                back.sent_at_cycles = now;
-                recovery::new_data_sent(t, false);
-                return;
-            }
-        }
+    if share_record(t, seq, seq_len, flags, now) {
+        recovery::new_data_sent(t, false);
+        return;
     }
     let seg = OutSeg {
         seq,
         len: seq_len,
         sent_at_cycles: now,
+        spread_cycles: 0,
         retransmitted: false,
         lost: false,
         resent: false,
@@ -4677,6 +4667,39 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     let first = t.retx_queue.is_empty();
     t.retx_queue.insert(at, seg);
     recovery::new_data_sent(t, first);
+}
+
+/// Add the segment `[seq, seq + len)`, sent at `now`, to the newest record of
+/// a long queue. The coverage, and so the flightsize and what loss recovery
+/// resends, is that of two records. Only the time gets coarser: by an eighth
+/// of a round trip at most, unless the queue is very long. The record is as
+/// old as its newest part, or RACK would find that lost before its time.
+fn share_record(t: &mut Tcb, seq: u32, len: u32, flags: u8, now: u64) -> bool {
+    let records = t.retx_queue.len();
+    if records < MAX_OUTSTANDING {
+        return false;
+    }
+    let srtt_ns = t.rtt.srtt_ns;
+    let Some(back) = t.retx_queue.back_mut() else {
+        return false;
+    };
+    let plain = !back.sacked && !back.lost && !back.retransmitted;
+    if back.end_seq() != seq || back.flags & (FLAG_SYN | FLAG_FIN) != 0 || !plain {
+        return false;
+    }
+    // Another CPU's clock may be a little behind.
+    let later = (now.wrapping_sub(back.sent_at_cycles) as i64).max(0) as u64;
+    let spread = back.spread_cycles.saturating_add(later);
+    let close = narf_scheduler::narf_time::cycles_to_ns(spread) <= srtt_ns / 8
+        && back.len.saturating_add(len) <= MAX_SHARED_LEN;
+    if !close && records < MAX_RECORDS {
+        return false;
+    }
+    back.len = back.len.saturating_add(len);
+    back.flags |= flags;
+    back.sent_at_cycles = back.sent_at_cycles.wrapping_add(later);
+    back.spread_cycles = spread;
+    true
 }
 
 /// What to resend from the head of the unacknowledged range: up to one MSS
@@ -7340,11 +7363,10 @@ fn handle_ack(
         .retx_queue
         .front()
         .map(|head| narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(head.sent_at_cycles)));
-    let sack_rtt_ns = delivered.sack_rtt_ns;
     let sample_rtt_ns = delivered
         .rtt_ns
         .filter(|_| !delivered.retrans_acked)
-        .or(sack_rtt_ns)
+        .or(delivered.sack_rtt_ns)
         .or_else(|| recovery::tsecr_rtt_ns(&t, flags.tsecr).filter(|_| flags.advanced))
         .filter(|&rtt| rtt > 0);
     if let Some(rtt) = sample_rtt_ns.filter(|_| ack_in_range) {
@@ -7360,7 +7382,9 @@ fn handle_ack(
     // when the head was last (re)transmitted. Otherwise the timeout may
     // continue to extend in loss recovery."
     flags.set_timer = flags.advanced
-        || sack_rtt_ns.is_some_and(|rtt| head_since.is_some_and(|since| rtt > since));
+        || delivered
+            .sack_age_ns
+            .is_some_and(|age| head_since.is_some_and(|since| age > since));
     let mut rexmit = Rexmit::None;
     if ack_in_range {
         recovery::update_reo_wnd(&mut t, &delivered);

@@ -36,7 +36,7 @@ use core::sync::atomic::Ordering;
 use crate::pkt_tcp::FLAG_FIN;
 
 use super::congestion::{seq_gt, seq_lt};
-use super::core::{send_mss, tsval_now, Tcb};
+use super::core::{send_mss, tsval_now, Tcb, MAX_RECORDS};
 use super::mib::{self, Mib};
 use super::rack::{Rack, NO_DUPTHRESH, STATIC_REO_WND};
 use super::retransmit::{OutSeg, RttEstimator, RTO_INITIAL_NS, RTO_MAX_NS, RTO_MIN_NS};
@@ -495,8 +495,11 @@ pub(crate) enum Rexmit {
 pub(crate) struct Delivered {
     /// Bytes that arrived, with SACK.
     pub bytes: u32,
-    /// `first_sackt`: the round trip of the first segment newly SACKed and
-    /// never resent.
+    /// `first_sackt`: how long ago the first segment newly SACKed and never
+    /// resent was sent.
+    pub sack_age_ns: Option<u64>,
+    /// The round trip that gives. From here on only of a record of one
+    /// segment ([`OutSeg::shared`]).
     pub sack_rtt_ns: Option<u64>,
     /// `first_ackt`: the same for the cumulative ACK.
     pub rtt_ns: Option<u64>,
@@ -523,8 +526,12 @@ impl Delivered {
 /// `tcp_rack_advance`. "If the sacked packet was retransmitted, it's
 /// ambiguous whether the retransmission or the original was sacked": it does
 /// not count if the answer came quicker than any round trip.
+///
+/// Of segments that share a record the round trip is at most that of the
+/// first one. Any shorter time would make others look overdue that are not.
 fn rack_advance(rack: &mut Rack, r: &OutSeg, now: u64, min_rtt_ns: u64) {
-    let rtt = cycles_to_ns(now.wrapping_sub(r.sent_at_cycles));
+    let since = now.wrapping_sub(r.sent_at_cycles);
+    let rtt = cycles_to_ns(since.saturating_add(r.spread_cycles));
     if rtt < min_rtt_ns && r.retransmitted {
         return;
     }
@@ -598,7 +605,10 @@ pub(crate) fn sacktag(
                 flags.orig_acked = true;
             }
             let rtt = cycles_to_ns(now.wrapping_sub(r.sent_at_cycles));
-            d.sack_rtt_ns.get_or_insert(rtt);
+            d.sack_age_ns.get_or_insert(rtt);
+            if !r.shared() {
+                d.sack_rtt_ns.get_or_insert(rtt);
+            }
         }
         d.note(r);
         r.sacked = true;
@@ -658,7 +668,9 @@ pub(crate) fn clean_rtx_queue(
         if r.retransmitted {
             d.retrans_acked = true;
         } else if !r.sacked {
-            d.rtt_ns.get_or_insert(since);
+            if !r.shared() {
+                d.rtt_ns.get_or_insert(since);
+            }
             if seq_lt(r.seq, reord) {
                 reord = r.seq;
             }
@@ -675,7 +687,9 @@ pub(crate) fn clean_rtx_queue(
             let spurious = r.retransmitted
                 && echoed_ns.is_some_and(|rtt| rtt > since.saturating_add(2_000_000));
             if !spurious {
-                rack_advance(&mut t.rack, &r, now, min_rtt_ns);
+                // Up to what arrived: the rest of a shared record is later.
+                let part = OutSeg { len: cut, ..r };
+                rack_advance(&mut t.rack, &part, now, min_rtt_ns);
             }
         }
         d.note(&r);
@@ -1903,7 +1917,7 @@ pub(crate) fn init_rtt() -> RttEstimator {
 }
 
 /// Most records the peer's SACK edges may cut the queue into.
-const MAX_FRAGMENTS: usize = 512;
+const MAX_FRAGMENTS: usize = MAX_RECORDS + 512;
 
 /// `tcp_fragment`: cut the record that holds `at` in two there.
 fn fragment(t: &mut Tcb, at: u32) {
@@ -1965,6 +1979,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
         if seq_lt(r.seq, end) && seq_gt(r.end_seq(), start) {
             r.retransmitted = true;
             r.sent_at_cycles = now;
+            r.spread_cycles = 0;
             r.delivered = delivered;
             if !probe {
                 // Small segments resent along with a lost one are lost ones.
