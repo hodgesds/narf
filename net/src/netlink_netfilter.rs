@@ -753,7 +753,7 @@ fn change_ruleset(
         let Some(end) = end else {
             return replies;
         };
-        let (ruleset, tell) = match transaction.finish() {
+        let (ruleset, notice) = match transaction.finish() {
             Ok(finished) => finished,
             Err(errno) => {
                 replies.insert(0, ack(errno, begin));
@@ -767,7 +767,7 @@ fn change_ruleset(
         if committed {
             // Before the acknowledgements.
             if changed {
-                tell(begin.flags, begin.seq, sender);
+                notice.send(begin.flags, begin.seq, sender);
             }
             if end.flags & NLM_F_ACK != 0 {
                 replies.push(ack(0, &end));

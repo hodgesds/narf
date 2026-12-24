@@ -512,7 +512,7 @@ fn nft_rule_places_and_jumps() -> TestResult {
     let rules = nft.dump(NFT_MSG_GETRULE, &rule("in", &[]));
     kt_assert_eq!(rules.len(), 3);
     let first = attr(&rules[0][20..], NFTA_RULE_HANDLE).unwrap_or(&[]);
-    let replace = rule("in", &[drop.clone()]).raw(NFTA_RULE_HANDLE, first);
+    let replace = rule("in", core::slice::from_ref(&drop)).raw(NFTA_RULE_HANDLE, first);
     kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, 0, &replace), EOPNOTSUPP);
     kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, NLM_F_REPLACE, &replace), 0);
     kt_assert_eq!(nft.eval(HookPoint::LocalIn, &packet), Verdict::Drop);
@@ -1404,7 +1404,7 @@ fn nft_delete_and_flush() -> TestResult {
     kt_assert_eq!(nft.call(NFT_MSG_DELTABLE, 0, &too_long), ERANGE);
     kt_assert_eq!(state(), (1, 2, 2, true));
     for _ in 0..2 {
-        let answers = errors(&nft.raw(&batch(&[flush.clone()])));
+        let answers = errors(&nft.raw(&batch(core::slice::from_ref(&flush))));
         kt_assert_eq!(answers, alloc::vec![(1, 0)]);
         kt_assert_eq!(state(), (0, 0, 0, false));
     }
@@ -1444,7 +1444,7 @@ fn nft_batch_is_all_or_nothing() -> TestResult {
         1,
         &named("one"),
     );
-    let whole = batch(&[one.clone()]);
+    let whole = batch(core::slice::from_ref(&one));
     let without_end = &whole[..whole.len() - 20];
     kt_assert_eq!(errors(&nft.raw(without_end)), alloc::vec![(1, 0)]);
     kt_assert_eq!(state(), before);

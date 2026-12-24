@@ -1058,6 +1058,18 @@ pub(crate) struct Transaction {
     events: Events,
 }
 
+/// What a [`Transaction`] has to tell once it is committed.
+#[derive(Debug)]
+pub(crate) struct Notice(Events);
+
+impl Notice {
+    /// Tell of a batch that began with a message of these `nlmsg_flags` and
+    /// `nlmsg_seq`.
+    pub fn send(self, flags: u16, seq: u32, sender: &dyn Sender) {
+        self.0.send(flags, seq, sender);
+    }
+}
+
 impl Transaction {
     /// Only to see what becomes of `ruleset`.
     pub fn new(ruleset: Ruleset) -> Self {
@@ -1081,10 +1093,9 @@ impl Transaction {
     }
 
     /// The ruleset to commit, unless the batch as a whole is wrong
-    /// (`nf_tables_commit`), and what to do once it is: tell of it, for a batch
-    /// that began with a message of these `nlmsg_flags` and `nlmsg_seq`. The
-    /// caller has looked at the jumps.
-    pub fn finish(self) -> Result<(Ruleset, impl FnOnce(u16, u32, &dyn Sender)), i32> {
+    /// (`nf_tables_commit`), and what to tell of it once it is. The caller has
+    /// looked at the jumps.
+    pub fn finish(self) -> Result<(Ruleset, Notice), i32> {
         // "nftables ruleset with unbound set".
         let unbound = self.anonymous.iter().any(|(table, set)| {
             self.ruleset
@@ -1095,9 +1106,7 @@ impl Transaction {
         if unbound {
             return Err(EINVAL);
         }
-        let events = self.events;
-        let tell = move |flags: u16, seq: u32, sender: &dyn Sender| events.send(flags, seq, sender);
-        Ok((self.ruleset, tell))
+        Ok((self.ruleset, Notice(self.events)))
     }
 
     /// `nf_tables_validate`: whether the jumps go no further than they may.
