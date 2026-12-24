@@ -1314,6 +1314,7 @@ fn smoke_scheduler_fork_balance_counts_run_queues() -> TestResult {
     let own = crate::ExecLoad {
         load: u64::MAX,
         util: u64::MAX,
+        util_est: 0,
     };
     let exec = crate::balance_run_queue(me, me, Some(own), now);
     if exec.nr_running != 0 || exec.load != 0 || exec.util != 0 {

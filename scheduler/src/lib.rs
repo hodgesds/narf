@@ -2318,12 +2318,14 @@ pub(crate) fn activate_direct_task(
     Ok(previous)
 }
 
+/// For a new task without a user part. It starts with the load that every new
+/// task has, a kernel thread included (`sched_fork`, `wake_up_new_task`).
 fn new_wake_cell(id: TaskId, cpu: u32, direct_eligible: bool) -> Arc<WakeCell> {
     new_wake_cell_with_cputime(
         id,
         cpu,
         direct_eligible,
-        Arc::new(cputime::TaskCputime::new()),
+        Arc::new(cputime::TaskCputime::new_child()),
     )
 }
 
