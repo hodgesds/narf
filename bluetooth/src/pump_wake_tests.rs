@@ -85,13 +85,11 @@ impl Wake for Count {
 
 fn smoke_pump_parks_until_completion_api_or_stop() -> TestResult {
     let transport = Arc::new(WakeTransport::new());
+    let core = PumpCore::new(INDEX, transport.clone(), ControllerInfo::default());
     PUMPS.lock().push(PumpSlot {
         index: INDEX,
-        core: Some(PumpCore::new(
-            INDEX,
-            transport.clone(),
-            ControllerInfo::default(),
-        )),
+        servers: core.servers.clone(),
+        core: Some(core),
         socket_events: VecDeque::new(),
         socket_iso: VecDeque::new(),
         stats: PumpStats::default(),

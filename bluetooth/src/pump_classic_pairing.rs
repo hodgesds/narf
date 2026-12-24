@@ -37,6 +37,7 @@ use crate::event::{
     UserPasskeyNotification,
 };
 use crate::hci::Event;
+use crate::opcode as op;
 
 /// Most BR/EDR links (and so pairing records) one controller keeps.
 /// An inbound Connection Request beyond it is refused with Limited
@@ -190,6 +191,8 @@ impl PumpCore {
         } else if code == EventCode::AuthenticationComplete as u8 {
             if let Some(a) = AuthenticationComplete::parse(event) {
                 self.on_authentication_complete(a.status, a.handle);
+                // An encrypted link may have a stronger key now.
+                self.on_link_authenticated(a.handle);
             }
         } else {
             return false;
@@ -377,6 +380,65 @@ impl PumpCore {
         }
     }
 
+    /// Ask the controller to authenticate and encrypt the link `handle`
+    /// to `bd` for a channel that needs it (Linux `hci_conn_auth`), with
+    /// a key protected against a middleman when `mitm`. True when that
+    /// is on its way.
+    pub(super) fn request_classic_security(
+        &mut self,
+        handle: u16,
+        bd: [u8; 6],
+        mitm: bool,
+    ) -> bool {
+        let p = self.pairing_entry(&bd);
+        p.handle = Some(handle);
+        if mitm {
+            p.auth_type |= 0x01;
+            p.mitm_required = true;
+        }
+        let running = p.auth_pending || p.encrypt_pending;
+        p.encrypt_pending = true;
+        if running {
+            return true;
+        }
+        p.auth_pending = true;
+        let sent = self
+            .send_command_obj(&classic::build_authentication_requested(handle))
+            .is_ok();
+        if !sent {
+            self.fail_classic_pair(bd, sec::mgmt_status::FAILED);
+        }
+        sent
+    }
+
+    /// Whether `handle` is being authenticated or encrypted.
+    pub(super) fn classic_security_pending(&self, handle: u16) -> bool {
+        self.classic_pairings
+            .iter()
+            .any(|p| p.handle == Some(handle) && (p.auth_pending || p.encrypt_pending))
+    }
+
+    /// The controller refused Authentication Requested or Set Connection
+    /// Encryption outright, so the completion event those steps wait for
+    /// never comes. A Command Status names no link: every link at that
+    /// step fails, and their handles are returned.
+    pub(super) fn classic_security_refused(&mut self, opcode: u16, status: u8) -> Vec<u16> {
+        let auth = opcode == op::HCI_AUTHENTICATION_REQUESTED;
+        if !auth && opcode != op::HCI_SET_CONNECTION_ENCRYPTION {
+            return Vec::new();
+        }
+        let failed: Vec<([u8; 6], u16)> = self
+            .classic_pairings
+            .iter()
+            .filter(|p| p.encrypt_pending && p.auth_pending == auth)
+            .filter_map(|p| p.handle.map(|h| (p.bd_addr, h)))
+            .collect();
+        for (bd, _) in &failed {
+            self.fail_classic_pair(*bd, sec::mgmt_status_for(status));
+        }
+        failed.into_iter().map(|(_, handle)| handle).collect()
+    }
+
     /// Encryption Change on a BR/EDR link (§7.7.8): ends a pairing
     /// that was waiting on it.
     pub(super) fn classic_pairing_encryption_change(
@@ -489,10 +551,15 @@ impl PumpCore {
         let result = match handle {
             Some(h) => {
                 p.handle = Some(h);
-                p.auth_pending = true;
                 p.encrypt_pending = true;
-                self.send_command_obj(&classic::build_authentication_requested(h))
-                    .map_err(|_| ClassicPairError::Transport)
+                // Already asked for by a channel that needs it: this
+                // pairing ends with that authentication.
+                if core::mem::replace(&mut p.auth_pending, true) {
+                    Ok(())
+                } else {
+                    self.send_command_obj(&classic::build_authentication_requested(h))
+                        .map_err(|_| ClassicPairError::Transport)
+                }
             }
             None => self.page_for_pair(bd),
         };

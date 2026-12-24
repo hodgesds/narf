@@ -51,6 +51,10 @@ use alloc::vec::Vec;
 /// memory growth from remote-triggered pairings.
 pub const MAX_BONDS: usize = 32;
 
+/// Length in bytes of a full encryption key (Linux
+/// `HCI_LINK_KEY_SIZE`): every key a pairing here derives has it.
+pub const FULL_KEY_SIZE: u8 = 16;
+
 /// One bonded peer: the LTK plus the peer's Phase 3 keys.
 ///
 /// `ediv` / `rand` identify the LTK to the peer's controller on
@@ -64,8 +68,11 @@ pub const MAX_BONDS: usize = 32;
 pub struct Bond {
     /// Peer address: `[address-type, bd_addr(wire order, 6)]`.
     pub peer_addr: [u8; 7],
-    /// LTK from f5 (LE Secure Connections) — always 16 bytes.
+    /// LTK from f5 (LE Secure Connections), or one mgmt loaded.
     pub ltk: [u8; 16],
+    /// How many bytes of `ltk` the pairing agreed to use: a loaded
+    /// legacy key can have fewer than [`FULL_KEY_SIZE`].
+    pub key_size: u8,
     /// Encrypted diversifier recorded with the LTK (0 for SC).
     pub ediv: u16,
     /// Random number recorded with the LTK (all zero for SC).
@@ -93,13 +100,14 @@ pub struct BondStore {
 impl Bond {
     /// Encode one bond as a record: peer address (7), LTK (16),
     /// EDIV (2 LE), Rand (8), authenticated (1), presence flags
-    /// (1: bit 0 IRK, bit 1 identity address, bit 2 CSRK), then
-    /// the present optional keys in IRK / identity-address /
-    /// CSRK order. This is our own on-disk record layout, not a
-    /// wire format — the version byte on the store image is the
-    /// evolution point.
+    /// (1: bit 0 IRK, bit 1 identity address, bit 2 CSRK, bit 3
+    /// key size), then the present optional fields in IRK /
+    /// identity-address / CSRK / key-size order. A bond without
+    /// the key size has a full key. This is our own on-disk
+    /// record layout, not a wire format — the version byte on the
+    /// store image is the evolution point.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(61);
+        let mut out = Vec::with_capacity(75);
         out.extend_from_slice(&self.peer_addr);
         out.extend_from_slice(&self.ltk);
         out.extend_from_slice(&self.ediv.to_le_bytes());
@@ -115,6 +123,9 @@ impl Bond {
         if self.peer_csrk.is_some() {
             flags |= 0x04;
         }
+        if self.key_size != FULL_KEY_SIZE {
+            flags |= 0x08;
+        }
         out.push(flags);
         if let Some(irk) = self.peer_irk {
             out.extend_from_slice(&irk);
@@ -124,6 +135,9 @@ impl Bond {
         }
         if let Some(csrk) = self.peer_csrk {
             out.extend_from_slice(&csrk);
+        }
+        if self.key_size != FULL_KEY_SIZE {
+            out.push(self.key_size);
         }
         out
     }
@@ -152,7 +166,7 @@ impl Bond {
             _ => return None,
         };
         let flags = bytes[34];
-        if flags & !0x07 != 0 {
+        if flags & !0x0F != 0 {
             return None;
         }
         let mut pos = 35;
@@ -185,10 +199,16 @@ impl Bond {
         } else {
             None
         };
+        let key_size = if flags & 0x08 != 0 {
+            take(bytes, &mut pos, 1)?[0]
+        } else {
+            FULL_KEY_SIZE
+        };
         Some((
             Self {
                 peer_addr,
                 ltk,
+                key_size,
                 ediv,
                 rand,
                 authenticated,
