@@ -517,7 +517,9 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   Both are a TSC read and per-CPU stores; no lock, I/O or allocation.
 - EFI runtime firmware faults (Linux `efi_crash_gracefully_on_page_fault`):
   runtime-service calls run through `efi_runtime::call_env`, which serialises
-  them, keeps preemption off, clears CR0.TS through
+  them (a `_nonblocking` caller gets `CallEnd::Busy` instead of a wait, and
+  the lock is released only by the call that took it), keeps preemption off,
+  clears CR0.TS through
   `materialize_current_user_fpu`, saves the XSAVE state around the call, and
   enters firmware through the `narf_efi_guarded_call` trampoline. A kernel-mode
   #PF/#GP whose RIP is firmware code (the runtime window, or a runtime-code
