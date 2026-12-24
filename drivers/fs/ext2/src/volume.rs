@@ -2121,9 +2121,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.orphans.lock().pop()
     }
 
-    /// Caller holds `inode_update_lock`, between operations. Failed
-    /// releases stay queued so a later sync can retry rather than
-    /// silently leaking their allocation.
+    /// Caller holds `inode_update_lock`, between operations. A failed
+    /// release is recorded and not tried again ([`Self::end_release`]); an
+    /// error here is a failed commit. Once writing has stopped the queue is
+    /// left as it is, for a remount read-write.
     ///
     /// Each release is its own operation, so a transaction that reaches
     /// its limit is committed between releases, as Linux splits a large
@@ -2133,11 +2134,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// the commit then failed with NoSpace, aborted the journal and
     /// wedged the mount read-only, with the releases never written.
     async fn drain_orphans_locked(&self) -> Result<(), FsError> {
-        while let Some((inode_no, cached)) = self.pop_orphan() {
-            if let Err(error) = self.release_orphan(inode_no, cached).await {
-                self.queue_orphan(inode_no, cached);
-                return Err(error);
-            }
+        while !self.is_read_only() {
+            let Some((inode_no, cached)) = self.pop_orphan() else {
+                break;
+            };
+            self.release_queued(inode_no, cached).await;
             if self.journal_due() {
                 self.journal_commit().await?;
             }
@@ -2291,8 +2292,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.commit_before_operation(true) {
             return self.commit_released_or_relock(guard).await;
         }
-        // An unrelated mutation can proceed if orphan cleanup fails. Sync
-        // instead calls the fallible drain directly and reports the failure.
+        // Only a commit in the drain fails, which stops writing: the
+        // operation's own writes then report it.
         let _ = self.drain_orphans_locked().await;
         if self.commit_before_operation(false) {
             return self.commit_released_or_relock(guard).await;
@@ -2317,6 +2318,36 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// dropped; [`Self::drain_orphans_locked`] has not run since).
     pub(crate) fn orphans_queued(&self) -> bool {
         !self.orphans.lock().is_empty()
+    }
+
+    /// Release one inode taken off the queue ([`Self::release_orphan`]),
+    /// recording a failure ([`Self::end_release`]).
+    async fn release_queued(&self, inode_no: u32, cached: Option<Inode>) {
+        let released = self.release_orphan(inode_no, cached).await;
+        self.end_release(inode_no, released).await;
+    }
+
+    /// The end of an inode's release, as in `ext4_evict_inode`: a failure is
+    /// recorded as a filesystem error and is nobody's to handle or to try
+    /// again. Part of the release may be on disk already, and starting over
+    /// from the block map it began with would free blocks, or the inode
+    /// number, that another file has been given since. The unlink or sync
+    /// that ran the release did its own work and goes on. What is left is
+    /// e2fsck's, which the recorded error asks for.
+    async fn end_release(&self, inode_no: u32, released: Result<(), FsError>) {
+        match released {
+            // Refused because writing has stopped, for an error of its own.
+            Ok(()) | Err(FsError::ReadOnly) => {}
+            Err(error) => {
+                self.fs_error(sb_state::ErrorSite {
+                    func: "ext4_evict_inode",
+                    ino: inode_no,
+                    block: 0,
+                    errno: extent_write::fs_errno(&error),
+                })
+                .await;
+            }
+        }
     }
 
     async fn release_orphan(&self, inode_no: u32, cached: Option<Inode>) -> Result<(), FsError> {
@@ -2352,6 +2383,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode: &mut Inode,
     ) -> Result<(), FsError> {
         self.truncate_inode(inode_no, inode).await?;
+        // `ext4_xattr_delete_inode` comes before `ext4_orphan_del`: until
+        // all it owns is gone, the inode stays on the orphan record.
+        self.xattr_release_on_free(inode_no).await?;
         self.orphan_del(inode_no, inode).await?;
         // `orphan_del` clears `i_dtime` (it held the orphan-list
         // link). Writing the inode that way left a links=0,
@@ -2390,15 +2424,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             node.mark_orphaned();
             // Ours may have been the last reference; release it now if so.
             drop(node);
-            while let Some((queued, cached)) = self.pop_orphan() {
-                if let Err(error) = self.release_orphan(queued, cached).await {
-                    self.queue_orphan(queued, cached);
-                    return Err(error);
-                }
+            while !self.is_read_only() {
+                let Some((queued, cached)) = self.pop_orphan() else {
+                    break;
+                };
+                self.release_queued(queued, cached).await;
             }
             return Ok(());
         }
-        self.evict_inode(inode_no, inode).await
+        // It has no name any more, whatever a failed release leaves of it.
+        self.write_inode(inode_no, inode).await?;
+        let released = self.evict_inode(inode_no, inode).await;
+        self.end_release(inode_no, released).await;
+        Ok(())
     }
 
     /// `evict`: forget the icache entry of `inode_no` if it still names the
@@ -2913,6 +2951,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Free block `block_no` (absolute 1-based).
     pub async fn free_block(&self, block_no: u64) -> Result<(), FsError> {
+        self.check_freeable(block_no, 1).await?;
         let _allocation = self.allocation_lock.lock().await;
         let bpg = self.superblock.blocks_per_group as u64;
         let first_block = self.superblock.first_data_block as u64;
@@ -3567,6 +3606,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         for slot in first.min(N_DIRECT as u64)..direct_end {
             let slot = slot as usize;
             if inode.block[slot] != 0 {
+                self.check_mapped_block(inode, u64::from(inode.block[slot]))
+                    .await?;
                 deferred.push(u64::from(inode.block[slot]));
                 inode.block[slot] = 0;
                 freed = freed.saturating_add(spb);
@@ -3585,6 +3626,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if root != 0 && first < tree_end && end > base {
                 let (empty, sub) = self
                     .blockmap_free_branch(
+                        inode,
                         root,
                         level,
                         first.saturating_sub(base),
@@ -3605,12 +3647,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(freed)
     }
 
+    /// `ext4_clear_blocks` / `ext4_free_branches`: a block a map names is
+    /// freed, or read as the next level of the map, only when it lies in
+    /// the data zone ([`Self::check_block_validity`]).
+    async fn check_mapped_block(&self, inode: &Inode, block: u64) -> Result<(), FsError> {
+        self.check_block_validity(inode, block).await.map(|_| ())
+    }
+
     /// Free the entries of the `level`-deep indirect block `block` that map
     /// relative logical blocks `start..end`. Returns whether the block now
     /// maps nothing (the caller frees it) and the sectors released below it;
     /// a block that keeps entries is written back.
     fn blockmap_free_branch<'a>(
         &'a self,
+        inode: &'a Inode,
         block: u64,
         level: u32,
         start: u64,
@@ -3621,6 +3671,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let spb = (self.block_size() / 512) as u32;
             let p = self.pointers_per_block() as u64;
             let child_span = p.saturating_pow(level - 1);
+            let limits = self.extent_limits(inode.ino);
+            self.check_mapped_block(inode, block).await?;
             let mut buf = vec![0u8; self.block_size()];
             self.read_block(block, &mut buf).await?;
             let mut freed = 0u32;
@@ -3641,10 +3693,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }
                 let child = u64::from(ptr);
                 let empty = if level == 1 {
+                    if !limits.block_valid(child, 1) {
+                        self.check_mapped_block(inode, child).await?;
+                    }
                     true
                 } else {
                     let (empty, sub) = self
                         .blockmap_free_branch(
+                            inode,
                             child,
                             level - 1,
                             start.saturating_sub(child_first),

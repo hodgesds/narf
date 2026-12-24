@@ -1475,18 +1475,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let _ = self
             .dir_delete(parent_inode_no, &mut parent_inode, name)
             .await?;
+        dec_count(&mut parent_inode);
+        parent_inode.touch_ctime_mtime(now);
+        let counted = self.write_inode(parent_inode_no, &parent_inode).await;
         // `ext4_rmdir`: `clear_nlink`, `i_size = 0`, and the inode on the
         // orphan record while it is open (a process's cwd); its blocks and
         // the inode go with the last reference. Unlinked before its blocks
         // go, so the inode written with them gone is never a live directory
-        // with no blocks.
+        // with no blocks. Last, since a release that fails can stop writing.
         target.links_count = 0;
         target.size = 0;
-        self.release_unlinked(target_ino, &mut target).await?;
-        dec_count(&mut parent_inode);
-        parent_inode.touch_ctime_mtime(now);
-        self.write_inode(parent_inode_no, &parent_inode).await?;
-        Ok(())
+        let released = self.release_unlinked(target_ino, &mut target).await;
+        counted.and(released)
     }
 
     /// Hardlink an existing inode under a new name. Increments link
@@ -1687,15 +1687,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         old_parent.touch_ctime_mtime(now);
         self.write_inode(old_parent_inode_no, &old_parent).await?;
 
-        // The replaced inode loses its name.
+        // The replaced inode loses its name. When that was its last, it is
+        // released once the rename is complete, as `iput` follows
+        // `ext4_rename`: a release that fails can stop writing.
         let replaced = victim.is_some();
+        let mut released = None;
         if let Some((victim_ino, mut victim_inode)) = victim {
             if victim_inode.is_dir() {
                 // Released as `dir_rmdir` releases (`clear_nlink`, then
                 // `ext4_orphan_add` while it is open).
                 victim_inode.links_count = 0;
                 victim_inode.touch_ctime(now);
-                self.release_unlinked(victim_ino, &mut victim_inode).await?;
+                released = Some((victim_ino, victim_inode));
             } else {
                 // As dir_unlink does: drop a link, and free the blocks +
                 // inode when the last one goes. Skipping this would leak
@@ -1703,37 +1706,45 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 victim_inode.links_count = victim_inode.links_count.saturating_sub(1);
                 victim_inode.touch_ctime(now);
                 if victim_inode.links_count == 0 {
-                    self.release_unlinked(victim_ino, &mut victim_inode).await?;
+                    released = Some((victim_ino, victim_inode));
                 } else {
                     self.write_inode(victim_ino, &victim_inode).await?;
                 }
             }
         }
 
-        if is_dir {
-            // `ext4_rename_dir_finish`: the moved directory's ".." names its
-            // new parent.
-            if old_parent_inode_no != new_parent_inode_no {
-                self.set_dotdot(target_ino, new_parent_inode_no).await?;
+        let finished = async {
+            if is_dir {
+                // `ext4_rename_dir_finish`: the moved directory's ".." names its
+                // new parent.
+                if old_parent_inode_no != new_parent_inode_no {
+                    self.set_dotdot(target_ino, new_parent_inode_no).await?;
+                }
+                // `ext4_dec_count(old.dir)`, and `ext4_inc_count(new.dir)` unless
+                // the directory replaced one (whose ".." link it takes over).
+                let mut op = self.authoritative_inode(old_parent_inode_no).await?;
+                dec_count(&mut op);
+                op.touch_ctime(now);
+                self.write_inode(old_parent_inode_no, &op).await?;
+                if !replaced {
+                    let mut np = self.authoritative_inode(new_parent_inode_no).await?;
+                    inc_count(&mut np);
+                    self.write_inode(new_parent_inode_no, &np).await?;
+                }
             }
-            // `ext4_dec_count(old.dir)`, and `ext4_inc_count(new.dir)` unless
-            // the directory replaced one (whose ".." link it takes over).
-            let mut op = self.authoritative_inode(old_parent_inode_no).await?;
-            dec_count(&mut op);
-            op.touch_ctime(now);
-            self.write_inode(old_parent_inode_no, &op).await?;
-            if !replaced {
+            if old_parent_inode_no != new_parent_inode_no {
                 let mut np = self.authoritative_inode(new_parent_inode_no).await?;
-                inc_count(&mut np);
+                np.touch_ctime_mtime(now);
                 self.write_inode(new_parent_inode_no, &np).await?;
             }
+            Ok(())
         }
-        if old_parent_inode_no != new_parent_inode_no {
-            let mut np = self.authoritative_inode(new_parent_inode_no).await?;
-            np.touch_ctime_mtime(now);
-            self.write_inode(new_parent_inode_no, &np).await?;
-        }
-        Ok(())
+        .await;
+        let Some((victim_ino, mut victim_inode)) = released else {
+            return finished;
+        };
+        let released = self.release_unlinked(victim_ino, &mut victim_inode).await;
+        finished.and(released)
     }
 
     /// Point directory `dir_no`'s ".." at `parent`. It is the second entry
