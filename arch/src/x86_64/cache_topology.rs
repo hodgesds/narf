@@ -178,10 +178,20 @@ impl CpuCache {
     }
 }
 
+/// The last-level cache of one CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastLevelCache {
+    /// Opaque identity: equal exactly for the CPUs that share the cache.
+    pub id: u64,
+    /// Its size. CPUs of one machine can differ: AMD puts extra L3 on one of
+    /// two dies, and an Intel low-power core has no L3 at all.
+    pub bytes: u64,
+}
+
 #[derive(Default)]
 struct CpuCaches {
     leaves: Vec<CpuCache>,
-    llc: Option<u64>,
+    llc: Option<LastLevelCache>,
     cluster: Option<u32>,
     amd_die_node: Option<u32>,
     core: Option<u32>,
@@ -240,35 +250,52 @@ impl CpuCaches {
             }
             result.leaves.push(cache);
         });
-        // Preserve the scheduler's opaque identity and supported vendor/family set.
-        if ident.vendor == Vendor::Intel || (ident.vendor == Vendor::Amd && ident.family >= 0x17) {
-            if let Some(last) = result
-                .leaves
-                .iter()
-                .filter(|c| c.geometry.kind != CacheKind::Instruction)
-                .max_by_key(|c| c.geometry.level)
-            {
-                let shift = last.sharing_width.next_power_of_two().trailing_zeros();
-                result.llc = Some(
-                    (u64::from(last.geometry.level) << 56)
-                        | (u64::from(shift) << 48)
-                        | u64::from(apic >> shift),
-                );
-            }
-        }
+        // With no leaf at all, Linux takes the package; that is unknown here.
+        result.llc = last_level(&result.leaves, apic, legacy_node);
         result
     }
 }
 
-/// Opaque identity of this CPU's last data/unified cache. BSP/AP startup
-/// calls here on each CPU, publishing the geometry and identities together.
-pub fn current_llc_id() -> Option<u64> {
+/// The last data or unified cache among a CPU's `leaves`: Linux
+/// `init_intel_cacheinfo` (the L3, else the L2), `cacheinfo_amd_init_llc_id`
+/// (before Zen the node `legacy_node`, on early Zen the core complex, else the
+/// sharers that the leaf reports) and `cacheinfo_hygon_init_llc_id`. Every CPU
+/// reads its own leaves, so CPUs of one machine may end at different levels
+/// and sizes.
+fn last_level(leaves: &[CpuCache], apic: u32, legacy_node: Option<u32>) -> Option<LastLevelCache> {
+    let last = leaves
+        .iter()
+        .filter(|c| c.geometry.kind != CacheKind::Instruction)
+        .max_by_key(|c| c.geometry.level)?;
+    let level = u64::from(last.geometry.level) << 56;
+    let id = match legacy_node {
+        // No shift is this large, so a node is never taken for APIC ID bits.
+        Some(node) if last.geometry.level == 3 => level | (0xff << 48) | u64::from(node),
+        _ => {
+            let shift = last.sharing_width.next_power_of_two().trailing_zeros();
+            level | (u64::from(shift) << 48) | u64::from(apic >> shift)
+        }
+    };
+    Some(LastLevelCache {
+        id,
+        bytes: u64::from(last.geometry.size_bytes),
+    })
+}
+
+/// This CPU's last data/unified cache. BSP/AP startup calls here on each CPU,
+/// publishing the geometry and identities together.
+pub fn current_llc() -> Option<LastLevelCache> {
     without_interrupts(|| {
         CPU_CACHES
             .get(current_cpu())?
             .get_or_init(CpuCaches::discover)
             .llc
     })
+}
+
+/// Opaque identity of this CPU's last data/unified cache ([`current_llc`]).
+pub fn current_llc_id() -> Option<u64> {
+    current_llc().map(|llc| llc.id)
 }
 
 /// Opaque identity of the physical core the executing CPU is a thread of.
@@ -362,3 +389,104 @@ fn smoke_cpu_cache_domains() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("arch/cache_topology", smoke_cpu_cache_domains);
+
+/// Leaves of `level` and `sharing` APIC IDs with 64-byte lines and 16 ways.
+fn model_leaf(level: u32, mib_x16: u32, sharing: u32) -> Option<CacheLevel> {
+    let sets = mib_x16 * (1024 * 1024 / 16) / (64 * 16);
+    decode(
+        3 | (level << 5) | ((sharing - 1) << 14),
+        63 | (15 << 22),
+        sets - 1,
+    )
+}
+
+/// The last-level cache is that of the CPU whose leaves are read, in identity
+/// and size, on machines whose CPUs differ.
+fn smoke_last_level_cache_differs_between_cpus() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const MIB: u64 = 1024 * 1024;
+    // Sizes in sixteenths of a MiB.
+    let (Some(small), Some(big), Some(shared), Some(cluster)) = (
+        model_leaf(3, 32 * 16, 16),
+        model_leaf(3, 96 * 16, 16),
+        model_leaf(3, 24 * 16, 64),
+        model_leaf(2, 2 * 16, 8),
+    ) else {
+        return TestResult::Fail("a model leaf did not decode");
+    };
+    let llc = |leaves: &[CacheLevel], apic: u32, vendor: Vendor| {
+        let leaves: Vec<CpuCache> = leaves
+            .iter()
+            .map(|&leaf| CpuCache::new(leaf, apic, vendor, false, None))
+            .collect();
+        last_level(&leaves, apic, None)
+    };
+    // Two dies of eight cores, the first with stacked L3.
+    let die0 = llc(&[big], 3, Vendor::Amd);
+    let die1 = llc(&[small], 19, Vendor::Amd);
+    let (Some(first), Some(second)) = (die0, die1) else {
+        return TestResult::Fail("no last-level cache");
+    };
+    if (first.bytes, second.bytes) != (96 * MIB, 32 * MIB)
+        || first.id == second.id
+        || llc(&[big], 15, Vendor::Amd) != die0
+    {
+        return TestResult::Fail("the two dies were not told apart by identity and size");
+    }
+    // A performance core and an efficiency core share the L3; the low-power
+    // cores end at their own L2.
+    let performance = llc(&[cluster, shared], 0, Vendor::Intel);
+    let efficiency = llc(&[cluster, shared], 40, Vendor::Intel);
+    let low_power = llc(&[cluster], 64, Vendor::Intel);
+    if performance != efficiency
+        || performance.map(|llc| llc.bytes) != Some(24 * MIB)
+        || low_power.map(|llc| llc.bytes) != Some(2 * MIB)
+        || low_power.map(|llc| llc.id) == performance.map(|llc| llc.id)
+        || low_power != llc(&[cluster], 71, Vendor::Intel)
+    {
+        return TestResult::Fail("a core without L3 did not end at its L2");
+    }
+    // Before Zen the L3 belongs to the node, whatever the APIC IDs.
+    let legacy = |apic: u32, node: u32| {
+        let leaf = CpuCache::new(small, apic, Vendor::Amd, false, Some(node));
+        last_level(&[leaf], apic, Some(node)).map(|llc| llc.id)
+    };
+    if legacy(1, 0) != legacy(17, 0) || legacy(1, 0) == legacy(2, 1) {
+        return TestResult::Fail("a pre-Zen L3 is not its node's");
+    }
+    if last_level(&[], 0, None).is_some() {
+        return TestResult::Fail("a CPU without cache leaves has a last-level cache");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "arch/cache_topology",
+    smoke_last_level_cache_differs_between_cpus
+);
+
+/// What the running CPU published is its own deterministic cache leaves.
+fn smoke_current_llc_matches_own_leaves() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let (same, any) = without_interrupts(|| {
+        let mut largest: Option<CacheLevel> = None;
+        if leaf_supported() {
+            levels(|level| {
+                if level.kind != CacheKind::Instruction
+                    && largest.is_none_or(|best| level.level >= best.level)
+                {
+                    largest = Some(level);
+                }
+            });
+        }
+        let bytes = largest.map(|level| u64::from(level.size_bytes));
+        (current_llc().map(|llc| llc.bytes) == bytes, bytes.is_some())
+    });
+    if !same {
+        return TestResult::Fail("the published cache size is not this CPU's");
+    }
+    if !any {
+        return TestResult::Skip("the CPU reports no deterministic cache leaves");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("arch/cache_topology", smoke_current_llc_matches_own_leaves);
