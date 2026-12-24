@@ -3711,6 +3711,9 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         .unwrap_or_else(|| format!("narf-input{}", n));
     let dev_phys = caps.as_ref().map(|c| c.phys.clone()).unwrap_or_default();
     let dev_uniq = caps.as_ref().map(|c| c.uniq.clone()).unwrap_or_default();
+    // The three as the variables of the two `uevent` files.
+    let [event_name, event_phys, event_uniq] =
+        [&dev_name, &dev_phys, &dev_uniq].map(|text| crate::uevent::uevent_value(text));
     let dev_id = caps
         .as_ref()
         .map(|c| c.id)
@@ -3778,9 +3781,9 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
             dev_id.vendor,
             dev_id.product,
             dev_id.version,
-            dev_name,
-            dev_phys,
-            dev_uniq
+            event_name,
+            event_phys,
+            event_uniq
         );
         let weak = alloc::sync::Arc::downgrade(&inputn);
         kobject_add_writable_attr(
@@ -3820,9 +3823,9 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         dev_id.vendor,
         dev_id.product,
         dev_id.version,
-        dev_name,
-        dev_phys,
-        dev_uniq,
+        event_name,
+        event_phys,
+        event_uniq,
         caps_lines
     );
     // Writable so `udevadm trigger` (which writes "add"/"change" to the

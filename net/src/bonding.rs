@@ -156,7 +156,6 @@ pub const BOND_XMIT_POLICY_ENCAP34: u8 = 4;
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
-const EEXIST: i32 = 17;
 const EBUSY: i32 = 16;
 const EOPNOTSUPP: i32 = 95;
 const EADDRNOTAVAIL: i32 = 99;
@@ -256,16 +255,6 @@ fn bond_by_name(name: &str) -> Option<Bond> {
 
 fn valid_ether_addr(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0)
-}
-
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
 }
 
 /// The parsed `IFLA_INFO_DATA` of a `bond` link (`bond_policy`).
@@ -422,18 +411,7 @@ fn bond_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
 /// `bond_newlink` + `bond_init` + `register_netdevice`.
 fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        None => String::from("bond%d"),
-    };
-    if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
-        return Err(EEXIST);
-    }
+    let pattern = req.ifname.unwrap_or("bond%d");
     let mut bond = Bond {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name: String::new(),
@@ -470,8 +448,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     // No address until IFLA_ADDRESS or the first slave (`bond_enslave`
     // steals it); the registry carries the zero address meanwhile.
     let mac = req.address.unwrap_or([0; 6]);
-    let name =
-        iface::try_register_with_context(&pattern, mac, bond.id, bond_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(pattern, mac, bond.id, bond_xmit_ctx, req.ifindex)?;
     iface::set_send_info(&name, bond.id, bond_hard_start_xmit);
     if req.net_ns_id != 0 {
         if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {
@@ -1442,7 +1419,7 @@ pub fn masters_store(buf: &[u8]) -> Result<(), i32> {
     let text = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
     let text = text.trim_end();
     let (verb, name) = text.split_at(1.min(text.len()));
-    if name.is_empty() || !dev_valid_name(name) {
+    if !iface::dev_valid_name(name) {
         return Err(EINVAL);
     }
     match verb {

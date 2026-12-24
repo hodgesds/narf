@@ -69,7 +69,7 @@ use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
     kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
 };
-use crate::uevent::UeventAction;
+use crate::uevent::{uevent_value, UeventAction};
 use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
     POLL_OUT, POLL_RDNORM, POLL_WRNORM,
@@ -980,9 +980,9 @@ fn build_sysfs(hid: &Arc<HidDevice>, node: Option<&Arc<HidrawNode>>) -> Built {
             info.bus,
             info.vendor,
             info.product,
-            hid_field(&info.name, NAME_CAP),
-            hid_field(&info.phys, PHYS_CAP),
-            hid_field(&info.uniq, UNIQ_CAP),
+            uevent_value(hid_field(&info.name, NAME_CAP)),
+            uevent_value(hid_field(&info.phys, PHYS_CAP)),
+            uevent_value(hid_field(&info.uniq, UNIQ_CAP)),
             modalias
         ),
     );

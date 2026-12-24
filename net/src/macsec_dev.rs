@@ -306,17 +306,6 @@ fn view(dev: &MacsecDev) -> SecY {
 
 // ── device creation ─────────────────────────────────────────────────
 
-/// `dev_valid_name`.
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 /// What `macsec_newlink` needs from the rtnl request besides the
 /// `IFLA_MACSEC_*` data.
 pub(crate) struct NewLink<'a> {
@@ -554,17 +543,9 @@ fn newlink_locked(
         macsec_changelink_common(&mut secy, d)?;
     }
 
-    // register_netdevice.
-    if !pattern.contains("%d") {
-        if !dev_valid_name(pattern) {
-            return Err(EINVAL);
-        }
-        if crate::iface::lookup(pattern).is_some() {
-            return Err(EEXIST);
-        }
-    }
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    // register_netdevice.
     let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
     crate::iface::set_send_info(&name, token, macsec_xmit_info);
     // `dev_net_set(dev, net)` before `register_netdevice`: the real

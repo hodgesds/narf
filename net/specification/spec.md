@@ -694,6 +694,12 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32>;
+pub fn register_requested(name: &str, mac: [u8; 6], cookie: u64, send: SendCtxFn)
+    -> Result<String, i32>;
+pub fn keep_name(want: &str) -> Result<KeptName, i32>;
+impl KeptName { pub fn as_str(&self) -> &str; pub fn registered(self); }
+pub fn dev_valid_name(name: &str) -> bool;
+pub fn ifname_attr(raw: &[u8]) -> Result<&str, i32>;
 pub fn reserve_ethernet_name(mac: [u8; 6]) -> &'static str;
 pub fn unregister(name: &str) -> bool;
 pub fn retire_for_rebind(name: &str) -> bool;
@@ -716,8 +722,25 @@ The `try_` forms are `register_netdevice` with its result: a non-zero
 any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
 ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
 unregisters the new device again (`unregister_netdevice_queue`, so listeners
-see NETDEV_UNREGISTER) and is returned. The infallible forms behave the same
-but return the name either way. Allocated ifindexes skip indexes in use.
+see NETDEV_UNREGISTER) and is returned. The name must be one that a device may
+have (`dev_valid_name`: 1 to 15 bytes, not `.` or `..`, no `/`, `:` or white
+space; at most one `%`, of a `%d`; not `all` or `default`: -EINVAL) and that no
+device, in any namespace, has and no driver keeps (-EEXIST); a template whose
+next name has more than 15 bytes is -ENFILE. User space makes devices through
+these forms only. The infallible forms are for drivers: they return the name
+either way, and one that registers a name again takes over its earlier entry;
+where user space has a device of that name it gets another name (`eth%d`), which
+it is told. Allocated ifindexes skip indexes in use.
+
+`register_requested` is for a driver that makes a device for user space
+(`NL80211_CMD_NEW_INTERFACE`), with the rules of the `try_` forms. The caller
+keeps the name with `keep_name` before the driver prepares the device: until
+`KeptName` is dropped, or its `registered` says that the device has the name,
+nothing else gets it.
+
+`ifname_attr` reads an `IFLA_IFNAME` as `ifla_policy` and `nla_strscpy` do: an
+empty one or one of more than 15 bytes is -ERANGE, and the name ends at the first
+NUL.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
