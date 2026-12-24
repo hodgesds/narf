@@ -133,8 +133,8 @@ pub const PPSMC_MSG_SET_DRIVER_DRAM_ADDR_LOW: u32 = 0x0A;
 pub const PPSMC_MSG_TRANSFER_TABLE_SMU2DRAM: u32 = 0x0B;
 /// `PPSMC_MSG_TransferTableDram2Smu` — opposite direction.
 pub const PPSMC_MSG_TRANSFER_TABLE_DRAM2SMU: u32 = 0x0C;
-/// `PPSMC_MSG_PowerUpGfx` — wake the GFX block. Renoir / Phoenix
-/// share this id.
+/// `PPSMC_MSG_PowerUpGfx` — wake the GFX block. PMFW 13.0.4
+/// (Phoenix) has other messages under this id and the next one.
 pub const PPSMC_MSG_POWER_UP_GFX: u32 = 0x14;
 /// `PPSMC_MSG_PowerDownGfx` — sleep the GFX block.
 pub const PPSMC_MSG_POWER_DOWN_GFX: u32 = 0x15;

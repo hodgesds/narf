@@ -2486,10 +2486,6 @@ impl PhoenixColdBoot {
             .map_err(Error::GfxOff)
     }
     /// `amdgpu_device_prepare`'s flush of the delayed GFXOFF allow.
-    #[allow(
-        dead_code,
-        reason = "no Phoenix s0ix path calls the flush yet; prepare_graphics_s0ix flushes Raphael's coordinator"
-    )]
     pub(crate) async fn flush_gfx_off(&mut self) -> Result<bool, Error> {
         let mut hw = Self::gc_power(
             &mut self.smu,

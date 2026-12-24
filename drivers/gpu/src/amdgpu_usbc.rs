@@ -28,6 +28,10 @@ static OWNED: AtomicBool = AtomicBool::new(false);
 // 0 idle, 1 mailbox cycle in progress, 2 suspended. Suspend never waits for
 // another executor task while holding a synchronous PM callback's context.
 static PHASE: AtomicU8 = AtomicU8::new(0);
+/// The discovery task is between [`begin_cycle`] and [`finish_cycle`].
+static SCANNING: AtomicBool = AtomicBool::new(false);
+/// A system suspend keeps the next cycle from starting ([`hold_scans`]).
+static SCANS_HELD: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 pub fn sinks() -> Vec<Sink> {
@@ -155,12 +159,49 @@ pub(crate) fn observe_connectors() {
     narf_drivers_usbpd::ucsi::register_observer(Arc::new(Observer));
 }
 pub(crate) fn begin_cycle() -> bool {
-    PHASE
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+    // Pairs with `hold_scans`: this sees the hold, or that sees the cycle.
+    SCANNING.store(true, Ordering::SeqCst);
+    let begun = !SCANS_HELD.load(Ordering::SeqCst)
+        && PHASE
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+    if !begun {
+        SCANNING.store(false, Ordering::SeqCst);
+    }
+    begun
 }
 pub(crate) fn finish_cycle() {
     PHASE.store(0, Ordering::Release);
+    SCANNING.store(false, Ordering::SeqCst);
+}
+/// End a cycle whose firmware failed, and discovery with it. The phase stays
+/// busy: the state of the mailbox is unknown.
+pub(crate) fn abandon_cycle() {
+    SCANNING.store(false, Ordering::SeqCst);
+}
+/// No sink discovery runs while this lives. Dropping it asks for a new one, as
+/// the sinks may have changed (`dm_resume`'s `dc_link_detect`).
+#[derive(Debug)]
+pub(crate) struct ScansHeld(());
+impl Drop for ScansHeld {
+    fn drop(&mut self) {
+        SCANS_HELD.store(false, Ordering::SeqCst);
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+/// Hold sink discovery back for a system suspend. `None` if the cycle under way
+/// does not end within `timeout_ms`.
+pub(crate) async fn hold_scans(timeout_ms: u64) -> Option<ScansHeld> {
+    SCANS_HELD.store(true, Ordering::SeqCst);
+    let held = ScansHeld(());
+    let deadline = narf_time::Deadline::after_ms(timeout_ms);
+    while SCANNING.load(Ordering::SeqCst) {
+        if deadline.expired() {
+            return None;
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+    }
+    Some(held)
 }
 pub(crate) fn publish_sinks(found: Vec<Sink>) {
     *SINKS.lock() = found;
