@@ -1604,6 +1604,31 @@ pub fn active_user_as_identity(cpu: usize) -> u64 {
         .map_or(0, |cell| cell.identity.load(Ordering::Acquire))
 }
 
+/// The online CPUs that run a user task whose address space `selects` picks,
+/// for a memory barrier on all of them (Linux `membarrier` reads
+/// `cpu_rq(cpu)->curr->mm`).
+///
+/// A CPU publishes the address space under the lock of its cell before the task
+/// runs, and takes it back under that lock when it has run. So a task that this
+/// does not see either ran before, and what it did in memory is visible to the
+/// caller, or runs later, and sees what the caller did before: the caller needs
+/// a full barrier only on the CPUs returned.
+pub fn cpus_running_user(
+    mut selects: impl FnMut(&AddressSpace) -> bool,
+) -> narf_lib::cpumask::CpuMask {
+    let mut cpus = narf_lib::cpumask::CpuMask::EMPTY;
+    for cpu in narf_lib::smp::online_bitmap().iter() {
+        let Some(cell) = ACTIVE_USER_AS.get(cpu) else {
+            continue;
+        };
+        let active = cell.lock();
+        if active.as_deref().is_some_and(&mut selects) {
+            cpus.set(cpu);
+        }
+    }
+    cpus
+}
+
 /// Read the currently-polling task's id on this CPU. Returns
 /// `TaskId::NONE` when called outside any `poll` context (e.g. from
 /// boot or between rounds).

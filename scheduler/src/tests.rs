@@ -9542,3 +9542,41 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_sched_public_freq_hint_reaches_hook);
+
+/// A CPU counts as running the address space that it has published for the task
+/// it polls, and as running none without one.
+fn smoke_scheduler_cpus_running_user_follow_the_publication() -> TestResult {
+    use alloc::sync::Arc;
+    use narf_memory::AddressSpace;
+
+    let ran = Arc::new(AddressSpace::default());
+    let other = Arc::new(AddressSpace::default());
+    let selects = |which: &Arc<AddressSpace>| {
+        let which = Arc::as_ptr(which);
+        crate::cpus_running_user(|space| core::ptr::eq(space, which))
+    };
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let before = crate::active_user_as_slot().lock().replace(ran.clone());
+        let running = selects(&ran);
+        let elsewhere = selects(&other);
+        let any = crate::cpus_running_user(|_| true);
+        *crate::active_user_as_slot().lock() = None;
+        let after = crate::cpus_running_user(|_| true);
+        *crate::active_user_as_slot().lock() = before;
+        if running.count() != 1 || !running.contains(cpu) || !any.contains(cpu) {
+            return TestResult::Fail("the CPU of a running task was left out");
+        }
+        if !elsewhere.is_empty() {
+            return TestResult::Fail("a CPU was taken to run a task of another process");
+        }
+        if after.contains(cpu) {
+            return TestResult::Fail("a CPU without a user task was taken to run one");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpus_running_user_follow_the_publication
+);
