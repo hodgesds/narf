@@ -3407,6 +3407,24 @@ most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
 groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
 260 s; one more group turns snooping off.
 
+### Bridge ports (`bridge::port`, Linux `br_setport`)
+
+`ip link set <port> type bridge_slave <options>` sets the options of a bridge
+port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
+`br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
+`guard`, `root_block`, `fast_leave` (a leave always ends a membership at once),
+`learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
+The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
+`mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their
+default. Errnos are Linux's: -ERANGE for a cost outside 1..65535, a priority
+above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
+STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
+cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
+identifier is the priority in the upper 6 bits and the number in the lower 10.
+A port without a link, or of a bridge that is down, reports the state disabled;
+it forgets what it learned, and forwards again when the link comes back
+(`br_device_event`). A bridge has carrier while a port with a link forwards.
+
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
 `tun_set_iff(name, flags, &TunCaller) -> (id, name)` runs under `rtnl_lock` in

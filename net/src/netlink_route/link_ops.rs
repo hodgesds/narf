@@ -218,7 +218,10 @@ pub struct RtnlSlaveOps {
 }
 
 /// The kinds that have them.
-static SLAVE_KINDS: &[&RtnlSlaveOps] = &[&crate::bonding::BOND_SLAVE_OPS];
+static SLAVE_KINDS: &[&RtnlSlaveOps] = &[
+    &crate::bonding::BOND_SLAVE_OPS,
+    &crate::bridge::BRIDGE_SLAVE_OPS,
+];
 
 fn slave_ops_of(kind: &str) -> Option<&'static RtnlSlaveOps> {
     SLAVE_KINDS.iter().find(|ops| ops.kind == kind).copied()
