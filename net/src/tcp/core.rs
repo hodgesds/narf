@@ -71,7 +71,8 @@ use super::options::{
     DEFAULT_WSCALE, MIN_MSS,
 };
 use super::recovery::{
-    self, AckFlags, CaState, Delivered, LossProbe, LossState, Rexmit, RtoAction, XmitTimer,
+    self, AckFlags, CaState, Delivered, LossProbe, LossState, ProbeAction, Rexmit, RtoAction,
+    XmitTimer,
 };
 use super::retransmit::{OutSeg, RttEstimator};
 
@@ -159,11 +160,6 @@ pub const DELAYED_ACK_NS: u64 = 40_000_000;
 /// waiting for more bytes before flushing it. Matches
 /// `TCP_NAGLE_OFF` flush latency in practice.
 pub const NAGLE_HOLD_NS: u64 = 40_000_000;
-/// Zero-window persist initial timeout (1 s, doubles on each
-/// probe). RFC 9293 §3.8.6.
-pub const PERSIST_INITIAL_NS: u64 = 1_000_000_000;
-/// Zero-window persist cap.
-pub const PERSIST_MAX_NS: u64 = 60_000_000_000;
 /// Default `SO_KEEPALIVE` idle time before first probe (2 hours).
 /// RFC 9293 §3.8.4.
 pub const KEEPALIVE_IDLE_NS: u64 = 2 * 60 * 60 * 1_000_000_000u64;
@@ -368,8 +364,9 @@ pub struct Tcb {
     pub last_oow_ack_cycles: u64,
 
     // ── Persist (zero-window probe) ──
+    /// `icsk_timeout` while `icsk_pending` is `ICSK_TIME_PROBE0`; 0 when it
+    /// is not. The counts are in [`LossState`].
     pub persist_deadline_cycles: u64,
-    pub persist_backoff_ns: u64,
 
     // ── Keepalive ──
     pub keepalive_enabled: bool,
@@ -1189,7 +1186,6 @@ impl Tcb {
             bytes_acked: 0,
             last_oow_ack_cycles: 0,
             persist_deadline_cycles: 0,
-            persist_backoff_ns: PERSIST_INITIAL_NS,
             keepalive_enabled: false,
             keepalive_idle_ns: KEEPALIVE_IDLE_NS,
             keepalive_intvl_ns: KEEPALIVE_INTVL_NS,
@@ -2266,7 +2262,8 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         state: tcp_state_code(t.state),
         ca_state: t.loss.ca_state as u8,
         retransmits: t.rto_count.min(u8::MAX as u32) as u8,
-        probes: t.keepalive_probes_sent,
+        // Linux has one `icsk_probes_out` for both kinds.
+        probes: (t.loss.probes_out.min(u32::from(u8::MAX)) as u8).max(t.keepalive_probes_sent),
         backoff: t.rtt.backoff_count.min(u8::MAX as u32) as u8,
         options,
         snd_wscale: if t.opts.wscale_active {
@@ -2410,7 +2407,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
                     to_user_hz(deadline.saturating_sub(now))
                 },
                 probes_out: if timer_active == 4 {
-                    t.rto_count
+                    t.loss.probes_out
                 } else if timer_active == 2 {
                     t.keepalive_probes_sent as u32
                 } else {
@@ -4971,17 +4968,41 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             && narf_scheduler::narf_time::now_cycles() >= t.persist_deadline_cycles
     };
     if due {
-        send_persist_probe(arc);
+        fire_probe(arc);
     }
 }
 
-fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let iface = match iface_for_tcb(&arc.lock()) {
-        Some(i) => i,
-        None => return,
+/// `tcp_probe_timer` and `tcp_write_wakeup`: ask the peer for its window, or
+/// give the connection up.
+fn fire_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let (action, open, err) = {
+        let mut t = arc.lock();
+        t.persist_deadline_cycles = 0;
+        let action = recovery::probe_timer(&mut t);
+        let open = recovery::receiver_room(&t, t.snd_nxt) != 0;
+        (action, open, write_err(&t))
     };
+    match action {
+        ProbeAction::Idle => return,
+        ProbeAction::GiveUp => {
+            abort_tcb(arc, err, DropCause::RetransmitGiveUp);
+            return;
+        }
+        ProbeAction::Probe => {}
+    }
+    if open {
+        // Data fits: it is the probe. Still unsent, the device refused it.
+        pump_send(arc);
+        recovery::probe_sent(&mut arc.lock(), true);
+        return;
+    }
+    let iface = iface_for_tcb(&arc.lock());
     let (seq, window, opt_bytes, ack) = {
         let mut t = arc.lock();
+        // Counted before it is sent: the answer may be processed before the
+        // connection is locked again.
+        recovery::probe_sent(&mut t, false);
+        super::mib::count(&t, super::mib::Mib::WinProbe, 1);
         let window = effective_advertised_window(&mut t);
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
@@ -4990,14 +5011,11 @@ fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         // without the probe carrying data. The previous 1-byte probe at
         // snd_una did not advance snd_nxt, so a receiver that accepted the
         // byte ACKed past snd_nxt — an ACK the sender then had to discard.
-        let seq = t.snd_una.wrapping_sub(1);
-        // Schedule the next probe with exponential back-off.
-        t.persist_backoff_ns = (t.persist_backoff_ns * 2).min(PERSIST_MAX_NS);
-        t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles().wrapping_add(
-            narf_scheduler::narf_time::ns_to_cycles(t.persist_backoff_ns),
-        );
-        t.tcp_timer_reduce();
-        (seq, window, opts, t.rcv_nxt)
+        (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
+    };
+    // Without a route the timer backs off as if it had been sent.
+    let Some(iface) = iface else {
+        return;
     };
     let frame = build_tcb_frame(
         &iface,
@@ -5012,7 +5030,18 @@ fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         iface.offloads.tx_checksum,
         0,
     );
-    emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
+    let refused = emit_tcb_frame_on(
+        arc,
+        &iface,
+        frame,
+        offload_meta(&iface, None, false),
+        None,
+        false,
+    )
+    .is_err();
+    if refused {
+        recovery::probe_refused(&mut arc.lock());
+    }
 }
 
 fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -5114,22 +5143,6 @@ fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
     }
 }
 
-/// `tcp_check_probe_timer`: probe a closed receive window while data waits
-/// for it. With segments outstanding their retransmissions are the probes
-/// (`tcp_retransmit_timer`), so this timer runs only without any.
-fn check_probe_timer(t: &mut Tcb) {
-    if t.snd_wnd == 0
-        && t.retx_queue.is_empty()
-        && t.persist_deadline_cycles == 0
-        && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
-    {
-        t.persist_backoff_ns = PERSIST_INITIAL_NS;
-        t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-            .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
-        t.tcp_timer_reduce();
-    }
-}
-
 /// Drain the send buffer to the wire, honouring cwnd / receiver
 /// window / MSS. Called on each `tcp_send` and after each ACK. It sends new
 /// data only; [`retransmit_lost`] resends.
@@ -5188,7 +5201,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // not a zero-window condition — ACKs for the data in flight
                 // re-open it, and the RTO covers their loss. Arming here
                 // sent probes in the middle of fast recovery.
-                check_probe_timer(&mut t);
+                recovery::check_probe_timer(&mut t);
                 break;
             }
             let unsent = t.send_buf.unsent_len() as u32;
@@ -5362,7 +5375,7 @@ fn pump_send_queued_once(
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
-                check_probe_timer(&mut t);
+                recovery::check_probe_timer(&mut t);
                 return;
             }
             let unsent = t.send_buf.unsent_len() as u32;
@@ -7175,6 +7188,7 @@ fn handle_ack(
     // however promptly the peer answered them.
     if ack_in_range {
         t.keepalive_probes_sent = 0;
+        t.loss.probes_out = 0;
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         t.tcp_timer_reduce();
     }
@@ -7192,11 +7206,8 @@ fn handle_ack(
         t.snd_wnd = new_wnd;
         t.snd_wl1 = hdr.sequence;
         t.snd_wl2 = ack;
-        if t.snd_wnd > 0 {
-            t.persist_deadline_cycles = 0;
-            t.persist_backoff_ns = PERSIST_INITIAL_NS;
-        }
     }
+    let idle = t.retx_queue.is_empty();
     let now = narf_scheduler::narf_time::now_cycles();
     let now_ns = narf_scheduler::narf_time::monotonic_ns();
     let mut flags = AckFlags {
@@ -7262,6 +7273,9 @@ fn handle_ack(
         t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;
         t.tcp_timer_reduce();
+    }
+    if ack_in_range && idle {
+        recovery::ack_probe(&mut t);
     }
     // `tcp_ack_update_rtt`: Karn's rule for an ACK of resent data, then a
     // SACKed segment's time, then the echoed timestamp.

@@ -39,7 +39,7 @@ use super::congestion::{seq_gt, seq_lt};
 use super::core::{send_mss, tsval_now, Tcb};
 use super::mib::{self, Mib};
 use super::rack::{Rack, NO_DUPTHRESH, STATIC_REO_WND};
-use super::retransmit::{OutSeg, RttEstimator, RTO_INITIAL_NS, RTO_MIN_NS};
+use super::retransmit::{OutSeg, RttEstimator, RTO_INITIAL_NS, RTO_MAX_NS, RTO_MIN_NS};
 use super::sack::{SackBlock, SenderScoreboard};
 use super::state_machine::TcpState;
 
@@ -141,6 +141,13 @@ pub struct LossState {
     /// `delivered`: segments the peer reported as arrived, one more than
     /// the first (our SYN).
     pub delivered: u32,
+    /// `icsk_probes_out`: zero-window probes since the last ACK.
+    pub probes_out: u32,
+    /// `icsk_backoff`, for those probes.
+    pub probe_backoff: u32,
+    /// `icsk_probes_tstamp`: when the probe timer first fired, in cycles,
+    /// while the window has not opened since.
+    pub probes_since: Option<u64>,
     /// `lost`: segments ever marked lost.
     pub lost: u32,
     /// Some record of the retransmit queue is marked lost or resent.
@@ -176,6 +183,9 @@ impl LossState {
             frto: false,
             reno_sacked: 0,
             delivered: 1,
+            probes_out: 0,
+            probe_backoff: 0,
+            probes_since: None,
             lost: 0,
             marked: false,
             nagle_off: false,
@@ -302,6 +312,9 @@ pub(crate) fn set_xmit_timer(t: &mut Tcb) {
 /// first segment in flight starts the timeout and later ones leave it, so a
 /// steady writer cannot put it off; then a loss probe may replace it.
 pub(crate) fn new_data_sent(t: &mut Tcb, first: bool) {
+    // The window probe is not pending any more.
+    t.persist_deadline_cycles = 0;
+    t.loss.probe_backoff = 0;
     if first || t.loss.timer == XmitTimer::LossProbe {
         rearm_rto(t);
     }
@@ -353,11 +366,7 @@ pub(crate) fn loss_probe(t: &mut Tcb) -> LossProbe {
     }
     t.loss.tlp_retrans = false;
     let mss = send_mss(t);
-    let unsent = t.send_buf.unsent_len().min(mss as usize) as u32;
-    let next = match unsent {
-        0 => u32::from(t.fin_sent && t.snd_nxt == t.fin_seq),
-        n => n,
-    };
+    let next = send_head(t);
     // `tcp_snd_wnd_test`: only the peer's window counts here.
     if next != 0 && next <= receiver_room(t, t.snd_nxt) {
         t.loss.tlp_new_data = true;
@@ -417,6 +426,15 @@ pub(crate) fn process_tlp_ack(t: &mut Tcb, ack: u32, flags: &AckFlags) {
     } else if !flags.advanced && !flags.not_dup && !flags.data_sacked {
         // "Pure dupack: original and TLP probe arrived; no loss".
         t.loss.tlp_high_seq = None;
+    }
+}
+
+/// The length of the next segment of new data (`tcp_send_head`); 0 if
+/// nothing waits to be sent.
+fn send_head(t: &Tcb) -> u32 {
+    match t.send_buf.unsent_len().min(send_mss(t) as usize) as u32 {
+        0 => u32::from(t.fin_sent && t.snd_nxt == t.fin_seq),
+        n => n,
     }
 }
 
@@ -1262,8 +1280,7 @@ fn process_loss(t: &mut Tcb, flags: &AckFlags) -> Rexmit {
         } else if flags.advanced && !recovered {
             t.loss.high_seq = t.snd_nxt;
             // "Step 2.b. Try send new data".
-            let unsent = t.send_buf.unsent_len() != 0 || (t.fin_sent && t.snd_nxt == t.fin_seq);
-            if unsent && receiver_room(t, t.snd_nxt) != 0 {
+            if send_head(t) != 0 && receiver_room(t, t.snd_nxt) != 0 {
                 return Rexmit::New;
             }
             t.loss.frto = false;
@@ -1745,6 +1762,133 @@ fn current_ssthresh(t: &Tcb) -> u32 {
         t.cong
             .ssthresh
             .max((t.cong.cwnd >> 1).saturating_add(t.cong.cwnd >> 2))
+    }
+}
+
+// ── Probing a closed window ─────────────────────────────────────────
+
+/// `tcp_probe0_base`.
+fn probe0_base_ns(t: &Tcb) -> u64 {
+    t.rtt.current_rto().max(RTO_MIN_NS)
+}
+
+/// `inet_csk_reset_xmit_timer(ICSK_TIME_PROBE0)`, brought forward to
+/// `TCP_USER_TIMEOUT` (`tcp_clamp_probe0_to_user_timeout`).
+fn reset_probe_timer(t: &mut Tcb, mut after_ns: u64) {
+    if let Some(since) = t.loss.probes_since.filter(|_| t.user_timeout_ns != 0) {
+        let left = t.user_timeout_ns.saturating_sub(elapsed_ns(since));
+        after_ns = after_ns.min(left.max(TIMEOUT_MIN_NS));
+    }
+    let after_ns = after_ns.min(t.rtt.rto_max_ns);
+    t.persist_deadline_cycles = now_cycles().wrapping_add(ns_to_cycles(after_ns)).max(1);
+    t.tcp_timer_reduce();
+}
+
+/// Arm the probe timer for `tcp_probe0_when`.
+fn arm_probe0(t: &mut Tcb) {
+    /// `ilog2(TCP_RTO_MAX / TCP_RTO_MIN) + 1`.
+    const MAX_BACKOFF: u32 = (RTO_MAX_NS / RTO_MIN_NS).ilog2() + 1;
+    let backoff = t.loss.probe_backoff.min(MAX_BACKOFF);
+    let when = probe0_base_ns(t).saturating_mul(1 << backoff);
+    reset_probe_timer(t, when);
+}
+
+/// `tcp_check_probe_timer`: data waits, nothing could be sent and nothing is
+/// in flight whose ACK would show an open window.
+pub(crate) fn check_probe_timer(t: &mut Tcb) {
+    if t.retx_queue.is_empty() && t.persist_deadline_cycles == 0 && send_head(t) != 0 {
+        let base = probe0_base_ns(t);
+        reset_probe_timer(t, base);
+    }
+}
+
+/// `tcp_ack_probe`: an ACK arrived with nothing in flight. A window with room
+/// for the next segment ends the probing; otherwise the next probe is counted
+/// from here.
+pub(crate) fn ack_probe(t: &mut Tcb) {
+    let head = send_head(t);
+    if head == 0 {
+        return;
+    }
+    if head <= receiver_room(t, t.snd_nxt) {
+        t.loss.probe_backoff = 0;
+        t.loss.probes_since = None;
+        t.persist_deadline_cycles = 0;
+    } else {
+        arm_probe0(t);
+    }
+}
+
+/// What `tcp::core` does when the probe timer fires.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeAction {
+    /// There is nothing to probe for.
+    Idle,
+    /// `tcp_write_err`.
+    GiveUp,
+    /// `tcp_send_probe0`.
+    Probe,
+}
+
+/// `tcp_probe_timer`. "RFC 1122 4.2.2.17 requires the sender to stay open
+/// indefinitely as long as the receiver continues to respond probes": every
+/// ACK starts the count again. `tcp_retries2` probes without one, or
+/// `TCP_USER_TIMEOUT`, end the connection.
+pub(crate) fn probe_timer(t: &mut Tcb) -> ProbeAction {
+    if !t.retx_queue.is_empty() || send_head(t) == 0 {
+        t.loss.probes_out = 0;
+        t.loss.probes_since = None;
+        return ProbeAction::Idle;
+    }
+    let mut give_up = false;
+    match t.loss.probes_since {
+        None => t.loss.probes_since = Some(now_cycles()),
+        Some(since) => {
+            give_up = t.user_timeout_ns != 0 && elapsed_ns(since) >= t.user_timeout_ns;
+        }
+    }
+    let mut max_probes = sysctl::TCP_RETRIES2.load(Ordering::Relaxed);
+    if t.orphan {
+        // `inet_csk_rto_backoff`.
+        let factor = 1u64.checked_shl(t.loss.probe_backoff).unwrap_or(u64::MAX);
+        let alive = t.rtt.current_rto().saturating_mul(factor) < t.rtt.rto_max_ns;
+        max_probes = orphan_retries(t, alive);
+        give_up |= !alive && t.loss.probe_backoff >= max_probes;
+    }
+    if give_up || t.loss.probes_out >= max_probes {
+        stat(t, Mib::AbortOnTimeout);
+        return ProbeAction::GiveUp;
+    }
+    ProbeAction::Probe
+}
+
+/// `tcp_send_probe0` around `tcp_write_wakeup`: a probe goes out, or is
+/// `refused` by the device and tried again soon without a back-off.
+pub(crate) fn probe_sent(t: &mut Tcb, refused: bool) {
+    if !t.retx_queue.is_empty() || send_head(t) == 0 {
+        // "Cancel probe timer, if it is not required."
+        t.loss.probes_out = 0;
+        t.loss.probe_backoff = 0;
+        t.loss.probes_since = None;
+        t.persist_deadline_cycles = 0;
+        return;
+    }
+    t.loss.probes_out = t.loss.probes_out.saturating_add(1);
+    if refused {
+        reset_probe_timer(t, RESOURCE_PROBE_INTERVAL_NS);
+        return;
+    }
+    if t.loss.probe_backoff < sysctl::TCP_RETRIES2.load(Ordering::Relaxed) {
+        t.loss.probe_backoff += 1;
+    }
+    arm_probe0(t);
+}
+
+/// The probe [`probe_sent`] counted was refused after all.
+pub(crate) fn probe_refused(t: &mut Tcb) {
+    if t.persist_deadline_cycles != 0 {
+        t.loss.probe_backoff = t.loss.probe_backoff.saturating_sub(1);
+        reset_probe_timer(t, RESOURCE_PROBE_INTERVAL_NS);
     }
 }
 

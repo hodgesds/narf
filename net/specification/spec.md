@@ -2926,8 +2926,12 @@ counts nothing.
 
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection
-only after `2 * tcp_rto_max_ms` without any ACK. The separate zero-window
-probe timer runs only with nothing in flight.
+only after `2 * tcp_rto_max_ms` without any ACK. With nothing in flight the
+probe timer asks for the window (`tcp_probe_timer`): after one timeout, at
+least 200 ms, then after twice that and so on up to `tcp_rto_max_ms`. Any ACK
+starts the count again; `tcp_retries2` probes without one, the orphan's limit,
+or `TCP_USER_TIMEOUT` since the first probe end the connection. If data fits
+the window when the timer fires, the data is the probe (`tcp_write_wakeup`).
 
 ### Receive batches
 

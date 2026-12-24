@@ -79,10 +79,12 @@ pub enum Mib {
     SynRetrans,
     /// `TCPKeepAlive`: keepalive probes sent.
     KeepAlive,
+    /// `TCPWinProbe`: probes of a closed window sent.
+    WinProbe,
 }
 
 /// Number of counters.
-pub const COUNT: usize = Mib::KeepAlive as usize + 1;
+pub const COUNT: usize = Mib::WinProbe as usize + 1;
 
 /// Their names in `/proc/net/netstat`, in the order of [`Mib`].
 const NAMES: [&str; COUNT] = [
@@ -116,6 +118,7 @@ const NAMES: [&str; COUNT] = [
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",
+    "TCPWinProbe",
 ];
 
 static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =

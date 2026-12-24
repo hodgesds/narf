@@ -16,7 +16,7 @@
 //! - CUBIC slow-start, ssthresh halving, cubic-curve growth
 //! - Fast retransmit on 3 dup-ACKs + fast-recovery exit
 //! - SACK scoreboard encode/decode + skip-on-SACK selective retransmit
-//! - Zero-window persist timer with exponential back-off
+//! - Zero-window probe timer with exponential back-off
 //! - Keepalive after 2-hour idle
 //! - TIME-WAIT 2*MSL expiry
 //!
@@ -72,7 +72,6 @@ use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno}
 use crate::tcp::core::{
     self, __with_tcb, __with_tcb_mut, accept, close, connect_start_in, handle_segment, listen,
     lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions, KEEPALIVE_IDLE_NS,
-    PERSIST_INITIAL_NS, PERSIST_MAX_NS,
 };
 use crate::tcp::retransmit::{RttEstimator, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
@@ -1017,12 +1016,14 @@ fn smoke_skip_on_sack_retransmit() -> TestResult {
 kernel_test_in!("net/tcp/timer", smoke_skip_on_sack_retransmit);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Smoke 16 — Zero-window persist timer fires at 1s, backs off to 2s, 4s
+// Smoke 16 — Zero-window probe timer (`tcp_probe_timer`, `tcp_send_probe0`)
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// RFC 9293 §3.8.6: if snd_wnd = 0 and data in the buffer, arm a persist
-// timer. Initial timeout = 1s, doubles on each probe (capped at 60s).
-// Linux: `tcp_persist_timer`, `tcp_probe_timer`.
+// RFC 9293 §3.8.6: if snd_wnd = 0 and data in the buffer, probe the window.
+// The first probe comes after one RTO, at least 200 ms (`tcp_probe0_base`; it
+// was a fixed 1 s), each later one after twice the time, up to `tcp_rto_max`
+// (was 60 s). An ACK starts the count again; `tcp_retries2` (15) probes
+// without one end the connection (it was kept for ever).
 
 fn smoke_zero_window_persist_timer() -> TestResult {
     const IFACE: &str = "tcp-timer-s16";
@@ -1068,63 +1069,58 @@ fn smoke_zero_window_persist_timer() -> TestResult {
     }
     let _ = timer_drain_captured();
 
-    // Verify persist timer was armed.
-    let persist_armed = __with_tcb(child_id, |t| t.persist_deadline_cycles != 0).unwrap_or(false);
-    if !persist_armed {
-        return TestResult::Fail("persist timer not armed after zero-window ACK");
-    }
-
-    // Verify initial back-off == PERSIST_INITIAL_NS (1s).
-    let backoff1 = __with_tcb(child_id, |t| t.persist_backoff_ns).unwrap_or(0);
-    if backoff1 != PERSIST_INITIAL_NS {
-        return TestResult::Fail("persist_backoff_ns not 1s on first arm");
-    }
-
-    // Force first persist probe: set deadline = 1.
-    __with_tcb_mut(child_id, |t| t.persist_deadline_cycles = 1);
-    {
-        let arc = lookup_tcb(child_id).unwrap();
-        tick_retransmit(&arc);
-    }
-    let probes1 = timer_drain_captured();
-    if probes1.is_empty() {
-        return TestResult::Fail("no persist probe sent after first deadline expiry");
-    }
-
-    // After first probe, back-off doubles to 2s.
-    let backoff2 = __with_tcb(child_id, |t| t.persist_backoff_ns).unwrap_or(0);
-    if backoff2 != PERSIST_INITIAL_NS * 2 {
-        return TestResult::Fail("persist_backoff_ns not 2s after first probe");
-    }
-
-    // Force second persist probe.
-    __with_tcb_mut(child_id, |t| t.persist_deadline_cycles = 1);
-    {
-        let arc = lookup_tcb(child_id).unwrap();
-        tick_retransmit(&arc);
-    }
-    let probes2 = timer_drain_captured();
-    if probes2.is_empty() {
-        return TestResult::Fail("no persist probe on second deadline expiry");
-    }
-
-    // Back-off doubles again to 4s.
-    let backoff3 = __with_tcb(child_id, |t| t.persist_backoff_ns).unwrap_or(0);
-    if backoff3 != PERSIST_INITIAL_NS * 4 {
-        return TestResult::Fail("persist_backoff_ns not 4s after second probe");
-    }
-
-    // Persist back-off must be capped at PERSIST_MAX_NS (60s) eventually.
-    for _ in 0..20 {
-        __with_tcb_mut(child_id, |t| t.persist_deadline_cycles = 1);
+    // Milliseconds until the probe timer fires, and `(probes, backoff)`.
+    let timer = || {
+        let now = narf_scheduler::narf_time::now_cycles();
+        __with_tcb(child_id, |t| {
+            let left = t.persist_deadline_cycles.saturating_sub(now);
+            let ms = narf_scheduler::narf_time::cycles_to_ns(left).div_ceil(1_000_000);
+            let base = t.rtt.current_rto().max(RTO_MIN_NS) / 1_000_000;
+            (ms, base, (t.loss.probes_out, t.loss.probe_backoff))
+        })
+    };
+    let probe = || {
+        let _ = __with_tcb_mut(child_id, |t| t.persist_deadline_cycles = 1);
         if let Some(arc) = lookup_tcb(child_id) {
             tick_retransmit(&arc);
         }
-        let _ = timer_drain_captured();
+        timer_drain_captured().len()
+    };
+    let Some((first, base, (0, 0))) = timer() else {
+        return TestResult::Fail("the probe timer has counts before the first probe");
+    };
+    if !(base / 2..=base + 1).contains(&first) {
+        return TestResult::Fail("the first probe is not due after one RTO");
     }
-    let backoff_final = __with_tcb(child_id, |t| t.persist_backoff_ns).unwrap_or(0);
-    if backoff_final > PERSIST_MAX_NS {
-        return TestResult::Fail("persist_backoff_ns exceeded PERSIST_MAX_NS cap");
+    for n in 1..=3u32 {
+        if probe() != 1 {
+            return TestResult::Fail("want one window probe for each expiry");
+        }
+        let want = base << n;
+        match timer() {
+            Some((ms, _, counts))
+                if counts == (n, n) && (want / 2..=want + (1 << n)).contains(&ms) => {}
+            _ => return TestResult::Fail("the probe timer does not double"),
+        }
+    }
+    // The peer answers with its window still closed: the connection lives on,
+    // and the interval stays (`tcp_ack_probe`).
+    handle_segment(LOCAL_IP, LOCAL_IP, &zero_win[ETH_HDR_LEN + IPV4_HDR_LEN..]);
+    if timer().map(|(_, _, counts)| counts) != Some((0, 3)) {
+        return TestResult::Fail("an ACK did not start the count of probes again");
+    }
+    for _ in 0..15 {
+        if probe() == 0 {
+            return TestResult::Fail("fewer than tcp_retries2 probes were sent");
+        }
+    }
+    match timer() {
+        Some((ms, _, (15, 15))) if ms <= 120_001 => {}
+        _ => return TestResult::Fail("the probe interval is not capped at tcp_rto_max"),
+    }
+    let _ = probe();
+    if lookup_tcb(child_id).is_some() {
+        return TestResult::Fail("a silent peer with a closed window kept the connection");
     }
 
     let _ = close(child_id);
