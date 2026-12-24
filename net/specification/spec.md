@@ -1886,7 +1886,8 @@ are forwarded.
 A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
 in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
 (`nft_chain_parse_hook`; a missing number or priority or a type other than
-`filter` is `ENOENT`, an unknown hook or a device `EOPNOTSUPP`). A chain
+`filter` is `ENOENT`, an unknown hook, a device or chain counters `EOPNOTSUPP`).
+A chain
 without a hook never runs by itself, whatever its name, and a policy on it is
 `EOPNOTSUPP`. An update changes the policy, or, by handle, the name. Of the
 base chains of a hook all must accept a packet; of one priority the newest runs

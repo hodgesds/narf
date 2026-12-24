@@ -464,7 +464,13 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         Some(t) => t,
         None => return Verdict::Accept,
     };
-    let namespace = (ctx.net_ns_id != 0).then(|| super::namespace::get(ctx.net_ns_id));
+    let namespace = match ctx.net_ns_id {
+        0 => None,
+        id => match super::namespace::lookup(id) {
+            None => return Verdict::Accept,
+            namespace => namespace,
+        },
+    };
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
     let ct = namespace
         .as_ref()
@@ -532,7 +538,13 @@ pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
         Some(t) => t,
         None => return Verdict::Accept,
     };
-    let namespace = (ctx.net_ns_id != 0).then(|| super::namespace::get(ctx.net_ns_id));
+    let namespace = match ctx.net_ns_id {
+        0 => None,
+        id => match super::namespace::lookup(id) {
+            None => return Verdict::Accept,
+            namespace => namespace,
+        },
+    };
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
     if let Some((orig_ip, orig_port)) =
         nat.lookup_ingress(tuple.dst_ip, tuple.dst_port, tuple.proto)
@@ -543,12 +555,17 @@ pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
     Verdict::Accept
 }
 
-/// Register NAT hooks: PRE_ROUTING (reverse) at priority +100,
-/// POST_ROUTING (forward) at priority +100 — after conntrack
-/// (`-200`) but before final delivery. Matches `NF_IP_PRI_NAT_DST` /
-/// `NF_IP_PRI_NAT_SRC` in Linux
-/// `include/uapi/linux/netfilter_ipv4.h:54-55`.
+/// Register NAT hooks: PRE_ROUTING (reverse) at `NF_IP_PRI_NAT_DST`,
+/// POST_ROUTING (forward) at `NF_IP_PRI_NAT_SRC`.
 pub fn register_default_hooks() {
-    super::nf_register_hook(HookPoint::PreRouting, 100, dnat_prerouting);
-    super::nf_register_hook(HookPoint::PostRouting, 100, snat_postrouting);
+    super::nf_register_hook(
+        HookPoint::PreRouting,
+        super::NF_IP_PRI_NAT_DST,
+        dnat_prerouting,
+    );
+    super::nf_register_hook(
+        HookPoint::PostRouting,
+        super::NF_IP_PRI_NAT_SRC,
+        snat_postrouting,
+    );
 }
