@@ -236,8 +236,15 @@ extern "C" fn s3_resume_hook_entry() {
     if narf_interrupts::x86_64::remap::resume().is_err() {
         narf_console::write_str("  s3: interrupt remapping did not come back\n");
     }
+    // `ioapic_resume`, a syscore resume too.
+    #[cfg(target_arch = "x86_64")]
+    suspend::restore_ioapic();
     // `timekeeping_resume`, a syscore resume too.
     sleep_clock::timekeeping_resume_after_reset();
+    // `clocksource_resume` (the HPET's) and `tick_resume`: the broadcast's
+    // next event is in the resumed clock.
+    #[cfg(target_arch = "x86_64")]
+    narf_interrupts::x86_64::timer_pump::resume();
     let _ = device_pm::resume_all_devices();
     suspend::restore_irq_masks();
     suspend::invoke_fb_resume();

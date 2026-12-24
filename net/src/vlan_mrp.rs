@@ -238,12 +238,16 @@ fn arm(app: &Arc<MrpApplicant>, t: &TimerList, expires: u64) {
     if !TIMERS.load(Ordering::Acquire) {
         return;
     }
+    // The reference comes first: the callback, which gives it back as
+    // `mrp_uninit_applicant`'s shutdown does, may run before this function
+    // goes on.
+    let pending = Arc::into_raw(Arc::clone(app));
     // SAFETY: the timer lives in the `Arc` allocation, which the reference
     // a pending timer holds keeps alive.
-    if unsafe { timer::mod_timer_checked(t, expires, false) } == 0 {
-        // SAFETY: the caller holds a strong reference; the callback (or
-        // `mrp_uninit_applicant`'s shutdown) gives this one back.
-        unsafe { Arc::increment_strong_count(Arc::as_ptr(app)) };
+    if unsafe { timer::mod_timer_checked(t, expires, false) } != 0 {
+        // Pending already, with a reference of its own, or shut down.
+        // SAFETY: from `Arc::into_raw` above; the timer did not take it.
+        drop(unsafe { Arc::from_raw(pending) });
     }
 }
 

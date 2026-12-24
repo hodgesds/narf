@@ -6196,7 +6196,9 @@ impl SocketFile {
                 // hung-up client fd — epoll kept returning it ready, but with
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
-                let rx_closed = rx.is_closed();
+                // A FIN behind bytes that a sockmap verdict still has to judge
+                // or deliver is not here yet.
+                let rx_closed = rx.is_closed() && !rx.psock.eof_held();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
                 // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
                 // readable at any count so the reader sees the close.
@@ -6238,7 +6240,8 @@ impl SocketFile {
                 // unread data) is EPOLLERR. `tcp_poll`: a non-empty
                 // error queue (timestamps) is EPOLLERR.
                 if (self.domain == AF_UNIX && tx.reset_pending())
-                    || (self.domain != AF_UNIX && self.has_inet_err())
+                    || (self.domain != AF_UNIX
+                        && (self.has_inet_err() || self.pending_error.lock().is_some()))
                 {
                     bits |= narf_filesystem::POLL_ERR;
                 }
@@ -12638,6 +12641,9 @@ impl SocketFile {
                         // still send. `close()` on the ring also latched
                         // HUP, reporting a hangup for a mere SHUT_WR.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -12665,6 +12671,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -12853,14 +12861,19 @@ impl SocketFile {
     /// established association or stop listening, keeping any bound port.
     fn inet_stream_disconnect(self: &Arc<Self>) {
         self.inet_connecting.store(false, Ordering::Release);
+        // `tcp_set_state(sk, TCP_CLOSE)` unhashes, a listener too.
+        self.psock_unhash();
         let mut state = self.state.lock();
         match &*state {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
                 tx.close();
                 rx.close();
+                let (rx, tx) = (rx.clone(), tx.clone());
                 *state = SocketState::Fresh;
                 drop(state);
+                // The peer gets the RST.
+                Self::psock_loopback_fin(&rx, &tx, true);
                 // The socket is unbound again, so its port goes back.
                 self.inet_tcp_release_port();
                 self.inet6_release_port();
@@ -14170,6 +14183,9 @@ impl SocketFile {
                         // AF_INET arm): RDHUP for the peer, no HUP until
                         // both directions are closed.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -14191,6 +14207,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -14356,7 +14374,11 @@ impl SocketFile {
             _ => return Err(SockError::NotConnected),
         };
         if tx.is_closed() {
-            return Err(SockError::Pipe);
+            // `sk_stream_error`: a pending `sk_err` instead, if there is one.
+            let error = (self.domain != AF_UNIX)
+                .then(|| self.take_pending_error())
+                .flatten();
+            return Err(error.unwrap_or(SockError::Pipe));
         }
         let automatic_cred = (self.domain == AF_UNIX
             && (self.passcred() || tx.captures_credentials()))
@@ -14464,6 +14486,10 @@ impl SocketFile {
         {
             let id = *tcb_id;
             drop(state);
+            // A socket in a sockmap (`tcp_bpf_recvmsg`).
+            if let Some(r) = self.psock_tcp_recv(id, buf, flags) {
+                return r.map(|n| (n, None));
+            }
             // Ok(0) is EOF (peer FIN, or a shut-down / torn-down socket);
             // EAGAIN only when the connection is live with nothing queued.
             // Previously every empty read was EAGAIN, so a reader never saw
@@ -14557,8 +14583,16 @@ impl SocketFile {
             && tx.take_reset()
         {
             Err(SockError::Stack(errno::ECONNRESET as i32))
-        } else if n == 0 && !buf.is_empty() && !rx.is_closed() {
-            Err(SockError::WouldBlock)
+        } else if n == 0
+            && !buf.is_empty()
+            // The end of the stream comes after what the socket's psock still
+            // has for this reader, and after what it put in the ring since.
+            && (!rx.is_closed() || (inet && (rx.psock.eof_held() || rx.has_data())))
+        {
+            // `tcp_recvmsg_locked`: a pending `sk_err` (a redirect out of this
+            // socket that broke) instead of waiting.
+            let error = inet.then(|| self.take_pending_error()).flatten();
+            Err(error.unwrap_or(SockError::WouldBlock))
         } else {
             Ok((n, None))
         }
@@ -14965,11 +14999,15 @@ impl Drop for SocketFile {
             _ => None,
         };
         if let Some(id) = wired_tcb {
-            let (linger_on, linger_sec) = {
+            // `inet_release`: "If the close is due to the process exiting, we
+            // never linger". Nor may a destructor wait at all: it runs
+            // wherever the last reference goes. close(2) waited in
+            // `unregister`.
+            let abort = {
                 let opts = self.options.lock();
-                (opts.linger_on, opts.linger_sec)
+                opts.linger_on && opts.linger_sec == 0
             };
-            let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
+            let _ = narf_net::tcp_stack::close_linger(id, abort);
             crate::handlers::clear_tcb_owner(id);
         }
         // Closing this endpoint deads BOTH directions of the connection:
@@ -14982,6 +15020,10 @@ impl Drop for SocketFile {
         //   `err = -EPIPE`). Leaving rx open let a peer keep buffering into a
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
+        if let Some((rx, tx)) = self.loopback_rings() {
+            // `tcp_close`: a FIN, or an RST when received data was unread.
+            Self::psock_loopback_fin(&rx, &tx, rx.has_data());
+        }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
             // unread data leaves its peer ECONNRESET in `sk_err`. The peer's
@@ -15073,6 +15115,9 @@ struct RingSample {
     shutdown: u8,
     reset: bool,
     urgent: bool,
+    /// The ring is closed, but the reader's sockmap psock still has bytes
+    /// from before that ([`sockmap::RingPsock::eof_held`]).
+    eof_held: bool,
 }
 
 struct RingInner {
@@ -15329,9 +15374,10 @@ impl RingBuf {
             shutdown,
             reset,
             urgent: urgent_pending,
+            eof_held,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
-        let readable = data || closed;
+        let readable = data || (closed && !eof_held);
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
         // for a full-but-closed ring stranded it — no further publish
@@ -15352,10 +15398,10 @@ impl RingBuf {
         if writable {
             add |= POLL_OUT | POLL_WRNORM;
         }
-        if closed {
+        if closed && !eof_held {
             add |= crate::epoll::EPOLLRDHUP;
         }
-        if shutdown & Self::HUNG_UP != 0 {
+        if shutdown & Self::HUNG_UP != 0 && !eof_held {
             add |= POLL_HUP;
         }
         if reset {
@@ -15405,11 +15451,13 @@ impl RingBuf {
     /// that still saw the ring open has the smaller number.
     fn sample(&self, g: &mut RingInner) -> RingSample {
         g.sample_seq += 1;
+        let shutdown = self.shutdown.load(Ordering::Acquire);
         RingSample {
             seq: g.sample_seq,
             data: !g.buf.is_empty() || !g.packets.is_empty(),
-            space: g.has_space(),
-            shutdown: self.shutdown.load(Ordering::Acquire),
+            space: self.psock.has_space().unwrap_or_else(|| g.has_space()),
+            eof_held: shutdown & Self::DIRECTION_CLOSED != 0 && self.psock.eof_held(),
+            shutdown,
             reset: self.reset.load(Ordering::Acquire),
             urgent: g.urgent_byte.is_some(),
         }
@@ -15929,7 +15977,9 @@ impl RingBuf {
     }
 
     fn has_space(&self) -> bool {
-        self.inner.lock().has_space()
+        self.psock
+            .has_space()
+            .unwrap_or_else(|| self.inner.lock().has_space())
     }
 
     /// Record the sending endpoint's `sk_sndbuf`, which bounds how much it
