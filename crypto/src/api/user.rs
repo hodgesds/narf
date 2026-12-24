@@ -27,8 +27,8 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    by_driver, ensure_generic, generic, hash_keyed, AeadTfm, AlgInfo, CryptoError, Entry, HashTfm,
-    Imp, Kind, RngTfm, SkcipherTfm, TestState, ALGS, SPAWNS,
+    by_driver_but_hmac, ensure_generic, generic, hash_keyed, AeadTfm, AlgInfo, CryptoError, Entry,
+    HashTfm, Imp, Kind, RngTfm, SkcipherTfm, TestState, ALGS, SPAWNS,
 };
 
 /// Entries a priority change replaced while handles still held them,
@@ -213,7 +213,7 @@ pub(super) fn hmac_over_driver(name: &str) {
     let Some(inner) = name.strip_prefix("hmac(").and_then(|s| s.strip_suffix(')')) else {
         return;
     };
-    let Some(base) = by_driver(inner, Kind::Hash) else {
+    let Some(base) = by_driver_but_hmac(inner, Kind::Hash) else {
         return;
     };
     if !base.info.key_sizes.is_empty() {
