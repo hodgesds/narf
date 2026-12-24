@@ -178,10 +178,12 @@ impl<B: Backend> Session<B> {
                 }
             }
             if self.backend.receive_idle()? {
-                return Ok(());
+                break;
             }
         }
-        Err(Error::EventOverflow)
+        // A busy ring is not an error. As at the end of a NAPI budget, the
+        // rest waits for the next pass.
+        Ok(())
     }
     /// Queue the frames [`Self::poll_originator_frames`] held for the next
     /// receive, in arrival order, as `wait_associated_scan` hands over its
