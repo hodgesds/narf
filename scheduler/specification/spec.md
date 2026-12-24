@@ -477,6 +477,8 @@ waits"): the wakee stays on its CPU, or goes to an idle one if its CPU is busy.
 The waker itself never moves, as in Linux. A waker that goes on running does not
 keep the wakee: the enqueue kicks an idle CPU, and the tick does so again, and
 that CPU's steal pass takes the wakee once it is no longer cache-hot.
+A realtime wakee that cannot preempt its waker is placed by priority like after
+any other wake (Linux `select_task_rq_rt` does not look at `WF_SYNC`).
 One difference is deliberate: where the wakee's own CPU is idle and shares a
 cache with the waker's, Linux `select_idle_sibling` leaves the wakee there. NARF
 moves it, because a waker that blocks then switches to it directly, with no IPI

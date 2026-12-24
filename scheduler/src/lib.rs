@@ -8808,9 +8808,14 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
         }
         // A provider dequeued this exact exclusive waiter, and the waker is
         // expected to sleep soon (Linux `WF_SYNC`). A wakee of this CPU stays,
-        // and one of another CPU comes here if the wake is affine.
+        // and one of another CPU comes here if the wake is affine. `WF_SYNC`
+        // does not keep a realtime wakee behind a waker it cannot preempt
+        // (`select_task_rq_rt`).
         let local = if home as usize == narf_lib::percpu::current_cpu() {
-            Some(home)
+            // SAFETY: the caller's live Waker pins ptr.
+            rt_wakee_blocked(unsafe { &*ptr }, home as usize)
+                .is_none()
+                .then_some(home)
         } else if prev_awake {
             None
         } else {
@@ -8990,6 +8995,19 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
     }
 }
 
+/// The priority of a realtime wakee that would wait on `cpu` for the equal or
+/// stronger realtime task running there; `None` for every other wakee. Reads
+/// only what the cell publishes, so it takes no queue lock.
+#[inline]
+fn rt_wakee_blocked(cell: &WakeCell, cpu: usize) -> Option<Priority> {
+    if !cell.user_rt.load(Ordering::Acquire) {
+        return None;
+    }
+    let raw = cell.rt_priority.load(Ordering::Acquire);
+    let priority = (1..=99).contains(&raw).then_some(Priority(-raw))?;
+    priority_blocked_by(SchedClass::Realtime, priority, current_priority(cpu)).then_some(priority)
+}
+
 /// Deduplicate only within this wake publication. The first notification follows
 /// the durable inbox node and already covers its owner's halt handshake, even
 /// if that owner consumes WAKE_PENDING before placement finishes. Independent
@@ -9068,24 +9086,12 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // task) is placed by priority, not by idle-sibling search: it may
     // preempt a busy fair CPU, so neither the backlog gate nor wake
     // affinity below may keep it queued behind the stronger RT task.
-    let rt_priority = {
-        // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
-        // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
-        // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
-        // its Arc until it returns — the same pin `try_migrate_wakee_to`
-        // already relies on. Only the atomic `user_rt`/`rt_priority`
-        // publications are read through the shared reference.
-        let cell = unsafe { &*cell };
-        if cell.user_rt.load(Ordering::Acquire) {
-            let raw = cell.rt_priority.load(Ordering::Acquire);
-            (1..=99).contains(&raw).then_some(Priority(-raw))
-        } else {
-            None
-        }
-    };
-    let rt_blocked = rt_priority.is_some_and(|priority| {
-        priority_blocked_by(SchedClass::Realtime, priority, current_priority(h))
-    });
+    // SAFETY: every caller pins `cell` for this call — `wake_raw` owns
+    // the WakeCell Arc, `wake_by_ref_impl`'s caller holds a live Waker
+    // (hence a live Arc), and `wake_preempt_task`'s consumed Waker owns
+    // its Arc until it returns — the same pin `try_migrate_wakee_to`
+    // already relies on.
+    let rt_blocked = rt_wakee_blocked(unsafe { &*cell }, h);
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
     let not_rescheduling = remote && cpu_not_rescheduling(h, narf_time::now_cycles());
@@ -9102,7 +9108,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // wake too, so `< 2` means "only this wake". Without that gate the
     // futexbench5 cold-wake chain regressed 3.7 -> 9.5 µs/wake.
     let backlog = WAKE_PRESSURE[h].load(Ordering::Acquire) >= 2;
-    if !not_rescheduling && !running_other && !backlog && !rt_blocked {
+    if !not_rescheduling && !running_other && !backlog && rt_blocked.is_none() {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -9115,7 +9121,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // producer. Only scan for an idle CPU when the wakee's home is elsewhere.
     // A blocked RT wakee is the exception: the producer keeping the CPU is
     // exactly what blocks it.
-    if h == me && !rt_blocked {
+    if h == me && rt_blocked.is_none() {
         notify_wake_cpu_once(home, notified);
         return;
     }
@@ -9154,8 +9160,7 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // queue, a slot staged where the move does not reach), ask that CPU
     // to pull it at its next executor round instead (Linux
     // `pull_rt_task`), and kick it so a fair task there yields promptly.
-    if rt_blocked {
-        let priority = rt_priority.expect("rt_blocked implies an RT wakee");
+    if let Some(priority) = rt_blocked {
         let allowed_mask = allowed_set.map_or(CpuMask::FULL, |set| set.mask());
         if let Some(t) = lowest_priority_allowed(h, allowed_mask, SchedClass::Realtime, priority) {
             if try_migrate_wakee_to(home, t as u32, cell) {

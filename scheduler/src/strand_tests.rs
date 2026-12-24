@@ -2959,6 +2959,109 @@ kernel_test_in!(
     smoke_scheduler_sync_waker_that_runs_on_gives_partner_up
 );
 
+/// How often a test wakes a new partner before it gives up. A wake moves its
+/// wakee only if no lock on the way is taken and no other task waits on the
+/// waker's CPU, and other CPUs can interfere with both.
+const PARTNER_TRIES: usize = 50;
+
+/// Give the CPUs time to go idle again, or to drop a lock.
+fn before_next_try() {
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(1_000_000));
+}
+
+/// The CPU on which a synchronous wake left its partner, as the waker saw it.
+static PARTNER_PLACED_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
+
+/// Wake the task `id` synchronously from a task on this CPU that runs alone
+/// there, at `realtime` priority if given, and return the CPU on which the wake
+/// left it. Placement on idle CPUs is on for the wake alone.
+fn sync_wake_here(
+    waker: Waker,
+    id: TaskId,
+    cell: Arc<WakeCell>,
+    realtime: Option<crate::Priority>,
+) -> usize {
+    let me = narf_lib::percpu::current_cpu();
+    PARTNER_PLACED_ON.store(NO_CPU, Ordering::Release);
+    crate::spawn_with_spec(
+        async move {
+            crate::publish_runnable_peer(me, false);
+            if let Some(priority) = realtime {
+                let mut published = crate::current_sched_snapshot(me);
+                published.class = crate::SchedClass::Realtime;
+                published.priority = priority;
+                crate::publish_sched_snapshot(me, published);
+            }
+            crate::enable_work_stealing();
+            crate::wake_urgent_task(&waker, id.raw());
+            crate::disable_work_stealing();
+            PARTNER_PLACED_ON.store(cell.cpu.load(Ordering::Acquire) as usize, Ordering::Release);
+        },
+        TaskSpec {
+            affinity: Affinity::pinned(CpuId(me as u32)),
+            ..TaskSpec::kernel_any()
+        },
+    );
+    crate::poll_one_round();
+    PARTNER_PLACED_ON.load(Ordering::Acquire)
+}
+
+/// `WF_SYNC` does not keep a realtime wakee behind a waker of the same priority
+/// on its own CPU: it goes to a CPU where it can run now (Linux
+/// `select_task_rq_rt`). One that can preempt its waker stays.
+fn smoke_scheduler_sync_wake_places_a_blocked_realtime_wakee() -> TestResult {
+    let me = narf_lib::percpu::current_cpu();
+    if live_aps().is_empty() {
+        return TestResult::Skip("needs a second CPU that really came up");
+    }
+    let rt50 = crate::Priority(-50);
+    let mut left_on = [NO_CPU; 2];
+    for (waker_priority, left_on) in [None, Some(rt50)].into_iter().zip(&mut left_on) {
+        for _ in 0..PARTNER_TRIES {
+            reset_probes();
+            let Some((id, cell)) = park_probe_on(0, 1, me, None) else {
+                break;
+            };
+            let Some(waker) = take_waker(0) else {
+                break;
+            };
+            if let Some(entry) = crate::PARKED[me]
+                .lock()
+                .as_mut()
+                .and_then(|parked| parked.get_mut(&id))
+            {
+                entry.slot.spec.class = crate::SchedClass::Realtime;
+                entry.slot.spec.priority = rt50;
+            }
+            cell.rt_priority.store(50, Ordering::Release);
+            cell.user_rt.store(true, Ordering::Release);
+            *left_on = sync_wake_here(waker, id, cell, waker_priority);
+            // Let it finish, here or where it went.
+            let _ = wait_for(1_000_000_000, || {
+                crate::poll_one_round();
+                polls(0) == 2
+            });
+            if waker_priority.is_none() || *left_on != me {
+                break;
+            }
+            before_next_try();
+        }
+    }
+    reset_probes();
+    let [by_fair, by_equal] = left_on;
+    if by_fair != me {
+        return TestResult::Fail("a realtime wakee left a CPU whose task it can preempt");
+    }
+    if by_equal == NO_CPU || by_equal == me {
+        return TestResult::Fail("a realtime wakee was left behind an equal realtime waker");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_scheduler_sync_wake_places_a_blocked_realtime_wakee
+);
+
 /// A synchronous wake that is not affine, here because the waker's CPU has
 /// other work, is an ordinary wake: a partner whose own CPU is busy goes to an
 /// idle one (Linux `select_idle_sibling`). It used to stay behind its CPU's
