@@ -374,6 +374,10 @@ pub(crate) fn loss_probe(t: &mut Tcb) -> LossProbe {
         t.loss.tlp_new_data = true;
         return LossProbe::NewData;
     }
+    if still_in_host_queue(t, last.seq) {
+        rearm_rto(t);
+        return LossProbe::None;
+    }
     let data = last.len - u32::from(last.flags & FLAG_FIN != 0);
     let start = last.seq.wrapping_add(data.saturating_sub(1) / mss * mss);
     match seq_lt(start, t.snd_una) {
@@ -1965,6 +1969,67 @@ pub(crate) fn resend_len(t: &Tcb, seq: u32, mss: u32) -> u32 {
     }
 }
 
+/// `skb_still_in_host_queue`: the device has not transmitted the segment at
+/// `seq` yet. "In this case, there is very little point doing a retransmit";
+/// the wake pass resumes the connection when the device is done with some of
+/// what it holds (`TSQ_THROTTLED`).
+///
+/// A device transmits in the order it was given the segments. So it still has
+/// this one if it holds as much as this one and all after it make. Only new
+/// data is charged to the connection, so of a segment resent before nothing
+/// is known, as with a device that has no transmit queue of its own.
+fn still_in_host_queue(t: &Tcb, seq: u32) -> bool {
+    /// The least an Ethernet, an IPv4 and a TCP header take.
+    const HEADERS: u64 = 54;
+    let Some(bind) = t.tx_bind.as_ref() else {
+        return false;
+    };
+    if bind.account.queued() == 0 {
+        return false;
+    }
+    let mut held = 0u64;
+    for r in t.retx_queue.iter().rev() {
+        // A FIN alone is not charged.
+        let data = r.len.saturating_sub(u32::from(r.flags & FLAG_FIN != 0));
+        if data != 0 {
+            held += u64::from(data) + HEADERS;
+        }
+        if seq_gt(r.seq, seq) {
+            continue;
+        }
+        let least = u32::try_from(held).unwrap_or(u32::MAX);
+        if data == 0 || r.retransmitted || !bind.account.throttle(least - 1) {
+            return false;
+        }
+        stat(t, Mib::SpuriousRtxHostQueues);
+        return true;
+    }
+    false
+}
+
+/// The device still has the segment at `seq`, so that it is not resent now
+/// (`__tcp_retransmit_skb`: `-EBUSY`).
+pub(crate) fn resend_is_early(t: &mut Tcb, seq: u32) -> bool {
+    if !still_in_host_queue(t, seq) {
+        return false;
+    }
+    let mss = send_mss(t);
+    let record = t.retx_queue.iter().find(|r| seq_gt(r.end_seq(), seq));
+    let segs = record.map_or(1, |r| segs_of(r.len, mss));
+    note_attempt(t, segs, now_cycles());
+    true
+}
+
+/// What `tcp_retransmit_skb` notes of every attempt, the refused ones too.
+fn note_attempt(t: &mut Tcb, segs: u32, now: u64) {
+    if t.loss.retrans_stamp.is_none() {
+        t.loss.retrans_stamp = Some(now);
+        t.loss.retrans_ts = tsval_now();
+    }
+    let segs = segs.min(i32::MAX as u32) as i32;
+    t.loss.undo_retrans = t.loss.undo_retrans.max(0).saturating_add(segs);
+}
+
 /// The sender's part of `tcp_retransmit_skb`: `[start, end)` goes out
 /// again. Its records take the new transmission time, give no RTT sample any
 /// more (Karn), and the first such segment of a recovery starts the clock
@@ -1998,12 +2063,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
         return;
     }
     t.loss.marked = true;
-    if t.loss.retrans_stamp.is_none() {
-        t.loss.retrans_stamp = Some(now);
-        t.loss.retrans_ts = tsval_now();
-    }
-    let segs = segs.min(i32::MAX as u32) as i32;
-    t.loss.undo_retrans = t.loss.undo_retrans.max(0).saturating_add(segs);
+    note_attempt(t, segs, now);
     count_prr_out(t, end.wrapping_sub(start));
 }
 

@@ -2521,7 +2521,8 @@ fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
         return TestResult::Fail("the first two and a half segments were not sent");
     }
     let high = iss.wrapping_add(first as u32);
-    // A timeout resends the head and leaves SND.NXT alone.
+    // A timeout leaves SND.NXT alone. The device still has the head, so that
+    // it is not resent.
     let _ = __with_tcb_mut(id, |t| t.retx_deadline_cycles = 1);
     tick_retransmit(&arc);
     if __with_tcb(id, |t| (t.loss.ca_state, t.snd_nxt)) != Some((CaState::Loss, high)) {
@@ -2797,13 +2798,15 @@ kernel_test_in!(
 /// leaves before `icsk_backoff++`). Counting them reset the connection after
 /// eight probes, 3.5 s into the stall. Giving up is a matter of time.
 fn smoke_tx_refused_rto_retransmission_is_not_an_attempt() -> TestResult {
-    let (_nic, id, _) = backpressure_conn("txbp7", [10, 101, 0, 1], 7_928);
+    let (nic, id, _) = backpressure_conn("txbp7", [10, 101, 0, 1], 7_928);
     let Some(arc) = lookup_tcb(id) else {
         return TestResult::Fail("connection vanished");
     };
     if send(id, &pattern(1000)) != Ok(1000) {
         return TestResult::Fail("the segment was not sent");
     }
+    // Nothing is resent while the device still has the original.
+    nic.complete(1);
     let before = __with_tcb(id, |t| (t.rtt.rto_ns, t.rtt.backoff_count)).unwrap_or((0, 9));
     CAPTURE_REFUSES.store(true, ::core::sync::atomic::Ordering::SeqCst);
     for _ in 0..20 {
@@ -3164,13 +3167,15 @@ kernel_test_in!(
 /// Once the timer moved `snd_nxt` itself, which left the send-buffer offset
 /// ahead of it: a range marked sent that nothing ever transmits.
 fn smoke_tx_rto_does_not_advance_over_a_sender_that_ran_meanwhile() -> TestResult {
-    let (_nic, id, _) = backpressure_conn("txbp13", [10, 107, 0, 1], 7_934);
+    let (nic, id, _) = backpressure_conn("txbp13", [10, 107, 0, 1], 7_934);
     let Some(arc) = lookup_tcb(id) else {
         return TestResult::Fail("connection vanished");
     };
     if send(id, &pattern(6000)) != Ok(6000) {
         return TestResult::Fail("the data was not sent");
     }
+    // Nothing is resent while the device still has the original.
+    nic.complete(FAKE_RING_LEN as usize);
     // The sender runs from inside the RTO's own retransmission.
     PLAIN_REENTER.store(id, ::core::sync::atomic::Ordering::SeqCst);
     let _ = __with_tcb_mut(id, |t| t.retx_deadline_cycles = 1);
@@ -4880,3 +4885,56 @@ fn smoke_closing_sends_the_rest_of_its_data() -> TestResult {
     }
 }
 kernel_test_in!("net/tcp/robust", smoke_closing_sends_the_rest_of_its_data);
+
+/// `skb_still_in_host_queue`: neither the loss probe nor the timeout resends a
+/// segment that the device has not transmitted yet, and the connection goes on
+/// by itself when the device is done with it.
+fn smoke_segment_still_in_its_device_queue_is_not_resent() -> TestResult {
+    use crate::tcp::mib::{self, Mib};
+    let (nic, id, _) = backpressure_conn("txbp16", [10, 110, 0, 1], 7_937);
+    let _ = __with_tcb_mut(id, |t| {
+        t.opts.sack_active = true;
+        t.rtt.sample(10_000_000);
+    });
+    let early = mib::get(0, Mib::SpuriousRtxHostQueues);
+    if send(id, &pattern(1000)) != Ok(1000) || nic.held().len() != 1 {
+        return TestResult::Fail("setup: the device does not hold the segment");
+    }
+    let _ = drain();
+    let _ = __with_tcb_mut(id, |t| {
+        t.loss.timer = XmitTimer::LossProbe;
+        t.retx_deadline_cycles = 1;
+    });
+    tick(id);
+    let probed = __with_tcb(id, |t| {
+        (
+            t.loss.timer,
+            t.retx_deadline_cycles != 0,
+            t.loss.tlp_high_seq,
+        )
+    });
+    if !data_sent().is_empty() || probed != Some((XmitTimer::Rto, true, None)) {
+        return TestResult::Fail("want the timeout armed instead of a loss probe");
+    }
+    force_rto(id);
+    hold_timer(id);
+    let timed_out = __with_tcb(id, |t| {
+        (t.loss.ca_state, t.rtt.backoff_count, t.total_retrans)
+    });
+    if !data_sent().is_empty() || timed_out != Some((CaState::Loss, 1, 0)) {
+        return TestResult::Fail("want the timeout to back off without a retransmission");
+    }
+    if mib::get(0, Mib::SpuriousRtxHostQueues) != early + 2 {
+        return TestResult::Fail("TCPSpuriousRtxHostQueues did not count them");
+    }
+    nic.complete(1);
+    nic.queue.run_wakeups();
+    if data_sent() != [(0x10000, 1000)] {
+        return TestResult::Fail("the lost segment was not resent once the device was done");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_segment_still_in_its_device_queue_is_not_resent
+);

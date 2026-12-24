@@ -80,6 +80,9 @@ pub enum Mib {
     DsackIgnoredDubious,
     /// `TCPDSACKRecvSegs`: segments D-SACKs reported.
     DsackRecvSegs,
+    /// `TCPSpuriousRtxHostQueues`: retransmissions left out because the
+    /// device still had the segment.
+    SpuriousRtxHostQueues,
     /// `TCPRetransFail`: retransmissions the device refused.
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
@@ -125,6 +128,7 @@ const NAMES: [&str; COUNT] = [
     "TCPDSACKOfoRecv",
     "TCPDSACKIgnoredDubious",
     "TCPDSACKRecvSegs",
+    "TCPSpuriousRtxHostQueues",
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",

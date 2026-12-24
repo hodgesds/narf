@@ -2982,6 +2982,10 @@ round trip of a delivered part from the oldest, so it never finds a loss early.
   (`tcp_timeout_mark_lost`). If the oldest segment was SACKed the receiver has
   dropped what it held, and all of it counts as lost.
 
+A segment that is still in the transmit queue of its device is not resent
+(`skb_still_in_host_queue`); the connection goes on when the device has sent
+some of what it holds. A device without `TxBackpressure` does not tell.
+
 A segment the local queue or device drops puts the connection in CWR
 (`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
 It was not sent: new data stays unsent and a retransmission stays to be

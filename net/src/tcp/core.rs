@@ -4951,6 +4951,11 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
             recovery::rto_sent(&mut t, una, false);
             return;
         }
+        if recovery::resend_is_early(&mut t, una) {
+            // The timer backs off all the same.
+            recovery::rto_sent(&mut t, una, false);
+            return;
+        }
         let (seq, payload, fin) = retransmit_head(&t);
         if payload.is_empty() && fin == 0 {
             recovery::rearm_rto(&mut t);
@@ -7537,6 +7542,9 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
             CaState::Loss => super::mib::Mib::SlowStartRetrans,
             _ => super::mib::Mib::FastRetrans,
         };
+        if !probe && recovery::resend_is_early(&mut t, seq) {
+            return false;
+        }
         let (seq, payload, fin) = retransmit_at(&t, seq);
         if payload.is_empty() && fin == 0 {
             return false;
