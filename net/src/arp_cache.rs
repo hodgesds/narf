@@ -531,10 +531,9 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
 // Built-in domain scoping (#4011 S4, census in
 // `docs/BUILTIN_DOMAIN_SCOPING.md`): neighbour GC runs in DRIVER_0
 // ("net") with the rest of the net family. Audit: the pass only
-// retains/drops entries in the FRAME-heap caches and IPv6 packets
-// whose neighbour did not answer, and re-arms itself; no driver,
-// module or BPF callback, no foreign tagged heap or private slot,
-// and it does not sleep.
+// retains/drops entries in the FRAME-heap caches and re-arms itself;
+// no driver, module or BPF callback, no foreign tagged heap or
+// private slot, and it does not sleep.
 static NEIGH_GC_WORK: narf_scheduler::workqueue::DelayedWork =
     narf_scheduler::workqueue::DelayedWork::new_in_domain(
         narf_scheduler::workqueue::WorkFn::Sync(neigh_gc_fn),
@@ -544,7 +543,6 @@ static NEIGH_GC_WORK: narf_scheduler::workqueue::DelayedWork =
 
 fn neigh_gc_fn(_: narf_scheduler::workqueue::WorkRef) {
     let _ = neigh_periodic_gc(now_ns());
-    crate::ipv6_stack::expire_unresolved(now_ns());
     arm_gc();
 }
 
@@ -673,8 +671,6 @@ pub(crate) struct NeighQueue<T> {
     bytes: usize,
     /// The neighbour's key in `PendingTable::by_age`.
     born: u64,
-    /// When the neighbour started to queue (monotonic ns).
-    since_ns: u64,
 }
 
 impl<T> NeighQueue<T> {
@@ -733,7 +729,6 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
                     frames: VecDeque::new(),
                     bytes: 0,
                     born,
-                    since_ns: now_ns(),
                 },
             );
         }
@@ -770,23 +765,6 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
         keys.iter().filter_map(|k| self.remove(k)).collect()
     }
 
-    /// Detach the queues that neighbours started before `limit_ns`.
-    pub(crate) fn remove_older(&mut self, limit_ns: u64) -> Vec<(NeighKey<A>, NeighQueue<T>)> {
-        let mut gone = Vec::new();
-        while let Some((_, key)) = self.by_age.first_key_value() {
-            if self.queues.get(key).is_some_and(|q| q.since_ns >= limit_ns) {
-                break;
-            }
-            let Some((_, key)) = self.by_age.pop_first() else {
-                break;
-            };
-            if let Some(queue) = self.queues.remove(&key) {
-                gone.push((key, queue));
-            }
-        }
-        gone
-    }
-
     /// Every queued frame with its neighbour.
     pub(crate) fn frames(&self) -> impl Iterator<Item = (&NeighKey<A>, &T)> {
         self.queues
@@ -816,7 +794,8 @@ static PENDING: IrqSafeSpinLock<PendingTable<[u8; 4], NeighCont>> =
 /// Past [`GC_THRESH3`] waiting neighbours, the one that has waited longest
 /// loses its queue and is returned, for the caller to end its resolution.
 /// LINUX-GAP: `neigh_alloc` refuses the new neighbour instead ("neighbour
-/// table overflow").
+/// table overflow"): a program that sends to addresses nobody has would then
+/// keep every other one from reaching a new neighbour.
 #[must_use]
 pub fn queue_pending(
     net_ns_id: u64,

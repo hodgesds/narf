@@ -2807,6 +2807,45 @@ kernel_test_in!(
     smoke_abi_sched_setaffinity_foreign_task_is_eperm
 );
 
+/// A kernel task that the kernel bound to a CPU (`PF_NO_SETAFFINITY`) refuses
+/// a new mask with -EINVAL, before anyone's permission is looked at.
+fn smoke_abi_sched_setaffinity_bound_kernel_task_is_einval() -> TestResult {
+    with_setup(|| {
+        narf_scheduler::__reset_queues_for_test();
+        let target = narf_scheduler::spawn_with_spec(
+            core::future::pending::<()>(),
+            narf_scheduler::TaskSpec::unthrottled(),
+        );
+        let bound = narf_scheduler::task_affinity(target);
+        let one = [1u8, 0, 0, 0, 0, 0, 0, 0];
+        let ask = || {
+            call(
+                Syscall::SchedSetaffinity.raw(),
+                a2(target.raw(), 8, one.as_ptr() as u64),
+            )
+        };
+        let result = (|| {
+            if ask() != Some(EINVAL) {
+                return Err("a bound kernel task did not refuse a new affinity with -EINVAL");
+            }
+            drop_to_unprivileged_uid()?;
+            if ask() != Some(EINVAL) {
+                return Err("-EINVAL for a bound kernel task must come before -EPERM");
+            }
+            if narf_scheduler::task_affinity(target) != bound {
+                return Err("a refused request changed the affinity");
+            }
+            Ok(())
+        })();
+        narf_scheduler::__reset_queues_for_test();
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_sched_setaffinity_bound_kernel_task_is_einval
+);
+
 fn smoke_abi_sched_getaffinity_len_and_order() -> TestResult {
     with_setup(|| {
         let mut mask = [0u8; 8];

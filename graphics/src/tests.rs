@@ -157,10 +157,14 @@ fn smoke_splash_render_with_no_console_returns_false() -> TestResult {
     let info = BootInfo {
         arch: "x86_64",
         version: "test",
+        commit: None,
         cpu_count: 1,
         numa_nodes: 1,
         bound_drivers: 0,
         backend: "pks",
+        cpu_model: "",
+        mem_bytes: 1 << 30,
+        problems: 0,
     };
     if render_splash(&info) {
         return TestResult::Fail("render returned true with no console");
@@ -184,10 +188,14 @@ fn smoke_splash_render_with_console_paints() -> TestResult {
     let info = BootInfo {
         arch: "x86_64",
         version: "0.0.0",
+        commit: None,
         cpu_count: 2,
         numa_nodes: 1,
         bound_drivers: 8,
         backend: "pks",
+        cpu_model: "",
+        mem_bytes: 1 << 30,
+        problems: 0,
     };
     let painted = render_splash(&info);
     // Cleanup.
@@ -229,10 +237,14 @@ fn smoke_splash_sloths_survive_the_boot_log() -> TestResult {
     let info = BootInfo {
         arch: "x86_64",
         version: "0.0.0",
+        commit: None,
         cpu_count: 4,
         numa_nodes: 2,
         bound_drivers: 15,
         backend: "pks",
+        cpu_model: "",
+        mem_bytes: 1 << 30,
+        problems: 0,
     };
     let painted = render_splash(&info);
     // The log that follows the splash scrolls the console many times
@@ -281,6 +293,111 @@ fn smoke_splash_sloths_survive_the_boot_log() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("graphics", smoke_splash_sloths_survive_the_boot_log);
+
+/// The title bar of a `width`-pixel screen showing `info`.
+fn title_bar(width: u32, info: &crate::BootInfo<'_>) -> alloc::vec::Vec<u32> {
+    const H: u32 = 24;
+    let mut buf = alloc::vec![0u32; (width * H) as usize];
+    // SAFETY: backing buffer outlives the borrow.
+    let mut fb = unsafe { crate::Framebuffer::new(buf.as_mut_ptr(), width, H, width) };
+    crate::splash::paint_header(&mut fb, info);
+    buf
+}
+
+fn smoke_splash_title_drops_facts_one_by_one() -> TestResult {
+    use crate::{splash::PROBLEM_BG, BootInfo};
+    let full = BootInfo {
+        arch: "x86_64",
+        version: "7.0.0",
+        commit: Some("0123456789ab-dirty"),
+        cpu_count: 16,
+        numa_nodes: 2,
+        bound_drivers: 15,
+        backend: "pks",
+        cpu_model: "AMD Ryzen 7 8840HS w/ Radeon 780M Graphics",
+        mem_bytes: 32 << 30,
+        problems: 2,
+    };
+    let no_model = BootInfo {
+        cpu_model: "",
+        ..full
+    };
+    let no_mem = BootInfo {
+        mem_bytes: 1 << 30,
+        ..no_model
+    };
+    let healthy = BootInfo {
+        problems: 0,
+        ..full
+    };
+    // Everything fits on a wide screen.
+    if title_bar(1920, &full) == title_bar(1920, &no_model) {
+        return TestResult::Fail("CPU model missing on a wide screen");
+    }
+    // At 1024 the CPU model goes first and the memory stays.
+    if title_bar(1024, &full) != title_bar(1024, &no_model) {
+        return TestResult::Fail("CPU model not the first to go");
+    }
+    if title_bar(1024, &no_model) == title_bar(1024, &no_mem) {
+        return TestResult::Fail("memory dropped with the CPU model");
+    }
+    // At 480 only the problem count is left, and nothing without one.
+    let narrow = title_bar(480, &full);
+    if narrow != title_bar(480, &no_mem) || narrow[479] != PROBLEM_BG.raw() {
+        return TestResult::Fail("problem count not the last to go");
+    }
+    if title_bar(480, &healthy).contains(&PROBLEM_BG.raw()) {
+        return TestResult::Fail("problem count shown with no problems");
+    }
+    // Too narrow for any fact: the left half alone, and no panic.
+    if title_bar(200, &full) != title_bar(200, &healthy) {
+        return TestResult::Fail("fact drawn where none fits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics", smoke_splash_title_drops_facts_one_by_one);
+
+fn smoke_splash_fact_formats() -> TestResult {
+    use crate::splash::{format_mem, short_cpu_model};
+    for (brand, want) in [
+        (
+            "AMD Ryzen 7 8840HS w/ Radeon 780M Graphics     ",
+            "AMD Ryzen 7 8840HS",
+        ),
+        (
+            "AMD Ryzen 7 4800H with Radeon Graphics",
+            "AMD Ryzen 7 4800H",
+        ),
+        ("AMD Ryzen 9 5950X 16-Core Processor", "AMD Ryzen 9 5950X"),
+        (
+            "Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz",
+            "Intel Core i7-8650U",
+        ),
+        (
+            "12th Gen Intel(R) Core(TM) i7-1260P",
+            "12th Gen Intel Core i7-1260P",
+        ),
+        ("AMD FX(tm)-8350 Eight-Core Processor", "AMD FX-8350"),
+        ("QEMU TCG CPU version 2.5+", "QEMU TCG CPU version 2.5+"),
+        ("", ""),
+    ] {
+        if short_cpu_model(brand) != want {
+            return TestResult::Fail("CPU model trimmed wrong");
+        }
+    }
+    for (bytes, want) in [
+        (512u64 << 20, "512 MiB"),
+        (1 << 30, "1.0 GiB"),
+        ((31 << 30) + (820 << 20), "31.8 GiB"),
+        ((32 << 30) - 4096, "31.9 GiB"),
+    ] {
+        if format_mem(bytes) != want {
+            return TestResult::Fail("memory size formatted wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics", smoke_splash_fact_formats);
 
 fn smoke_edid_parses_known_block() -> TestResult {
     use crate::edid::{Edid, EdidError};
@@ -938,7 +1055,7 @@ kernel_test_in!("graphics/csi2", smoke_csi2_data_type_constants);
 
 fn smoke_graphics_logo_blit_copies_pixels() -> TestResult {
     use crate::{
-        logo::{blit, BOOT_TILE, SPLASH_CIRCLE},
+        logo::{blit, BOOT_TILE, SPLASH_SLOTH},
         Framebuffer, Pixel32,
     };
     use alloc::vec;
@@ -951,14 +1068,14 @@ fn smoke_graphics_logo_blit_copies_pixels() -> TestResult {
     // Absolute anchors from the source art through the RGB565
     // expansion in `logo::rgb565_to_pixel32`: the tile's corner is
     // transparent (the black underneath shows), its centre is sloth
-    // brown and the outline under the face is near-black.
+    // brown and the outline above the face is near-black.
     if buf[32 * 128 + 32] != Pixel32::BLACK.raw() {
         return TestResult::Fail("tile corner not transparent");
     }
-    if buf[(32 + 22) * 128 + (32 + 40)] != Pixel32::rgb(173, 113, 74).raw() {
+    if buf[(32 + 22) * 128 + (32 + 40)] != Pixel32::rgb(198, 130, 82).raw() {
         return TestResult::Fail("tile centre not sloth brown");
     }
-    if buf[(32 + 20) * 128 + (32 + 20)] != Pixel32::rgb(24, 28, 33).raw() {
+    if buf[(32 + 14) * 128 + (32 + 25)] != Pixel32::rgb(24, 12, 8).raw() {
         return TestResult::Fail("tile outline not near-black");
     }
     // Over a white ground the corner stays white: the key is skipped,
@@ -971,21 +1088,22 @@ fn smoke_graphics_logo_blit_copies_pixels() -> TestResult {
     if wbuf[32 * 128 + 32] != Pixel32::WHITE.raw() {
         return TestResult::Fail("transparent pixel painted over white");
     }
-    // Nothing outside the 64x64 tile was touched.
+    // Nothing outside the tile was touched.
     if buf[0] != Pixel32::BLACK.raw() || buf[31 * 128 + 31] != Pixel32::BLACK.raw() {
         return TestResult::Fail("blit wrote outside the tile");
     }
-    // The circle's near-black ground and orange ring survive the blit.
-    let mut buf2 = vec![Pixel32::WHITE.raw(); 256 * 256];
+    // The splash is the same sloth: transparent corner, brown centre.
+    let (w, h) = (SPLASH_SLOTH.width, SPLASH_SLOTH.height);
+    let mut buf2 = vec![Pixel32::WHITE.raw(); (w * h) as usize];
     let ptr2 = buf2.as_mut_ptr();
     // SAFETY: backing buffer outlives the borrow.
-    let mut fb2 = unsafe { Framebuffer::new(ptr2, 256, 256, 256) };
-    blit(&mut fb2, &SPLASH_CIRCLE, 0, 0);
-    if buf2[0] != Pixel32::rgb(16, 20, 16).raw() {
-        return TestResult::Fail("circle corner not near-black");
+    let mut fb2 = unsafe { Framebuffer::new(ptr2, w, h, w) };
+    blit(&mut fb2, &SPLASH_SLOTH, 0, 0);
+    if buf2[0] != Pixel32::WHITE.raw() {
+        return TestResult::Fail("splash corner not transparent");
     }
-    if buf2[20 * 256 + 128] != Pixel32::rgb(214, 93, 41).raw() {
-        return TestResult::Fail("circle ring not orange");
+    if buf2[(h / 2 * w + w / 2) as usize] != Pixel32::rgb(189, 121, 74).raw() {
+        return TestResult::Fail("splash centre not sloth brown");
     }
     TestResult::Pass
 }
@@ -1014,7 +1132,7 @@ fn smoke_graphics_logo_cpu_tiles() -> TestResult {
     }
     // Each tile's centre is sloth brown; the gaps between tiles stay
     // background on every row.
-    let brown = Pixel32::rgb(173, 113, 74).raw();
+    let brown = Pixel32::rgb(198, 130, 82).raw();
     for i in 0..4u32 {
         let x = i * (TILE_WIDTH + TILE_GAP) + 40;
         if buf[(22 * 1024 + x) as usize] != brown {
@@ -1085,7 +1203,7 @@ fn smoke_graphics_logo_tiles_cap_and_clip() -> TestResult {
     // SAFETY: backing buffer outlives the borrow.
     let mut cfb = unsafe { Framebuffer::new(cptr, 64, 64, 64) };
     blit(&mut cfb, &BOOT_TILE, 32, 32);
-    if clip[(32 + 20) * 64 + (32 + 20)] != Pixel32::rgb(24, 28, 33).raw() {
+    if clip[(32 + 14) * 64 + (32 + 25)] != Pixel32::rgb(24, 12, 8).raw() {
         return TestResult::Fail("clipped blit pixel wrong");
     }
     TestResult::Pass

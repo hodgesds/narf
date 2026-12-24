@@ -12,6 +12,8 @@
 //! applies — the narrow, tested shape of an installed distro root — and the
 //! root mount turns a refusal into a visible boot failure
 //! ([`narf_filesystem::FsInstance::always_read_only`] on the refused volume).
+//! A pending fsync log that cannot be replayed is not such a refusal: it
+//! fails the read-write mount, as on Linux ([`report_unreplayed_log`]).
 //!
 //! One filesystem has one writer: every mount of an fsid is a view over the
 //! single shared core ([`crate::registry`]), so the gate runs once per core
@@ -24,6 +26,7 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use narf_block::BlockDevice;
+use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::format::{self, BtrfsKey, Superblock};
@@ -212,10 +215,7 @@ impl fmt::Display for Refusal {
             Refusal::NoFreeSpaceTree => f.write_str(
                 "no free-space tree (space_cache=v2 required unless every block group is mixed)",
             ),
-            Refusal::LogTree(at) => write!(
-                f,
-                "non-empty fsync log tree at {at:#x} (needs Linux log replay; mount it once on Linux)"
-            ),
+            Refusal::LogTree(at) => write!(f, "non-empty fsync log tree at {at:#x}"),
             Refusal::ChecksumType(c) => write!(f, "checksum type {c} not written in this mode"),
             Refusal::SectorSize(s) => write!(f, "sectorsize {s} not written in this mode"),
             Refusal::NodeSize(n) => write!(f, "nodesize {n} not written in this mode"),
@@ -669,6 +669,33 @@ pub(crate) fn report_refused_mount(fsid: &[u8; 16], profile: Profile, why: &Refu
         profile,
         why,
         "the read-write mount fails (read-only is allowed)",
+    );
+}
+
+/// Log that a read-write mount fails because the log at `log_root` was not
+/// replayed, and remember it (Linux `btrfs_replay_log`: "failed to recover
+/// log trees with error: %d").
+pub(crate) fn report_unreplayed_log(
+    fsid: &[u8; 16],
+    profile: Profile,
+    log_root: u64,
+    error: FsError,
+) {
+    let outcome = alloc::format!(
+        "it was not replayed ({error:?}) and the mount fails \
+         (mount it once on Linux to replay it, or read-only to go without it)"
+    );
+    report_with(fsid, profile, &Refusal::LogTree(log_root), &outcome);
+}
+
+/// Log that a filesystem mounted read-only over the log at `log_root` stays
+/// read-only, and remember it.
+pub(crate) fn report_pending_log(fsid: &[u8; 16], profile: Profile, log_root: u64) {
+    report_with(
+        fsid,
+        profile,
+        &Refusal::LogTree(log_root),
+        "a mount is required to replay it, the mounted filesystem stays read-only",
     );
 }
 
