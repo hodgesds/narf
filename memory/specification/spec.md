@@ -2031,17 +2031,27 @@ impl AddressSpace {
     /// Does any mapping, ordinary or hugetlb, reach into the range?
     pub fn range_any_mapped(&self, base: VirtAddr, len: u64) -> bool;
 
-    /// Count the resident pages of a virtual range outside `keep_nodes`, or
-    /// with `place` migrate the private ones: it answers a page's first node
-    /// and the mask to fall back on, from its address and, for a hugetlb
-    /// page, its index in its mapping. Returns the pages left outside.
+    /// Count the resident pages of a virtual range outside `keep_nodes`
+    /// (`Conform::Audit`), only those that cannot be moved
+    /// (`CountUnmovable`), or migrate them (`Move`) and count those left.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
         len: u64,
         keep_nodes: u64,
-        place: Option<&dyn Fn(VirtAddr, Option<u64>) -> (usize, u64)>,
+        conform: Conform<'_>,
     ) -> usize;
+}
+
+/// A page's first node and the mask to fall back on, from its address and, for
+/// a hugetlb page, its index in the mapped file.
+pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
+/// Try the page of a shared mapping on a node: whether it is there now.
+pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
+pub enum Conform<'a> {
+    Audit,
+    CountUnmovable,
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
 }
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared

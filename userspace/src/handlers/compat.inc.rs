@@ -22757,6 +22757,7 @@ mod handler_sys_lstat_linux;
 mod handler_sys_madvise;
 #[path = "sys_mbind.rs"]
 mod handler_sys_mbind;
+pub(crate) use handler_sys_mbind::in_vma_transaction;
 #[path = "sys_membarrier.rs"]
 mod handler_sys_membarrier;
 #[path = "sys_memfd_create.rs"]

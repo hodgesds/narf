@@ -108,10 +108,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
     }
     let space = current_address_space();
     let moves = flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0;
-    // Asked and bound under the VMA transaction, as Linux's `do_mbind` does
-    // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into
-    // the range's ends in between, or unmap a part of it.
-    let bind = || {
+    // What `do_mbind` asks first, and how far it then binds.
+    let check = |strict: bool| -> Result<(u64, Option<i64>), i64> {
         // `queue_pages_test_walk`, whatever the flags: a hole in the range is
         // EFAULT, but a return to the default policy (`MPOL_MF_DISCONTIG_OK`)
         // only needs one mapping in it (`queue_pages_range`).
@@ -127,7 +125,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             }
             // `strictly_unmovable`: without a MOVE flag one page outside the
             // mask ends the walk with EIO, and nothing is bound.
-            if flags & MPOL_MF_STRICT != 0 && !moves {
+            if strict && flags & MPOL_MF_STRICT != 0 && !moves {
                 // SAFETY: the current task uses this live address space, and
                 // an audit changes nothing.
                 let misplaced =
@@ -153,15 +151,10 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                     .and_then(|ranges| mbind_policy_at(ranges, at));
                 !mpol_equal(current, new_policy, allowed)
             });
-        let mut end = refused.map_or(end, |cut| cut.base.max(addr));
-        let mut stopped = refused.map(|_| EINVAL);
-        // `vma_replace_policy` first hands it to `vm_ops->set_policy`: shared
-        // memory keeps it for every process that maps the file.
-        let shared = new_policy.map(StoredPolicy::to_range);
-        if let Err(at) = crate::mapped_file::set_shared_policy(scope, addr, end, shared) {
-            end = at;
-            stopped = Some(ENOMEM);
-        }
+        let end = refused.map_or(end, |cut| cut.base.max(addr));
+        Ok((end, refused.map(|_| EINVAL)))
+    };
+    let bind = |end: u64| {
         if addr < end {
             // Publish possibility before the table mutation. Readers may take the
             // slow path before this binding is visible, but cannot skip it after
@@ -177,13 +170,38 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             }
             ranges.sort_by_key(|&(start, _, _)| start);
         }
-        Ok(stopped)
     };
-    let stopped = match &space {
-        Some(space) => space.with_vma_transaction(bind),
-        None => bind(),
-    };
-    let stopped = match stopped {
+    // Asked and bound under the VMA transaction, as Linux does both under
+    // `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into the range's
+    // ends in between, or unmap a part of it.
+    let asked = in_vma_transaction(space.as_deref(), || -> Result<_, i64> {
+        let (end, stopped) = check(true)?;
+        let files = crate::mapped_file::shared_policy_files(scope, addr, end).map_err(|_| ENOMEM)?;
+        if files.is_empty() {
+            bind(end);
+        }
+        Ok((end, stopped, files))
+    });
+    let bound = asked.and_then(|(mut end, mut stopped, files)| {
+        if files.is_empty() {
+            return Ok(stopped);
+        }
+        // `vma_replace_policy` first hands it to `vm_ops->set_policy`: shared
+        // memory keeps it for every process that maps the file. That can take
+        // long, and the transaction keeps interrupts off, so it is let go, and
+        // what is mapped is looked at again.
+        let policy = new_policy.map(StoredPolicy::to_range);
+        if let Err(at) = crate::mapped_file::set_shared_policy(&files, policy) {
+            end = at;
+            stopped = Some(ENOMEM);
+        }
+        in_vma_transaction(space.as_deref(), || -> Result<_, i64> {
+            let (mapped, refused) = check(false)?;
+            bind(end.min(mapped));
+            Ok(stopped.or(refused))
+        })
+    });
+    let stopped = match bound {
         Ok(stopped) => stopped,
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
@@ -226,6 +244,14 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
     } else {
         stopped.map_or(SyscallReturn::ok(0), errno_ret)
     });
+}
+
+/// Run `body` under the VMA transaction of `space`, if there is one.
+pub(crate) fn in_vma_transaction<R>(space: Option<&AddressSpace>, body: impl FnOnce() -> R) -> R {
+    match space {
+        Some(space) => space.with_vma_transaction(body),
+        None => body(),
+    }
 }
 
 /// Where a page moved to `policy` goes (`alloc_migration_target_by_mpol`):

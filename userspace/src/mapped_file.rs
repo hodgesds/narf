@@ -945,41 +945,61 @@ pub(crate) fn shared_policy_at(
     shared.then_some(policy)
 }
 
-/// Give the files mapped in `[start, end)` that keep their own policies the
-/// policy `policy` for the pages mapped there (`shmem_set_policy`). A file that
-/// has no room for another policy ends it: the error is the address of its
-/// mapping there, and the ones before it are done. The caller holds the VMA
-/// transaction.
-pub(crate) fn set_shared_policy(
+/// The pages `[first, last)` of a file that keeps its own policies, and where
+/// they are mapped.
+pub(crate) struct PolicyFile {
+    ops: Arc<dyn FileOps>,
+    base: u64,
+    first: u64,
+    last: u64,
+}
+
+/// The files mapped in `[start, end)` that keep their own policies, in address
+/// order, for [`set_shared_policy`]. The error is no memory for the list.
+pub(crate) fn shared_policy_files(
     address_space_id: u64,
     start: u64,
     end: u64,
+) -> Result<Vec<PolicyFile>, narf_memory::SharedPolicyFull> {
+    let mut files = Vec::new();
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Ok(files);
+    };
+    let owners = bucket.lock();
+    let from = owners.partition_point(|m| m.base.saturating_add(m.len) <= start);
+    for m in owners[from..].iter().take_while(|m| m.base < end) {
+        if !m.ops.with_shared_policy(&mut |_| {}) {
+            continue;
+        }
+        files
+            .try_reserve(1)
+            .map_err(|_| narf_memory::SharedPolicyFull)?;
+        let base = m.base.max(start);
+        let to = m.base.saturating_add(m.len).min(end);
+        let first = m.file_offset.wrapping_add(base - m.base) >> 12;
+        files.push(PolicyFile {
+            ops: Arc::clone(&m.ops),
+            base,
+            first,
+            last: first.saturating_add(to.saturating_sub(base) >> 12),
+        });
+    }
+    Ok(files)
+}
+
+/// Give those pages of `files` the policy `policy` (`shmem_set_policy`). A file
+/// that has no room for another policy ends it: the error is the address of its
+/// mapping, and the ones before it are done. Call it with no lock held: a file
+/// with many policies has them all copied.
+pub(crate) fn set_shared_policy(
+    files: &[PolicyFile],
     policy: Option<narf_memory::RangePolicy>,
 ) -> Result<(), u64> {
-    let Some(bucket) = existing_mapping_owners(address_space_id) else {
-        return Ok(());
-    };
-    let mut at = start;
-    while at < end {
-        // One mapping at a time, and its file with the owners let go.
-        let next = {
-            let owners = bucket.lock();
-            let index = owners.partition_point(|m| m.base.saturating_add(m.len) <= at);
-            owners.get(index).filter(|m| m.base < end).map(|m| {
-                let from = m.base.max(at);
-                let first = m.file_offset.wrapping_add(from - m.base) >> 12;
-                let to = m.base.saturating_add(m.len).min(end);
-                (Arc::clone(&m.ops), from, to, first)
-            })
-        };
-        let Some((ops, from, to, first)) = next else {
-            break;
-        };
-        let last = first.saturating_add((to - from) >> 12);
+    for file in files {
         let mut done = Ok(());
-        ops.with_shared_policy(&mut |shared| done = shared.set(first, last, policy));
-        done.map_err(|narf_memory::SharedPolicyFull| from)?;
-        at = to;
+        file.ops
+            .with_shared_policy(&mut |shared| done = shared.set(file.first, file.last, policy));
+        done.map_err(|narf_memory::SharedPolicyFull| file.base)?;
     }
     Ok(())
 }
