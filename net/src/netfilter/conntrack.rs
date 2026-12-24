@@ -407,6 +407,21 @@ impl<A: Address> Conntrack<A> {
         Some(entry)
     }
 
+    /// [`Self::insert_new`] when there is no room asks `other` for some, the
+    /// [`Self::make_room`] of the namespace's other table.
+    pub(super) fn insert_with_room(
+        &self,
+        original: Tuple<A>,
+        now_ns: u64,
+        other: &dyn Fn(u64) -> bool,
+    ) -> Option<Arc<IrqSafeSpinLock<ConntrackEntry<A>>>> {
+        let entry = self.insert_new(original, now_ns);
+        if entry.is_none() && other(now_ns) {
+            return self.insert_new(original, now_ns);
+        }
+        entry
+    }
+
     /// Give up a few entries that have expired, or one that is not assured, for
     /// a flow of the namespace's other table: `early_drop` looks at the flows
     /// of both. False when there were none.
@@ -521,8 +536,10 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<ConntrackSnapshot> {
     if net_ns_id == 0 {
         return snapshot_from(&CT);
     }
-    let ns = super::namespace::get(net_ns_id);
-    snapshot_from(&ns.conntrack)
+    // A listing makes no state for a namespace that has none.
+    super::namespace::lookup(net_ns_id)
+        .map(|ns| snapshot_from(&ns.conntrack))
+        .unwrap_or_default()
 }
 
 /// [`snapshot_in`] of the flows of IPv6 packets.
@@ -530,7 +547,9 @@ pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<ConntrackSnapshot<[u8; 16
     if net_ns_id == 0 {
         return snapshot_from(&CT6);
     }
-    snapshot_from(&super::namespace::get(net_ns_id).conntrack6)
+    super::namespace::lookup(net_ns_id)
+        .map(|ns| snapshot_from(&ns.conntrack6))
+        .unwrap_or_default()
 }
 
 fn snapshot_from<A: Address>(table: &Conntrack<A>) -> alloc::vec::Vec<ConntrackSnapshot<A>> {
@@ -810,11 +829,7 @@ fn track<A: Address>(
         Some(entry) => entry,
         None if !create || !begins_flow(&tuple, flags) => return Verdict::Accept,
         None => {
-            let mut entry = table.insert_new(tuple, now);
-            if entry.is_none() && other(now) {
-                entry = table.insert_new(tuple, now);
-            }
-            let Some(entry) = entry else {
+            let Some(entry) = table.insert_with_room(tuple, now, other) else {
                 return Verdict::Drop;
             };
             if tcp && !syn {

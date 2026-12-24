@@ -469,16 +469,22 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         return Verdict::Accept;
     }
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
-    let ct = namespace
-        .as_ref()
-        .map_or(conntrack::ct(), |namespace| &namespace.conntrack);
+    let (ct, ct6) = match &namespace {
+        Some(namespace) => (&namespace.conntrack, &namespace.conntrack6),
+        None => (conntrack::ct(), conntrack::ct6()),
+    };
     let rule = match nat.lookup_rule(ctx.iface_out, tuple.src_ip) {
         Some(r) => r,
         None => return Verdict::Accept,
     };
     // Find / create conntrack entry.
     let now = narf_scheduler::narf_time::monotonic_ns();
-    let Some(entry) = ct.lookup(&tuple).or_else(|| ct.insert_new(tuple, now)) else {
+    // The flows of IPv6 packets are counted with these (`early_drop`).
+    let other = |now| ct6.make_room(now);
+    let entry = ct
+        .lookup(&tuple)
+        .or_else(|| ct.insert_with_room(tuple, now, &other));
+    let Some(entry) = entry else {
         return Verdict::Drop; // the table is full
     };
     let id = entry.lock().id;
