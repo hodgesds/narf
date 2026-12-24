@@ -862,3 +862,81 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_mem2_madvise_guard_install_sealed_eperm
 );
+
+// ── madvise: the advice a mapping keeps ──────────────────────────────
+
+/// `madvise_vma_behavior`: the flag ends with the mapping, a hole is -ENOMEM
+/// with the mapped part changed, and a mapping the advice is not for is
+/// -EINVAL.
+fn smoke_abi_mem2_madvise_kept_advice() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const MADV_DONTFORK: u64 = 10;
+    const MADV_DOFORK: u64 = 11;
+    const MADV_DONTDUMP: u64 = 16;
+    const MADV_WIPEONFORK: u64 = 18;
+    let mapped = |base: u64, flags: u64| {
+        let args = SyscallArgs {
+            arg0: base,
+            arg1: PAGE,
+            arg2: 3, // PROT_READ | PROT_WRITE
+            arg3: flags,
+            arg4: (-1i64) as u64,
+            arg5: 0,
+        };
+        call(Syscall::Mmap.raw(), args) == Some(base as i64)
+    };
+    with_setup(|| {
+        with_mseal_as(|base, _len| {
+            let space = MSEAL_AS
+                .lock()
+                .clone()
+                .ok_or("test address space vanished")?;
+            let advise = |page: u64, pages: u64, advice: u64| {
+                call(
+                    Syscall::Madvise.raw(),
+                    a2(base + page * PAGE, pages * PAGE, advice),
+                )
+            };
+            if advise(1, 1, MADV_DONTDUMP) != Some(0) {
+                return Err("MADV_DONTDUMP over a mapped page must succeed");
+            }
+            if crate::mapped_file::dont_dump_ranges(&space) != [(base + PAGE, PAGE)] {
+                return Err("a core dump does not leave the page out");
+            }
+            // MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
+            if call(Syscall::Munmap.raw(), a1(base + PAGE, PAGE)) != Some(0)
+                || !mapped(base + PAGE, 0x32)
+            {
+                return Err("could not replace the page");
+            }
+            if !crate::mapped_file::dont_dump_ranges(&space).is_empty() {
+                return Err("a new mapping has the advice of the one before it");
+            }
+            if advise(3, 2, MADV_DONTFORK) != Some(ENOMEM) {
+                return Err("MADV_DONTFORK across a hole must be -ENOMEM");
+            }
+            let withheld = || {
+                crate::mapped_file::mappings_with(&space, narf_memory::RegionPerms::DONT_FORK)
+                    .next()
+            };
+            if withheld() != Some((base + 3 * PAGE, base + 4 * PAGE)) {
+                return Err("the mapped part before a hole must have the advice");
+            }
+            if advise(0, 4, MADV_DOFORK) != Some(0) || withheld().is_some() {
+                return Err("MADV_DOFORK did not take the advice back");
+            }
+            // MAP_ANONYMOUS | MAP_SHARED | MAP_FIXED
+            if !mapped(base + 2 * PAGE, 0x31) {
+                return Err("could not map a shared page");
+            }
+            if advise(2, 1, MADV_WIPEONFORK) != Some(EINVAL) {
+                return Err("MADV_WIPEONFORK on a shared mapping must be -EINVAL");
+            }
+            if advise(3, 1, MADV_WIPEONFORK) != Some(0) {
+                return Err("MADV_WIPEONFORK on private anonymous memory must succeed");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mem2_madvise_kept_advice);

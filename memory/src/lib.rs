@@ -123,7 +123,7 @@ pub use address_space::{
     FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
     MemSizeStats, MmUser, MmapPlacement, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

@@ -361,8 +361,14 @@ pub fn drop_mapped_file_address_space(address_space_id: u64) {
 /// Clone file/device VMA ownership while memory still holds the parent's fork
 /// topology transaction. This pins VMA-owned backing until the child publishes
 /// or its partially-built address space is dropped.
-pub fn fork_mapped_file_address_space(parent_id: u64, child_id: u64) {
+pub fn fork_mapped_file_address_space(
+    parent: &narf_memory::AddressSpace,
+    child: &narf_memory::AddressSpace,
+) {
+    let (parent_id, child_id) = (parent.identity(), child.identity());
     mapped_file::fork_address_space(parent_id, child_id);
+    // A mapping under `MADV_DONTFORK` is not in the child, nor is its owner.
+    mapped_file::withhold_dont_fork(parent, child_id);
     // `dup_mm` copies `start_brk` with the rest of the mm; the child's heap
     // must keep growing from where the parent's does.
     #[cfg(target_arch = "x86_64")]

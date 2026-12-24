@@ -1146,8 +1146,17 @@ swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
 `madvise(2)` accepts unimplemented performance-only hints
-as no-ops, but unknown advice and semantic state controls such as DONTFORK or
-WIPEONFORK fail with `EINVAL` until their observable behavior exists.
+as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
+`MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
+`MADV_DODUMP`, which take them back) are flags of the mappings in the range
+(`RegionPerms::{DONT_FORK, WIPE_ON_FORK, DONT_DUMP}`), which are cut at its ends:
+they go with a mapping through `mprotect`, `mremap` and `fork` and end with it.
+`EINVAL` is for a mapping that cannot have the advice (`MADV_WIPEONFORK` on a
+shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
+one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole. A
+fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
+`VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 
 The Linux-compatibility syscall surface includes stored `prctl(2)` process
 state required by service managers and brokers. Capability-shaped controls

@@ -1316,7 +1316,7 @@ fn dump_to_file(
         }
     };
     let regions = as_ref.regions_snapshot();
-    let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
+    let dont_dump = crate::mapped_file::dont_dump_ranges(&as_ref);
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let mut path = resolve_from_pin(task, name);
@@ -1511,7 +1511,7 @@ fn dump_to_pipe(
         }
     };
     let regions = as_ref.regions_snapshot();
-    let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
+    let dont_dump = crate::mapped_file::dont_dump_ranges(&as_ref);
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let (rd, wr) = crate::pipe::pipe_pair();
