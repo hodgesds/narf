@@ -145,12 +145,17 @@ pub mod errno {
     pub const EPERM: i32 = 1;
     pub const EACCES: i32 = 13;
     pub const EPROTO: i32 = 71;
+    pub const EBADMSG: i32 = 74;
+    pub const EILSEQ: i32 = 84;
     pub const EADDRINUSE: i32 = 98;
     pub const EADDRNOTAVAIL: i32 = 99;
+    pub const ENETUNREACH: i32 = 101;
     pub const EISCONN: i32 = 106;
     pub const ENOTCONN: i32 = 107;
     pub const ETIMEDOUT: i32 = 110;
     pub const ECONNREFUSED: i32 = 111;
+    pub const EHOSTUNREACH: i32 = 113;
+    pub const EALREADY: i32 = 114;
     pub const EDESTADDRREQ: i32 = 89;
     pub const ENOTRECOVERABLE: i32 = 131;
 }
@@ -859,7 +864,9 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
         }
         Err(e) => {
             let mut devices = DEVICES.lock();
-            if let Some(entry) = devices.iter_mut().find(|e| e.ifindex == ifindex) {
+            // One that finds no room is tried again, or its sender hears of it.
+            let entry = devices.iter_mut().find(|e| e.ifindex == ifindex);
+            if let Some(entry) = entry.filter(|_| e != errno::ENOBUFS) {
                 entry.stats.tx_errors += 1;
             }
             Err(e)
@@ -870,33 +877,112 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
 static PENDING_TX: IrqSafeSpinLock<VecDeque<TxAction>> = IrqSafeSpinLock::new(VecDeque::new());
 static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 
+/// How long the frames of an interface wait for room in its
+/// controller. Linux tries one again 100 times, 10 to 25 ms
+/// apart (`j1939_tp_txtimer`, J1939_XTP_TX_RETRY_LIMIT).
+const TX_RETRY_NS: u64 = 1_000_000_000;
+/// The interfaces whose controller has no room, and since when.
+static TX_FULL: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
 /// Queue protocol response frames and drain the queue
 /// iteratively. A response that provokes another response
 /// (flow control answering consecutive frames answering
 /// flow control, over a whole local transfer) extends the
-/// queue instead of the call stack.
+/// queue instead of the call stack. Frames that a controller
+/// has no room for stay queued, and the timer goes on with
+/// them.
 fn queue_tx_actions(actions: Vec<TxAction>) {
-    if actions.is_empty() {
-        return;
-    }
     PENDING_TX.lock().extend(actions);
     loop {
-        if TX_DRAINING.swap(true, Ordering::AcqRel) {
+        if PENDING_TX.lock().is_empty() || TX_DRAINING.swap(true, Ordering::AcqRel) {
             return;
         }
-        loop {
-            let next = PENDING_TX.lock().pop_front();
-            let Some((ifindex, frame, origin)) = next else {
-                break;
-            };
-            // A response frame that cannot go out (device
-            // down, FIFO full) is dropped; the peer's
-            // protocol timer is what recovers, as in Linux.
-            let _ = transmit_frame(ifindex, &frame, origin);
+        let held = drain_tx();
+        let waiting = held.len();
+        {
+            let mut pending = PENDING_TX.lock();
+            for action in held.into_iter().rev() {
+                pending.push_front(action);
+            }
         }
         TX_DRAINING.store(false, Ordering::Release);
-        if PENDING_TX.lock().is_empty() {
+        if waiting != 0 {
+            arm_timer();
+        }
+        // More than those came from somebody who found this
+        // drain running.
+        if PENDING_TX.lock().len() <= waiting {
             return;
+        }
+    }
+}
+
+/// Send what is queued. The frames of an interface whose
+/// controller is full come back, in their order.
+fn drain_tx() -> Vec<TxAction> {
+    let mut held: Vec<TxAction> = Vec::new();
+    loop {
+        let next = PENDING_TX.lock().pop_front();
+        let Some((ifindex, frame, origin)) = next else {
+            return held;
+        };
+        if held.iter().any(|(full, _, _)| *full == ifindex) {
+            held.push((ifindex, frame, origin));
+            continue;
+        }
+        // A frame that cannot go out for another reason (device
+        // down) is dropped; the peer's protocol timer is what
+        // recovers, as in Linux.
+        if transmit_frame(ifindex, &frame, origin) != Err(errno::ENOBUFS) {
+            TX_FULL.lock().retain(|(full, _)| *full != ifindex);
+        } else if tx_may_wait(ifindex, now_ns()) {
+            held.push((ifindex, frame, origin));
+        } else {
+            PENDING_TX.lock().retain(|(to, _, _)| *to != ifindex);
+            j1939_give_up(ifindex);
+        }
+    }
+}
+
+/// Whether the frames of `ifindex`, whose controller has no
+/// room at `now`, may wait longer.
+fn tx_may_wait(ifindex: u32, now: u64) -> bool {
+    let mut full = TX_FULL.lock();
+    let since = match full.iter().find(|(full, _)| *full == ifindex) {
+        Some((_, since)) => *since,
+        None => {
+            full.push((ifindex, now));
+            now
+        }
+    };
+    let may = now.saturating_sub(since) < TX_RETRY_NS;
+    if !may {
+        full.retain(|(full, _)| *full != ifindex);
+    }
+    may
+}
+
+/// `j1939_tp_txtimer` after the last retry: the transfers that
+/// the interface's sockets are sending end with ENETUNREACH.
+fn j1939_give_up(ifindex: u32) {
+    for sock in live_socks() {
+        let ended = {
+            let mut inner = sock.inner.lock();
+            let ended = match &mut inner.proto {
+                ProtoState::J1939(state)
+                    if state.bound.is_some_and(|bound| bound.ifindex == ifindex) =>
+                {
+                    state.tx.take().is_some()
+                }
+                _ => false,
+            };
+            if ended {
+                inner.pending_error = Some(errno::ENETUNREACH);
+            }
+            ended
+        };
+        if ended {
+            sock.wake_readers();
         }
     }
 }
@@ -2039,9 +2125,38 @@ const J1939_TP_TIMEOUT_NS: u64 = 1_250_000_000;
 const J1939_BAM_DELAY_NS: u64 = 50_000_000;
 /// Address-claim validation delay (J1939-81: 250 ms).
 const J1939_CLAIM_DELAY_NS: u64 = 250_000_000;
-/// Packets granted per CTS. Linux grants a bounded block;
-/// the sender must wait for the next CTS either way.
-const J1939_CTS_BLOCK: u8 = 16;
+/// How long a sender told to wait (a CTS for no packets)
+/// waits for the next CTS (`j1939_xtp_rx_cts_one`).
+const J1939_HOLD_TIMEOUT_NS: u64 = 550_000_000;
+/// `J1939_MAX_TP_PACKET_SIZE`: longer messages take the
+/// extended protocol.
+const J1939_MAX_TP: usize = 255 * 7;
+// `enum j1939_xtp_abort`.
+const J1939_ABORT_BUSY: u8 = 1;
+const J1939_ABORT_RESOURCE: u8 = 2;
+const J1939_ABORT_TIMEOUT: u8 = 3;
+const J1939_ABORT_FAULT: u8 = 5;
+const J1939_ABORT_DUP_SEQ: u8 = 8;
+/// `J1939_XTP_ABORT_BAD_EDPO_PGN`.
+const J1939_ABORT_DPO_PGN: u8 = 10;
+/// `J1939_XTP_ABORT_ECTS_UNXPECTED_PGN`.
+const J1939_ABORT_CTS_PGN: u8 = 14;
+const J1939_ABORT_OTHER: u8 = 250;
+
+/// `j1939_xtp_abort_to_errno`: what the sender's socket reports
+/// for a transfer that ended with `reason`.
+fn j1939_abort_errno(reason: u8) -> i32 {
+    match reason {
+        J1939_ABORT_BUSY => errno::EALREADY,
+        J1939_ABORT_RESOURCE => errno::EMSGSIZE,
+        J1939_ABORT_TIMEOUT => errno::EHOSTUNREACH,
+        4 => errno::EBADMSG,
+        J1939_ABORT_FAULT => errno::ENOTRECOVERABLE,
+        6 => errno::ENOTCONN,
+        7 => errno::EILSEQ,
+        _ => errno::EPROTO,
+    }
+}
 
 struct J1939TxSession {
     pgn: u32,
@@ -2052,6 +2167,9 @@ struct J1939TxSession {
     next_packet: u32,
     block_start: u32,
     block_remaining: Option<u32>,
+    /// The last CTS let no packet go (`session->last_cmd`
+    /// is still that CTS).
+    cts_unused: bool,
     etp: bool,
     bam: bool,
     deadline: Option<u64>,
@@ -2068,6 +2186,11 @@ struct J1939RxSession {
     next_packet: u32,
     block_start: u32,
     since_cts: u32,
+    /// How many packets the last CTS granted.
+    granted: u32,
+    /// The most packets the sender takes a grant of
+    /// (`session->pkt.block`).
+    block: u32,
     etp: bool,
     bam: bool,
     deadline: Option<u64>,
@@ -2413,7 +2536,7 @@ impl CanSock {
                         return Err(errno::EAGAIN);
                     }
                     let bam = dest_addr == j1939::NO_ADDR;
-                    let etp = buf.len() > 255 * 7;
+                    let etp = buf.len() > J1939_MAX_TP;
                     if bam && etp {
                         return Err(errno::EMSGSIZE);
                     }
@@ -2455,6 +2578,7 @@ impl CanSock {
                         next_packet: 1,
                         block_start: 1,
                         block_remaining: None,
+                        cts_unused: false,
                         etp,
                         bam,
                         deadline: Some(now.saturating_add(if bam {
@@ -2482,6 +2606,43 @@ impl CanSock {
     }
 }
 
+/// A connection abort for the message `pgn` with `reason`
+/// (`j1939_xtp_tx_abort`).
+fn j1939_abort(prio: u8, etp: bool, dest: u8, src: u8, reason: u8, pgn: u32) -> CanFrame {
+    let mut payload = alloc::vec![0xffu8, reason, 0xff, 0xff, 0xff];
+    payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
+    let cm = if etp {
+        j1939::PGN_ETP_CM
+    } else {
+        j1939::PGN_TP_CM
+    };
+    j1939_frame(prio, cm, dest, src, &payload)
+}
+
+/// Grant the sender of `session` its next packets
+/// (`j1939_session_tx_cts`): as many as are left and the
+/// sender takes at once.
+fn j1939_grant(session: &mut J1939RxSession, prio: u8, src: u8) -> CanFrame {
+    let left = (j1939_packets(session.total) + 1).saturating_sub(session.next_packet);
+    session.granted = left.min(session.block);
+    session.since_cts = 0;
+    session.block_start = session.next_packet;
+    let first = session.next_packet.to_le_bytes();
+    let (cm, mut payload) = if session.etp {
+        (
+            j1939::PGN_ETP_CM,
+            alloc::vec![0x15, session.granted as u8, first[0], first[1], first[2]],
+        )
+    } else {
+        (
+            j1939::PGN_TP_CM,
+            alloc::vec![0x11, session.granted as u8, first[0], 0xff, 0xff],
+        )
+    };
+    payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
+    j1939_frame(prio, cm, session.src_addr, src, &payload)
+}
+
 /// Data-transfer frames for the granted block of a TX
 /// session. ETP blocks are preceded by a DPO frame naming
 /// the packet offset.
@@ -2491,8 +2652,12 @@ fn j1939_tx_pump(state: &mut J1939State, now: u64) -> Vec<CanFrame> {
     let Some(tx) = &mut state.tx else {
         return frames;
     };
-    if tx.etp && tx.block_remaining.is_some_and(|b| b > 0) {
-        let mut payload = alloc::vec![0x16u8, tx.block_remaining.unwrap_or(0) as u8];
+    // `j1939_session_tx_dpo`: how many packets follow, which is
+    // less than was granted at the end of the message.
+    let left = (j1939_packets(tx.data.len()) + 1).saturating_sub(tx.next_packet);
+    let following = left.min(tx.block_remaining.unwrap_or(0));
+    if tx.etp && following > 0 {
+        let mut payload = alloc::vec![0x16u8, following as u8];
         payload.extend_from_slice(&(tx.next_packet - 1).to_le_bytes()[..3]);
         payload.extend_from_slice(&tx.pgn.to_le_bytes()[..3]);
         frames.push(j1939_frame(
@@ -2644,15 +2809,52 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                         }
                         u16::from_le_bytes([payload[1], payload[2]]) as usize
                     };
-                    if total <= CAN_MAX_DLEN || total > ISOTP_MAX_PAYLOAD {
-                        return (actions, messages, err_messages, pending_error);
-                    }
+                    let prio = state.prio;
+                    let abort = |reason, pgn| {
+                        (
+                            ifindex,
+                            j1939_abort(prio, etp, src_addr, dest_addr, reason, pgn),
+                            None,
+                        )
+                    };
                     // `j1939_session_match`: one session per address pair and
                     // type, whatever message it carries.
-                    state.rx.retain(|s| {
-                        !(s.src_addr == src_addr && s.dest_addr == dest_addr && s.etp == etp)
+                    let running = state.rx.iter().position(|s| {
+                        s.src_addr == src_addr && s.dest_addr == dest_addr && s.etp == etp
                     });
-                    state.rx.push(J1939RxSession {
+                    // `j1939_xtp_rx_rts_session_active`: another message is
+                    // refused and the running one goes on; the same one again
+                    // ends the running one, and starts none.
+                    if let Some(running) = running {
+                        if state.rx[running].pgn == cm_pgn {
+                            state.rx.remove(running);
+                        }
+                        if !bam {
+                            actions.push(abort(J1939_ABORT_BUSY, cm_pgn));
+                        }
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    // `j1939_xtp_rx_rts_session_new`: each protocol has its
+                    // sizes.
+                    let refused = if total <= CAN_MAX_DLEN || etp != (total > J1939_MAX_TP) {
+                        Some(J1939_ABORT_FAULT)
+                    } else if total > ISOTP_MAX_PAYLOAD {
+                        Some(J1939_ABORT_RESOURCE)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = refused {
+                        if !bam {
+                            actions.push(abort(reason, cm_pgn));
+                        }
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    let block = if etp {
+                        0xff
+                    } else {
+                        u32::from(payload[3].min(payload[4]))
+                    };
+                    let mut session = J1939RxSession {
                         pgn: cm_pgn,
                         src_addr,
                         src_name,
@@ -2662,24 +2864,17 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                         next_packet: 1,
                         block_start: 1,
                         since_cts: 0,
+                        granted: 0,
+                        block,
                         etp,
                         bam,
                         deadline: Some(now.saturating_add(J1939_TP_TIMEOUT_NS)),
-                    });
+                    };
                     if !bam {
-                        let dest = local.expect("unicast checked above");
-                        let cts = if etp {
-                            let mut payload = alloc::vec![0x15u8, J1939_CTS_BLOCK, 0xff, 0xff];
-                            payload.push(0xff);
-                            payload.extend_from_slice(&cm_pgn.to_le_bytes()[..3]);
-                            j1939_frame(state.prio, j1939::PGN_ETP_CM, src_addr, dest, &payload)
-                        } else {
-                            let mut payload = alloc::vec![0x11u8, J1939_CTS_BLOCK, 1, 0xff, 0xff];
-                            payload.extend_from_slice(&cm_pgn.to_le_bytes()[..3]);
-                            j1939_frame(state.prio, j1939::PGN_TP_CM, src_addr, dest, &payload)
-                        };
+                        let cts = j1939_grant(&mut session, state.prio, dest_addr);
                         actions.push((ifindex, cts, None));
                     }
+                    state.rx.push(session);
                 }
                 // CTS (TP 0x11, ETP 0x15).
                 0x11 | 0x15 => {
@@ -2687,44 +2882,68 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                     if local != Some(dest_addr) || payload.len() < 8 || etp != (control == 0x15) {
                         return (actions, messages, err_messages, pending_error);
                     }
-                    // `j1939_session_match`: the peer's address and the
-                    // session's type. A broadcast is not flow-controlled.
-                    let ours = |tx: &J1939TxSession| {
-                        tx.pgn == cm_pgn && tx.dest_addr == src_addr && tx.etp == etp && !tx.bam
+                    // `j1939_session_get_by_addr`: the peer's address and
+                    // the session's type. A broadcast is not
+                    // flow-controlled.
+                    let Some(tx) = state
+                        .tx
+                        .as_mut()
+                        .filter(|tx| tx.dest_addr == src_addr && tx.etp == etp && !tx.bam)
+                    else {
+                        return (actions, messages, err_messages, pending_error);
                     };
+                    let prio = state.prio;
+                    let abort =
+                        |reason| j1939_abort(prio, etp, src_addr, dest_addr, reason, cm_pgn);
+                    // `j1939_xtp_rx_cmd_bad_pgn`: a grant for another
+                    // message is refused, and the transfer goes on.
+                    if tx.pgn != cm_pgn {
+                        actions.push((ifindex, abort(J1939_ABORT_CTS_PGN), None));
+                        return (actions, messages, err_messages, pending_error);
+                    }
+                    let grant = u32::from(payload[1]);
                     let packet = if etp {
                         u32::from_le_bytes([payload[2], payload[3], payload[4], 0])
                     } else {
-                        payload[2] as u32
+                        u32::from(payload[2])
                     };
-                    // `j1939_xtp_rx_cts_one`: packets count from 1, so a
-                    // request for packet 0 cancels the session, with
-                    // J1939_XTP_ABORT_FAULT to the peer and its errno here.
-                    if packet == 0 {
-                        if let Some(tx) = state.tx.take_if(|tx| ours(tx)) {
-                            let mut payload = alloc::vec![0xffu8, 5, 0xff, 0xff, 0xff];
-                            payload.extend_from_slice(&tx.pgn.to_le_bytes()[..3]);
-                            actions.push((
-                                ifindex,
-                                j1939_frame(state.prio, pgn, tx.dest_addr, tx.src_addr, &payload),
-                                None,
-                            ));
-                            pending_error = Some(errno::ENOTRECOVERABLE);
-                        }
+                    // `session->pkt.block`: a TP message has no more than
+                    // 255 packets either.
+                    let most = j1939_packets(tx.data.len()).min(0xff);
+                    // `j1939_xtp_rx_cts_one` cancels the session, with a
+                    // reason to the peer and its errno here, for a grant on
+                    // top of one that nothing was sent for, for packet 0
+                    // (packets count from 1) and for more packets than the
+                    // message has.
+                    let refused = if tx.cts_unused {
+                        Some(J1939_ABORT_DUP_SEQ)
+                    } else if packet == 0 || grant > most {
+                        Some(J1939_ABORT_FAULT)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = refused {
+                        actions.push((ifindex, abort(reason), None));
+                        pending_error = Some(j1939_abort_errno(reason));
+                        state.tx = None;
                         return (actions, messages, err_messages, pending_error);
                     }
-                    if let Some(tx) = state.tx.as_mut().filter(|tx| ours(tx)) {
-                        tx.block_remaining = Some(payload[1] as u32);
-                        if !etp {
-                            tx.next_packet = packet;
-                        }
-                        tx.block_start = tx.next_packet;
+                    tx.block_remaining = Some(grant);
+                    tx.next_packet = packet;
+                    tx.block_start = packet;
+                    let frames = j1939_tx_pump(state, now);
+                    if let Some(tx) = state.tx.as_mut() {
+                        tx.cts_unused = frames.is_empty();
                         // A grant that starts past the last packet sends
                         // nothing, and the session then times out.
-                        tx.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
-                        for frame in j1939_tx_pump(state, now) {
-                            actions.push((ifindex, frame, None));
-                        }
+                        tx.deadline = Some(now.saturating_add(if grant == 0 {
+                            J1939_HOLD_TIMEOUT_NS
+                        } else {
+                            J1939_TP_TIMEOUT_NS
+                        }));
+                    }
+                    for frame in frames {
+                        actions.push((ifindex, frame, None));
                     }
                 }
                 // ETP DPO (0x16): packet offset for the DTs
@@ -2737,8 +2956,21 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                     if let Some(session) = state
                         .rx
                         .iter_mut()
-                        .find(|s| s.src_addr == src_addr && s.pgn == cm_pgn && s.etp)
+                        .find(|s| s.src_addr == src_addr && s.dest_addr == dest_addr && s.etp)
                     {
+                        // `j1939_xtp_rx_cmd_bad_pgn`.
+                        if session.pgn != cm_pgn {
+                            let refusal = j1939_abort(
+                                state.prio,
+                                true,
+                                src_addr,
+                                dest_addr,
+                                J1939_ABORT_DPO_PGN,
+                                cm_pgn,
+                            );
+                            actions.push((ifindex, refusal, None));
+                            return (actions, messages, err_messages, pending_error);
+                        }
                         session.next_packet = offset + 1;
                         session.block_start = session.next_packet;
                         session.since_cts = 0;
@@ -2748,6 +2980,24 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                 // End of message acknowledgement (TP 0x13,
                 // ETP 0x17).
                 0x13 | 0x17 => {
+                    // `j1939_xtp_rx_cmd_bad_pgn`: one for another message is
+                    // refused, and the transfer goes on.
+                    if payload.len() >= 8
+                        && local == Some(dest_addr)
+                        && state.tx.as_ref().is_some_and(|tx| {
+                            tx.pgn != cm_pgn && tx.dest_addr == src_addr && tx.etp == etp && !tx.bam
+                        })
+                    {
+                        let refusal = j1939_abort(
+                            state.prio,
+                            etp,
+                            src_addr,
+                            dest_addr,
+                            J1939_ABORT_OTHER,
+                            cm_pgn,
+                        );
+                        actions.push((ifindex, refusal, None));
+                    }
                     if let Some(tx) = state
                         .tx
                         .take_if(|tx| tx.pgn == cm_pgn && tx.dest_addr == src_addr)
@@ -2777,7 +3027,8 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                         .is_some_and(|tx| tx.pgn == cm_pgn && tx.dest_addr == src_addr)
                     {
                         state.tx = None;
-                        pending_error = Some(errno::ECONNREFUSED);
+                        let reason = payload.get(1).copied().unwrap_or(J1939_ABORT_OTHER);
+                        pending_error = Some(j1939_abort_errno(reason));
                     }
                 }
                 _ => {}
@@ -2866,25 +3117,9 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                         actions.push((ifindex, ack, None));
                     }
                 }
-            } else if !session.bam && session.since_cts >= J1939_CTS_BLOCK as u32 {
-                session.since_cts = 0;
-                session.block_start = session.next_packet;
-                if let Some(dest) = local {
-                    let cts = if etp {
-                        let mut payload = alloc::vec![0x15u8, J1939_CTS_BLOCK, 0xff, 0xff, 0xff];
-                        payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
-                        j1939_frame(state.prio, j1939::PGN_ETP_CM, src_addr, dest, &payload)
-                    } else {
-                        let mut payload = alloc::vec![
-                            0x11u8,
-                            J1939_CTS_BLOCK,
-                            session.next_packet as u8,
-                            0xff,
-                            0xff,
-                        ];
-                        payload.extend_from_slice(&session.pgn.to_le_bytes()[..3]);
-                        j1939_frame(state.prio, j1939::PGN_TP_CM, src_addr, dest, &payload)
-                    };
+            } else if !session.bam && session.since_cts >= session.granted {
+                if let Some(src) = local {
+                    let cts = j1939_grant(session, state.prio, src);
                     actions.push((ifindex, cts, None));
                 }
             }
@@ -2926,24 +3161,16 @@ fn j1939_tick(state: &mut J1939State, now: u64, origin: u64) -> (Vec<TxAction>, 
             }
         } else {
             let tx = state.tx.take().expect("tx checked above");
-            pending_error = Some(errno::ETIMEDOUT);
-            let mut payload = alloc::vec![0xffu8, 3, 0xff, 0xff, 0xff];
-            payload.extend_from_slice(&tx.pgn.to_le_bytes()[..3]);
-            actions.push((
-                bound.ifindex,
-                j1939_frame(
-                    state.prio,
-                    if tx.etp {
-                        j1939::PGN_ETP_CM
-                    } else {
-                        j1939::PGN_TP_CM
-                    },
-                    tx.dest_addr,
-                    tx.src_addr,
-                    &payload,
-                ),
-                Some(origin),
-            ));
+            pending_error = Some(j1939_abort_errno(J1939_ABORT_TIMEOUT));
+            let abort = j1939_abort(
+                state.prio,
+                tx.etp,
+                tx.dest_addr,
+                tx.src_addr,
+                J1939_ABORT_TIMEOUT,
+                tx.pgn,
+            );
+            actions.push((bound.ifindex, abort, Some(origin)));
         }
     }
     let local = state.local_addr(bound.ifindex);
@@ -4451,6 +4678,7 @@ mod kernel_smoke {
                 next_packet: 1,
                 block_start: 1,
                 block_remaining: None,
+                cts_unused: false,
                 etp,
                 bam,
                 deadline: None,
@@ -4520,7 +4748,7 @@ mod kernel_smoke {
             return TestResult::Fail("a grant past the last packet sent something");
         }
         let (_, error) = j1939_tick(&mut st, NOW + J1939_TP_TIMEOUT_NS, 0);
-        if st.tx.is_some() || error != Some(errno::ETIMEDOUT) {
+        if st.tx.is_some() || error != Some(errno::EHOSTUNREACH) {
             return TestResult::Fail("a transfer with nothing left to send did not time out");
         }
         for (etp, bam) in [(true, false), (false, true)] {
@@ -4537,24 +4765,346 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/can", smoke_j1939_cts_sends_the_granted_block);
 
-    /// `j1939_session_match`: requests-to-send from one address replace each
-    /// other, whatever message they announce.
-    fn smoke_j1939_one_receive_session_per_peer() -> TestResult {
+    /// `j1939_xtp_rx_cts_one`: a clear-to-send may grant all packets of the
+    /// message at once and no more, and one on top of another that nothing
+    /// was sent for ends the transfer, whether that one asked to wait or
+    /// started past the end.
+    fn smoke_j1939_cts_grants_no_more_than_the_message() -> TestResult {
         let mut st = state(false, false, 100);
-        for i in 0..64u32 {
-            let pgn = PGN + (i << 8);
-            let mut payload = alloc::vec![0x10u8, 100, 0, 15, 0xff];
-            payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
-            let rts = j1939_frame(j1939::PRIO_DEFAULT, j1939::PGN_TP_CM, LOCAL, PEER, &payload);
-            let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts, NOW);
-            if actions.len() != 1 || !st.rx.iter().any(|s| s.pgn == pgn) {
-                return TestResult::Fail("a request-to-send was not answered");
+        let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &cts(false, 15, 1), NOW);
+        if actions.len() != 15 || error.is_some() {
+            return TestResult::Fail("a grant of all 15 packets did not send them");
+        }
+        let mut st = state(false, false, 100);
+        let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &cts(false, 16, 1), NOW);
+        let abort: [u8; 8] = [0xff, 5, 0xff, 0xff, 0xff, 0x00, 0x23, 0x01];
+        if st.tx.is_some()
+            || error != Some(errno::ENOTRECOVERABLE)
+            || !matches!(actions.as_slice(), [(_, f, _)] if f.payload() == abort)
+        {
+            return TestResult::Fail("a grant of 16 packets of 15 did not cancel the transfer");
+        }
+        let mut st = state(false, false, 100);
+        let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &cts(false, 0, 1), NOW);
+        if !actions.is_empty()
+            || error.is_some()
+            || st.tx.as_ref().and_then(|tx| tx.deadline) != Some(NOW + J1939_HOLD_TIMEOUT_NS)
+        {
+            return TestResult::Fail("a request to wait did not hold the transfer");
+        }
+        let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &cts(false, 2, 1), NOW);
+        let abort: [u8; 8] = [0xff, 8, 0xff, 0xff, 0xff, 0x00, 0x23, 0x01];
+        if st.tx.is_some()
+            || error != Some(errno::EPROTO)
+            || !matches!(actions.as_slice(), [(_, f, _)] if f.payload() == abort)
+        {
+            return TestResult::Fail("a second grant in a row did not cancel the transfer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_cts_grants_no_more_than_the_message);
+
+    /// `j1939_etp_ctl_to_packet`: an extended clear-to-send names the packet
+    /// to go on from, and the data packet offset repeats it with the number
+    /// of packets that follow.
+    fn smoke_j1939_extended_cts_names_the_packet() -> TestResult {
+        // 2000 bytes are 286 packets.
+        for (grant, packet, follow) in [(3u8, 5u32, 3u8), (16, 285, 2)] {
+            let mut st = state(true, false, 2000);
+            let frame = cts(true, grant, packet);
+            let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &frame, NOW);
+            let Some(((_, offset, _), data)) = actions.split_first() else {
+                return TestResult::Fail("an extended grant sent nothing");
+            };
+            let before = (packet - 1).to_le_bytes();
+            let want: [u8; 8] = [
+                0x16, follow, before[0], before[1], before[2], 0x00, 0x23, 0x01,
+            ];
+            if offset.payload() != want || error.is_some() {
+                return TestResult::Fail("the data packet offset is not the one asked for");
+            }
+            let sequence: Vec<u8> = data.iter().map(|(_, f, _)| f.payload()[0]).collect();
+            let expected: Vec<u8> = (1..=follow).collect();
+            if sequence != expected {
+                return TestResult::Fail("not the packets that were asked for");
             }
         }
-        if st.rx.len() != 1 {
-            return TestResult::Fail("one peer holds more than one receive session");
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_extended_cts_names_the_packet);
+
+    /// `j1939_xtp_rx_cmd_bad_pgn`: a clear-to-send for a message that is not
+    /// being sent is refused and leaves the transfer alone.
+    fn smoke_j1939_cts_for_another_message_is_refused() -> TestResult {
+        let mut st = state(false, false, 100);
+        let other: [u8; 8] = [0x11, 2, 1, 0xff, 0xff, 0x00, 0x24, 0x01];
+        let frame = j1939_frame(j1939::PRIO_DEFAULT, j1939::PGN_TP_CM, LOCAL, PEER, &other);
+        let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &frame, NOW);
+        let abort: [u8; 8] = [0xff, 14, 0xff, 0xff, 0xff, 0x00, 0x24, 0x01];
+        if st.tx.is_none()
+            || error.is_some()
+            || !matches!(actions.as_slice(), [(_, f, _)] if f.payload() == abort)
+        {
+            return TestResult::Fail("a grant for another message was not refused alone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_cts_for_another_message_is_refused);
+
+    /// `j1939_session_tx_cts`: a grant is no larger than what is left of the
+    /// message and than what the sender takes at once, and names the packet
+    /// it starts at.
+    fn smoke_j1939_grants_fit_the_message_and_the_sender() -> TestResult {
+        for (etp, size, block, want) in [
+            (false, 100u32, 0xffu8, [0x11u8, 15, 1, 0xff, 0xff]),
+            (false, 100, 4, [0x11, 4, 1, 0xff, 0xff]),
+            (true, 2000, 0, [0x15, 255, 1, 0, 0]),
+        ] {
+            let bytes = size.to_le_bytes();
+            let (cm, mut payload) = if etp {
+                let rts = alloc::vec![0x14, bytes[0], bytes[1], bytes[2], bytes[3]];
+                (j1939::PGN_ETP_CM, rts)
+            } else {
+                let packets = j1939_packets(size as usize) as u8;
+                let rts = alloc::vec![0x10, bytes[0], bytes[1], packets, block];
+                (j1939::PGN_TP_CM, rts)
+            };
+            payload.extend_from_slice(&PGN.to_le_bytes()[..3]);
+            let rts = j1939_frame(j1939::PRIO_DEFAULT, cm, LOCAL, PEER, &payload);
+            let mut st = state(false, false, 100);
+            let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts, NOW);
+            if !matches!(actions.as_slice(), [(_, f, _)] if f.payload()[..5] == want) {
+                return TestResult::Fail("the first grant is not what fits");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_grants_fit_the_message_and_the_sender);
+
+    /// A message larger than one grant passes between two sockets' states:
+    /// each side takes what the other sends, to the last packet.
+    fn smoke_j1939_transfers_complete_between_two_states() -> TestResult {
+        for (etp, len) in [(false, 100), (false, 1785), (true, 2000)] {
+            let mut sender = state(etp, false, len);
+            let mut receiver = state(false, false, 0);
+            receiver.tx = None;
+            if let Some(bound) = &mut receiver.bound {
+                bound.addr = PEER;
+            }
+            let bytes = (len as u32).to_le_bytes();
+            let mut payload = if etp {
+                alloc::vec![0x14, bytes[0], bytes[1], bytes[2], bytes[3]]
+            } else {
+                alloc::vec![0x10, bytes[0], bytes[1], j1939_packets(len) as u8, 0xff]
+            };
+            payload.extend_from_slice(&PGN.to_le_bytes()[..3]);
+            let cm = if etp {
+                j1939::PGN_ETP_CM
+            } else {
+                j1939::PGN_TP_CM
+            };
+            let mut to_receiver = VecDeque::new();
+            to_receiver.push_back(j1939_frame(j1939::PRIO_DEFAULT, cm, PEER, LOCAL, &payload));
+            let mut received = Vec::new();
+            // Every frame there is, and an end should they never stop.
+            for _ in 0..1000 {
+                let Some(frame) = to_receiver.pop_front() else {
+                    break;
+                };
+                let (replies, messages, _, error) =
+                    j1939_offer(&mut receiver, IFINDEX, &frame, NOW);
+                if error.is_some() {
+                    return TestResult::Fail("the receiver gave the transfer up");
+                }
+                received.extend(messages);
+                for (_, reply, _) in &replies {
+                    let (frames, _, _, error) = j1939_offer(&mut sender, IFINDEX, reply, NOW);
+                    if error.is_some() {
+                        return TestResult::Fail("the sender gave the transfer up");
+                    }
+                    to_receiver.extend(frames.into_iter().map(|(_, frame, _)| frame));
+                }
+            }
+            if sender.tx.is_some()
+                || !matches!(received.as_slice(), [m]
+                    if m.data.len() == len && m.data.iter().all(|b| *b == 0x5a))
+            {
+                return TestResult::Fail("the message did not arrive whole");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_transfers_complete_between_two_states);
+
+    /// A request-to-send from PEER for `size` bytes of the message `pgn`.
+    fn rts(etp: bool, size: u32, pgn: u32) -> CanFrame {
+        let bytes = size.to_le_bytes();
+        let (cm, mut payload) = if etp {
+            let rts = alloc::vec![0x14, bytes[0], bytes[1], bytes[2], bytes[3]];
+            (j1939::PGN_ETP_CM, rts)
+        } else {
+            let packets = j1939_packets(size as usize) as u8;
+            let rts = alloc::vec![0x10, bytes[0], bytes[1], packets, 0xff];
+            (j1939::PGN_TP_CM, rts)
+        };
+        payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
+        j1939_frame(j1939::PRIO_DEFAULT, cm, LOCAL, PEER, &payload)
+    }
+
+    /// Whether `actions` is one abort with `reason` for the message `pgn`.
+    fn is_abort(actions: &[TxAction], reason: u8, pgn: u32) -> bool {
+        let pgn = pgn.to_le_bytes();
+        let want = [0xff, reason, 0xff, 0xff, 0xff, pgn[0], pgn[1], pgn[2]];
+        matches!(actions, [(_, f, _)] if f.payload() == want)
+    }
+
+    /// `j1939_xtp_rx_rts_session_active`: while a message is coming in from
+    /// an address, a request-to-send for another one is refused, and one for
+    /// the same message ends the transfer.
+    fn smoke_j1939_one_receive_session_per_peer() -> TestResult {
+        let mut st = state(false, false, 100);
+        let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts(false, 100, PGN), NOW);
+        if actions.len() != 1 || st.rx.len() != 1 {
+            return TestResult::Fail("a request-to-send was not answered");
+        }
+        for i in 1..64u32 {
+            let other = PGN + (i << 8);
+            let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts(false, 100, other), NOW);
+            if !is_abort(&actions, J1939_ABORT_BUSY, other) {
+                return TestResult::Fail("another message was not refused as busy");
+            }
+        }
+        if st.rx.len() != 1 || st.rx[0].pgn != PGN {
+            return TestResult::Fail("a refused message disturbed the running transfer");
+        }
+        let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts(false, 100, PGN), NOW);
+        if !is_abort(&actions, J1939_ABORT_BUSY, PGN) || !st.rx.is_empty() {
+            return TestResult::Fail("the same message again did not end the transfer");
         }
         TestResult::Pass
     }
     kernel_test_in!("net/can", smoke_j1939_one_receive_session_per_peer);
+
+    /// `j1939_xtp_rx_rts_session_new`: messages of up to 1785 bytes take the
+    /// transport protocol, longer ones the extended one.
+    fn smoke_j1939_each_transport_has_its_sizes() -> TestResult {
+        for (etp, size, reason) in [
+            (false, 8, J1939_ABORT_FAULT),
+            (false, 1786, J1939_ABORT_FAULT),
+            (true, 1785, J1939_ABORT_FAULT),
+            (true, 0x0100_0000, J1939_ABORT_RESOURCE),
+        ] {
+            let mut st = state(false, false, 100);
+            let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts(etp, size, PGN), NOW);
+            if !is_abort(&actions, reason, PGN) || !st.rx.is_empty() {
+                return TestResult::Fail("a size of the other transport was not refused");
+            }
+        }
+        for (etp, size) in [(false, 9), (false, 1785), (true, 1786)] {
+            let mut st = state(false, false, 100);
+            let _ = j1939_offer(&mut st, IFINDEX, &rts(etp, size, PGN), NOW);
+            if st.rx.len() != 1 {
+                return TestResult::Fail("a size of the transport was refused");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_each_transport_has_its_sizes);
+
+    /// `j1939_xtp_abort_to_errno`: the sender's socket reports why the peer
+    /// ended the transfer. An end of message for another one is refused.
+    fn smoke_j1939_aborts_name_their_reason() -> TestResult {
+        for (reason, error) in [
+            (1u8, errno::EALREADY),
+            (2, errno::EMSGSIZE),
+            (3, errno::EHOSTUNREACH),
+            (5, errno::ENOTRECOVERABLE),
+            (250, errno::EPROTO),
+        ] {
+            let mut st = state(false, false, 100);
+            let abort = j1939_abort(j1939::PRIO_DEFAULT, false, LOCAL, PEER, reason, PGN);
+            let (_, _, _, got) = j1939_offer(&mut st, IFINDEX, &abort, NOW);
+            if st.tx.is_some() || got != Some(error) {
+                return TestResult::Fail("an abort does not report its reason");
+            }
+        }
+        let mut st = state(false, false, 100);
+        let ack = [0x13u8, 100, 0, 15, 0xff, 0x00, 0x24, 0x01];
+        let ack = j1939_frame(j1939::PRIO_DEFAULT, j1939::PGN_TP_CM, LOCAL, PEER, &ack);
+        let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &ack, NOW);
+        if !is_abort(&actions, J1939_ABORT_OTHER, 0x12400) || st.tx.is_none() {
+            return TestResult::Fail("an end of another message was not refused alone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_aborts_name_their_reason);
+
+    /// A controller with room for `room` frames.
+    #[derive(Debug)]
+    struct SmallFifo {
+        room: core::sync::atomic::AtomicUsize,
+        sent: IrqSafeSpinLock<Vec<u8>>,
+    }
+
+    impl CanDevice for SmallFifo {
+        fn transmit(&self, frame: &CanFrame) -> Result<(), i32> {
+            self.room
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |room| {
+                    room.checked_sub(1)
+                })
+                .map_err(|_| errno::ENOBUFS)?;
+            self.sent.lock().push(frame.payload()[0]);
+            Ok(())
+        }
+        fn set_up(&self, _up: bool, _bitrate: u32, _data_bitrate: u32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn state(&self) -> CanState {
+            CanState::ErrorActive
+        }
+    }
+
+    /// `j1939_tp_txtimer`: frames that the controller has no room for wait
+    /// and go out in their order.
+    fn smoke_j1939_frames_wait_for_room() -> TestResult {
+        let device = Arc::new(SmallFifo {
+            room: core::sync::atomic::AtomicUsize::new(3),
+            sent: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device.clone())
+        else {
+            return TestResult::Fail("cannot register a controller");
+        };
+        let result = (|| {
+            if can_open_stop(&name, true).is_err() {
+                return TestResult::Fail("cannot bring the controller up");
+            }
+            let mut st = state(false, false, 100);
+            if let Some(bound) = &mut st.bound {
+                bound.ifindex = ifindex;
+            }
+            let (actions, _, _, _) = j1939_offer(&mut st, ifindex, &cts(false, 15, 1), NOW);
+            queue_tx_actions(actions);
+            if *device.sent.lock() != [1, 2, 3] {
+                return TestResult::Fail("not what there was room for was sent");
+            }
+            device.room.store(100, Ordering::Release);
+            // The timer may be at them on another CPU.
+            for _ in 0..1_000_000 {
+                queue_tx_actions(Vec::new());
+                if device.sent.lock().len() == 15 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let expected: Vec<u8> = (1..=15).collect();
+            if *device.sent.lock() != expected {
+                return TestResult::Fail("the frames that waited did not follow in order");
+            }
+            TestResult::Pass
+        })();
+        unregister_device(&name);
+        result
+    }
+    kernel_test_in!("net/can", smoke_j1939_frames_wait_for_room);
 }

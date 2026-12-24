@@ -22,6 +22,9 @@ impl<B: Backend> Session<B> {
         if qos & IEEE80211_QOS_CTL_ACK_POLICY_MASK != IEEE80211_QOS_CTL_ACK_POLICY_BLOCKACK {
             return;
         }
+        self.without_agreement(tid, own, peer);
+    }
+    fn without_agreement(&mut self, tid: u8, own: [u8; 6], peer: [u8; 6]) {
         if self.station.control_pending.len() < 4 && self.station.rx_ba.unexpected(tid) {
             self.station
                 .control_pending
@@ -54,7 +57,10 @@ impl<B: Backend> Session<B> {
             let control = u16::from_le_bytes([frame[16], frame[17]]);
             let sequence = u16::from_le_bytes([frame[18], frame[19]]);
             if control & 0x0ffe == 4 && sequence & 15 == 0 {
-                self.station.rx_ba.bar((control >> 12) as u8, sequence >> 4);
+                let tid = (control >> 12) as u8;
+                self.station.rx_ba.bar(tid, sequence >> 4);
+                // ieee80211_rx_h_ctrl: without a session, one DELBA as for data.
+                self.without_agreement(tid, own, peer);
             }
             return true;
         }
@@ -71,7 +77,8 @@ impl<B: Backend> Session<B> {
         {
             return false;
         }
-        if header[25] == 0 && frame.len() == 33 {
+        // Elements, such as ADDBA Extension, may follow the fixed fields.
+        if header[25] == 0 && frame.len() >= 33 {
             let limit = if self.station.he_profile.is_some() {
                 ba::HE_WINDOW
             } else {
@@ -108,11 +115,15 @@ impl<B: Backend> Session<B> {
                 response[16..22].copy_from_slice(&peer);
                 response[24..29].copy_from_slice(&[3, 1, frame[26], status, 0]);
                 response[29] = (frame[27] & 0x3c) | 2;
+                if self.station.he_profile.is_some() {
+                    let data = ba::answer_extension(frame);
+                    response.extend_from_slice(&[ba::EID_ADDBA_EXT, 1, data]);
+                }
                 self.station.control_pending.push_back(response);
             }
             return true;
         }
-        if header[25] == 2 && frame.len() == 30 {
+        if header[25] == 2 && frame.len() >= 30 {
             let parameters = u16::from_le_bytes([frame[26], frame[27]]);
             if parameters & 0x0fff == 0x0800 && frame[28..30] != [0, 0] {
                 self.station.rx_ba.stop((parameters >> 12) as u8);
@@ -151,7 +162,7 @@ impl<B: Backend> Session<B> {
                         self.exchange_station(Command::Unified { id: 3 }, &record)
                             .await?;
                     }
-                    self.send_management(&request.response(own, peer), peer_wcid)
+                    self.send_action(&request.response(own, peer), peer_wcid)
                         .await?;
                     self.check_station_tx()?;
                     if !self.station.rx_ba.activate(tid, epoch) {
@@ -195,7 +206,7 @@ impl<B: Backend> Session<B> {
             }
             self.station.rx_ba.finish_stop(tid, epoch);
             let delba = request.delba_reason(own, peer, WLAN_REASON_QSTA_LEAVE_QBSS);
-            self.send_management(&delba, u16::from(link.peer())).await?;
+            self.send_action(&delba, u16::from(link.peer())).await?;
         }
         Ok(())
     }

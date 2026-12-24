@@ -240,7 +240,10 @@ impl HostAddresses {
             .take(PROTO_OFFLOAD_IPV6_MAX)
             .map(|addr| {
                 use narf_net::ipv6::addrs::AddrState;
-                let tentative = matches!(addr.state, AddrState::Tentative | AddrState::Invalid);
+                let tentative = matches!(
+                    addr.state,
+                    AddrState::Tentative | AddrState::Duplicate | AddrState::Invalid
+                );
                 (addr.addr, tentative)
             })
             .collect();

@@ -878,7 +878,7 @@ fn smoke_userspace_fcntl_setlk_conflict() -> TestResult {
     use crate::fd::locks;
     locks::__test_reset();
     // Same key, two owners, overlapping write requests.
-    let key = locks::FileKey::new(0xDEAD_BEEF, 0, 0);
+    let key = locks::FileKey::__test_object(0xDEAD_BEEF);
     let a = locks::Lock {
         kind: locks::LockKind::Posix,
         owner: 1,
@@ -3951,6 +3951,10 @@ fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     };
 
     crate::handlers::detach_controlling_tty(OWNER);
+    // CAP_SYS_ADMIN would pass both the read-mode check and the steal.
+    for task in [OWNER, OTHER] {
+        crate::handlers::__test_set_caps(task, 0, 0);
+    }
     let mut fail = None;
     if call(owner_wo, TIOCSCTTY, 0) != (-1i64) as u64 {
         fail = Some("write-only TIOCSCTTY did not return EPERM");
@@ -4017,6 +4021,7 @@ fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     crate::handlers::__test_reset_task_id_lookup();
     crate::handlers::__test_ctty_reset();
     crate::handlers::__test_pgid_reset();
+    crate::handlers::__test_caps_reset();
     crate::handlers::__test_sid_reset();
     __test_clear_global();
     match fail {

@@ -1182,11 +1182,14 @@ fn handle_amd_status(cpu: usize, backend: &Backend, client: &mut impl PmiClient)
 /// `x86_pmu_handle_irq`: a counter whose top bit is clear has passed zero.
 fn handle_sign_bits(cpu: usize, backend: &Backend, client: &mut impl PmiClient) -> u32 {
     let mut handled = 0;
-    for slot in 0..usize::from(backend.counters) {
+    let counters = COUNTERS[cpu]
+        .iter()
+        .enumerate()
+        .take(usize::from(backend.counters));
+    for (slot, state) in counters {
         if active_mask(cpu) & (1 << slot) == 0 {
             continue;
         }
-        let state = &COUNTERS[cpu][slot];
         let last_period = state.last.load(Ordering::Relaxed);
         if !backend.passed_zero(update(backend, state, slot)) {
             continue;

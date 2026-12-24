@@ -76,7 +76,10 @@ impl State {
         if agg.is_some() || !Self::fragment_needed(header + 8 + ethernet.len() - 14, threshold) {
             return Ok(false);
         }
-        if !self.rx_idle || !self.incoming.is_empty() || self.fragment_tx.is_some() {
+        // Unread input holds nothing back (`ieee80211_tx_h_fragment`). If it
+        // starts a rekey, a train that has not started is dropped and one that
+        // has started ends before the key reply goes out.
+        if self.fragment_tx.is_some() {
             return Err(Error::Busy);
         }
         // Capture original physical peer/program/source BEFORE any PN or SN.
@@ -147,18 +150,14 @@ impl State {
         self.progress_fragments(io)?;
         Ok(true)
     }
-    /// A late real RX prefix/credit refusal owns the logical management input
-    /// without consuming any SN/PN. The same retained station/source waits;
+    /// A credit refusal owns the logical management input without consuming any
+    /// SN/PN. The same retained station/source waits;
     /// it cannot rebind to another peer or physical owner.
     fn prepare_fragment_management(&mut self, io: &mut impl Io) -> Result<(), Error> {
         let Some(waiting) = self.fragment_wait.as_ref() else {
             return Ok(());
         };
-        if !self.rx_idle
-            || !self.pending.is_empty()
-            || self.delivered_reply.is_some()
-            || !io.packet_ready()
-        {
+        if !self.pending.is_empty() || self.delivered_reply.is_some() || !io.packet_ready() {
             return Ok(());
         }
         if waiting.kind == Kind::Action && self.security.as_ref().is_some_and(|s| !s.port_open()) {
@@ -235,7 +234,6 @@ impl State {
         if flight.pending.is_some()
             || !self.pending.is_empty()
             || !io.packet_ready()
-            || !self.rx_idle
             || self.delivered_reply.is_some()
         {
             return Ok(());

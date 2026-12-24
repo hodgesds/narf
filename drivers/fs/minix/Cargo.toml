@@ -33,6 +33,7 @@ default = ["builtin"]
 builtin = [
     "dep:narf-scheduler",
     "dep:narf-lib",
+    "dep:narf-rcu",
     "dep:narf-arch",
     "dep:narf-drivers",
     "dep:narf-driver-runtime",
@@ -59,6 +60,7 @@ narf-driver-macros = { path = "../../../driver-macros" }
 # Real kernel crates — present for `builtin`, absent for `module`.
 narf-scheduler = { path = "../../../scheduler", optional = true }
 narf-lib          = { path = "../../../lib", optional = true }
+narf-rcu          = { path = "../../../rcu", optional = true }
 narf-arch         = { path = "../../../arch", optional = true }
 narf-drivers      = { path = "../../", optional = true }
 narf-driver-runtime = { path = "../../runtime", optional = true }

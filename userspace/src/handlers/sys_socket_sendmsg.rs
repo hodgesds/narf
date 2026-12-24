@@ -149,11 +149,15 @@ pub(super) fn sendmsg_on_socket(
     }
 
     // `____sys_sendmsg`: ENOBUFS, before the control copy, for a length past
-    // INT_MAX and for one `sock_kmalloc` refuses. That is any length of
-    // `net.core.optmem_max` or more that does not fit the on-stack buffer.
-    if ctrl_len_u64 > i32::MAX as u64 || !crate::socket::sock_control_fits(ctrl_len_u64 as usize) {
+    // INT_MAX and for one `sock_kmalloc` refuses. That is a length which does
+    // not fit the on-stack buffer and which, with the option memory that the
+    // socket holds, reaches `net.core.optmem_max`. It is held until the end.
+    if ctrl_len_u64 > i32::MAX as u64 {
         return SendMsgResult::Error(ENOBUFS);
     }
+    let Some(_control_memory) = sock.optmem_for_control(ctrl_len_u64 as usize) else {
+        return SendMsgResult::Error(ENOBUFS);
+    };
     // AF_ALG reads its own `SOL_ALG` records (`af_alg_cmsg_send`) and skips
     // every other level, SCM_RIGHTS included: hand it the raw buffer and
     // give the generic SCM import nothing.
@@ -196,9 +200,17 @@ pub(super) fn sendmsg_on_socket(
         }
     }
 
+    // `packet_snd` judges the length before it copies.
+    let copy_errno = |errno: i64| {
+        if sock.domain == crate::socket::AF_PACKET {
+            sock.packet_copy_errno(total_len, dest.as_ref(), errno)
+        } else {
+            errno
+        }
+    };
     let mut total = match MessageBuffer::<128>::try_new(total_len) {
         Ok(buffer) => buffer,
-        Err(_) => return SendMsgResult::Error(ENOMEM),
+        Err(_) => return SendMsgResult::Error(copy_errno(ENOMEM)),
     };
     let mut copied = 0;
     // Revisit our frozen descriptors instead of allocating a second vector.
@@ -214,7 +226,7 @@ pub(super) fn sendmsg_on_socket(
         // SAFETY: the range was validated above; the guarded copy still catches
         // an unmap race and reports EFAULT rather than publishing partial data.
         if unsafe { copy_from_user(&mut total[copied..copied + len], ptr) }.is_err() {
-            return SendMsgResult::Error(14);
+            return SendMsgResult::Error(copy_errno(EFAULT));
         }
         copied += len;
     }

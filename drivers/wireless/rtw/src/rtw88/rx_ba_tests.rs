@@ -311,10 +311,16 @@ pub(super) fn original_amsdu<F: Fixture>() -> Result<(), &'static str> {
     let retired = ht::aggregate_block_ack(&f, &expected, 4, 7, 3)?;
     f.inject(&retired, 19, 0);
     f.pump();
-    if !f.received().is_empty() {
-        return Err("BlockAck aggregate admitted without a live recipient agreement");
+    // mac80211 looks at the Ack Policy only to order the frame.
+    if f.received() != expected {
+        return Err("BlockAck aggregate lost without a live recipient agreement");
     }
-    let standalone = ht::aggregate_sequence(&f, &expected, 4, 7, 3)?;
+    // The access point still aggregates: it hears once that it has no session.
+    let refusal = [3, 2, 0, 0x70, 38, 0];
+    if f.peer().lock().ba_controls.last().map(|b| &b[24..]) != Some(&refusal[..]) {
+        return Err("BlockAck aggregate without an agreement got no DELBA");
+    }
+    let standalone = ht::aggregate_sequence(&f, &expected, 5, 7, 4)?;
     f.inject(&standalone, 19, 0);
     f.pump();
     if f.received() != expected {
@@ -382,7 +388,7 @@ pub(super) fn original_amsdu<F: Fixture>() -> Result<(), &'static str> {
     Ok(())
 }
 /// One `station_poll()`, without the interface above it.
-fn station_step<F: Fixture>(f: &F) -> Result<Vec<Vec<u8>>, &'static str> {
+pub(super) fn station_step<F: Fixture>(f: &F) -> Result<Vec<Vec<u8>>, &'static str> {
     let mut retained = f
         .device()
         .lifecycle
@@ -433,9 +439,9 @@ pub(super) fn poll_budget<F: Fixture>() -> Result<(), &'static str> {
 }
 /// A receive queue that outlasts a step never ends the connection. A-MSDUs fill
 /// a step's output long before its frames run out, so later steps start with a
-/// backlog and read the ring only up to 64 queued; none is lost. A reply in flight
-/// holds the queue while the ring is still read for its receipt, so only what
-/// does not fit is dropped.
+/// backlog and read the ring only up to 64 queued; none is lost. A key reply in
+/// flight holds the queue while the ring is still read for its receipt; nothing is
+/// lost then either. An answer to a Block Ack request holds nothing.
 pub(super) fn receive_backlog<F: Fixture>() -> Result<(), &'static str> {
     let budget = super::station::RX_POLL_BUDGET;
     let (f, _) = fixture::<F>(true)?;
@@ -479,18 +485,45 @@ pub(super) fn receive_backlog<F: Fixture>() -> Result<(), &'static str> {
         expected.push(e);
         f.inject(&b, 19, 0);
     }
+    let mut drained = Vec::new();
+    for _ in 0..3 {
+        drained.extend(station_step(&f)?);
+    }
+    if drained != expected {
+        return Err("an ADDBA response on the air held received data back");
+    }
+    f.peer().lock().hold_decline = false;
+    f.controls().release.store(true, Ordering::Release);
+    f.pump();
+    f.peer().lock().qos = false;
+    let group = ht::group_rekey(&f)?;
+    // The group key frame is no QoS data and takes no number of TID 0.
+    f.peer().lock().data_sequence = budget as u16 + 6;
+    f.peer().lock().qos = true;
+    f.peer().lock().hold_data = true;
+    f.inject(&group, 19, 0);
+    f.pump();
+    if !f.controls().held.load(Ordering::Acquire) {
+        return Err("backlog key reply was not held");
+    }
+    let mut expected = Vec::new();
+    for label in 0..budget + 6 {
+        let (e, b) = raw(&f, label as u8)?;
+        expected.push(e);
+        f.inject(&b, 19, 0);
+    }
     for _ in 0..3 {
         if !station_step(&f)?.is_empty() {
             return Err("receive queue was worked off before the reply's receipt");
         }
     }
-    f.peer().lock().hold_decline = false;
+    f.peer().lock().hold_data = false;
     f.controls().release.store(true, Ordering::Release);
     let mut drained = Vec::new();
     for _ in 0..4 {
         drained.extend(station_step(&f)?);
     }
-    if drained != expected[..64] || !f.device().link_up() {
+    if drained != expected || !f.device().link_up() {
         return Err("frames queued behind a held reply were lost or ended the connection");
     }
     Ok(())
@@ -598,39 +631,41 @@ pub(super) fn receipt_and_delba<F: Fixture>() -> Result<(), &'static str> {
         let (early, b) = raw(&f, 41)?;
         let (second, c) = raw(&f, 40)?;
         f.inject(&c, 19, 0);
-        f.inject(&b, 19, 0);
         f.pump();
         if !f.received().is_empty() {
-            return Err("pre-CCX BA data delivered");
+            return Err("a session whose answer is on the air did not order its data");
         }
         if retire {
             f.inject(&delba(0, true), 0, 0);
             f.pump();
+        } else {
+            // `__ieee80211_start_rx_ba_session` has the session before it sends
+            // the answer, and nothing in mac80211 waits for that frame's ACK.
+            f.inject(&b, 19, 0);
+            f.pump();
+            if f.received() != vec![early, second] {
+                return Err("a session waited for its answer's receipt or lost its order");
+            }
         }
         f.controls().release.store(true, Ordering::Release);
         f.peer().lock().hold_decline = false;
         f.pump();
         if retire {
             if !f.received().is_empty() {
-                return Err("cancelled published proposal retained its opaque prefix");
+                return Err("an ended session passed on what it held");
             }
             f.peer().lock().data_sequence = 2;
             let (e, c) = raw(&f, 42)?;
             f.inject(&c, 19, 0);
             f.pump();
             if f.received() != vec![e] {
-                return Err("peer DELBA failed to cancel held proposal");
+                return Err("a DELBA behind an unacknowledged answer did not end the session");
             }
         } else {
-            if f.received() != vec![early, second] {
-                return Err(
-                    "published proposal prefix did not reorder/authenticate after exact CCX+idle",
-                );
-            }
             f.inject(&b, 19, 0);
             f.pump();
             if !f.received().is_empty() {
-                return Err("staged prefix replay was delivered twice");
+                return Err("a frame was delivered twice");
             }
             f.peer().lock().hold_decline = true;
             f.inject(&request(0, 3, 0, 64, 0), 0, 0);
@@ -638,17 +673,12 @@ pub(super) fn receipt_and_delba<F: Fixture>() -> Result<(), &'static str> {
             let (expected, next) = raw(&f, 44)?;
             f.inject(&next, 19, 0);
             f.pump();
-            if !f.received().is_empty() {
-                return Err("duplicate response escaped actual held native receipt");
+            if f.received() != vec![expected] {
+                return Err("an identical request reset the window or held its data back");
             }
             f.peer().lock().hold_decline = false;
             f.controls().release.store(true, Ordering::Release);
             f.pump();
-            if f.received() != vec![expected] {
-                return Err(
-                    "identical retry discarded the committed window or reset its actual head",
-                );
-            }
         }
         if !f.device().link_up() || f.retained() != retained {
             return Err("held BA response released native allocation");
@@ -664,16 +694,17 @@ pub(super) fn delba_before_submit<F: Fixture>() -> Result<(), &'static str> {
     f.inject(&request(0, 18, 0, 64, 0), 0, 0);
     f.inject(&original, 19, 0);
     f.pump();
+    // mac80211 delivers what comes between the request and its answer.
+    if f.received() != vec![before] {
+        return Err("data behind a request was lost or waited for the answer");
+    }
     f.controls().release.store(true, Ordering::Release);
     f.peer().lock().hold_decline = false;
     f.pump();
-    if !f.received().is_empty() {
-        return Err("pre-proposal original gained retrospective BA authority");
-    }
     f.inject(&original, 19, 0);
     f.pump();
-    if f.received() != vec![before] {
-        return Err("pre-proposal discard consumed PN or sequence");
+    if !f.received().is_empty() {
+        return Err("data behind a request came twice");
     }
     // Both originals are consumed in one real native RX batch. The DELBA
     // cancels the not-yet-proposed request, not merely a Table flag.
@@ -700,6 +731,130 @@ pub(super) fn delba_before_submit<F: Fixture>() -> Result<(), &'static str> {
         return Err("DELBA left an unsent positive control queued or released DMA");
     }
     agreement(&f, 1, 23, 0, 64, 0)?;
+    Ok(())
+}
+/// A fragmented frame ends its TID's session and is lost. The next one passes.
+pub(super) fn fragments<F: Fixture>() -> Result<(), &'static str> {
+    // mac80211 has the session before its answer is out, so also then.
+    for held in [false, true] {
+        let (f, _) = fixture::<F>(false)?;
+        if held {
+            f.peer().lock().hold_decline = true;
+            f.inject(&request(0, 7, 0, 64, 0), 0, 0);
+            f.pump();
+        } else {
+            agreement(&f, 0, 7, 0, 64, 0)?;
+        }
+        f.peer().lock().data_sequence = 0;
+        for label in [71, 72] {
+            let (whole, wire) = raw(&f, label)?;
+            let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+            first[1] |= 4;
+            last[22] |= 1;
+            last.extend_from_slice(&wire[46..]);
+            f.inject(&first, 19, 0);
+            f.inject(&last, 19, 0);
+            f.pump();
+            let expected = if label == 71 { Vec::new() } else { vec![whole] };
+            if f.received() != expected || !f.device().link_up() {
+                return Err("fragments and the session did not behave as in mac80211");
+            }
+        }
+        if held {
+            f.peer().lock().hold_decline = false;
+            f.controls().release.store(true, Ordering::Release);
+            f.pump();
+        }
+        let controls = f.peer().lock().ba_controls.clone();
+        if controls.len() != 2 || controls[1][24..] != [3, 2, 0, 0, 38, 0] {
+            return Err("a fragment did not end its session with one DELBA");
+        }
+    }
+    Ok(())
+}
+/// Traffic that never lets the ring run empty does not hold back a session.
+pub(super) fn busy_ring<F: Fixture>() -> Result<(), &'static str> {
+    let budget = super::station::RX_POLL_BUDGET;
+    let (f, _) = fixture::<F>(true)?;
+    f.peer().lock().data_sequence = 0;
+    f.inject(&request(0, 6, 0, 64, 0), 0, 0);
+    // More than a step reads.
+    for label in 0..8 {
+        let (_, b) = raw(&f, label)?;
+        f.inject(&b, 19, 0);
+    }
+    let mut passed = 0;
+    for _ in 0..14 {
+        for label in 0..budget {
+            let (_, b) = raw(&f, label as u8)?;
+            f.inject(&b, 19, 0);
+        }
+        passed += station_step(&f)?.len();
+    }
+    if passed < 13 * budget || !f.device().link_up() {
+        return Err("a busy ring held the frames of a new session back");
+    }
+    Ok(())
+}
+/// A repeated request leaves the session and what it holds alone. Every refused
+/// request gets its status, and a TID without a session one DELBA.
+pub(super) fn repeats_and_refusals<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(true)?;
+    agreement(&f, 0, 7, 0, 64, 0)?;
+    f.peer().lock().data_sequence = 0;
+    let (first, a) = raw(&f, 61)?;
+    let (second, b) = raw(&f, 62)?;
+    f.inject(&b, 19, 0);
+    f.pump();
+    // The same token: the answer was lost, or the request was sent again.
+    let mut again = request(0, 7, 0, 64, 0);
+    again[1] = 8;
+    again[22] = 0x10; // The first copy of this one was lost.
+    again.extend_from_slice(&[159, 1, 1]);
+    f.inject(&again, 0, 0);
+    f.pump();
+    if f.peer().lock().ba_controls.len() != 2 || !f.received().is_empty() {
+        return Err("a repeated request got no answer or moved the window");
+    }
+    f.inject(&a, 19, 0);
+    f.pump();
+    if f.received() != vec![first, second] {
+        return Err("a repeated request lost a held frame");
+    }
+    // Four refusals in one step: another timeout, delayed policy, a buffer over
+    // 64 and an unsupported TID. None ends the connection.
+    let mut delayed = request(1, 9, 0, 64, 0);
+    delayed[27] &= !2;
+    let refused = [
+        request(0, 7, 0, 64, 100),
+        delayed,
+        request(2, 10, 0, 65, 0),
+        request(9, 11, 0, 64, 0),
+    ];
+    for bytes in &refused {
+        f.inject(bytes, 0, 0);
+    }
+    for _ in 0..4 {
+        f.pump();
+    }
+    let answers: Vec<(u8, u8)> = {
+        let p = f.peer().lock();
+        p.declines.iter().map(|b| (b[26], b[27])).collect()
+    };
+    if answers != [(7, 37), (9, 38), (10, 38), (11, 37)] || !f.device().link_up() {
+        return Err("refused requests did not each get the status of mac80211");
+    }
+    for _ in 0..2 {
+        f.inject(&bar(3, 5), 0, 0);
+        f.pump();
+    }
+    let answers = {
+        let p = f.peer().lock();
+        (p.ba_controls.len(), p.ba_controls.last().cloned())
+    };
+    if answers.0 != 3 || answers.1.is_none_or(|b| b[24..] != [3, 2, 0, 0x30, 38, 0]) {
+        return Err("a BlockAckReq without a session was not refused once");
+    }
     Ok(())
 }
 pub(super) fn assets_and_fallback<F: Fixture>() -> Result<(), &'static str> {
@@ -805,11 +960,11 @@ pub(super) fn authority_and_uncertainty<F: Fixture>() -> Result<(), &'static str
         if !f.controls().held.load(Ordering::Acquire) {
             return Err("BA uncertainty did not reach actual held33-byte response");
         }
-        let (_, prefix) = raw(&f, 61)?;
-        f.inject(&prefix, 19, 0);
+        let (expected, original) = raw(&f, 61)?;
+        f.inject(&original, 19, 0);
         f.pump();
-        if !f.received().is_empty() {
-            return Err("unacknowledged proposal prefix authenticated early");
+        if f.received() != vec![expected] {
+            return Err("data behind a request waited for the answer's receipt");
         }
         if point < sources.len() {
             sources[point].revoke();
@@ -833,7 +988,7 @@ pub(super) fn authority_and_uncertainty<F: Fixture>() -> Result<(), &'static str
             });
         }
         if !f.received().is_empty() {
-            return Err("uncertain BA published its unacknowledged original prefix");
+            return Err("uncertain BA published a frame twice");
         }
         if f.retained() != retained {
             return Err("uncertain/revoked/cancelled BA released retained native DMA");
@@ -845,7 +1000,7 @@ pub(super) fn key_epoch<F: Fixture>() -> Result<(), &'static str> {
     let (f, _) = fixture::<F>(true)?;
     agreement(&f, 0, 5, 0, 64, 0)?;
     f.peer().lock().data_sequence = 1;
-    let (_, held) = raw(&f, 51)?;
+    let (first, held) = raw(&f, 51)?;
     f.inject(&held, 19, 0);
     f.pump();
     if !f.received().is_empty() {
@@ -860,22 +1015,75 @@ pub(super) fn key_epoch<F: Fixture>() -> Result<(), &'static str> {
     f.peer().lock().hold_data = true;
     f.pump();
     if !f.received().is_empty() {
-        return Err("buffered old BA data escaped during group reply");
+        return Err("buffered BA data passed its hole during the group reply");
     }
     if !f.controls().held.load(Ordering::Acquire) {
         return Err("real group reply not held");
     }
+    // Linux keeps receiving while the reply is on the air.
+    f.peer().lock().data_sequence = 2;
+    let (second, wire) = raw(&f, 52)?;
+    f.inject(&wire, 19, 0);
+    f.pump();
     f.controls().release.store(true, Ordering::Release);
     f.peer().lock().hold_data = false;
     f.pump();
     f.advance_ms(101);
     f.pump();
-    if !f.received().is_empty() || !f.device().link_up() {
-        return Err("old BA buffer survived key/reply epoch");
+    // `ieee80211_key_replace` leaves the sessions alone for a group key.
+    if f.received() != vec![first, second] || !f.device().link_up() {
+        return Err("a group rekey dropped the frames of a live session");
     }
-    // Old agreement is gone: no old BAR may manufacture a new session.
-    f.inject(&bar(0, 0), 0, 0);
+    f.peer().lock().data_sequence = 4;
+    let (later, wire) = raw(&f, 53)?;
+    f.inject(&wire, 19, 0);
     f.pump();
+    if !f.received().is_empty() {
+        return Err("a group rekey ended the session without a DELBA");
+    }
+    f.inject(&bar(0, 4), 0, 0);
+    f.pump();
+    if f.received() != vec![later] || !f.device().link_up() {
+        return Err("the session no longer took a BAR after a group rekey");
+    }
+    Ok(())
+}
+/// `rtw_tx_report_tx_status` tells mac80211 that a frame got no ACK, and
+/// mac80211 does nothing about an ADDBA response, a DELBA or a key reply.
+pub(super) fn unacknowledged<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(true)?;
+    f.controls().nack.store(true, Ordering::Release);
+    agreement(&f, 0, 5, 0, 64, 1)?;
+    f.peer().lock().data_sequence = 1;
+    let (_, wire) = raw(&f, 61)?;
+    f.inject(&wire, 19, 0);
+    f.pump();
+    if !f.received().is_empty() || !f.device().link_up() {
+        return Err("an ADDBA response without an ACK ended its session or the link");
+    }
+    f.controls().nack.store(true, Ordering::Release);
+    f.advance_ms(2);
+    f.pump();
+    if f.controls().nack.load(Ordering::Acquire) || !f.device().link_up() {
+        return Err("a DELBA without an ACK was not sent or ended the link");
+    }
+    f.peer().lock().qos = false;
+    let group = ht::group_rekey(&f)?;
+    f.peer().lock().qos = true;
+    f.controls().nack.store(true, Ordering::Release);
+    f.inject(&group, 19, 0);
+    f.pump();
+    if f.controls().nack.load(Ordering::Acquire) || !f.device().link_up() {
+        return Err("a key reply without an ACK was not sent or ended the link");
+    }
+    agreement(&f, 0, 6, 9, 64, 0)?;
+    f.peer().lock().data_sequence = 9;
+    let (expected, wire) = raw(&f, 62)?;
+    f.inject(&wire, 19, 0);
+    f.pump();
+    if f.received() != vec![expected] {
+        return Err("no new session after control frames without an ACK");
+    }
     Ok(())
 }
 pub(super) fn pre_m4_denial<F: Fixture>() -> Result<(), &'static str> {

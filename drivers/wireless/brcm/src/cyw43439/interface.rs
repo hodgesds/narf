@@ -11,6 +11,7 @@ use super::{
     station::Station,
     PacketTransport,
 };
+use crate::brcmfmac::irq::Signal;
 #[cfg(any(test, feature = "kernel-test"))]
 use alloc::vec;
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::Vec};
@@ -156,6 +157,8 @@ impl<R: Fullmac> State<R> {
             Ok(()) => {
                 self.pending = None;
                 self.telemetry.transmitted(priority, length);
+                // One frame per step: more may wait, and nothing announces them.
+                return Ok(consumed + 1);
             }
             Err(Error::Busy) => {}
             Err(error) => {
@@ -217,6 +220,9 @@ pub(crate) struct Lifecycle {
     /// Held from taking a batch of received frames until all are delivered. If
     /// the station is in use meanwhile, the rest stays here for the next pass.
     receive_turn: Mutex<VecDeque<Received>>,
+    /// What the worker sleeps on: the transport's interrupt signal, or one of
+    /// its own without a delivered vector. A sender raises it.
+    service: IrqSafeSpinLock<Arc<Signal>>,
     /// The worker, while another caller has that turn.
     receive_waiting: IrqSafeSpinLock<Option<Waker>>,
     /// The last step read from the bus, or took as many frames as it may.
@@ -244,6 +250,7 @@ impl Default for Lifecycle {
         Self {
             withdrawn: AtomicBool::new(false),
             receive_turn: Mutex::new(VecDeque::new()),
+            service: IrqSafeSpinLock::new(Signal::new()),
             receive_waiting: IrqSafeSpinLock::new(None),
             receive_left: AtomicBool::new(false),
             request: IrqSafeSpinLock::new(None),
@@ -736,7 +743,7 @@ impl<R: Fullmac + 'static> Device<R> {
             }
             if !self.up.load(Ordering::Acquire)
                 || state.station.external_port() == Some(false)
-                || !receive_admitted(&bytes, self.mac)
+                || !receive_admitted(&bytes)
             {
                 continue;
             }
@@ -1094,7 +1101,14 @@ impl<R: Fullmac + 'static> Device<R> {
             if let Some(state) = self.state.try_lock() {
                 wake = state.station.runtime.wake_source();
             }
-            let seen = wake.as_ref().map(|(signal, _)| signal.count());
+            let signal = {
+                let mut service = self.lifecycle.service.lock();
+                if let Some((interrupt, _)) = &wake {
+                    *service = interrupt.clone();
+                }
+                service.clone()
+            };
+            let seen = signal.count();
             let mut left = false;
             if self.ap_mode() == 6 {
                 self.monitor_worker().await;
@@ -1123,20 +1137,14 @@ impl<R: Fullmac + 'static> Device<R> {
                 narf_scheduler::yield_now().await;
                 continue;
             }
-            match (&wake, seen) {
-                (Some((signal, delivered)), Some(seen)) => {
-                    // brcmf_pcie_isr_thread wakes msgbuf service; the timer
-                    // is a missed-edge backstop (or the poll without MSI).
-                    let ms = crate::brcmfmac::irq::fallback_ms(*delivered);
-                    let fallback = core::pin::pin!(narf_time::sleep_cycles(
-                        narf_time::wall::ns_to_cycles(ms * 1_000_000)
-                    ));
-                    signal.wait(seen, fallback).await;
-                }
-                _ => {
-                    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
-                }
-            }
+            // brcmf_pcie_isr_thread wakes msgbuf service; the timer is a
+            // missed-edge backstop (or the poll without MSI).
+            let delivered = wake.as_ref().is_some_and(|(_, delivered)| *delivered);
+            let ms = crate::brcmfmac::irq::fallback_ms(delivered);
+            let fallback = core::pin::pin!(narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(
+                ms * 1_000_000
+            )));
+            signal.wait(seen, fallback).await;
         }
     }
 }
@@ -1159,19 +1167,25 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             .map_err(|_| ())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
-        let _publication = self.publication.lock();
-        if self.closing.load(Ordering::Acquire)
-            || !self.up.load(Ordering::Acquire)
-            || self.epoch.load(Ordering::Acquire) != epoch
         {
-            return Err(());
+            let _publication = self.publication.lock();
+            if self.closing.load(Ordering::Acquire)
+                || !self.up.load(Ordering::Acquire)
+                || self.epoch.load(Ordering::Acquire) != epoch
+            {
+                return Err(());
+            }
+            self.tx
+                .lock()
+                .as_mut()
+                .ok_or(())?
+                .try_send(frame)
+                .map_err(|_| ())?;
         }
-        self.tx
-            .lock()
-            .as_mut()
-            .ok_or(())?
-            .try_send(frame)
-            .map_err(|_| ())
+        // brcmf_netdev_start_xmit queues to the bus at once; here the worker does.
+        let signal = self.lifecycle.service.lock().clone();
+        signal.raise();
+        Ok(())
     }
     fn drain(&self) -> bool {
         if self.ap_mode() == 6 {
@@ -1923,13 +1937,12 @@ fn wireless_error(error: Error) -> WirelessError {
 /// (`interface_vif_ap.rs`) shells carry their per-bsscfg role owners.
 const VIF_ROLES: bool = true;
 struct Registered<R: Fullmac>(Arc<Device<R>>);
-fn receive_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
-    (14..=1514).contains(&bytes.len())
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
-        && bytes[12..14] != [0x88, 0x8e]
-        && (bytes[0] & 1 != 0 || bytes[..6] == local)
-        && bytes[6] & 1 == 0
-        && bytes[6..12] != [0; 6]
+/// What the stack gets of a received packet: any type, length and source, as
+/// from Linux `brcmf_netif_rx`, so 802.3 length frames too. A unicast packet
+/// for another address goes up as well: the stack knows it by
+/// `PACKET_OTHERHOST`. Not EAPOL, which belongs to the port's owner.
+fn receive_admitted(bytes: &[u8]) -> bool {
+    bytes.len() >= 14 && bytes[12..14] != [0x88, 0x8e]
 }
 /// EAPOL from the associated AP to this station (host-supplicant mode).
 fn eapol_admitted(bytes: &[u8], local: [u8; 6], peer: [u8; 6]) -> bool {
@@ -1938,9 +1951,9 @@ fn eapol_admitted(bytes: &[u8], local: [u8; 6], peer: [u8; 6]) -> bool {
         && bytes[..6] == local
         && bytes[6..12] == peer
 }
+/// Linux `brcmf_netdev_start_xmit` takes any type; also an 802.3 length.
 fn transmit_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
-    (14..=1514).contains(&bytes.len())
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
+    (14..=crate::brcmfmac::vif_demux::TX_FRAME_MAX).contains(&bytes.len())
         && bytes[6..12] == local
         && bytes[12..14] != [0x88, 0x8e]
 }
@@ -2114,35 +2127,53 @@ mod tests {
     fn smoke_cyw_interface_ethernet_address_and_control_port() -> TestResult {
         let local = [2, 1, 2, 3, 4, 5];
         let mut bytes = vec![2, 1, 2, 3, 4, 5, 2, 6, 7, 8, 9, 10, 8, 0];
-        if !receive_admitted(&bytes, local) || transmit_admitted(&bytes, local) {
+        if !receive_admitted(&bytes) || transmit_admitted(&bytes, local) {
             return TestResult::Fail("valid RX or foreign-source TX admission");
         }
         bytes[..6].copy_from_slice(&[4, 1, 2, 3, 5, 5]);
-        if receive_admitted(&bytes, local) {
-            return TestResult::Fail("foreign unicast accepted from wrong multicast byte");
+        if !receive_admitted(&bytes) {
+            return TestResult::Fail("a packet for another address was kept from the stack");
         }
         bytes[..6].copy_from_slice(&[1, 1, 2, 3, 4, 5]);
-        if !receive_admitted(&bytes, local) {
+        if !receive_admitted(&bytes) {
             return TestResult::Fail("multicast destination rejected");
         }
         bytes[6..12].copy_from_slice(&local);
         if !transmit_admitted(&bytes, local) {
             return TestResult::Fail("own-source multicast TX rejected");
         }
-        bytes[12..14].copy_from_slice(&[0x05, 0xff]);
-        if transmit_admitted(&bytes, local) || receive_admitted(&bytes, local) {
-            return TestResult::Fail("802.3 length escaped Ethernet-II admission");
+        let mut zero = bytes.clone();
+        zero[..6].fill(0);
+        if !transmit_admitted(&zero, local) {
+            return TestResult::Fail("a packet was refused for its destination");
         }
-        bytes[12..14].copy_from_slice(&[0x06, 0]);
-        if !transmit_admitted(&bytes, local) || !receive_admitted(&bytes, local) {
-            return TestResult::Fail("Ethernet-II minimum type rejected");
+        // 802.3 lengths, the lowest Ethernet-II type and a VLAN tag.
+        for kind in [[0, 0], [0x05, 0xff], [0x06, 0], [0x81, 0]] {
+            bytes[12..14].copy_from_slice(&kind);
+            if !transmit_admitted(&bytes, local) || !receive_admitted(&bytes) {
+                return TestResult::Fail("a packet was refused for its type field");
+            }
+        }
+        // A full MTU behind one VLAN tag, and past the longest frame.
+        let longest = crate::brcmfmac::vif_demux::TX_FRAME_MAX;
+        for (length, sent) in [(1518, true), (longest, true), (longest + 1, false)] {
+            let mut long = bytes.clone();
+            long.resize(length, 0);
+            if transmit_admitted(&long, local) != sent || !receive_admitted(&long) {
+                return TestResult::Fail("VLAN-tagged full-size packet refused, or TX unbounded");
+            }
+        }
+        let mut nobody = bytes.clone();
+        nobody[6..12].fill(0);
+        if !receive_admitted(&nobody) || transmit_admitted(&nobody, local) {
+            return TestResult::Fail("a received packet was refused for its source");
         }
         bytes[12..14].copy_from_slice(&[0x88, 0x8e]);
-        if transmit_admitted(&bytes, local) || receive_admitted(&bytes, local) {
+        if transmit_admitted(&bytes, local) || receive_admitted(&bytes) {
             return TestResult::Fail("firmware-owned EAPOL escaped controlled port");
         }
         for end in 0..14 {
-            if transmit_admitted(&bytes[..end], local) || receive_admitted(&bytes[..end], local) {
+            if transmit_admitted(&bytes[..end], local) || receive_admitted(&bytes[..end]) {
                 return TestResult::Fail("truncated Ethernet admitted");
             }
         }

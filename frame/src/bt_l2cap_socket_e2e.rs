@@ -200,17 +200,19 @@ fn e2e_bt_l2cap_socket_over_real_pump() -> TestResult {
         narf_bluetooth::pump::take_pending_channel,
         narf_bluetooth::pump::pending_channel,
         narf_bluetooth::pump::send_channel,
-        narf_bluetooth::pump::drain_channel_rx,
-        narf_bluetooth::pump::channel_rx_pending,
+        narf_bluetooth::pump::read_channel,
         narf_bluetooth::pump::disconnect_channel,
     );
     narf_filesystem::bluetooth::install_bt_rfcomm_handlers(
         narf_bluetooth::pump::take_pending_rfcomm,
         narf_bluetooth::pump::pending_rfcomm,
         narf_bluetooth::pump::send_rfcomm,
-        narf_bluetooth::pump::drain_rfcomm_rx,
-        narf_bluetooth::pump::rfcomm_rx_pending,
+        narf_bluetooth::pump::read_rfcomm,
         narf_bluetooth::pump::close_rfcomm_dlc,
+    );
+    narf_filesystem::bluetooth::install_bt_channel_handlers(
+        narf_bluetooth::pump::channel_ready,
+        narf_bluetooth::pump::set_buffers,
     );
 
     // Socket: bind L2CAP LE PSM 0x0080 BDADDR_ANY → listen.

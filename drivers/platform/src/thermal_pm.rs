@@ -16,7 +16,7 @@
 //! This module registers one `device_pm` entry, `platform-thermal`:
 //!
 //! - **Suspend is a no-op.** There is nothing to quiesce: the
-//!   `_TMP` poll task is executor-managed and quiesced by the S3
+//!   zones' `monitor` task is executor-managed and quiesced by the S3
 //!   phase machinery itself, and no driver holds state suspend
 //!   must save — `AcpiFan`'s cached on/off flag is invalidated
 //!   by resume (#1223), and `set_level` is otherwise a pure
@@ -77,8 +77,10 @@ fn suspend() -> Result<(), DeviceSuspendError> {
 /// Resume handler: reset cached power state, then re-assert the
 /// last driven cooling level so firmware's S3 amnesia does not
 /// leave the fans at the wrong speed — or powered off (#1223).
-/// No level ever driven means nothing to re-assert.
+/// No level ever driven means nothing to re-assert. Every zone is
+/// then read again (`acpi_thermal_complete`), in the monitor's task.
 fn resume() -> Result<(), DeviceSuspendError> {
+    narf_power::acpi_thermal::queue_check_all();
     match narf_power::thermal::current_cooling_level() {
         None => Ok(()),
         Some(level) => {

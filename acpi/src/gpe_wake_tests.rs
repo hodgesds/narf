@@ -214,3 +214,134 @@ kernel_test_in!(
     "acpi/gpe_wake",
     acpi_gpe_references_wake_mask_and_block_rewrites
 );
+
+/// `acpi_ev_gpe_dispatch` / `acpi_ev_finish_gpe`: a GPE is off from its
+/// interrupt until it was served. The status of an edge GPE is cleared before,
+/// that of a level GPE after; a raw handler's GPE stays on.
+#[cfg(target_arch = "x86_64")]
+fn gpe_is_off_while_it_is_served() -> TestResult {
+    let block = GpeBlockInfo {
+        address: 0x700,
+        byte_count: 4,
+        base_gsi: 64,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    // GPEs 65 (level), 66 (edge) and 67 (raw) latched; the firmware left them
+    // on.
+    let mut bytes = [0x0e, 0, 0x0e, 0];
+    // SAFETY: serialized smoke owning the scoped register model.
+    let mut registers = match unsafe { __test_registers(block, &mut bytes) } {
+        Ok(model) => model,
+        Err(_) => return TestResult::Fail("GPE byte model registration failed"),
+    };
+    let level = begin_dispatch_irq(block, 65, GpeDispatch::Level);
+    let edge = begin_dispatch_irq(block, 66, GpeDispatch::Edge);
+    let raw = begin_dispatch_irq(block, 67, GpeDispatch::Raw);
+    if [level, edge, raw] != [Some(true); 3] {
+        return TestResult::Fail("an enabled and latched GPE must be dispatched");
+    }
+    if registers.byte(0) != 0x02 || registers.byte(2) != 0x08 {
+        return TestResult::Fail("dispatch must turn level and edge off and clear edge and raw");
+    }
+    // The level source is still asserted: no second dispatch, no interrupt.
+    if begin_dispatch_irq(block, 65, GpeDispatch::Level).is_some() {
+        return TestResult::Fail("a GPE being served was dispatched again");
+    }
+    // Unmasking does not turn it on early either.
+    if acpi_mask_gpe(65, true).is_err()
+        || acpi_mask_gpe(65, false).is_err()
+        || registers.byte(2) != 0x08
+    {
+        return TestResult::Fail("unmask turned on a GPE that is being served");
+    }
+    // An edge that comes while the method runs stays latched for the enable.
+    registers.set_byte(0, 0x06);
+    if finish_dispatch(65, true) || finish_dispatch(66, true) || finish_dispatch(67, true) {
+        return TestResult::Fail("a claimed GPE was left off");
+    }
+    if registers.byte(0) != 0x04 || registers.byte(2) != 0x0e {
+        return TestResult::Fail("finish must clear level only and turn the GPEs on");
+    }
+    // Off by the time its method is done: it stays off.
+    registers.set_byte(0, 0x02);
+    let again = begin_dispatch_irq(block, 65, GpeDispatch::Level);
+    if again != Some(true)
+        || drop_runtime_reference(65).is_err()
+        || finish_dispatch(65, true)
+        || registers.byte(2) != 0x0c
+    {
+        return TestResult::Fail("finish turned on a GPE without a runtime enable");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("acpi/gpe_wake", gpe_is_off_while_it_is_served);
+
+/// A GPE nothing serves stays off after its first event; one a wake lease or an
+/// ACPI reference wants comes back on.
+#[cfg(target_arch = "x86_64")]
+fn unclaimed_gpe_stays_off_unless_it_may_wake() -> TestResult {
+    let block = GpeBlockInfo {
+        address: 0x700,
+        byte_count: 4,
+        base_gsi: 64,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    let mut bytes = [0x02, 0, 0x02, 0];
+    // SAFETY: serialized smoke owning the scoped register model; the lease is
+    // released before the model guard restores the FADT blocks.
+    let mut registers = match unsafe { __test_registers(block, &mut bytes) } {
+        Ok(model) => model,
+        Err(_) => return TestResult::Fail("GPE byte model registration failed"),
+    };
+    if begin_dispatch_irq(block, 65, GpeDispatch::Level) != Some(true)
+        || !finish_dispatch(65, false)
+        || registers.byte(0) != 0
+        || registers.byte(2) != 0
+    {
+        return TestResult::Fail("a GPE nothing serves must stay off");
+    }
+    enable_all_runtime_gpes();
+    if registers.byte(2) != 0 {
+        return TestResult::Fail("a resume turned on a GPE nothing serves");
+    }
+    // Its latch alone does not dispatch it again.
+    registers.set_byte(0, 0x02);
+    if begin_dispatch_irq(block, 65, GpeDispatch::Level).is_some() {
+        return TestResult::Fail("a GPE that was left off was dispatched");
+    }
+    // A wake lease turns it on, sees its event and keeps it on.
+    // SAFETY: the scoped model owns the registers.
+    let Ok(mut lease) = (unsafe { claim(65) }) else {
+        return TestResult::Fail("claim of the wake GPE");
+    };
+    registers.set_byte(0, 0x02);
+    if !lease.enabled()
+        || begin_dispatch_irq(block, 65, GpeDispatch::Level) != Some(true)
+        || !armed(65)
+        || registers.byte(2) != 0
+        || finish_dispatch(65, false)
+        || registers.byte(0) != 0
+        || registers.byte(2) != 0x02
+    {
+        return TestResult::Fail("a wake lease lost its GPE");
+    }
+    // Released while an event is being served: the enable it found was none.
+    registers.set_byte(0, 0x02);
+    let served = begin_dispatch_irq(block, 65, GpeDispatch::Level);
+    // SAFETY: the token belongs to this live model.
+    let released = unsafe { release(&mut lease) };
+    if served != Some(true) || released.is_err() || registers.byte(2) != 0 {
+        return TestResult::Fail("release during a dispatch differs");
+    }
+    if finish_dispatch(65, true) || registers.byte(0) != 0 || registers.byte(2) != 0 {
+        return TestResult::Fail("finish turned on a GPE whose lease is gone");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("acpi/gpe_wake", unclaimed_gpe_stays_off_unless_it_may_wake);

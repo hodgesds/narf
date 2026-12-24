@@ -95,8 +95,9 @@ acceptance remain separate.
   policy or grant station transmission. The API returns
   `wmi_runtime::ScanReport` with bounded raw-IE `ScanBss` entries, SNR,
   received/ignored counts and an explicit truncation flag. It correlates
-  firmware requestor/scan/vdev identities and never reuses a 12-bit scan ID
-  within an owner lifetime. A failed/malformed terminal, timeout or dropped
+  firmware requestor/scan/vdev identities. The 4095 scan IDs are used in turn
+  and start again at 1: a scan starts only after the terminal event of the one
+  before it (Linux uses one fixed `ATH10K_SCAN_ID`). A failed/malformed terminal, timeout or dropped
   post-publication future closes that owner until full reset, retaining DMA.
 - `pci::scan_active(frequencies_mhz, ssids)` uses the same retained physical
   owner for 1–16 explicit SSID entries, each 0–32 arbitrary bytes; an empty
@@ -771,8 +772,8 @@ acceptance remain separate.
   it. The shared plan intersects response Supported/Extended Rates with the
   original offer, preserving every beacon-mandatory basic rate. The resulting
   negotiated set, including optional-rate downgrades, enters native PEER_ASSOC.
-  Association remains one-shot; confirmed terminal teardown does not permit
-  another join without a future full reset/generation-fencing owner.
+  One peer associates once; the next join prepares a new one after the
+  teardown below was confirmed.
 - `pci::disconnect_station()` retires the current prepared/associated peer and
   stops station vdev0 through the retained `Radio`. It closes peer visibility
   before its first await, drains stale prerequest events, submits native
@@ -785,13 +786,33 @@ acceptance remain separate.
   second receive-quiescence check confirms terminal stop. Foreign events and
   stale pre-STOP receipts cannot substitute for these events. A late peer MAP
   invalidates the stop transaction. Every receive iteration yields and has a
-  deadline plus event bound. Failure, cancellation and even successful teardown
-  leave this owner closed. `StationDisconnected { bssid, frequency,
-  synchronous_delete }` reports firmware peer/vdev retirement only; all CE/HTT/
-  WMI/firmware DMA stays retained until a whole-device reset/drain proof, which
-  the registered Device's worker requests (automatic recovery below).
-  Teardown sends no over-air deauthentication and makes no PM, DMA reclamation
-  or rejoin claim. The registered Device closes host carrier and security
+  deadline plus event bound. Events of the peer being removed are dropped.
+  Before the delete, 10.4 peer-flow-control frames firmware never fetched are
+  freed (`ath10k_mac_txq_unref`). While no live data owner serves the peer, a
+  fetch request is answered at once with zero counts
+  (`ath10k_htt_rx_tx_fetch_ind`), and none is left when the teardown ends. A
+  disconnect asked for by the host first sends a Deauthentication (reason 3),
+  protected under PMF. No command is sent twice for one peer.
+  `StationDisconnected { bssid, frequency, synchronous_delete }` reports
+  firmware peer/vdev retirement; the radio stays closed after it until the
+  Device's `Radio::release_station`.
+- **The next join uses the same radio** (`Radio::release_station`), as Linux
+  joins again on the same vdev after `ath10k_bss_disassoc`, the peer delete and
+  `ath10k_vdev_stop`. Each reopening advances the Device's `epoch`: a scan,
+  join or received packet from before it ends with the old association and
+  cannot close the next one. Of two joins at once the later is `Busy` and the
+  first one's link stays. The station's data owner goes; a frame firmware still
+  holds keeps its memory and id until its receipt. Power save, coexistence,
+  queued events and management receipts start afresh. What the vdev or the
+  radio keeps is programmed again when the next association or scan needs it:
+  the RTS/CTS setting, the WMM defaults for a BSS without WMM, and the whole
+  channel list after a wide association or a scan beside an association, but
+  not while the other netdev's link needs its own rows.
+  The radio stays closed, and only a full reset brings it back, when firmware
+  did not confirm every step, a teardown was cut short, firmware never mapped
+  the peer or removed it by itself, or something other than the association
+  failed (remain-on-channel, monitor, WoW, virtual interfaces).
+  The registered Device closes host carrier and security
   before awaiting this firmware transaction. All six native WMI dialects are covered;
   only TLV advertises the extra synchronous delete service.
 - `pci::recover()` retires a retained boot/runtime/radio generation and schedules
@@ -858,13 +879,25 @@ acceptance remain separate.
   restart it is in has reached `ATH10K_STATE_ON`, here a published station.
   Smokes: `smoke_ath10k_recovery_budget_counts_from_the_last_published_station`,
   `smoke_ath10k_recovery_budget_bounds_pinned_generations_for_the_boot`.
-  A closed station asks for the same recovery without counting a crash: a
-  lost link, a stopped scan, a completed disconnect and a join that failed
-  before it had a peer. The supervisor first waits 50 ms, so that a disconnect
-  that has closed the host side takes the radio and its frames go out.
-  Smokes: `smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop`,
-  `smoke_ath10k_completed_disconnect_asks_for_recovery`,
-  `smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired`.
+  A closed station needs no recovery when firmware confirms its end: after a
+  disconnect, a lost link, a stopped scan or a failed join the worker
+  (`cleanup_worker_step`) retires what is left and opens the same radio, and
+  after a lost link it joins the retained network again (credential replay
+  below). A request that arrives meanwhile waits for that. Otherwise the
+  worker asks for the same recovery without counting a crash. The supervisor
+  first waits 50 ms, so that a disconnect that has closed the host side takes
+  the radio and its frames go out.
+  Smokes: `smoke_ath10k_disconnect_and_join_again_on_the_same_radio`,
+  `smoke_ath10k_lost_association_is_retired_and_joined_again`,
+  `smoke_ath10k_link_lost_during_a_scan_joins_again_after_the_stop`,
+  `smoke_ath10k_dropped_join_is_retired_and_keeps_its_frame`,
+  `smoke_ath10k_join_without_a_peer_leaves_the_radio_usable`,
+  `smoke_ath10k_unconfirmed_disconnect_asks_for_recovery`,
+  `smoke_ath10k_second_join_leaves_the_first_ones_link`,
+  `smoke_ath10k_request_from_before_a_disconnect_ends_with_it`,
+  `smoke_ath10k_scan_ids_start_again_after_the_last_one`,
+  `smoke_ath10k_pfc_peer_removal_frees_unfetched_frames`,
+  `smoke_ath10k_pfc_disconnect_answers_an_open_fetch_request`.
   A failed retirement is `Outcome::Failed` and keeps
   the old DMA pinned. Success is `Outcome::Scheduled { attempt }`. The
   outcome is published through `pci::last_automatic_recovery`, and
@@ -1133,21 +1166,21 @@ acceptance remain separate.
   Packet progress refuses a removed channel or changed programmed power
   ceiling before consuming host TX or publishing native DMA. Such a change
   closes carrier and discards queued traffic; restoring policy cannot reopen
-  the terminal owner. Disconnect can still send DOWN/DELETE/STOP independently
+  that association. Disconnect can still send DOWN/DELETE/STOP independently
   of policy. A cfg-only policy-source seam exercises isolated live changes
   without installing fixture policy in the global database.
   Carrier starts closed and opens only after actual authorization. Disconnect,
   cancelled control operations, peer loss, malformed state and native progress
-  failure close carrier for the rest of the generation. The worker then hands
-  the generation to automatic recovery (`cleanup_worker_step`), and another
-  join uses the fresh one.
+  failure close carrier. The worker then retires the station and opens the
+  same radio for another join, or hands the generation to automatic recovery
+  (`cleanup_worker_step`).
 - **Associated scans:** the Device has a retained scan receipt owner for
   passive or directed/wildcard active scans on an authorized station vdev.
   Firmware's normal WMI scan scheduler handles home/off-channel PS and dwell,
   following Linux `mac.c::ath10k_hw_scan`. Twelve native conversation cases
   pass on x86_64 and aarch64; physical RF/board acceptance remains separate.
   Preflight binds the current associated BSSID and occupied permission before
-  reserving a nonwrapping scan ID. Active setup sends the native domain,
+  reserving the next scan ID. Active setup sends the native domain,
   minimum granted per-band power and a complete channel inventory before
   START_SCAN. Probe rows receive only their actual20MHz initiation permission;
   the home20/40/80MHz rows retain their occupied power and negotiated HT/VHT
@@ -1171,10 +1204,8 @@ acceptance remain separate.
   closes host traffic and returns Busy while this worker owns retirement;
   retry succeeds after the native teardown receipt. Physical-generation
   retirement prevents an old cleanup continuation from addressing a successor.
-  DMA stays retained and the failed owner requires full reset, which the
-  worker requests once this cleanup has ended, also when the link was lost
-  during the scan; this is no
-  receive-generation or recovery proof. Managed remain-on-channel/Public Action
+  The same radio then takes the next join, also when the link was lost during
+  the scan; without those receipts it stays closed for a full reset. Managed remain-on-channel/Public Action
   control uses the separate bounded owner below; native P2P roles remain separate.
   Scan setup/restore/STOP use cooperative retained WMI publication: HTC credits
   and sequence remain in Session, while native CE3 occupancy, bounce bytes and
@@ -1209,7 +1240,7 @@ acceptance remain separate.
   transition advances the copied-RX epoch and discards prior PPDU/receive staging.
   Host DATA, ordinary queued management and operator PS programming pause until
   the exact ROC terminal/home restore, preserving the original PTK/PN/carrier.
-  STARTED or CE/credit progress is insufficient: the matching nonwrapping scan
+  STARTED or CE/credit progress is insufficient: the matching scan
   ID/request/vdev must report FOREIGN_CHANNEL at the requested frequency before
   READY or an action descriptor. Passive scan flags and empty probe content are
   retained. Linux's WMI dwell/max-scan fields are set to the requested finite
@@ -2475,8 +2506,8 @@ peer, key or data authority.
   running: `disconnect_station` inside the client scope runs the same
   DOWN/PEER_DELETE/all-UNMAP/(SYNC_DELETE ACK)/STOP/VDEV_STOPPED proof on
   the client vdev and, once it completed, drops the slot's data owner and
-  clears the radio's failed latch (the home station's retirement still
-  keeps it). The client data owner's in-flight MSDU ids are disowned at
+  clears the radio's failed latch. A link lost, or a join that failed, on one
+  of the two netdevs leaves the other's link: it waits until the lost one is retired. The client data owner's in-flight MSDU ids are disowned at
   the HTT layer (`htt::Runtime::orphan_tx`): their TX slots keep the DMA
   until the firmware's completion, which then only frees it and is never
   delivered (`txrx.c::ath10k_txrx_tx_unref`), so no id is reused early;
