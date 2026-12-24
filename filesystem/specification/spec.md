@@ -4396,9 +4396,13 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
-On aarch64, `cpu` publishes `format/event` (the 16-bit architectural event
-number) and `events/*` aliases for cycles, instructions, cache-miss,
-branch and branch-miss only when the corresponding PMCEID bit is set.
+On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
+its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
+no `cpu`) with its `type`, `cpus` (the CPUs it counts on), `format/{event,long,
+rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
+of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
+bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
+as on Linux without a branch record buffer in use.
 `narf_trace` publishes Linux tracepoint type 2 and a 64-bit `id` config
 field for authoritative typed-event or dynamic-probe IDs.
 
@@ -4798,6 +4802,10 @@ pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SI
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
 pub fn set_perf_event_mlock_kb(kb: i32);
 ```
+
+`kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
+boots 0) lets user space read the counters of events that ask for it
+(`userspace/` §3.1, `armv8_pmu_sysctl_table`).
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata

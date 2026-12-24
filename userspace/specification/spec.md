@@ -3275,7 +3275,7 @@ page's `aux_offset`/`aux_size` do not describe (below the data area, another
 offset or size, not a power of two, a ring with no mapping left), `EPERM` past
 the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
-remains zero because direct userspace PMU reads are unavailable.
+is 0 while user space cannot read the event's counter (below).
 
 An open event costs its descriptor (`RLIMIT_NOFILE`) and its memory: the
 event, its scheduling state for every CPU id the firmware reported and, for a
@@ -3393,9 +3393,19 @@ counter can refuse user `RDPMC` by itself (Intel with
 `CPUID.(7,1):EAX[8]` and `CPUID.(0x23,0):EBX[2]`), a counter is put on with
 `RDPMC_USER_DISABLE` (event select bit 37, or bit 33 of the fixed counter's
 `IA32_FIXED_CTR_CTRL` field) unless the mode is 2, or the mode is 1 and the
-event belongs to a task (`intel_pmu_update_rdpmc_user_disable`). arm64
-offers no user counter access
-(`perf_user_access` is 0 and NARF has no such sysctl).
+event belongs to a task (`intel_pmu_update_rdpmc_user_disable`).
+
+On arm64 a task event is user-readable if its `config1` has the `rdpmc` bit
+(`__armv8_pmuv3_map_event`; `EINVAL` for a CPU event, `EOPNOTSUPP` with the
+`long` bit where the counters are 32 bits wide, except for CPU cycles). Its page
+has `cap_user_rdpmc` and a `pmc_width` of 32, or 64 for a `long` event. While
+`kernel.perf_user_access` is 1, `index` is the counter's number plus 1 from when
+the event gets a counter until it gives it back, and `offset` plus the counter,
+sign-extended, is the count. The PMU interrupt changes the counter, and the
+CPU's next mux timer pass, which it asks for, brings the page up to date.
+`time_zero` is the clock at a user counter value of 0 for either sign of the
+distance between the counter user space reads and the kernel's
+(`user_time_zero`).
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -3517,20 +3527,32 @@ nonzero hardware sampling period while the event is disabled. Updating a live
 or remotely active x86_64 event returns an error until a synchronous cross-CPU
 PMU control path exists; NARF does not defer the update and report false
 success.
-On aarch64, fixed-period `PERF_COUNT_HW_CPU_CYCLES` sampling uses the
-architectural 64-bit cycle counter, a firmware-discovered level-sensitive
-PMUv3 PPI, and the same deferred mmap-ring producer. The end-to-end QEMU gate
-requires a real PMCCNTR overflow, GICv3 dispatch, PMOVS acknowledgement, and
-visible mmap sample. Instructions, cache misses, branch instructions, branch
-misses, and raw architectural event numbers are admitted only when the
-corresponding PMCEID bit proves that the PMUv3 implementation supports them.
-Their programmable-counter overflows use the same PPI and deferred producer.
-Frequency mode adjusts the real next-overflow reload period from observed
-overflow timing. `PERF_EVENT_IOC_PERIOD` synchronously rearms an active
-current-CPU aarch64 counter or validates a disabled/switched-out event against
-a temporary real counter. A remotely active event returns an error until a
-synchronous IPI rendezvous exists. Sampling periods below 10,000 events return
-an error to prevent an interrupt storm.
+On aarch64 an event is one of an `ArmPmu` (`armpmu_event_init`,
+`__armv8_pmuv3_map_event`). `perf_event_open` finds it by the PMU's own type, by
+the type in the upper half of a hardware or cache `config`, or, as
+`perf_init_event` does, by asking every PMU, the last registered first.
+Hardware and cache events come from Linux's maps, those of the CPU model
+included, and are `ENOENT` when PMCEID does not name them; numbers out of range
+are `EINVAL`; a raw event is taken as given except CHAIN (`EINVAL`). An event of
+a CPU that is not the PMU's is `ENOENT`, one with a branch stack `EOPNOTSUPP`,
+sampling on a PMU without an interrupt `EOPNOTSUPP`, a threshold above
+`threshold_max` `EINVAL`, and a group that the counters could never hold at once
+or that mixes two PMUs `EINVAL` (`validate_group`). `exclude_user`,
+`exclude_kernel` and `exclude_hv` become the U, P and NSH filters;
+`exclude_host` counts guests, of which there are none.
+An open takes no counter. Every event of a CPU or a task is given one by the
+scheduler of the CPU it counts on, and a failed open, a disable or a close
+leaves none behind. Disabling, reading, resetting and
+`PERF_EVENT_IOC_PERIOD` act on the counter where it is, on another CPU through
+a synchronous call; a new period begins at once, or for an event that is off
+when it next counts. The counter's own 64-bit count has every period, so a
+sample adds none. The PMU interrupt has its handler from the first open on
+(`arm_pmu.c` requests it when it registers the PMU). It is an ordinary
+interrupt, as on Linux unless booted with `irqchip.gicv3_pseudo_nmi=1`: an
+overflow while interrupts are masked, which in NARF includes system calls, is
+sampled where they are unmasked. A frequency starts from 10^9 events a second.
+Fixed periods below 10,000 events are `EOPNOTSUPP` (`EINVAL` from
+`PERF_EVENT_IOC_PERIOD`), where Linux takes them and throttles.
 Successful `mmap(2)` commits emit `PERF_RECORD_MMAP` or `MMAP2` for executable
 and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`. File mappings
 carry the fd's recorded path and stable filesystem inode; anonymous mappings
@@ -3544,8 +3566,8 @@ main-stack VMA is emitted as `[stack]`; guard and kernel-private TLS mappings
 are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
-An absent PMU returns `ENODEV`, permitting upstream perf record/top to retry
-legacy cycles with software CPU/task clocks. Unsupported layouts retain
+An absent PMU returns `ENODEV` (`ENOENT` on aarch64), permitting upstream perf
+record/top to retry legacy cycles with software CPU/task clocks. Unsupported layouts retain
 `EOPNOTSUPP`; a sampling per-CPU event that finds no free counter at open
 retains `EBUSY`. Counting events never fail open for lack of a counter: they
 multiplex.
@@ -3568,8 +3590,8 @@ logical CPU; the switch-in path installs the shared PMI vector in each
 destination CPU before arming its first sampled counter. On x86_64, counting
 `pid == -1` events form the CPU context of their CPU: they hold no counter from
 open, are scheduled by that CPU, and multiplex like task events, so an
-oversubscribed CPU no longer returns `EBUSY`. A sampling `pid == -1` event, and
-any aarch64 one, still owns its counter from open to close.
+oversubscribed CPU no longer returns `EBUSY`. All `pid == -1` events on aarch64
+do the same; a sampling one on x86_64 still owns its counter from open to close.
 Rotation is Linux `perf_mux_hrtimer_handler`: one pinned hard-IRQ hrtimer per
 CPU, armed when a context on it has a waiting flexible group and ticking every
 `PERF_CPU_HRTIMER` (1000/HZ = 1 ms) while one does. Each tick schedules the

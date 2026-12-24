@@ -147,16 +147,16 @@ fn read_word(phys: u64, offset: u64) -> u64 {
 
 fn smoke_perf_software_clock_irq_records_and_lifecycle() -> TestResult {
     with_setup(|| {
-        #[cfg(target_arch = "aarch64")]
-        use narf_arch::aarch64::pmu::PmuError;
         #[cfg(target_arch = "x86_64")]
-        use narf_arch::x86_64::pmu::PmuError;
-        if crate::perf_event::pmu_open_errno(PmuError::NoPmu) != crate::errno::ENODEV
-            || crate::perf_event::pmu_open_errno(PmuError::UnsupportedEvent)
-                != crate::errno::EOPNOTSUPP
-            || crate::perf_event::pmu_open_errno(PmuError::NoFreeCounter) != crate::errno::EBUSY
         {
-            return Err("PMU absence no longer permits upstream perf's software fallback");
+            use crate::perf_event::pmu_open_errno;
+            use narf_arch::x86_64::pmu::PmuError;
+            if pmu_open_errno(PmuError::NoPmu) != crate::errno::ENODEV
+                || pmu_open_errno(PmuError::UnsupportedEvent) != crate::errno::EOPNOTSUPP
+                || pmu_open_errno(PmuError::NoFreeCounter) != crate::errno::EBUSY
+            {
+                return Err("PMU absence no longer permits upstream perf's software fallback");
+            }
         }
         let irq = TestIrq::new()?;
         for config in [PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_TASK_CLOCK] {

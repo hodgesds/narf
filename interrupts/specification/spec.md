@@ -253,7 +253,13 @@ pub struct ipi::ShootdownCpuStats { pub kernel_requests: u64, pub tagged_request
 pub fn ipi::cpu_stats(cpu: u32) -> ipi::ShootdownCpuStats;
 
 #[cfg(target_arch = "aarch64")]
-pub fn gic::configure_pmu_ppi(intid: u32) -> Result<(), ()>;
+pub fn gic::set_pmu_irq(cpu: usize, intid: u32) -> Result<(), ()>; // per_cpu(cpu_irq)
+#[cfg(target_arch = "aarch64")]
+pub fn gic::pmu_irq(cpu: usize) -> Option<u32>;
+#[cfg(target_arch = "aarch64")]
+pub fn gic::enable_pmu_irq();                    // this CPU's, after its PMU's reset
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn pmu_probe::probe(dtb: Option<u64>) -> usize; // registers the PMUs
 #[cfg(target_arch = "aarch64")]
 pub fn gic::gicd_typer() -> u32;
 
@@ -597,9 +603,18 @@ submission is bounded (~1 s per wait) and reports `GITS_CREADR.Stalled` as
 `ItsError::CmdStalled`. MSI-X (`narf_bus::msix`) and the Navi48 MSI route
 translate the PCI RID through `pci_device_id` before mapping.
 
-The PMU route accepts only private INTIDs 16–31, enables the current CPU's
-redistributor immediately, and is inherited by subsequent per-CPU GIC
-initialisation. Its input must come from firmware discovery.
+**PMU interrupts (aarch64).** Once the secondary CPUs are up,
+`pmu_probe::probe` registers the PMUs that firmware describes and enables their
+interrupts. With ACPI (`arm_pmu_acpi_probe`) the CPUs of one `MIDR_EL1` make one
+PMU, `armv8_pmuv3_N`, and the interrupt of each is its GICC's performance
+interrupt, where 0 is none. In a devicetree (`arm_pmu_platform.c`) each enabled
+node with a `compatible` of `armv8_pmu_of_device_ids` is one, named as there;
+its interrupt is a PPI of all CPUs or of a GIC partition, or one SPI for each
+CPU in `interrupt-affinity`. A node with several PPIs, with PPIs and SPIs, or
+with two SPIs for one CPU registers nothing. A PMU whose node has no interrupt
+counts and cannot sample; no default is assumed. Every CPU resets its PMU in
+its GIC initialisation and then enables its interrupt (`arm_perf_starting_cpu`),
+level-triggered. perf installs one handler per interrupt number, once.
 
 **Oneshot level INTx** (`oneshot::Line`, x86_64). For a device whose
 interrupt source only its owning task can clear (Linux
