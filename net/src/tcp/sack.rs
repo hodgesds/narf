@@ -28,7 +28,8 @@
 //! When out-of-order segments arrive, the SACK option carries
 //! the ranges held in the reassembly queue. First block is the
 //! most-recently-received range (RFC 2018 §4), remaining blocks
-//! are older ranges in MRU order.
+//! are older ranges in MRU order. A range that arrived twice goes
+//! in front of them, in one segment only (D-SACK, RFC 2883).
 //!
 //! Linux ref: `net/ipv4/tcp_input.c::tcp_sacktag_write_queue`,
 //! `net/ipv4/tcp_output.c::tcp_options_write`.
