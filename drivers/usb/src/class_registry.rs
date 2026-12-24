@@ -545,15 +545,19 @@ where
     });
 }
 
+/// Whether a bind runs for `slot_id` of `controller`, or for any of its
+/// slots.
+pub(crate) fn probing(controller: u8, slot_id: Option<u8>) -> bool {
+    PROBING
+        .lock()
+        .iter()
+        .any(|&(c, s)| c == controller && slot_id.is_none_or(|slot| slot == s))
+}
+
 /// Wait until no bind runs for `slot_id` of `controller`, or for any of its
 /// slots. The transfers of a bind have deadlines, so this ends.
 pub(crate) async fn wait_for_probes(controller: u8, slot_id: Option<u8>) {
-    let probing = || {
-        PROBING
-            .lock()
-            .iter()
-            .any(|&(c, s)| c == controller && slot_id.is_none_or(|slot| slot == s))
-    };
+    let probing = || probing(controller, slot_id);
     if !probing() {
         return;
     }
@@ -816,5 +820,39 @@ mod tests {
     kernel_test_in!(
         "drivers/usb/class_registry",
         smoke_usb_detach_waits_for_running_bind
+    );
+
+    /// While the detach waits for a bind, the controller's other devices
+    /// are still pumped: a keyboard does not go dead until the bind of an
+    /// unplugged adapter times out.
+    fn smoke_usb_detach_wait_pumps_the_other_devices() -> TestResult {
+        const CONTROLLER: u8 = 0xF1;
+        let mut cx = Context::from_waker(Waker::noop());
+        let bind = Probing::begin(CONTROLLER, 3);
+        if !probing(CONTROLLER, Some(3)) || probing(CONTROLLER, Some(4)) {
+            return TestResult::Fail("the running bind is not the one of its slot");
+        }
+        let pumps = core::cell::Cell::new(0u32);
+        let mut wait = Box::pin(crate::enumeration_wait::run(
+            wait_for_probes(CONTROLLER, Some(3)),
+            || pumps.set(pumps.get() + 1),
+        ));
+        for _ in 0..3 {
+            if wait.as_mut().poll(&mut cx).is_ready() {
+                return TestResult::Fail("detach did not wait for the running bind");
+            }
+        }
+        if pumps.get() != 3 {
+            return TestResult::Fail("the wait for a bind did not pump the other devices");
+        }
+        drop(bind);
+        if wait.as_mut().poll(&mut cx).is_pending() {
+            return TestResult::Fail("detach still waits after the bind ended");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/class_registry",
+        smoke_usb_detach_wait_pumps_the_other_devices
     );
 }

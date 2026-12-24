@@ -1045,7 +1045,17 @@ pub async fn detach_slot(xhci_dev: &Xhci, slot_id: u8) {
 /// entry. The slot stays.
 pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
     let controller = xhci_dev.id();
-    crate::class_registry::wait_for_probes(controller, Some(slot_id)).await;
+    // The bind's transfers may run into their deadlines. The controller's
+    // other devices keep reporting meanwhile, as in the other waits of the
+    // supervisor (Linux completes their URBs in the interrupt).
+    if crate::class_registry::probing(controller, Some(slot_id)) {
+        crate::resume_bound_ports(xhci_dev).await;
+        crate::enumeration_wait::run(
+            crate::class_registry::wait_for_probes(controller, Some(slot_id)),
+            || crate::pump_bound_devices(xhci_dev),
+        )
+        .await;
+    }
     // 1. Class bindings.
     unbind_classes(controller, slot_id);
     hid::raw::detach(controller, slot_id);

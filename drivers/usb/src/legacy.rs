@@ -3452,6 +3452,37 @@ async fn dispatch(
     bound
 }
 
+/// Take one report of every bound HID device and arm the next.
+fn pump_hid(bound: &mut BTreeMap<u8, Bound>) {
+    for b in bound.values_mut() {
+        if let Some((hid, dci)) = &mut b.hid {
+            let dci = *dci;
+            let mut buf = [0u8; 8];
+            match b.usb.poll_interrupt_in(dci, &mut buf) {
+                Ok(Some(n)) => {
+                    match hid {
+                        HidBinding::Keyboard(kbd) => {
+                            let mut report = [0u8; 8];
+                            report[..n.min(8)].copy_from_slice(&buf[..n.min(8)]);
+                            kbd.translate_report(crate::hid::KbdReport::from_bytes(report));
+                        }
+                        HidBinding::Mouse(mouse) => {
+                            mouse.translate_report(crate::hid::mouse::MouseReport::from_bytes(
+                                &buf[..n.min(8)],
+                            ));
+                        }
+                    }
+                    let _ = b.usb.arm_interrupt_in(dci, 8);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = b.usb.arm_interrupt_in(dci, 8);
+                }
+            }
+        }
+    }
+}
+
 /// Detach one bound device and its subtree.
 async fn detach_bound(
     controller: &Arc<LegacyController>,
@@ -3472,7 +3503,13 @@ async fn detach_bound(
         }
         // Drop HID binding (keyboard drop unregisters evdev).
         b.hid = None;
-        crate::class_registry::wait_for_probes(controller.id, Some(slot)).await;
+        // The other devices keep reporting while the bind runs into its
+        // deadlines.
+        crate::enumeration_wait::run(
+            crate::class_registry::wait_for_probes(controller.id, Some(slot)),
+            || pump_hid(bound),
+        )
+        .await;
         crate::class_registry::dispatch_unbind(controller.id, slot);
         controller.remove_device(slot).await;
         log_line(format_args!(
@@ -3496,33 +3533,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
     let mut root_retry: BTreeMap<u8, u64> = BTreeMap::new();
     loop {
         // HID pump.
-        for b in bound.values_mut() {
-            if let Some((hid, dci)) = &mut b.hid {
-                let dci = *dci;
-                let mut buf = [0u8; 8];
-                match b.usb.poll_interrupt_in(dci, &mut buf) {
-                    Ok(Some(n)) => {
-                        match hid {
-                            HidBinding::Keyboard(kbd) => {
-                                let mut report = [0u8; 8];
-                                report[..n.min(8)].copy_from_slice(&buf[..n.min(8)]);
-                                kbd.translate_report(crate::hid::KbdReport::from_bytes(report));
-                            }
-                            HidBinding::Mouse(mouse) => {
-                                mouse.translate_report(crate::hid::mouse::MouseReport::from_bytes(
-                                    &buf[..n.min(8)],
-                                ));
-                            }
-                        }
-                        let _ = b.usb.arm_interrupt_in(dci, 8);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let _ = b.usb.arm_interrupt_in(dci, 8);
-                    }
-                }
-            }
-        }
+        pump_hid(&mut bound);
         // Root disconnects.
         let mut gone: Vec<(u8, u8)> = Vec::new();
         for (port, slot) in &root_slot {

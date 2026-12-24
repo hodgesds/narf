@@ -886,7 +886,10 @@ also consult upstream Linux GPL sources.
   in `wait_for_probes` until no bind of that slot runs, and the wholesale
   detach until none of the controller does, as `device_lock` keeps probe and
   disconnect of an interface apart in Linux. So a bind cannot publish an
-  interface that its detach has already passed.
+  interface that its detach has already passed. While a supervisor waits for
+  the bind of one slot it resumes and pumps the controller's other devices
+  (`enumeration_wait::run`), so a keyboard works on while the bind of an
+  unplugged adapter runs into its deadlines.
 - Module datapath (`module_datapath`, the `narf_bus::module_usb::Datapath`
   backend behind the `narf_usb_*` kernel-ABI exports, installed with the
   registration host):
