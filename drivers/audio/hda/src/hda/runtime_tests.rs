@@ -4173,6 +4173,53 @@ kernel_test_in!(
     native_hda_pm_codec_state_change_wakes_a_parked_controller
 );
 
+/// While the system sleeps no runtime wake touches a parked controller (Linux
+/// `pm_runtime_disable`): the resume would take a controller that woke, and then
+/// lost its power, for one that runs. The resume sets it up again, also if
+/// something did wake it.
+fn native_hda_pm_codec_wake_waits_for_the_system_resume() -> TestResult {
+    let fixture = match Fixture::with(false, true) {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    dev.autosuspend_ms.store(10, Ordering::Release);
+    super::wait(|| false, 20);
+    if dev.autosuspend() != Autosuspend::Parked || dev.system_suspend().is_err() {
+        return TestResult::Fail("a parked controller goes through a system suspend");
+    }
+    // A plug event of codec 0 while the other CPUs still run.
+    // SAFETY: Fixture owns the fake MMIO until all test leases drop.
+    unsafe { dev.bar0.write16(REG_STATESTS, 1) };
+    if dev.autosuspend() != Autosuspend::Parked
+        || !dev.suspended.load(Ordering::Acquire)
+        || dev.ensure_active() != Err(HdaError::Suspended)
+    {
+        return TestResult::Fail("a runtime wake reached a controller of a sleeping system");
+    }
+    dev.jack_dirty.store(false, Ordering::Release);
+    // Not parked any more, as if a wake had come through.
+    dev.suspended.store(false, Ordering::Release);
+    if dev.system_resume().is_err()
+        || dev.suspended.load(Ordering::Acquire)
+        || !dev.jack_dirty.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("the system resume must set the controller up again");
+    }
+    // Runtime PM works again.
+    if dev.quiesce().is_err() || dev.ensure_active().is_err() {
+        return TestResult::Fail("the system resume must allow runtime wakes again");
+    }
+    if dev.system_resume().is_err() || dev.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("a resume without a suspend must leave the controller alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "audio/hda/pm-wake",
+    native_hda_pm_codec_wake_waits_for_the_system_resume
+);
+
 /// Linux `hda_call_codec_suspend` runs `hda_cleanup_all_streams` before
 /// D3: every converter still assigned a stream gets SET_CHANNEL_STREAMID 0
 /// and SET_STREAM_FORMAT 0 (`really_cleanup_stream`), so no converter keeps

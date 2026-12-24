@@ -433,7 +433,10 @@ busy every 1.5 s and so keeps it up, as Linux jackpoll does. System suspend
 PM) parks the controller whatever runtime PM holds: every stream's DMA stops
 and the stream must be prepared again (HDA has no PCM resume), codecs not
 already suspended go to D3, WAKEEN stays unarmed; only a stream that will not
-stop fails it. Park and wake
+stop fails it. From then to the system resume no runtime wake (a codec wake, a
+command) takes the controller out of its park, as runtime PM is disabled for a
+suspended device in Linux; the resume sets every controller up again, whatever
+state it seems to be in, since the sleep may have cut the power. Park and wake
 serialise on a PM lock, the park runs
 under the command lease and sets `suspended` before the reset, and the
 wake restarts the link and command I/O under the lease before the codecs
