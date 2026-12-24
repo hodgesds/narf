@@ -4951,16 +4951,22 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
   after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
   Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
-  record. A blocking receive that must wait consumes nothing and parks
-  until another whole record arrives. Decrypted records nobody read hold at
-  most `SO_RCVBUF` bytes of kernel memory, or twice the size of the receive
-  at hand; the rest stays encrypted, first in 64 KiB beside the socket and
-  then in TCP's queue, whose window closes. A `MSG_WAITALL` receive of records
-  so small that they reach that bound first returns what it has. Consecutive
-  empty data records are kept as one.
-- `read(2)` / `write(2)` on a TLS socket report protocol errors through
-  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
-  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+  record. `recv`, `recvmsg`, `read` and `readv` run in passes
+  (`handlers::sys_socket_recv::tls_recv` over `SocketFile::ktls_recv_pass`):
+  each hands the records that are there to the user, and the receive goes on
+  while another is ready, and sleeps for the next while short of its target
+  (`MSG_WAITALL`, `SO_RCVLOWAT`). A signal or `SO_RCVTIMEO`, which starts anew
+  with each record, ends it with what it got. A receive that cannot go on
+  after a pass (`MSG_PEEK`, a message of a `recvmmsg`) consumes nothing when it
+  must wait and parks until another whole record arrives. Decrypted records
+  nobody read hold at most `SO_RCVBUF` bytes of kernel memory, or twice the size
+  of such a receive; the rest stays encrypted, first in 64 KiB beside the
+  socket and then in TCP's queue, whose window closes. A `MSG_WAITALL` receive
+  that keeps records so small that they reach that bound first returns what it
+  has. Consecutive empty data records are kept as one.
+- `write(2)` on a TLS socket reports protocol errors through the generic file
+  path, so `EBADMSG` surfaces as that path's errno; `read`, `readv`, `recv`,
+  `recvmsg`, `send` and `sendmsg` carry them exactly.
 - `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
   network namespace.
 - Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the

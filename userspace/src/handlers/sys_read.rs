@@ -351,6 +351,30 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             }
             return;
         }
+        // `sock_read_iter` -> `tls_sw_recvmsg`, with its errno.
+        let nonblock = endpoint.nonblocking() || sock.is_nonblock();
+        if handler_sys_socket_recv::tls_receives_in_passes(ctx, &sock, 0, nonblock) {
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            let result = handler_sys_socket_recv::tls_recv(
+                ctx,
+                &sock,
+                count,
+                0,
+                nonblock,
+                resumed,
+                (0, 0),
+                |at, bytes| {
+                    // SAFETY: the complete destination range was validated above.
+                    unsafe { copy_to_user(user_ptr + at as u64, bytes) }.is_ok()
+                },
+            );
+            match result {
+                None => {}
+                Some(Ok(n)) => ctx.set_return(SyscallReturn::ok(n as u64)),
+                Some(Err(e)) => ctx.set_return(errno_ret(e.errno() as i64)),
+            }
+            return;
+        }
         // An AF_UNIX stream is read straight from its ring, blocking or
         // not: `SocketFile::read` would box a future around the same
         // receive, behind a staging buffer of the caller's full length.

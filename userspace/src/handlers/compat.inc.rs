@@ -23479,3 +23479,17 @@ pub(crate) use {
 
 #[cfg(feature = "native-ring")]
 pub(crate) use {handler_sys_bootstrap::sys_bootstrap, handler_sys_ring_kick::sys_ring_kick};
+
+/// Test hook: a kernel TLS receive (`tls_recv`) whose bytes go to `put`.
+#[doc(hidden)]
+pub(crate) fn __test_tls_recv(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    len: usize,
+    flags: u32,
+    nonblock: bool,
+    control: (u64, u64),
+    put: impl FnMut(usize, &[u8]) -> bool,
+) -> Option<Result<usize, crate::socket::SockError>> {
+    handler_sys_socket_recv::tls_recv(ctx, sock, len, flags, nonblock, None, control, put)
+}
