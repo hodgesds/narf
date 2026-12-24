@@ -2456,10 +2456,10 @@ and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
 `in_root`, `nd_jump_root`). The pinned root is the directory, not one
 dentry of it: on a filesystem outside the dcache, or after an eviction, a
 walk reaches it through another, and two dentries of one mount with the
-same inode or the same path are the same directory. Proc-fd
-magic links stop the walk with `PinnedTarget::MagicLink` and
-`/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
-`PinnedScope.stop_at_exe` asks for it) instead of being spelled. A
+same inode or the same path are the same directory. The links to open files,
+`/proc/[pid]/fd/N` and `/proc/[pid]/exe`, stop the walk with
+`PinnedTarget::MagicLink` instead of being spelled, and a final `exe` link with
+`PinnedTarget::ExeLink` when `PinnedScope.stop_at_exe` asks for it. A
 followed `/proc/<pid>` link of either kind, `root` and `cwd` included, stops
 the walk with `SymlinkLoop` under `PinnedScope.no_magiclinks` and with
 `CrossDevice` under `PinnedScope.no_jumps` (`nd_jump_link`). A symlink that is
@@ -2470,7 +2470,7 @@ it, before it uses the result. `PinnedSearch::start_at` says that the next
 components only spell the way to an object the caller holds (`HeldInode`: a
 `dirfd`, the target of a proc-fd link); that way is dropped from the record
 when the walk does arrive at that inode, and kept otherwise. The walk calls
-it itself for `/proc/[pid]/{root,cwd,exe}`, with the inode that
+it itself for `/proc/[pid]/{root,cwd}`, with the inode that
 `PinnedSearch::new`'s callback names.
 Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders

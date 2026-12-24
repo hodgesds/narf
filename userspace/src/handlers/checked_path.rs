@@ -516,9 +516,10 @@ impl CheckedPath {
     /// `LOOKUP_FOLLOW`: go on along a final symlink. The way it leads is checked
     /// like the way to it.
     ///
-    /// `-ENOENT` where that is the link of a descriptor whose file has lost its
-    /// name. Linux does find the file, but whoever calls this goes on by the
-    /// path, which is that of the link: see [`Self::follow_to_open_file`].
+    /// `-ENOENT` where that is the link to an open file, of a descriptor or that a
+    /// program runs from, which has lost its name. Linux does find the file, but
+    /// whoever calls this goes on by the path, which is that of the link: see
+    /// [`Self::follow_to_open_file`].
     pub(crate) fn follow(self) -> Result<Self, i64> {
         self.follow_to_open_file(false)?.with_a_name()
     }
@@ -539,6 +540,31 @@ impl CheckedPath {
             }
             _ => None,
         }
+    }
+
+    /// [`Self::open_link`], or the one that the walk ended at without following
+    /// it.
+    pub(crate) fn link_at_end(&self) -> Option<(u64, OpenLink)> {
+        let walked = self.walked.as_deref()?;
+        match &walked.target {
+            Some(PinnedTarget::Leaf {
+                name,
+                symlink: true,
+            }) if self.ends_at_symlink() => proc_open_link_in(&walked.dir, name),
+            _ => self.open_link(),
+        }
+    }
+
+    /// Whether the last directory that the walk was in is one of a procfs, so
+    /// that a name below `/proc` is what it looks like. A path that no dentry
+    /// walk took is given the benefit of the doubt.
+    pub(crate) fn is_in_procfs(&self) -> bool {
+        self.walked.as_deref().is_none_or(|walked| {
+            walked
+                .dir
+                .directory()
+                .is_some_and(|dir| dir.inode_attrs().dev == narf_filesystem::procfs::proc_dev())
+        })
     }
 
     /// Whether the walk ended at a symlink, which it did not follow. One that is
@@ -580,11 +606,23 @@ impl CheckedPath {
     /// a descriptor, and acts on the open file. `stop_at_exe` is what
     /// [`Self::follow_for_stat`] is about.
     pub(crate) fn follow_to_open_file(self, stop_at_exe: bool) -> Result<Self, i64> {
-        match self.landing(stop_at_exe)? {
-            Landing::Here => Ok(self),
-            Landing::There(path) => Ok(*path),
-            Landing::Unknown => self.expand(true),
+        let followed = match self.landing(stop_at_exe)? {
+            Landing::Here => self,
+            Landing::There(path) => *path,
+            Landing::Unknown => self.expand(true)?,
+        };
+        if followed.leads_nowhere() {
+            return Err(-ENOENT);
         }
+        Ok(followed)
+    }
+
+    /// Whether the walk ended at a link to an open file, and there is none: a
+    /// kernel thread runs no program, and a descriptor may be closed by now.
+    #[inline(never)]
+    fn leads_nowhere(&self) -> bool {
+        self.open_link()
+            .is_some_and(|(owner, link)| linked_file(owner, link).is_none())
     }
 
     /// Where the final link leads, by the dentries of the walk. Apart from

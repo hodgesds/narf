@@ -7124,7 +7124,7 @@ pub fn resolve_pinned_async<'a>(
                 // Push in reverse so the first target component pops
                 // off the queue next.
                 let target_component_count = target.split('/').filter(|s| !s.is_empty()).count();
-                // `/proc/<pid>/{root,cwd,exe}` jump to what they name
+                // `/proc/<pid>/{root,cwd}` jump to what they name
                 // (`nd_jump_link`). It is walked to by name here, which
                 // Linux does not do, so the way there is not checked.
                 if let Some(search) = search.as_deref_mut() {

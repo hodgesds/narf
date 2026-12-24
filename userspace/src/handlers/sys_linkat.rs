@@ -87,7 +87,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             }
         };
         let last = LastComponent::of(&new_raw);
-        let r = link_fd_node_impl(task, task, src_fd as u32, &new_abs, last);
+        let r = link_fd_node_impl(task, task, OpenLink::Fd(src_fd as u32), &new_abs, last);
         ctx.set_return(SyscallReturn::ok(r as u64));
         return;
     }
@@ -109,9 +109,11 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let proc_fd = if flags & AT_SYMLINK_FOLLOW != 0 {
+    let proc_link = if flags & AT_SYMLINK_FOLLOW != 0 {
         match walk_path(task, &old_eff, old_start.clone()) {
-            Ok(path) => parse_proc_fd_magic_link(task, &path),
+            Ok(path) => parse_proc_fd_magic_link(task, &path)
+                .map(|(owner, n)| (owner, OpenLink::Fd(n)))
+                .or_else(|| path.link_at_end()),
             Err(errno) => {
                 ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
@@ -121,7 +123,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         None
     };
     // `proc_pid_get_link`: `proc_fd_access_allowed`, as an open of the link.
-    if let Some((owner, _)) = proc_fd {
+    if let Some((owner, _)) = proc_link {
         if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
             ctx.set_return(errno_ret(EACCES));
             return;
@@ -134,7 +136,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    if let Some((owner, src_fd)) = proc_fd {
+    if let Some((owner, src)) = proc_link {
         // `linkat(…, "/proc/self/fd/N", …, AT_SYMLINK_FOLLOW)` means "give
         // the object this fd refers to another name", so linking the fd's
         // NODE is the direct answer — for an anonymous O_TMPFILE inode and
@@ -156,7 +158,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         // Instead: take the node route whenever the fd is live, and fall
         // back to the ordinary path-based link only if this filesystem
         // can't adopt a foreign node (-EOPNOTSUPP from `link_node`).
-        if fd::with_table(owner, |t| t.get(src_fd).is_some()).unwrap_or(false) {
+        if linked_file(owner, src).is_some() {
             let new_abs = match walk_path(task, &new_eff, new_start.clone()) {
                 Ok(path) => path,
                 Err(errno) => {
@@ -164,7 +166,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            let r = link_fd_node_impl(task, owner, src_fd, &new_abs, LastComponent::of(&new_eff));
+            let r = link_fd_node_impl(task, owner, src, &new_abs, LastComponent::of(&new_eff));
             if r != -EOPNOTSUPP {
                 ctx.set_return(SyscallReturn::ok(r as u64));
                 return;

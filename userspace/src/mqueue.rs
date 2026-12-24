@@ -1173,7 +1173,7 @@ pub(crate) fn notify_attrib_fd(task: u64, fd: u32) {
     if !fs_notify_active() {
         return;
     }
-    if let Some(name) = fd_name(task, fd).filter(|name| !name.deleted) {
+    if let Some(name) = fd_name(task, fd).filter(|name| name.leads_there()) {
         fs_notify(&name.path, IN_ATTRIB, false);
     }
 }
@@ -1189,7 +1189,7 @@ pub(crate) fn notify_modify_fd(task: u64, fd: u32) {
     if !fs_notify_active() {
         return;
     }
-    if let Some(name) = fd_name(task, fd).filter(|name| !name.deleted) {
+    if let Some(name) = fd_name(task, fd).filter(|name| name.leads_there()) {
         fs_notify(&name.path, IN_MODIFY, false);
     }
 }
@@ -1201,7 +1201,7 @@ pub(crate) fn notify_modify_description(description: &crate::fd::OpenFileDescrip
     if !fs_notify_active() {
         return;
     }
-    if let Some(name) = description.name().filter(|name| !name.deleted) {
+    if let Some(name) = description.name().filter(|name| name.leads_there()) {
         fs_notify(&name.path, IN_MODIFY, false);
     }
 }
@@ -2470,7 +2470,7 @@ pub fn sys_fanotify_mark(ctx: &mut dyn TrapContext) {
             ctx.set_return(err(ENOTDIR));
             return;
         }
-        let name = target.description.name().filter(|name| !name.deleted);
+        let name = target.description.name().filter(|name| name.leads_there());
         if name.is_some() {
             if let Err(errno) =
                 crate::handlers::open_file_permission(task, target.ops.as_ref(), may_read)

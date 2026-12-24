@@ -1700,7 +1700,7 @@ fn proc_link_inode(
         PidExtField::Root => root_pin(task).or_else(|| initial_fs_path(task))?,
         PidExtField::Cwd => pwd_pin(task)?,
         PidExtField::Exe => {
-            let exe = proc_exe_file(tid)?;
+            let exe = executable_of(task)?;
             return Some(narf_filesystem::HeldInode::of_file(exe.ops));
         }
         _ => return None,
@@ -3155,7 +3155,7 @@ pub(crate) fn proc_fd_magic_target(
 /// names: `owner` may have another root, and the file may be outside that of
 /// `task`, where it is [`HOST_ANCHORED`]. `None` for a file without a path.
 fn linked_fd_path(task: u64, owner: u64, fd: u32) -> Option<alloc::string::String> {
-    let name = crate::mqueue::fd_name(owner, fd).filter(|name| !name.deleted)?;
+    let name = crate::mqueue::fd_name(owner, fd).filter(|name| name.leads_there())?;
     Some(name_for(task, &name.path))
 }
 
@@ -3192,15 +3192,6 @@ fn proc_fd_link_owner(task: u64, user_path: &str) -> Option<(u64, u32)> {
     let n = parse_proc_self_fd(user_path)?;
     let (who, _) = user_path.strip_prefix("/proc/")?.split_once("/fd/")?;
     Some((proc_dir_task(task, who)?, n))
-}
-
-/// The link to an open file that `user_path` (caller view) is, if it is one:
-/// `(owning task, link)`.
-fn proc_open_link_owner(task: u64, user_path: &str) -> Option<(u64, OpenLink)> {
-    if let Some((owner, n)) = proc_fd_link_owner(task, user_path) {
-        return Some((owner, OpenLink::Fd(n)));
-    }
-    Some((proc_exe_link_owner(task, user_path)?, OpenLink::Exe))
 }
 
 /// The task that `/proc/<who>` is about, for a caller `task`: `self`,
@@ -3291,7 +3282,7 @@ fn open_link_landing(
 #[inline(never)]
 fn executable_landing(owner: u64) -> Option<ProcFdLanding> {
     let Some(exe) = executable_of(owner) else {
-        // Known by the name alone that its process gave it.
+        // Known by name alone: see `runs_by_name`.
         let name = executable_name_of(owner)?;
         let host = match (name.strip_prefix(HOST_ANCHORED), root_dir_prefix(owner)) {
             (Some(host), _) => alloc::string::String::from(host),
@@ -3300,14 +3291,20 @@ fn executable_landing(owner: u64) -> Option<ProcFdLanding> {
         };
         return Some(ProcFdLanding::Path(host));
     };
-    let is_there = |path: &str| {
+    let is_there = |name: &crate::fd::names::FileName| {
+        // On its own mount, whose flags count, and not on another namespace's
+        // copy of it (`check_mnt`).
+        let is_other_mount = |id| current_mount_id_at(&name.path) != Some(id);
+        if name.deleted || name.mount_id.is_some_and(is_other_mount) {
+            return false;
+        }
         let running = narf_filesystem::HeldInode::of_file(exe.ops.clone());
-        resolve_file_absolute_ext(path, false)
+        resolve_file_absolute_ext(&name.path, false)
             .is_some_and(|file| narf_filesystem::HeldInode::of_file(file).is(&running))
     };
     let name = exe.opened.as_ref().and_then(|opened| opened.name());
     Some(match name {
-        Some(name) if !name.deleted && is_there(&name.path) => {
+        Some(name) if is_there(&name) => {
             ProcFdLanding::Path(alloc::string::String::from(&*name.path))
         }
         _ => ProcFdLanding::Object(exe.ops),
@@ -3331,7 +3328,7 @@ fn open_file_landing(owner: u64, link: OpenLink) -> Option<ProcFdLanding> {
         return Some(ProcFdLanding::Object(ops));
     }
     Some(match name {
-        Some(name) if !name.deleted => {
+        Some(name) if name.leads_there() => {
             ProcFdLanding::Path(alloc::string::String::from(&*name.path))
         }
         _ => ProcFdLanding::Object(ops),
@@ -4709,50 +4706,19 @@ fn do_execve_resolved(
         // glibc's fexecve and systemd 257's sd-executor spawn open the binary
         // O_PATH then execve("/proc/self/fd/<N>").
         //
-        // Resolve either to the open file's real filesystem path (on-disk
-        // binary) or, failing that, the file itself: a memfd — systemd seals its
-        // sd-executor into one — or a program whose name is gone.
-        let mut nameless = None;
-        if let Some((owner, link)) = proc_open_link_owner(task, &path_owned) {
-            // `proc_pid_get_link`: `proc_fd_access_allowed`.
-            if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
-                ctx.set_return(errno_ret(EACCES));
+        // Either leads to the open file's real filesystem path (on-disk binary)
+        // or, failing that, to the file itself: a memfd — systemd seals its
+        // sd-executor into one — or a program whose name is gone. Whether the
+        // caller may follow it (`proc_fd_access_allowed`) is asked on the way.
+        walked = match walked.follow_to_open_file(false) {
+            Ok(walked) => walked,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
-            if let Some(real) = linked_path(task, owner, link) {
-                // The jump lands on the file: nothing on the way to it is
-                // searched.
-                let start = WalkStart::at(&real, linked_inode(owner, link));
-                walked = match walk_path(task, &real, start) {
-                    Ok(walked) => walked,
-                    Err(errno) => {
-                        ctx.set_return(SyscallReturn::ok(errno as u64));
-                        return;
-                    }
-                };
-                path_owned = real;
-            } else {
-                nameless = Some((owner, link));
-            }
-        } else if walked.ends_at_symlink() {
-            // One of them in another procfs, or by way of a symlink. Whether
-            // the caller may follow it is asked on the way.
-            walked = match walked.follow_to_open_file(false) {
-                Ok(walked) => walked,
-                Err(errno) => {
-                    ctx.set_return(SyscallReturn::ok(errno as u64));
-                    return;
-                }
-            };
-            nameless = walked.open_link();
-        }
-        if let Some((owner, link)) = nameless {
+        };
+        if let Some((owner, link)) = walked.open_link() {
             match read_linked_image(task, owner, link) {
-                // A kernel thread runs no program.
-                Ok(None) if link == OpenLink::Exe => {
-                    ctx.set_return(errno_ret(ENOENT));
-                    return;
-                }
                 Ok(image) => image_override = image,
                 Err(errno) => {
                     ctx.set_return(errno_ret(errno));
@@ -5116,6 +5082,8 @@ fn do_execve_resolved(
                 active,
             ));
             exec_file = Some(resolved_ops);
+            // Where the links that were followed led to.
+            cur_path = name_for(current_task_id(), &mount_path);
             exec_mount_path = Some(mount_path);
             break;
         }
@@ -5797,12 +5765,10 @@ fn proc_exe_link_owner(task: u64, path: &str) -> Option<u64> {
     proc_dir_task(task, path.strip_prefix("/proc/")?.strip_suffix("/exe")?)
 }
 
-/// The `/proc/<pid>/exe` link that the host path `path` is, for an open of it,
-/// unless all that is known of the program is a name, which is walked then.
-fn running_program_link(task: u64, path: &str) -> Option<(u64, OpenLink)> {
-    let owner = proc_exe_link_owner(task, visible_path_of(task, path)?)?;
-    let is_name = executable_of(owner).is_none() && executable_name_of(owner).is_some();
-    (!is_name).then_some((owner, OpenLink::Exe))
+/// Whether all that is known of the program that `owner` runs is a name, which
+/// is walked then. An exec always knows the file; the tests may not.
+fn runs_by_name(owner: u64) -> bool {
+    executable_of(owner).is_none() && executable_name_of(owner).is_some()
 }
 
 /// Parse `/proc/self/fd/<N>`, `/proc/thread-self/fd/<N>`,
@@ -6002,11 +5968,11 @@ pub(crate) fn read_linked_image(
     let Some((ops, description)) = linked_file(owner, link) else {
         return Ok(None);
     };
-    // `path_noexec` goes by the mount the file is on, which may be one that the
-    // owner's mount namespace has and that of the caller has not.
+    // The mount that the file is on may be one that the caller's mount namespace
+    // has not, where `path_noexec` does not look for it.
     let is_noexec = || {
-        let mount = mount_link_for_task(owner, description.name()?.mount_id?)?;
-        Some(mount.flags & narf_filesystem::mnt_flags::NOEXEC != 0)
+        let flags = narf_filesystem::mount_flags_of(description.name()?.mount_id?)?;
+        Some(flags & narf_filesystem::mnt_flags::NOEXEC != 0)
     };
     if path_noexec(&*ops, Some(&description))
         || (narf_filesystem::any_restricted_mounts() && is_noexec() == Some(true))
@@ -11559,43 +11525,37 @@ pub(crate) fn __test_forget_program(task: u64) {
     }));
 }
 
-fn proc_exe_file(pid: u64) -> Option<crate::proc_identity::ExecutableFile> {
-    let task = proc_pid_to_tid(pid);
-    crate::proc_identity::read(task, |state| state.exe_file.clone()).flatten()
-}
-
 /// Following an actual procfs executable inode lands on the retained file.
 /// A synthetic tree or ordinary symlink with the same spelling cannot jump.
 fn proc_exe_node_landing(
     caller: u64,
     node: &dyn narf_filesystem::FileOps,
 ) -> Result<Option<crate::proc_identity::ExecutableFile>, narf_filesystem::FsError> {
-    use narf_filesystem::procfs::pid_ext::{PidExtField, PidExtFile};
+    use narf_filesystem::procfs::pid_ext::PidExtFile;
     let Some(link) = node
         .as_any()
         .and_then(|node| node.downcast_ref::<PidExtFile>())
+        .filter(|link| link.is_exe())
     else {
         return Ok(None);
     };
-    if !matches!(link.field, PidExtField::Exe) {
-        return Ok(None);
-    }
-    let owner = proc_pid_to_tid(link.pid);
+    let owner = proc_pid_to_tid(link.thread());
     if !ptrace_may_access_mode(caller, owner, PtraceCreds::Fs) {
         return Err(narf_filesystem::FsError::PermissionDenied);
     }
-    Ok(proc_exe_file(link.pid))
+    Ok(executable_of(owner))
 }
 
-/// `/proc/[pid]/exe` hook — None until the task has exec'd.
+/// `/proc/[pid]/exe` hook, by a pid or a tid — None until the task has exec'd.
 pub fn proc_exe_path(pid: u64) -> Option<alloc::string::String> {
-    let (name, file) = crate::proc_identity::read(proc_pid_to_tid(pid), |state| {
-        (state.exe.clone(), state.exe_file.clone())
-    })?;
-    file.as_ref()
-        .and_then(executable_path)
+    let task = proc_pid_to_tid(pid);
+    executable_of(task)
+        .and_then(|exe| executable_path(&exe))
         // Of a file outside the root it was started in.
-        .or_else(|| Some(name?.trim_start_matches(HOST_ANCHORED).into()))
+        .or_else(|| {
+            let name = executable_name_of(task)?;
+            Some(name.trim_start_matches(HOST_ANCHORED).into())
+        })
 }
 
 /// `d_path` of the program `exe`, for the calling task.
@@ -13374,9 +13334,9 @@ pub fn fd_path_of(pid: u64, n: u32) -> Option<narf_filesystem::procfs::ProcFdSna
 /// PID (as systemd's forked mount helpers routinely do).
 ///
 /// The answer is a path (it starts with `/`) only while that path leads to
-/// the file. A file whose name was removed is reached as an object, like one
-/// that never had a name: its old path leads nowhere, or to a different file
-/// made there since.
+/// the file. A file whose name was removed or is covered is reached as an
+/// object, like one that never had a name: its path leads nowhere, or to a
+/// different file.
 pub(crate) fn fd_path_for_task(task: u64, n: u32) -> Option<alloc::string::String> {
     let (ops, name) = crate::fd::with_table(task, |t| {
         Some((
@@ -13386,7 +13346,7 @@ pub(crate) fn fd_path_for_task(task: u64, n: u32) -> Option<alloc::string::Strin
     })
     .flatten()?;
     Some(match name {
-        Some(name) if !name.deleted => strip_chroot_prefix(task, &name.path),
+        Some(name) if name.leads_there() => strip_chroot_prefix(task, &name.path),
         _ => pathless_fd_link(&*ops),
     })
 }

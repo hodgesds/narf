@@ -273,7 +273,7 @@ impl PidExtFile {
     }
 
     /// The thread that the directory names, by its outer tid.
-    pub(crate) fn thread(&self) -> u64 {
+    pub fn thread(&self) -> u64 {
         self.task
     }
 
@@ -407,7 +407,8 @@ impl PidExtFile {
             PidExtField::Exe | PidExtField::Cwd | PidExtField::Root => {
                 may_access(task)?;
                 match self.field {
-                    PidExtField::Exe => hook_exe_path(pid).unwrap_or_default(),
+                    // `proc_exe_link`: a kernel thread runs no program.
+                    PidExtField::Exe => hook_exe_path(task).ok_or(FsError::NotFound)?,
                     PidExtField::Cwd => hook_cwd_path(task).unwrap_or_default(),
                     _ => hook_root_path(task).unwrap_or_else(|| "/".to_string()),
                 }
@@ -3015,19 +3016,22 @@ kernel_test_in!(
     smoke_magic_links_stat_as_symlink
 );
 
-/// Smoke: exe/cwd read() return empty bytes when no hook is installed
-/// (hook_exe_path / hook_cwd_path return None → unwrap_or_default → "").
+/// Smoke: with no hook installed cwd reads empty (hook_cwd_path returns None →
+/// unwrap_or_default → ""), and exe leads nowhere, like that of a kernel thread.
 fn smoke_magic_links_empty_without_hook() -> TestResult {
     let _allow = super::task_ops::AllowAll::install();
     use super::poll_once;
-    for field in &[PidExtField::Exe, PidExtField::Cwd] {
-        let f = PidExtFile::new(1, *field);
-        let mut buf = [0u8; 64];
-        match poll_once(f.read(0, &mut buf)) {
-            Some(Ok(0)) => {} // expected: empty target
-            Some(Ok(_)) => return TestResult::Fail("magic link without hook should return empty"),
-            _ => return TestResult::Fail("magic link read failed"),
-        }
+    let _hooks = super::__TestTaskHooks::save();
+    super::EXE_PATH_HOOK.store(0, Ordering::Release);
+    super::CWD_PATH_HOOK.store(0, Ordering::Release);
+    let mut buf = [0u8; 64];
+    let cwd = poll_once(PidExtFile::new(1, PidExtField::Cwd).read(0, &mut buf));
+    if cwd != Some(Ok(0)) {
+        return TestResult::Fail("cwd without a hook should read empty");
+    }
+    let exe = poll_once(PidExtFile::new(1, PidExtField::Exe).read(0, &mut buf));
+    if exe != Some(Err(FsError::NotFound)) {
+        return TestResult::Fail("exe without a program should be ENOENT");
     }
     TestResult::Pass
 }

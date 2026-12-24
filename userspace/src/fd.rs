@@ -250,7 +250,7 @@ impl Drop for OpenFileDescription {
         let flags = self.status_flags.load(Ordering::Acquire);
         // The file stops being listed under its name either way; an unlinked
         // one has no name left for the event to carry.
-        if let Some(name) = names::unbind(self).filter(|name| !name.deleted) {
+        if let Some(name) = names::unbind(self).filter(|name| name.leads_there()) {
             if flags & O_PATH == 0 {
                 let accmode = flags & O_ACCMODE;
                 let writable = accmode == O_WRONLY || accmode == O_RDWR;

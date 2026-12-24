@@ -2259,9 +2259,10 @@ fn open_impl_reserved(
     // the lowest free number while this task is resolving the target.
     let proc_fd_magic = if mnt_len == 0 && follow_final {
         parse_proc_fd_magic_link(task, path)
+            .filter(|_| path_owned.is_in_procfs())
             .map(|(owner, n)| (owner, OpenLink::Fd(n)))
-            .or_else(|| path_owned.open_link())
-            .or_else(|| running_program_link(task, path))
+            .or_else(|| path_owned.link_at_end())
+            .filter(|&(owner, link)| link != OpenLink::Exe || !runs_by_name(owner))
     } else {
         None
     };
@@ -2315,6 +2316,13 @@ fn open_impl_reserved(
         let is_link = kind == narf_filesystem::FileType::Symlink;
         if is_link && !opath {
             ctx.set_return(errno_ret(ELOOP));
+            return;
+        }
+        // `do_dentry_open`: `get_write_access` after `may_open`. Nobody writes to
+        // a program that runs.
+        if link == OpenLink::Exe && !opath && (opens_w || flags & 0o1000 != 0) {
+            let refused = may_reopen(task, &*ops, &source, flags).err();
+            ctx.set_return(errno_ret(refused.unwrap_or(ETXTBSY)));
             return;
         }
         let named = linked_path(task, owner, link).filter(|target| {
@@ -2406,9 +2414,10 @@ fn open_impl_reserved(
         return;
     }
 
-    // `/proc/<pid>/{root,cwd,exe}` are magic links too, and following one has
+    // `/proc/<pid>/{root,cwd}` are magic links too, and following one has
     // to restart the walk at the TASK's root rather than inside procfs — see
-    // `proc_task_link_target`. Checked after the fd links (whose targets may
+    // `proc_task_link_target`. So has an `exe` link of which only the name is
+    // known. Checked after the fd links (whose targets may
     // be anonymous and have no pathname at all) and only when the final
     // component is actually being followed.
     if mnt_len == 0 && follow_final {
@@ -3691,9 +3700,8 @@ fn may_reopen(
     }
     may_open_inode(task, ops, want_r, may_write)?;
     if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
-        if let Some(name) = &name {
-            mnt_want_write(&name.path).map_err(|errno| -errno)?;
-        }
+        // The mount that it was opened on, which the path need not lead to.
+        mnt_want_write_file(source).map_err(|errno| -errno)?;
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();
         if superblock.is_some_and(|sb| sb.sb_flags() & narf_filesystem::sb_flags::RDONLY != 0) {
@@ -3701,9 +3709,11 @@ fn may_reopen(
         }
     }
     if device {
-        let mnt = name
-            .as_ref()
-            .map_or(0, |name| current_mount_flags_at(&name.path));
+        let mnt = name.as_ref().map_or(0, |name| match name.mount_id {
+            Some(id) => narf_filesystem::mount_flags_of(id)
+                .unwrap_or(narf_filesystem::mnt_flags::NODEV),
+            None => current_mount_flags_at(&name.path),
+        });
         if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
             return Err(EACCES);
         }
@@ -6565,17 +6575,13 @@ pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
 fn link_fd_node_impl(
     task: u64,
     owner: u64,
-    src_fd: u32,
+    link: OpenLink,
     new_path: &str,
     new_last: LastComponent,
 ) -> i64 {
     // Pull the fd's backing node out of the table (keeping its Arc alive),
     // with the description that says which mount it was opened through.
-    let source = fd::with_table(owner, |t| {
-        Some((t.get(src_fd)?.ops.clone(), t.description(src_fd)?))
-    })
-    .flatten();
-    let Some((node, description)) = source else {
+    let Some((node, description)) = linked_file(owner, link) else {
         return -EBADF;
     };
     // The caller asked before it looked up the new name. Again with the file in
@@ -10096,7 +10102,7 @@ const XATTR_REPLACE: u64 = 2;
 fn xattr_fd_key(fd: u32) -> Option<alloc::string::String> {
     let task = current_task_id();
     match crate::mqueue::fd_name(task, fd) {
-        Some(name) if !name.deleted => Some(alloc::string::String::from(&*name.path)),
+        Some(name) if name.leads_there() => Some(alloc::string::String::from(&*name.path)),
         _ => fd_path_string_of(task, fd),
     }
 }
