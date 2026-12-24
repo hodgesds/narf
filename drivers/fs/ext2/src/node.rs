@@ -427,17 +427,15 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// map got in the way ([`Ext2Volume::map_read_done`]).
     async fn fill_page(&self, page: u64, bytes: &mut [u8]) -> Result<(), FsError> {
         let key = self.contents_key().await?;
+        let mut look = self.volume.map_read(self.inode_no);
         loop {
-            let stamp = self.volume.map_read_stamp(self.inode_no);
+            look.begin();
             let inode = self.load_inode().await?;
             let read = self
                 .volume
                 .read_file_page(&inode, page, bytes, key.as_deref())
                 .await;
-            let done = self
-                .volume
-                .map_read_done(self.inode_no, stamp, read)
-                .await?;
+            let done = self.volume.map_read_done(&mut look, read).await?;
             if done.is_some() {
                 return Ok(());
             }
@@ -447,14 +445,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// Where file block `logical` is on the disk, written or not; 0 for a
     /// hole. Goes again as [`Self::fill_page`] does.
     async fn locate_block(&self, logical: u64) -> Result<u64, FsError> {
+        let mut look = self.volume.map_read(self.inode_no);
         loop {
-            let stamp = self.volume.map_read_stamp(self.inode_no);
+            look.begin();
             let inode = self.load_inode().await?;
             let read = self.volume.map_block_unlocked(&inode, logical, true).await;
-            let done = self
-                .volume
-                .map_read_done(self.inode_no, stamp, read)
-                .await?;
+            let done = self.volume.map_read_done(&mut look, read).await?;
             if let Some(at) = done {
                 return Ok(at);
             }
