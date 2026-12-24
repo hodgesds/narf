@@ -807,6 +807,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
     let provenance = file.as_ref().map(|(ops, _)| {
+        let description =
+            fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten();
         Arc::new(crate::mapped_file::MappingProvenance {
             device: ops.inode_attrs().dev,
             inode: ops.ino(),
@@ -821,9 +823,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 })
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
-            _mount: fd::with_table(current_task_id(), |table| table.description(fd as u32))
-                .flatten()
-                .and_then(|description| description.mount_reference()),
+            _mount: (description.as_ref()).and_then(|description| description.mount_reference()),
+            _writer: description.and_then(|description| description.write_count()),
         })
     });
     // Filesystem identity callbacks run before every VMA/owner transaction.

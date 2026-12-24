@@ -151,6 +151,7 @@ pub mod sysfs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
+pub mod write_count;
 pub mod writeback;
 
 mod cgroupfs_tests;

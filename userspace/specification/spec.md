@@ -3044,6 +3044,21 @@ with `AT_SYMLINK_FOLLOW` gives the running file another name. The link is told b
 directory that the walk ended in, so a file of that name in an ordinary directory is
 only a file.
 
+A regular file is not written to and run at once (`inode->i_writecount`): the second
+of the two is `ETXTBSY`. Each open description that was opened for writing holds a
+`narf_filesystem::write_count::WriteCount` (`fd::get_write_access`), and so does each
+mapping made from one, until the last of them is gone; `truncate(2)` and an `O_TRUNC`
+open take one while they last. The open description of a running program holds the
+opposite (`fd::deny_write_access`). `execve` takes it for the program, for a `#!`
+script until its interpreter was opened, and for the ELF interpreter until that was
+loaded; `finit_module` takes it for the module. A `fork` shares it with the
+description. An exit gives it back before the parent is told
+(`proc_identity::stop_running`), so a program may be replaced as soon as it was
+waited for. A memfd counts from when it is opened again, not from `memfd_create`, and
+an active swap file does not run. LINUX-GAP: a file of an overlay that is copied up
+counts as another one from then on, and a program that the kernel starts runs though
+its file is open for writing.
+
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
 unknown retained facts stay unknown instead of being filled from the proc

@@ -1581,8 +1581,8 @@ fn smoke_abi_procfd_calls_by_name_reach_a_removed_program() -> TestResult {
         if !removed {
             return Err("fixture: could not remove the program");
         }
-        // Whether a program that runs may be truncated is another matter.
-        if done[1..] != [Some(0); 9] || !changed? {
+        // `vfs_truncate`: nobody writes to a program that runs.
+        if done[0] != Some(ETXTBSY) || done[1..] != [Some(0); 9] || !changed? {
             return Err("a call by the exe link did not reach the removed program");
         }
         Ok(())

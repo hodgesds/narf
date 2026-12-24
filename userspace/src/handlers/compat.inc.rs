@@ -4491,13 +4491,15 @@ const EXEC_PREFIX_BYTES: usize = 256;
 
 /// What opening an exec image yields: the sniffing prefix, the resolved file,
 /// the file's size at open time, its resolved host path for mount policy,
-/// and the mount identity selected together with that opened file.
+/// the mount identity selected together with that opened file, and what keeps
+/// the file from being written to.
 type ExecOpen = (
     alloc::vec::Vec<u8>,
     alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     u64,
     alloc::string::String,
     (u64, bool),
+    Option<Arc<narf_filesystem::write_count::WriteCount>>,
 );
 
 /// The image an `execve` is loading, as something the ELF loader can READ from
@@ -4886,6 +4888,10 @@ fn do_execve_resolved(
                 None => return Err(-EIO),
             }
         }
+        // `do_open_execat` -> `exe_file_deny_write_access`. A `#!` script may be
+        // written to again once its interpreter was opened.
+        let active = mount_active_at(current_task_id(), ep);
+        let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
         let file_size = stat.size as usize;
         if file_size == 0 {
             return Err(-ENOEXEC); // ENOEXEC — empty file is not an executable
@@ -4949,7 +4955,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-        Ok((buf, ops, file_size as u64, walked.into_path(), mount))
+        Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
     };
 
     // Step 3: read the image. A leading `#!` is an interpreter directive
@@ -4991,7 +4997,8 @@ fn do_execve_resolved(
         };
         let mut depth = 0u32;
         loop {
-            let (prefix, resolved_ops, file_size, mount_path, mount) = match read_exec(walked) {
+            let (prefix, resolved_ops, file_size, mount_path, mount, run) = match read_exec(walked)
+            {
                 Ok(b) => b,
                 Err(code) => {
                     ctx.set_return(SyscallReturn::ok(code as u64));
@@ -5062,6 +5069,7 @@ fn do_execve_resolved(
                 &mount_path,
                 Some(mount),
                 active,
+                run,
             ));
             exec_file = Some(resolved_ops);
             // Where the links that were followed led to.
@@ -5965,19 +5973,21 @@ pub(crate) fn read_linked_image(
     }
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
-    Ok(read_file_image(ops, &description))
+    let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
+    Ok(read_file_image(ops, &description, run))
 }
 
 fn read_file_image(
     ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     description: &crate::fd::OpenFileDescription,
+    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
     let name = description.name();
     // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file, on the
     // mount it was opened through.
-    let opened = crate::fd::open_without_descriptor(&ops);
+    let opened = crate::fd::open_without_descriptor(&ops, run);
     crate::fd::names::bind_again(&opened, description);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
@@ -11471,21 +11481,25 @@ fn executable_at(
         Some((id, root, active)) => (Some((id, root)), Some(active)),
         None => (None, None),
     };
-    opened_executable(ops, path, mount, active)
+    // Linux would not start a program that is written to. This one runs already.
+    let run = crate::fd::deny_write_access(&ops, active.as_deref());
+    opened_executable(ops, path, mount, active, run.ok().flatten())
 }
 
 /// `do_open_execat`: the program `ops` was found at the host path `path`, on the
 /// mount `mount` (its id, and whether it is the root of it) of the calling
-/// task's namespace, whose superblock is `active`.
+/// task's namespace, whose superblock is `active`. `run` keeps it from being
+/// written to, for as long as the program runs.
 fn opened_executable(
     ops: Arc<dyn narf_filesystem::FileOps>,
     path: &str,
     mount: Option<(u64, bool)>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
+    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
     use crate::fd::names;
     let (mount_id, mount_root) = mount.map_or((None, false), |(id, root)| (Some(id), root));
-    let opened = crate::fd::open_without_descriptor(&ops);
+    let opened = crate::fd::open_without_descriptor(&ops, run);
     opened.hold_mount(active);
     let on = names::OpenedOn::of(current_task_id(), mount_id);
     let path = alloc::string::String::from(path);

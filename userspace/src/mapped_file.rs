@@ -612,6 +612,9 @@ pub(crate) struct MappingProvenance {
     /// mapping left is not synced and torn down until the last one goes.
     /// Held for its drop.
     pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
+    /// The file counts as open for writing while something maps it, if the
+    /// mapped descriptor was open for that. Held for its drop too.
+    pub(crate) _writer: Option<Arc<narf_filesystem::write_count::WriteCount>>,
 }
 
 /// One mmap owner's file identity and smaps attributes. The rows retain the

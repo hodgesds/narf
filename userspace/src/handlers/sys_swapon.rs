@@ -82,6 +82,9 @@ fn open_area(name: u64) -> Result<(CheckedPath, Arc<dyn FileOps>), i64> {
     if immutable_check(ops.inode_flags(), true, false).is_err() {
         return Err(EPERM);
     }
+    // `do_dentry_open`. An active area refuses to run by itself, so nothing has to
+    // be held for it.
+    crate::fd::get_write_access(&ops, mount_active_at(task, &path).as_deref())?;
     // `security_file_open`.
     let open = crate::landlock::OpenFor {
         read: true,

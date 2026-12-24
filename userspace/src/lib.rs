@@ -278,6 +278,7 @@ mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;
 mod abi_tests;
+mod abi_text_busy_tests;
 mod abi_thp_tests;
 mod abi_tid_lookup_tests;
 mod abi_time_tests;

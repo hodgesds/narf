@@ -2391,10 +2391,16 @@ fn open_impl_reserved(
         }
         // An `O_PATH` open has no `security_file_open`.
         if !opath {
+            if opens_w {
+                if let Err(errno) = reservation.get_write_access(&ops, source.mount_reference()) {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
             match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
                 Ok(denied) => {
                     if flags & 0o1000 != 0 {
-                        match truncate_on_open(task, &ops, denied) {
+                        match truncate_on_open(task, &ops, source.mount_reference(), denied) {
                             Ok(true) => crate::mqueue::notify_modify_nameless(&*ops),
                             Ok(false) => {}
                             Err(errno) => {
@@ -2608,6 +2614,10 @@ fn open_impl_reserved(
                 // `if (!(open_flag & O_EXCL)) inode_state_set(inode, I_LINKABLE)`.
                 if flags & O_EXCL != 0 {
                     node.forbid_first_link();
+                }
+                if opens_w {
+                    // Nothing runs a file that was made just now.
+                    let _ = reservation.get_write_access(&node, mount_active_at(task, path));
                 }
                 let new_fd = reservation.install(crate::fd::FdEntry {
                     ops: node,
@@ -3355,6 +3365,14 @@ fn open_impl_reserved(
         return;
     }
 
+    // `do_dentry_open` -> `get_write_access`.
+    if opens_w && mnt_len == 0 {
+        if let Err(errno) = reservation.get_write_access(&ops, mount_active_at(task, path)) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+
     // `do_dentry_open` -> `security_file_open`, for a file that this open
     // created as well: being allowed to make files is not being allowed to
     // write to them.
@@ -3405,7 +3423,7 @@ fn open_impl_reserved(
     // backend without a size op (`Unsupported` — synthetic attribute files
     // written with `echo > …`) keeps opening as before.
     if flags & 0o1000 != 0 && !created {
-        match truncate_on_open(task, &ops, landlock_denied) {
+        match truncate_on_open(task, &ops, mount_active_at(task, path), landlock_denied) {
             Ok(true) => crate::mqueue::notify_modify_path(path),
             Ok(false) => {}
             Err(errno) => {
@@ -3655,19 +3673,21 @@ fn inode_flags_refuse_open(
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
 }
 
-/// `handle_truncate` for an `O_TRUNC` open of the file `ops`, which
-/// [`crate::landlock`] denied the rights `denied` with. Returns whether there was
-/// anything to cut off. Errors are POSITIVE errnos.
+/// `handle_truncate` for an `O_TRUNC` open of the file `ops` on the superblock
+/// `active`, which [`crate::landlock`] denied the rights `denied` with. Returns
+/// whether there was anything to cut off. Errors are POSITIVE errnos.
 #[inline(never)]
 fn truncate_on_open(
     task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
+    active: Option<Arc<narf_filesystem::SuperActive>>,
     denied: u32,
 ) -> Result<bool, i64> {
     let stat = ops.stat();
     if stat.mode.file_type != narf_filesystem::FileType::File {
         return Ok(false);
     }
+    let _writer = crate::fd::get_write_access(ops, active.as_deref())?;
     // `security_file_truncate`.
     if denied & crate::landlock::access_fs::TRUNCATE != 0 {
         return Err(EACCES);

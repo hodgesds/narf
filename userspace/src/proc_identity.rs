@@ -179,6 +179,15 @@ pub(crate) fn clear(tid: u64) {
     }
 }
 
+/// `exit_mm`: `tid` runs no program any more, though it may be waited for yet. The
+/// file may be written to as soon as its parent knows of the exit.
+pub(crate) fn stop_running(tid: u64) {
+    drop(read_owner(tid, |owner| {
+        let mut state = owner.state.lock();
+        (state.exe.take(), state.exe_file.take())
+    }));
+}
+
 fn read_owner<R>(tid: u64, read: impl Fn(&Identity) -> R) -> Option<R> {
     if let Some(value) = crate::task::with_task_local(tid, |task| read(&task.proc_identity)) {
         return Some(value);
