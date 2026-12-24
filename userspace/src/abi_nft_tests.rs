@@ -205,104 +205,110 @@ kernel_test_in!(
     smoke_abi_nfnetlink_in_an_own_network_namespace
 );
 
-const CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
-const GROUP: &[u8] = b"/sys/fs/cgroup/t_nft\0";
-const CURRENT: &[u8] = b"/sys/fs/cgroup/t_nft/memory.current\0";
-const MAX: &[u8] = b"/sys/fs/cgroup/t_nft/memory.max\0";
+/// Who pays, which needs memory cgroups.
+#[cfg(feature = "cgroup")]
+mod memory {
+    use super::*;
 
-fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
-    let fd = call_open(path.as_ptr() as u64, crate::fd::O_WRONLY as u64)
-        .filter(|fd| *fd >= 0)
-        .ok_or("opening a cgroup file for writing failed")? as u64;
-    let args = a2(fd, text.as_ptr() as u64, text.len() as u64);
-    let written = call(Syscall::Write.raw(), args);
-    close(fd);
-    if written != Some(text.len() as i64) {
-        return Err("writing a cgroup file failed");
-    }
-    Ok(())
-}
+    const CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
+    const GROUP: &[u8] = b"/sys/fs/cgroup/t_nft\0";
+    const CURRENT: &[u8] = b"/sys/fs/cgroup/t_nft/memory.current\0";
+    const MAX: &[u8] = b"/sys/fs/cgroup/t_nft/memory.max\0";
 
-fn current() -> Result<u64, &'static str> {
-    let fd = call_open(CURRENT.as_ptr() as u64, crate::fd::O_RDONLY as u64)
-        .filter(|fd| *fd >= 0)
-        .ok_or("opening memory.current failed")? as u64;
-    let mut text = [0u8; 32];
-    let args = a2(fd, text.as_mut_ptr() as u64, text.len() as u64);
-    let read = call(Syscall::Read.raw(), args);
-    close(fd);
-    let len = read.filter(|len| *len > 0).ok_or("reading failed")? as usize;
-    core::str::from_utf8(&text[..len])
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .ok_or("memory.current did not hold a number")
-}
-
-/// `nf_tables_newtable` allocates with GFP_KERNEL_ACCOUNT: the sender's memory
-/// cgroup pays, `memory.max` refuses with ENOMEM, and what was paid goes back
-/// when the table does, whoever deletes it.
-fn smoke_abi_nft_memory_is_charged_to_the_sender() -> TestResult {
-    let mut built_in = true;
-    let result = with_setup(|| {
-        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
-        let _ = call_rmdir(GROUP.as_ptr() as u64);
-        if call_mkdir(GROUP.as_ptr() as u64, 0o755) != Some(0) {
-            return Err("mkdir of the test cgroup failed");
+    fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
+        let fd = call_open(path.as_ptr() as u64, crate::fd::O_WRONLY as u64)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening a cgroup file for writing failed")? as u64;
+        let args = a2(fd, text.as_ptr() as u64, text.len() as u64);
+        let written = call(Syscall::Write.raw(), args);
+        close(fd);
+        if written != Some(text.len() as i64) {
+            return Err("writing a cgroup file failed");
         }
-        if write_file(CONTROL, b"+memory").is_err() {
-            built_in = false;
+        Ok(())
+    }
+
+    fn current() -> Result<u64, &'static str> {
+        let fd = call_open(CURRENT.as_ptr() as u64, crate::fd::O_RDONLY as u64)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening memory.current failed")? as u64;
+        let mut text = [0u8; 32];
+        let args = a2(fd, text.as_mut_ptr() as u64, text.len() as u64);
+        let read = call(Syscall::Read.raw(), args);
+        close(fd);
+        let len = read.filter(|len| *len > 0).ok_or("reading failed")? as usize;
+        core::str::from_utf8(&text[..len])
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or("memory.current did not hold a number")
+    }
+
+    /// `nf_tables_newtable` allocates with GFP_KERNEL_ACCOUNT: the sender's memory
+    /// cgroup pays, `memory.max` refuses with ENOMEM, and what was paid goes back
+    /// when the table does, whoever deletes it.
+    fn smoke_abi_nft_memory_is_charged_to_the_sender() -> TestResult {
+        let mut built_in = true;
+        let result = with_setup(|| {
+            narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
             let _ = call_rmdir(GROUP.as_ptr() as u64);
-            return Ok(());
+            if call_mkdir(GROUP.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir of the test cgroup failed");
+            }
+            if write_file(CONTROL, b"+memory").is_err() {
+                built_in = false;
+                let _ = call_rmdir(GROUP.as_ptr() as u64);
+                return Ok(());
+            }
+            let outcome = (|| {
+                narf_filesystem::cgroupfs::attach_by_path("/t_nft", FAKE_TASK)
+                    .map_err(|_| "moving the test task into the cgroup failed")?;
+                let fd = open()?;
+                let add = || {
+                    narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
+                    let replies = ask(fd, &add_table());
+                    narf_memory::install_cgroup_pid_provider(|| None);
+                    replies
+                };
+                let before = current()?;
+                if add()?.last() != Some(&(NLMSG_ERROR, 0)) {
+                    return Err("a table was refused below memory.max");
+                }
+                if current()? <= before {
+                    return Err("a table was not charged to its maker's cgroup");
+                }
+                // No task of the cgroup deletes it.
+                if ask(fd, &batch(DELTABLE, 0))?.last() != Some(&(NLMSG_ERROR, 0)) {
+                    return Err("the table was not deleted");
+                }
+                if current()? != before {
+                    return Err("a deleted table did not return its charge");
+                }
+                write_file(MAX, b"0")?;
+                let replies = add();
+                write_file(MAX, b"max")?;
+                if replies?.last() != Some(&(NLMSG_ERROR, ENOMEM)) {
+                    return Err("a table past memory.max was not ENOMEM");
+                }
+                if current()? != before {
+                    return Err("a refused table left a charge behind");
+                }
+                close(fd);
+                Ok(())
+            })();
+            narf_scheduler::install_memory_pid_provider();
+            narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            let _ = write_file(CONTROL, b"-memory");
+            let _ = call_rmdir(GROUP.as_ptr() as u64);
+            outcome
+        });
+        if built_in {
+            result
+        } else {
+            TestResult::Skip("the memory controller is not built in")
         }
-        let outcome = (|| {
-            narf_filesystem::cgroupfs::attach_by_path("/t_nft", FAKE_TASK)
-                .map_err(|_| "moving the test task into the cgroup failed")?;
-            let fd = open()?;
-            let add = || {
-                narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
-                let replies = ask(fd, &add_table());
-                narf_memory::install_cgroup_pid_provider(|| None);
-                replies
-            };
-            let before = current()?;
-            if add()?.last() != Some(&(NLMSG_ERROR, 0)) {
-                return Err("a table was refused below memory.max");
-            }
-            if current()? <= before {
-                return Err("a table was not charged to its maker's cgroup");
-            }
-            // No task of the cgroup deletes it.
-            if ask(fd, &batch(DELTABLE, 0))?.last() != Some(&(NLMSG_ERROR, 0)) {
-                return Err("the table was not deleted");
-            }
-            if current()? != before {
-                return Err("a deleted table did not return its charge");
-            }
-            write_file(MAX, b"0")?;
-            let replies = add();
-            write_file(MAX, b"max")?;
-            if replies?.last() != Some(&(NLMSG_ERROR, ENOMEM)) {
-                return Err("a table past memory.max was not ENOMEM");
-            }
-            if current()? != before {
-                return Err("a refused table left a charge behind");
-            }
-            close(fd);
-            Ok(())
-        })();
-        narf_scheduler::install_memory_pid_provider();
-        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
-        let _ = write_file(CONTROL, b"-memory");
-        let _ = call_rmdir(GROUP.as_ptr() as u64);
-        outcome
-    });
-    if built_in {
-        result
-    } else {
-        TestResult::Skip("the memory controller is not built in")
     }
+    kernel_test_in!(
+        "syscall_abi/nft",
+        smoke_abi_nft_memory_is_charged_to_the_sender
+    );
 }
-kernel_test_in!(
-    "syscall_abi/nft",
-    smoke_abi_nft_memory_is_charged_to_the_sender
-);
