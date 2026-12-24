@@ -572,9 +572,11 @@ static MASKED_EXCEPTION_RETURN: PerCpuBool = PerCpuBool {
 /// Nestable CPU-local preemption depth. Interrupt masking remains the
 /// architecture's protection for IRQ-safe spin locks; this counter covers
 /// longer task-context critical sections that must remain interruptible but
-/// must not be involuntarily switched to another task.
-static PREEMPT_DEPTH: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
+/// must not be involuntarily switched to another task. A cache line of its own
+/// for each CPU, as Linux's per-CPU `__preempt_count` has: every pipe or socket
+/// wake of a kernel task and every voluntary switch writes it.
+static PREEMPT_DEPTH: [CacheLineCell<AtomicU32>; narf_lib::percpu::MAX_CPUS] =
+    [const { CacheLineCell(AtomicU32::new(0)) }; narf_lib::percpu::MAX_CPUS];
 
 /// RAII token returned by [`preempt_disable`]. It is deliberately `!Send`:
 /// dropping it on another CPU would decrement the wrong CPU-local depth.
@@ -626,6 +628,24 @@ pub fn preempt_count() -> u32 {
 #[inline]
 fn preempt_enabled() -> bool {
     preempt_count() == 0
+}
+
+/// Whether the timer may switch the caller out in the kernel: a task with a
+/// stack of its own runs here, and it did not opt out as every user task does
+/// for its system calls (`no_preempt`). Without such a task there is nothing for
+/// [`try_preempt`] to switch, so [`preempt_disable`] would protect nothing.
+pub(crate) fn current_preemptible_in_kernel() -> bool {
+    // Masked, so that the caller stays on the CPU whose current task is read.
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return false;
+        }
+        // SAFETY: CURRENT names the running task, and its in-flight poll keeps
+        // it alive while this CPU cannot leave it.
+        let task = unsafe { &*task };
+        !task.no_preempt.load(Ordering::Acquire)
+    })
 }
 
 /// A stackful continuation gave up its CPU while holding state that belongs
@@ -720,7 +740,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32)> {
 /// read sections do not disable preemption. The timer simply does not switch
 /// until the section ends, which is how Linux's non-preemptible RCU treats
 /// `rcu_read_lock()`; the reschedule request stays pending and the next tick
-/// acts on it. The preempt-disable depth is already checked on entry.
+/// acts on it. The callers check the preempt-disable depth.
 #[inline]
 fn preempt_would_carry_rcu_readers() -> bool {
     narf_rcu::reader_nesting() != 0
@@ -4784,9 +4804,6 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     if !cpl_zero(frame.cs) {
         return false; // trapped from user mode; not our path
     }
-    if !preempt_enabled() {
-        return false;
-    }
     let cpu = this_cpu();
     let task_ptr = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
     if task_ptr.is_null() {
@@ -4817,7 +4834,11 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     }
     // SAFETY: Same live-`KernelTask` invariant as above.
     let no_preempt = unsafe { (*task_ptr).no_preempt.load(Ordering::Acquire) };
-    if no_preempt {
+    // `preempt_disable` puts off the switch and not the tick: Linux `sched_tick`
+    // runs `task_tick` whatever `preempt_count` is. A kernel task has no exit to
+    // user mode to defer to. What asks for the switch, its spent slice or the
+    // CPU's NEED_RESCHED, stays, and the next tick finds it.
+    if no_preempt || !preempt_enabled() {
         // A user task's syscall continuation is deliberately non-preemptible.
         // Make the timer decision now and defer only the context switch, just
         // as Linux sets TIF_NEED_RESCHED for its exit-to-user loop. A resched
@@ -5026,9 +5047,6 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
         crate::kick_idle_balance_from_tick();
         crate::cputime::load_tick();
     }
-    if !preempt_enabled() {
-        return false;
-    }
     let cpu = this_cpu();
     let task_ptr = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
     if task_ptr.is_null() {
@@ -5037,27 +5055,30 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     // SAFETY: CURRENT names the task whose in-flight poll keeps its Box live.
     let task = unsafe { &*task_ptr };
     let from_user = (frame.spsr & 0xF) == 0;
-    let user_preempt = task.user_preempt.load(Ordering::Acquire);
-    let no_preempt = task.no_preempt.load(Ordering::Acquire);
-    if !aarch64_preempt_mode_allowed(
-        frame.spsr,
-        USE_OWN_STACK.load(Ordering::Acquire),
-        user_preempt,
-        no_preempt,
-    ) {
-        if !from_user && user_preempt && no_preempt {
-            defer_user_resched_from_tick(task, narf_time::now_cycles());
-        }
-        return false;
-    }
     let now = narf_time::now_cycles();
     let started = task.tsc_started.load(Ordering::Acquire);
     let elapsed = now.saturating_sub(started);
     let current_id = crate::current_task_id().raw();
     // Linux `task_tick`: per-tick policy hook, gated to the policies that use it
     // (the DECISION hook only — the resched STATE below is honored regardless).
+    // It comes before the checks of whether the task can be switched out now,
+    // as in `try_preempt`.
     if tick && crate::policy_wants_tick() {
         crate::scheduler_on_tick(current_id, elapsed);
+    }
+    let mode_allowed = aarch64_preempt_mode_allowed(
+        frame.spsr,
+        USE_OWN_STACK.load(Ordering::Acquire),
+        task.user_preempt.load(Ordering::Acquire),
+        task.no_preempt.load(Ordering::Acquire),
+    );
+    // A system call, or preemption is off: the switch is put off and the
+    // decision is not, see `try_preempt`.
+    if !mode_allowed || !preempt_enabled() {
+        if !from_user {
+            defer_user_resched_from_tick(task, now);
+        }
+        return false;
     }
     let slice = task.slice_cycles.load(Ordering::Acquire);
     let slice_expired = slice_expired_unit_aware(task, elapsed, slice);
@@ -5120,7 +5141,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     CURRENT_STACKFUL_TASK.inner[resumed_cpu].store(task_ptr, Ordering::Release);
     // SAFETY: the task is still owned by the in-flight poll_to_yield.
     unsafe {
-        stamp_slice_start(&*task_ptr, cpu);
+        stamp_slice_start(&*task_ptr, resumed_cpu);
     }
     if !from_user {
         // An EL1 preemption interrupted a poll in progress: give back any wake
@@ -5365,16 +5386,17 @@ unsafe fn yield_current_stackful_from(
         unsafe { (*p).resume_irqs_masked.store(true, Ordering::Release) };
         MASKED_EXCEPTION_RETURN.inner[cpu].store(true, Ordering::Release);
     }
-    // Any switch satisfies a deferred syscall-exit reschedule request. Clear
-    // it before handing control away so a blocking syscall does not inherit a
-    // stale request into the fresh slice in which it later resumes.
-    // SAFETY: p is the live current task required by this function's contract.
-    unsafe { (*p).need_resched.store(false, Ordering::Release) };
     // Reuse the task/cpu identity validated above. No migration is possible
     // until kernel_switch hands control to the executor.
     // SAFETY: `p` is the live current task required by this function's contract.
     user_fpu_save_task(cpu, unsafe { &*p });
     CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
+    // Any switch satisfies a deferred syscall-exit reschedule request. Clear
+    // it before handing control away so a blocking syscall does not inherit a
+    // stale request into the fresh slice in which it later resumes. Only now,
+    // because a tick defers its decision to whatever task is current.
+    // SAFETY: p is the live task required by this function's contract.
+    unsafe { (*p).need_resched.store(false, Ordering::Release) };
     // The timer does not switch a CPU without a current task, so this one stays
     // here from now on. The guard is this CPU's and must not cross the switch.
     drop(stay);
@@ -5427,12 +5449,12 @@ unsafe fn yield_current_stackful_from(
     }
     // ── Resumed ──
     // Once it is the current task again the timer may move it: stay until this
-    // CPU's state is the task's.
+    // CPU's state is the task's. The slice starts first, so that a tick does not
+    // take the time the task slept for a slice that it used up.
     let _stay = preempt_disable();
     let cpu = this_cpu();
     // SAFETY: still our live task.
     unsafe {
-        CURRENT_STACKFUL_TASK.inner[cpu].store(p, Ordering::Release);
         let task = &*p;
         if direct && DIRECT_HANDOFF[cpu].returned_root.load(Ordering::Acquire) == p {
             let slice_start = task.tsc_started.load(Ordering::Acquire);
@@ -5440,6 +5462,7 @@ unsafe fn yield_current_stackful_from(
         } else {
             stamp_slice_start(task, cpu);
         }
+        CURRENT_STACKFUL_TASK.inner[cpu].store(p, Ordering::Release);
         if masked_trap_park {
             (*p).resume_irqs_masked.store(false, Ordering::Release);
         }
@@ -7126,6 +7149,116 @@ pub mod tests {
         }
         TestResult::Pass
     }
+
+    /// `preempt_disable` puts off the switch and not the tick (Linux
+    /// `sched_tick` runs `task_tick` whatever `preempt_count` is): the policy is
+    /// told of it, and a user task finds the reschedule request when it leaves
+    /// the kernel.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_try_preempt_counts_a_tick_with_preemption_off() -> TestResult {
+        static POLICY_TICKS: AtomicU32 = AtomicU32::new(0);
+        #[derive(Copy, Clone, Debug)]
+        struct CountsTicks;
+        impl crate::Scheduler for CountsTicks {
+            fn name(&self) -> &'static str {
+                "counts-ticks"
+            }
+            fn pick_next(
+                &self,
+                _cpu: crate::CpuId,
+                _queue: &crate::RunQueue<'_>,
+            ) -> Option<crate::TaskHandle> {
+                None
+            }
+            fn on_tick(&self, _ctx: &crate::CpuSchedContext, _queue: &crate::RunQueue<'_>) {
+                POLICY_TICKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        crate::__reset_queues_for_test();
+        let cap: narf_capabilities::Cap<crate::SchedPolicy, narf_capabilities::Grant> =
+            narf_capabilities::Cap::bootstrap();
+        if crate::install_scheduler(&cap, CountsTicks).is_err() {
+            return TestResult::Fail("install_scheduler(CountsTicks) failed");
+        }
+        let cpu = this_cpu();
+        crate::clear_budget_window(cpu);
+        // Something else can run, so the request below is worth a switch.
+        crate::spawn(core::future::pending::<()>());
+        let task = KernelTask::new(core::future::pending::<()>());
+        task.set_user_preempt(true);
+        task.set_slice_cycles(u64::MAX / 2);
+        let task_ptr = &*task as *const KernelTask as *mut KernelTask;
+        let mut frame = zero_trap_frame();
+        frame.vector = PREEMPT_VECTOR;
+        frame.cs = 0x08;
+        let saved = crate::current_sched_snapshot(cpu);
+        // Masked, so that no real tick is counted.
+        let (switched, ticks) = narf_lib::sync::without_interrupts(|| {
+            let mut running = saved;
+            running.id = crate::current_task_id();
+            crate::publish_sched_snapshot(cpu, running);
+            stamp_slice_start(&task, cpu);
+            let previous = CURRENT_STACKFUL_TASK.inner[cpu].swap(task_ptr, Ordering::AcqRel);
+            crate::resched_current();
+            let before = POLICY_TICKS.load(Ordering::Relaxed);
+            let stay = preempt_disable();
+            let mut switched = false;
+            // The hook is left out while another CPU holds this one's policy or
+            // queue lock, so more than one tick may be needed.
+            for _ in 0..1000 {
+                // SAFETY: a zeroed frame of the timer's vector, as in the tests
+                // above; the task has no executor to switch to.
+                switched |= unsafe { try_preempt(&mut frame) };
+                if POLICY_TICKS.load(Ordering::Relaxed) != before {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            drop(stay);
+            CURRENT_STACKFUL_TASK.inner[cpu].store(previous, Ordering::Release);
+            (switched, POLICY_TICKS.load(Ordering::Relaxed) - before)
+        });
+        crate::publish_sched_snapshot(cpu, saved);
+        crate::clear_need_resched(cpu);
+        crate::__reset_queues_for_test();
+        if switched {
+            return TestResult::Fail("the tick switched a CPU that has preemption off");
+        }
+        if ticks == 0 {
+            return TestResult::Fail("the policy was not told of a tick with preemption off");
+        }
+        if !task.need_resched.load(Ordering::Acquire) {
+            return TestResult::Fail("a tick with preemption off lost the reschedule request");
+        }
+        TestResult::Pass
+    }
+
+    /// The timer switches a kernel task out in the kernel, and neither a user
+    /// task in its system call nor a CPU without a current task.
+    fn smoke_preemptible_in_kernel_follows_the_current_task() -> TestResult {
+        let task = KernelTask::new(core::future::pending::<()>());
+        let task_ptr = &*task as *const KernelTask as *mut KernelTask;
+        let seen = narf_lib::sync::without_interrupts(|| {
+            let slot = &CURRENT_STACKFUL_TASK.inner[this_cpu()];
+            let previous = slot.swap(task_ptr, Ordering::AcqRel);
+            let kernel = current_preemptible_in_kernel();
+            task.set_no_preempt(true);
+            let user = current_preemptible_in_kernel();
+            slot.store(core::ptr::null_mut(), Ordering::Release);
+            let none = current_preemptible_in_kernel();
+            slot.store(previous, Ordering::Release);
+            (kernel, user, none)
+        });
+        if seen != (true, false, false) {
+            return TestResult::Fail("a preemptible task was not told from the others");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_preemptible_in_kernel_follows_the_current_task
+    );
 
     /// A future that keeps Pending indefinitely until a static
     /// flag flips. Used to model a CPU-bound task that needs
@@ -12757,6 +12890,11 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_try_preempt_respects_no_preempt_flag
+    );
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_try_preempt_counts_a_tick_with_preemption_off
     );
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!(

@@ -14811,13 +14811,6 @@ const RING_CAP: usize = 64 * 1024;
 /// AF_UNIX socket starts with.
 const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 
-/// Largest transfer that takes the synchronous handoff on the AF_UNIX
-/// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `narf_scheduler::SyncWakes` (Linux `WF_SYNC`; pipes do it
-/// for every size, see `pipe_queue::publish`). Bulk transfers keep the
-/// ordinary wake so the running endpoint can batch.
-const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
-
 /// A blocked reader or writer of a stream waits on its ring's cell with the
 /// task's own wait entry (Linux: `DEFINE_WAIT` on `sk_sleep(sk)`), and the
 /// entry keeps the ring alive while it is queued.
@@ -15359,14 +15352,16 @@ impl RingBuf {
     /// This is the job the per-ring readable/writable edge tokens used to
     /// do.
     ///
-    /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's synchronous wake (`WF_SYNC`), after the cell's lock
-    /// (`narf_scheduler::SyncWakes`): the consumer of a small send/recv comes
-    /// to a sender that is about to block, or to an idle CPU of the sender's
-    /// cache, and is placed like any other wakee when neither fits. Bulk
-    /// transfers keep the ordinary wake so the running endpoint can batch.
-    /// Closed rings always wake all and never take the urgent route.
-    fn publish_sampled(&self, event: u32, sample: RingSample, urgent: bool) {
+    /// The selected exclusive waiter is woken synchronously, for every size and
+    /// after the cell's lock (`narf_scheduler::SyncWakes`): Linux
+    /// `sock_def_readable` and `unix_write_space` call
+    /// `wake_up_interruptible_sync_poll` whatever was transferred. Such a wake
+    /// does not ask to preempt the task that is still sending, so a bulk sender
+    /// can batch. Its waiter comes to a waker that is about to block, or goes to
+    /// an idle CPU of the waker's cache, and is placed like any other wakee when
+    /// neither fits. Closed rings wake all, as `sk_state_change` does, and under
+    /// the cell's lock.
+    fn publish_sampled(&self, event: u32, sample: RingSample) {
         let RingSample {
             seq,
             data,
@@ -15424,11 +15419,7 @@ impl RingBuf {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
             self.readiness.publish_sample_wake_all(seq, add, clear);
-        } else if urgent {
-            // Linux `sock_def_readable` / `unix_write_space`:
-            // `wake_up_interruptible_sync_poll`. The selected sleeper is
-            // handed to the scheduler as a synchronous wake, which does not
-            // ask to preempt the task that is still sending.
+        } else {
             let mut wakes = narf_scheduler::SyncWakes::new();
             let _ = self.readiness.publish_sample_with_exclusive_wake(
                 seq,
@@ -15439,8 +15430,6 @@ impl RingBuf {
             );
             // The cell's lock is gone: wake what was selected.
             drop(wakes);
-        } else {
-            self.readiness.publish_sample(seq, add, clear, event);
         }
     }
 
@@ -15470,7 +15459,7 @@ impl RingBuf {
             g.urgent_byte = Some(byte);
             self.sample(&mut g)
         };
-        self.publish_sampled(narf_filesystem::POLL_PRI, sample, true);
+        self.publish_sampled(narf_filesystem::POLL_PRI, sample);
     }
 
     /// Whether an urgent byte waits for `recv(MSG_OOB)`.
@@ -15491,7 +15480,7 @@ impl RingBuf {
             (byte, sample)
         };
         if byte.is_some() && !peek {
-            self.publish_sampled(0, sample, false);
+            self.publish_sampled(0, sample);
         }
         byte
     }
@@ -15505,7 +15494,7 @@ impl RingBuf {
             let mut g = self.inner.lock();
             self.sample(&mut g)
         };
-        self.publish_sampled(event, sample, false);
+        self.publish_sampled(event, sample);
     }
 
     /// The durable readiness cell shared by both endpoints of this ring. The
@@ -15519,13 +15508,19 @@ impl RingBuf {
     /// Wake the next exclusive waiter for `bit` when that level is still up.
     /// No edge is published and no observer is notified: this only passes on
     /// work a woken waiter left behind (see `SocketFile::unix_stream_relay`).
+    /// The wake is synchronous and after the cell's lock, like the one it
+    /// passes on ([`Self::publish_sampled`]).
     fn relay(&self, bit: u32) {
         if bit == 0 || !self.readiness.has_waiters() {
             return;
         }
+        let mut wakes = narf_scheduler::SyncWakes::new();
         let _ = self
             .readiness
-            .set_event_with_continuation(0, 0, 0, bit, |_, waker| waker.wake_by_ref());
+            .set_event_with_continuation(0, 0, 0, bit, |task_id, waker| {
+                wakes.add(task_id, waker);
+            });
+        drop(wakes);
     }
 
     #[inline]
@@ -15584,11 +15579,7 @@ impl RingBuf {
         // publish_sampled only fires with no waiter armed, so no EPOLLET
         // reader can be waiting for that edge.
         if n != 0 {
-            self.publish_sampled(
-                narf_filesystem::POLL_IN,
-                sample,
-                n <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_IN, sample);
         }
         Ok(n)
     }
@@ -15676,11 +15667,7 @@ impl RingBuf {
         // write so an EPOLLET reader re-fires on bytes appended before it
         // drained.
         if sent != 0 {
-            self.publish_sampled(
-                narf_filesystem::POLL_IN,
-                sample,
-                sent <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_IN, sample);
         }
         Ok(sent)
     }
@@ -15724,11 +15711,7 @@ impl RingBuf {
         g.packet_wmem += send_room::dgram_truesize(src.len());
         let sample = self.sample(&mut g);
         drop(g);
-        self.publish_sampled(
-            narf_filesystem::POLL_IN,
-            sample,
-            src.len() <= UNIX_URGENT_HANDOFF_MAX,
-        );
+        self.publish_sampled(narf_filesystem::POLL_IN, sample);
         Ok(src.len())
     }
 
@@ -15807,11 +15790,7 @@ impl RingBuf {
         if n != 0 {
             // Draining bytes can clear POLL_IN (ring now empty) and set POLL_OUT
             // (space freed); republish so a writer parked on this ring wakes.
-            self.publish_sampled(
-                narf_filesystem::POLL_OUT,
-                sample,
-                n <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_OUT, sample);
         }
         n
     }
@@ -15899,11 +15878,7 @@ impl RingBuf {
             drop(g);
             // A record was consumed: POLL_IN may fall (queue now empty) and
             // POLL_OUT may rise; republish for a writer parked on this ring.
-            self.publish_sampled(
-                narf_filesystem::POLL_OUT,
-                sample,
-                copied <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_OUT, sample);
         }
         Some((copied, full))
     }
@@ -18530,7 +18505,8 @@ kernel_test_in!(
 /// holds only the wait-queue lock. A send must wake its reader with neither
 /// the sender's state lock nor the ring's own lock held. The sleeping reader is
 /// woken after the wait-queue lock as well, with interrupts enabled, so that
-/// the scheduler looks for an idle CPU for it.
+/// the scheduler looks for an idle CPU for it. The size does not matter: this
+/// used to end at 4096 bytes.
 fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::readiness::WaitNode;
@@ -18590,11 +18566,11 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     {
         return TestResult::Fail("empty ring was readable");
     }
-    let sent = sender.unix_sendmsg(b"x", Vec::new(), None);
+    let sent = sender.unix_sendmsg(&[b'x'; 5000], Vec::new(), None);
     // The observer's registration holds the probe, and the probe the socket.
     tx.readiness().disarm(0x5c6e_3002);
     node.finish();
-    if !matches!(sent, Ok(1)) {
+    if !matches!(sent, Ok(5000)) {
         return TestResult::Fail("stream send failed");
     }
     if probe.held.load(Ordering::Relaxed) != 0 {

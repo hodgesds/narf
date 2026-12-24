@@ -1993,6 +1993,9 @@ fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option
 /// directly ([`wake_affine::current_hands_over`]), with no IPI and no idle
 /// exit.
 ///
+/// With interrupts masked no idle CPU is looked for, as in
+/// [`wake_place_and_kick`], and the waker's CPU is all that is left.
+///
 /// The two moves take cross-CPU locks without blocking: if the source policy or
 /// run queue is busy, ownership stays unchanged.
 #[inline(never)]
@@ -2011,6 +2014,7 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
         return None;
     }
     if STEAL_ENABLED.load(Ordering::Acquire)
+        && narf_arch::interrupts_enabled()
         && !wake_affine::current_hands_over(class_fifo_uniform(current))
     {
         // SAFETY: the wake path's live Waker pins cell through this call.
