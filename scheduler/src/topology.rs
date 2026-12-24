@@ -485,18 +485,20 @@ impl SchedTopology {
         }
         link(&self.llc_id, &self.llc, cpu, llc);
         if !self.llc_span(cpu).is_empty() {
-            self.with_llc.set(cpu, Ordering::Release);
+            self.with_llc.set(cpu, Ordering::AcqRel);
         }
         let threads = self.smt_mask(cpu).count() as u32;
         self.smt_threads.fetch_max(threads, Ordering::Release);
         // `sd_in_multi_llcs`: "it does not make sense to aggregate to 1 CPU".
+        // Only among the CPUs whose cache is known: on arm64 every CPU
+        // registers without one first, and learns it from the firmware later.
         if !self.several_llcs.load(Ordering::Relaxed) {
-            let cpus = self.registered.load(Ordering::Acquire);
+            let known = self.with_llc.load(Ordering::Acquire);
             let several = |cpu: usize| {
                 let llc = self.llc_span(cpu);
-                llc.count() > 1 && !cpus.is_subset_of(&llc)
+                llc.count() > 1 && !known.is_subset_of(&llc)
             };
-            if cpus.iter().any(several) {
+            if known.iter().any(several) {
                 self.several_llcs.store(true, Ordering::Release);
             }
         }

@@ -1174,6 +1174,9 @@ on one of them, and the cores of an Intel part that have no L3 (their cache is
 the L2), are told apart. `llc_sizes_differ()` is true once two sizes are known;
 code that compares sizes looks at it first. `cluster_active()` (Linux
 `sched_cluster_active`) is true once an L2 is shared by several cores.
+`several_llcs()` (Linux `sched_cache_present`) is true once a cache of several
+CPUs is known not to be the only one. CPUs whose cache is not known do not count,
+since on arm64 every CPU starts that way.
 
 `smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
 share a core. Each LLC has one cache line of shared state (Linux

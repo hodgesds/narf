@@ -134,6 +134,37 @@ kernel_test_in!(
     smoke_sched_topology_keeps_each_cpus_cache
 );
 
+/// CPUs register before their cache is known where the firmware's tables
+/// describe it, as on arm64. One cache for all of them stays one.
+fn smoke_sched_topology_waits_for_the_firmwares_caches() -> TestResult {
+    let model = SchedTopology::new_boxed();
+    for cpu in 0..4usize {
+        model.register(cpu, None, None);
+    }
+    for cpu in 0..4usize {
+        model.register(cpu, None, Some(0x4000_0000));
+        if model.several_llcs() {
+            return TestResult::Fail("a CPU of unknown cache counts as another cache");
+        }
+    }
+    // A second cluster, with a cache of its own.
+    for cpu in 4..6usize {
+        model.register(cpu, None, None);
+    }
+    if model.several_llcs() {
+        return TestResult::Fail("a second cache was seen before it was known");
+    }
+    model.register(4, None, Some(0x4000_1000));
+    if !model.several_llcs() {
+        return TestResult::Fail("the second cache was not seen");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/topology",
+    smoke_sched_topology_waits_for_the_firmwares_caches
+);
+
 /// A thread of a process that does not fit the smaller L3 starts on the die
 /// with the larger one, within the bounds of `Request::cache_bias`.
 fn smoke_sched_fork_balance_weighs_cache_sizes() -> TestResult {
