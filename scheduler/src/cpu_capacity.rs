@@ -53,6 +53,7 @@ use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::topology::{ActivePush, CpuView, SchedTopology};
+use crate::user_policy::DeadlineParams;
 
 #[cfg(feature = "kernel-test")]
 mod tests;
@@ -118,15 +119,18 @@ pub fn total_capacity(cpus: &CpuMask) -> u64 {
     crate::topology::current().total_capacity(cpus)
 }
 
-/// Linux `dl_scaled_delta_exec`, the part for the CPU: a deadline task's runtime
-/// is that of the best CPU, and lasts longer on one that gets less done.
-pub(crate) fn scale_runtime(cpu: usize, cycles: u64) -> u64 {
-    let topology = crate::topology::current();
-    if !topology.asym_capacity() {
-        return cycles;
+impl DeadlineParams {
+    /// Linux `dl_density` in 1/1024 of the best CPU: the capacity from which on
+    /// a CPU gets the task's runtime done by its deadline. Rounded up, so that
+    /// on such a CPU the runtime is used up by then. 0 for a task that is no
+    /// deadline task.
+    pub(crate) fn needed_capacity(&self) -> u32 {
+        let scale = u128::from(SCHED_CAPACITY_SCALE);
+        let runtime = u128::from(self.runtime_cycles) * scale;
+        runtime
+            .div_ceil(u128::from(self.deadline_cycles.max(1)))
+            .min(scale) as u32
     }
-    let capacity = u128::from(topology.cpu_capacity(cpu));
-    (u128::from(cycles) * capacity / u128::from(SCHED_CAPACITY_SCALE)) as u64
 }
 
 /// Linux `arch_scale_cpu_capacity(cpu)`, which is also what
@@ -323,6 +327,70 @@ impl SchedTopology {
             return frequency;
         }
         frequency * self.cpu_capacity(cpu) / SCHED_CAPACITY_SCALE
+    }
+
+    /// Linux `dl_task_fits_capacity`: `cpu` is big enough for a deadline task
+    /// that needs `needed` ([`DeadlineParams::needed_capacity`]).
+    #[inline]
+    pub(crate) fn fits_deadline_task(&self, cpu: usize, needed: u32) -> bool {
+        !self.asym_capacity() || self.cpu_capacity(cpu) >= needed
+    }
+
+    /// How fast a deadline task that needs `needed` uses up its runtime on
+    /// `cpu`, in 1/1024. On a CPU that is too small for it that is full speed.
+    /// Slowed down, the runtime would last until it is filled up again at the
+    /// deadline, and the task would never let ordinary ones run. In Linux those
+    /// have the deadline server for that (`fair_server`), which is not here.
+    fn runtime_rate(&self, cpu: usize, needed: u32) -> u32 {
+        match self.fits_deadline_task(cpu, needed) {
+            true => self.cpu_capacity(cpu),
+            false => SCHED_CAPACITY_SCALE,
+        }
+    }
+
+    /// Linux `dl_scaled_delta_exec`, the part for the CPU: how much of its
+    /// runtime a deadline task has used up when it ran on `cpu` for `cycles`.
+    /// The runtime is that of the best CPU, and lasts longer on one that gets
+    /// less done.
+    pub(crate) fn scale_runtime(&self, cpu: usize, cycles: u64, task: &DeadlineParams) -> u64 {
+        if !self.asym_capacity() {
+            return cycles;
+        }
+        let rate = u128::from(self.runtime_rate(cpu, task.needed_capacity()));
+        (u128::from(cycles) * rate / u128::from(SCHED_CAPACITY_SCALE)) as u64
+    }
+
+    /// For how many cycles a deadline task may run on `cpu` until it has used up
+    /// `runtime`: the other way round than [`Self::scale_runtime`].
+    pub(crate) fn runtime_window(&self, cpu: usize, runtime: u64, task: &DeadlineParams) -> u64 {
+        if !self.asym_capacity() {
+            return runtime;
+        }
+        let rate = u128::from(self.runtime_rate(cpu, task.needed_capacity()));
+        let cycles = (u128::from(runtime) * u128::from(SCHED_CAPACITY_SCALE)).div_ceil(rate.max(1));
+        u64::try_from(cycles).unwrap_or(u64::MAX)
+    }
+
+    /// Linux `cpudl_find` for a deadline task that wakes up on `home`, which is
+    /// too small for it: a CPU that is big enough, or else the biggest one.
+    /// `free` are the CPUs that it may use and that run no deadline task. Of
+    /// equals `home` comes first, then an idle one, where Linux takes any.
+    pub(crate) fn deadline_target(
+        &self,
+        home: usize,
+        needed: u32,
+        free: &CpuMask,
+        idle: &dyn Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let mut best: Option<((u32, bool, bool), usize)> = None;
+        for cpu in free.iter_wrap(home) {
+            // More than what it needs is no better.
+            let rank = (self.cpu_capacity(cpu).min(needed), cpu == home, idle(cpu));
+            if best.is_none_or(|(most, _)| rank > most) {
+                best = Some((rank, cpu));
+            }
+        }
+        best.map(|(_, cpu)| cpu)
     }
 
     #[inline]

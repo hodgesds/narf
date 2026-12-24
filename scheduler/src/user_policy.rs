@@ -483,6 +483,8 @@ fn publish_with_control(
             },
             Ordering::Release,
         );
+        cell.dl_capacity
+            .store(config.deadline.needed_capacity(), Ordering::Release);
         cell.direct_eligible.store(false, Ordering::Release);
     }
     GENERATION.fetch_add(1, Ordering::Release);
@@ -566,6 +568,8 @@ pub(crate) fn bind(user: &UserSlot, cell: &Arc<crate::WakeCell>) {
         },
         Ordering::Release,
     );
+    cell.dl_capacity
+        .store(desired.config.deadline.needed_capacity(), Ordering::Release);
     *user.control.cell.lock() = Arc::downgrade(cell);
 }
 
@@ -914,10 +918,11 @@ pub(crate) fn dl_abs_deadline(slot: &crate::TaskSlot) -> Option<u64> {
     }
 }
 
-/// CBS budget view at `now`, arming/replenishing the server as needed:
+/// CBS budget view on `cpu` at `now`, arming/replenishing the server as needed:
 /// crossing the absolute deadline refills runtime and advances the
-/// deadline by whole periods (no reclaim of unused runtime).
-fn dl_view(control: &UserControl, now: u64) -> BudgetView {
+/// deadline by whole periods (no reclaim of unused runtime). What remains is in
+/// cycles of `cpu`, which are more than the runtime on one that gets less done.
+fn dl_view(control: &UserControl, cpu: usize, now: u64) -> BudgetView {
     let mut dl = control.dl.lock();
     let params = dl.params;
     if dl.abs_deadline_cycles == 0 {
@@ -936,7 +941,11 @@ fn dl_view(control: &UserControl, now: u64) -> BudgetView {
         } else {
             BudgetEligibility::Eligible
         },
-        remaining_cycles: dl.remaining_cycles,
+        remaining_cycles: crate::topology::current().runtime_window(
+            cpu,
+            dl.remaining_cycles,
+            &params,
+        ),
         replenish_at_cycles: Some(dl.abs_deadline_cycles),
         borrowed_cycles: 0,
         debt_cycles: 0,
@@ -968,7 +977,7 @@ pub(crate) fn begin(slot: &crate::TaskSlot, cpu: usize, now: u64) -> Option<Budg
         // The executor window ends at runtime exhaustion, so a DL
         // task is preempted into its throttle instead of overrunning
         // into lower classes' time.
-        return Some(dl_view(&user.control, now));
+        return Some(dl_view(&user.control, cpu, now));
     }
     if !user.config.policy.is_realtime() || crate::tunables::rt_runtime_us() < 0 {
         // No RT window when throttling is disabled (`-1`): a FIFO task
@@ -984,7 +993,8 @@ pub(crate) fn begin(slot: &crate::TaskSlot, cpu: usize, now: u64) -> Option<Budg
 pub(crate) fn charge(slot: &crate::TaskSlot, cpu: usize, cycles: u64) {
     if let Some(user) = slot.user_scheduling.as_ref() {
         if user.config.policy.is_deadline() {
-            let runtime = crate::cpu_capacity::scale_runtime(cpu, cycles);
+            let task = &user.config.deadline;
+            let runtime = crate::topology::current().scale_runtime(cpu, cycles, task);
             dl_charge(&user.control, runtime);
         } else if user.config.policy.is_realtime() && crate::tunables::rt_runtime_us() >= 0 {
             // While throttling is disabled the pool is not charged, so
@@ -1027,10 +1037,10 @@ fn own_budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     if let Some(user) = slot.user_scheduling.as_ref() {
         // DL tasks throttle on their own CBS runtime, never the RT
         // pool; RT tasks on the shared pool unless it is disabled.
+        let cpu = slot.awake.cpu.load(Ordering::Acquire) as usize;
         let class_view = if user.config.policy.is_deadline() {
-            Some(dl_view(&user.control, now))
+            Some(dl_view(&user.control, cpu, now))
         } else if user.config.policy.is_realtime() && crate::tunables::rt_runtime_us() >= 0 {
-            let cpu = slot.awake.cpu.load(Ordering::Acquire) as usize;
             Some(rt_view(cpu.min(RT_CPU.len() - 1), now))
         } else {
             None

@@ -1229,10 +1229,15 @@ fifth of that stays free (`fits_capacity`). No PMU counter is used. There are no
 utilisation clamps (Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
 `find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
 Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
-`dl_bw_capacity`), and a deadline task's runtime is used up slower on a CPU that
-gets less done (`dl_scaled_delta_exec`, without its part for the frequency). A
-deadline task whose CPU is too small for its density is not moved for that
-reason (`dl_task_fits_capacity`).
+`dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
+(`dl_task_fits_capacity`). When it wakes up on a smaller one it goes to a CPU
+that is big enough and runs no deadline task, idle ones first, or else to the
+biggest such CPU (`cpudl_find`). On a CPU that is big enough its runtime is used
+up slower the less the CPU gets done (`dl_scaled_delta_exec`, without its part
+for the frequency), and the window of a dispatch is longer by the same factor.
+On one that is too small the runtime runs at full speed, unlike in Linux: slowed
+down, it would never be used up before the deadline fills it up again, and there
+is no deadline server here that would let ordinary tasks run.
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a

@@ -1763,6 +1763,10 @@ pub(crate) struct WakeCell {
     /// `user_rt`, so the raw-waker path can place an RT wake without
     /// taking the home queue lock to find the slot's spec.
     rt_priority: core::sync::atomic::AtomicI8,
+    /// How big a CPU a deadline task needs
+    /// ([`DeadlineParams::needed_capacity`]), 0 for every other task. Written
+    /// with `rt_priority`, for the same reader.
+    dl_capacity: AtomicU32,
     /// Excludes executor dispatch/work stealing while another task is directly
     /// running this continuation. Protected by the home run-queue lock when it
     /// transitions false->true; cleared before control returns to the executor.
@@ -2353,6 +2357,7 @@ fn new_wake_cell_with_cputime(
         stackful: AtomicPtr::new(core::ptr::null_mut()),
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
+        dl_capacity: AtomicU32::new(0),
         idle_worker: AtomicBool::new(false),
         direct_eligible: AtomicBool::new(direct_eligible),
         direct_claimed: AtomicBool::new(false),
@@ -8951,10 +8956,21 @@ pub fn wake_preempt_task(waker: Waker, expected_task: u64) {
 /// runnable and dispatchable (not throttled), affinity-permitted, its
 /// published scheduling still current, a user task only under user-task
 /// SMP, and never an admitted reservation (pinned to its admission CPU).
+/// A deadline task leaves only a CPU that is too small for it
+/// ([`wake_deadline_task`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
+    let by_class = match slot.spec.class {
+        SchedClass::Realtime => true,
+        SchedClass::Deadline => {
+            let home = slot.awake.cpu.load(Ordering::Acquire) as usize;
+            let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
+            !topology::current().fits_deadline_task(home, needed)
+        }
+        _ => false,
+    };
     direct_handoff_slot_eligible(slot, dest)
-        || (slot.spec.class == SchedClass::Realtime
+        || (by_class
             && slot.rt_reservation.is_none()
             && user_policy::up_to_date(slot)
             && slot.spec.affinity.allowed.contains(dest)
@@ -9306,14 +9322,16 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
     // SAFETY: a wake with a task has a cell, which the caller of
     // `wake_place_and_kick` pins for that call.
     let wakee = unsafe { &*cell };
-    // `rt_task_fits_capacity`: a realtime task runs on any CPU.
+    let topology = topology::current();
     if wakee.user_rt.load(Ordering::Acquire) {
-        return false;
+        // `rt_task_fits_capacity`: a realtime task runs on any CPU.
+        let needed = wakee.dl_capacity.load(Ordering::Acquire);
+        return !topology.fits_deadline_task(h, needed)
+            && wake_deadline_task(wakee, home, needed, notified);
     }
     let Some(util) = wakee.cputime.as_deref().map(TaskCputime::util_est) else {
         return false;
     };
-    let topology = topology::current();
     let me = narf_lib::percpu::current_cpu();
     let now = narf_time::now_cycles();
     let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
@@ -9357,16 +9375,63 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
     let Some(target) = target.filter(|&target| target != h) else {
         return false;
     };
-    if try_migrate_wakee_to(home, target as u32, cell) {
-        note_wake_placement(WakePlacement::Moved);
-        schedstat::note_ttwu_move(home, target as u32, target == me);
-        return true;
+    if !move_wakee(wakee, home, target as u32) {
+        // As in `wake_place_and_kick` when the move cannot be made from here.
+        notify_wake_cpu_once(home, notified);
+        if not_rescheduling {
+            notify_wake_cpu_once(target as u32, notified);
+            note_wake_placement(WakePlacement::PullKick);
+        }
     }
-    // As in `wake_place_and_kick` when the move cannot be made from here.
-    notify_wake_cpu_once(home, notified);
-    if not_rescheduling {
-        notify_wake_cpu_once(target as u32, notified);
-        note_wake_placement(WakePlacement::PullKick);
+    true
+}
+
+/// [`try_migrate_wakee_to`], counted.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn move_wakee(wakee: &WakeCell, home: u32, target: u32) -> bool {
+    let moved = try_migrate_wakee_to(home, target, wakee);
+    if moved {
+        note_wake_placement(WakePlacement::Moved);
+        let me = narf_lib::percpu::current_cpu() as u32;
+        schedstat::note_ttwu_move(home, target, target == me);
+    }
+    moved
+}
+
+/// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task that
+/// needs more than its CPU `home` has goes to a CPU that is big enough and runs
+/// no deadline task, and preempts what runs there. Always deals with the wake.
+///
+/// When every CPU that it may use runs a deadline task, it stays. Linux would
+/// then take the CPU whose task has the latest deadline (`cpudl_maximum`), if
+/// this one's is earlier.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wake_deadline_task(wakee: &WakeCell, home: u32, needed: u32, notified: Option<u32>) -> bool {
+    let me = narf_lib::percpu::current_cpu();
+    let allowed = task_affinity(TaskId(wakee.task)).map_or(CpuMask::FULL, |set| set.mask());
+    let free: CpuMask = allowed
+        .iter()
+        .filter(|&cpu| {
+            cpu_schedulable(cpu)
+                && !isolation::is_isolated(cpu)
+                && priority_outranks(
+                    SchedClass::Deadline,
+                    Priority::NORMAL,
+                    current_priority(cpu),
+                )
+        })
+        .collect();
+    let idle = |cpu: usize| match cpu == me {
+        true => waker_cpu_idle(me),
+        false => cpu_available_idle(cpu),
+    };
+    let target = topology::current().deadline_target(home as usize, needed, &free, &idle);
+    let target = target.filter(|&target| target != home as usize);
+    match target {
+        Some(target) if move_wakee(wakee, home, target as u32) => {
+            user_policy::note_rt_wake(wakee, target as u32);
+        }
+        _ => notify_wake_cpu_once(home, notified),
     }
     true
 }
@@ -13333,6 +13398,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         stackful: AtomicPtr::new(core::ptr::null_mut()),
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
+        dl_capacity: AtomicU32::new(0),
         idle_worker: AtomicBool::new(false),
         direct_eligible: AtomicBool::new(false),
         direct_claimed: AtomicBool::new(false),

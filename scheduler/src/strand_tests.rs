@@ -2934,6 +2934,69 @@ kernel_test_in!(
     smoke_scheduler_misfit_task_leaves_a_small_cpu
 );
 
+/// Give `cpus` these capacities, and have the scheduler look at them.
+fn resize(cpus: &[(usize, u64)]) {
+    for &(cpu, capacity) in cpus {
+        crate::cpu_capacity::set_cpu_capacity(cpu as u32, capacity, 1024);
+    }
+    crate::cpu_capacity::rebuild_sched_domains();
+}
+
+/// `select_task_rq_dl`: a deadline task that wakes up on a CPU that is too small
+/// for it runs on a bigger one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_scheduler_deadline_wake_leaves_a_small_cpu() -> TestResult {
+    reset_probes();
+    let aps = live_aps();
+    if aps.is_empty() || crate::topology::current().asym_capacity() {
+        return TestResult::Skip("needs a second CPU, and CPUs that are equal");
+    }
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let Some((id, cell)) = park_probe_on(0, 1, stuck.0, None) else {
+        stuck.release();
+        return TestResult::Fail("could not park the probe on the stuck CPU");
+    };
+    // As `sched_setattr` does for a user task, here with all of a CPU.
+    let Some(mut entry) = crate::PARKED[stuck.0]
+        .lock()
+        .as_mut()
+        .and_then(|parked| parked.remove(&id))
+    else {
+        stuck.release();
+        return TestResult::Fail("the probe is not where it was parked");
+    };
+    entry.slot.spec.class = crate::SchedClass::Deadline;
+    crate::enqueue_on(stuck.0, entry.slot, TaskEnqueueReason::Migrated);
+    // This CPU is smaller than the others too, so that the task does not come
+    // here. The capacity of one that never came up makes no difference.
+    resize(&[(me, 512), (stuck.0, 446)]);
+    let (home, notified) = crate::publish_owned_wake(&cell);
+    // Only now, or the wake would send an interrupt to a CPU that is not there.
+    cell.user_rt.store(true, Ordering::Release);
+    cell.dl_capacity.store(1024, Ordering::Release);
+    let dealt_with = crate::wake_deadline_task(&cell, home, 1024, notified);
+    let moved = cell.cpu.load(Ordering::Acquire) as usize != stuck.0;
+    let ran = moved && wait_for(1_000_000_000, || polls(0) == 2);
+    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    resize(&[(me, 1024), (stuck.0, 1024)]);
+    stuck.release();
+    if !dealt_with || !moved {
+        return TestResult::Fail("a deadline task stayed on a CPU that is too small for it");
+    }
+    if !ran || !aps.contains(ran_on) {
+        return TestResult::Fail("a deadline task did not run on a CPU that is big enough");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_deadline_wake_leaves_a_small_cpu
+);
+
 /// Which CPUs a synchronous wake brings its wakee to (Linux
 /// `select_task_rq_fair` and `wake_affine_idle` with `WF_SYNC`): this one while
 /// the waker is all it runs, unless it is isolated, or the wakee's CPU is, or

@@ -234,6 +234,90 @@ fn smoke_sched_capacity_limits_and_sums() -> TestResult {
 }
 kernel_test_in!("scheduler/capacity", smoke_sched_capacity_limits_and_sums);
 
+/// A deadline task with this much runtime in 1000 cycles.
+fn reservation(runtime_cycles: u64) -> DeadlineParams {
+    DeadlineParams {
+        runtime_cycles,
+        deadline_cycles: 1000,
+        period_cycles: 2000,
+        overrun: false,
+    }
+}
+
+/// `dl_task_fits_capacity` and `dl_scaled_delta_exec`: on a CPU that is big
+/// enough the runtime lasts longer the less gets done, and is used up by the
+/// deadline. On one that is too small it is used up at full speed, so that the
+/// task is throttled at all.
+fn smoke_sched_deadline_runtime_follows_capacity() -> TestResult {
+    big_little(false);
+    let (light, heavy) = (reservation(435), reservation(436));
+    if DeadlineParams::default().needed_capacity() != 0
+        || light.needed_capacity() != LITTLE
+        || heavy.needed_capacity() != LITTLE + 1
+        || reservation(1000).needed_capacity() != BIG
+    {
+        return TestResult::Fail("the density of a reservation is not what it needs of a CPU");
+    }
+    if !MODEL.fits_deadline_task(0, light.needed_capacity())
+        || MODEL.fits_deadline_task(0, heavy.needed_capacity())
+        || !MODEL.fits_deadline_task(4, BIG)
+    {
+        return TestResult::Fail("dl_task_fits_capacity differs from Linux");
+    }
+    let window = MODEL.runtime_window(0, light.runtime_cycles, &light);
+    if window <= light.runtime_cycles
+        || window > light.deadline_cycles
+        || MODEL.scale_runtime(0, window, &light) < light.runtime_cycles
+        || MODEL.scale_runtime(0, window - 1, &light) >= light.runtime_cycles
+    {
+        return TestResult::Fail("the window on a small CPU does not end with the runtime");
+    }
+    if MODEL.runtime_window(0, 436, &heavy) != 436 || MODEL.scale_runtime(0, 436, &heavy) != 436 {
+        return TestResult::Fail("a task that is too big for its CPU is never throttled");
+    }
+    if MODEL.runtime_window(4, 436, &heavy) != 436 {
+        return TestResult::Fail("a big CPU stretches the runtime");
+    }
+    equal();
+    if MODEL.runtime_window(0, 435, &light) != 435
+        || MODEL.scale_runtime(0, 435, &light) != 435
+        || !MODEL.fits_deadline_task(0, BIG)
+    {
+        return TestResult::Fail("equal CPUs change the runtime of a deadline task");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_sched_deadline_runtime_follows_capacity
+);
+
+/// `cpudl_find`: a CPU without a deadline task that is big enough, else the
+/// biggest one.
+fn smoke_sched_deadline_task_finds_a_cpu_that_fits() -> TestResult {
+    big_little(false);
+    let find = |needed: u32, free: u64, idle: u64| {
+        MODEL.deadline_target(0, needed, &CpuMask::from_u64(free), &|cpu| has(idle, cpu))
+    };
+    if find(BIG, 0xff, 0xff) != Some(4) || find(BIG, 0xff, 0b1100_0000) != Some(6) {
+        return TestResult::Fail("a deadline task did not go to an idle CPU that fits");
+    }
+    if find(BIG, 0b1000_1111, 0b1111) != Some(7) {
+        return TestResult::Fail("an idle CPU that is too small came before a busy one that fits");
+    }
+    if find(BIG, 0b1111, 0b1110) != Some(0) || find(BIG, 0b1110, 0b1100) != Some(2) {
+        return TestResult::Fail("without a CPU that fits it did not take one of the biggest");
+    }
+    if find(BIG, 0, 0xff).is_some() {
+        return TestResult::Fail("a deadline task went to a CPU that has one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_sched_deadline_task_finds_a_cpu_that_fits
+);
+
 /// `select_idle_capacity` without SMT: the first idle CPU that fits, else the
 /// one with the most capacity.
 fn smoke_sched_wake_finds_a_cpu_that_fits() -> TestResult {
