@@ -203,6 +203,19 @@ impl LockupWatch {
     pub fn observe(&self, cpu: usize, s: &CpuSample, now_ns: u64, thresh_ns: u64) -> Option<Lockup>;
 }
 
+pub enum LockupKnob { Watchdog, NmiWatchdog, SoftWatchdog, WatchdogThresh,
+                      SoftlockupPanic, HardlockupPanic }   // watchdog_sysctls
+pub struct LockupSettings { pub thresh_ns: u64, pub soft: bool, pub hard: bool,
+                            pub softlockup_panic: u32, pub hardlockup_panic: bool }
+pub struct LockupConfig;             // the live one is LOCKUP_CONFIG
+impl LockupConfig {
+    pub fn start<'a>(&self, words: impl Iterator<Item = &'a str>);  // boot parameters
+    pub fn is_built(&self) -> bool;
+    pub fn get(&self, knob: LockupKnob) -> u32;
+    pub fn set(&self, knob: LockupKnob, value: u32);
+    pub fn settings(&self) -> LockupSettings;
+}
+
 pub const RUNNABLE_THRESH_SECS: u64 = 10;          // workqueue.watchdog_thresh
 pub struct RunnableSample { pub task: u64, pub since: u64 }
 pub struct RunnableWatch;
@@ -266,14 +279,28 @@ runnable bit and its stamp). The task running or leaving ends the stall.
 episode; a different vector or a quieter window starts a new one. It never
 masks anything (the unhandled-IRQ detector in `interrupts/` §3 does).
 
+**The detectors are not in a default build.** They run only in an x86_64 kernel
+built with `--features stall-watchdog`. In any other kernel `nmi_watchdog=`,
+`softlockup_panic=` and the rest do nothing, and the files below do not exist,
+as on a Linux without `CONFIG_LOCKUP_DETECTOR`.
+
+`LOCKUP_CONFIG` holds the settings: `nowatchdog`, `nosoftlockup`,
+`watchdog_thresh=`, `softlockup_panic=N` (panic after N soft-lockup thresholds),
+`nmi_watchdog=[panic,][0|1]`, and while the system runs
+`/proc/sys/kernel/{watchdog,nmi_watchdog,soft_watchdog,watchdog_thresh,softlockup_panic,hardlockup_panic}`,
+each also as a `sysctl.kernel.*` boot parameter. The executor-lockup report goes
+with the soft detector. LINUX-GAP: no `watchdog_cpumask`, no
+`{soft,hard}lockup_all_cpu_backtrace` and no `{soft,hard}lockup_sys_info`: every
+CPU is watched, and a report always carries the dump of all CPUs.
+
 **Reports** (`frame/` stall watchdog, `--features stall-watchdog`, from the
 per-CPU watchdog hrtimer; checks once a second on one CPU; lock-free or
 try-lock reads only):
 
 | Report | Linux | Threshold (boot parameter) |
 | --- | --- | --- |
-| `BUG: soft lockup - CPU#N stuck for Ns! [comm:pid]` | `watchdog_timer_fn` | `2 * watchdog_thresh` |
-| `CPUr: Watchdog detected hard LOCKUP on cpu N (...)` | buddy detector | `watchdog_thresh` (10 s); `nmi_watchdog=panic` or `sysctl.kernel.hardlockup_panic=1` also panics, `nmi_watchdog=0` turns it off |
+| `BUG: soft lockup - CPU#N stuck for Ns! [comm:pid]` | `watchdog_timer_fn` | `2 * watchdog_thresh`; `softlockup_panic=N` panics after N of those |
+| `CPUr: Watchdog detected hard LOCKUP on cpu N (...)` | buddy detector | `watchdog_thresh` (10 s); `nmi_watchdog=panic` or `kernel.hardlockup_panic=1` also panics, `nmi_watchdog=0` turns it off |
 | `BUG: executor lockup - CPU#N idle with runnable work for Ns! [comm:pid]` | workqueue lockup | `2 * watchdog_thresh` |
 | `BUG: CPU#N: task [comm:pid] runnable for Ns without running` | `wq_watchdog_timer_fn` per task | `workqueue.watchdog_thresh` (10 s; Linux's workqueue default is 30) |
 | `INFO: task comm:pid blocked for more than N seconds.` (user and kernel tasks) | `check_hung_uninterruptible_tasks` | `sysctl.kernel.hung_task_timeout_secs` (120), `sysctl.kernel.hung_task_warnings` (10) |

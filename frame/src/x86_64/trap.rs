@@ -94,8 +94,10 @@ unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
 /// hard-IRQ share.
 ///
 /// Boot parameters keep Linux's names: `watchdog_thresh=N` (0 or
-/// `nowatchdog` disables both lockup detectors), `softlockup_panic=1`,
-/// `nmi_watchdog=[panic,][0|1]`, `sysctl.kernel.hardlockup_panic=1`,
+/// `nowatchdog` disables both lockup detectors), `nosoftlockup`,
+/// `softlockup_panic=N` (panic after N thresholds),
+/// `nmi_watchdog=[panic,][0|1]`, their files under `/proc/sys/kernel`
+/// (`narf_observability::watchdog::LockupKnob`) and the `sysctl.` form of those,
 /// `hung_task_panic=1`, `sysctl.kernel.hung_task_timeout_secs=N` (0
 /// disables), `sysctl.kernel.hung_task_warnings=N` (-1 unlimited),
 /// `workqueue.watchdog_thresh=N` (0 disables) and `rcu_stall_panic`.
@@ -116,9 +118,8 @@ mod stall_wd {
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
     use narf_console::TrapWriter;
     use narf_observability::watchdog::{
-        hardlockup_panic_setup, per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup,
-        LockupWatch, RunnableSample, RunnableWatch, IRQ_TOP_N, RUNNABLE_THRESH_SECS,
-        WATCHDOG_THRESH_SECS,
+        per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupSettings, LockupWatch,
+        RunnableSample, RunnableWatch, IRQ_TOP_N, LOCKUP_CONFIG, RUNNABLE_THRESH_SECS,
     };
 
     const NVEC: usize = narf_interrupts::NUM_VECTORS;
@@ -227,6 +228,7 @@ mod stall_wd {
             runnable: RunnableWatch::new(n),
             storm: IrqStormWatch::new(n),
         });
+        LOCKUP_CONFIG.start(narf_boot::args().tokens());
         let _ = writeln!(TrapWriter, "STALL-WD: watching {n} CPU(s)");
         STATE.store(Box::into_raw(st), Ordering::Release);
     }
@@ -258,12 +260,14 @@ mod stall_wd {
     }
 
     /// Arm this CPU's watchdog hrtimer if it is not queued (`watchdog_enable`).
-    fn arm_wd_timer(c: &'static CpuWd, p: &Params) {
+    fn arm_wd_timer(c: &'static CpuWd, p: &LockupSettings) {
         let period = p.thresh_ns.saturating_mul(2) / 5;
+        if SAMPLE_PERIOD_NS.load(Ordering::Relaxed) != period {
+            SAMPLE_PERIOD_NS.store(period, Ordering::Relaxed);
+        }
         if period == 0 || c.timer.is_queued() {
             return;
         }
-        SAMPLE_PERIOD_NS.store(period, Ordering::Relaxed);
         let first = narf_scheduler::narf_time::monotonic_ns().saturating_add(period);
         // SAFETY: the timer lives in the leaked `State`: it never moves and
         // is never freed.
@@ -309,20 +313,15 @@ mod stall_wd {
     const CENSUS_MAX: usize = 32;
 
     /// Command-line policy, parsed once (the command line does not change
-    /// after boot, and this is read from a timer tick).
+    /// after boot, and this is read from a timer tick). The lockup detectors'
+    /// settings can change and live in [`LOCKUP_CONFIG`].
     #[derive(Clone, Copy)]
     struct Params {
-        /// `watchdog_thresh` in ns; 0 disables the lockup detectors.
-        thresh_ns: u64,
         /// `hung_task_timeout_secs` in ns; 0 disables the hung-task check.
         hung_timeout_ns: u64,
         /// `workqueue.watchdog_thresh` in ns; 0 disables the
         /// runnable-but-not-dispatched report.
         runnable_thresh_ns: u64,
-        softlockup_panic: bool,
-        /// `watchdog_hardlockup_user_enabled`.
-        hardlockup: bool,
-        hardlockup_panic: bool,
         hung_task_panic: bool,
         /// Linux's `rcu_cpu_stall_panic` (warn-and-continue by default).
         rcu_stall_panic: bool,
@@ -335,11 +334,6 @@ mod stall_wd {
             let args = narf_boot::args();
             let num = |name: &str| args.value(name).and_then(|v| v.trim().parse::<i64>().ok());
             let on = |name: &str| num(name).is_some_and(|v| v != 0);
-            let thresh_secs = if args.has_flag("nowatchdog") {
-                0
-            } else {
-                num("watchdog_thresh").map_or(WATCHDOG_THRESH_SECS, |v| v.max(0) as u64)
-            };
             let hung_secs = num("sysctl.kernel.hung_task_timeout_secs")
                 .map_or(narf_userspace::task::HUNG_TASK_TIMEOUT_SECS, |v| {
                     v.max(0) as u64
@@ -352,16 +346,9 @@ mod stall_wd {
             HUNG_WARNINGS.store(warnings, Ordering::Relaxed);
             let runnable_secs =
                 num("workqueue.watchdog_thresh").map_or(RUNNABLE_THRESH_SECS, |v| v.max(0) as u64);
-            let hardlockup = hardlockup_panic_setup(args.value("nmi_watchdog").unwrap_or(""));
             Params {
-                thresh_ns: thresh_secs.saturating_mul(1_000_000_000),
                 hung_timeout_ns: hung_secs.saturating_mul(1_000_000_000),
                 runnable_thresh_ns: runnable_secs.saturating_mul(1_000_000_000),
-                softlockup_panic: on("softlockup_panic"),
-                hardlockup: hardlockup.enabled,
-                // The sysctl parameters apply after the early `nmi_watchdog=`.
-                hardlockup_panic: num("sysctl.kernel.hardlockup_panic")
-                    .map_or(hardlockup.panic, |v| v != 0),
                 hung_task_panic: on("hung_task_panic"),
                 rcu_stall_panic: args.has_flag("rcu_stall_panic")
                     || args.value("rcu_stall_panic") == Some("1"),
@@ -383,7 +370,7 @@ mod stall_wd {
             c.last_cpl.store((cs & 3) as u8, Ordering::Relaxed);
             c.last_task
                 .store(narf_scheduler::current_task_id().raw(), Ordering::Relaxed);
-            arm_wd_timer(c, &params());
+            arm_wd_timer(c, &LOCKUP_CONFIG.settings());
         }
         // User-mode sampling profile. The census can say a task is
         // COMPUTING rather than stalled; only this says what it is
@@ -517,7 +504,7 @@ mod stall_wd {
             }
         }
         irq_sample(st);
-        lockup_check(st, now_ns, &p);
+        lockup_check(st, now_ns, &LOCKUP_CONFIG.settings());
         runnable_check(st, &p);
         long_run_delay_check(st);
         hung_task_check(now_ns, &p);
@@ -741,7 +728,7 @@ mod stall_wd {
 
     /// Linux's soft/hard-lockup detectors over every CPU (see the module
     /// note). The checking CPU samples the others, like the buddy detector.
-    fn lockup_check(st: &State, now_ns: u64, p: &Params) {
+    fn lockup_check(st: &State, now_ns: u64, p: &LockupSettings) {
         if !st.lockup.begin_round(now_ns, p.thresh_ns) {
             return;
         }
@@ -765,6 +752,7 @@ mod stall_wd {
             let task = TaskName(c.last_task.load(Ordering::Relaxed));
             match st.lockup.observe(cpu, &sample, now_ns, p.thresh_ns) {
                 None => {}
+                Some(Lockup::Soft { .. } | Lockup::Stalled { .. }) if !p.soft => {}
                 Some(Lockup::Soft { stuck_ns, first }) => {
                     let _ = writeln!(
                         TrapWriter,
@@ -772,7 +760,7 @@ mod stall_wd {
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
-                    soft = true;
+                    soft |= p.soft_lockup_panics(stuck_ns);
                     dump_due |= first;
                 }
                 Some(Lockup::Stalled { stuck_ns, first }) => {
@@ -786,7 +774,7 @@ mod stall_wd {
                     irq_line(cpu);
                     dump_due |= first;
                 }
-                Some(Lockup::Hard { .. }) if !p.hardlockup => {}
+                Some(Lockup::Hard { .. }) if !p.hard => {}
                 Some(Lockup::Hard { stuck_ns }) => {
                     let _ = writeln!(
                         TrapWriter,
@@ -807,7 +795,7 @@ mod stall_wd {
         if hard && p.hardlockup_panic {
             panic!("Hard LOCKUP");
         }
-        if soft && p.softlockup_panic {
+        if soft {
             panic!("softlockup: hung tasks");
         }
     }

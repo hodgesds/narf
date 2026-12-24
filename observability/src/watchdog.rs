@@ -49,6 +49,10 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod config;
+
+pub use config::{LockupConfig, LockupKnob, LockupSettings, LOCKUP_CONFIG};
+
 /// `watchdog_thresh` default, seconds (`kernel/watchdog.c`).
 pub const WATCHDOG_THRESH_SECS: u64 = 10;
 

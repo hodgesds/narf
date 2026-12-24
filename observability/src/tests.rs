@@ -1311,3 +1311,52 @@ kernel_test_in!(
     "observability/watchdog",
     smoke_obs_watchdog_nmi_watchdog_param
 );
+
+/// The detectors' boot parameters and what the `/proc/sys/kernel` files show of
+/// them, as in Linux's `kernel/watchdog.c`.
+fn smoke_obs_watchdog_config() -> TestResult {
+    use crate::watchdog::{LockupConfig, LockupKnob};
+    // watchdog, nmi_watchdog, soft_watchdog, watchdog_thresh,
+    // softlockup_panic, hardlockup_panic
+    for (line, shown) in [
+        ("quiet", [1, 1, 1, 10, 0, 0]),
+        ("nowatchdog", [0, 0, 0, 10, 0, 0]),
+        ("nosoftlockup nmi_watchdog=panic", [1, 1, 0, 10, 0, 1]),
+        ("nosoftlockup nmi_watchdog=0", [0, 0, 0, 10, 0, 0]),
+        ("watchdog_thresh=30 softlockup_panic=2", [1, 1, 1, 30, 2, 0]),
+        (
+            "sysctl.kernel.watchdog_thresh=5 watchdog_thresh=30 sysctl.kernel/hardlockup_panic=1",
+            [1, 1, 1, 5, 0, 1],
+        ),
+        // No number, more than the file takes, and init's own words.
+        (
+            "watchdog_thresh=x sysctl.kernel.watchdog_thresh=61 -- nowatchdog",
+            [1, 1, 1, 10, 0, 0],
+        ),
+    ] {
+        let config = LockupConfig::new();
+        config.start(line.split_ascii_whitespace());
+        if LockupKnob::ALL.map(|knob| config.get(knob)) != shown || !config.is_built() {
+            return TestResult::Fail("a lockup detector parameter was read differently from Linux");
+        }
+    }
+
+    let config = LockupConfig::new();
+    config.set(LockupKnob::SoftlockupPanic, 2);
+    let on = config.settings();
+    // Two soft thresholds of 20 s.
+    if on.soft_lockup_panics(39 * WD_SEC) || !on.soft_lockup_panics(40 * WD_SEC) {
+        return TestResult::Fail("softlockup_panic counts soft-lockup thresholds");
+    }
+    config.set(LockupKnob::Watchdog, 0);
+    let off = config.settings();
+    if on.thresh_ns != WD_THRESH || off.thresh_ns != 0 || off.soft || off.hard {
+        return TestResult::Fail("kernel.watchdog=0 turns both detectors off");
+    }
+    config.set(LockupKnob::Watchdog, 1);
+    if config.settings() != on {
+        return TestResult::Fail("kernel.watchdog=1 turns on what was on before");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("observability/watchdog", smoke_obs_watchdog_config);

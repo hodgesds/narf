@@ -4274,12 +4274,14 @@ built-in parameters and loadable modules:
 ```rust
 pub fn add_builtin_param(module: &str, param: &'static str, mode: u16, show);
 pub fn add_builtin_param_rw(module: &str, param: &'static str, mode: u16, show, store);
+pub fn add_core_param_rw(param: &'static str, mode: u16, show, store); // module `kernel`
 pub fn module_kobject(name: &str) -> Arc<Kobject>;   // + write-only (0200) `uevent`
 pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>>;
 pub fn remove_module_kobject(name: &str) -> bool;    // false for a built-in
 pub fn is_builtin_module(name: &str) -> bool;
 pub fn param_set_int(buf) -> Result<i32, FsError>;   // kstrtoint(.., 0)
 pub fn param_set_bool(buf) -> Result<bool, FsError>; // kstrtobool, empty = true
+pub fn param_set_ulong(buf) -> Result<u64, FsError>; // kstrtoul(.., 0)
 pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
 ```
 
@@ -4292,7 +4294,10 @@ line through the store, as `parse_args` does at boot
 every match in order; a refusal prints "Booting kernel: `v' invalid for
 parameter `m.p'"). Published today: `usbcore`
 (`autosuspend`, `authorized_default`, `quirks`), `pcie_aspm` (`policy`) and
-`snd_hda_intel` (`power_save`, `power_save_controller`).
+`snd_hda_intel` (`power_save`, `power_save_controller`), and `kernel` (`panic`,
+`panic_print`, `panic_console_replay`: Linux's `core_param`s, which have no
+module name on the command line) with `printk.console_no_auto_verbose`, both
+over what the panic path reads (`console/` §3.2).
 `/sys/kernel/` carries `kernel/ksysfs.c`'s `address_bits` and
 `cpu_byteorder`, and `fscaps` once userspace installs it
 (`install_fscaps_hook(fn() -> bool)`, the exec path's `file_caps_enabled`).
@@ -4794,7 +4799,14 @@ are installed it reads `0` and refuses writes.
 
 `kernel.panic` and `kernel.panic_on_oops` (0644, `proc_dointvec`) are
 `narf_console::panic_timeout` and `panic_on_oops`, which the panic path reads
-(`console/` §3.2).
+(`console/` §3.2). `kernel.panic_print` is the mask of what a panic prints
+besides, `kernel.panic_sys_info` the same mask as Linux's names, and
+`kernel.kernel_sys_info` the mask that counts while that one is 0.
+
+The files of the lockup detectors (`kernel.watchdog`, `nmi_watchdog`,
+`soft_watchdog`, `watchdog_thresh`, `softlockup_panic`, `hardlockup_panic`)
+exist only in a kernel built with the detectors (`observability/` §3.5), as in
+Linux without `CONFIG_LOCKUP_DETECTOR`.
 
 ### 3.14 Kernel symbols: `/proc/kallsyms` and `kernel.kptr_restrict`
 

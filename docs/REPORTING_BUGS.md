@@ -130,10 +130,16 @@ Boot parameters, the same as in Linux:
 | Parameter | Effect |
 | --- | --- |
 | `panic=N` | Restart N seconds after a panic. A negative N restarts at once. 0, the default, stays on the report. |
+| `panic_sys_info=mem` | Print the free memory after the report. NARF has no report for Linux's other names. |
+| `panic_console_replay` | Print the whole log once more after the report, on the screen and the serial port. |
 | `pstore.kmsg_bytes=N` | How much of the log to save. |
 | `efi_pstore.record_size=N` | Bytes per variable, at least 1024. |
 | `efi_pstore.pstore_disable=1` | Save nothing in EFI variables. |
 | `printk.always_kmsg_dump=1` | Save the log on an orderly restart too. |
+
+`nmi_watchdog=panic` and `softlockup_panic=1` turn a stuck CPU into a panic, but
+only in a kernel built with `--features stall-watchdog`. The usual builds have
+no lockup detector, and there these parameters do nothing.
 
 With `narf.disks=root-ro` NARF writes no EFI variable, so it saves nothing and
 deletes nothing. The files that are there can still be read.
