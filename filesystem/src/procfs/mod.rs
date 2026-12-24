@@ -1734,8 +1734,8 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         self.write(buf)
     }
 
-    /// See [`FileOps::owners`]. Host root owns a proc file unless it belongs to
-    /// a namespace.
+    /// See [`FileOps::owners`] (`proc_set_user`). Host root owns a proc file
+    /// unless it belongs to a namespace.
     fn owners(&self) -> (u32, u32) {
         (0, 0)
     }

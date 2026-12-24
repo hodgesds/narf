@@ -1655,7 +1655,10 @@ fn proc_net_namespace(
     // taking the reference prevents a racing exit from exposing the initial namespace.
     #[cfg(feature = "container")]
     let namespace = crate::namespaces::current_net_ns(task)
-        .map_or(TableNamespace::Initial, |ns| TableNamespace::Private(ns));
+        .map_or(TableNamespace::Initial, |ns| {
+            let root = ns.root_ids();
+            TableNamespace::Private(ns, root)
+        });
     #[cfg(not(feature = "container"))]
     let namespace = TableNamespace::Initial;
     if outer_id.is_some() && crate::task::task_has_exited(task) {

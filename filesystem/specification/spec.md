@@ -4569,6 +4569,16 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
+`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+the network namespace was made in, or to the host's root when that one had no
+ids at the time (`nf_conntrack_standalone_init_proc`).
+`/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in
+the reader's network namespace (`procfs::net::install_conntrack_count`);
+`nf_conntrack_max` (at least 1, also as `net.nf_conntrack_max`),
+`nf_conntrack_tcp_loose` and the timeouts beside it are
+`narf_lib::sysctl::conntrack`, one value for all namespaces.
+`nf_conntrack_buckets` takes and shows a number, but tracking has no hash table
+to size. There is nothing for features that connection tracking does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
