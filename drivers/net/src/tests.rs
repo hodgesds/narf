@@ -1932,8 +1932,9 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tso_desc_encode);
 fn smoke_ixgbe_csum_offload_bits() -> TestResult {
     use crate::ixgbe::{AdvTxDesc, ADVTXD_POPTS_IXSM, ADVTXD_POPTS_TXSM};
     let d = AdvTxDesc::with_csum(0x1000_0000u64, 60);
-    if d.olinfo & ADVTXD_POPTS_IXSM == 0 {
-        return TestResult::Fail("ixgbe csum: POPTS_IXSM not set");
+    // ixgbe_tx_olinfo_status: IXSM belongs to IPv4 TSO alone.
+    if d.olinfo & ADVTXD_POPTS_IXSM != 0 {
+        return TestResult::Fail("ixgbe csum: POPTS_IXSM set without TSO");
     }
     if d.olinfo & ADVTXD_POPTS_TXSM == 0 {
         return TestResult::Fail("ixgbe csum: POPTS_TXSM not set");
@@ -2984,8 +2985,9 @@ fn smoke_ixgbe_txmeta_csum_selects_desc() -> TestResult {
     } else {
         return TestResult::Fail("meta.csum_l4 unexpectedly None");
     };
-    if d.olinfo & ADVTXD_POPTS_IXSM == 0 {
-        return TestResult::Fail("ixgbe csum meta: IXSM missing");
+    // ixgbe_tx_olinfo_status: IXSM belongs to IPv4 TSO alone.
+    if d.olinfo & ADVTXD_POPTS_IXSM != 0 {
+        return TestResult::Fail("ixgbe csum meta: IXSM set without TSO");
     }
     if d.olinfo & ADVTXD_POPTS_TXSM == 0 {
         return TestResult::Fail("ixgbe csum meta: TXSM missing");
