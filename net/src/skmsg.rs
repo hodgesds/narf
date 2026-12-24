@@ -1567,6 +1567,10 @@ fn judge_raw(psock: &Psock, data: Vec<u8>) -> RxOut {
 /// which looks again before and after it lets go. A drain that runs out of
 /// its item budget, or is too deep in a redirect chain, leaves the rest to
 /// the work item.
+///
+/// This and [`deliver_redirect`] call each other, a step per psock of a
+/// redirect chain. Both are out of line, so that neither calls itself.
+#[inline(never)]
 fn drain(psock: &Arc<Psock>, depth: u32) {
     if depth > MAX_REDIRECT_DEPTH {
         schedule(psock, 0);
@@ -1754,6 +1758,7 @@ fn drain_input(psock: &Arc<Psock>, depth: u32, budget: &mut usize) -> bool {
 /// `sk_psock_skb_redirect`: queue judged bytes on the target psock. Hands
 /// them back when the target has no room; `from` is drained again once it
 /// has.
+#[inline(never)]
 fn deliver_redirect(
     from: &Arc<Psock>,
     r: &Redirect,
