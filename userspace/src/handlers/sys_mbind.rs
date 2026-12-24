@@ -47,121 +47,52 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         return;
     }
     // get_nodes() — before do_mbind's flag validation, so EFAULT wins.
-    let nodemask = if a.arg3 != 0 {
-        let mut bytes = [0u8; 8];
-        // SAFETY: copy_from_user validates the one-word nodemask.
-        if unsafe { copy_from_user(&mut bytes, a.arg3) }.is_err() {
-            ctx.set_return(errno_ret(EFAULT));
+    let nodemask = match mpol_get_nodes(a.arg3, a.arg4) {
+        Ok(nodes) => nodes,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
             return;
         }
-        u64::from_ne_bytes(bytes)
-    } else {
-        0
     };
-    if a.arg5 & !MPOL_MF_VALID != 0 {
+    let mut flags = a.arg5;
+    if flags & !MPOL_MF_VALID != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if a.arg5 & MPOL_MF_MOVE_ALL != 0 {
+    if flags & MPOL_MF_MOVE_ALL != 0 && !capable(CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    if !mpol_policy_shape_valid(mode, nodemask) {
+    if addr & 0xFFF != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    // Page-align the range like Linux (addr must be page-aligned;
-    // EINVAL otherwise).
-    if addr & 0xFFF != 0 || a.arg4 > 64 {
+    if (mode & !MPOL_MODE_FLAGS) == narf_memory::MPOL_DEFAULT {
+        flags &= !MPOL_MF_STRICT;
+    }
+    // `PAGE_ALIGN` and the end wrap: a length that rounds to nothing is 0.
+    let len = len.wrapping_add(4095) & !4095;
+    let end = addr.wrapping_add(len);
+    if end < addr {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    let len = match len.checked_add(4095) {
-        Some(v) => v & !4095,
-        None => {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        }
-    };
-    if len == 0 {
+    if end == addr {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
-    let Some(end) = addr.checked_add(len) else {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    };
-    let maxnode_mask = if a.arg4 == 0 || a.arg4 == 64 {
-        u64::MAX
-    } else {
-        (1u64 << a.arg4) - 1
-    };
-    let online = numa_node_count().min(64);
-    let online_mask = if online == 64 {
-        u64::MAX
-    } else {
-        (1u64 << online) - 1
-    };
-    if nodemask & !maxnode_mask != 0 || nodemask & !online_mask != 0 {
+    let task = current_task_id();
+    let allowed = online_mems_allowed(task);
+    if !mpol_policy_shape_valid(mode, nodemask)
+        || !mpol_initial_nodemask_valid(mode, nodemask, allowed)
+    {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    let task = current_task_id();
     if mode & MPOL_F_NUMA_BALANCING != 0 {
         start_numa_balance_range(task, addr);
     } else {
         ensure_numa_balance_state(task);
-    }
-    let allowed = narf_scheduler::task_mems_allowed(task) & online_mask;
-    if !mpol_initial_nodemask_valid(mode, nodemask, allowed) {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    let mut flags = a.arg5;
-    if (mode & !MPOL_MODE_FLAGS) == 0 {
-        flags &= !MPOL_MF_STRICT;
-    }
-    let mut strict_failed = false;
-    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE) != 0 {
-        let policy_nodes = if nodemask == 0 {
-            allowed
-        } else {
-            mpol_effective_nodemask(
-                StoredPolicy {
-                    mode,
-                    nodemask,
-                    home_node: u32::MAX,
-                },
-                allowed,
-            )
-        };
-        if policy_nodes == 0 {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        }
-        let Some(as_ref) = current_address_space() else {
-            ctx.set_return(no_address_space());
-            return;
-        };
-        // SAFETY: the current task owns/uses this live address space.
-        match unsafe {
-            as_ref.conform_range_to_nodes(
-                VirtAddr::new(addr),
-                len,
-                policy_nodes,
-                flags & MPOL_MF_MOVE != 0,
-            )
-        } {
-            Ok(failed) => strict_failed = failed != 0 && flags & MPOL_MF_STRICT != 0,
-            Err(narf_memory::AddressSpaceError::Unmapped) => {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            Err(_) => {
-                ctx.set_return(errno_ret(ENOMEM));
-                return;
-            }
-        }
     }
     // Range policies live in the address space (Linux: `vma->vm_policy`),
     // so a CLONE_VM sibling sees this binding and it survives this thread.
@@ -171,10 +102,25 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         nodemask,
         home_node: u32::MAX,
     });
+    let space = current_address_space();
     // Asked and bound under the VMA transaction, as Linux's `do_mbind` does
     // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into
-    // the range's ends in between.
+    // the range's ends in between, or unmap a part of it.
     let bind = || {
+        // `queue_pages_test_walk`, whatever the flags: a hole in the range is
+        // EFAULT, but a return to the default policy (`MPOL_MF_DISCONTIG_OK`)
+        // only needs one mapping in it (`queue_pages_range`).
+        if let Some(space) = &space {
+            let base = VirtAddr::new(addr);
+            let walked = if new_policy.is_some() {
+                space.range_fully_mapped(base, len)
+            } else {
+                space.range_any_mapped(base, len)
+            };
+            if !walked {
+                return Err(EFAULT);
+            }
+        }
         // `mbind_range`, VMA by VMA in address order: one whose policy differs
         // (`mpol_equal`) takes the new one, split at the range's ends. A driver's
         // `vm_ops->may_split` can refuse (`perf_mmap_may_split` always does):
@@ -207,21 +153,81 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             }
             ranges.sort_by_key(|&(start, _, _)| start);
         }
-        refused
+        Ok(refused.is_some())
     };
-    let refused = match current_address_space() {
+    let refused = match &space {
         Some(space) => space.with_vma_transaction(bind),
         None => bind(),
     };
+    let refused = match refused {
+        Ok(refused) => refused,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    let mut nr_failed = 0usize;
+    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 {
+        if let Some(space) = &space {
+            // A refused split leaves the pages where they are; those outside
+            // the mask still count for MPOL_MF_STRICT.
+            let moves = flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 && !refused;
+            // Going back to the default policy, pages go where the task's
+            // own policy puts them.
+            let target = new_policy.unwrap_or_else(|| task_policy(task));
+            let place =
+                |va: VirtAddr, index: Option<u64>| mpol_target_nodes(target, allowed, va, index);
+            // SAFETY: the current task owns/uses this live address space.
+            nr_failed = unsafe {
+                space.conform_range_to_nodes(
+                    VirtAddr::new(addr),
+                    len,
+                    nodemask,
+                    moves.then_some(&place as &dyn Fn(VirtAddr, Option<u64>) -> (usize, u64)),
+                )
+            };
+        }
+    }
     // `if (nr_failed && (flags & MPOL_MF_STRICT)) err = -EIO;` comes last
     // and wins over the split's EINVAL.
-    if refused.is_some() && !strict_failed {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
+    ctx.set_return(if nr_failed != 0 && flags & MPOL_MF_STRICT != 0 {
+        errno_ret(EIO)
+    } else if refused {
+        errno_ret(EINVAL)
+    } else {
+        SyscallReturn::ok(0)
+    });
+}
+
+/// Where a page moved to `policy` goes (`alloc_migration_target_by_mpol`):
+/// the node to try first, and the nodes to fall back on. An interleaved page
+/// goes by its place in its mapping: `index` for a hugetlb page, else the
+/// page `va` is.
+fn mpol_target_nodes(
+    policy: StoredPolicy,
+    allowed: u64,
+    va: VirtAddr,
+    index: Option<u64>,
+) -> (usize, u64) {
+    let nodes = mpol_nodes(policy, allowed);
+    let local = narf_memory::frame::local_node();
+    let anchor = match policy.home_node {
+        u32::MAX => local,
+        home => home as usize,
+    };
+    // `numa_node_id()` in the mask is first; else the nearest one.
+    let nearest = |mask: u64| narf_memory::nearest_node(mask, anchor).unwrap_or(local);
+    match mpol_mode(policy) {
+        mode @ (narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE) => {
+            let index = index.unwrap_or(va.as_u64() >> 12);
+            let weighted = mode == narf_memory::MPOL_WEIGHTED_INTERLEAVE;
+            (
+                narf_memory::interleave_node_at(nodes, weighted, index),
+                nodes,
+            )
+        }
+        narf_memory::MPOL_BIND => (nearest(nodes), nodes),
+        narf_memory::MPOL_PREFERRED | narf_memory::MPOL_PREFERRED_MANY => (nearest(nodes), allowed),
+        _ => (nearest(allowed), allowed),
     }
-    if strict_failed {
-        ctx.set_return(errno_ret(EIO));
-        return;
-    }
-    ctx.set_return(SyscallReturn::ok(0));
 }

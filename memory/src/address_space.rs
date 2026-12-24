@@ -12663,6 +12663,17 @@ impl AddressSpace {
         Self::mappings_covered_prefix_end(&huge, &regions, lo, hi) >= hi
     }
 
+    /// Does any mapping, ordinary or hugetlb, reach into
+    /// `[base, base + len)`?
+    pub fn range_any_mapped(&self, base: VirtAddr, len: u64) -> bool {
+        let lo = base.as_u64();
+        let hi = lo.saturating_add(len);
+        let huge = self.huge_regions.lock().iter().any(|region| {
+            region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
+        });
+        huge || self.regions.lock().overlapping(lo, hi).next().is_some()
+    }
+
     /// End of the contiguous mapped prefix across ordinary and explicit
     /// hugetlb VMAs. Hugetlb is a successful no-op for mlock fixup, but still
     /// fills coverage so a mixed regular/huge range is not reported as a hole.
@@ -16572,14 +16583,15 @@ impl AddressSpace {
         Ok(failed)
     }
 
-    /// Check or migrate resident pages in `[start, start + len)` so their
-    /// backing lies in `target_nodes`.
+    /// Count, or migrate, the resident pages in `[start, start + len)` whose
+    /// backing lies outside `keep_nodes` (Linux `queue_pages_range` with
+    /// `MPOL_MF_INVERT`, then `migrate_pages`). Holes are passed over.
     ///
-    /// When `do_move` is false this is a placement audit and the return value
-    /// is the number of resident pages outside the mask. When true, private
-    /// pages are migrated round-robin across the target nodes and the return
-    /// value is the number that remain misplaced. A hole in the requested
-    /// virtual range returns [`AddressSpaceError::Unmapped`].
+    /// Without `place` this is a placement audit and the return value is the
+    /// number of such pages. With it, private pages are migrated and the
+    /// return value is the number that stayed. `place` is given the page's
+    /// address, and its index in its mapping for a hugetlb page, and answers
+    /// the node to try first and the mask of nodes to fall back on.
     ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
@@ -16588,42 +16600,21 @@ impl AddressSpace {
         &self,
         start: VirtAddr,
         len: u64,
-        target_nodes: u64,
-        do_move: bool,
-    ) -> Result<usize, AddressSpaceError> {
-        if len == 0 || target_nodes == 0 {
-            return Err(AddressSpaceError::InvalidNode);
-        }
+        keep_nodes: u64,
+        place: Option<&dyn Fn(VirtAddr, Option<u64>) -> (usize, u64)>,
+    ) -> usize {
         let begin = start.as_u64();
-        let end = begin
-            .checked_add(len)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-        let destinations: Vec<usize> = (0..crate::frame::MAX_NUMA_NODES)
-            .filter(|node| (target_nodes >> node) & 1 != 0)
-            .collect();
-        if destinations.is_empty() {
-            return Err(AddressSpaceError::InvalidNode);
-        }
-
-        let (mut candidates, mut shared_misplaced, mut coverage) = {
-            let regions = self.regions.lock();
-            let coverage: Vec<(u64, u64)> = regions
-                .iter()
-                .filter_map(|region| {
-                    let lo = region.base.as_u64().max(begin);
-                    let hi = region.base.as_u64().saturating_add(region.len).min(end);
-                    (lo < hi).then_some((lo, hi))
-                })
-                .collect();
-            let mut pages = Vec::new();
-            let mut shared = 0usize;
-            for region in regions.iter() {
+        let end = begin.saturating_add(len);
+        let mut candidates: Vec<(VirtAddr, Option<u64>, usize)> = Vec::new();
+        let mut failed = 0usize;
+        self.regions
+            .lock()
+            .for_each_overlapping(begin, end, |region| {
                 let rbase = region.base.as_u64();
-                let rlimit = rbase.saturating_add(region.len);
                 let lo = begin.max(rbase);
-                let hi = end.min(rlimit);
+                let hi = end.min(rbase.saturating_add(region.len));
                 if lo >= hi {
-                    continue;
+                    return;
                 }
                 let first = ((lo - rbase) >> 12) as usize;
                 let last = ((hi - rbase + 4095) >> 12) as usize;
@@ -16633,81 +16624,67 @@ impl AddressSpace {
                     }
                     // SAFETY: narf-frame supplies the topology hook.
                     let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
-                    if (target_nodes >> node) & 1 != 0 {
+                    if (keep_nodes >> node) & 1 != 0 {
                         continue;
                     }
                     if region.perms.contains(RegionPerms::SHARED) {
-                        shared += 1;
+                        failed += 1;
                     } else {
-                        pages.push((VirtAddr::new(rbase + (idx as u64) * 4096), 1));
+                        candidates.push((VirtAddr::new(rbase + (idx as u64) * 4096), None, 1));
                     }
                 }
+            });
+        for region in self.huge_regions.lock().iter() {
+            let rbase = region.base.as_u64();
+            let lo = begin.max(rbase);
+            let hi = end.min(rbase.saturating_add(region.len));
+            if lo >= hi {
+                continue;
             }
-            (pages, shared, coverage)
-        };
-        let huge_coverage = {
-            let huge = self.huge_regions.lock();
-            let mut coverage = Vec::new();
-            for region in huge.iter() {
-                let rbase = region.base.as_u64();
-                let rlimit = rbase.saturating_add(region.len);
-                let lo = begin.max(rbase);
-                let hi = end.min(rlimit);
-                if lo >= hi {
+            let page_size = match region.size {
+                crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
+                crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
+            };
+            let first = ((lo - rbase) / page_size) as usize;
+            let last = (hi - rbase).div_ceil(page_size) as usize;
+            for idx in first..last.min(region.frames.len()) {
+                if (keep_nodes >> region.frames[idx].node()) & 1 != 0 {
                     continue;
                 }
-                coverage.push((lo, hi));
-                let page_size = match region.size {
-                    crate::hugepage::HugeSize::M2 => crate::hugepage::HUGEPAGE_2M_BYTES,
-                    crate::hugepage::HugeSize::G1 => crate::hugepage::HUGEPAGE_1G_BYTES,
-                };
-                let first = ((lo - rbase) / page_size) as usize;
-                let last = (hi - rbase).div_ceil(page_size) as usize;
-                for idx in first..last.min(region.frames.len()) {
-                    let frame = region.frames[idx];
-                    if (target_nodes >> frame.node()) & 1 != 0 {
-                        continue;
-                    }
-                    let covered_lo = lo.max(rbase + idx as u64 * page_size);
-                    let covered_hi = hi.min(rbase + (idx as u64 + 1) * page_size);
-                    let pages = ((covered_hi - covered_lo + 4095) >> 12) as usize;
-                    if region.perms.contains(RegionPerms::SHARED) {
-                        shared_misplaced += pages;
-                    } else {
-                        candidates.push((VirtAddr::new(rbase + idx as u64 * page_size), pages));
-                    }
+                let index = idx as u64;
+                let covered_lo = lo.max(rbase + index * page_size);
+                let covered_hi = hi.min(rbase + (index + 1) * page_size);
+                let pages = ((covered_hi - covered_lo + 4095) >> 12) as usize;
+                if region.perms.contains(RegionPerms::SHARED) {
+                    failed += pages;
+                } else {
+                    let va = VirtAddr::new(rbase + index * page_size);
+                    candidates.push((va, Some(index), pages));
                 }
             }
-            coverage
+        }
+
+        let Some(place) = place else {
+            return failed + candidates.iter().map(|&(_, _, pages)| pages).sum::<usize>();
         };
-
-        coverage.extend(huge_coverage);
-        coverage.sort_by_key(|&(lo, _)| lo);
-        let mut cursor = begin;
-        for &(lo, hi) in &coverage {
-            if lo > cursor {
-                return Err(AddressSpaceError::Unmapped);
-            }
-            cursor = cursor.max(hi);
-        }
-        if cursor < end {
-            return Err(AddressSpaceError::Unmapped);
-        }
-
-        if !do_move {
-            return Ok(candidates.iter().map(|(_, pages)| *pages).sum::<usize>() + shared_misplaced);
-        }
-        let mut failed = shared_misplaced;
-        for (idx, (va, pages)) in candidates.into_iter().enumerate() {
-            // SAFETY: each VA came from this AS's locked backing snapshot and
-            // migrate_page_to_node revalidates it under the same region lock.
-            if unsafe { self.migrate_page_to_node(va, destinations[idx % destinations.len()]) }
-                .is_err()
-            {
+        for (va, index, pages) in candidates {
+            let (first, others) = place(va, index);
+            // The policy's node first, then the rest of its mask, as
+            // `folio_alloc_mpol` falls back.
+            let moved = core::iter::once(first)
+                .chain(
+                    (0..crate::frame::MAX_NUMA_NODES)
+                        .filter(|&node| node != first && (others >> node) & 1 != 0),
+                )
+                // SAFETY: each VA came from this AS's locked backing snapshot
+                // and migrate_page_to_node revalidates it under the same
+                // region lock.
+                .any(|node| unsafe { self.migrate_page_to_node(va, node) }.is_ok());
+            if !moved {
                 failed += pages;
             }
         }
-        Ok(failed)
+        failed
     }
 
     /// Re-install the PTE for the page containing `vaddr` to

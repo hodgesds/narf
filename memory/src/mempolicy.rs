@@ -220,6 +220,20 @@ fn first_node(mask: u64) -> Option<usize> {
     }
 }
 
+/// The node of `mask` nearest to `anchor`, `anchor` itself when it is in the
+/// mask; `None` for an empty mask.
+pub fn nearest_node(mask: u64, anchor: usize) -> Option<usize> {
+    (0..MAX_NUMA_NODES)
+        .filter(|node| (mask >> node) & 1 != 0)
+        .min_by_key(|&node| {
+            (
+                node != anchor,
+                frame::node_distance(anchor.min(MAX_NUMA_NODES - 1), node),
+                node,
+            )
+        })
+}
+
 /// Resolve an ordinary interleave sequence position.
 fn interleave_pick(mask: u64, index: u64) -> usize {
     if mask == 0 {

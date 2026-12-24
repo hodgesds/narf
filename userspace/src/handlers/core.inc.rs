@@ -12048,23 +12048,97 @@ fn task_interleave_index(task: u64, advance: bool) -> u64 {
     current
 }
 
+/// Linux `sanitize_mpol_flags`: the mode and its flags, judged before the
+/// node mask is read.
 fn mpol_mode_valid(mode: u32) -> bool {
-    matches!(mode & !MPOL_MODE_FLAGS, 0..=MPOL_WEIGHTED_INTERLEAVE)
+    let base = mode & !MPOL_MODE_FLAGS;
+    let both = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES;
+    base <= MPOL_WEIGHTED_INTERLEAVE
+        && mode & both != both
+        && (mode & MPOL_F_NUMA_BALANCING == 0
+            || matches!(base, narf_memory::MPOL_BIND | MPOL_PREFERRED_MANY))
 }
 
+/// `cpuset_mems_allowed(task)`: the nodes with memory `task` may use.
+fn online_mems_allowed(task: u64) -> u64 {
+    let online = numa_node_count().min(MAX_NUMNODES);
+    narf_scheduler::task_mems_allowed(task) & ((1u64 << online) - 1)
+}
+
+/// Linux `MAX_NUMNODES`: the node ids a mask may name. An id below it that
+/// has no memory is not an error by itself; the policy leaves it out
+/// (`mpol_set_nodemask`).
+const MAX_NUMNODES: u32 = narf_memory::FRAME_MAX_NUMA_NODES as u32;
+
+/// Linux `get_nodes`: read a user node mask of `maxnode - 1` bits (user space
+/// passes one more than it has). A mask may be far larger than the kernel's,
+/// up to a page, as long as every id the kernel does not have is clear.
+fn mpol_get_nodes(nmask: u64, maxnode: u64) -> Result<u64, i64> {
+    let bits = maxnode.wrapping_sub(1);
+    if bits == 0 || nmask == 0 {
+        return Ok(0);
+    }
+    if bits > 4096 * 8 {
+        return Err(EINVAL);
+    }
+    let words = bits.div_ceil(64);
+    let mut nodes = 0u64;
+    // From the end, as Linux checks the part beyond its own mask first.
+    for word in (0..words).rev() {
+        let mut bytes = [0u8; 8];
+        // SAFETY: copy_from_user validates the user word it reads.
+        if unsafe { copy_from_user(&mut bytes, nmask.wrapping_add(word * 8)) }.is_err() {
+            return Err(EFAULT);
+        }
+        nodes = u64::from_ne_bytes(bytes);
+        if word == words - 1 && bits % 64 != 0 {
+            nodes &= (1u64 << (bits % 64)) - 1;
+        }
+        let known = if word == 0 {
+            (1u64 << MAX_NUMNODES) - 1
+        } else {
+            0
+        };
+        if nodes & !known != 0 {
+            return Err(EINVAL);
+        }
+    }
+    Ok(nodes)
+}
+
+/// Linux `put_nodes`: write a node mask into a user mask of `maxnode - 1`
+/// bits, in whole words, and clear the words beyond the kernel's own.
+fn mpol_put_nodes(mask: u64, nodes: u64, maxnode: u64) -> Result<(), i64> {
+    let bits = maxnode.wrapping_sub(1);
+    if bits > 4096 * 8 {
+        return Err(EINVAL);
+    }
+    let words = bits.div_ceil(64);
+    let clear = [0u8; 64];
+    let mut word = 1;
+    while word < words {
+        let run = (words - word).min(8);
+        // SAFETY: copy_to_user validates the user range it writes.
+        if unsafe { copy_to_user(mask.wrapping_add(word * 8), &clear[..run as usize * 8]) }.is_err()
+        {
+            return Err(EFAULT);
+        }
+        word += run;
+    }
+    // SAFETY: copy_to_user validates the user word it writes.
+    if words != 0 && unsafe { copy_to_user(mask, &nodes.to_ne_bytes()) }.is_err() {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+/// The checks of Linux `mpol_new` for a mode [`mpol_mode_valid`] accepted.
 fn mpol_policy_shape_valid(mode: u32, nodemask: u64) -> bool {
     let flags = mode & MPOL_MODE_FLAGS;
-    if flags == (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) {
-        return false;
-    }
-    let base = mode & !MPOL_MODE_FLAGS;
-    if flags & MPOL_F_NUMA_BALANCING != 0
-        && !matches!(base, narf_memory::MPOL_BIND | MPOL_PREFERRED_MANY)
-    {
-        return false;
-    }
-    match base {
-        narf_memory::MPOL_DEFAULT | narf_memory::MPOL_LOCAL => nodemask == 0 && flags == 0,
+    match mode & !MPOL_MODE_FLAGS {
+        // The default policy ignores the mode flags.
+        narf_memory::MPOL_DEFAULT => nodemask == 0,
+        narf_memory::MPOL_LOCAL => nodemask == 0 && flags == 0,
         narf_memory::MPOL_PREFERRED => nodemask != 0 || flags == 0,
         narf_memory::MPOL_BIND
         | narf_memory::MPOL_INTERLEAVE
@@ -12088,7 +12162,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     let task = current_task_id();
     let policy = resolve_policy(task, va);
     let allowed = narf_scheduler::task_mems_allowed(task);
-    let targets = mpol_effective_nodemask(policy, allowed);
+    let targets = mpol_effective_nodemask(policy, online_mems_allowed(task));
     let cpu = narf_lib::percpu::current_cpu() as u32;
     let local = numa_node_for_cpu(cpu) as usize;
     let node = || {
@@ -12743,6 +12817,26 @@ pub(crate) fn mempolicy_fork(parent_task: u64, child_task: u64) {
     map.insert(child_task, inherited);
 }
 
+/// `pol->mode`: a `MPOL_PREFERRED` policy without nodes is `MPOL_LOCAL`
+/// (`mpol_new`).
+fn mpol_mode(policy: StoredPolicy) -> u32 {
+    match policy.mode & !MPOL_MODE_FLAGS {
+        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
+        mode => mode,
+    }
+}
+
+/// `pol->nodes`: what the policy makes of the user's mask within `allowed`,
+/// one node for `MPOL_PREFERRED` (`mpol_new_preferred`).
+fn mpol_nodes(policy: StoredPolicy, allowed: u64) -> u64 {
+    let nodes = mpol_effective_nodemask(policy, allowed);
+    if mpol_mode(policy) == narf_memory::MPOL_PREFERRED {
+        nodes & nodes.wrapping_neg()
+    } else {
+        nodes
+    }
+}
+
 /// Linux's `__mpol_equal` for two range policies, `None` being a VMA with
 /// no `vm_policy` (`MPOL_DEFAULT`, which `mpol_equal` finds equal only to
 /// itself): the mode, the mode flags (`MPOL_F_STATIC_NODES`,
@@ -12759,10 +12853,7 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
         (Some(a), Some(b)) => (a, b),
         _ => return false,
     };
-    let mode = |policy: StoredPolicy| match policy.mode & !MPOL_MODE_FLAGS {
-        narf_memory::MPOL_PREFERRED if policy.nodemask == 0 => narf_memory::MPOL_LOCAL,
-        mode => mode,
-    };
+    let mode = mpol_mode;
     let flags = |policy: StoredPolicy| policy.mode & MPOL_MODE_FLAGS;
     if mode(a) != mode(b) || flags(a) != flags(b) || a.home_node != b.home_node {
         return false;
@@ -12770,14 +12861,7 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
     if flags(a) & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 && a.nodemask != b.nodemask {
         return false;
     }
-    let nodes = |policy: StoredPolicy| {
-        let nodes = mpol_effective_nodemask(policy, allowed);
-        if mode(policy) == narf_memory::MPOL_PREFERRED {
-            nodes & nodes.wrapping_neg()
-        } else {
-            nodes
-        }
-    };
+    let nodes = |policy: StoredPolicy| mpol_nodes(policy, allowed);
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
 }
 
@@ -12915,16 +12999,24 @@ fn resolve_policy(task: u64, va: u64) -> StoredPolicy {
     if !custom_mempolicy_possible() {
         return StoredPolicy::DEFAULT;
     }
-    // Range policies belong to the address space, not the calling thread, so
-    // a CLONE_VM sibling resolves the same binding the `mbind` caller set.
+    vma_policy(va).unwrap_or_else(|| task_policy(task))
+}
+
+/// The policy of the VMA at `va` (`__get_vma_policy`), `None` when it has
+/// none of its own. Range policies belong to the address space, not the
+/// calling thread, so a CLONE_VM sibling resolves the same binding the
+/// `mbind` caller set.
+fn vma_policy(va: u64) -> Option<StoredPolicy> {
     let scope = mbind_scope();
-    if let Some(ranges) = MBIND_TABLE.lock().as_ref().and_then(|m| m.get(&scope)) {
-        for &(start, len, pol) in ranges.iter() {
-            if va >= start && va < start.saturating_add(len) {
-                return pol;
-            }
-        }
-    }
+    MBIND_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&scope))
+        .and_then(|ranges| mbind_policy_at(ranges, va))
+}
+
+/// `current->mempolicy` of `task`, the default policy when it has none.
+fn task_policy(task: u64) -> StoredPolicy {
     MEMPOLICY_TABLE
         .lock()
         .as_ref()
@@ -13018,7 +13110,7 @@ pub fn publish_mempolicy_for_fault(va: u64) {
     };
     narf_memory::mempolicy_set(narf_memory::Mempolicy {
         mode,
-        nodemask: mpol_effective_nodemask(policy, allowed),
+        nodemask: mpol_effective_nodemask(policy, online_mems_allowed(task)),
         allowed,
         home_node: policy.home_node,
         interleave_index,

@@ -2751,7 +2751,15 @@ before table publication and the gates are never lowered, so this optimization
 can add conservative slow-path lookups but can never hide live policy state.
 `get_mempolicy(2)` rejects unknown/conflicting flags, undersized nodemask
 buffers, and addresses supplied without `MPOL_F_ADDR`; address+node
-queries fault in valid lazy pages and report their actual SRAT node.
+queries fault in valid lazy pages and report their actual SRAT node. An
+address without a policy of its own answers `MPOL_DEFAULT`, not the task's
+policy. The mask it writes is the user's own under the static and relative
+flags, else the nodes in use; words past the kernel's are cleared
+(`put_nodes`) and a failed copy is `EFAULT`.
+A node mask is read as Linux `get_nodes` does: `maxnode` is one more than its
+bits, it may be up to a page long if every id the kernel does not have
+(`MAX_NUMNODES`, 16) is clear, and an id without memory is left out of the
+policy rather than refused.
 `MPOL_F_STATIC_NODES` preserves physical node identities across cpuset
 changes; `MPOL_F_RELATIVE_NODES` maps user-mask ordinals into the current
 `cpuset.mems.effective` set and folds oversized ordinals as Linux does.
@@ -2781,8 +2789,12 @@ and, when the accessing CPU's node is inside the effective policy/cpuset mask,
 migrates the private page there. Shared, locked, lazy, and policy-ineligible
 pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
-range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
-`MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
+range: an interleaved page goes to the node its place in the mapping names,
+by weight under weighted interleave, any other to the policy's nearest node,
+and the rest of the policy's nodes are the fallback
+(`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
+outside the mask as `EIO`. `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; it moves
+what `MPOL_MF_MOVE` moves (Linux also moves pages other processes map).
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
 under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
 policy of what they unmap; every new mapping (`mmap`, including a
@@ -2798,9 +2810,9 @@ the new one unchanged, which matters for a mapping that refuses splits:
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`. Whatever its flags, `mbind` of a range with a
+hole is `EFAULT` and binds nothing; a return to `MPOL_DEFAULT` only needs one
+mapping in the range (`queue_pages_test_walk`).
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at

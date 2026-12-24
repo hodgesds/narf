@@ -25,6 +25,7 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
+const MPOL_DEFAULT: u64 = 0;
 const MPOL_PREFERRED: u64 = 1;
 const MPOL_BIND: u64 = 2;
 const MPOL_LOCAL: u64 = 4;
@@ -257,3 +258,131 @@ fn smoke_abi_mbind_mpol_equal_is_exact() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_mpol_equal_is_exact);
+
+fn get_mempolicy(mode: &mut i32, nodes: u64, maxnode: u64, addr: u64, flags: u64) -> Option<i64> {
+    call(
+        Syscall::GetMempolicy.raw(),
+        a4(mode as *mut i32 as u64, nodes, maxnode, addr, flags),
+    )
+}
+
+/// `queue_pages_test_walk` runs whatever the flags: a hole in the range is
+/// EFAULT and binds nothing. Going back to the default policy only needs one
+/// mapping in the range (`MPOL_MF_DISCONTIG_OK`).
+fn smoke_abi_mbind_needs_mapped_range() -> TestResult {
+    with_space(|| {
+        let base = anon(0, 4, false)?;
+        if call(Syscall::Munmap.raw(), a1(base + 2 * PAGE, PAGE)) != Some(0) {
+            return Err("munmap failed");
+        }
+        if mbind(base, 4, MPOL_BIND, NODE0) != Some(EFAULT) || bound(base) {
+            return Err("mbind over a hole must be EFAULT and bind nothing");
+        }
+        if mbind(base + 2 * PAGE, 1, MPOL_BIND, NODE0) != Some(EFAULT) {
+            return Err("mbind of an unmapped range must be EFAULT");
+        }
+        if mbind(base, 2, MPOL_BIND, NODE0) != Some(0) || !bound(base) {
+            return Err("mbind of a mapped range failed");
+        }
+        if mbind(base, 4, MPOL_DEFAULT, 0) != Some(0) || bound(base) {
+            return Err("MPOL_DEFAULT must pass over a hole");
+        }
+        if mbind(base + 2 * PAGE, 1, MPOL_DEFAULT, 0) != Some(EFAULT) {
+            return Err("MPOL_DEFAULT of an unmapped range must be EFAULT");
+        }
+        // Nothing to bind, whatever the policy: `end == start` comes first.
+        if mbind(base, 0, MPOL_BIND, 0) != Some(0) {
+            return Err("mbind of no pages must return 0");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_needs_mapped_range);
+
+/// `get_nodes`: `maxnode` is one more than the bits of the mask, a mask may be
+/// larger than the kernel's as long as the rest is clear, and bits at and
+/// beyond `maxnode - 1` do not count.
+fn smoke_abi_mempolicy_maxnode_is_get_nodes() -> TestResult {
+    with_setup(|| {
+        let set = |mask: &[u64], maxnode: u64| {
+            call(
+                Syscall::SetMempolicy.raw(),
+                a2(MPOL_BIND, mask.as_ptr() as u64, maxnode),
+            )
+        };
+        let cases: [(&[u64], u64, i64, &'static str); 7] = [
+            (&[1, 0, 0, 0], 257, 0, "a zero-padded mask was refused"),
+            (
+                &[1, 0, 1, 0],
+                257,
+                EINVAL,
+                "a node beyond the kernel's was taken",
+            ),
+            (&[1 << 63], 65, EINVAL, "node 63 was taken"),
+            (&[1], 2, 0, "maxnode 2 is a mask of one bit"),
+            (&[1], 1, EINVAL, "maxnode 1 is an empty mask"),
+            (
+                &[(0b11 << 62) | 1],
+                63,
+                0,
+                "bits past maxnode must not count",
+            ),
+            (&[1], 4096 * 8 + 2, EINVAL, "a mask over a page was taken"),
+        ];
+        for (mask, maxnode, expected, what) in cases {
+            if set(mask, maxnode) != Some(expected) {
+                return Err(what);
+            }
+        }
+        // One less than no bits is a size over a page.
+        if set(&[1], 0) != Some(EINVAL) {
+            return Err("maxnode 0 with a mask must be EINVAL");
+        }
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mempolicy_maxnode_is_get_nodes);
+
+/// `do_get_mempolicy` does not fall back to the task's policy for an address
+/// without one, and `put_nodes` clears the user's words past the kernel's and
+/// reports a mask it cannot write.
+fn smoke_abi_get_mempolicy_addr_and_mask() -> TestResult {
+    const MPOL_F_ADDR: u64 = 1 << 1;
+    with_space(|| {
+        let base = anon(0, 2, false)?;
+        let task = [NODE0];
+        if call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_BIND, task.as_ptr() as u64, 64),
+        ) != Some(0)
+            || mbind(base + PAGE, 1, MPOL_PREFERRED, NODE0) != Some(0)
+        {
+            return Err("setting the policies failed");
+        }
+        let mut mode = -1;
+        let mut nodes = [u64::MAX; 4];
+        let mask = nodes.as_mut_ptr() as u64;
+        if get_mempolicy(&mut mode, mask, 129, base, MPOL_F_ADDR) != Some(0) {
+            return Err("get_mempolicy(MPOL_F_ADDR) failed");
+        }
+        if mode != 0 || nodes != [0, 0, u64::MAX, u64::MAX] {
+            return Err("an address without a policy must answer MPOL_DEFAULT and no nodes");
+        }
+        if get_mempolicy(&mut mode, mask, 65, base + PAGE, MPOL_F_ADDR) != Some(0)
+            || mode != MPOL_PREFERRED as i32
+            || nodes[0] != NODE0
+        {
+            return Err("an address with a policy must answer it");
+        }
+        if get_mempolicy(&mut mode, 0, 0, 0, 0) != Some(0) || mode != MPOL_BIND as i32 {
+            return Err("the task's own policy is what a query without an address answers");
+        }
+        if get_mempolicy(&mut mode, 1 << 48, 64, 0, 0) != Some(EFAULT) {
+            return Err("a mask that cannot be written must be EFAULT");
+        }
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_get_mempolicy_addr_and_mask);

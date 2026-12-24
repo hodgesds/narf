@@ -14302,7 +14302,7 @@ fn smoke_numa_migrate_page_preserves_contents() -> TestResult {
     let node1_free_before = crate::node_free(1);
     // SAFETY: root/direct map are live, the range is fully mapped, and the
     // region is private.
-    if unsafe { a.conform_range_to_nodes(va, 4096, 0b10, true) } != Ok(0) {
+    if unsafe { a.conform_range_to_nodes(va, 4096, 0b10, Some(&|_, _| (1, 0b10))) } != 0 {
         return TestResult::Fail("range node 0 -> node 1 migration failed");
     }
     // SAFETY: a.root remains valid and no concurrent mutation occurs.

@@ -12787,7 +12787,7 @@ pub fn proc_task_info(
                     let policy = resolve_policy(tid, base);
                     (
                         policy.mode,
-                        mpol_effective_nodemask(policy, narf_scheduler::task_mems_allowed(tid)),
+                        mpol_effective_nodemask(policy, online_mems_allowed(tid)),
                     )
                 } else {
                     (0, 0)

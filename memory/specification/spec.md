@@ -318,6 +318,8 @@ pub fn mempolicy_clear();
 pub fn interleave_weight(node: usize) -> Option<u8>;
 pub fn set_interleave_weight(node: usize, weight: u8) -> Result<(), ()>;
 pub fn interleave_node_at(mask: u64, weighted: bool, index: u64) -> usize;
+/// The node of `mask` nearest to `anchor`, itself first.
+pub fn nearest_node(mask: u64, anchor: usize) -> Option<usize>;
 pub fn interleave_auto() -> bool;
 pub fn set_interleave_auto(enabled: bool) -> Result<(), ()>;
 pub fn set_interleave_bandwidth(node: usize, bandwidth: u64) -> Result<(), ()>;
@@ -1982,14 +1984,20 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Audit or migrate resident pages in a virtual range to a node mask.
+    /// Does any mapping, ordinary or hugetlb, reach into the range?
+    pub fn range_any_mapped(&self, base: VirtAddr, len: u64) -> bool;
+
+    /// Count the resident pages of a virtual range outside `keep_nodes`, or
+    /// with `place` migrate the private ones: it answers a page's first node
+    /// and the mask to fall back on, from its address and, for a hugetlb
+    /// page, its index in its mapping. Returns the pages left outside.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
         len: u64,
-        target_nodes: u64,
-        do_move: bool,
-    ) -> Result<usize, AddressSpaceError>;
+        keep_nodes: u64,
+        place: Option<&dyn Fn(VirtAddr, Option<u64>) -> (usize, u64)>,
+    ) -> usize;
 }
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared

@@ -959,7 +959,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let allowed = narf_scheduler::task_mems_allowed(task);
         let mut policy = narf_memory::Mempolicy {
             mode: stored.mode & !MPOL_MODE_FLAGS,
-            nodemask: mpol_effective_nodemask(stored, allowed),
+            nodemask: mpol_effective_nodemask(stored, online_mems_allowed(task)),
             allowed,
             home_node: stored.home_node,
             interleave_index: 0,
