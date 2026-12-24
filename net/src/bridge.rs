@@ -43,7 +43,6 @@ use crate::iface::{self, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
-use crate::rx_mode::retry_busy;
 
 mod port;
 mod stp;
@@ -789,13 +788,12 @@ struct RxRefs {
 impl RxRefs {
     /// `dev_set_allmulti` and `br_port_set_promisc`: the bridge needs the
     /// frames for all stations behind its other ports. A driver that cannot do
-    /// it does not stop Linux (`ndo_set_rx_mode` returns nothing), so it does
-    /// not stop the port here either.
+    /// it does not stop Linux, so it does not stop the port here either.
     fn take(port: &NetIfaceSnapshot) -> Self {
         let (ns, ifindex) = (port.net_ns_id, port.ifindex);
         Self {
-            allmulti: retry_busy(|| iface::dev_set_allmulti(ns, ifindex, 1)).is_ok(),
-            promisc: retry_busy(|| iface::dev_set_promiscuity(ns, ifindex, 1)).is_ok(),
+            allmulti: iface::dev_rx_mode_ref(ns, ifindex, true, 1).is_ok(),
+            promisc: iface::dev_rx_mode_ref(ns, ifindex, false, 1).is_ok(),
         }
     }
 
@@ -803,10 +801,10 @@ impl RxRefs {
     fn give_back(self, port: &NetIfaceSnapshot) {
         let (ns, ifindex) = (port.net_ns_id, port.ifindex);
         if self.allmulti {
-            let _ = retry_busy(|| iface::dev_set_allmulti(ns, ifindex, -1));
+            let _ = iface::dev_rx_mode_ref(ns, ifindex, true, -1);
         }
         if self.promisc {
-            let _ = retry_busy(|| iface::dev_set_promiscuity(ns, ifindex, -1));
+            let _ = iface::dev_rx_mode_ref(ns, ifindex, false, -1);
         }
     }
 }

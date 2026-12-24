@@ -4445,6 +4445,51 @@ pub fn dev_hw_addr_del(
     )
 }
 
+/// A reference on the promiscuity of a device, or with `allmulti` on that, for
+/// a caller that cannot fail: `ndo_set_rx_mode` returns nothing, so in Linux
+/// only a count at its limit refuses `dev_set_promiscuity`. What the driver
+/// refuses, or is too busy for, is counted all the same, and the driver is
+/// asked once more later ([`crate::rx_mode`]).
+pub(crate) fn dev_rx_mode_ref(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    let step = || {
+        if allmulti {
+            dev_set_allmulti(net_ns_id, ifindex, inc)
+        } else {
+            dev_set_promiscuity(net_ns_id, ifindex, inc)
+        }
+    };
+    if crate::rx_mode::retry_busy(step).is_ok() {
+        return Ok(());
+    }
+    {
+        let mut g = IFACES.lock();
+        let e = g
+            .as_mut()
+            .and_then(|v| {
+                v.iter_mut()
+                    .find(|e| e.net_ns_id == net_ns_id && e.ifindex == ifindex)
+            })
+            .ok_or(19)?;
+        let count = if allmulti {
+            &mut e.allmulti
+        } else {
+            &mut e.promiscuity
+        };
+        let next = count.wrapping_add_signed(inc);
+        if next == 0 && inc > 0 {
+            return Err(crate::raw_sock::errno::EOVERFLOW);
+        }
+        *count = next;
+    }
+    crate::rx_mode::defer_busy(ifindex);
+    Ok(())
+}
+
 /// The hardware addresses on a device's lists (tests and diagnostics).
 #[must_use]
 pub fn dev_hw_addrs(net_ns_id: u64, ifindex: u32) -> Vec<HwAddr> {

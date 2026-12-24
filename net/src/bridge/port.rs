@@ -1231,6 +1231,35 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/bridge", smoke_bridge_port_device_goes_away);
 
+    /// A driver that refuses any receive mode, as `ndo_set_rx_mode` cannot.
+    #[derive(Debug)]
+    struct Refuses;
+    impl iface::DeviceControl for Refuses {
+        fn configure(&self, _: &iface::DeviceConfig) -> Result<(), i32> {
+            Err(EINVAL)
+        }
+    }
+
+    /// `dev_set_promiscuity` counts whatever the driver does with it: a former
+    /// port holds no reference on its receive mode.
+    fn smoke_bridge_port_receive_mode_refused() -> TestResult {
+        result((|| {
+            setup()?;
+            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            iface::set_device_control(P0, alloc::sync::Arc::new(Refuses));
+            crate::bridge::remove_port(BRIDGE, P0).map_err(|_| "remove a port")?;
+            if iface::dev_promisc_counts(0, port) != Some((0, 0)) {
+                return Err("a former port still counts as promiscuous");
+            }
+            add_port(BRIDGE, P0).map_err(|_| "a driver kept a device from joining")?;
+            if iface::dev_promisc_counts(0, port) != Some((1, 1)) {
+                return Err("the references of a port were not counted");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_port_receive_mode_refused);
+
     /// `br_add_if` and `del_nbp`: a port hears everything while it is one, and
     /// a bridge or a device without an Ethernet address is none.
     fn smoke_bridge_port_receive_mode() -> TestResult {
