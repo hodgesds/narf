@@ -14,7 +14,7 @@ pub(super) fn allocate(shapes: &mut [Shape]) -> (bool, u32) {
         // CalculateDETBufferSize excludes phantoms from the budgets. Their
         // swath/burst model uses 1 MiB; the actual HUBP gets zero DET.
         let mut main: Vec<Shape> = shapes.iter().copied().filter(|s| !s.phantom).collect();
-        let result = allocate(&mut main);
+        let result = allocate_main(&mut main);
         let mut main = main.into_iter();
         for s in shapes {
             if s.phantom {
@@ -25,6 +25,11 @@ pub(super) fn allocate(shapes: &mut [Shape]) -> (bool, u32) {
         }
         return result;
     }
+    allocate_main(shapes)
+}
+
+/// [`allocate`] for shapes without a phantom among them.
+fn allocate_main(shapes: &mut [Shape]) -> (bool, u32) {
     let pipes: u32 = shapes.iter().map(|s| s.dpps).sum();
     let unbounded = pipes == 1
         && shapes

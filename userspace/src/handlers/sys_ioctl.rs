@@ -2926,10 +2926,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 Some(Err(narf_filesystem::FsError::Io(_))) => {
                     ctx.set_return(errno_ret(EIO));
                 }
-                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps.
+                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps. EBADF:
+                // what a FUSE server answers.
                 Some(Err(
                     e @ (narf_filesystem::FsError::Corrupted
-                    | narf_filesystem::FsError::BadChecksum),
+                    | narf_filesystem::FsError::BadChecksum
+                    | narf_filesystem::FsError::BadFd),
                 )) => {
                     ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
                 }
@@ -3057,9 +3059,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(62)); // ETIME
         }
         Err(narf_filesystem::FsError::WouldBlock) => ctx.set_return(errno_ret(EAGAIN)),
-        // PERF_EVENT_IOC_SET_OUTPUT naming a descriptor that is not a perf
-        // event's: `perf_ioctl`'s `if (!is_perf_file(output)) return -EBADF;`.
-        Err(narf_filesystem::FsError::BadFd) if crate::perf_event::is_set_output(&ops, cmd) => {
+        // The argument names a descriptor that is not open, or not of the kind
+        // the request takes: `fget` or `sockfd_lookup` in LOOP_SET_FD,
+        // BNEPCONNADD and others, `perf_ioctl` in PERF_EVENT_IOC_SET_OUTPUT.
+        Err(narf_filesystem::FsError::BadFd) => {
             ctx.set_return(errno_ret(EBADF));
         }
         // An fscrypt ioctl on a filesystem with no key for it, or a key the

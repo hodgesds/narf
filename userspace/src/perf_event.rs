@@ -6075,12 +6075,6 @@ fn as_perf_event(file: &Arc<dyn FileOps>) -> Option<&PerfEventFile> {
         .and_then(|any| any.downcast_ref::<PerfEventFile>())
 }
 
-/// `cmd` is `PERF_EVENT_IOC_SET_OUTPUT` on a perf event's descriptor, whose
-/// `EBADF` the ioctl layer passes on as such.
-pub(crate) fn is_set_output(file: &Arc<dyn FileOps>, cmd: u32) -> bool {
-    cmd == PERF_EVENT_IOC_SET_OUTPUT && as_perf_event(file).is_some()
-}
-
 fn event_active_on_cpu(event: &PerfEventFile, cpu: usize) -> bool {
     if event.pmu_counter.is_some() {
         return event.enabled.load(Ordering::Acquire);

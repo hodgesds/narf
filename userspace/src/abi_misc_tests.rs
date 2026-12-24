@@ -410,20 +410,26 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_process_vm_errnos);
 
 fn smoke_abi_misc_ptrace_neg() -> TestResult {
     with_setup(|| {
-        // PTRACE_TRACEME = 0; without a parent it returns -EINVAL (-22)
-        //
-        // LINUX-GAP: `kernel/ptrace.c::ptrace_traceme` has no such arm —
-        // every Linux task has a real_parent, and if that parent is
-        // PF_EXITING it returns 0 without linking rather than an error.
-        // "the caller has no parent" is a NARF-only state (an unparented
-        // harness/kernel task), so there is no kernel errno to match and
-        // EINVAL stands. The genuine EPERM arm — a second TRACEME on an
-        // already-traced task — is covered by
-        // smoke_abi_proc2_ptrace_traceme_second_call_is_eperm.
-        match call(Syscall::Ptrace.raw(), a0(0)) {
-            Some(-22) => Ok(()),
-            _ => Err("ptrace TRACEME should return -EINVAL when parent-less"),
+        // PTRACE_TRACEME = 0. `ptrace_traceme` does not link the caller to a
+        // parent that is PF_EXITING, and still returns 0, however often it is
+        // called. The EPERM of a second TRACEME on a traced task is covered
+        // by smoke_abi_proc2_ptrace_traceme_second_call_is_eperm.
+        const GONE: u64 = 0xB5FD;
+        crate::ptrace::ptrace_init();
+        crate::task::release_task(GONE);
+        let _ = crate::task::Task::new_registered(GONE, GONE);
+        crate::task::mark_zombie(GONE);
+        crate::handlers::__test_inject_parent_of(FAKE_TASK, GONE);
+        let answers = [0; 2].map(|_| call(Syscall::Ptrace.raw(), a0(0)));
+        let traced = crate::ptrace::is_task_traced(FAKE_TASK);
+        crate::task::release_task(GONE);
+        if answers != [Some(0); 2] {
+            return Err("ptrace TRACEME with an exiting parent must return 0");
         }
+        if traced {
+            return Err("an exiting parent became the caller's tracer");
+        }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_misc_ptrace_neg);

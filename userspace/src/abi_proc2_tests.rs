@@ -2447,18 +2447,34 @@ fn smoke_abi_proc2_ptrace_peekuser_offset_is_eio() -> TestResult {
             if call(Syscall::Ptrace.raw(), a3(PTRACE_POKEUSER, TRACEE_PID, 4, 0)) != Some(EIO) {
                 return Err("PTRACE_POKEUSER at a misaligned offset must be -EIO");
             }
-            // Positive path: offset 0 is a real register on every arch
-            // NARF builds for, so POKE then PEEK must round-trip and
-            // must NOT look like an errno.
-            if call(
-                Syscall::Ptrace.raw(),
-                a3(PTRACE_POKEUSER, TRACEE_PID, 0, 0x1234),
-            ) != Some(0)
+            // Positive path, x86: offset 0 is a register (r15), so POKE then
+            // PEEK must round-trip. The system call stores the word at `data`;
+            // only the C library's wrapper returns it.
+            #[cfg(target_arch = "x86_64")]
             {
-                return Err("PTRACE_POKEUSER at offset 0 must succeed");
+                if call(
+                    Syscall::Ptrace.raw(),
+                    a3(PTRACE_POKEUSER, TRACEE_PID, 0, 0x1234),
+                ) != Some(0)
+                {
+                    return Err("PTRACE_POKEUSER at offset 0 must succeed");
+                }
+                let mut word = 0u64;
+                if call(
+                    Syscall::Ptrace.raw(),
+                    a3(PTRACE_PEEKUSER, TRACEE_PID, 0, &raw mut word as u64),
+                ) != Some(0)
+                    || word != 0x1234
+                {
+                    return Err("PTRACE_PEEKUSER did not read back the poked register");
+                }
             }
-            if call(Syscall::Ptrace.raw(), a3(PTRACE_PEEKUSER, TRACEE_PID, 0, 0)) != Some(0x1234) {
-                return Err("PTRACE_PEEKUSER did not read back the poked register");
+            // arm64's `arch_ptrace` has neither request for a 64-bit tracer.
+            #[cfg(target_arch = "aarch64")]
+            for request in [PTRACE_PEEKUSER, PTRACE_POKEUSER] {
+                if call(Syscall::Ptrace.raw(), a3(request, TRACEE_PID, 0, 0)) != Some(EIO) {
+                    return Err("arm64 has no PTRACE_PEEKUSER and no PTRACE_POKEUSER");
+                }
             }
             Ok(())
         })();
@@ -2891,8 +2907,12 @@ fn smoke_abi_proc2_ptrace_traceme_second_call_is_eperm() -> TestResult {
     with_setup(|| {
         crate::ptrace::ptrace_init();
         const PTRACE_TRACEME: u64 = 0;
-        // TRACEME resolves the caller's parent, so give it one.
-        crate::handlers::__test_inject_parent_of(FAKE_TASK, 7);
+        // TRACEME resolves the caller's parent, so give it one that lives: a
+        // parent on its way out traces nobody.
+        const PARENT: u64 = 0xB5FE;
+        crate::task::release_task(PARENT);
+        let _ = crate::task::Task::new_registered(PARENT, PARENT);
+        crate::handlers::__test_inject_parent_of(FAKE_TASK, PARENT);
         let result = (|| {
             // Positive path.
             if call(Syscall::Ptrace.raw(), a0(PTRACE_TRACEME)) != Some(0) {
@@ -2914,6 +2934,7 @@ fn smoke_abi_proc2_ptrace_traceme_second_call_is_eperm() -> TestResult {
             Ok(())
         })();
         crate::ptrace::ptrace_init();
+        crate::task::release_task(PARENT);
         result
     })
 }

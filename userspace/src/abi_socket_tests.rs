@@ -11389,7 +11389,7 @@ fn socket_errno(domain: u64, kind: u64, proto: u64) -> Result<i64, &'static str>
 fn smoke_abi_socket_create_type_protocol_errnos() -> TestResult {
     with_setup(|| {
         const AF_INET6: u64 = 10;
-        const SOCK_SEQPACKET: u64 = 5;
+        const SOCK_RDM: u64 = 4;
         const IPPROTO_UDP: u64 = 17;
         // type >= SOCK_MAX → -EINVAL (before the family lookup).
         if socket_errno(AF_UNIX, 11, 0)? != EINVAL {
@@ -11403,8 +11403,9 @@ fn smoke_abi_socket_create_type_protocol_errnos() -> TestResult {
         if socket_errno(AF_INET, SOCK_STREAM, IPPROTO_UDP)? != EPROTONOSUPPORT {
             return Err("socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) is not -EPROTONOSUPPORT");
         }
-        if socket_errno(AF_INET, SOCK_SEQPACKET, 0)? != ESOCKTNOSUPPORT {
-            return Err("socket(AF_INET, SOCK_SEQPACKET) is not -ESOCKTNOSUPPORT");
+        // No protocol of `inetsw` has the type SOCK_RDM (SCTP has SEQPACKET).
+        if socket_errno(AF_INET, SOCK_RDM, 0)? != ESOCKTNOSUPPORT {
+            return Err("socket(AF_INET, SOCK_RDM) is not -ESOCKTNOSUPPORT");
         }
         if socket_errno(AF_INET, SOCK_RAW, 0)? != EPROTONOSUPPORT {
             return Err("socket(AF_INET, SOCK_RAW, 0) is not -EPROTONOSUPPORT");

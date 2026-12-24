@@ -2781,6 +2781,10 @@ fn smoke_abi_time_periodic_timer_waits_for_its_signal() -> TestResult {
             fn returning_to_user(&self) -> bool {
                 true
             }
+            // Refused, the frame would cost the task its life (SIGSEGV).
+            fn deliver_signal(&mut self, _: &crate::SigDeliveryParams) -> bool {
+                true
+            }
         }
         let mut ctx = NoFrame(SyscallArgs::default());
         crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE);

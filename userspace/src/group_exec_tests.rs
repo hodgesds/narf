@@ -28,6 +28,7 @@ const SIGUSR1: u64 = 10;
 const SIGRT: u64 = 40;
 const PR_SET_PDEATHSIG: u64 = 1;
 const PR_GET_PDEATHSIG: u64 = 2;
+const PR_SET_DUMPABLE: u64 = 4;
 const PR_SET_CHILD_SUBREAPER: u64 = 36;
 const PR_GET_CHILD_SUBREAPER: u64 = 37;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
@@ -224,6 +225,11 @@ fn smoke_leader_exit_keeps_credentials() -> TestResult {
     with_group(|| {
         set_task(LEADER);
         drop_privileges()?;
+        // `commit_creds` closed the process to its new user; it opens itself.
+        check(
+            call(Syscall::Prctl.raw(), a1(PR_SET_DUMPABLE, 1)) == Some(0),
+            "could not make the process dumpable",
+        )?;
         leader_exits()?;
         check_user(LEADER, true, "the process became root with its main thread")?;
         check(

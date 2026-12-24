@@ -4670,7 +4670,8 @@ fn do_execve_resolved(
                 (result, mount)
             }) {
                 Some((Some(Ok((o, parent))), mount)) => (o, parent, mount),
-                None => return Err(-ENOENT),
+                // Nothing to look the name up in: ENOTDIR below a file.
+                None => return Err(-path_lookup_errno(ep, None)),
                 Some((
                     Some(Err(
                         narf_filesystem::FsError::NotFound | narf_filesystem::FsError::InvalidPath,
