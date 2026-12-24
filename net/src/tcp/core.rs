@@ -300,6 +300,12 @@ pub struct Tcb {
     pub rewind_epoch: u32,
     /// Refusals since the connection last got a segment into its device.
     pub tx_refused_in_row: u32,
+    /// The path MTU to an IPv6 peer that a Packet Too Big told us, and when
+    /// it is forgotten (monotonic ns).
+    pub path_mtu6: Option<(u32, u64)>,
+    /// `!ip6_sk_accept_pmtu`: IPV6_PMTUDISC_{INTERFACE,OMIT} is set, and no
+    /// Packet Too Big is believed.
+    pub ignores_path_mtu: bool,
     /// When the current wait for the device began (cycles); 0 when not
     /// waiting. Unlike `tx_wait_since_cycles` the probe does not restart it.
     pub tx_wait_start_cycles: u64,
@@ -1177,6 +1183,8 @@ impl Tcb {
             tx_wait_since_cycles: 0,
             rewind_epoch: 0,
             tx_refused_in_row: 0,
+            path_mtu6: None,
+            ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
             rtt: RttEstimator::new(),
             retx_queue: VecDeque::new(),
@@ -1289,6 +1297,9 @@ impl Tcb {
 
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
+        if self.is_ipv6 {
+            self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
+        }
         self
     }
 
@@ -2299,7 +2310,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         snd_mss: send_mss(&t),
         rcv_mss: t.opts.our_mss as u32,
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
-        pmtu: 1500,
+        pmtu: mtu6(&t).unwrap_or(1500),
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
         rttvar_us: (t.rtt.rttvar_ns / 1_000).min(u32::MAX as u64) as u32,
         snd_ssthresh: if t.cong.ssthresh == u32::MAX {
@@ -4498,10 +4509,36 @@ fn send_data(
 /// next segment will carry. Sending `peer_mss` bytes of payload WITH those
 /// options built 1512-byte IPv4 packets on a 1500-byte path: a real switch
 /// or NIC drops them, and the connection stalls into RTO.
+///
+/// Over IPv6, whose routers do not fragment, the MTU of the way to the peer
+/// bounds it too (`tcp_sync_mss`).
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
-    let mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
+    let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
+    if let Some(mtu) = mtu6(t) {
+        mss = mss.min(mtu_to_mss6(mtu));
+    }
     let opts = super::options::data_options_len(&t.opts, t.sack_book.blocks().len()) as u32;
     mss.saturating_sub(opts).max(1)
+}
+
+/// `tcp_mtu_to_mss` over IPv6, options included.
+fn mtu_to_mss6(mtu: u32) -> u32 {
+    mtu.saturating_sub(40 + TCP_HDR_MIN as u32)
+        .max(u32::from(MIN_MSS))
+}
+
+/// `dst_mtu` of an IPv6 connection: the MTU of its device, or of the path if a
+/// Packet Too Big said that this is smaller.
+fn mtu6(t: &Tcb) -> Option<u32> {
+    if !t.is_ipv6 {
+        return None;
+    }
+    let link = t.egress.as_ref().map(|egress| egress.dev.mtu);
+    let path = t
+        .path_mtu6
+        .filter(|(_, expires_ns)| narf_scheduler::narf_time::monotonic_ns() < *expires_ns)
+        .map(|(mtu, _)| mtu);
+    link.into_iter().chain(path).min()
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
@@ -8145,6 +8182,66 @@ pub(crate) fn signal_icmp6_error_in(
         _ => return,
     } as i32;
     apply_icmp_error(&arc, err, seq);
+}
+
+/// `IPV6_MTU_DISCOVER` on a connection (`ip6_sk_accept_pmtu`).
+pub fn set_pmtudisc6(id: u32, pmtudisc: u32) {
+    const IPV6_PMTUDISC_INTERFACE: u32 = 4;
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().ignores_path_mtu = pmtudisc >= IPV6_PMTUDISC_INTERFACE;
+    }
+}
+
+/// A Packet Too Big quotes the segment `seq` of the connection `flow`:
+/// (namespace, remote address and port, local address and port). Returns
+/// whether that segment can be on its way (`between(seq, snd_una, snd_nxt)` in
+/// `tcp_v6_err`). If so, the connection takes `mtu` until `expires_ns` when it
+/// is smaller than what it has, and sends what is on its way again in smaller
+/// segments (`tcp_v6_mtu_reduced`, `tcp_simple_retransmit`): that is no sign of
+/// congestion and no timeout, so neither the RTO nor the attempts change.
+#[inline(never)]
+pub(crate) fn packet_too_big6(flow: ConnKey6, seq: u32, mtu: u32, expires_ns: u64) -> bool {
+    let Some(arc) = conn_index6_lookup(flow) else {
+        return false;
+    };
+    let resend = {
+        let mut t = arc.lock();
+        if t.ignores_path_mtu
+            || matches!(t.state, TcpState::Closed | TcpState::Listen)
+            || !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt))
+        {
+            return false;
+        }
+        if mtu6(&t).is_some_and(|known| known <= mtu) {
+            return true;
+        }
+        let before = send_mss(&t);
+        t.path_mtu6 = Some((mtu, expires_ns));
+        if send_mss(&t) >= before {
+            return true;
+        }
+        t.cong.set_mss(mtu_to_mss6(mtu));
+        let resend = t.state != TcpState::SynSent
+            && t.state != TcpState::SynReceived
+            && t.snd_nxt != t.snd_una;
+        if resend {
+            t.rack.reset();
+            t.rack_deadline_cycles = 0;
+            t.tlp_deadline_cycles = 0;
+            // Karn's algorithm, as for an RTO.
+            for s in t.retx_queue.iter_mut() {
+                s.retransmitted = true;
+            }
+            t.send_buf.rewind_for_retransmit();
+            t.snd_nxt = t.snd_una;
+            t.rewind_epoch = t.rewind_epoch.wrapping_add(1);
+        }
+        resend
+    };
+    if resend {
+        pump_send(&arc);
+    }
+    true
 }
 
 fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {

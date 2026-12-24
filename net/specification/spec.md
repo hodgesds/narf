@@ -2077,10 +2077,15 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
 socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
-namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`) or a WireGuard
-device's, and reports an MTU of at least 1280 that is smaller than the known
+namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
+device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
+`tcp_v6_err`) or one of the last 64 ICMPv6 messages above 1280 bytes that are
+no echo replies, and
+reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
-destinations per namespace; the oldest makes room.
+destinations per namespace; the oldest makes room. An IPv6 TCP connection
+sends segments that fit it and its device's MTU, and sends those on their way
+again in the new size without counting a timeout (`tcp_v6_mtu_reduced`).
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -3996,7 +4001,11 @@ References (public-only, all IETF documents):
   only (`raw_v6_match`).
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
-  multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
+  multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
+  otherwise), sends a message above the path MTU in fragments (with
+  `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
+  `EMSGSIZE`; `Icmp6Mtu`: from `IPV6_PMTUDISC_PROBE` on the device's MTU counts
+  and not the path's),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one

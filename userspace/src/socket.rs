@@ -2379,6 +2379,7 @@ impl SocketFile {
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
+        narf_net::tcp::core::set_pmtudisc6(id, opts.ipv6_mtu_discover);
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -11277,6 +11278,14 @@ impl SocketFile {
                         buf,
                         hop_limit,
                         self.send_priority(),
+                        narf_net::ipv6_stack::Icmp6Mtu {
+                            // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and
+                            // INTERFACE keep a message whole.
+                            dontfrag: options.ipv6_dontfrag
+                                || matches!(options.ipv6_mtu_discover, 2..=4),
+                            // PROBE, INTERFACE and OMIT.
+                            device: options.ipv6_mtu_discover >= 3,
+                        },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)
