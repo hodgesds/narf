@@ -3068,8 +3068,8 @@ description. An exit gives it back before the parent is told
 (`proc_identity::clear`, and `AddressSpace::release_unused` for the mappings), so a
 program may be replaced as soon as it was waited for. A usermode helper of the kernel
 is held to the same. A memfd counts from when it is opened again, not from
-`memfd_create`, and an active swap file does not run. LINUX-GAP: a file of an overlay
-that is copied up counts as another one for who looks it up from then on.
+`memfd_create`, and an active swap file does not run. A file of an overlay stays the
+same one when it is copied up while it is in use.
 
 `statx` uses the retained executable's mount facts
 alongside its inode, including when the proc node is bound at another filename;
@@ -5355,7 +5355,10 @@ lock and with the flush of each close. `F_GETLK` reports the process that took
 the lock, as the caller's pid namespace sees it.
 
 `flock`, record and `F_OFD_*` locks share one table (`fd::locks`, Linux
-`fs/locks.c`). A waiter queues on the lock that blocks it, or behind the waiter
+`fs/locks.c`). A lock is on the inode (`locks::FileKey`: `FileOps::inode_key` and what it is
+unique in, `SuperActive::inode_identity` of the open file description's superblock), so a file of one overlay has nothing to do
+with that of another on the same lower layer, and a copy-up changes nothing. Locking
+a file of an overlay does not copy it up. A waiter queues on the lock that blocks it, or behind the waiter
 that does, and sleeps until that one is gone: released, downgraded, closed or
 exited. There is no retry timer. Before a record lock waits, the kernel follows
 what its blockers wait for; if that leads back to the caller the request fails
