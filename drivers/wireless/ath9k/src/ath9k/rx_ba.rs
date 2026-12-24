@@ -298,11 +298,15 @@ impl<T> Owner<T> {
         {
             return Ok(());
         }
+        self.refuse(tid, own, ap)?;
+        self.unexpected |= bit;
+        Ok(())
+    }
+    fn refuse(&mut self, tid: u8, own: [u8; 6], ap: [u8; 6]) -> Result<(), Error> {
         let ticket = self.serial.checked_add(1).ok_or(Error::State)?;
         let bytes = delba(own, ap, tid, REASON_REQUIRE_SETUP)?;
         self.serial = ticket;
-        self.unexpected |= bit;
-        self.teardowns[index] = Some(Teardown {
+        self.teardowns[usize::from(tid & 15)] = Some(Teardown {
             ticket,
             bytes: Some(bytes),
         });
@@ -477,12 +481,7 @@ impl<T> Owner<T> {
         if b.first() != Some(&0x88) {
             return Route::Pass;
         }
-        if b.len() < 26
-            || b[1] & 0xc7 != if b[1] & 0x40 != 0 { 0x42 } else { 2 }
-            || b[4..10] != own && b[4] & 1 == 0
-            || b[10..16] != ap
-            || b[22] & 15 != 0
-        {
+        if b.len() < 26 || b[1] & 0x83 != 2 || b[4..10] != own && b[4] & 1 == 0 || b[10..16] != ap {
             return Route::Drop;
         }
         // Group and No Ack frames have no place in the session's order.
@@ -490,6 +489,17 @@ impl<T> Owner<T> {
             return Route::Pass;
         }
         let tid = b[24] & 15;
+        if b[22] & 15 != 0 {
+            // A later fragment ends the session, and is lost, so that the next
+            // fragmented frame passes (`ieee80211_rx_reorder_ampdu`,
+            // `ieee80211_iface_process_skb`). The first one stays in order.
+            if self.sessions[usize::from(tid)].take().is_none() {
+                return Route::Pass;
+            }
+            // Without memory the peer hears of it with its next frame.
+            let _ = self.refuse(tid, own, ap);
+            return Route::Drop;
+        }
         let sequence = u16::from_le_bytes([b[22], b[23]]) >> 4;
         if let Some(session) = self.sessions[usize::from(tid)].as_mut() {
             session.last_rx = now;

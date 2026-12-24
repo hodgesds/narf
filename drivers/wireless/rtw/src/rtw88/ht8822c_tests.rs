@@ -636,6 +636,13 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8822c",
     smoke_rtw8822ce_rx_ba_busy_ring_starts_the_session
 );
+fn smoke_rtw8822ce_rx_ba_fragments_are_put_together() -> TestResult {
+    result(crate::rtw88::rx_ba_tests::fragments::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8822c",
+    smoke_rtw8822ce_rx_ba_fragments_are_put_together
+);
 fn smoke_rtw8822ce_rx_ba_controls_wait_for_the_data_ahead() -> TestResult {
     result(crate::rtw88::rx_ba_tests::controls_behind_data::<Case>)
 }

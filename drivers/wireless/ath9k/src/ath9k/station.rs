@@ -9,7 +9,7 @@ use super::{
 };
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::{narf_lib, narf_time};
-use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
@@ -218,6 +218,8 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     peer: Option<ObservedBss>,
     /// `last_seq_ctrl` of the peer.
     repeats: narf_wireless::reorder::Repeats,
+    /// Received fragments of an open link; Security keeps those of others.
+    fragments: Option<Box<narf_wireless::packet_key::fragment::Reassembly>>,
     plan: Option<JoinPlan>,
     security: Option<Security>,
     incoming: VecDeque<Incoming>,
@@ -282,6 +284,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             cache: Vec::new(),
             peer: None,
             repeats: narf_wireless::reorder::Repeats::default(),
+            fragments: None,
             plan: None,
             security: None,
             incoming: VecDeque::new(),
@@ -1708,10 +1711,11 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                     if !admitted && !plaintext_eapol(frame.bytes()) {
                         continue;
                     }
+                    let fragment = narf_wireless::packet_key::fragment::is_fragment(frame.bytes());
                     if frame.bytes().first() == Some(&0x88)
                         && frame.bytes().get(24).is_some_and(|b| b & 0x80 != 0)
                     {
-                        if self.ht.is_none() || !admitted || !self.receive_open() {
+                        if fragment || self.ht.is_none() || !admitted || !self.receive_open() {
                             continue;
                         }
                         let f = frame.bytes();
@@ -1759,13 +1763,27 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                         }
                         continue;
                     }
+                    let whole = if fragment && self.security.is_none() {
+                        let cache = self.fragments.get_or_insert_with(Box::default);
+                        let Some(whole) = cache.push_open(frame.bytes(), now) else {
+                            continue;
+                        };
+                        Some(whole)
+                    } else {
+                        None
+                    };
+                    let open = whole.as_deref().unwrap_or(frame.bytes());
                     if let Some(security) = &mut self.security {
                         let handshake_active = security.handshake_active();
                         let environment = &self.environment;
                         let initial = &mut self.initial_nonce;
-                        match security.receive_with_nonce(&frame, || {
-                            initial.take().or_else(|| environment.nonce())
-                        })? {
+                        let nonce = || initial.take().or_else(|| environment.nonce());
+                        let result = if fragment {
+                            security.receive_fragment_with_nonce(&frame, now, nonce)
+                        } else {
+                            security.receive_with_nonce(&frame, nonce)
+                        }?;
+                        match result {
                             station_security::Rx::Data(bytes) => {
                                 if let Some(bytes) = ethernet(
                                     &bytes,
@@ -1789,13 +1807,13 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                             station_security::Rx::Ignored => {}
                         }
                     } else if let Some(bytes) = eapol_ethernet(
-                        frame.bytes(),
+                        open,
                         self.own,
                         self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                     )
                     .or_else(|| {
                         ethernet(
-                            frame.bytes(),
+                            open,
                             self.own,
                             self.peer.as_ref().map(|p| p.bss.bssid).unwrap_or([0; 6]),
                         )
@@ -2225,6 +2243,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         };
         self.peer = Some(candidate);
         self.repeats = narf_wireless::reorder::Repeats::default();
+        self.fragments = None;
         self.rates = Some(rates);
         self.deadline = self.now()?.saturating_add(5000);
         self.last_peer = self.last_now;

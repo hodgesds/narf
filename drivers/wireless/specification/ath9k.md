@@ -388,7 +388,7 @@ No timer, Drop or cancellation implicitly delivers buffered data.
 
 This recipient continuation creates no TX BA or native TX A-MPDU; §3.3
 provides that separate measured sender owner. No delayed BA,
-multi-TID BAR, NoAck/NoExplicitAck, fragment, hardware-decap or extra QoS AC
+multi-TID BAR, hardware-decap or extra QoS AC
 profile is inferred. Original/decoded receive queues remain bounded to256;
 resource failure closes the owner and retains native mappings.
 
@@ -437,6 +437,11 @@ As in `ieee80211_tx_status_ext`, a lost ACK never closes an open link.
 
 An acknowledged PS-Poll that brings no data within1024TU ends the wait. The TIM of
 the next beacon decides whether to poll again.
+
+Fragments of data frames are put together, by `Security` on a protected link and
+by its shared `Reassembly` on an open one. The first fragment keeps its place in
+a session. A later one ends the session with a DELBA, reason 38, and is lost, so
+the next fragmented frame passes (`ieee80211_rx_reorder_ampdu`).
 
 A unicast frame with the Retry bit and the sequence control of the peer's last
 one with its TID is a repeat and is dropped before anything looks at it

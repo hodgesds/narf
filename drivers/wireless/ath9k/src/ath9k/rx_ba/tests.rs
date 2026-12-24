@@ -788,6 +788,38 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_repeats_replacement_and_refusals
 );
+/// A fragmented frame ends its TID's session and is lost. The next one passes.
+fn smoke_ar9285_rx_ba_fragments_are_put_together() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(false, 64);
+    begin(&mut f, 5, 1, 64, 0, false);
+    for n in 1..=2u16 {
+        let (wire, ethernet) = raw(&f, n, 5, u64::from(n), 0, None);
+        let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+        first[1] |= 4;
+        last[22] |= 1;
+        last.extend_from_slice(&wire[46..]);
+        inject(&f, &first, 0);
+        inject(&f, &last, 0);
+        let mut received = f.radio.poll().unwrap();
+        for _ in 0..3 {
+            received.extend(f.radio.poll().unwrap());
+        }
+        let expected = if n == 1 { Vec::new() } else { vec![ethernet] };
+        if received != expected {
+            return TestResult::Fail("fragments and the session differ from mac80211");
+        }
+    }
+    let delbas = f.peer.lock().delbas.clone();
+    if delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0x50, 38, 0] {
+        return TestResult::Fail("a fragment did not end its session with one DELBA");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_fragments_are_put_together
+);
 fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage() -> TestResult {
     let _policy = ht::tests::Policy::install();
     for key_change in [false, true] {

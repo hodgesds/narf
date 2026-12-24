@@ -708,6 +708,31 @@ pub(super) fn delba_before_submit<F: Fixture>() -> Result<(), &'static str> {
     agreement(&f, 1, 23, 0, 64, 0)?;
     Ok(())
 }
+/// A fragmented frame ends its TID's session and is lost. The next one passes.
+pub(super) fn fragments<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(false)?;
+    agreement(&f, 0, 7, 0, 64, 0)?;
+    f.peer().lock().data_sequence = 0;
+    for label in [71, 72] {
+        let (whole, wire) = raw(&f, label)?;
+        let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+        first[1] |= 4;
+        last[22] |= 1;
+        last.extend_from_slice(&wire[46..]);
+        f.inject(&first, 19, 0);
+        f.inject(&last, 19, 0);
+        f.pump();
+        let expected = if label == 71 { Vec::new() } else { vec![whole] };
+        if f.received() != expected || !f.device().link_up() {
+            return Err("fragments and the session did not behave as in mac80211");
+        }
+    }
+    let controls = f.peer().lock().ba_controls.clone();
+    if controls.len() != 2 || controls[1][24..] != [3, 2, 0, 0, 38, 0] {
+        return Err("a fragment did not end its session with one DELBA");
+    }
+    Ok(())
+}
 /// Traffic that never lets the ring run empty does not hold back a session:
 /// after 512 more frames all that came before the answer's receipt is read.
 pub(super) fn busy_ring<F: Fixture>() -> Result<(), &'static str> {

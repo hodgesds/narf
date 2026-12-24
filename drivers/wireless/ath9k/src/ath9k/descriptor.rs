@@ -755,7 +755,9 @@ fn receive_inner(
     if status & 2 == 0 && (status & 0x8000_0000 == 0 || fc & 0x4000 == 0) {
         return Ok(None);
     }
-    if fc & 0x8403 != 0 || bytes[22] & 15 != 0 {
+    // Fragments of data frames go up; the station reassembles them.
+    let fragment = fc & 0x0400 != 0 || bytes[22] & 15 != 0;
+    if fc & 0x8003 != 0 || fragment && (fc >> 2) & 3 != 2 {
         return Ok(None);
     }
     let qos = ht && (fc >> 2) & 3 == 2 && fc & 0x03f0 == 0x0280 && bytes.len() >= 28;

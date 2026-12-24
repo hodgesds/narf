@@ -1947,7 +1947,12 @@ each request its own answer (up to eight wait). The request's A-MSDU bit is not 
 mac80211 `__ieee80211_start_rx_ba_session`; the response always carries our own
 A-MSDU capability (`ieee80211_send_addba_resp`). A TID outside the signed mask
 retains status37 and standalone3839 reception. No delayed/multi-TID BA,
-TID8..15 session, fragmentation or firmware-deaggregated piece is admitted.
+TID8..15 session or firmware-deaggregated piece is admitted.
+
+Fragments of data frames are put together, by `Security` on a protected link and
+by its shared `Reassembly` on an open one. The first fragment keeps its place in
+a session. A later one ends the session with a DELBA, reason 38, and is lost, so
+the next fragmented frame passes (`ieee80211_rx_reorder_ampdu`).
 
 A unicast frame with the Retry bit and the sequence control of the peer's last
 one with its TID is a repeat and is dropped before anything looks at it

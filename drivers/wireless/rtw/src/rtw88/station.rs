@@ -206,6 +206,8 @@ pub(super) struct State {
     peer: Option<ObservedBss>,
     /// `last_seq_ctrl` of the peer.
     repeats: narf_wireless::reorder::Repeats,
+    /// Received fragments of an open link; Security keeps those of others.
+    fragments: Option<Box<narf_wireless::packet_key::fragment::Reassembly>>,
     plan: Option<JoinPlan>,
     security: Option<Security>,
     incoming: VecDeque<(Mpdu, bool, u64, bool)>,
@@ -415,6 +417,7 @@ impl State {
             cache: Vec::new(),
             peer: None,
             repeats: narf_wireless::reorder::Repeats::default(),
+            fragments: None,
             plan: None,
             security: None,
             incoming: VecDeque::new(),
@@ -1665,6 +1668,12 @@ impl State {
                     );
                     continue;
                 }
+                if let Some(tid) = super::rx_ba::later_fragment(frame.bytes(), self.own, ap) {
+                    if self.rx_ba.active(tid) {
+                        self.rx_ba.fragment_ends_session(tid, self.own, ap);
+                        continue;
+                    }
+                }
                 if let Some((tid, seq)) = super::rx_ba::data(frame.bytes(), self.own, ap) {
                     if self.rx_ba.active(tid) {
                         // Originals observed before the agreement's terminal
@@ -1970,13 +1979,28 @@ impl State {
                         }
                         continue;
                     }
+                    let fragment = narf_wireless::packet_key::fragment::is_fragment(frame.bytes());
+                    let whole = if fragment && self.security.is_none() {
+                        let cache = self.fragments.get_or_insert_with(Box::default);
+                        let Some(whole) = cache.push_open(frame.bytes(), now) else {
+                            continue;
+                        };
+                        Some(whole)
+                    } else {
+                        None
+                    };
+                    let open = whole.as_deref().unwrap_or(frame.bytes());
                     if let Some(security) = &mut self.security {
                         let handshake_active = security.handshake_active();
                         let environment = &self.environment;
                         let initial = &mut self.initial_nonce;
-                        match security.receive_with_nonce(&frame, || {
-                            initial.take().or_else(|| environment.nonce())
-                        })? {
+                        let nonce = || initial.take().or_else(|| environment.nonce());
+                        let result = if fragment {
+                            security.receive_fragment_with_nonce(&frame, now, nonce)
+                        } else {
+                            security.receive_with_nonce(&frame, nonce)
+                        }?;
+                        match result {
                             station_security::Rx::Data(bytes) => {
                                 if let Some(bytes) = ethernet_profile(
                                     &bytes,
@@ -2011,13 +2035,13 @@ impl State {
                             station_security::Rx::Ignored => {}
                         }
                     } else if let Some(bytes) = eapol_ethernet(
-                        frame.bytes(),
+                        open,
                         self.own,
                         self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                     )
                     .or_else(|| {
                         ethernet_profile(
-                            frame.bytes(),
+                            open,
                             self.own,
                             self.peer.as_ref().map(|p| p.bss.bssid).unwrap_or([0; 6]),
                             self.data_profile.qos,
@@ -3127,6 +3151,7 @@ impl State {
         station_control::prepare_peer(io, bssid, &self.admission).await?;
         self.peer = Some(candidate);
         self.repeats = narf_wireless::reorder::Repeats::default();
+        self.fragments = None;
         self.deadline = self.now()?.saturating_add(5000);
         self.last_peer = self.last_now;
         // mac80211 mgd_prepare_tx: rtw_coex_connect_notify(ASSOCIATE_START).

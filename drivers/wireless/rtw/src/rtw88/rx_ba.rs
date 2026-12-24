@@ -109,7 +109,8 @@ pub(super) fn bar(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<(u8, u16)> {
 pub(super) fn data(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<(u8, u16)> {
     if b.len() < 26
         || b[0] != 0x88
-        || b[1] & 0x87 != 2
+        // The first fragment of a frame keeps its place in the order.
+        || b[1] & 0x83 != 2
         || b[4..10] != own
         || b[10..16] != ap
         || b[16] & 1 != 0
@@ -123,6 +124,16 @@ pub(super) fn data(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<(u8, u16)> {
         return None;
     }
     Some((b[24] & 15, u16::from_le_bytes([b[22], b[23]]) >> 4))
+}
+/// TID of a fragment that is not the first of its frame.
+pub(super) fn later_fragment(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<u8> {
+    (b.len() >= 26
+        && b[0] == 0x88
+        && b[1] & 0x83 == 2
+        && b[4..10] == own
+        && b[10..16] == ap
+        && b[22] & 15 != 0)
+        .then_some(b[24] & 15)
 }
 struct Session {
     request: Request,
@@ -207,6 +218,15 @@ impl Table {
         self.controls
             .iter()
             .any(|c| c.bytes.len() == 33 && (c.bytes[29] >> 2) & 15 == tid)
+    }
+    /// A later fragment ends its TID's session, and is lost, so that the next
+    /// fragmented frame passes (`ieee80211_rx_reorder_ampdu`,
+    /// `ieee80211_iface_process_skb`).
+    pub(super) fn fragment_ends_session(&mut self, tid: u8, own: [u8; 6], ap: [u8; 6]) {
+        self.retire(tid);
+        if self.controls.len() < 8 {
+            self.push_delba(own, ap, tid, 38); // WLAN_REASON_QSTA_REQUIRE_SETUP
+        }
     }
     pub(super) fn clear(&mut self) {
         self.sessions = core::array::from_fn(|_| None);
