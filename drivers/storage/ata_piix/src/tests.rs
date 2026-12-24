@@ -348,6 +348,8 @@ struct Bus {
     irq: bool,
     /// The error that a packet command ends with after its data.
     after_data: u8,
+    /// The packet device has more data whenever its reply is over.
+    endless: bool,
     /// IDENTIFY DEVICE fails.
     anonymous: bool,
     /// The depth of disabled preemption that the last command came with.
@@ -730,6 +732,9 @@ impl Io for Cable2 {
         let n = buf.len().min(v.len());
         buf[..n].copy_from_slice(&v[..n]);
         v.drain(..n);
+        if v.is_empty() && packet && b.endless {
+            v.resize(2048, 0);
+        }
         if v.is_empty() {
             b.end(0);
         } else if packet {
@@ -823,6 +828,7 @@ fn rig(drives: [Option<Drive>; 2]) -> Option<(Shared, Arc<Channel>)> {
         control: 0,
         irq: false,
         after_data: 0,
+        endless: false,
         anonymous: false,
         preempt: 0,
         meanwhile: None,
@@ -979,6 +985,35 @@ fn smoke_ata_piix_model_errors() -> TestResult {
 }
 kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_errors);
 
+/// A disk that names another sector size after a reset than it was published
+/// with is not the same disk.
+fn smoke_ata_piix_model_sector_size() -> TestResult {
+    if !dma_is_physical() {
+        return SKIP;
+    }
+    // A size of 1024 bytes in words 117 and 118, and none.
+    for words in [512, 0] {
+        let Some((bus, ch)) = rig([Some(drive(false)), None]) else {
+            return TestResult::Fail("channel setup failed");
+        };
+        let Some(d) = Disk::new(&ch, 0) else {
+            return TestResult::Fail("the model's disk was not found");
+        };
+        let mut r = alloc::vec![0u8; 512];
+        bus.lock().mishaps = alloc::vec![Mishap::Crc];
+        kt_assert_eq!(d.read(1, 1, &mut r), Ok(()));
+        if let Some(d) = bus.lock().drives[0].as_mut() {
+            set_word(&mut d.id, 106, 0x5000);
+            set_word(&mut d.id, 117, words);
+        }
+        bus.lock().mishaps = alloc::vec![Mishap::Crc];
+        kt_assert_eq!(d.read(1, 1, &mut r), Err(BlockIoError::DeviceRemoved));
+        kt_assert!(ch.is_gone(0));
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_sector_size);
+
 fn smoke_ata_piix_model_pio() -> TestResult {
     if !dma_is_physical() {
         return SKIP;
@@ -1107,6 +1142,40 @@ fn smoke_ata_piix_model_short_packets() -> TestResult {
 kernel_test_in!(
     "drivers/storage/ata_piix",
     smoke_ata_piix_model_short_packets
+);
+
+/// A packet command ends although the drive goes on offering data, and the
+/// drive works again after it.
+fn smoke_ata_piix_model_packet_data_ends() -> TestResult {
+    if !dma_is_physical() {
+        return SKIP;
+    }
+    let Some((bus, ch)) = rig([None, Some(drive(true))]) else {
+        return TestResult::Fail("channel setup failed");
+    };
+    let host = PacketHost::new(&ch, DmaDevice::coherent());
+    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_0) else {
+        return TestResult::Fail("alloc");
+    };
+    let buf = Arc::new(buf);
+    // READ CD of one sector into room for two goes by PIO.
+    let cdb = [0xBE, 0, 0, 0, 0, 3, 0, 0, 1, 0x10, 0, 0];
+    let read = || {
+        let c = ScsiCmd::new(1, 0, &cdb, 1_000).with_buffer(DataDir::In, &buf, 4096);
+        let r = host.execute_long(&c);
+        (r.host, r.status, r.resid)
+    };
+    bus.lock().endless = true;
+    let (host_status, status, _) = read();
+    kt_assert!(host_status != HostStatus::Ok || status != 0);
+    kt_assert!(!ch.is_gone(1));
+    bus.lock().endless = false;
+    kt_assert_eq!(read(), (HostStatus::Ok, 0, 2048));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/ata_piix",
+    smoke_ata_piix_model_packet_data_ends
 );
 
 fn smoke_ata_piix_model_cdrom() -> TestResult {

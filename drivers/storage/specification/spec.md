@@ -176,7 +176,9 @@ All driver code is derived strictly from the references below.
   command per channel, completed by interrupt (INTx, or ISA IRQ 14/15) with
   a poll for lost ones; ATA read, write, flush, TRIM and packet commands;
   timeouts, channel reset, retry with slow-down, and the check that the
-  device behind a reset channel is still the same; suspend, resume and
+  device behind a reset channel is still the same, sector count and sector size
+  included; a packet device that moves more than 16 KiB past the command's
+  buffer (`ATAPI_MAX_DRAIN`) fails the command; suspend, resume and
   shutdown. Its disks are SCSI units through `satl` (commands of 64 KiB at
   most, by PIO on a disk without DMA) and its packet devices by PACKET. The
   write cache is reported as it is, also after a user switched it, and a disk
