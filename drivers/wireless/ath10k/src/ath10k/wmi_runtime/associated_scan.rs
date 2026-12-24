@@ -66,8 +66,31 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             Ok(())
         };
         validate()?;
-        self.scan_run(channels, (&[], &[]), &[], &[], validate)
-            .await
+        self.scan_whole_list(channels, validate).await
+    }
+
+    /// A receive-only scan with no association of its own. The channel list
+    /// an earlier association or scan narrowed is whole again before it
+    /// (`ath10k_update_channel_list`), unless the other slot's link needs its
+    /// own rows of it.
+    pub(super) async fn scan_whole_list(
+        &mut self,
+        channels: &[u16],
+        validate: impl Fn() -> Result<(), Error>,
+    ) -> Result<ScanReport, Error> {
+        let whole = self.channels_stale && !self.sibling_has_peer();
+        let setup = if whole {
+            self.scan_restore(None)?
+        } else {
+            Vec::new()
+        };
+        let report = self
+            .scan_run(channels, (&[], &[]), &setup, &[], validate)
+            .await?;
+        if whole {
+            self.channels_stale = false;
+        }
+        Ok(report)
     }
 
     pub(in crate::ath10k) fn failed_scan_pending(&self) -> bool {
@@ -146,10 +169,13 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         self.scan_pending = None;
         self.scan_dwell = None;
         if self.station.peer.is_some() {
-            active_scan::checked(self.disconnect_after_failed_scan(), validate).await?;
+            active_scan::checked(self.disconnect_lost(), validate).await?;
+        } else {
+            // The scan was all that was open, and its terminal is here.
+            self.station.retired = Some(false);
         }
-        // Failed remains set even with a confirmed STOP; only a separately
-        // owned full reset may replace this physical/key/DMA generation.
+        // Failed remains set even with a confirmed STOP; `release_station`
+        // decides whether anything else still needs a full reset.
         Ok(())
     }
     /// Preflight only. A partially prepared peer or an initially closed

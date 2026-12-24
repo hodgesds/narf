@@ -170,6 +170,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             .await;
             if result.is_err() {
                 radio.fail_station_data();
+                // Not only the association failed: a full reset follows.
+                holder.close();
             }
             let ok = result.is_ok();
             armed_tx.put(result);
@@ -190,6 +192,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             .await;
             if result.is_err() {
                 radio.fail_station_data();
+                // Not only the association failed: a full reset follows.
+                holder.close();
             }
             resumed_tx.put(result);
         };
