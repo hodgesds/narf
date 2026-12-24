@@ -536,6 +536,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         result
     }
 
+    /// The root in `inode` goes with tree blocks that are written already:
+    /// reads that hold no lock start from it from now on. The caller writes
+    /// the inode.
+    fn publish_map(&self, inode_no: u32, inode: &Inode) {
+        if let Some(node) = self.icache_get(inode_no) {
+            node.set_cached_map(inode);
+        }
+    }
+
     /// Write one path node: a block with its tail checksum, or the root
     /// into the in-memory inode.
     async fn write_path_node(
@@ -546,6 +555,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ) -> Result<(), FsError> {
         if node.block == 0 {
             store_root(inode, &node.bytes);
+            self.publish_map(inode_no, inode);
             Ok(())
         } else {
             self.write_extent_node(inode_no, inode, node.block, &mut node.bytes)
@@ -581,6 +591,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         entries: Vec<ExtentLeaf>,
         fresh: Option<u64>,
     ) -> Result<(), FsError> {
+        let _change = self.map_change(inode_no);
         let spb = (self.block_size() / 512) as u32;
         let fresh_count = u32::from(fresh.is_some());
         let fresh_blocks: Vec<u64> = fresh.into_iter().collect();
@@ -781,12 +792,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .blocks
             .saturating_add(u64::from((blocks.len() as u32 + fresh_count) * spb));
         let commit_block = path[at].block;
+        // Entries leave the old nodes.
+        let _move = self.map_move(inode_no);
         let result = async {
             self.write_path_node(inode_no, inode, &mut path[at]).await?;
             if at == 0 {
                 self.write_inode(inode_no, inode).await?;
             }
-            self.note_extents_move(inode_no);
             for node in &mut path[at + 1..=leaf_i] {
                 self.write_path_node(inode_no, inode, node).await?;
             }
@@ -1119,9 +1131,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if !fit {
             return Err(FsError::InvalidData);
         }
+        let _change = self.map_move(inode_no);
         self.extent_shift_node(inode_no, *inode, (&mut root, hdr), from, delta, LOGICAL_END)
             .await?;
         store_root(inode, &root);
+        self.publish_map(inode_no, inode);
         Ok(())
     }
 

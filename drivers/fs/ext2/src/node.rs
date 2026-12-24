@@ -221,6 +221,13 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         self.state.lock().inode
     }
 
+    /// Take over the block map of `inode`, ahead of the inode's own write.
+    pub(crate) fn set_cached_map(&self, inode: &Inode) {
+        if let Some(cached) = self.state.lock().inode.as_mut() {
+            cached.block = inode.block;
+        }
+    }
+
     /// Replace the cached inode with what was just written to disk. Called
     /// by the volume's inode write funnel for every inode write.
     pub(crate) fn set_cached_inode(&self, inode: Inode) {
@@ -415,18 +422,40 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .await
     }
 
-    /// Read file page `page` from the disk, again if extents moved in the
-    /// tree meanwhile ([`Ext2Volume::note_extents_move`]).
+    /// Read file page `page` from the disk, again if a change to the block
+    /// map got in the way ([`Ext2Volume::map_read_done`]).
     async fn fill_page(&self, page: u64, bytes: &mut [u8]) -> Result<(), FsError> {
         let key = self.contents_key().await?;
         loop {
-            let moves = self.volume.extent_moves(self.inode_no);
+            let stamp = self.volume.map_read_stamp(self.inode_no);
             let inode = self.load_inode().await?;
-            self.volume
+            let read = self
+                .volume
                 .read_file_page(&inode, page, bytes, key.as_deref())
+                .await;
+            let done = self
+                .volume
+                .map_read_done(self.inode_no, stamp, read)
                 .await?;
-            if self.volume.extent_moves(self.inode_no) == moves {
+            if done.is_some() {
                 return Ok(());
+            }
+        }
+    }
+
+    /// Where file block `logical` is on the disk, written or not; 0 for a
+    /// hole. Goes again as [`Self::fill_page`] does.
+    async fn locate_block(&self, logical: u64) -> Result<u64, FsError> {
+        loop {
+            let stamp = self.volume.map_read_stamp(self.inode_no);
+            let inode = self.load_inode().await?;
+            let read = self.volume.map_block_unlocked(&inode, logical, true).await;
+            let done = self
+                .volume
+                .map_read_done(self.inode_no, stamp, read)
+                .await?;
+            if let Some(at) = done {
+                return Ok(at);
             }
         }
     }
@@ -1872,11 +1901,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 return Err(FsError::InvalidData);
             }
             let byte = block.checked_mul(bs).ok_or(FsError::InvalidData)?;
-            let inode = self.load_inode().await?;
-            let first = self
-                .volume
-                .map_block_allocated(&inode, byte / fs_bs)
-                .await?;
+            let first = self.locate_block(byte / fs_bs).await?;
             if first == 0 {
                 return Ok(0);
             }
@@ -1887,12 +1912,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 return Ok(0);
             }
             for k in 1..bs / fs_bs {
-                if self
-                    .volume
-                    .map_block_allocated(&inode, byte / fs_bs + k)
-                    .await?
-                    != first + k
-                {
+                if self.locate_block(byte / fs_bs + k).await? != first + k {
                     return Ok(0);
                 }
             }
