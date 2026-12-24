@@ -816,6 +816,9 @@ pub const CLIENT_VMIDS: (u8, u8) = (1, 7);
 /// Bound on waiting out the per-ring throttle or for an idle VMID before
 /// giving up with EBUSY, where no hang watcher bounds the jobs waited for.
 const THROTTLE_NS: u64 = 10_000_000_000; // linux: n/a (NARF policy)
+/// How long a job may run on a ring before the hang watcher acts
+/// (`amdgpu_device_get_job_timeout_settings`).
+const JOB_TIMEOUT_NS: u64 = crate::amdgpu_navi22_tdr::TIMEOUT_MS * 1_000_000;
 /// Bound on waiting for ring space for one frame that a queue reset repeats.
 /// The queue holds two of them at most and the first is all NOPs and fences.
 const REISSUE_TIMEOUT_MS: u64 = 100; // linux: n/a (NARF policy)
@@ -1204,7 +1207,7 @@ impl Navi31Submitter {
             let Some((ticket, since)) = *watched else {
                 continue;
             };
-            if reports & 1 << ring == 0 && now.saturating_sub(since) < THROTTLE_NS {
+            if reports & 1 << ring == 0 && now.saturating_sub(since) < JOB_TIMEOUT_NS {
                 continue;
             }
             // A completion may have landed at the deadline. Observe

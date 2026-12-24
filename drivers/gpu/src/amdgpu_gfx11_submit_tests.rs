@@ -1547,8 +1547,8 @@ kernel_test_in!(
     phoenix_cp_fault_blames_the_faulting_rings_oldest_job
 );
 
-/// A job still pending after the job timeout hangs its ring; a reset can also
-/// be asked for with no job to blame.
+/// A job still pending after Linux's job timeout of two seconds hangs its ring;
+/// a reset can also be asked for with no job to blame.
 fn phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests() -> TestResult {
     use crate::amdgpu_cs::Submitter as _;
     const CARD: u32 = 0x9d31_0832;
@@ -1566,11 +1566,11 @@ fn phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests() -> TestResult 
     let mut watched = [None; RING_IDS];
     assert_eq!(engine.check_hang(&mut watched, 5), Verdict::Healthy);
     assert_eq!(
-        engine.check_hang(&mut watched, 4 + THROTTLE_NS),
+        engine.check_hang(&mut watched, 4 + 2_000_000_000),
         Verdict::Healthy
     );
     assert!(matches!(
-        engine.check_hang(&mut watched, 5 + THROTTLE_NS),
+        engine.check_hang(&mut watched, 5 + 2_000_000_000),
         Verdict::Hung { ring: 0, .. }
     ));
     engine.request_reset();

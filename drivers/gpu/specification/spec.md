@@ -16714,7 +16714,7 @@ No secondary GFX, SDMA or media client queue is published by this owner.
 retirement receipt. Every native lifetime uses a distinct ticket epoch.
 Unregister, cancellation and the hang watcher wake API waiters with errors
 while unconfirmed hardware resources remain retained. The watcher acts on a
-ring whose oldest job is pending for 10 seconds. `ring_fault(ring)`
+ring whose oldest job is pending for 2 seconds, Linux's default. `ring_fault(ring)`
 (`drm_sched_fault`) makes it act on that job at once, and on nothing if the
 ring runs no job.
 
