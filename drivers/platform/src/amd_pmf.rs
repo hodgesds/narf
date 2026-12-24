@@ -828,7 +828,8 @@ pub fn init() -> Result<(), PmfError> {
             sps = true;
         }
         if st.hb_interval != 0 && st.version == PMF_IF_V1 {
-            narf_scheduler::spawn(heartbeat_v1(device.path.clone(), st.hb_interval));
+            // On its own stack: `APMF` is AML, which sleeps.
+            narf_scheduler::spawn_stackful(heartbeat_v1(device.path.clone(), st.hb_interval));
         }
         if st.supported(APMF_FUNC_SBIOS_HEARTBEAT_V2) {
             let _ = heartbeat_v2_load(&mut fw);
