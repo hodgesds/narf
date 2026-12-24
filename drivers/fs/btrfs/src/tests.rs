@@ -11337,7 +11337,7 @@ kernel_test_in!(
 // ── Exact timestamps ───────────────────────────────────────────────
 
 /// `sec * 10^9 + nsec`, the wall-clock nanoseconds a `btrfs_timespec` means.
-const fn ts_ns(sec: u64, nsec: u64) -> u64 {
+const fn ts_ns(sec: i128, nsec: i128) -> narf_filesystem::WallNs {
     sec * 1_000_000_000 + nsec
 }
 
@@ -11371,7 +11371,7 @@ fn smoke_btrfs_file_exact_timestamps() -> TestResult {
     if attrs.ctime_ns != ts_ns(1_700_000_001, 111_111_111) {
         return TestResult::Fail("file ctime_ns is not the on-disk timespec");
     }
-    if file.stat().mtime_cycles != narf_time::ns_to_cycles(attrs.mtime_ns) {
+    if file.stat().mtime_cycles != narf_filesystem::wall_ns_to_cycles(attrs.mtime_ns) {
         return TestResult::Fail("Stat::mtime_cycles does not derive from the exact mtime");
     }
     let sx = match poll_once(file.statx_async(0, 0xfff)) {
@@ -14635,8 +14635,8 @@ fn smoke_btrfs_setattr_model() -> TestResult {
     if mode(&after_chown) != 0o100755 {
         return TestResult::Fail("chown did not kill set-uid/set-gid");
     }
-    let at = 1_700_000_000_123_456_789u64;
-    let mt = 1_600_000_000_987_654_321u64;
+    let at: narf_filesystem::WallNs = 1_700_000_000_123_456_789;
+    let mt: narf_filesystem::WallNs = 1_600_000_000_987_654_321;
     if f.set_times(Some(at), Some(mt)).is_err() {
         return TestResult::Fail("utimensat failed");
     }
