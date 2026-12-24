@@ -263,6 +263,34 @@ fn smoke_ubifs_fixture_files() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_fixture_files);
 
+/// A zstd block decodes to no more than its frame's window (RFC 8878
+/// `Block_Maximum_Size`); a frame with a larger one is refused.
+fn smoke_ubifs_zstd_block_is_limited() -> TestResult {
+    // One last RLE block of 2000 bytes.
+    let decode = |window: u8| {
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0, window];
+        frame.extend_from_slice(&((2000u32 << 3) | 3).to_le_bytes()[..3]);
+        frame.push(b'n');
+        crate::compr::decompress(UBIFS_COMPR_ZSTD, &frame, 4096)
+    };
+    // In a window of 2 KiB, and in one of 1 KiB.
+    kt_assert_eq!(decode(1 << 3), Ok(vec![b'n'; 2000]));
+    kt_assert_eq!(decode(0), Err(FsError::InvalidData));
+    // One last compressed block in a window of 1 KiB: literals that are one
+    // byte repeated, and no sequences.
+    let literals = |size: u32| {
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0, 0];
+        frame.extend_from_slice(&[(5 << 3) | 5, 0, 0]);
+        frame.extend_from_slice(&((size << 4) | 0b1101).to_le_bytes()[..3]);
+        frame.extend_from_slice(b"n\0");
+        crate::compr::decompress(UBIFS_COMPR_ZSTD, &frame, 4096)
+    };
+    kt_assert_eq!(literals(1000), Ok(vec![b'n'; 1000]));
+    kt_assert_eq!(literals(2000), Err(FsError::InvalidData));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_zstd_block_is_limited);
+
 fn smoke_ubifs_journal_replay() -> TestResult {
     let lebs = fixture();
     let Ok((_u, m)) = mount_lebs(&lebs) else {

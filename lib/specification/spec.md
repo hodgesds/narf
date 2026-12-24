@@ -265,6 +265,17 @@ that copy is elided changes with inlining, so a type of several KiB whose
 initial value is all zeroes comes from `zeroed_box`. Panics on a zero-sized
 type.
 
+### 3.6.3 Literals of a zstd frame (`zstd`)
+
+```rust
+pub fn literals_fit(frame: &[u8], window: u64) -> bool;
+```
+
+Whether every compressed block of the frame keeps its literals to the smaller
+of `window` and 128 KiB (RFC 8878 `Block_Maximum_Size`,
+`ZSTD_decodeLiteralsBlock`). Btrfs and UBIFS ask before they decode, as the
+decoder does not look at the literals.
+
 ### 3.7 Durable readiness
 
 ```rust
