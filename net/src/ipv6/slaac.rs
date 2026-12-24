@@ -161,6 +161,8 @@ pub fn process_pio(
         return out;
     }
     out.push(stable);
+    // The lifetimes it has now may end before those it had.
+    super::timer::arm_at(deadline(pio.preferred_lifetime_s.min(pio.valid_lifetime_s)));
     let has_temporary = addrs::refresh_temporary_in(
         net_ns_id,
         iface,

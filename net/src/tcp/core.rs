@@ -725,9 +725,12 @@ fn emit_tcb_frame_on(
     // frame on the neighbour instead of waiting for it.
     let unresolved = {
         let tcb = arc.lock();
-        (!tcb.is_ipv6 && tcb.remote_mac == [0u8; 6]).then_some(tcb.nexthop)
+        (tcb.remote_mac == [0u8; 6]).then_some((
+            tcb.nexthop,
+            tcb.is_ipv6.then_some((tcb.local_addr6, tcb.remote_addr6)),
+        ))
     };
-    if let Some(nexthop) = unresolved {
+    if let Some((nexthop, flow6)) = unresolved {
         let mut v = match frame {
             TxFrame::Owned(v) => v,
             // A DMA pool buffer must not sit on a neighbour queue: the queue
@@ -755,7 +758,13 @@ fn emit_tcb_frame_on(
             }
             None => neigh_failed(&tcb, &v),
         });
-        crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont);
+        match flow6 {
+            None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
+            Some((local, remote)) => {
+                let nexthop = nexthop6(net_ns_id, &device, remote);
+                crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);
+            }
+        }
         return Ok(());
     }
     // `netif_xmit_frozen_or_stopped`: a stopped queue is not offered the
@@ -853,20 +862,30 @@ fn emit_tcb_frame_on(
     result
 }
 
-/// `arp_error_report` → `ipv4_link_failure`: a segment whose next hop could
-/// not be resolved comes back to its socket as an ICMP host unreachable
-/// (`tcp_v4_err`): fatal in SYN-SENT (connect fails with EHOSTUNREACH), a
-/// soft error once established.
+/// The neighbour that packets for `remote` go to on `device`.
+fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16]) -> [u8; 16] {
+    match crate::ipv6::route::lookup_in(net_ns_id, &remote, Some(device)) {
+        crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == device => gateway,
+        _ => remote,
+    }
+}
+
+/// `arp_error_report` → `ipv4_link_failure`, `ndisc_error_report` →
+/// `ip6_link_failure`: a segment whose next hop could not be resolved comes
+/// back to its socket as an ICMP host, or ICMPv6 address, unreachable
+/// (`tcp_v4_err`, `tcp_v6_err`): fatal in SYN-SENT (connect fails with
+/// EHOSTUNREACH), a soft error once established.
 fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
     const ICMP_DEST_UNREACH: u8 = 3;
     const ICMP_HOST_UNREACH: u8 = 1;
-    let tcp = crate::pkt::ETH_HDR_LEN + crate::pkt::IPV4_HDR_LEN;
-    let Some(seq) = frame
-        .get(tcp + 4..tcp + 8)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    else {
+    let v6 = arc.lock().is_ipv6;
+    let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
     };
+    if v6 {
+        apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
+        return;
+    }
     let (ns, remote, rport, local, lport) = {
         let t = arc.lock();
         (
@@ -2963,6 +2982,14 @@ pub fn connect6_start_in(
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
+    // The caller has looked for a listener on this host's own addresses: what
+    // it asks for here is a closed port. No neighbour answers for them.
+    if remote_addr == [0; 16]
+        || remote_addr == crate::ipv6::addrs::LOOPBACK
+        || crate::ipv6::addrs::is_local_in(net_ns_id, &remote_addr)
+    {
+        return Err(errno::ECONNREFUSED as i32);
+    }
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &remote_addr, None);
     let (iface_name, neighbor) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, remote_addr),
@@ -2974,8 +3001,10 @@ pub fn connect6_start_in(
     }
     let local_addr = crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr)
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
-    let mac = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, local_addr, neighbor)
-        .ok_or(errno::EHOSTUNREACH as i32)?;
+    // An unknown neighbour is asked for when the SYN is sent, which waits for
+    // its answer; the connect fails when there is none.
+    let mac =
+        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
     let id = fresh_tcb_id();
     let (id, arc) = {
         let _bind = CONNECT_BIND_LOCK.lock();
@@ -6038,13 +6067,9 @@ fn send_stateless_rst6(
     let Some(iface) = iface::lookup_in(net_ns_id, &iface_name) else {
         return;
     };
-    // An unknown neighbour is asked for; the peer's retransmission finds it.
-    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
-        return;
-    };
-    let frame = build_frame6(
+    let mut frame = build_frame6(
         iface.mac,
-        mac,
+        [0; 6],
         dst,
         src,
         hdr.dst_port,
@@ -6058,7 +6083,15 @@ fn send_stateless_rst6(
         false,
         0,
     );
-    let _ = iface.xmit(&frame);
+    // It waits for an unknown neighbour, as every packet does.
+    let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = iface.xmit(&frame);
+        }
+    });
+    let len = crate::pkt::ETH_HDR_LEN + 40 + TCP_HDR_MIN;
+    crate::ipv6_stack::neigh_output6(net_ns_id, &iface_name, dst, neighbor, len, cont);
 }
 
 /// Answer a segment that matches no connection with a reset, per RFC 9293
@@ -6250,10 +6283,9 @@ fn accept_into_listen6(
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
         crate::ipv6::route::NextHop::Unreachable => return,
     };
-    // An unknown neighbour is asked for; the peer's retransmission finds it.
-    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
-        return;
-    };
+    // The SYN-ACK waits for an unknown neighbour (`emit_tcb_frame_on`).
+    let mac =
+        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
     // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
     let Some(parent_listener) = claim_syn_slot(listen_arc) else {
         return;

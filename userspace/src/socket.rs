@@ -1187,7 +1187,7 @@ impl SockError {
 /// PMTU discovery reads these to learn the path MTU) or a local send failure
 /// (`ip_local_error`). Delivered by the `net`-layer ICMP hook or the send
 /// path; drained by `recvmsg(MSG_ERRQUEUE)`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ExtSockError {
     /// `ee_errno` (e.g. EMSGSIZE for fragmentation-needed).
     pub errno: u32,
@@ -1207,12 +1207,63 @@ pub(crate) struct ExtSockError {
     /// `serr->port` — the errored datagram's destination address and port.
     pub name_ip: [u8; 4],
     pub name_port: u16,
+    /// What the ICMP error quotes of the datagram's payload; empty for a
+    /// local error (`ip_local_error`).
+    pub payload: Vec<u8>,
 }
 
 /// `SO_EE_ORIGIN_LOCAL` (`include/uapi/linux/errqueue.h`).
 pub(crate) const SO_EE_ORIGIN_LOCAL: u8 = 1;
 /// `SO_EE_ORIGIN_ICMP` (`include/uapi/linux/errqueue.h`).
 pub(crate) const SO_EE_ORIGIN_ICMP: u8 = 2;
+
+/// [`ExtSockError`] of an AF_INET6 datagram socket: an ICMPv6 error
+/// (`ipv6_icmp_error`).
+#[derive(Clone, Debug)]
+pub(crate) struct ExtSockError6 {
+    pub errno: u32,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    /// `ee_info`: the ICMPv6 header's second word.
+    pub info: u32,
+    /// The interface the error arrived on, the scope of a link-local address.
+    pub ifindex: u32,
+    /// Who sent the error.
+    pub offender_ip: [u8; 16],
+    /// `msg_name`: where the errored datagram went.
+    pub name_ip: [u8; 16],
+    pub name_port: u16,
+    /// What the error quotes of the datagram's payload.
+    pub payload: Vec<u8>,
+}
+
+impl ExtSockError6 {
+    /// `ipv6_iface_scope_id`.
+    pub(crate) fn scope_of(&self, addr: &[u8; 16]) -> u32 {
+        if addr[0] == 0xfe && addr[1] & 0xc0 == 0x80 {
+            self.ifindex
+        } else {
+            0
+        }
+    }
+
+    /// The `IPV6_RECVERR` control message: `struct sock_extended_err`, then the
+    /// offender's `sockaddr_in6` (`ipv6_recv_error`).
+    pub(crate) fn cmsg(&self) -> (i32, i32, Vec<u8>) {
+        const SO_EE_ORIGIN_ICMP6: u8 = 3;
+        const SOL_IPV6: i32 = 41;
+        let mut data = Vec::with_capacity(44);
+        data.extend_from_slice(&self.errno.to_ne_bytes());
+        data.extend_from_slice(&[SO_EE_ORIGIN_ICMP6, self.icmp_type, self.icmp_code, 0]);
+        data.extend_from_slice(&self.info.to_ne_bytes());
+        data.extend_from_slice(&[0; 4]); // ee_data
+        data.extend_from_slice(&AF_INET6.to_ne_bytes());
+        data.extend_from_slice(&[0; 6]); // sin6_port, sin6_flowinfo
+        data.extend_from_slice(&self.offender_ip);
+        data.extend_from_slice(&self.scope_of(&self.offender_ip).to_ne_bytes());
+        (SOL_IPV6, IPV6_RECVERR as i32, data)
+    }
+}
 
 /// The output device and source address an `IP_PKTINFO` / `IPV6_PKTINFO`
 /// send control message (`sendmsg`) names. QUIC uses the address to pin a
@@ -2002,6 +2053,12 @@ pub fn udp6_socket_sends(
     inet6_dgram::sends(
         net_ns_id, local_ip, local_port, peer_ip, peer_port, in_ifindex,
     )
+}
+
+/// Tell the AF_INET6 datagram socket that sent a datagram of an ICMPv6 error
+/// about it (`__udp6_lib_err`). Installed into `narf_net::ipv6_stack` at boot.
+pub fn deliver_udp6_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
+    inet6_dgram::deliver_icmp_error(e);
 }
 
 /// Deliver a UDP datagram that arrived from the wire to a bound AF_INET or
@@ -3860,10 +3917,19 @@ impl SocketFile {
     /// (`POLLERR`). Bounded so a flood of ICMP errors can't grow it without
     /// limit.
     pub(crate) fn push_inet_err(&self, e: ExtSockError) {
+        self.push_err_entry(ErrQueueEntry::Ext(e));
+    }
+
+    /// [`Self::push_inet_err`] for any ICMP or local error. What it quotes is
+    /// charged to the receive buffer (`sock_queue_err_skb`).
+    pub(crate) fn push_err_entry(&self, entry: ErrQueueEntry) {
         const MAX_ERRQ: usize = 64;
+        let rcvbuf = self.options.lock().rcvbuf as usize;
+        let charge = entry.charge();
         let mut q = self.inet_err_queue.lock();
-        if q.len() < MAX_ERRQ {
-            q.push_back(ErrQueueEntry::Ext(e));
+        if q.len() < MAX_ERRQ && self.err_rmem.load(Ordering::Acquire) + charge < rcvbuf {
+            self.err_rmem.fetch_add(charge, Ordering::AcqRel);
+            q.push_back(entry);
         }
     }
 
@@ -3886,6 +3952,7 @@ impl SocketFile {
             offender_ip: [0; 4],
             name_ip: daddr.to_be_bytes(),
             name_port: port,
+            payload: Vec::new(),
         });
         self.dgram_readiness.notify(narf_filesystem::POLL_ERR);
         narf_net::readiness::notify(0);

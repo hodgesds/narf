@@ -1999,7 +1999,8 @@ and reports success without blocking. Learning the neighbor MAC patches and
 transmits every queued frame after releasing the queue lock. A frame the full
 queue drops is not reported to the sender. Interface unregister, interface
 movement between network namespaces, and network namespace teardown discard
-their pending frames; resolution giving up discards them too.
+their pending frames. Resolution giving up discards them too, and the socket
+hears of it as of an ICMP host unreachable (`arp_error_report`).
 ICMP errors quoting a UDP datagram reach sockets bound to the exact source
 address or to `INADDR_ANY` (`__udp4_lib_lookup`), and Parameter Problem is
 delivered like Destination Unreachable and Time Exceeded.
@@ -2049,8 +2050,8 @@ queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
 header is not queued (RFC 6946). Over `IPV6_FRAG_HIGH_THRESH` (4 MiB per
-namespace) every fragment is refused. After 60 s a queue is freed by the IPv6
-timer or the namespace's next fragment, sending ICMPv6 Time Exceeded code 1 by
+namespace) every fragment is refused. A queue is freed 60 s after its first
+fragment, sending ICMPv6 Time Exceeded code 1 by
 the interface the fragments came from when offset 0 had arrived.
 `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
@@ -3911,10 +3912,21 @@ References (public-only, all IETF documents):
   neighbour's queue and emitted when the Neighbor Advertisement updates the
   cache. The queues have the limits of the IPv4 ones
   (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
-  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). A neighbour
-  that has not answered within 3 s loses its queue and its `Incomplete` entry
-  by the next IPv6 packet that has to wait, or by the neighbour table's
-  periodic collection.
+  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). TCP
+  segments and forwarded packets wait there too (`neigh_output6`). When the
+  third solicitation has gone unanswered for a second the packets are dropped
+  (`ndisc_error_report`): a UDP socket hears of an unreachable address
+  (`EHOSTUNREACH`, a soft error), `connect(2)` fails with `EHOSTUNREACH`, the
+  raw ICMPv6 sockets read a Destination Unreachable code 3 about an ICMPv6
+  message, and the sender of a forwarded packet gets one. The packets of a
+  neighbour that makes room for another are freed without a word
+  (`neigh_destroy`). `connect6_start_in` to an address of this host is
+  `ECONNREFUSED`: its caller has looked for a listener there.
+- ICMPv6 errors that quote a UDP datagram reach the AF_INET6 socket that sent
+  it (`install_udp6_error_hook`, `__udp6_lib_err`) with the errno of
+  `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
+  what it quotes of the datagram's payload, else reported to a connected socket
+  if the error is a hard one.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
   namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
@@ -3971,13 +3983,14 @@ References (public-only, all IETF documents):
   neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
   Advertisement or an accepted Redirect that carries the sender's or target's
   link-layer address. A neighbour is asked three times, a second apart, and
-  removed without an answer; an address not confirmed for 30 s is asked for
-  again five seconds after its next use. The table holds at most
+  is `NUD_FAILED` without an answer; an address not confirmed for 30 s is asked
+  for again five seconds after its next use. One work, due at the earliest of
+  their deadlines, asks again, gives up, ends address lifetimes and frees
+  incomplete reassemblies. The table holds at most
   `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
   that holds the most loses the one of least use. With 128 or more, idle ones
-  that are no default router leave after 60 s. `connect(2)` to an unknown
-  neighbour asks for it before it fails with `EHOSTUNREACH`, and so does a TCP
-  segment that is to be answered, whose retransmission is answered then.
+  that are no default router leave after 60 s, and failed ones at the next
+  collection.
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and

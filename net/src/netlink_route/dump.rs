@@ -1547,6 +1547,7 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                 crate::ipv6::ndp::NeighState::Stale => NUD_STALE,
                 crate::ipv6::ndp::NeighState::Delay => NUD_DELAY,
                 crate::ipv6::ndp::NeighState::Probe => NUD_PROBE,
+                crate::ipv6::ndp::NeighState::Failed => super::NUD_FAILED,
             };
             let message = build_newneigh(
                 &NeighInfo {

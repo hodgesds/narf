@@ -12,10 +12,14 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
@@ -347,7 +351,7 @@ fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
 kernel_test_in!("net/ipv6_limits", smoke_v6_neighbour_table_is_bounded);
 
 /// `neigh_timer_handler`: a neighbour is asked three times, a second apart,
-/// and forgotten when it does not answer. One whose address has not been
+/// and has failed when it does not answer. One whose address has not been
 /// confirmed for its reachable time is asked at that address after five
 /// seconds of use.
 fn smoke_v6_neighbour_timer() -> TestResult {
@@ -377,10 +381,25 @@ fn smoke_v6_neighbour_timer() -> TestResult {
                 return Err("an unanswered solicitation was not repeated");
             }
         }
-        if asked(start + 2 * SECOND_NS, silent).is_some()
-            || ndp::neigh_list_in(NS).iter().any(|n| n.ip == silent)
-        {
-            return Err("a neighbour that does not answer was kept");
+        let failed = || {
+            ndp::neigh_list_in(NS)
+                .iter()
+                .any(|n| n.ip == silent && n.state == NeighState::Failed)
+        };
+        if failed() || asked(start + 2 * SECOND_NS, silent).is_some() || !failed() {
+            return Err("a neighbour that does not answer has not failed in time");
+        }
+        // `ndisc_recv_na`: its answer comes too late, a new question does not.
+        let late = neighbor_advertisement(NA_FLAG_SOLICITED, silent, &lladdr(2, peer_mac(3)));
+        if ndp::on_na_in(NS, IFACE, &late) != NdRxResult::Ignored || !failed() {
+            return Err("an answer after the last question was taken");
+        }
+        if ndp::begin_resolution(NS, IFACE, silent) != Resolution::Started {
+            return Err("a failed neighbour was not asked for again");
+        }
+        let (_, _, next) = ndp::timer_pass(start + 3 * SECOND_NS);
+        if next.is_none_or(|at| at > start + 4 * SECOND_NS) {
+            return Err("the timer does not know when the next question is due");
         }
         if asked(start + 5 * SECOND_NS, idle) != Some(Some(peer_mac(2))) {
             return Err("an unconfirmed address in use was not verified");
@@ -391,6 +410,213 @@ fn smoke_v6_neighbour_timer() -> TestResult {
     result(outcome)
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_neighbour_timer);
+
+static UDP6_ERROR: IrqSafeSpinLock<Option<ipv6_stack::Udp6IcmpError>> = IrqSafeSpinLock::new(None);
+
+fn note_udp6_error(error: &ipv6_stack::Udp6IcmpError) {
+    *UDP6_ERROR.lock() = Some(error.clone());
+}
+
+/// What the timer does for neighbours that do not answer, at three times a
+/// second apart.
+fn let_neighbours_fail() {
+    let start = monotonic_ns() + SECOND_NS;
+    for n in 0..3 {
+        let (_, failed, _) = ndp::timer_pass(start + n * SECOND_NS);
+        for (net_ns_id, iface, ip) in &failed {
+            ipv6_stack::neighbor_failed(*net_ns_id, iface, *ip);
+        }
+        route::neighbours_failed(failed);
+    }
+}
+
+/// `ndisc_error_report`: a datagram whose neighbour does not answer is
+/// reported to its socket as an unreachable address; an ICMPv6 error that
+/// quotes one is reported likewise, with Linux's errno.
+fn smoke_v6_udp_sender_hears_of_errors() -> TestResult {
+    let previous = ipv6_stack::__take_udp6_error_hook_for_test();
+    ipv6_stack::install_udp6_error_hook(note_udp6_error);
+    let outcome = with_iface("v6lim-err", |iface| {
+        let (us, router, dst) = (global(15, 1), link_local(1), global(16, 1));
+        add_address(iface, us, AddrState::Preferred);
+        add_route(iface, 48, router);
+        let sent = ipv6_stack::send_udp(
+            0,
+            Some(us),
+            SENDING_PORT,
+            dst,
+            53,
+            b"question",
+            0,
+            64,
+            0,
+            None,
+            1,
+            false,
+            ipv6_stack::Udp6TxOpts::default(),
+        );
+        if sent.is_err() || state_of(iface, router) != Some((NeighState::Incomplete, None)) {
+            return Err("a datagram did not ask for its neighbour");
+        }
+        *UDP6_ERROR.lock() = None;
+        let_neighbours_fail();
+        let Some(error) = UDP6_ERROR.lock().take() else {
+            return Err("the sender did not hear that the neighbour is silent");
+        };
+        if (error.icmp_type, error.icmp_code, error.fatal) != (1, 3, false)
+            || error.errno != narf_lib::errno::EHOSTUNREACH as i32
+            || (error.local_ip, error.local_port) != (us, SENDING_PORT)
+            || (error.peer_ip, error.peer_port) != (dst, 53)
+            || error.payload != b"question"
+        {
+            return Err("the error does not say which datagram is lost, or why");
+        }
+        let mut quoted = Ipv6Header {
+            version: 6,
+            payload_length: 16,
+            next_header: NEXT_HEADER_UDP,
+            hop_limit: 60,
+            src_ip: us,
+            dst_ip: dst,
+            ..Default::default()
+        }
+        .encode()
+        .to_vec();
+        quoted.extend_from_slice(&SENDING_PORT.to_be_bytes());
+        quoted.extend_from_slice(&[0, 53, 0, 16, 0, 0]);
+        let refused = crate::pkt_ipv6::destination_unreachable(4, &quoted);
+        ipv6_stack::rx_frame(iface, &icmp6_packet(dst, us, 64, &refused));
+        match UDP6_ERROR.lock().take() {
+            Some(e)
+                if e.errno == narf_lib::errno::ECONNREFUSED as i32
+                    && e.fatal
+                    && e.offender_ip == dst
+                    && e.local_port == SENDING_PORT => {}
+            _ => return Err("a port unreachable did not reach the sender"),
+        }
+        Ok(())
+    });
+    let _ = ipv6_stack::__take_udp6_error_hook_for_test();
+    if let Some(hook) = previous {
+        ipv6_stack::install_udp6_error_hook(hook);
+    }
+    outcome
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_udp_sender_hears_of_errors);
+
+/// `ndisc_error_report` for an echo request: `ping` reads an address
+/// unreachable that quotes it.
+fn smoke_v6_ping_hears_of_a_silent_neighbour() -> TestResult {
+    use crate::ipv6::icmp6_sock;
+    const ID: u16 = 0x6c19;
+    let socket = icmp6_sock::open(ID);
+    let outcome = with_iface("v6lim-ping", |iface| {
+        let (us, silent) = (link_local(9), link_local(10));
+        add_address(iface, us, AddrState::Preferred);
+        let request = icmp6_sock::build_echo_request(ID, 7, b"ping");
+        let _ = ipv6_stack::send_icmp6(iface, us, silent, &request, 64);
+        let_neighbours_fail();
+        while let Some(message) = icmp6_sock::next_msg(socket) {
+            let quoted = message.body.get(8..).unwrap_or_default();
+            if (message.typ, message.code, message.src_ip) != (1, 3, us) || quoted.len() != 52 {
+                continue;
+            }
+            // The addresses, then the identifier, sequence number and data.
+            if quoted[8..24] != us || quoted[24..40] != silent || quoted[44..] != request[4..] {
+                return Err("the error does not quote the echo request");
+            }
+            return Ok(());
+        }
+        Err("an echo request to a silent neighbour was lost without a word")
+    });
+    icmp6_sock::close(socket);
+    outcome
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_ping_hears_of_a_silent_neighbour);
+
+/// `neigh_forced_gc`: what waits for a neighbour that makes room for another
+/// is freed, and its sender is not called in the middle of the other's packet.
+fn smoke_v6_neighbour_that_makes_room_drops_its_queue() -> TestResult {
+    const CROWDED: u64 = 7_303;
+    let told = Arc::new(AtomicU32::new(0));
+    let sender = told.clone();
+    ipv6_stack::neigh_output6(
+        CROWDED,
+        "v6lim-r",
+        global(19, 1),
+        global(19, 2),
+        100,
+        Box::new(move |_| {
+            sender.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let waited = Arc::strong_count(&told) == 2;
+    for i in 0..ndp::GC_THRESH3 as u32 {
+        let mut ip = global(20, 0);
+        ip[12..].copy_from_slice(&i.to_be_bytes());
+        ndp::neigh_upsert_in(CROWDED, neigh("v6lim-r", ip, None, NeighState::Incomplete));
+    }
+    let left = Arc::strong_count(&told) == 1;
+    let calls = told.load(Ordering::Relaxed);
+    ndp::remove_namespace(CROWDED);
+    ipv6_stack::remove_namespace(CROWDED);
+    result(match (waited, left, calls) {
+        (true, true, 0) => Ok(()),
+        (false, ..) => Err("a packet did not wait for its neighbour"),
+        (_, false, _) => Err("the queue of a neighbour that made room was kept"),
+        _ => Err("the sender of a packet that was dropped was called"),
+    })
+}
+kernel_test_in!(
+    "net/ipv6_limits",
+    smoke_v6_neighbour_that_makes_room_drops_its_queue
+);
+
+/// `tcp_v6_connect`: the SYN waits for a neighbour that is not known yet, and
+/// the connection fails if it does not answer. Nothing is asked for to connect
+/// to a closed port of this host.
+fn smoke_v6_connect_waits_for_the_neighbour() -> TestResult {
+    use crate::tcp::core::{self as tcp, ConnectStatus};
+    with_iface("v6lim-syn", |iface| {
+        let (us, router, dst) = (global(17, 1), link_local(1), global(18, 1));
+        add_address(iface, us, AddrState::Preferred);
+        add_route(iface, 48, router);
+        let connect = || {
+            tcp::connect6_start_in(0, dst, 80, tcp::ConnectOptions::default())
+                .map_err(|_| "a connect failed before the neighbour could answer")
+        };
+        let id = connect()?;
+        let answer = neighbor_advertisement(
+            NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
+            router,
+            &lladdr(2, peer_mac(1)),
+        );
+        let _ = ndp::on_na(iface, &answer);
+        let mac = tcp::__with_tcb(id, |t| t.remote_mac);
+        tcp::remove_tcb(id);
+        if mac != Some(peer_mac(1)) {
+            return Err("the neighbour's answer did not send the SYN");
+        }
+        ndp::neigh_remove(iface, &router);
+        let id = connect()?;
+        if tcp::connect_status(id) != ConnectStatus::InProgress {
+            return Err("a connect did not wait for its neighbour");
+        }
+        let_neighbours_fail();
+        if tcp::connect_status(id) != ConnectStatus::Failed(narf_lib::errno::EHOSTUNREACH as i32) {
+            return Err("a connect through a silent neighbour did not fail");
+        }
+        tcp::release(id);
+        for own in [us, addrs::LOOPBACK] {
+            let refused = tcp::connect6_start_in(0, own, 81, tcp::ConnectOptions::default());
+            if refused != Err(narf_lib::errno::ECONNREFUSED as i32) {
+                return Err("a connect to a closed port of this host was not refused");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_connect_waits_for_the_neighbour);
 
 /// `neigh_periodic_work`: idle neighbours are collected, a default router is
 /// kept however long nothing has been sent through it.
@@ -407,6 +633,7 @@ fn smoke_v6_idle_default_router_is_kept() -> TestResult {
             neigh(IFACE, ip, Some(peer_mac(last)), NeighState::Stale),
         );
     }
+    ndp::neigh_upsert_in(NS, neigh(IFACE, global(10, 250), None, NeighState::Failed));
     let _ = ndp::gc_pass(monotonic_ns() + 120 * SECOND_NS);
     let left: Vec<[u8; 16]> = ndp::neigh_list_in(NS).iter().map(|n| n.ip).collect();
     ndp::remove_namespace(NS);

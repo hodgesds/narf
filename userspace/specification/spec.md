@@ -4230,10 +4230,14 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   drops the arriving datagram.
 - `recv` supports `MSG_PEEK`, `MSG_TRUNC` (and sets it in `msg_flags`), and
   `MSG_DONTWAIT`; `MSG_ERRQUEUE` reads the error queue (`ip_recv_error`:
-  ICMP / local errors and timestamp reports), `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
+  ICMP errors with the payload they quote, local errors and timestamp reports),
+  `EAGAIN` when it is empty. An empty queue is `EAGAIN` even when unbound, and `0` after
   `SHUT_RD`. A connected socket whose datagram reaches no local socket gets
   `ECONNREFUSED` once, from the next `recv`/`send`/`SO_ERROR`, and polls
-  `POLLERR`.
+  `POLLERR`. A soft ICMP error (host or network unreachable, time exceeded)
+  reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
+  (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
+  queue makes the next one there the pending one (`sock_dequeue_err_skb`).
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned

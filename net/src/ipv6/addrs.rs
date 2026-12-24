@@ -232,7 +232,6 @@ pub(super) fn autoconf_in(
     }
     mc_hw_addr(net_ns_id, &addr.iface, &addr.addr, true);
     super::timer::arm_tick();
-    super::timer::arm_gc();
     true
 }
 
@@ -549,10 +548,10 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     })
 }
 
-/// Walk every address and demote/expire per the current time. Returns
-/// whether an address with a lifetime is left.
-pub fn age_tick(now_ns: u64) -> bool {
-    let (expired, left) = {
+/// Walk every address and demote/expire per the current time
+/// (`addrconf_verify_rtnl`). Returns when the next lifetime ends.
+pub fn age_tick(now_ns: u64) -> Option<u64> {
+    let (expired, next) = {
         let mut g = ADDRS.lock();
         for e in g.iter_mut() {
             if e.addr.state == AddrState::Preferred && now_ns >= e.addr.preferred_deadline_ns {
@@ -568,17 +567,19 @@ pub fn age_tick(now_ns: u64) -> bool {
             .map(|e| (e.net_ns_id, e.addr.iface.clone(), e.addr.addr))
             .collect();
         g.retain(|e| e.addr.state != AddrState::Invalid);
-        let left = g.iter().any(|e| {
-            e.addr.valid_deadline_ns != u64::MAX || e.addr.preferred_deadline_ns != u64::MAX
-        });
-        (expired, left)
+        let next = g
+            .iter()
+            .flat_map(|e| [e.addr.preferred_deadline_ns, e.addr.valid_deadline_ns])
+            .filter(|at| *at != u64::MAX && *at > now_ns)
+            .min();
+        (expired, next)
     };
     // Expiry drops the address's multicast groups like an
     // explicit remove; the iface lock is never taken under ADDRS.
     for (net_ns_id, iface, addr) in expired {
         mc_hw_addr(net_ns_id, &iface, &addr, false);
     }
-    left
+    next
 }
 
 /// Pick a source address for sending to `dst` on `iface`. Returns the

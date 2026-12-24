@@ -276,6 +276,10 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                             errqueue = true;
                             install_ipv4_errqueue(msg_ptr, ext)
                         }
+                        Some(crate::socket::ErrQueueEntry::Ext6(ext)) => {
+                            errqueue = true;
+                            put_cmsgs(msg_ptr, &[ext.cmsg()])
+                        }
                         // `ip_recv_error` for a timestamp report.
                         Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {
                             errqueue = true;
@@ -302,6 +306,10 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                         Some(crate::socket::ErrQueueEntry::Ext(ext)) => {
                             errqueue = true;
                             install_ipv4_errqueue(msg_ptr, ext)
+                        }
+                        Some(crate::socket::ErrQueueEntry::Ext6(ext)) => {
+                            errqueue = true;
+                            put_cmsgs(msg_ptr, &[ext.cmsg()])
                         }
                         // `ipv6_recv_error` for a timestamp report.
                         Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {
