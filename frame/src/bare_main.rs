@@ -7112,7 +7112,13 @@ fn boot_userspace_init() {
         // lock; a nested user task can enter the same driver and spin forever
         // on that lock (observed during startplasma DSO fault-in). The normal
         // per-CPU executor loop already advances peers at the next yield.
-        if narf_scheduler::current_task_id().raw() != 0 {
+        // A kernel task the timer moves during the lookup could find the CPU it
+        // left without a task, and take itself for none.
+        let in_task = {
+            let _stay = narf_scheduler::stackful::preempt_disable();
+            narf_scheduler::current_task_id().raw() != 0
+        };
+        if in_task {
             return;
         }
         // Per-CPU "currently inside scheduler_step_pump" flag.
