@@ -1165,9 +1165,22 @@ pub type LimitWaitHook = fn(ReclaimTicket, u32) -> bool;
 
 static LIMIT_WAIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the hook that waits at a memory cgroup's limit.
+/// Install the hook that waits at a memory cgroup's limit, and for free memory
+/// above the reserve ([`alloc_user_frame_waiting`]).
 pub fn set_limit_wait_hook(hook: LimitWaitHook) {
     LIMIT_WAIT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Wait with the installed hook for the cycle of `ticket`, after `waits` such
+/// waits. Whether to try again.
+fn wait_for_cycle(ticket: ReclaimTicket, waits: u32) -> bool {
+    let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
+    if hook == 0 {
+        return false;
+    }
+    // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
+    let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
+    hook(ticket, waits)
 }
 
 /// Bring in a user page for the kernel itself, outside a page fault. While a
@@ -1184,13 +1197,26 @@ pub(crate) fn retry_at_limit(
             Err(crate::AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg => ticket,
             _ => return result,
         };
-        let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
-        if hook == 0 {
+        if !wait_for_cycle(ticket, waits) {
             return result;
         }
-        // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
-        let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
-        if !hook(ticket, waits) {
+        waits += 1;
+    }
+}
+
+/// [`crate::frame::alloc_user_frame`] for a user page that a system call
+/// prepares before a program can touch it, as `execve` does for the new one.
+/// When the reserve or a memory cgroup's limit refuses it, wait for reclaim and
+/// try again, for a number of times, as a page fault does. Call it with no
+/// spinlock held.
+pub fn alloc_user_frame_waiting() -> Result<crate::PhysFrame, crate::FrameAllocError> {
+    let mut waits = 0;
+    loop {
+        let result = crate::frame::alloc_user_frame();
+        let Err(crate::FrameAllocError::ReservePressure(ticket)) = result else {
+            return result;
+        };
+        if !wait_for_cycle(ticket, waits) {
             return result;
         }
         waits += 1;

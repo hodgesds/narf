@@ -209,7 +209,27 @@ eager page-in inside execve, matching Linux's `binfmt_elf`, which maps with
 is demand-paged the same way when it comes from the filesystem, writable
 segments included: Linux never relocates any interpreter — ld.so relocates
 itself in bootstrap — so no kernel pass writes its pages before first
-touch.
+touch. A segment under 64 KiB, and every segment of an image without a file, is
+copied instead.
+
+The numbers in ELF headers do not size kernel memory. A `PT_LOAD` that ends past
+the user half is `ImageWindowOverflow`; one that is copied must lie inside the
+image (`ByteCopyOutOfBounds`), and one of a file must have its bytes at the same
+offset in the page as its address (`MisalignedSegment`, `elf_map`'s `EINVAL`),
+all before memory is taken. The segments of an image without a file (a memfd) may
+not add up to more than twice its size (`ByteCopyOutOfBounds`). `PT_INTERP` is the first such header and holds 2 to
+`PATH_MAX` bytes that end in a NUL. At most 64 KiB of the first `PT_DYNAMIC` is
+read. `stage_tls` lays out a TLS block of at most 1 MiB, TCB and alignment
+included; a program with a larger template gets the block of one without
+`PT_TLS`, and sets up its own as on Linux.
+
+The pages of copied segments, the stack and the TLS block are user memory
+(memory §3 `alloc_user_frame_waiting`). `NewFrames` owns them until the region
+does, so a load that fails at any point gives all of them back, and the caller of
+`execve` runs on as it was. The errno is `ENOMEM` when memory was short
+(`ProcessLoadError::is_out_of_memory`), `EPERM` below `mmap_min_addr`, that of
+the interpreter's lookup, and otherwise `ENOEXEC`. A usermode helper (`umh`) that
+fails to load gives `ENOMEM` for the same errors.
 
 Blocking poll/ppoll and select/pselect distinguish providers with a durable
 readiness arm or broadcast notification from silent legacy providers (such

@@ -5007,6 +5007,12 @@ fn do_execve_resolved(
             ctx.set_return(errno_ret(EPERM));
             return;
         }
+        // The file may well be a program: a shell must not go on to read it as
+        // a script, as it does for ENOEXEC.
+        Err(e) if e.is_out_of_memory() => {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         Err(_) => {
             // Malformed ELF (bad magic, unsupported class, etc.) → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));

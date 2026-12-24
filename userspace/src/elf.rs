@@ -100,6 +100,14 @@ const GNU_PROPERTY_ALIGN: usize = 8;
 /// allocation that tracks the file.
 const MAX_PROPERTY_BYTES: u64 = 1024;
 
+/// Longest `PT_INTERP` path, with its NUL (`include/uapi/linux/limits.h`).
+const PATH_MAX: u64 = 4096;
+
+/// How much of a `PT_DYNAMIC` array is read. `execve` itself uses none of it,
+/// so a longer array does not fail the load. It is as much as the program
+/// headers may take, and a linked object's array takes a few hundred bytes.
+const MAX_DYNAMIC_BYTES: u64 = 64 * 1024;
+
 const GNU_PROPERTY_AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
 const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 1 << 0;
 const GNU_PROPERTY_AARCH64_FEATURE_1_PAC: u32 = 1 << 1;
@@ -130,6 +138,8 @@ pub enum ElfError {
     /// `binfmt_elf` reports as ENOEXEC.
     WrongMachine,
     BadPhoff,
+    /// PT_INTERP is not a NUL-terminated path of at most `PATH_MAX` bytes
+    /// inside the image. Linux's `load_elf_binary` answers this with ENOEXEC.
     InterpOutOfBounds,
     /// PT_DYNAMIC's file region (p_offset .. p_offset+p_filesz) lies
     /// outside the input bytes or has a length that isn't a multiple
@@ -159,6 +169,9 @@ pub enum ElfError {
     /// only one TLS template per ELF — the dynamic loader's IE-model
     /// thread-pointer arithmetic assumes a single contiguous block.
     MultiplePtTls,
+    /// The kernel had no memory for what the headers name. It says nothing
+    /// about the image.
+    NoMemory,
 }
 
 // ── Parser ──────────────────────────────────────────────────────────
@@ -424,13 +437,15 @@ pub fn parse_from<S: ExecBytes + ?Sized>(src: &S) -> Result<ExecImage, ElfError>
     let mut phtab = Vec::new();
     phtab
         .try_reserve_exact(entsize * phnum)
-        .map_err(|_| ElfError::BadPhoff)?;
+        .map_err(|_| ElfError::NoMemory)?;
     phtab.resize(entsize * phnum, 0u8);
     src.read_exact_at(e_phoff, &mut phtab)?;
 
     let mut segments = Vec::new();
     let mut interp: Option<String> = None;
+    let mut seen_interp = false;
     let mut dynamic: Vec<DynEntry> = Vec::new();
+    let mut seen_dynamic = false;
     let mut tls: Option<TlsTemplate> = None;
     let mut stack_flags: Option<SegmentFlags> = None;
     let mut phdr_vaddr: Option<u64> = None;
@@ -482,7 +497,9 @@ pub fn parse_from<S: ExecBytes + ?Sized>(src: &S) -> Result<ExecImage, ElfError>
                     flags,
                 });
             }
-            PT_DYNAMIC => {
+            // An object has one; the array of a second is not appended.
+            PT_DYNAMIC if !seen_dynamic => {
+                seen_dynamic = true;
                 // Walk the array of `Elf64_Dyn { d_tag: i64, d_val: u64 }`
                 // entries (16 bytes each; `Elf32_Dyn` is 8). The terminator
                 // is DT_NULL (0). We capture every tag here verbatim so the
@@ -498,11 +515,14 @@ pub fn parse_from<S: ExecBytes + ?Sized>(src: &S) -> Result<ExecImage, ElfError>
                 if p_filesz % dynsize as u64 != 0 {
                     return Err(ElfError::DynamicOutOfBounds);
                 }
-                let span = usize::try_from(p_filesz).map_err(|_| ElfError::DynamicOutOfBounds)?;
+                let span = p_filesz.min(MAX_DYNAMIC_BYTES) as usize;
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(span)
-                    .map_err(|_| ElfError::DynamicOutOfBounds)?;
+                    .map_err(|_| ElfError::NoMemory)?;
                 buf.resize(span, 0u8);
+                dynamic
+                    .try_reserve_exact(span / dynsize)
+                    .map_err(|_| ElfError::NoMemory)?;
                 src.read_exact_at(p_offset, &mut buf)
                     .map_err(|_| ElfError::DynamicOutOfBounds)?;
                 let mut cur = 0usize;
@@ -547,26 +567,31 @@ pub fn parse_from<S: ExecBytes + ?Sized>(src: &S) -> Result<ExecImage, ElfError>
                     vaddr: p_vaddr,
                 });
             }
-            PT_INTERP => {
+            // `load_elf_binary` stops at the first one.
+            PT_INTERP if !seen_interp => {
+                seen_interp = true;
+                if !(2..=PATH_MAX).contains(&p_filesz) {
+                    return Err(ElfError::InterpOutOfBounds);
+                }
                 let end = p_offset
                     .checked_add(p_filesz)
                     .ok_or(ElfError::InterpOutOfBounds)?;
                 if end > image_size {
                     return Err(ElfError::InterpOutOfBounds);
                 }
-                let span = usize::try_from(p_filesz).map_err(|_| ElfError::InterpOutOfBounds)?;
+                let span = p_filesz as usize;
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(span)
-                    .map_err(|_| ElfError::InterpOutOfBounds)?;
+                    .map_err(|_| ElfError::NoMemory)?;
                 buf.resize(span, 0u8);
                 src.read_exact_at(p_offset, &mut buf)
                     .map_err(|_| ElfError::InterpOutOfBounds)?;
-                // Trim trailing NUL.
-                let trimmed = match buf.iter().position(|&b| b == 0) {
-                    Some(n) => &buf[..n],
-                    None => &buf[..],
-                };
-                interp = core::str::from_utf8(trimmed).ok().map(String::from);
+                if buf.last() != Some(&0) {
+                    return Err(ElfError::InterpOutOfBounds);
+                }
+                // The path ends at the first NUL.
+                let path = buf.split(|&b| b == 0).next().unwrap_or(&[]);
+                interp = core::str::from_utf8(path).ok().map(String::from);
             }
             PT_GNU_STACK => {
                 let mut flags = SegmentFlags::default();
@@ -729,7 +754,7 @@ fn read_gnu_property_segment<S: ExecBytes + ?Sized>(
     }
     let mut note = alloc::vec::Vec::new();
     note.try_reserve_exact(file_size as usize)
-        .map_err(|_| ElfError::BadGnuProperty)?;
+        .map_err(|_| ElfError::NoMemory)?;
     note.resize(file_size as usize, 0u8);
     src.read_exact_at(file_off, &mut note)?;
 

@@ -22,7 +22,8 @@
 use alloc::sync::Arc;
 
 use crate::handlers::CheckedPath;
-use narf_memory::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+use crate::new_frames::NewFrames;
+use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
 
 use crate::{
     alloc_pid, interp, loader::load_elf_into_at, loader::load_elf_into_at_file,
@@ -184,6 +185,30 @@ pub enum ProcessLoadError {
     Tls(crate::tls::TlsError),
 }
 
+impl ProcessLoadError {
+    /// Whether the load failed for want of memory, which is `ENOMEM`, and not
+    /// for what the image is.
+    pub(crate) fn is_out_of_memory(&self) -> bool {
+        use crate::loader::LoadError;
+        use crate::tls::TlsError;
+        match self {
+            Self::StackAllocFailed | Self::Tls(TlsError::Frames(_)) => true,
+            Self::Load(e) => matches!(
+                e,
+                LoadBytesError::NoFrame
+                    | LoadBytesError::Elf(crate::ElfError::NoMemory)
+                    | LoadBytesError::Load(LoadError::AddressSpace(
+                        AddressSpaceError::AllocationFailed
+                    ))
+            ),
+            Self::Tls(TlsError::Map(e) | TlsError::Materialize(e)) => {
+                *e == AddressSpaceError::AllocationFailed
+            }
+            _ => false,
+        }
+    }
+}
+
 impl From<crate::tls::TlsError> for ProcessLoadError {
     fn from(e: crate::tls::TlsError) -> Self {
         ProcessLoadError::Tls(e)
@@ -296,7 +321,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         address_space,
         program_entry,
         program_bias,
-        image,
+        mut image,
     } = unsafe { crate::loader::load_elf_bytes_file(src, file) }?;
 
     // An i386 ELF32 image runs under the IA-32 compat ABI in a `TASK_SIZE_32`
@@ -635,8 +660,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // without pinning 8 MiB of RAM per process. Reserving the full VA
     // extent is what lets musl's main-thread `pthread_getattr_np` report
     // a real 8 MiB stack (see `DEFAULT_USER_STACK_RESERVED`). Frames come
-    // from the global freelist (not contiguous), so we build a per-page
-    // scatter list ordered low→high; index 0 == region base.
+    // from the global freelist (not contiguous), so they are named page by
+    // page, low→high; index 0 == region base.
     // Stack-top jitter, mirroring Linux's `randomize_stack_top()`: the high
     // end moves *down* by a random page-aligned amount inside the reserved
     // window, so `DEFAULT_USER_STACK_BASE ..= DEFAULT_USER_STACK_TOP` still
@@ -684,27 +709,6 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         total_pages.saturating_sub(commit_pages),
     );
     let lazy_low = total_pages - commit_pages - lazy_high;
-    let mut stack_phys_list: alloc::vec::Vec<PhysAddr> =
-        alloc::vec::Vec::with_capacity(total_pages);
-    // Low pages: reserved-but-lazy (demand-zero on fault).
-    for _ in 0..lazy_low {
-        stack_phys_list.push(PhysAddr::new(0));
-    }
-    // Top pages: eagerly-allocated zeroed frames for the argv/auxv block.
-    for _ in 0..commit_pages {
-        let f = narf_memory::alloc_frame().map_err(|_| ProcessLoadError::StackAllocFailed)?;
-        let phys = f.start_address();
-        // Zero the stack page.
-        // SAFETY: identity-mapped in low 4 GiB.
-        unsafe {
-            core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0, 4096);
-        }
-        stack_phys_list.push(phys);
-    }
-    // Tail above the jittered top — reserved, never backed eagerly.
-    for _ in 0..lazy_high {
-        stack_phys_list.push(PhysAddr::new(0));
-    }
 
     let mut stack_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT;
     if let Some(flags) = image.stack_flags {
@@ -716,14 +720,12 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         stack_perms = stack_perms | RegionPerms::EXEC;
     }
 
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(stack_region_base),
-            len: DEFAULT_USER_STACK_RESERVED,
-            perms: stack_perms,
-            phys: stack_phys_list.into(),
-        })
-        .map_err(|_| ProcessLoadError::StackMapFailed)?;
+    map_stack(
+        &address_space,
+        stack_region_base,
+        lazy_low..lazy_low + commit_pages,
+        stack_perms,
+    )?;
     loaded_mappings.push(LoadedMapping {
         addr: stack_region_base,
         file_len: 0,
@@ -758,7 +760,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
             phys: alloc::vec![PhysAddr::new(0)].into(),
         })
-        .map_err(|_| ProcessLoadError::StackMapFailed)?;
+        .map_err(stack_map_error)?;
 
     // Map the vDSO (+ its vvar page) read-only / RX into the process, so
     // libc can read the clock without a syscall. `vdso_base` (the ELF
@@ -780,7 +782,10 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // SAFETY: AS is from `load_elf_bytes` (hence `new_for_user`)
     // and stack region was just pushed.
     // SAFETY: Valid memory or trusted environment
-    unsafe { address_space.materialize() }.map_err(|_| ProcessLoadError::StackMaterializeFailed)?;
+    unsafe { address_space.materialize() }.map_err(|error| match error {
+        AddressSpaceError::AllocationFailed => ProcessLoadError::StackAllocFailed,
+        _ => ProcessLoadError::StackMaterializeFailed,
+    })?;
 
     // Extent of the stack below the (jittered) top — what
     // `init_sysv_stack` treats as the writable window
@@ -1068,21 +1073,20 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         // STDOUT slots) but matches the page-round already done downstream and
         // leaves headroom for a future relibc swap.
         const SYNTHETIC_TLS_HEADROOM: u64 = 4096;
-        let template = image.tls.clone().unwrap_or(crate::TlsTemplate {
+        // A program whose template is larger than the kernel stages gets the
+        // synthetic one, and lays out its TLS itself as on Linux.
+        let template = image.tls.take().filter(crate::tls::is_staged);
+        image.tls = Some(template.unwrap_or(crate::TlsTemplate {
             file_off: 0,
             file_size: 0,
             mem_size: SYNTHETIC_TLS_HEADROOM,
             align: 8,
             vaddr: 0,
-        });
-        let synthetic_image = crate::ExecImage {
-            tls: Some(template),
-            ..image.clone()
-        };
+        }));
         // SAFETY: low-4-GiB identity map + frame allocator are the
         // same Stage-4 invariants the rest of this routine rides on.
         // SAFETY: Valid memory or trusted environment
-        Some(unsafe { crate::tls::stage_tls(&synthetic_image, src, &address_space) }?)
+        Some(unsafe { crate::tls::stage_tls(&image, src, &address_space) }?)
     };
 
     // The IA-32 mm state later syscalls need: where `brk(2)` starts
@@ -1179,6 +1183,37 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
 // startup code expects argv followed by envp at increasing addresses;
 // process-title helpers use the span from argv[0] through the final
 // environment string as one contiguous, positively sized buffer.
+
+/// Map the main stack's region at `base`, with zeroed pages behind `committed`
+/// of its pages: the argv/auxv block and the first calls. The others are
+/// reserved, and get a page at the first access or, above the jittered top,
+/// never.
+#[inline(never)]
+fn map_stack(
+    space: &AddressSpace,
+    base: u64,
+    committed: core::ops::Range<usize>,
+    perms: RegionPerms,
+) -> Result<(), ProcessLoadError> {
+    let mut frames = NewFrames::default();
+    for index in committed {
+        frames
+            .add(index)
+            .map_err(|_| ProcessLoadError::StackAllocFailed)?;
+    }
+    let pages = (DEFAULT_USER_STACK_RESERVED >> 12) as usize;
+    frames
+        .map(space, base, pages, perms)
+        .map_err(stack_map_error)
+}
+
+/// Why the stack's region or its guard could not be mapped.
+fn stack_map_error(error: AddressSpaceError) -> ProcessLoadError {
+    match error {
+        AddressSpaceError::AllocationFailed => ProcessLoadError::StackAllocFailed,
+        _ => ProcessLoadError::StackMapFailed,
+    }
+}
 
 /// Bytes of the initial argument block below the stack top: every argv and
 /// envp string with its NUL, `AT_EXECFN`'s copy, and the two NULL-terminated
