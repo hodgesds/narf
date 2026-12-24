@@ -664,6 +664,7 @@ static KILL_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::killa
     current: crate::killable_wait::hook_current,
     pending: crate::killable_wait::hook_pending,
     interrupted: has_interrupting_signal,
+    freezing: narf_power::freezer::freezing,
     interruptible: |task| {
         let _ = crate::task::with_task_ref(task, |t| {
             t.uctx

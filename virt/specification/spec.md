@@ -66,12 +66,18 @@ ExtINT `ENOSYS`, unknown destination `ENXIO`),
 `CHECK_EXTENSION`.
 
 vCPU: `RUN` (run-loop state machine + exit marshalling;
-`ENOSYS` + `FAIL_ENTRY` image with no backend, `-EINTR` on
-`immediate_exit`, `KVM_EXIT_INTR` on forced exit, HLT blocks
-until injection), `GET/SET_REGS`, `GET/SET_SREGS` (shallow
+`ENOSYS` + `FAIL_ENTRY` image with no backend, `EINVAL` for
+an argument other than 0, `-EINTR` on `immediate_exit` and
+for a signal, HLT blocks until injection; see "When
+`KVM_RUN` ends"), `GET/SET_REGS`, `GET/SET_SREGS` (shallow
 architectural validation; full guest-state checks belong to
 the VMX/SVM lanes), `GET/SET_MSRS` (default-deny allowlist,
-Linux count-processed semantics, paravirt page registration),
+Linux count-processed semantics, paravirt page registration;
+LSTAR, CSTAR, FS_BASE, GS_BASE and KERNEL_GS_BASE must be
+canonical for the host CPU's linear-address width and FMASK
+and TSC_AUX must fit 32 bits, else the entry is refused and
+the count stops there; SYSENTER_ESP and SYSENTER_EIP are made
+canonical),
 `SET_CPUID2` / `GET_CPUID2` (nested VMX/SVM stripped, KVM
 signature + implemented-feature mask forced — kvmclock both
 generations + steal time claimed since #4155, the rest
@@ -96,11 +102,13 @@ enable + BSP bit on vCPU 0; reset EDX signature not
 modelled), plus FCW 0x037f /
 MXCSR 0x1f80, XCR0 = 1, DR6 0xffff0ff0 / DR7 0x400. The
 XSAVE2 `extra[]` tail is not stored or transferred.
-The SVM backend applies XSAVE/XCRS on entry (stored image
+Both backends apply XSAVE/XCRS on entry (stored image
 synced into the guest XSAVE area with its MXCSR held to
-the bits the CPU has, live XCR0/image synced back after
-exit; out-of-mask XCR0 and compacted-format images are
-`EINVAL` at `KVM_RUN`), while DEBUGREGS remains
+the bits the CPU has and its `xstate_bv` to the host mask,
+live XCR0/image synced back after exit; an XCR0 that
+`xsave::xcr0_valid` refuses for the host mask and
+compacted-format images are `EINVAL` at `KVM_RUN`; a stored
+XCR0 of 1 enters as 1), while DEBUGREGS remains
 stored-only. The caps below stay 0 until the cap path is
 host-aware — a stateless answer cannot know whether the
 host mask/gate allow entry).
@@ -118,7 +126,8 @@ entry (pin authority injected; `NoPinAuthority` refuses
 every slot, frame/TCB HPAs always refused), syncs
 regs/sregs/MSRs into the VMCB, consumes pending
 IO/MMIO/hypercall completions from the run page, injects
-pending interrupts or arms the interrupt window, enters
+the next pending interrupt and arms the interrupt window
+for what still waits, enters
 via VMRUN, and translates exits (IO, decoded MMIO, HLT,
 SHUTDOWN, FAIL_ENTRY, INTR, SYSTEM_EVENT, HYPERCALL,
 IRQ_WINDOW_OPEN, INTERNAL_ERROR for emulation failures
@@ -133,6 +142,9 @@ manager (lazy HSAVE + `EFER.SVME` per CPU, refcounted,
 a preemption pin, acquiring the residency on the pinned
 CPU and releasing it at checkin, with the bridge lock
 held only for checkout/checkin, never across dispatch.
+Before dispatch it makes the calling task's FPU image live
+and `CR0.TS` clear, which the backends' XSAVE swap requires;
+both hold until the pin is dropped.
 Guest entry is gated (`RunGate`) until the memory
 manager's pin authority (#3701) lands; XSAVE areas are
 wired (host+guest areas per vCPU sized for the
@@ -149,12 +161,74 @@ load/unload until NARF has a notifier.
 
 A vCPU is a VMM thread. `TaskMode` is the scheduler task mode
 bit (guest vs host time charging); `forced_exit` is the
-preemption flag (scheduler sets + kicks; run loop returns
-`KVM_EXIT_INTR`); `BlockedHlt` is the HLT wait-queue state,
+preemption flag (scheduler sets + kicks; the run loop ends
+as after a host interrupt); `BlockedHlt` is the HLT wait-queue state,
 woken by interrupt injection or forced exit. The chardev
 bridge owns actual sleeping; `run_once` never sleeps.
 
+## When `KVM_RUN` ends
+
+- **For the VMM alone.** `Vm::dispatch_vcpu` answers
+  `host::KVM_RUN_AGAIN` when a run ended for the host only: a
+  host interrupt, a forced exit, or a bound on what is done at
+  once (`MAX_INTERNAL_EXITS`, `MAX_PV_HYPERCALLS_PER_RUN`).
+  The chardev bridge then holds no lock and no preemption pin,
+  yields the CPU and dispatches again. The VMM sees neither
+  (Linux `vcpu_run`).
+- **For a signal, or when the system freezes its tasks for a
+  sleep state.** The bridge asks before every dispatch; the
+  ioctl ends with `EINTR` and `KVM_EXIT_INTR` and the thread
+  freezes in user mode.
+- **For `immediate_exit`.** `EINTR` before the guest is
+  entered.
+- In both cases, and on a forced exit, a port or MMIO access
+  or a hypercall that waits for its answer is finished first
+  (`VcpuBackend::owes_completion`), so a VMM that saves the
+  registers then saves whole ones.
+- One ioctl at a time runs on a vCPU fd. The others wait until
+  `KVM_RUN` ends, and a fatal signal ends their wait (Linux
+  `vcpu->mutex`).
+- The bridge reads the VMM's fields of the run page when
+  `KVM_RUN` starts and writes the page when it ends, all but
+  `request_interrupt_window` and `immediate_exit`: a store to
+  those during a run is there for the next one.
+
+## What a guest cannot keep from the host
+
+- A host interrupt ends the guest's turn, whatever the
+  guest's own interrupt flag says and whether or not the
+  thread in `KVM_RUN` has interrupts masked. #AC and #DB
+  exit and are injected again, so their delivery cannot
+  repeat inside the CPU either (Linux intercepts the same
+  two). #MC exits and is raised on the host.
+- XCR0, LSTAR, CSTAR, SFMASK, the FS, GS and kernel GS bases,
+  SYSENTER_ESP, SYSENTER_EIP and `TSC_AUX` reach the CPU only
+  with values it accepts, whether the guest or the VMM sets
+  them.
+- Hypercalls are the guest kernel's. From any other guest
+  privilege level the answer is `-EPERM` in RAX, and the
+  in-kernel services do not see the call (Linux
+  `kvm_emulate_hypercall`).
+
 ## Interrupt and timer foundations (P3a)
+
+What waits for a vCPU (`irq::PendingIrqs`) is a bit per vector,
+as in a local APIC's IRR, the one vector of `KVM_INTERRUPT`
+and at most two NMIs, one while the guest is in its NMI
+handler. A vector that already waits merges and a later
+`KVM_INTERRUPT` replaces an earlier one, so the state has a
+fixed size however often the vCPU is signalled. The vector of
+`KVM_INTERRUPT` is delivered first where the guest can take
+one, then an NMI, then the highest other vector (Linux
+`kvm_check_and_inject_events`). An
+interrupt whose delivery an exception interrupted waits again
+and follows the exception.
+
+`ready_for_interrupt_injection` is 1 when a `KVM_INTERRUPT`
+now would go in at the next entry: RFLAGS.IF is set, no STI or
+MOV-SS shadow and no event on its way hold it off, and no
+other vector waits. `KVM_EXIT_IRQ_WINDOW_OPEN` comes only when
+the VMM set `request_interrupt_window` and nothing goes first.
 
 Userspace irqchip: VMM emulates LAPIC/IOAPIC/PIC, injects via
 `KVM_INTERRUPT`; irqfd binds eventfd→GSI, ioeventfd binds
@@ -186,10 +260,12 @@ honour the guest's `KVM_VCPU_FLUSH_TLB` CAS on schedule-in
 with a vendor TLB flush. The host run loop services the
 `KVM_HC_SEND_IPI` (fixed-vector ICR only; other ICR bits
 `-EINVAL`; targets by APIC id == vCPU id, unknown bits
-skipped, return = delivered count) and `KVM_HC_KICK_CPU`
+skipped, return = delivered count; a vector below 16 is
+counted but never delivered, as by a local APIC) and `KVM_HC_KICK_CPU`
 (wake halted target) hypercalls in-kernel and re-enters,
-bounded per `KVM_RUN`; unclaimed hypercall numbers still
-exit to the VMM. `MSR_KVM_POLL_CONTROL` is accepted,
+bounded per dispatch; `KVM_HC_VAPIC_POLL_IRQ` is 0 and any
+other number `-KVM_ENOSYS` for the guest, so no hypercall
+exits to the VMM. `MSR_KVM_POLL_CONTROL` is accepted,
 stored and read back on both vendors (reserved bits
 `#GP`/`EINVAL`); the host never halt-polls (HLT blocks
 immediately), so a guest disabling polling gets exactly

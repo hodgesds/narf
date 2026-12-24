@@ -25,6 +25,9 @@ pub struct KillHooks {
     /// Whether task `id` has any signal pending that it would take now
     /// (`signal_pending`).
     pub interrupted: fn(u64) -> bool,
+    /// Whether the system freezes its tasks for a sleep state now
+    /// (`freezing`), for a wait that is not a freeze point itself.
+    pub freezing: fn() -> bool,
     /// Task `id` is about to sleep in a wait that any signal ends
     /// (`TASK_INTERRUPTIBLE`).
     pub interruptible: fn(u64),
@@ -133,6 +136,13 @@ impl SignalWatch {
     /// `signal_pending`.
     pub(crate) fn interrupted(&self) -> bool {
         self.killed() || self.ask(|h| h.interrupted)
+    }
+
+    /// `freezing`: the task has to go back to user mode, where it
+    /// freezes, although it has no signal. Linux makes one up
+    /// (`fake_signal_wake_up`).
+    pub(crate) fn freezing(&self) -> bool {
+        self.task != 0 && hooks().is_some_and(|h| (h.freezing)())
     }
 
     /// The task sleeps now, and any signal ends that.
