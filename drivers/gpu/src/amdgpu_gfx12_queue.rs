@@ -127,9 +127,11 @@ pub struct Job {
     /// The first IB asked for `AMDGPU_IB_FLAG_EMIT_MEM_SYNC`: invalidate
     /// and write back the GPU caches before the IBs.
     pub mem_sync: bool,
-    /// Ring-written user fence (`AMDGPU_CHUNK_ID_FENCE`): the GPU address
-    /// of the client's 8-byte slot and the full ticket to write there once
-    /// the IBs complete. `None` keeps the CPU fallback on retire.
+    /// A second, 64-bit fence the ring writes once the IBs complete: its
+    /// GPU address and value. The packet runs in VMID 0, so the address is
+    /// one of the kernel's address space (Linux's `job->uf_addr`), never
+    /// one a client chose. Client jobs carry `None`: `amdgpu_cs::UserFence`
+    /// stores theirs when the job retires.
     pub user_fence: Option<(u64, u64)>,
 }
 /// Two fully validated GC12 slots, still invisible to both consumers.
