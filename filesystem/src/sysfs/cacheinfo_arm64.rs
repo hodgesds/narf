@@ -70,6 +70,24 @@ struct CpuCache {
     from_dt: bool,
 }
 
+impl CpuCache {
+    /// The last leaf as `last_level_cache_is_valid` and
+    /// `last_level_cache_is_shared` see it (drivers/base/cacheinfo.c): an
+    /// identity that the CPUs behind the same cache have in common, and the
+    /// size in bytes. `None` when the firmware names no cache.
+    fn last_level(&self) -> Option<(u64, u64)> {
+        let leaf = self.leaves.last()?;
+        let id = match (leaf.id, leaf.token) {
+            (Some(id), _) => u64::from(id),
+            (None, Token::Node(phandle)) => (1 << 40) | u64::from(phandle),
+            // An L1 is the CPU's own; an affinity has 40 bits.
+            (None, Token::Cpu(hwid)) => (2 << 40) | (hwid & ((1 << 40) - 1)),
+            (None, Token::None) => return None,
+        };
+        Some(((u64::from(leaf.level) << 56) | id, u64::from(leaf.size)))
+    }
+}
+
 static CACHES: IrqSafeSpinLock<[Option<Arc<CpuCache>>; MAX_CPUS]> =
     IrqSafeSpinLock::new([const { None }; MAX_CPUS]);
 
@@ -372,6 +390,10 @@ pub(super) fn record(cpu: u32, facts: &narf_arch::aarch64::cpu_facts::CpuFacts) 
     let blob = of_cpu::boot_blob();
     let aff = narf_arch::aarch64::cpu::mpidr_aff();
     let built = build(&|level| facts.ctype(level), blob.map(|b| (b, aff)));
+    // The scheduler learns here which CPUs share a cache.
+    if let Some((id, bytes)) = built.last_level() {
+        narf_scheduler::steal::publish_firmware_llc(cpu, id, bytes);
+    }
     if let Some(slot) = CACHES.lock().get_mut(cpu as usize) {
         *slot = Some(Arc::new(built));
     }
@@ -561,6 +583,26 @@ fn smoke_sysfs_cacheinfo_arm64_dt_leaves() -> narf_kernel_test::TestResult {
         || shared_mask(&caches, 2, 3, CpuMask::from_u64(0b1011)) != CpuMask::from_u64(0)
     {
         return TestResult::Fail("shared_cpu_map differs from cache id / fw_token sharing");
+    }
+    // The scheduler's last-level cache: the L3 for all, and without it the L2 of
+    // each cluster.
+    let last = |cpu: usize, leaves: usize| {
+        let mut cache = build(&clidr_l1_l2, Some((&blob, [0u32, 1, 0x100, 0x101][cpu])));
+        cache.leaves.truncate(leaves);
+        cache.last_level()
+    };
+    if (1..4).any(|cpu| last(cpu, 4) != last(0, 4))
+        || last(0, 4).map(|(_, bytes)| bytes) != Some(0x40_0000)
+    {
+        return TestResult::Fail("the CPUs behind one L3 have different last-level caches");
+    }
+    if last(0, 3) != last(1, 3)
+        || last(2, 3) != last(3, 3)
+        || last(0, 3) == last(2, 3)
+        || last(0, 3) == last(0, 4)
+        || last(0, 2) == last(1, 2)
+    {
+        return TestResult::Fail("the clusters do not have a last-level cache each");
     }
     TestResult::Pass
 }

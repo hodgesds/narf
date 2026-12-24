@@ -42,8 +42,11 @@ peers before same-NUMA and remote donors, and bounds concurrent searches within
 a described LLC by idle demand and possible local donors (one searcher for a
 remote-only search). Its permit spans actual queue probes and releases on return.
 No search permit is touched when there are no possible donors. Cache geometry
-is discovered once on each x86 CPU during startup and cached; other architectures
-and unsupported CPUs report unknown LLC topology and retain NUMA fallback.
+is discovered once on each x86 CPU during startup and cached. On arm64 the
+devicetree describes the caches: the sysfs code reads it for each CPU after that
+has started and hands the last level to the scheduler
+(`steal::publish_firmware_llc`). CPUs without either report unknown LLC topology
+and retain NUMA fallback.
 `steal::llc_id(cpu)` publishes that per-CPU LLC identity for other subsystems
 (e.g. the sysfs per-LLC speculation-policy files); it returns `None` where the
 identity is unknown, which callers treat as "no LLC distinction", never as a
@@ -1152,7 +1155,7 @@ loads afterwards:
 | Mask | Linux | Source |
 |------|-------|--------|
 | SMT siblings | `cpu_smt_mask(cpu)` | `arch` `cache_topology::current_core_id()` (x86_64; other architectures: one thread per core) |
-| last-level cache | `sched_domain_span(sd_llc)` | `cache_topology::current_llc_id()` (zero when unknown) |
+| last-level cache | `sched_domain_span(sd_llc)` | `cache_topology::current_llc_id()`, on arm64 the devicetree (zero when unknown) |
 | L2 cluster | `cpu_clustergroup_mask(cpu)` | `cache_topology::cpu_cluster_id()` (Intel, Centaur, Zhaoxin; zero elsewhere, where an L2 belongs to one core) |
 | NUMA node | node span | ACPI SRAT (`narf_acpi::cpu_node`; zero when unknown) |
 
