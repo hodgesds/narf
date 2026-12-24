@@ -757,6 +757,13 @@ fn fixture_inner(
         plan,
     })
 }
+/// Give the running radio a vector. The signal is what wakes the worker.
+pub(in crate::ath9k) fn interrupts(f: &mut Fixture) -> Arc<crate::ath9k::irq::Signal> {
+    let signal = crate::ath9k::irq::Signal::new();
+    *f.model.signal.borrow_mut() = Some(signal.clone());
+    assert_eq!(f.radio.packet.enable_interrupts(), Ok(true));
+    signal
+}
 pub(in crate::ath9k) fn complete<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
@@ -1106,6 +1113,79 @@ kernel_test_in!(
 kernel_test_in!(
     "drivers/wireless/ath9k/station",
     smoke_ar9285_held_native_m4_drop_and_late_receipt_stay_terminal
+);
+/// The ring never runs empty: every buffer handed back is filled again.
+fn busy_ring() -> Result<(), &'static str> {
+    for protected in [false, true] {
+        let mut f = fixture(protected)?;
+        complete(
+            f.radio
+                .associate(AP, SSID, protected.then(|| Zeroizing::new(PMK)), &[]),
+        )
+        .map_err(|_| "native association")?;
+        let mut expected = Vec::new();
+        let mut air = VecDeque::new();
+        for n in 0..12 * RX_STEP {
+            let ethernet = udp_ipv4(
+                f.plan.station,
+                f.plan.bssid,
+                f.plan.server_ip,
+                f.plan.lease_ip,
+                4002,
+                4001,
+                &n.to_le_bytes(),
+            );
+            air.push_back(f.peer.lock().downlink(&ethernet)?);
+            expected.push(ethernet);
+        }
+        let first = air.pop_front().ok_or("no downlink")?;
+        *f.model.air.borrow_mut() = air;
+        f.model.inject(&first, 0).map_err(|_| "native RX")?;
+        for step in expected.chunks(RX_STEP) {
+            if f.radio.poll().map_err(|_| "a busy ring ended the link")? != step {
+                return Err("a busy ring held received frames back");
+            }
+        }
+    }
+    Ok(())
+}
+fn smoke_ar9285_busy_receive_ring_delivers_every_step() -> TestResult {
+    match busy_ring() {
+        Ok(()) => TestResult::Pass,
+        Err(reason) => TestResult::Fail(reason),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/station",
+    smoke_ar9285_busy_receive_ring_delivers_every_step
+);
+/// Joining takes key replies and their receipts. None of it needs an idle ring.
+fn busy_join() -> Result<(), &'static str> {
+    for protected in [false, true] {
+        let mut f = fixture(protected)?;
+        let beacon = f.peer.lock().beacon();
+        *f.model.air.borrow_mut() = core::iter::repeat_n(beacon.clone(), 64 * RX_STEP).collect();
+        f.model.inject(&beacon, 0).map_err(|_| "native RX")?;
+        complete(
+            f.radio
+                .associate(AP, SSID, protected.then(|| Zeroizing::new(PMK)), &[]),
+        )
+        .map_err(|_| "a busy ring failed the join")?;
+        if f.model.air.borrow().is_empty() {
+            return Err("the join waited for an idle ring");
+        }
+    }
+    Ok(())
+}
+fn smoke_ar9285_busy_receive_ring_joins_without_an_idle_ring() -> TestResult {
+    match busy_join() {
+        Ok(()) => TestResult::Pass,
+        Err(reason) => TestResult::Fail(reason),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/station",
+    smoke_ar9285_busy_receive_ring_joins_without_an_idle_ring
 );
 fn smoke_ar9285_open_ht_native_qos_sequence_wrap_is_independent_of_legacy_control() -> TestResult {
     let _policy = crate::ath9k::ht::tests::Policy::install();

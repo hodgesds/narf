@@ -9,7 +9,7 @@ use crate::ath9k::{
     packet::tests::Model,
     station::tests::{self as station, AP, PMK, SSID},
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use zeroize::Zeroizing;
@@ -745,4 +745,275 @@ fn smoke_ar9285_rx_ba_current_recipient_session_preserves_native_group_key_path(
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_current_recipient_session_preserves_native_group_key_path
+);
+fn smoke_ar9285_rx_ba_busy_ring_waits_for_the_response_in_flight() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    f.peer.lock().hold_ba = true;
+    f.model.inject(&addba(5, 1, 64, 0, false), 0).unwrap();
+    f.radio.poll().unwrap();
+    let mut expected = Vec::new();
+    let mut air = VecDeque::new();
+    for n in 0..320u16 {
+        let (wire, ethernet) = raw(&f, n, 3, u64::from(n) + 1, 0, None);
+        air.push_back(wire);
+        expected.push(ethernet);
+    }
+    let first = air.pop_front().unwrap();
+    *f.model.air.borrow_mut() = air;
+    f.model.inject(&first, 0).unwrap();
+    for _ in 0..12 {
+        if f.radio.poll().ok() != Some(Vec::new()) {
+            return TestResult::Fail("traffic behind a held ADDBA response ended the link");
+        }
+    }
+    f.model.complete(true).unwrap();
+    // The ring is still busy: a full step stands in for an idle ring.
+    let mut received = f.radio.poll().unwrap();
+    if received.is_empty() {
+        return TestResult::Fail("a busy ring held back the ADDBA receipt");
+    }
+    for _ in 0..12 {
+        received.extend(f.radio.poll().unwrap());
+    }
+    if received != expected {
+        return TestResult::Fail("traffic behind a held ADDBA response was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_busy_ring_waits_for_the_response_in_flight
+);
+fn smoke_ar9285_rx_ba_full_stage_drops_the_newest_and_keeps_the_link() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    f.peer.lock().hold_ba = true;
+    f.model.inject(&addba(5, 1, 64, 0, false), 0).unwrap();
+    f.radio.poll().unwrap();
+    let mut expected = Vec::new();
+    for n in 1..=70u16 {
+        let (wire, ethernet) = raw(&f, n, 5, u64::from(n), 0, None);
+        inject(&f, &wire, 0);
+        if f.radio.poll().ok() != Some(Vec::new()) {
+            return TestResult::Fail("data ahead of the ADDBA receipt ended the link");
+        }
+        expected.push(ethernet);
+    }
+    f.model.complete(true).unwrap();
+    if f.radio.poll().unwrap() != expected[..64] {
+        return TestResult::Fail("the ADDBA receipt did not release what was staged");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_full_stage_drops_the_newest_and_keeps_the_link
+);
+fn smoke_ar9285_rx_ba_timers_of_many_tids_release_in_steps() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    let mut expected = Vec::new();
+    // 315 frames behind five holes: more than the receive queue holds.
+    for tid in 0..5 {
+        begin(&mut f, tid, 1, 64, 0, false);
+        for n in 2..=64u16 {
+            let (wire, ethernet) = raw(&f, n, tid, u64::from(n), 0, None);
+            inject(&f, &wire, 0);
+            assert!(f.radio.poll().unwrap().is_empty());
+            expected.push(ethernet);
+        }
+    }
+    tick(&f, 100);
+    let mut received = Vec::new();
+    for _ in 0..12 {
+        let Ok(frames) = f.radio.poll() else {
+            return TestResult::Fail("reorder timers of several TIDs ended the link");
+        };
+        received.extend(frames);
+    }
+    if received != expected {
+        return TestResult::Fail("reorder timers of several TIDs lost frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_timers_of_many_tids_release_in_steps
+);
+/// An A-MSDU body of 40 small frames, as an AP sends TCP acknowledgements, and
+/// those frames.
+fn small_subframes() -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut body = Vec::new();
+    let mut frames = Vec::new();
+    for index in 0..40u8 {
+        let mut ethernet = vec![index; 60];
+        ethernet[..6].copy_from_slice(&OWN);
+        ethernet[6..12].copy_from_slice(&AP);
+        ethernet[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        body.extend_from_slice(&ethernet[..12]);
+        body.extend_from_slice(&54u16.to_be_bytes());
+        body.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0]);
+        body.extend_from_slice(&ethernet[12..]);
+        frames.push(ethernet);
+    }
+    (body, frames)
+}
+fn smoke_ar9285_small_amsdu_subframes_are_delivered_in_steps() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    let signal = station::interrupts(&mut f);
+    let mut expected = Vec::new();
+    for n in 0..4u16 {
+        let (body, frames) = small_subframes();
+        let (wire, _) = raw(&f, n, 3, u64::from(n) + 1, 0, Some(&body));
+        inject(&f, &wire, 0);
+        expected.extend(frames);
+    }
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        let seen = signal.count();
+        let Ok(frames) = f.radio.poll() else {
+            return TestResult::Fail("small A-MSDU subframes ended the link");
+        };
+        received.extend(frames);
+        if received.len() < expected.len() && signal.count() == seen {
+            return TestResult::Fail("a step left queued frames without waking the worker");
+        }
+    }
+    if received != expected {
+        return TestResult::Fail("small A-MSDU subframes were lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_small_amsdu_subframes_are_delivered_in_steps
+);
+fn smoke_ar9285_rx_ba_delba_keeps_the_frames_ahead_of_it() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    begin(&mut f, 5, 1, 64, 0, false);
+    let (first, first_ethernet) = raw(&f, 1, 5, 1, 0, None);
+    let (second, second_ethernet) = raw(&f, 2, 5, 2, 0, None);
+    for wire in [&second, &first] {
+        inject(&f, wire, 0);
+    }
+    f.model.inject(&peer_delba(5), 0).unwrap();
+    if f.radio.poll().unwrap() != vec![first_ethernet, second_ethernet] {
+        return TestResult::Fail("a DELBA dropped data read ahead of it");
+    }
+    // Without the session a gap in the sequence holds nothing back.
+    let (later, ethernet) = raw(&f, 9, 5, 3, 0, None);
+    inject(&f, &later, 0);
+    if f.radio.poll().unwrap() != vec![ethernet] {
+        return TestResult::Fail("the DELBA did not end the session");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_delba_keeps_the_frames_ahead_of_it
+);
+/// An open link whose power-save notice is on the air but not acknowledged yet.
+fn notice_in_flight() -> station::Fixture {
+    let mut f = station::fixture_ht(false, 255).unwrap();
+    qualify(&f.model, 64);
+    crate::ath9k::ps::tests::qualify(&f.model);
+    f.peer.lock().ps_test = true;
+    station::complete(f.radio.associate(AP, SSID, None, &[])).unwrap();
+    f.peer.lock().hold_ps = true;
+    f.radio.set_power_save(true).unwrap();
+    let mut beacon = f.peer.lock().beacon();
+    beacon[24..32].copy_from_slice(&102_400u64.to_le_bytes());
+    beacon[32..34].copy_from_slice(&100u16.to_le_bytes());
+    // A TIM without buffered traffic: the station may announce sleep.
+    beacon.extend_from_slice(&[5, 5, 0, 2, 4, 0, 0]);
+    for bytes in [None, Some(&beacon)] {
+        if let Some(bytes) = bytes {
+            f.model.inject(bytes, 0).unwrap();
+        }
+        for _ in 0..4 {
+            f.radio.poll().unwrap();
+        }
+    }
+    f
+}
+/// A-MSDUs outlast every step, so neither the ring nor the queue ever empties.
+/// The receipt of a power-save notice needs only what was read before it: held
+/// back for longer, the notice times out and ends the link.
+fn smoke_ar9285_rx_ba_busy_queue_commits_the_power_save_receipt() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = notice_in_flight();
+    if f.peer.lock().ps_notices.len() != 1 {
+        return TestResult::Fail("no power-save notice in flight");
+    }
+    let (body, _) = small_subframes();
+    let mut air: VecDeque<_> = (0..240u16)
+        .map(|n| raw(&f, n, 3, u64::from(n) + 1, 0, Some(&body)).0)
+        .collect();
+    let first = air.pop_front().unwrap();
+    *f.model.air.borrow_mut() = air;
+    f.model.inject(&first, 0).unwrap();
+    f.model.complete(true).unwrap();
+    for _ in 0..20 {
+        if f.radio.poll().is_err() {
+            return TestResult::Fail("A-MSDU traffic ended the link");
+        }
+    }
+    if f.model.air.borrow().is_empty() {
+        return TestResult::Fail("the ring did not stay busy");
+    }
+    tick(&f, 100);
+    if f.radio.poll().is_err() {
+        return TestResult::Fail("a busy queue held the power-save receipt until it timed out");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_busy_queue_commits_the_power_save_receipt
+);
+/// Answers to ADDBA requests wait behind a held power-save notice. A-MSDUs keep
+/// the queue filled for longer than that, so its end must not be a condition.
+fn smoke_ar9285_rx_ba_busy_queue_sends_answers_after_the_power_save_receipt() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = notice_in_flight();
+    if f.peer.lock().ps_notices.len() != 1 {
+        return TestResult::Fail("no power-save notice in flight");
+    }
+    let (body, _) = small_subframes();
+    let mut air: VecDeque<_> = (0..240u16)
+        .map(|n| raw(&f, n, 3, u64::from(n) + 1, 0, Some(&body)).0)
+        .collect();
+    let first = air.pop_front().unwrap();
+    // One request is accepted. The other TID has to wait for that proposal, and
+    // the peer may ask for it more often than answers are kept.
+    for _ in 0..12 {
+        air.push_front(addba(6, 1, 64, 0, false));
+    }
+    air.push_front(addba(5, 1, 64, 0, false));
+    *f.model.air.borrow_mut() = air;
+    f.model.inject(&first, 0).unwrap();
+    f.model.complete(true).unwrap();
+    for _ in 0..30 {
+        if f.radio.poll().is_err() {
+            return TestResult::Fail("ADDBA requests behind a power-save notice ended the link");
+        }
+    }
+    if f.model.air.borrow().is_empty() {
+        return TestResult::Fail("the ring did not stay busy");
+    }
+    let (accepted, declined) = {
+        let peer = f.peer.lock();
+        (peer.ba_accepts.len(), peer.declines.len())
+    };
+    if (accepted, declined) != (1, 7) {
+        return TestResult::Fail("a busy queue held back the answers to ADDBA requests");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_busy_queue_sends_answers_after_the_power_save_receipt
 );

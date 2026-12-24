@@ -185,8 +185,9 @@ impl Owner {
             None => Action::Poll(self.serial),
         }))
     }
-    /// Caller proves exact successful original native TX receipt, QCU idle
-    /// and a fresh real RX-idle fence after every queued key/peer update.
+    /// Caller proves exact successful original native TX receipt and QCU idle,
+    /// and has since worked off all frames the ring held then, with every
+    /// key/peer update among them.
     /// Returns Some(false) only for an actual completed awake notice.
     pub fn delivered(&mut self, ticket: u64, now: u64, epoch: u64) -> Result<Option<bool>, Error> {
         let pending = self.pending.take().ok_or(Error::State)?;

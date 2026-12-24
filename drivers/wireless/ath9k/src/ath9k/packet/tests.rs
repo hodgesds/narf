@@ -3,7 +3,11 @@
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
 
 use super::*;
-use alloc::{collections::BTreeMap, sync::Arc, vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    vec,
+};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 // Synchronous model operations never retain these guards across an await.
@@ -86,6 +90,8 @@ pub(in crate::ath9k) struct Model {
     bar_reply: RefCell<Option<Vec<u8>>>,
     pub(in crate::ath9k) cursor: Cell<u32>,
     pub(in crate::ath9k) last_rx: Cell<Option<u32>>,
+    /// Frames on the air: one arrives for each buffer the driver hands back.
+    pub(in crate::ath9k) air: RefCell<VecDeque<Vec<u8>>>,
     pub(in crate::ath9k) reaction: RefCell<Option<Arc<Reaction>>>,
     pub(in crate::ath9k) ht: RefCell<Option<Arc<crate::ath9k::ht::Grant>>>,
     pub(in crate::ath9k) ba: RefCell<Option<Arc<crate::ath9k::rx_ba::Grant>>>,
@@ -156,6 +162,7 @@ impl Model {
             bar_reply: RefCell::new(None),
             cursor: Cell::new(0),
             last_rx: Cell::new(None),
+            air: RefCell::new(VecDeque::new()),
             reaction: RefCell::new(None),
             ht: RefCell::new(None),
             ba: RefCell::new(None),
@@ -601,6 +608,12 @@ impl Port for Arc<Model> {
             if reg == CR && value == 4 && self.cursor.get() == 0 {
                 if let Some(last) = self.last_rx.get() {
                     self.cursor.set(self.word(last)?);
+                }
+            }
+            if reg == CR && value == 4 {
+                let arrived = self.air.borrow_mut().pop_front();
+                if let Some(frame) = arrived {
+                    self.inject(&frame, 0)?;
                 }
             }
             if reg == QTXE && value.count_ones() == 1 && value & 0xf != 0 {

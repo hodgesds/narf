@@ -345,7 +345,8 @@ stage. Pre-M4, closed-port and pre-proposal captures are never staged. This
 preserves a legitimate first burst queued before the1ms worker sees TX ACK.
 A duplicate
 unchanged request may receive another success without resetting sequence,
-buffers or timer. A changed live request is declined until explicit teardown.
+buffers or timer. A changed live request is declined until explicit teardown,
+and so is a request for another TID while a proposal is pending.
 
 Sixteen heap-backed TID owners hold at most64 complete original MPDUs each.
 Twelve-bit half-range comparison handles wrap, duplicates, old frames,
@@ -362,7 +363,8 @@ extra streams, delimiter errors and unsupported crypto images remain closed.
 The whole3839-byte A-MSDU can compose with A-MPDU only when the actual
 ADDBA request/response enables it. Normal ACK and unicast BlockAck policy
 use the original header; the explicit shared BlockAck aggregate method is
-called only with a still-live native session-generation/order proof.
+called only for an original that a session has put in order, even if that
+session has ended since.
 Multicast normal-ACK GTK traffic retains the existing independent path.
 
 Native progress/idle drives100ms reorder-hole release. Nonzero inactivity is
@@ -383,6 +385,68 @@ provides that separate measured sender owner. No delayed BA,
 multi-TID BAR, NoAck/NoExplicitAck, fragment, hardware-decap or extra QoS AC
 profile is inferred. Original/decoded receive queues remain bounded to256;
 resource failure closes the owner and retains native mappings.
+
+#### Receive steps and queue bounds
+
+Every step hands up what it decoded, whether or not the ring is empty. Linux
+`recv.c::ath_rx_tasklet` passes each frame to mac80211 as it reads it and has no
+queue of its own.
+
+| Bound | Value | At the bound |
+|---|---|---|
+| Ring entries per step | 32 | the rest waits for the next step |
+| `incoming` | 64 | later frames stay in the ring |
+| `incoming`, reorder releases included | 256 | the newest frames are dropped |
+| `received` | 256 | `incoming` waits; room for a whole A-MSDU is kept |
+| Frames staged behind an ADDBA response | 64 | the newest frames are dropped |
+| ADDBA answers behind a power-save receipt | 8 | further requests get no answer; the peer repeats them |
+
+No queue at its bound closes the link: the peer controls how much arrives.
+Leaving frames in the ring stops only the queueing; TX completions are still
+read, so a reply in flight finishes. Reorder timers wait while `incoming` holds
+64 frames, and one pass over the TIDs stops after it released 64. When a step
+leaves input behind, it raises the worker's own wake signal, because no
+interrupt will; the worker then lets other tasks run before its next step.
+
+The worker and a socket wait that pumps receive can run on two CPUs. One caller
+at a time takes a batch and delivers it, so frames reach the stack in order; a
+second caller returns at once. The worker instead waits for the end of the
+delivery, off the radio, because an uplink frame that the stack sends from the
+delivery fails while the radio is locked. If another CPU uses the radio during a
+delivery, for example to send, the rest of the batch waits: the next pass
+delivers it before it runs a step.
+
+A peer DELBA ends the session when it is read. What the reorder buffer released
+before it is still delivered; what the buffer still holds is discarded, as in
+mac80211.
+
+The RX-idle fence of a key reply, a Block Ack receipt and of the link opening is
+met by an idle ring or by a step that read all 32 entries. The legacy ring holds
+8 buffers. The EDMA FIFOs hold 4 (high priority) and 8 (low), and `receive`
+starts with each in turn, so 16 of the 32 reads belong to either. Such a step has
+read everything that was there when the receipt came. Steady traffic may never
+leave the ring idle. A power-save receipt also waits until the frames read up to
+that point are processed, but not for later ones. ADDBA responses held back for
+that receipt go out after it, one at a time.
+
+Limit: power-save entry and periodic calibration still need an idle ring, and so
+does uplink data while power save is on. A noise measurement that finished in the
+meantime counts, however late the ring gets idle.
+
+Tests: `smoke_ar9285_busy_receive_ring_delivers_every_step`,
+`smoke_ar9285_busy_receive_ring_joins_without_an_idle_ring`,
+`smoke_ar9285_two_receive_callers_deliver_in_order`,
+`smoke_ar9285_worker_waits_for_another_receive_caller`,
+`smoke_ar9285_receive_batch_waits_for_a_radio_in_use`,
+`smoke_ar9285_rx_ba_busy_ring_waits_for_the_response_in_flight`,
+`smoke_ar9285_rx_ba_busy_queue_commits_the_power_save_receipt`,
+`smoke_ar9285_rx_ba_busy_queue_sends_answers_after_the_power_save_receipt`,
+`smoke_ar9285_periodic_noise_measurement_counts_after_long_traffic`,
+`smoke_ar9285_rx_ba_full_stage_drops_the_newest_and_keeps_the_link`,
+`smoke_ar9285_rx_ba_timers_of_many_tids_release_in_steps`,
+`smoke_ar9285_rx_ba_delba_keeps_the_frames_ahead_of_it` and
+`smoke_ar9285_small_amsdu_subframes_are_delivered_in_steps`. The EDMA packet test
+covers the turns of the two FIFOs.
 
 ### 3.3 Optional measured two-MPDU sender BA/A-MPDU
 
@@ -1471,8 +1535,10 @@ multi-frame publication, DOWN fence). Hardware capture is untested.
 - Hardware key-cache entries remain invalid. Protected KeyMiss frames with no
   other errors may lack FrameOK and reach software CCMP authentication;
   unprotected frames require FrameOK. Neither path bypasses MIC/replay checks.
-  Consumed error/status frames do not establish an RX-idle fence. M4 commit and
-  staged plaintext delivery require a real native idle observation.
+  A consumed error/status frame alone does not establish an RX-idle fence. M4
+  commit needs an idle ring or a step that consumed 32 entries, more than the
+  ring holds (§3.2, "Receive steps and queue bounds"). Plaintext delivery needs
+  neither.
 - Register and EEPROM waits use the scheduler's bounded responsive wait;
   reset settling delays are measured in time, not CPU iteration counts.
 - EEPROM reads trigger by reading `0x2000 + word * 4` and accept data only
