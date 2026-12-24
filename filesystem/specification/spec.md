@@ -1580,6 +1580,11 @@ from the caller's table; process_id supplies its Linux thread-group ID.
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
+Any number of loop devices may stand on one another: a request goes on in a
+task of its own where the stack of its submitter runs low, charged to the same
+process, and is an I/O error when there is no memory for a stack or when it has
+been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
+takes only a file that gives the device the same number of sectors.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
