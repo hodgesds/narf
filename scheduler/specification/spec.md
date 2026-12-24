@@ -511,11 +511,25 @@ preempt its waker is placed by priority like after any other wake (Linux
 `select_task_rq_rt` does not look at `WF_SYNC`).
 
 The wait-queue locks of pipes and sockets mask interrupts, and a wake with
-interrupts masked is not placed on an idle CPU (§3.3). Such a provider therefore
-collects the waiter it selected in `SyncWakes` and wakes it when its locks are
-gone, as Linux's `wake_q_add` and `wake_up_q` do. The waker cannot be preempted
-in between, because nobody else wakes a waiter that was taken off its queue. A
-provider that is called with interrupts masked already wakes in place.
+interrupts masked is not placed on an idle CPU (§3.3): an affine one takes the
+wakee to the waker's CPU, any other leaves it on its own. A pipe, a FIFO or a
+connected AF_UNIX socket therefore collects the blocked reader or writer that it
+selected in `SyncWakes`, for every transfer size and for a relay to the next one
+too, and wakes it when its locks are gone, as Linux's `wake_q_add` and `wake_up_q`
+do. The waker is not preempted in between, because nobody else wakes a waiter
+that was taken off its queue: a user task is not preempted in a system call at
+all, and any other task holds a `PreemptGuard` from the first waiter on. A
+transfer that wakes nobody touches no preemption count. A provider that is called
+with interrupts masked already wakes in place.
+
+Still different from Linux, whose `select_task_rq` runs under the wait-queue lock
+with interrupts off: poll, select and epoll observers, the waiters that a last
+close wakes, and every waiter of another file with a readiness cell, such as an
+INET socket, are woken under such a lock. No idle CPU is looked for, so an epoll
+server whose CPU runs another task waits until it is dispatched there or a tick
+has an idle CPU come for it. The number of observers has no bound, and an epoll
+registration passes the wake on under a lock of its own, so `SyncWakes` cannot
+take them. The other files do not use it yet.
 
 `wake_on` stores a one-shot destination in the task's `WakeCell` and then
 wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
@@ -2016,6 +2030,12 @@ pub fn set_park_syscall_hook(hook: ParkSyscallHook);
 pub fn set_park_violation_hook(hook: fn(&ParkViolation));
 pub fn park_violation_count() -> u64;
 ```
+
+`preempt_disable` puts off the switch and not the tick, as `preempt_count` does
+for Linux `sched_tick`: a tick that lands under a guard still runs the policy's
+`on_tick`, and a user task finds the reschedule request when it returns to user
+mode. A kernel task is switched at the first tick after the guard; Linux does it
+in `preempt_enable`. The count of each CPU has a cache line of its own.
 
 `CpuDemand` reads only one CPU-local queue and copied/atomic counters. It
 reports runnable work-kind counts, RT reservation, next deadline, state, and
