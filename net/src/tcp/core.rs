@@ -4872,6 +4872,8 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         if let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &neighbor) {
             let mut t = arc.lock();
             t.remote_mac = mac;
+            // The queue belongs to the device (`sk_tx_queue_clear`).
+            t.tx_bind = None;
             t.egress = None;
         }
         return;

@@ -4644,3 +4644,62 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_retransmission_leaves_sacked_marks_alone
 );
+
+/// `__sk_dst_reset` forgets the transmit queue along with the route
+/// (`sk_tx_queue_clear`): the new route may lead to another device, whose
+/// queues have nothing to do with the old one. IPv6 kept it.
+fn smoke_ipv6_dst_reset_forgets_the_transmit_queue() -> TestResult {
+    use crate::ipv6::{ndp, route as route6};
+    const NAME: &str = "txbp15";
+    let mut prefix = [0u8; 16];
+    prefix[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    let (mut ours, mut theirs) = (prefix, prefix);
+    (ours[15], theirs[15]) = (1, 2);
+    let mac = [0x52, 0x54, 0, 0, 0, 2];
+    let (_nic, id, _) = backpressure_conn(NAME, [10, 109, 0, 1], 7_936);
+    if send(id, &pattern(1000)) != Ok(1000) || __with_tcb(id, |t| t.tx_bind.is_some()) != Some(true)
+    {
+        return TestResult::Fail("setup: the connection is not bound to its queue");
+    }
+    route6::add(route6::Route {
+        prefix,
+        prefix_len: 64,
+        gateway: None,
+        iface: alloc::string::String::from(NAME),
+        metric: 0,
+        valid_deadline_ns: 0,
+        protocol: route6::RTPROT_KERNEL,
+        pref: route6::PREF_MEDIUM,
+    });
+    ndp::neigh_upsert(ndp::Neigh {
+        iface: alloc::string::String::from(NAME),
+        ip: theirs,
+        mac: Some(mac),
+        state: ndp::NeighState::Reachable,
+        is_router: false,
+        deadline_ns: 0,
+    });
+    // The timeout looks the route up again.
+    let _ = __with_tcb_mut(id, |t| {
+        t.is_ipv6 = true;
+        t.local_addr6 = ours;
+        t.remote_addr6 = theirs;
+        t.loss.route_stale = true;
+        t.loss.timer = XmitTimer::Rto;
+    });
+    force_rto(id);
+    let after = __with_tcb_mut(id, |t| {
+        t.is_ipv6 = false;
+        (t.loss.route_stale, t.remote_mac, t.tx_bind.is_none())
+    });
+    let _ = ndp::neigh_remove(NAME, &theirs);
+    let _ = route6::remove(&prefix, 64, NAME);
+    if after != Some((false, mac, true)) {
+        return TestResult::Fail("the connection is still bound to the queue of its old route");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_ipv6_dst_reset_forgets_the_transmit_queue
+);
