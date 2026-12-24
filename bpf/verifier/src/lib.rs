@@ -401,9 +401,10 @@ pub enum VerifyError {
     /// A memory access through something that is not a pointer.
     NotAPointer { at: u32, reg: u8 },
     /// Arithmetic that is not defined on a pointer — anything but adding or
-    /// subtracting a scalar, outside an arena.
+    /// subtracting a scalar, or subtracting a pointer, outside an arena.
     PointerArithmetic { at: u32, reg: u8 },
-    /// A pointer that may be null was dereferenced without being tested.
+    /// A pointer that may be null was dereferenced, shifted or passed on
+    /// without being tested.
     PossiblyNull { at: u32, reg: u8 },
     /// A store through a read-only pointer.
     WriteToReadOnly { at: u32 },
