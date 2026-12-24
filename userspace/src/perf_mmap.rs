@@ -482,7 +482,7 @@ impl PerfEventFile {
         let (file, ring) = {
             let target = self.output_target.lock();
             let target = target.as_ref()?;
-            (Arc::clone(&target.file), target.ring.clone())
+            (target.file.upgrade()?, target.ring.clone())
         };
         let attached = (as_perf_event(&file)?.own_ring())
             .filter(|attached| core::ptr::eq(Arc::as_ptr(attached), ring.as_ptr()))?;
@@ -737,7 +737,7 @@ impl PerfEventFile {
                     return Err(FsError::InvalidData);
                 }
                 Some(OutputTarget {
-                    file: owner,
+                    file: Arc::downgrade(&owner),
                     ring: Arc::downgrade(&ring),
                 })
             }

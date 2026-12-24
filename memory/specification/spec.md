@@ -154,6 +154,11 @@ pub fn install_page_charge_hooks(
     uncharge: fn(MemcgId, u64),
     oom: fn(MemcgId, u64) -> bool,
 );
+/// (feature `cgroup`) Kernel memory charged to the current task's memory
+/// cgroup by its owner; None = refused at memory.max. Drop uncharges that
+/// cgroup.
+pub struct KernelCharge { .. }
+impl KernelCharge { pub fn current(bytes: u64) -> Option<Self>; }
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
 /// (inclusive), searched across all online nodes — the frame half of
@@ -2264,7 +2269,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `charge_frame_to_current`, is charged to the current task's memory cgroup
   before it is handed out; `Kernel` allocations (`alloc_frame`,
   `alloc_pages_on`, `alloc_pages_below`, the heap) are never charged, so no
-  kernel allocation can fail on a cgroup limit. The charged `MemcgId` is
+  kernel allocation can fail on a cgroup limit. An object whose number or size
+  a task chooses is charged by its owner instead, with a `KernelCharge` that
+  lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
+  `memory.current` and are not user memory. The charged `MemcgId` is
   recorded per frame (a 4-byte word per boot-managed frame beside the flat COW
   table, a sharded map for hot-plugged RAM; Linux `folio->memcg_data`) and the
   frame's final free — `free_pages_ctx`, the final-owner return of

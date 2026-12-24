@@ -27,7 +27,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -60,19 +60,16 @@ static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
 // the RT pool and DL admission; procfs only presents them. Storing a
 // second copy here would let a write read back correctly while
 // changing nothing.
-/// Boot value of `kernel.perf_event_paranoid`: 1, the level at which an
-/// unprivileged task may profile itself including kernel samples
-/// (`perf_check_permission` refuses kernel-inclusive events above 1 and
-/// CPU-wide events above 0), and the level `kallsyms_show_value` trusts
-/// with kernel addresses when `kptr_restrict` is 0. Linux compiles in 2
-/// and distributions raise it further (systemd's `50-default.conf` sets
-/// 3); at either value `perf record -p PID` as an ordinary user cannot
-/// take kernel samples and warns that the kernel address maps are
-/// restricted and the reference relocation symbol could not be
-/// recorded. NARF is a developer kernel with no sysctl.d pass, so it
-/// boots at the perf-usable level; an administrator who wants the
-/// distribution posture writes 2 or 3 (and `kernel.kptr_restrict=1`).
-pub const PERF_EVENT_PARANOID_DEFAULT: i32 = 1;
+/// Boot value of `kernel.perf_event_paranoid`: 2, Linux's
+/// `sysctl_perf_event_paranoid` (`kernel/events/core.c`). An ordinary user
+/// profiles its own tasks in user mode; kernel samples are refused above 1,
+/// CPU-wide events above 0 and raw tracepoint data above -1, except with
+/// CAP_PERFMON (`perf_check_permission`). Above 1 [`super::kallsyms`] also
+/// keeps kernel addresses to `CAP_SYSLOG` holders when `kptr_restrict` is 0.
+///
+/// Where every user may profile the kernel, boot with
+/// `sysctl.kernel.perf_event_paranoid=1` or write 1 to the file.
+pub const PERF_EVENT_PARANOID_DEFAULT: i32 = 2;
 static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(PERF_EVENT_PARANOID_DEFAULT);
 /// `kernel.perf_event_mlock_kb` (`kernel/events/core.c::sysctl_perf_event_mlock`).
 static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAULT);
@@ -613,21 +610,11 @@ fn read_dmesg_restrict() -> String {
 /// * `1` — only to `CAP_SYSLOG` holders;
 /// * `2` — to nobody: every address reads as zero.
 ///
-/// The default is 0: Linux's compiled-in value (`lib/vsprintf.c`),
-/// paired with `perf_event_paranoid` booting at 1. That is the
-/// combination under which an unprivileged `perf record -p PID` finds
-/// `_stext` in `/proc/kallsyms`, records its kernel reference
-/// relocation symbol, and symbolises kernel samples, instead of
-/// warning that `/proc/{kallsyms,modules}` are restricted. Linux
-/// distributions raise both knobs from sysctl.d (systemd's
-/// `50-default.conf` sets `kernel.kptr_restrict=1` and
-/// `kernel.perf_event_paranoid=3`) and rely on file capabilities on
-/// the perf binary to give it back; NARF has no sysctl.d pass, so
-/// booting at the distribution values (the previous 1/2) left an
-/// ordinary user's perf with zeroed addresses and no kernel samples.
-/// The distribution posture remains one write away for an
-/// administrator: `sysctl kernel.kptr_restrict=1
-/// kernel.perf_event_paranoid=3`; 2 (hidden from everyone) likewise.
+/// The default is 0, Linux's compiled-in value (`lib/vsprintf.c`). With
+/// `perf_event_paranoid` booting at 2 an ordinary reader sees zeros at 0 and
+/// at 1 alike; they differ once an administrator lowers
+/// `perf_event_paranoid` to let every user profile the kernel, and `perf`
+/// then needs the addresses too.
 pub(crate) static KPTR_RESTRICT: AtomicU32 = AtomicU32::new(KPTR_RESTRICT_DEFAULT);
 
 /// Boot value of [`KPTR_RESTRICT`].
@@ -704,6 +691,18 @@ fn write_perf_event_paranoid(v: &str) -> Result<(), FsError> {
     let n: i32 = v.parse().map_err(|_| FsError::InvalidData)?;
     // Linux accepts -1 (no restriction) through 3; NARF accepts same range.
     set_perf_event_paranoid(n)
+}
+
+/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=` on the kernel
+/// command line, once at boot. A value the file refuses changes nothing.
+fn apply_boot_args() {
+    static APPLIED: AtomicBool = AtomicBool::new(false);
+    if APPLIED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_paranoid") {
+        let _ = write_perf_event_paranoid(value.trim());
+    }
 }
 
 fn read_perf_event_mlock_kb() -> String {
@@ -886,6 +885,7 @@ fn read_boot_id() -> String {
 pub fn register_all() {
     // Initialise string defaults so reads before any write see a sane value.
     ensure_defaults();
+    apply_boot_args();
 
     register_sysctl(SysctlEntry {
         path: "kernel/hostname",
@@ -1328,18 +1328,16 @@ kernel_test_in!(
     smoke_kernel_random_uuid_format
 );
 
-/// The perf-usable boot posture: kptr_restrict boots at "0" (Linux's
-/// compiled-in value) and perf_event_paranoid at 1, the pair under
-/// which an unprivileged `perf record -p PID` sees real `_stext` in
-/// `/proc/kallsyms` and records its kernel reference relocation
-/// symbol. The files report the live values.
+/// Linux's compiled-in values: kptr_restrict boots at 0 and
+/// perf_event_paranoid at 2, under which kernel addresses are for
+/// `CAP_SYSLOG` holders. The files report the live values.
 fn smoke_kernel_kptr_restrict_default_is_zero() -> TestResult {
     register_all();
     if KPTR_RESTRICT_DEFAULT != 0 || kptr_restrict() != KPTR_RESTRICT_DEFAULT {
         return TestResult::Fail("kptr_restrict did not boot at 0");
     }
-    if PERF_EVENT_PARANOID_DEFAULT != 1 {
-        return TestResult::Fail("perf_event_paranoid does not boot at 1");
+    if PERF_EVENT_PARANOID_DEFAULT != 2 {
+        return TestResult::Fail("perf_event_paranoid does not boot at 2");
     }
     match read_sys("kernel/kptr_restrict") {
         Some(s) if s == "0\n" => TestResult::Pass,

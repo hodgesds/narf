@@ -88,20 +88,33 @@ fn clock_expired(timer: &HrTimer) -> HrtimerRestart {
 pub(super) struct SoftwareClock {
     enabled: AtomicBool,
     // Never resized after construction: intrusive hrtimer nodes cannot move.
+    // A CPU id past its end exists only when a test fakes one online later;
+    // the clock does not run there (as `sched::CpuVec`).
     timers: Vec<ClockTimer>,
+    /// The interval a task that inherits the event starts with.
+    period: AtomicU64,
     // Allocated at open/fork, never by a switch or IRQ. A task's remaining
     // interval follows it across CPU migration, independently of descendants.
     remaining: IrqSafeSpinLock<Vec<(u64, u64)>>,
 }
 
 impl SoftwareClock {
-    pub(super) fn new(id: u64, target: u64, attr: &PerfEventAttr) -> Self {
+    /// The heap memory of a clock on a machine with `cpus` CPU ids.
+    pub(super) const fn footprint(cpus: usize) -> usize {
+        cpus * core::mem::size_of::<ClockTimer>()
+    }
+
+    /// A clock with a timer for each CPU id below `cpus`
+    /// (`narf_lib::smp::cpu_id_bound()`, every CPU the firmware reported).
+    /// `None` when there is no memory for it.
+    pub(super) fn try_new(id: u64, target: u64, attr: &PerfEventAttr, cpus: usize) -> Option<Self> {
         let period = period(attr);
         let stack_bytes = user_stack_capture_bytes(attr);
         // perf_event_open checked the clock before the event got here.
         let perf_clock = PerfClock::for_event(attr).unwrap_or(PerfClock::Local);
-        let mut timers = Vec::with_capacity(SAMPLE_CPU_SLOTS);
-        for cpu in 0..SAMPLE_CPU_SLOTS {
+        let mut timers = Vec::new();
+        timers.try_reserve_exact(cpus).ok()?;
+        for cpu in 0..cpus {
             // Named-CPU starts require an existing base. Prepare it here,
             // where allocation is permitted, including CPUs a task may later
             // migrate to after hotplug; never allocate from a switch or IRQ.
@@ -119,17 +132,18 @@ impl SoftwareClock {
                 perf_clock,
             });
         }
-        Self {
+        Some(Self {
             enabled: AtomicBool::new(false),
             timers,
+            period: AtomicU64::new(period),
             remaining: IrqSafeSpinLock::new(alloc::vec![(target, period)]),
-        }
+        })
     }
 
     pub(super) fn inherit(&self, task: u64) {
         let mut remaining = self.remaining.lock();
         if !remaining.iter().any(|entry| entry.0 == task) {
-            remaining.push((task, self.timers[0].period.load(Ordering::Acquire)));
+            remaining.push((task, self.period.load(Ordering::Acquire)));
         }
     }
 
@@ -153,7 +167,9 @@ impl SoftwareClock {
     }
 
     pub(super) fn start(&self, cpu: usize, task: u64) {
-        let clock = &self.timers[cpu];
+        let Some(clock) = self.timers.get(cpu) else {
+            return;
+        };
         let _control = clock.control.lock();
         // Disable publishes false before taking any control lock. A switch-in
         // which checked the event before that publication cannot restart a
@@ -184,7 +200,9 @@ impl SoftwareClock {
     }
 
     pub(super) fn stop(&self, cpu: usize) {
-        let clock = &self.timers[cpu];
+        let Some(clock) = self.timers.get(cpu) else {
+            return;
+        };
         let _control = clock.control.lock();
         if !clock.active.swap(false, Ordering::AcqRel) {
             return;
@@ -218,6 +236,8 @@ impl SoftwareClock {
     }
 
     pub(super) fn set_period(&self, period: u64) {
+        self.period
+            .store(period.max(MIN_PERIOD_NS), Ordering::Release);
         for clock in &self.timers {
             clock
                 .period
@@ -230,7 +250,9 @@ impl SoftwareClock {
 
     #[cfg(feature = "kernel-test")]
     pub(super) fn expire_for_test(&self, cpu: usize) {
-        let clock = &self.timers[cpu];
+        let Some(clock) = self.timers.get(cpu) else {
+            return;
+        };
         let _control = clock.control.lock();
         hrtimer::hrtimer_cancel(&clock.timer);
         if clock.active.load(Ordering::Acquire) {

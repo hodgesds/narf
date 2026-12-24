@@ -93,13 +93,13 @@ fn write_kptr_restrict(value: &[u8]) -> Result<i64, &'static str> {
 }
 
 /// Puts the boot policy back even when a case fails part-way:
-/// `kptr_restrict=0` with `perf_event_paranoid=1`.
+/// `kptr_restrict=0` with `perf_event_paranoid=2`.
 struct RestorePolicy;
 impl Drop for RestorePolicy {
     fn drop(&mut self) {
         set_caps(ALL_CAPS);
         let _ = write_kptr_restrict(b"0\n");
-        let _ = write_sysctl(PERF_EVENT_PARANOID, b"1\n");
+        let _ = write_sysctl(PERF_EVENT_PARANOID, b"2\n");
     }
 }
 
@@ -144,14 +144,13 @@ kernel_test_in!(
     smoke_abi_kallsyms_show_value_follows_the_opener
 );
 
-/// The boot defaults (`kptr_restrict=0`, `perf_event_paranoid=1` — the
-/// pair Linux's `kallsyms_show_value` trusts) show addresses to an
-/// opener without CAP_SYSLOG, so an unprivileged `perf record -p PID`
-/// records its kernel reference relocation symbol instead of warning
-/// that the maps are restricted. The distribution posture is still
-/// available: 1 shows addresses only to a CAP_SYSLOG opener, 2 hides
-/// them from everyone, and only CAP_SYS_ADMIN can change the policy.
-fn smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin() -> TestResult {
+/// The boot defaults (`kptr_restrict=0`, `perf_event_paranoid=2`) show
+/// addresses to a CAP_SYSLOG opener and zeros to any other. With
+/// `perf_event_paranoid=1` every user may profile the kernel, and `perf`
+/// gets the addresses it needs for that. `kptr_restrict=1` shows them only to
+/// a CAP_SYSLOG opener whatever perf may do, 2 hides them from everyone, and
+/// only CAP_SYS_ADMIN can change the policy.
+fn smoke_abi_kallsyms_boot_defaults_hide_and_sysctl_is_sysadmin() -> TestResult {
     with_setup(|| {
         let _restore = RestorePolicy;
         // Boot defaults, set explicitly so a prior case cannot pollute
@@ -159,8 +158,8 @@ fn smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin() -> TestResult 
         if write_kptr_restrict(b"0\n")? != 2 {
             return Err("CAP_SYS_ADMIN write of kptr_restrict=0 failed");
         }
-        if write_sysctl(PERF_EVENT_PARANOID, b"1\n")? != 2 {
-            return Err("write of perf_event_paranoid=1 failed");
+        if write_sysctl(PERF_EVENT_PARANOID, b"2\n")? != 2 {
+            return Err("write of perf_event_paranoid=2 failed");
         }
         // Real addresses for a fully privileged opener...
         let fd = open(KALLSYMS, O_RDONLY)?;
@@ -169,15 +168,27 @@ fn smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin() -> TestResult 
         if v.is_empty() || v.contains(&0) {
             return Err("boot kptr_restrict hid addresses from a CAP_SYSLOG reader");
         }
-        // ...and for an opener without CAP_SYSLOG: this is perf's
-        // reference relocation symbol read.
+        // ...and none for an opener without CAP_SYSLOG.
+        set_caps(ALL_CAPS & !CAP_SYSLOG);
+        let fd = open(KALLSYMS, O_RDONLY)?;
+        let v = addresses(&read_head(fd)?);
+        close(fd);
+        set_caps(ALL_CAPS);
+        if v.is_empty() || v.iter().any(|&a| a != 0) {
+            return Err("the boot defaults showed an address without CAP_SYSLOG");
+        }
+        // Where every user may profile the kernel, perf's read of the
+        // reference relocation symbol finds it.
+        if write_sysctl(PERF_EVENT_PARANOID, b"1\n")? != 2 {
+            return Err("write of perf_event_paranoid=1 failed");
+        }
         set_caps(ALL_CAPS & !CAP_SYSLOG);
         let fd = open(KALLSYMS, O_RDONLY)?;
         let v = addresses(&read_head(fd)?);
         close(fd);
         set_caps(ALL_CAPS);
         if v.is_empty() || v.contains(&0) {
-            return Err("boot defaults hid addresses from an unprivileged reader");
+            return Err("perf_event_paranoid=1 hid addresses from an unprivileged reader");
         }
         // Explicit 1 (the distribution value): zeros without CAP_SYSLOG.
         if write_kptr_restrict(b"1\n")? != 2 {
@@ -223,5 +234,5 @@ fn smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin() -> TestResult 
 }
 kernel_test_in!(
     "syscall_abi/kallsyms",
-    smoke_abi_kallsyms_boot_defaults_show_and_sysctl_is_sysadmin
+    smoke_abi_kallsyms_boot_defaults_hide_and_sysctl_is_sysadmin
 );

@@ -9,9 +9,11 @@
 //! `memory` cgroup state is created. User pages — anonymous memory, page
 //! cache a task brings in, tmpfs/shmem — are charged to the allocating task's
 //! cgroup chain; the allocator records the cgroup's `MemcgId` on the frame and
-//! the frame's final free uncharges that cgroup, whoever frees it. Kernel
-//! memory is never charged (Linux charges it only with `__GFP_ACCOUNT`).
-//! A pid-keyed charge hook remains for BPF maps and zswap payloads.
+//! the frame's final free uncharges that cgroup, whoever frees it. The kernel's
+//! allocators charge nothing by themselves (Linux charges kernel memory only
+//! with `__GFP_ACCOUNT`): an object that a task has the kernel make is charged
+//! by its owner with a `narf_memory::KernelCharge`. A pid-keyed charge hook
+//! remains for BPF maps and zswap payloads.
 //!
 //! # What is enforced vs accounting-only
 //!
@@ -52,7 +54,8 @@
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (the pid-keyed BPF-map and zswap-payload charges). With no per-cgroup
+//!   (what a `KernelCharge` holds, and the pid-keyed BPF-map and zswap-payload
+//!   charges). With no per-cgroup
 //!   LRU aging every page reads as active. Keys NARF does not track per
 //!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
 //!   counters) read `0`, in Linux's order.
@@ -1574,8 +1577,9 @@ impl MemoryState {
         let shmem = self.total_pages(MemcgPageKind::Shmem);
         let file = file_only + shmem;
         let current = self.current.load(Ordering::Acquire);
-        // What is charged but is not a user page: the pid-keyed charges (BPF
-        // maps, zswap payloads), which Linux charges as kernel memory.
+        // What is charged but is not a user page: what a `KernelCharge` holds
+        // and the pid-keyed charges (BPF maps, zswap payloads). Linux counts
+        // such charges as kernel memory.
         let kernel = current.saturating_sub(anon + file);
         let mut s = String::new();
         let mut line = |key: &str, value: u64| {

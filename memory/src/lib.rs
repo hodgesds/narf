@@ -150,7 +150,7 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
-    memcg_oom_requests, MemcgId, MemcgPageKind,
+    memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
 };
 
 /// Per-arch offset that maps a physical RAM address to its

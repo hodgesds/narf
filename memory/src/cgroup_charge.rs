@@ -151,6 +151,7 @@ pub fn uncharge(bytes: u64) {
 // drops the page. Kernel memory (the heap, page tables, driver and
 // filesystem buffers) is not charged at all, as in Linux without
 // `__GFP_ACCOUNT`; nothing in the kernel heap path can be refused by a cgroup.
+// The exception is what an owner charges with a [`KernelCharge`].
 //
 // A memory cgroup is named by a `MemcgId` (Linux `mem_cgroup_id`, 1..=65535;
 // 0 = no cgroup). The cgroupfs memory controller owns the ids and keeps a
@@ -193,6 +194,15 @@ pub fn install_page_charge_hooks(
 /// nobody: a forced charge is for an allocation that must not fail (a
 /// copy-on-write break of a page the task already owns).
 pub(crate) fn charge_current(bytes: u64, force: bool) -> Result<(MemcgId, u64), (MemcgId, u64)> {
+    let charged = charge_current_chain(bytes, force);
+    if matches!(charged, Ok((id, _)) if id != 0) {
+        USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+    charged
+}
+
+/// [`charge_current`] without counting the bytes as user memory.
+fn charge_current_chain(bytes: u64, force: bool) -> Result<(MemcgId, u64), (MemcgId, u64)> {
     let Some(pid) = current_charge_pid() else {
         return Ok((0, 0));
     };
@@ -205,12 +215,7 @@ pub(crate) fn charge_current(bytes: u64, force: bool) -> Result<(MemcgId, u64), 
     // through `usize` preserves the function pointer.
     let f: fn(u64, u64, bool) -> Result<MemcgId, MemcgId> = unsafe { core::mem::transmute(ptr) };
     match f(pid, bytes, force) {
-        Ok(id) => {
-            if id != 0 {
-                USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            }
-            Ok((id, pid))
-        }
+        Ok(id) => Ok((id, pid)),
         Err(id) => {
             DENIALS.fetch_add(1, Ordering::Relaxed);
             LAST_DENIED_PID.store(pid as usize, Ordering::Relaxed);
@@ -234,18 +239,67 @@ pub(crate) fn charge_memcg(id: MemcgId, bytes: u64) -> Result<MemcgId, MemcgId> 
 /// Uncharge `bytes` from memory cgroup `id` (and its ancestors). No-op for 0.
 /// Allocation-free; callable from any frame-free path.
 pub(crate) fn uncharge_memcg(id: MemcgId, bytes: u64) {
+    if uncharge_chain(id, bytes) {
+        USER_CHARGED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// [`uncharge_memcg`] for bytes that were not counted as user memory. Whether
+/// there was something to uncharge.
+fn uncharge_chain(id: MemcgId, bytes: u64) -> bool {
     if id == 0 || bytes == 0 {
-        return;
+        return false;
     }
     let ptr = PAGE_UNCHARGE_HOOK.load(Ordering::Acquire);
     if ptr == 0 {
-        return;
+        return false;
     }
     // SAFETY: stored only by `install_page_charge_hooks` from a
     // `fn(MemcgId, u64)`.
     let f: fn(MemcgId, u64) = unsafe { core::mem::transmute(ptr) };
     f(id, bytes);
-    USER_CHARGED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    true
+}
+
+/// Kernel memory that a task had allocated for itself, charged to its memory
+/// cgroup (Linux `GFP_KERNEL_ACCOUNT`). The heap charges nothing by itself, so
+/// the owner of an object whose number or size a task chooses keeps one of
+/// these with it. Dropping it returns the bytes to the cgroup that was
+/// charged, whichever task drops the object, and from any context in which
+/// memory can be freed.
+#[derive(Debug, Default)]
+pub struct KernelCharge {
+    id: MemcgId,
+    bytes: u64,
+}
+
+impl KernelCharge {
+    /// Charge `bytes` to the current task's memory cgroup. `None` when a
+    /// `memory.max` on the way up refuses them although clean page cache of
+    /// that cgroup was dropped; the caller fails with ENOMEM. Without a task
+    /// or a memory cgroup there is nothing to charge, and that is no failure.
+    /// Does not sleep.
+    #[must_use]
+    pub fn current(bytes: u64) -> Option<Self> {
+        let charged = match charge_current_chain(bytes, false) {
+            Err((id, _)) => {
+                let pages = bytes.div_ceil(crate::frame::PAGE_SIZE) as usize;
+                if crate::memcg::reclaim_file_at_limit(id, pages) == 0 {
+                    return None;
+                }
+                charge_current_chain(bytes, false)
+            }
+            charged => charged,
+        };
+        let (id, _) = charged.ok()?;
+        Some(Self { id, bytes })
+    }
+}
+
+impl Drop for KernelCharge {
+    fn drop(&mut self) {
+        uncharge_chain(self.id, self.bytes);
+    }
 }
 
 /// What a charged user page holds, for `memory.stat` and `memory.numa_stat`

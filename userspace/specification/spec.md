@@ -3049,7 +3049,8 @@ period with bit 63 set). Then the descriptor is reserved
 (`get_unused_fd_flags`, `EMFILE`), and the open installs at that number;
 every later failure gives it back. Then the group fd (`EBADF`), the task
 (`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
-task, and what the event's PMU refuses (`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
+task, the event's memory (`ENOMEM`), and what the event's PMU refuses
+(`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
 `aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
 `PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
 and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
@@ -3110,6 +3111,16 @@ offset or size, not a power of two, a ring with no mapping left), `EPERM` past
 the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
 remains zero because direct userspace PMU reads are unavailable.
+
+An open event costs its descriptor (`RLIMIT_NOFILE`) and its memory: the
+event, its scheduling state for every CPU id the firmware reported and, for a
+sampling software clock, one timer for each of those, are charged to the memory
+cgroup of the opener for as long as the event exists
+(`narf_memory::KernelCharge`), and an open past `memory.max` is `ENOMEM`. Linux
+charges an event to no cgroup and bounds it by the descriptor alone. A sibling
+takes no siblings of its own (`EINVAL`), and a group takes no sibling with which
+a read of one of its events would pass 16 KiB (`perf_event_validate_size`,
+`E2BIG`).
 
 The first `mmap` of an event allocates its ring and charges it to the caller
 (`perf_mmap.rs`, Linux `perf_mmap_rb`/`perf_mmap_calc_limits`/
@@ -3404,6 +3415,19 @@ rotates. The same timer, started with no delay, is how another CPU asks this
 one to schedule an event in (an enable) or out (a disable or close from a
 context holding locks); the callback takes the registry only with `try_lock`
 and retries, because a peer holding it may be waiting on this CPU's IPI.
+Published events are listed by context (`EventRegistry`): by CPU for the events
+of a CPU and those of its cgroups, and by task for the events opened on a task
+or inherited by it, as Linux reaches them from the CPU's `cpuctx` and
+`task->perf_event_ctxp`. The hooks of a context switch, a page fault, an
+`mmap`, a fork, an exec and an exit walk the events of the task that made them
+and those of its CPU. How many a hook walks is bounded by the events on the
+task, each of which holds a descriptor and charged memory, and by the CPU and
+cgroup events of its CPU, which need `CAP_PERFMON` while
+`kernel.perf_event_paranoid > 0`. All lists share one lock, where Linux has one
+for each context, so a hook can wait for one about another task. A task that no
+event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
+CPU or a cgroup) does not take the lock, except when its process exits while a
+task event exists and when a thread that is not the main one execs.
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);
