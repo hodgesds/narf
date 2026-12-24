@@ -40,6 +40,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use narf_acpi::ioapic;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Why [`init`] failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -103,6 +104,42 @@ static STATE: PumpState = PumpState {
 /// needs no broadcast.
 static USE_HPET_FALLBACK: AtomicBool = AtomicBool::new(true);
 
+/// `tick_broadcast_lock`: held from the choice of the earliest event to the
+/// end of programming comparator 0, and while it is shut down. Without it a
+/// CPU that chose before an earlier event was queued could program after
+/// the CPU that queued it, and the earlier event would be missed. Taken
+/// inside an hrtimer base lock, so nothing under it may take one; the
+/// comparator's own register lock nests inside.
+static BROADCAST_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+
+/// `tick_broadcast_set_event`: program comparator 0 for the earliest event
+/// queued on any CPU, or for `deadline_cycles` if that is earlier
+/// (`u64::MAX`: none of the caller's). Does nothing while no CPU needs the
+/// broadcast.
+fn broadcast_program(deadline_cycles: u64) {
+    let _g = BROADCAST_LOCK.lock();
+    if !STATE.initialised.load(Ordering::Acquire) || !USE_HPET_FALLBACK.load(Ordering::Acquire) {
+        return;
+    }
+    // An event is published before its CPU comes here, so whoever holds the
+    // lock last sees every event queued before.
+    let earliest = narf_time::hrtimer::next_event_cycles_any()
+        .unwrap_or(u64::MAX)
+        .min(deadline_cycles);
+    if earliest != u64::MAX {
+        arm_hpet(earliest);
+    }
+}
+
+/// `clockevents_shutdown` of the broadcast device. Caller holds
+/// [`BROADCAST_LOCK`].
+fn broadcast_shutdown() {
+    // SAFETY: init owns comparator 0; disarming only clears its enable.
+    unsafe {
+        let _ = narf_time::hpet::disarm(0);
+    }
+}
+
 /// Linux tick-broadcast policy (`tick_device_uses_broadcast`): the HPET
 /// broadcast is needed unless every CPU runs a one-shot LAPIC clockevent
 /// whose timer keeps counting in idle. `oneshot_lapic` = the selected
@@ -128,23 +165,20 @@ pub fn update_broadcast() -> bool {
     // SAFETY: CPUID is always legal at CPL=0.
     let arat = unsafe { narf_arch::x86_64::Features::probe() }.arat;
     let broadcast = needs_hpet_broadcast(oneshot_lapic, arat);
-    let was = USE_HPET_FALLBACK.swap(broadcast, Ordering::AcqRel);
-    if was && !broadcast && STATE.initialised.load(Ordering::Acquire) {
-        // SAFETY: init owns comparator 0; disarming only clears its enable.
-        unsafe {
-            let _ = narf_time::hpet::disarm(0);
+    let was = {
+        let _g = BROADCAST_LOCK.lock();
+        let was = USE_HPET_FALLBACK.swap(broadcast, Ordering::AcqRel);
+        if was && !broadcast && STATE.initialised.load(Ordering::Acquire) {
+            broadcast_shutdown();
         }
-    }
-    if !was && broadcast && STATE.initialised.load(Ordering::Acquire) {
+        was
+    };
+    if !was {
         // Events queued while the broadcast was off were programmed on a
         // LAPIC only. A CPU does not program them again, nor any later event
         // behind them, so the comparator takes over the earliest one here
         // (`tick_broadcast_setup_oneshot` → `tick_broadcast_set_event`).
-        narf_lib::sync::without_interrupts(|| {
-            if let Some(earliest) = narf_time::hrtimer::next_event_cycles_any() {
-                arm_hpet(earliest);
-            }
-        });
+        broadcast_program(u64::MAX);
     }
     broadcast
 }
@@ -213,18 +247,16 @@ fn wheel_arm(deadline_cycles: u64) {
     // Secondary: HPET broadcast only when [`update_broadcast`] found a CPU
     // that cannot rely on its own LAPIC. Preserving an always-on HPET
     // duplicate after a one-shot ARAT LAPIC passed merely delivers the same
-    // deadline twice, from CPU0.
+    // deadline twice, from CPU0. Checked again under the lock.
     if !STATE.initialised.load(Ordering::Acquire) || !USE_HPET_FALLBACK.load(Ordering::Acquire) {
         return;
     }
     // One comparator serves every CPU: arm it for the earliest event of
     // any base, never a later local one that would hide an earlier remote.
-    let Some(earliest) = narf_time::hrtimer::next_event_cycles_any() else {
-        return;
-    };
-    arm_hpet(earliest.min(deadline_cycles));
+    broadcast_program(deadline_cycles);
 }
 
+/// Program comparator 0. Caller holds [`BROADCAST_LOCK`].
 fn arm_hpet(deadline_cycles: u64) {
     let gsi = STATE.gsi.load(Ordering::Relaxed);
     let fsb = STATE.fsb.load(Ordering::Relaxed);
@@ -266,18 +298,33 @@ fn pump_irq() {
     }
     // Clear the HPET status latch + comparator enable. The wheel
     // walk may immediately re-arm; arm_oneshot writes a fresh
-    // enable bit, so disarming first is safe.
-    // SAFETY: HPET singleton alive post-init.
-    unsafe {
-        let _ = narf_time::hpet::disarm(0);
+    // enable bit, so disarming first is safe. An event another CPU programs
+    // just before this is chosen again below.
+    {
+        let _g = BROADCAST_LOCK.lock();
+        broadcast_shutdown();
     }
     // Broadcast expiry: every CPU's due hard timers run here (their
     // callbacks wake by reference and never free); due soft timers are raised
     // on their own CPU. O(1) stack.
-    let next = narf_time::hrtimer::hrtimer_run_all_bases();
-    if next != narf_time::hrtimer::KTIME_MAX && USE_HPET_FALLBACK.load(Ordering::Acquire) {
-        arm_hpet(narf_time::hrtimer::ns_to_deadline_cycles(next));
+    // The callbacks may queue timers, whose arming takes the lock.
+    let _ = narf_time::hrtimer::hrtimer_run_all_bases();
+    broadcast_program(u64::MAX);
+}
+
+/// Bring the HPET back after a sleep that reset it (S3, or a restored
+/// hibernation image): `hpet_resume_counter`, then the clock events on its
+/// comparators, the periodic tick where the HPET is the primary, and the
+/// broadcast (`tick_resume_broadcast`). Runs on the only CPU with
+/// interrupts off, after interrupt remapping, the IOAPIC routes and the
+/// clock are back.
+pub fn resume() {
+    // SAFETY: the syscore phase of a resume: one CPU, interrupts off.
+    if unsafe { narf_time::hpet::resume() }.is_err() {
+        return;
     }
+    super::hpet_clockevent::resume();
+    broadcast_program(u64::MAX);
 }
 
 /// Initialise the timer pump. Must be called once at boot after:

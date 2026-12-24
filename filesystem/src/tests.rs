@@ -10354,6 +10354,229 @@ kernel_test_in!(
     smoke_dotdot_stops_at_a_root_with_another_dentry
 );
 
+/// The root that a pivot put in the place of the namespace's is the root of the
+/// namespace, and no `..` leads out of it, also not for a task whose own root is
+/// further down.
+fn smoke_dotdot_ends_at_the_root_of_the_namespace() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedStart};
+    use alloc::sync::Arc;
+    let Some((ns, _)) = pinned_walk_ns("ns-root-old") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    if ns.store().namespace_root() != "/" {
+        return TestResult::Fail("the root of a new namespace is not at /");
+    }
+    let new = Arc::new(MemFs::with_seeds("ns-root-new", &[]));
+    let auth = bootstrap_mount_authority();
+    if ["old", "sub"]
+        .iter()
+        .any(|dir| !matches!(poll_once_resolve(new.root().mkdir(dir)), Some(Ok(_))))
+        || ns.mount_arc(&auth, "/dir", new).is_err()
+        || ns.attach_old_root("/", "/dir", "/dir/old").is_err()
+        || ns.unmount_tree("/dir/old").is_err()
+    {
+        return TestResult::Fail("could not pivot");
+    }
+    // A copy of the namespace has the copy of its root.
+    for ns in [&ns, &ns.snapshot()] {
+        let Some(root) = ns.store().namespace_root_mount() else {
+            return TestResult::Fail("nothing is mounted at the root of the namespace");
+        };
+        if root.path != "/dir" || ns.mount_id_at("/dir") != Some(root.id) {
+            return TestResult::Fail("the new root is not the root of the namespace");
+        }
+        let Some(sub) = pinned_walk(ns, &root, root.root.clone(), &root, "sub") else {
+            return TestResult::Fail("the walk down did not complete");
+        };
+        let start = PinnedStart {
+            dentry: root.root.clone(),
+            mount: root.clone(),
+        };
+        let bound = PinnedStart {
+            dentry: sub.dir,
+            mount: sub.mount,
+        };
+        for path in ["..", "../..", "old/../../..", "../../marker", "../dir"] {
+            let walk = crate::resolve_pinned_async(
+                start.clone(),
+                bound.clone(),
+                path,
+                true,
+                crate::PinnedScope::default(),
+                &**ns,
+                None,
+            );
+            let Some(Ok(walk)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("the walk up did not complete");
+            };
+            if walk.mount.id != root.id || !Arc::ptr_eq(&walk.dir, &root.root) {
+                return TestResult::Fail(".. led out of the root of the namespace");
+            }
+        }
+        let way = crate::ancestors_async(root.root.clone(), root.clone(), &**ns);
+        if !matches!(poll_once_resolve(way), Some(Ok(way)) if way.len() == 1) {
+            return TestResult::Fail("there is something above the root of the namespace");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_ends_at_the_root_of_the_namespace
+);
+
+/// `step_into` after a `..`: where something is mounted on the directory, the
+/// walk goes on to that. So a root that was moved over the old one stays the
+/// root for everybody.
+fn smoke_dotdot_goes_on_to_what_is_mounted_there() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedStart};
+    use alloc::sync::Arc;
+    let Some((ns, lower)) = pinned_walk_ns("dotdot-lower") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let upper = Arc::new(MemFs::with_seeds("dotdot-upper", &[]));
+    let auth = bootstrap_mount_authority();
+    if !matches!(poll_once_resolve(upper.root().mkdir("sub")), Some(Ok(_)))
+        || ns.mount_arc(&auth, "/dir", upper).is_err()
+        || ns.move_mount("/dir", "/").is_err()
+    {
+        return TestResult::Fail("could not move a mount over the root");
+    }
+    let Some(upper) = (ns.store().namespace_root_mount()).filter(|top| top.id != lower.id) else {
+        return TestResult::Fail("the moved mount is not on top at the root");
+    };
+    let Some(sub) = pinned_walk(&ns, &upper, upper.root.clone(), &upper, "sub") else {
+        return TestResult::Fail("the walk down did not complete");
+    };
+    let bound = PinnedStart {
+        dentry: sub.dir,
+        mount: sub.mount,
+    };
+    let covered = PinnedStart {
+        dentry: lower.root.clone(),
+        mount: lower,
+    };
+    let top = PinnedStart {
+        dentry: upper.root.clone(),
+        mount: upper.clone(),
+    };
+    for (start, bound, path) in [
+        (&top, &bound, ".."),
+        (&top, &bound, "../../.."),
+        (&covered, &covered, "dir/.."),
+        (&covered, &covered, ".."),
+        (&covered, &covered, "../.."),
+    ] {
+        let walk = crate::resolve_pinned_async(
+            start.clone(),
+            bound.clone(),
+            path,
+            true,
+            crate::PinnedScope::default(),
+            &*ns,
+            None,
+        );
+        let Some(Ok(walk)) = poll_once_resolve(walk) else {
+            return TestResult::Fail("the walk up did not complete");
+        };
+        if walk.mount.id != upper.id || !Arc::ptr_eq(&walk.dir, &upper.root) {
+            return TestResult::Fail(".. ended below what is mounted on the directory");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_goes_on_to_what_is_mounted_there
+);
+
+/// The root that a pivot left is still the end for who stands in it or comes
+/// through it, also the one of the first process.
+fn smoke_dotdot_ends_at_a_root_that_was_left() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, bottom)) = pinned_walk_ns("left-bottom") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let first = Arc::new(MemFs::with_seeds("left-first", &[]));
+    let second = Arc::new(MemFs::with_seeds("left-second", &[]));
+    if !matches!(poll_once_resolve(first.root().mkdir("next")), Some(Ok(_)))
+        || !matches!(poll_once_resolve(second.root().mkdir("old")), Some(Ok(_)))
+        || ns.mount_arc(&auth, "/dir", first).is_err()
+    {
+        return TestResult::Fail("could not mount the first root");
+    }
+    ns.store().leave_outside("/dir");
+    let Some(first) = ns.store().namespace_root_mount() else {
+        return TestResult::Fail("the first root is not the root of the namespace");
+    };
+    if ns.mount_arc(&auth, "/dir/next", second).is_err()
+        || ns
+            .attach_old_root("/dir", "/dir/next", "/dir/next/old")
+            .is_err()
+        || ns.unmount_tree("/dir/next/old").is_err()
+    {
+        return TestResult::Fail("could not pivot");
+    }
+    let Some(root) = ns.store().namespace_root_mount() else {
+        return TestResult::Fail("the new root is not the root of the namespace");
+    };
+    for (start, path) in [(&first, ".."), (&first, "../.."), (&bottom, "dir/..")] {
+        let Some(walk) = pinned_walk(&ns, start, start.root.clone(), &root, path) else {
+            return TestResult::Fail("the walk up did not complete");
+        };
+        if walk.mount.id != first.id || !Arc::ptr_eq(&walk.dir, &first.root) {
+            return TestResult::Fail(".. led out of a root that a pivot left");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_ends_at_a_root_that_was_left
+);
+
+/// `attach_mnt(root_mnt, ..)`: the old root goes to `put_old` with what is on it.
+/// What it was moved over is not on it.
+fn smoke_pivot_leaves_what_the_old_root_covers() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, _)) = pinned_walk_ns("covers-bottom") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let covered = Arc::new(MemFs::with_seeds("covers-covered", &[]));
+    let over = Arc::new(MemFs::with_seeds("covers-over", &[]));
+    let next = Arc::new(MemFs::with_seeds("covers-next", &[]));
+    if ["dir", "next"]
+        .iter()
+        .any(|dir| !matches!(poll_once_resolve(over.root().mkdir(dir)), Some(Ok(_))))
+        || !matches!(poll_once_resolve(next.root().mkdir("old")), Some(Ok(_)))
+        || ns.mount_arc(&auth, "/dir", covered).is_err()
+        || ns.mount_arc(&auth, "/up", over).is_err()
+        || ns.move_mount("/up", "/").is_err()
+    {
+        return TestResult::Fail("could not move a mount over the root");
+    }
+    if ns.child_mounts("/").iter().any(|(name, _)| name == "dir") {
+        return TestResult::Fail("a directory lists a mount that is covered");
+    }
+    if ns.mount_arc(&auth, "/next", next).is_err()
+        || ns.attach_old_root("/", "/next", "/next/old").is_err()
+    {
+        return TestResult::Fail("could not pivot from a root moved over another");
+    }
+    if ns.list().iter().any(|path| path == "/next/old/dir") {
+        return TestResult::Fail("the old root brought along what it covers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pivot_leaves_what_the_old_root_covers
+);
+
 /// The kernel mounts `/tmp` and the like before the root. A mount on top of one
 /// of those is found by a walk, and led out of, whether or not the root has a
 /// directory there.

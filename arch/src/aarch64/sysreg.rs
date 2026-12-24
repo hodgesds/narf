@@ -478,27 +478,6 @@ pub unsafe fn write_ttbr1_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Invalidate entire TLB for EL1.
-///
-/// # Safety
-/// Issues a privileged `TLBI VMALLE1`; the caller must execute at EL1.
-/// Stale translations may be used until this completes, so callers must
-/// sequence it correctly with page-table edits.
-#[inline]
-pub unsafe fn tlb_flush_all() {
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: TLBI VMALLE1 is legal at EL1.
-    unsafe {
-        asm!(
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            options(nostack, preserves_flags)
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 /// Invalidate TLB by virtual address for EL1.
 ///
 /// # Safety
@@ -538,6 +517,27 @@ pub unsafe fn isb() {
 //
 // `TLBI ASIDE1IS` operand layout: bits[63:48] = ASID, rest reserved.
 // `TLBI VAE1IS` operand layout: bits[63:48] = ASID, bits[43:0] = VA[55:12].
+
+/// Invalidate every EL1&0 TLB entry of every ASID across all CPUs in the
+/// inner-shareable domain (Linux `flush_tlb_all`).
+///
+/// # Safety
+/// EL1. Callers must sequence it after the page-table edits it covers.
+#[inline]
+pub unsafe fn tlbi_all_inner_shareable() {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: TLBI VMALLE1IS is legal at EL1.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Invalidate every TLB entry tagged with `asid` across all CPUs in
 /// the inner-shareable domain.

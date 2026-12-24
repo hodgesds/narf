@@ -626,6 +626,25 @@ impl RtLockGuard {
         }
         RtLockGuard
     }
+
+    fn try_acquire() -> Option<Self> {
+        // The guard may only exist once the lock is taken: dropping it frees
+        // the lock.
+        match RT_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => Some(RtLockGuard),
+            Err(_) => None,
+        }
+    }
+
+    /// Wait for the lock, or only try it. After a panic its holder may be a
+    /// CPU stopped inside firmware, or this one.
+    fn take(wait: bool) -> Option<Self> {
+        if wait {
+            Some(Self::acquire())
+        } else {
+            Self::try_acquire()
+        }
+    }
 }
 
 impl Drop for RtLockGuard {
@@ -641,9 +660,15 @@ impl Drop for RtLockGuard {
 /// §2.3.4.1; firmware may use SSE and the kernel never saves user
 /// FPU state on syscall entry), and firmware faults contained.
 #[cfg(target_arch = "x86_64")]
-unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+unsafe fn call_env(
+    thunk: unsafe extern "C" fn(*mut u8),
+    data: *mut u8,
+    wait: bool,
+) -> efi_runtime::CallEnd {
     let _preempt = narf_scheduler::preempt_disable();
-    let _serial = RtLockGuard::acquire();
+    let Some(_serial) = RtLockGuard::take(wait) else {
+        return efi_runtime::CallEnd::Busy;
+    };
     // User FP/SIMD state is restored lazily under CR0.TS, and a
     // kernel-mode #NM is fatal: with TS armed, the XSAVE below (or the
     // firmware's first SSE instruction) would fault. The scheduler's
@@ -662,26 +687,33 @@ unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool 
     let completed = guard::call(thunk, data);
     // SAFETY: restores what `save` wrote above.
     unsafe { fpu::restore(area) };
-    if !completed {
-        let (vector, rip, addr) = guard::last_fault();
-        let _ = writeln!(
-            narf_console::Writer,
-            "efi: firmware fault during a runtime call (vector {vector} rip={rip:#x} addr={addr:#x}) — EFI runtime services disabled"
-        );
+    if completed {
+        return efi_runtime::CallEnd::Completed;
     }
-    completed
+    let (vector, rip, addr) = guard::last_fault();
+    let _ = writeln!(
+        narf_console::Writer,
+        "efi: firmware fault during a runtime call (vector {vector} rip={rip:#x} addr={addr:#x}) — EFI runtime services disabled"
+    );
+    efi_runtime::CallEnd::Faulted
 }
 
 /// aarch64: serialised with preemption off. FP/SIMD preservation and
 /// fault containment (Linux `__efi_fpsimd_begin`, the arm64
 /// `efi_runtime_fixup_exception`) are not wired here yet.
 #[cfg(target_arch = "aarch64")]
-unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+unsafe fn call_env(
+    thunk: unsafe extern "C" fn(*mut u8),
+    data: *mut u8,
+    wait: bool,
+) -> efi_runtime::CallEnd {
     let _preempt = narf_scheduler::preempt_disable();
-    let _serial = RtLockGuard::acquire();
-    // SAFETY: forwarded from `narf_efi::runtime::rt_call`.
+    let Some(_serial) = RtLockGuard::take(wait) else {
+        return efi_runtime::CallEnd::Busy;
+    };
+    // SAFETY: forwarded from `narf_efi::runtime::rt_call_env`.
     unsafe { thunk(data) };
-    true
+    efi_runtime::CallEnd::Completed
 }
 
 /// FPU save area for runtime calls (Linux `efi_fpu_begin` /
@@ -774,7 +806,7 @@ mod fpu {
 /// `iretq` lands back in the trampoline, which restores the saved
 /// registers and RFLAGS and returns "aborted". The firmware frames
 /// (and the thunk's) are abandoned without unwinding, which is why
-/// `narf_efi::runtime::rt_call` closures may own nothing with a
+/// `narf_efi::runtime::rt_call_env` closures may own nothing with a
 /// destructor.
 ///
 /// Linux only contains page faults, and leaves faults on page 0 to
@@ -942,7 +974,9 @@ mod tests {
     use narf_memory::paging::PtFlags;
     use narf_memory::{PhysFrame, VirtAddr};
 
-    use super::{call_env, guard, RT_LOCK};
+    use narf_efi::runtime::CallEnd;
+
+    use super::{call_env, guard, RtLockGuard, RT_LOCK};
 
     /// `mov eax, 42; ret`.
     const RETURN_42: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
@@ -1119,13 +1153,13 @@ mod tests {
                 options(nomem, nostack, preserves_flags));
         }
         // SAFETY: the fake firmware is mapped; `call` outlives the call.
-        let completed = unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) };
+        let end = unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>(), true) };
         // SAFETY: as above.
         unsafe {
             core::arch::asm!(".byte 0x66, 0x48, 0x0f, 0x7e, 0xc0", out("rax") after,
                 options(nomem, nostack, preserves_flags));
         }
-        if !completed || call.ret != 0 {
+        if end != CallEnd::Completed || call.ret != 0 {
             return TestResult::Fail("call through the environment failed");
         }
         if after != PATTERN {
@@ -1138,8 +1172,9 @@ mod tests {
             Err(r) => return r,
         };
         let mut call = Call { va: fw.va, ret: 0 };
+        let data = core::ptr::addr_of_mut!(call).cast::<u8>();
         // SAFETY: as above.
-        if unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) } {
+        if unsafe { call_env(call_fake, data, true) } != CallEnd::Faulted {
             return TestResult::Fail("a firmware fault was not reported");
         }
         if RT_LOCK.load(core::sync::atomic::Ordering::Acquire) {
@@ -1148,6 +1183,33 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("efi/runtime", smoke_efi_call_env_preserves_fpu_and_lock);
+
+    /// A call that may not wait gives up while another one is in progress, and
+    /// does not enter firmware or take the lock from it.
+    fn smoke_efi_call_env_does_not_wait() -> TestResult {
+        let _cpu = narf_scheduler::preempt_disable();
+        let fw = match FakeFirmware::map(RETURN_42) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        let mut call = Call { va: fw.va, ret: 0 };
+        let data = core::ptr::addr_of_mut!(call).cast::<u8>();
+        let held = RtLockGuard::acquire();
+        // SAFETY: the fake firmware is mapped; `call` outlives the call.
+        let busy = unsafe { call_env(call_fake, data, false) };
+        let kept = RT_LOCK.load(core::sync::atomic::Ordering::Acquire);
+        drop(held);
+        if busy != CallEnd::Busy || call.ret != 0 || !kept {
+            return TestResult::Fail("a nonblocking call must give up on a busy runtime");
+        }
+        // SAFETY: as above.
+        let free = unsafe { call_env(call_fake, data, false) };
+        if free != CallEnd::Completed || call.ret != 42 {
+            return TestResult::Fail("a nonblocking call must run on a free runtime");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_call_env_does_not_wait);
 }
 
 /// The Memory Attributes Table on real memory, in boot order: the

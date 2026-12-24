@@ -326,7 +326,10 @@ pub(crate) fn bump_alloc(layout: Layout) -> *mut u8 {
 // called with a pointer/layout pair this allocator previously handed
 // out: bootstrap-arena pointers are routed away from the slab (they are
 // never freed), and all other pointers go back to the backend that
-// produced them. Concurrent calls are serialised through the backend's
+// produced them. While the kernel panics, only the panicking CPU still
+// allocates: from the panic reserve first, which nobody else uses, and it
+// frees nothing to the backend, whose locks a stopped CPU may hold.
+// Concurrent calls are serialised through the backend's
 // own atomics (the bump path is a lock-free CAS loop), so the impl is
 // sound under the multi-threaded use the global allocator sees.
 /// Maximum background-reclaim target published by one failed
@@ -376,6 +379,12 @@ unsafe fn alloc_once_or_request(
 // the caller may hold arbitrary locks.
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if narf_lib::panic_cpu::on_this_cpu() {
+            let block = crate::panic_reserve::alloc(layout);
+            if !block.is_null() {
+                return block;
+            }
+        }
         // First-allocation lazy default: if no backend is installed
         // yet, plant `&BUMP_BACKEND` so the very first allocation
         // (which fires before `init_from_map` runs) succeeds.
@@ -395,6 +404,10 @@ unsafe impl GlobalAlloc for BumpAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if narf_lib::panic_cpu::on_this_cpu() {
+            crate::panic_reserve::dealloc(ptr, layout);
+            return;
+        }
         // Pointers from the bootstrap arena can't be freed (bump
         // doesn't track sizes per slot). Route them away from
         // whatever backend is currently installed — once the slab

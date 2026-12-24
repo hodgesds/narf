@@ -167,8 +167,18 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
             if WriteSync::of_description(status) != WriteSync::None {
                 sb_flags |= narf_filesystem::sb_flags::SYNCHRONOUS;
             }
-            let synced = XattrTarget::File(endpoint.ops).sync_if_asked(sb_flags);
-            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
+            // The sync is part of `->fallocate`, and `vfs_fallocate` sends the
+            // event only for one that succeeded.
+            match XattrTarget::File(endpoint.ops.clone()).sync_if_asked(sb_flags) {
+                Ok(()) => {
+                    crate::mqueue::notify_modify_description(
+                        &endpoint.description,
+                        &*endpoint.ops,
+                    );
+                    ctx.set_return(SyscallReturn::ok(0));
+                }
+                Err(errno) => ctx.set_return(errno_ret(errno)),
+            }
         }
         Err(narf_filesystem::FsError::Unsupported) => ctx.set_return(errno_ret(EOPNOTSUPP)),
         Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
