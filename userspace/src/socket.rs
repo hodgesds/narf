@@ -6135,7 +6135,9 @@ impl SocketFile {
                 // hung-up client fd — epoll kept returning it ready, but with
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
-                let rx_closed = rx.is_closed();
+                // A FIN behind bytes that a sockmap verdict still has to judge
+                // or deliver is not here yet.
+                let rx_closed = rx.is_closed() && !rx.psock.eof_held();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
                 // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
                 // readable at any count so the reader sees the close.
@@ -14503,7 +14505,12 @@ impl SocketFile {
             && tx.take_reset()
         {
             Err(SockError::Stack(errno::ECONNRESET as i32))
-        } else if n == 0 && !buf.is_empty() && !rx.is_closed() {
+        } else if n == 0
+            && !buf.is_empty()
+            // The end of the stream comes after what the socket's psock still
+            // has for this reader, and after what it put in the ring since.
+            && (!rx.is_closed() || (inet && (rx.psock.eof_held() || rx.has_data())))
+        {
             Err(SockError::WouldBlock)
         } else {
             Ok((n, None))
@@ -15001,6 +15008,9 @@ struct RingSample {
     shutdown: u8,
     reset: bool,
     urgent: bool,
+    /// The ring is closed, but the reader's sockmap psock still has bytes
+    /// from before that ([`sockmap::RingPsock::eof_held`]).
+    eof_held: bool,
 }
 
 struct RingInner {
@@ -15256,9 +15266,10 @@ impl RingBuf {
             shutdown,
             reset,
             urgent: urgent_pending,
+            eof_held,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
-        let readable = data || closed;
+        let readable = data || (closed && !eof_held);
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
         // for a full-but-closed ring stranded it — no further publish
@@ -15279,10 +15290,10 @@ impl RingBuf {
         if writable {
             add |= POLL_OUT | POLL_WRNORM;
         }
-        if closed {
+        if closed && !eof_held {
             add |= crate::epoll::EPOLLRDHUP;
         }
-        if shutdown & Self::HUNG_UP != 0 {
+        if shutdown & Self::HUNG_UP != 0 && !eof_held {
             add |= POLL_HUP;
         }
         if reset {
@@ -15337,11 +15348,13 @@ impl RingBuf {
     /// that still saw the ring open has the smaller number.
     fn sample(&self, g: &mut RingInner) -> RingSample {
         g.sample_seq += 1;
+        let shutdown = self.shutdown.load(Ordering::Acquire);
         RingSample {
             seq: g.sample_seq,
             data: !g.buf.is_empty() || !g.packets.is_empty(),
             space: g.has_space(),
-            shutdown: self.shutdown.load(Ordering::Acquire),
+            eof_held: shutdown & Self::DIRECTION_CLOSED != 0 && self.psock.eof_held(),
+            shutdown,
             reset: self.reset.load(Ordering::Acquire),
             urgent: g.urgent_byte.is_some(),
         }

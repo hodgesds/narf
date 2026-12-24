@@ -518,8 +518,9 @@ fn eof_after_backlog() -> Result<(), &'static str> {
             read_all(c.server) == Err(EAGAIN),
             "end of stream before the last message",
         )?;
+        let p = tcp_core::poll_state(c.server);
         check(
-            !tcp_core::readable(c.server) && !tcp_core::poll_state(c.server).readable,
+            !tcp_core::readable(c.server) && !p.readable && !p.rdhup,
             "poll reported what a read does not give",
         )?;
         gate.open.store(true, Ordering::Relaxed);

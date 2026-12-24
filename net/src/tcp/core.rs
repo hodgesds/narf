@@ -2933,8 +2933,10 @@ pub fn poll_state(id: u32) -> PollState {
     // `sk_is_readable`: what a sockmap verdict or redirect left to read.
     if let Some((queued, blocked)) = crate::tcp_bpf::poll(id) {
         if blocked {
+            // The peer's FIN is behind those bytes, so it is not here yet.
             p.readable = false;
             p.rcv_bytes = 0;
+            p.rdhup = false;
         }
         if queued != 0 {
             p.readable = true;

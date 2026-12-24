@@ -39,6 +39,7 @@
 //!   its psock instead of its receive ring while it has a receive verdict
 //!   ([`RingPsock`]), and what the verdict passes is written into that ring,
 //!   so `recv`, `poll` and every reader see it as ordinary received data.
+//!   The peer's end of stream is reported after the last of it.
 //! * **Receive**, kernel TCP: `narf_net::tcp_bpf` takes the connection's
 //!   received stream as segments arrive, and holds what the verdict passes
 //!   or another socket redirects here until this socket reads it.
@@ -116,6 +117,14 @@ impl RingPsock {
             return None;
         }
         self.rx.lock().as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Whether the reading socket's psock still has bytes that may be for
+    /// its reader. A FIN in this ring came after them, so it counts only
+    /// once they are gone; the psock then says so
+    /// ([`PsockSocket::psock_rx_progress`]).
+    pub(super) fn eof_held(&self) -> bool {
+        self.rx_psock().is_some_and(|p| p.rx_pending())
     }
 
     fn set_rx(&self, psock: Option<&Arc<Psock>>) {
@@ -500,6 +509,10 @@ impl PsockSocket for SocketFile {
                 .is_some_and(|tcb| narf_net::tcp_bpf::set_rx(tcb, psock.is_some()));
         };
         rx.psock.set_rx(psock);
+        if psock.is_none() && rx.is_closed() {
+            // Nothing holds back the end of the stream any more.
+            rx.sync_readiness(narf_filesystem::POLL_IN);
+        }
         true
     }
 
@@ -509,6 +522,11 @@ impl PsockSocket for SocketFile {
             // the work item, as it is another socket's backlog.
             if let Some(writer) = rx.psock.writer_psock() {
                 skmsg::schedule(&writer, 0);
+            }
+            if rx.is_closed() {
+                // A reader that waited for the end of the stream.
+                rx.sync_readiness(narf_filesystem::POLL_IN);
+                rx.wake_reader();
             }
         } else if let Some(tcb) = self.kernel_tcb_id() {
             narf_net::tcp_bpf::rx_progress(tcb);

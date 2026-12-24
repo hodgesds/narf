@@ -590,6 +590,63 @@ fn smoke_sockmap_msg_verdicts_over_tcp() -> TestResult {
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_msg_verdicts_over_tcp);
 
+/// A proxy between two loopback connections whose receiver does not read at
+/// first: the sender is stopped, its close is not reported while judged and
+/// unjudged bytes still wait, and every byte arrives.
+fn smoke_sockmap_slow_redirect_over_loopback() -> TestResult {
+    with_setup(|| {
+        let (_l1, c1, s1) = tcp_pair(47_650)?;
+        let (_l2, c2, s2) = tcp_pair(47_651)?;
+        let map = sockmap(8, 4)?;
+        let verdict = redirect("bpf_sk_redirect_map", &map, 1, 0);
+        let _p = map_with(&map, &[(BPF_SK_SKB_STREAM_VERDICT, &verdict)], &[&s1, &s2])?;
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let byte = |i: usize| (i ^ (i >> 8) ^ (i >> 16)) as u8;
+        let mut sent = 0;
+        while sent < LIMIT {
+            let chunk: Vec<u8> = (sent..sent + 16 * 1024).map(byte).collect();
+            match send(&c1, &chunk) {
+                Some(n) if n > 0 => sent += n as usize,
+                Some(EAGAIN) => break,
+                _ => return Err("a send towards a slow redirect failed"),
+            }
+        }
+        if sent >= LIMIT {
+            return Err("a slow redirect target did not stop the sender");
+        }
+        drop(c1);
+        if recv_all(&s1) != Err(EAGAIN) {
+            return Err("end of stream before the last byte was judged");
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut got = 0;
+        // One read frees at least one byte, and as a rule the whole buffer.
+        for _ in 0..sent {
+            let r = call(
+                Syscall::SocketRecv.raw(),
+                a4(c2.0, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0),
+            )
+            .unwrap_or(EIO);
+            if r <= 0 {
+                break;
+            }
+            let n = r as usize;
+            if (got..got + n).zip(&buf[..n]).any(|(i, b)| byte(i) != *b) {
+                return Err("a slow redirect changed the stream");
+            }
+            got += n;
+        }
+        if got != sent {
+            return Err("a slow redirect lost bytes");
+        }
+        if recv_all(&s1) != Ok(Vec::new()) {
+            return Err("no end of stream after the last byte");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_slow_redirect_over_loopback);
+
 /// The receive side between two loopback connections: a stream parser and
 /// verdict on one socket redirect what its peer writes to the other
 /// connection's egress, or into the other socket's own receive queue; an
