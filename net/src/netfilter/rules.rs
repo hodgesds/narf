@@ -18,6 +18,31 @@ use super::conntrack::CtState;
 use super::{HookPoint, Tuple, Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6};
 use crate::nft_expr::{self, Data, Expr};
 
+#[cfg(feature = "cgroup")]
+pub(crate) use narf_memory::KernelCharge as Charge;
+
+/// Nothing is charged without memory cgroups.
+#[cfg(not(feature = "cgroup"))]
+#[derive(Debug, Default)]
+pub(crate) struct Charge(());
+
+#[cfg(not(feature = "cgroup"))]
+impl Charge {
+    pub(crate) fn current(_bytes: u64) -> Option<Self> {
+        Some(Self(()))
+    }
+}
+
+/// Charge an object of the ruleset to the memory cgroup of the task that
+/// makes it, as Linux does with `GFP_KERNEL_ACCOUNT`: `T`, and `more` bytes
+/// that it points to. The copies of the object share the charge, which goes
+/// back to that cgroup with the last of them. `None` where a `memory.max`
+/// refuses it.
+pub(crate) fn account<T>(more: usize) -> Option<Arc<Charge>> {
+    let bytes = core::mem::size_of::<T>().saturating_add(more);
+    Charge::current(bytes as u64).map(Arc::new)
+}
+
 /// Direction relative to the interface a packet is leaving or
 /// arriving on. Useful for the `iifname` / `oifname` distinction
 /// in nftables.
@@ -129,6 +154,7 @@ pub struct Rule {
     pub handle: u64,
     /// `NFTA_RULE_USERDATA`: comments of the program that made the rule.
     pub userdata: Vec<u8>,
+    _charge: Arc<Charge>,
 }
 
 impl Rule {
@@ -139,17 +165,21 @@ impl Rule {
             exprs: Vec::new(),
             handle: 0,
             userdata: Vec::new(),
+            _charge: Arc::default(),
         }
     }
 
-    /// A rule of nftables.
-    pub fn nft(handle: u64, exprs: Vec<Expr>, userdata: Vec<u8>) -> Self {
-        Self {
+    /// A rule of nftables. `None` when the memory cgroup has no room for it.
+    pub fn nft(handle: u64, mut exprs: Vec<Expr>, userdata: Vec<u8>) -> Option<Self> {
+        exprs.shrink_to_fit();
+        let size = core::mem::size_of_val(exprs.as_slice()) + userdata.len();
+        Some(Self {
+            _charge: account::<Self>(size)?,
             exprs,
             handle,
             userdata,
             ..Self::new(Match::any(), Verdict::Accept)
-        }
+        })
     }
 
     /// Whether the rule reads connection-tracking state, which is then
@@ -188,6 +218,7 @@ pub struct Chain {
     pub jumps: u32,
     /// `NFTA_CHAIN_USERDATA`.
     pub userdata: Vec<u8>,
+    _charge: Arc<Charge>,
 }
 
 impl Chain {
@@ -201,6 +232,19 @@ impl Chain {
             rules: Vec::new(),
             jumps: 0,
             userdata: Vec::new(),
+            _charge: Arc::default(),
+        }
+    }
+
+    /// Charge the chain to the current task's memory cgroup. False when that
+    /// has no room for it.
+    pub fn charge(&mut self) -> bool {
+        match account::<Self>(self.name.len() + self.userdata.len()) {
+            Some(charge) => {
+                self._charge = charge;
+                true
+            }
+            None => false,
         }
     }
 
@@ -245,6 +289,8 @@ pub struct Elem {
     pub data: Option<ElemData>,
     /// `NFTA_SET_ELEM_USERDATA`.
     pub userdata: Option<Arc<[u8]>>,
+    /// Shared by the elements of one message.
+    pub(crate) _charge: Option<Arc<Charge>>,
 }
 
 /// A set or map (`struct nft_set`).
@@ -272,6 +318,7 @@ pub struct NftSet {
     /// Shared by the copies of the set, until one of them gains or loses an
     /// element.
     pub elements: Arc<BTreeMap<ElemKey, Elem>>,
+    pub(crate) _charge: Arc<Charge>,
 }
 
 /// `key` as an [`ElemKey`] has it. It is at most [`KEY_BYTES`] long.
@@ -315,6 +362,7 @@ pub struct Table {
     pub userdata: Vec<u8>,
     pub chains: Vec<Arc<Chain>>,
     pub sets: Vec<Arc<NftSet>>,
+    _charge: Arc<Charge>,
 }
 
 impl Table {
@@ -327,6 +375,19 @@ impl Table {
             userdata: Vec::new(),
             chains: Vec::new(),
             sets: Vec::new(),
+            _charge: Arc::default(),
+        }
+    }
+
+    /// Charge the table to the current task's memory cgroup. False when that
+    /// has no room for it.
+    pub fn charge(&mut self) -> bool {
+        match account::<Self>(self.name.len() + self.userdata.len()) {
+            Some(charge) => {
+                self._charge = charge;
+                true
+            }
+            None => false,
         }
     }
 

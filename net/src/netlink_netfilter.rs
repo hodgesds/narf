@@ -16,7 +16,9 @@ use alloc::vec::Vec;
 
 use crate::netfilter::filter::Filter;
 use crate::netfilter::{NetfilterAdminHandle, NetfilterRights, NFPROTO_IPV4, NFPROTO_UNSPEC};
-use crate::netlink_nft::{self, Message, Refused, Transaction, EINVAL, ENOENT, EOPNOTSUPP, EPERM};
+use crate::netlink_nft::{
+    self, Message, Refused, Transaction, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, EPERM,
+};
 
 const NLMSG_HDRLEN: usize = 16;
 /// Types below are netlink's own (`NLMSG_MIN_TYPE`).
@@ -323,6 +325,8 @@ enum End<'a> {
     /// A message cannot be read, or another batch begins in this one: nothing
     /// is applied or answered.
     Malformed,
+    /// There is no memory for a message: that is the only answer.
+    NoMemory,
 }
 
 /// Read the messages of a batch behind its first and apply them to
@@ -354,6 +358,9 @@ fn read_batch<'a>(
         } else {
             transaction.change(message)
         };
+        if result == Err(ENOMEM) {
+            return End::NoMemory;
+        }
         // After an error the rest is read all the same, so that the program
         // hears of all errors.
         failed |= result.is_err();
@@ -401,6 +408,7 @@ fn run_batch(net_ns_id: u64, begin: &Request<'_>, rest: &[u8]) -> Vec<Vec<u8>> {
             End::Done(end) => end,
             End::Abort => return replies,
             End::Malformed => return Vec::new(),
+            End::NoMemory => return alloc::vec![ack(ENOMEM, begin)],
         };
         let ruleset = match transaction.finish() {
             Ok(ruleset) => ruleset,

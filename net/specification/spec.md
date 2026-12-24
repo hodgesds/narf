@@ -1821,6 +1821,12 @@ length; the rulesets of Docker, firewalld and kube-proxy repeat only chains of
 a rule or two, once for each service and endpoint, and stay below. There is no
 sysctl for the bound.
 
+Tables, chains, rules, sets and elements are charged to the memory cgroup of
+the task that makes them (`GFP_KERNEL_ACCOUNT`), and the bytes go back to it
+with the object, at the latest with the network namespace. Where a
+`memory.max` refuses a charge, `ENOMEM` for the batch's header is the only
+answer and nothing is changed (`nfnetlink_rcv_batch`).
+
 A rule is a list of expressions that work on 64 bytes of registers
 (`net/src/nft_expr.rs`): `immediate`, `payload` loads from the network and
 transport headers, `meta` (`length`, `protocol`, `iif`, `oif`, `iifname`,

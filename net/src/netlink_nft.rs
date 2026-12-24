@@ -18,7 +18,7 @@ use core::ops::Bound;
 
 use crate::netfilter::filter::Ruleset;
 use crate::netfilter::rules::{
-    padded_key, BaseHook, Chain, Elem, ElemData, ElemKey, NftSet, Rule, Table, KEY_BYTES,
+    account, padded_key, BaseHook, Chain, Elem, ElemData, ElemKey, NftSet, Rule, Table, KEY_BYTES,
     NFT_SET_ANONYMOUS, NFT_SET_CONSTANT, NFT_SET_INTERVAL, NFT_SET_MAP,
 };
 use crate::netfilter::{self, HookPoint, NFPROTO_IPV4, NFPROTO_UNSPEC};
@@ -32,6 +32,7 @@ use crate::nft_expr::{
 
 pub(crate) const EPERM: i32 = 1;
 pub(crate) const ENOENT: i32 = 2;
+pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EBUSY: i32 = 16;
 pub(crate) const EEXIST: i32 = 17;
 pub(crate) const EINVAL: i32 = 22;
@@ -1151,6 +1152,9 @@ impl Transaction {
         if !exists {
             let table = self.ruleset.add_table(message.family, name);
             table.userdata = attrs[NFTA_TABLE_USERDATA].unwrap_or(&[]).to_vec();
+            if !table.charge() {
+                return Err(ENOMEM);
+            }
         }
         Ok(())
     }
@@ -1241,6 +1245,9 @@ impl Transaction {
             chain.registered = registered;
             chain.policy = policy.unwrap_or(netfilter::Verdict::Accept);
             chain.userdata = attrs[NFTA_CHAIN_USERDATA].unwrap_or(&[]).to_vec();
+            if !chain.charge() {
+                return Err(ENOMEM);
+            }
             table.chains.push(Arc::new(chain));
             return Ok(());
         };
@@ -1369,7 +1376,7 @@ impl Transaction {
             None => table.next_handle(),
         };
         let userdata = attrs[NFTA_RULE_USERDATA].unwrap_or(&[]).to_vec();
-        let rule = Rule::nft(handle, exprs, userdata);
+        let rule = Rule::nft(handle, exprs, userdata).ok_or(ENOMEM)?;
         table.bind(&rule);
         let place = &mut table.chain_mut(chain).ok_or(ENOENT)?.rules;
         let old = replace.then(|| place.remove(index));
@@ -1455,9 +1462,11 @@ impl Transaction {
             return Err(ENOENT);
         }
         let handle = table.next_handle();
+        let more = set.name.len() + set.fields.len() + set.userdata.len();
         let set = NftSet {
             name: set_name(table, &set.name)?,
             handle,
+            _charge: account::<NftSet>(more).ok_or(ENOMEM)?,
             ..set
         };
         table.sets.push(Arc::new(set));
@@ -1503,9 +1512,15 @@ impl Transaction {
             return Err(EBUSY);
         }
         let mut new = Vec::new();
+        let mut more = 0;
         for (_, raw) in entries(list) {
-            new.push(read_element(table, set, raw)?);
+            let (key, elem) = read_element(table, set, raw)?;
+            // The nodes of the tree are between half and all full.
+            more += 3 * core::mem::size_of::<(ElemKey, Elem)>() / 2;
+            more += elem.userdata.as_ref().map_or(0, |data| data.len());
+            new.push((key, elem));
         }
+        let charge = account::<Elem>(more).ok_or(ENOMEM)?;
         let handle = set.handle;
         let set = table.set_mut(handle).ok_or(ENOENT)?;
         let ranges = set.flags & NFT_SET_INTERVAL != 0;
@@ -1513,7 +1528,7 @@ impl Transaction {
         let mut jumps = Vec::new();
         let last = new.last().map(|(key, _)| *key);
         let mut added = Vec::with_capacity(new.len());
-        for (key, elem) in new {
+        for (key, mut elem) in new {
             if let Some(existing) = elements.get(&key) {
                 if existing.data != elem.data || message.flags & NLM_F_EXCL != 0 {
                     return Err(EEXIST);
@@ -1523,6 +1538,7 @@ impl Transaction {
             if let Some(ElemData::Verdict(verdict)) = elem.data {
                 jumps.push(verdict);
             }
+            elem._charge = Some(charge.clone());
             elements.insert(key, elem);
             added.push(key);
         }
@@ -1742,6 +1758,7 @@ fn read_set(attrs: &Attrs<'_, 21>) -> Result<NftSet, i32> {
         userdata: attrs[NFTA_SET_USERDATA].unwrap_or(&[]).to_vec(),
         bindings: 0,
         elements: Arc::default(),
+        _charge: Arc::default(),
     })
 }
 
@@ -1825,7 +1842,12 @@ fn read_element(table: &Table, set: &NftSet, raw: &[u8]) -> Result<(ElemKey, Ele
     let userdata = attrs[NFTA_SET_ELEM_USERDATA]
         .filter(|raw| !raw.is_empty())
         .map(Arc::from);
-    Ok((key, Elem { data, userdata }))
+    let elem = Elem {
+        data,
+        userdata,
+        _charge: None,
+    };
+    Ok((key, elem))
 }
 
 /// Whether the range that begins at `key` lies in another, or another begins
