@@ -73,6 +73,9 @@ pub struct FrameMode {
     pub frame_index: u8,
     pub width: u16,
     pub height: u16,
+    /// `dwMaxVideoFrameBufferSize`; 0 for frame-based formats, whose
+    /// descriptor has no such field.
+    pub max_frame_buffer_size: u32,
     /// Discrete frame intervals in 100 ns units.
     pub frame_intervals: Vec<u32>,
     /// Continuous interval range (min/max/step in 100 ns units).
@@ -161,6 +164,19 @@ impl FrameMode {
             return mn;
         }
         self.default_frame_interval
+    }
+}
+
+impl PixelFmt {
+    /// Bits per pixel of the uncompressed formats this driver knows, which the
+    /// descriptor's `bBitsPerPixel` gives Linux. `None` otherwise: the frame
+    /// size can't be computed.
+    pub const fn bits_per_pixel(self) -> Option<u32> {
+        match self {
+            PixelFmt::Yuyv => Some(16),
+            PixelFmt::Nv12 => Some(12),
+            _ => None,
+        }
     }
 }
 
@@ -292,6 +308,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         frame_index: fr.frame_index,
                         width: fr.width,
                         height: fr.height,
+                        max_frame_buffer_size: fr.max_video_frame_buffer_size,
                         frame_intervals: fr.frame_intervals,
                         continuous_min: fr.continuous_min,
                         continuous_max: fr.continuous_max,
@@ -327,6 +344,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         frame_index: fr.frame_index,
                         width: fr.width,
                         height: fr.height,
+                        max_frame_buffer_size: fr.max_video_frame_buffer_size,
                         frame_intervals: fr.frame_intervals,
                         continuous_min: fr.continuous_min,
                         continuous_max: fr.continuous_max,
@@ -356,6 +374,7 @@ pub fn parse_streaming_descriptors(blob: &[u8]) -> Result<Vec<StreamFormat>, Str
                         frame_index: fr.frame_index,
                         width: fr.width,
                         height: fr.height,
+                        max_frame_buffer_size: 0,
                         frame_intervals: fr.frame_intervals,
                         continuous_min: fr.continuous_min,
                         continuous_max: fr.continuous_max,

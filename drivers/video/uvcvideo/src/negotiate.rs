@@ -11,6 +11,8 @@
 //!   UVC `bFormatIndex`/`bFrameIndex` (Linux `uvc_v4l2_try_format()`), and
 //!   the `VIDIOC_S_PARM` frame interval to one the frame supports (Linux
 //!   `uvc_try_frame_interval()`).
+//! * [`fixup`] corrects the camera's PROBE answer (Linux
+//!   `uvc_fixup_video_ctrl()`).
 //! * [`streaming_alts`] / [`select_alt`] pick the least-bandwidth
 //!   isochronous alternate setting that carries the committed
 //!   `dwMaxPayloadTransferSize` (Linux `uvc_video_init()` /
@@ -19,6 +21,7 @@
 
 use alloc::vec::Vec;
 
+use crate::commit::VsProbeCommit;
 use crate::streaming::StreamFormat;
 
 /// A committed format resolved to UVC indices.
@@ -58,6 +61,53 @@ pub fn select_format(
                     },
                 })
         })
+}
+
+/// Correct what cameras get wrong in their PROBE answer, as Linux
+/// `uvc_fixup_video_ctrl()` does before it commits the answer.
+///
+/// `dwMaxVideoFrameSize` of an uncompressed format is computed from the frame's
+/// dimensions ("several UVC chipsets screw up dwMaxVideoFrameBufferSize
+/// completely", `uvc_parse_frame()`), and a compressed format's 0 from a device
+/// older than UVC 1.1 is replaced by the frame descriptor's value.
+/// `dwMaxPayloadTransferSize` loses a sign extension from 16 to 32 bits, and is
+/// no more than the largest isochronous alternate setting carries.
+///
+/// Not done here: Linux's per-camera quirks (Elgato Cam Link 4K,
+/// `UVC_QUIRK_FIX_BANDWIDTH`), and frame-based formats with `bVariableSize` 0,
+/// which it treats as uncompressed.
+pub fn fixup(
+    accepted: &mut VsProbeCommit,
+    formats: &[StreamFormat],
+    alts: &[StreamingAlt],
+    bcd_uvc: u16,
+) {
+    let Some(format) = formats
+        .iter()
+        .find(|f| f.format_index == accepted.format_index)
+    else {
+        return;
+    };
+    let Some(frame) = format
+        .frames
+        .iter()
+        .find(|m| m.frame_index == accepted.frame_index)
+    else {
+        return;
+    };
+    if let Some(bits) = format.pixel_fmt.bits_per_pixel() {
+        let size = u64::from(frame.width) * u64::from(frame.height) * u64::from(bits) / 8;
+        accepted.max_video_frame_size = u32::try_from(size).unwrap_or(u32::MAX);
+    } else if accepted.max_video_frame_size == 0 && bcd_uvc < 0x0110 {
+        accepted.max_video_frame_size = frame.max_frame_buffer_size;
+    }
+    if accepted.max_payload_transfer_size & 0xffff_0000 == 0xffff_0000 {
+        accepted.max_payload_transfer_size &= 0xffff;
+    }
+    let isoch = alts.iter().filter(|a| a.isoch).map(|a| a.payload);
+    if let Some(limit) = isoch.max() {
+        accepted.max_payload_transfer_size = accepted.max_payload_transfer_size.min(limit);
+    }
 }
 
 /// One streaming alternate setting of the VideoStreaming interface.
@@ -229,6 +279,39 @@ mod tests {
     }
 
     #[test]
+    fn probe_answers_are_corrected_as_linux_does() {
+        let f = formats();
+        let answer = |format_index, frame_index, size| VsProbeCommit {
+            format_index,
+            frame_index,
+            max_video_frame_size: size,
+            max_payload_transfer_size: 0xffff_f000,
+            ..Default::default()
+        };
+        // Uncompressed: the dimensions decide, whatever the camera says.
+        let mut yuyv = answer(1, 1, u32::MAX);
+        fixup(&mut yuyv, &f, &[], 0x0150);
+        assert_eq!(yuyv.max_video_frame_size, 640 * 480 * 2);
+        assert_eq!(yuyv.max_payload_transfer_size, 0xf000);
+        // Compressed: only a 0 from an old device is replaced.
+        let mut old = answer(2, 1, 0);
+        fixup(&mut old, &f, &streaming_alts(&camera(), 1), 0x0100);
+        assert_eq!(old.max_video_frame_size, 1280 * 720 * 2);
+        // The largest isochronous alternate carries 3072 bytes.
+        assert_eq!(old.max_payload_transfer_size, 3072);
+        let mut new = answer(2, 1, 0);
+        fixup(&mut new, &f, &[], 0x0110);
+        assert_eq!(new.max_video_frame_size, 0);
+        let mut given = answer(2, 1, 500_000);
+        fixup(&mut given, &f, &[], 0x0100);
+        assert_eq!(given.max_video_frame_size, 500_000);
+        // An answer that names no advertised frame is left alone.
+        let mut unknown = answer(9, 1, 7);
+        fixup(&mut unknown, &f, &[], 0x0100);
+        assert_eq!(unknown.max_video_frame_size, 7);
+    }
+
+    #[test]
     fn requested_interval_snaps_to_what_the_frame_supports() {
         let f = formats();
         let yuyv = u32::from_le_bytes(*b"YUYV");
@@ -241,6 +324,7 @@ mod tests {
             frame_index: 1,
             width: 640,
             height: 480,
+            max_frame_buffer_size: 640 * 480 * 2,
             frame_intervals: list,
             continuous_min: cont.map(|c| c.0),
             continuous_max: cont.map(|c| c.1),

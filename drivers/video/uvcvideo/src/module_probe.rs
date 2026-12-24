@@ -21,8 +21,9 @@
 //! 2. **register** publishes `/dev/video<N>` and waits for requests.
 //! 3. **STREAMON** runs the same negotiation as the built-in driver and
 //!    as Linux `uvc_video_start_streaming()`: PROBE SET_CUR with the
-//!    format the application set, PROBE GET_CUR, COMMIT SET_CUR with what
-//!    the camera accepted, then SET_INTERFACE to the least-bandwidth
+//!    format the application set, PROBE GET_CUR, COMMIT SET_CUR with the
+//!    camera's answer as [`negotiate::fixup`] corrects it, then
+//!    SET_INTERFACE to the least-bandwidth
 //!    alternate setting whose packets fit `dwMaxPayloadTransferSize`
 //!    (`uvc_init_video_isoc()`), or to the bulk alternate. Only then does
 //!    it answer the request, so a refused format fails the ioctl.
@@ -95,12 +96,15 @@ const CTRL_MAX: usize = 8;
 const CONFIG_BUF: usize = 4096;
 /// Largest single transfer the datapath accepts (`MAX_TRANSFER`).
 const MAX_TRANSFER: usize = 4096;
+/// Largest frame the video node takes (`narf_bus::module_usb::MAX_VIDEO_FRAME`).
+const MAX_VIDEO_FRAME: u32 = 32 << 20;
 /// Streaming transfers kept posted: the xHCI isochronous pipeline depth.
 const TD_DEPTH: usize = 4;
 /// Consecutive failed streaming transfers before the stream is torn down.
 const MAX_STREAM_ERRORS: u32 = 32;
 
 const EAGAIN: i32 = -11;
+const ENOMEM: i32 = -12;
 const EIO: i32 = -5;
 const EBUSY: i32 = -16;
 const ENODEV: i32 = -19;
@@ -317,6 +321,9 @@ struct State {
     accepted: Option<VsProbeCommit>,
     alt: Option<StreamingAlt>,
     td_len: usize,
+    /// Where a finished streaming transfer is copied, `td_len` bytes while a
+    /// stream runs.
+    packet: Vec<u8>,
     /// Streaming transfers, oldest first: payloads are fed in submission
     /// order.
     tds: VecDeque<u64>,
@@ -646,12 +653,12 @@ impl Device {
     }
 
     /// The camera's PROBE answer, checked exactly as the built-in binder
-    /// checks it (`negotiate_and_activate_video_stream_with`).
+    /// checks it (`negotiate_and_activate_video_stream_with`), then corrected.
     fn validate(&self, state: &State, bytes: &[u8]) -> Option<VsProbeCommit> {
         if bytes.len() < VsProbeCommit::len_for(state.bcd_uvc) {
             return None;
         }
-        let accepted = VsProbeCommit::decode(bytes).ok()?;
+        let mut accepted = VsProbeCommit::decode(bytes).ok()?;
         if bytes.len() >= VsProbeCommit::LEN_V15 {
             if !accepted.accepted_versions_valid() {
                 return None;
@@ -663,6 +670,7 @@ impl Device {
                 return None;
             }
         }
+        negotiate::fixup(&mut accepted, &state.formats, &state.alts, state.bcd_uvc);
         Some(accepted)
     }
 
@@ -715,11 +723,39 @@ impl Device {
                 let stream_based = state.formats.iter().any(|f| {
                     f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
                 });
+                // The kernel takes no larger frame. A compressed format's bound
+                // is a worst case that its frames stay below, so it is capped;
+                // an uncompressed frame above the limit can't be streamed.
+                let size = accepted.max_video_frame_size;
+                let raw = state.formats.iter().any(|f| {
+                    f.format_index == accepted.format_index
+                        && f.pixel_fmt.bits_per_pixel().is_some()
+                });
+                let frame_bound = match size {
+                    0 => MAX_VIDEO_FRAME,
+                    _ => size.min(MAX_VIDEO_FRAME),
+                };
                 state.reassembler = FrameReassembler::with_config(ReassemblyConfig {
-                    max_frame_size: accepted.max_video_frame_size,
+                    max_frame_size: frame_bound,
                     stream_based,
                     framing_info: accepted.framing_info,
                 });
+                if raw && size > MAX_VIDEO_FRAME {
+                    printkln!("uvcvideo.ko: {size}-byte frames are over the limit");
+                    self.teardown(state, EINVAL);
+                    return;
+                }
+                // Every uncompressed frame has the full size, so take its
+                // memory now. A compressed one's buffer grows as frames need.
+                state.packet = Vec::new();
+                if state.packet.try_reserve_exact(state.td_len).is_err()
+                    || (raw && size != 0 && state.reassembler.reserve_frame().is_err())
+                {
+                    printkln!("uvcvideo.ko: no memory to stream {size}-byte frames");
+                    self.teardown(state, ENOMEM);
+                    return;
+                }
+                state.packet.resize(state.td_len, 0);
                 state.stream_errors = 0;
                 if let Err(error) = self.refill(state) {
                     printkln!("uvcvideo.ko: streaming transfer refused ({error})");
@@ -747,19 +783,20 @@ impl Device {
     /// Collect finished transfers in order, deliver whole frames, re-post,
     /// and take up STREAMOFF.
     fn stream(&self, state: &mut State) {
-        let mut packet = vec![0u8; state.td_len];
         while let Some(&urb) = state.tds.front() {
-            let Some(result) = collect(self.token, urb, &mut packet) else {
+            let Some(result) = collect(self.token, urb, &mut state.packet) else {
                 break;
             };
             state.tds.pop_front();
             match result {
                 Ok(n) if n != 0 => {
                     state.stream_errors = 0;
-                    let payload = packet.get(..n).unwrap_or(&[]);
+                    let payload = state.packet.get(..n).unwrap_or(&[]);
                     if state.reassembler.push(payload) == PushResult::FrameComplete {
-                        let frame = state.reassembler.take_frame();
-                        self.deliver(state, &frame);
+                        // The buffer stays for the next frame, as Linux's vb2
+                        // buffers stay until STREAMOFF.
+                        self.deliver(state, &state.reassembler.buffer);
+                        state.reassembler.buffer.clear();
                     }
                 }
                 // An empty service interval: the camera had nothing to send.
@@ -868,6 +905,7 @@ impl Device {
         state.alt = None;
         state.accepted = None;
         state.reassembler = FrameReassembler::new();
+        state.packet = Vec::new();
         state.phase = Phase::Idle;
         let status = state.answer.take().unwrap_or(0);
         self.answer(state, state.seq, status);
@@ -971,6 +1009,7 @@ fn probe(token: u64) -> Result<(), i32> {
             accepted: None,
             alt: None,
             td_len: 0,
+            packet: Vec::new(),
             tds: VecDeque::new(),
             reassembler: FrameReassembler::new(),
             stream_errors: 0,
