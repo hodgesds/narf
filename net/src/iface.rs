@@ -1429,6 +1429,22 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
     }
 }
 
+/// The entry a registration of `name` takes over from: the registered one, or
+/// one retired for rebind, which is no longer kept there. It is on the heap
+/// because [`register_inner`] is on the kernel's deepest call path.
+#[inline(never)]
+fn replaced_entry(
+    entries: &[NetIfaceEntry],
+    name: &str,
+) -> Option<alloc::boxed::Box<NetIfaceEntry>> {
+    if let Some(entry) = entries.iter().find(|entry| entry.name == name) {
+        return Some(alloc::boxed::Box::new(entry.clone()));
+    }
+    let mut retired = RETIRED.lock();
+    let at = retired.iter().position(|entry| entry.name == name)?;
+    Some(alloc::boxed::Box::new(retired.remove(at)))
+}
+
 /// `register_netdevice`. `Err` carries the name with the errno of a
 /// refused registration (`ifindex` taken: no device was made; a
 /// `NETDEV_REGISTER` veto: the device was unregistered again). `fallible`
@@ -1483,11 +1499,7 @@ fn register_inner(
     // De-dup: a same-named iface is replaced, keeping its ifindex and the
     // configuration userspace gave it (admin state, addresses). A name
     // retired for rebind restores its retired entry the same way.
-    let old = v.iter().find(|i| i.name == name).cloned().or_else(|| {
-        let mut retired = RETIRED.lock();
-        let at = retired.iter().position(|entry| entry.name == name)?;
-        Some(retired.remove(at))
-    });
+    let old = replaced_entry(v, &name);
     let retired_native = old.as_ref().map(|entry| entry.native_lifetime.retire());
     let ifindex = if name == "lo" {
         1
@@ -1691,6 +1703,24 @@ fn register_inner(
     Ok(name)
 }
 
+/// What was configured on the device `name`, which is gone: its place in a
+/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
+/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
+/// [`unregister`], which is on the kernel's deepest call path.
+#[inline(never)]
+fn forget_configuration(name: &str) {
+    if let Some(bridge) = crate::bridge::bridge_of_port(name) {
+        let _ = crate::bridge::remove_port(&bridge, name);
+    }
+    crate::ipv4::remove_interface_binding(name);
+    crate::ifaddr::remove_interface(name);
+    crate::route::remove_interface(name);
+    crate::ipv6::addrs::remove_interface(name);
+    crate::ipv6::route::remove_interface(name);
+    crate::ipv6::ndp::remove_interface(name);
+    crate::ipv6_stack::remove_interface(name);
+}
+
 /// Remove a registered interface by name. Any snapshots copied before this
 /// call retain only the permanent in-tree dispatch trampoline; their cookie
 /// resolves fail-closed once the owning device context is removed.
@@ -1728,19 +1758,7 @@ pub fn unregister(name: &str) -> bool {
             crate::xps::netdev_xps_release(old.ifindex);
             crate::macsec::netdev_unregister(old);
         }
-        // `br_device_event` NETDEV_UNREGISTER.
-        if let Some(bridge) = crate::bridge::bridge_of_port(name) {
-            let _ = crate::bridge::remove_port(&bridge, name);
-        }
-        crate::ipv4::remove_interface_binding(name);
-        // `inetdev_destroy` / `addrconf_ifdown`: addresses, routes and
-        // neighbours.
-        crate::ifaddr::remove_interface(name);
-        crate::route::remove_interface(name);
-        crate::ipv6::addrs::remove_interface(name);
-        crate::ipv6::route::remove_interface(name);
-        crate::ipv6::ndp::remove_interface(name);
-        crate::ipv6_stack::remove_interface(name);
+        forget_configuration(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
