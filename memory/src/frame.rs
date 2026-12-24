@@ -4562,7 +4562,9 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
 /// freeing memory must never allocate memory proportional to the amount being
 /// freed. Each window still amortises COW-shard lock acquisition (one lock per
 /// touched shard per window) and publishes through `FRAME_RETURN_CHUNK` spills.
-const FREE_BATCH_WINDOW: usize = 256;
+/// Two such windows are on the deepest call path of the kernel, which
+/// `build/frame-worst-path.txt` bounds.
+const FREE_BATCH_WINDOW: usize = 248;
 
 /// Return one window (`<= FREE_BATCH_WINDOW`) of already-filtered final-owner
 /// candidates. No heap allocation occurs: released frames are collected into a
