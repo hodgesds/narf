@@ -488,6 +488,9 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   output, reseeds the pool. Reseeds draw from the pool's own class only and
   never downgrade it; a failed reseed leaves the pool serving from its
   existing key, counted in `PoolState::reseed_failures`.
+- `csprng::add_vmfork_randomness(id)` is for a virtual machine that is a copy:
+  it takes `id` in, seeds the pool again and calls whoever used
+  `register_vmfork_notifier`. The VM Generation ID driver calls it.
 - `csprng::reseed()` (`crng_reseed`) does it at once: for `RNDRESEEDCRNG`, and
   for a machine that may be running from a copy of its memory. What is written
   to the devices or passed to `RNDADDENTROPY` is mixed into the input of the

@@ -135,6 +135,7 @@
 //!
 //! GPL-2.0-or-later — NARF is GPL-2.0-or-later as of 2026-05-20.
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -939,6 +940,35 @@ pub fn reseed() -> Result<(), CsprngError> {
         global_seed_attempt()?;
     }
     Ok(())
+}
+
+/// `vmfork_chain`: whom a copy of this machine concerns.
+static VMFORK_CHAIN: IrqSafeSpinLock<Vec<fn()>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `register_random_vmfork_notifier`: have `f` called after the pool of a copied
+/// machine was seeded again.
+pub fn register_vmfork_notifier(f: fn()) {
+    VMFORK_CHAIN.lock().push(f);
+}
+
+/// `unregister_random_vmfork_notifier`.
+pub fn unregister_vmfork_notifier(f: fn()) {
+    VMFORK_CHAIN
+        .lock()
+        .retain(|&other| !core::ptr::fn_addr_eq(other, f));
+}
+
+/// `add_vmfork_randomness`: this virtual machine is a copy, and `id` is new to
+/// it. The pool, which others may have too, is seeded again with it.
+pub fn add_vmfork_randomness(id: &[u8]) {
+    add_uncredited(id);
+    if reseed().is_ok() {
+        narf_console::klog::record("random: crng reseeded due to virtual machine fork");
+    }
+    let chain = VMFORK_CHAIN.lock().clone();
+    for f in chain {
+        f();
+    }
 }
 
 /// Whether the seeded pool is to be seeded again first. One that lives on a

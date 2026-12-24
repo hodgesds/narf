@@ -381,6 +381,10 @@ fn install_net_stack() {
         narf_filesystem::csprng::fill,
         narf_filesystem::csprng::is_seeded,
     );
+    // `register_random_vmfork_notifier(&vm_notifier)` in `wg_device_init`.
+    narf_filesystem::csprng::register_vmfork_notifier(
+        narf_net::wireguard::device::expire_all_sessions,
+    );
 
     // Loopback. `register_loopback` had NO caller outside the tests, so a
     // real boot had no "lo" interface at all — and nothing assigned

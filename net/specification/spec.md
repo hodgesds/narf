@@ -3532,6 +3532,10 @@ own code with the driver's observable behaviour.
   No ephemeral key and no cookie nonce is made before the random pool is
   seeded: Linux waits for it, here the initiation is tried again by the
   retransmit timer.
+- `device::expire_all_sessions` (`wg_vm_notification`) stops sending on every
+  current session, gives up every handshake under way and lets the next one
+  start at once. The boot code registers it for a copied virtual machine
+  (`csprng::register_vmfork_notifier`).
 - *Timers* (`timers::PeerTimers`): the whitepaper table — retransmit
   after Rekey-Timeout + jitter, give up after 18 retries, keepalive after
   Keepalive-Timeout, new handshake after Keepalive + Rekey-Timeout of

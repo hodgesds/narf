@@ -837,6 +837,34 @@ fn csprng_reseed_on_demand() -> TestResult {
 }
 kernel_test_in!("filesystem/csprng", csprng_reseed_on_demand);
 
+/// A copied machine's pool keeps its class when it is seeded again, and whoever
+/// asked to be told is told.
+fn csprng_seeds_a_copied_machine_again() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    fn tell() {
+        TOLD.fetch_add(1, Ordering::Relaxed);
+    }
+    TOLD.store(0, Ordering::Relaxed);
+    init_csprng();
+    let class = seed_class();
+    register_vmfork_notifier(tell);
+    add_vmfork_randomness(&[0x6e; 16]);
+    unregister_vmfork_notifier(tell);
+    if TOLD.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a notifier was not called once");
+    }
+    if seed_class() != class {
+        return TestResult::Fail("a machine's ID changed the class of its pool");
+    }
+    add_vmfork_randomness(&[0x6f; 16]);
+    if TOLD.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a notifier that was taken out was called");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_seeds_a_copied_machine_again);
+
 /// What is written to `/dev/random` goes into the input of the next seed.
 fn csprng_takes_in_what_is_written() -> TestResult {
     let before = hwrng_input::digest();
