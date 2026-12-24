@@ -2727,6 +2727,98 @@ kernel_test_in!(
     smoke_compat32_table_sendmsg_control_length
 );
 
+/// `__sys_sendmmsg` and `do_recvmmsg` take the messages one after another: a
+/// `compat_mmsghdr` that cannot be converted ends the call, which returns how
+/// many came before it, and fails only if it is the first. The descriptor is
+/// judged before the messages.
+fn smoke_compat32_table_mmsg_stops_at_a_bad_message() -> TestResult {
+    const UNTOUCHED: u32 = 0x5a5a_5a5a;
+    let image = i386_static_image();
+    let proc = match load_i386(&image, &["mmsg"], &[]) {
+        Ok(p) => p,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let outcome = with_setup(|| {
+        install_compat_as(&proc);
+        with_live_as(&proc, || {
+            let base = u64::from(STATIC_DATA_VA);
+            let sp = base + 0x1000;
+            let b32 = |off: u64| (base + off) as u32;
+            if call32(360, [AF_UNIX, SOCK_DGRAM, 0, base + 0x100, 0, 0]) != 0 {
+                return Err("i386 socketpair(AF_UNIX, SOCK_DGRAM) failed");
+            }
+            let (s0, s1) = (get_u32(base + 0x100)?, get_u32(base + 0x104)?);
+            let result = (|| {
+                put_user(base + 0x200, b"ab")?;
+                // One byte each, a negative length, and room for one byte each.
+                put_user(
+                    base + 0x220,
+                    &words(&[b32(0x200), 1, b32(0x201), 1, b32(0x200), 0x8000_0000]),
+                )?;
+                let entry = |iov: u64| words(&[0, 0, b32(iov), 1, 0, 0, 0, UNTOUCHED]);
+                let (first, second, bad) = (entry(0x220), entry(0x228), entry(0x230));
+                let vector = |entries: [&[u8]; 3]| put_user(base + 0x300, &entries.concat());
+                let len_of = |i: u64| get_u32(base + 0x300 + i * 32 + 28);
+                let send = |fd: u32, at: u64, vlen: u64| {
+                    call32_sp(345, [u64::from(fd), at, vlen, 0, 0, 0], sp)
+                };
+                let receive = |vlen: u64| {
+                    let regs = [u64::from(s1), base + 0x300, vlen, MSG_DONTWAIT, 0, 0];
+                    call32_sp(417, regs, sp)
+                };
+
+                vector([&first, &second, &bad])?;
+                if send(s0, base + 0x300, 3) != 2 {
+                    return Err("i386 sendmmsg did not send what came before a bad message");
+                }
+                if (len_of(0)?, len_of(1)?, len_of(2)?) != (1, 1, UNTOUCHED) {
+                    return Err("i386 sendmmsg wrote the wrong msg_len values");
+                }
+                vector([&bad, &first, &second])?;
+                if send(s0, base + 0x300, 3) != EINVAL {
+                    return Err("i386 sendmmsg of a bad first message is not EINVAL");
+                }
+                if send(9999, 0, 1) != EBADF || send(s0, 0, 1) != EFAULT || send(s0, 0, 0) != 0 {
+                    return Err("i386 sendmmsg does not judge the descriptor first");
+                }
+
+                vector([&first, &bad, &second])?;
+                if receive(3) != 1 || (len_of(0)?, len_of(1)?) != (1, UNTOUCHED) {
+                    return Err("i386 recvmmsg did not stop at a bad message");
+                }
+                if get_user(base + 0x200, 1)? != b"a" {
+                    return Err("i386 recvmmsg received the wrong datagram");
+                }
+                if receive(1) != EINVAL {
+                    return Err("i386 recvmmsg lost the error of the bad message");
+                }
+                if receive(1) != 1 || get_user(base + 0x200, 1)? != b"b" {
+                    return Err("i386 recvmmsg lost the datagram after the bad message");
+                }
+                vector([&bad, &first, &second])?;
+                if receive(3) != EINVAL {
+                    return Err("i386 recvmmsg of a bad first message is not EINVAL");
+                }
+                if call32_sp(417, [9999, 0, 1, MSG_DONTWAIT, 0, 0], sp) != EBADF {
+                    return Err("i386 recvmmsg does not judge the descriptor first");
+                }
+                Ok(())
+            })();
+            for fd in [s0, s1] {
+                let _ = call32(6, [u64::from(fd), 0, 0, 0, 0, 0]);
+            }
+            result
+        })
+    });
+    clear_compat_as();
+    unload(proc);
+    outcome
+}
+kernel_test_in!(
+    "userspace/compat32",
+    smoke_compat32_table_mmsg_stops_at_a_bad_message
+);
+
 // ── The native entries ───────────────────────────────────────────────
 
 /// `call32(nr, regs)` answers exactly as the native `native` handler does

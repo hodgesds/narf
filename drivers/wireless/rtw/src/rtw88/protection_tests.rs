@@ -307,20 +307,32 @@ pub(super) fn held_ccx_key_and_setting<F: Fixture>() -> Result<(), &'static str>
     set(&f, u32::MAX)
 }
 pub(super) fn failures_and_current_sources<F: Fixture>() -> Result<(), &'static str> {
-    for case in 0..4 {
+    {
+        // No CTS: the frame is lost, as in Linux, and the next one goes out.
+        let (f, _, _) = fixture::<F>(true, 0)?;
+        set(&f, 0)?;
+        f.controls().rts_failure.store(true, Ordering::Release);
+        send(&f, &up(91))?;
+        f.pump();
+        if f.device().closed() || !f.device().link_up() {
+            return Err("a frame without a CTS closed the link");
+        }
+        f.controls().rts_failure.store(false, Ordering::Release);
+        send(&f, &up(92))?;
+        f.pump();
+        if f.peer().lock().uplink.last() != Some(&up(92)) {
+            return Err("no frame went out after one without a CTS");
+        }
+    }
+    for case in 1..4 {
         let (f, _, _) = fixture::<F>(true, 0)?;
         let retained = f.retained();
         set(&f, 0)?;
         let controls = f.controls();
-        if case == 0 {
-            controls.rts_failure.store(true, Ordering::Release);
-        } else {
-            f.peer().lock().hold_data = true;
-        }
+        f.peer().lock().hold_data = true;
         send(&f, &up(91))?;
         f.pump();
         match case {
-            0 => {}
             1 => {
                 controls.fifo_stuck.store(true, Ordering::Release);
                 controls.release.store(true, Ordering::Release);
@@ -338,7 +350,7 @@ pub(super) fn failures_and_current_sources<F: Fixture>() -> Result<(), &'static 
         }
         f.pump();
         if !f.device().closed() || f.retained() != retained {
-            return Err("RTS negative CCX/FIFO/corrupt/cancel released or reopened native owner");
+            return Err("RTS FIFO/corrupt/cancel released or reopened native owner");
         }
     }
     let total = {

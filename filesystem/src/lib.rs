@@ -157,6 +157,7 @@ pub mod writeback;
 mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
+mod devfs_kvm_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
 mod devfs_vhost_tests;
@@ -397,7 +398,9 @@ pub struct InodeAttrs {
     /// `st_nlink`. An `O_TMPFILE` inode legitimately reports 0 — Linux
     /// creates it with `inode->i_nlink == 0` and `linkat` is what raises
     /// it — so this is reported whenever the filesystem tracks links at
-    /// all, which [`InodeAttrs::tracked`] records.
+    /// all, which [`InodeAttrs::tracked`] records. A filesystem that is not
+    /// `tracked`, as it shows the count by `statx_async` alone, still says here
+    /// how many names a file has, or 0 (overlayfs asks).
     pub nlink: u32,
     /// `st_dev` — the filesystem's anonymous device number
     /// (`get_anon_bdev`). Distinguishing mounts is what makes `rename`
@@ -4149,6 +4152,20 @@ pub trait DirOps: Send + Sync {
 
 // ── FsInstance ─────────────────────────────────────────────────────
 
+/// [`FsInstance::inode_identity`] of the filesystems whose nodes are global, so
+/// that every mount shows the same ones. No object has such an address.
+/// LINUX-GAP: proc is one superblock for each PID namespace, and sysfs one for
+/// each network namespace.
+pub mod shared_inodes {
+    pub const DEVTMPFS: usize = 1;
+    pub const SYSFS: usize = 2;
+    pub const PROC: usize = 3;
+    pub const CGROUP2: usize = 4;
+    pub const DEBUGFS: usize = 5;
+    pub const SECURITYFS: usize = 6;
+    pub const MQUEUE: usize = 7;
+}
+
 /// One mounted filesystem.
 pub trait FsInstance: Send + Sync + 'static {
     /// The filesystem and the ID mapping of an ID-mapped mount
@@ -4191,6 +4208,16 @@ pub trait FsInstance: Send + Sync + 'static {
     /// adapters that forward a source filesystem override it.
     fn backing_identity(&self) -> usize {
         self as *const Self as *const () as usize
+    }
+
+    /// What the [`InodeKey`]s of its inodes are unique in: filesystem objects that
+    /// say the same show the same inodes, and are one superblock on Linux.
+    /// Differs from [`Self::backing_identity`] where every mount is an object with
+    /// a state of its own over shared inodes: the subvolumes of a btrfs, and
+    /// pseudo filesystems whose nodes are global ([`shared_inodes`]). An address
+    /// that `self` keeps from being used again, or one of those numbers.
+    fn inode_identity(&self) -> usize {
+        self.backing_identity()
     }
 
     /// Whether every mount of this filesystem is read-only regardless of the
@@ -9825,6 +9852,9 @@ impl FsInstance for BindMount {
     fn backing_identity(&self) -> usize {
         self.backing_identity
     }
+    fn inode_identity(&self) -> usize {
+        self.source.inode_identity()
+    }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
     }
@@ -9936,6 +9966,9 @@ impl FsInstance for FileMount {
     }
     fn backing_identity(&self) -> usize {
         self.backing_identity
+    }
+    fn inode_identity(&self) -> usize {
+        self.source.inode_identity()
     }
     fn root_file(&self) -> Option<Arc<dyn FileOps>> {
         Some(self.file.clone())

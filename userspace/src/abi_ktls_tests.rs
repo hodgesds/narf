@@ -640,6 +640,234 @@ fn smoke_ktls_read_semantics() -> TestResult {
 }
 kernel_test_in!("net/ktls", smoke_ktls_read_semantics);
 
+/// A receive takes every record that is there, however small and however
+/// little `SO_RCVBUF` allows the kernel to hold decrypted: `recv` with
+/// `MSG_WAITALL`, `read`, `readv` and `recvmsg` over several buffers. `read`
+/// reports a corrupt record as `recv` does.
+fn smoke_ktls_receive_gathers_tiny_records() -> TestResult {
+    const RECORDS: usize = 1000;
+    const SO_RCVBUF: u64 = 8;
+    with_setup(|| {
+        let (_l, c, s) = tcp_pair(47465)?;
+        if ulp(&s) != Some(0) || setopt(&s, SOL_TLS, k::TLS_RX as u64, &info(V12, 51, 0)) != Some(0)
+        {
+            return Err("RX setup failed");
+        }
+        if setopt(&s, SOL_SOCKET, SO_RCVBUF, &1i32.to_ne_bytes()) != Some(0) {
+            return Err("SO_RCVBUF failed");
+        }
+        let d = k::cipher_desc(51).ok_or("layout")?;
+        let mut forger = RecordCipher::new(d, &info(V12, 51, 0)).map_err(|_| "cipher")?;
+        let data: Vec<u8> = (0..RECORDS).map(|n| (n % 251) as u8).collect();
+        for how in 0..4 {
+            for byte in &data {
+                let rec = forger
+                    .seal(k::TLS_RECORD_TYPE_DATA, &[*byte])
+                    .map_err(|_| "seal")?;
+                if send(&c, &rec.wire, 0) != Some(rec.wire.len() as i64) {
+                    return Err("sending a record failed");
+                }
+            }
+            let mut buf = vec![0u8; RECORDS];
+            let at = buf.as_mut_ptr() as u64;
+            let mut iov = [0u8; 32];
+            for (field, value) in [at, 300, at + 300, RECORDS as u64 - 300]
+                .into_iter()
+                .enumerate()
+            {
+                iov[8 * field..8 * field + 8].copy_from_slice(&value.to_ne_bytes());
+            }
+            let got = match how {
+                0 => recv(&s, &mut buf, MSG_WAITALL | MSG_DONTWAIT),
+                1 => call(Syscall::Read.raw(), a2(s.0, at, RECORDS as u64)),
+                2 => call(Syscall::Readv.raw(), a2(s.0, iov.as_ptr() as u64, 2)),
+                _ => {
+                    let mut hdr = [0u8; 56];
+                    hdr[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+                    hdr[24..32].copy_from_slice(&2u64.to_ne_bytes());
+                    let got = call(
+                        Syscall::SocketRecvMsg.raw(),
+                        a2(s.0, hdr.as_mut_ptr() as u64, 0),
+                    );
+                    // `msg_flags`; MSG_CTRUNC too, as there is no control buffer.
+                    if u32::from(hdr[48]) & MSG_EOR == 0 {
+                        return Err("recvmsg over whole records does not report MSG_EOR");
+                    }
+                    got
+                }
+            };
+            if got != Some(RECORDS as i64) || buf != data {
+                return Err("a receive left records that were there");
+            }
+        }
+        let mut bad = forger.seal(23, &[1; 8]).map_err(|_| "seal")?.wire;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let _ = send(&c, &bad, 0);
+        let mut buf = [0u8; 8];
+        let read = a2(s.0, buf.as_mut_ptr() as u64, 8);
+        if call(Syscall::Read.raw(), read) != Some(EBADMSG) {
+            return Err("read of a corrupt record is not -EBADMSG");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ktls", smoke_ktls_receive_gathers_tiny_records);
+
+/// A blocking receive short of its target hands over what it got before it
+/// waits, and goes on with the next record: data goes on, a record of another
+/// type or the end of the stream completes it.
+fn smoke_ktls_blocking_receive_runs_in_passes() -> TestResult {
+    use crate::socket::{SockError, TlsPass, TlsRecv};
+    with_setup(|| {
+        let (_l, c, s) = tls_pair(47466, V13, 51)?;
+        let sock =
+            crate::handlers::current_socket_result(s.0 as u32).map_err(|_| "no socket behind s")?;
+        let mut buf = [0u8; 10];
+        let mut pass = |done: usize| {
+            let call = TlsRecv {
+                len: 10,
+                done,
+                flags: MSG_WAITALL as u32,
+                nonblock: false,
+            };
+            sock.ktls_recv_pass(&mut buf[done..], call)
+        };
+        if !matches!(pass(0), TlsPass::More { n: 0, wait: true }) {
+            return Err("a receive with nothing there does not wait");
+        }
+        let _ = send(&c, b"abcd", 0);
+        if !matches!(pass(0), TlsPass::More { n: 4, wait: true }) {
+            return Err("the first record was not handed over before the wait");
+        }
+        if poll_in(&s) != Some(0) {
+            return Err("the receive waits on a readable socket");
+        }
+        let _ = send(&c, b"efg", 0);
+        if !matches!(pass(4), TlsPass::More { n: 3, wait: true }) {
+            return Err("the second record was not handed over before the wait");
+        }
+        let _ = send_typed(&c, k::TLS_RECORD_TYPE_ALERT, &[1, 0], 0);
+        if !matches!(pass(7), TlsPass::Done(0)) {
+            return Err("a control record did not complete the receive");
+        }
+        if &buf[..7] != b"abcdefg" {
+            return Err("the bytes of the passes differ");
+        }
+        let (n, _, record_type) = recvmsg(&s, &mut buf, 0);
+        if (n, record_type) != (2, Some(k::TLS_RECORD_TYPE_ALERT)) {
+            return Err("the control record was lost");
+        }
+        let _ = send(&c, b"last", 0);
+        let _ = call(Syscall::SocketShutdown.raw(), a1(c.0, 1));
+        let call = TlsRecv {
+            len: 10,
+            done: 0,
+            flags: MSG_WAITALL as u32,
+            nonblock: false,
+        };
+        if !matches!(sock.ktls_recv_pass(&mut buf, call), TlsPass::Done(4)) || &buf[..4] != b"last"
+        {
+            return Err("the end of the stream did not complete the receive");
+        }
+        // Nothing there and no wait.
+        let call = TlsRecv {
+            nonblock: true,
+            ..call
+        };
+        if !matches!(sock.ktls_recv_pass(&mut buf, call), TlsPass::Done(0)) {
+            return Err("a receive at the end of the stream is not 0");
+        }
+        let (_l2, _c2, s2) = tls_pair(47467, V13, 51)?;
+        let sock = crate::handlers::current_socket_result(s2.0 as u32)
+            .map_err(|_| "no socket behind s2")?;
+        if !matches!(
+            sock.ktls_recv_pass(&mut buf, call),
+            TlsPass::Failed(SockError::WouldBlock)
+        ) {
+            return Err("a non-blocking receive with nothing there does not fail");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ktls", smoke_ktls_blocking_receive_runs_in_passes);
+
+/// `tls_recv` where the user cannot be given what a pass got, or nothing more
+/// comes: the call returns what the user has, and the rest stays readable.
+fn smoke_ktls_receive_loses_nothing() -> TestResult {
+    use crate::handlers::__test_tls_recv;
+    use crate::socket::SockError;
+    const RECORDS: usize = 200;
+    const SO_RCVBUF: u64 = 8;
+    with_setup(|| {
+        let (_l, c, s) = tls_pair(47468, V13, 51)?;
+        // Too little for all the records in one pass.
+        if setopt(&s, SOL_SOCKET, SO_RCVBUF, &1i32.to_ne_bytes()) != Some(0) {
+            return Err("SO_RCVBUF failed");
+        }
+        let sock =
+            crate::handlers::current_socket_result(s.0 as u32).map_err(|_| "no socket behind s")?;
+        let mut ctx = AbiCtx {
+            args: SyscallArgs::default(),
+            ret: None,
+        };
+        let data: Vec<u8> = (0..RECORDS).map(|n| n as u8).collect();
+        for byte in &data {
+            if send(&c, &[*byte], 0) != Some(1) {
+                return Err("sending a record failed");
+            }
+        }
+        let refused = __test_tls_recv(&mut ctx, &sock, RECORDS, 0, true, (0, 0), |_, _| false);
+        if !matches!(refused, Some(Err(SockError::Stack(e))) if e == -EFAULT as i32) {
+            return Err("a receive that gives the user nothing is not -EFAULT");
+        }
+        let mut got = Vec::new();
+        let mut passes = 0;
+        let part = __test_tls_recv(&mut ctx, &sock, RECORDS, 0, true, (0, 0), |_, bytes| {
+            passes += 1;
+            if passes == 1 {
+                got.extend_from_slice(bytes);
+            }
+            passes == 1
+        });
+        if passes != 2 || got.is_empty() || !matches!(part, Some(Ok(n)) if n == got.len()) {
+            return Err("a receive did not return what the user got before the fault");
+        }
+        let mut rest = vec![0u8; RECORDS];
+        let left = RECORDS - got.len();
+        if recv(&s, &mut rest, 0) != Some(left as i64) {
+            return Err("the bytes of a failed pass are not all there");
+        }
+        got.extend_from_slice(&rest[..left]);
+        if got != data {
+            return Err("the bytes of a failed pass changed");
+        }
+
+        // A control record keeps its type.
+        let _ = send_typed(&c, 100, b"ctl", 0);
+        let refused = __test_tls_recv(&mut ctx, &sock, 16, 0, true, (1, 64), |_, _| false);
+        let (n, _, record_type) = recvmsg(&s, &mut rest, 0);
+        if refused.is_none_or(|r| r.is_ok()) || (n, record_type) != (3, Some(100)) {
+            return Err("a control record the user did not get was lost");
+        }
+
+        // A wait that ends: what came before it is the result.
+        let mut wait = |len| {
+            let flags = MSG_WAITALL as u32;
+            __test_tls_recv(&mut ctx, &sock, len, flags, false, (0, 0), |_, _| true)
+        };
+        if !matches!(wait(8), Some(Err(SockError::WouldBlock))) {
+            return Err("a receive that got nothing is not -EAGAIN");
+        }
+        let _ = send(&c, b"abcd", 0);
+        if !matches!(wait(8), Some(Ok(4))) {
+            return Err("a receive whose wait ended does not return its bytes");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ktls", smoke_ktls_receive_loses_nothing);
+
 /// `poll_partial_rec`: half a record is not `POLLIN`; the whole one is.
 fn smoke_ktls_partial_record_poll() -> TestResult {
     with_setup(|| {

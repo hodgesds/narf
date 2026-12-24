@@ -502,23 +502,28 @@ fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
 /// 0..11 excluding VolumeFlags (106..108) and PercentInUse (112) of sector 0,
 /// repeated through sector 11; sectors 12..24 are the backup copy.
 fn finalize_boot_region(img: &mut [u8]) {
+    finalize_boot_region_of(img, LBS);
+}
+
+/// [`finalize_boot_region`] for sectors of `lbs` bytes.
+fn finalize_boot_region_of(img: &mut [u8], lbs: usize) {
     let mut checksum: u32 = 0;
     for lba in 0..11usize {
-        for i in 0..LBS {
+        for i in 0..lbs {
             if lba == 0 && (i == 106 || i == 107 || i == 112) {
                 continue;
             }
-            let b = img[lba * LBS + i];
+            let b = img[lba * lbs + i];
             checksum = ((checksum & 1) << 31)
                 .wrapping_add(checksum >> 1)
                 .wrapping_add(u32::from(b));
         }
     }
-    for chunk in img[11 * LBS..12 * LBS].chunks_exact_mut(4) {
+    for chunk in img[11 * lbs..12 * lbs].chunks_exact_mut(4) {
         chunk.copy_from_slice(&checksum.to_le_bytes());
     }
-    let (main, backup) = img.split_at_mut(12 * LBS);
-    backup[..12 * LBS].copy_from_slice(main);
+    let (main, backup) = img.split_at_mut(12 * lbs);
+    backup[..12 * lbs].copy_from_slice(main);
 }
 
 fn smoke_exfat_mount_ramblock_round_trip() -> TestResult {
@@ -1419,56 +1424,169 @@ fn smoke_exfat_write_path_round_trip() -> TestResult {
 }
 kernel_test_in!("drivers/fs/exfat", smoke_exfat_write_path_round_trip);
 
-/// A dirty volume mounts read-only: reads work, mutations refuse
-/// with `ReadOnly`, and the dirty bit is left for fsck.
-fn smoke_exfat_dirty_volume_mounts_read_only() -> TestResult {
+/// A dirty volume, and one whose medium reported failures, mounts read-write
+/// as on Linux. Both flags are left for fsck: `sync` does not clear them.
+fn smoke_exfat_dirty_volume_mounts_read_write() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::ExfatVolume;
+
+    // VolumeDirty, MediaFailure, both.
+    for flags in [0x02u8, 0x04, 0x06] {
+        let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+        img[106] |= flags;
+        let device = RamBlockDevice::from_image(LBS as u32, img);
+        let volume = match poll_once(ExfatVolume::mount(device.clone(), DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        if !matches!(
+            poll_once(volume.root().lookup_async("hello.txt")),
+            Some(Ok(_))
+        ) {
+            return TestResult::Fail("lookup failed");
+        }
+        if !volume.writable || !matches!(poll_once(volume.root().create("new.txt")), Some(Ok(_))) {
+            return TestResult::Fail("the volume was not writable");
+        }
+        if device.snapshot()[106] != flags | 0x02 {
+            return TestResult::Fail("a change did not mark the volume dirty");
+        }
+        if poll_once(volume.sync()) != Some(Ok(())) || device.snapshot()[106] != flags {
+            return TestResult::Fail("sync did not leave the flags that the volume had");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/exfat",
+    smoke_exfat_dirty_volume_mounts_read_write
+);
+
+/// Of two FATs the first is read and both are written, as on Linux. A volume
+/// whose second FAT is the active one is refused.
+fn smoke_exfat_second_fat_is_written_too() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::{FsError, FsInstance};
     use narf_lib::id::DomainId;
 
     use crate::volume::ExfatVolume;
 
+    // The two halves of the fixture's FAT region: 512 entries each.
+    const LENGTH: usize = FAT_LENGTH_SECTORS as usize / 2;
+    let first = FAT_OFFSET_SECTORS as usize * LBS..(FAT_OFFSET_SECTORS as usize + LENGTH) * LBS;
+    let second = first.end..first.end + LENGTH * LBS;
     let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
-    img[106] |= 0x02; // VolumeDirty (excluded from boot checksum)
-    let device = RamBlockDevice::from_image(LBS as u32, img);
-    let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
+    img[110] = 2; // NumberOfFats
+    write_le_u32(&mut img, 84, LENGTH as u32); // FatLength
+    finalize_boot_region(&mut img);
+    img.copy_within(first.clone(), second.start);
+
+    let device = RamBlockDevice::from_image(LBS as u32, img.clone());
+    let volume = match poll_once(ExfatVolume::mount(device.clone(), DomainId::DRIVER_0)) {
         Some(Ok(v)) => v,
-        _ => return TestResult::Fail("dirty mount failed"),
+        _ => return TestResult::Fail("a volume with two FATs did not mount"),
     };
-    if volume.writable {
-        return TestResult::Fail("dirty volume must not mount writable");
+    let new = match poll_once(volume.root().create("new.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create failed"),
+    };
+    if poll_once(new.write(0, &[1u8; 2 * LBS])) != Some(Ok(2 * LBS)) {
+        return TestResult::Fail("write failed");
     }
-    let root = volume.root();
-    match poll_once(root.lookup_async("hello.txt")) {
-        Some(Ok(_)) => {}
-        _ => return TestResult::Fail("dirty volume must still read"),
+    let after = device.snapshot();
+    if after[first.clone()] == img[first.clone()] {
+        return TestResult::Fail("the FAT was not written");
     }
-    match poll_once(root.create("nope.txt")) {
-        Some(Err(FsError::ReadOnly)) => {}
-        _ => return TestResult::Fail("create on dirty volume must be ReadOnly"),
+    if after[first] != after[second] {
+        return TestResult::Fail("the second FAT is not the same as the first");
+    }
+
+    img[106] |= 0x01; // ActiveFat
+    let device = RamBlockDevice::from_image(LBS as u32, img);
+    if !matches!(
+        poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)),
+        Some(Err(FsError::Unsupported))
+    ) {
+        return TestResult::Fail("a volume whose second FAT is active was mounted");
     }
     TestResult::Pass
 }
-kernel_test_in!(
-    "drivers/fs/exfat",
-    smoke_exfat_dirty_volume_mounts_read_only
-);
+kernel_test_in!("drivers/fs/exfat", smoke_exfat_second_fat_is_written_too);
+
+/// A contiguous file that is longer than the device: the part that is there is
+/// read and written, the rest is `EIO`, and the file can be removed.
+fn smoke_exfat_file_longer_than_the_device() -> TestResult {
+    use narf_block::{ram::RamBlockDevice, BlockError};
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::ExfatVolume;
+
+    // The device holds clusters 2..=225, the file has 5..=904.
+    const LENGTH: u64 = 900 * LBS as u64;
+    const PAST: u64 = (226 - FILE_CLUSTER as u64) * LBS as u64;
+    let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    write_le_u32(lba_off(&mut img, 0), 92, 1000);
+    finalize_boot_region(&mut img);
+    let root = lba_off(&mut img, CLUSTER_HEAP_OFFSET as u64);
+    write_le_u64(root, 24, 125); // bitmap length
+    write_le_u64(root, 96 + 8, LENGTH); // ValidDataLength
+    write_le_u64(root, 96 + 24, LENGTH); // DataLength
+    crate::dir::finalize_set_checksum(&mut root[64..64 + 3 * DIR_ENTRY_SIZE]);
+    let device = RamBlockDevice::from_image(LBS as u32, img);
+    let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("hello.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let mut buf = [0u8; 12];
+    if poll_once(file.write(0, b"HELLO EXFAT\n")) != Some(Ok(12))
+        || poll_once(file.read(0, &mut buf)) != Some(Ok(12))
+        || &buf != b"HELLO EXFAT\n"
+    {
+        return TestResult::Fail("the part on the device was not written and read");
+    }
+    let past = Some(Err(FsError::Io(BlockError::InvalidRange)));
+    if poll_once(file.read(PAST, &mut buf)) != past || poll_once(file.write(PAST, &buf)) != past {
+        return TestResult::Fail("the part past the end of the device was not EIO");
+    }
+    if !matches!(poll_once(volume.root().unlink("HELLO.TXT")), Some(Ok(()))) {
+        return TestResult::Fail("the file was not removed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/exfat", smoke_exfat_file_longer_than_the_device);
 
 // ── Damaged volumes ─────────────────────────────────────────────────
 
 /// A boot sector whose regions do not fit together is refused with
-/// `InvalidData` (`EINVAL`).
+/// `InvalidData` (`EINVAL`), and so is a volume whose boot region does not
+/// verify or that has no allocation bitmap. A bitmap too short is `EIO`.
 fn smoke_exfat_mount_refuses_impossible_geometry() -> TestResult {
-    use narf_block::ram::RamBlockDevice;
+    use narf_block::{ram::RamBlockDevice, BlockError};
     use narf_filesystem::FsError;
     use narf_lib::id::DomainId;
 
     use crate::volume::ExfatVolume;
 
     type Damage = (&'static str, fn(&mut [u8]));
-    let cases: [Damage; 7] = [
+    let cases: [Damage; 12] = [
+        ("no boot signature was accepted", |s| s[510] = 0),
+        ("another file system's name was accepted", |s| s[3] = b'N'),
+        ("a FAT volume's geometry was accepted", |s| s[11] = 1),
         ("a cluster shift past 25 was accepted", |s| s[109] = 247),
         ("no FAT was accepted", |s| write_le_u32(s, 84, 0)),
+        ("a number of FATs of 0 was accepted", |s| s[110] = 0),
+        ("three FATs were accepted", |s| {
+            s[110] = 3;
+            write_le_u32(s, 84, 2);
+        }),
         ("a FAT too short for the clusters was accepted", |s| {
             // 8 sectors number 1022 clusters.
             write_le_u32(s, 92, 1023);
@@ -1491,9 +1609,27 @@ fn smoke_exfat_mount_refuses_impossible_geometry() -> TestResult {
     for (what, damage) in cases {
         let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
         damage(lba_off(&mut img, 0));
+        finalize_boot_region(&mut img);
         if !matches!(mount(img), Some(Err(FsError::InvalidData))) {
             return TestResult::Fail(what);
         }
+    }
+
+    let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    img[11 * LBS] ^= 1;
+    if !matches!(mount(img), Some(Err(FsError::InvalidData))) {
+        return TestResult::Fail("a wrong boot checksum was accepted");
+    }
+    let bitmap_entry = CLUSTER_HEAP_OFFSET as usize * LBS;
+    let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    img[bitmap_entry] = 0x01; // not in use
+    if !matches!(mount(img), Some(Err(FsError::InvalidData))) {
+        return TestResult::Fail("a volume without a bitmap was accepted");
+    }
+    let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    write_le_u64(&mut img, bitmap_entry + 24, 7);
+    if !matches!(mount(img), Some(Err(FsError::Io(BlockError::IOError)))) {
+        return TestResult::Fail("a bitmap too short for the clusters was accepted");
     }
     TestResult::Pass
 }
@@ -1502,9 +1638,10 @@ kernel_test_in!(
     smoke_exfat_mount_refuses_impossible_geometry
 );
 
-/// A volume longer than its device mounts read-only: the files on the device
-/// are read, a cluster past its end is `EIO`.
-fn smoke_exfat_volume_longer_than_the_device_mounts_read_only() -> TestResult {
+/// A volume longer than its device mounts read-write: the files on the device
+/// are read and written, a cluster past its end is `EIO`, and that error does
+/// not make the volume read-only. Only clusters on the device are allocated.
+fn smoke_exfat_volume_longer_than_the_device_mounts_read_write() -> TestResult {
     use narf_block::{ram::RamBlockDevice, BlockError};
     use narf_filesystem::{FsError, FsInstance};
     use narf_lib::id::DomainId;
@@ -1525,15 +1662,18 @@ fn smoke_exfat_volume_longer_than_the_device_mounts_read_only() -> TestResult {
         write_le_u32(lba_off(&mut img, 0), 92, clusters);
         finalize_boot_region(&mut img);
         let root = lba_off(&mut img, CLUSTER_HEAP_OFFSET as u64);
+        write_le_u64(root, 24, u64::from(clusters).div_ceil(8)); // bitmap length
         write_le_u32(root, 96 + 20, file_cluster);
         crate::dir::finalize_set_checksum(&mut root[64..64 + 3 * DIR_ENTRY_SIZE]);
+        // Every cluster on the device is in use.
+        lba_off(&mut img, (CLUSTER_HEAP_OFFSET + BITMAP_CLUSTER - 2) as u64)[..28].fill(0xFF);
         let device = RamBlockDevice::from_image(LBS as u32, img);
         let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
             Some(Ok(v)) => v,
             _ => return TestResult::Fail("mount failed"),
         };
-        if volume.writable != (clusters <= on_device) {
-            return TestResult::Fail("only a volume that is whole on the device is writable");
+        if !volume.writable {
+            return TestResult::Fail("a volume longer than its device mounted read-only");
         }
         let file = match poll_once(volume.root().lookup_async("hello.txt")) {
             Some(Ok(f)) => f,
@@ -1543,7 +1683,7 @@ fn smoke_exfat_volume_longer_than_the_device_mounts_read_only() -> TestResult {
         let expected = if file_cluster < on_device + 2 {
             Ok(12)
         } else {
-            Err(FsError::Io(BlockError::IOError))
+            Err(FsError::Io(BlockError::InvalidRange))
         };
         if poll_once(file.read(0, &mut buf)) != Some(expected) {
             return TestResult::Fail("wrong result of a read at the end of the device");
@@ -1551,47 +1691,105 @@ fn smoke_exfat_volume_longer_than_the_device_mounts_read_only() -> TestResult {
         if file_cluster == FILE_CLUSTER && &buf != b"hello exfat\n" {
             return TestResult::Fail("wrong contents");
         }
-        if !volume.writable
-            && !matches!(
-                poll_once(volume.root().create("NEW.TXT")),
-                Some(Err(FsError::ReadOnly))
-            )
-        {
-            return TestResult::Fail("a file was created on a read-only volume");
+        if poll_once(file.write(0, b"HELLO EXFAT\n")) != Some(expected) {
+            return TestResult::Fail("wrong result of a write at the end of the device");
+        }
+        // The new file's first cluster would be past the end of the device.
+        let new = match poll_once(volume.root().create("NEW.TXT")) {
+            Some(Ok(f)) => f,
+            _ => return TestResult::Fail("no file was created after the write"),
+        };
+        if poll_once(new.write(0, b"x")) != Some(Err(FsError::NoSpace)) {
+            return TestResult::Fail("a cluster past the end of the device was allocated");
+        }
+        if !matches!(poll_once(volume.root().unlink("HELLO.TXT")), Some(Ok(()))) {
+            return TestResult::Fail("the file was not removed");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/exfat",
-    smoke_exfat_volume_longer_than_the_device_mounts_read_only
+    smoke_exfat_volume_longer_than_the_device_mounts_read_write
 );
 
-/// An up-case table longer than any table can be is not read: the volume
-/// mounts read-only with the ASCII mapping, as with a table that fails its
-/// checksum.
-fn smoke_exfat_oversized_upcase_table_mounts_read_only() -> TestResult {
-    use narf_block::ram::RamBlockDevice;
-    use narf_filesystem::FsInstance;
+/// The built-in up-case table is the specification's: it has the published
+/// checksum and describes every code unit.
+fn smoke_exfat_recommended_upcase_table() -> TestResult {
+    use crate::upcase_table::{DEFAULT_UPCASE, DEFAULT_UPCASE_CHECKSUM};
+
+    let stream: Vec<u8> = DEFAULT_UPCASE
+        .iter()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    if UpcaseTable::load(&stream, DEFAULT_UPCASE_CHECKSUM).is_none() {
+        return TestResult::Fail("the recommended table does not verify");
+    }
+    if UpcaseTable::load(&stream, DEFAULT_UPCASE_CHECKSUM ^ 1).is_some()
+        || UpcaseTable::load(&stream[..stream.len() - 8], DEFAULT_UPCASE_CHECKSUM).is_some()
+    {
+        return TestResult::Fail("a table that does not verify was accepted");
+    }
+    let table = UpcaseTable::recommended();
+    // a, e with acute, alpha, ff ligature, fullwidth z, sharp s, the last.
+    let cases: [(u16, u16); 7] = [
+        (0x61, 0x41),
+        (0xE9, 0xC9),
+        (0x3B1, 0x391),
+        (0xFB00, 0xFB00),
+        (0xFF5A, 0xFF3A),
+        (0xDF, 0xDF),
+        (0xFFFF, 0xFFFF),
+    ];
+    if cases.iter().any(|&(c, up)| table.upcase_char(c) != up) {
+        return TestResult::Fail("wrong upper case");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/exfat", smoke_exfat_recommended_upcase_table);
+
+/// A volume whose up-case table is missing or does not verify mounts
+/// read-write with the recommended table, as with Linux
+/// `exfat_create_upcase_table`. What follows a whole table is not looked at.
+/// A table that runs past the end of the device is `EIO`.
+fn smoke_exfat_damaged_upcase_table_gives_the_recommended_one() -> TestResult {
+    use narf_block::{ram::RamBlockDevice, BlockError};
+    use narf_filesystem::{FsError, FsInstance};
     use narf_lib::id::DomainId;
 
     use crate::volume::ExfatVolume;
 
-    for length in [0x2_0001, 1 << 40, u64::MAX] {
+    type Damage = fn(&mut [u8]);
+    // The up-case entry, the root directory's second. The volume's own table
+    // maps ASCII only, the recommended one U+00E9 too.
+    let mount = |damage: Damage| {
         let mut img = build_exfat_image("HELLO.TXT", b"hello exfat\n");
-        // The up-case entry is the root directory's second.
-        write_le_u64(
-            lba_off(&mut img, CLUSTER_HEAP_OFFSET as u64),
-            32 + 24,
-            length,
-        );
+        let root = lba_off(&mut img, CLUSTER_HEAP_OFFSET as u64);
+        damage(&mut root[32..64]);
         let device = RamBlockDevice::from_image(LBS as u32, img);
-        let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
+        poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0))
+    };
+    let cases: [(&'static str, u16, Damage); 5] = [
+        ("the volume's own table was not used", 0xE9, |_| {}),
+        ("a longer stream was not used", 0xE9, |e| {
+            write_le_u64(e, 24, 4096);
+        }),
+        ("a wrong checksum was accepted", 0xC9, |e| e[4] ^= 1),
+        ("a table cut short was accepted", 0xC9, |e| {
+            write_le_u64(e, 24, 0x100);
+        }),
+        ("a missing table was not replaced", 0xC9, |e| e[0] = 0x05),
+    ];
+    for (what, e_acute, damage) in cases {
+        let volume = match mount(damage) {
             Some(Ok(v)) => v,
             _ => return TestResult::Fail("mount failed"),
         };
-        if volume.writable {
-            return TestResult::Fail("a volume without its up-case table mounted writable");
+        if volume.upcase.upcase_char(0xE9) != e_acute {
+            return TestResult::Fail(what);
+        }
+        if !volume.writable {
+            return TestResult::Fail("the volume mounted read-only");
         }
         if !matches!(
             poll_once(volume.root().lookup_async("hello.txt")),
@@ -1600,11 +1798,89 @@ fn smoke_exfat_oversized_upcase_table_mounts_read_only() -> TestResult {
             return TestResult::Fail("the volume's file was not found");
         }
     }
+    let past_the_device: [Damage; 4] = [
+        |e| write_le_u64(e, 24, 0),
+        |e| write_le_u64(e, 24, TOTAL_SECTORS * LBS as u64),
+        |e| write_le_u64(e, 24, u64::MAX),
+        |e| write_le_u32(e, 20, u32::MAX),
+    ];
+    for damage in past_the_device {
+        if !matches!(mount(damage), Some(Err(FsError::Io(BlockError::IOError)))) {
+            return TestResult::Fail("a table past the end of the device was accepted");
+        }
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/exfat",
-    smoke_exfat_oversized_upcase_table_mounts_read_only
+    smoke_exfat_damaged_upcase_table_gives_the_recommended_one
+);
+
+/// A volume whose sector is larger than the device's block mounts, as with
+/// Linux `exfat_calibrate_blocksize`, and is read and written at the right
+/// place. One with a smaller sector is `EIO`.
+fn smoke_exfat_sector_larger_than_the_device_block() -> TestResult {
+    use narf_block::{ram::RamBlockDevice, BlockError};
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::ExfatVolume;
+
+    const SECTOR: usize = 4096;
+    // Clusters 2..=9.
+    const SECTORS: usize = CLUSTER_HEAP_OFFSET as usize + 8;
+    // The 512-byte fixture's sectors, each moved to one of 4096 bytes.
+    let small = build_exfat_image("HELLO.TXT", b"hello exfat\n");
+    let mut img = vec![0u8; SECTORS * SECTOR];
+    for (from, to) in small.chunks_exact(LBS).zip(img.chunks_exact_mut(SECTOR)) {
+        to[..LBS].copy_from_slice(from);
+    }
+    img[108] = 12;
+    write_le_u32(&mut img, 92, 8);
+    finalize_boot_region_of(&mut img, SECTOR);
+
+    for lbs in [512u32, 2048, 4096] {
+        let device = RamBlockDevice::from_image(lbs, img.clone());
+        let volume = match poll_once(ExfatVolume::mount(device.clone(), DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("a volume with 4096-byte sectors did not mount"),
+        };
+        if !volume.writable {
+            return TestResult::Fail("a volume with 4096-byte sectors mounted read-only");
+        }
+        let file = match poll_once(volume.root().lookup_async("hello.txt")) {
+            Some(Ok(f)) => f,
+            _ => return TestResult::Fail("lookup failed"),
+        };
+        let mut buf = [0u8; 12];
+        if poll_once(file.read(0, &mut buf)) != Some(Ok(12)) || &buf != b"hello exfat\n" {
+            return TestResult::Fail("the file was read from the wrong place");
+        }
+        // Clusters 5 and 6, sectors 35 and 36.
+        let data = vec![0x5Au8; 2 * SECTOR];
+        if poll_once(file.write(0, &data)) != Some(Ok(data.len())) {
+            return TestResult::Fail("write failed");
+        }
+        let after = device.snapshot();
+        if after[35 * SECTOR..37 * SECTOR] != data[..]
+            || after[37 * SECTOR..].iter().any(|&b| b != 0)
+        {
+            return TestResult::Fail("the file was written to the wrong place");
+        }
+    }
+
+    let device = RamBlockDevice::from_image(4096, small);
+    if !matches!(
+        poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)),
+        Some(Err(FsError::Io(BlockError::IOError)))
+    ) {
+        return TestResult::Fail("a sector smaller than the device's block was accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/exfat",
+    smoke_exfat_sector_larger_than_the_device_block
 );
 
 /// A contiguous directory longer than the heap reads as `EIO`, whatever its

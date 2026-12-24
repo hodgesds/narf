@@ -903,12 +903,21 @@ fn smoke_ar9285_ht20_open_aggregate_native_qos_address_and_control_injection_clo
     join(&mut f, false).unwrap();
     let (body, expected) = aggregate_body(f.plan.station);
     let valid = aggregate(&f, &body, false, 3, 1, false);
-    for at in [1, 4, 10, 16, 22, 24, 25] {
+    for at in [1, 4, 10, 16, 22] {
         let mut bad = valid.clone();
-        bad[at] ^= if at == 24 { 0x10 } else { 1 };
+        bad[at] ^= 1;
         f.model.inject(&bad, 0).unwrap();
         if !f.radio.poll().unwrap().is_empty() {
             return TestResult::Fail("unbound Open aggregate/native QoS header");
+        }
+    }
+    // EOSP and the second octet of QoS Control: mac80211 reads neither for data.
+    for (at, bit) in [(24, 0x10), (25, 1)] {
+        let mut marked = valid.clone();
+        marked[at] ^= bit;
+        f.model.inject(&marked, 0).unwrap();
+        if f.radio.poll().unwrap() != expected {
+            return TestResult::Fail("a QoS Control bit that Linux ignores cost an aggregate");
         }
     }
     for (at, value) in [(0, 0xaa), (6, 1), (14, 0xab)] {

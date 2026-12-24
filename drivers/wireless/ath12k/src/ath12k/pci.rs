@@ -155,14 +155,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(error) => {
             let (code, detail) = error.diag_code(chip.did);
             latch_diagnostic(code, detail);
-            Err(narf_bus::ProbeError::Other(
+            Err(narf_bus::ProbeError::NotDriven(
                 "ath12k family runtime is not implemented",
             ))
         }
         // Unreachable until a runtime profile lands; admission
         // itself is the later slice that replaces this refusal, so
         // probe must not report success before then.
-        Ok(()) => Err(narf_bus::ProbeError::Other(
+        Ok(()) => Err(narf_bus::ProbeError::NotDriven(
             "ath12k runtime admission is not implemented",
         )),
     }

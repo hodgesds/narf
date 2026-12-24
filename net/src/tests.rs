@@ -78,7 +78,18 @@ fn smoke_netfilter_nft_table_mutation_requires_authority() -> TestResult {
         return TestResult::Fail("unauthorized nft mutation was not denied");
     }
     let admin = NetfilterAdminHandle::mint(901, NetfilterRights::RULESET);
-    let allowed = crate::netlink_netfilter::build_replies_authorized(901, &request, Some(&admin))
+    // `NFNL_MSG_BATCH_BEGIN` and `END`, for nftables.
+    let mark = |kind: u16| {
+        let mut message = alloc::vec::Vec::new();
+        message.extend_from_slice(&20u32.to_ne_bytes());
+        message.extend_from_slice(&kind.to_ne_bytes());
+        message.extend_from_slice(&1u16.to_ne_bytes());
+        message.extend_from_slice(&[0; 8]);
+        message.extend_from_slice(&[0, 0, 0, 10]);
+        message
+    };
+    let batch = [mark(0x10), request, mark(0x11)].concat();
+    let allowed = crate::netlink_netfilter::build_replies_authorized(901, &batch, Some(&admin))
         .expect("authorized nft request");
     if i32::from_ne_bytes(allowed[0][16..20].try_into().unwrap()) != 0 {
         return TestResult::Fail("authorized nft mutation failed");

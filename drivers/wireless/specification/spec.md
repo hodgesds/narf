@@ -2642,7 +2642,7 @@ gSPI) stays built-in only: no SDIO I/O KABI exists.
     the last scan) and `DISCONNECT` the firmware disassociation.
   - The station's event poll drives carrier; a firmware deauth, disassoc or
     link-down is reported as `DISCONNECTED`.
-  - TX frames are admitted as built in (Ethernet II from this station,
+  - TX frames are admitted as built in (any type from this station,
     never EAPOL), prioritized with `classify8021d` and sent on the flow
     rings; RX goes through `narf_netif_rx`.
 - **Recovery.** A terminal transport (firmware halt, a fatal protocol or
