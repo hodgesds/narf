@@ -2595,7 +2595,14 @@ encapsulations).
   `IP_IPSEC_POLICY`/`IPV6_IPSEC_POLICY` (an `sadb_x_policy` with
   `sadb_x_ipsecrequest`s); the first to succeed sets the socket policy,
   else the last error stands (so a malformed `IP_XFRM_POLICY` is
-  `-EOPNOTSUPP`, as on Linux with both built in). `UDP_ENCAP` takes 0,
+  `-EOPNOTSUPP`, as on Linux with both built in). The table of these
+  sockets has the innermost lock: a packet copies the sockets it may belong
+  to, and asks each for its binding (`XfrmSock::xfrm_binding`), or lets go of
+  the last reference to one, after the table is unlocked. It takes references
+  only to sockets of its namespace and protocol (`XfrmSock::xfrm_proto`), so
+  the segments of a closing TCP socket keep no other socket. Only UDP sockets
+  have a binding: a policy on a TCP, raw or ping socket is stored and does not
+  apply to its packets, unlike on Linux. `UDP_ENCAP` takes 0,
   `UDP_ENCAP_ESPINUDP` and `UDP_ENCAP_L2TPINUDP`, and `getsockopt`
   reports it. `/proc/net/xfrm_stat` shows the namespace's `Mib`
   counters (Linux 7.3's 32, through `XfrmInIptfsError` and
