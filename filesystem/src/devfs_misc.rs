@@ -26,6 +26,8 @@
 //!   channel device node is deferred until a full FUSE daemon is available).
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -571,11 +573,13 @@ impl FileOps for DevTun {
 /// Hooks frame installs for the vhost chardevs. `kind`: 0=net,
 /// 1=vsock, 2=scsi. `open` returns an opaque handle; `ioctl`
 /// receives the raw argument word plus, for SET_MEM_TABLE, the
-/// region bytes read from userspace.
+/// region bytes read from userspace. `owned` says whether
+/// `VHOST_SET_OWNER` was done.
 #[derive(Debug)]
 pub struct VhostHooks {
     pub open: fn(u32) -> u64,
     pub close: fn(u64),
+    pub owned: fn(u64) -> bool,
     pub ioctl: fn(u64, u32, u64, &[u8]) -> Result<u64, i32>,
 }
 
@@ -584,7 +588,38 @@ static VHOST_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<VhostHooks>> =
 
 /// Install the vhost hooks (frame, at boot).
 pub fn install_vhost_hooks(hooks: VhostHooks) {
-    *VHOST_HOOKS.lock() = Some(hooks);
+    swap_vhost_hooks(Some(hooks));
+    publish_vhost_parameters();
+}
+
+/// Install `hooks` and return what was installed before.
+pub(crate) fn swap_vhost_hooks(hooks: Option<VhostHooks>) -> Option<VhostHooks> {
+    core::mem::replace(&mut *VHOST_HOOKS.lock(), hooks)
+}
+
+/// `module_param(max_mem_regions, ushort, 0444)`: a VMM reads it to know how
+/// many memory slots it can have.
+pub(crate) fn publish_vhost_parameters() {
+    crate::sysfs::add_builtin_param_rw(
+        "vhost",
+        "max_mem_regions",
+        0o444,
+        || alloc::format!("{}\n", vhost_max_mem_regions()),
+        |value| {
+            let regions = u16::try_from(crate::sysfs::param_set_int(value)?)
+                .map_err(|_| FsError::OutOfRange)?;
+            VHOST_MAX_MEM_REGIONS.store(regions, Ordering::Relaxed);
+            Ok(())
+        },
+    );
+}
+
+/// Most regions in one `struct vhost_memory` (`vhost.max_mem_regions`, 64
+/// unless the boot command line has another value).
+static VHOST_MAX_MEM_REGIONS: AtomicU16 = AtomicU16::new(64);
+
+pub(crate) fn vhost_max_mem_regions() -> usize {
+    usize::from(VHOST_MAX_MEM_REGIONS.load(Ordering::Relaxed))
 }
 
 /// One open `/dev/vhost-*` file.
@@ -632,7 +667,39 @@ impl Drop for DevVhost {
     }
 }
 
-const VHOST_SET_MEM_TABLE: u32 = 0x4008_af05;
+const VHOST_SET_MEM_TABLE: u32 = 0x4008_af03;
+
+/// `sizeof(struct vhost_memory)`: `nregions`, `padding`.
+const VHOST_MEM_HEADER: usize = 8;
+/// `sizeof(struct vhost_memory_region)`.
+const VHOST_MEM_REGION: usize = 32;
+
+/// The `struct vhost_memory` at `arg` (Linux `vhost_set_memory`). The header
+/// is read once and the regions are copied behind it, so the table has the
+/// number of regions that was checked, whatever the caller's memory holds
+/// afterwards.
+pub(crate) fn read_vhost_mem_table(
+    arg: u64,
+    context: &dyn crate::IoctlContext,
+) -> Result<Vec<u8>, FsError> {
+    let mut header = [0u8; VHOST_MEM_HEADER];
+    context.read(arg, &mut header)?;
+    let [n0, n1, n2, n3, padding @ ..] = header;
+    if padding != [0; 4] {
+        return Err(FsError::OperationNotSupported);
+    }
+    let nregions = u32::from_ne_bytes([n0, n1, n2, n3]) as usize;
+    if nregions > vhost_max_mem_regions() {
+        return Err(FsError::ArgumentListTooLong);
+    }
+    let mut table = alloc::vec![0u8; VHOST_MEM_HEADER + nregions * VHOST_MEM_REGION];
+    table[..VHOST_MEM_HEADER].copy_from_slice(&header);
+    let regions = arg
+        .checked_add(VHOST_MEM_HEADER as u64)
+        .ok_or(FsError::BadAddress)?;
+    context.read(regions, &mut table[VHOST_MEM_HEADER..])?;
+    Ok(table)
+}
 
 impl FileOps for DevVhost {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -682,14 +749,15 @@ impl FileOps for DevVhost {
             // the bytes through; scalar ioctls pass arg directly.
             let mut bytes = alloc::vec![0u8; 64];
             let payload: &[u8] = if cmd == VHOST_SET_MEM_TABLE {
-                let mut header = [0u8; 8];
-                context.read(arg, &mut header)?;
-                let nregions = u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize;
-                if nregions > 509 {
-                    return Err(FsError::InvalidData);
+                // Before anything is read (`vhost_dev_check_owner`).
+                let owned = VHOST_HOOKS
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|hooks| (hooks.owned)(handle));
+                if !owned {
+                    return Err(FsError::OperationNotPermitted);
                 }
-                bytes.resize(8 + nregions * 32, 0);
-                context.read(arg, &mut bytes)?;
+                bytes = read_vhost_mem_table(arg, context)?;
                 &bytes
             } else if cmd & 0xc000_0000 != 0 {
                 // _IOR/_IOW with size in bits 16..30.
@@ -722,9 +790,11 @@ impl FileOps for DevVhost {
                     Ok(0)
                 }
                 Err(errno) => Err(match errno {
+                    1 => FsError::OperationNotPermitted,
+                    14 => FsError::BadAddress,
                     16 => FsError::Busy,
                     19 => FsError::NoDevice,
-                    95 => FsError::Unsupported,
+                    95 => FsError::OperationNotSupported,
                     _ => FsError::InvalidData,
                 }),
             }

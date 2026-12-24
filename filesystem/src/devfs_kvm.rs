@@ -53,7 +53,8 @@
 //!   PIO data) and back out after, on success and on error, so
 //!   the exit reason and union fields the dispatch layer
 //!   marshalled are what the VMM reads from its mapping. The
-//!   sync is around the dispatch call, not a live alias during
+//!   fields only the VMM writes are not copied back. The
+//!   sync is around the whole ioctl, not a live alias during
 //!   guest entry: a signal-handler `immediate_exit` store
 //!   mid-run is seen at the next `KVM_RUN`, not by a running
 //!   backend — that needs the run area itself frame-backed in
@@ -126,6 +127,12 @@
 //!   through to the generic file-copy mmap and silently break
 //!   exit-state sharing). Validation still runs first, so
 //!   malformed mappings get their modelled errno, not `ENODEV`.
+//! - A host interrupt that ends the guest's turn is not an exit
+//!   for the VMM: `KVM_RUN` drops every lock and the pin, lets
+//!   other tasks run and enters the guest again, and answers
+//!   `EINTR` only when a signal waits or the system freezes its
+//!   tasks (Linux `vcpu_run`). Other ioctls on the same vCPU fd
+//!   wait until it ends.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -134,6 +141,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};
 use narf_virt::abi::{
     get_u32, get_u64, Errno, KvmResult, KVM_CHECK_EXTENSION as KVM_CHECK_EXTENSION_IOCTL,
@@ -146,12 +154,13 @@ use narf_virt::chardev::{
     check_user_ptr, marshal_plan, open_gate, run_mmap_max_prot, validate_run_mmap, variable_len,
     FdKind, MarshalPlan, KVM_NODE, PAGE_SIZE, VCPU_MMAP_SIZE,
 };
-use narf_virt::host::{KvmHost, Vm};
+use narf_virt::host::{KvmHost, Vm, KVM_RUN_AGAIN};
 use narf_virt::memslot::{
     NoPinValidator, PinToken, PinValidator, MAX_MEMSLOTS, PAGE_SIZE as MEMSLOT_PAGE_SIZE,
 };
 use narf_virt::vcpu::{NoBackend, VcpuBackend};
 
+use crate::killable::{killable, SignalWatch};
 use crate::{
     caller_capable, FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, Mode, Stat,
     INSTALL_O_RDWR,
@@ -320,6 +329,13 @@ enum CheckedOut {
 }
 #[cfg(target_arch = "x86_64")]
 impl VcpuBackend for CheckedOut {
+    fn owes_completion(&self) -> bool {
+        match self {
+            CheckedOut::Svm(backend) => backend.owes_completion(),
+            CheckedOut::Vmx(backend) => backend.owes_completion(),
+        }
+    }
+
     fn run(
         &mut self,
         vcpu: &mut narf_virt::vcpu::Vcpu,
@@ -829,8 +845,22 @@ fn dispatch_routed(
                         narf_time::monotonic_ns(),
                     );
                 }
-                match bridge.lock().checkout_run(file.vm, file.vcpu, cpu) {
+                // A statement of its own: a `match` on the call
+                // would hold the bridge lock, and mask interrupts
+                // with it, until the last arm is done.
+                let checkout = bridge.lock().checkout_run(file.vm, file.vcpu, cpu);
+                let result = match checkout {
                     Ok(Some(mut checked)) => {
+                        // The backend swaps the FPU registers
+                        // around every guest entry, so this
+                        // task's image has to be in them, and
+                        // CR0.TS clear, before the first. Both
+                        // hold until the pin is dropped: only
+                        // a task switch arms the bit again
+                        // (Linux `vcpu_enter_guest`,
+                        // `switch_fpu_return`).
+                        #[cfg(target_arch = "x86_64")]
+                        let _ = narf_scheduler::stackful::materialize_current_user_fpu();
                         let result = vm.dispatch_vcpu(
                             file.vcpu,
                             cmd,
@@ -858,7 +888,11 @@ fn dispatch_routed(
                         &mut RefusedBackend(e),
                         narf_time::monotonic_ns(),
                     ),
-                }
+                };
+                // Before the pin, so that nobody waits for the
+                // lock of a thread that was switched away.
+                drop(vm);
+                result
             } else {
                 vm.dispatch_vcpu(
                     file.vcpu,
@@ -870,6 +904,28 @@ fn dispatch_routed(
                 )
             }
         }
+    }
+}
+
+/// Dispatch a `KVM_RUN` until it ends for the VMM (Linux
+/// `vcpu_run`): each time it ends for the host alone
+/// ([`KVM_RUN_AGAIN`]) other tasks get the CPU and the VM's lock,
+/// and `turn` runs again. `interrupted` is asked before every
+/// turn. When it says that the caller has to leave the kernel,
+/// `turn` is told to finish what waits for an answer without
+/// entering the guest, and the run ends with `EINTR`.
+pub(crate) async fn run_until_exit(
+    mut turn: impl FnMut(bool) -> Result<i64, Errno>,
+    mut interrupted: impl FnMut() -> bool,
+) -> Result<i64, Errno> {
+    loop {
+        let stop = interrupted();
+        match turn(stop) {
+            Ok(KVM_RUN_AGAIN) if stop => return Err(Errno::Eintr),
+            Ok(KVM_RUN_AGAIN) => {}
+            ended => return ended,
+        }
+        narf_scheduler::yield_now().await;
     }
 }
 
@@ -898,6 +954,12 @@ fn map_errno(errno: Errno) -> FsError {
         Errno::Enosys => FsError::NotImplemented,
     }
 }
+
+/// Where the fields of `struct kvm_run` begin that the kernel
+/// writes (`exit_reason`). `request_interrupt_window` and
+/// `immediate_exit` are before them and only the VMM's, so a store
+/// to them while the guest runs is there for the next `KVM_RUN`.
+const RUN_AREA_KERNEL_FIELDS: usize = 8;
 
 /// The frame-backed `kvm_run` area of one vCPU fd: the full
 /// `VCPU_MMAP_SIZE` in real allocator frames, allocated lazily
@@ -957,29 +1019,38 @@ impl RunFrames {
         }
     }
 
-    /// Copy `src` over the start of the area (the dispatch
-    /// layer's run-area image, `VCPU_MMAP_SIZE` bytes).
+    /// Copy `src` over the area (the dispatch layer's run-area
+    /// image, `VCPU_MMAP_SIZE` bytes).
     fn write_all(&self, src: &[u8]) {
+        self.write_from(0, src);
+    }
+
+    /// [`Self::write_all`] without the first `skip` bytes, which
+    /// are in the first page and stay as they are.
+    fn write_from(&self, skip: usize, src: &[u8]) {
         #[cfg(not(test))]
         {
             for (i, frame) in self.frames.iter().enumerate() {
                 let start = i * PAGE_SIZE;
-                let Some(chunk) = src.get(start..start + PAGE_SIZE) else {
+                let skip = if i == 0 { skip } else { 0 };
+                let Some(chunk) = src.get(start + skip..start + PAGE_SIZE) else {
                     break;
                 };
                 // SAFETY: the frame is ours for the whole life
                 // of `self` (freed only in `Drop`), the chunk is
-                // exactly one page, and `kernel_mut_ptr` is the
-                // direct-map alias every frame owner writes
-                // through. A concurrent VMM store through its
-                // mapping races this copy exactly as it races
-                // Linux's exit marshalling; the bytes are plain
-                // data, never pointers the kernel dereferences.
+                // the page without its first `skip` bytes, so it
+                // ends with the page at the destination too, and
+                // `kernel_mut_ptr` is the direct-map alias every
+                // frame owner writes through. A concurrent VMM
+                // store through its mapping races this copy
+                // exactly as it races Linux's exit marshalling;
+                // the bytes are plain data, never pointers the
+                // kernel dereferences.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         chunk.as_ptr(),
-                        frame.start_address().kernel_mut_ptr::<u8>(),
-                        PAGE_SIZE,
+                        frame.start_address().kernel_mut_ptr::<u8>().add(skip),
+                        chunk.len(),
                     );
                 }
             }
@@ -988,7 +1059,7 @@ impl RunFrames {
         {
             let mut heap = self.heap.lock();
             let n = src.len().min(heap.len());
-            heap[..n].copy_from_slice(&src[..n]);
+            heap[skip..n].copy_from_slice(&src[skip..n]);
         }
     }
 
@@ -1234,6 +1305,10 @@ pub struct KvmFile {
     vm: u32,
     vcpu: u32,
     run: Arc<IrqSafeSpinLock<Option<Arc<RunFrames>>>>,
+    /// Held for each ioctl on a vCPU fd, so that none sees or
+    /// changes the vCPU between two turns of a `KVM_RUN` (Linux
+    /// `vcpu->mutex`).
+    busy: Arc<Mutex<()>>,
     owned: bool,
 }
 
@@ -1285,6 +1360,7 @@ impl KvmFile {
             vm: 0,
             vcpu: 0,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: false,
         }
     }
@@ -1296,6 +1372,7 @@ impl KvmFile {
             vm: id,
             vcpu: 0,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: false,
         }
     }
@@ -1307,6 +1384,7 @@ impl KvmFile {
             vm,
             vcpu: id,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: false,
         }
     }
@@ -1319,6 +1397,7 @@ impl KvmFile {
             vm: id,
             vcpu: 0,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: true,
         }
     }
@@ -1329,6 +1408,7 @@ impl KvmFile {
             vm,
             vcpu: id,
             run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: true,
         }
     }
@@ -1388,6 +1468,65 @@ impl KvmFile {
             lifetime: Some(area as Arc<dyn crate::MmapLifetime>),
             memory_type: narf_memory::MemoryType::WriteBack,
         })
+    }
+
+    /// `KVM_RUN` on this vCPU fd. Its argument has to be 0, as
+    /// in Linux.
+    ///
+    /// With a mapped run area the VMM-written fields are taken in
+    /// first, and the marshalled exit is published to the shared
+    /// page at the end — on error too, since EINTR/ENOSYS still
+    /// carry an exit image (INTR / FAIL_ENTRY) the VMM reads from
+    /// its mapping. The copies take the per-VM lock separately
+    /// from dispatch, so no lock is held across the two.
+    async fn run_vcpu(
+        &self,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
+        arg: u64,
+    ) -> Result<u64, FsError> {
+        if arg != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let area = self.run.lock().clone();
+        if let Some(area) = &area {
+            let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
+            area.read_all(&mut image);
+            if let Some(handle) = lookup_vm(registry, self.vm) {
+                lock_vm(&handle).copy_run_area_in(self.vcpu, &image);
+            }
+        }
+        let result = run_until_exit(
+            |stop| {
+                if stop {
+                    if let Some(handle) = lookup_vm(registry, self.vm) {
+                        let mut vm = lock_vm(&handle);
+                        if let Some(vcpu) = vm.vcpu_mut(self.vcpu) {
+                            vcpu.forced_exit = true;
+                        }
+                    }
+                }
+                dispatch_routed(registry, self, KVM_RUN_IOCTL, 0, None, &NoPinValidator)
+            },
+            // A thread freezes for a sleep state in user mode, so
+            // that ends the run as a signal does.
+            || {
+                let signals = SignalWatch::new();
+                signals.interrupted() || signals.freezing()
+            },
+        )
+        .await;
+        if let Some(area) = &area {
+            let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
+            let known = match lookup_vm(registry, self.vm) {
+                Some(handle) => lock_vm(&handle).copy_run_area_out(self.vcpu, &mut image),
+                None => false,
+            };
+            if known {
+                area.write_from(RUN_AREA_KERNEL_FIELDS, &image);
+            }
+        }
+        let result = result.map_err(map_errno)?;
+        u64::try_from(result).map_err(|_| FsError::InvalidData)
     }
 
     /// Synchronous ioctl body; `ioctl_user` boxes it. Split
@@ -1458,37 +1597,9 @@ impl KvmFile {
                 }
             }
             MarshalPlan::Scalar | MarshalPlan::Run => {
-                // KVM_RUN against a mapped run area: take the
-                // VMM-written fields in first, and publish the
-                // marshalled exit back to the shared page after
-                // dispatch — on error too, since EINTR/ENOSYS
-                // still carry an exit image (INTR / FAIL_ENTRY)
-                // the VMM reads from its mapping. The copies
-                // take the per-VM lock separately from dispatch,
-                // so no lock is held across the two.
-                let area = if cmd == KVM_RUN_IOCTL {
-                    self.run.lock().clone()
-                } else {
-                    None
-                };
-                if let Some(area) = &area {
-                    let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
-                    area.read_all(&mut image);
-                    if let Some(handle) = lookup_vm(registry, self.vm) {
-                        lock_vm(&handle).copy_run_area_in(self.vcpu, &image);
-                    }
-                }
+                // KVM_RUN on a vCPU fd is `run_vcpu`; on any
+                // other this is its EINVAL.
                 let result = dispatch_routed(registry, self, cmd, arg, None, &NoPinValidator);
-                if let Some(area) = &area {
-                    let mut image = alloc::vec![0u8; VCPU_MMAP_SIZE];
-                    let known = match lookup_vm(registry, self.vm) {
-                        Some(handle) => lock_vm(&handle).copy_run_area_out(self.vcpu, &mut image),
-                        None => false,
-                    };
-                    if known {
-                        area.write_all(&image);
-                    }
-                }
                 let result = result.map_err(map_errno)?;
                 u64::try_from(result).map_err(|_| FsError::InvalidData)
             }
@@ -1617,9 +1728,23 @@ impl FileOps for KvmFile {
             vm: self.vm,
             vcpu: self.vcpu,
             run: Arc::clone(&self.run),
+            busy: Arc::clone(&self.busy),
             owned: false,
         };
-        Box::pin(async move { file.dispatch_ioctl(&KVM_REGISTRY, cmd, arg, context) })
+        Box::pin(async move {
+            if file.kind != FdKind::Vcpu {
+                return file.dispatch_ioctl(&KVM_REGISTRY, cmd, arg, context);
+            }
+            // Linux `mutex_lock_killable(&vcpu->mutex)`.
+            let Some(_busy) = killable(file.busy.lock()).await else {
+                return Err(FsError::Interrupted);
+            };
+            if cmd == KVM_RUN_IOCTL {
+                file.run_vcpu(&KVM_REGISTRY, arg).await
+            } else {
+                file.dispatch_ioctl(&KVM_REGISTRY, cmd, arg, context)
+            }
+        })
     }
 
     fn validate_mmap(
@@ -1659,6 +1784,9 @@ impl FileOps for KvmFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
     use narf_virt::abi::{
         KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_GET_API_VERSION, KVM_GET_MSR_INDEX_LIST, KVM_GET_REGS,
         KVM_GET_VCPU_MMAP_SIZE, KVM_RUN, KVM_SET_USER_MEMORY_REGION,
@@ -1773,6 +1901,18 @@ mod tests {
         IrqSafeSpinLock::new(None)
     }
 
+    /// A `KVM_RUN` that ends in its first turn.
+    fn run_now(
+        vcpu: &KvmFile,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
+    ) -> Result<u64, FsError> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match pin!(vcpu.run_vcpu(registry, 0)).poll(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("KVM_RUN asked for another turn"),
+        }
+    }
+
     #[test]
     fn errno_mapping_is_one_to_one() {
         assert_eq!(map_errno(Errno::Eperm), FsError::OperationNotPermitted);
@@ -1873,7 +2013,7 @@ mod tests {
                 Ok(42)
             );
             assert_eq!(
-                KvmFile::vcpu(0, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
+                run_now(&KvmFile::vcpu(0, 0), &registry),
                 Err(FsError::NotImplemented)
             );
         }
@@ -2037,10 +2177,7 @@ mod tests {
         // failure reason = ENOSYS at union offset 32) is in
         // the shared page afterwards.
         let area = vcpu.ensure_run_frames(&registry).unwrap();
-        assert_eq!(
-            vcpu.dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
-            Err(FsError::NotImplemented)
-        );
+        assert_eq!(run_now(&vcpu, &registry), Err(FsError::NotImplemented));
         let mut page = alloc::vec![0u8; VCPU_MMAP_SIZE];
         area.read_all(&mut page);
         assert_eq!(get_u32(&page, 8), 9); // KVM_EXIT_FAIL_ENTRY
@@ -2051,12 +2188,15 @@ mod tests {
         // KVM_EXIT_INTR (10).
         page[1] = 1;
         area.write_all(&page);
-        assert_eq!(
-            vcpu.dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
-            Err(FsError::Interrupted)
-        );
+        assert_eq!(run_now(&vcpu, &registry), Err(FsError::Interrupted));
         area.read_all(&mut page);
         assert_eq!(get_u32(&page, 8), 10); // KVM_EXIT_INTR
+
+        // The end of a run leaves the VMM's own two fields alone.
+        area.write_from(RUN_AREA_KERNEL_FIELDS, &alloc::vec![0u8; VCPU_MMAP_SIZE]);
+        area.read_all(&mut page);
+        assert_eq!(page[1], 1);
+        assert_eq!(get_u32(&page, 8), 0);
     }
 
     #[test]
@@ -2091,7 +2231,7 @@ mod tests {
                 Ok(42)
             );
             assert_eq!(
-                KvmFile::vcpu(1, 0).dispatch_ioctl(&registry, KVM_RUN, 0, &ctx),
+                run_now(&KvmFile::vcpu(1, 0), &registry),
                 Err(FsError::NotImplemented)
             );
         }

@@ -14817,6 +14817,7 @@ static HANDOFF_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::ki
     },
     pending: |task| task != 0 && task == HANDOFF_KILLED.load(core::sync::atomic::Ordering::Acquire),
     interrupted: |_| false,
+    freezing: || false,
     interruptible: |_| {},
     arm: |_, _| {},
     disarm: |_| {},

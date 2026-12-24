@@ -44,7 +44,12 @@ otherwise.
 
 - **Read-Only:** All mutation operations (write, create, unlink) return `FsError::ReadOnly` or `Unsupported`.
 - **Descriptor Sequence:** The driver must correctly follow the Volume Descriptor sequence until the Volume Descriptor Set Terminator is reached.
-- **Extent bounds:** A directory extent that runs past the end of the device is `EIO`; its length is never allocated before that check.
+- **Damaged directories:** A directory is read one sector at a time, so
+  whatever comes before the damage is listed and found (Linux
+  `isofs_readdir`, `isofs_find_entry`). A sector that cannot be read, or that
+  is past the end of the device, ends the directory. A malformed record is
+  `EIO`: `readdir_async` returns the entries before it, and the error at the
+  position after them. `enumerate_async` returns the error at once.
 
 ## 5. Architecture notes
 
@@ -55,8 +60,8 @@ otherwise.
   No FAT-style cluster chains, no multi-extent fragmentation
   decoding in the first wave (the multi-extent flag is recognised
   but extra extents beyond the first are not followed yet).
-- **Directory walk (§9.1.1):** Records never cross a sector
-  boundary. A `length == 0` byte means "skip to the next sector".
+- **Directory walk (§9.1.1):** Records should not cross a sector
+  boundary; one that does is read on both sides, as on Linux. A `length == 0` byte means "skip to the next sector".
 
 ## 5a. Deferred extensions
 

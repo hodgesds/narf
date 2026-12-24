@@ -42,7 +42,11 @@
 //!   `advance_epoch()` increments it (defining it on first use).
 //!   The wrap-time epoch is recorded in the slot `params` and an
 //!   unwrap whose context epoch disagrees is refused before the
-//!   TPM is touched.
+//!   TPM is touched. So is a slot that names another PCR
+//!   selection than this one: the slot record is not a place to
+//!   choose what the policy measures. Hibernation numbers its
+//!   epochs from the counter and restores only an image whose
+//!   epoch the counter still shows (`crate::hibernate`).
 //! - **Absence (design §10.2 discipline).** The anchor is only
 //!   ever constructed over a transport. A transport-level
 //!   failure is [`AnchorError::Unavailable`] — the factor is
@@ -304,9 +308,10 @@ impl KeyCustodyAnchor for TpmAnchor {
         if alg != TPM_ALG_SHA256 {
             return Err(AnchorError::Failed);
         }
-        let mask: [u8; 3] = slot.params[3..6]
-            .try_into()
-            .map_err(|_| AnchorError::Failed)?;
+        if slot.params[3..6] != POLICY_MASK {
+            // Not a selection this anchor seals under.
+            return Err(AnchorError::Failed);
+        }
         let mut epoch_buf = [0u8; 8];
         epoch_buf.copy_from_slice(&slot.params[6..14]);
         if u64::from_be_bytes(epoch_buf) != ctx.sms_epoch {
@@ -317,7 +322,7 @@ impl KeyCustodyAnchor for TpmAnchor {
         }
         let (private, public) = split_blob(&slot.blob)?;
         let primary = self.create_primary()?;
-        let result = self.unwrap_under(primary, &mask, &private, &public);
+        let result = self.unwrap_under(primary, &private, &public);
         self.flush(primary);
         let data = result?;
         if data.len() != 32 {
@@ -372,24 +377,27 @@ impl TpmAnchor {
     fn unwrap_under(
         &self,
         primary: u32,
-        mask: &[u8; 3],
         private: &[u8],
         public: &[u8],
     ) -> Result<Vec<u8>, AnchorError> {
         let raw = self.submit(&cmds::load(primary, private, public))?;
         let (object, _name) = cmds::parse_load_response(&raw).map_err(|_| AnchorError::Failed)?;
-        let result = self.unseal_loaded(object, mask);
+        let result = self.unseal_loaded(object);
         self.flush(object);
         result
     }
 
-    fn unseal_loaded(&self, object: u32, mask: &[u8; 3]) -> Result<Vec<u8>, AnchorError> {
+    fn unseal_loaded(&self, object: u32) -> Result<Vec<u8>, AnchorError> {
         let session = self.start_session(TPM_SE_POLICY)?;
         // Empty pcrDigest: the TPM computes the digest of the
         // PCRs' current values itself and refuses the command if
         // its own policy-update rules are violated — the check
         // that matters is Unseal's, next.
-        let policy_result = self.submit(&cmds::policy_pcr(session, &[], &[(TPM_ALG_SHA256, mask)]));
+        let policy_result = self.submit(&cmds::policy_pcr(
+            session,
+            &[],
+            &[(TPM_ALG_SHA256, &POLICY_MASK)],
+        ));
         if let Err(e) = policy_result {
             self.flush(session);
             return Err(e);

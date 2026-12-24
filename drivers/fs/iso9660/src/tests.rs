@@ -754,30 +754,103 @@ fn smoke_iso9660_always_read_only() -> TestResult {
 }
 kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_always_read_only);
 
-/// A directory whose extent runs past the end of the medium reads as `EIO`,
-/// whatever length its record gives.
-fn smoke_iso9660_directory_past_the_medium_is_eio() -> TestResult {
-    use narf_block::BlockError;
-    use narf_filesystem::{FsError, FsInstance};
+/// The entries `readdir_async` gives from `pos` on, by name, and the position
+/// after them.
+fn names_from(
+    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    pos: u64,
+) -> Result<(Vec<alloc::string::String>, u64), narf_filesystem::FsError> {
+    let entries =
+        poll_once(dir.readdir_async(pos, 64)).ok_or(narf_filesystem::FsError::Interrupted)??;
+    let next = entries.last().map_or(pos, |entry| entry.next);
+    Ok((entries.into_iter().map(|entry| entry.name).collect(), next))
+}
 
+/// A directory is read sector by sector: what comes before damage is listed
+/// and found. As with Linux `isofs_readdir`, a sector that cannot be read ends
+/// the listing, and a malformed record is `EIO` at the position after the
+/// entries before it.
+fn smoke_iso9660_damaged_directory_lists_what_comes_before() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::{FsError, FsInstance, DIR_POS_FIRST};
+
+    const EIO: FsError = FsError::Io(BlockError::IOError);
     // The fixture's root directory starts at sector 18 of 24.
-    for length in [7 * SECTOR_SIZE as u32, u32::MAX] {
+    let root_with = |length: u32, damage: Option<u8>| {
         let (mut img, _) = build_iso9660_image();
         // §8.4.18 root directory record, §9.1.4 data length.
         write_u32_be_le(&mut img, 16 * SECTOR_SIZE + 156 + 10, length);
-        let Some(volume) = mount_dated(img) else {
+        // No records in the sectors after the first, but for the damage.
+        img[19 * SECTOR_SIZE..].fill(0);
+        img[19 * SECTOR_SIZE] = damage.unwrap_or(0);
+        mount_dated(img).map(|volume| volume.root())
+    };
+
+    for (length, damage) in [
+        (7 * SECTOR_SIZE as u32, None),
+        (u32::MAX, None),
+        (2 * SECTOR_SIZE as u32, Some(20)),
+    ] {
+        let Some(root) = root_with(length, damage) else {
             return TestResult::Fail("mount failed");
         };
+        let next = match names_from(&root, DIR_POS_FIRST) {
+            Ok((names, next)) if names == ["TEST.TXT"] => next,
+            _ => return TestResult::Fail("the entry before the damage was not listed"),
+        };
+        let after = names_from(&root, next).map(|(names, _)| names.len());
+        let end: Result<usize, FsError> = damage.map_or(Ok(0), |_| Err(EIO));
+        if after != end {
+            return TestResult::Fail("wrong end of a damaged directory");
+        }
+        let whole = poll_once(root.enumerate_async(0, 16)).map(|r| r.map(|e| e.len()));
+        if whole != Some(end.map(|_| 1)) {
+            return TestResult::Fail("wrong result of a read of the whole directory");
+        }
+        if !matches!(poll_once(root.lookup_async("test.txt")), Some(Ok(_))) {
+            return TestResult::Fail("the entry before the damage was not found");
+        }
         if !matches!(
-            poll_once(volume.root().enumerate_async(0, 16)),
-            Some(Err(FsError::Io(BlockError::IOError)))
+            poll_once(root.lookup_async("other.txt")),
+            Some(Err(FsError::NotFound))
         ) {
-            return TestResult::Fail("a directory past the medium was listed");
+            return TestResult::Fail("a name that is not there was not ENOENT");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/iso9660",
-    smoke_iso9660_directory_past_the_medium_is_eio
+    smoke_iso9660_damaged_directory_lists_what_comes_before
 );
+
+/// A record that crosses into the next sector is read on both sides.
+fn smoke_iso9660_record_across_sectors() -> TestResult {
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+
+    let (mut img, _) = build_iso9660_image();
+    write_u32_be_le(
+        &mut img,
+        16 * SECTOR_SIZE + 156 + 10,
+        2 * SECTOR_SIZE as u32,
+    );
+    // 34 + 34 + 44 bytes of the fixture's records, then 48 bytes each: the
+    // last starts 16 bytes before the end of the sector.
+    let root = &mut img[18 * SECTOR_SIZE..20 * SECTOR_SIZE];
+    let mut at = 112;
+    for i in 0..41 {
+        let name = alloc::format!("LONG{i:04}.BIN;1");
+        at += write_dir_record(root, at, 20, 9, 0, name.as_bytes());
+    }
+    if at != SECTOR_SIZE + 32 {
+        return TestResult::Fail("the fixture's last record does not cross");
+    }
+    let Some(volume) = mount_dated(img) else {
+        return TestResult::Fail("mount failed");
+    };
+    match names_from(&volume.root(), DIR_POS_FIRST) {
+        Ok((names, _)) if names.len() == 42 && names[41] == "LONG0040.BIN" => TestResult::Pass,
+        _ => TestResult::Fail("a record across two sectors was not listed"),
+    }
+}
+kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_record_across_sectors);

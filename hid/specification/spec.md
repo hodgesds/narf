@@ -93,9 +93,13 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   Collection opened (`has_sensor_collection` — the
   `HID_GROUP_SENSOR_HUB` signal Linux's `hid_scan_collection()`
   assigns, issue #2794). `ReportDescriptor::is_numbered(kind)` is
-  `report_enum->numbered`; `within_limits(max_report)` checks element
-  size, element count and report length against Linux's bounds, before a
-  driver allocates by an untrusted descriptor. `Field::as_linux` holds
+  `report_enum->numbered`. A descriptor over the bounds of Linux's
+  `hid_open_report` fails with `DescriptorError::ReportTooLarge`: a Report
+  Size over 256 bits, a Report Count over `HID_MAX_USAGES` (12288), or a
+  report body over `MAX_REPORT_BYTES` (`HID_MAX_BUFFER_SIZE` less the id),
+  so a driver may allocate by the sizes of a parsed descriptor.
+  `within_limits(max_report)` is for a transport that takes shorter
+  reports still. `Field::as_linux` holds
   every usage and usage range in the order declared, under the page Linux
   gives them (a collection's usage too), and the logical and physical ranges
   with a maximum read as unsigned unless the minimum is negative; the older
@@ -113,7 +117,8 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   unrepresentable in the parsed descriptor).
 - `report::extract(field, body) -> Vec<i32>` — runtime report value
   decoder. Accepts the body *after* the optional report-id byte;
-  applies sign-extension iff `logical_min < 0`.
+  applies sign-extension iff `logical_min < 0`. The length of the body is
+  checked before anything is allocated by the field's count.
 - `report::pack(field, body, values)` — symmetric encoder for
   Output / Feature reports.
 - `report::array_active_usages(field, body)` — convenience for
