@@ -4703,3 +4703,91 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_ipv6_dst_reset_forgets_the_transmit_queue
 );
+
+/// The SACK blocks of the first bare ACK in `frames`, counted from 0x20000.
+fn sacks_of(frames: &[Vec<u8>]) -> Option<Vec<(u32, u32)>> {
+    let ack = frames
+        .iter()
+        .find(|f| ethertype(f) == 0x0800 && frame_payload_len(f) == 0)?;
+    let hdr = ((ack[TCP_OFF + 12] >> 4) as usize) * 4;
+    let options = crate::tcp::options::ParsedOptions::parse(&ack[TCP_OFF + 20..TCP_OFF + hdr]);
+    let from_start = |seq: u32| seq.wrapping_sub(0x20000);
+    let blocks = options.sack_iter();
+    Some(
+        blocks
+            .map(|b| (from_start(b.left), from_start(b.right)))
+            .collect(),
+    )
+}
+
+/// `tcp_dsack_set` and `tcp_options_write`: data that arrives twice is
+/// reported in front of the SACK blocks, in one ACK. The report stayed until
+/// more data arrived in order, so every ACK in between said that yet another
+/// segment had been resent for nothing. And data a closed window made us drop
+/// is not SACKed: the sender would not send it again.
+fn smoke_dsack_is_sent_once() -> TestResult {
+    use crate::tcp::mib::{self, Mib};
+    const PORT: u16 = 40_236;
+    let local = [10, 115, 0, 1];
+    let (id, peer, _) = sack_conn("tcpdsack", local, PORT);
+    let sent = || {
+        (
+            mib::get(0, Mib::DsackOldSent),
+            mib::get(0, Mib::DsackOfoSent),
+        )
+    };
+    let before = sent();
+    let data = pattern(400);
+    // The ACK that answers the peer's bytes `[from, to)`.
+    let arrive = |from: usize, to: usize| {
+        let _ = drain();
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: 0x10000,
+            payload: &data[from..to],
+            ..syn(local, PORT, peer, 80, 0x20000 + from as u32)
+        });
+        // If it was delayed, now.
+        let _ = __with_tcb_mut(id, |t| t.delayed_ack_deadline_cycles = 1);
+        tick(id);
+        sacks_of(&drain())
+    };
+    let steps: [(usize, usize, &[(u32, u32)]); 8] = [
+        (0, 100, &[]),
+        // All of it again.
+        (0, 100, &[(0, 100)]),
+        // Behind a hole; the duplicate was reported.
+        (200, 300, &[(200, 300)]),
+        (200, 300, &[(200, 300), (200, 300)]),
+        // Half of it is new.
+        (250, 350, &[(250, 300), (200, 350)]),
+        (350, 360, &[(200, 360)]),
+        // From before the last ACK (`tcp_send_dupack`).
+        (0, 50, &[(0, 50), (200, 360)]),
+        // The hole is filled, and more than that.
+        (100, 260, &[(200, 260)]),
+    ];
+    for (from, to, want) in steps {
+        if arrive(from, to).as_deref() != Some(want) {
+            return TestResult::Fail("an ACK carries other blocks than Linux's");
+        }
+    }
+    if sent() != (before.0 + 3, before.1 + 2) {
+        return TestResult::Fail("TCPDSACKOldSent and TCPDSACKOfoSent did not count them");
+    }
+    if __with_tcb(id, |t| t.rcv_nxt) != Some(0x20000 + 360) {
+        return TestResult::Fail("the stream was not put together");
+    }
+    let _ = __with_tcb_mut(id, |t| t.recv_buf.limit = t.recv_buf.in_order_len());
+    if arrive(360, 400) != Some(Vec::new()) {
+        return TestResult::Fail("data dropped for want of a window was SACKed");
+    }
+    narf_lib::sysctl::ipv4::TCP_DSACK.store(0, ::core::sync::atomic::Ordering::Relaxed);
+    let silent = arrive(0, 100);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    if silent != Some(Vec::new()) {
+        return TestResult::Fail("net.ipv4.tcp_dsack = 0 sent a D-SACK");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_dsack_is_sent_once);

@@ -65,6 +65,13 @@ pub enum Mib {
     FastRetrans,
     /// `TCPSlowStartRetrans`: segments resent in Loss after the first.
     SlowStartRetrans,
+    /// `DelayedACKLost`: segments that arrived although they had been
+    /// acknowledged.
+    DelayedAckLost,
+    /// `TCPDSACKOldSent`: D-SACKs sent for data below RCV.NXT.
+    DsackOldSent,
+    /// `TCPDSACKOfoSent`: D-SACKs sent for data held out of order.
+    DsackOfoSent,
     /// `TCPDSACKRecv`: D-SACKs for data below the cumulative ACK.
     DsackRecv,
     /// `TCPDSACKOfoRecv`: D-SACKs for data above it.
@@ -111,6 +118,9 @@ const NAMES: [&str; COUNT] = [
     "TCPTSReorder",
     "TCPFastRetrans",
     "TCPSlowStartRetrans",
+    "DelayedACKLost",
+    "TCPDSACKOldSent",
+    "TCPDSACKOfoSent",
     "TCPDSACKRecv",
     "TCPDSACKOfoRecv",
     "TCPDSACKIgnoredDubious",

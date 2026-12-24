@@ -49,7 +49,8 @@
 //! | `tcp_early_retrans`            | ditto, tail loss probes                |
 //! | `tcp_frto`                     | ditto, spurious timeouts               |
 //! | `tcp_recovery`, `tcp_reordering`, `tcp_max_reordering` | ditto, RACK    |
-//! | `tcp_orphan_retries`           | ditto                                  |
+//! | `tcp_dsack`                    | `net::tcp::core` D-SACKs sent          |
+//! | `tcp_orphan_retries`           | `net::tcp::recovery` retransmit timer  |
 //! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
 //! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
 //! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
@@ -134,9 +135,10 @@ static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
 // Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
 pub use narf_lib::sysctl::ipv4::{
-    TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING, TCP_ORPHAN_RETRIES,
-    TCP_RECOVERY, TCP_REORDERING, TCP_RETRIES1, TCP_RETRIES2, TCP_RTO_MAX_MS, TCP_RTO_MIN_US,
-    TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES, TCP_THIN_LINEAR_TIMEOUTS,
+    TCP_DSACK, TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING,
+    TCP_ORPHAN_RETRIES, TCP_RECOVERY, TCP_REORDERING, TCP_RETRIES1, TCP_RETRIES2, TCP_RTO_MAX_MS,
+    TCP_RTO_MIN_US, TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES,
+    TCP_THIN_LINEAR_TIMEOUTS,
 };
 // Consulted by the TCP option layer in `narf-net`, so these live in
 // `narf_lib::sysctl` for the same reason the ICMP and forwarding knobs do.
@@ -597,6 +599,12 @@ pub fn register_all() {
         path: "net/ipv4/tcp_recovery",
         read: || read_atomic(&TCP_RECOVERY),
         write: Some(|s| write_u8_minmax(&TCP_RECOVERY, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_dsack",
+        read: || read_atomic(&TCP_DSACK),
+        write: Some(|s| write_u8_minmax(&TCP_DSACK, s, 0, 255)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {

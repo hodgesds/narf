@@ -2995,6 +2995,12 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
+The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
+`tcp_dsack` is 0: data below `RCV.NXT`, or the first range held out of order
+that a segment overlaps. It is the first SACK block of the next segment sent,
+and of no other. The blocks after it are ranges the receive buffer holds; data
+dropped for want of a window is not SACKed.
+
 `tcp::mib` counts these events per network namespace under Linux's names;
 `/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
 counts nothing.

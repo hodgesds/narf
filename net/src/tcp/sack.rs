@@ -59,6 +59,15 @@ impl SackBlock {
         in_left && in_right
     }
 
+    /// The part of `[left, right)` that is in this block.
+    pub fn overlap(&self, left: u32, right: u32) -> Option<SackBlock> {
+        let part = SackBlock {
+            left: seq_max(self.left, left),
+            right: seq_min(self.right, right),
+        };
+        ((part.right.wrapping_sub(part.left) as i32) > 0).then_some(part)
+    }
+
     /// Length of the block in bytes (handles wrap by reading as
     /// a 32-bit subtraction).
     #[inline]
@@ -123,11 +132,47 @@ pub fn decode_blocks(payload: &[u8]) -> Vec<SackBlock> {
 #[derive(Clone, Debug, Default)]
 pub struct SackBook {
     blocks: Vec<SackBlock>,
+    /// `rx_opt.dsack` and `duplicate_sack`: what arrived twice, until the
+    /// next segment sent reports it (RFC 2883).
+    dsack: Option<SackBlock>,
 }
 
 impl SackBook {
     pub const fn new() -> Self {
-        Self { blocks: Vec::new() }
+        Self {
+            blocks: Vec::new(),
+            dsack: None,
+        }
+    }
+
+    /// The duplicate to report next.
+    pub fn dsack(&self) -> Option<SackBlock> {
+        self.dsack
+    }
+
+    pub fn set_dsack(&mut self, block: Option<SackBlock>) {
+        self.dsack = block;
+    }
+
+    /// The segment that was to report `block` was not sent.
+    pub fn put_back(&mut self, block: Option<SackBlock>) {
+        self.dsack = self.dsack.or(block);
+    }
+
+    /// How many blocks the next segment carries.
+    pub fn pending(&self) -> usize {
+        self.blocks.len() + usize::from(self.dsack.is_some())
+    }
+
+    /// The blocks for the next segment: the duplicate first, and this once
+    /// only (`tcp_options_write`).
+    pub fn take_blocks(&mut self) -> Vec<SackBlock> {
+        let dsack = self.dsack.take();
+        dsack
+            .into_iter()
+            .chain(self.blocks.iter().copied())
+            .take(MAX_SACK_BLOCKS)
+            .collect()
     }
 
     /// Add a range. Merges with any adjacent / overlapping

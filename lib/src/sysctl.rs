@@ -268,6 +268,10 @@ pub mod ipv4 {
     /// of SACKed segments out of it. Default 1.
     pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
 
+    /// `net.ipv4.tcp_dsack`: non-zero reports data that arrived twice to the
+    /// sender (RFC 2883). Default 1.
+    pub static TCP_DSACK: AtomicU32 = AtomicU32::new(1);
+
     /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
     /// it counts as lost, until a connection finds more. Default 3.
     pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
@@ -510,6 +514,7 @@ pub mod ipv4 {
         TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
         TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
         TCP_RECOVERY.store(1, Ordering::Relaxed);
+        TCP_DSACK.store(1, Ordering::Relaxed);
         TCP_REORDERING.store(3, Ordering::Relaxed);
         TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
         TCP_FRTO.store(2, Ordering::Relaxed);

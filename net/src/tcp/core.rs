@@ -4353,14 +4353,15 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         Some(i) => i,
         None => return,
     };
-    let (seq, ack, window, opt_bytes) = {
+    let (seq, ack, window, opt_bytes, dsack) = {
         let mut t = arc.lock();
         let window = effective_advertised_window(&mut t);
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let dsack = t.sack_book.dsack();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         // Clear the pending delayed ACK.
         t.delayed_ack_deadline_cycles = 0;
-        (acceptable_seq(&t), t.rcv_nxt, window, opts)
+        (acceptable_seq(&t), t.rcv_nxt, window, opts, dsack)
     };
     let frame = build_tcb_frame(
         &iface,
@@ -4390,6 +4391,7 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         // cannot send: leave the ACK owed and let the delayed-ACK timer
         // retry it.
         let mut t = arc.lock();
+        t.sack_book.put_back(dsack);
         if t.delayed_ack_deadline_cycles == 0 {
             t.delayed_ack_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                 .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(DELAYED_ACK_NS));
@@ -4476,7 +4478,7 @@ fn send_data(
     let (ack, window, opt_bytes) = {
         let mut t = arc.lock();
         let window = effective_advertised_window(&mut t);
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         t.delayed_ack_deadline_cycles = 0;
         (t.rcv_nxt, window, opts)
@@ -4534,7 +4536,7 @@ pub(crate) fn send_mss(t: &Tcb) -> u32 {
         // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
         mss = mss.min(t.loss.mtup_mss);
     }
-    let opts = super::options::data_options_len(&t.opts, t.sack_book.blocks().len()) as u32;
+    let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
     mss.saturating_sub(opts).max(1)
 }
 
@@ -4957,7 +4959,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<
             .wrapping_add(payload.len() as u32)
             .wrapping_add(u32::from(fin != 0));
         recovery::note_retransmit(&mut t, seq, end, false);
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
         (seq, end, payload, fin, t.rcv_nxt, window, opts)
@@ -5052,7 +5054,7 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         recovery::probe_sent(&mut t, false);
         super::mib::count(&t, super::mib::Mib::WinProbe, 1);
         let window = effective_advertised_window(&mut t);
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         // Zero-length probe at snd_una - 1 (Linux `tcp_xmit_probe_skb`): an
         // old sequence number the receiver must ACK with its current window,
@@ -5142,7 +5144,7 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         t.keepalive_probes_sent = t.keepalive_probes_sent.saturating_add(1);
         super::mib::count(&t, super::mib::Mib::KeepAlive, 1);
         t.tcp_timer_reduce();
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
         (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
@@ -5748,14 +5750,15 @@ fn send_data_queued(
     if !payload.is_empty() {
         rxtx_note_tx();
     }
-    let (ack, window, opt_bytes, owed) = {
+    let (ack, window, opt_bytes, owed, dsack) = {
         let mut t = arc.lock();
         let owed = (t.rcv_wnd, t.rcv_wup, t.delayed_ack_deadline_cycles);
+        let dsack = t.sack_book.dsack();
         let window = effective_advertised_window(&mut t);
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         t.delayed_ack_deadline_cycles = 0;
-        (t.rcv_nxt, window, opts, owed)
+        (t.rcv_nxt, window, opts, owed, dsack)
     };
     let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
@@ -5789,6 +5792,7 @@ fn send_data_queued(
             t.rcv_wnd = owed.0;
             t.rcv_wup = owed.1;
         }
+        t.sack_book.put_back(dsack);
         if t.delayed_ack_deadline_cycles == 0 {
             t.delayed_ack_deadline_cycles = owed.2;
             t.tcp_timer_reduce();
@@ -6370,6 +6374,9 @@ fn process_in_state(
         // `tcp_oow_rate_limited`: "Data packets without SYNs are not likely
         // part of an ACK loop."
         Incoming::Ack if hdr.flags & FLAG_SYN == 0 && seg_len(hdr, payload.len()) != 0 => {
+            // `tcp_send_dupack`.
+            let end = hdr.sequence.wrapping_add(seg_len(hdr, payload.len()));
+            old_data_seen(&mut arc.lock(), hdr.sequence, end);
             send_ack(arc, 0);
             return;
         }
@@ -7538,7 +7545,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
         } else if seq == t.snd_una {
             recovery::head_resent(&mut t);
         }
-        let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
+        let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
         (seq, end, payload, fin, window, t.rcv_nxt, opts, counter)
@@ -7576,6 +7583,60 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
     sent
 }
 
+/// `tcp_dsack_set`: `block` arrived twice, and the next segment we send says
+/// so (RFC 2883).
+fn dsack_set(t: &mut Tcb, block: SackBlock) {
+    let on = narf_lib::sysctl::ipv4::TCP_DSACK.load(Ordering::Relaxed) != 0;
+    if !on || !t.opts.sack_active {
+        return;
+    }
+    let counter = match seq_lt(block.left, t.rcv_nxt) {
+        true => super::mib::Mib::DsackOldSent,
+        false => super::mib::Mib::DsackOfoSent,
+    };
+    super::mib::count(t, counter, 1);
+    t.sack_book.set_dsack(Some(block));
+}
+
+/// A segment `[seq, end)` starts below RCV.NXT and is not queued: our ACK for
+/// it was lost, or the peer resent it for nothing. The ACKs of TIME-WAIT and
+/// of a half-open child carry no D-SACK (`tcp_v4_send_ack`).
+fn old_data_seen(t: &mut Tcb, seq: u32, end: u32) {
+    let half_open_child = t.state == TcpState::SynReceived && t.in_syn_queue;
+    if t.state == TcpState::TimeWait || half_open_child {
+        return;
+    }
+    if seq_lt(seq, end) && seq_lt(seq, t.rcv_nxt) {
+        super::mib::count(t, super::mib::Mib::DelayedAckLost, 1);
+        let right = if seq_lt(t.rcv_nxt, end) {
+            t.rcv_nxt
+        } else {
+            end
+        };
+        dsack_set(t, SackBlock { left: seq, right });
+    }
+}
+
+/// What of the arriving `[seq, end)` is here already, as `tcp_data_queue`,
+/// `tcp_data_queue_ofo` and `tcp_ofo_queue` report it: the part below RCV.NXT,
+/// else the first range held out of order that it overlaps.
+fn arrived_before(t: &Tcb, seq: u32, end: u32) -> Option<SackBlock> {
+    let next = t.rcv_nxt;
+    if seq_lt(seq, next) {
+        let right = if seq_lt(next, end) { next } else { end };
+        return Some(SackBlock { left: seq, right });
+    }
+    if seq_geq(seq, next.wrapping_add(t.recv_buf.window())) {
+        // Out of the window: it is dropped unseen.
+        return None;
+    }
+    t.recv_buf
+        .sack_blocks()
+        .iter()
+        .filter_map(|held| held.overlap(seq, end))
+        .min_by_key(|part| part.left.wrapping_sub(next))
+}
+
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`
 /// (in-order new data); `false` for out-of-order or duplicate data.
 fn enqueue_recv(
@@ -7589,10 +7650,13 @@ fn enqueue_recv(
         rcv_rtt_measure_ts(&mut t, tsecr, payload.len());
     }
     let before = t.rcv_nxt;
-    let rcv = t.rcv_nxt;
+    let end = seq.wrapping_add(payload.len() as u32);
     // `TCP_SKB_CB(skb)->has_rxtstamp`: `skb->tstamp` / `skb_hwtstamps`.
     super::tstamp::note_rx(&mut t, seq, payload.len());
-    let new_rcv = t.recv_buf.accept(seq, payload, rcv);
+    let twice = arrived_before(&t, seq, end);
+    // `tp->rx_opt.dsack = 0`: a D-SACK is about the latest segment.
+    t.sack_book.set_dsack(None);
+    let new_rcv = t.recv_buf.accept(seq, payload, before);
     if new_rcv != before {
         // Contiguous bytes advanced — clear SACK ranges fully
         // covered.
@@ -7601,12 +7665,20 @@ fn enqueue_recv(
         // window of in-sequence data takes at least a round trip to arrive.
         let wnd = t.rcv_wnd;
         t.rcv_space.measure_window(new_rcv, wnd, mstamp_us());
-    } else if !payload.is_empty() {
-        // Out-of-order segment — record SACK range.
-        t.sack_book
-            .add_range(seq, seq.wrapping_add(payload.len() as u32));
+    } else {
+        // Out-of-order segment: report the range it is held in. One dropped
+        // for want of a window is held nowhere, and is not SACKed.
+        let blocks = t.recv_buf.sack_blocks();
+        if let Some(held) = blocks.iter().find(|held| held.contains(seq)) {
+            t.sack_book.add_range(held.left, held.right);
+        }
     }
     t.rcv_nxt = new_rcv;
+    if !seq_lt(before, end) {
+        old_data_seen(&mut t, seq, end);
+    } else if let Some(block) = twice {
+        dsack_set(&mut t, block);
+    }
     // `tcp_measure_rcv_mss`: `rcv_mss` grows to the largest segment seen,
     // capped at our advertised MSS. A GRO-merged segment carries many wire
     // segments; Linux reads its `gso_size`, and the cap gives the same answer
@@ -7650,6 +7722,12 @@ fn process_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: us
 /// again (RFC 9293 §3.10.7.4, CLOSE-WAIT / CLOSING / LAST-ACK).
 fn reack_retransmitted_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
     if hdr.flags & FLAG_FIN != 0 {
+        {
+            // Nothing follows a FIN, so RCV.NXT is its end.
+            let mut t = arc.lock();
+            let end = t.rcv_nxt;
+            old_data_seen(&mut t, hdr.sequence, end);
+        }
         send_ack(arc, 0);
     }
 }
