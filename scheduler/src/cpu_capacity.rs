@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2007 Red Hat, Inc., Ingo Molnar <mingo@redhat.com>
+// Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+// Linux sources for portions of this file:
+// - kernel/sched/fair.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/kernel/sched/fair.c
+//   Original authors: Ingo Molnar, Peter Zijlstra
+// - kernel/sched/topology.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/kernel/sched/topology.c
+// Related Linux source: drivers/base/arch_topology.c, drivers/base/topology.c,
+// arch/x86/kernel/cpu/aperfmperf.c.
+// Modified for NARF, 2026-12-24. fits_capacity, capacity_greater,
+// scale_rt_capacity, util_fits_cpu, select_idle_capacity, update_misfit_status
+// and the choice of the domain that has every capacity
+// (asym_cpu_capacity_classify) are adapted from those files. The levels are
+// the topology's CPU masks instead of a tree of domains, and the busy CPU
+// decides about its misfit task on its own tick.
+
+//! CPUs of unequal capacity: big and LITTLE cores, P and E cores.
+//!
+//! A CPU's capacity (Linux `arch_scale_cpu_capacity`) is what it can do at its
+//! highest frequency, 1024 for the best CPU of the machine. The platform
+//! reports it: the devicetree on Arm, the HWP capabilities on Intel's hybrid
+//! parts. On a machine of equal CPUs nothing is reported, and every user of
+//! this module asks one flag ([`SchedTopology::asym_capacity`], Linux
+//! `sched_asym_cpucap_active`) and does what it did before.
+//!
+//! Otherwise:
+//!
+//! - A wake looks for an idle CPU that is big enough for what the task used of
+//!   late ([`SchedTopology::select_idle_capacity`]), an idle CPU being no
+//!   reason to stay when it is too small.
+//! - A running task that has outgrown its CPU goes to a bigger one that is
+//!   idle ([`SchedTopology::misfit_target`]).
+//! - A fork, an exec and an idle CPU's pull weigh groups by what their CPUs can
+//!   do ([`crate::fork_balance`], [`SchedTopology::no_smaller`]).
+//!
+//! What a CPU has left for ordinary tasks ([`capacity_of`]) is less than its
+//! capacity by what realtime and deadline tasks, interrupts and the host take
+//! of it. How big a task is comes from its load average ([`crate::pelt`]),
+//! whose time runs slower on a CPU that gets less done. No performance counter
+//! of the PMU is used.
+//!
+//! Not here, as in a Linux without them: utilisation clamps
+//! (`CONFIG_UCLAMP_TASK`), and the energy model (`find_energy_efficient_cpu`),
+//! which no driver registers.
+
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+
+use narf_lib::cpumask::CpuMask;
+use narf_lib::percpu::MAX_CPUS;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::topology::{ActivePush, CpuView, SchedTopology};
+
+/// Linux `SCHED_CAPACITY_SCALE`: the capacity of the machine's best CPU, and
+/// of every CPU of a machine whose CPUs are equal.
+pub const SCHED_CAPACITY_SCALE: u32 = 1024;
+
+/// Linux `fits_capacity`: a fifth of the capacity stays free.
+#[inline]
+pub(crate) const fn fits_capacity(util: u64, capacity: u64) -> bool {
+    util * 1280 < capacity * 1024
+}
+
+/// Linux `capacity_greater`: by more than about 5%, so that a little pressure
+/// does not tell equal CPUs apart.
+#[inline]
+pub(crate) const fn capacity_greater(a: u64, b: u64) -> bool {
+    a * 1024 > b * 1078
+}
+
+/// Linux `scale_rt_capacity`: what is left of `max` for ordinary tasks when
+/// realtime and deadline tasks use `other` and interrupts `irq`.
+fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
+    if irq >= max || other >= max {
+        return 1;
+    }
+    // `scale_irq_capacity`.
+    ((max - other) * (max - irq) / max).max(1)
+}
+
+/// Linux `capacity_of(cpu)` at cycle `now`. Linux keeps the value of the last
+/// balance pass; here it is worked out when it is asked for, which happens only
+/// on CPUs of unequal capacity.
+pub(crate) fn capacity_of(cpu: usize, now: u64) -> u64 {
+    let max = u64::from(crate::topology::current().cpu_capacity(cpu));
+    let Some(queue) = crate::pelt::QUEUES.get(cpu) else {
+        return max;
+    };
+    let (other, irq) = queue.pressure(now);
+    scale_rt_capacity(max, other, irq)
+}
+
+/// Linux `topology_set_cpu_scale` and `arch_set_cpu_capacity`: `cpu` has
+/// `capacity` of the `max_capacity` that the machine's best CPU has, in any
+/// unit. Call it for every CPU, then [`rebuild_sched_domains`].
+pub fn set_cpu_capacity(cpu: u32, capacity: u64, max_capacity: u64) {
+    let scale = u64::from(SCHED_CAPACITY_SCALE);
+    let scaled = (capacity.saturating_mul(scale) / max_capacity.max(1)).min(scale);
+    crate::topology::current().set_cpu_capacity(cpu as usize, scaled as u32);
+}
+
+/// Linux `arch_scale_cpu_capacity(cpu)`, which is also what
+/// `/sys/devices/system/cpu/cpuN/cpu_capacity` shows.
+pub fn cpu_capacity(cpu: u32) -> u32 {
+    crate::topology::current().cpu_capacity(cpu as usize)
+}
+
+/// Take new capacities into account (Linux `arch_rebuild_sched_domains`).
+pub fn rebuild_sched_domains() {
+    let topology = crate::topology::current();
+    topology.rebuild_capacity_domains();
+    if !topology.asym_capacity() {
+        // Where no frequency is measured, nothing else would.
+        crate::pelt::reset_clocks();
+    }
+}
+
+/// Which level of a CPU's domains is Linux's `sd_asym_cpucapacity`: the lowest
+/// one that has a CPU of every capacity (`SD_ASYM_CPUCAPACITY_FULL`).
+const LEVEL_ALL: u8 = 0;
+const LEVEL_NODE: u8 = 1;
+const LEVEL_LLC: u8 = 2;
+
+/// The capacities of a topology's CPUs. All zeroes is a machine of equal CPUs.
+#[derive(Debug)]
+pub(crate) struct CpuCapacities {
+    /// [`SCHED_CAPACITY_SCALE`] less Linux's `cpu_scale`.
+    missing: [AtomicU16; MAX_CPUS],
+    /// `LEVEL_*`; of no meaning while `asym` is off.
+    level: [AtomicU8; MAX_CPUS],
+    /// Linux `sched_asym_cpucapacity`.
+    asym: AtomicBool,
+}
+
+impl CpuCapacities {
+    pub(crate) const fn new() -> Self {
+        Self {
+            missing: [const { AtomicU16::new(0) }; MAX_CPUS],
+            level: [const { AtomicU8::new(LEVEL_ALL) }; MAX_CPUS],
+            asym: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        for missing in &self.missing {
+            missing.store(0, Ordering::SeqCst);
+        }
+        self.asym.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One at a time, so that the last one to look sees every CPU.
+static REBUILD: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+
+/// Which capacities some CPUs have (Linux `asym_cap_list`), a bit for each.
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct CapacitySet([u64; SCHED_CAPACITY_SCALE as usize / 64 + 1]);
+
+impl CapacitySet {
+    fn of(topology: &SchedTopology, cpus: &CpuMask) -> Self {
+        let mut set = Self([0; SCHED_CAPACITY_SCALE as usize / 64 + 1]);
+        for cpu in cpus.iter() {
+            let capacity = topology.cpu_capacity(cpu) as usize;
+            set.0[capacity / 64] |= 1 << (capacity % 64);
+        }
+        set
+    }
+
+    fn len(&self) -> u32 {
+        self.0.iter().map(|word| word.count_ones()).sum()
+    }
+}
+
+/// How an idle CPU suits a task that is waking, the best first. Linux's `enum
+/// asym_fits_state` without the ranks that utilisation clamps add, and without
+/// the perfect fit, which ends the search.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// `ASYM_IDLE_COMPLETE_MISFIT`: too small, but the whole core is idle. A
+    /// busy sibling takes more of a CPU than it lacks.
+    IdleCore,
+    /// `ASYM_IDLE_THREAD_FITS`: big enough, beside a busy thread.
+    ThreadFits,
+    /// `ASYM_IDLE_THREAD_MISFIT`.
+    Thread,
+}
+
+/// One search for an idle CPU for a task that is waking.
+pub(crate) struct CapacityScan<'a> {
+    /// Linux `task_util_est(p)`.
+    pub util: u64,
+    /// Online and inside the task's affinity.
+    pub usable: &'a dyn Fn(usize) -> bool,
+    pub idle: &'a dyn Fn(usize) -> bool,
+    pub sibling_idle: &'a dyn Fn(usize) -> bool,
+    /// Linux `capacity_of(cpu)`.
+    pub capacity_of: &'a dyn Fn(usize) -> u64,
+}
+
+impl SchedTopology {
+    /// Linux `sched_asym_cpucap_active()`: the machine has CPUs of unequal
+    /// capacity.
+    #[inline]
+    pub fn asym_capacity(&self) -> bool {
+        self.capacities.asym.load(Ordering::Relaxed)
+    }
+
+    /// Linux `arch_scale_cpu_capacity(cpu)`, 1024 for the best CPU.
+    #[inline]
+    pub fn cpu_capacity(&self, cpu: usize) -> u32 {
+        let missing = self.capacities.missing.get(cpu);
+        SCHED_CAPACITY_SCALE
+            - missing.map_or(0, |missing| u32::from(missing.load(Ordering::Relaxed)))
+    }
+
+    /// Set `cpu`'s capacity, from 1 to 1024. Nothing reads it until
+    /// [`Self::rebuild_capacity_domains`]. Driver and test entry point, as
+    /// [`Self::set_core_prio`].
+    pub fn set_cpu_capacity(&self, cpu: usize, capacity: u32) {
+        let capacity = capacity.clamp(1, SCHED_CAPACITY_SCALE);
+        if let Some(missing) = self.capacities.missing.get(cpu) {
+            missing.store((SCHED_CAPACITY_SCALE - capacity) as u16, Ordering::Relaxed);
+        }
+    }
+
+    /// Linux `asym_cpu_capacity_scan` and `asym_cpu_capacity_classify`: whether
+    /// the CPUs differ, and for each one the smallest of its cache, its node
+    /// and the machine that has all the capacities there are. Driver and test
+    /// entry point; a CPU that comes up later does it again.
+    pub fn rebuild_capacity_domains(&self) {
+        let _one = REBUILD.lock();
+        let cpus = self.registered_cpus();
+        let every = CapacitySet::of(self, &cpus);
+        if every.len() < 2 {
+            self.capacities.asym.store(false, Ordering::Release);
+            return;
+        }
+        // From the widest level down, so that the smallest one stays.
+        for level in [LEVEL_ALL, LEVEL_NODE, LEVEL_LLC] {
+            let mut rest = cpus;
+            while let Some(cpu) = rest.first() {
+                let span = (self.level_span(cpu, level) & cpus).with(cpu);
+                if level == LEVEL_ALL || CapacitySet::of(self, &span) == every {
+                    for at in span.iter() {
+                        self.capacities.level[at].store(level, Ordering::Relaxed);
+                    }
+                }
+                rest = rest.and_not(&span);
+            }
+        }
+        self.capacities.asym.store(true, Ordering::Release);
+    }
+
+    /// The clock of `cpu`'s load averages in 1/1024 (Linux
+    /// `update_rq_clock_pelt`): the frequency that its tick has measured, if it
+    /// can, and its capacity.
+    pub(crate) fn scale_clock(&self, cpu: usize, frequency: Option<u32>) -> Option<u32> {
+        if !self.asym_capacity() {
+            return frequency;
+        }
+        let frequency = frequency.unwrap_or(SCHED_CAPACITY_SCALE);
+        Some(frequency * self.cpu_capacity(cpu) / SCHED_CAPACITY_SCALE)
+    }
+
+    #[inline]
+    fn capacity_level(&self, cpu: usize) -> u8 {
+        let level = self.capacities.level.get(cpu);
+        level.map_or(LEVEL_ALL, |level| level.load(Ordering::Relaxed))
+    }
+
+    fn level_span(&self, cpu: usize, level: u8) -> CpuMask {
+        let span = match level {
+            LEVEL_LLC => self.llc_peers(cpu),
+            LEVEL_NODE => self.node_peers(cpu),
+            _ => self.present_ids(),
+        };
+        span.with(cpu)
+    }
+
+    /// Linux `sched_domain_span(per_cpu(sd_asym_cpucapacity, cpu))`.
+    pub(crate) fn capacity_span(&self, cpu: usize) -> CpuMask {
+        self.level_span(cpu, self.capacity_level(cpu))
+    }
+
+    /// Whether the CPUs of `span` have unequal capacities, as those of a domain
+    /// with `SD_ASYM_CPUCAPACITY`.
+    pub(crate) fn capacities_differ(&self, span: &CpuMask) -> bool {
+        let mut capacities = span.iter().map(|cpu| self.cpu_capacity(cpu));
+        let first = capacities.next();
+        capacities.any(|capacity| Some(capacity) != first)
+    }
+
+    /// Those of `cpus` that are not smaller than `than`.
+    pub(crate) fn no_smaller(&self, cpus: &CpuMask, than: usize) -> CpuMask {
+        let least = u64::from(self.cpu_capacity(than));
+        cpus.iter()
+            .filter(|&cpu| !capacity_greater(least, u64::from(self.cpu_capacity(cpu))))
+            .collect()
+    }
+
+    /// Linux `select_idle_capacity`: the first idle CPU from `target` on that
+    /// is big enough for the task. If there is none, one on an idle core, then
+    /// one that is big enough beside a busy thread, then any, and of equals the
+    /// one with the most capacity. `None` when no CPU that the task may use is
+    /// idle, or the cache is too busy to look (`SIS_UTIL`).
+    pub(crate) fn select_idle_capacity(
+        &self,
+        target: usize,
+        scan: &CapacityScan<'_>,
+    ) -> Option<usize> {
+        // The hints are kept for a cache. Beyond one, look at everything, as
+        // `select_idle_sibling` does outside of the cache.
+        let one_cache = self.capacity_level(target) == LEVEL_LLC;
+        let smt = self.smt_active();
+        let has_idle_core = smt && (!one_cache || self.test_idle_cores(target));
+        let mut limit = match one_cache {
+            true => self.nr_idle_scan(target),
+            false => u32::MAX,
+        };
+        if limit == 0 {
+            return None;
+        }
+        let mut best: Option<(Fit, u64, usize)> = None;
+        for cpu in self.capacity_span(target).iter_wrap(target) {
+            if !(scan.usable)(cpu) {
+                continue;
+            }
+            if !has_idle_core {
+                if limit == 0 {
+                    return best.map(|(_, _, cpu)| cpu);
+                }
+                limit -= 1;
+            }
+            if !(scan.idle)(cpu) {
+                continue;
+            }
+            let capacity = (scan.capacity_of)(cpu);
+            let fits = fits_capacity(scan.util, capacity);
+            let preferred_core = !has_idle_core || self.is_core_idle(cpu, scan.sibling_idle);
+            let fit = match (fits, preferred_core) {
+                (true, true) => return Some(cpu),
+                (false, true) => Fit::IdleCore,
+                (true, false) => Fit::ThreadFits,
+                (false, false) => Fit::Thread,
+            };
+            if best.is_none_or(|(least, most, _)| fit < least || (fit == least && capacity > most))
+            {
+                best = Some((fit, capacity, cpu));
+            }
+        }
+        if has_idle_core && one_cache && best.is_none_or(|(fit, ..)| fit != Fit::IdleCore) {
+            self.set_idle_cores(target, false);
+        }
+        best.map(|(_, _, cpu)| cpu)
+    }
+
+    /// Where the task that runs alone on `src` should go when it needs more
+    /// than `src` has: an idle CPU on an idle core that has more than any CPU
+    /// of `src`'s core. Linux `update_misfit_status`, `group_misfit_task` as
+    /// `update_sd_pick_busiest` takes it, and `need_active_balance` for
+    /// `migrate_misfit`, which moves the task at once.
+    ///
+    /// `util` is its `task_util_est`, and `candidates` the online CPUs that it
+    /// may use. A task on the biggest CPU that it may use is no misfit
+    /// (`max_allowed_capacity`). Linux takes the bigger CPU that balances
+    /// first, and may move the task again. Here it is the biggest.
+    pub(crate) fn misfit_target(
+        &self,
+        src: usize,
+        util: u64,
+        candidates: CpuMask,
+        capacity_of: &dyn Fn(usize) -> u64,
+        view: &CpuView<'_>,
+    ) -> Option<ActivePush> {
+        let own = self.cpu_capacity(src);
+        let bigger = |cpu: usize| self.cpu_capacity(cpu) > own;
+        if !candidates.iter().any(bigger) || fits_capacity(util, capacity_of(src)) {
+            return None;
+        }
+        // `sg->sgc->max_capacity`.
+        let core = self.smt_mask(src);
+        let present = core.iter().filter(|&cpu| cpu == src || (view.present)(cpu));
+        let has = present.map(capacity_of).max().unwrap_or(0);
+        let sibling_idle = |cpu: usize| !(view.present)(cpu) || (view.idle)(cpu);
+        let mut best: Option<(u64, usize)> = None;
+        for cpu in (candidates & self.capacity_span(src))
+            .and_not(&core)
+            .iter_wrap(src + 1)
+        {
+            if !(view.idle)(cpu) || !self.is_core_idle(cpu, &sibling_idle) {
+                continue;
+            }
+            let capacity = capacity_of(cpu);
+            if capacity_greater(capacity, has) && best.is_none_or(|(most, _)| capacity > most) {
+                best = Some((capacity, cpu));
+            }
+        }
+        best.map(|(_, dst)| ActivePush {
+            dst,
+            immediate: true,
+        })
+    }
+}

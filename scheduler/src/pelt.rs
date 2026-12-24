@@ -173,12 +173,12 @@ impl Load {
     /// `init_entity_runnable_average` and `post_init_entity_util_avg`: a new task
     /// of this weight counts as a heavy one, and as using as much as the others
     /// in its queue do for their weight, but at most half of what is left of the
-    /// CPU.
-    fn of_new_task(queue: &QueueLoad, weight: u32) -> Self {
+    /// CPU, which has this capacity.
+    fn of_new_task(queue: &QueueLoad, weight: u32, capacity: u32) -> Self {
         let mut load = Self::default();
         let divider = load.divider();
         let used = queue.util();
-        let spare = u64::from(CAPACITY).saturating_sub(used) / 2;
+        let spare = u64::from(capacity).saturating_sub(used) / 2;
         let util = match used {
             0 => spare,
             _ => (used * u64::from(weight) / (queue.load() + 1)).min(spare),
@@ -261,7 +261,8 @@ impl Load {
 }
 
 /// The share of time that something was on lately: one sum, over its divider.
-/// NARF's own use of the series, for the boost policy ([`crate::boost`]).
+/// The boost policy ([`crate::boost`]) uses it, and the time that interrupts
+/// take of a CPU (`rq->avg_irq`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Share {
     sum: u32,
@@ -334,6 +335,11 @@ impl QueueLoad {
 
     fn load(&self) -> u64 {
         self.load_sum / u64::from(self.position.divider())
+    }
+
+    /// `cpu_util_rt` and `cpu_util_dl`.
+    fn other(&self) -> u64 {
+        self.other_sum / u64::from(self.position.divider())
     }
 
     fn advance(&mut self, ns: u64, doing: Busy) {
@@ -435,6 +441,9 @@ pub(crate) struct Queue {
     /// The averages of those that left (`cfs_rq->removed`).
     gone_util: AtomicU64,
     gone_load: AtomicU64,
+    /// `rq->avg_irq`, a packed [`Share`]: the time that was no task's. Kept on
+    /// CPUs of unequal capacity only, where [`crate::cpu_capacity`] reads it.
+    irq: AtomicU64,
 }
 
 /// By CPU.
@@ -464,6 +473,7 @@ impl Queue {
             rest_ns: AtomicU32::new(0),
             gone_util: AtomicU64::new(0),
             gone_load: AtomicU64::new(0),
+            irq: AtomicU64::new(0),
         }
     }
 
@@ -516,6 +526,9 @@ impl Queue {
         if at != 0 {
             let not_counted = excluded.saturating_sub(self.excluded.load(Ordering::Relaxed));
             let span = now.saturating_sub(at).saturating_sub(not_counted);
+            if crate::topology::current().asym_capacity() {
+                self.count_irq(span, not_counted);
+            }
             let mut load = self.load();
             let mut behind = self.behind.load(Ordering::Relaxed);
             let lag = match was {
@@ -563,6 +576,33 @@ impl Queue {
         (load.load(), load.util().min(u64::from(CAPACITY)))
     }
 
+    /// `update_irq_load_avg`: of the time since the last change, `irq` cycles
+    /// were no task's. When in it is not known. Linux is "pessimistic" and
+    /// takes them for the last thing that happened.
+    fn count_irq(&self, others: u64, irq: u64) {
+        let mut share = Share::unpack(self.irq.load(Ordering::Relaxed));
+        let slower = lag(irq, self.scale.load(Ordering::Relaxed));
+        share.advance(narf_time::cycles_to_ns(others + slower), false);
+        share.advance(narf_time::cycles_to_ns(irq - slower), true);
+        self.irq.store(share.pack(), Ordering::Relaxed);
+    }
+
+    /// What a CPU, which may be another one, spends on other things than fair
+    /// tasks: `cpu_util_rt` with `cpu_util_dl`, and `cpu_util_irq`, up to 1024.
+    /// Both decay meanwhile on a CPU that is idle.
+    pub(crate) fn pressure(&self, now: u64) -> (u64, u64) {
+        let mut load = self.load();
+        let mut irq = Share::unpack(self.irq.load(Ordering::Relaxed));
+        let at = self.at.load(Ordering::Relaxed);
+        if at != 0 && self.doing.load(Ordering::Relaxed) == Busy::Idle.pack() {
+            let idle = narf_time::cycles_to_ns(now.saturating_sub(at));
+            load.advance(idle, Busy::Idle);
+            irq.advance(idle, false);
+        }
+        let most = u64::from(CAPACITY);
+        (load.other().min(most), u64::from(irq.get()).min(most))
+    }
+
     /// `clock_task - rq_clock_pelt` at cycle `now`.
     #[inline]
     fn behind_at(&self, now: u64) -> u64 {
@@ -601,6 +641,13 @@ impl Queue {
             sum + u64::from(contrib) * u64::from(weight),
             Ordering::Relaxed,
         );
+    }
+}
+
+/// Let every clock run at full speed again, until a tick finds another one.
+pub(crate) fn reset_clocks() {
+    for queue in &QUEUES {
+        queue.scale.store(CAPACITY, Ordering::Relaxed);
     }
 }
 
@@ -734,7 +781,7 @@ impl Tracker {
     /// comes to a CPU, perhaps another one.
     pub(crate) fn start(&self, queue: &Queue) {
         let now = narf_time::now_cycles();
-        let mut load = Load::of_new_task(&queue.load(), nice_weight(0));
+        let mut load = Load::of_new_task(&queue.load(), nice_weight(0), CAPACITY);
         load.updated_ns = narf_time::cycles_to_ns(now);
         self.store(&load, 0, now, 0);
         self.left_at.store(now, Ordering::Relaxed);
@@ -798,7 +845,8 @@ impl Tracker {
             let wait_lag = lag(waited, queue.scale.load(Ordering::Relaxed));
             let mut slept = away - waited;
             if left == NEW {
-                load = Load::of_new_task(&queue.load(), weight);
+                let capacity = crate::topology::current().cpu_capacity(cpu);
+                load = Load::of_new_task(&queue.load(), weight, capacity);
             } else {
                 let left_at = self.left_at.load(Ordering::Relaxed);
                 let left_behind = self.left_behind.load(Ordering::Relaxed);
@@ -890,6 +938,19 @@ impl Tracker {
             core::hint::spin_loop();
         }
         self.load()
+    }
+
+    /// `task_util_est`: what the task needs of a CPU, by what it does now or, if
+    /// it is asleep, did (`sync_entity_load_avg`), and by what it used of late
+    /// before it went to sleep. `ran_ns` is its CPU time so far.
+    pub(crate) fn util_est(&self, ran_ns: u64, fair: bool, queues: &[Queue]) -> u32 {
+        let mut load = self.read(ran_ns, fair, queues);
+        if fair && self.left.load(Ordering::Acquire) != NOT_LEFT {
+            let left_at = self.left_at.load(Ordering::Relaxed);
+            let away = narf_time::now_cycles().saturating_sub(left_at);
+            load.advance(narf_time::cycles_to_ns(away), Doing::Sleep);
+        }
+        load.util().max(load.util_estimate())
     }
 
     /// The task, with `ran_ns` of CPU time, is gone (`task_dead_fair`).

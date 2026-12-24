@@ -22,7 +22,7 @@ fn smoke_pelt_sums_match_linux() -> TestResult {
             load.position.rest_ns,
         )
     };
-    let mut load = Load::of_new_task(&QueueLoad::default(), 1024);
+    let mut load = Load::of_new_task(&QueueLoad::default(), 1024, CAPACITY);
     if (load.load(1024), load.util(), load.runnable()) != (1024, 512, 512) {
         return TestResult::Fail("a new task has its full load, and half of an idle CPU");
     }
@@ -75,7 +75,7 @@ fn smoke_pelt_tracks_a_task() -> TestResult {
         return TestResult::Fail("a new task has not left a CPU");
     }
     arrive(start + at(MS), 0, true);
-    let mut expected = Load::of_new_task(&QueueLoad::default(), 1024);
+    let mut expected = Load::of_new_task(&QueueLoad::default(), 1024, CAPACITY);
     expected.advance(MS, Doing::Wait);
     expected.advance(60 * MS, Doing::Run);
     let running = read(60 * MS, true);
@@ -131,7 +131,7 @@ fn smoke_pelt_new_task_takes_after_its_queue() -> TestResult {
         return TestResult::Fail("a third of a CPU is about 341");
     }
     let started = |queue: &QueueLoad, weight: u32| {
-        let task = Load::of_new_task(queue, weight);
+        let task = Load::of_new_task(queue, weight, CAPACITY);
         (u64::from(task.util()), u64::from(task.runnable()))
     };
     let spare = (1024 - util) / 2;
@@ -285,3 +285,35 @@ fn smoke_pelt_is_invariant_of_frequency() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/pelt", smoke_pelt_is_invariant_of_frequency);
+
+/// `scale_rt_capacity` takes `avg_rt`, `avg_dl` and `avg_irq` off a CPU. They
+/// are kept apart from the fair tasks, and decay while the CPU is idle.
+fn smoke_pelt_tells_what_is_left_of_a_cpu() -> TestResult {
+    let at = narf_time::ns_to_cycles;
+    let near = |value: u64, expected: u64| value.abs_diff(expected) <= 32;
+    let queue = Queue::new();
+    queue.run(1, 0, Busy::Other);
+    queue.tick(1 + at(500 * MS), 0, None);
+    let (other, irq) = queue.pressure(1 + at(500 * MS));
+    if !near(other, 1024) || irq != 0 || queue.load().util() != 0 {
+        return TestResult::Fail("a realtime task is not in the CPU's pressure alone");
+    }
+    // 32 periods.
+    let end = 500 * MS;
+    queue.run(1 + at(end), 0, Busy::Idle);
+    let (other, _) = queue.pressure(1 + at(end + 32 * 1024 * 1024));
+    if !near(other, 512) {
+        return TestResult::Fail("the pressure on an idle CPU does not decay");
+    }
+    // Interrupts take one quarter of each millisecond.
+    let queue = Queue::new();
+    for _ in 0..400 {
+        queue.count_irq(at(3 * MS / 4), at(MS / 4));
+    }
+    let (_, irq) = queue.pressure(1);
+    if !near(irq, 256) {
+        return TestResult::Fail("a quarter of a CPU for interrupts is about 256");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/pelt", smoke_pelt_tells_what_is_left_of_a_cpu);

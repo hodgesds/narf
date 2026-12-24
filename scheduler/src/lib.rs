@@ -95,6 +95,7 @@ pub mod budget;
 pub mod cache_allocation;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
+pub mod cpu_capacity;
 pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
