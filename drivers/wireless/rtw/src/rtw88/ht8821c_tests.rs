@@ -10,6 +10,13 @@ struct Case {
     e: Extended,
     cap: Cap<FirmwareBlob, Read>,
 }
+fn smoke_rtw8821ce_tx_ba_all_tids_busy_receive_ring_starts_the_session() -> TestResult {
+    check(crate::rtw88::tx_ba_tid_tests::busy_ring::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/tx_ba_all_tids/rtl8821c",
+    smoke_rtw8821ce_tx_ba_all_tids_busy_receive_ring_starts_the_session
+);
 fn smoke_rtw8821ce_tx_ba_all_tids_wrong_tid_response_and_held_native_control() -> TestResult {
     check(crate::rtw88::tx_ba_tid_tests::wrong_tid_held_control::<Case>)
 }

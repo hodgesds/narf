@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
 /// Entries of the receive ring (`RTK_MAX_RX_DESC_NUM`).
 const RX_RING: u16 = 512;
+/// Frames kept while a key reply is out: all that the ring held.
+const HELD: usize = RX_RING as usize;
 /// Refused ADDBA requests that wait for their answer's turn.
 const DECLINES: usize = 8;
 /// Per-step RX drain cap: Linux `NAPI_POLL_WEIGHT` (64). One `packet_poll()`
@@ -210,13 +212,14 @@ pub(super) struct State {
     fragments: Option<Box<narf_wireless::packet_key::fragment::Reassembly>>,
     plan: Option<JoinPlan>,
     security: Option<Security>,
-    incoming: VecDeque<(Mpdu, bool, u64, bool)>,
+    /// Frame, admitted as data, receive epoch.
+    incoming: VecDeque<(Mpdu, bool, u64)>,
     ordered: VecDeque<(Mpdu, u64)>,
     received: VecDeque<Vec<u8>>,
     pending: Option<Pending>,
     delivered_reply: Option<Pending>,
-    /// Entries that the ring can still hold from before the last join, key or
-    /// Block Ack reply's receipt. At 0 all of them have been read.
+    /// Entries that the ring can still hold from before the last receipt of a
+    /// join or key reply or of an ADDBA request. At 0 all of them have been read.
     unread: u16,
     initial_nonce: Option<[u8; 32]>,
     sequence: u16,
@@ -1043,10 +1046,16 @@ impl State {
                 if self.incoming.len() >= 64 {
                     continue;
                 }
+                let peer = self.peer();
+                if frame.bytes().get(10..16) == peer.as_ref().map(|ap| &ap[..])
+                    && self.repeats.repeated(frame.bytes())
+                {
+                    continue;
+                }
                 let now = self.now()?;
                 self.cache(&frame, now);
                 self.incoming
-                    .push_back((frame, true, self.admission.receive_generation(), false));
+                    .push_back((frame, true, self.admission.receive_generation()));
             }
             if !step.consumed_rx {
                 return Ok((true, wake));
@@ -1353,10 +1362,14 @@ impl State {
         {
             return Err(Error::State);
         }
-        if matches!(
-            pending.kind,
-            Kind::Authentication | Kind::Association | Kind::Security | Kind::Ba
-        ) {
+        // Our ADDBA request: the DELBA of an earlier session may still be unread.
+        let request = pending.kind == Kind::TxBa && pending.bytes.get(24..26) == Some(&[3, 0][..]);
+        if request
+            || matches!(
+                pending.kind,
+                Kind::Authentication | Kind::Association | Kind::Security
+            )
+        {
             self.unread = RX_RING;
         }
         if pending.kind == Kind::Security {
@@ -1399,10 +1412,11 @@ impl State {
         self.ordered.clear();
         Ok(())
     }
-    /// A reply in flight, its uncommitted receipt or an uncommitted peer:
-    /// queued input waits for it.
+    /// A join frame or key reply in flight, its uncommitted receipt or an
+    /// uncommitted peer: queued input waits for it. Nothing waits for the ACK
+    /// of an answer to a Block Ack request, as in Linux.
     fn receive_blocked(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() && !self.established
             || self.delivered_reply.is_some()
             || self.peer_commit.is_some()
             || self
@@ -1453,7 +1467,7 @@ impl State {
                 break;
             }
             self.unread = self.unread.saturating_sub(1);
-            if let Some(mut frame) = step.frame {
+            if let Some(frame) = step.frame {
                 if frame.phy.is_some_and(|p| !p.on_channel(self.channel)) {
                     continue;
                 }
@@ -1486,59 +1500,6 @@ impl State {
                         continue;
                     }
                 }
-                // A peer DELBA can arrive while the success response's native
-                // receipt is held. Retire its proposal before any idle commit.
-                if self.receive_open() && self.rx_ba_grant.is_some() {
-                    let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
-                    if let Some(tid) = super::rx_ba::delba(frame.bytes(), self.own, ap) {
-                        self.rx_ba.cancel(tid);
-                        // Requests captured earlier in this same native batch
-                        // have not produced a Table proposal yet. Retire those
-                        // too, so a later loop cannot emit stale success.
-                        self.incoming.retain(|(f, _, _, _)| {
-                            super::rx_ba::request(f.bytes(), self.own, ap)
-                                .is_none_or(|r| r.tid() != tid)
-                        });
-                        // A live session still orders the data read before the
-                        // DELBA, so it ends behind that data. Without room it
-                        // ends now: the peer sends a DELBA only once.
-                        if self.rx_ba.active(tid) && self.incoming.len() < 64 {
-                            let epoch = self.admission.receive_generation();
-                            self.incoming.push_back((frame, true, epoch, true));
-                        } else {
-                            self.rx_ba.retire(tid);
-                        }
-                        continue;
-                    }
-                    if let Some((tid, _)) = super::rx_ba::bar(frame.bytes(), self.own, ap) {
-                        // Data read before the BAR can still be queued. The BAR
-                        // waits its turn behind it: a window that has moved on
-                        // drops those frames as old. Without room for the BAR
-                        // the reorder timer releases what it would have.
-                        if self.rx_ba.active(tid) && self.incoming.len() < 64 {
-                            let epoch = self.admission.receive_generation();
-                            self.incoming.push_back((frame, true, epoch, true));
-                        } else {
-                            self.rx_ba.without_session(tid, self.own, ap);
-                        }
-                        continue;
-                    }
-                    if let Some((tid, _)) = super::rx_ba::data(frame.bytes(), self.own, ap) {
-                        if frame.bytes()[24] & 0x60 == 0x60 {
-                            self.rx_ba.without_session(tid, self.own, ap);
-                        }
-                    }
-                    frame = match self.rx_ba.stage_pending(
-                        frame,
-                        self.own,
-                        ap,
-                        self.admission.receive_generation(),
-                        now,
-                    )? {
-                        Some(f) => f,
-                        None => continue,
-                    };
-                }
                 self.cache(&frame, now);
                 if matches!(self.phase, Phase::FourWay | Phase::Open) {
                     self.channel_switch_ie(io, frame.bytes(), now)?;
@@ -1547,8 +1508,13 @@ impl State {
                     // Full only while a reply blocks the queue (see the check
                     // above). Drop the frame, as `rtw_pci_rx_napi` does when
                     // it has no buffer to pass up. The peer retries what it
-                    // needs an answer to.
-                    if self.incoming.len() >= 64 {
+                    // needs an answer to, but it sends a DELBA only once.
+                    if self.incoming.len() >= HELD {
+                        if let Some(tid) =
+                            ap.and_then(|ap| super::rx_ba::delba(frame.bytes(), self.own, ap))
+                        {
+                            self.rx_ba.retire(tid);
+                        }
                         continue;
                     }
                     // Linux keeps receiving while it answers a rekey. The frame
@@ -1558,16 +1524,8 @@ impl State {
                             .security
                             .as_ref()
                             .is_none_or(|s| s.port_open() || s.pending_frame().is_some());
-                    let captured = self
-                        .peer
-                        .as_ref()
-                        .is_some_and(|p| self.rx_ba.captured(&frame, self.own, p.bss.bssid));
-                    self.incoming.push_back((
-                        frame,
-                        admitted,
-                        self.admission.receive_generation(),
-                        captured,
-                    ));
+                    self.incoming
+                        .push_back((frame, admitted, self.admission.receive_generation()));
                 }
             }
         }
@@ -1589,19 +1547,6 @@ impl State {
                 self.retire_joining()?;
                 self.tx_ba.after_key();
             }
-            if self.receive_open() {
-                io.station_publication()?.invoke(|| {
-                    let epoch = self.admission.receive_generation();
-                    self.ordered.extend(
-                        self.rx_ba
-                            .idle(now, epoch)
-                            .map_err(|_| firmware_transport::Error::State)?
-                            .into_iter()
-                            .map(|f| (f, epoch)),
-                    );
-                    Ok(())
-                })?;
-            }
         }
         if self.receive_open() && self.rx_ba_grant.is_some() {
             let epoch = self.admission.receive_generation();
@@ -1620,14 +1565,13 @@ impl State {
             if self.received.len() >= RX_POLL_BUDGET || self.receive_blocked() {
                 break;
             }
-            let (frame, mut data_admitted, epoch, captured, ordered) =
-                match self.ordered.pop_front() {
-                    Some((f, e)) => (f, true, e, true, true),
-                    None => match self.incoming.pop_front() {
-                        Some((f, a, e, c)) => (f, a, e, c, false),
-                        None => break,
-                    },
-                };
+            let (frame, mut data_admitted, epoch, ordered) = match self.ordered.pop_front() {
+                Some((f, e)) => (f, true, e, true),
+                None => match self.incoming.pop_front() {
+                    Some((f, a, e)) => (f, a, e, false),
+                    None => break,
+                },
+            };
             // M3 can arrive in native DMA before the host observes the M2
             // CCX/idle receipt. That receipt retires DATA/publication epochs,
             // but cannot discard this still-private EAPOL transaction. Only
@@ -1639,8 +1583,10 @@ impl State {
                     .peer
                     .as_ref()
                     .is_some_and(|p| plaintext_eapol(frame.bytes(), self.own, p.bss.bssid));
-            // Power tracking and IQK retire the receive epoch but keep the
-            // session. Its DELBA still counts then: the peer sends it only once.
+            // Block Ack requests, their data, BARs and DELBAs take effect in the
+            // order in which they were read. Power tracking and IQK retire the
+            // receive epoch but keep the session. Its DELBA still counts then:
+            // the peer sends it only once.
             if !ordered && self.receive_open() && data_admitted && self.rx_ba_grant.is_some() {
                 let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
                 if let Some(tid) = super::rx_ba::delba(frame.bytes(), self.own, ap) {
@@ -1660,6 +1606,7 @@ impl State {
             if !ordered && self.receive_open() && data_admitted && self.rx_ba_grant.is_some() {
                 let ap = self.peer.as_ref().ok_or(Error::State)?.bss.bssid;
                 if let Some((tid, ssn)) = super::rx_ba::bar(frame.bytes(), self.own, ap) {
+                    self.rx_ba.without_session(tid, self.own, ap);
                     self.ordered.extend(
                         self.rx_ba
                             .advance(tid, ssn, now)?
@@ -1676,17 +1623,17 @@ impl State {
                 }
                 if let Some((tid, seq)) = super::rx_ba::data(frame.bytes(), self.own, ap) {
                     if self.rx_ba.active(tid) {
-                        // Originals observed before the agreement's terminal
-                        // publication cannot be authorized retrospectively.
-                        if captured {
-                            self.ordered.extend(
-                                self.rx_ba
-                                    .push(tid, seq, now, frame)?
-                                    .into_iter()
-                                    .map(|f| (f, epoch)),
-                            );
-                        }
+                        self.ordered.extend(
+                            self.rx_ba
+                                .push(tid, seq, now, frame)?
+                                .into_iter()
+                                .map(|f| (f, epoch)),
+                        );
                         continue;
+                    }
+                    // Block Ack policy.
+                    if frame.bytes()[24] & 0x60 == 0x60 {
+                        self.rx_ba.without_session(tid, self.own, ap);
                     }
                 }
             }
@@ -1861,22 +1808,13 @@ impl State {
                                     let did =
                                         self.ht.as_ref().ok_or(Error::State)?.rx_ba_identity().2;
                                     super::rx_ba::readback(io, did).await?;
-                                    if self.rx_ba.propose(
-                                        r,
-                                        maximum,
-                                        self.own,
-                                        ap,
-                                        now,
-                                        self.admission.receive_generation(),
-                                    )? {
-                                        if !self.rx_ba.active(r.tid()) {
-                                            // Neither data nor a BAR of an earlier
-                                            // agreement counts for this one.
-                                            self.incoming.retain(|(f, _, _, _)| {
-                                                super::rx_ba::data(f.bytes(), self.own, ap)
-                                                    .or_else(|| {
-                                                        super::rx_ba::bar(f.bytes(), self.own, ap)
-                                                    })
+                                    let repeated = self.rx_ba.holds(r);
+                                    if self.rx_ba.propose(r, maximum, self.own, ap, now)? {
+                                        if !repeated {
+                                            // The peer sent these BARs before it had
+                                            // our answer: they are not for this session.
+                                            self.incoming.retain(|(f, _, _)| {
+                                                super::rx_ba::bar(f.bytes(), self.own, ap)
                                                     .is_none_or(|(tid, _)| tid != r.tid())
                                             });
                                         }
@@ -1981,7 +1919,9 @@ impl State {
                     }
                     let fragment = narf_wireless::packet_key::fragment::is_fragment(frame.bytes());
                     let whole = if fragment && self.security.is_none() {
-                        let cache = self.fragments.get_or_insert_with(Box::default);
+                        let cache = self.fragments.get_or_insert_with(
+                            narf_wireless::packet_key::fragment::Reassembly::boxed,
+                        );
                         let Some(whole) = cache.push_open(frame.bytes(), now) else {
                             continue;
                         };
@@ -2058,7 +1998,7 @@ impl State {
                 _ => {}
             }
         }
-        self.service_tx_ba(io, now, idle).await?;
+        self.service_tx_ba(io, now, caught_up).await?;
         if self.pending.is_none()
             && self.delivered_reply.is_none()
             && self.data_pending.is_empty()

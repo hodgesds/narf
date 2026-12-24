@@ -1851,8 +1851,8 @@ While the station joins, native ReplyReady and the exact terminal security reply
 advance a monotone receive epoch; local close always does. A rekey of an open
 link does not: Linux software crypto keeps the Block Ack sessions
 (`ieee80211_pairwise_rekey`), so sessions, reordered and queued frames and the
-receive ring stay. Data that arrives while the reply is on the air waits in the
-queue of 64 frames; what a replaced pairwise key had encrypted fails its MIC.
+receive ring stay. Data that arrives while the reply is on the air waits in a
+queue of 512 frames, as many as the ring holds; what a replaced pairwise key had encrypted fails its MIC.
 Publication tokens retain that exact generation;
 changed generations retire queued RX IPC too. Before each unlocked stack
 callback the driver refreshes the actual retained owner/current controlled
@@ -1952,45 +1952,39 @@ TID8..15 session or firmware-deaggregated piece is admitted.
 Fragments of data frames are put together, by `Security` on a protected link and
 by its shared `Reassembly` on an open one. The first fragment keeps its place in
 a session. A later one ends the session with a DELBA, reason 38, and is lost, so
-the next fragmented frame passes (`ieee80211_rx_reorder_ampdu`).
+the next fragmented frame passes (`ieee80211_rx_reorder_ampdu`), also while the
+session's answer is still on its way.
 
 A unicast frame with the Retry bit and the sequence control of the peer's last
-one with its TID is a repeat and is dropped before anything looks at it
-(`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
+one with its TID is a repeat and is dropped before anything looks at it, during a nap
+as well (`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
 
-Each TID has one bounded window and at most one pending proposal. A request with
-the live session's dialog preserves its ordering and gets success, or status37 if
-its timeout differs; one with the pending proposal's dialog is met by the answer
-on its way. A different dialog retires old buffered ownership before success, as
-in `__ieee80211_start_rx_ba_session`. A BlockAckReq or a Block Ack policy frame
-for a TID without a session gets one DELBA, reason 38, until a session starts
-(`unexpected_agg`). The actual success response uses retained
-management DMA and an immutable-body/native-index/matching-CCX receipt.
-Its host window is activated once all that the ring held at that receipt is
-read: the ring was idle, or 512 more entries (its size) were read. A key reply is
-committed, and the link opened, by the same rule, since steady traffic may never
-leave the ring idle.
-After real native publication, a bounded opaque prefix (at most that window)
-may be staged against the exact pending request, peer/TID/SSN and still-open
-controlled-port/key/receive epoch. The AP can legitimately receive success
-before the host observes CCX. This prefix is neither authenticated nor
-delivered until the exact success ACK plus idle; capture ages are retained
-when originals enter reordering. Pre-proposal, unsent-proposal and closed-port
-captures cannot acquire that grant retrospectively. Failure, cancel, DELBA or
-an epoch change discards the entire pending prefix. A peer originator DELBA
-can cancel a held proposal before its receipt. Unsent success controls and
-same-batch captured requests are removed before publication; a submitted
-control instead retains native ownership/receipt drainage without activation.
-Selection alone never marks a control submitted. Uncertainty/cancel or an
-altered receipt closes admission and retains possibly published DMA. An ADDBA
-response, DELBA or key reply without an ACK counts as sent, as in mac80211: the
-peer repeats what it still needs an answer to.
+Each TID has one bounded window. The session is live as soon as the request is
+accepted, before its answer is sent (`__ieee80211_start_rx_ba_session`), so the
+data behind the request is put in order and delivered, and nothing waits for the
+answer's ACK. A request with the live session's dialog preserves its ordering and
+gets success, or status37 if its timeout differs; an answer that is still to be
+sent serves for it too. A different dialog drops what the old session held and
+starts a new one. An unsent answer or DELBA of the old session goes with it, and
+so do BARs that the peer sent before it had the new answer. A BlockAckReq or a
+Block Ack policy frame for a TID without a session gets one DELBA, reason 38,
+until a session starts (`unexpected_agg`). The success response uses retained
+management DMA and an immutable-body/native-index/matching-CCX receipt. An
+altered receipt closes admission and retains possibly published DMA. A session's
+end, also by a peer DELBA, takes back its answer unless that is already
+submitted. An ADDBA response, DELBA or key reply without an ACK counts as sent, as
+in mac80211: the peer repeats what it still needs an answer to.
+
+Only a join frame or a key reply holds the receive queue until its receipt. It is
+committed, and the link opened, once all that the ring held at that receipt is
+read: the ring was idle, or 512 more entries (its size) were read, since steady
+traffic may never leave the ring idle.
 
 The host window is explicitly seeded with the on-air SSN using shared
 `Reorder::advance`; unknown-SSN offload auto-sequence is not used. Complete
 pre-SSN originals before the BA stream starts follow source semantics through
 the actual key/PN owner without replacing that negotiated head. Complete
-original unicast QoS MPDUs are routed by the current peer/TID, staged opaquely
+original unicast QoS MPDUs are routed by the current peer/TID
 and sequence-ordered before shared CCMP/per-TID replay or whole A-MSDU decode.
 Native metadata, original header and negotiated profile must agree before
 staging. The entire3839-byte body, IV and MIC stay intact; no prefix, partial
@@ -2004,13 +1998,12 @@ original before any authenticated subframes are handed to publication.
 
 Genuine compressed single-TID20-byte BARs are admitted through a separate
 native control envelope and bound RA/TA/reserved/fragment/SSN checks. They
-advance only the matching active window. A BAR takes its turn behind the data
-read before it, as mac80211 handles the frames of a queue in order; one that
-finds 64 frames queued is dropped, and the hole timer does its work. A peer
-DELBA cancels proposals when it is read, but ends a live session only in its
-turn behind that data, or at once if 64 frames are queued. mac80211 handles it
-in a work item, so there too it never overtakes earlier data, although later data
-can overtake it. It also counts if
+advance only the matching active window. A request, its data, BARs and a peer
+DELBA all take their turn in the receive queue, as mac80211 handles the frames of
+a queue in order, so a DELBA ends the session behind the data read before it.
+mac80211 handles requests and DELBAs in a work item, so there too they never
+overtake earlier data, although later data can overtake them. If a held key reply
+has filled the queue, a DELBA ends its session at once. It also counts if
 power tracking or an IQK retired the receive epoch while it was queued. Hole
 expiry runs at100ms even when
 RX is idle; negotiated nonzero inactivity is separately measured in1024us
@@ -2028,8 +2021,8 @@ CPU staging can be dropped; no such transition reclaims native DMA without
 terminal ownership. Under R without the separate T extension, TX AGG_EN/count
 stay zero and host TX stays BE/TID0.
 
-Twenty-eight native smokes: thirteen per chip plus literal protocol
-and native separate-grant/CCX cases. They cover Open/WPA2 real DHCP through
+Twenty-nine native smokes: thirteen per chip plus literal protocol, the order of
+answers and DELBAs, and native separate-grant/CCX cases. They cover Open/WPA2 real DHCP through
 out-of-order native replies and exact IP; explicit SSN/wrap/windows/BAR/100ms/
 TU inactivity; original3839 A-MSDU, bad PHY/MIC-to-same-PN retry, independent
 TID replay and many-subframe admission; held success/peer DELBA/old-capture;
@@ -2082,8 +2075,9 @@ Source `mac80211.c::rtw_ops_ampdu_action` TX_START is immediate and TX_OPERATION
 sets host per-queue eligibility; it has no per-session firmware ACK command.
 This implementation instead owns the genuine on-air33-byte immediate TID0
 ADDBA request, actual retained management DMA and requested matching CCX,
-bound peer/dialog/status/TID/window/timeout response, actual RX idle and MAC
-quiet before enabling native AGG_EN. The SSN is sampled from the actual next
+bound peer/dialog/status/TID/window/timeout response, a receive ring that was
+read empty or by its 512 entries since that receipt, and MAC quiet before
+enabling native AGG_EN. Steady downlink traffic therefore holds no session back. The SSN is sampled from the actual next
 per-TID producer before crypto: shared `Security::next_qos_sequence(0)` for
 WPA2 or a separate retained Open QoS counter. Non-QoS EAPOL/management use a
 different counter; no protected header is rewritten and no SSN is invented.
@@ -2163,7 +2157,7 @@ demand; VO and EAPOL retain their source exclusions.
 Public IPC selects a same-TID FIFO prefix and complete length/airtime bounds
 before SN/PN. The four actual original mappings publish on that TID's physical
 BE/BK/VI ring with its own depth, consumed prefix and each positive CCX.
-Source RQPN FIFO quiet and actual RX-idle precede the matching TID BAR and any
+Source RQPN FIFO quiet precedes the matching TID BAR and any
 next burst/key/control. All agreements share the original serialized physical
 owner. Current N2xQ admission encloses native batch publication, with checks
 before each BD/final WP; stale or partially published work stays closed/pinned.
