@@ -1977,6 +1977,12 @@ pub fn set_park_violation_hook(hook: fn(&ParkViolation));
 pub fn park_violation_count() -> u64;
 ```
 
+`preempt_disable` puts off the switch and not the tick, as `preempt_count` does
+for Linux `sched_tick`: a tick that lands under a guard still runs the policy's
+`on_tick`, and a user task finds the reschedule request when it returns to user
+mode. A kernel task is switched at the first tick after the guard; Linux does it
+in `preempt_enable`.
+
 `CpuDemand` reads only one CPU-local queue and copied/atomic counters. It
 reports runnable work-kind counts, RT reservation, next deadline, state, and
 cumulative hard-IRQ/NMI cycles. It is a governor input, never a frequency
