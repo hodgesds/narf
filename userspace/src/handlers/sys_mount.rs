@@ -731,6 +731,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         return;
     }
     super::mount_types::register_mount_types();
+    // `get_fs_type` autoload (#3978): explicit-name mounts load
+    // the staged `fs-<name>` .ko first; root never autoloads.
+    if narf_filesystem::lookup_fstype(&fstype).is_none() {
+        narf_modules::request_fs_module(&fstype);
+    }
     let Some(fs_type) = narf_filesystem::lookup_fstype(&fstype) else {
         ctx.set_return(enodev);
         return;
