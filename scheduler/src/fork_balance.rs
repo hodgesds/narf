@@ -623,6 +623,7 @@ mod tests {
                 numa_preferred: None,
                 fits,
                 run_queue: &|_| RunQueue::default(),
+                capacities: None,
             })
         };
         if place(&|cpu| cpu == 6) != 6 {

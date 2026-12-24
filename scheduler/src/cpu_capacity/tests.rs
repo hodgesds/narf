@@ -116,6 +116,7 @@ fn place(cpu: usize, util: u64, busy: u64) -> usize {
         first: cpu,
         idle_policy: false,
         numa_preferred: None,
+        fits: &|_| true,
         run_queue: &|cpu| match has(busy, cpu) {
             false => RunQueue::default(),
             true => RunQueue {

@@ -1854,7 +1854,12 @@ them, as Linux's kernel threads are.
   (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
   sibling, so a sibling without a tick starves nobody.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
-  woken for, only a task that its core lets it run. Fork and exec placement
+  woken for, only a task that its core lets it run: by the enqueuer or waker
+  (`kick_idle_puller`) and by the tick (`idle_pull_mask`) alike. On CPUs of unequal
+  capacity a wakee goes only to an idle CPU that it fits by its cookie too
+  (`select_idle_by_capacity`). A misfit or packed task is pushed to an idle core,
+  which takes any cookie. A deadline task goes by capacity and deadline alone, as
+  in Linux, for it takes the core from every other class. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
   `fork_balance::Request::fits`). A forced idle CPU is not an
   idle one to placement, its only task may be stolen, and it asks an idle CPU

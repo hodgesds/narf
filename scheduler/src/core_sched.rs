@@ -1070,6 +1070,17 @@ pub(crate) fn accepts(cpu: usize) -> Accepts {
         .unwrap_or(Accepts::Any)
 }
 
+/// Those of `cpus`, which are free, that could run a task of `cookie` now.
+#[inline]
+pub(crate) fn accepting(cpus: CpuMask, cookie: u64) -> CpuMask {
+    if !enabled() {
+        return cpus;
+    }
+    cpus.iter()
+        .filter(|&cpu| accepts(cpu).admits(cookie))
+        .collect()
+}
+
 /// The tasks `tasks`, sorted, have other cookies than before. Those that run
 /// may not fit their siblings any more and pick again (Linux
 /// `sched_core_update_cookie`), and so does every forced idle CPU, for one of
@@ -1681,6 +1692,111 @@ mod tests {
     kernel_test_in!(
         "scheduler/core_sched",
         smoke_core_sched_cookie_changes_during_a_dispatch
+    );
+
+    /// Work that waits asks only idle CPUs to come that may run it: the ones whose
+    /// core is idle or runs its cookie.
+    fn smoke_core_sched_queued_work_asks_a_cpu_that_fits() -> TestResult {
+        use crate::policy::{CpuState, __test_set_cpu_state};
+
+        crate::__reset_queues_for_test();
+        let Some(pair) = Pair::new() else {
+            return TestResult::Skip("no CPU id is free to stand in for a sibling");
+        };
+        let running = crate::user_policy::tests::slot();
+        running.awake.core_cookie.store(7, Ordering::SeqCst);
+        if start(pair.here, &running, true).is_err() {
+            return TestResult::Fail("an idle sibling kept a task out");
+        }
+        let sibling = CpuId(pair.other as u32);
+        __test_set_cpu_state(sibling, CpuState::Active);
+        crate::__test_set_cpu_halted(pair.other, true);
+        let asks = |cookie: u64| {
+            let mut queued = crate::user_policy::tests::slot();
+            queued.spec.affinity.allowed = crate::CpuSet::ALL;
+            queued.awake.core_cookie.store(cookie, Ordering::SeqCst);
+            let mut mask = CpuMask::EMPTY;
+            crate::add_pullers(&mut mask, &queued, true);
+            mask.contains(pair.other)
+        };
+        let (own, foreign) = (asks(7), asks(8));
+        release(pair.here);
+        let beside_nobody = asks(8);
+        crate::__test_set_cpu_halted(pair.other, false);
+        __test_set_cpu_state(sibling, CpuState::Offline);
+        if !own || !beside_nobody {
+            return TestResult::Fail("an idle CPU was not asked for a task that it may run");
+        }
+        if foreign {
+            return TestResult::Fail("an idle CPU was asked for a task that its core refuses");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_queued_work_asks_a_cpu_that_fits
+    );
+
+    /// `sched_cpu_cookie_match`: an idle CPU beside a thread of another cookie is
+    /// neither woken to pull a task nor, on CPUs of unequal capacity, chosen for
+    /// one that wakes up.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_core_sched_idle_cpu_beside_another_cookie_is_passed_over() -> TestResult {
+        crate::__reset_queues_for_test();
+        let here = narf_lib::percpu::current_cpu();
+        let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
+        let Some(ap) = live.without(here).first() else {
+            return TestResult::Skip("needs a second CPU that really came up");
+        };
+        let Some(_pair) = Pair::new() else {
+            return TestResult::Skip("no CPU id is free to stand in for a sibling");
+        };
+        // The real CPU in place of the one that is not there.
+        install(Box::new(Table::new(live_cpus(), &|cpu| {
+            if cpu == here || cpu == ap {
+                CpuMask::single(here).with(ap)
+            } else {
+                CpuMask::single(cpu)
+            }
+        })));
+        let running = crate::user_policy::tests::slot();
+        running.awake.core_cookie.store(7, Ordering::SeqCst);
+        if start(here, &running, true).is_err() {
+            return TestResult::Fail("an idle sibling kept a task out");
+        }
+
+        let kick = |cookie: u64| crate::kick_idle_puller(here, CpuMask::single(ap), cookie);
+        let idle = || crate::cpu_halted_and_schedulable(ap) && !crate::__test_need_resched(ap);
+        crate::enable_work_stealing();
+        let own = wait_for(|| kick(7));
+        let settled = wait_for(idle);
+        let foreign = kick(8);
+        crate::disable_work_stealing();
+
+        let wakee = crate::new_wake_cell(crate::TaskId(u64::MAX - 1), here as u32, true);
+        let place = |cookie: u64| {
+            wakee.core_cookie.store(cookie, Ordering::SeqCst);
+            crate::select_idle_by_capacity(ap, &wakee, 1, &|cpu| cpu == ap)
+        };
+        let (placed, misplaced) = (place(7), place(8));
+        if foreign {
+            return TestResult::Fail("an idle CPU was woken for a task that its core refuses");
+        }
+        if misplaced.is_some() {
+            return TestResult::Fail("a wakee went to a CPU whose core refuses it");
+        }
+        if !own || !settled {
+            return TestResult::Skip("the other CPU was not idle");
+        }
+        if placed != Some(ap) {
+            return TestResult::Skip("the cache is too busy to look for an idle CPU");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/core_sched",
+        smoke_core_sched_idle_cpu_beside_another_cookie_is_passed_over
     );
 
     /// Spin until `done` holds, for at most ten seconds.
