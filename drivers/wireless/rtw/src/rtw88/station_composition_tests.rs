@@ -1101,9 +1101,9 @@ kernel_test_in!(
     smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end
 );
 
-/// `__ieee80211_suspend` flushes the queues before the driver suspends. A Null
-/// frame in flight used to turn a WoW suspend into a cold one, without the
-/// link.
+/// `__ieee80211_suspend` stops and flushes the queues before the driver
+/// suspends. A Null frame in flight, or an upload that always has the next
+/// frame ready, used to turn a WoW suspend into a cold one, without the link.
 fn smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight() -> TestResult {
     let h = Harness::new(false);
     h.join();
@@ -1119,21 +1119,33 @@ fn smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight() -> TestResult {
     }
     h.peer.lock().hold_nulls = true;
     h.env.clock.fetch_add(2000, Ordering::AcqRel);
+    // Waits behind the Null frame.
+    let upload = udp_ipv4(
+        AP,
+        OWN,
+        h.plan.lease_ip,
+        h.plan.server_ip,
+        49153,
+        9,
+        b"rtw8822ce-upload",
+    );
+    if narf_net::iface::send_on(h.device.name(), &upload).is_err() {
+        return TestResult::Fail("RTL8822CE upload before the suspend");
+    }
     h.pump();
     if h.peer.lock().nulls.len() != 1 || !h.device.link_up() {
         return TestResult::Fail("RTL8822CE connection poll before the suspend");
     }
+    let mut suspend = Box::pin(h.device.wow_suspend());
+    if suspend
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
     {
-        let mut suspend = Box::pin(h.device.wow_suspend());
-        if suspend
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready()
-        {
-            return TestResult::Fail("RTL8822CE suspend did not wait for the Null frame");
-        }
+        return TestResult::Fail("RTL8822CE suspend did not wait for the Null frame");
     }
-    // The worker is not locked out while the suspend waits.
+    // The worker is not locked out while the suspend waits. It ends the poll
+    // and does not start the next frame.
     h.peer.lock().hold_nulls = false;
     h.model(|io| io.packets.controls.release.store(true, Ordering::Release));
     h.pump();
@@ -1143,6 +1155,15 @@ fn smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight() -> TestResult {
     };
     if !ready || !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
         return TestResult::Fail("RTL8822CE station not ready after the Null frame");
+    }
+    if h.peer.lock().uplink.contains(&upload) {
+        return TestResult::Fail("RTL8822CE queue ran on during the suspend");
+    }
+    // A suspend that ends without WoW starts the queue again.
+    drop(suspend);
+    h.pump();
+    if !h.peer.lock().uplink.contains(&upload) || !h.device.link_up() {
+        return TestResult::Fail("RTL8822CE queue stayed stopped after the suspend");
     }
     TestResult::Pass
 }

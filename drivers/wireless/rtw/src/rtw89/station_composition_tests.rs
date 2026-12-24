@@ -652,6 +652,10 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
     fn station_sleep_capable(&mut self) -> Result<bool, crate::rtw89::power::Error> {
         Ok(self.sleep.is_some())
     }
+    /// Up to the driver suspend itself, which this model refuses.
+    fn station_wow_capable(&mut self) -> bool {
+        true
+    }
     fn station_sleep_blocked(&self) -> bool {
         self.sleep.as_ref().is_some_and(|(_, fw)| fw.blocked)
     }
@@ -1460,6 +1464,78 @@ fn smoke_rtw8852b_wmm_source_peer_commands_native_qos_ccmp_and_ip() -> TestResul
 kernel_test_in!(
     "drivers/wireless/rtw89/wmm",
     smoke_rtw8852b_wmm_source_peer_commands_native_qos_ccmp_and_ip
+);
+/// `__ieee80211_suspend` stops the queues before it flushes them, so an upload
+/// cannot keep a WoW suspend waiting with one frame after the other.
+fn smoke_rtw8852b_wow_suspend_stops_the_queue_before_it_waits() -> TestResult {
+    let h = Harness::profile(false, false);
+    if h.join().is_err() {
+        return TestResult::Fail("WoW wait fixture association");
+    }
+    h.pump();
+    complete(h.device.apply_edca());
+    h.pump();
+    let config = narf_wireless::WowlanConfig {
+        disconnect: true,
+        magic_packet: true,
+        gtk_rekey_failure: false,
+        patterns: Vec::new(),
+        net_detect: None,
+    };
+    if h.device.set_wowlan(Some(config)).is_err() {
+        return TestResult::Fail("WoW configuration");
+    }
+    let settled = || {
+        let retained = h.lifecycle.retained.try_lock().unwrap();
+        retained.as_ref().unwrap().station_wow_settled()
+    };
+    let upload = |port| {
+        udp_ipv4(
+            AP,
+            OWN,
+            h.plan.lease_ip,
+            h.plan.server_ip,
+            port,
+            9,
+            b"upload",
+        )
+    };
+    let (first, second) = (upload(45020), upload(45021));
+    h.peer.lock().hold_data = true;
+    for frame in [&first, &second] {
+        if narf_net::iface::send_on(h.device.name(), frame).is_err() {
+            return TestResult::Fail("upload before the suspend");
+        }
+    }
+    h.pump();
+    if settled() || h.peer.lock().uplink.last() != Some(&first) {
+        return TestResult::Fail("first frame of the upload not in flight");
+    }
+    let mut suspend = Box::pin(h.device.wow_suspend());
+    if suspend
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+    {
+        return TestResult::Fail("suspend did not wait for the frame in flight");
+    }
+    h.peer.lock().hold_data = false;
+    h.model(|io| io.packets.controls.release.store(true, Ordering::Release));
+    h.pump();
+    if !settled() || h.peer.lock().uplink.last() != Some(&first) {
+        return TestResult::Fail("queue ran on during the suspend");
+    }
+    // A suspend that ends without WoW starts the queue again.
+    drop(suspend);
+    h.pump();
+    if h.peer.lock().uplink.last() != Some(&second) || !h.device.link_up() {
+        return TestResult::Fail("queue stayed stopped after the suspend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/station",
+    smoke_rtw8852b_wow_suspend_stops_the_queue_before_it_waits
 );
 /// `ieee80211_mgd_probe_ap`: missed beacons only make the station ask. An ACK
 /// for the Null frame keeps the link; two Null frames without one end it.

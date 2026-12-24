@@ -2524,8 +2524,11 @@ and floors only for an Open, ready, settled station (no handshake, CSA,
 scan, management/BA/EDCA work); `Owner::station_wow_resume` keeps the
 association only when `wow_wire::keeps_link` (disconnect/unknown reasons
 drop it) and restarts the connection monitor. `Device::wow_suspend`
-gives frames in flight up to 100 ms with the retained mutex free, as
-`__ieee80211_suspend` flushes the queues first (`State::wow_settled`),
+stops the TX queue (`QueueStop`: the frames of the stack stay in the ring
+until the call ends) and gives frames in flight up to 100 ms with the retained
+mutex free, as `__ieee80211_suspend` stops and flushes the queues first
+(`State::wow_settled`,
+`smoke_rtw8852b_wow_suspend_stops_the_queue_before_it_waits`),
 refuses host control/packets (`admitted` off, `wow_armed` stops the drain
 worker and LPS service), leaves LPS (`rtw89_wow_leave_ps(true)`), then
 runs the owner under the retained mutex; `Device::wow_resume` reopens them

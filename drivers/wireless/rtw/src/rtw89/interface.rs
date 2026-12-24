@@ -130,6 +130,8 @@ pub(super) struct Device<I: Io> {
     wow_capable: AtomicBool,
     /// The WoW image owns the radio; host control and packets are refused.
     wow_armed: AtomicBool,
+    /// The TX queue is stopped for a WoW suspend ([`QueueStop`]).
+    tx_stopped: AtomicBool,
     /// cfg80211 `wiphy->wowlan_config`, carried into later generations.
     wowlan: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>>,
     /// The last resume's `rtw89_wow_show_wakeup_reason` subset.
@@ -216,6 +218,20 @@ impl<I: Io + 'static> narf_net::iface::OpenStopTarget for SleepTarget<I> {
 }
 /// The longest wait of a WoW suspend for frames in flight.
 const WOW_FLUSH_MS: u32 = 100;
+/// `IEEE80211_QUEUE_STOP_REASON_SUSPEND`: frames of the stack stay in the ring
+/// while this lives. Frames of the station itself still go out.
+struct QueueStop<'a>(&'a AtomicBool);
+impl<'a> QueueStop<'a> {
+    fn new(stopped: &'a AtomicBool) -> Self {
+        stopped.store(true, Ordering::Release);
+        Self(stopped)
+    }
+}
+impl Drop for QueueStop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 /// Polled-mode worker period (no MSI binding).
 const POLL_MS: u64 = 1;
 /// Interrupt-mode safety period. Station timers (authentication/association
@@ -428,6 +444,7 @@ impl<I: Io + 'static> Device<I> {
             sleep_capable: AtomicBool::new(false),
             wow_capable: AtomicBool::new(false),
             wow_armed: AtomicBool::new(false),
+            tx_stopped: AtomicBool::new(false),
             wowlan: IrqSafeSpinLock::new(None),
             wakeup: IrqSafeSpinLock::new(None),
             sleep_enabled: AtomicBool::new(false),
@@ -667,9 +684,10 @@ impl<I: Io + 'static> Device<I> {
         }
         let identity = self.sleep_identity.lock().clone();
         let mut storage = self.lifecycle.retained.lock().await;
-        // `__ieee80211_suspend` flushes the queues first. A frame in flight,
-        // such as the Null frame of a connection poll, is done in a few ms.
-        // The worker goes on meanwhile.
+        // `__ieee80211_suspend` stops the queues and flushes them first. A
+        // frame in flight, such as the Null frame of a connection poll, is done
+        // in a few ms. The worker goes on meanwhile, but sends no new data.
+        let _stopped = QueueStop::new(&self.tx_stopped);
         for _ in 0..WOW_FLUSH_MS {
             if self.closed()
                 || storage.as_ref().is_none_or(|owner| {
@@ -1062,7 +1080,10 @@ impl<I: Io + 'static> Device<I> {
             if rings.pending.is_none() {
                 rings.pending = rings.next(self.local, owner.station_qos_all());
             }
-            if owner.station_ready() && rings.pending.is_some() {
+            if owner.station_ready()
+                && rings.pending.is_some()
+                && !self.tx_stopped.load(Ordering::Acquire)
+            {
                 let qos_all = owner.station_qos_all();
                 let result = owner.station_send_prefix(&rings.prefix(qos_all));
                 match result {
