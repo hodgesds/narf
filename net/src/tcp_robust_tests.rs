@@ -141,9 +141,7 @@ fn frame_ip_len(f: &[u8]) -> usize {
 
 /// Active-open ports come from `ip_local_port_range` (32768–60999), never
 /// repeat a tuple still in use (TIME-WAIT included), and run out with
-/// EADDRNOTAVAIL instead of wrapping. The old counter started at 49152 and
-/// was cast to u16, so connect #16385 got port 0 and later ones reused
-/// tuples held by TIME-WAIT connections.
+/// EADDRNOTAVAIL instead of wrapping.
 fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
     let local = [10, 0, 91, 1];
     let peer = reset("tcp-rob-ports", local);
@@ -168,12 +166,18 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
     if used.len() != span {
         return TestResult::Fail("connect did not use the whole range before EADDRNOTAVAIL");
     }
-    // A TIME-WAIT connection holds its tuple: after a reset the first
-    // candidate is the range's low end, which TIME-WAIT now occupies.
-    core::__reset_for_test();
-    let _tw = __install_test_tcb(local, core::LOCAL_PORT_LOW, peer, 80, TcpState::TimeWait);
-    match core::__pick_local_port4_for_test(0, local, peer, 80) {
-        Some(p) if p == core::LOCAL_PORT_LOW => {
+    // A TIME-WAIT connection holds its tuple, and only that.
+    let held = core::LOCAL_PORT_LOW + 5;
+    let tw = __install_test_tcb(local, held, peer, 80, TcpState::TimeWait);
+    let in_use = |rport, port| core::__local_port4_in_use_for_test(0, local, peer, rport, port);
+    let only_that = in_use(80, held) && !in_use(80, held + 1) && !in_use(81, held);
+    let picked = core::__pick_local_port4_for_test(0, local, peer, 80);
+    core::remove_tcb(tw);
+    if !only_that {
+        return TestResult::Fail("connect mistook which tuple a TIME-WAIT connection holds");
+    }
+    match picked {
+        Some(p) if p == held => {
             TestResult::Fail("connect reused the tuple of a TIME-WAIT connection")
         }
         Some(_) => TestResult::Pass,
@@ -183,6 +187,41 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
 kernel_test_in!(
     "net/tcp/robust",
     smoke_connect_ports_stay_in_range_and_unique
+);
+
+/// Each destination walks the port range from a place of its own (RFC 6056
+/// §3.3.4): its next port is a few further on, and the ports of other
+/// destinations are elsewhere.
+fn smoke_connect_ports_are_unrelated_between_destinations() -> TestResult {
+    let local = [10, 0, 91, 1];
+    let span = i32::from(core::LOCAL_PORT_HIGH - core::LOCAL_PORT_LOW) + 1;
+    let pick = |host: u8, rport| {
+        core::__pick_local_port4_for_test(0, local, [198, 51, 100, host], rport).map(i32::from)
+    };
+    let Some(first) = pick(1, 443) else {
+        return TestResult::Fail("no port for the first destination");
+    };
+    // The steps in between, at most 8 each, plus room for a destination that
+    // shares the first one's table entry.
+    let near = |port: i32| (port - first).rem_euclid(span) <= 64;
+    let mut close = 0;
+    for host in 2..34 {
+        let Some(port) = pick(host, 443) else {
+            return TestResult::Fail("no port for another destination");
+        };
+        close += usize::from(near(port));
+    }
+    if close > 4 {
+        return TestResult::Fail("one destination's port tells the ports of the others");
+    }
+    if !pick(1, 443).is_some_and(near) {
+        return TestResult::Fail("a destination did not resume where it left off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_connect_ports_are_unrelated_between_destinations
 );
 
 // ── MSS and options ─────────────────────────────────────────────────────

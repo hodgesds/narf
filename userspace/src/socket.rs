@@ -12604,12 +12604,7 @@ impl SocketFile {
         binds.retain(|b| {
             let live = b.owner.strong_count() != 0;
             if !live && b.ephemeral {
-                crate::ephemeral_port::free(
-                    AF_INET,
-                    0,
-                    crate::ephemeral_port::SocketProto::Tcp,
-                    b.port,
-                );
+                crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, b.port);
             }
             live
         });
@@ -12635,11 +12630,9 @@ impl SocketFile {
             let mut rejected = Vec::new();
             let mut chosen = None;
             for _ in 0..64 {
-                let Some(p) = crate::ephemeral_port::alloc(
-                    AF_INET,
-                    0,
-                    crate::ephemeral_port::SocketProto::Tcp,
-                ) else {
+                let Some(p) =
+                    crate::ephemeral_port::alloc(0, crate::ephemeral_port::SocketProto::Tcp)
+                else {
                     break;
                 };
                 if conflicts(&binds, p) {
@@ -12650,7 +12643,7 @@ impl SocketFile {
                 }
             }
             for p in rejected {
-                crate::ephemeral_port::free(AF_INET, 0, crate::ephemeral_port::SocketProto::Tcp, p);
+                crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, p);
             }
             // `inet_csk_find_open_port` exhausting the range → EADDRINUSE.
             (chosen.ok_or(SockError::AddrInUse)?, true)
@@ -12721,7 +12714,7 @@ impl SocketFile {
             !gone
         });
         for p in freed {
-            crate::ephemeral_port::free(AF_INET, 0, crate::ephemeral_port::SocketProto::Tcp, p);
+            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, p);
         }
     }
 
@@ -13778,30 +13771,41 @@ impl SocketFile {
         binds.retain(|b| {
             let live = b.owner.strong_count() != 0;
             if !live && b.ephemeral {
-                crate::ephemeral_port::free(
-                    AF_INET6,
-                    0,
-                    crate::ephemeral_port::SocketProto::Tcp,
-                    b.port,
-                );
+                crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, b.port);
             }
             live
         });
-        let (port, ephemeral) = if port == 0 {
-            let p =
-                crate::ephemeral_port::alloc(AF_INET6, 0, crate::ephemeral_port::SocketProto::Tcp)
-                    .ok_or(SockError::AddrInUse)?;
-            (p, true)
-        } else {
+        let me = Arc::as_ptr(self);
+        let conflicts = |binds: &Vec<Inet6TcpBind>, port: u16| {
             let unspecified = [0u8; 16];
-            let me = Arc::as_ptr(self);
-            if binds.iter().any(|b| {
+            binds.iter().any(|b| {
                 b.port == port
                     && b.ns == net_ns_id
                     && Weak::as_ptr(&b.owner) != me
                     && (b.ip == ip || b.ip == unspecified || ip == unspecified)
                     && !(reuseport && b.reuseport)
-            }) {
+            })
+        };
+        let (port, ephemeral) = if port == 0 {
+            use crate::ephemeral_port::{alloc, free, SocketProto};
+            let mut rejected = Vec::new();
+            let mut chosen = None;
+            for _ in 0..64 {
+                let Some(p) = alloc(0, SocketProto::Tcp) else {
+                    break;
+                };
+                if !conflicts(&binds, p) {
+                    chosen = Some(p);
+                    break;
+                }
+                rejected.push(p);
+            }
+            for p in rejected {
+                free(0, SocketProto::Tcp, p);
+            }
+            (chosen.ok_or(SockError::AddrInUse)?, true)
+        } else {
+            if conflicts(&binds, port) {
                 return Err(SockError::AddrInUse);
             }
             (port, false)
@@ -13858,7 +13862,7 @@ impl SocketFile {
             !gone
         });
         for p in freed {
-            crate::ephemeral_port::free(AF_INET6, 0, crate::ephemeral_port::SocketProto::Tcp, p);
+            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Tcp, p);
         }
     }
 

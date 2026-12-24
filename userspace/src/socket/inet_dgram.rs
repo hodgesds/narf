@@ -234,20 +234,27 @@ fn lport_inuse(map: &InetDgramMap, ns: u64, port: u16, me: &BindView, skip: &Soc
     })
 }
 
-/// Pick an ephemeral port no socket in `ns` conflicts on.
+/// Pick an ephemeral port no socket in `ns` conflicts on, of either family,
+/// and reserve it for `skip`.
 ///
 /// Exhaustion is the caller's to map: `bind()` reports EADDRINUSE
 /// (`udp_lib_get_port`'s `error = -EADDRINUSE`, `net/ipv4/udp.c:246`), while
 /// `connect()` / `sendto()` autobind reports EAGAIN (`inet_autobind`,
 /// `net/ipv4/af_inet.c:182`).
-fn alloc_port(map: &InetDgramMap, ns: u64, me: &BindView, skip: &SocketFile) -> Option<u16> {
+fn alloc_port(map: &InetDgramMap, ns: u64, me: &BindView, skip: &Arc<SocketFile>) -> Option<u16> {
+    use super::inet_port::{reserve, BindAddr};
     use crate::ephemeral_port::{alloc, free, SocketProto, EPHEMERAL_COUNT};
     let mut rejected = Vec::new();
     let mut found = None;
     for _ in 0..EPHEMERAL_COUNT {
-        match alloc(AF_INET, 0, SocketProto::Udp) {
+        match alloc(0, SocketProto::Udp) {
             None => break,
-            Some(p) if lport_inuse(map, ns, p, me, skip) => rejected.push(p),
+            Some(p)
+                if lport_inuse(map, ns, p, me, skip)
+                    || reserve(skip, p, BindAddr::V4(me.addr)).is_err() =>
+            {
+                rejected.push(p)
+            }
             Some(p) => {
                 found = Some(p);
                 break;
@@ -255,7 +262,7 @@ fn alloc_port(map: &InetDgramMap, ns: u64, me: &BindView, skip: &SocketFile) -> 
         }
     }
     for p in rejected {
-        free(AF_INET, 0, SocketProto::Udp, p);
+        free(0, SocketProto::Udp, p);
     }
     found
 }
@@ -776,21 +783,14 @@ impl SocketFile {
             }
         } else if lport_inuse(map, ns, port, &me, self) {
             return SocketOpResult::Err(SockError::AddrInUse);
+        } else if let Err(e) =
+            super::inet_port::reserve(self, port, super::inet_port::BindAddr::V4(ip))
+        {
+            return SocketOpResult::Err(e);
         } else {
             port
         };
         let explicit_port = sin_of(addr).1 != 0;
-        if let Err(e) = super::inet_port::reserve(self, port, super::inet_port::BindAddr::V4(ip)) {
-            if !explicit_port {
-                crate::ephemeral_port::free(
-                    AF_INET,
-                    0,
-                    crate::ephemeral_port::SocketProto::Udp,
-                    port,
-                );
-            }
-            return SocketOpResult::Err(e);
-        }
         self.install_binding(ip, port, ip != INADDR_ANY, explicit_port);
         hash(map, ns, port, self);
         SocketOpResult::Ok(0)
@@ -858,10 +858,6 @@ impl SocketFile {
             }
         };
         let port = alloc_port(map, ns, &me, self).ok_or(SockError::WouldBlock)?;
-        if super::inet_port::reserve(self, port, super::inet_port::BindAddr::V4(addr)).is_err() {
-            crate::ephemeral_port::free(AF_INET, 0, crate::ephemeral_port::SocketProto::Udp, port);
-            return Err(SockError::WouldBlock);
-        }
         self.install_binding(addr, port, addr_locked, false);
         hash(map, ns, port, self);
         Ok(())
@@ -974,7 +970,7 @@ impl SocketFile {
             if let Some(map) = bound.as_mut() {
                 unhash(map, ns, p, self);
             }
-            crate::ephemeral_port::free(AF_INET, 0, crate::ephemeral_port::SocketProto::Udp, p);
+            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, p);
             super::inet_port::release(self, p);
         }
     }
@@ -1707,7 +1703,7 @@ impl SocketFile {
             unhash(map, ns, port, self);
         }
         if !port_locked {
-            crate::ephemeral_port::free(AF_INET, 0, crate::ephemeral_port::SocketProto::Udp, port);
+            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
         }
         super::inet_port::release(self, port);
     }

@@ -1330,8 +1330,6 @@ fn tcb_shard(id: u32) -> usize {
 }
 
 static NEXT_TCB_ID: AtomicU32 = AtomicU32::new(1);
-/// Rotating start offset into `ip_local_port_range` for [`pick_local_port`].
-static NEXT_LOCAL_PORT: AtomicU32 = AtomicU32::new(0);
 
 // ── Fast TCB lookup indexes (off the global by-id TCB_TABLE lock) ────
 //
@@ -1627,31 +1625,76 @@ fn fresh_tcb_id() -> u32 {
 pub const LOCAL_PORT_LOW: u16 = 32768;
 pub const LOCAL_PORT_HIGH: u16 = 60999;
 
+/// `INET_TABLE_PERTURB_SIZE`.
+const PORT_PERTURB_SIZE: usize = 1 << 16;
+/// `table_perturb` (net/ipv4/inet_hashtables.c): how far each group of
+/// destinations has moved through the port range. A destination's place in
+/// the range is its keyed hash plus this, so a zeroed table gives nothing
+/// away.
+static PORT_PERTURB: [AtomicU32; PORT_PERTURB_SIZE] =
+    [const { AtomicU32::new(0) }; PORT_PERTURB_SIZE];
+
 /// Pick the local port for an active open, Linux `__inet_hash_connect`:
-/// walk `ip_local_port_range` from a rotating offset and take the first port
-/// whose 4-tuple with this destination is unused — a TIME-WAIT connection
-/// counts as in use (`tcp_tw_reuse` only applies to loopback) — and that no
-/// listener holds. `None` when the range is exhausted for this destination:
-/// connect() fails with EADDRNOTAVAIL.
+/// walk `ip_local_port_range` from an offset that belongs to this
+/// destination and take the first port whose 4-tuple with it is unused — a
+/// TIME-WAIT connection counts as in use (`tcp_tw_reuse` only applies to
+/// loopback) — and that no listener holds. `None` when the range is
+/// exhausted for this destination: connect() fails with EADDRNOTAVAIL.
 ///
-/// The old allocator was a bare counter cast to u16: after 16384 connects it
-/// wrapped through port 0 and the well-known ports and handed out tuples
-/// still held by TIME-WAIT connections, whose index entry the new connection
-/// then overwrote — and the TIME-WAIT expiry removed the NEW connection's
-/// index entry, leaving it unreachable.
-fn pick_local_port(mut in_use: impl FnMut(u16) -> bool) -> Option<u16> {
+/// `port_offset` is the keyed hash of the addresses and the remote port
+/// ([`ipv4_port_offset`] / [`ipv6_port_offset`]). Its high half is where the
+/// walk starts and its low half selects the table entry that advances it by
+/// a random step, so the ports one peer sees do not tell the ports used
+/// towards another (RFC 6056 §3.3.4).
+fn pick_local_port(port_offset: u64, mut in_use: impl FnMut(u16) -> bool) -> Option<u16> {
     let span = u32::from(LOCAL_PORT_HIGH - LOCAL_PORT_LOW) + 1;
-    let start = NEXT_LOCAL_PORT.fetch_add(1, Ordering::Relaxed);
+    let perturb = &PORT_PERTURB[port_offset as usize & (PORT_PERTURB_SIZE - 1)];
+    let offset = perturb
+        .load(Ordering::Relaxed)
+        .wrapping_add((port_offset >> 32) as u32)
+        % span;
     for i in 0..span {
-        let port = LOCAL_PORT_LOW + ((start.wrapping_add(i)) % span) as u16;
+        let port = LOCAL_PORT_LOW + ((offset + i) % span) as u16;
         if !in_use(port) {
-            // Resume after this port next time, as Linux advances its
-            // per-destination offset.
-            NEXT_LOCAL_PORT.fetch_add(i, Ordering::Relaxed);
+            // Resume after this port next time, past a random few when the
+            // walk was short.
+            let step = i.max(crate::ip_output::get_random_u32_below(8)) + 1;
+            perturb.fetch_add(step, Ordering::Relaxed);
             return Some(port);
         }
     }
     None
+}
+
+/// `secure_ipv4_port_ephemeral` (net/core/secure_seq.c): the keyed hash
+/// [`pick_local_port`] starts from. The word count keeps it apart from
+/// [`secure_tcp_seq`] under the same key.
+fn ipv4_port_offset(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], dport: u16) -> u64 {
+    crate::ip_output::siphash24(
+        tcp_seq_key(),
+        &[
+            u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
+            u64::from(dport),
+            net_ns_id,
+            0,
+        ],
+    )
+}
+
+/// `secure_ipv6_port_ephemeral`.
+fn ipv6_port_offset(net_ns_id: u64, saddr: [u8; 16], daddr: [u8; 16], dport: u16) -> u64 {
+    let [s0, s1] = addr6_words(&saddr);
+    let [d0, d1] = addr6_words(&daddr);
+    crate::ip_output::siphash24(
+        tcp_seq_key(),
+        &[s0, s1, d0, d1, u64::from(dport), net_ns_id, 0],
+    )
+}
+
+/// An IPv6 address as two hash words.
+fn addr6_words(addr: &[u8; 16]) -> [u64; 2] {
+    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+    [word(&addr[..8]), word(&addr[8..])]
 }
 
 /// Serialises an active open's port choice with its index insertion.
@@ -1659,10 +1702,22 @@ static CONNECT_BIND_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// IPv4 port choice for `connect`: see [`pick_local_port`].
 fn pick_local_port4(net_ns_id: u64, local: [u8; 4], remote: [u8; 4], rport: u16) -> Option<u16> {
-    pick_local_port(|port| {
-        conn_index_lookup(conn_key(net_ns_id, remote, rport, local, port)).is_some()
-            || !listen_index_group(net_ns_id, local, port).is_empty()
+    pick_local_port(ipv4_port_offset(net_ns_id, local, remote, rport), |port| {
+        local_port4_in_use(net_ns_id, local, remote, rport, port)
     })
+}
+
+/// Whether `port` cannot be `local`'s end of a new connection to
+/// `remote:rport`.
+fn local_port4_in_use(
+    net_ns_id: u64,
+    local: [u8; 4],
+    remote: [u8; 4],
+    rport: u16,
+    port: u16,
+) -> bool {
+    conn_index_lookup(conn_key(net_ns_id, remote, rport, local, port)).is_some()
+        || !listen_index_group(net_ns_id, local, port).is_empty()
 }
 
 #[doc(hidden)]
@@ -1688,7 +1743,18 @@ pub fn __secure_tcpv6_seq_for_test(
 
 #[doc(hidden)]
 pub fn __pick_local_port_with_for_test(in_use: impl FnMut(u16) -> bool) -> Option<u16> {
-    pick_local_port(in_use)
+    pick_local_port(0, in_use)
+}
+
+#[doc(hidden)]
+pub fn __local_port4_in_use_for_test(
+    net_ns_id: u64,
+    local: [u8; 4],
+    remote: [u8; 4],
+    rport: u16,
+    port: u16,
+) -> bool {
+    local_port4_in_use(net_ns_id, local, remote, rport, port)
 }
 
 #[doc(hidden)]
@@ -1703,7 +1769,7 @@ pub fn __pick_local_port4_for_test(
 
 /// IPv6 port choice for `connect`: see [`pick_local_port`].
 fn pick_local_port6(net_ns_id: u64, local: [u8; 16], remote: [u8; 16], rport: u16) -> Option<u16> {
-    pick_local_port(|port| {
+    pick_local_port(ipv6_port_offset(net_ns_id, local, remote, rport), |port| {
         conn_index6_lookup((net_ns_id, remote, rport, local, port)).is_some()
             || !listen_index6_group(net_ns_id, local, port).is_empty()
     })
@@ -2081,7 +2147,6 @@ pub fn __reset_for_test() {
         }
     }
     NEXT_TCB_ID.store(1, Ordering::Relaxed);
-    NEXT_LOCAL_PORT.store(0, Ordering::Relaxed);
 }
 
 /// Snapshot of one TCB's fields-of-interest. Used to render
