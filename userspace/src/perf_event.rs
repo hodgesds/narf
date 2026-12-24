@@ -92,7 +92,7 @@ use narf_linux_perf_uapi::{
 };
 use pmu_sample::PmuSample;
 pub use pmus::register_perf_pmus;
-use sched::{FlexibleSchedIn, SchedState, Slot, NO_TASK};
+use sched::{SchedState, Slot, NO_TASK};
 
 static ACTIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_DRAIN_TASK_STARTED: AtomicBool = AtomicBool::new(false);
@@ -3715,7 +3715,7 @@ impl PerfEventFile {
                 narf_arch::x86_64::pmu::counter_delta(&slot.counter, self.slot_prev(slot), now);
             (now, delta)
         };
-        slot.prev = now;
+        slot.prev = narf_arch::x86_64::pmu::rebase(&slot.counter, now);
         self.count_accumulated.fetch_add(delta, Ordering::AcqRel);
     }
 
@@ -7313,7 +7313,7 @@ fn ctx_sched_pass(
     let start = anchor.multiplex_cursor.load(Ordering::Relaxed) % flexible;
     put(anchor);
 
-    let mut merge = FlexibleSchedIn::new();
+    let mut merges = pmus::FlexiblePmus::new();
     for pass in 0..2 {
         let mut ordinal = 0;
         for weak in registry.context(cpu, task) {
@@ -7332,15 +7332,17 @@ fn ctx_sched_pass(
                     // ACTIVE still gets its member addition tried: the
                     // member needs one counter, not a rotation slot.
                     let leader_active = event_active_on_cpu(&event, cpu);
-                    merge.visit_member_addition(leader_active, || {
-                        group_sched_in(&event, cpu, registry, in_irq)
-                    });
+                    merges
+                        .of(event.registered_pmu())
+                        .visit_member_addition(leader_active, || {
+                            group_sched_in(&event, cpu, registry, in_irq)
+                        });
                 }
             }
             put(event);
         }
     }
-    merge.rotate_necessary
+    merges.rotate_necessary()
 }
 
 /// Scheduler PMU context hook. Runs outside scheduler queue locks and brackets

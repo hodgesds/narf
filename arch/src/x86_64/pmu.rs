@@ -1549,6 +1549,16 @@ pub unsafe fn alloc_extra(event: &ExtraEvent) -> Result<PmuCounter, PmuError> {
     })
 }
 
+/// What the next reading of `counter` is after, once the reading `now` has been
+/// counted: `now`, unless the counter had to be set back so that it does not
+/// saturate. On the counter's CPU, interrupts masked.
+pub fn rebase(counter: &PmuCounter, now: u64) -> u64 {
+    match counter.kind {
+        CounterKind::Extra(extra) => extra.rebase(now),
+        _ => now,
+    }
+}
+
 /// Counts between two raw reads `prev` and `now` of `counter`, modulo the
 /// counter width (Linux `x86_perf_event_update`: shift by 64 - width so a
 /// wrap past the top bit is still a small positive delta). A metric

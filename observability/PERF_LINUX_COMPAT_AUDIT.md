@@ -82,7 +82,7 @@ Gaps:
   `PERF_SAMPLE_REGS_INTR`,
   `context_switch`/`namespaces`/`inherit_stat`/
   `exclude_idle` attr flags, kprobe/uprobe PMUs and tracefs event
-  projection for `perf trace`, uncore PMUs, PEBS, Intel PT, and
+  projection for `perf trace`, Intel's uncore PMUs, PEBS, Intel PT, and
   deferred user callchains (`defer_callchain`). Kernel and user frame-pointer
   callchains and DWARF via `STACK_USER`+`REGS_USER` work.
 

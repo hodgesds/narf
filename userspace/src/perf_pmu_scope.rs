@@ -111,6 +111,11 @@ impl Scope {
         first_sharing(cpu, |_| true, |other| self.shared(cpu, other))
     }
 
+    /// The CPUs whose number is that of a PMU ([`Self::instance`]).
+    pub(super) fn instances(self) -> impl Iterator<Item = usize> {
+        (0..narf_lib::smp::cpu_id_bound()).filter(move |&cpu| self.instance(cpu) == cpu)
+    }
+
     /// The CPUs that count (`perf_scope_cpumask`).
     pub(super) fn cpumask(self) -> CpuMask {
         let mut mask = CpuMask::EMPTY;

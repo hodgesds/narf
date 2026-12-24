@@ -11,6 +11,7 @@
 
 use narf_lib::perf_pmu::{self, Pmu, PmuCaps, PmuContext, PmuDescription};
 
+use super::sched::FlexibleSchedIn;
 use super::*;
 
 #[cfg(target_arch = "x86_64")]
@@ -97,6 +98,37 @@ pub(super) fn type_exists(type_: u32) -> bool {
         || perf_pmu::find(type_).is_some()
 }
 
+/// The walk of a context's flexible groups, of each PMU for itself
+/// (`struct perf_event_pmu_context`): a PMU without a free counter does not keep
+/// the groups of another waiting.
+pub(super) struct FlexiblePmus {
+    /// By the type of the PMU, `None` for the CPU's own. More PMUs than fit
+    /// share the last.
+    merges: [Option<(Option<u32>, FlexibleSchedIn)>; 16],
+}
+
+impl FlexiblePmus {
+    pub(super) const fn new() -> Self {
+        Self { merges: [None; 16] }
+    }
+
+    /// The walk of the PMU `type_`.
+    pub(super) fn of(&mut self, type_: Option<u32>) -> &mut FlexibleSchedIn {
+        let last = self.merges.len() - 1;
+        let at = (self.merges.iter())
+            .position(|merge| merge.is_none_or(|(known, _)| known == type_))
+            .unwrap_or(last);
+        &mut self.merges[at]
+            .get_or_insert((type_, FlexibleSchedIn::new()))
+            .1
+    }
+
+    /// Whether some group of some PMU waits for its turn.
+    pub(super) fn rotate_necessary(&self) -> bool {
+        (self.merges.iter().flatten()).any(|(_, merge)| merge.rotate_necessary)
+    }
+}
+
 /// `pmu->hrtimer_interval_ms` of the core PMU of `cpu`, in ns.
 pub(super) fn mux_interval_ns(cpu: usize) -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -119,6 +151,29 @@ pub(super) fn mux_interval_ns(cpu: usize) -> u64 {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// pmu_groups_sched_in: `can_add_hw` is of each PMU for itself.
+    fn smoke_perf_flexible_groups_by_pmu() -> TestResult {
+        let mut merges = FlexiblePmus::new();
+        if !merges.of(None).visit(|| true)
+            || merges.of(None).visit(|| false)
+            || merges.of(None).visit(|| true)
+        {
+            return TestResult::Fail("a PMU that is full takes another group");
+        }
+        if !merges.of(Some(20)).visit(|| true) || !merges.rotate_necessary() {
+            return TestResult::Fail("a full PMU keeps another one's groups waiting");
+        }
+        // More PMUs than there is room for still get a walk.
+        for type_ in 0..64 {
+            let _ = merges.of(Some(100 + type_)).visit(|| true);
+        }
+        if merges.of(None).visit(|| true) {
+            return TestResult::Fail("a full PMU was forgotten");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/perf_pmus", smoke_perf_flexible_groups_by_pmu);
 
     /// The clocks' own PMUs take their one event and no other.
     fn smoke_perf_clock_pmus() -> TestResult {

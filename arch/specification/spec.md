@@ -672,6 +672,13 @@ pub fn pmu_rapl::init() -> Option<pmu_rapl::Rapl>;
 // The idle-state residencies (pmu_cstate.rs, intel/cstate.c), by the CPU's model
 // and never under a hypervisor.
 pub fn pmu_cstate::init() -> Option<pmu_cstate::Cstates>;
+// AMD's counters outside the cores (pmu_uncore.rs, amd/uncore.c). `init` finds
+// them by CPUID, `Uncore::event` is event_init. The units are shared, so the
+// caller says which one (`instance`) and has one CPU of it use the event. A
+// memory controller's counter stops at its end and is set back in time by
+// `pmu::rebase`, to be called with each reading that was counted.
+pub fn pmu_uncore::init() -> Option<pmu_uncore::Uncore>;
+pub fn pmu::rebase(counter: &pmu::PmuCounter, now: u64) -> u64;
 // AMD IBS (pmu_ibs.rs): the fetch and the op unit are the sampling slots after
 // the core PMU's, for every function above that takes a slot. `init` finds the
 // units, `IbsModel::resolve` is perf_ibs_init, and `handle_interrupt` serves this

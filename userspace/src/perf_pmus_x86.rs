@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for portions of this file:
 // - arch/x86/events/amd/ibs.c (GPL-2.0-only)
+// - arch/x86/events/amd/uncore.c (GPL-2.0-only)
 // - arch/x86/events/intel/cstate.c (GPL-2.0)
 // - arch/x86/events/msr.c (GPL-2.0)
 // - arch/x86/events/rapl.c (GPL-2.0-only)
@@ -15,11 +16,13 @@
 //! are, what user space sees of them, and what `perf_event_open` makes of their
 //! events. The registers are [`narf_arch::x86_64::pmu_extra`]'s.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 
 use narf_arch::x86_64::pmu_extra::{self, FreeEvents, MsrEvent};
 use narf_arch::x86_64::pmu_ibs::{self, IbsModel, IbsRequest, IbsUnit};
+use narf_arch::x86_64::pmu_uncore::{self, Uncore, UncorePmu};
 use narf_lib::perf_pmu::{self, Pmu, PmuAttr, PmuCaps, PmuContext, PmuDescription};
 use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_HOST, PERF_COUNT_HW_CPU_CYCLES};
 
@@ -39,6 +42,18 @@ enum Driver {
     /// `power`, `power_core`, `cstate_*`: registers that count by themselves and
     /// that CPUs share.
     Shared(FreeEvents),
+    Uncore(UncoreDriver),
+}
+
+/// One PMU of `amd/uncore.c` (`struct amd_uncore_pmu`).
+#[derive(Clone, Copy, Debug)]
+struct UncoreDriver {
+    uncore: Uncore,
+    pmu: UncorePmu,
+    /// Which CPUs reach the same counters.
+    scope: Scope,
+    /// The PMU is only the one that this CPU reaches.
+    only: Option<usize>,
 }
 
 static DRIVERS: IrqSafeSpinLock<Vec<(Arc<Pmu>, Driver)>> = IrqSafeSpinLock::new(Vec::new());
@@ -81,6 +96,7 @@ fn register(driver: Driver, description: PmuDescription) {
 pub(super) fn register_pmus() {
     register_rapl();
     register_ibs();
+    register_uncore();
     register_msr();
     register_cstate();
 }
@@ -286,6 +302,105 @@ fn precise_config(type_: u32, config: u64) -> Option<u64> {
     }
 }
 
+/// `amd_uncore_init` and the units' `init`.
+fn register_uncore() {
+    let Some(uncore) = pmu_uncore::init() else {
+        return;
+    };
+    let zen = uncore.family >= 0x17;
+    let register_unit = |name: String, driver: UncoreDriver, attrs: Vec<PmuAttr>| {
+        let UncoreDriver { scope, only, .. } = driver;
+        register(
+            Driver::Uncore(driver),
+            PmuDescription {
+                name,
+                context: PmuContext::Uncore,
+                caps: PmuCaps {
+                    no_interrupt: true,
+                    no_exclude: true,
+                },
+                attrs,
+                groups: &["format"],
+                cpumask: Some(Box::new(move || match only {
+                    None => scope.cpumask(),
+                    Some(first) => (scope.cpumask().iter())
+                        .filter(|&cpu| scope.shared(first, cpu))
+                        .fold(CpuMask::EMPTY, CpuMask::with),
+                })),
+            },
+        );
+    };
+    let whole = |pmu, scope| UncoreDriver {
+        uncore,
+        pmu,
+        scope,
+        only: None,
+    };
+    if let Some(pmu) = uncore.fabric() {
+        let (event, umask) = if uncore.version2 {
+            ("config:0-7,32-37", "config:8-15,24-27")
+        } else if zen {
+            ("config:0-7,32-35,59-60", "config:8-15")
+        } else {
+            ("config:0-7,32-35", "config:8-15")
+        };
+        register_unit(
+            String::from(if zen { "amd_df" } else { "amd_nb" }),
+            whole(pmu, Scope::AmdNode),
+            vec![
+                PmuAttr::format("event", event),
+                PmuAttr::format("umask", umask),
+            ],
+        );
+    }
+    if let Some(pmu) = uncore.last_cache() {
+        register_unit(
+            String::from(if zen { "amd_l3" } else { "amd_l2" }),
+            whole(pmu, Scope::LastCache),
+            last_cache_formats(uncore.family),
+        );
+    }
+    let nodes = Scope::AmdNode.instances();
+    let controllers =
+        nodes.flat_map(|node| uncore.memory_controllers().map(move |pmu| (node, pmu)));
+    for (index, (node, pmu)) in controllers.enumerate() {
+        register_unit(
+            format!("amd_umc_{index}"),
+            UncoreDriver {
+                only: Some(node),
+                ..whole(pmu, Scope::AmdNode)
+            },
+            vec![
+                PmuAttr::format("event", "config:0-7"),
+                PmuAttr::format("rdwrmask", "config:8-9"),
+            ],
+        );
+    }
+}
+
+/// `amd_uncore_l3_format_group` and what `amd_uncore_l3_ctx_init` and the
+/// family's group make of it.
+fn last_cache_formats(family: u8) -> Vec<PmuAttr> {
+    let mut formats = vec![PmuAttr::format("umask", "config:8-15")];
+    match family {
+        0..=0x16 => formats.push(PmuAttr::format("event", "config:0-7,32-35")),
+        0x17 | 0x18 => formats.extend([
+            PmuAttr::format("event", "config:0-7"),
+            PmuAttr::format("threadmask", "config:56-63"),
+            PmuAttr::format("slicemask", "config:48-51"),
+        ]),
+        _ => formats.extend([
+            PmuAttr::format("event", "config:0-7"),
+            PmuAttr::format("threadmask", "config:56-57"),
+            PmuAttr::format("coreid", "config:42-44"),
+            PmuAttr::format("enallslices", "config:46"),
+            PmuAttr::format("enallcores", "config:47"),
+            PmuAttr::format("sliceid", "config:48-50"),
+        ]),
+    }
+    formats
+}
+
 /// `msr_init`.
 fn register_msr() {
     let mut attrs = vec![
@@ -449,6 +564,18 @@ fn event_init(
             pmu_extra::ExtraEvent::Free(shared_event_init(&events, attr, cpu)?),
             0,
         ),
+        Driver::Uncore(driver) => {
+            let (event, cpu) = uncore_event_init(&driver, attr, cpu, || {
+                leader.is_none_or(|leader| {
+                    group_counters(leader, type_id) < usize::from(driver.pmu.count)
+                })
+            })?;
+            return Ok(Resolved {
+                hw: pmu_extra::ExtraEvent::Uncore(event),
+                cpu,
+                period: 0,
+            });
+        }
     };
     Ok(Resolved { hw, cpu, period })
 }
@@ -531,6 +658,40 @@ fn shared_event_init(
         return Err(EINVAL);
     }
     events.get(attr.config).ok_or(EINVAL)
+}
+
+/// `amd_uncore_event_init`: the event, and the CPU that counts it, which is the
+/// same for all that reach the counters. `fits`: the counters are enough for the
+/// group with it.
+fn uncore_event_init(
+    driver: &UncoreDriver,
+    attr: &PerfEventAttr,
+    cpu: i32,
+    fits: impl FnOnce() -> bool,
+) -> Result<(pmu_uncore::UncoreEvent, i32), i64> {
+    let cpu = usize::try_from(cpu).map_err(|_| EINVAL)?;
+    let scope = driver.scope;
+    if driver.only.is_some_and(|only| !scope.shared(only, cpu)) {
+        return Err(ENODEV);
+    }
+    if !fits() {
+        return Err(EINVAL);
+    }
+    let event = (driver.uncore).event(driver.pmu, attr.config, scope.instance(cpu));
+    Ok((event, scope.counting_cpu(cpu) as i32))
+}
+
+/// `amd_uncore_group_valid`: how many counters the group of `leader` takes of
+/// the PMU `type_id`. A sibling that is off takes none.
+fn group_counters(leader: &PerfEventFile, type_id: u32) -> usize {
+    let members = leader.member_files();
+    usize::from(leader.registered_pmu() == Some(type_id))
+        + (members.iter())
+            .filter_map(as_perf_event)
+            .filter(|event| {
+                event.registered_pmu() == Some(type_id) && event.enabled.load(Ordering::Acquire)
+            })
+            .count()
 }
 
 /// The checks that every PMU's events go through after `event_init`.
@@ -678,7 +839,7 @@ pub(in crate::perf_event) fn check_group(
 pub(crate) fn check_period(event: &ExtraEvent, period: u64) -> bool {
     match event.hw {
         pmu_extra::ExtraEvent::Ibs(event) => pmu_ibs::check_period(event.unit, period),
-        pmu_extra::ExtraEvent::Free(_) => true,
+        pmu_extra::ExtraEvent::Free(_) | pmu_extra::ExtraEvent::Uncore(_) => true,
     }
 }
 
@@ -743,6 +904,59 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/perf_pmus", smoke_perf_shared_event_init);
+
+    /// amd_uncore_event_init: the CPU that counts for the one asked for.
+    fn smoke_perf_uncore_event_init() -> TestResult {
+        // Zen 2: a fabric with four counters.
+        let Some(uncore) = Uncore::from_cpuid(0x17, (1 << 22) | (1 << 24), 0, 0, 0) else {
+            return TestResult::Fail("Zen 2 has no uncore counters");
+        };
+        let Some(pmu) = uncore.fabric() else {
+            return TestResult::Fail("Zen 2 has no fabric counters");
+        };
+        let driver = UncoreDriver {
+            uncore,
+            pmu,
+            scope: Scope::Package,
+            only: None,
+        };
+        for cpu in narf_lib::smp::online_bitmap().iter() {
+            let counting = uncore_event_init(&driver, &attr(0x1ff), cpu as i32, || true)
+                .map(|(_, counting)| counting);
+            if counting != Ok(Scope::Package.counting_cpu(cpu) as i32) {
+                return TestResult::Fail("the CPU that counts an uncore event");
+            }
+        }
+        if uncore_event_init(&driver, &attr(0), -1, || true).is_ok()
+            || uncore_event_init(&driver, &attr(0), 0, || false).is_ok()
+        {
+            return TestResult::Fail("an uncore event of no CPU, or one too many in a group");
+        }
+        let names = |family| {
+            let mut names: Vec<_> = (last_cache_formats(family).iter())
+                .map(|attr| attr.name)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        if names(0x16) != ["event", "umask"]
+            || names(0x17) != ["event", "slicemask", "threadmask", "umask"]
+            || names(0x1a)
+                != [
+                    "coreid",
+                    "enallcores",
+                    "enallslices",
+                    "event",
+                    "sliceid",
+                    "threadmask",
+                    "umask",
+                ]
+        {
+            return TestResult::Fail("the formats of the last cache's events");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/perf_pmus", smoke_perf_uncore_event_init);
 
     /// perf_ibs_init: what of an attribute the units refuse, and with what.
     fn smoke_perf_ibs_event_init() -> TestResult {

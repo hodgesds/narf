@@ -19,6 +19,7 @@ use super::cpuid::cpuid;
 use super::msr::{rdmsr_or_gp_nested, wrmsr_or_gp_nested};
 use super::pmu::PmuError;
 use super::pmu_ibs::{self, IbsEvent, IbsUnit};
+use super::pmu_uncore::{self, UncoreCounter, UncoreEvent};
 
 /// CPUID leaf `leaf`, all zeroes when the CPU has none.
 pub(super) fn cpuid_or_zero(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
@@ -138,6 +139,7 @@ const fn thermal_margin(status: u64) -> u64 {
 pub enum ExtraEvent {
     Free(FreeCounter),
     Ibs(IbsEvent),
+    Uncore(UncoreEvent),
 }
 
 impl ExtraEvent {
@@ -149,7 +151,7 @@ impl ExtraEvent {
             Self::Free(FreeCounter {
                 unit: FreeUnit::Energy { .. },
                 ..
-            })
+            }) | Self::Uncore(_)
         )
     }
 }
@@ -160,6 +162,7 @@ pub enum ExtraCounter {
     Free(FreeCounter),
     /// A unit that samples, once it is armed.
     Ibs(IbsUnit),
+    Uncore(UncoreCounter),
 }
 
 impl ExtraCounter {
@@ -169,6 +172,7 @@ impl ExtraCounter {
         match event {
             ExtraEvent::Free(counter) => Ok(Self::Free(*counter)),
             ExtraEvent::Ibs(event) => pmu_ibs::take(event).map(Self::Ibs),
+            ExtraEvent::Uncore(event) => pmu_uncore::take(event).map(Self::Uncore),
         }
     }
 
@@ -177,6 +181,7 @@ impl ExtraCounter {
         match self {
             Self::Free(_) => {}
             Self::Ibs(unit) => pmu_ibs::give_back(unit),
+            Self::Uncore(counter) => pmu_uncore::give_back(counter),
         }
     }
 
@@ -185,6 +190,7 @@ impl ExtraCounter {
             Self::Free(counter) => counter.read(),
             // Its count is in memory, as every sampling counter's.
             Self::Ibs(_) => 0,
+            Self::Uncore(counter) => counter.read(),
         }
     }
 
@@ -192,6 +198,15 @@ impl ExtraCounter {
         match self {
             Self::Free(counter) => counter.delta(prev, now),
             Self::Ibs(_) => now.wrapping_sub(prev),
+            Self::Uncore(counter) => counter.delta(prev, now),
+        }
+    }
+
+    /// The reading that the next one is after, once `now` has been counted.
+    pub(super) fn rebase(&self, now: u64) -> u64 {
+        match self {
+            Self::Uncore(counter) => counter.rebase(now),
+            Self::Free(_) | Self::Ibs(_) => now,
         }
     }
 

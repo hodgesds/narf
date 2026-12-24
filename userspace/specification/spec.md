@@ -3779,6 +3779,17 @@ CPU for each package, die or core. The registers have 32 bits and no interrupt, 
 a timer of each CPU with such an event looks at them at the interval of
 `rapl_timer_ms`, and at least once a minute.
 
+`amd_df`, `amd_l3` (before family 17h `amd_nb` and `amd_l2`) and `amd_umc_<n>`
+(`amd/uncore.c`) have the counters of AMD's data fabric, of each last cache, and
+with PerfMonV2 of each memory controller in use, as CPUID counts them. An event is
+of a CPU, does not sample and takes no `exclude_*`; it is counted by the first
+online CPU that reaches the same counters, whichever was asked for (`event->cpu`).
+A CPU that does not reach the controller is `ENODEV`, a group with more events than
+the PMU has counters `EINVAL`. The timer that `power` has looks at these too, and
+sets a memory controller's counter back before it reaches its end. Groups of
+different PMUs do not wait for each other's counters. An event stays with the CPU
+that counts it when that one goes off.
+
 `cstate_core`, `cstate_pkg` (`cstate_die` with several dies in a package) and
 `cstate_module` (`intel/cstate.c`) have the idle-state residencies that an Intel CPU
 of the model counts, on the machine itself and not under a hypervisor. The rules
