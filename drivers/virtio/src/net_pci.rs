@@ -70,6 +70,55 @@ pub fn set_rx_napi(on: bool) {
     RX_NAPI.store(on, Ordering::Relaxed);
 }
 
+/// The CPU of each pair's RX forwarder: where the pair's interrupt is
+/// delivered. A pair without a vector polls beside the first one, or, when
+/// the device has none, on one CPU that has room.
+fn rx_forwarder_cpus(vectors: &[Option<u8>], num_pairs: usize) -> alloc::vec::Vec<u32> {
+    // The unit tests drive the forwarders by hand on the CPU they run on.
+    if cfg!(feature = "kernel-test") {
+        return alloc::vec![narf_lib::percpu::current_cpu() as u32; num_pairs];
+    }
+    let delivered = |pair: usize| {
+        let vector = vectors.get(pair).copied().flatten()?;
+        narf_interrupts::affinity::irq_effective_cpu(vector).map(|cpu| cpu as u32)
+    };
+    place_rx_forwarders(num_pairs, delivered, narf_net::napi::polled_pump_cpu)
+}
+
+/// [`rx_forwarder_cpus`] with the delivery of each pair's interrupt and the
+/// choice of a CPU for polling as arguments.
+pub(crate) fn place_rx_forwarders(
+    num_pairs: usize,
+    delivered: impl Fn(usize) -> Option<u32>,
+    polled: impl FnOnce() -> u32,
+) -> alloc::vec::Vec<u32> {
+    let home = (0..num_pairs).find_map(&delivered).unwrap_or_else(polled);
+    (0..num_pairs)
+        .map(|pair| delivered(pair).unwrap_or(home))
+        .collect()
+}
+
+/// `irq_thread_check_affinity` for a forwarder: when the placement of
+/// `vector` changed since `seen`, bind the running task to the CPU that the
+/// vector is delivered to now.
+fn follow_rx_vector(vector: u8, seen: &mut Option<u32>) {
+    if cfg!(feature = "kernel-test") {
+        return;
+    }
+    let generation = narf_interrupts::affinity::thread_affinity_generation(vector);
+    if *seen == Some(generation) {
+        return;
+    }
+    *seen = Some(generation);
+    if let Some(cpu) = narf_interrupts::affinity::irq_effective_cpu(vector) {
+        use narf_scheduler::affinity::{CpuId, CpuSet};
+        let _ = narf_scheduler::set_task_affinity(
+            narf_scheduler::current_task_id(),
+            CpuSet::single(CpuId(cpu as u32)),
+        );
+    }
+}
+
 /// Account one RX polling round and report whether the fast-poll quantum has
 /// been consumed. An idle round resets the budget so the next burst gets a
 /// full immediate-poll quantum.
@@ -1945,9 +1994,9 @@ impl VirtioNetPci {
         device: &BusDevice,
     ) -> Result<(), VirtioPciError> {
         let num_pairs = self.pairs.len();
-        // The forwarder placement decision (see the RX-forwarder spawn):
-        // with enough cores, pair K's forwarder is pinned to CPU K;
-        // otherwise all forwarders share the BSP.
+        // With enough cores every pair has a vector, and its forwarder runs
+        // where that is delivered (`rx_forwarder_cpus`); otherwise all
+        // forwarders share the CPU of pair 0's.
         let online = narf_lib::smp::online_count() as usize;
         let partition = num_pairs >= 2 && online > num_pairs;
         // Gate flow-affine TX on the same condition (see the `flow_affine`
@@ -4027,24 +4076,21 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // just wakes to poll every 2 ms — negligible CPU).
     let slow_poll_cycles = narf_time::ns_to_cycles(2_000_000);
 
-    // Core-partitioned RX placement. Under multi-queue with enough cores,
-    // give each per-queue forwarder its OWN low CPU (pair K → CPU K, pair
-    // 0 on the BSP) and reserve those cores so the
-    // scheduler steers user-task workers to the REMAINING cores
-    // (`reserve_rx_forwarder_cores`). This spreads RX dispatch across
-    // cores WITHOUT the forwarders contending the AP-biased workers — the
-    // failure mode of naive AP-pinning. The per-segment TCB lookup is off
-    // the global lock (sharded CONN_INDEX), so the forwarders run truly
-    // concurrently. Falls back to all-on-BSP (the prior behaviour) for
-    // single-queue / nosmp / too-few-vCPUs, where partitioning can't help.
-    let online = narf_lib::smp::online_count() as usize;
-    let partition = num_pairs >= 2 && online > num_pairs;
-    if partition {
-        narf_scheduler::reserve_rx_forwarder_cores(num_pairs as u32);
+    // Each forwarder runs on the CPU that takes its queue's interrupt, as
+    // `virtnet_poll` runs in the softirq of the CPU that took it. User-task
+    // workers are steered to the REMAINING cores
+    // (`reserve_rx_forwarder_cores`), so RX dispatch does not contend with
+    // them. The per-segment TCB lookup is off the global lock (sharded
+    // CONN_INDEX), so the forwarders run truly concurrently.
+    let forwarder_cpus = rx_forwarder_cpus(&rx_irq_vectors, num_pairs);
+    let mut reserved = narf_lib::cpumask::CpuMask::EMPTY;
+    for &cpu in &forwarder_cpus {
+        reserved.set(cpu as usize);
     }
+    narf_scheduler::reserve_rx_forwarder_cores(&reserved);
 
     // Spawn one RX forwarder per active pair.
-    for pair_idx in 0..num_pairs {
+    for (pair_idx, target_cpu) in forwarder_cpus.into_iter().enumerate() {
         let rx_prod = Arc::clone(&rx_prod);
         // Each pair parks on its OWN MSI-X vector (`enable_rx_msix_all`
         // made pair K's IRQ affine to pair K's CPU group, as Linux
@@ -4052,8 +4098,6 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // exhausted, or single-queue) falls back to the polled cadence
         // below — correct, just without the per-queue IRQ fast-path.
         let irq = rx_irq_vectors.get(pair_idx).copied().flatten();
-        // Forwarder's home core (see the partition comment above).
-        let target_cpu = if partition { pair_idx as u32 } else { 0 };
         // Stackful: virtio-net RX pump.
         narf_scheduler::spawn_stackful_pinned(
             async move {
@@ -4069,6 +4113,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 const FAST_ROUNDS: u32 = 64;
                 let mut idle_rounds: u32 = FAST_ROUNDS;
                 let mut fast_rounds: u32 = 0;
+                let mut placement: Option<u32> = None;
                 // `wake_race` diagnostic: register the primary RX forwarder as the
                 // separately-tracked task so its own wake→dispatch tail (the
                 // RX-side blind spot io_next/rxtx_hist can't see) is isolated.
@@ -4077,6 +4122,13 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                     narf_scheduler::wake_race_track(narf_scheduler::current_task_id().raw());
                 }
                 loop {
+                    // The interrupt was moved (`/proc/irq`, irqbalance, a CPU
+                    // that went offline): go with it, as
+                    // `irq_thread_check_affinity` does. The move is at the
+                    // next wait, after this round's GRO flush.
+                    if let Some(vector) = irq {
+                        follow_rx_vector(vector, &mut placement);
+                    }
                     // The GUEST_CSUM verdict and the native XDP program
                     // (`rq->xdp_prog`, read once per NAPI poll) for this
                     // round: `virtnet_xdp_set` changes both at runtime.

@@ -6655,14 +6655,29 @@ fn target_cpu(spec: &TaskSpec) -> usize {
 /// processors (see [`user_ap_affinity`]).
 static NEXT_USER_AP: AtomicU32 = AtomicU32::new(0);
 
-/// Count of low CPUs (0..N) reserved for kernel RX-forwarder tasks, so
+/// The CPUs that carry a kernel RX-forwarder task, so that
 /// `user_ap_affinity` steers user tasks (the server workers) to the
-/// REMAINING cores. Set by the virtio-net driver when it places one
-/// per-queue RX forwarder per core under multi-queue. 0 = no
-/// reservation (default; single-queue / nosmp), which keeps the prior
-/// "workers on any AP" behaviour. Partitioning forwarders and workers onto
-/// disjoint cores keeps multi-queue RX dispatch from contending the workers.
-static RX_FORWARDER_CORES: AtomicU32 = AtomicU32::new(0);
+/// REMAINING cores. The virtio-net driver adds the CPUs its forwarders
+/// follow their interrupts to. Empty = no reservation (no such device),
+/// which keeps user tasks off the boot CPU only. Forwarders and workers on
+/// disjoint cores keep RX dispatch from contending the workers.
+static RX_FORWARDER_CPUS: narf_lib::cpumask::AtomicCpuMask =
+    narf_lib::cpumask::AtomicCpuMask::new();
+
+/// The CPUs that new user tasks are spread over, of those `online`, with RX
+/// forwarders on `forwarders`. When these leave no CPU, or only the boot CPU,
+/// every AP is one, so workers are never without a second CPU to go to.
+fn user_placement_cpus(online: &CpuMask, forwarders: &CpuMask) -> CpuMask {
+    let boot = crate::affinity::CpuId::BOOT.0 as usize;
+    if forwarders.is_empty() {
+        return online.without(boot);
+    }
+    let free = online.and_not(forwarders);
+    if free.without(boot).is_empty() {
+        return online.without(boot);
+    }
+    free
+}
 
 /// Convert the online AP candidate list into a user-task affinity.
 ///
@@ -6691,10 +6706,11 @@ fn user_affinity_from_aps(aps: &CpuMask, sequence: u32) -> Affinity {
     }
 }
 
-/// Reserve CPUs `0..n` for RX forwarders (see [`RX_FORWARDER_CORES`]).
-/// Idempotent; the driver calls this once it knows the queue count.
-pub fn reserve_rx_forwarder_cores(n: u32) {
-    RX_FORWARDER_CORES.store(n, Ordering::Relaxed);
+/// Note that `cpus` carry RX forwarders (see [`RX_FORWARDER_CPUS`]), besides
+/// those noted before. Idempotent; the driver calls this for each device once
+/// it knows where its forwarders run.
+pub fn reserve_rx_forwarder_cores(cpus: &CpuMask) {
+    RX_FORWARDER_CPUS.fetch_or(cpus, Ordering::Relaxed);
 }
 
 /// Affinity for a user task when user-task SMP is live: **`preferred`
@@ -6702,42 +6718,35 @@ pub fn reserve_rx_forwarder_cores(n: u32) {
 /// a two-CPU system), `allowed` left wide open** (every CPU). A soft
 /// initial-placement hint, not a pin.
 ///
-/// The boot CPU serves the virtio RX forwarder and most device interrupts.
-/// A user task spawned with `Affinity::any()` can land on any CPU, the BSP
-/// included, and be re-polled there before an idle AP steals it. Steering the
-/// initial placement to an AP establishes the intended forwarder(BSP) ↔
-/// application(AP) pipeline.
+/// A virtio-net RX forwarder runs where its queue's interrupt arrives, and is
+/// bound there. A user task spawned with `Affinity::any()` can land on that
+/// CPU and be re-polled there before an idle CPU steals it. Steering the
+/// initial placement to the other CPUs establishes the intended forwarder ↔
+/// application pipeline. Without a forwarder the boot CPU, which serves most
+/// device interrupts, is the one left out.
 ///
 /// `allowed` stays `CpuSet::ALL` deliberately. On a topology with only one
-/// AP, initial placement also alternates over the BSP: relying on later
+/// AP, initial placement alternates over the BSP and the AP: relying on later
 /// stealing left every short-lived fork/exec child serialized on the AP
-/// while BSP housekeeping prevented timely steals. With two or more APs,
-/// initial placement remains AP-only to keep the common forwarder(BSP) ↔
-/// application(AP) pipeline.
+/// while BSP housekeeping prevented timely steals.
 ///
 /// Falls back to `Affinity::any()` if — against the
 /// `user_task_smp_enabled()` precondition — no AP is online, so a task
 /// is never left unrunnable.
 fn user_ap_affinity() -> Affinity {
     // SOFT bias, not a hard pin: `allowed` stays ALL so a user task can
-    // still fall back to the BSP under load. `preferred` steers initial
-    // placement over APs on larger systems and over BSP+AP on a two-CPU
-    // system. A hard "APs only" mask exiled every user task to the single
+    // still fall back to a forwarder's CPU under load. `preferred` steers
+    // initial placement over the other CPUs on larger systems and over BSP+AP
+    // on a two-CPU system. A hard "APs only" mask exiled every user task to the single
     // AP on a 2-vCPU box, starving co-resident user tasks (observed:
     // net-smoke's netserve never reached `listen`) while the BSP sat
-    // kernel-idle. Larger systems keep the forwarder(BSP)↔app(AP) pipeline
+    // kernel-idle. Larger systems keep the forwarder↔app pipeline
     // for hot servers without that degenerate-topology starvation.
-    // Skip CPUs reserved for RX forwarders so workers land on disjoint
-    // cores (start at least at 1 — the BSP is never a worker target).
-    let base = RX_FORWARDER_CORES.load(Ordering::Relaxed).max(1) as usize;
-    let online = narf_lib::smp::online_bitmap();
-    let mut aps = online.and_not(&CpuMask::first_n(base));
-    // If the reservation left no worker cores (too few vCPUs), fall back
-    // to every AP so workers are never starved of a runnable CPU.
-    if aps.is_empty() {
-        aps = online.without(0);
-    }
-    user_affinity_from_aps(&aps, NEXT_USER_AP.fetch_add(1, Ordering::Relaxed))
+    let cpus = user_placement_cpus(
+        &narf_lib::smp::online_bitmap(),
+        &RX_FORWARDER_CPUS.load(Ordering::Relaxed),
+    );
+    user_affinity_from_aps(&cpus, NEXT_USER_AP.fetch_add(1, Ordering::Relaxed))
 }
 
 /// ── Cross-core wake list (Linux `ttwu_queue_wakelist` analogue) ──
