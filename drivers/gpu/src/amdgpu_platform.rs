@@ -2109,6 +2109,9 @@ async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmErr
         );
         DevicePmError::Busy
     };
+    // A bring-up that still runs publishes its queues and its display first,
+    // or they would run through the sleep.
+    drop(graphics_owner().await);
     // An early return drops what is held already, which undoes it.
     let scans = crate::amdgpu_usbc::hold_scans(SCAN_END_MS)
         .await

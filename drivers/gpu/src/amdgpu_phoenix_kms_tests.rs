@@ -691,6 +691,7 @@ fn phoenix_suspended_display_is_left_alone_until_the_resume() -> TestResult {
     impl Drop for Stopped {
         fn drop(&mut self) {
             STATE.store(OFF, Ordering::Release);
+            SUSPENDED.store(false, Ordering::Release);
             narf_scheduler::block_on_spin(OWNER.lock()).current = None;
             *CLOCK.lock() = None;
             *MAILBOX.lock() = Mailbox::new();
@@ -725,6 +726,21 @@ fn phoenix_suspended_display_is_left_alone_until_the_resume() -> TestResult {
     assert_eq!(vblank(CRTC).unwrap().count, before.count);
     words[frames] = 50_008;
     assert_eq!(vblank(CRTC).unwrap().count, before.count + 1);
+
+    // A GPU reset that begins behind the suspend keeps the pipe when the
+    // suspend is undone, and its end does not end a suspend.
+    let suspended = run(suspend()).unwrap().unwrap();
+    STATE.store(PAUSED, Ordering::Release);
+    drop(suspended);
+    assert!(!running(), "the resume took the pipe from the reset");
+    STATE.store(RUNNING, Ordering::Release);
+    assert!(running());
+    let suspended = run(suspend()).unwrap().unwrap();
+    STATE.store(PAUSED, Ordering::Release);
+    resume();
+    assert!(!running(), "the reset lit a suspended display");
+    drop(suspended);
+    assert!(running());
     TestResult::Pass
 }
 kernel_test_in!(
