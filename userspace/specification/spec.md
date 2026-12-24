@@ -4060,6 +4060,15 @@ only a live `NetfilterAdminHandle` whose immutable namespace id equals the
 socket creator's network namespace. It rejects other netlink protocols,
 cross-namespace replay, revoked handles, and insufficient operation rights;
 no raw capability slot crosses the Linux socket ABI.
+A socket without such a handle goes by capabilities: each datagram needs
+CAP_NET_ADMIN over the socket's network namespace from its opener and its
+sender, listings included, and is one `EPERM` otherwise (`nfnetlink_rcv`,
+`netlink_net_capable`).
+
+A UDP datagram to an address of the host itself goes from socket to socket
+without a packet on `lo`, but meets the netfilter hooks that the packet would
+(`udp_passes_loopback` of `narf-net`): dropped on its way out, the send is
+`EPERM`; dropped on its way in, it is lost and the send succeeds.
 
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.

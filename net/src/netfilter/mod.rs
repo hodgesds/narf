@@ -5,7 +5,7 @@
 //! Netfilter — hook points, verdict dispatch, packet context.
 //!
 //! Modeled after Linux's `net/netfilter/core.c`. Five hook points per
-//! family (IPv4 here; the same shapes extend to IPv6):
+//! family, IPv4 and IPv6:
 //!
 //! - `NF_INET_PRE_ROUTING`   — after RX, before routing decision
 //! - `NF_INET_LOCAL_IN`      — destined for local socket
@@ -115,7 +115,7 @@ pub enum Verdict {
     Repeat,
 }
 
-/// L3 protocol. Stage-3 only needs IPv4; IPv6 is wired the same way.
+/// L3 protocol of a packet.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum L3Proto {
     Ipv4,

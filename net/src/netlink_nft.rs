@@ -1133,7 +1133,8 @@ impl Transaction {
     /// `nf_tables_newtable`.
     fn new_table(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &TABLE)?;
-        // `nft_supported_family`, as far as there are hooks.
+        // `nft_supported_family`, as far as there are hooks: not arp, bridge
+        // and netdev.
         if !matches!(message.family, NFPROTO_IPV4 | NFPROTO_IPV6 | NFPROTO_INET) {
             return Err(EOPNOTSUPP);
         }
