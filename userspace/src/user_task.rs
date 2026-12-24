@@ -704,6 +704,9 @@ pub struct UserTaskCtx {
     /// write the remaining time back (`poll_select_finish`), including a
     /// signal delivery that turns the parked call into -EINTR. Zero = none.
     pub ppoll_timeout_ptr: AtomicU64,
+    /// The `pollfd` array of a parked poll or ppoll, for the signal delivery
+    /// that ends the call as -EINTR: its `revents` go back as 0. Zero = none.
+    pub poll_fds_ptr: AtomicU64,
     /// True while a handler-driven futex wait (`futex_block`) has entries
     /// queued, so a teardown that never lets the handler unqueue them
     /// sweeps them instead (`futex_drop_task_waiters`).
@@ -1060,6 +1063,7 @@ impl UserTaskCtx {
             &self.nanosleep_restart_req,
             &self.nanosleep_restart_deadline_ns,
             &self.ppoll_timeout_ptr,
+            &self.poll_fds_ptr,
         ] {
             field.store(0, Ordering::Release);
         }
@@ -1231,6 +1235,7 @@ impl UserTaskCtx {
             nanosleep_restart_req: AtomicU64::new(0),
             nanosleep_restart_deadline_ns: AtomicU64::new(0),
             ppoll_timeout_ptr: AtomicU64::new(0),
+            poll_fds_ptr: AtomicU64::new(0),
             futex_block_active: AtomicBool::new(false),
             dbg_park_checks: AtomicU64::new(0),
             poll_wait_fds: [const { AtomicU64::new(0) }; POLL_WAIT_RECORD_MAX],

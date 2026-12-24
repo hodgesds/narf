@@ -4761,7 +4761,9 @@ fn smoke_poll_holds_files_across_sibling_close() -> TestResult {
     }];
 
     // Entry-time resolution, exactly as the blocking path performs it.
-    crate::poll::install_poll_files(TID, &fds);
+    if crate::poll::install_poll_files(TID, &fds).is_err() {
+        return TestResult::Fail("no memory for the files of a poll");
+    }
     // A sibling thread closes the fd while this poll is parked.
     crate::fd::with_table(TID, |t| t.close(fd));
 
@@ -5006,8 +5008,7 @@ fn smoke_installed_poll_files_ready_is_exact_per_fd() -> TestResult {
             events: narf_filesystem::POLL_IN as u16,
             revents: 0,
         }];
-        crate::poll::install_poll_files(tid, &fds);
-        Some(())
+        crate::poll::install_poll_files(tid, &fds).ok()
     }
 
     // (c) No poll files installed → not ready (a blocking recv parks elsewhere).

@@ -1430,7 +1430,11 @@ lock, leaving subscription metadata to control operations and delivery.
 Cold fallback and forwarded-deadline
 indexes are keyed by both registration identity and subscription id, so delayed
 cleanup cannot remove a replacement that reused the same numeric fd.
-`poll(2)` and `ppoll(2)` likewise report `POLLERR`, `POLLHUP`, and
+`poll(2)` and `ppoll(2)` take up to RLIMIT_NOFILE entries (`EINVAL` above, asked
+once as the call starts) and resolve them 64 at a time; only a poll that blocks
+holds all its files at once (`ENOMEM` if it cannot). A `pollfd` array that
+cannot be written is `EFAULT`, whatever else the call found, and a call that a
+signal ends writes `revents` 0. They likewise report `POLLERR`, `POLLHUP`, and
 `POLLNVAL` without requiring those bits in the requested event mask.
 `select(2)` and `pselect6(2)` use Linux's distinct fd-set mapping: hangup and
 error make a requested read set ready, error makes a requested write set
