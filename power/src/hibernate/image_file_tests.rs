@@ -151,3 +151,38 @@ fn image_file_is_private_to_root() -> TestResult {
     })
 }
 kernel_test_in!("power/hibernate", image_file_is_private_to_root);
+
+/// A hibernation that stopped late may find the disk of its image under another
+/// name, since the reset of its bus made it a new one. The image is erased all
+/// the same.
+fn image_is_erased_on_a_disk_that_came_back() -> TestResult {
+    use crate::suspend_service_tests::RamBlockDevice;
+    use narf_block::registry::{register_block_device, unregister_block_device};
+    const NAME: &str = "hibernate-back";
+    let locator = Locator::from_map(&[2, 5, 6]);
+    let Some(page) = locator.encode() else {
+        return TestResult::Fail("the locator did not encode");
+    };
+    let disk = Arc::new(RamBlockDevice::new(512, 8 * BLOCK as usize));
+    let whole = BlockStore::new(disk.clone());
+    // Too small to hold any of the file: every request fails.
+    let gone = BlockStore::new(Arc::new(RamBlockDevice::new(512, 512)));
+    let file = ImageFile {
+        device: String::from("hibernate-gone"),
+        locator: locator.clone(),
+        dev: gone,
+    };
+    let image = ExtentStore::new(whole.clone(), locator);
+    if whole.write_all(2 * BLOCK, &page).is_err() || image.write_all(0, &[0xa5; 64]).is_err() {
+        return TestResult::Fail("the fixture image was not written");
+    }
+    register_block_device(NAME, disk);
+    narf_scheduler::block_on_spin(crate::hibernate::discard_image(&file, None));
+    unregister_block_device(NAME);
+    let mut header = [0xffu8; 64];
+    if image.read_exact(0, &mut header).is_err() || header != [0; 64] {
+        return TestResult::Fail("the image on the disk that came back is still valid");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/hibernate", image_is_erased_on_a_disk_that_came_back);

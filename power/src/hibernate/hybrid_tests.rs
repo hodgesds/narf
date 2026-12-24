@@ -78,6 +78,23 @@ fn run(
     (steps, result, prepared)
 }
 
+/// A preparation that ends with a task inside an AML method ends the suspend: it
+/// could not give back a mutex that the sleep needs. The machine powers down.
+fn smoke_hibernate_suspend_waits_for_aml() -> TestResult {
+    use Step::{Prepare, Resume};
+    use SystemSleepState::{S0Idle, S4};
+    let timeout = freezer::freeze_timeout_msecs();
+    freezer::set_freeze_timeout_msecs(5);
+    let busy = narf_aml::sync::__test_while_evaluating(|| run(None, Some(S0Idle), Ok(())));
+    freezer::set_freeze_timeout_msecs(timeout);
+    let steps = alloc::vec![Prepare(S4), Resume, Prepare(S0Idle), Resume, Prepare(S4)];
+    if busy != (steps, Err(SuspendError::Aborted), true) {
+        return TestResult::Fail("the machine slept during an AML evaluation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/hibernate", smoke_hibernate_suspend_waits_for_aml);
+
 /// The drivers sleep in the state that the machine enters, not in the one that
 /// the image was taken for. When the suspend fails they are ready for the
 /// power-down again.

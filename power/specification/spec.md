@@ -2966,7 +2966,16 @@ device then rolls the hibernation back with the image consumed
 (`power_down`'s `swsusp_unmark`), any other failure powers off as
 `HIBERNATION_SHUTDOWN`. The restored image returns from step 4 with
 `Captured::Restored`. It frees its copy frames, runs `restore_all_devices`,
-thaws, consumes the image and returns `Ok(())`.
+consumes the image, thaws and returns `Ok(())`.
+
+Every way out of `hibernate` consumes the image once the asynchronous hooks have
+resumed and before the tasks thaw (`discard_image`): only then is a disk on a USB
+bus within reach again. The disk of a controller that lost its registers is a new
+one after the reset, so for up to 10 s the image file is also looked for by its
+locator on every registered device. Before the suspend of the `suspend` mode, as
+before any other sleep, the preparation of the drivers ends with a wait for AML
+evaluations (`freezer::wait_for_aml`); one that does not end powers the machine
+down instead.
 
 `software_resume` is Linux's `software_resume`: a late initcall, reading
 through the normal block and TPM drivers. It follows `narf.resume=<device>
@@ -3002,7 +3011,8 @@ virtual address (`set_resume_context_virt`), reloads the image's EFER, CR3,
 FS/GS bases, RSP, GDT, IDT, CR0 and CR4, and long-jumps back into
 `capture`. Nothing depends on the image's page table identity-mapping its
 text. The S3
-wake hook skips its device resume while `restoring_image()`. The wake
+wake hook brings back only the LAPIC and the CPU while `restoring_image()`.
+The wake
 continuation writes the image's saved speculation-control MSRs back first,
 as for S3: the CPU arrives holding the boot kernel's `IA32_SPEC_CTRL`,
 including the SSBD bit of whichever task that kernel was running.

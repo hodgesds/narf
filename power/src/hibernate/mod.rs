@@ -211,9 +211,9 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
                         secondary.restart();
                         let enter = || suspend_devices(cap);
                         match suspend_after_image(&mut hooks, mem_sleep_target(), enter).await {
-                            // `goto exit`: `swsusp_unmark`, below.
+                            // `goto exit`: `swsusp_unmark`, `discard_image`.
                             Ok(()) => Ok(()),
-                            Err(e) => power_down_instead(e, &file, tpm.as_ref()),
+                            Err(e) => power_down_instead(e),
                         }
                     }
                     Err(e) => Err(e),
@@ -227,14 +227,38 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     if let Some(hooks) = hooks {
         let _ = hooks.resume().await;
     }
+    // The image has done its job, or the system goes on without it: no boot may
+    // restore it any more. Only now, because the resume of the hooks may have
+    // brought back the bus of its disk, and before any task changes a file.
+    discard_image(&file, tpm.as_ref()).await;
     freezer::thaw_kernel_threads();
     freezer::thaw_processes();
-    if result.is_ok() {
-        // The image has done its job; a later boot must not restore it
-        // again.
-        let _ = unmark(&file.store(), tpm.as_ref());
-    }
     result
+}
+
+/// How long the disk of the image may take to come back after its bus was
+/// reset.
+const DISK_BACK_MS: u64 = 10_000;
+
+/// [`unmark`] at the end of a hibernation, also on a disk that its bus found
+/// again as a new one.
+pub(crate) async fn discard_image(file: &image_file::ImageFile, tpm: Option<&TpmAnchor>) {
+    if unmark(&file.store(), tpm).is_ok() {
+        return;
+    }
+    let deadline = narf_time::Deadline::after_ms(DISK_BACK_MS);
+    loop {
+        // The TPM's counter was asked above.
+        let found = file.find_again();
+        if found.is_some_and(|store| unmark(&store, None).is_ok()) {
+            return;
+        }
+        if deadline.expired() {
+            break;
+        }
+        narf_time::sleep_ms(100).await;
+    }
+    narf_console::write_str("  hibernate: the image could not be erased; do not resume from it\n");
 }
 
 /// `swsusp_unmark`: no boot restores the image in `store` from here on. Its
@@ -371,8 +395,8 @@ fn snapshot_and_write(
     // the devices stay as the thaw for the write left them (amdgpu's thaw,
     // for one, does not resume a normal hibernation's GPU).
     if let Err(e) = write_image(file, tpm, &prealloc, &record) {
-        // Linux marks the swap only after a write without an error.
-        let _ = unmark(&file.store(), tpm);
+        // Linux marks the swap only after a write without an error. Here
+        // `discard_image` erases the mark.
         drop(prealloc);
         secondary.restart();
         return Err(e);
@@ -380,20 +404,16 @@ fn snapshot_and_write(
     drop(prealloc);
     match mode {
         // hibernate(): `snapshot_test` instead of `power_down()`.
-        crate::system::HibernationMode::TestResume => test_resume(file, tpm, secondary),
+        crate::system::HibernationMode::TestResume => test_resume(file, secondary),
         crate::system::HibernationMode::Suspend => Ok(Snapshotted::Written(secondary)),
-        _ => power_down(mode, Some(secondary), file, tpm),
+        _ => power_down(mode, Some(secondary)),
     }
 }
 
 /// `power_down()` for a suspend after the image that failed:
 /// `hibernation_mode = hibernation_ops ? PLATFORM : SHUTDOWN`, which stays the
 /// mode, and on to the power-down with the valid image on disk.
-fn power_down_instead(
-    error: suspend::SuspendError,
-    file: &image_file::ImageFile,
-    tpm: Option<&TpmAnchor>,
-) -> Result<(), HibernateError> {
+fn power_down_instead(error: suspend::SuspendError) -> Result<(), HibernateError> {
     let mode = if crate::system::hibernation_platform_available() {
         crate::system::HibernationMode::Platform
     } else {
@@ -406,7 +426,7 @@ fn power_down_instead(
     ));
     // The power-down expects the boot CPU alone. Without a way to stop the
     // others it still powers down (`kernel_power_off` takes them down itself).
-    power_down(mode, Secondary::stop().ok(), file, tpm)
+    power_down(mode, Secondary::stop().ok())
 }
 
 /// `power_down()` with the image on disk. Returns only when a device rolls the
@@ -415,8 +435,6 @@ fn power_down_instead(
 fn power_down<T>(
     mode: crate::system::HibernationMode,
     secondary: Option<Secondary>,
-    file: &image_file::ImageFile,
-    tpm: Option<&TpmAnchor>,
 ) -> Result<T, HibernateError> {
     let _transition = device_pm::TransitionTask::enter();
     // HIBERNATION_SHUTDOWN is `kernel_power_off`: the thawed
@@ -427,8 +445,9 @@ fn power_down<T>(
     // which restores the devices that did power off (the failing one and
     // those never reached stay as the thaw left them). `power_down` then
     // rolls the hibernation back on `-EBUSY` (`goto exit`: `swsusp_unmark`,
-    // the image must not be restored later) and otherwise falls through to
-    // the shutdown power-off, since the image on disk is valid.
+    // the image must not be restored later, see `discard_image`) and otherwise
+    // falls through to the shutdown power-off, since the image on disk is
+    // valid.
     if crate::system::hibernation_runs_poweroff(mode) {
         // hibernation_platform_enter: `hibernation_ops->begin` again.
         let _acpi =
@@ -441,7 +460,6 @@ fn power_down<T>(
                 if let Some(secondary) = secondary {
                     secondary.restart();
                 }
-                let _ = unmark(&file.store(), tpm);
                 return Err(HibernateError::Devices);
             }
             crate::system::hibernation_power_down(crate::system::HibernationMode::Shutdown)
@@ -479,11 +497,15 @@ async fn suspend_after_image(
         let _ = s4.resume().await;
     }
     let sleep = system_pm::prepare_async_system_pm_for(target).await;
-    let result = if sleep.succeeded() {
-        enter()
-    } else {
+    let result = if !sleep.succeeded() {
         crate::suspend_stats::prepare_failed(&sleep);
         Err(suspend::SuspendError::Aborted)
+    } else if freezer::wait_for_aml().await.is_err() {
+        // As in `suspend::suspend_frozen`.
+        crate::suspend_stats::dpm_save_failed_step(crate::suspend_stats::SuspendStep::Freeze);
+        Err(suspend::SuspendError::Aborted)
+    } else {
+        enter()
     };
     let _ = sleep.resume().await;
     if result.is_err() {
@@ -513,7 +535,6 @@ fn suspend_devices(cap: &Cap<Power, Invoke>) -> Result<(), suspend::SuspendError
 /// with the devices running again.
 fn test_resume(
     file: &image_file::ImageFile,
-    tpm: Option<&TpmAnchor>,
     secondary: Secondary,
 ) -> Result<Snapshotted, HibernateError> {
     let skip = resume_from(&file.device, file.resume_offset(), true);
@@ -521,8 +542,6 @@ fn test_resume(
         "  hibernate: test_resume did not restore the image: {skip:?}\n"
     ));
     secondary.restart();
-    // Not left behind for a later boot once the system has moved on.
-    let _ = unmark(&file.store(), tpm);
     Err(HibernateError::TestResume(skip))
 }
 
