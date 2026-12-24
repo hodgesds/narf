@@ -1487,6 +1487,8 @@ impl VfsRegistry {
                             target_mountpoint.clone(),
                         ));
                         moved.parent = target_parent;
+                        // It is on the mount there, whatever put it where it was.
+                        moved.flags.fetch_and(!mnt_flags::PIVOTED, Ordering::AcqRel);
                     }
                 }
                 if !mounts.iter().any(|m| m.path == source) {
@@ -1735,7 +1737,7 @@ impl VfsRegistry {
                 TreeMount {
                     path: String::from(below(&mount.path, path).unwrap_or("")),
                     fs: Arc::clone(&mount.fs),
-                    flags: mount.flags() & !mnt_flags::LEFT_BEHIND,
+                    flags: mount.flags() & !(mnt_flags::LEFT_BEHIND | mnt_flags::PIVOTED),
                     devname: mount.devname.clone(),
                     propagation: mount.propagation.copied(),
                 }
@@ -1775,18 +1777,26 @@ impl VfsRegistry {
             .any(|(mount, parent)| *parent == Some(on) && is_in_place(mount))
     }
 
-    /// Mark every mount that is not at or below `root` as
-    /// [`mnt_flags::LEFT_BEHIND`], for the first process, whose root that
+    /// Make the mount at `root` the root of the namespace
+    /// ([`Self::namespace_root`]) and mark every mount that is not at or below
+    /// it as [`mnt_flags::LEFT_BEHIND`], for the first process, whose root that
     /// directory is. What the kernel has mounted outside it is on no mount
     /// table on Linux.
     pub fn leave_outside(&self, root: &str) {
         let root = trim_path(root);
-        for mount in self.inner.lock().iter() {
-            if below(&mount.path, root).is_none() {
-                mount
-                    .flags
-                    .fetch_or(mnt_flags::LEFT_BEHIND, Ordering::AcqRel);
-            }
+        let mounts = self.inner.lock();
+        // A directory that nothing is mounted on is no root of a namespace.
+        if mounts.iter().any(|mount| mount.path == root) {
+            *self.root.lock() = String::from(root);
+        }
+        for mount in mounts.iter() {
+            let mark = match below(&mount.path, root) {
+                None => mnt_flags::LEFT_BEHIND,
+                // It stays the end for who is still in it after a pivot.
+                Some("") => mnt_flags::PIVOTED,
+                Some(_) => continue,
+            };
+            mount.flags.fetch_or(mark, Ordering::AcqRel);
         }
     }
 

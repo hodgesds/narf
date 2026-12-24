@@ -55,6 +55,9 @@ pub const AT_DEDICATED_BONDING: u8 = 0x02;
 pub const AT_DEDICATED_BONDING_MITM: u8 = 0x03;
 /// Authentication_Requirements: general bonding, MITM not required.
 pub const AT_GENERAL_BONDING: u8 = 0x04;
+/// The bit of an authentication requirement that asks for a key protected
+/// against a middleman.
+pub const AT_MITM: u8 = 0x01;
 
 /// "Not known yet" for the remote IO capability / authentication
 /// requirement (Linux initialises both to 0xff).
@@ -120,6 +123,18 @@ impl LinkKey {
             self.key_type,
             LK_AUTH_COMBINATION_P192 | LK_AUTH_COMBINATION_P256
         ) || (self.key_type == LK_COMBINATION && self.pin_len == 16)
+    }
+
+    /// Whether the key came from Secure Simple Pairing, which its peer
+    /// does then.
+    pub fn from_simple_pairing(&self) -> bool {
+        matches!(
+            self.key_type,
+            LK_UNAUTH_COMBINATION_P192
+                | LK_AUTH_COMBINATION_P192
+                | LK_UNAUTH_COMBINATION_P256
+                | LK_AUTH_COMBINATION_P256
+        )
     }
 }
 
@@ -228,6 +243,9 @@ pub struct Pairing {
     /// (Linux `pending_sec_level` above `BT_SECURITY_MEDIUM`). The MITM
     /// bit of `auth_type` only says that this host would like one.
     pub mitm_required: bool,
+    /// A program on this host asked for the security of the link (Linux
+    /// `HCI_CONN_AUTH_INITIATOR`).
+    pub initiator: bool,
 }
 
 impl Pairing {
@@ -250,6 +268,7 @@ impl Pairing {
             flush_key: false,
             waiting: None,
             mitm_required: false,
+            initiator: false,
         }
     }
 
@@ -264,6 +283,7 @@ impl Pairing {
             AT_DEDICATED_BONDING_MITM
         };
         self.mgmt_pair = true;
+        self.initiator = true;
     }
 }
 
@@ -293,9 +313,10 @@ pub enum IoCapAnswer {
 
 /// Decide the IO Capability Request answer and record the
 /// requirement asked for (Linux `hci_io_capa_request_evt`).
-/// `bondable` is mgmt's BONDABLE setting.
+/// `bondable` is mgmt's BONDABLE setting. Without it, only a pairing that
+/// a program here asked for goes on, or one that leaves no bond.
 pub fn io_capability_answer(p: &mut Pairing, bondable: bool) -> IoCapAnswer {
-    if !bondable && (p.remote_auth & !0x01) != AT_NO_BONDING {
+    if !bondable && !p.initiator && (p.remote_auth & !0x01) != AT_NO_BONDING {
         return IoCapAnswer::Reject;
     }
     let io_cap = if p.io_capability == IO_KEYBOARD_DISPLAY {
@@ -366,7 +387,9 @@ pub fn user_confirm_answer(p: &Pairing, have_key: bool) -> ConfirmAnswer {
 
 /// Whether a held key may answer a Link Key Request on this link
 /// (Linux `hci_link_key_request_evt`): an unauthenticated key is
-/// refused when MITM is required, so the controller re-pairs.
+/// refused when MITM is required, and one from a PIN of fewer than 16
+/// digits when a channel needs an authenticated key, so the controller
+/// re-pairs.
 pub fn key_usable(key: &LinkKey, p: Option<&Pairing>) -> bool {
     let Some(p) = p else {
         return true;
@@ -380,7 +403,7 @@ pub fn key_usable(key: &LinkKey, p: Option<&Pairing>) -> bool {
     {
         return false;
     }
-    true
+    !(p.mitm_required && key.key_type == LK_COMBINATION && key.pin_len < 16)
 }
 
 /// How a Link Key Notification is recorded (Linux
@@ -544,6 +567,11 @@ mod tests {
         if io_capability_answer(&mut p, false) != IoCapAnswer::Reject {
             return TestResult::Fail("non-bondable bonding pairing was not refused");
         }
+        // Unless a program here asked for the link's security.
+        p.initiator = true;
+        if io_capability_answer(&mut p, false) == IoCapAnswer::Reject {
+            return TestResult::Fail("a pairing this host asked for was refused");
+        }
         // We start: KeyboardDisplay is sent as DisplayYesNo with MITM.
         let mut p = Pairing::new([1, 2, 3, 4, 5, 6], IO_KEYBOARD_DISPLAY);
         let start = io_capability_answer(&mut p, true);
@@ -655,6 +683,21 @@ mod tests {
             || !key_usable(&unauth, None)
         {
             return TestResult::Fail("unauthenticated key usability wrong");
+        }
+        // A channel that needs an authenticated key takes one from a
+        // 16-digit PIN only.
+        let mut high = gb.clone();
+        high.mitm_required = true;
+        let from_pin = |pin_len| LinkKey {
+            key_type: LK_COMBINATION,
+            pin_len,
+            ..unauth
+        };
+        if key_usable(&from_pin(4), Some(&high))
+            || !key_usable(&from_pin(16), Some(&high))
+            || !key_usable(&from_pin(4), Some(&gb))
+        {
+            return TestResult::Fail("PIN key usability wrong");
         }
         let mut store = LinkKeyStore::new();
         for i in 0..=MAX_LINK_KEYS {

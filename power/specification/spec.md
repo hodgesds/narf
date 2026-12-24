@@ -2560,8 +2560,13 @@ triple fault — writing `0x1234` to `0x472` for a warm reboot; aarch64 calls EF
 `ResetSystem` when runtime services are up, then PSCI `SYSTEM_RESET2` (warm or
 soft, when supported) or `SYSTEM_RESET`. LINUX-GAP: no real-mode `bios` reset
 (the chain continues to CF9), `force` has no `machine_shutdown` to skip, no DMI
-quirks, `panic_` modes are not used by the panic path, `power_off` does not
-migrate, and `hw_protection` is not published.
+quirks, `power_off` does not migrate, and `hw_protection` is not published.
+
+`reboot::emergency_restart()` restarts from the calling CPU at once: a
+`kmsg_dump(Emergency)`, then the restart method, with no shutdown hook and no
+lock to wait for. `reboot::install_panic_restart()`, called early in boot,
+makes it the end of a panic: after `panic=N` seconds, in the
+`reboot=panic_<mode>` mode if one is set.
 
 Before the platform call every transition runs `system::before_transition()`
 — Linux `kernel_shutdown_prepare` / `kernel_restart_prepare`: (1) the
@@ -2951,7 +2956,7 @@ Linux line numbers are against the reference tree at `~/git/linux`
 | Running user tasks on the forced path | Neither `emergency_sync` nor `kernel_power_off` freezes or kills tasks; `device_shutdown` → `nvme_shutdown` pci.c:3868 → `nvme_dev_disable(shutdown=true)` :3291 freezes the queues (:3301) and waits `NVME_IO_TIMEOUT` for in-flight I/O (:3307) before CC.SHN; a later submitter blocks in `blk_queue_enter`. | Same: no freeze or kill. `nvme::shutdown_all_controllers` `drivers/nvme/src/imp.rs:6134` refuses new requests and waits up to 30 s for in-flight I/O before Flush + CC.SHN. LINUX-GAP: a request submitted after the shutdown started fails (`slot_of` :4772 returns `None`) instead of blocking on a frozen queue. |
 | Hardware protection | `__hw_protection_trigger` reboot.c:1028: once (`allow_proceed`), `hw_failure_emergency_schedule(ms_until_forced)`, `orderly_poweroff(true)`; `hw_failure_emergency_action_func` :962 → `kernel_power_off()` (no sync) → `emergency_restart()`. | `orderly::hw_protection_shutdown` :517: once, arms the watchdog `hw_failure_emergency_watchdog` :484 (`power_off()`, no sync, after `ms_until_forced`), `orderly_poweroff(HwProtection, true)`. LINUX-GAP: no `hw_protection=reboot` action, no `emergency_restart` after a failed forced power-off. |
 | Kernel power-off asked from IRQ | n/a (`kernel_power_off` sleeps; never called from IRQ). | `begin_transition` refuses, requests `IrqContextRequest`; the worker runs `power_off()` (no helper, no sync). |
-| Panic | `panic()` panic.c:718–742: `panic_timeout` > 0 → `emergency_restart()` after the delay; 0 (default) → spin forever. | `console::panic_sink` `console/src/lib.rs:606` halts forever (the default). LINUX-GAP: no `panic=N` reboot. |
+| Panic | `panic()` panic.c:718–742: `panic_timeout` > 0 → `emergency_restart()` after the delay; 0 (default) → spin forever. | `console::panicking` takes the same steps (`console/` §3.2): `panic=N` restarts through `reboot::emergency_restart`, 0 (default) halts. |
 | SysRq o / b / s / u, Ctrl-Alt-Del | `sysrq_handle_poweroff` → `do_poweroff` power/poweroff.c:19 (`kernel_power_off`); `emergency_restart`; `emergency_sync`; `emergency_remount`; `ctrl_alt_del` reboot.c:828 (C_A_D → `kernel_restart`, else SIGINT to pid 1). | LINUX-GAP: only SysRq-T is implemented (`sysrq_pump` `userspace/src/handlers/core.inc.rs:15623`); `LINUX_REBOOT_CMD_CAD_ON/OFF` are accepted no-ops and Ctrl-Alt-Del is not delivered to pid 1. |
 
 **Why two quiesce variants.** A driver that has only a single

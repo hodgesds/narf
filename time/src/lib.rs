@@ -201,7 +201,10 @@ static SUSPEND_START_RAW: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 #[inline]
 pub fn now_cycles() -> u64 {
     if TK_FROZEN.load(Ordering::Acquire) {
-        return FROZEN_MONO_CYCLES.load(Ordering::Relaxed);
+        if !narf_lib::panic_cpu::on_this_cpu() {
+            return FROZEN_MONO_CYCLES.load(Ordering::Relaxed);
+        }
+        thaw_for_panic();
     }
     raw_cycles().wrapping_sub(SUSPENDED_CYCLES.load(Ordering::Acquire))
 }
@@ -373,6 +376,17 @@ pub fn timekeeping_resume_after_reset(slept_ns: u64) {
     OFFS_BOOT_NS.fetch_add(slept_ns, Ordering::AcqRel);
     adjust_wall_offset_ns(slept_ns as i64);
     hrtimer::clock_was_set();
+}
+
+/// The kernel panics while the clock stands still. Nobody will resume it, and
+/// every wait of the panic path would last for good, so let it run on from
+/// where it stopped, whatever the sleep did to the counter. Linux waits there
+/// with `mdelay`, which reads the counter itself.
+#[cold]
+fn thaw_for_panic() {
+    let frozen = FROZEN_MONO_CYCLES.load(Ordering::Relaxed);
+    SUSPENDED_CYCLES.store(raw_cycles().wrapping_sub(frozen), Ordering::Release);
+    TK_FROZEN.store(false, Ordering::Release);
 }
 
 /// Read the raw hardware counter (TSC / `CNTPCT_EL0`). Counts through

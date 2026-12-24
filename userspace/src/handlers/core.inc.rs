@@ -16751,6 +16751,8 @@ impl StopContShard {
     }
 }
 
+/// A wait looks at the ptrace registry and at the stop of a child with its
+/// shard locked, so no shard is locked with either of those held.
 static PENDING_STOPCONT: [StopContShard; JOB_CONTROL_SHARDS] =
     [const { StopContShard::new() }; JOB_CONTROL_SHARDS];
 

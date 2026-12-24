@@ -46,6 +46,8 @@
 
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
+
 /// Maximum bonds held. An implementation choice, not a protocol
 /// constant: 32 peers is ample for a host stack, and the cap bounds
 /// memory growth from remote-triggered pairings.
@@ -98,6 +100,36 @@ pub struct BondStore {
 }
 
 impl Bond {
+    /// The `BT_SECURITY_*` level a link encrypted with this bond's key has
+    /// (Linux `smp_ltk_sec_level`). A bond with an EDIV or Rand is a legacy
+    /// one, whose key is not from P-256.
+    pub fn sec_level(&self) -> u8 {
+        if !self.authenticated {
+            BT_SECURITY_MEDIUM
+        } else if self.ediv == 0 && self.rand == [0; 8] {
+            BT_SECURITY_FIPS
+        } else {
+            BT_SECURITY_HIGH
+        }
+    }
+
+    /// Whether what the peer handed out as its identity can be one: a
+    /// public or static random address, and the peer's own when it paired
+    /// from such an address (Linux `smp_cmd_ident_addr_info`).
+    pub fn identity_valid(&self) -> bool {
+        fn is_identity(addr: &[u8; 7]) -> bool {
+            addr[0] & 1 == 0 || addr[6] & 0xC0 == 0xC0
+        }
+        self.peer_identity_addr.is_some_and(|id| {
+            // The peer writes the type too: 0 is public, 1 random.
+            id[0] <= 1
+                && id[1..7] != [0; 6]
+                && is_identity(&id)
+                && (!is_identity(&self.peer_addr)
+                    || (id[0] == self.peer_addr[0] & 1 && id[1..7] == self.peer_addr[1..7]))
+        })
+    }
+
     /// Encode one bond as a record: peer address (7), LTK (16),
     /// EDIV (2 LE), Rand (8), authenticated (1), presence flags
     /// (1: bit 0 IRK, bit 1 identity address, bit 2 CSRK, bit 3
