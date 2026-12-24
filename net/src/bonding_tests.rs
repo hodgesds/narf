@@ -2888,10 +2888,11 @@ kernel_test_in!("net/bonding", smoke_bond_sysfs_ad_needs_net_admin);
 /// after the slaves joined reaches their filters, and a slave gives back what
 /// it was given and nothing else.
 fn smoke_bond_vlan_ids_follow_to_slaves() -> TestResult {
+    use crate::iface::vlan_vids as vids;
+
     const VLAN: &str = "bondt0.102";
     const VID: (u16, u16) = (0x8100, 102);
     const VID0: (u16, u16) = (0x8100, 0);
-    let vids = |name: &str| iface::vlan_vids(name);
     let r = (|| {
         iface::unregister(VLAN);
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
