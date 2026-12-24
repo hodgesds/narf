@@ -5138,7 +5138,7 @@ fn smoke_ipv6_icmp6_echo_socket_round_trip() -> TestResult {
     let src = [0u8; 16];
     let dst = [0u8; 16];
     // Deliver the reply: socket should pick it up because the id matches.
-    icmp6_sock::on_rx(src, dst, reply[0], reply[1], &reply);
+    icmp6_sock::on_rx(0, src, dst, reply[0], reply[1], &reply);
     let m = match icmp6_sock::next_msg(id) {
         Some(m) => m,
         None => return TestResult::Fail("socket didn't receive Echo Reply"),
@@ -5151,13 +5151,43 @@ fn smoke_ipv6_icmp6_echo_socket_round_trip() -> TestResult {
     }
     // Now deliver a reply with a different id — must NOT be queued.
     let other = build_echo_reply(0x9999, 1, b"x");
-    icmp6_sock::on_rx(src, dst, other[0], other[1], &other);
+    icmp6_sock::on_rx(0, src, dst, other[0], other[1], &other);
     if icmp6_sock::next_msg(id).is_some() {
         return TestResult::Fail("socket queued an echo for a different id");
     }
     TestResult::Pass
 }
 kernel_test_in!("net/ipv6", smoke_ipv6_icmp6_echo_socket_round_trip);
+
+/// A raw ICMPv6 socket gets the messages of its own network namespace and no
+/// others, as `raw_v6_match` compares `sock_net(sk)`.
+fn smoke_ipv6_icmp6_socket_sees_only_its_namespace() -> TestResult {
+    use crate::ipv6::icmp6_sock;
+
+    let (src, dst) = ([1u8; 16], [2u8; 16]);
+    let ids = [0u64, 0x6e01, 0x6e02].map(|ns| (ns, icmp6_sock::open_in(ns, 0)));
+    let mut failed = None;
+    for (to, _) in ids {
+        icmp6_sock::on_rx(to, src, dst, 134, 0, &[134, 0, 0, 0, to as u8, 0, 0, 0]);
+        for (ns, id) in ids {
+            let got = icmp6_sock::next_msg(id);
+            if (ns == to) != got.is_some_and(|m| m.body[4] == to as u8) {
+                failed = Some(match ns == to {
+                    true => "a message did not reach its own namespace's socket",
+                    false => "a message reached a socket of another namespace",
+                });
+            }
+        }
+    }
+    for (_, id) in ids {
+        icmp6_sock::close(id);
+    }
+    match failed {
+        Some(why) => TestResult::Fail(why),
+        None => TestResult::Pass,
+    }
+}
+kernel_test_in!("net/ipv6", smoke_ipv6_icmp6_socket_sees_only_its_namespace);
 
 /// Extension-header chain: Hop-by-Hop → TCP.
 fn smoke_ipv6_extension_chain_hop_by_hop_to_tcp() -> TestResult {

@@ -2137,6 +2137,13 @@ fn handle_icmp6(
         // (return true) so raw-socket consumers don't re-process the bytes.
         return true;
     }
+    // `rawv6_local_deliver`, to the sockets of the arrival device's namespace.
+    let deliver_raw = || {
+        let net_ns_id = crate::iface::lookup(iface).map_or(0, |entry| entry.net_ns_id);
+        icmp6_sock::on_rx_on(
+            net_ns_id, ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body,
+        );
+    };
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
             if let Some(invoking_bytes) = body.get(8..) {
@@ -2166,7 +2173,7 @@ fn handle_icmp6(
                     }
                 }
             }
-            icmp6_sock::on_rx_on(ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body);
+            deliver_raw();
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
@@ -2185,7 +2192,7 @@ fn handle_icmp6(
                     .and_modify(|mtu| *mtu = (*mtu).min(advertised))
                     .or_insert(advertised);
             }
-            icmp6_sock::on_rx_on(ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body);
+            deliver_raw();
             true
         }
         ICMPV6_ECHO_REQUEST => {
@@ -2234,7 +2241,7 @@ fn handle_icmp6(
             true
         }
         ICMPV6_ECHO_REPLY => {
-            icmp6_sock::on_rx_on(ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body);
+            deliver_raw();
             true
         }
         ICMPV6_NEIGHBOR_SOLICITATION => match ndp::on_ns(iface, src_ip, None, body) {
@@ -2323,12 +2330,12 @@ fn handle_icmp6(
                     }
                 }
             }
-            icmp6_sock::on_rx_on(ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body);
+            deliver_raw();
             true
         }
         ICMPV6_ROUTER_SOLICITATION => {
             // Hosts do not respond; routers do. Stage-1 is host-only.
-            icmp6_sock::on_rx_on(ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body);
+            deliver_raw();
             true
         }
         ICMPV6_REDIRECT => {
@@ -2336,7 +2343,7 @@ fn handle_icmp6(
             true
         }
         _ => {
-            icmp6_sock::on_rx_on(ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body);
+            deliver_raw();
             true
         }
     }
