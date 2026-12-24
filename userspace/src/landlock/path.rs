@@ -213,6 +213,9 @@ pub(super) fn directory(path: &str, expected: &dyn DirOps) -> Option<Directory> 
 
 /// `found`, which is at the resolved path `path`, and every directory above it.
 pub(super) fn nodes_of(path: &str, found: Found<'_>) -> Option<Vec<Node>> {
+    if let Some((file, opened)) = crate::handlers::open_file_at(path) {
+        return nodes_of_deleted(&opened, &*file);
+    }
     let file = match found {
         Found::Dir(dir) => return directory(path, dir).map(|dir| dir.nodes),
         Found::File(file) => file,

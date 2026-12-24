@@ -695,6 +695,10 @@ struct PartitionTable {
 
 fn read_table(disk: &dyn BlockDeviceSync) -> Result<PartitionTable, ScanError> {
     let lba_bytes = disk.lba_size() as usize;
+    // `blk_validate_block_size`: a buffer of one block follows.
+    if !lba_bytes.is_power_of_two() || !(512..=4096).contains(&lba_bytes) {
+        return Err(ScanError::Mbr(BlockIoError::DriverError));
+    }
     let mut sector0 = alloc::vec![0u8; lba_bytes];
     disk.read(0, 1, &mut sector0).map_err(ScanError::Mbr)?;
     let mbr = parse_mbr(&sector0).map_err(ScanError::MbrSignature)?;

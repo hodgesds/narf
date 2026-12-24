@@ -136,7 +136,10 @@ fn smoke_i915_object_async_live_discovery_and_early_refusal() -> TestResult {
         alloc::format!("card{card}"),
         alloc::format!("renderD{}", card + 128),
     ] {
-        let node = crate::drm_devfs_bridge::DriDir.lookup(&name).unwrap();
+        let node = crate::drm_devfs_bridge::DriDir
+            .lookup(&name)
+            .and_then(crate::drm_devfs_bridge::open_node)
+            .unwrap();
         let mut wire = [0; 16];
         put32(&mut wire, 0, 43);
         put64(&mut wire, 8, 4096);

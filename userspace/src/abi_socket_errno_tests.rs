@@ -31,6 +31,7 @@ const IPPROTO_IPV6: u64 = 41;
 const IPPROTO_IP: u64 = 0;
 const SOL_SOCKET: u64 = 1;
 const SO_REUSEADDR: u64 = 2;
+const SO_REUSEPORT: u64 = 15;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
 const SO_ATTACH_FILTER: u64 = 26;
@@ -79,6 +80,7 @@ const EPROTONOSUPPORT_ERR: i64 = -93;
 const ESOCKTNOSUPPORT_ERR: i64 = -94;
 const EADDRINUSE_ERR: i64 = -98;
 const EADDRNOTAVAIL_ERR: i64 = -99;
+const ETIMEDOUT_ERR: i64 = -110;
 const EISCONN_ERR: i64 = -106;
 const ENOTCONN_ERR: i64 = -107;
 const EACCES_ERR: i64 = -13;
@@ -1162,6 +1164,195 @@ fn smoke_abi_socket_errno_bind_tcp_port_conflicts() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket_errno",
     smoke_abi_socket_errno_bind_tcp_port_conflicts
+);
+
+/// `inet_csk_listen_start` asks `get_port` again: of two sockets that share a
+/// port with SO_REUSEADDR only one listens at a time. The other stays bound
+/// and may listen after the first is closed. A listener may call listen(2)
+/// again. AF_INET and AF_INET6.
+fn smoke_abi_socket_errno_listen_checks_the_port_again() -> TestResult {
+    with_setup(|| {
+        let v4 = [sin(AF_INET, LOOPBACK, 31012), sin(AF_INET, 0, 31012)];
+        let v6 = [sin6(AF_INET6, 31015, false), sin6(AF_INET6, 31015, true)];
+        for (family, local, any) in [
+            (AF_INET, &v4[0][..], &v4[1][..]),
+            (AF_INET6, &v6[0][..], &v6[1][..]),
+        ] {
+            let first = open(family, SOCK_STREAM, 0)?;
+            let service = open(family, SOCK_STREAM, 0)?;
+            for (fd, addr) in [(first, local), (service, any)] {
+                if set_int(fd, SOL_SOCKET, SO_REUSEADDR, 1) != Some(0) || bind(fd, addr) != Some(0)
+                {
+                    return Err("SO_REUSEADDR on both sockets must share the port");
+                }
+            }
+            if listen(service) != Some(0) || listen(service) != Some(0) {
+                return Err("listen failed, or did when the socket listened already");
+            }
+            if listen(first) != Some(EADDRINUSE_ERR) {
+                return Err("a second listener of a port with SO_REUSEADDR must be EADDRINUSE");
+            }
+            let client = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+            let _ = connect(client, local);
+            match sys(Syscall::SocketAccept4, a3(service, 0, 0, SOCK_NONBLOCK)) {
+                Some(fd) if fd >= 0 => close(fd as u64),
+                _ => return Err("the connection did not go to the socket that listens"),
+            }
+            close(client);
+            close(service);
+            if listen(first) != Some(0) {
+                return Err("a bound socket could not listen after the other was closed");
+            }
+            close(first);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_errno_listen_checks_the_port_again
+);
+
+/// `sk_acceptq_is_full`: a listener takes one connection more than its backlog
+/// over loopback, and the next one when there is room again. AF_INET and
+/// AF_INET6.
+fn smoke_abi_socket_errno_backlog_limits_loopback_connects() -> TestResult {
+    with_setup(|| {
+        let v4 = sin(AF_INET, LOOPBACK, 31018);
+        let v6 = sin6(AF_INET6, 31019, false);
+        for (family, addr) in [(AF_INET, &v4[..]), (AF_INET6, &v6[..])] {
+            let service = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+            if bind(service, addr) != Some(0)
+                || sys(Syscall::SocketListen, a1(service, 1)) != Some(0)
+            {
+                return Err("bind or listen failed");
+            }
+            let mut clients = [0u64; 3];
+            for client in &mut clients {
+                *client = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+            }
+            if connect(clients[0], addr) != Some(0) || connect(clients[1], addr) != Some(0) {
+                return Err("a connection within the backlog was refused");
+            }
+            if connect(clients[2], addr) != Some(ETIMEDOUT_ERR) {
+                return Err("a full accept queue took a connection");
+            }
+            match sys(Syscall::SocketAccept4, a3(service, 0, 0, SOCK_NONBLOCK)) {
+                Some(fd) if fd >= 0 => close(fd as u64),
+                _ => return Err("accept failed"),
+            }
+            if connect(clients[2], addr) != Some(0) {
+                return Err("a connect after an accept found no room");
+            }
+            for fd in clients {
+                close(fd);
+            }
+            close(service);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_errno_backlog_limits_loopback_connects
+);
+
+/// `inet_bind_conflict` reads SO_REUSEADDR of both sockets as it is at the
+/// time, whatever it was when the first one bound the port.
+fn smoke_abi_socket_errno_reuseaddr_counts_after_the_bind() -> TestResult {
+    with_setup(|| {
+        let v4 = sin(AF_INET, LOOPBACK, 31016);
+        let v6 = sin6(AF_INET6, 31017, false);
+        for (family, addr) in [(AF_INET, &v4[..]), (AF_INET6, &v6[..])] {
+            let holder = open(family, SOCK_STREAM, 0)?;
+            let other = open(family, SOCK_STREAM, 0)?;
+            if bind(holder, addr) != Some(0)
+                || set_int(other, SOL_SOCKET, SO_REUSEADDR, 1) != Some(0)
+            {
+                return Err("bind or SO_REUSEADDR failed");
+            }
+            if bind(other, addr) != Some(EADDRINUSE_ERR) {
+                return Err("SO_REUSEADDR of one socket only must not share the port");
+            }
+            if set_int(holder, SOL_SOCKET, SO_REUSEADDR, 1) != Some(0)
+                || bind(other, addr) != Some(0)
+            {
+                return Err("SO_REUSEADDR set after the bind did not count");
+            }
+            let late = open(family, SOCK_STREAM, 0)?;
+            if set_int(late, SOL_SOCKET, SO_REUSEADDR, 1) != Some(0)
+                || set_int(holder, SOL_SOCKET, SO_REUSEADDR, 0) != Some(0)
+                || bind(late, addr) != Some(EADDRINUSE_ERR)
+            {
+                return Err("SO_REUSEADDR cleared after the bind still counted");
+            }
+            for fd in [holder, other, late] {
+                close(fd);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_errno_reuseaddr_counts_after_the_bind
+);
+
+/// `inet_bind_conflict`: SO_REUSEPORT shares a TCP port between the sockets of
+/// one user (`uid_eq(uid, sk_uid(sk2))`), for AF_INET and AF_INET6.
+fn smoke_abi_socket_errno_reuseport_is_for_one_user() -> TestResult {
+    with_setup(|| {
+        let v4 = sin(AF_INET, LOOPBACK, 31013);
+        let v6 = sin6(AF_INET6, 31014, false);
+        for (family, addr) in [(AF_INET, &v4[..]), (AF_INET6, &v6[..])] {
+            // `sk_uid` is the file system uid of who made the socket.
+            let made_by = |uid: u64| -> Result<u64, &'static str> {
+                let _ = sys(Syscall::Setfsuid, a0(uid));
+                let fd = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+                let _ = sys(Syscall::Setfsuid, a0(0));
+                let fd = fd?;
+                if set_int(fd, SOL_SOCKET, SO_REUSEPORT, 1) != Some(0) {
+                    return Err("SO_REUSEPORT set failed");
+                }
+                Ok(fd)
+            };
+            let (service, other, same) = (made_by(1000)?, made_by(1001)?, made_by(1000)?);
+            if bind(service, addr) != Some(0) || listen(service) != Some(0) {
+                return Err("the first bind and listen failed");
+            }
+            if bind(other, addr) != Some(EADDRINUSE_ERR) {
+                return Err("another user's socket joined an SO_REUSEPORT group");
+            }
+            if bind(same, addr) != Some(0) || listen(same) != Some(0) {
+                return Err("the same user's socket could not join an SO_REUSEPORT group");
+            }
+            // `reuseport_select_sock`: both get connections, one time or other.
+            let mut accepted = [0u32; 2];
+            for _ in 0..40 {
+                let client = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+                let _ = connect(client, addr);
+                for (count, fd) in accepted.iter_mut().zip([service, same]) {
+                    let new = sys(Syscall::SocketAccept4, a3(fd, 0, 0, SOCK_NONBLOCK));
+                    if let Some(new) = new.filter(|new| *new >= 0) {
+                        *count += 1;
+                        close(new as u64);
+                    }
+                }
+                close(client);
+            }
+            if accepted[0] == 0 || accepted[1] == 0 || accepted[0] + accepted[1] != 40 {
+                return Err("an SO_REUSEPORT group does not share the connections");
+            }
+            for fd in [service, other, same] {
+                close(fd);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_errno_reuseport_is_for_one_user
 );
 
 /// `inet_csk_get_port` with snum == 0 (TCP): port 0 selects a distinct

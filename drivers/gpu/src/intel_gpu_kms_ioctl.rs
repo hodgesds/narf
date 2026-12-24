@@ -1566,6 +1566,10 @@ fn copy_to_hdmi_scanout(
         if intel.object.is_imported() {
             return Err(FsError::Unsupported);
         }
+        // A purged object has a size and no pages.
+        if intel.object.is_purged() {
+            return Err(FsError::BadAddress);
+        }
         if !intel.object.sync_for_cpu_read() {
             return Err(crate::intel_gpu_user::io_error());
         }
@@ -1643,6 +1647,10 @@ where
         // memory or BAR, not CPU frames: only the plane may fetch them.
         if intel.object.is_imported() {
             return Err(FsError::Unsupported);
+        }
+        // A purged object has a size and no pages.
+        if intel.object.is_purged() {
+            return Err(FsError::BadAddress);
         }
         if !intel.object.sync_for_cpu_read() {
             return Err(crate::intel_gpu_user::io_error());

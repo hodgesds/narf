@@ -707,3 +707,131 @@ kernel_test_in!(
     "syscall_abi/netns-lo",
     smoke_abi_netns_lo_route_on_lo_stays_in_namespace
 );
+
+/// `rtnl_link_get_net_capable`: `RTM_NEWLINK` makes the device in the network
+/// namespace that `IFLA_NET_NS_FD` or `IFLA_NET_NS_PID` names. A namespace
+/// that belongs to another user namespace is -EPERM, a file that is no network
+/// namespace -EINVAL, no file -EBADF and no process -ESRCH. A process that has
+/// exited has no network namespace (-ESRCH; `nsproxy` is NULL).
+fn smoke_abi_netns_new_device_in_a_named_namespace() -> TestResult {
+    use narf_net::netlink_route::link_ops::rtnl_link_ops_get;
+
+    const CLONE_NEWUSER: u64 = 0x1000_0000;
+    const IFLA_LINKINFO: u16 = 18;
+    const IFLA_NET_NS_PID: u16 = 19;
+    const IFLA_NET_NS_FD: u16 = 28;
+    const DEV: &str = "nsnamed0";
+
+    struct Dummy;
+    impl Drop for Dummy {
+        fn drop(&mut self) {
+            if let Some(dellink) = rtnl_link_ops_get("dummy").and_then(|ops| ops.dellink) {
+                let _ = dellink(DEV);
+            }
+        }
+    }
+    let new_dummy =
+        |route: u64, pid: u32, seq: u32, net: (u16, u32)| -> Result<i32, &'static str> {
+            let mut body = alloc::vec![0u8; 16];
+            push_attr(&mut body, IFLA_IFNAME, b"nsnamed0\0");
+            let mut info = alloc::vec::Vec::new();
+            push_attr(&mut info, 1, b"dummy\0");
+            push_attr(&mut body, IFLA_LINKINFO, &info);
+            push_attr(&mut body, net.0, &net.1.to_ne_bytes());
+            let flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
+            let request = rtnl_request(RTM_NEWLINK, flags, seq, &body);
+            ack_error(&exchange(route, &request)?, seq, pid)
+        };
+    let ns_of_dev = || narf_net::iface::lookup(DEV).map(|dev| dev.net_ns_id);
+    with_setup(|| {
+        let _dummy = Dummy;
+        let initial = crate::namespaces::initial_net_ns().clone();
+        let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+            crate::namespaces::NsFd::new(crate::namespaces::HeldNs::Net(initial));
+        let entry = crate::fd::FdEntry {
+            ops,
+            offset: 0,
+            flags: 0,
+            status_flags: 0,
+        };
+        let initial = crate::fd::install(FAKE_TASK, entry).ok_or("install the namespace file")?;
+        expect(
+            sys(Syscall::Unshare, a0(CLONE_NEWNET)) == Some(0),
+            "unshare(CLONE_NEWNET)",
+        )?;
+        let (route, pid) = open_route()?;
+        for (net, errno, what) in [
+            ((IFLA_NET_NS_FD, 9999), -9, "no file not -EBADF"),
+            ((IFLA_NET_NS_FD, route as u32), -22, "a socket not -EINVAL"),
+            (
+                (IFLA_NET_NS_PID, i32::MAX as u32),
+                -3,
+                "no process not -ESRCH",
+            ),
+        ] {
+            expect(new_dummy(route, pid, 40, net)? == errno, what)?;
+        }
+        expect(ns_of_dev().is_none(), "a refused request made a device")?;
+        expect(
+            new_dummy(route, pid, 41, (IFLA_NET_NS_FD, initial))? == 0 && ns_of_dev() == Some(0),
+            "the device is not in the namespace of the file",
+        )?;
+        drop(Dummy);
+        expect(
+            new_dummy(route, pid, 42, (IFLA_NET_NS_PID, pid))? == 0
+                && ns_of_dev().is_some_and(|ns| ns != 0),
+            "the device is not in the namespace of the process",
+        )?;
+        drop(Dummy);
+
+        // Another process, of the initial namespace, before and after its exit.
+        const CHILD: u64 = 0xA7_3C1;
+        struct Child;
+        impl Drop for Child {
+            fn drop(&mut self) {
+                crate::task::mark_zombie(CHILD);
+                crate::handlers::release_reaped_task(CHILD);
+            }
+        }
+        let _ = crate::task::Task::new_registered(CHILD, CHILD);
+        crate::handlers::register_task_to_pid(CHILD, CHILD);
+        crate::handlers::register_pid_task_mapping(CHILD, CHILD);
+        let child = Child;
+        let net_file =
+            || crate::handlers::namespace_fd_for_task(CHILD, crate::namespaces::NsFlavour::Net);
+        expect(
+            new_dummy(route, pid, 44, (IFLA_NET_NS_PID, CHILD as u32))? == 0
+                && ns_of_dev() == Some(0)
+                && net_file().is_some(),
+            "a process that shares the initial namespace not found there",
+        )?;
+        drop(Dummy);
+        crate::task::mark_zombie(CHILD);
+        expect(
+            new_dummy(route, pid, 45, (IFLA_NET_NS_PID, CHILD as u32))? == -3
+                && ns_of_dev().is_none()
+                && net_file().is_none(),
+            "a process that has exited still names a network namespace",
+        )?;
+        drop(child);
+        close(route);
+
+        // A namespace of the initial user namespace, named from another one.
+        expect(
+            sys(Syscall::Unshare, a0(CLONE_NEWUSER | CLONE_NEWNET)) == Some(0),
+            "unshare(CLONE_NEWUSER | CLONE_NEWNET)",
+        )?;
+        let (route, pid) = open_route()?;
+        expect(
+            new_dummy(route, pid, 43, (IFLA_NET_NS_FD, initial))? == -1 && ns_of_dev().is_none(),
+            "a namespace of another user namespace not -EPERM",
+        )?;
+        close(route);
+        close(u64::from(initial));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/netns-lo",
+    smoke_abi_netns_new_device_in_a_named_namespace
+);

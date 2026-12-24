@@ -669,7 +669,15 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
         .await
     }
 
-    pub async fn scan_directory(&self, inode: &DiskInode) -> Result<Vec<DirectoryRecord>, FsError> {
+    /// Decode the records of a directory in order and hand each to `visit`,
+    /// until that returns `false`. The metadata is read as the records are
+    /// decoded, so whatever comes before damage is visited, and the error
+    /// says what stopped the scan.
+    pub async fn scan_directory(
+        &self,
+        inode: &DiskInode,
+        visit: &mut (dyn FnMut(DirectoryRecord) -> bool + Send),
+    ) -> Result<(), FsError> {
         let DiskKind::Directory {
             start_block,
             offset,
@@ -697,7 +705,6 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
             offset: offset as usize,
         };
         let mut consumed = 0usize;
-        let mut records = Vec::new();
         while consumed < stream_size {
             if stream_size - consumed < 12 {
                 return Err(FsError::InvalidData);
@@ -738,8 +745,7 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
                     .ok_or(FsError::InvalidData)?;
                 let inode_type = le16(&entry, 4)?;
                 let file_type = directory_file_type(inode_type)?;
-                records.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-                records.push(DirectoryRecord {
+                let more = visit(DirectoryRecord {
                     name,
                     inode_ref: InodeRef {
                         block: inode_block,
@@ -748,12 +754,15 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
                     inode_number,
                     file_type,
                 });
+                if !more {
+                    return Ok(());
+                }
             }
         }
         if consumed != stream_size {
             return Err(FsError::InvalidData);
         }
-        Ok(records)
+        Ok(())
     }
 
     pub async fn read_inode_data(
