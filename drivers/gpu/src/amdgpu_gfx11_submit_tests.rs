@@ -1964,6 +1964,28 @@ kernel_test_in!(
     phoenix_reset_that_lost_vram_ends_all_contexts
 );
 
+/// `amdgpu_ctx_query2` tells a client that a reset still runs.
+fn context_query_reports_a_reset_in_progress() -> TestResult {
+    use crate::amdgpu_ctx::{CtxState, InReset};
+    let state = CtxState::default();
+    let id = state.alloc(0).unwrap();
+    let flags = || {
+        let mut query = [uapi::AMDGPU_CTX_OP_QUERY_STATE2, 0, id, 0];
+        let arg = query.as_mut_ptr() as usize;
+        crate::amdgpu_ctx::dispatch(amd(uapi::DRM_AMDGPU_CTX), arg, &state, false).map(|_| query[0])
+    };
+    assert_eq!(flags(), Ok(0));
+    let reset = InReset::begin();
+    assert_eq!(flags(), Ok(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET_IN_PROGRESS));
+    drop(reset);
+    assert_eq!(flags(), Ok(0));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    context_query_reports_a_reset_in_progress
+);
+
 /// A submission is made again only if no job of it was queued. One whose
 /// answer cannot be stored fails with EFAULT, as in Linux, also if a reset
 /// begins just then.

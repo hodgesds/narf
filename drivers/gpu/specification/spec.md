@@ -16797,6 +16797,9 @@ submitter stays registered, INFO answers from its record (identity, rings,
 `ACCEL_WORKING`, heap usage, timestamps), and `GEM_WAIT_IDLE` waits for the
 fences of the buffer's reservation. The record, the submitter and the client
 heap are withdrawn only when a reset ends without new queues.
+`amdgpu_ctx::InReset` is held from before the jobs are given up until the reset
+is over, and by the recoveries of the other GPUs: `QUERY_STATE2` then reports
+`RESET_IN_PROGRESS` (`amdgpu_in_reset`). A ring reset does not.
 LINUX-GAP: jobs still queued in software when the ring hangs are canceled with
 those on the ring. Linux runs them after the reset.
 

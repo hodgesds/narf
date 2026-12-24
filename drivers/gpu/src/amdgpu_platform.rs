@@ -1534,6 +1534,7 @@ pub(crate) enum RecoveryError {
 /// left as far as it got.
 pub(crate) async fn recover() -> Result<(), RecoveryError> {
     use core::fmt::Write as _;
+    let _in_reset = crate::amdgpu_ctx::InReset::begin();
     // Phoenix's clients live through the reset. Their jobs, address space
     // edits and commits wait for its end. Placement before the display owner,
     // in the clients' order.

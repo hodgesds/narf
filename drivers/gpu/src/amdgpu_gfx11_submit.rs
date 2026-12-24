@@ -1240,7 +1240,8 @@ impl Navi31Submitter {
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
-                match engine.check_hang(&mut watched, narf_time::monotonic_ns()) {
+                // A context that sees its lost job sees that a reset runs, too.
+                let _in_reset = match engine.check_hang(&mut watched, narf_time::monotonic_ns()) {
                     Verdict::Healthy => continue,
                     Verdict::Gone => {
                         engine.backend.withdraw();
@@ -1271,14 +1272,20 @@ impl Navi31Submitter {
                             watched[ring] = None;
                             continue;
                         }
+                        let in_reset = crate::amdgpu_ctx::InReset::begin();
                         engine.jobs.lock().hang(ring);
                         let _ = writeln!(
                             narf_console::Writer,
                             "amdgpu: Phoenix client ring {ring} hangs; unconfirmed memory retained"
                         );
+                        in_reset
                     }
-                    Verdict::Reset => engine.jobs.lock().finish(FsError::Canceled),
-                }
+                    Verdict::Reset => {
+                        let in_reset = crate::amdgpu_ctx::InReset::begin();
+                        engine.jobs.lock().finish(FsError::Canceled);
+                        in_reset
+                    }
+                };
                 engine.backend.withdraw();
                 crate::amdgpu_fence_navi22::notify_all();
                 if engine.die == Gfx11Die::Phoenix {

@@ -35,8 +35,10 @@
 //! LINUX-GAP: the other owners do not. There a context with no job on the ring
 //! that hung sees no RESET.
 //!
-//! LINUX-GAP: no hang count, no `RESET_IN_PROGRESS`, and no RAS CE/UE
-//! counters.
+//! While a reset of the whole GPU runs ([`InReset`]), QUERY_STATE2 adds
+//! `RESET_IN_PROGRESS`, so that a client can wait before it starts again.
+//!
+//! LINUX-GAP: no hang count, and no RAS CE/UE counters.
 //!
 //! LINUX-GAP: `SET_STABLE_PSTATE` validates and records, but does not reach the
 //! SMU. Pinning the shader clock is what `AMDGPU_CTX_STABLE_PSTATE_PEAK` asks
@@ -93,6 +95,27 @@ pub fn vram_losses() -> u64 {
     crate::amdgpu_navi22_recovery::recoveries()
         .wrapping_add(crate::amdgpu_navi48_platform::recoveries())
         .wrapping_add(crate::amdgpu_platform::vram_losses())
+}
+
+static RESETS_RUNNING: AtomicU32 = AtomicU32::new(0);
+/// `reset_domain->in_gpu_reset`: held from before the first job is given up
+/// until the GPU is back or lost. A ring reset does not take it.
+/// LINUX-GAP: like [`recoveries`] this is global, not per DRM card.
+pub(crate) struct InReset(());
+impl InReset {
+    pub(crate) fn begin() -> Self {
+        RESETS_RUNNING.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+impl Drop for InReset {
+    fn drop(&mut self) {
+        RESETS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+/// `amdgpu_in_reset`.
+fn in_reset() -> bool {
+    RESETS_RUNNING.load(Ordering::Acquire) != 0
 }
 
 /// What became of a context's jobs: the engine records a hang here, and
@@ -405,6 +428,9 @@ pub fn dispatch(cmd: u32, arg: usize, state: &CtxState, is_master: bool) -> Resu
             }
             if error == Some(FsError::TimedOut) {
                 f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_GUILTY);
+            }
+            if in_reset() {
+                f |= u64::from(uapi::AMDGPU_CTX_QUERY2_FLAGS_RESET_IN_PROGRESS);
             }
             out[0..8].copy_from_slice(&f.to_le_bytes());
         }
