@@ -82,6 +82,9 @@ pub struct TmpFsOptions {
     /// limits are BYTES (Linux `memparse`), inode limits are counts; 0 is
     /// Linux's "no default limit". Mirrors `struct shmem_quota_limits`.
     pub quota_limits: QuotaDefaults,
+    /// `mpol=`: the memory policy that new files start with. `None` is
+    /// `default`, the policy of the task that makes a page.
+    pub mpol: Option<narf_memory::RangePolicy>,
 }
 
 /// Linux `struct shmem_quota_limits` — the per-mount default hard limits
@@ -110,6 +113,7 @@ impl TmpFsOptions {
             usrquota: false,
             grpquota: false,
             quota_limits: QuotaDefaults::default(),
+            mpol: None,
         }
     }
 
@@ -131,8 +135,11 @@ impl TmpFsOptions {
 /// superblock is created.
 pub fn tmpfs_parse_param(key: &str, value: Option<&str>) -> Result<(), FsError> {
     // A parameter is one key: the option-string separators cannot be part
-    // of it, and no tmpfs value contains a comma.
-    if key.is_empty() || key.contains([',', '=']) || value.is_some_and(|v| v.contains(',')) {
+    // of it, and no tmpfs value but a node list contains a comma.
+    if key.is_empty()
+        || key.contains([',', '='])
+        || value.is_some_and(|v| !tmpfs_mpol::is_one_option(v))
+    {
         return Err(FsError::InvalidData);
     }
     // Percent sizes are validated against a RAM total; which total does not
@@ -296,7 +303,7 @@ fn apply_tmpfs_options(
     options: &str,
     total_pages: u64,
 ) -> Result<(), FsError> {
-    for raw in options.split(',').filter(|part| !part.is_empty()) {
+    for raw in tmpfs_mpol::split_options(options) {
         let (key, value) = raw.split_once('=').unwrap_or((raw, ""));
         match key {
             "size" => {
@@ -357,10 +364,7 @@ fn apply_tmpfs_options(
             // also what Linux does without CONFIG_TRANSPARENT_HUGEPAGE
             // (`goto unsupported_parameter`, i.e. -EINVAL).
             "huge" if value == "never" => {}
-            // Heap allocation follows the caller/default policy. These two
-            // spellings therefore describe existing behavior; node-list
-            // policies require page-backed tmpfs and are rejected.
-            "mpol" if value == "default" || value == "local" => {}
+            "mpol" => parsed.mpol = tmpfs_mpol::parse(value)?,
             // `casefold`, `casefold=utf8-<v>` and `strict_encoding` need
             // CONFIG_UNICODE; without it `shmem_parse_opt_casefold` reports
             // -EINVAL, which is what falling through to the reject arm does.
@@ -661,6 +665,8 @@ struct MemSuper {
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
     quotas: IrqSafeSpinLock<QuotaState>,
+    /// `sbinfo->mpol`: the policy that a new regular file starts with.
+    mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
     /// True for a superblock minted by [`new_anon_file`] — an inode that
     /// belongs to no MOUNTED filesystem.
     ///
@@ -730,6 +736,7 @@ impl MemSuper {
             used_ispace: AtomicU64::new(0),
             quota_active: core::sync::atomic::AtomicBool::new(usrquota || grpquota),
             quotas: IrqSafeSpinLock::new(QuotaState { usr, grp }),
+            mpol: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -888,9 +895,10 @@ impl MemSuper {
         }
         let mut requested_blocks = None;
         let mut requested_inodes = None;
+        let mut requested_mpol = None;
         let mut seen_quota = false;
         let limits = self.quota_defaults();
-        for raw in options.split(',').filter(|part| !part.is_empty()) {
+        for raw in tmpfs_mpol::split_options(options) {
             let (key, value) = raw.split_once('=').unwrap_or((raw, ""));
             match key {
                 "size" => {
@@ -951,7 +959,7 @@ impl MemSuper {
                     }
                 }
                 "huge" if value == "never" => {}
-                "mpol" if value == "default" || value == "local" => {}
+                "mpol" => requested_mpol = tmpfs_mpol::parse(value)?,
                 _ => return Err(FsError::InvalidData),
             }
         }
@@ -988,6 +996,11 @@ impl MemSuper {
                 }
             }
             self.max_inodes.store(inodes, Ordering::Relaxed);
+        }
+        // "Preserve previous mempolicy unless mpol remount option was
+        // specified", which `mpol=default` leaves NULL as well.
+        if requested_mpol.is_some() {
+            *self.mpol.lock() = requested_mpol;
         }
         drop(quotas);
         Ok(())
@@ -1237,6 +1250,7 @@ impl Drop for InodeLease {
 // -xdev` prunes at the boundary, `du -x` stops, and systemd's mount-point probe
 // compares a directory's `st_dev` with its parent's.
 use crate::inode_id::alloc_anon_dev;
+use crate::tmpfs_mpol;
 
 /// Wall-clock nanoseconds since the epoch, the unit every inode timestamp
 /// is stored in.
@@ -1957,6 +1971,11 @@ impl MemFile {
             xattrs: Xattrs::new(),
             policy: narf_memory::SharedPolicy::new(),
         };
+        // `mpol_shared_policy_init`. Without memory for it the file has none.
+        let mpol = *superblock.mpol.lock();
+        if mpol.is_some() {
+            let _ = file.policy.set(0, i64::MAX as u64 / PAGE_SIZE + 1, mpol);
+        }
         if !bytes.is_empty() {
             // A seed is all-or-nothing: unlike a userspace write there is no
             // caller to hand a short count back to, so a partial fill would
@@ -4645,6 +4664,7 @@ impl TmpFs {
             parsed.grpquota,
             parsed.quota_limits,
         )?;
+        *inner.superblock.mpol.lock() = parsed.mpol;
         Ok(Self {
             inner,
             total_pages,
@@ -4697,9 +4717,12 @@ impl TmpFs {
             let _ = write!(out, ",gid={}", gid);
         }
         let _ = write!(out, ",inode{}", if self.options.inode64 { 64 } else { 32 });
-        // `huge=` and `mpol=` are omitted: NARF is always `huge=never`
-        // (`if (sbinfo->huge)` is false) with no superblock mempolicy,
-        // which is exactly when Linux prints neither.
+        // `huge=` is omitted: NARF is always `huge=never`, which is exactly
+        // when Linux does not print it (`if (sbinfo->huge)` is false).
+        let mpol = *superblock.mpol.lock();
+        if let Some(policy) = mpol {
+            let _ = write!(out, ",mpol={}", tmpfs_mpol::show(policy));
+        }
         if self.options.noswap {
             out.push_str(",noswap");
         }

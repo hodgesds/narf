@@ -94,6 +94,10 @@ pub const MPOL_INTERLEAVE: u32 = 3;
 pub const MPOL_LOCAL: u32 = 4;
 pub const MPOL_PREFERRED_MANY: u32 = 5;
 pub const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
+/// Mode flags: the node mask names physical nodes, whatever the cpuset is, or
+/// places in the cpuset's own set.
+pub const MPOL_F_STATIC_NODES: u32 = 1 << 15;
+pub const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
 
 /// Max CPUs whose active policy we track. A CPU index at or above this
 /// falls back to slot 0 (correctness-preserving).
@@ -707,6 +711,17 @@ pub struct SharedPolicy {
     ranges: narf_lib::sync::IrqSafeSpinLock<Option<Arc<Vec<PolicyRange>>>>,
 }
 
+/// Some file has, or had, a policy. Raised before the first one is there, and
+/// never lowered.
+static SHARED_POLICY_POSSIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether any shared-memory file can have a policy of its own: from `mbind`, or
+/// from the `mpol=` option of a tmpfs mount.
+#[inline]
+pub fn shared_policy_possible() -> bool {
+    SHARED_POLICY_POSSIBLE.load(Ordering::Acquire)
+}
+
 /// A shared-memory file cannot take another policy: there is no memory for it,
 /// or the file has [`SharedPolicy::MAX_RANGES`] (`-ENOMEM`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -745,6 +760,9 @@ impl SharedPolicy {
     ) -> Result<(), SharedPolicyFull> {
         if start >= end {
             return Ok(());
+        }
+        if policy.is_some() {
+            SHARED_POLICY_POSSIBLE.store(true, Ordering::Release);
         }
         loop {
             let old = self.ranges.lock().clone();

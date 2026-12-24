@@ -2756,8 +2756,11 @@ policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 (`shmem_set_policy`): every process that maps the file follows it, reads it
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
 file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
-a file with 65536 ranges of different policies, the mappings before it bound. The tmpfs `mpol=` mount option is not parsed yet;
-`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
+a file with 65536 ranges of different policies, the mappings before it bound.
+A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
+System V segment are made in `shmget`, by the creator's policy and cpuset, where
+Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
 entering the corresponding IRQ-safe global maps. Each writer raises its gate

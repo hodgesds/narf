@@ -148,6 +148,7 @@ pub mod super_owner;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
+mod tmpfs_mpol;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;

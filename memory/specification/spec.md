@@ -338,6 +338,8 @@ impl SharedPolicy {
         policy: Option<RangePolicy>,
     ) -> Result<(), SharedPolicyFull>;
 }
+/// Whether any file can have such a policy (`mbind`, or tmpfs `mpol=`).
+pub fn shared_policy_possible() -> bool;
 pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
 /// Allocations under a policy try one node at a time, nearest first: its
 /// default zone, then Dma32 above that zone's reserve; a node whose memory is

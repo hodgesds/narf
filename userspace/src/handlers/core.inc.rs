@@ -11854,8 +11854,8 @@ pub(crate) fn resolve_mm_target(caller: u64, pid: i32) -> Result<(), i64> {
 
 const MPOL_PREFERRED_MANY: u32 = 5;
 const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
-const MPOL_F_RELATIVE_NODES: u32 = 1 << 14;
-const MPOL_F_STATIC_NODES: u32 = 1 << 15;
+const MPOL_F_RELATIVE_NODES: u32 = narf_memory::MPOL_F_RELATIVE_NODES;
+const MPOL_F_STATIC_NODES: u32 = narf_memory::MPOL_F_STATIC_NODES;
 const MPOL_F_NUMA_BALANCING: u32 = 1 << 13;
 const MPOL_MODE_FLAGS: u32 = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES | MPOL_F_NUMA_BALANCING;
 
@@ -11981,6 +11981,7 @@ static CUSTOM_MEMPOLICY_POSSIBLE: core::sync::atomic::AtomicBool =
 #[inline]
 fn custom_mempolicy_possible() -> bool {
     CUSTOM_MEMPOLICY_POSSIBLE.load(core::sync::atomic::Ordering::Acquire)
+        || narf_memory::shared_policy_possible()
 }
 
 /// Linux keeps `il_prev`/`il_weight` in task state. NARF stores the equivalent
