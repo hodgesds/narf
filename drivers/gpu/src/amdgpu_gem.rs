@@ -53,8 +53,9 @@
 //! copy engine when it has one (`KernelOp::Copy`): the move is issued with a
 //! move fence and does not wait for the buffer to go idle, so a buffer in
 //! flight every frame can still be promoted — Linux's TTM move shape. The
-//! replaced source backing is retained until the outstanding fences signal,
-//! so in-flight readers never see freed memory. Only the CPU-copy fallback
+//! replaced source backing is retained until the buffer's fences signal and
+//! the jobs of every space that maps it have ended, so in-flight readers
+//! never see freed memory. Only the CPU-copy fallback
 //! waits for idle. `NO_CPU_ACCESS` promotion goes to the heap's VRAM past
 //! the BAR (the hidden pool), never to scarce visible VRAM; a lookup that
 //! cannot place it there leaves the buffer in GTT rather than misplacing
@@ -1827,8 +1828,24 @@ async fn reclaim_vram_locked(
 ) -> bool {
     let card = gate.card();
     let no_cpu = flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0;
+    let fits = || {
+        reserve_visible(heap, Some(card), flags, size, align).is_ok()
+            || (no_cpu
+                && heap.unmapped.as_ref().is_some_and(|u| {
+                    reserve_hidden(heap, u, Some(card), flags, size, align).is_ok()
+                }))
+    };
+    let deadline = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
     for object in eviction_candidates(card) {
         if object.system() || excluded.iter().any(|target| Arc::ptr_eq(target, &object)) {
+            continue;
+        }
+        // The time to wait is spent. Only a buffer that no job can reach
+        // gives its range back at once; moving the others would empty VRAM
+        // in vain.
+        if narf_time::monotonic_ns() >= deadline
+            && !crate::amdgpu_cs::jobs_gone(card, &crate::amdgpu_vm::jobs_reaching(card, &object))
+        {
             continue;
         }
         if crate::amdgpu_vm::relocate(gate, &object, false)
@@ -1836,13 +1853,16 @@ async fn reclaim_vram_locked(
             .is_ok()
         {
             object.record_eviction();
+            if !fits() {
+                // The vacated range returns once the jobs that can reach it
+                // have ended. TTM hands it on at once, behind the move's
+                // fence (`man->move`); here the allocation waits for them.
+                let jobs = crate::amdgpu_vm::jobs_reaching(card, &object);
+                crate::amdgpu_cs::settle_jobs(card, jobs, deadline).await;
+                object.prune_retired();
+            }
         }
-        if reserve_visible(heap, Some(card), flags, size, align).is_ok()
-            || (no_cpu
-                && heap.unmapped.as_ref().is_some_and(|u| {
-                    reserve_hidden(heap, u, Some(card), flags, size, align).is_ok()
-                }))
-        {
+        if fits() {
             return true;
         }
     }

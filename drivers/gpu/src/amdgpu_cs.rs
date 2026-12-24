@@ -999,6 +999,57 @@ pub fn defer_until(card: u32, tickets: Vec<u64>, held: Held) {
     DEFERRED_REGISTRATIONS.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
+/// Whether none of `jobs` can still reach memory on card `card`.
+pub(crate) fn jobs_gone(card: u32, jobs: &[u64]) -> bool {
+    jobs.is_empty()
+        || submitter(card).is_some_and(|engine| jobs.iter().all(|&ticket| engine.gone(ticket)))
+}
+
+/// Keep `held` until every one of `jobs` is gone from card `card`'s hardware
+/// ([`Submitter::gone`]). Jobs that already are, are not waited for: with
+/// none left, `held` is freed at once. Without an engine to ask, it stays
+/// until the card's next [`retire`] that reports them.
+pub(crate) fn hold_for_jobs(card: u32, mut jobs: Vec<u64>, held: Held) {
+    let engine = submitter(card);
+    if let Some(engine) = &engine {
+        jobs.retain(|&ticket| !engine.gone(ticket));
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    defer_until(card, jobs, held);
+    // The last of them may have ended before the hold was registered.
+    if let Some(engine) = engine {
+        retire(card, &|ticket| engine.gone(ticket));
+    }
+}
+
+/// Wait until `jobs` are gone from card `card`'s hardware, until monotonic
+/// `deadline_ns`, and free what was held for them. One that is still there
+/// then keeps its holds.
+pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
+    let Some(engine) = submitter(card) else {
+        return;
+    };
+    'jobs: for ticket in jobs {
+        while !engine.gone(ticket) {
+            // How the wait ended does not decide: a failed job can report its
+            // error before its ring has stopped.
+            let _ = engine.wait(ticket, deadline_ns).await;
+            if engine.gone(ticket) {
+                break;
+            }
+            if narf_time::monotonic_ns() >= deadline_ns
+                || crate::amdgpu_gem::ensure_placement_live(card).is_err()
+            {
+                break 'jobs;
+            }
+            nap().await;
+        }
+    }
+    retire(card, &|ticket| engine.gone(ticket));
+}
+
 /// Free what card `card` deferred for jobs `done` reports complete. A card's
 /// submitter calls this whenever it learns its engine's progress.
 pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {

@@ -5043,6 +5043,13 @@ handles, PRIME exports and BO lists do not pin placement by themselves.
 its constructors now allocate shared state at runtime. `amdgpu_vm::relocate`
 requires the card's placement guard: it waits for every affected VM's last job
 on each ring and for reservation fences before releasing GPU address leases.
+A move by the card's transfer engine waits for KERNEL fences alone; its
+replaced backing is then kept (`amdgpu_cs::hold_for_jobs`) until the last job
+of every space that maps the buffer is gone (`Submitter::gone`), whether or
+not a job listed the buffer. A strict VRAM allocation waits for those jobs, up
+to five seconds under the card's gate, before it takes the range of a buffer
+it evicted; after that it evicts only buffers no job can reach. When no engine
+takes a move after all, the CPU copy is refused while such a job is left.
 Wait failure or cancellation leaves mappings untouched. CPU-visible copying and PTE
 rewriting run synchronously under admission exclusion; errors restore
 leases to unchanged backing. Existing table allocations and virtual addresses

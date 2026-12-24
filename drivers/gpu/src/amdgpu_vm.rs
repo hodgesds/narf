@@ -647,13 +647,19 @@ pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
 /// fence, and it does NOT wait for the buffer to go idle — only for its
 /// KERNEL fences (a clear still landing, a prior move), so a buffer in
 /// flight every frame can still be promoted. The replaced source backing
-/// is retained until the outstanding fences signal (see
-/// [`GemObject::retire_placement`](crate::amdgpu_gem::GemObject::retire_placement)).
-/// The writer-tear window this accepts — the copy reading a source a
-/// concurrent job is still writing — is the same window Linux accepts for
-/// TTM moves. When no engine can move the buffer, the CPU copy runs
-/// instead, and it still waits for idle first, as before: a CPU copy
-/// cannot run under a live reader.
+/// is retained until the buffer's outstanding fences signal (see
+/// [`GemObject::retire_placement`](crate::amdgpu_gem::GemObject::retire_placement))
+/// and until every job of every address space that maps the buffer has left
+/// the hardware (`amdgpu_cs::hold_for_jobs`): a job reaches whatever its
+/// space maps, listed by its submission or not, and keeps the translations
+/// it started with. When no engine can move the buffer, the CPU copy runs
+/// instead, and it waits for idle first: a CPU copy cannot run under a live
+/// reader.
+///
+/// LINUX-GAP: Linux queues the copy behind the jobs of the buffer's
+/// reservation (`amdgpu_ttm_prepare_job`, BOOKKEEP), so it copies what they
+/// wrote. Here the copy does not wait for them, and what a job writes to
+/// the buffer while it is copied can be missing from the new backing.
 pub(crate) async fn relocate(
     gate: &crate::amdgpu_gem::PlacementGuard,
     object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
@@ -741,7 +747,7 @@ pub(crate) async fn relocate(
         }
     } else {
         if let Some(engine) = crate::amdgpu_cs::submitter(card) {
-            for ticket in jobs {
+            for &ticket in &jobs {
                 if engine.gone(ticket) {
                     continue;
                 }
@@ -848,6 +854,16 @@ pub(crate) async fn relocate(
             None
         }
     };
+    // No engine took the move after all. The copy that is left is the CPU's,
+    // which needs the buffer idle, and this path has not waited for the jobs
+    // that can reach it. NoSpace lets a caller that must have VRAM reclaim.
+    if staged.is_none() && engine_move && !engine && !crate::amdgpu_cs::jobs_gone(card, &jobs) {
+        return Err(if to_vram {
+            FsError::NoSpace
+        } else {
+            FsError::Busy
+        });
+    }
     // No await after this point. The gate keeps all registered PTE users
     // idle; another CPU acquiring a CPU lease makes relocate refuse Busy.
     let rebind = Rebind {
@@ -870,8 +886,10 @@ pub(crate) async fn relocate(
     };
     drop(rebind);
     // An async move committed while jobs were in flight: retain the
-    // replaced source until those jobs signal, or the GPU reads freed
-    // memory. A move committed with nothing outstanding frees it at once
+    // replaced source until those jobs end, so the GPU never reaches freed
+    // memory. The reservation knows the jobs that listed the buffer; `jobs`
+    // are the last ones, sampled under this gate, of every space that maps
+    // it. A move committed with nothing outstanding frees the source at once
     // with `staged` below.
     if result.is_ok() {
         if let Some((source, _)) = &staged {
@@ -883,10 +901,31 @@ pub(crate) async fn relocate(
             {
                 object.retire_placement(source.clone());
             }
+            crate::amdgpu_cs::hold_for_jobs(card, jobs, alloc::boxed::Box::new(source.clone()));
         }
     }
     drop(staged);
     result
+}
+
+/// The last jobs of every address space of card `card` that maps `object`:
+/// those that can still reach a backing it had, listed by their submission
+/// or not.
+pub(crate) fn jobs_reaching(
+    card: u32,
+    object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+) -> Vec<u64> {
+    let spaces: Vec<_> = VMS
+        .lock()
+        .iter()
+        .filter_map(|vm| vm.upgrade())
+        .filter(|vm| vm.card == Some(card))
+        .collect();
+    spaces
+        .iter()
+        .filter(|vm| vm.maps(object))
+        .flat_map(|vm| vm.last_jobs())
+        .collect()
 }
 
 /// VM update dependencies and the last complete, empty reservation scan.
@@ -1233,6 +1272,15 @@ impl VmInner {
             }
         }
         false
+    }
+
+    /// Whether a mapping here names `object`.
+    fn maps(&self, object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>) -> bool {
+        self.mappings.lock().as_ref().is_some_and(|map| {
+            map.values()
+                .filter_map(|entry| entry.object.as_ref())
+                .any(|mapped| alloc::sync::Arc::ptr_eq(&mapped.object, object))
+        })
     }
 
     fn insert(
