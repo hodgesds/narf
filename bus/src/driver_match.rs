@@ -2663,7 +2663,7 @@ pub fn module_irq_set_handler(
     let turn = module_upcall_turn(owner);
     // Sampled here, so that an interrupt before the task's first poll counts.
     let mut observed = narf_interrupts::fire_count(vector);
-    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
+    let task = async move {
         loop {
             if !irq_callback_is_live(owner, token, vector, callback, cookie, callback_id) {
                 return;
@@ -2695,6 +2695,10 @@ pub fn module_irq_set_handler(
                 let _ = wait.await;
             }
         }
+    };
+    // As the poller of a module, not before the initcalls are done.
+    narf_scheduler::run_after_initcalls(move || {
+        narf_interrupts::irq_thread::spawn_irq_thread(vector, task);
     });
     0
 }
@@ -3288,15 +3292,17 @@ fn spawn_poller(
         }
     };
     // This is the NAPI of a module's NIC: on the CPU of its vector, and
-    // without one on a CPU that it keeps, or flows would be reordered.
-    match irq {
+    // without one on a CPU that it keeps, or flows would be reordered. It may
+    // drive a driver's start, which looks for firmware that the root filesystem
+    // brings: not before the initcalls are done.
+    narf_scheduler::run_after_initcalls(move || match irq {
         Some(vector) => {
             narf_interrupts::irq_thread::spawn_irq_thread(vector, task);
         }
         None => {
             narf_scheduler::spawn_with_spec(task, narf_net::napi::polled_pump_spec());
         }
-    }
+    });
     0
 }
 

@@ -767,7 +767,10 @@ The pollers and interrupt tasks of a module run on any CPUs, but call into it
 one at a time: each holds `module_upcall_turn(owner)` for one upcall, never
 across a wait. Interrupt tasks and IRQ pollers are irq threads of their vector
 (`narf_interrupts::irq_thread`); a poller without a vector keeps the CPU that
-`narf_net::napi::polled_pump_spec` picks.
+`narf_net::napi::polled_pump_spec` picks. For a module that is loaded during
+boot they start once the initcalls are done
+(`narf_scheduler::run_after_initcalls`): they may drive a driver's start, which
+needs firmware of the root filesystem.
 
 IRQ pollers reserve the claimed vector's callback slot and the device's single
 poller slot together. Return 1 yields and repolls; 0 waits for an IRQ or the

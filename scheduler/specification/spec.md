@@ -199,6 +199,12 @@ pub fn clear_task_mems_allowed(task: u64);
 pub fn install_memory_pid_resolver(resolve: fn(task: u64) -> Option<u64>);
 pub fn install_process_task_resolver(resolve: fn(pid: u64) -> Option<u64>);
 pub fn online_cpu_set() -> CpuSet;
+/// The initcalls are done: the default tasks they spawned may leave the boot CPU.
+pub fn release_boot_tasks();
+/// Run `start` at once, or while boot tasks are held in one of them: for a
+/// spawn that names a CPU but must not start before the initcalls are done.
+#[track_caller]
+pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static);
 /// Best-effort initial placement for a new kernel task (Linux `WF_FORK`).
 /// Samples allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
@@ -1552,9 +1558,9 @@ pub struct TaskSpec {
   on; one that is bound there keeps the CPU online.
 
   **During the initcalls they stay on the boot CPU.** That CPU serves its queue
-  only after the last initcall, or while one waits for a task, so what an
-  initcall spawns this way finds what later ones set up: firmware of the root
-  filesystem, hooks, bridges between drivers. Every boot path ends this with
+  only after the last initcall, so what an initcall spawns this way finds what
+  later ones set up: firmware of the root filesystem, hooks, bridges between
+  drivers. Every boot path ends this with
   `release_boot_tasks` (`frame/`, before its executor or its tests run), also
   where an initcall failed. The held tasks get the CPUs of any other default
   task, through the path that `sched_setaffinity` uses, and those that are
@@ -1562,8 +1568,10 @@ pub struct TaskSpec {
   CPU spawns meanwhile is either found or free from its start: both sides look
   under the lock of the affinity registry. A task is not held if its spawner
   names CPUs or uses `TaskSpec::kernel_any`, if `kthreads=boot` binds it for
-  good, or once something set its affinity. Modules that are loaded during boot
-  spawn through the same functions.
+  good, or once something set its affinity. The pollers and interrupt tasks of
+  a module name their CPU, but a module that is loaded during boot counts on
+  firmware all the same: they are spawned with `run_after_initcalls`, which
+  leaves the spawn itself to a held task.
 
   These hold for every such task:
   - Everything it shares with another task or with an interrupt handler is

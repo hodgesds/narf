@@ -1066,7 +1066,7 @@ pub(crate) fn intx_bind(
     let turn = narf_bus::driver_match::module_upcall_turn(owner);
     // The line is still masked, so no delivery is behind this.
     let mut observed = narf_interrupts::fire_count(vector);
-    narf_interrupts::irq_thread::spawn_irq_thread(vector, async move {
+    let task = async move {
         loop {
             if !intx_live(id) {
                 return;
@@ -1090,6 +1090,10 @@ pub(crate) fn intx_bind(
             let _ = narf_interrupts::wait_for_irq_until(vector, narf_time::Deadline::after_ms(10))
                 .await;
         }
+    };
+    // As that callback, not before the initcalls are done.
+    narf_scheduler::run_after_initcalls(move || {
+        narf_interrupts::irq_thread::spawn_irq_thread(vector, task);
     });
     Ok(u16::from(vector))
 }

@@ -5190,14 +5190,15 @@ static BOOT_TASKS_HELD: AtomicBool = AtomicBool::new(true);
 /// may now run on any, and those that are queued go to idle CPUs. From here on
 /// such a task is free from its start. Called once by every boot path.
 ///
-/// The boot CPU serves its queue only after the last initcall, or while one
-/// waits for a task. A task held there therefore finds what later initcalls set
-/// up: the firmware of the root filesystem, hooks, bridges between drivers.
-/// Linux gives a task no such promise, so a Linux driver that needs one of them
-/// waits for it; here a task may count on it.
+/// The boot CPU serves its queue only after the last initcall. A task held
+/// there therefore finds what later initcalls set up: the firmware of the root
+/// filesystem, hooks, bridges between drivers. Linux gives a task no such
+/// promise, so a Linux driver that needs one of them waits for it; here a task
+/// may count on it.
 ///
-/// Tasks that name their CPUs, or [`TaskSpec::kernel_any`], are never held, and
-/// with `kthreads=boot` the others are bound to the boot CPU for good.
+/// Tasks that name their CPUs, or [`TaskSpec::kernel_any`], are never held
+/// ([`run_after_initcalls`] is for one that has to wait all the same), and with
+/// `kthreads=boot` the others are bound to the boot CPU for good.
 ///
 /// Takes one lock at a time and visits each held task once.
 pub fn release_boot_tasks() {
@@ -5205,6 +5206,22 @@ pub fn release_boot_tasks() {
     // shard's lock; one registered before is found by the sweep.
     BOOT_TASKS_HELD.store(false, Ordering::Release);
     move_to_housekeeping(true, |entry, _| entry.placement.held);
+}
+
+/// Run `start` when the initcalls are done: at once if they are, else in a
+/// default task, which is held until then ([`release_boot_tasks`]). `start`
+/// spawns a task that names its CPU, but counts on what later initcalls set up
+/// as a default one does: the poller of a module that is loaded during boot. The
+/// CPU is chosen when `start` runs, so the scheduler knows all of them by then.
+///
+/// `start` runs on the caller's stack or in the executor and must not wait.
+#[track_caller]
+pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static) {
+    if BOOT_TASKS_HELD.load(Ordering::Acquire) {
+        spawn(async move { start() });
+    } else {
+        start();
+    }
 }
 
 /// Test-only hook: hold default tasks as during the initcalls, until the next

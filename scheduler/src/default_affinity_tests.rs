@@ -383,6 +383,47 @@ kernel_test_in!(
     smoke_default_task_is_held_during_the_initcalls
 );
 
+static STARTS: AtomicUsize = AtomicUsize::new(0);
+
+/// What waits for the end of the initcalls although it names its CPU does not
+/// start before it, and starts at once afterwards.
+fn smoke_run_after_initcalls_waits_for_the_release() -> TestResult {
+    if narf_lib::percpu::current_cpu() != 0 {
+        return TestResult::Skip("runs on the boot CPU");
+    }
+    let start = || {
+        STARTS.fetch_add(1, Ordering::AcqRel);
+    };
+    crate::__reset_queues_for_test();
+    STARTS.store(0, Ordering::Release);
+    crate::__hold_boot_tasks_for_test();
+    with_default(false, || crate::run_after_initcalls(start));
+    let during = STARTS.load(Ordering::Acquire);
+    crate::release_boot_tasks();
+    let end = narf_time::Deadline::after_ns(2_000_000_000);
+    while STARTS.load(Ordering::Acquire) == 0 && !end.expired() {
+        let _ = crate::poll_one_round();
+    }
+    let released = STARTS.load(Ordering::Acquire);
+    crate::run_after_initcalls(start);
+    let after = STARTS.load(Ordering::Acquire);
+    crate::__reset_queues_for_test();
+    if during != 0 {
+        return TestResult::Fail("the start did not wait for the end of the initcalls");
+    }
+    if released != 1 {
+        return TestResult::Fail("the start did not run once after the release");
+    }
+    if after != 2 {
+        return TestResult::Fail("a start after the initcalls was put off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/kthreads",
+    smoke_run_after_initcalls_waits_for_the_release
+);
+
 /// The release hands the queue of the boot CPU to idle CPUs.
 fn smoke_released_tasks_go_to_an_idle_cpu() -> TestResult {
     if narf_lib::smp::any_ap_ever_online() || narf_lib::percpu::current_cpu() != 0 {
