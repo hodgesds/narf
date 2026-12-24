@@ -2506,11 +2506,14 @@ fn release_closed(task: u64, file: ClosedFile) {
         crate::mqueue::flush_file(task, queue);
     }
     if file.record_locks {
-        let key = match &file.description {
-            Some(description) => description.lock_key(&file.ops),
-            None => locks::FileKey::of(&file.ops, None),
-        };
-        locks::remove_posix(key, file.owner);
+        let bare = locks::FileKey::of(&file.ops, None);
+        locks::remove_posix(bare, file.owner);
+        let key = (file.description.as_ref()).map(|open| open.lock_key(&file.ops));
+        // The other is of a lock that was taken between the open of the file and
+        // `hold_mount`.
+        if let Some(key) = key.filter(|key| *key != bare) {
+            locks::remove_posix(key, file.owner);
+        }
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);

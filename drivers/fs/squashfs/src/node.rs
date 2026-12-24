@@ -64,6 +64,7 @@ impl<B: BlockDevice + 'static> SquashfsNode<B> {
             ctime_ns: ns,
             mtime_ns: ns,
             has_times: true,
+            nlink: self.inode.nlink,
             ..Default::default()
         }
     }

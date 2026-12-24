@@ -2523,6 +2523,9 @@ impl FsInstance for DevFs {
     fn name(&self) -> &str {
         &self.name
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::DEVTMPFS
+    }
 }
 
 /// Boot helper: mount DevFs at `/dev` if no FS is already mounted

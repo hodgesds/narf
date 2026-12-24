@@ -48,17 +48,18 @@ pub const OFFSET_MAX: i64 = i64::MAX;
 /// inherited a phantom holder and blocked.
 #[derive(Clone, Copy, Debug)]
 pub struct FileKey {
-    /// Where its superblock is, which every lock's open file description holds.
-    /// 0 for a file on no mount.
-    superblock: usize,
+    /// [`SuperActive::inode_identity`] of its superblock, which the open file
+    /// description of every lock holds. 0 for a file on no mount, or with an
+    /// `st_dev` of its own.
+    inodes: usize,
     /// The inode's [`InodeKey`], or `st_dev` and the inode number.
     key: InodeKey,
     // LINUX-GAP: synthetic files that report no inode (ino == 0) cannot be
     // identified across opens, so their locks are per object. 0 otherwise.
     object: usize,
-    /// `st_dev` when the key was made, for `/proc/locks`. No part of what the key
-    /// names: an overlay file gets another one when it is copied up.
-    dev: u64,
+    /// `st_dev` and `st_ino` when the key was made, for `/proc/locks`. No part of
+    /// what the key names: an overlay file gets others when it is copied up.
+    shown: (u64, u64),
 }
 
 impl PartialEq for FileKey {
@@ -77,7 +78,7 @@ impl PartialOrd for FileKey {
 
 impl Ord for FileKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        let names = |file: &Self| (file.superblock, file.key, file.object);
+        let names = |file: &Self| (file.inodes, file.key, file.object);
         names(self).cmp(&names(other))
     }
 }
@@ -86,24 +87,19 @@ impl FileKey {
     /// The open file `ops` on the superblock `active`, if it is on one.
     pub fn of(ops: &Arc<dyn FileOps>, active: Option<&Arc<SuperActive>>) -> Self {
         let object = Arc::as_ptr(ops) as *const () as usize;
+        let (dev, ino) = (ops.inode_attrs().dev, ops.ino());
         let mut key = ops.inode_key();
-        let dev = ops.inode_attrs().dev;
-        let superblock = match active {
-            Some(active) if key.ino != 0 => Arc::as_ptr(active) as usize,
-            _ => {
-                key = InodeKey {
-                    dev,
-                    space: 0,
-                    ino: ops.ino(),
-                };
-                0
-            }
-        };
+        let mut inodes = active.map_or(0, |active| active.inode_identity());
+        // The key of an overlay's lower file has a `dev`, as its `st_dev` changes.
+        if key.ino == 0 || (key.dev == 0 && dev != 0) {
+            inodes = 0;
+            key = InodeKey { dev, space: 0, ino };
+        }
         Self {
-            superblock,
+            inodes,
             key,
             object: if key.ino == 0 { object } else { 0 },
-            dev,
+            shown: (dev, ino),
         }
     }
 
@@ -116,16 +112,16 @@ impl FileKey {
             ino: 0,
         };
         Self {
-            superblock: 0,
+            inodes: 0,
             key,
             object,
-            dev: 0,
+            shown: (0, 0),
         }
     }
 
     /// `st_dev` and `st_ino`, for `/proc/locks`.
     pub fn numbers(&self) -> (u64, u64) {
-        (self.dev, self.key.ino)
+        self.shown
     }
 }
 

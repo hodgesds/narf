@@ -5323,8 +5323,8 @@ lock and with the flush of each close. `F_GETLK` reports the process that took
 the lock, as the caller's pid namespace sees it.
 
 `flock`, record and `F_OFD_*` locks share one table (`fd::locks`, Linux
-`fs/locks.c`). A lock is on the inode (`locks::FileKey`: the superblock of the open
-file description and `FileOps::inode_key`), so a file of one overlay has nothing to do
+`fs/locks.c`). A lock is on the inode (`locks::FileKey`: `FileOps::inode_key` and what it is
+unique in, `SuperActive::inode_identity` of the open file description's superblock), so a file of one overlay has nothing to do
 with that of another on the same lower layer, and a copy-up changes nothing. Locking
 a file of an overlay does not copy it up. A waiter queues on the lock that blocks it, or behind the waiter
 that does, and sleeps until that one is gone: released, downgraded, closed or

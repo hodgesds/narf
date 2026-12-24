@@ -12,7 +12,9 @@
 //!
 //! NARF has no inode that every open of a file shares, so the counts are in a
 //! table, by [`InodeKey`]. Each superblock has one, so that a filesystem that is
-//! busy does not hold up another. Only a file that is counted is in it.
+//! busy does not hold up another, and mounts that show the same inodes share it
+//! ([`FsInstance::inode_identity`](crate::FsInstance::inode_identity)). Only a file
+//! that is counted is in it.
 //!
 //! [`WriteCount`] is one such use, until it is dropped. An open file description
 //! holds one, and what shares the description shares the count: a `fork` or an

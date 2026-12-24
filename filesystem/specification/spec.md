@@ -1115,7 +1115,7 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
   cannot name its inodes. Landlock rules are kept by this key.
 - `write_count::WriteCount` is one open for writing or one run of a regular file
-  (`i_writecount`), by its `InodeKey` in a table that its `SuperActive` has. A file
+  (`i_writecount`), by its `InodeKey` in a table that the `SuperActive`s with one `inode_identity` share. A file
   that is run is refused to a writer, and the other way round (`TextFileBusy`).
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
@@ -3107,6 +3107,7 @@ pub trait FsInstance: Send + Sync {
     fn root(&self) -> Arc<dyn DirOps>;
     fn name(&self) -> &str;
     fn backing_identity(&self) -> usize;
+    fn inode_identity(&self) -> usize;         // default: backing_identity()
     async fn statfs(&self) -> Result<FsStat, FsError>;
     fn reconfigure(&self, options: &str) -> Result<(), FsError>;
     fn show_options(&self) -> String;          // default: ""
@@ -3194,6 +3195,10 @@ records absent page slots and first access resolves the canonical cache page.
 `backing_identity` identifies the backing filesystem object rather than a
 mount attachment. Bind-mount adapters preserve their source value so a VFS
 consumer can recognise aliases of the same `(filesystem, inode)` pair.
+`inode_identity` says what `InodeKey`s are unique in. It is the same as
+`backing_identity`, except where every mount is an object of its own over the same
+inodes: the views of a btrfs, and devtmpfs, sysfs, proc, cgroup2, debugfs and
+securityfs. Advisory locks and `write_count` go by it.
 
 ### 3.7 Page cache (optional per fs)
 

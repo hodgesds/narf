@@ -918,6 +918,8 @@ fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
         ctime_ns: attrs.ctime_ns,
         mtime_ns: attrs.mtime_ns,
         has_times: attrs.has_times,
+        // Not shown while it is not `tracked`, but an overlay on this one asks.
+        nlink: attrs.nlink,
         ..InodeAttrs::default()
     }
 }
@@ -2084,6 +2086,7 @@ fn lower_key(key: InodeKey, layer_dev: u64) -> InodeKey {
 /// The key of the file that shows `lower`, with the name `name` in the directory
 /// `dir` of an overlay. A copy-up breaks the hard links of a lower file, so each
 /// of its names is an inode of its own from the start (`ovl_hash_bylower`).
+/// LINUX-GAP: a FUSE layer does not say here that a file has several names.
 fn split_key(dir: InodeKey, name: &str, lower: &dyn FileOps) -> InodeKey {
     const SPLIT: u64 = 1 << 62;
     let attrs = lower.inode_attrs();
