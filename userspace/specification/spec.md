@@ -4580,9 +4580,12 @@ channel-open exchange is #889's — and stays EOPNOTSUPP; SCO has no
 transport (#817) and its listen/accept behavior is unchanged. Poll
 reports POLL_IN on a listener with a pending channel and on a channel
 socket with staged data (local queue or pump peek), POLL_OUT on a
-channel socket while its link's transmit queue has room; the pump
-publishes a channel event when a socket-claimable channel opens, data
-lands or a full transmit queue drains, waking parked waiters.
+channel socket while less than half of its SO_SNDBUF is in use (Linux
+`sock_writeable`); the pump publishes a channel
+event when a socket-claimable channel opens, data lands or a send buffer
+drains, waking parked waiters. AF_BLUETOOTH sockets start with
+`net.core.{w,r}mem_default`, RFCOMM ones with 50,800 bytes, and
+SO_SNDBUF and SO_RCVBUF count for a connected one at once.
 
 `SOL_BLUETOOTH`/`BT_SECURITY` (`struct bt_security`), `SOL_L2CAP`/`L2CAP_LM`
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
