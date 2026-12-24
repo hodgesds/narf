@@ -373,11 +373,14 @@ the boot console when the boot page tables map it Device.
 ### aarch64
 - Direct Linux/U-Boot FDT entry and the `BOOTAA64.EFI` removable-media
   loader are supported. The loader obtains the standard EFI DTB
-  configuration table and verifies a build-time-bound BLAKE2b-512 digest of
-  the complete kernel before parsing its ELF header. A missing binding or
-  mismatch is fatal. It then validates and loads the kernel ELF64 `PT_LOAD`
-  segments at their physical addresses, exits Boot Services, and enters the
-  same Linux-compatible ABI. ACPI-only firmware publishes no DTB
+  configuration table, validates the kernel's ELF64 headers and loads its
+  `PT_LOAD` segments at their physical addresses. It verifies a
+  build-time-bound BLAKE2b-512 digest of the complete kernel over the very
+  bytes it loads, the headers included, not over another read of the file. A
+  missing binding or mismatch is fatal. A refusal at any step returns every
+  page the loader allocated, so the firmware's next boot option finds the
+  load range free. The loader then exits Boot Services and enters the same
+  Linux-compatible ABI. ACPI-only firmware publishes no DTB
   configuration table (ACPI and DT are mutually exclusive on
   ArmVirtQemu-class firmware), so when an ACPI table is present without a
   DTB the loader synthesizes a minimal DTB — `/memory` from the EFI memory
