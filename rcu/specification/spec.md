@@ -476,8 +476,26 @@ rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
   limit is 10 000 until 100 are left (`qlowmark`). A batch of more than 100
   also ends after 3 ms. The next report goes on with the rest, and a CPU that
   goes idle runs all of it.
-- LINUX-GAP: the limits are fixed; the `rcutree.` boot parameters that set them
-  are not read.
+- The numbers here and under "Overdue grace periods" are defaults. `rcu::params`
+  holds the parameters that set them, with the types, limits and modes of
+  `kernel/rcu/tree.c`; the boot command line (`rcutree.<name>=`) and
+  `/sys/module/rcutree/parameters/` reach them (`filesystem/` §3):
+
+  | Parameter | Default | Sets |
+  | --- | --- | --- |
+  | `blimit` | 10 | destructors of an inline batch |
+  | `qhimark` | 10000 | what makes a flood, and the growth that pushes a grace period |
+  | `qlowmark` | 100 | what ends a flood |
+  | `qovld` | 20000 | the length from which a grace period is pushed all the time; negative: twice `qhimark`, 0: never |
+  | `rcu_divisor` | 7 | the least share of a long queue in one inline batch, 1 in `2^n` |
+  | `rcu_resched_ns` | 3000000 | the worker's turn and a long inline batch, 1 ms to 1 s |
+  | `jiffies_till_sched_qs` | not given | the age at which CPUs are asked for a quiescent state |
+  | `jiffies_till_first_fqs`, `jiffies_till_next_fqs` | 3, more on a large machine | that age when it is not given (first + 2 next, at least 100 ms); a third of the second is the interval past `qovld` |
+  | `jiffies_to_sched_qs` | 100 | nothing: shows the age in use |
+
+  LINUX-GAP: there is no grace-period kthread whose scans the two `fqs` delays
+  would space, because every report scans. The parameters of the grace-period
+  kthread, of `rcu_node` and of the torture tests do not exist.
 - The explicit grace-period waits (`sync`, `sync_until`,
   `SyncFuture`) keep their contract: they drain their own bucket and
   drain all worker queues before returning, so everything retired before

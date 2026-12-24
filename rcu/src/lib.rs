@@ -54,6 +54,7 @@ pub mod batched;
 pub mod epoch;
 pub mod gp_mode;
 pub mod hazard;
+pub mod params;
 pub mod policy;
 pub mod qsbr;
 pub mod sleepable;

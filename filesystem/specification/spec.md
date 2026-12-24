@@ -4338,6 +4338,8 @@ parameter `m.p'"). Published today: `usbcore`
 `rcu_expedited` and `rcu_normal` (0644, `"%d\n"`, `kstrtoint(.., 0)` or
 `EINVAL`) are rcu §3.3's grace-period mode; `/sys/module/rcupdate/parameters/`
 mirrors them and `rcu_normal_after_boot` read-only.
+`/sys/module/rcutree/parameters/` shows and sets the parameters of rcu §3.7
+with the types, limits and modes of `kernel/rcu/tree.c`.
 `/sys/kernel/irq/<n>/` (`kernel/irq/irqdesc.c` `irq_attrs`: `per_cpu_count`,
 `chip_name`, `hwirq`, `type`, `wakeup`, `name`, `actions`) exists for each
 vector that has `/proc/irq/<n>/` and is added and removed with it, from

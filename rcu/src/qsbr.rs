@@ -44,7 +44,7 @@ use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::DeferHdr;
+use crate::{params, DeferHdr};
 
 // ── Global state ────────────────────────────────────────────────────
 
@@ -408,15 +408,16 @@ impl DeferBucket {
     /// so its next report tries again.
     pub(super) fn should_force(&mut self, now_ns: u64, last_ns: &AtomicU64) -> bool {
         let waiting = self.len();
-        if waiting + QHIMARK < self.forced_len {
+        let qhimark = params::qhimark();
+        if waiting.saturating_add(qhimark) < self.forced_len {
             self.forced_len = waiting;
         }
-        let patience = if waiting >= QOVLD {
-            EXPEDITE_REKICK_NS
+        let patience = if waiting >= params::qovld() {
+            params::overloaded_ns()
         } else {
-            SCHED_QS_NS
+            params::sched_qs_ns()
         };
-        let grown = waiting > self.forced_len + QHIMARK;
+        let grown = waiting > self.forced_len.saturating_add(qhimark);
         if !grown && now_ns.saturating_sub(self.gp_since_ns) < patience {
             return false;
         }
@@ -445,31 +446,14 @@ impl DeferBucket {
     }
 }
 
-// Linux's callback limits (`kernel/rcu/tree.c`).
-//
-// LINUX-GAP: `rcutree.blimit`, `qhimark`, `qlowmark`, `qovld`, `rcu_divisor`
-// and `rcu_resched_ns` are not read from the command line.
+// Linux's callback limits (`kernel/rcu/tree.c`), beside those in
+// [`crate::params`].
 
-/// Destructors an inline batch runs before it leaves the rest for the next one
-/// (`blimit`), and during a flood (`DEFAULT_MAX_RCU_BLIMIT`).
-pub(super) const BLIMIT: usize = 10;
+/// Destructors an inline batch runs during a flood (`DEFAULT_MAX_RCU_BLIMIT`).
 const MAX_BLIMIT: usize = 10_000;
-/// Entries that make a flood, and that end it (`qhimark`, `qlowmark`).
-pub(super) const QHIMARK: usize = 10_000;
-const QLOWMARK: usize = 100;
-/// Waiting entries from which the grace period is pushed all the time
-/// (`qovld`).
-pub(super) const QOVLD: usize = 2 * QHIMARK;
-/// An inline batch runs at least one in `1 << 7` of the ready entries, so that
-/// a long queue shrinks (`rcu_divisor`).
-const BATCH_SHIFT: u32 = 7;
-/// The worker's turn, and an inline batch of more than [`TIMED_BATCH`], end
-/// after this long (`rcu_resched_ns`). The clock is read every 32 destructors.
-const BATCH_NS: u64 = 3_000_000;
+/// An inline batch of more than this also ends after [`params::resched_ns`], as
+/// the worker's turn does. The clock is read every 32 destructors.
 const TIMED_BATCH: usize = 100;
-/// The age at which a grace period's missing CPUs are asked for a quiescent
-/// state (`jiffies_to_sched_qs`, a tenth of a second).
-pub(super) const SCHED_QS_NS: u64 = 100_000_000;
 
 // ── Pin / unpin ─────────────────────────────────────────────────────
 
@@ -808,7 +792,8 @@ pub(super) struct OffloadQueue {
     /// A batch is running. A destructor that reports a quiescent state must
     /// not start another one on top of it.
     running: AtomicBool,
-    /// The queue grew past [`QHIMARK`] and has not shrunk to [`QLOWMARK`].
+    /// The queue grew past [`params::qhimark`] and has not shrunk to
+    /// [`params::qlowmark`].
     flooded: AtomicBool,
 }
 
@@ -860,17 +845,17 @@ impl OffloadQueue {
     /// Destructors the next inline batch may run (`rcu_do_batch`'s `bl`).
     fn batch_limit(&self) -> usize {
         let ready = self.len();
-        if ready > QHIMARK {
+        if ready > params::qhimark() {
             self.flooded.store(true, Ordering::Relaxed);
-        } else if ready <= QLOWMARK {
+        } else if ready <= params::qlowmark() {
             self.flooded.store(false, Ordering::Relaxed);
         }
         let limit = if self.flooded.load(Ordering::Relaxed) {
             MAX_BLIMIT
         } else {
-            BLIMIT
+            params::blimit()
         };
-        limit.max(ready >> BATCH_SHIFT)
+        limit.max(ready >> params::divisor())
     }
 
     /// Run one batch at a quiescent report and leave the rest queued: Linux's
@@ -880,7 +865,7 @@ impl OffloadQueue {
     pub(super) fn run_batch(&self) -> usize {
         let limit = self.batch_limit();
         let deadline_ns = if limit > TIMED_BATCH {
-            narf_time::monotonic_ns().saturating_add(BATCH_NS)
+            narf_time::monotonic_ns().saturating_add(params::resched_ns())
         } else {
             u64::MAX
         };
@@ -893,7 +878,7 @@ impl OffloadQueue {
     pub(super) fn run_turn(&self) -> usize {
         self.run(
             usize::MAX,
-            narf_time::monotonic_ns().saturating_add(BATCH_NS),
+            narf_time::monotonic_ns().saturating_add(params::resched_ns()),
         )
     }
 
@@ -983,8 +968,8 @@ pub fn run_offloaded_reclaim() -> usize {
 }
 
 /// Run the ready callbacks assigned to one worker for one turn of at most
-/// [`BATCH_NS`], and wake the worker again if some are left; returns how many
-/// ran.
+/// [`params::resched_ns`], and wake the worker again if some are left; returns
+/// how many ran.
 pub fn run_offloaded_reclaim_for(worker: usize) -> usize {
     let queue = &OFFLOADED[worker];
     let ran = queue.run_turn();
