@@ -21,8 +21,8 @@ use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
 
 use super::main::{
-    bond_select_active_slave, bond_set_carrier, bond_update_slave_arr, lower_state_changed,
-    set_slave_inactive_flags, slaves_up, update_speed_duplex,
+    bond_peer_notify_may_events, bond_select_active_slave, bond_set_carrier, bond_update_slave_arr,
+    lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex,
 };
 use super::{
     netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP,
@@ -331,15 +331,15 @@ fn bond_miimon_commit(bond: &Arc<BondDev>) {
 /// jiffies; `None` when the bond is closed or `miimon` is 0.
 fn bond_mii_monitor(bond: &Arc<BondDev>) -> Option<u64> {
     let up = slaves_up(bond);
-    let (miimon, commit) = {
+    let (miimon, commit, notify) = {
         let mut s = bond.state.lock();
         if !s.open || s.params.miimon == 0 {
             return None;
         }
         let commit = bond_miimon_inspect(&mut s, &up);
-        (s.params.miimon, commit)
+        (s.params.miimon, commit, s.send_peer_notif != 0)
     };
-    if commit {
+    if commit || notify {
         // "Race avoidance with bond_close cancel of workqueue"
         let Some(_rtnl) = rtnl_trylock() else {
             return Some(1);
@@ -347,7 +347,13 @@ fn bond_mii_monitor(bond: &Arc<BondDev>) -> Option<u64> {
         if !bond.state.lock().open {
             return None;
         }
-        bond_miimon_commit(bond);
+        if commit {
+            bond_miimon_commit(bond);
+        }
+        let notify = bond.state.lock().send_peer_notif != 0;
+        if notify {
+            bond_peer_notify_may_events(bond, true);
+        }
     }
     Some(msecs_to_jiffies(u64::from(miimon)).max(1))
 }

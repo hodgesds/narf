@@ -3221,6 +3221,10 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   bond's promiscuity, allmulti and address lists, applies `fail_over_mac`
   and raises `NETDEV_BONDING_FAILOVER`, `NETDEV_RESEND_IGMP`
   (`resend_igmp` times) and `RTM_NEWLINK` with `IFLA_EVENT`.
+- After a failover the peers are told (`NETDEV_NOTIFY_PEERS`)
+  `num_peer_notif` times, `peer_notif_delay` apart: a gratuitous ARP
+  request per IPv4 address and an unsolicited neighbour advertisement per
+  IPv6 address of the bond and of the VLAN devices on it.
 - Transmit: balance-rr gives each slave `packets_per_slave` frames in turn
   (0: at random) and IGMP to the active one; active-backup the active slave;
   balance-xor and 802.3ad hash by `xmit_hash_policy` over the slaves that

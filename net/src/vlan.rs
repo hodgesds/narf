@@ -1591,6 +1591,14 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_CHANGEMTU => real_dev_mtu_event(name),
         nn::NETDEV_CHANGEADDR => real_dev_addr_event(name),
         nn::NETDEV_FEAT_CHANGE => real_dev_features_event(name),
+        // "Propagate to vlan devices".
+        nn::NETDEV_NOTIFY_PEERS | nn::NETDEV_BONDING_FAILOVER | nn::NETDEV_RESEND_IGMP => {
+            for v in on_real(info.dev.ifindex) {
+                if let Some(dev) = iface::lookup(&v.name) {
+                    nn::call_netdevice_notifiers(event, &dev);
+                }
+            }
+        }
         nn::NETDEV_UNREGISTER => {
             dev_unregistered(info.dev);
             real_dev_unregister(info.dev);

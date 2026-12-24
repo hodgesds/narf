@@ -1072,6 +1072,61 @@ fn smoke_bond_packets_per_slave() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_packets_per_slave);
 
+/// `bond_peer_notify_may_events`: after a failover the bond's address is
+/// announced on the new active slave `num_peer_notif` times,
+/// `peer_notif_delay` apart, and never on the old one.
+fn smoke_bond_failover_announces_address() -> TestResult {
+    const ADDR: [u8; 4] = [192, 0, 2, 77];
+    fn announced(tx: &IrqSafeSpinLock<Vec<Vec<u8>>>) -> usize {
+        // An ARP request whose sender and target are the address.
+        tx.lock()
+            .iter()
+            .filter(|f| {
+                f.get(12..14) == Some(&[0x08, 0x06][..])
+                    && f.get(20..22) == Some(&[0, 1][..])
+                    && f.get(28..32) == Some(&ADDR[..])
+                    && f.get(38..42) == Some(&ADDR[..])
+            })
+            .count()
+    }
+    let r = (|| {
+        let delay = 200u32.to_ne_bytes();
+        let more: [(u16, &[u8]); 2] = [
+            (bonding::IFLA_BOND_NUM_PEER_NOTIF, &[2]),
+            (bonding::IFLA_BOND_PEER_NOTIF_DELAY, &delay),
+        ];
+        setup_with(bonding::BOND_MODE_ACTIVEBACKUP, &more)?;
+        crate::tcp_stack::init();
+        enslave_and_up()?;
+        iface::add_addr(BOND, ADDR, 24);
+        TX0.lock().clear();
+        TX1.lock().clear();
+        carrier(S0, false);
+        for want in [1, 2, 2, 2] {
+            poll(1)?;
+            if announced(&TX1) != want {
+                return Err("wrong number of gratuitous ARPs after the failover");
+            }
+        }
+        if announced(&TX0) != 0 {
+            return Err("the failed slave announced the address");
+        }
+        // The default is one, at once.
+        store("peer_notif_delay", "0").map_err(|_| "peer_notif_delay")?;
+        store("num_grat_arp", "1").map_err(|_| "num_grat_arp")?;
+        carrier(S0, true);
+        carrier(S1, false);
+        poll(2)?;
+        if announced(&TX0) != 1 || announced(&TX1) != 2 {
+            return Err("not one gratuitous ARP by default");
+        }
+        Ok(())
+    })();
+    iface::del_addr(BOND, ADDR, 24);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_failover_announces_address);
+
 /// A bond goes with its works queued, under one name again and again: the
 /// works end on their own.
 fn smoke_bond_delete_with_works_pending() -> TestResult {

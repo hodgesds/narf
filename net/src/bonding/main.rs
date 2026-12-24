@@ -426,6 +426,42 @@ fn find_best_slave(s: &mut BondState, up: &[u32]) -> u32 {
     best
 }
 
+/// `bond_peer_notify_reset`: tell the peers `num_peer_notif` times,
+/// `peer_notif_delay` monitor rounds apart.
+fn bond_peer_notify_reset(bond: &BondDev) {
+    let mut s = bond.state.lock();
+    let delay = s.params.peer_notif_delay.max(1);
+    s.send_peer_notif = u32::from(s.params.num_peer_notif).saturating_mul(delay);
+}
+
+/// `bond_should_notify_peers`: a round that sends, on a bond with carrier and
+/// a slave to send on.
+fn bond_should_notify_peers(s: &BondState, carrier: bool) -> bool {
+    let delay = s.params.peer_notif_delay.max(1);
+    if s.send_peer_notif == 0 || s.send_peer_notif % delay != 0 || !carrier {
+        return false;
+    }
+    if s.params.mode == BOND_MODE_8023AD {
+        !s.usable.is_empty()
+    } else {
+        s.slave(s.curr_active).is_some()
+    }
+}
+
+/// `bond_peer_notify_may_events`: `NETDEV_NOTIFY_PEERS` when this round
+/// sends. The round counts when it did, or with `force` (the monitor's).
+pub(super) fn bond_peer_notify_may_events(bond: &BondDev, force: bool) {
+    let carrier = bond.dev().is_some_and(|d| d.carrier);
+    let notify = bond_should_notify_peers(&bond.state.lock(), carrier);
+    if notify {
+        netdev_event(&bond.name, nn::NETDEV_NOTIFY_PEERS);
+    }
+    if notify || force {
+        let mut s = bond.state.lock();
+        s.send_peer_notif = s.send_peer_notif.saturating_sub(1);
+    }
+}
+
 /// `bond_change_active_slave`: make `new_active` (0: none) the active slave.
 pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
     let (old_active, mode, policy, primary_mode, changed) = {
@@ -474,6 +510,11 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
             bond_do_fail_over_mac(bond, policy, new_active, old_active);
         }
         netdev_event(&bond.name, nn::NETDEV_BONDING_FAILOVER);
+        let open = bond.state.lock().open;
+        if open {
+            bond_peer_notify_reset(bond);
+            bond_peer_notify_may_events(bond, false);
+        }
     }
     // "resend IGMP joins since active slave has changed or all were sent on
     // curr_active_slave."
@@ -909,6 +950,7 @@ pub(super) fn bond_close(bond: &Arc<BondDev>) {
         let mut s = bond.state.lock();
         s.open = false;
         s.igmp_retrans = 0;
+        s.send_peer_notif = 0;
     }
     monitor::bond_work_cancel_all(bond);
     let _ = bond_sync_rx_mode(bond);

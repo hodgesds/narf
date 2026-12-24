@@ -295,6 +295,8 @@ struct BondState {
     /// `usable_slaves`: what the hashing modes choose from.
     usable: Vec<u32>,
     igmp_retrans: u32,
+    /// Monitor rounds left in which the peers are told of the active slave.
+    send_peer_notif: u32,
     /// The bond device's own receive mode.
     rx_mode: RxMode,
 }
@@ -518,6 +520,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             rr_tx_counter: 0,
             usable: Vec::new(),
             igmp_retrans: 0,
+            send_peer_notif: 0,
             rx_mode: RxMode::default(),
         }),
         mii_work: monitor::mii_work(),
@@ -632,6 +635,8 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 main::bond_compute_features(&bond);
             }
         }
+        // `inetdev_event` and `ndisc_netdev_event`.
+        nn::NETDEV_NOTIFY_PEERS => send_peer_notifications(dev),
         // "Propagate to master device".
         nn::NETDEV_RESEND_IGMP => {
             if let Some(bond) = bond_of_ifindex(dev.ifindex) {
@@ -654,6 +659,18 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         _ => {}
     }
     nn::NOTIFY_DONE
+}
+
+/// What the IP stacks do on `NETDEV_NOTIFY_PEERS`: a gratuitous ARP request
+/// for each IPv4 address of the device (`inetdev_send_gratuitous_arp`) and an
+/// unsolicited neighbour advertisement for each IPv6 one
+/// (`ndisc_send_unsol_na`). Bonds, and the VLAN devices on them, are the only
+/// devices that raise the event.
+fn send_peer_notifications(dev: &NetIfaceSnapshot) {
+    for (addr, _) in iface::get_addrs(&dev.name) {
+        crate::arp_cache::send_gratuitous_arp(&dev.name, addr.0);
+    }
+    crate::ipv6_stack::send_unsolicited_na_in(dev.net_ns_id, &dev.name);
 }
 
 static BOND_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
