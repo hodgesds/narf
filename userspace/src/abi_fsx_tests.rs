@@ -4549,6 +4549,200 @@ fn smoke_abi_fsx_fuse_backing_checks() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_backing_checks);
 
+/// Each read and write of `/dev/fuse` is one whole message (`fuse_dev_read`,
+/// `fuse_dev_write`), also one of 128 KiB of data, whatever the call.
+fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut, FuseOpcode,
+        FuseOutHeader, FuseWriteOut, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+    };
+    use narf_filesystem::fuse_conn::{DevFuse, FuseConnection, FuseFs};
+    use narf_filesystem::FsInstance;
+
+    const LEN: usize = 128 * 1024;
+    /// `struct fuse_in_header` and `struct fuse_write_in`.
+    const WRITE_FIXED: usize = 80;
+
+    // One read or write of `len` bytes at `ptr`: with one buffer, with two, and
+    // both again at a position of the caller's own.
+    fn transfer(way: usize, write: bool, fd: u64, ptr: u64, len: usize) -> Option<i64> {
+        const FIRST: u64 = 16;
+        let len = len as u64;
+        let iovecs = [ptr, FIRST, ptr + FIRST, len - FIRST];
+        let vector = iovecs.as_ptr() as u64;
+        let (syscall, args) = match (way, write) {
+            (0, false) => (Syscall::Read, a2(fd, ptr, len)),
+            (0, true) => (Syscall::Write, a2(fd, ptr, len)),
+            (1, false) => (Syscall::Readv, a2(fd, vector, 2)),
+            (1, true) => (Syscall::Writev, a2(fd, vector, 2)),
+            (2, false) => (Syscall::Pread64, a3(fd, ptr, len, 0)),
+            (2, true) => (Syscall::Pwrite64, a3(fd, ptr, len, 0)),
+            (_, false) => (Syscall::Preadv, a3(fd, vector, 2, 0)),
+            (_, true) => (Syscall::Pwritev, a3(fd, vector, 2, 0)),
+        };
+        call(syscall.raw(), args)
+    }
+
+    // The next request, which must be of this kind: its id, and all of it.
+    fn request(way: usize, fd: u64, opcode: FuseOpcode) -> Result<(u64, Vec<u8>), &'static str> {
+        let mut buf = alloc::vec![0u8; LEN + 4096];
+        let len = match transfer(way, false, fd, buf.as_mut_ptr() as u64, buf.len()) {
+            Some(len) if len > 0 => len as usize,
+            _ => return Err("a request could not be read"),
+        };
+        buf.truncate(len);
+        let header: FuseInHeader = pod_from_bytes(&buf).ok_or("a request has no header")?;
+        if header.len as usize != len || header.opcode != opcode as u32 {
+            return Err("a read did not return the next request whole");
+        }
+        Ok((header.unique, buf))
+    }
+
+    fn answer(
+        way: usize,
+        fd: u64,
+        unique: u64,
+        error: i32,
+        body: &[u8],
+    ) -> Result<(), &'static str> {
+        let len = core::mem::size_of::<FuseOutHeader>() + body.len();
+        let mut message = pod_as_bytes(&FuseOutHeader {
+            len: len as u32,
+            error,
+            unique,
+        });
+        message.extend_from_slice(body);
+        if transfer(way, true, fd, message.as_ptr() as u64, len) != Some(len as i64) {
+            return Err("an answer was not taken whole");
+        }
+        Ok(())
+    }
+
+    fn run(fd: u64, conn: &FuseConnection, fs: &FuseFs) -> Result<(), &'static str> {
+        const ENOSYS: i32 = 38;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut init = Box::pin(fs.init());
+        if init.as_mut().poll(&mut cx).is_ready() {
+            return Err("FUSE_INIT was done before its answer");
+        }
+        let (unique, _) = request(0, fd, FuseOpcode::Init)?;
+        let out = pod_as_bytes(&FuseInitOut {
+            major: FUSE_KERNEL_VERSION,
+            minor: FUSE_KERNEL_MINOR_VERSION,
+            max_readahead: 0,
+            flags: FuseInitFlag::BigWrites as u32 | FuseInitFlag::MaxPages as u32,
+            max_background: 0,
+            congestion_threshold: 0,
+            max_write: LEN as u32,
+            time_gran: 1,
+            max_pages: 32,
+            map_alignment: 0,
+            flags2: 0,
+            max_stack_depth: 0,
+            request_timeout: 0,
+            unused: [0; 11],
+        });
+        answer(0, fd, unique, 0, &out)?;
+        if !matches!(init.as_mut().poll(&mut cx), Poll::Ready(Ok(_))) {
+            return Err("FUSE_INIT failed");
+        }
+
+        let file = fuse_lookup(conn, &*fs.root(), "large", 0o644).ok_or("no file to use")?;
+        let data: Vec<u8> = (0..LEN).map(|at| (at / 251) as u8).collect();
+        for way in 0..4 {
+            let mut write = file.write(0, &data);
+            let mut pending = write.as_mut().poll(&mut cx).is_pending();
+            if way == 0 {
+                let (unique, _) = request(way, fd, FuseOpcode::Open)?;
+                answer(way, fd, unique, -ENOSYS, &[])?;
+                pending &= write.as_mut().poll(&mut cx).is_pending();
+                // A buffer without room for the largest write takes nothing.
+                let mut short = alloc::vec![0u8; WRITE_FIXED + LEN - 1];
+                let ptr = short.as_mut_ptr() as u64;
+                if transfer(way, false, fd, ptr, short.len()) != Some(EINVAL) {
+                    return Err("a read with a buffer that is too short is not EINVAL");
+                }
+            }
+            if !pending {
+                return Err("a write was done before its answer");
+            }
+            let (unique, message) = request(way, fd, FuseOpcode::Write)?;
+            if message.len() != WRITE_FIXED + LEN || message[WRITE_FIXED..] != data[..] {
+                return Err("a FUSE_WRITE of 128 KiB did not reach the server whole");
+            }
+            let out = pod_as_bytes(&FuseWriteOut {
+                size: LEN as u32,
+                padding: 0,
+            });
+            answer(way, fd, unique, 0, &out)?;
+            if write.as_mut().poll(&mut cx) != Poll::Ready(Ok(LEN)) {
+                return Err("a write of 128 KiB failed");
+            }
+            drop(write);
+
+            let mut back = alloc::vec![0u8; LEN];
+            let mut read = file.read(0, &mut back);
+            if read.as_mut().poll(&mut cx).is_ready() {
+                return Err("a read was done before its answer");
+            }
+            let (unique, _) = request(way, fd, FuseOpcode::Read)?;
+            answer(way, fd, unique, 0, &data)?;
+            if read.as_mut().poll(&mut cx) != Poll::Ready(Ok(LEN)) {
+                return Err("a read of 128 KiB failed");
+            }
+            drop(read);
+            if back != data {
+                return Err("a read of 128 KiB returned other data");
+            }
+            let ptr = back.as_mut_ptr() as u64;
+            if conn.has_request() || transfer(way, false, fd, ptr, LEN) != Some(EINVAL) {
+                return Err("a message came in more than one piece");
+            }
+        }
+        let mut buf = alloc::vec![0u8; LEN + 4096];
+        let ptr = buf.as_mut_ptr() as u64;
+        if transfer(0, false, fd, ptr, buf.len()) != Some(EAGAIN) {
+            return Err("a nonblocking read without a request is not EAGAIN");
+        }
+        // No length is a message of no bytes, and those are refused.
+        for (syscall, args) in [
+            (Syscall::Read, a2(fd, ptr, 0)),
+            (Syscall::Write, a2(fd, ptr, 0)),
+            (Syscall::Pread64, a3(fd, ptr, 0, 0)),
+            (Syscall::Pwrite64, a3(fd, ptr, 0, 0)),
+        ] {
+            if call(syscall.raw(), args) != Some(EINVAL) {
+                return Err("an empty message of /dev/fuse is not EINVAL");
+            }
+        }
+        Ok(())
+    }
+
+    with_setup(|| {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let fs = FuseFs::new("fuse-whole", alloc::sync::Arc::clone(&conn));
+        let entry = crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR | crate::fd::O_NONBLOCK,
+        };
+        let fd = crate::fd::install(FAKE_TASK, entry).ok_or("could not install /dev/fuse")?;
+        let outcome = run(u64::from(fd), &conn, &fs);
+        conn.disconnect();
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_device_passes_whole_messages
+);
+
 // ── umount2 ───────────────────────────────────────────────────────────
 //
 // Linux umount2(2): arg0 = NUL-terminated target, arg1 = MNT_* flags. The

@@ -34,6 +34,16 @@ fn gather_iovecs(
     Ok(payload)
 }
 
+/// Fill `dst` from an imported vector, from `offset` on.
+pub(super) fn fill_from_iovecs(
+    iovecs: &[ImportedRwIovec],
+    offset: usize,
+    dst: &mut [u8],
+) -> Result<(), u64> {
+    // SAFETY: `dst` is valid for writes of its own length.
+    unsafe { copy_from_iovecs(iovecs, offset, dst.as_mut_ptr(), dst.len()) }
+}
+
 /// Copy the `len` bytes of an imported vector from `offset` on to `dst`.
 ///
 /// # Safety
@@ -98,6 +108,17 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
     let count: usize = iovecs.iter().map(|iov| iov.len).sum();
     if count == 0 {
         ctx.set_return(SyscallReturn::ok(0));
+        return;
+    }
+
+    if let Some(device) = endpoint.ops.message_ops() {
+        let written = handler_sys_write::write_message(&endpoint, device, count, |at, part| {
+            fill_from_iovecs(&iovecs, at, part)
+        });
+        match written {
+            Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
+            Err(errno) => ctx.set_return(errno_ret(errno)),
+        }
         return;
     }
 

@@ -5,6 +5,24 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Pass a message of `len` bytes to a device that takes messages whole
+/// ([`MessageOps`](narf_filesystem::MessageOps)). `fetch` copies the caller's
+/// bytes from an offset on. The result is the length or a positive errno.
+pub(super) fn write_message(
+    endpoint: &super::CopyFdEndpoint,
+    device: &dyn narf_filesystem::MessageOps,
+    len: usize,
+    mut fetch: impl FnMut(usize, &mut [u8]) -> Result<(), u64>,
+) -> Result<usize, i64> {
+    let written = device
+        .write_message(len, &mut |at, part| {
+            fetch(at, part).map_err(|_| narf_filesystem::FsError::BadAddress)
+        })
+        .map_err(copy_fs_errno)?;
+    crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+    Ok(written)
+}
+
 /// `write(fd, buf, count)` with Linux `vfs_write` validation/error ordering.
 /// Sleep until `ops.write_now(buf)` can make progress, then let the call be
 /// issued again. The object names the condition (`FileOps::arm_write_now`);
@@ -73,8 +91,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // `vfs_write` has no zero-count shortcut: `f_op->write` sees the empty
     // request. That matters where the object refuses it (`eventfd_write`:
     // `count != sizeof(ucnt)` is -EINVAL); such an object takes its
-    // synchronous entry below.
-    if count == 0 && !endpoint.ops.sync_io() {
+    // synchronous entry below. `fuse_dev_write` has it refused too.
+    if count == 0 && !endpoint.ops.sync_io() && endpoint.ops.message_ops().is_none() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -135,6 +153,18 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 }
             }
             Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
+        }
+        return;
+    }
+
+    if let Some(device) = endpoint.ops.message_ops() {
+        let written = write_message(&endpoint, device, count, |at, part| {
+            // SAFETY: the complete source range was validated above.
+            unsafe { copy_from_user(part, user_ptr + at as u64) }
+        });
+        match written {
+            Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
+            Err(errno) => ctx.set_return(errno_ret(errno)),
         }
         return;
     }

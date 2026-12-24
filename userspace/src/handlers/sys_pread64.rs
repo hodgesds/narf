@@ -49,6 +49,9 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
     }
     match read_at(&endpoint, ptr, requested, offset) {
         Ok(read) => ctx.set_return(SyscallReturn::ok(read as u64)),
+        Err(errno) if handler_sys_read::waits_for_message(&endpoint, errno) => {
+            handler_sys_read::wait_for_message(ctx, &endpoint);
+        }
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
 }
@@ -75,6 +78,12 @@ pub(super) fn read_at(
         return Err(EISDIR);
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
+    if let Some(device) = endpoint.ops.message_ops() {
+        return handler_sys_read::read_message(device, count, |message| {
+            // SAFETY: the complete destination range was validated above.
+            unsafe { copy_to_user(ptr, message) }
+        });
+    }
     if count == 0 {
         return Ok(0);
     }
