@@ -152,22 +152,35 @@ fn smoke_ccp_engine_bring_up_matches_builtin() -> TestResult {
             return TestResult::Fail("built-in init failed on the model");
         };
         let qs: Vec<QueueInfo> = eng.queues().collect();
-        kt_assert_eq!(qs.len(), 2);
-        kt_assert_eq!(
-            (qs[0].id, qs[0].lsb, qs[0].sb_key, qs[0].sb_ctx),
-            (1, 3, 48, 50)
-        );
-        kt_assert_eq!(
-            (qs[1].id, qs[1].lsb, qs[1].sb_key, qs[1].sb_ctx),
-            (2, 1, 16, 18)
-        );
+        // V5a uses the queues and LSB regions firmware left it; V5b opens
+        // all of them itself before it reads the masks (`ccp5other_config`
+        // writes 0x1f to register 0, which is also `Q_MASK_REG`).
+        let (mask, want): (u32, &[(u32, u32, u32, u32)]) = match variant {
+            Variant::V5a => (Q_MASK, &[(1, 3, 48, 50), (2, 1, 16, 18)]),
+            Variant::V5b => (
+                0x1f,
+                &[
+                    (0, 1, 16, 18),
+                    (1, 2, 32, 34),
+                    (2, 3, 48, 50),
+                    (3, 4, 64, 66),
+                    (4, 5, 80, 82),
+                ],
+            ),
+        };
+        let got: Vec<(u32, u32, u32, u32)> = qs
+            .iter()
+            .map(|q| (q.id, q.lsb, q.sb_key, q.sb_ctx))
+            .collect();
+        kt_assert_eq!(got.as_slice(), want);
+        kt_assert_eq!(qs.len(), dev.queues().len());
         for (a, b) in qs.iter().zip(dev.queues()) {
             kt_assert_eq!(
                 (a.id, a.lsb, a.sb_key, a.sb_ctx),
                 (b.id, b.lsb, b.sb_key, b.sb_ctx)
             );
         }
-        kt_assert_eq!(eng.available(), Q_MASK);
+        kt_assert_eq!(eng.available(), mask);
         // The same registers in the same order with the same values;
         // only the ring addresses differ.
         let we = h.0.lock().writes.clone();
@@ -199,7 +212,7 @@ fn smoke_ccp_engine_bring_up_matches_builtin() -> TestResult {
             }
         }
         // 3 buffers per queue; all of them go back.
-        kt_assert_eq!(eng.platform().live_buffers(), 6);
+        kt_assert_eq!(eng.platform().live_buffers(), 3 * qs.len());
         kt_assert!(retire(eng), "engine buffers leaked");
         kt_assert_eq!(
             h.0.lock().reg(queue_reg(1, crate::amd_ccp::Q_INT_ENABLE)),
