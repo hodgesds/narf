@@ -1393,8 +1393,12 @@ fn smoke_abi_procfd_exe_link_asks_what_a_name_asks() -> TestResult {
             call(Syscall::Faccessat.raw(), a2(AT_FDCWD, path, 0)),
             call_stat(path, buf.as_mut_ptr() as u64),
             call_readlink(path, buf.as_mut_ptr() as u64, 255),
+            call(
+                Syscall::Linkat.raw(),
+                a4(AT_FDCWD, path, AT_FDCWD, c"/pf/n".as_ptr() as u64, 0x400),
+            ),
         ];
-        if nothing != [Some(ENOENT); 5] {
+        if nothing != [Some(ENOENT); 6] {
             return Err("the link of a process without a program led somewhere");
         }
         Ok(())
@@ -1451,6 +1455,31 @@ fn smoke_abi_procfd_links_are_in_a_procfs_only() -> TestResult {
 kernel_test_in!(
     "syscall_abi/procfd",
     smoke_abi_procfd_links_are_in_a_procfs_only
+);
+
+/// A program that the kernel starts is a file as well, found by a symlink here.
+fn smoke_abi_procfd_exe_link_of_a_program_the_kernel_starts() -> TestResult {
+    with_running_program(|| {
+        let fd = open("/pf/d/f", O_WRONLY, "open failed")?;
+        let written = call(Syscall::Write.raw(), a2(fd, c"x".as_ptr() as u64, 1));
+        let inode = st_ino(fd);
+        close(fd);
+        crate::handlers::set_proc_exe_at(FAKE_TASK, "/pf/l");
+        if written != Some(1) || program_of("self").as_deref() != Some("/pf/d/f") {
+            return Err("the link does not read what the program is");
+        }
+        let program = open("/proc/self/exe", O_RDONLY, "the program was not opened")?;
+        let found = st_ino(program);
+        close(program);
+        if found? != inode? {
+            return Err("the link led to another file than the program");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_of_a_program_the_kernel_starts
 );
 
 /// `linkat(AT_SYMLINK_FOLLOW)` of the link gives the program another name.

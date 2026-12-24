@@ -2321,9 +2321,9 @@ pub(crate) fn resolve_vfs_symlink_path(
 /// that a `/proc/<pid>/fd/N` link on the way is followed by.
 ///
 /// `stat_exe` stops at a final `/proc/<pid>/exe`: a stat walk can land directly
-/// on the executable object. Keep that mode local to stat: pathname-only
-/// open/chmod/xattr callers retain their existing full expansion instead of
-/// being handed an unconsumed proc magic inode.
+/// on the executable object. The others follow the link by the name of the file
+/// that runs. Where that does not lead to it they get the path of the link back,
+/// as they do for a descriptor without a name.
 fn resolve_vfs_symlink_path_impl(
     path: &str,
     follow_final: bool,
@@ -4978,8 +4978,8 @@ fn do_execve_resolved(
     let mut cur_path = alloc::string::String::from(path);
     // `bprm->interp`: the name of the image being loaded as the caller (or
     // the `#!` line) spelled it. It is what a script interpreter receives as
-    // its script argument and what AT_EXECFN carries; `cur_path` is its
-    // resolved form, used for the lookups and `/proc/<pid>/exe`.
+    // its script argument and what AT_EXECFN carries; `cur_path` becomes the
+    // path of the image that was loaded in the end.
     let mut cur_name = exec_name;
     let mut cur_argv: alloc::vec::Vec<alloc::string::String> = argv_strs.clone();
     let exec_src;
@@ -5057,7 +5057,6 @@ fn do_execve_resolved(
                     }
                 };
                 cur_name = interp.into();
-                cur_path = resolve_from_pin_user(current_task_id(), interp);
                 cur_argv = new_argv;
                 continue;
             }
@@ -5766,7 +5765,8 @@ fn proc_exe_link_owner(task: u64, path: &str) -> Option<u64> {
 }
 
 /// Whether all that is known of the program that `owner` runs is a name, which
-/// is walked then. An exec always knows the file; the tests may not.
+/// is walked then. An exec always knows the file, and so does the kernel when it
+/// starts a program from one; only tests give a name alone.
 fn runs_by_name(owner: u64) -> bool {
     executable_of(owner).is_none() && executable_name_of(owner).is_some()
 }
@@ -5968,15 +5968,12 @@ pub(crate) fn read_linked_image(
     let Some((ops, description)) = linked_file(owner, link) else {
         return Ok(None);
     };
-    // The mount that the file is on may be one that the caller's mount namespace
-    // has not, where `path_noexec` does not look for it.
-    let is_noexec = || {
-        let flags = narf_filesystem::mount_flags_of(description.name()?.mount_id?)?;
-        Some(flags & narf_filesystem::mnt_flags::NOEXEC != 0)
-    };
-    if path_noexec(&*ops, Some(&description))
-        || (narf_filesystem::any_restricted_mounts() && is_noexec() == Some(true))
-    {
+    // Asked again with the file in hand: `owner` may have started another
+    // program since, and the file may be one of that.
+    if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
+        return Err(EACCES);
+    }
+    if path_noexec(&*ops, Some(&description)) {
         return Err(EACCES);
     }
     may_exec_inode(task, &*ops)?;
@@ -11468,19 +11465,34 @@ pub(crate) fn set_proc_exe_with_file(
     path: &str,
     file: Option<Arc<dyn narf_filesystem::FileOps>>,
 ) {
-    let file = file.map(|ops| {
-        let host = apply_chroot(path);
-        let mount = match current_mount_namespace() {
-            Some(ns) => ns.mount_reference_at(&host),
-            None => narf_filesystem::registry().mount_reference_at(&host),
-        };
-        let (mount, active) = match mount {
-            Some((id, root, active)) => (Some((id, root)), Some(active)),
-            None => (None, None),
-        };
-        opened_executable(ops, &host, mount, active)
-    });
+    let file = file.map(|ops| executable_at(ops, &apply_chroot(path)));
     set_proc_exe_image(pid, path, file);
+}
+
+/// Record the program that the kernel starts `task` with, from the file at the
+/// host path `path`.
+pub fn set_proc_exe_at(task: u64, path: &str) {
+    let path = resolve_vfs_symlink_path(path, true)
+        .unwrap_or_else(|| alloc::string::String::from(path));
+    let file = crate::process::resolve_exec_file(&path);
+    let file = file.map(|(ops, _)| executable_at(ops, &path));
+    set_proc_exe_image(task, &alloc::format!("{HOST_ANCHORED}{path}"), file);
+}
+
+/// [`opened_executable`] on the mount that the host path `path` is on.
+fn executable_at(
+    ops: Arc<dyn narf_filesystem::FileOps>,
+    path: &str,
+) -> crate::proc_identity::ExecutableFile {
+    let mount = match current_mount_namespace() {
+        Some(ns) => ns.mount_reference_at(path),
+        None => narf_filesystem::registry().mount_reference_at(path),
+    };
+    let (mount, active) = match mount {
+        Some((id, root, active)) => (Some((id, root)), Some(active)),
+        None => (None, None),
+    };
+    opened_executable(ops, path, mount, active)
 }
 
 /// `do_open_execat`: the program `ops` was found at the host path `path`, on the

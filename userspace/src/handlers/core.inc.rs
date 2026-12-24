@@ -3666,6 +3666,18 @@ fn inode_flags_refuse_open(
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
 }
 
+/// The flags of the mount that a file named `name` was opened on. 0 for one that
+/// was opened on none, or on one that is mounted nowhere any more.
+fn mount_flags_of_name(name: Option<&crate::fd::names::FileName>) -> u64 {
+    if !narf_filesystem::any_restricted_mounts() {
+        return 0;
+    }
+    name.map_or(0, |name| match name.mount_id {
+        Some(id) => narf_filesystem::mount_flags_of(id).unwrap_or(0),
+        None => current_mount_flags_at(&name.path),
+    })
+}
+
 /// `may_open` and `mnt_want_write` for the open file `source` that is opened
 /// again through its descriptor when no path leads to it: its name is gone, or
 /// it never had one. Its inode, its mount and the device controller are asked
@@ -3700,8 +3712,11 @@ fn may_reopen(
     }
     may_open_inode(task, ops, want_r, may_write)?;
     if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
-        // The mount that it was opened on, which the path need not lead to.
-        mnt_want_write_file(source).map_err(|errno| -errno)?;
+        // The mount that it was opened on, which the path need not lead to. What
+        // is left of one that was detached is the superblock.
+        if mount_flags_of_name(name.as_ref()) & narf_filesystem::mnt_flags::READONLY != 0 {
+            return Err(EROFS);
+        }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();
         if superblock.is_some_and(|sb| sb.sb_flags() & narf_filesystem::sb_flags::RDONLY != 0) {
@@ -3709,11 +3724,7 @@ fn may_reopen(
         }
     }
     if device {
-        let mnt = name.as_ref().map_or(0, |name| match name.mount_id {
-            Some(id) => narf_filesystem::mount_flags_of(id)
-                .unwrap_or(narf_filesystem::mnt_flags::NODEV),
-            None => current_mount_flags_at(&name.path),
-        });
+        let mnt = mount_flags_of_name(name.as_ref());
         if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
             return Err(EACCES);
         }
@@ -6558,7 +6569,7 @@ pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
     }
 }
 
-/// Materialise the anonymous inode held by `src_fd` at the absolute path
+/// Materialise the anonymous inode that `link` leads to at the absolute path
 /// `new_path`, i.e. give an `O_TMPFILE` inode its first name. The fd keeps
 /// its own reference; the new name aliases the same inode via the target
 /// directory's `DirOps::link_node`. Returns the Linux errno / 0 the caller
@@ -6570,8 +6581,8 @@ pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
 /// [`link_impl`] does for a source named by path: naming the source by
 /// descriptor changes nothing about the directory that gains the name.
 ///
-/// `owner` is the task whose table holds `src_fd`: the caller, or the process
-/// a `/proc/<pid>/fd/N` link belongs to.
+/// `owner` is the task that `link` belongs to: the caller, or the process of a
+/// `/proc/<pid>/fd/N` or `/proc/<pid>/exe` link.
 fn link_fd_node_impl(
     task: u64,
     owner: u64,

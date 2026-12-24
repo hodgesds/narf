@@ -3016,7 +3016,9 @@ either way, and so do Landlock's rules, except that a file whose directory the
 caller has not at that path gets none of the handled rights. A descriptor opened
 from a file that its name does not lead to shows that name but is never followed
 by it (`FileName::covered`). Opening the link for writing is ETXTBSY. The link of a
-task without a program, such as a kernel thread, is ENOENT. The link is told by
+task without a program, such as a kernel thread, is ENOENT, and so is that of one
+which runs an image built into the kernel. `linkat(2)` with `AT_SYMLINK_FOLLOW`
+gives the running file another name. The link is told by
 the directory that the walk ended in, so a file of that name in an ordinary
 directory is only a file.
 

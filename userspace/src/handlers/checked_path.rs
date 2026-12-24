@@ -603,7 +603,8 @@ impl CheckedPath {
     }
 
     /// [`Self::follow`] for a call that knows a path which is still the link of
-    /// a descriptor, and acts on the open file. `stop_at_exe` is what
+    /// a descriptor or of a program, and acts on the open file. `-ENOENT` where
+    /// there is none. `stop_at_exe` is what
     /// [`Self::follow_for_stat`] is about.
     pub(crate) fn follow_to_open_file(self, stop_at_exe: bool) -> Result<Self, i64> {
         let followed = match self.landing(stop_at_exe)? {

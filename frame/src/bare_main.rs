@@ -7328,6 +7328,7 @@ fn boot_userspace_init() {
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
         #[cfg(feature = "cgroup")]
         narf_filesystem::cgroupfs::attach_to_root(pid.raw());
+        narf_userspace::handlers::set_proc_exe_at(tid.raw(), path);
         narf_userspace::handlers::set_proc_argv(tid.raw(), argv);
         narf_userspace::handlers::set_proc_comm(tid.raw(), name);
         let _ = writeln!(
