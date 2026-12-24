@@ -385,7 +385,11 @@ fn scsi_bring_up(dev: &Device, slot: usize) -> Result<(u32, u64), i32> {
     if command(dev, &codec::read_capacity10(), Data::In(&mut capacity))? != capacity.len() {
         return Err(EIO);
     }
-    let (last_lba, block_len) = codec::decode_read_capacity10(&capacity);
+    let (last_lba, block_len) = match codec::decode_read_capacity10(&capacity) {
+        // `sd_read_capacity`: "Sector size 0 reported, assuming 512".
+        (last_lba, 0) => (last_lba, 512),
+        geometry => geometry,
+    };
     // 0xFFFF_FFFF means "use READ CAPACITY(16)": larger than this driver's
     // READ/WRITE(10) can address.
     if last_lba == u32::MAX || !(512..=4096).contains(&block_len) || !block_len.is_power_of_two() {
