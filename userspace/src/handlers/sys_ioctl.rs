@@ -2036,17 +2036,23 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         }
         return;
     }
-    // PTY job-control ioctls need caller process state, fd access mode, PID
-    // namespace translation, and Linux errno ordering. Keep that policy here;
-    // the filesystem object owns only the shared raw tty control state.
+    // Job-control ioctls need caller process state, fd access mode, PID
+    // namespace translation, and Linux errno ordering. Keep that policy here,
+    // one for every tty; the filesystem object owns only the raw tty control
+    // state. A console's nodes (`/dev/console`, `/dev/tty`, `/dev/ttyN`) and fd
+    // 0's `ConsoleFile` share their port's foreground group, kept in task-id
+    // space (what `read_pgid` and the SIGTTIN check compare).
     {
         use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCGSID, TIOCSCTTY, TIOCSPGRP};
 
         let master_id = ops.as_pty_master_id();
-        let slave_id = ops
-            .tty_id()
-            .filter(|&id| !narf_filesystem::is_console_tty_id(id));
-        if let Some(pty_id) = master_id.or(slave_id) {
+        if let Some(tty_id) = master_id.or(ops.tty_id()) {
+            let console = narf_filesystem::console_tty::port_by_id(tty_id);
+            // `current->signal->tty == real_tty`.
+            let is_ctty = || match console {
+                Some(_) => console_is_ctty(task, tty_id),
+                None => task_ctty(task) == Some(tty_id),
+            };
             match cmd {
                 TIOCSCTTY => {
                     let readable = crate::fd::opened_for_reading(status_flags);
@@ -2062,21 +2068,23 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 TIOCGPGRP | TIOCGSID => {
                     // Linux lets a PTY master query its slave control state,
-                    // but a slave fd must be the caller's controlling tty.
-                    if master_id.is_none() && task_ctty(task) != Some(pty_id) {
+                    // but any other fd must be the caller's controlling tty.
+                    if master_id.is_none() && !is_ctty() {
                         ctx.set_return(errno_ret(ENOTTY));
                         return;
                     }
-                    let raw = if cmd == TIOCGPGRP {
-                        ops.tty_fg_pgrp().unwrap_or(0)
-                    } else {
-                        match ops.tty_session() {
+                    let raw = match (cmd, console) {
+                        (TIOCGPGRP, Some(port)) => port.fg_pgrp_or_install(current_task_pgid()),
+                        (TIOCGPGRP, None) => ops.tty_fg_pgrp().unwrap_or(0),
+                        // The caller's session is the one that has it.
+                        (_, Some(_)) => read_sid(process_state_key(task)),
+                        (_, None) => match ops.tty_session() {
                             Some(0) | None => {
                                 ctx.set_return(errno_ret(ENOTTY));
                                 return;
                             }
                             Some(sid) => sid,
-                        }
+                        },
                     };
                     let visible = pgid_to_user(raw) as i32;
                     // SAFETY: copy_to_user validates the complete pid_t output
@@ -2090,7 +2098,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 TIOCSPGRP => {
                     let caller_sid = read_sid(process_state_key(task));
-                    if task_ctty(task) != Some(pty_id) || ops.tty_session() != Some(caller_sid) {
+                    if !is_ctty() || (console.is_none() && ops.tty_session() != Some(caller_sid)) {
                         ctx.set_return(errno_ret(ENOTTY));
                         return;
                     }
@@ -2116,57 +2124,22 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                         ctx.set_return(errno_ret(EPERM));
                         return;
                     }
-                    if !ops.set_tty_fg_pgrp(pgrp) {
-                        ctx.set_return(errno_ret(ENOTTY));
-                    } else {
+                    let set = match console {
+                        Some(port) => {
+                            port.set_fg_pgrp(pgrp);
+                            true
+                        }
+                        None => ops.set_tty_fg_pgrp(pgrp),
+                    };
+                    if set {
                         ctx.set_return(SyscallReturn::ok(0));
+                    } else {
+                        ctx.set_return(errno_ret(ENOTTY));
                     }
                     return;
                 }
                 _ => {}
             }
-        }
-    }
-
-    // The console's devfs nodes (`/dev/console`, `/dev/tty`, `/dev/ttyN`) share
-    // the console line discipline's foreground group with fd 0's
-    // `ConsoleFile`, which keeps it in task-id space (what `read_pgid` and the
-    // SIGTTIN check compare). The devfs node's own TIOCSPGRP stored the
-    // caller's *visible* pid verbatim, so the getty systemd starts on
-    // /dev/tty1 (`tcsetpgrp(0, getpid())`) became a background reader of its
-    // own terminal: SIGTTIN stopped it at "login:". Translate both directions
-    // at the syscall boundary, exactly as `ConsoleFile` does.
-    let console_port = ops
-        .tty_id()
-        .and_then(narf_filesystem::console_tty::port_by_id);
-    if let (Some(port), None) = (console_port, ops.as_pty_master_id()) {
-        use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCSPGRP};
-        if cmd == TIOCSPGRP {
-            let mut raw = [0u8; core::mem::size_of::<i32>()];
-            // SAFETY: copy_from_user validates the user pid_t.
-            if unsafe { copy_from_user(&mut raw, arg as u64) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-                return;
-            }
-            let visible = i32::from_ne_bytes(raw);
-            if visible < 0 {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            }
-            port.set_fg_pgrp(pgid_from_user(visible as u64));
-            ctx.set_return(SyscallReturn::ok(0));
-            return;
-        }
-        if cmd == TIOCGPGRP {
-            let fg = port.fg_pgrp_or_install(current_task_pgid());
-            let visible = pgid_to_user(fg) as i32;
-            // SAFETY: copy_to_user validates the user pid_t.
-            if unsafe { copy_to_user(arg as u64, &visible.to_ne_bytes()) }.is_err() {
-                ctx.set_return(errno_ret(EFAULT));
-            } else {
-                ctx.set_return(SyscallReturn::ok(0));
-            }
-            return;
         }
     }
 

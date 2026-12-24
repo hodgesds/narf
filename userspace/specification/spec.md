@@ -977,8 +977,18 @@ requires that slave to be the caller's controlling tty; a master query bypasses
 that ownership check. `TIOCSPGRP` on either endpoint requires the caller to
 control the slave and distinguishes `ENOTTY`, `EFAULT`, `EINVAL`, `ESRCH`, and
 `EPERM` in Linux order. NARF has no authenticated ambient `CAP_SYS_ADMIN`
-bridge, so tty stealing and the unreadable-fd privileged bypass fail closed
-with `EPERM`; emulated capset masks and uid zero never authorize them.
+bridge, so for a pty, tty stealing and the unreadable-fd privileged bypass fail
+closed with `EPERM`; emulated capset masks and uid zero never authorize them.
+A console tty follows the same rules for the same ioctls. A session has it
+through its leader, and loses it when the leader gives it up or exits; a
+process that never had a terminal recorded keeps the boot console until a
+session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
+acquires a console tty that another session holds (or through an unreadable
+fd) whatever the argument, and leaves it to both. Opening a console tty other
+than `/dev/console` and `/dev/tty0` for reading without `O_NOCTTY` acquires it
+for a session leader that has no terminal, if no session holds it. A read from
+the background is checked with the same test of ownership, and `TIOCNOTTY` on a
+console tty that is not the caller's terminal is `ENOTTY`.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
