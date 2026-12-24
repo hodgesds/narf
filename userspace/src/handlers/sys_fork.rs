@@ -66,7 +66,14 @@ pub(super) fn fork_cpu(
     };
     let preferred = rotated.unwrap_or(narf_scheduler::CpuId(current_cpu));
     let node = if share_vm { numa_preferred_node() } else { None };
-    narf_scheduler::select_fork_cpu_near(allowed, preferred, node).or(rotated)
+    // What a new thread works with is taken to be what its process has in
+    // memory. That is an upper bound, so its weight is small. A process with a
+    // copy of the memory gets no such guess: most execute a program next.
+    let footprint = (share_vm && narf_scheduler::last_level_caches_differ())
+        .then(narf_scheduler::current_address_space)
+        .flatten()
+        .map(|space| space.memory_stats().resident_pages.saturating_mul(4096));
+    narf_scheduler::select_fork_cpu_near(allowed, preferred, node, footprint).or(rotated)
 }
 
 /// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and

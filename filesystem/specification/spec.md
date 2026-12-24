@@ -78,7 +78,8 @@ writes parse as `simple_attr_write`: 23 bytes, `kstrtoull` base 0,
 fair slice that `sched_getattr` and `sched_rr_get_interval` report
 (`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
 reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
-with CPUs) is 0444.
+with CPUs) is 0444. `sched/llc_size_bias_pct` (0644, NARF's own) is
+`tunables::llc_size_bias_pct`, 0 to 100; more is `EINVAL`.
 `sched/boost/` has one 0644 file per value of the boost policy that can be tuned
 (`narf_scheduler::BOOST_TUNABLES`: `name()`, `range()`, `get()`, `set(u64) ->
 bool`). They parse as the `u32` files do, but a value outside the file's range

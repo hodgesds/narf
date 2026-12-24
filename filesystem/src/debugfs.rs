@@ -52,6 +52,9 @@
 //!   are never conflated in one read.
 //! - `features`, `base_slice_ns`, `tunable_scaling`, `migration_cost_ns`,
 //!   `nr_migrate` (rw) — the Linux knobs NARF honours (`sched_linux`).
+//! - `llc_size_bias_pct` (rw) — how much the size of a last-level cache counts
+//!   when a new thread is placed on a machine whose caches differ in size
+//!   (`narf_scheduler::tunables`): 0, off, to 100, else `EINVAL`. NARF's own.
 //! - `boost/` — a directory with the values of the boost policy that can be
 //!   tuned (`sched_boost`).
 //!
@@ -343,6 +346,16 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "nr_migrate",
         read: sched_linux::nr_migrate_read,
         write: Some(sched_linux::nr_migrate_write),
+    },
+    // Not in Linux, which takes last-level caches of any size as equal.
+    SchedKnob {
+        name: "llc_size_bias_pct",
+        read: || alloc::format!("{}\n", narf_scheduler::tunables::llc_size_bias_pct()),
+        write: Some(|buf| {
+            let pct = sched_linux::attr_write(buf)?;
+            let set = u32::try_from(pct).is_ok_and(narf_scheduler::tunables::set_llc_size_bias_pct);
+            set.then_some(()).ok_or(FsError::InvalidData)
+        }),
     },
 ];
 

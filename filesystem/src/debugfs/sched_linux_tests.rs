@@ -214,6 +214,36 @@ fn smoke_debugfs_sched_migration_knobs() -> TestResult {
     result
 }
 
+/// `llc_size_bias_pct` (0644) reads and sets the scheduler's value, and refuses
+/// more than 100 percent.
+fn smoke_debugfs_sched_llc_size_bias() -> TestResult {
+    use narf_scheduler::tunables;
+    let Some(file) = knob("llc_size_bias_pct") else {
+        return TestResult::Fail("llc_size_bias_pct missing");
+    };
+    let saved = tunables::llc_size_bias_pct();
+    let shown = read(&file) == alloc::format!("{saved}\n");
+    let off = write(&file, "0\n") == Some(Ok(2)) && tunables::llc_size_bias_pct() == 0;
+    let refused = write(&file, "101") == Some(Err(FsError::InvalidData))
+        && write(&file, "4294967296") == Some(Err(FsError::InvalidData))
+        && tunables::llc_size_bias_pct() == 0;
+    let _ = tunables::set_llc_size_bias_pct(saved);
+    if !shown || file.stat().mode.perms != 0o644 {
+        return TestResult::Fail("mode, or not the scheduler's value");
+    }
+    if !off {
+        return TestResult::Fail("the bias cannot be turned off");
+    }
+    if !refused {
+        return TestResult::Fail("more than 100 percent was accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs_sched",
+    smoke_debugfs_sched_llc_size_bias
+);
+
 fn migration_knob_checks(cost: &Arc<dyn FileOps>, nr: &Arc<dyn FileOps>) -> TestResult {
     use narf_scheduler::tunables;
     if cost.stat().mode.perms != 0o644 || nr.stat().mode.perms != 0o644 {

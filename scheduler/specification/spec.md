@@ -197,7 +197,8 @@ pub fn online_cpu_set() -> CpuSet;
 /// allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
 /// The same for a task whose memory NUMA balancing found on `node`.
-pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>,
+                            footprint: Option<u64>)
     -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
 pub fn sched_exec(node: Option<u32>) -> bool;
@@ -1152,7 +1153,15 @@ loads afterwards:
 |------|-------|--------|
 | SMT siblings | `cpu_smt_mask(cpu)` | `arch` `cache_topology::current_core_id()` (x86_64; other architectures: one thread per core) |
 | last-level cache | `sched_domain_span(sd_llc)` | `cache_topology::current_llc_id()` (zero when unknown) |
+| L2 cluster | `cpu_clustergroup_mask(cpu)` | `cache_topology::cpu_cluster_id()` (Intel, Centaur, Zhaoxin; zero elsewhere, where an L2 belongs to one core) |
 | NUMA node | node span | ACPI SRAT (`narf_acpi::cpu_node`; zero when unknown) |
+
+`llc_bytes(cpu)` is the size of the CPU's last-level cache. Every CPU reads
+CPUID leaf 4 or 8000_001Dh for itself, so the dies of an AMD part with extra L3
+on one of them, and the cores of an Intel part that have no L3 (their cache is
+the L2), are told apart. `llc_sizes_differ()` is true once two sizes are known;
+code that compares sizes looks at it first. `cluster_active()` (Linux
+`sched_cluster_active`) is true once an L2 is shared by several cores.
 
 `smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
 share a core. Each LLC has one cache line of shared state (Linux
@@ -1434,7 +1443,8 @@ pub struct TaskSpec {
   the first CPU after `home` whose whole core is idle (`select_idle_core`),
   else the first idle thread that scan passed, clearing the flag; while it is
   clear, an idle thread of `home`'s own core (`select_idle_smt`), then the
-  first idle CPU (`select_idle_cpu`); then the NUMA node and then any CPU,
+  first idle CPU (`select_idle_cpu`), both looking at the cores that share
+  `home`'s L2 first (`SD_CLUSTER`); then the NUMA node and then any CPU,
   where Linux's fast path does not look, again a fully idle core first.
   Without SMT this is the nearest idle CPU, as before. The search takes no
   lock and writes only the LLC's flag. It does not read core priorities:
@@ -1487,7 +1497,8 @@ pub struct TaskSpec {
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
   spawns. It goes down the scheduling domains of the CPU that forks
   (`sched_balance_find_dst_cpu`): the nodes within `node_reclaim_distance`
-  (30, on AMD Zen 32), the node, the last-level cache, the core. At each level
+  (30, on AMD Zen 32), the node, the last-level cache, the cores that share an
+  L2 (`SD_CLUSTER`), the core. At each level
   it compares the groups one level below (`sched_balance_find_dst_group`): the
   one with the most idle CPUs wins, then the least used one; when none has
   room, the one with the lowest load. It stays in its own group when no other
@@ -1514,6 +1525,21 @@ pub struct TaskSpec {
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.
+- **Caches of different size** (not in Linux, whose slow path takes every
+  last-level cache as equal). A new thread whose process has more memory
+  resident than the smaller of two caches of a node holds prefers the larger
+  one. The preference counts as `sched/llc_size_bias_pct` percent (25; 0 is
+  off) of the smaller group's CPUs, at least one, on top of the larger one's
+  idle CPUs. It applies only while the larger group has a wholly idle core, so
+  no task waits or shares a core for it. The core ranking comes first: while
+  asym packing is on and the group with the smaller cache has a more preferred
+  core, there is no preference. On AMD parts with extra L3 on one die the
+  firmware ranks that die first in the `amd_x3d_mode` "cache" and the other one
+  in "frequency", so the mode decides. The resident memory is an upper bound
+  for what a process works with, which is why the weight is small. It is the
+  only signal; no performance counter and no cache monitoring is read. Forks
+  with a copy of the memory, execs, wakes and stealing do not look at sizes. On
+  a machine with equal caches the search makes the same choices as without.
 - **Exec placement** is the same search with `WF_EXEC` (`sched_exec`, Linux
   `kernel/sched/core.c`). `execve` calls it where `bprm_execve` does: after
   the checks that depend on the old program, before the image is loaded. The

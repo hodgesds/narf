@@ -103,6 +103,27 @@ pub fn set_nr_migrate(n: u32) {
     NR_MIGRATE.store(n, Ordering::Relaxed);
 }
 
+/// The default of [`llc_size_bias_pct`]: a quarter of the CPUs.
+pub const DEFAULT_LLC_SIZE_BIAS_PCT: u32 = 25;
+static LLC_SIZE_BIAS_PCT: AtomicU32 = AtomicU32::new(DEFAULT_LLC_SIZE_BIAS_PCT);
+
+/// How far the size of a last-level cache may outweigh the number of idle
+/// CPUs when a new thread is placed on a machine whose caches differ in size,
+/// in percent of the smaller group's CPUs. 0 turns it off. Not in Linux.
+#[inline]
+pub fn llc_size_bias_pct() -> u32 {
+    LLC_SIZE_BIAS_PCT.load(Ordering::Relaxed)
+}
+
+/// Store [`llc_size_bias_pct`]; `false` and no change past 100.
+pub fn set_llc_size_bias_pct(pct: u32) -> bool {
+    if pct > 100 {
+        return false;
+    }
+    LLC_SIZE_BIAS_PCT.store(pct, Ordering::Relaxed);
+    true
+}
+
 /// `sysctl_sched_base_slice`, ns: the effective slice a task without a
 /// custom slice runs with (written value × `tunable_scaling` factor).
 pub fn base_slice_ns() -> u64 {

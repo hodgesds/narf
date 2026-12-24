@@ -19,11 +19,14 @@
 //! `WF_FORK` and `WF_EXEC` (`sched_balance_find_dst_cpu`).
 //!
 //! The search goes down the scheduling domains of the CPU that asks: the
-//! nodes within `node_reclaim_distance`, its node, its last-level cache, its
-//! core. At each level it compares the groups (the domains one level below)
-//! and goes on in the group with the most idle CPUs, or in its own when no
-//! other is really better. Across nodes a small imbalance is allowed, so a
-//! few tasks that work together stay near each other.
+//! nodes within `node_reclaim_distance`, its node, its last-level cache, the
+//! cores that share its L2, its core. At each level it compares the groups (the
+//! domains one level below) and goes on in the group with the most idle CPUs,
+//! or in its own when no other is really better. Across nodes a small imbalance
+//! is allowed, so a few tasks that work together stay near each other.
+//!
+//! Where last-level caches differ in size, that size can decide between two of
+//! them ([`Request::cache_bias`]); this part is not Linux's.
 //!
 //! Nothing here takes a lock. The caller's [`Request::run_queue`] says what a
 //! CPU has to do, and the result is advisory like every other placement.
@@ -74,6 +77,11 @@ pub(crate) struct Request<'a> {
     /// Linux `p->numa_preferred_nid`, where NUMA balancing found most of the
     /// task's memory.
     pub numa_preferred: Option<u32>,
+    /// The memory in bytes that the task will work with, if anything is known
+    /// about it: the resident set of the process that it joins as a thread.
+    pub footprint: Option<u64>,
+    /// `tunables::llc_size_bias_pct`.
+    pub size_bias_pct: u32,
     pub run_queue: &'a dyn Fn(usize) -> RunQueue,
 }
 
@@ -130,16 +138,16 @@ fn group_classify(imbalance_pct: u64, weight: u32, nr_running: u32, util: u64) -
 }
 
 /// Linux `update_pick_idlest`: whether `group` is idler than the idlest so
-/// far.
-fn idler(group: &Group, idlest: &Group) -> bool {
+/// far. `bias` is what [`Request::cache_bias`] adds to the idle CPUs of each.
+fn idler(group: &Group, idlest: &Group, bias: (u32, u32)) -> bool {
     if group.kind != idlest.kind {
         return group.kind < idlest.kind;
     }
     match group.kind {
         GroupType::Overloaded | GroupType::FullyBusy => group.avg_load < idlest.avg_load,
         GroupType::HasSpare => {
-            group.idle_cpus > idlest.idle_cpus
-                || (group.idle_cpus == idlest.idle_cpus && group.util < idlest.util)
+            let (own, best) = (group.idle_cpus + bias.0, idlest.idle_cpus + bias.1);
+            own > best || (own == best && group.util < idlest.util)
         }
     }
 }
@@ -343,7 +351,13 @@ impl Request<'_> {
             let group = self.stats(group, level);
             if group.span.contains(cpu) {
                 local = Some(group);
-            } else if idlest.as_ref().is_none_or(|idlest| idler(&group, idlest)) {
+                continue;
+            }
+            let better = match &idlest {
+                Some(idlest) => idler(&group, idlest, self.cache_bias(level, &group, idlest)),
+                None => true,
+            };
+            if better {
                 idlest = Some(group);
             }
         }
@@ -368,9 +382,93 @@ impl Request<'_> {
             }
             GroupType::HasSpare => self
                 .numa_choice(cpu, level, span, &local, &idlest)
-                .unwrap_or(local.idle_cpus < idlest.idle_cpus),
+                .unwrap_or_else(|| {
+                    let (own, other) = self.cache_bias(level, &local, &idlest);
+                    local.idle_cpus + own < idlest.idle_cpus + other
+                }),
         };
         go.then_some(idlest.span)
+    }
+
+    /// How many idle CPUs the last-level caches `a` and `b` of one node count
+    /// for more than they have, because the larger cache suits the task better.
+    ///
+    /// Linux has nothing like it: the slow path of `select_task_rq_fair` takes
+    /// caches of any size as equal. Here a task whose memory does not fit the
+    /// smaller cache prefers the larger one, within these bounds:
+    ///
+    /// - Only a group with spare capacity and a wholly idle core gets the bias,
+    ///   so it never makes a task wait or share a core while others idle.
+    /// - It is worth `size_bias_pct` percent of the smaller group's CPUs, at
+    ///   least one. Past that the number of idle CPUs decides as in Linux.
+    /// - The platform's core ranking comes first. While asym packing is on, a
+    ///   group with a more preferred core is not passed over for its smaller
+    ///   cache, since balancing would bring the task back. On AMD parts with
+    ///   extra L3 on one die `amd_x3d_mode` sets that ranking: "cache" ranks
+    ///   the die with the large cache first and agrees with the bias,
+    ///   "frequency" ranks the other one first and turns the bias off.
+    ///
+    /// A machine whose caches are all of one size pays one load.
+    #[inline]
+    fn cache_bias(&self, level: Level, a: &Group, b: &Group) -> (u32, u32) {
+        if level != Level::Node || !self.topology.llc_sizes_differ() {
+            return (0, 0);
+        }
+        self.size_bias(a, b)
+    }
+
+    #[inline(never)]
+    fn size_bias(&self, a: &Group, b: &Group) -> (u32, u32) {
+        let Some(footprint) = self.footprint.filter(|_| self.size_bias_pct != 0) else {
+            return (0, 0);
+        };
+        let (a_bytes, b_bytes) = (self.cache_bytes(&a.span), self.cache_bytes(&b.span));
+        let (large, small, small_bytes) = if a_bytes > b_bytes {
+            (a, b, b_bytes)
+        } else {
+            (b, a, a_bytes)
+        };
+        if a_bytes == b_bytes || small_bytes == 0 || footprint <= small_bytes {
+            return (0, 0);
+        }
+        // Fewer tasks than cores leave a core idle.
+        let usable = large.span & self.allowed;
+        let cores = usable
+            .iter()
+            .filter(|&cpu| (self.topology.smt_mask(cpu) & usable).first() == Some(cpu));
+        if large.kind != GroupType::HasSpare || large.nr_running as usize >= cores.count() {
+            return (0, 0);
+        }
+        if self.topology.asym_packing() {
+            let best = |group: &Group| {
+                let ranks = (group.span & self.allowed).iter();
+                ranks.map(|cpu| self.topology.core_prio(cpu)).max()
+            };
+            if best(small) > best(large) {
+                return (0, 0);
+            }
+        }
+        let weight = large.span.count().min(small.span.count()) as u64;
+        let bias = (weight * u64::from(self.size_bias_pct) / 100).max(1) as u32;
+        if a_bytes > b_bytes {
+            (bias, 0)
+        } else {
+            (0, bias)
+        }
+    }
+
+    /// Linux `get_effective_llc_bytes`: what the CPUs of `span` can use of
+    /// their last-level cache when some of its CPUs are in another partition.
+    fn cache_bytes(&self, span: &CpuMask) -> u64 {
+        let Some(cpu) = span.first() else {
+            return 0;
+        };
+        let sharers = self.topology.llc_span(cpu).count() as u64;
+        let bytes = self.topology.llc_bytes(cpu);
+        match sharers {
+            0 => bytes,
+            _ => bytes.saturating_mul(span.count() as u64) / sharers,
+        }
     }
 
     /// The `SD_NUMA` part of `sched_balance_find_dst_group` for groups with
@@ -548,6 +646,8 @@ mod tests {
             first: 1,
             idle_policy: false,
             numa_preferred: node,
+            footprint: None,
+            size_bias_pct: 0,
             run_queue: &queues,
         })
     }
@@ -625,6 +725,8 @@ mod tests {
             first: 1,
             idle_policy: false,
             numa_preferred: None,
+            footprint: None,
+            size_bias_pct: 0,
             run_queue: &|_| {
                 reads.set(reads.get() + 1);
                 RunQueue::default()
@@ -750,6 +852,8 @@ mod tests {
                 first: 0,
                 idle_policy,
                 numa_preferred: None,
+                footprint: None,
+                size_bias_pct: 0,
                 run_queue: &|cpu| queues[cpu],
             }
             .find_cpu(0, &group)

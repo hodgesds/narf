@@ -93,6 +93,8 @@ pub mod bootstrap_slot_plan;
 pub mod budget;
 #[cfg(target_arch = "x86_64")]
 pub mod cache_allocation;
+#[cfg(feature = "kernel-test")]
+mod cache_tests;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
 pub mod cpu_lifecycle;
@@ -5607,14 +5609,30 @@ pub fn online_cpu_set() -> CpuSet {
 /// lifecycle checks remain authoritative when the task is admitted.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
     let here = narf_lib::percpu::current_cpu();
-    select_balanced_cpu(here, allowed, first, None, None)
+    select_balanced_cpu(here, allowed, first, None, None, None)
 }
 
 /// [`select_fork_cpu`] for a task that shares the memory of its parent, which
 /// NUMA balancing prefers to have on `node` (`p->numa_preferred_nid`).
-pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>) -> Option<CpuId> {
+/// `footprint` is how many bytes of that memory are resident; it matters on a
+/// machine whose last-level caches differ in size
+/// ([`last_level_caches_differ`]).
+pub fn select_fork_cpu_near(
+    allowed: CpuSet,
+    first: CpuId,
+    node: Option<u32>,
+    footprint: Option<u64>,
+) -> Option<CpuId> {
     let here = narf_lib::percpu::current_cpu();
-    select_balanced_cpu(here, allowed, first, node, None)
+    select_balanced_cpu(here, allowed, first, node, footprint, None)
+}
+
+/// Whether placement asks for the size of a process
+/// ([`select_fork_cpu_near`]): the machine has last-level caches of different
+/// sizes, and `tunables::llc_size_bias_pct` is not 0.
+#[inline]
+pub fn last_level_caches_differ() -> bool {
+    topology::current().llc_sizes_differ() && tunables::llc_size_bias_pct() != 0
 }
 
 /// What the task that execs adds to the averages of its CPU.
@@ -5633,6 +5651,7 @@ fn select_balanced_cpu(
     allowed: CpuSet,
     first: CpuId,
     numa_preferred: Option<u32>,
+    footprint: Option<u64>,
     exec: Option<ExecLoad>,
 ) -> Option<CpuId> {
     let eligible = match schedulable_cpu_bits(allowed) {
@@ -5650,6 +5669,8 @@ fn select_balanced_cpu(
         // A child has its parent's policy.
         idle_policy: current_is_sched_idle(here),
         numa_preferred,
+        footprint,
+        size_bias_pct: tunables::llc_size_bias_pct(),
         run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
     });
     if eligible.contains(cpu) {
@@ -5682,7 +5703,8 @@ pub fn sched_exec(node: Option<u32>) -> bool {
     let here = narf_lib::percpu::current_cpu();
     let first = CpuId(here as u32);
     let exec = Some(ExecLoad { load, util });
-    match select_balanced_cpu(here, affinity.allowed, first, node, exec) {
+    // Nothing is known yet about the memory of the new program.
+    match select_balanced_cpu(here, affinity.allowed, first, node, None, exec) {
         Some(target) if target != first => stackful::migrate_current(target.0),
         _ => false,
     }
@@ -6440,7 +6462,7 @@ fn target_cpu(spec: &TaskSpec) -> usize {
                     here
                 };
                 let allowed = spec.affinity.allowed;
-                if let Some(chosen) = select_balanced_cpu(from, allowed, first, None, None) {
+                if let Some(chosen) = select_balanced_cpu(from, allowed, first, None, None, None) {
                     return chosen.0 as usize;
                 }
             }
