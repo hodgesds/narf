@@ -1981,7 +1981,7 @@ pub fn park_violation_count() -> u64;
 for Linux `sched_tick`: a tick that lands under a guard still runs the policy's
 `on_tick`, and a user task finds the reschedule request when it returns to user
 mode. A kernel task is switched at the first tick after the guard; Linux does it
-in `preempt_enable`.
+in `preempt_enable`. The count of each CPU has a cache line of its own.
 
 `CpuDemand` reads only one CPU-local queue and copied/atomic counters. It
 reports runnable work-kind counts, RT reservation, next deadline, state, and

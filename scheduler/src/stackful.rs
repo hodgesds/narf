@@ -572,9 +572,11 @@ static MASKED_EXCEPTION_RETURN: PerCpuBool = PerCpuBool {
 /// Nestable CPU-local preemption depth. Interrupt masking remains the
 /// architecture's protection for IRQ-safe spin locks; this counter covers
 /// longer task-context critical sections that must remain interruptible but
-/// must not be involuntarily switched to another task.
-static PREEMPT_DEPTH: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
+/// must not be involuntarily switched to another task. A cache line of its own
+/// for each CPU, as Linux's per-CPU `__preempt_count` has: every pipe or socket
+/// wake of a kernel task and every voluntary switch writes it.
+static PREEMPT_DEPTH: [CacheLineCell<AtomicU32>; narf_lib::percpu::MAX_CPUS] =
+    [const { CacheLineCell(AtomicU32::new(0)) }; narf_lib::percpu::MAX_CPUS];
 
 /// RAII token returned by [`preempt_disable`]. It is deliberately `!Send`:
 /// dropping it on another CPU would decrement the wrong CPU-local depth.
@@ -626,6 +628,24 @@ pub fn preempt_count() -> u32 {
 #[inline]
 fn preempt_enabled() -> bool {
     preempt_count() == 0
+}
+
+/// Whether the timer may switch the caller out in the kernel: a task with a
+/// stack of its own runs here, and it did not opt out as every user task does
+/// for its system calls (`no_preempt`). Without such a task there is nothing for
+/// [`try_preempt`] to switch, so [`preempt_disable`] would protect nothing.
+pub(crate) fn current_preemptible_in_kernel() -> bool {
+    // Masked, so that the caller stays on the CPU whose current task is read.
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return false;
+        }
+        // SAFETY: CURRENT names the running task, and its in-flight poll keeps
+        // it alive while this CPU cannot leave it.
+        let task = unsafe { &*task };
+        !task.no_preempt.load(Ordering::Acquire)
+    })
 }
 
 /// A stackful continuation gave up its CPU while holding state that belongs
@@ -7214,6 +7234,32 @@ pub mod tests {
         }
         TestResult::Pass
     }
+
+    /// The timer switches a kernel task out in the kernel, and neither a user
+    /// task in its system call nor a CPU without a current task.
+    fn smoke_preemptible_in_kernel_follows_the_current_task() -> TestResult {
+        let task = KernelTask::new(core::future::pending::<()>());
+        let task_ptr = &*task as *const KernelTask as *mut KernelTask;
+        let seen = narf_lib::sync::without_interrupts(|| {
+            let slot = &CURRENT_STACKFUL_TASK.inner[this_cpu()];
+            let previous = slot.swap(task_ptr, Ordering::AcqRel);
+            let kernel = current_preemptible_in_kernel();
+            task.set_no_preempt(true);
+            let user = current_preemptible_in_kernel();
+            slot.store(core::ptr::null_mut(), Ordering::Release);
+            let none = current_preemptible_in_kernel();
+            slot.store(previous, Ordering::Release);
+            (kernel, user, none)
+        });
+        if seen != (true, false, false) {
+            return TestResult::Fail("a preemptible task was not told from the others");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_preemptible_in_kernel_follows_the_current_task
+    );
 
     /// A future that keeps Pending indefinitely until a static
     /// flag flips. Used to model a CPU-bound task that needs
