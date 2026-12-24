@@ -6482,8 +6482,12 @@ impl SocketFile {
                 } else if let Some(ch) = channel {
                     // A link that has gone is writable, so that the send
                     // can say so.
-                    let mut bits = if narf_filesystem::bluetooth::bt_link_state(ch.dev, ch.handle)
-                        .is_none_or(|link| link.tx_ready)
+                    let mut bits = if narf_filesystem::bluetooth::bt_link_state(
+                        ch.dev,
+                        ch.handle,
+                        ch.local_cid,
+                    )
+                    .is_none_or(|link| link.tx_ready)
                     {
                         narf_filesystem::POLL_OUT
                     } else {
