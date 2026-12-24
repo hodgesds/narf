@@ -446,6 +446,63 @@ fn smoke_sockmap_update_lookup_delete() -> TestResult {
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_update_lookup_delete);
 
+/// `sock_map_unhash`: sockets that stay open leave their map when their
+/// connection ends (both FINs sent, or `connect(AF_UNSPEC)` and a close with
+/// unread data, which reset the peer), and a listener when it is shut
+/// down. One FIN is not enough.
+fn smoke_sockmap_leaves_map_at_tcp_close() -> TestResult {
+    const SHUT_RD: u64 = 0;
+    const SHUT_WR: u64 = 1;
+    let shut = |fd: &Fd, how: u64| call(Syscall::SocketShutdown.raw(), a1(fd.0, how));
+    with_setup(|| {
+        let map = sockmap(8, 4)?;
+        let in_map = |k: u32| lookup(&map, k).is_ok();
+        let (listener, client, server) = tcp_pair(47_612)?;
+        if update(&map, 0, client.0, 0) != Some(0)
+            || update(&map, 1, server.0, 0) != Some(0)
+            || update(&map, 2, listener.0, 0) != Some(0)
+        {
+            return Err("setup failed");
+        }
+        if shut(&client, SHUT_WR) != Some(0) || !in_map(0) || !in_map(1) {
+            return Err("a half-closed connection left its map");
+        }
+        if shut(&server, SHUT_WR) != Some(0) || in_map(0) || in_map(1) {
+            return Err("a connection both ends finished stayed in its map");
+        }
+        if shut(&listener, SHUT_WR) != Some(0) || !in_map(2) {
+            return Err("shutdown(SHUT_WR) of a listener took it out of its map");
+        }
+        if shut(&listener, SHUT_RD) != Some(0) || in_map(2) {
+            return Err("a stopped listener stayed in its map");
+        }
+
+        let (_l, client, server) = tcp_pair(47_613)?;
+        if update(&map, 0, client.0, 0) != Some(0) || update(&map, 1, server.0, 0) != Some(0) {
+            return Err("setup of the disconnected pair failed");
+        }
+        let unspec = [0u8; 16];
+        let _ = call(
+            Syscall::SocketConnect.raw(),
+            a2(client.0, unspec.as_ptr() as u64, 16),
+        );
+        if in_map(0) || in_map(1) {
+            return Err("connect(AF_UNSPEC) left a socket in its map");
+        }
+
+        let (_l, client, server) = tcp_pair(47_614)?;
+        if update(&map, 1, server.0, 0) != Some(0) || send(&server, b"unread") != Some(6) {
+            return Err("setup of the reset pair failed");
+        }
+        drop(client);
+        if in_map(1) {
+            return Err("a socket reset by its peer stayed in its map");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_leaves_map_at_tcp_close);
+
 /// The SK_MSG verdict on `send`: pass, drop (`EACCES`), redirect to another
 /// socket's egress and ingress, `bpf_msg_apply_bytes` and
 /// `bpf_msg_cork_bytes`, each on a fresh connection.

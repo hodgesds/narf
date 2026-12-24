@@ -2029,10 +2029,14 @@ pub fn remove_tcb(id: u32) {
         let timer = arc.lock().timer;
         timer.shutdown();
     }
-    let mut g = TCB_TABLE[tcb_shard(id)].lock();
-    if let Some(m) = g.as_mut() {
-        m.remove(&id);
+    {
+        let mut g = TCB_TABLE[tcb_shard(id)].lock();
+        if let Some(m) = g.as_mut() {
+            m.remove(&id);
+        }
     }
+    // `tcp_set_state(sk, TCP_CLOSE)` → `sk->sk_prot->unhash`.
+    crate::tcp_bpf::unhash(id);
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
@@ -2333,7 +2337,25 @@ pub enum TcpQueueIoctl {
 /// Linux `tcp_ioctl` for SIOCINQ / SIOCOUTQ / SIOCOUTQNSD: `Err(EINVAL)` on a
 /// listener, 0 during the handshake. A connection already torn down (no
 /// TCB) has nothing left to send, only its unread received bytes.
+///
+/// For a socket in a sockmap `SIOCINQ` also counts the bytes waiting for
+/// its reader outside TCP, and leaves out TCP's own while a verdict judges
+/// them first (`tcp_bpf_ioctl`).
 pub fn queue_ioctl(id: u32, which: TcpQueueIoctl) -> Result<u32, i32> {
+    if which == TcpQueueIoctl::Inq {
+        if let Some((queued, judged_first)) = crate::tcp_bpf::inq(id) {
+            let own = if judged_first {
+                0
+            } else {
+                tcp_queue_ioctl(id, which)?
+            };
+            return Ok(own.saturating_add(queued));
+        }
+    }
+    tcp_queue_ioctl(id, which)
+}
+
+fn tcp_queue_ioctl(id: u32, which: TcpQueueIoctl) -> Result<u32, i32> {
     let Some(arc) = lookup_tcb(id) else {
         return Ok(match which {
             TcpQueueIoctl::Inq => inq_dead(id),
@@ -2908,7 +2930,18 @@ pub fn poll_state(id: u32) -> PollState {
         p.writable &= writable;
         p.err |= err;
     }
+    // `sk_is_readable`: what a sockmap verdict or redirect left to read.
+    let queued = crate::tcp_bpf::queued(id);
+    if queued != 0 {
+        p.readable = true;
+        p.rcv_bytes = p.rcv_bytes.saturating_add(queued);
+    }
     p
+}
+
+/// In-order bytes waiting in connection `id`'s receive queue.
+pub(crate) fn queued_bytes(id: u32) -> usize {
+    lookup_tcb(id).map_or(0, |t| t.lock().recv_buf.in_order_len())
 }
 
 fn poll_state_tcp(id: u32) -> PollState {
@@ -3124,6 +3157,9 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
 pub fn readable(id: u32) -> bool {
     if let Some((readable, _, _)) = crate::xfrm::espintcp::poll(id) {
         return readable;
+    }
+    if crate::tcp_bpf::queued(id) != 0 {
+        return true;
     }
     match lookup_tcb(id) {
         Some(arc) => arc.lock().user_can_read(),
@@ -5952,6 +5988,11 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
             let id = arc.lock().id;
             crate::xfrm::espintcp::after_segment(id, dif);
         }
+        // `sk_data_ready` / `sk_write_space` of a socket in a sockmap.
+        if crate::tcp_bpf::any() {
+            let id = arc.lock().id;
+            crate::tcp_bpf::after_segment(id);
+        }
         return;
     }
     // LISTEN bucket: any listener on (dst | 0.0.0.0, dst_port) drives the
@@ -5995,6 +6036,10 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
             crate::xfrm::espintcp::after_segment(id, 0);
+        }
+        if crate::tcp_bpf::any() {
+            let id = arc.lock().id;
+            crate::tcp_bpf::after_segment(id);
         }
         return;
     }

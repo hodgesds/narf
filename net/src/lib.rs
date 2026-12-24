@@ -187,6 +187,7 @@ pub mod strparser;
 pub mod stun;
 pub mod tbf;
 pub mod tcp;
+pub mod tcp_bpf;
 pub mod tcp_stack;
 pub mod tls;
 pub mod tls_client;

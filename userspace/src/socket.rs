@@ -12580,6 +12580,9 @@ impl SocketFile {
                         // still send. `close()` on the ring also latched
                         // HUP, reporting a hangup for a mere SHUT_WR.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -12607,6 +12610,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -12795,14 +12800,19 @@ impl SocketFile {
     /// established association or stop listening, keeping any bound port.
     fn inet_stream_disconnect(self: &Arc<Self>) {
         self.inet_connecting.store(false, Ordering::Release);
+        // `tcp_set_state(sk, TCP_CLOSE)` unhashes, a listener too.
+        self.psock_unhash();
         let mut state = self.state.lock();
         match &*state {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
                 tx.close();
                 rx.close();
+                let (rx, tx) = (rx.clone(), tx.clone());
                 *state = SocketState::Fresh;
                 drop(state);
+                // The peer gets the RST.
+                Self::psock_loopback_fin(&rx, &tx, true);
                 // The socket is unbound again, so its port goes back.
                 self.inet_tcp_release_port();
                 self.inet6_release_port();
@@ -14150,6 +14160,9 @@ impl SocketFile {
                         // AF_INET arm): RDHUP for the peer, no HUP until
                         // both directions are closed.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -14171,6 +14184,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -14454,6 +14469,10 @@ impl SocketFile {
         {
             let id = *tcb_id;
             drop(state);
+            // A socket in a sockmap (`tcp_bpf_recvmsg`).
+            if let Some(r) = self.psock_tcp_recv(id, buf, flags) {
+                return r.map(|n| (n, None));
+            }
             // Ok(0) is EOF (peer FIN, or a shut-down / torn-down socket);
             // EAGAIN only when the connection is live with nothing queued.
             // Previously every empty read was EAGAIN, so a reader never saw
@@ -14946,6 +14965,10 @@ impl Drop for SocketFile {
         //   `err = -EPIPE`). Leaving rx open let a peer keep buffering into a
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
+        if let Some((rx, tx)) = self.loopback_rings() {
+            // `tcp_close`: a FIN, or an RST when received data was unread.
+            Self::psock_loopback_fin(&rx, &tx, rx.has_data());
+        }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
             // unread data leaves its peer ECONNRESET in `sk_err`. The peer's

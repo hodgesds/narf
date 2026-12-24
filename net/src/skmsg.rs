@@ -67,8 +67,10 @@
 //! // LINUX-GAP: Linux drains `ingress_skb` from a workqueue
 //! (`sk_psock_backlog`) and retries a full destination later on its own.
 //! NARF drains when the psock is next touched: a send or receive on the
-//! socket, new input, or a read of the ring this socket writes. Work parked
-//! behind a full destination waits for one of those.
+//! socket, new input, an acknowledgement that made send room on a
+//! kernel-TCP connection ([`crate::tcp_bpf::after_segment`]), or a read of
+//! the ring a loopback socket writes. Work parked behind a full destination
+//! waits for one of those.
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
@@ -593,6 +595,10 @@ impl Psock {
         if !self.is_live() {
             return Err(EPIPE);
         }
+        // `sock_map_link`: a listener only holds a place for redirects by
+        // reuseport programs; it takes no programs (`no_progs`).
+        let none = PsockProgs::default();
+        let progs = if self.listener { &none } else { progs };
         let start_rx = {
             let mut g = self.inner.lock();
             let have = &g.progs;

@@ -39,15 +39,16 @@
 //!   its psock instead of its receive ring while it has a receive verdict
 //!   ([`RingPsock`]), and what the verdict passes is written into that ring,
 //!   so `recv`, `poll` and every reader see it as ordinary received data.
-//! * **Close**: the psock leaves every map (`sock_map_close`).
+//! * **Receive**, kernel TCP: `narf_net::tcp_bpf` takes the connection's
+//!   received stream as segments arrive, and holds what the verdict passes
+//!   or another socket redirects here until this socket reads it.
+//! * **End of the connection** (`sock_map_unhash`): a connection that
+//!   reaches TCP_CLOSE or TIME-WAIT, by reset, by both ends' FINs or by
+//!   `connect(AF_UNSPEC)`, and a listener that is shut down, leave every
+//!   map; so does a socket that is closed (`sock_map_close`).
 //!
-//! // LINUX-GAP: the receive programs run only for a loopback connection
-//! (`SocketState::InetConnected` / `Inet6Connected`). A connection on the
-//! kernel TCP stack has no data-ready callback a psock could take over, so
-//! its SK_SKB programs never run and a redirect to its receive side is
-//! dropped; its SK_MSG verdict, and redirects out of it, work. UDP, AF_UNIX
-//! and vsock sockets cannot be added to a map (`EOPNOTSUPP`). A socket
-//! leaves its maps when it is closed, not when its connection ends.
+//! // LINUX-GAP: UDP, AF_UNIX and vsock sockets cannot be added to a map
+//! (`EOPNOTSUPP`).
 
 use super::*;
 use alloc::sync::Weak;
@@ -92,6 +93,10 @@ pub(crate) struct RingPsock {
     /// Fast path: `writer` is set.
     writer_on: AtomicBool,
     writer: IrqSafeSpinLock<Option<Weak<Psock>>>,
+    /// The writing end has sent its FIN (`shutdown(SHUT_WR)` or close). With
+    /// the FIN of the ring in the other direction, both ends are past
+    /// TCP_ESTABLISHED for good.
+    fin: AtomicBool,
 }
 
 impl RingPsock {
@@ -101,6 +106,7 @@ impl RingPsock {
             rx: IrqSafeSpinLock::new(None),
             writer_on: AtomicBool::new(false),
             writer: IrqSafeSpinLock::new(None),
+            fin: AtomicBool::new(false),
         }
     }
 
@@ -165,7 +171,7 @@ impl SocketFile {
     }
 
     /// The loopback rings of a connected stream socket: `(rx, tx)`.
-    fn loopback_rings(&self) -> Option<(Arc<RingBuf>, Arc<RingBuf>)> {
+    pub(super) fn loopback_rings(&self) -> Option<(Arc<RingBuf>, Arc<RingBuf>)> {
         match &*self.state.lock() {
             SocketState::InetConnected { rx, tx, .. }
             | SocketState::Inet6Connected { rx, tx, .. } => Some((rx.clone(), tx.clone())),
@@ -255,6 +261,17 @@ impl SocketFile {
         if let Some(tx) = tx {
             tx.psock.set_writer(&psock);
         }
+        if !listener {
+            if let Some(tcb) = self.kernel_tcb_id() {
+                narf_net::tcp_bpf::attach(tcb, &psock);
+            }
+            // Linux adds the socket under its lock. A connection that ended
+            // before the psock was in place was not unhashed.
+            if !self.psock_tcp_state().0 {
+                skmsg::release(&psock);
+                return Err(EOPNOTSUPP);
+            }
+        }
         Ok(psock)
     }
 
@@ -326,6 +343,49 @@ impl SocketFile {
         }
     }
 
+    /// `tcp_bpf_recvmsg`: a read of kernel-TCP connection `tcb` while this
+    /// socket has a psock. `None`: TCP answers it.
+    pub(super) fn psock_tcp_recv(
+        &self,
+        tcb: u32,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> Option<Result<usize, SockError>> {
+        if !self.psock.on.load(Ordering::Acquire) {
+            return None;
+        }
+        narf_net::tcp_bpf::recv(tcb, buf, flags & MSG_PEEK != 0)
+            .map(|r| r.map_err(SockError::from_stack))
+    }
+
+    /// `sock_map_unhash`: this socket reached TCP_CLOSE while it stays open
+    /// (a listener that stopped, `tcp_disconnect`), so it leaves every map.
+    /// Not to be called with `self.state` locked.
+    pub(super) fn psock_unhash(&self) {
+        if let Some(psock) = self.psock() {
+            skmsg::release(&psock);
+        }
+    }
+
+    /// This end of the loopback connection `(rx, tx)` sent its FIN, or with
+    /// `reset` an RST. After both ends' FINs, or a reset, both sockets are
+    /// in TCP_CLOSE or TIME-WAIT and leave their maps (`sock_map_unhash`).
+    /// Not to be called with `self.state` locked.
+    pub(super) fn psock_loopback_fin(rx: &RingBuf, tx: &RingBuf, reset: bool) {
+        tx.psock.fin.store(true, Ordering::SeqCst);
+        if reset {
+            rx.psock.fin.store(true, Ordering::SeqCst);
+        }
+        if !rx.psock.fin.load(Ordering::SeqCst) {
+            return;
+        }
+        for ring in [rx, tx] {
+            if let Some(psock) = ring.psock.writer_psock() {
+                skmsg::release(&psock);
+            }
+        }
+    }
+
     /// `sock_map_close`: the socket is going away, so its psock leaves every
     /// map. Called from `Drop`, when nothing else can reach the socket.
     pub(super) fn psock_release(&self) {
@@ -338,13 +398,17 @@ impl SocketFile {
         if let Some((rx, tx)) = self.loopback_rings() {
             rx.psock.clear_rx(Arc::as_ptr(&psock));
             tx.psock.clear_writer(Arc::as_ptr(&psock));
+        } else if let Some(tcb) = self.kernel_tcb_id() {
+            narf_net::tcp_bpf::detach(tcb, Arc::as_ptr(&psock));
         }
     }
 }
 
 impl PsockSocket for SocketFile {
     fn psock_ingress(&self, data: &[u8]) -> Option<usize> {
-        let (rx, _) = self.loopback_rings()?;
+        let Some((rx, _)) = self.loopback_rings() else {
+            return narf_net::tcp_bpf::ingress(self.kernel_tcb_id()?, data);
+        };
         let n = rx.write(data).unwrap_or(0);
         if n > 0 {
             rx.wake_reader();
@@ -429,7 +493,9 @@ impl PsockSocket for SocketFile {
 
     fn psock_set_rx(&self, psock: Option<&Arc<Psock>>) -> bool {
         let Some((rx, _)) = self.loopback_rings() else {
-            return false;
+            return self
+                .kernel_tcb_id()
+                .is_some_and(|tcb| narf_net::tcp_bpf::set_rx(tcb, psock.is_some()));
         };
         rx.psock.set_rx(psock);
         true
@@ -448,6 +514,8 @@ impl PsockSocket for SocketFile {
         if let Some((rx, tx)) = self.loopback_rings() {
             rx.psock.clear_rx(psock);
             tx.psock.clear_writer(psock);
+        } else if let Some(tcb) = self.kernel_tcb_id() {
+            narf_net::tcp_bpf::detach(tcb, psock);
         }
     }
 }

@@ -3554,6 +3554,23 @@ link; `release(psock)` takes it out of every map (`PsockMap::unlink`).
   `MAX_REDIRECT_DEPTH` psocks deep in one call, stream messages at most
   `STRP_MAX_MSG` bytes. LINUX-GAP: no backlog work item; a backlog drains
   when its psock is next touched.
+- A listener's psock takes no programs (`sock_map_link`, `no_progs`).
+
+`narf_net::tcp_bpf` puts a psock on a kernel-TCP connection
+(`tcp_bpf.c`): `attach(tcb, psock)` / `detach(tcb, psock)`, `set_rx(tcb,
+on)` when its receive programs start and stop. TCP calls
+`after_segment(tcb)` once a segment is processed: with a receive verdict
+the queued bytes are taken and judged in order (`sk_psock_verdict_data_ready`
+/ `sk_psock_strp_data_ready`), as far as the backlog has room, so a slow
+reader closes TCP's window; the backlog is drained again
+(`sk_psock_write_space`). `ingress(tcb, data)` queues bytes for the
+socket's reader (`ingress_msg`, at most `PSOCK_BACKLOG_MAX`), which
+`recv(tcb, buf, peek) -> Option<Result<usize, i32>>` returns before TCP's
+(`tcp_bpf_recvmsg{,_parser}`; `None`: ask TCP), `poll_state` / `readable`
+count as readable and `queue_ioctl(Inq)` reports (`tcp_bpf_ioctl`: TCP's
+own queue only without a receive verdict). A connection that reaches
+TIME-WAIT or CLOSED is unhashed (`unhash(tcb)`, `sock_map_unhash`): its
+psock is released from every map.
 
 ## 4. Invariants & safety properties
 
