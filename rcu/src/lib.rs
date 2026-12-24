@@ -387,13 +387,16 @@ impl<T: Send + 'static> Drop for Atomic<T> {
 /// the `!Send` bound — see §3.3).
 #[derive(Debug)]
 pub struct ReadGuard<'g> {
+    /// The CPU this reader is counted on.
+    cell: &'static qsbr::CpuCell,
     _not_send: PhantomData<*const ()>,
     _phantom: PhantomData<&'g ()>,
 }
 
 impl<'g> ReadGuard<'g> {
-    fn new() -> Self {
+    fn new(cell: &'static qsbr::CpuCell) -> Self {
         Self {
+            cell,
             _not_send: PhantomData,
             _phantom: PhantomData,
         }
@@ -402,14 +405,13 @@ impl<'g> ReadGuard<'g> {
 
 impl<'g> Drop for ReadGuard<'g> {
     fn drop(&mut self) {
-        qsbr::reader_unpin();
+        qsbr::reader_unpin(self.cell);
     }
 }
 
 /// Obtain a QSBR reader pin.
 pub fn pin() -> ReadGuard<'static> {
-    qsbr::reader_pin();
-    ReadGuard::new()
+    ReadGuard::new(qsbr::reader_pin())
 }
 
 // ── defer_drop + enqueue ────────────────────────────────────────────

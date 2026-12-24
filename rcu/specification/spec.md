@@ -121,7 +121,12 @@ Global default per call site is chosen by the consumer; NARF picks:
   `rcu::report_quiescent()` at every poll boundary — O(1), typically
   one per-CPU atomic store.
 - `pin()` bumps a per-CPU "reader-in-flight" counter; dropping the
-  guard bumps it down. **Read path is nearly free.**
+  guard bumps it down. **Read path is nearly free.** Preemptible kernel
+  code can be moved to another CPU between any two instructions, so
+  `pin()` masks interrupts while it looks its CPU up and bumps the
+  counter; the guard keeps the CPU it is counted on. For the same reason
+  a deferred-drop list is looked up with interrupts masked, and a
+  grace-period wait reports its CPU with them masked.
 - `sync()` samples the global epoch, then awaits until every CPU has
   passed a quiescent boundary beyond that epoch. Written as:
 
