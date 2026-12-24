@@ -3085,3 +3085,51 @@ fn smoke_rack_timer_and_tlp_probe_retransmit() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_rack_timer_and_tlp_probe_retransmit);
+
+/// A tick that finds the loss probe and the RTO due runs the earlier one
+/// only: a probe leaves the RTO for later, and an RTO sends no probe.
+fn smoke_late_tick_runs_probe_or_rto() -> TestResult {
+    let local = [10, 79, 0, 1];
+    let peer = reset("tlprto", local);
+    let id = established(local, 40_201, peer, 80);
+    let Some(arc) = lookup_tcb(id) else {
+        return TestResult::Fail("connection vanished");
+    };
+    let _ = __with_tcb_mut(id, |t| {
+        t.snd_wnd = 65_535;
+        t.cong.cwnd = 1 << 20;
+        t.nagle_enabled = false;
+        t.rtt.sample(10_000_000);
+    });
+    if send(id, &pattern(3000)) != Ok(3000) {
+        return TestResult::Fail("the data was not sent");
+    }
+    let _ = drain();
+    let _ = __with_tcb_mut(id, |t| {
+        t.tlp_deadline_cycles = 1;
+        t.retx_deadline_cycles = 2;
+    });
+    tick_retransmit(&arc);
+    let probe = __with_tcb(id, |t| {
+        (
+            t.total_retrans,
+            t.tlp_probes_out,
+            t.rto_count,
+            t.retx_deadline_cycles > 2,
+        )
+    });
+    if probe != Some((1, 1, 0, true)) {
+        return TestResult::Fail("a due probe did not run alone and arm the RTO anew");
+    }
+    let _ = __with_tcb_mut(id, |t| {
+        t.retx_deadline_cycles = 1;
+        t.tlp_deadline_cycles = 2;
+    });
+    tick_retransmit(&arc);
+    let rto = __with_tcb(id, |t| (t.total_retrans, t.tlp_probes_out, t.rto_count));
+    if rto != Some((2, 1, 1)) {
+        return TestResult::Fail("an RTO due before the probe did not run alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_late_tick_runs_probe_or_rto);
