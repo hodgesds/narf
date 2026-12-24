@@ -3224,10 +3224,22 @@ fn wait_idle(state: &GemState, arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// `amdgpu_gem_op_ioctl`.
+/// Whether the `padding` of a `drm_amdgpu_gem_op` is 0. Programs built before
+/// Linux 6.17 pass 16 bytes, without the last two fields, which then count as 0
+/// (`drm_ioctl`).
+fn op_padding_is_zero(cmd: u32, arg: usize) -> Result<bool, FsError> {
+    if drm_uapi::ioc_size(cmd) < 24 {
+        return Ok(true);
+    }
+    // SAFETY: as above.
+    let padding = unsafe { copy_in(arg.wrapping_add(20), 4)? };
+    Ok(padding.iter().all(|byte| *byte == 0))
+}
+
+/// `amdgpu_gem_op_ioctl`, by the 16 bytes that every caller passes.
 fn op(state: &GemState, arg: usize) -> Result<u64, FsError> {
     // SAFETY: as above.
-    let bytes = unsafe { copy_in(arg, 24)? };
+    let bytes = unsafe { copy_in(arg, 16)? };
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let which = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let value = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -3255,6 +3267,12 @@ fn op(state: &GemState, arg: usize) -> Result<u64, FsError> {
         // Linux records a preference here; validation applies it later.
         // Pinned objects retain their existing placement until unpinned.
         uapi::AMDGPU_GEM_OP_SET_PLACEMENT => {
+            if object.is_foreign() && value & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0 {
+                return Err(FsError::InvalidData);
+            }
+            if object.is_userptr() {
+                return Err(FsError::OperationNotPermitted);
+            }
             // Serialize policy changes with the allowed-domain check and
             // backing commit; logical sharing no longer pins a move.
             let _placement = object.placement.lock();
@@ -3306,7 +3324,12 @@ pub fn dispatch(cmd: u32, arg: usize, state: &GemState) -> Result<u64, FsError> 
         uapi::DRM_AMDGPU_GEM_CREATE => create(state, arg),
         uapi::DRM_AMDGPU_GEM_MMAP => mmap(state, arg),
         uapi::DRM_AMDGPU_GEM_WAIT_IDLE => wait_idle(state, arg),
-        uapi::DRM_AMDGPU_GEM_OP => op(state, arg),
+        uapi::DRM_AMDGPU_GEM_OP => {
+            if !op_padding_is_zero(cmd, arg)? {
+                return Err(FsError::InvalidData);
+            }
+            op(state, arg)
+        }
         uapi::DRM_AMDGPU_GEM_METADATA => metadata(state, arg),
         uapi::DRM_AMDGPU_GEM_USERPTR => userptr(state, arg),
         _ => Err(FsError::Unsupported),
