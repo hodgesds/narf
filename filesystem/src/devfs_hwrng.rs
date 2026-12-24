@@ -15,9 +15,10 @@
 //!   the source stays empty; an `O_NONBLOCK` read returns `EAGAIN` when
 //!   nothing is available now. A short read returns what was read.
 //! - A signal ends the read between two chunks, and while it waits for
-//!   another reader: with what was read, or `EINTR`. A task that has to
-//!   freeze for a system sleep stops there too, and reads on, if it had
-//!   nothing yet, once it is thawed.
+//!   another reader: with what was read, or with `-ERESTARTSYS`
+//!   ([`FsError::Restart`]), which a handler without `SA_RESTART` turns
+//!   into `EINTR`. A task that has to freeze for a system sleep stops there
+//!   too, and its call runs again once it is thawed.
 //! - Writes and seeks are refused; the node is mode 0600, as devtmpfs
 //!   creates it for a misc device without a mode.
 //!
@@ -41,7 +42,7 @@ fn fs_error(e: HwRngError) -> FsError {
     match e {
         HwRngError::NoDevice => FsError::NoDevice,
         HwRngError::WouldBlock => FsError::WouldBlock,
-        HwRngError::Interrupted => FsError::Interrupted,
+        HwRngError::Interrupted => FsError::Restart,
         HwRngError::Invalid | HwRngError::Exists => FsError::InvalidData,
         HwRngError::Io => FsError::Io(narf_block::BlockError::IOError),
     }
@@ -51,10 +52,6 @@ fn fs_error(e: HwRngError) -> FsError {
 /// task that has to freeze as well).
 struct ReadSignals {
     task: SignalWatch,
-    /// A blocking read. One with `O_NONBLOCK` does not stop for the
-    /// freezer while it waits for another reader, which is not for long:
-    /// it could not tell its caller to come back.
-    wait: bool,
 }
 
 impl hwrng::Interrupt for ReadSignals {
@@ -64,7 +61,7 @@ impl hwrng::Interrupt for ReadSignals {
 
     fn sleep(&mut self, waker: &Waker) -> bool {
         self.task.arm(waker);
-        if self.task.interrupted() || (self.wait && self.task.freezing()) {
+        if self.pending() {
             return true;
         }
         self.task.sleep_interruptible();
@@ -91,21 +88,12 @@ impl FileOps for DevHwRng {
         // (`reading_mutex`, which Linux waits for with `O_NONBLOCK`
         // too) and while the source waits for its device.
         Box::pin(async move {
-            let wait = !options.nonblocking;
             let mut signals = ReadSignals {
                 task: SignalWatch::new(),
-                wait,
             };
-            let read = hwrng::read_sleeping(buf, wait, &mut signals).await;
-            match read {
-                // Only the freezer, and nothing read: the caller parks at a
-                // freeze point and issues the read again, as Linux restarts
-                // it after its made-up signal.
-                Err(HwRngError::Interrupted) if wait && !signals.task.interrupted() => {
-                    Err(FsError::WouldBlock)
-                }
-                read => read.map_err(fs_error),
-            }
+            hwrng::read_sleeping(buf, !options.nonblocking, &mut signals)
+                .await
+                .map_err(fs_error)
         })
     }
 
@@ -148,7 +136,9 @@ impl FileOps for DevHwRng {
 fn devfs_hwrng_node_reads_current_source() -> narf_kernel_test::TestResult {
     use crate::killable::{replace_kill_hooks, KillHooks};
     use alloc::string::String;
+    use core::future::Future;
     use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use core::task::Context;
     use narf_kernel_test::TestResult;
 
     struct Counter(AtomicU8);
@@ -158,6 +148,17 @@ fn devfs_hwrng_node_reads_current_source() -> narf_kernel_test::TestResult {
                 *b = self.0.fetch_add(1, Ordering::Relaxed);
             }
             Ok(buf.len())
+        }
+    }
+
+    /// A source whose read goes on until it is given up.
+    struct Stuck;
+    impl hwrng::HwRng for Stuck {
+        fn read(&self, _buf: &mut [u8], _wait: bool) -> Result<usize, HwRngError> {
+            Ok(0)
+        }
+        fn read_sleeping<'a>(&'a self, _buf: &'a mut [u8], _wait: bool) -> hwrng::HwRngRead<'a> {
+            Box::pin(core::future::pending())
         }
     }
 
@@ -209,10 +210,31 @@ fn devfs_hwrng_node_reads_current_source() -> narf_kernel_test::TestResult {
     let got_freeze = narf_scheduler::block_on_spin(dev.read(0, &mut cut));
     FREEZING.store(false, Ordering::SeqCst);
     let got_whole = narf_scheduler::block_on_spin(dev.read(0, &mut cut));
+    // A read that has to stop while another has the source, and so has
+    // nothing yet, is to run again, with O_NONBLOCK too.
+    let stuck = String::from("kt-devfs-hwrng-stuck");
+    let _ = hwrng::register(&stuck, 1024, Arc::new(Stuck));
+    let _ = hwrng::store_current(&stuck);
+    let mut first_buf = [0u8; 4];
+    let mut first = dev.read(0, &mut first_buf);
+    let mut cx = Context::from_waker(Waker::noop());
+    let first_waits = first.as_mut().poll(&mut cx).is_pending();
+    let mut stopped = [Ok(0); 4];
+    for (i, got) in stopped.iter_mut().enumerate() {
+        let flag = if i < 2 { &SIGNAL } else { &FREEZING };
+        let options = ReadOptions {
+            nonblocking: i % 2 == 1,
+        };
+        flag.store(true, Ordering::SeqCst);
+        *got = narf_scheduler::block_on_spin(dev.read_with_options(0, &mut cut, options));
+        flag.store(false, Ordering::SeqCst);
+    }
+    drop(first);
     replace_kill_hooks(hooks);
     let _ = hwrng::store_current("none");
     let mut none = [0u8; 4];
     let got_none = narf_scheduler::block_on_spin(dev.read(0, &mut none));
+    hwrng::unregister(&stuck);
     hwrng::unregister(&name);
     hwrng::__test_restore(&saved);
     hwrng::__test_set_feeder_autostart(autostart);
@@ -227,6 +249,9 @@ fn devfs_hwrng_node_reads_current_source() -> narf_kernel_test::TestResult {
     }
     if got_whole != Ok(200) {
         return TestResult::Fail("a read without a signal came back short");
+    }
+    if !first_waits || stopped != [Err(FsError::Restart); 4] {
+        return TestResult::Fail("a signal or the freezer did not have an empty read restarted");
     }
     if got_none != Err(FsError::NoDevice) {
         return TestResult::Fail("/dev/hwrng with no current source must be ENODEV");

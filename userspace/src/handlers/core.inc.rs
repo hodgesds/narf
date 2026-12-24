@@ -3111,7 +3111,8 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::BadChecksum => 74, // EBADMSG
                         narf_filesystem::FsError::NameTooLong => 36, // ENAMETOOLONG
                         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-                        narf_filesystem::FsError::Interrupted => 4, // EINTR
+                        narf_filesystem::FsError::Interrupted
+                        | narf_filesystem::FsError::Restart => 4, // EINTR
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::NoSpace => 28,
@@ -7090,7 +7091,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::BadChecksum => EBADMSG,
         narf_filesystem::FsError::NameTooLong => ENAMETOOLONG,
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-        narf_filesystem::FsError::Interrupted => EINTR,
+        narf_filesystem::FsError::Interrupted | narf_filesystem::FsError::Restart => EINTR,
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::Deadlock => EDEADLK,
@@ -13514,6 +13515,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     let rwf = if v2 { a.arg5 } else { 0 };
     let total = match transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf) {
         Ok(total) => total,
+        Err(narf_lib::errno::ERESTARTSYS) => {
+            handler_sys_read::restart_read(ctx);
+            return;
+        }
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
@@ -13531,7 +13536,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
 /// `count` bytes, the length of `iovecs`, through a descriptor whose access
 /// mode and `rw_verify_area` the caller has checked. An `io_submit(2)` PREADV
 /// or PWRITEV is the same transfer, so it runs here too. The result is the
-/// bytes moved or a positive errno.
+/// bytes moved or a positive errno; `ERESTARTSYS` is the caller's to act on.
 fn transfer_iovecs_at(
     task: u64,
     endpoint: &CopyFdEndpoint,
@@ -13653,6 +13658,9 @@ fn transfer_iovecs_at(
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
                 return Err(EAGAIN);
+            }
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                return Err(narf_lib::errno::ERESTARTSYS);
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 if endpoint.epipe_raises_sigpipe() {

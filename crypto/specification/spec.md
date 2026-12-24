@@ -254,7 +254,8 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   lock against itself; the core calls `HwRng::read_sleeping`, in which a
   source that waits for its device sleeps. A signal of a `/dev/hwrng`
   reader, or the freezer, ends its read between two chunks and while it
-  waits for its turn (Linux `rng_dev_read`). `unregister` returns once no
+  waits for its turn: with the bytes it has, or, with none, so that the
+  call runs again (`-ERESTARTSYS`, Linux `rng_dev_read`). `unregister` returns once no
   read of the source is in flight and its `cleanup` has run (Linux
   `hwrng_unregister`, `cleanup_done`); it is called from process context.
 
