@@ -286,6 +286,24 @@ fn smoke_cache_aware_numa_node_wins() -> TestResult {
 }
 kernel_test_in!("scheduler/cache_aware", smoke_cache_aware_numa_node_wins);
 
+/// Whether `slot`, which belongs to the cache of this CPU, is kept there when
+/// only `idle` is idle on it. Another cache's CPU asks.
+pub(crate) fn kept_for(idle: usize, slot: &crate::TaskSlot) -> bool {
+    let src = narf_lib::percpu::current_cpu();
+    let pull = Pull {
+        src,
+        dst: src,
+        now: narf_time::now_cycles(),
+        usage: (Usage::default(), Usage::default()),
+        idle: Cell::new(Some(CpuMask::single(idle))),
+        left_to: Cell::new(CpuMask::EMPTY),
+        left_cookie: Cell::new(0),
+    };
+    let kept = pull.keeps(slot);
+    kept && pull.left_to.get() == CpuMask::single(idle)
+        && pull.left_cookie.get() == slot.awake.core_cookie.load(Ordering::Relaxed)
+}
+
 /// A thread waits for its cache only while a CPU there is idle and may run it,
 /// and not for long, however often it is dispatched meanwhile.
 fn smoke_cache_aware_never_queues_beside_idle_cpus() -> TestResult {

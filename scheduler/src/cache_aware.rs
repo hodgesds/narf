@@ -65,7 +65,7 @@ use crate::cpu_capacity::{capacity_greater, capacity_of, fits_capacity};
 use crate::cputime::TaskCputime;
 use crate::priority::SchedClass;
 use crate::topology::{self, ActivePush, CpuView, SchedTopology};
-use crate::{isolation, tunables};
+use crate::{core_sched, isolation, tunables};
 
 /// `sysctl_sched_cache_user`.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -668,10 +668,11 @@ impl Pull {
     /// the lock of the queue that `slot` is in.
     ///
     /// Only while another CPU of that cache is idle, big enough for the task and
-    /// allowed to run it, and not for long ([`may_hold`]): no task waits on one
-    /// cache while only CPUs of others are idle. Linux lets such a task wait until
-    /// the averages of the two caches have moved, since a refusal does not count
-    /// as a failure there (`LBF_LLC_PINNED`).
+    /// allowed to run it, by the cookie of its core too, and not for long
+    /// ([`may_hold`]): no task waits on one cache while only CPUs of others are
+    /// idle. Linux lets such a task wait until the averages of the two caches
+    /// have moved, since a refusal does not count as a failure there
+    /// (`LBF_LLC_PINNED`).
     pub(crate) fn refuses(&self, slot: &crate::TaskSlot) -> bool {
         !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
             && self.verdict(slot) == Verdict::Forbid
@@ -680,13 +681,13 @@ impl Pull {
 
     /// [`Self::holds`] for `slot`, and what [`Self::hand_over`] needs of it.
     fn keeps(&self, slot: &crate::TaskSlot) -> bool {
+        let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
         let kept = self.holds(
             slot.spec.affinity.allowed.mask(),
-            |cpus| self.big_enough(cpus, slot),
+            |cpus| self.big_enough(core_sched::accepting(cpus, cookie), slot),
             &slot.awake.cache_held,
         );
         if kept {
-            let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
             self.left_cookie.set(cookie);
         }
         kept
@@ -850,4 +851,4 @@ fn push_to_preferred(
 
 #[cfg(feature = "kernel-test")]
 #[path = "cache_aware_tests.rs"]
-mod tests;
+pub(crate) mod tests;

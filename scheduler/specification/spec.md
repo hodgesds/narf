@@ -1819,8 +1819,9 @@ pub struct TaskSpec {
     comes first.
   - *Nothing waits on one cache while only CPUs of others are idle.* An idle CPU
     of another cache leaves a waiting thread that `can_migrate_llc` keeps where
-    it is only while another CPU of the thread's cache is idle, in its affinity
-    and, where CPUs are of unequal capacity, big enough for it. It then wakes
+    it is only while another CPU of the thread's cache is idle, in its affinity,
+    on a core that takes its cookie (§3.3.1) and, where CPUs are of unequal
+    capacity, big enough for it. It then wakes
     such a CPU for the thread. It does so for at most 10 ms, counted from the
     first time and not from when the thread began to wait, since each of two
     busy threads that share a CPU is dispatched every few milliseconds; for the
