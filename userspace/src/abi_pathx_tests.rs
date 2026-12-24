@@ -4762,6 +4762,194 @@ fn smoke_abi_pathx_utimensat_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_pathx_utimensat_neg);
 
+/// `utimensat` reaches a directory and a symlink as well as a file, by path
+/// and by descriptor, with times before 1970 and at the epoch itself.
+fn smoke_abi_pathx_utimensat_every_inode_type() -> TestResult {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    with_memfs("/p2", "p2", &[("f", b"hi")], || {
+        let (file, dir, link) = (b"/p2/f\0", b"/p2/d\0", b"/p2/l\0");
+        let made = call(
+            Syscall::Mkdirat.raw(),
+            a2(AT_FDCWD, dir.as_ptr() as u64, 0o755),
+        );
+        let linked = call(
+            Syscall::Symlinkat.raw(),
+            a2(file.as_ptr() as u64, AT_FDCWD, link.as_ptr() as u64),
+        );
+        if (made, linked) != (Some(0), Some(0)) {
+            return Err("could not make a directory and a symlink");
+        }
+        let shown = |path: &[u8]| {
+            let mut sb = [0u8; STAT_SIZE];
+            match call_lstat(path.as_ptr() as u64, sb.as_mut_ptr() as u64) {
+                Some(0) => Ok(stat_times(&sb)),
+                _ => Err("lstat failed"),
+            }
+        };
+        let set = |dirfd: u64, path: u64, times: [(i64, i64); 2]| {
+            let times = times.map(|(sec, nsec)| [sec, nsec]);
+            let args = a3(dirfd, path, times.as_ptr() as u64, AT_SYMLINK_NOFOLLOW);
+            let args = SyscallArgs {
+                arg3: if path == 0 { 0 } else { args.arg3 },
+                ..args
+            };
+            match call(Syscall::Utimensat.raw(), args) {
+                Some(0) => Ok(()),
+                _ => Err("utimensat failed"),
+            }
+        };
+        let old = [(-315_619_200, 5), (-1, 999_999_999)];
+        for path in [&file[..], &dir[..], &link[..]] {
+            set(AT_FDCWD, path.as_ptr() as u64, old)?;
+            if shown(path)? != old {
+                return Err("a time before 1970 was not stored");
+            }
+            set(AT_FDCWD, path.as_ptr() as u64, [(0, 0), (0, UTIME_OMIT)])?;
+            if shown(path)? != [(0, 0), old[1]] {
+                return Err("an atime at the epoch was not shown");
+            }
+        }
+        for path in [&file[..], &dir[..]] {
+            let fd = open_fd(path)?;
+            let new = [(1_600_000_000, 1), (1_700_000_000, 2)];
+            set(u64::from(fd), 0, new)?;
+            if shown(path)? != new {
+                return Err("futimens did not store the times");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_pathx_utimensat_every_inode_type);
+
+/// `futimens(fd, times)` works, and `fstat` shows them.
+fn futimens_shows(fd: u64, times: [(i64, i64); 2]) -> Result<(), &'static str> {
+    let raw = times.map(|(sec, nsec)| [sec, nsec]);
+    if call(Syscall::Utimensat.raw(), a3(fd, 0, raw.as_ptr() as u64, 0)) != Some(0) {
+        return Err("futimens failed");
+    }
+    let mut sb = [0u8; STAT_SIZE];
+    match call(Syscall::Fstat.raw(), a1(fd, sb.as_mut_ptr() as u64)) {
+        Some(0) if stat_times(&sb) == times => Ok(()),
+        _ => Err("fstat does not show the times that futimens set"),
+    }
+}
+
+/// `may_setattr` asks for the owner of any inode that a descriptor names, and
+/// not only of a file or a directory.
+fn smoke_abi_pathx_utimensat_fd_checks_the_owner() -> TestResult {
+    const O_PATH: u64 = 0o10000000;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const S_IFIFO: u64 = 0o010000;
+    with_memfs("/p2", "p2", &[("f", b"hi")], || {
+        let fifo = b"/p2/p\0";
+        let made = call(
+            Syscall::Mknodat.raw(),
+            a3(AT_FDCWD, fifo.as_ptr() as u64, S_IFIFO | 0o600, 0),
+        );
+        if made != Some(0) {
+            return Err("mknod of a FIFO failed");
+        }
+        let fd = match call_open(fifo.as_ptr() as u64, O_PATH) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open(O_PATH) of a FIFO failed"),
+        };
+        let times = [[1_600_000_000i64, 0], [1_600_000_000, 0]];
+        let set = |times: u64| {
+            let empty = b"\0";
+            call(
+                Syscall::Utimensat.raw(),
+                a3(fd, empty.as_ptr() as u64, times, AT_EMPTY_PATH),
+            )
+        };
+        if set(times.as_ptr() as u64) != Some(0) {
+            return Err("the owner could not set a FIFO's times");
+        }
+        // Through an open one too.
+        let open = match call_open(fifo.as_ptr() as u64, 0o2 | 0o4000) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open of a FIFO failed"),
+        };
+        let new = [(1_600_000_001i64, 2i64), (1_700_000_000, 3)];
+        futimens_shows(open, new)?;
+        if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
+            return Err("setresuid failed");
+        }
+        if set(times.as_ptr() as u64) != Some(EPERM) {
+            return Err("a stranger's explicit times were not -EPERM");
+        }
+        if set(0) != Some(EACCES) {
+            return Err("a stranger's touch was not -EACCES");
+        }
+        // A memfd belongs to whoever made it.
+        match call(Syscall::MemfdCreate.raw(), a1(c"t".as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => futimens_shows(fd as u64, new),
+            _ => Err("memfd_create failed"),
+        }
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_pathx_utimensat_fd_checks_the_owner);
+
+/// A file whose filesystem answers a timestamp change with `self.0`.
+struct TimesAnswer(narf_filesystem::FsError);
+
+impl narf_filesystem::FileOps for TimesAnswer {
+    fn read<'a>(
+        &'a self,
+        _offset: u64,
+        _buf: &'a mut [u8],
+    ) -> narf_filesystem::FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Ok(0) })
+    }
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { Ok(buf.len()) })
+    }
+    fn stat(&self) -> narf_filesystem::Stat {
+        narf_filesystem::Stat {
+            size: 0,
+            blocks: 0,
+            mode: narf_filesystem::Mode::FILE_RW,
+            mtime_cycles: 0,
+        }
+    }
+    fn set_times(
+        &self,
+        _atime_ns: Option<narf_filesystem::WallNs>,
+        _mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), narf_filesystem::FsError> {
+        Err(self.0)
+    }
+}
+
+/// An error from the filesystem reaches the caller of `utimensat`: `touch` on
+/// a full or failed disk used to report success. A filesystem that stores no
+/// times still accepts the call.
+fn smoke_abi_pathx_utimensat_reports_errors() -> TestResult {
+    use narf_filesystem::FsError;
+    with_setup(|| {
+        for (answer, want) in [
+            (FsError::NoSpace, ENOSPC),
+            (FsError::ReadOnly, EROFS),
+            (FsError::Corrupted, -117),
+            (FsError::Unsupported, 0),
+        ] {
+            let entry = crate::fd::FdEntry {
+                ops: alloc::sync::Arc::new(TimesAnswer(answer)),
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            };
+            let fd = crate::fd::install(FAKE_TASK, entry).ok_or("no descriptor")?;
+            if call(Syscall::Utimensat.raw(), a3(u64::from(fd), 0, 0, 0)) != Some(want) {
+                return Err("utimensat did not report what the filesystem said");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_pathx_utimensat_reports_errors);
+
 // ── local helper ───────────────────────────────────────────────────
 
 /// Open `path` (NUL-terminated, absolute) and return its fd. flags=0;

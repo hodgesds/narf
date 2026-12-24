@@ -577,10 +577,12 @@ fn smoke_9p_file_reports_server_times() -> TestResult {
         _ => return TestResult::Fail("lookup failed"),
     };
     let attrs = file.inode_attrs();
-    if attrs.mtime_ns != u64::from(MTIME) * NS || attrs.atime_ns != u64::from(ATIME) * NS {
+    if attrs.mtime_ns != (u64::from(MTIME) * NS).into()
+        || attrs.atime_ns != (u64::from(ATIME) * NS).into()
+    {
         return TestResult::Fail("lookup did not carry the server's atime/mtime");
     }
-    if attrs.ctime_ns != u64::from(MTIME) * NS {
+    if attrs.ctime_ns != (u64::from(MTIME) * NS).into() {
         return TestResult::Fail("9P2000 ctime must mirror mtime (v9fs_stat2inode)");
     }
     if file.stat().mtime_cycles != narf_time::ns_to_cycles(u64::from(MTIME) * NS) {
@@ -600,7 +602,7 @@ fn smoke_9p_file_reports_server_times() -> TestResult {
     if st.mtime_cycles == u64::from(MTIME2) {
         return TestResult::Fail("stat_async still reports raw seconds as cycles");
     }
-    if file.inode_attrs().mtime_ns != u64::from(MTIME2) * NS {
+    if file.inode_attrs().mtime_ns != (u64::from(MTIME2) * NS).into() {
         return TestResult::Fail("stat_async did not refresh the cached mtime");
     }
     TestResult::Pass
@@ -621,11 +623,11 @@ fn smoke_9p_dir_reports_mtime() -> TestResult {
     };
     let root = vol.root();
     let want = u64::from(ROOT_MTIME) * NS;
-    if root.dir_mtime_ns() != want {
+    if root.dir_mtime_ns() != want.into() {
         return TestResult::Fail("root dir_mtime_ns is not the server's mtime");
     }
     let attrs = root.inode_attrs();
-    if attrs.mtime_ns != want || attrs.atime_ns != u64::from(ROOT_ATIME) * NS {
+    if attrs.mtime_ns != want.into() || attrs.atime_ns != (u64::from(ROOT_ATIME) * NS).into() {
         return TestResult::Fail("root InodeAttrs times are not the server's");
     }
     // Negative: a server reporting the epoch is reported as the epoch, not

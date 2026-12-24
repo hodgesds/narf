@@ -1189,13 +1189,13 @@ fn smoke_fat_file_reports_exact_times() -> TestResult {
         _ => return TestResult::Fail("lookup NARF.TXT failed"),
     };
     let attrs = file.inode_attrs();
-    if attrs.mtime_ns != UNIX_2023 * NS {
+    if attrs.mtime_ns != (UNIX_2023 * NS).into() {
         return TestResult::Fail("file mtime_ns is not the DOS write date/time");
     }
     if attrs.ctime_ns != attrs.mtime_ns {
         return TestResult::Fail("FAT ctime must equal mtime (one on-disk field)");
     }
-    if attrs.atime_ns != 1_700_006_400 * NS {
+    if attrs.atime_ns != (1_700_006_400 * NS).into() {
         return TestResult::Fail("file atime_ns is not the access date at midnight");
     }
     if file.stat().mtime_cycles != narf_time::ns_to_cycles(UNIX_2023 * NS) {
@@ -1209,7 +1209,7 @@ fn smoke_fat_file_reports_exact_times() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("re-lookup failed"),
     };
-    if again.inode_attrs().mtime_ns != UNIX_2023 * NS {
+    if again.inode_attrs().mtime_ns != (UNIX_2023 * NS).into() {
         return TestResult::Fail("metadata flush overwrote the on-disk write time");
     }
     TestResult::Pass
@@ -1258,15 +1258,15 @@ fn smoke_fat_dir_reports_mtime() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup_dir SUB failed"),
     };
-    if sub.dir_mtime_ns() != UNIX_LEAP * NS {
+    if sub.dir_mtime_ns() != (UNIX_LEAP * NS).into() {
         return TestResult::Fail("subdirectory dir_mtime_ns is not its write time");
     }
     let attrs = sub.inode_attrs();
-    if attrs.mtime_ns != UNIX_LEAP * NS || attrs.ctime_ns != UNIX_LEAP * NS {
+    if attrs.mtime_ns != (UNIX_LEAP * NS).into() || attrs.ctime_ns != (UNIX_LEAP * NS).into() {
         return TestResult::Fail("subdirectory InodeAttrs times are not exact");
     }
     // An access date of 0 decodes like Linux: 1980-01-01 (month/day 0 → 1).
-    if attrs.atime_ns != 315_532_800 * NS {
+    if attrs.atime_ns != (315_532_800 * NS).into() {
         return TestResult::Fail("zero access date did not decode as 1980-01-01");
     }
     TestResult::Pass
