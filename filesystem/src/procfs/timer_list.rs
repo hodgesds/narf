@@ -279,7 +279,7 @@ pub fn render(
         let _ = writeln!(s, "  .{:<15}: {}", "nr_events", cpu.stats.nr_events);
         let _ = writeln!(s, "  .{:<15}: {}", "nr_retries", cpu.stats.nr_retries);
         let _ = writeln!(s, "  .{:<15}: {}", "nr_hangs", cpu.stats.nr_hangs);
-        let _ = writeln!(s, "  .{:<15}: {}", "max_hang_time", 0);
+        let _ = writeln!(s, "  .{:<15}: {}", "max_hang_time", cpu.stats.max_hang_time);
         let _ = writeln!(s, "  .{:<15}: {}", "nr_queued", cpu.stats.nr_queued);
         let _ = writeln!(s, "jiffies: {}", jiffies);
         let _ = writeln!(s);

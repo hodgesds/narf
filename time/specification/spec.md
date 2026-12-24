@@ -259,8 +259,9 @@ pub fn next_deadline() -> Option<Instant>;
 | `hrtimer_try_to_cancel` / `hrtimer_cancel` | same (1 / 0 / -1; cancel waits out a running callback) |
 | `hrtimer_forward`, `hrtimer_get_remaining`, `hrtimer_active` | `HrTimer::forward`, `hrtimer_get_remaining`, `HrTimer::is_active` |
 | `hrtimer_interrupt` (hard expiry, re-program) | `hrtimer_interrupt()` from each CPU's own timer interrupt; returns the next event for the arch code to program |
+| `hrtimer_interrupt`'s retries, `hang_detected`, `hrtimer_rearm` | the hard queues run at most three times per pass; if the next expiry is past even then, the pass counts a hang and the CPU's next event is `now + min(max_hang_time, 100 ms)`. Until it, no path expires hard timers on that CPU and no enqueue programs the clockevent earlier (`__hrtimer_reprogram`). `/proc/timer_list` prints `nr_events`, `nr_retries`, `nr_hangs` and `max_hang_time` |
 | `HRTIMER_SOFTIRQ` (`_SOFT` bases) | `hrtimer_run_softirq()` from the executor loop (raised by the hard interrupt) |
-| `hrtimer_run_queues` (low-res tick) | `hrtimer_run_queues()` from periodic-only clockevents (uncalibrated LAPIC InitialCount fallback) |
+| `hrtimer_run_queues` (low-res tick) | `hrtimer_run_queues()` from periodic-only clockevents (uncalibrated LAPIC InitialCount fallback); one run of the queues per tick, without retries |
 | `tick_program_event` | the arch arm callback (`set_arm_callback`): LAPIC TSC-deadline or TMICT one-shot, aarch64 `CNTP_TVAL` |
 | `tick_device_uses_broadcast` / `CLOCK_EVT_FEAT_C3STOP` | x86 `timer_pump::update_broadcast()`: HPET broadcast only without a one-shot LAPIC primary or without ARAT |
 | `hrtimer_reprogram` / `retrigger_next_event` / `trigger_dyntick_cpu` | local earlier event: program at once; remote earlier event: publish under the remote base lock, then one reschedule IPI whose handler re-programs (`retrigger_next_event`) |
