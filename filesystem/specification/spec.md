@@ -4901,6 +4901,20 @@ decoders are available. The complete compatibility matrix and fixture
 coverage are recorded in
 `drivers/fs/squashfs/SQUASHFS_LINUX_COMPAT_AUDIT.md`.
 
+### 3.12a Network sysctls
+
+`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
+device's, and those that the socket layer registers for itself
+(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`) are its reader's network
+namespace's; the others hold for the machine, where Linux has them once for each
+network namespace. The initial namespace may write everything, another one the keys
+of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+device that is gone is `ENOENT`; reads are not restricted. `conf` has the
+directories of the devices of the reader's namespace, `all`, `default` and `lo`
+only: `install_device_net(fn(&str) -> Option<u64>)` tells where a device is. A
+device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
+namespace only (`ProcFile::net_ns_id`).
+
 ### 3.13 Pid sysctls
 
 `procfs::sys_kernel` owns `kernel.pid_max` and serves `kernel.ns_last_pid`

@@ -612,6 +612,7 @@ fn install_procfs_net_hooks() {
     pn::register_all();
     // Register the system-wide /proc/sys/net/* sysctl keys.
     narf_filesystem::procfs::sys_net::register_all();
+    narf_filesystem::procfs::sys_net::install_device_net(narf_net::iface::net_ns_of);
 
     // The reverse direction: let `narf-net` publish each interface's
     // `/proc/sys/net/ipv4/conf/<dev>/*` keys as it registers the interface.

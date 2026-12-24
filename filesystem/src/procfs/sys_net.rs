@@ -82,7 +82,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -316,6 +316,60 @@ fn write_sock_buffer(a: &'static AtomicU32, s: &str, least: u32) -> Result<(), F
 /// A key Linux bounds to 0..=1 (`extra1 = SYSCTL_ZERO, extra2 = SYSCTL_ONE`).
 fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     write_u8_minmax(a, s, 0, 1)
+}
+
+// ── What a network namespace has ─────────────────────────────────────────
+
+/// `fn(name)`: the network namespace that network device `name` is in.
+pub type DeviceNetFn = fn(&str) -> Option<u64>;
+
+static DEVICE_NET: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the hook that tells where a network device is. Idempotent.
+pub fn install_device_net(hook: DeviceNetFn) {
+    DEVICE_NET.store(hook as usize, Ordering::Release);
+}
+
+fn device_net(name: &str) -> Option<u64> {
+    let raw = DEVICE_NET.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: only `install_device_net` stores here, a valid `DeviceNetFn`.
+    let hook: DeviceNetFn = unsafe { core::mem::transmute::<usize, DeviceNetFn>(raw) };
+    hook(name)
+}
+
+fn callers_net() -> u64 {
+    super::net::callers_net_ns_id().unwrap_or(0)
+}
+
+/// Whether the caller's network namespace has what is at `path`, below `/proc`:
+/// of the directories `conf/<device>` those of its own devices, `all`, `default`
+/// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device).
+pub(super) fn is_here(path: &[&str]) -> bool {
+    let ["sys", "net", "ipv4" | "ipv6", "conf", device, ..] = path else {
+        return true;
+    };
+    match device_net(device) {
+        Some(net) if *device != "lo" => net == callers_net(),
+        _ => true,
+    }
+}
+
+/// Linux has these settings once for each network namespace. Here all but the
+/// ones of a device (`conf/<device>/`) hold for the machine, and `lo`'s for that
+/// of every namespace: only the initial namespace changes those, and a device's
+/// are changed from the namespace that the device is in as well. `EPERM`
+/// otherwise, as `proc_sys_call_handler` says.
+pub(super) fn may_write(device: Option<&str>) -> Result<(), FsError> {
+    let net = callers_net();
+    let own = |name: &str| name != "lo" && device_net(name) == Some(net);
+    if net == 0 || device.is_some_and(own) {
+        Ok(())
+    } else {
+        Err(FsError::OperationNotPermitted)
+    }
 }
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
@@ -1296,6 +1350,7 @@ impl super::ProcFile for DevConfFile {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        may_write(Some(&self.iface))?;
         device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let v = parse_u32(s.trim())?;
@@ -1325,6 +1380,7 @@ impl super::ProcFile for Dev6ConfFile {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        may_write(Some(&self.iface))?;
         device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let v = parse_ipv6_conf(self.key, s)?;

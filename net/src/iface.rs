@@ -2070,6 +2070,14 @@ pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
         .unwrap_or_default()
 }
 
+/// The network namespace of device `name`; not of a namespace's own `lo`.
+pub fn net_ns_of(name: &str) -> Option<u64> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    let dev = entries.iter().find(|entry| entry.name == name)?;
+    Some(dev.net_ns_id)
+}
+
 /// The names of the devices of namespace `net_ns_id`, without its own `lo`.
 pub(crate) fn names_in(net_ns_id: u64) -> Vec<String> {
     let g = IFACES.lock();
