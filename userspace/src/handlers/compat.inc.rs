@@ -16795,6 +16795,10 @@ pub(crate) fn restart_interrupted_syscall(ctx: &mut dyn TrapContext, kind: u32) 
                 .syscall_parked_restarting
                 .store(true, Ordering::Release);
             (*uctx).syscall_restart_kind.store(kind, Ordering::Release);
+            // Another call blocks now, so no signal is kept for the last
+            // `rt_sigtimedwait` any more. Kept, it would end this wait and
+            // not be delivered, and the call would run again for ever.
+            (*uctx).sigwait_reserve.store(0, Ordering::Release);
         }
     }
 }

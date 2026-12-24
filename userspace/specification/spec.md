@@ -1472,8 +1472,8 @@ call again. A signal or the SO_RCVTIMEO timeout ends it as described for
 sends above.
 A `FileOps` read that answers `FsError::Restart` (`-ERESTARTSYS`: a
 `/dev/hwrng` read that a signal or the freezer stopped before its first
-byte) leaves `read`, `readv`, `pread64`, `preadv`, `sendfile` and `splice`
-with a restart-pending frame: the task freezes there if it has to, and the
+byte) leaves `read`, `readv`, `pread64`, `preadv` and `sendfile`
+with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
 call runs again, `O_NONBLOCK` or not, unless a handler without `SA_RESTART`
 makes it `EINTR`. In an `io_submit` request it is `-EINTR` (`aio_rw_done`).
 These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
