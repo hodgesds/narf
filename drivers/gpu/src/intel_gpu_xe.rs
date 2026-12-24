@@ -561,6 +561,7 @@ impl XeFile {
                     },
                 )?;
                 if let Ok(object) = gem.object(handle) {
+                    object.mark_xe();
                     if key != 0 {
                         object.set_pxp_key(key);
                     }
@@ -1107,8 +1108,10 @@ impl XeFile {
             vm.check()?;
         }
         let owner = vm.as_ref().map(|vm| vm.identity);
-        // bo->cpu_caching and XE_BO_FLAG_NO_COMPRESSION, for bind admission.
+        // bo->cpu_caching and XE_BO_FLAG_NO_COMPRESSION, for bind admission,
+        // and the interface, for mmap and export.
         let mark = |object: &crate::intel_gpu_gem::GemObject| {
+            object.mark_xe();
             if key != 0 {
                 object.set_pxp_key(key);
             }

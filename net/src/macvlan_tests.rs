@@ -107,3 +107,90 @@ fn smoke_macvlan_create_xmit_delete() -> TestResult {
     }
 }
 kernel_test_in!("net/macvlan", smoke_macvlan_create_xmit_delete);
+
+/// `macvlan_common_newlink`: the lower device is one of the request's network
+/// namespace and not its `lo`; a macvlan on a macvlan is one on its lower
+/// device. A macvlan device goes with its lower device
+/// (`macvlan_device_event`) and with its namespace
+/// (`default_device_exit_batch`).
+fn smoke_macvlan_belongs_to_one_namespace() -> TestResult {
+    const NS: u64 = 0x6d76_6c74;
+    const INNER: &str = "mvlt2";
+    const SECOND: &str = "mvlt3";
+    let r = (|| -> Result<(), &'static str> {
+        teardown();
+        crate::create_network_namespace(NS);
+        let dummy = rtnl_link_ops_get("dummy").ok_or("dummy kind")?;
+        let ops = rtnl_link_ops_get("macvlan").ok_or("macvlan kind")?;
+        let new_dummy = |name, net_ns_id| -> Result<u32, &'static str> {
+            let req = LinkReq {
+                ifname: Some(name),
+                net_ns_id,
+                ..LinkReq::default()
+            };
+            (dummy.newlink)(&req, None).map_err(|_| "dummy newlink")?;
+            iface::ifindex_of(name).ok_or("dummy missing")
+        };
+        let new_macvlan = |name, link| {
+            let req = LinkReq {
+                ifname: Some(name),
+                link: Some(link),
+                net_ns_id: NS,
+                ..LinkReq::default()
+            };
+            (ops.newlink)(&req, None).map(|_| ())
+        };
+        let outer = new_dummy(LOWER, 0)?;
+        let inner = new_dummy(INNER, NS)?;
+        if new_macvlan(DEV, outer) != Err(19) {
+            return Err("a lower device of another namespace not -ENODEV");
+        }
+        if new_macvlan(DEV, iface::LOOPBACK_IFINDEX) != Err(22) {
+            return Err("a macvlan on lo not -EINVAL");
+        }
+        if new_macvlan("mvlt/2", inner) != Err(22) {
+            return Err("a name with a slash not -EINVAL");
+        }
+        let too_big = LinkReq {
+            ifname: Some(DEV),
+            link: Some(inner),
+            net_ns_id: NS,
+            mtu: Some(iface::lookup(INNER).ok_or("no lower device")?.mtu + 1),
+            ..LinkReq::default()
+        };
+        if (ops.newlink)(&too_big, None).is_ok() {
+            return Err("a macvlan with a larger MTU than its lower device");
+        }
+        if iface::lookup(DEV).is_some() {
+            return Err("a refused macvlan was made");
+        }
+        new_macvlan(DEV, inner).map_err(|_| "macvlan in a namespace")?;
+        if iface::lookup_in(NS, DEV).is_none() {
+            return Err("macvlan not in the namespace of the request");
+        }
+        let dev = iface::ifindex_of(DEV).ok_or("macvlan missing")?;
+        new_macvlan(SECOND, dev).map_err(|_| "macvlan on a macvlan")?;
+        if (ops.get_iflink)(SECOND) != Some(inner) {
+            return Err("a macvlan on a macvlan does not use its lower device");
+        }
+        let gone = |name| !macvlan::is_macvlan(name) && iface::lookup(name).is_none();
+        (dummy.dellink.ok_or("dummy dellink")?)(INNER).map_err(|_| "lower dellink")?;
+        if !gone(DEV) || !gone(SECOND) {
+            return Err("a macvlan outlived its lower device");
+        }
+        let inner = new_dummy(INNER, NS)?;
+        new_macvlan(DEV, inner).map_err(|_| "macvlan on the new lower")?;
+        crate::release_network_namespace(NS);
+        if !gone(DEV) {
+            return Err("a macvlan outlived its namespace");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NS);
+    teardown();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/macvlan", smoke_macvlan_belongs_to_one_namespace);

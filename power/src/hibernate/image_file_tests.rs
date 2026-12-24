@@ -124,3 +124,30 @@ fn extent_store_maps_through_the_locator() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/hibernate", extent_store_maps_through_the_locator);
+
+/// The image file is root's and closed to everyone else, whether it is made
+/// here or was there with another owner and mode, and keeps what it holds.
+fn image_file_is_private_to_root() -> TestResult {
+    use narf_filesystem::FsInstance as _;
+    let fs = narf_filesystem::MemFs::new("hibernate-image-test");
+    let dir = fs.root();
+    let private =
+        |file: &dyn FileOps| file.owners() == (0, 0) && file.stat().mode.perms & 0o777 == 0o600;
+    narf_scheduler::block_on_spin(async {
+        match private_file(&*dir, "new").await {
+            Ok(file) if private(&*file) => {}
+            _ => return TestResult::Fail("a new image file is open to others"),
+        }
+        let Ok(old) = dir.create_with_attrs("old", 0o644, 1000, 1000).await else {
+            return TestResult::Fail("the fixture file was not created");
+        };
+        if old.write(0, b"kept").await != Ok(4) {
+            return TestResult::Fail("the fixture file was not written");
+        }
+        match private_file(&*dir, "old").await {
+            Ok(file) if private(&*file) && file.stat().size == 4 => TestResult::Pass,
+            _ => TestResult::Fail("an existing image file stayed open to others"),
+        }
+    })
+}
+kernel_test_in!("power/hibernate", image_file_is_private_to_root);

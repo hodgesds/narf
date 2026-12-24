@@ -130,7 +130,10 @@ fn smoke_i915_balanced_real_xe_nodes_dispatch_migrate_and_preserve_state() -> Te
             (alloc::format!("card{index}"), 0u64),
             (alloc::format!("renderD{}", index + 128), 1),
         ] {
-            let file = crate::drm_devfs_bridge::DriDir.lookup(&node).unwrap();
+            let file = crate::drm_devfs_bridge::DriDir
+                .lookup(&node)
+                .and_then(crate::drm_devfs_bridge::open_node)
+                .unwrap();
             let user = User::new();
             let invoke = |cmd| {
                 let mut call = core::pin::pin!(file.ioctl_user(cmd, 64, &user));

@@ -16,7 +16,7 @@ are out of scope because SquashFS is an offline-authored read-only format.
 - The backing `BlockDevice` has a power-of-two 512..=4096-byte logical block.
 - SquashFS is version 4.0 and little-endian.
 - Paths exposed to NARF are valid UTF-8; an image containing a non-UTF-8
-  directory name is rejected when that directory is read.
+  directory name is damaged where that name is.
 - The filesystem compressor is zlib or LZ4. Other valid compressor IDs are
   rejected with `FsError::Unsupported` before the mount is published.
 
@@ -49,6 +49,12 @@ The implementation does not add or alter a VFS trait.
 - An index table lies inside `s_bytes_used`, checked before memory is set
   aside for it. Every size from the image that the format does not cap
   allocates fallibly (`OutOfMemory`).
+- A directory is decoded as its metadata is read, so whatever comes before
+  damage is listed and found. The listing ends at the damage without an error
+  (Linux `squashfs_readdir`). A lookup stops at the first entry whose first
+  byte is greater than the name's, since a directory is sorted
+  (`squashfs_lookup`): the name is `NotFound`. One that gets to the damage is
+  `EIO`.
 - Root mount is published only after the root inode decodes as a directory.
 - Every mutating file/directory operation that can report an error returns
   `FsError::ReadOnly`.

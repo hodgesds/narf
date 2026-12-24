@@ -25,6 +25,9 @@ use super::session::{frame_message, P9Session, Transport};
 /// 9P2000 base protocol version string (version(5)).
 pub const PROTO_VERSION: &str = "9P2000";
 
+/// The smallest msize a server may answer with.
+const MIN_MSIZE: u32 = 4096;
+
 /// Mounted 9P session.
 #[derive(Debug)]
 pub struct NinepVolume {
@@ -61,8 +64,12 @@ impl NinepVolume {
         match mt {
             MsgType::Rversion => {
                 let rv = decode_rversion(&mut r).map_err(map_tx_err)?;
-                if rv.version != PROTO_VERSION {
-                    return Err(FsError::Unsupported);
+                // `p9_client_version`: another protocol, or an msize that a
+                // request does not fit, is `-EREMOTEIO`. The msize is signed
+                // there.
+                if rv.version != PROTO_VERSION || !(MIN_MSIZE..=i32::MAX as u32).contains(&rv.msize)
+                {
+                    return Err(FsError::RemoteIo);
                 }
                 session.set_msize(rv.msize);
             }

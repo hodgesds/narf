@@ -34,7 +34,7 @@ pub const DRM_CLIENT_NAME_MAX_LEN: usize = 64;
 pub const DRM_IOCTL_SET_CLIENT_NAME: u32 = 0xc010_64d1;
 
 /// `CAP_SYS_ADMIN`.
-const CAP_SYS_ADMIN: u32 = 21;
+pub(crate) const CAP_SYS_ADMIN: u32 = 21;
 
 /// One open DRM file.
 #[derive(Debug)]
@@ -129,6 +129,19 @@ impl DrmFile {
             return;
         }
         self.pid.store(pid, Ordering::Relaxed);
+    }
+
+    /// `drm_master_check_perm`, asked before DRM_IOCTL_SET_MASTER and
+    /// DROP_MASTER: the process that opened a file which has held master may
+    /// drop it and take it back; anyone else needs CAP_SYS_ADMIN
+    /// (`sys_admin`), and gets EACCES without it. logind and seatd hold it.
+    pub(crate) fn check_master_perm(&self, sys_admin: bool) -> Result<(), FsError> {
+        let opener = narf_filesystem::procfs::current_process_id() == self.pid();
+        if sys_admin || (opener && self.was_master()) {
+            Ok(())
+        } else {
+            Err(FsError::PermissionDenied)
+        }
     }
 
     /// The process using the file.

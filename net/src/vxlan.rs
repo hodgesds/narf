@@ -297,6 +297,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::iface;
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
 
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
@@ -589,6 +590,22 @@ fn vxlan_dellink(name: &str) -> Result<(), i32> {
     }
     iface::unregister(name);
     Ok(())
+}
+
+/// `vxlan_exit_rtnl`: the devices that send in network namespace `net_ns_id`
+/// go with it, wherever they are.
+pub(crate) fn netns_exit(net_ns_id: u64) {
+    let names: Vec<String> = {
+        let devs = DEVS.lock();
+        let here = devs.iter().filter(|d| d.net_ns_id == net_ns_id);
+        here.map(|d| d.name.clone()).collect()
+    };
+    for name in names {
+        if let Some(dev) = iface::lookup(&name) {
+            rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
+        }
+        let _ = vxlan_dellink(&name);
+    }
 }
 
 fn put_attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
