@@ -44,6 +44,27 @@ struct Record {
 }
 
 static TOP_TEN: IrqSafeSpinLock<[Option<Record>; TOP]> = IrqSafeSpinLock::new([None; TOP]);
+/// Words kept from the whole stack of the deepest initcall, for the budget
+/// test to name.
+#[cfg(feature = "kernel-test")]
+const WORST_WORDS: usize = 192;
+
+/// The image addresses on the stack of the deepest initcall so far, deepest
+/// first: `(bytes below the call point, runtime address)`.
+#[cfg(feature = "kernel-test")]
+struct Worst {
+    depth: usize,
+    len: usize,
+    words: [(usize, u64); WORST_WORDS],
+}
+
+#[cfg(feature = "kernel-test")]
+static WORST: IrqSafeSpinLock<Worst> = IrqSafeSpinLock::new(Worst {
+    depth: 0,
+    len: 0,
+    words: [(0, 0); WORST_WORDS],
+});
+
 /// Stack pointer at the call point of the initcall in progress.
 static ENTRY_SP: AtomicUsize = AtomicUsize::new(0);
 static MEASURED: AtomicUsize = AtomicUsize::new(0);
@@ -122,6 +143,25 @@ pub fn hook(stage: narf_init::Stage, name: &'static str, entering: bool) {
         at += 8;
     }
 
+    #[cfg(feature = "kernel-test")]
+    {
+        let mut worst = WORST.lock();
+        if depth > worst.depth {
+            worst.depth = depth;
+            worst.len = 0;
+            let mut at = deepest;
+            while worst.len < WORST_WORDS && at < entry {
+                let w = word(at);
+                if w >= base + image_start && w < base + image_end {
+                    let len = worst.len;
+                    worst.words[len] = (entry - at, w);
+                    worst.len = len + 1;
+                }
+                at += 8;
+            }
+        }
+    }
+
     let record = Record {
         stage: stage.name(),
         name,
@@ -167,6 +207,31 @@ pub fn print_top(w: &mut impl Write) {
     }
 }
 
+/// Name the functions on the deepest initcall's stack, deepest first, each
+/// with how many bytes below the call point its address was found: a large
+/// step between two lines is a large frame. The scan also meets addresses left
+/// by calls that had already returned.
+#[cfg(feature = "kernel-test")]
+fn print_worst(w: &mut impl Write) {
+    use narf_observability::kallsyms;
+    let len = WORST.lock().len;
+    let mut name = kallsyms::NameBuf::new();
+    for i in 0..len {
+        let (below, addr) = WORST.lock().words[i];
+        let Some((entry, offset, _)) = kallsyms::lookup(addr, &mut name) else {
+            continue;
+        };
+        if !matches!(entry.kind, b'T' | b't' | b'W') {
+            continue; // a vtable or other data, not a return address
+        }
+        let _ = writeln!(
+            w,
+            "    {below:>6} {}+{offset:#x}",
+            name.as_str().unwrap_or("?")
+        );
+    }
+}
+
 /// Every initcall stays within [`INITCALL_STACK_BUDGET`] of stack.
 #[cfg(feature = "kernel-test")]
 fn smoke_initcalls_fit_their_stack_budget() -> narf_kernel_test::TestResult {
@@ -179,6 +244,7 @@ fn smoke_initcalls_fit_their_stack_budget() -> narf_kernel_test::TestResult {
             narf_console::Writer,
             "  initcall {stage}/{name} used {depth} bytes of stack (budget {INITCALL_STACK_BUDGET})"
         );
+        print_worst(&mut narf_console::Writer);
         return TestResult::Fail("an initcall used more stack than its budget");
     }
     TestResult::Pass
