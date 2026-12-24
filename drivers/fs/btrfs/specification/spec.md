@@ -39,6 +39,53 @@ root and `show_options` as `subvol=` for every subvolume mount (a
 subvolume whose backrefs cannot be walked keeps the `subvol=` spelling it was
 mounted with, or shows none for a `subvolid=` mount, and reports root `/`).
 
+Member selection (`BtrfsVolume::select_members`; Linux `device_list_add`,
+`btrfs_free_extra_devids`). A mount is given the device it names and every
+other registered block device `narf.disks=` lets it use:
+
+- The named device keeps its devid against every duplicate, unless a member it
+  lists proves to be at a newer commit and a duplicate is at that commit: then
+  the named device is a replaced disk that came back, and is left out.
+- Another device with the fsid is a member only when the chunk tree lists its
+  devid with its device UUID. The named device's chunk tree is read first, then
+  that of a member it lists at a newer generation (the named device missed a
+  commit), and so on. Only members choose the superblock generation to mount.
+- A device that is not listed, that differs in sector size, node size or
+  checksum type, or that duplicates a member is left out with a console line;
+  it neither replaces a member nor fails the mount. Of two devices with one
+  devid and device UUID, the one at the commit of the member whose chunk tree
+  was read last is taken, then the named one, then the newer one (device
+  replace leaves both until the source is zeroed).
+- Where the chunk tree cannot be read before assembly (RAID5/6 system chunks
+  with a member missing), the devices of `sys_chunk_array` and the named
+  device are members, and another unlisted device only when its superblock is
+  of that same commit.
+- A chunk-tree node read before assembly must carry the generation its pointer
+  (`chunk_root_generation` for the root) records; otherwise the next copy is
+  tried.
+
+`registry::mount` returns another view of a mounted filesystem only for a disk
+that instance runs on: the same registration, or the same partition of the same
+disk by `DiskIdentity` (its driver registered it again, or it is one NVMe
+namespace, with the same number, identifiers, serial and model, on another
+path). The disk that the instance's first mount named also gives another view
+when that mount left it out as replaced, as long as it carries the fsid.
+Another disk with the fsid of a mounted filesystem is refused, `AlreadyExists`
+(`EEXIST`) when its devid and device UUID are a member's and `Busy` (`EBUSY`)
+otherwise. Linux 6.7 and later mount a copy of a single-device filesystem under
+a temporary fsid instead; NARF does not.
+
+```rust
+impl VolCore {
+    pub(crate) fn member_devices(&self) -> Vec<Arc<B>>;
+    pub(crate) fn has_device(&self, devid: u64, uuid: &[u8; 16]) -> bool;
+}
+impl BtrfsVolume {
+    pub(crate) async fn device_superblock(device: Arc<B>, domain: DomainId)
+        -> Result<Superblock, FsError>;
+}
+```
+
 Directory ownership and mode updates through `DirOps` use the same persistent
 inode update path as `FileOps`. In particular, the ownership and mode assigned
 by `mkdir(2)` are visible through both views and survive remounting; directory

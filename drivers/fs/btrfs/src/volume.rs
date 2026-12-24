@@ -30,6 +30,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use alloc::string::String;
 
+use crate::btree;
 use crate::chunk::{ChunkMap, ChunkProfile};
 use crate::format::{self, BtrfsKey, Superblock};
 use crate::inode::InodeItem;
@@ -1475,9 +1476,23 @@ impl<B: BlockDevice> VolCore<B> {
         }
     }
 
-    /// Whether `devid` is one of this instance's assembled members.
-    pub fn has_member(&self, devid: u64) -> bool {
-        self.devices.lock().contains_key(&devid)
+    /// The member devices, in devid order.
+    pub(crate) fn member_devices(&self) -> Vec<Arc<B>> {
+        self.devices
+            .lock()
+            .values()
+            .map(|member| member.device.clone())
+            .collect()
+    }
+
+    /// Whether member `devid` of this instance carries the device UUID
+    /// `uuid`.
+    pub(crate) fn has_device(&self, devid: u64, uuid: &[u8; 16]) -> bool {
+        const UUID: core::ops::Range<usize> = format::DEV_ITEM_UUID..format::DEV_ITEM_UUID + 16;
+        self.devices
+            .lock()
+            .get(&devid)
+            .is_some_and(|member| member.dev_item.lock()[UUID] == *uuid)
     }
 
     /// Mounts currently rooted at subvolume `id`, across every view.
@@ -2510,15 +2525,6 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .lock()
             .iter()
             .map(|(&devid, member)| (devid, member.capacity))
-            .collect()
-    }
-
-    /// The member devices, in devid order.
-    pub(crate) fn member_devices(&self) -> Vec<Arc<B>> {
-        self.devices
-            .lock()
-            .values()
-            .map(|member| member.device.clone())
             .collect()
     }
 
@@ -3843,6 +3849,361 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         .await
     }
 
+    /// Read what `device` says it is: its preferred superblock copy, chosen as
+    /// a mount chooses it. `InvalidData` when it carries none, `Unsupported`
+    /// when it carries one this driver cannot mount.
+    async fn scan_member(
+        device: Arc<B>,
+        domain: DomainId,
+        verify_checksums: bool,
+    ) -> Result<ScannedMember<B>, FsError> {
+        let logical = device.logical_block_size() as usize;
+        if !(512..=4096).contains(&logical) || !logical.is_power_of_two() {
+            return Err(FsError::Unsupported);
+        }
+        let capacity = device
+            .capacity_blocks()
+            .checked_mul(logical as u64)
+            .ok_or(FsError::InvalidData)?;
+        if capacity < format::SUPERBLOCK_OFFSET + format::SUPERBLOCK_SIZE as u64 {
+            return Err(FsError::InvalidData);
+        }
+        let member = VolumeDevice::new(
+            device,
+            capacity,
+            [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE],
+            domain,
+        );
+        let mut best: Option<(u64, Superblock, [u8; format::SUPERBLOCK_DEV_ITEM_SIZE], u64)> = None;
+        let mut saw_unsupported = false;
+        for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
+            if offset + format::SUPERBLOCK_SIZE as u64 > capacity {
+                continue;
+            }
+            let mut candidate = vec![0u8; format::SUPERBLOCK_SIZE];
+            if member.read(offset, &mut candidate, false).await.is_err() {
+                continue;
+            }
+            if format::le64(&candidate, format::SUPERBLOCK_BYTENR_OFFSET) != Ok(offset) {
+                continue;
+            }
+            let candidate_csum = match Superblock::checksum_type(&candidate) {
+                Ok(kind) if crate::checksum::is_supported(kind) => kind,
+                Ok(_) => {
+                    saw_unsupported = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if verify_checksums
+                && !matches!(
+                    crate::checksum::verify(
+                        candidate_csum,
+                        &candidate[format::CSUM_SIZE..format::SUPERBLOCK_SIZE],
+                        &candidate[..format::CSUM_SIZE],
+                    ),
+                    Ok(true)
+                )
+            {
+                continue;
+            }
+            let decoded = match Superblock::decode(&candidate) {
+                Ok(sb) if sb.device_total_bytes <= capacity => sb,
+                Ok(_) => continue,
+                Err(FsError::Unsupported) => {
+                    saw_unsupported = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(_, current, _, _)| superblock_preferred(&decoded, current))
+            {
+                let start = format::SUPERBLOCK_DEV_ITEM_OFFSET;
+                let mut dev_item = [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE];
+                dev_item
+                    .copy_from_slice(&candidate[start..start + format::SUPERBLOCK_DEV_ITEM_SIZE]);
+                let flags = format::le64(&candidate, crate::rw_gate::OFF_SUPER_FLAGS)?;
+                best = Some((offset, decoded, dev_item, flags));
+            }
+        }
+        match best {
+            Some((offset, superblock, dev_item, flags)) => {
+                *member.dev_item.lock() = dev_item;
+                Ok((member, offset, superblock, flags))
+            }
+            None if saw_unsupported => Err(FsError::Unsupported),
+            None => Err(FsError::InvalidData),
+        }
+    }
+
+    /// The superblock a mount of `device` would go by.
+    pub(crate) async fn device_superblock(
+        device: Arc<B>,
+        domain: DomainId,
+    ) -> Result<Superblock, FsError> {
+        let (_, _, superblock, _) = boxed!(Self::scan_member(device, domain, true)).await?;
+        Ok(superblock)
+    }
+
+    /// Choose the members among the scanned devices, one per devid. The first
+    /// device is the one the mount named.
+    ///
+    /// A device is a member when the filesystem lists it: its devid and device
+    /// UUID are in the chunk tree (Linux `btrfs_find_device` in
+    /// `device_list_add` and `read_one_dev` matches both; a device the chunk
+    /// tree does not list is dropped by `btrfs_free_extra_devids`). The named
+    /// device's own chunk tree is asked first. A member it lists at a newer
+    /// generation, because the named device missed a commit, is asked next,
+    /// and so on: so no device has a say in what the filesystem is before a
+    /// member vouched for it. Every other device with the filesystem's UUID
+    /// is left alone, whatever its generation.
+    ///
+    /// Of two devices with one devid and device UUID, the one at the commit
+    /// of the member asked last is taken, then the named one, then the newer
+    /// one, then the first. The named device therefore keeps its devid
+    /// against any duplicate while its own chunk tree is the newest known.
+    /// Once a member it lists proves to be at a newer commit, a duplicate at
+    /// that commit takes the devid: the named device was replaced and has
+    /// come back.
+    async fn select_members(
+        mut scanned: Vec<ScannedMember<B>>,
+        verify_checksums: bool,
+    ) -> Result<BTreeMap<u64, ScannedMember<B>>, FsError> {
+        let source = scanned
+            .first()
+            .map(|(_, _, sb, _)| sb.clone())
+            .ok_or(FsError::InvalidData)?;
+        scanned.retain(|(_, _, sb, _)| {
+            if sb.fsid != source.fsid {
+                return false;
+            }
+            let same_geometry = sb.sectorsize == source.sectorsize
+                && sb.nodesize == source.nodesize
+                && sb.csum_type == source.csum_type;
+            if !same_geometry {
+                report_left_out(sb);
+            }
+            same_geometry
+        });
+        if scanned.len() == 1 {
+            return Ok(scanned
+                .into_iter()
+                .map(|member| (member.2.devid, member))
+                .collect());
+        }
+        let mut authority = 0usize;
+        let picked = loop {
+            let (listed, complete) =
+                boxed!(Self::listed_devices(&scanned, authority, verify_checksums)).await?;
+            let asked = &scanned[authority].2;
+            let rank = |index: usize| {
+                let sb = &scanned[index].2;
+                (
+                    index == authority,
+                    same_common_superblock(asked, sb),
+                    index == 0,
+                    sb.generation,
+                )
+            };
+            let mut picked: BTreeMap<u64, usize> = BTreeMap::new();
+            for (index, (_, _, sb, _)) in scanned.iter().enumerate() {
+                let member = index == authority
+                    || match listed.get(&sb.devid) {
+                        Some(uuid) => *uuid == sb.dev_uuid,
+                        // Not every member could be learned: the named
+                        // device and those of the very commit are taken.
+                        None => !complete && (index == 0 || same_common_superblock(asked, sb)),
+                    };
+                if member
+                    && picked
+                        .get(&sb.devid)
+                        .is_none_or(|&current| rank(index) > rank(current))
+                {
+                    picked.insert(sb.devid, index);
+                }
+            }
+            let newest = picked
+                .values()
+                .copied()
+                .max_by_key(|&index| scanned[index].2.generation)
+                .unwrap_or(authority);
+            if scanned[newest].2.generation <= scanned[authority].2.generation {
+                break picked;
+            }
+            authority = newest;
+        };
+        let mut members = BTreeMap::new();
+        for (index, member) in scanned.into_iter().enumerate() {
+            let devid = member.2.devid;
+            if picked.get(&devid) == Some(&index) {
+                members.insert(devid, member);
+            } else {
+                report_left_out(&member.2);
+            }
+        }
+        Ok(members)
+    }
+
+    /// The devices, devid to device UUID, that make up the filesystem as of
+    /// the superblock of `scanned[authority]`, and whether that is all of
+    /// them: from the chunk tree, or, where it cannot be read before the
+    /// volume is assembled (a RAID5/6 system chunk with a member missing),
+    /// only those that hold a stripe of a system chunk.
+    async fn listed_devices(
+        scanned: &[ScannedMember<B>],
+        authority: usize,
+        verify_checksums: bool,
+    ) -> Result<(BTreeMap<u64, [u8; 16]>, bool), FsError> {
+        let system = crate::chunk::sys_array_devices(&scanned[authority].2.sys_chunk_array)?;
+        let listed = boxed!(Self::chunk_tree_devices(
+            scanned,
+            authority,
+            &system,
+            verify_checksums
+        ))
+        .await;
+        Ok(match listed {
+            Ok(devices) => (devices, true),
+            Err(_) => (system, false),
+        })
+    }
+
+    /// Every `DEV_ITEM` of the chunk tree that the superblock of
+    /// `scanned[authority]` names. `system` are the devices its system chunks
+    /// are on.
+    async fn chunk_tree_devices(
+        scanned: &[ScannedMember<B>],
+        authority: usize,
+        system: &BTreeMap<u64, [u8; 16]>,
+        verify_checksums: bool,
+    ) -> Result<BTreeMap<u64, [u8; 16]>, FsError> {
+        /// Room for the items of a thousand devices in half-full 4 KiB nodes.
+        const MAX_NODES: usize = 64;
+        const LAST: BtrfsKey =
+            BtrfsKey::new(format::DEV_ITEMS_OBJECTID, format::DEV_ITEM_KEY, u64::MAX);
+        let superblock = &scanned[authority].2;
+        let chunk_map = ChunkMap::seed_from_sys_array(&superblock.sys_chunk_array)?;
+        let root = Self::read_system_node(
+            scanned,
+            authority,
+            system,
+            &chunk_map,
+            superblock.chunk_root,
+            superblock.chunk_root_generation,
+            verify_checksums,
+        )
+        .await?;
+        // DEV_ITEM keys sort before every CHUNK_ITEM: they fill the left edge
+        // of the tree, read here one level at a time.
+        let mut nodes = vec![root];
+        let mut visited = 1usize;
+        while btree::level(nodes.first().ok_or(FsError::InvalidData)?)? > 0 {
+            let mut children = Vec::new();
+            for node in &nodes {
+                for slot in 0..btree::nritems(node)? as usize {
+                    if btree::internal_key(node, slot)? > LAST {
+                        break;
+                    }
+                    visited += 1;
+                    if visited > MAX_NODES {
+                        return Err(FsError::InvalidData);
+                    }
+                    let child = Self::read_system_node(
+                        scanned,
+                        authority,
+                        system,
+                        &chunk_map,
+                        btree::internal_blockptr(node, slot)?,
+                        btree::internal_ptr_gen(node, slot)?,
+                        verify_checksums,
+                    )
+                    .await?;
+                    btree::verify_child(node, slot, &child)?;
+                    children.push(child);
+                }
+            }
+            nodes = children;
+        }
+        let mut devices = BTreeMap::new();
+        for leaf in &nodes {
+            for slot in 0..btree::nritems(leaf)? as usize {
+                let key = btree::leaf_item_key(leaf, slot)?;
+                if key > LAST {
+                    break;
+                }
+                if key.objectid != format::DEV_ITEMS_OBJECTID
+                    || key.item_type != format::DEV_ITEM_KEY
+                {
+                    continue;
+                }
+                let uuid = btree::leaf_item_data(leaf, slot)?
+                    .get(format::DEV_ITEM_UUID..format::DEV_ITEM_UUID + 16)
+                    .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                    .ok_or(FsError::InvalidData)?;
+                devices.insert(key.offset, uuid);
+            }
+        }
+        Ok(devices)
+    }
+
+    /// Read the chunk-tree node at `logical`, written by transaction
+    /// `generation`, before any volume exists, from the devices in `system`
+    /// alone, the copies on `scanned[authority]` first. A copy of another
+    /// generation is a bad copy, as in `btrfs_read_extent_buffer`: a member
+    /// that missed a commit may hold one. No parity reconstruction.
+    async fn read_system_node(
+        scanned: &[ScannedMember<B>],
+        authority: usize,
+        system: &BTreeMap<u64, [u8; 16]>,
+        chunk_map: &ChunkMap,
+        logical: u64,
+        generation: u64,
+        verify_checksums: bool,
+    ) -> Result<Vec<u8>, FsError> {
+        let superblock = &scanned[authority].2;
+        let stripes = chunk_map.map_logical_stripes(logical)?;
+        let mut node = vec![0u8; superblock.nodesize as usize];
+        let mut order: Vec<usize> = (0..scanned.len()).collect();
+        order.swap(0, authority);
+        for index in order {
+            let (member, _, sb, _) = &scanned[index];
+            if system.get(&sb.devid) != Some(&sb.dev_uuid) {
+                continue;
+            }
+            for stripe in &stripes {
+                if stripe.devid != sb.devid {
+                    continue;
+                }
+                if member
+                    .read(stripe.physical, &mut node, false)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let intact = !verify_checksums
+                    || matches!(
+                        crate::checksum::verify(
+                            superblock.csum_type,
+                            &node[format::CSUM_SIZE..],
+                            &node[..format::CSUM_SIZE],
+                        ),
+                        Ok(true)
+                    );
+                // `btrfs_header.bytenr` sits where the superblock's does.
+                if intact
+                    && format::le64(&node, format::SUPERBLOCK_BYTENR_OFFSET) == Ok(logical)
+                    && format::le64(&node, 80) == Ok(generation)
+                {
+                    return Ok(node);
+                }
+            }
+        }
+        Err(FsError::InvalidData)
+    }
+
     async fn mount_devices_with(
         input: Vec<Arc<B>>,
         domain: DomainId,
@@ -3852,113 +4213,26 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let source_device = input.first().cloned().ok_or(FsError::NotFound)?;
         let mut scanned = Vec::new();
         for (index, device) in input.into_iter().enumerate() {
-            let logical = device.logical_block_size() as usize;
-            if !(512..=4096).contains(&logical) || !logical.is_power_of_two() {
-                if index == 0 {
-                    return Err(FsError::Unsupported);
-                }
-                continue;
-            }
-            let capacity = device
-                .capacity_blocks()
-                .checked_mul(logical as u64)
-                .ok_or(FsError::InvalidData)?;
-            if capacity < format::SUPERBLOCK_OFFSET + format::SUPERBLOCK_SIZE as u64 {
-                if index == 0 {
-                    return Err(FsError::InvalidData);
-                }
-                continue;
-            }
-            let member = VolumeDevice::new(
-                device,
-                capacity,
-                [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE],
-                domain,
-            );
-            let mut best: Option<(u64, Superblock, [u8; format::SUPERBLOCK_DEV_ITEM_SIZE], u64)> =
-                None;
-            let mut saw_unsupported = false;
-            for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
-                if offset + format::SUPERBLOCK_SIZE as u64 > capacity {
-                    continue;
-                }
-                let mut candidate = vec![0u8; format::SUPERBLOCK_SIZE];
-                if member.read(offset, &mut candidate, false).await.is_err() {
-                    continue;
-                }
-                if format::le64(&candidate, format::SUPERBLOCK_BYTENR_OFFSET) != Ok(offset) {
-                    continue;
-                }
-                let candidate_csum = match Superblock::checksum_type(&candidate) {
-                    Ok(kind) if crate::checksum::is_supported(kind) => kind,
-                    Ok(_) => {
-                        saw_unsupported = true;
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-                if verify_checksums
-                    && !matches!(
-                        crate::checksum::verify(
-                            candidate_csum,
-                            &candidate[format::CSUM_SIZE..format::SUPERBLOCK_SIZE],
-                            &candidate[..format::CSUM_SIZE],
-                        ),
-                        Ok(true)
-                    )
-                {
-                    continue;
-                }
-                let decoded = match Superblock::decode(&candidate) {
-                    Ok(sb) if sb.device_total_bytes <= capacity => sb,
-                    Ok(_) => continue,
-                    Err(FsError::Unsupported) => {
-                        saw_unsupported = true;
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, current, _, _)| superblock_preferred(&decoded, current))
-                {
-                    let start = format::SUPERBLOCK_DEV_ITEM_OFFSET;
-                    let mut dev_item = [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE];
-                    dev_item.copy_from_slice(
-                        &candidate[start..start + format::SUPERBLOCK_DEV_ITEM_SIZE],
-                    );
-                    let flags = format::le64(&candidate, crate::rw_gate::OFF_SUPER_FLAGS)?;
-                    best = Some((offset, decoded, dev_item, flags));
-                }
-            }
-            match best {
-                Some((offset, superblock, dev_item, flags)) => {
-                    *member.dev_item.lock() = dev_item;
-                    scanned.push((member, offset, superblock, flags));
-                }
-                None if index == 0 && saw_unsupported => return Err(FsError::Unsupported),
-                None if index == 0 => return Err(FsError::InvalidData),
-                None => {}
+            match boxed!(Self::scan_member(device, domain, verify_checksums)).await {
+                Ok(member) => scanned.push(member),
+                // The requested source must carry a filesystem; any other
+                // device that does not is no candidate.
+                Err(error) if index == 0 => return Err(error),
+                Err(_) => {}
             }
         }
 
-        let source_fsid = scanned
-            .first()
-            .map(|(_, _, sb, _)| sb.fsid)
-            .ok_or(FsError::InvalidData)?;
-        let source_geometry = scanned
-            .first()
-            .map(|(_, _, sb, _)| (sb.sectorsize, sb.nodesize, sb.csum_type))
-            .ok_or(FsError::InvalidData)?;
-        // One member per devid, and no more members than the newest
-        // superblock declares. Two crash windows leave a scanned set that
-        // violates both, with every byte of the filesystem intact:
+        // One member per devid ([`Self::select_members`]), and no more
+        // members than the newest superblock declares. Two crash windows
+        // leave a scanned set that violates both, with every byte of the
+        // filesystem intact:
         //
         // - device replace writes the replacement's superblock (same
-        //   devid, same generation, copy already flushed) before zeroing
-        //   the source's, so a cut between them scans two devices with
-        //   one devid; a cut during the copy scans the target's stale
-        //   superblock from a previous life at an older generation.
+        //   devid and device UUID, same generation, copy already flushed)
+        //   before zeroing the source's, so a cut between them scans two
+        //   devices with one devid; a cut during the copy scans the
+        //   target's stale superblock from a previous life at an older
+        //   generation.
         // - device remove commits `num_devices - 1` to the survivors
         //   before zeroing the removed member's superblocks, so a cut
         //   between them scans one member too many, at an older
@@ -3967,39 +4241,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // Linux resolves both through the dev tree and the dev-replace
         // item; refusing the mount outright (the old behaviour) made the
         // filesystem unmountable until an operator wiped a superblock by
-        // hand. Keep, per devid, the newest generation (a tie is the
-        // replace window: identical common superblocks, either copy is
-        // the member; a tie that disagrees is inconsistent and degrades
-        // below), then drop excess members older than the newest
-        // generation (the removed member). Excess at the newest
-        // generation is still refused: nothing on disk says which of
-        // them the filesystem means.
-        let mut members: BTreeMap<u64, ScannedMember<B>> = BTreeMap::new();
+        // hand. Drop excess members older than the newest generation (the
+        // removed member). Excess at the newest generation is still
+        // refused: nothing on disk says which of them the filesystem
+        // means.
+        let mut members = boxed!(Self::select_members(scanned, verify_checksums)).await?;
         let mut inconsistent_members = false;
-        for (member, offset, candidate, flags) in scanned {
-            if candidate.fsid != source_fsid {
-                continue;
-            }
-            if (
-                candidate.sectorsize,
-                candidate.nodesize,
-                candidate.csum_type,
-            ) != source_geometry
-            {
-                return Err(FsError::InvalidData);
-            }
-            let keep_current = match members.get(&candidate.devid) {
-                Some((_, _, current, _)) if current.generation > candidate.generation => true,
-                Some((_, _, current, _)) if current.generation == candidate.generation => {
-                    inconsistent_members |= !same_common_superblock(current, &candidate);
-                    true
-                }
-                _ => false,
-            };
-            if !keep_current {
-                members.insert(candidate.devid, (member, offset, candidate, flags));
-            }
-        }
         let max_generation = members
             .values()
             .map(|(_, _, sb, _)| sb.generation)
@@ -6444,6 +6691,21 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.state.lock().superblock.sys_chunk_array = array;
         Ok(())
     }
+}
+
+/// Say which device with the filesystem's UUID a mount left out (Linux
+/// `device_list_add`'s "duplicate device" warning).
+#[inline(never)]
+fn report_left_out(superblock: &Superblock) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        narf_console::Writer,
+        "btrfs: left out a device of fsid {} with devid {} generation {}: \
+         not listed by the filesystem, of another geometry, or a duplicate",
+        narf_block::registry::format_uuid_bytes(&superblock.fsid),
+        superblock.devid,
+        superblock.generation
+    );
 }
 
 /// Whether superblock copy `candidate` supersedes `current` at mount: the

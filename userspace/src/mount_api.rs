@@ -602,6 +602,8 @@ pub(crate) fn mount_error_errno(error: FsError) -> i64 {
     match error {
         FsError::NotFound => ENOENT,
         FsError::Busy => EBUSY,
+        // `device_list_add`: a duplicate of a disk that is mounted.
+        FsError::AlreadyExists => EEXIST,
         FsError::PermissionDenied => EACCES,
         FsError::OperationNotPermitted => EPERM,
         FsError::NoSpace => ENOSPC,

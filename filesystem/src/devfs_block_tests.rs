@@ -505,6 +505,61 @@ kernel_test_in!(
     smoke_devfs_block_disk_by_uuid_lookup
 );
 
+/// A label or UUID that a built-in and a removable disk both carry names the
+/// built-in one under `/dev/disk/by-*`, whichever was registered first, as it
+/// does for `root=`.
+fn smoke_devfs_block_disk_aliases_name_built_in_disk() -> TestResult {
+    use crate::{DevFs, FsInstance};
+    use alloc::string::String;
+    use narf_block::registry::{
+        __reset_for_test, __restore_for_test, __snapshot_for_test, register_block_device_with_meta,
+        PartitionMetadata,
+    };
+
+    const LABEL: &str = "narf-alias-copy";
+    const UUID: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e51";
+    let snap = __snapshot_for_test();
+    __reset_for_test();
+    for name in ["usb-msc94p1", "aliascopy0p1", "sdhci94p1"] {
+        let meta = PartitionMetadata {
+            partlabel: String::from(LABEL),
+            partuuid: String::from(UUID),
+            fs_uuid: String::from(UUID),
+            ..Default::default()
+        };
+        register_block_device_with_meta(name, FakeBlockDevice::filled(4, 512, 0x55), Some(meta));
+    }
+
+    let disk = DevFs::new().root().lookup_dir("disk");
+    let aliases = [
+        ("by-label", LABEL),
+        ("by-uuid", UUID),
+        ("by-partuuid", UUID),
+    ]
+    .map(|(dir, name)| {
+        disk.as_ref()
+            .and_then(|disk| disk.lookup_dir(dir))
+            .and_then(|dir| dir.lookup(name))
+    });
+    __restore_for_test(snap);
+
+    for alias in aliases {
+        let Some(file) = alias else {
+            return TestResult::Fail("an alias of a registered partition is missing");
+        };
+        let mut target = [0u8; 64];
+        match poll_once(file.read(0, &mut target)) {
+            Some(Ok(n)) if &target[..n] == b"../../aliascopy0p1" => {}
+            _ => return TestResult::Fail("an alias does not name the built-in disk"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/devfs_block",
+    smoke_devfs_block_disk_aliases_name_built_in_disk
+);
+
 // ── Test 9: BlockFile::read returns 0 at EOF ─────────────────────────
 
 fn smoke_devfs_block_read_eof() -> TestResult {
