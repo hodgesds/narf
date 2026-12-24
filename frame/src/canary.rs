@@ -17,7 +17,7 @@
 //! segment base. Every non-trivial function
 //! prologue copies the canary slot into a stack frame slot and the
 //! epilogue compares it against the original; mismatch fires
-//! `__stack_chk_fail`, which we route into a panic + halt path.
+//! `__stack_chk_fail`, which panics.
 //!
 //! What this module owns:
 //!
@@ -111,28 +111,55 @@ pub fn current_global() -> u64 {
 }
 
 /// `__stack_chk_fail` — invoked by compiler-emitted epilogues on
-/// canary mismatch.
+/// canary mismatch. Never returns: [`stack_corrupted`] gets the return
+/// address, which is in or right after the function whose frame was
+/// overwritten.
 ///
 /// `#[unsafe(no_mangle)]` so the linker resolves the symbol the
-/// stack-protector lowering refers to. The behaviour: log + halt.
-/// We never return.
+/// stack-protector lowering refers to.
 ///
 /// **Smokes do not exercise this path** — calling it deliberately
-/// would halt the kernel mid-test. The smoke surface checks the
+/// would end the kernel mid-test. The smoke surface checks the
 /// canary storage + the init logic.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
+#[unsafe(naked)]
 pub extern "C" fn __stack_chk_fail() -> ! {
-    // No panic! macro here — the canary failure means the stack
-    // itself is suspect; panic's own stack walk could compound the
-    // damage. Just halt.
-    #[cfg(target_arch = "x86_64")]
-    narf_arch::x86_64::halt_forever();
-    #[cfg(target_arch = "aarch64")]
-    narf_arch::aarch64::halt_forever();
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    loop {
-        core::hint::spin_loop();
-    }
+    // A jump, not a call: the stack is aligned as for any function entry. The
+    // saved frame pointer above may be overwritten, so the backtrace must not
+    // follow it: it ends here, and goes by the words on the stack.
+    core::arch::naked_asm!(
+        "mov rdi, [rsp]",
+        "xor ebp, ebp",
+        "jmp {report}",
+        report = sym stack_corrupted,
+    )
+}
+
+/// See the x86_64 one.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub extern "C" fn __stack_chk_fail() -> ! {
+    core::arch::naked_asm!(
+        "mov x0, x30",
+        "b {report}",
+        report = sym stack_corrupted,
+    )
+}
+
+/// Linux's `panic("stack-protector: Kernel stack is corrupted in: %pB")`. The
+/// report is built below the frame that was overwritten and does not need it.
+#[cold]
+extern "C" fn stack_corrupted(return_address: usize) -> ! {
+    // As Linux `panic` does: no interrupt is to switch away from the report, or to
+    // fail its own check in the middle of it.
+    // SAFETY: this never returns, so nobody misses the interrupts.
+    unsafe { narf_arch::disable_interrupts() };
+    // The call is often the last instruction of the function, so the return
+    // address may be in the next one (`sprint_backtrace`).
+    let address = return_address.wrapping_sub(1);
+    panic!("stack-protector: Kernel stack is corrupted in: {address:#x}")
 }
 
 /// Per-task canary block layout. On x86_64 this lives at the address
