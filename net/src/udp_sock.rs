@@ -42,8 +42,7 @@ use crate::pkt::{
 use crate::pkt_udp::{UdpHeader, UDP_HDR_LEN};
 
 // ── Linux ephemeral range (32768-60999, net/ipv4/inet_connection_sock.c) ──
-// The userspace `ephemeral_port.rs` uses RFC 6056's 49152-65535 range.
-// Here we use the Linux default which better matches test expectations.
+// The same range as the userspace `ephemeral_port.rs` and `tcp::core`.
 pub const UDP_EPHEMERAL_MIN: u16 = 32768;
 pub const UDP_EPHEMERAL_MAX: u16 = 60999;
 
@@ -346,7 +345,6 @@ impl PortShard {
 }
 
 static PORTS: [PortShard; PORT_SHARDS] = [const { PortShard::new() }; PORT_SHARDS];
-static EPHEMERAL_CURSOR: IrqSafeSpinLock<u16> = IrqSafeSpinLock::new(UDP_EPHEMERAL_MIN);
 
 #[inline]
 fn port_shard(port: u16) -> usize {
@@ -362,24 +360,16 @@ fn port_taken(port: u16, net_ns_id: u64) -> bool {
         .any(|(p, socket)| *p == port && socket.net_ns_id == net_ns_id)
 }
 
-/// Allocate a free ephemeral port for `net_ns_id`, advancing the shared cursor.
+/// Allocate a free ephemeral port for `net_ns_id`, looking from a random one
+/// on (`udp_lib_get_port`), so one port says nothing about the next.
 fn alloc_ephemeral(net_ns_id: u64) -> Option<u16> {
-    let mut cursor = EPHEMERAL_CURSOR.lock();
-    let start = *cursor;
-    loop {
-        let port = *cursor;
-        *cursor = if *cursor >= UDP_EPHEMERAL_MAX {
-            UDP_EPHEMERAL_MIN
-        } else {
-            *cursor + 1
-        };
-        if !port_taken(port, net_ns_id) {
-            return Some(port);
-        }
-        if *cursor == start {
-            return None; // exhausted
-        }
-    }
+    let span = u32::from(UDP_EPHEMERAL_MAX - UDP_EPHEMERAL_MIN) + 1;
+    let mut b = [0u8; 4];
+    crate::ip_output::get_random_bytes(&mut b);
+    let first = crate::rps::reciprocal_scale(u32::from_ne_bytes(b), span);
+    (0..span)
+        .map(|i| UDP_EPHEMERAL_MIN + ((first + i) % span) as u16)
+        .find(|&port| !port_taken(port, net_ns_id))
 }
 
 // ── Public API ─────────────────────────────────────────────────────

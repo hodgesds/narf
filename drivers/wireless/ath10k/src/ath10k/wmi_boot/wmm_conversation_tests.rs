@@ -420,8 +420,8 @@ fn smoke_ath10k_wmm_beacon_parameter_set_change_reprograms_contention() -> TestR
         if h.closed() || !h.model(|m| m.data.as_ref().unwrap().wmm_sent == 2) {
             return TestResult::Fail("unchanged WMM parameter-set count was resent");
         }
-        // A new set requiring BE admission control is refused like the
-        // association response: the owner closes instead of programming it.
+        // A new set requiring BE admission control cannot be served. It is
+        // not programmed, and the set in use and the link stay as they are.
         h.model(|m| {
             let f = m.data.as_mut().unwrap();
             let offer = f.wmm_offer.as_mut().unwrap();
@@ -431,8 +431,11 @@ fn smoke_ath10k_wmm_beacon_parameter_set_change_reprograms_contention() -> TestR
             management_frame(m, beacon);
         });
         service(&h);
-        if !h.closed() || !h.model(|m| m.data.as_ref().unwrap().wmm_sent == 2) {
-            return TestResult::Fail("BE-ACM beacon parameter set was programmed");
+        if h.closed()
+            || !h.device.link_up()
+            || !h.model(|m| m.data.as_ref().unwrap().wmm_sent == 2)
+        {
+            return TestResult::Fail("BE-ACM beacon parameter set was programmed or ended the link");
         }
     }
     TestResult::Pass

@@ -147,8 +147,11 @@ impl<R: Fullmac> Station<R> {
                         continue;
                     }
                     if event.header.status == 8 {
-                        // BRCMF_E_STATUS_PARTIAL.
-                        let (event_id, bss) = parse_scan_result(&event.payload)?;
+                        // BRCMF_E_STATUS_PARTIAL, skipped as in `scan`
+                        // when it does not parse.
+                        let Ok((event_id, bss)) = parse_scan_result(&event.payload) else {
+                            continue;
+                        };
                         if event_id != p2p_wire::ESCAN_SYNC_ID
                             || !channels.contains(&(bss.info.channel as u8))
                         {

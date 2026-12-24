@@ -674,6 +674,8 @@ pub fn build_le_credit_based_connection_request(
 pub const LE_COC_RESULT_SUCCESS: u16 = 0x0000;
 pub const LE_COC_RESULT_PSM_NOT_SUPPORTED: u16 = 0x0002;
 pub const LE_COC_RESULT_NO_RESOURCES: u16 = 0x0004;
+pub const LE_COC_RESULT_INSUFFICIENT_AUTHENTICATION: u16 = 0x0005;
+pub const LE_COC_RESULT_INSUFFICIENT_ENCRYPTION: u16 = 0x0008;
 /// 0x0009–0x000B are the remaining §4.23 result codes, named for
 /// completeness (invalid source CID, source CID already allocated,
 /// unacceptable parameters). The pump emits 0x0009/0x000A/0x000B for

@@ -466,10 +466,22 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         Ok(true)
     }
     /// One production-used cleanup decision. Only a proven AP teardown may
-    /// reopen this same physical worker; old station/scan closure terminates.
+    /// reopen this same physical worker, and `Ok(true)` ends the worker of a
+    /// retired generation. Any other closure is final for the generation,
+    /// also after a proven scan stop, a completed disconnect or a join that
+    /// failed before it had a peer: `Err` has the worker request recovery, so
+    /// that the radio comes back.
     pub(in crate::ath10k) async fn cleanup_worker_step(&self) -> Result<bool, Error> {
+        // A closure that arrives during the step is the next step's.
+        let closed = self.closed.load(Ordering::Acquire);
         let terminal = self.cleanup_failed_scan().await?;
-        Ok(terminal || self.closed.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire))
+        if self.retired.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        if terminal || (closed && self.closed.load(Ordering::Acquire)) {
+            return Err(Error::Failed);
+        }
+        Ok(false)
     }
     fn link(&self, peer: Option<[u8; 6]>) {
         let _publication = self.publication.lock();

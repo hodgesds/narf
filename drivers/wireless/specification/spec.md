@@ -2642,8 +2642,9 @@ gSPI) stays built-in only: no SDIO I/O KABI exists.
   (Linux `brcmf_fw_crashed` -> `brcmf_pcie_reset`): carrier off, the
   confirmed stop, the device reset and a fresh download of the re-verified
   signed assets, a re-initialized station on the same netdev, then a rejoin
-  of the retained association. At most 64 resets; an unproven stop releases
-  nothing (the mappings stay pinned).
+  of the retained association. At most 64 resets in a row without a
+  completed scan or association; an unproven stop releases nothing (the
+  mappings stay pinned).
 - **Parameters.** `.narf_kparams` declares `ssid`, `psk` (64 hex digits)
   and `passphrase`; `brcm.ssid=` on the kernel command line scans and joins
   after the station is up.

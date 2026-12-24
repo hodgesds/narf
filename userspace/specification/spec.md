@@ -4145,7 +4145,9 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
 - `bind` requires a 16-byte `sockaddr_in` (`EINVAL`), `AF_INET` or
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
-  Port 0 allocates an ephemeral port. Bindings conflict (`EADDRINUSE`) when
+  Port 0 allocates a port of 32768-60999, searched from a random one
+  (`udp_lib_get_port`; TCP `bind` to port 0 does the same, and IPv4 and IPv6
+  sockets share the ports in use). Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
   `SO_REUSEPORT` with one uid.
@@ -4438,13 +4440,14 @@ AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
 bind stores the local sockaddr (L2CAP psm + bdaddr + cid + address type;
 RFCOMM bdaddr + server channel), listen registers the PSM with the pump's
 Generic staging server (LE CoC when the address type is 1 or 2, BR/EDR
-when 0) or the server channel in the socket layer's RFCOMM registry
-(the pump's responder session answers any server channel, so the socket
-layer is the conflict authority there), accept claims the oldest
+when 0) or the server channel with the pump and the socket layer's
+RFCOMM registry (a peer's DLC opens only on a server channel with a
+listener), each with the socket's security level and its backlog, clamped
+to `net.core.somaxconn`; accept claims the oldest
 peer-opened channel and returns a socket carrying it, send moves one SDU
 (LE CoC: K-frame segmentation against the peer's MPS and credit budget,
 all-or-nothing) or one RFCOMM UIH frame, recv drains the pump into a
-per-socket queue and returns one SDU (SEQPACKET/DGRAM) or a STREAM prefix
+per-socket queue once that is empty and returns one SDU (SEQPACKET/DGRAM) or a STREAM prefix
 (a partial STREAM read leaves the remainder staged; MSG_PEEK does not
 consume), getpeername reports the peer, and shutdown/drop disconnects the
 channel (Disconnection Request / DISC) and unregisters the listener.
@@ -4457,8 +4460,18 @@ channel-open exchange is #889's — and stays EOPNOTSUPP; SCO has no
 transport (#817) and its listen/accept behavior is unchanged. Poll
 reports POLL_IN on a listener with a pending channel and on a channel
 socket with staged data (local queue or pump peek), POLL_OUT on a
-channel socket always; the pump publishes a channel event when a
-socket-claimable channel opens or data lands, waking parked waiters.
+channel socket while its link's transmit queue has room; the pump
+publishes a channel event when a socket-claimable channel opens, data
+lands or a full transmit queue drains, waking parked waiters.
+
+`SOL_BLUETOOTH`/`BT_SECURITY` (`struct bt_security`), `SOL_L2CAP`/`L2CAP_LM`
+and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
+socket's channels: LOW (the default) to FIPS on L2CAP, SDP to HIGH on RFCOMM,
+anything else EINVAL. Listeners, connects and accepted sockets carry it. A
+connected L2CAP socket reads its link's level and key length; asking it for
+more than it opened with is EOPNOTSUPP unless the link gives that level
+already, as the link is not authenticated again under an open channel.
+`BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time
 
@@ -4884,7 +4897,12 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
   Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
   record. A blocking receive that must wait consumes nothing and parks
-  until another whole record arrives.
+  until another whole record arrives. Decrypted records nobody read hold at
+  most `SO_RCVBUF` bytes of kernel memory, or twice the size of the receive
+  at hand; the rest stays encrypted, first in 64 KiB beside the socket and
+  then in TCP's queue, whose window closes. A `MSG_WAITALL` receive of records
+  so small that they reach that bound first returns what it has. Consecutive
+  empty data records are kept as one.
 - `read(2)` / `write(2)` on a TLS socket report protocol errors through
   the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
   that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.

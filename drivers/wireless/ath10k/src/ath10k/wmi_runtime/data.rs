@@ -1423,19 +1423,22 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
                         data.last_peer = crate::ath10k::platform::time::Deadline::after_ms(5000);
                         // mac80211 ieee80211_handle_bss_capability (2.4 GHz):
                         // use_cts_prot = ERP present && Use_Protection; a
-                        // change raises BSS_CHANGED_ERP_CTS_PROT.
+                        // change raises BSS_CHANGED_ERP_CTS_PROT. Repeated ERP
+                        // elements change nothing.
                         if peer.permission.frequency < 3000 {
-                            let erp = element(&beacon.information_elements, 42)?;
-                            let wanted = erp.and_then(|b| b.first()).is_some_and(|v| v & 2 != 0);
-                            let programmed =
-                                self.station.protection.is_some_and(|r| r.cts_protection);
-                            data.protection_update = (wanted != programmed).then_some(wanted);
+                            if let Ok(erp) = element(&beacon.information_elements, 42) {
+                                let wanted =
+                                    erp.and_then(|b| b.first()).is_some_and(|v| v & 2 != 0);
+                                let programmed =
+                                    self.station.protection.is_some_and(|r| r.cts_protection);
+                                data.protection_update = (wanted != programmed).then_some(wanted);
+                            }
                         }
                         // mac80211 ieee80211_sta_wmm_params: a changed
                         // Parameter Set Count reprograms every AC.
                         if let Some(current) = peer.wmm {
                             if let Some(update) =
-                                super::wmm::beacon(current, &beacon.information_elements)?
+                                super::wmm::beacon(current, &beacon.information_elements)
                             {
                                 data.wmm_update = Some(update);
                             }

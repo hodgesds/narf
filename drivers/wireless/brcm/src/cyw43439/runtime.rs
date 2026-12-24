@@ -360,14 +360,18 @@ impl<T: PacketTransport> Runtime<T> {
                         payload: event.payload.to_vec(),
                     });
                 } else {
+                    // The packet inside a well-formed BDC header is its
+                    // sender's, never a statement about the card: Linux
+                    // hands every type and length to `eth_type_trans`. This
+                    // shell carries Ethernet II, so an 802.3 length frame
+                    // (bridge spanning tree, LLC) and any other size are
+                    // dropped, and so is the firmware event type, which may
+                    // not escape on the Ethernet path.
                     if !(14..=1514).contains(&body.len())
                         || u16::from_be_bytes([body[12], body[13]]) < 0x600
+                        || body[12..14] == [0x88, 0x6c]
                     {
-                        return Err(Error::Malformed);
-                    }
-                    // Firmware events may not escape on the Ethernet path.
-                    if body[12..14] == [0x88, 0x6c] {
-                        return Err(Error::Malformed);
+                        return Ok(());
                     }
                     if if_idx != 0 {
                         // `brcmf_proto_bcdc_hdrpull`: an ifidx without a

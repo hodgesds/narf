@@ -20,6 +20,7 @@ pub(super) struct Fixture {
     pub entered: Arc<AtomicBool>,
     pub observed_steps: Arc<AtomicUsize>,
     pub legacy: bool,
+    pub crowded: bool,
     pub periodic: bool,
     setup: usize,
 }
@@ -41,6 +42,7 @@ impl Fixture {
             entered: Arc::new(AtomicBool::new(false)),
             observed_steps: Arc::new(AtomicUsize::new(0)),
             legacy: false,
+            crowded: false,
             periodic: false,
             setup: 0,
         }
@@ -144,6 +146,17 @@ pub(super) fn send(m: &mut RadioModel, bytes: &[u8]) -> Result<(), BmiError> {
         let sequence = 0xa000 | m.scan;
         scan_event(m, 1, sequence, 0xa001);
         let frame = m.data.as_ref().unwrap().beacon();
+        let crowded = m.coexistence.as_ref().unwrap().crowded;
+        if crowded {
+            // As many other 40 MHz networks as one scan report holds, all of
+            // them heard before the AP.
+            for other in 0..64 {
+                let mut foreign = frame.clone();
+                foreign[15] = 0x40 + other;
+                foreign[21] = 0x40 + other;
+                management_frame(m, foreign);
+            }
+        }
         management_frame(m, frame);
         if m.coexistence.as_ref().unwrap().legacy {
             let beacon = m.data.as_ref().unwrap().beacon();
@@ -159,6 +172,8 @@ pub(super) fn send(m: &mut RadioModel, bytes: &[u8]) -> Result<(), BmiError> {
                 at = end;
             }
             management_frame(m, foreign);
+        }
+        if crowded || m.coexistence.as_ref().unwrap().legacy {
             let f = m.data.as_mut().unwrap();
             f.ht_secondary = None;
             f.ht_capabilities = 0x2c;

@@ -32,9 +32,9 @@
 //!   on the transport's interrupt signal or the polling backstop.
 //!
 //! - **recovery** — the built-in automatic recovery (`pci.rs`, `restart.rs`)
-//!   runs unchanged: a firmware crash or a failed scan cleanup retires the
-//!   generation ([`retire`]) and boots a fresh-ROM one, bounded at three
-//!   attempts per load. The netdev, its `WIFI` session and wiphy outlive the
+//!   runs unchanged: a firmware crash or a closed station retires the
+//!   generation ([`retire`]) and boots a fresh-ROM one, bounded by
+//!   `restart::Budget`. The netdev, its `WIFI` session and wiphy outlive the
 //!   generation (mac80211 `ieee80211_restart_hw` keeps the netdev too): the
 //!   next generation's [`wait_publish`] rebinds them, and replays the
 //!   retained association like the built-in `replay_retained`
@@ -42,7 +42,7 @@
 //!
 //! As built in, a disconnect or an abandoned association closes the
 //! retained radio owner (`Radio::disconnect_station`); a later association
-//! needs a fresh generation.
+//! needs a fresh generation, which the worker then requests.
 //!
 //! - **system PM** — `narf_register_device_pm` (`pci_kabi.rs`) delivers
 //!   suspend/resume: the cold, non-WoW cycle (`pci::suspend` retires
@@ -704,8 +704,8 @@ impl ModuleNetdev {
     }
 
     /// The built-in `Device::disassociate`: native peer/vdev teardown. The
-    /// netdev stays closed afterwards, as built in (the retained radio is
-    /// closed by a completed disconnect until a full reset).
+    /// netdev stays closed afterwards, as built in, until the worker has
+    /// requested a fresh generation.
     pub(super) async fn disassociate(&self) -> Result<(), WirelessError> {
         // An operator disconnect ends the network block's automatic reuse.
         *PROFILE.lock() = None;
@@ -833,8 +833,13 @@ impl ModuleNetdev {
     /// The built-in `cleanup_failed_scan`, station subset: a scan whose
     /// public future went away retains its STOP/vdev cleanup here.
     async fn cleanup_failed_scan(&self) -> Result<bool, Error> {
-        let Some(mut radio) = self.radio.try_lock() else {
-            return Ok(false);
+        let mut radio = if self.closed.load(Ordering::Acquire) {
+            self.radio.lock().await
+        } else {
+            let Some(radio) = self.radio.try_lock() else {
+                return Ok(false);
+            };
+            radio
         };
         if !radio.scan_in_progress() {
             if radio.failed_station_pending() {
@@ -899,10 +904,13 @@ impl ModuleNetdev {
             if self.dead.load(Ordering::Acquire) || self.quarantine.load(Ordering::Acquire) {
                 return;
             }
+            // The built-in `cleanup_worker_step`: a closed station is final
+            // for its generation, however clean the teardown was, and only a
+            // fresh generation brings the radio back.
+            let closed = self.closed.load(Ordering::Acquire);
             match self.cleanup_failed_scan().await {
-                Ok(false) => {}
-                Ok(true) => return,
-                Err(_) => {
+                Ok(false) if !closed => {}
+                _ => {
                     super::pci::scan_cleanup_failed(self.radio.clone());
                     return;
                 }

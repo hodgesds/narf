@@ -125,6 +125,7 @@ const EV_NEW_SETTINGS: u16 = 0x0006;
 const EV_CLASS_OF_DEV_CHANGED: u16 = 0x0007;
 const EV_LOCAL_NAME_CHANGED: u16 = 0x0008;
 const EV_NEW_LINK_KEY: u16 = 0x0009;
+const EV_NEW_LONG_TERM_KEY: u16 = 0x000a;
 const EV_PIN_CODE_REQUEST: u16 = 0x000e;
 const EV_USER_CONFIRM_REQUEST: u16 = 0x000f;
 const EV_USER_PASSKEY_REQUEST: u16 = 0x0010;
@@ -3341,6 +3342,7 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
         let bond = crate::bond_store::Bond {
             peer_addr: peer,
             ltk,
+            key_size: e[9],
             ediv: u16::from_le_bytes([e[10], e[11]]),
             rand,
             authenticated,
@@ -3653,13 +3655,55 @@ pub fn new_link_key(index: usize, key: &crate::classic_security::LinkKey, store_
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_NEW_LINK_KEY, index as u16, &data));
 }
 
+/// NEW_LONG_TERM_KEY event (0x000a, Linux `mgmt_new_ltk`):
+/// `store_hint (1)` + the 36-byte key entry LOAD_LONG_TERM_KEYS takes
+/// back. bluetoothd writes the key to disk when `store_hint` is set. A
+/// key for a resolvable or non-resolvable private address is not worth
+/// keeping, as the peer will not come back under it; a peer that pairs
+/// from a resolvable one is reported under the identity address it named.
+/// Any other address is the identity already, whatever the peer names
+/// (Linux `smp_cmd_ident_addr_info`).
+pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
+    let resolvable = bond.peer_addr[0] == 1 && bond.peer_addr[6] & 0xc0 == 0x40;
+    let peer = bond
+        .peer_identity_addr
+        .filter(|_| resolvable)
+        .unwrap_or(bond.peer_addr);
+    let mut addr = [0u8; 6];
+    addr.copy_from_slice(&peer[1..7]);
+    let random = peer[0] != 0;
+    let mut data = Vec::with_capacity(37);
+    data.push(u8::from(!random || is_static_random(&addr)));
+    data.extend_from_slice(&addr);
+    data.push(if random {
+        ADDR_LE_RANDOM
+    } else {
+        ADDR_LE_PUBLIC
+    });
+    // MGMT_LTK_P256_UNAUTH / MGMT_LTK_P256_AUTH: every pairing here is
+    // LE Secure Connections, whose one key serves both roles (initiator
+    // 0).
+    data.push(if bond.authenticated { 0x03 } else { 0x02 });
+    data.push(0);
+    data.push(bond.key_size);
+    data.extend_from_slice(&bond.ediv.to_le_bytes());
+    data.extend_from_slice(&bond.rand);
+    data.extend_from_slice(&bond.ltk);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_NEW_LONG_TERM_KEY,
+        index as u16,
+        &data,
+    ));
+}
+
 /// USER_CONFIRM_REQUEST event (0x000f): `addr (6) + type (1) +
 /// confirm_hint (1) + value (4, LE)`. Raised when an SMP
-/// session parks at Numeric Comparison — the user confirms the
-/// displayed value matches the peer's, via USER_CONFIRM_REPLY,
-/// or rejects it via USER_CONFIRM_NEG_REPLY. `confirm_hint` 0
-/// means a full numeric comparison (not a simple Yes/No).
-pub fn user_confirm_request(index: usize, peer: [u8; 7], value: u32) {
+/// session parks for its user, answered via USER_CONFIRM_REPLY or
+/// USER_CONFIRM_NEG_REPLY. `confirm_hint` 0 is a full numeric
+/// comparison — the user confirms the displayed value matches the
+/// peer's; `confirm_hint` 1 is a plain yes or no to a Just Works
+/// pairing, whose value is 0.
+pub fn user_confirm_request(index: usize, peer: [u8; 7], value: u32, confirm_hint: bool) {
     let mut data = Vec::with_capacity(12);
     data.extend_from_slice(&peer[1..7]);
     data.push(if peer[0] == 0 {
@@ -3667,7 +3711,7 @@ pub fn user_confirm_request(index: usize, peer: [u8; 7], value: u32) {
     } else {
         ADDR_LE_RANDOM
     });
-    data.push(0);
+    data.push(u8::from(confirm_hint));
     data.extend_from_slice(&value.to_le_bytes());
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(
         EV_USER_CONFIRM_REQUEST,
@@ -4126,6 +4170,7 @@ const EVENTS: &[u16] = &[
     EV_CLASS_OF_DEV_CHANGED,
     EV_LOCAL_NAME_CHANGED,
     EV_NEW_LINK_KEY,
+    EV_NEW_LONG_TERM_KEY,
     EV_PIN_CODE_REQUEST,
     EV_USER_CONFIRM_REQUEST,
     EV_USER_PASSKEY_REQUEST,
@@ -7555,6 +7600,54 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_keys);
+
+    /// NEW_LONG_TERM_KEY names the identity address a peer gave only when
+    /// the peer paired from a resolvable private address. An address that
+    /// is an identity itself is not exchanged for another.
+    fn smoke_mgmt_new_long_term_key_address() -> TestResult {
+        let named = [0x00, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5];
+        // Address types: 0 public, 1 random. The two top bits of a random
+        // one tell static (11) from resolvable (01).
+        let resolvable = [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0x45];
+        let fixed = [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
+        let public = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0x45];
+        for (peer_addr, want) in [(resolvable, named), (fixed, fixed), (public, public)] {
+            let bond = crate::bond_store::Bond {
+                peer_addr,
+                ltk: [0x5C; 16],
+                key_size: crate::bond_store::FULL_KEY_SIZE,
+                ediv: 0,
+                rand: [0; 8],
+                authenticated: false,
+                peer_irk: None,
+                peer_identity_addr: Some(named),
+                peer_csrk: None,
+            };
+            let mut body = alloc::vec![1u8];
+            body.extend_from_slice(&want[1..]);
+            body.push(if want[0] == 0 {
+                ADDR_LE_PUBLIC
+            } else {
+                ADDR_LE_RANDOM
+            });
+            body.extend_from_slice(&[0x02, 0, 16]);
+            body.extend_from_slice(&[0; 10]);
+            body.extend_from_slice(&[0x5C; 16]);
+            CAPTURED.lock().clear();
+            let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+            new_long_term_key(0, &bond);
+            let reported = captured(EV_NEW_LONG_TERM_KEY, 0, &body);
+            if let Some(prev) = previous {
+                narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+            }
+            CAPTURED.lock().clear();
+            if !reported {
+                return TestResult::Fail("a new key was reported for the wrong address");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_new_long_term_key_address);
 
     /// #815 (remainder tranche): SET_BREDR disables with its
     /// couplings while unpowered, is rejected while powered, and

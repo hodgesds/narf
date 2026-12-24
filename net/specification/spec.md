@@ -1874,8 +1874,13 @@ are flowtables, stateful objects, tables with flags, notifications
 
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
 `NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. All records carry the low 16
-bits of their snapshot's generation in `nfgenmsg.res_id`. Conntrack mutations
-return `EOPNOTSUPP` and unknown nfnetlink subsystems `EINVAL`.
+bits of their snapshot's generation in `nfgenmsg.res_id`. The messages between
+`NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a private copy of the
+ruleset, which replaces the ruleset at the end as one new generation. After an
+error in any of them, or without the end, nothing is changed. A batch is
+answered with errors and acknowledgements only (`nfnetlink_rcv_batch`).
+Conntrack mutations return `EOPNOTSUPP` and unknown nfnetlink subsystems
+`EINVAL`.
 
 Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
@@ -2053,6 +2058,10 @@ of the peer's window once it has shrunk that to end before it
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
+An active open without a bound port walks 32768-60999 from an offset keyed by
+the namespace, both addresses and the remote port, and advances it by a small
+random step (`__inet_hash_connect`, RFC 6056 §3.3.4). UDP's own allocator
+(`udp_sock`) starts each search at a random port of the same range.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link
