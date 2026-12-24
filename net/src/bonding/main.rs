@@ -333,6 +333,17 @@ fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
     result
 }
 
+/// `dev_set_mac_address` of a slave. One whose receive mode is being set just
+/// now is waited for: Linux takes the lock of its address lists.
+pub(super) fn set_dev_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
+    retry_busy(|| iface::try_set_mac(name, mac))
+}
+
+/// `dev_set_mtu` of a slave, see [`set_dev_mac`].
+fn set_dev_mtu(name: &str, mtu: u32) -> Result<(), i32> {
+    retry_busy(|| iface::try_set_mtu(name, mtu))
+}
+
 // ── Active slave ────────────────────────────────────────────────────────
 
 /// `bond_set_dev_addr`: the bond takes a slave's address.
@@ -390,11 +401,11 @@ fn bond_do_fail_over_mac(bond: &BondDev, policy: u8, new_active: u32, old_active
                     .find(|d| d.mac == bond_dev.mac)
             };
             let mac = old_dev.as_ref().map_or(bond_dev.mac, |d| d.mac);
-            if iface::try_set_mac(&new_dev.name, mac).is_err() {
+            if set_dev_mac(&new_dev.name, mac).is_err() {
                 return;
             }
             if let Some(old_dev) = old_dev {
-                let _ = iface::try_set_mac(&old_dev.name, new_dev.mac);
+                let _ = set_dev_mac(&old_dev.name, new_dev.mac);
             }
         }
         _ => {}
@@ -676,9 +687,9 @@ fn bond_enslave_dev(
         bond_set_dev_addr(bond, slave.mac)?;
     }
     let bond_mac = bond.dev().ok_or(ENODEV)?.mac;
-    iface::try_set_mtu(name, bond_dev.mtu)?;
+    set_dev_mtu(name, bond_dev.mtu)?;
     let restore_mtu = || {
-        let _ = iface::try_set_mtu(name, slave.mtu);
+        let _ = set_dev_mtu(name, slave.mtu);
     };
     let policy = bond.state.lock().params.fail_over_mac;
     let set = if policy == BOND_FOM_NONE || !active_backup {
@@ -692,7 +703,7 @@ fn bond_enslave_dev(
         None
     };
     if let Some(mac) = set {
-        match iface::try_set_mac(name, mac) {
+        match set_dev_mac(name, mac) {
             Ok(()) => {}
             // No `ndo_set_mac_address`: "Setting fail_over_mac to active for
             // active-backup mode" when nothing is enslaved yet.
@@ -720,7 +731,7 @@ fn bond_enslave_dev(
             s.params.fail_over_mac == BOND_FOM_NONE || s.params.mode != BOND_MODE_ACTIVEBACKUP;
         drop(s);
         if restore {
-            let _ = iface::try_set_mac(name, slave.mac);
+            let _ = set_dev_mac(name, slave.mac);
         }
         restore_mtu();
     };
@@ -984,9 +995,9 @@ pub(super) fn bond_release_one(
         iface::set_link_state(&slave.name, false);
     }
     if !keep_mac {
-        let _ = retry_busy(|| iface::try_set_mac(&slave.name, slave.perm_hwaddr));
+        let _ = set_dev_mac(&slave.name, slave.perm_hwaddr);
     }
-    let _ = retry_busy(|| iface::try_set_mtu(&slave.name, slave.original_mtu));
+    let _ = set_dev_mtu(&slave.name, slave.original_mtu);
     if !unregister {
         // `rtnetlink_event` of the NETDEV_CHANGEUPPER.
         netdev_event(&slave.name, nn::NETDEV_CHANGELOWERSTATE);
@@ -1139,8 +1150,7 @@ fn slave_names(bond: &BondDev) -> Vec<String> {
 }
 
 /// Apply `set` to each slave; on a failure put the ones already changed back
-/// with `undo` ("unwind from head to the slave that failed"). A slave whose
-/// receive mode is being set just now is waited for.
+/// with `undo` ("unwind from head to the slave that failed").
 fn for_each_slave_or_undo(
     bond: &BondDev,
     set: impl Fn(&str) -> Result<(), i32>,
@@ -1148,9 +1158,9 @@ fn for_each_slave_or_undo(
 ) -> Result<(), i32> {
     let names = slave_names(bond);
     for (i, name) in names.iter().enumerate() {
-        if let Err(e) = retry_busy(|| set(name)) {
+        if let Err(e) = set(name) {
             for done in &names[..i] {
-                let _ = retry_busy(|| undo(done));
+                let _ = undo(done);
             }
             return Err(e);
         }
@@ -1162,8 +1172,8 @@ fn for_each_slave_or_undo(
 fn bond_change_mtu(bond: &BondDev, new: u32, old: u32) -> Result<(), i32> {
     for_each_slave_or_undo(
         bond,
-        |name| iface::try_set_mtu(name, new),
-        |name| iface::try_set_mtu(name, old),
+        |name| set_dev_mtu(name, new),
+        |name| set_dev_mtu(name, old),
     )
 }
 
@@ -1177,7 +1187,7 @@ fn bond_set_mac_address(bond: &BondDev, new: [u8; 6], old: [u8; 6]) -> Result<()
     }
     for_each_slave_or_undo(
         bond,
-        |name| iface::try_set_mac(name, new),
-        |name| iface::try_set_mac(name, old),
+        |name| set_dev_mac(name, new),
+        |name| set_dev_mac(name, old),
     )
 }
