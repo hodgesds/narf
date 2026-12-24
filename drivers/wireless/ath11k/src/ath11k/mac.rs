@@ -806,6 +806,10 @@ pub mod timeout {
     pub const BSS_EXPIRE: u64 = 30_000;
 }
 
+/// cfg80211's `bss_entries_limit` (net/wireless/scan.c): the entries a BSS
+/// table holds at most.
+pub const BSS_ENTRIES_LIMIT: usize = 1000;
+
 /// `ATH11K_SCAN_11D_INTERVAL`.
 pub const ATH11K_SCAN_11D_INTERVAL: u32 = 600_000;
 /// `ATH11K_SCAN_TIMEOUT_HZ` (core.h:64, `20 * HZ`): the channel-list
@@ -893,6 +897,11 @@ impl ScanBss {
         frame::find_elem(&self.ies, eid::SSID)
             .map(|s| s.to_vec())
             .unwrap_or_default()
+    }
+
+    /// `cmp_bss`: the same BSSID, channel and SSID element.
+    fn is_entry(&self, bssid: [u8; 6], freq: u32, ssid: Option<&[u8]>) -> bool {
+        self.freq == freq && self.bssid == bssid && frame::find_elem(&self.ies, eid::SSID) == ssid
     }
 
     /// `narf_wireless::BssInfo`, retaining the BSS's unambiguous centre
@@ -1294,6 +1303,10 @@ fn strip_decrypted_non_robust(f: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub bss: ScanBss,
+    /// The SSID element of the table entry that the connection holds
+    /// (`cfg80211_hold_bss`). `bss.ies` follows the beacons, and those of a
+    /// hidden network name no SSID.
+    pub entry_ssid: Option<Vec<u8>>,
     pub def: ChanDef,
     pub mode: ConnMode,
     pub sta: ApSta,
@@ -1379,6 +1392,13 @@ pub struct Link {
     /// is re-centered on the threshold interval containing every emitted
     /// event, exactly as cfg80211's range CQM API does.
     pub cqm_rssi_range: Option<(i32, i32)>,
+}
+
+impl Link {
+    /// Whether `entry` is the table entry that the connection holds.
+    fn holds(&self, entry: &ScanBss) -> bool {
+        entry.is_entry(self.bss.bssid, self.bss.freq, self.entry_ssid.as_deref())
+    }
 }
 
 /// The data-key source retained by mac80211 for a managed station.  It has
@@ -1539,8 +1559,8 @@ struct Pending {
     install_key: Option<InstallKeyCompl>,
     peer_deleted: Option<VdevPeer>,
     mgmt_tx: Vec<MgmtTxCompl>,
-    /// Auth / (re)assoc responses from the target BSSID.
-    mlme_rx: VecDeque<Vec<u8>>,
+    /// The response that completed the exchange of [`Mac::mlme_wait`].
+    mlme_rx: Option<Vec<u8>>,
     /// Management frames for userspace registrations (`cfg80211_rx_mgmt`).
     /// Bounded so a remote AP/client cannot turn unserviced registrations into
     /// unbounded kernel allocation.
@@ -1616,6 +1636,18 @@ struct Pending {
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
     /// its physical-radio snapshot after the MAC mutex is released.
     bss_survey: Vec<BssSurvey>,
+}
+
+/// The login exchange in progress (`ifmgd->auth_data` / `assoc_data` while
+/// not `done`). `ieee80211_rx_mgmt_auth` and
+/// `ieee80211_rx_mgmt_assoc_resp` drop every other Authentication and
+/// (Re)Association Response frame on arrival.
+#[derive(Clone, Copy)]
+struct MlmeWait {
+    /// `ap_addr`.
+    bssid: [u8; 6],
+    /// Whether a frame answers the request that was sent.
+    matches: fn(&[u8]) -> bool,
 }
 
 /// The software half of mac80211's `ieee80211_channel_switch`: ath11k
@@ -1739,7 +1771,7 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     alpha2: [u8; 2],
     hw_rate_code: u32,
     link: Option<Link>,
-    mlme_target: Option<[u8; 6]>,
+    mlme_wait: Option<MlmeWait>,
     /// BSSID displaced by an external-SME authentication. It survives the
     /// necessary firmware teardown of that old peer until ASSOCIATE consumes
     /// `NL80211_ATTR_PREV_BSSID` for the Reassociation Request.
@@ -2034,7 +2066,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             alpha2: country.unwrap_or([0; 2]),
             hw_rate_code: 0,
             link: None,
-            mlme_target: None,
+            mlme_wait: None,
             mlme_prev_bssid: None,
             disconnect: None,
             sup: None,
@@ -2629,6 +2661,12 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// their template remains owned by the transmitting vdev.
     pub fn mbssid_beacon_set(&self) -> Option<MbssidBeaconSet> {
         self.ap.as_ref().and_then(|ap| ap.mbssid_beacons.clone())
+    }
+
+    /// The login response kept for the exchange in progress.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn kept_login_response(&self) -> Option<&[u8]> {
+        self.pending.mlme_rx.as_deref()
     }
 
     pub fn scan_state(&self) -> ScanState {
@@ -5490,7 +5528,19 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         if let Some(link) = self.link.as_mut() {
             link.def = csa.def;
-            link.bss.freq = csa.def.freq;
+            let (bssid, old, new) = (link.bss.bssid, link.bss.freq, csa.def.freq);
+            if old != new {
+                // cfg80211_update_assoc_bss_entry: the table's entry moves
+                // with the AP, in place of one found on the new channel.
+                link.bss.freq = new;
+                let ssid = link.entry_ssid.as_deref();
+                if self.bss.iter().any(|e| e.is_entry(bssid, old, ssid)) {
+                    self.bss.retain(|e| !e.is_entry(bssid, new, ssid));
+                }
+                if let Some(e) = self.bss.iter_mut().find(|e| e.is_entry(bssid, old, ssid)) {
+                    e.freq = new;
+                }
+            }
         }
         if csa.block_tx {
             self.pending.channel_switch = Some(ChannelSwitchPending {
@@ -10011,6 +10061,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // untrusted and cannot be allowed to consume arbitrary memory while a
         // userspace daemon is briefly delayed.
         const MAX_REGISTERED_MGMT_RX: usize = 64;
+        // Block Ack actions of the AP that wait for the next poll.
+        const MAX_BACK_RX: usize = 64;
         if self.vif.is_some() {
             if self.pending.registered_mgmt_rx.len() == MAX_REGISTERED_MGMT_RX {
                 self.pending.registered_mgmt_rx.pop_front();
@@ -10027,10 +10079,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 let Some(b) = frame::parse_beacon(m.frame) else {
                     return;
                 };
+                let mut ours = false;
                 if !b.is_probe_resp {
                     let ies = ParsedIes::parse(b.ies);
                     let now = self.wmi.now_ms();
-                    let mut ours = false;
                     if let Some(l) = self.link.as_mut() {
                         if hdr.bssid == l.bss.bssid {
                             // ath11k_mac_handle_beacon: cancel connection_loss_work;
@@ -10138,7 +10190,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                         }
                     }
                 }
-                if self.scan.state == ScanState::Idle {
+                // ieee80211_rx_bss_info: a beacon of the current AP refreshes
+                // its entry outside a scan too.
+                if self.scan.state == ScanState::Idle && !ours {
                     return;
                 }
                 // ieee80211_scan_rx: probe responses must be for us.
@@ -10148,8 +10202,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 self.inform_bss(&b, st.freq, st.signal);
             }
             frame::stype::AUTH | frame::stype::ASSOC_RESP | frame::stype::REASSOC_RESP => {
-                if Some(hdr.bssid) == self.mlme_target && hdr.da == own {
-                    self.pending.mlme_rx.push_back(m.frame.to_vec());
+                let answered = self.mlme_wait.is_some_and(|wait| {
+                    hdr.bssid == wait.bssid && hdr.da == own && (wait.matches)(m.frame)
+                });
+                if answered {
+                    // One response ends the exchange, as `auth_data->done`
+                    // does; an SAE Confirm that comes with the Commit is
+                    // asked for again.
+                    self.mlme_wait = None;
+                    self.pending.mlme_rx = Some(m.frame.to_vec());
                 }
             }
             frame::stype::ACTION => {
@@ -10216,7 +10277,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     frame::WLAN_ACTION_DELBA => frame::DELBA_LEN,
                     _ => return,
                 };
-                if f.len() >= frame::IEEE80211_MIN_ACTION_SIZE + need {
+                if f.len() >= frame::IEEE80211_MIN_ACTION_SIZE + need
+                    && self.pending.back_rx.len() < MAX_BACK_RX
+                {
                     self.pending.back_rx.push_back(f.to_vec());
                 }
             }
@@ -10263,16 +10326,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             },
         };
         let signal_valid = freq == rx.center_freq;
-        let ssid = frame::find_elem(b.ies, eid::SSID).map(|s| s.to_vec());
+        let ssid = frame::find_elem(b.ies, eid::SSID);
         let now = self.wmi.now_ms();
-        let found = self.bss.iter_mut().find(|e| {
-            e.freq == freq
-                && e.bssid == b.hdr.bssid
-                && frame::find_elem(&e.ies, eid::SSID).map(|s| s.to_vec()) == ssid
-        });
-        let ies = b.ies.to_vec();
+        let found = self
+            .bss
+            .iter_mut()
+            .find(|e| e.is_entry(b.hdr.bssid, freq, ssid));
         match found {
             Some(e) => {
+                let ies = b.ies.to_vec();
                 e.capability = b.capability;
                 e.beacon_int = b.beacon_int;
                 if signal_valid {
@@ -10286,18 +10348,53 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 e.ies = ies;
                 e.last_seen_ms = now;
             }
-            None => self.bss.push(ScanBss {
-                bssid: b.hdr.bssid,
-                freq,
-                capability: b.capability,
-                beacon_int: b.beacon_int,
-                signal,
-                beacon_ies: (!b.is_probe_resp).then(|| ies.clone()),
-                proberesp_ies: b.is_probe_resp.then(|| ies.clone()),
-                ies,
-                last_seen_ms: now,
-            }),
+            None => {
+                if self.bss.len() >= BSS_ENTRIES_LIMIT && !self.bss_expire_oldest() {
+                    return;
+                }
+                let ies = b.ies.to_vec();
+                self.bss.push(ScanBss {
+                    bssid: b.hdr.bssid,
+                    freq,
+                    capability: b.capability,
+                    beacon_int: b.beacon_int,
+                    signal,
+                    beacon_ies: (!b.is_probe_resp).then(|| ies.clone()),
+                    proberesp_ies: b.is_probe_resp.then(|| ies.clone()),
+                    ies,
+                    last_seen_ms: now,
+                });
+            }
         }
+    }
+
+    /// `cfg80211_bss_expire_oldest`: remove the entry seen longest ago that
+    /// is not held; `false` when every entry is held.
+    fn bss_expire_oldest(&mut self) -> bool {
+        // `cfg80211_hold_bss`: the current BSS.
+        let held = self.link.as_ref();
+        let oldest = self
+            .bss
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| held.is_none_or(|link| !link.holds(e)))
+            .min_by_key(|(_, e)| e.last_seen_ms)
+            .map(|(index, _)| index);
+        let Some(index) = oldest else {
+            return false;
+        };
+        self.bss.remove(index);
+        true
+    }
+
+    /// `cfg80211_bss_expire`: remove the entries not seen for
+    /// `IEEE80211_SCAN_RESULT_EXPIRE`, except a held one.
+    fn bss_expire(&mut self, now: u64) {
+        let held = self.link.as_ref();
+        self.bss.retain(|e| {
+            now.saturating_sub(e.last_seen_ms) <= timeout::BSS_EXPIRE
+                || held.is_some_and(|link| link.holds(e))
+        });
     }
 
     /// The Probe Request IEs mac80211 hands `ath11k_mac_op_hw_scan` as
@@ -10433,8 +10530,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_mac_op_hw_scan` for a cfg80211 scan request, then wait for
-    /// `ieee80211_scan_completed`. Returns the BSS table entries seen in
-    /// the last `IEEE80211_SCAN_RESULT_EXPIRE`. `duration_tu` is the
+    /// `ieee80211_scan_completed`. Returns the BSS table after
+    /// `cfg80211_bss_expire`. `duration_tu` is the
     /// optional cfg80211 measurement dwell request.
     async fn hw_scan_with_duration(
         &mut self,
@@ -10603,13 +10700,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.process_back().await;
             self.station_beacon_changes().await;
         }
-        let now = self.wmi.now_ms();
-        Ok(self
-            .bss
-            .iter()
-            .filter(|b| now.saturating_sub(b.last_seen_ms) <= timeout::BSS_EXPIRE)
-            .cloned()
-            .collect())
+        self.bss_expire(self.wmi.now_ms());
+        Ok(self.bss.clone())
     }
 
     /// `ath11k_start_scan`.
@@ -10991,10 +11083,17 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 "connect (channel)",
             );
         }
+        // cfg80211_get_bss asks for the SSID as well: a hidden network's
+        // beacon has an entry without its name beside the probe response's.
         let Some(bss) = self
             .bss
             .iter()
-            .find(|b| b.bssid == req.bssid && b.freq == freq)
+            .find(|b| b.is_entry(req.bssid, freq, Some(&req.ssid)))
+            .or_else(|| {
+                self.bss
+                    .iter()
+                    .find(|b| b.bssid == req.bssid && b.freq == freq)
+            })
             .cloned()
         else {
             return fail(
@@ -11286,6 +11385,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         let (supp, _) = peer::rates_to_mask(band, &ies.rates);
         self.link = Some(Link {
             bss: bss.clone(),
+            entry_ssid: frame::find_elem(&bss.ies, eid::SSID).map(<[u8]>::to_vec),
             def,
             mode,
             sta: ApSta {
@@ -11372,7 +11472,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         // sta_info_insert → ath11k_mac_station_add
         self.station_add(bss.bssid, &def).await?;
-        self.mlme_target = Some(bss.bssid);
         Ok(())
     }
 
@@ -11861,17 +11960,21 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         matches: fn(&[u8]) -> bool,
     ) -> Result<Vec<u8>, MacError> {
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
-        self.pending.mlme_rx.clear();
+        self.pending.mlme_rx = None;
+        self.mlme_wait = self.link.as_ref().map(|link| MlmeWait {
+            bssid: link.bss.bssid,
+            matches,
+        });
         self.release_mgmt_tx();
         for _try in 0..timeout::MLME_TRIES {
             let desc = match self.wmi.mgmt_tx(vdev_id, frame_bytes, None).await {
                 Ok(d) => d,
-                Err(e) => return fail(tx_step, 0, e, what),
+                Err(e) => {
+                    self.mlme_wait = None;
+                    return fail(tx_step, 0, e, what);
+                }
             };
-            let take_resp = |s: &mut Self| {
-                let pos = s.pending.mlme_rx.iter().position(|f| matches(f))?;
-                s.pending.mlme_rx.remove(pos)
-            };
+            let take_resp = |s: &mut Self| s.pending.mlme_rx.take();
             // Wait for the TX status (or an early response).
             let mut acked = None;
             let mut resp = None;
@@ -11902,6 +12005,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
             }
         }
+        self.mlme_wait = None;
         // "Most likely AP is not in the range so remove the bss struct
         // for that AP": cfg80211_unlink_bss.
         if let Some(l) = self.link.as_ref() {
@@ -12197,8 +12301,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// Send an Association or Reassociation Request and accept only its
-    /// matching response subtype. Both response types share the MLME receive
-    /// queue, so accepting the wrong one could complete the wrong exchange.
+    /// matching response subtype, so that the other one cannot complete the
+    /// wrong exchange.
     pub(super) async fn associate_exchange_with_prev(
         &mut self,
         bss: &ScanBss,
@@ -13008,7 +13112,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         vm.aid = 0;
         vm.ps = false;
         self.link = None;
-        self.mlme_target = None;
+        self.mlme_wait = None;
         self.sup = None;
         self.mfp = MfpState::default();
         self.ext_keys = ext::ExtKeys::default();

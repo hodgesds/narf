@@ -233,6 +233,9 @@ pub(super) struct FwCfg {
     pub(super) nullfunc_ack: bool,
     /// `None` → the AP never answers.
     pub(super) auth_status: Option<u16>,
+    /// Events delivered during the Authentication exchange, ahead of the
+    /// AP's answer.
+    pub(super) login_strays: Vec<Vec<u8>>,
     pub(super) assoc_status: Option<u16>,
     /// A Reassociation Response status, or the regular association status.
     pub(super) reassoc_status: Option<u16>,
@@ -291,6 +294,7 @@ impl Default for FwCfg {
             mgmt_ack: true,
             nullfunc_ack: true,
             auth_status: Some(0),
+            login_strays: Vec::new(),
             assoc_status: Some(0),
             reassoc_status: None,
             beacons: Vec::new(),
@@ -610,6 +614,7 @@ impl World {
                 self.on_sae(f, cfg.sae.clone().unwrap());
             }
             frame::stype::AUTH => {
+                self.events.extend(cfg.login_strays.iter().cloned());
                 if let Some(st) = cfg.auth_status {
                     let mut r = frame::mgmt_hdr(frame::stype::AUTH, &OWN, &bssid, &bssid);
                     r.extend_from_slice(&[0, 0, 2, 0]);
@@ -2740,6 +2745,185 @@ fn smoke_ath11k_mac_scan_rx_filtering() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_scan_rx_filtering
+);
+
+/// cfg80211's table rules: at `bss_entries_limit` a new BSS takes the place
+/// of the one seen longest ago (`cfg80211_bss_expire_oldest`), one not seen
+/// for 30 s goes (`cfg80211_bss_expire`), and the BSS of the association is
+/// held through both.
+fn smoke_ath11k_mac_scan_table_limit_and_expiry() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let bssid = |i: usize| [0x02, 0x77, 0, 0, (i >> 8) as u8, i as u8];
+        let round = |m: &mut TestMac, range: core::ops::Range<usize>| {
+            {
+                let mut world = w.lock();
+                world.now += 1000;
+                world.scan_events = range
+                    .map(|i| mgmt_rx_event(6, 40, 2437, 0, &beacon(&bssid(i), b"many", 6, false)))
+                    .collect();
+            }
+            set_cfg(&w, |c| c.beacons.clear());
+            block(m.hw_scan(&[], &[2437], None, false))
+        };
+        let has = |m: &TestMac, want: [u8; 6]| m.bss_table().iter().any(|b| b.bssid == want);
+        let first = round(&mut m, 0..BSS_ENTRIES_LIMIT - 1);
+        ensure!(
+            first.is_ok_and(|found| found.len() == BSS_ENTRIES_LIMIT),
+            "the limit itself fits"
+        );
+        ensure!(
+            round(&mut m, 2000..2050).is_ok_and(|found| found.len() == BSS_ENTRIES_LIMIT),
+            "the table stays at bss_entries_limit"
+        );
+        ensure!(
+            (2000..2050).all(|i| has(&m, bssid(i))),
+            "entries of the newest scan are kept"
+        );
+        ensure!(has(&m, BSSID), "the current BSS is held at the limit");
+        // The same BSS again updates its entry.
+        ensure!(
+            round(&mut m, 2049..2050).is_ok() && m.bss_table().len() == BSS_ENTRIES_LIMIT,
+            "a known BSS adds no entry"
+        );
+        w.lock().now += 31_000;
+        let found = round(&mut m, 3000..3001);
+        ensure!(
+            found.is_ok_and(|found| found.len() == 2) && m.bss_table().len() == 2,
+            "entries not seen for 30 s are gone"
+        );
+        ensure!(
+            has(&m, BSSID) && has(&m, bssid(3000)),
+            "the current BSS is held past the expiry"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_scan_table_limit_and_expiry
+);
+
+/// The beacon of a hidden network has an entry of its own; the one that the
+/// connection was made with stays held.
+fn smoke_ath11k_mac_hidden_network_entry_is_held() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let mut pr = beacon(&BSSID, SSID, 6, false);
+        pr[0] = 0x50; // Probe Response
+        pr[4..10].copy_from_slice(&OWN);
+        let c = FwCfg {
+            beacons: vec![(6, 50, pr)],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), c);
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        block(m.connect(&open_req())).unwrap();
+        set_cfg(&w, |c| c.beacons.clear());
+        m.handle_event(&mgmt_rx_event(
+            6,
+            50,
+            2437,
+            0,
+            &beacon(&BSSID, b"", 6, false),
+        ));
+        w.lock().now += 31_000;
+        let found = block(m.hw_scan(&[], &[2437], None, false));
+        ensure!(
+            found.is_ok_and(|found| found.iter().any(|b| b.ssid() == SSID)),
+            "the entry of the connection is held"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_hidden_network_entry_is_held
+);
+
+/// `ieee80211_rx_bss_info`: a beacon of the current AP refreshes its entry
+/// while no scan runs, one of another AP adds none.
+fn smoke_ath11k_mac_own_beacon_refreshes_the_entry() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let entries = m.bss_table().len();
+        w.lock().now += 20_000;
+        let now = w.lock().now;
+        m.handle_event(&mgmt_rx_event(
+            6,
+            50,
+            2437,
+            0,
+            &beacon(&BSSID, SSID, 6, false),
+        ));
+        m.handle_event(&mgmt_rx_event(
+            6,
+            50,
+            2437,
+            0,
+            &beacon(&BSSID2, b"other", 6, false),
+        ));
+        ensure!(
+            m.bss_table()
+                .iter()
+                .any(|b| b.bssid == BSSID && b.last_seen_ms == now),
+            "the entry is as new as the beacon"
+        );
+        ensure!(
+            m.bss_table().len() == entries,
+            "another AP's beacon is for a scan only"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_own_beacon_refreshes_the_entry
+);
+
+/// `ieee80211_rx_mgmt_auth` / `ieee80211_rx_mgmt_assoc_resp`: a login frame
+/// is used only as the answer to the request in progress. Outside an
+/// exchange, from another BSSID or of another transaction it is dropped on
+/// arrival.
+fn smoke_ath11k_mac_login_frames_answer_an_exchange() -> TestResult {
+    run(|| {
+        let auth = |bssid: &[u8; 6], transaction: u8, status: u8| {
+            let mut f = frame::mgmt_hdr(frame::stype::AUTH, &OWN, bssid, bssid);
+            f.extend_from_slice(&[0, 0, transaction, 0, status, 0]);
+            mgmt_rx_event(6, 60, 2437, 0, &f)
+        };
+        let (mut m, w) = open_ap_mac();
+        // Refusals that do not answer our request, ahead of the AP's answer.
+        set_cfg(&w, |c| {
+            c.login_strays = vec![
+                auth(&BSSID2, 2, 1),
+                auth(&BSSID, 1, 1),
+                auth(&BSSID, 3, 1),
+                mgmt_rx_event(6, 60, 2437, 0, &assoc_resp(17)),
+            ];
+        });
+        ensure!(block(m.connect(&open_req())).is_ok(), "the join goes on");
+        ensure!(m.kept_login_response().is_none(), "the answer was used");
+        for _ in 0..100 {
+            m.handle_event(&auth(&BSSID, 2, 0));
+            m.handle_event(&mgmt_rx_event(6, 60, 2437, 0, &assoc_resp(0)));
+        }
+        ensure!(
+            m.kept_login_response().is_none(),
+            "nothing is kept for an established link"
+        );
+        ensure!(
+            block(m.poll()).is_none() && m.link().is_some_and(|l| l.assoc),
+            "the link is unchanged"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_login_frames_answer_an_exchange
 );
 
 fn smoke_ath11k_mac_scan_negatives() -> TestResult {
@@ -5937,6 +6121,13 @@ fn smoke_ath11k_mac_channel_switch() -> TestResult {
         ensure!(
             m.link().is_some_and(|l| l.def.freq == 2462),
             "new channel recorded"
+        );
+        ensure!(
+            m.bss_table()
+                .iter()
+                .filter(|b| b.bssid == BSSID)
+                .all(|b| b.freq == 2462),
+            "the table's entry moved with the AP"
         );
         ensure!(
             w.lock().authorized == Some(false),

@@ -1065,7 +1065,11 @@ no Wi-Fi diag latch),
 Vec<BssInfo>` / `hw_scan(ssids, freqs, random_mac, colocated_6ghz)`
 (`ath11k_mac_op_hw_scan`,
 `ath11k_start_scan`, scan event state machine, timeout work, cfg80211
-BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
+BSS table: at most `BSS_ENTRIES_LIMIT` = 1000 entries (`bss_entries_limit`),
+the one seen longest ago making room; entries not seen for 30 s leave it when
+a scan reports; the entry of the connection is held through both, refreshed by
+its AP's beacons outside a scan too, and moves with a channel switch),
+`associate(&AssociateRequest)` / `connect`, `disassociate()`,
 `poll() -> Option<LinkLoss>` (dispatch events: a `PEER_STA_KICKOUT` of
 the AP or an AP client is `ieee80211_report_low_ack(sta, 10)` — a CQM
 packet-loss event only (`Mac::take_cqm_pktloss`), the station stays
@@ -1423,7 +1427,9 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   H2E (Commit status 126) when the AP's RSNXE has `SAE_H2E`, else hunting
   and pecking (status 0) — wpa_supplicant `sae_pwe=2`; group 19 only;
   each frame gets `IEEE80211_AUTH_MAX_TRIES` tries (TX status ≤ 500 ms,
-  then `IEEE80211_AUTH_TIMEOUT_SAE` 2 s); an anti-clogging request (76)
+  then `IEEE80211_AUTH_TIMEOUT_SAE` 2 s), and an Authentication or
+  (Re)Association Response is used only while the exchange it answers waits,
+  one per exchange; an anti-clogging request (76)
   resends the same scalar / element with the token (inline, or an
   Anti-Clogging Token Container for H2E; NARF bounds it to 3 rounds);
   77 / other statuses end the attempt; a reflected Commit is ignored;
