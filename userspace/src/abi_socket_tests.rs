@@ -13,8 +13,6 @@ const AF_INET: u64 = 2;
 #[cfg(feature = "kernel-test")]
 const AF_INET6: u64 = 10;
 /// IPv6 loopback ::1, as a 16-byte address (Linux `in6addr_loopback`).
-/// Only used by the #2001 `kernel-test` regression cases.
-#[cfg(feature = "kernel-test")]
 const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
