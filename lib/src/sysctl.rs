@@ -475,9 +475,11 @@ pub mod ipv6 {
         HopLimit,
         Mtu,
         Forwarding,
+        AcceptRedirects,
+        MaxAddresses,
     }
 
-    const KEYS: usize = 8;
+    const KEYS: usize = 10;
 
     impl Key {
         /// Every key, in procfs order.
@@ -490,6 +492,8 @@ pub mod ipv6 {
             Key::HopLimit,
             Key::Mtu,
             Key::Forwarding,
+            Key::AcceptRedirects,
+            Key::MaxAddresses,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -503,6 +507,8 @@ pub mod ipv6 {
                 Key::HopLimit => "hop_limit",
                 Key::Mtu => "mtu",
                 Key::Forwarding => "forwarding",
+                Key::AcceptRedirects => "accept_redirects",
+                Key::MaxAddresses => "max_addresses",
             }
         }
 
@@ -528,10 +534,12 @@ pub mod ipv6 {
         /// Linux `ipv6_devconf` / `ipv6_devconf_dflt` defaults.
         const fn linux_default(self) -> i32 {
             match self {
-                Key::AcceptRa | Key::Autoconf => 1,
+                Key::AcceptRa | Key::Autoconf | Key::AcceptRedirects => 1,
                 Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
+                // IPV6_MAX_ADDRESSES.
+                Key::MaxAddresses => 16,
             }
         }
     }
@@ -546,6 +554,8 @@ pub mod ipv6 {
             AtomicI32::new(Key::HopLimit.linux_default()),
             AtomicI32::new(Key::Mtu.linux_default()),
             AtomicI32::new(Key::Forwarding.linux_default()),
+            AtomicI32::new(Key::AcceptRedirects.linux_default()),
+            AtomicI32::new(Key::MaxAddresses.linux_default()),
         ]
     }
 
@@ -667,6 +677,18 @@ pub mod ipv6 {
     /// addresses.
     pub fn use_tempaddr(iface: &str) -> i32 {
         device(iface, Key::UseTempaddr)
+    }
+
+    /// `in6_dev->cnf.accept_redirects`: whether a router's Redirect changes
+    /// the first hop of a destination (RFC 4861 §8.3).
+    pub fn accept_redirects(iface: &str) -> bool {
+        device(iface, Key::AcceptRedirects) != 0
+    }
+
+    /// `in6_dev->cnf.max_addresses`: with this many addresses, `iface` takes
+    /// no more from router advertisements; 0 sets no limit.
+    pub fn max_addresses(iface: &str) -> i32 {
+        device(iface, Key::MaxAddresses)
     }
 
     /// Every value back at its Linux default. Test-only.

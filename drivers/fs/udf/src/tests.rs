@@ -1118,3 +1118,42 @@ fn smoke_udf_timezone_edges() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/udf", smoke_udf_timezone_edges);
+
+/// A directory longer than the medium is damaged (`Corrupted`, `EUCLEAN`),
+/// one whose extent runs past its end reads as `EIO`, and an extent that is
+/// not recorded ends the directory.
+fn smoke_udf_directory_past_the_medium_is_refused() -> TestResult {
+    use narf_block::BlockError;
+    use narf_filesystem::{FsError, FsInstance};
+
+    // The fixture's root File Entry is sector 258 of 264; its one extent is
+    // at sector 259.
+    const ROOT_FE: usize = 258 * SECTOR_SIZE;
+    let list = |information_length: u64, extent_length_raw: u32| {
+        let (mut img, _) = build_udf_image();
+        img[ROOT_FE + 56..ROOT_FE + 64].copy_from_slice(&information_length.to_le_bytes());
+        write_long_ad(&mut img, ROOT_FE + 176, extent_length_raw, 2, 0);
+        poll_once(mount_udf(img)?.root().enumerate_async(0, 16))
+    };
+    for length in [264 * SECTOR_SIZE as u64 + 1, 1 << 40, u64::MAX] {
+        if !matches!(list(length, 0x3FFF_F800), Some(Err(FsError::Corrupted))) {
+            return TestResult::Fail("a directory longer than the medium was listed");
+        }
+    }
+    if !matches!(
+        list(6 * SECTOR_SIZE as u64, 0x3FFF_F800),
+        Some(Err(FsError::Io(BlockError::IOError)))
+    ) {
+        return TestResult::Fail("an extent past the medium was read");
+    }
+    // Extent type 1: allocated, not recorded.
+    match list(6 * SECTOR_SIZE as u64, (1 << 30) | 0x3FFF_F800) {
+        Some(Ok(entries)) if entries.is_empty() => {}
+        _ => return TestResult::Fail("an unrecorded extent did not read as empty"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/udf",
+    smoke_udf_directory_past_the_medium_is_refused
+);

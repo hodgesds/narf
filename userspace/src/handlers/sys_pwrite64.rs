@@ -112,7 +112,9 @@ pub(super) fn write_at(
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
             Err(narf_filesystem::FsError::BrokenPipe) => {
-                raise_signal_pending(task, 13); // SIGPIPE even after a prefix
+                if endpoint.epipe_raises_sigpipe() {
+                    raise_signal_pending(task, 13); // SIGPIPE even after a prefix
+                }
                 if total == 0 {
                     return Err(EPIPE);
                 }

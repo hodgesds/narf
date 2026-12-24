@@ -296,6 +296,9 @@ impl<const N: usize> core::fmt::Debug for ByteRing<N> {
     }
 }
 
+/// Output a pty holds for its master to read.
+const PTY_OUTPUT_MAX: usize = 65536;
+
 // ── Termios ───────────────────────────────────────────────────────────────────
 
 /// Wire length of libc's userspace `struct termios` on x86_64 (glibc/musl:
@@ -629,7 +632,7 @@ pub struct Pty {
     /// discipline's echo of master writes also lands here so the master
     /// "sees" what was typed.
     /// (Linux: `tty->link->read_buf` from the slave's perspective)
-    pub(crate) slave_tx_to_master: ByteRing<65536>,
+    pub(crate) slave_tx_to_master: ByteRing<PTY_OUTPUT_MAX>,
 
     /// The MASTER endpoint's wait queue (Linux: the master tty's `read_wait` and
     /// `write_wait`). A master poller, epoll item or blocking read registers
@@ -798,6 +801,14 @@ pub(crate) enum ReadGate {
     Block,
 }
 
+/// The most input one pty holds for its slave: what n_tty's own buffer takes
+/// plus what waits in front of it, `tty_buffer_set_limit(port, 8192)` in
+/// `pty_common_install`. A master write past it waits for the slave to read.
+pub(crate) const PTY_INPUT_MAX: usize = 8192 + crate::ntty::N_TTY_BUF_SIZE - 1;
+
+/// Input bytes processed in one hold of the input lock (`MIN_TTYB_SIZE`).
+const RECEIVE_STEP: usize = 256;
+
 /// VTIME is counted in tenths of a second (`TIME_CHAR` * `HZ / 10`).
 const DECISECOND_NS: u64 = 100_000_000;
 
@@ -810,6 +821,13 @@ impl Pty {
             && self.slave_opens.load(Ordering::Acquire) == 0
     }
 
+    /// Input room the master needs before it reports `POLL_OUT` (n_tty's
+    /// `WAKEUP_CHARS`), so that a slave reading in small pieces does not wake a
+    /// waiting writer for each of them. A write itself takes whatever fits.
+    /// The slave always gets this far: it waits for more input only while the
+    /// queue holds no more than one unfinished line.
+    const MASTER_WRITE_MIN_ROOM: usize = 256;
+
     /// Level readiness of the MASTER endpoint — the single source of truth for
     /// both `PtyMaster::poll_readiness` and [`Self::sync_master_readiness`], so
     /// the durable cell can never disagree with the poll mask (a disagreement
@@ -817,8 +835,19 @@ impl Pty {
     /// `n_tty_poll` on the master side. Takes the input lock briefly; callers
     /// must NOT already hold it.
     pub(crate) fn master_poll_mask(&self) -> u32 {
-        let mut mask = crate::POLL_OUT;
-        let stopped = self.input.lock().stopped;
+        let mut mask = 0;
+        let (stopped, room) = {
+            let st = self.input.lock();
+            (
+                st.stopped,
+                st.held() + Self::MASTER_WRITE_MIN_ROOM <= PTY_INPUT_MAX,
+            )
+        };
+        // With no slave open a write into a full queue fails instead of
+        // waiting, so it does not block either.
+        if room || self.slave_opens.load(Ordering::Acquire) == 0 {
+            mask |= crate::POLL_OUT;
+        }
         if !stopped && self.slave_tx_to_master.len() > 0 {
             mask |= crate::POLL_IN;
         }
@@ -867,6 +896,70 @@ impl Pty {
             st.eof = false;
         }
         self.sync_slave_readiness();
+        // The queue has room again for a waiting master write.
+        self.sync_master_readiness();
+    }
+
+    /// Run the leading bytes of `buf` through the line discipline as slave
+    /// input: one step's worth, ending early when the queue is full
+    /// ([`PTY_INPUT_MAX`]) or the step has echoed a buffer's worth. Returns
+    /// how many bytes were taken and how many were echoed.
+    ///
+    /// Signals and echo leave after the input lock is released (delivery
+    /// allocates and takes the pgid/signal locks). The caller wakes both ends.
+    fn receive_input(&self, buf: &[u8]) -> (usize, usize) {
+        let mut sigs: Vec<u32> = Vec::new();
+        // Collect the line discipline's echo bytes RAW, then flush them through
+        // OPOST below — Linux buffers echo (`add_echo_byte`) and later runs it
+        // through `do_output_char` in `__process_echoes` when `O_OPOST`, which is
+        // what turns an echoed `\n` into CR-LF (and expands tabs, etc.). Echoing
+        // raw here is what "staircased" konsole. Deferring OPOST also keeps the
+        // input lock and the output lock from nesting.
+        let mut echo_raw: Vec<u8> = Vec::new();
+        let mut taken = 0usize;
+        let (t, was_stopped, now_stopped) = {
+            let mut state = self.input.lock();
+            // Sample termios under the input lock (`termios_rwsem` held for
+            // read by `n_tty_receive_buf_common`; see `set_termios_locked`).
+            let t = *self.termios.lock();
+            let was_stopped = state.stopped;
+            for &b in buf.iter().take(RECEIVE_STEP) {
+                if state.held() >= PTY_INPUT_MAX || echo_raw.len() >= crate::ntty::N_TTY_BUF_SIZE {
+                    break;
+                }
+                crate::ntty::feed_byte(&mut state, &t, b, &mut |c| echo_raw.push(c), &mut |bb| {
+                    match signal_for_cc(&t, bb) {
+                        Some(sig) => {
+                            sigs.push(sig);
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                taken += 1;
+            }
+            (t, was_stopped, state.stopped)
+        };
+        if !echo_raw.is_empty() {
+            let mut processed: Vec<u8> = Vec::with_capacity(echo_raw.len() + 8);
+            {
+                let mut out = self.output.lock();
+                crate::ntty::process_output(&mut out, &t, &echo_raw, &mut |b| processed.push(b));
+            }
+            self.slave_tx_to_master.push(&processed);
+        }
+        // IXON transitions driven by a typed ^S/^Q become START/STOP control
+        // packets, the `pty_start`/`pty_stop` handlers' job in Linux.
+        if now_stopped != was_stopped {
+            self.note_flow_change(now_stopped);
+        }
+        if !sigs.is_empty() {
+            let pgrp = self.ctrl.lock().fg_pgrp;
+            for sig in sigs {
+                pty_deliver_signal(pgrp, sig);
+            }
+        }
+        (taken, echo_raw.len())
     }
 
     /// Wake every master waiter whose interest the master's current readiness
@@ -1167,39 +1260,13 @@ impl Pty {
         if !own_tty && !caller_capable(CAP_SYS_ADMIN) {
             return Err(FsError::OperationNotPermitted); // EPERM
         }
-        let t = *self.termios.lock();
-        let mut sigs: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-        let mut echo_raw: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        {
-            let mut state = self.input.lock();
-            crate::ntty::feed_byte(&mut state, &t, b, &mut |c| echo_raw.push(c), &mut |bb| {
-                match signal_for_cc(&t, bb) {
-                    Some(sig) => {
-                        sigs.push(sig);
-                        true
-                    }
-                    None => false,
-                }
-            });
-        }
-        if !echo_raw.is_empty() {
-            // OPOST the echo, as the master write path does (Linux __process_echoes).
-            let mut processed: alloc::vec::Vec<u8> =
-                alloc::vec::Vec::with_capacity(echo_raw.len() + 8);
-            {
-                let mut out = self.output.lock();
-                crate::ntty::process_output(&mut out, &t, &echo_raw, &mut |b| processed.push(b));
-            }
-            self.slave_tx_to_master.push(&processed);
-        }
-        if !sigs.is_empty() {
-            let pgrp = self.ctrl.lock().fg_pgrp;
-            for sig in sigs {
-                pty_deliver_signal(pgrp, sig);
-            }
-        }
-        // The injected byte may have completed a line for the slave reader.
+        // `receive_buf(tty, &ch, &mbz, 1)`: a byte a full queue has no room
+        // for is dropped, and the ioctl still succeeds.
+        self.receive_input(&[b]);
+        // The injected byte may have completed a line for the slave reader,
+        // and its echo is output for the master.
         self.sync_slave_readiness();
+        self.sync_master_readiness();
         Ok(0)
     }
 
@@ -1339,8 +1406,9 @@ impl Pty {
                     self.slave_tx_to_master.clear();
                     // `pty_flush_buffer` (`pty.c:214`).
                     self.raise_pkt(TIOCPKT_FLUSHWRITE, 0);
-                    self.sync_master_readiness();
                 }
+                // Dropped input makes room for a waiting master write.
+                self.sync_master_readiness();
                 self.sync_slave_readiness();
                 Ok(0)
             }
@@ -2293,63 +2361,34 @@ impl FileOps for PtyMaster {
     /// (^C/^\/^Z) raise a signal to this PTY's foreground process group.
     /// Linux ref: `pty.c pty_write` → `n_tty_receive_buf` on `tty->link`.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // Collect ISIG signals to deliver AFTER releasing the discipline
-        // lock (signal delivery allocates + takes the pgid/signal locks).
-        let mut sigs: Vec<u32> = Vec::new();
-        // IXON transitions driven by a typed ^S/^Q become START/STOP control
-        // packets, the `pty_start`/`pty_stop` handlers' job in Linux.
-        let was_stopped = self.pty.input.lock().stopped;
-        // Collect the line discipline's echo bytes RAW, then flush them through
-        // OPOST below — Linux buffers echo (`add_echo_byte`) and later runs it
-        // through `do_output_char` in `__process_echoes` when `O_OPOST`, which is
-        // what turns an echoed `\n` into CR-LF (and expands tabs, etc.). Echoing
-        // raw here is what "staircased" konsole. Deferring OPOST also keeps the
-        // input lock and the output lock from nesting.
-        let mut echo_raw: Vec<u8> = Vec::new();
-        let t = {
-            let pty = &*self.pty;
-            let mut state = pty.input.lock();
-            // Sample termios under the input lock (`termios_rwsem` held for
-            // read by `n_tty_receive_buf_common`; see `set_termios_locked`).
-            let t = *pty.termios.lock();
-            for &b in buf {
-                crate::ntty::feed_byte(&mut state, &t, b, &mut |c| echo_raw.push(c), &mut |bb| {
-                    match signal_for_cc(&t, bb) {
-                        Some(sig) => {
-                            sigs.push(sig);
-                            true
-                        }
-                        None => false,
-                    }
-                });
+        // A write stops early when the slave's queue is full, or once it has
+        // echoed more than the master could hold: a short count, as from any
+        // tty that ran out of room.
+        let mut n = 0usize;
+        let mut echoed = 0usize;
+        while n < buf.len() && echoed < PTY_OUTPUT_MAX {
+            let (taken, echo) = self.pty.receive_input(&buf[n..]);
+            if taken == 0 {
+                break;
             }
-            t
-        };
-        if !echo_raw.is_empty() {
-            let mut processed: Vec<u8> = Vec::with_capacity(echo_raw.len() + 8);
-            {
-                let mut out = self.pty.output.lock();
-                crate::ntty::process_output(&mut out, &t, &echo_raw, &mut |b| processed.push(b));
-            }
-            self.pty.slave_tx_to_master.push(&processed);
-        }
-        let now_stopped = self.pty.input.lock().stopped;
-        if now_stopped != was_stopped {
-            self.pty.note_flow_change(now_stopped);
-        }
-        if !sigs.is_empty() {
-            let pgrp = self.pty.ctrl.lock().fg_pgrp;
-            for sig in sigs {
-                pty_deliver_signal(pgrp, sig);
-            }
+            n += taken;
+            echoed += echo;
         }
         // Wake both peers off the input lock: the line discipline may have
         // completed a line for the SLAVE reader (this is the Enter/typed-line
         // wake konsole's shell needs) and echoed bytes to the MASTER reader.
         self.pty.sync_slave_readiness();
         self.pty.sync_master_readiness();
-        let n = buf.len();
-        Box::pin(async move { Ok(n) })
+        let result = if n > 0 || buf.is_empty() {
+            Ok(n)
+        } else if self.pty.slave_opens.load(Ordering::Acquire) == 0 {
+            // `n_tty_write`: `if (tty->link && !tty->link->count)` is -EIO.
+            // Nobody holds the slave, so waiting for it to read has no end.
+            Err(FsError::Io(narf_block::BlockError::IOError))
+        } else {
+            Err(FsError::WouldBlock)
+        };
+        Box::pin(async move { result })
     }
 
     // A master's `struct file` stays on the ptmx inode it was opened
@@ -2625,7 +2664,8 @@ impl FileOps for PtyMaster {
     }
 
     /// POLLIN when the master's input queue (slave_tx_to_master) has at
-    /// least one byte; POLLOUT always; POLLHUP once every slave has closed.
+    /// least one byte; POLLOUT while the slave's input queue has room for a
+    /// step of input; POLLHUP once every slave has closed.
     ///
     /// The HUP half matters as much as the EIO on `read`: an event loop
     /// (foot, and every other terminal) sits in poll/epoll rather than a
@@ -2759,8 +2799,10 @@ impl FileOps for PtySlave {
             }
             let n = self.pty.input.lock().drain_into(buf);
             // Draining may have emptied the queue — reconcile so the next master
-            // write is a rising edge that wakes this reader again.
+            // write is a rising edge that wakes this reader again — and made
+            // room for a waiting master write (`n_tty_check_unthrottle`).
             self.pty.sync_slave_readiness();
+            self.pty.sync_master_readiness();
             return Box::pin(async move {
                 if n == 0 {
                     // The caller passed a zero-length buffer.
@@ -2792,8 +2834,10 @@ impl FileOps for PtySlave {
         let n = state.drain_into(buf);
         drop(state);
         // Reconcile after draining the completed line so a further line arriving
-        // from the master re-fires the edge.
+        // from the master re-fires the edge, and wake a master write that waits
+        // for the room (`n_tty_check_unthrottle`).
         self.pty.sync_slave_readiness();
+        self.pty.sync_master_readiness();
         // `readable() != 0` counts buffered bytes, but ICANON only RELEASES a
         // completed line — an incomplete line, or input consumed as a signal
         // character (^C), drains 0. That is would-block, not end-of-file; the

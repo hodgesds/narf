@@ -840,7 +840,8 @@ fn xmit(
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
         frame.extend_from_slice(&pkt);
         if route.dev.name == "lo" {
-            crate::tcp_stack::rx_handler_native_resolved(&route.dev, &mut frame, None);
+            // `loopback_xmit`: an answer to this packet is received after it.
+            crate::softnet::netif_rx(&route.dev, frame, crate::softnet::Entry::Loopback);
             return true;
         }
         let dev = route.dev;
@@ -880,7 +881,7 @@ fn xmit(
     }
     if crate::ipv6::addrs::is_local_in(ns, &dst) {
         if let Some(lo) = crate::iface::lookup_in(ns, "lo") {
-            crate::ipv6_stack::rx_frame_csum(&lo.name, &pkt, false);
+            crate::softnet::netif_rx(&lo, pkt, crate::softnet::Entry::Ipv6);
         }
         return true;
     }
@@ -905,7 +906,7 @@ fn xmit(
         // unresolved neighbour on Linux's full arp_queue.
         let mut src = [0u8; 16];
         src.copy_from_slice(&pkt[8..24]);
-        let _ = crate::ipv6_stack::send_ns_in(ns, &name, src, nexthop);
+        crate::ipv6_stack::start_neighbor_resolution(ns, &name, src, nexthop);
         n.inc(Mib::OutError);
         return false;
     };

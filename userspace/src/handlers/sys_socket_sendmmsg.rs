@@ -30,6 +30,8 @@ pub(crate) fn sys_socket_sendmmsg(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // SO_SNDTIMEO: pick up this call's deadline if it is re-executing.
+    let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
 
     let mut sent = 0usize;
     let mut first_error = 0i64;
@@ -99,7 +101,7 @@ pub(crate) fn sys_socket_sendmmsg(ctx: &mut dyn TrapContext) {
         return;
     }
     if first_error == EAGAIN {
-        handler_sys_socket_send::socket_send_would_block(ctx, fd, flags, sock.as_ref(), None);
+        handler_sys_socket_send::socket_send_would_block(ctx, fd, flags, sock.as_ref(), resumed);
         return;
     }
     if first_error != 0 {

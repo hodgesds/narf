@@ -213,6 +213,6 @@ impl P9Session {
     /// the agreed msize is the min of client-proposed + server-
     /// reported.
     pub fn set_msize(&self, n: u32) {
-        self.msize.store(n, Ordering::Relaxed);
+        self.msize.fetch_min(n, Ordering::Relaxed);
     }
 }

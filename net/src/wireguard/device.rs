@@ -1036,6 +1036,11 @@ fn find_by_port(net_ns_id: u64, port: u16) -> Option<Arc<WgDevice>> {
         .cloned()
 }
 
+/// Whether a running device of `net_ns_id` sends its packets from UDP `port`.
+pub(crate) fn owns_udp_port(net_ns_id: u64, port: u16) -> bool {
+    find_by_port(net_ns_id, port).is_some()
+}
+
 /// The UDP encapsulation hook for IPv4 (Linux `encap_rcv`): `datagram` is
 /// the UDP header onward. Returns whether a `wireguard` device's socket
 /// took it.
@@ -1431,7 +1436,8 @@ fn receive_data(dev: &Arc<WgDevice>, src: &Endpoint, msg: &mut [u8]) {
     deliver(dev, plain, ethertype);
 }
 
-/// Hand a decrypted packet to the stack on the device (`napi_gro_receive`).
+/// Hand a decrypted packet to the stack on the device (`napi_gro_receive`):
+/// after the encrypted one, when that is still being received.
 fn deliver(dev: &WgDevice, packet: &[u8], ethertype: u16) {
     let Some(ndev) = crate::iface::lookup_ifindex(dev.ifindex) else {
         return;
@@ -1444,18 +1450,7 @@ fn deliver(dev: &WgDevice, packet: &[u8], ethertype: u16) {
     frame.extend_from_slice(&dev.mac);
     frame.extend_from_slice(&ethertype.to_be_bytes());
     frame.extend_from_slice(packet);
-    let name = ndev.name.clone();
-    crate::tcp_stack::rx_handler_meta(
-        Some(&ndev),
-        &name,
-        &mut frame,
-        &crate::RxMeta::default(),
-        None,
-        false,
-    );
-    if ndev.software_gro {
-        crate::tcp_stack::gro_flush();
-    }
+    crate::softnet::netif_rx(&ndev, frame, crate::softnet::Entry::Tunnel);
 }
 
 // ── configuration (netlink) ─────────────────────────────────────────────

@@ -486,6 +486,69 @@ fn write_truncate_never_resurrects() -> TestResult {
     TestResult::Pass
 }
 
+fn read_large_hole_and_oversized_node() -> TestResult {
+    const HUGE: u32 = 1 << 30;
+    let nor = blank(16);
+    let ino;
+    {
+        let mut fs = ok!(mount(&nor, false), "blank device did not mount");
+        ino = ok!(fs.create(1, b"f", NewKind::File, 0o644, 0, 0), "create");
+        check!(fs.write(ino, 0, b"narf-hole") == Ok(9), "write");
+    }
+    let image = nor.image();
+
+    // One hole node covers the rest of the file, however long that is.
+    {
+        let mut fs = ok!(mount(&nor, false), "remount");
+        ok!(fs.truncate(ino, u64::from(HUGE)), "extend");
+        let mut buf = [0xffu8; 32];
+        check!(
+            fs.read(ino, 0, &mut buf) == Ok(32),
+            "read across the hole's start"
+        );
+        check!(
+            buf[..9] == *b"narf-hole" && buf[9..] == [0u8; 23],
+            "contents across the hole's start"
+        );
+        buf.fill(0xff);
+        check!(
+            fs.read(ino, u64::from(HUGE) - 16, &mut buf) == Ok(16),
+            "read at the hole's end"
+        );
+        check!(buf[..16] == [0u8; 16], "contents at the hole's end");
+    }
+
+    // A data node that says it expands to more than Linux can read at once
+    // is ENOMEM; a few bytes on flash never size an allocation like that.
+    let data = image
+        .windows(9)
+        .position(|w| w == b"narf-hole")
+        .unwrap_or(0);
+    let at = (data + 9).next_multiple_of(4);
+    let node = RawInode {
+        ino,
+        version: 100,
+        mode: S_IFREG | 0o644,
+        isize: HUGE,
+        dsize: HUGE,
+        compr: JFFS2_COMPR_ZLIB,
+        ..RawInode::default()
+    }
+    .encode(b"not zlib");
+    let mut damaged = image;
+    damaged[at..at + node.len()].copy_from_slice(&node);
+    let mut fs = ok!(
+        mount(&Nor::new(damaged), true),
+        "mount of the damaged image"
+    );
+    let mut buf = [0u8; 16];
+    check!(
+        fs.read(ino, 0, &mut buf) == Err(FsError::OutOfMemory),
+        "a node of 1 GiB was expanded"
+    );
+    TestResult::Pass
+}
+
 fn write_setattr_and_namespace_rules() -> TestResult {
     let nor = blank(16);
     {
@@ -1068,6 +1131,7 @@ kernel_test_in!("drivers/fs/jffs2", format_compressors_round_trip);
 kernel_test_in!("drivers/fs/jffs2", fixture_read_only_contents);
 kernel_test_in!("drivers/fs/jffs2", fixture_read_write_round_trip);
 kernel_test_in!("drivers/fs/jffs2", write_truncate_never_resurrects);
+kernel_test_in!("drivers/fs/jffs2", read_large_hole_and_oversized_node);
 kernel_test_in!("drivers/fs/jffs2", write_setattr_and_namespace_rules);
 kernel_test_in!("drivers/fs/jffs2", gc_churn_beyond_device_size);
 kernel_test_in!("drivers/fs/jffs2", power_cut_leaves_old_or_new);

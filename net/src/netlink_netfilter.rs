@@ -956,6 +956,7 @@ pub fn build_replies_authorized(
     let mut offset = 0usize;
     let mut replies = Vec::new();
     let mut batch: Option<Batch> = None;
+    let mut batched = false;
     while offset < datagram.len() {
         let remaining = &datagram[offset..];
         if remaining.len() < NLMSG_HDRLEN {
@@ -967,6 +968,7 @@ pub fn build_replies_authorized(
         }
         let batch_kind = u16::from_ne_bytes([remaining[4], remaining[5]]);
         if batch_kind == NFNL_MSG_BATCH_BEGIN {
+            batched = true;
             if let Some(batch) = &mut batch {
                 batch.failed = true;
             } else {
@@ -1006,10 +1008,16 @@ pub fn build_replies_authorized(
             continue;
         }
         let message = &remaining[..len];
-        let one = match &batch {
+        let mut one = match &batch {
             Some(batch) => build_one(net_ns_id, &batch.filter, message, admin)?,
             None => with_ruleset(net_ns_id, |live| build_one(net_ns_id, live, message, admin))?,
         };
+        if batched {
+            // `nfnetlink_rcv_batch` answers with errors and acknowledgements
+            // only: a batch reads nothing. Its replies are therefore no more
+            // than a small multiple of the datagram.
+            one.retain(|reply| reply.get(4..6) == Some(&NLMSG_ERROR.to_ne_bytes()[..]));
+        }
         if let Some(batch) = &mut batch {
             batch.failed |= one.iter().any(|reply| {
                 reply.len() >= NLMSG_HDRLEN + 4

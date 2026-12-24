@@ -1554,6 +1554,10 @@ the backing object's lock; overlay forwards the operation to its active file.
 `write(address, bytes)`, `nonblocking()`, `file(fd)` and `process_id()` to
 device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
+`file_opened(fd) -> Result<(Arc<dyn FileOps>, bool), FsError>` is that lookup
+with whether the description is open for writing (default `false`). A loop
+device is read-only unless its node and its backing file both are, and
+`BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
@@ -1743,6 +1747,10 @@ the identity of the node it was opened through. A pty is identified
 system-wide by `tty_id()` / `as_pty_master_id()` (`pty_by_id`, `pty_index`),
 since indices repeat across instances. Boot mounts one instance at
 `/dev/pts` with systemd's `mode=620,gid=5` (`boot_devpts`).
+A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
+buffer plus Linux's 8192-byte flip-buffer limit): a master write returns the
+count it had room for, then `FsError::WouldBlock` until the slave reads
+(`POLL_OUT` returns with 256 bytes of room), or `EIO` when no slave is open.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1788,8 +1796,14 @@ never translates those identities into a PID namespace: the querying syscall
 does so at delivery time. `tty_acquire_controlling` serializes the cross-crate
 process/PTY transaction and publishes session plus foreground group together;
 `tty_session`, `tty_fg_pgrp`, and `set_tty_fg_pgrp` expose the raw control
-record to the Linux-compat syscall policy. Non-PTY objects retain the default
-`None`/`false` behavior.
+record to the Linux-compat syscall policy. A console tty implements
+`tty_acquire_controlling` and `tty_fg_pgrp` over its port; which session holds
+it lives with the syscall layer's tables, reached through the hooks of
+`console_tty::install_ctty_hooks` (acquire, is-it-the-caller's, detach, session
+id). Other objects retain the default `None`/`false` behavior. The VT ioctls
+that switch, answer a switch or set the display mode (`VT_ACTIVATE`,
+`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`) need `console_tty::may_switch_vt`: the terminal is the caller's
+controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
 
 With `linux-compat`, `MqueueFs::new(ipc_namespace_id)` exposes the same live
 queue objects used by `mq_open`/`mq_unlink`/send/receive/notify/getsetattr.
@@ -3894,6 +3908,10 @@ of its own of a page that fork or KSM shares, and refuse device/PFN mappings. Fa
 on a later remap or COW split.
 
 `dma_buf` is the generic dma-buf core, mirroring Linux `drivers/dma-buf/`.
+`dma_buf::dma_buf_inode() -> InodeId` numbers a new dma-buf file, and
+`dma_buf::is_dma_buf_file(&dyn FileOps) -> bool` recognises one by it: every
+exporter's `FileOps::inode_attrs` returns such an inode.
+
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
 `dma_buf_ioctl`, which implements `DMA_BUF_IOCTL_SYNC` (START waits,
@@ -3994,6 +4012,12 @@ FUSE bridge remains uncached; adding inode, dentry, or page caching must
 attach the corresponding invalidation before enabling that cache.
 `STORE` retains daemon-provided ranges per connection and `RETRIEVE`
 answers with a one-way `FUSE_NOTIFY_REPLY` carrying the matching bytes.
+Both are bounded by the data of one request by Linux's default (32 pages) per
+connection: older ranges go when a new one needs the room, and `RETRIEVE` is
+`ENOMEM` while that much waits to be read. A `STORE` too large to keep removes
+the older range at its offset. A connection that has ended keeps no range and
+answers `RETRIEVE` with `ENODEV`; a write to a `/dev/fuse` that was never mounted is
+`EPERM`.
 `RESEND`, `INC_EPOCH`, and `PRUNE` are wire-validated; epoch changes are
 tracked and prune drops the requested number of retained ranges.
 

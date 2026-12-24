@@ -13819,7 +13819,12 @@ fn tty_background_access(
     if caller_pgrp == 0 || caller_pgrp == fg {
         return None; // foreground process group — proceed
     }
-    if task_ctty(task) != Some(tty_id) {
+    let is_ctty = if narf_filesystem::is_console_tty_id(tty_id) {
+        console_is_ctty(task, tty_id)
+    } else {
+        task_ctty(task) == Some(tty_id)
+    };
+    if !is_ctty {
         return None; // not this process's controlling terminal — proceed
     }
     if is_write && !tostop {

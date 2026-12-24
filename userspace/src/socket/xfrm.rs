@@ -94,24 +94,7 @@ impl SocketFile {
             {
                 continue;
             }
-            let queued = {
-                let mut state = socket.state.lock();
-                if let SocketState::NetlinkXfrm { replies } = &mut *state {
-                    if replies.len() >= 1024 {
-                        false
-                    } else {
-                        replies.push_back(message.to_vec());
-                        socket.netlink_reply_groups.lock().push_back(group);
-                        true
-                    }
-                } else {
-                    false
-                }
-            };
-            if queued {
-                delivered = true;
-                socket.wake_netlink_readable();
-            }
+            delivered |= socket.queue_netlink_message(group, message);
         }
         narf_net::readiness::notify(0);
         delivered
@@ -126,22 +109,17 @@ impl SocketFile {
                     return result;
                 }
                 let portid = self.ensure_netlink_portid();
-                let replies = narf_net::xfrm::netlink::handle(
-                    self.net_ns_id(),
-                    self.netlink_net_admin(),
-                    portid,
-                    buf,
-                );
-                let reply_count = replies.len();
-                {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkXfrm { replies: queue } => queue.extend(replies),
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
+                for request in netlink_queue::requests(buf, false) {
+                    let replies = narf_net::xfrm::netlink::handle(
+                        self.net_ns_id(),
+                        self.netlink_net_admin(),
+                        portid,
+                        request,
+                    );
+                    if let Err(error) = self.queue_netlink_replies(replies) {
+                        return SocketOpResult::Err(error);
                     }
                 }
-                self.queue_netlink_reply_groups(reply_count);
-                self.wake_netlink_readable();
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
@@ -161,7 +139,7 @@ impl SocketFile {
                 };
                 match message {
                     Some(message) => {
-                        let group = self.record_queued_netlink_group(flags);
+                        let group = self.record_queued_netlink_group(flags, message.len());
                         let n = buf.len().min(message.len());
                         buf[..n].copy_from_slice(&message[..n]);
                         let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));

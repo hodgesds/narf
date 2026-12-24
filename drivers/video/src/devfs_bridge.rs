@@ -2147,6 +2147,113 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", dmabuf_import_qbuf);
 
+    /// A file that maps one page of its own and is no dma-buf.
+    struct PageFile(narf_memory::frame::PhysFrame);
+
+    impl FileOps for PageFile {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Unsupported) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 4096,
+                blocks: 8,
+                mode: Mode {
+                    file_type: FileType::File,
+                    perms: 0o600,
+                },
+                mtime_cycles: 0,
+            }
+        }
+        fn mmap_frames(&self, _offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+            Ok(vec![self.0.start_address().raw(); len / 4096])
+        }
+    }
+
+    /// Give `dev` one DMABUF buffer and queue descriptor `fd` on it.
+    fn queue_dmabuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, fd: i32) -> u64 {
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(8, 4); // V4L2_MEMORY_DMABUF
+        ioctl(dev, m, ioc(DIR_WR, 8, 20)); // REQBUFS
+        for off in 0..22 {
+            m.put_u32(off * 4, 0);
+        }
+        m.put_u32(4, 1);
+        m.put_u32(60, 4); // memory DMABUF
+        m.put_u32(64, fd as u32); // m.fd
+        ioctl(dev, m, ioc(DIR_WR, 15, 88)) // QBUF
+    }
+
+    /// A DMABUF buffer keeps its dma-buf until the pool goes, takes nothing
+    /// but a dma-buf, and is not itself mapped or exported.
+    fn dmabuf_import_holds_the_dmabuf() -> TestResult {
+        __reset_for_test();
+        let exporter = get_device(register_video("exp")).unwrap();
+        let importer = get_device(register_video("imp")).unwrap();
+        let m = Mock::new(true);
+        let Ok(page) = narf_memory::frame::alloc_frame() else {
+            return TestResult::Skip("no frame");
+        };
+        m.installed.lock().push(Arc::new(PageFile(page)));
+        let refused = queue_dmabuf(&importer, &m, 0) == eno(22)
+            && importer.lock().buffers[0].frames.is_empty();
+        m.installed.lock().clear();
+        narf_memory::frame::free_frame(page);
+        if !refused {
+            return TestResult::Fail("QBUF of a file that is no dma-buf should be EINVAL");
+        }
+
+        // Exporter: REQBUFS MMAP 1, EXPBUF 0.
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(8, 1);
+        ioctl(&exporter, &m, ioc(DIR_WR, 8, 20));
+        for off in 0..16 {
+            m.put_u32(off * 4, 0);
+        }
+        m.put_u32(0, 1);
+        ioctl(&exporter, &m, ioc(DIR_WR, 16, 64));
+        if queue_dmabuf(&importer, &m, 0) != 0 {
+            return TestResult::Fail("QBUF of a dma-buf should succeed");
+        }
+        let file = Arc::downgrade(&m.installed_file(0));
+        m.installed.lock().clear();
+        if file.upgrade().is_none() {
+            return TestResult::Fail("a queued buffer let its dma-buf go");
+        }
+
+        if VideoFile::new(importer.clone())
+            .mmap_frames(0, 4096)
+            .is_ok()
+        {
+            return TestResult::Fail("mmap of an imported buffer should fail");
+        }
+        for off in 0..16 {
+            m.put_u32(off * 4, 0);
+        }
+        m.put_u32(0, 1);
+        if ioctl(&importer, &m, ioc(DIR_WR, 16, 64)) != eno(22) {
+            return TestResult::Fail("EXPBUF of an imported buffer should be EINVAL");
+        }
+
+        // REQBUFS 0 frees the pool.
+        m.put_u32(0, 0);
+        m.put_u32(4, 1);
+        m.put_u32(8, 4);
+        if ioctl(&importer, &m, ioc(DIR_WR, 8, 20)) != 0 {
+            return TestResult::Fail("REQBUFS 0 of a DMABUF pool should succeed");
+        }
+        if file.upgrade().is_some() {
+            return TestResult::Fail("a freed pool kept a dma-buf");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", dmabuf_import_holds_the_dmabuf);
+
     /// Multiplanar: QUERYCAP advertises MPLANE, S_FMT/G_FMT negotiate a
     /// single-plane pix_mp, and QUERYBUF fills the plane array.
     fn mplane_format_and_querybuf() -> TestResult {

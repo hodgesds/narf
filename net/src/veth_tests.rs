@@ -29,7 +29,7 @@ fn teardown() {
 
 /// `IFLA_INFO_DATA` for `peer name B`: VETH_INFO_PEER nested attr
 /// holding ifinfomsg (16 zero bytes) + IFLA_IFNAME.
-fn peer_data(name: &str) -> Vec<u8> {
+pub(crate) fn peer_data(name: &str) -> Vec<u8> {
     let mut inner = alloc::vec![0u8; 16];
     let name_attr_len = 4 + name.len() + 1;
     inner.extend_from_slice(&(name_attr_len as u16).to_ne_bytes());

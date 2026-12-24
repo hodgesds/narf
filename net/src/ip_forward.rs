@@ -826,8 +826,8 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
         Ip6ForwardDecision::Forward { hop_limit } => {
             let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop)
             else {
-                // Unresolved next hop: originate solicitation and
-                // drop this packet. Linux queues it on the
+                // Unresolved next hop: ask for it, unless that is under
+                // way, and drop this packet. Linux queues it on the
                 // neighbour; NARF's v6 neighbour table has no
                 // queue yet, and the sender's retransmit (or the
                 // next packet) forwards once the NA lands.
@@ -835,7 +835,12 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
                 if let Some(src) =
                     crate::ipv6::addrs::pick_source_in(net_ns_id, &egress_name, &next_hop)
                 {
-                    let _ = crate::ipv6_stack::send_ns_in(net_ns_id, &egress_name, src, next_hop);
+                    crate::ipv6_stack::start_neighbor_resolution(
+                        net_ns_id,
+                        &egress_name,
+                        src,
+                        next_hop,
+                    );
                 }
                 return true;
             };

@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.1-rc5): net/netlink/af_netlink.c
+// (netlink_attachskb, netlink_broadcast_deliver, netlink_overrun,
+// netlink_rcv_wake, netlink_dump, netlink_rcv_skb)
+// Linux kernel credits: see LICENSES.md.
+
+//! What waits to be received on an AF_NETLINK socket: messages of other
+//! sockets, and the kernel's replies and events. All of it is charged against
+//! the receiver's `SO_RCVBUF`.
+
+use super::{skb_truesize, SockError, SocketFile, SocketState, AF_NETLINK};
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+const NLMSG_HDRLEN: usize = 16;
+const NLM_F_MULTI: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+
+/// `NFNL_MSG_BATCH_BEGIN` (`include/uapi/linux/netfilter/nfnetlink.h`).
+const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
+
+/// The type and flags of the first message in `bytes`.
+fn type_and_flags(bytes: &[u8]) -> (u16, u16) {
+    match bytes {
+        [_, _, _, _, t0, t1, f0, f1, ..] => (
+            u16::from_ne_bytes([*t0, *t1]),
+            u16::from_ne_bytes([*f0, *f1]),
+        ),
+        _ => (0, 0),
+    }
+}
+
+/// The messages of one datagram, one at a time as `netlink_rcv_skb` handles
+/// them, so that the replies to one are charged before the next is looked at.
+/// What does not start with a valid header comes as it is, for the protocol to
+/// judge. So does the rest from the start of an nfnetlink batch, which the
+/// protocol handles as a whole, if `batches` says so.
+pub(super) fn requests(datagram: &[u8], batches: bool) -> impl Iterator<Item = &[u8]> {
+    let mut rest = datagram;
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let len = match rest.first_chunk::<4>() {
+            Some(len) if rest.len() >= NLMSG_HDRLEN => u32::from_ne_bytes(*len) as usize,
+            _ => 0,
+        };
+        let whole = len < NLMSG_HDRLEN
+            || len > rest.len()
+            || (batches && type_and_flags(rest).0 == NFNL_MSG_BATCH_BEGIN);
+        let end = if whole {
+            rest.len()
+        } else {
+            len.next_multiple_of(4).min(rest.len())
+        };
+        let (request, others) = rest.split_at(end);
+        rest = others;
+        Some(request)
+    })
+}
+
+impl SocketState {
+    /// Where a netlink socket keeps what the kernel sent it.
+    fn netlink_queue(&mut self) -> Option<&mut VecDeque<Vec<u8>>> {
+        match self {
+            Self::NetlinkRoute { replies }
+            | Self::NetlinkGeneric { replies }
+            | Self::NetlinkSockDiag { replies }
+            | Self::NetlinkNetfilter { replies }
+            | Self::NetlinkAudit { replies }
+            | Self::NetlinkCrypto { replies }
+            | Self::NetlinkXfrm { replies } => Some(replies),
+            _ => None,
+        }
+    }
+}
+
+impl SocketFile {
+    /// Charge a message of `len` bytes that this socket is to receive. `false`
+    /// if that is more than `SO_RCVBUF`, or if messages were lost and what was
+    /// queued before them is not all read yet. A single message always fits.
+    pub(super) fn netlink_charge(&self, len: usize) -> bool {
+        if self.netlink_congested.load(Ordering::Acquire) {
+            if self.netlink_rmem.load(Ordering::Acquire) != 0 {
+                return false;
+            }
+            self.netlink_congested.store(false, Ordering::Release);
+        }
+        let rcvbuf = self.options.lock().rcvbuf as usize;
+        let truesize = skb_truesize(len, 0);
+        // In one step: what is not queued is never seen as charged, which
+        // could make another sender wait with nobody to wake it.
+        self.netlink_rmem
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rmem| {
+                (rmem == 0 || rmem + truesize <= rcvbuf).then_some(rmem + truesize)
+            })
+            .is_ok()
+    }
+
+    /// A message of `len` bytes left the queue: `skb_orphan` and
+    /// `netlink_rcv_wake`.
+    pub(super) fn netlink_uncharge(&self, len: usize) {
+        self.netlink_rmem
+            .fetch_sub(skb_truesize(len, 0), Ordering::AcqRel);
+        self.netlink_send_waiters.lock().wake();
+    }
+
+    /// `netlink_overrun`: a message from the kernel, or to a group, was lost.
+    /// The next receive says so, once until everything before it was read.
+    pub(super) fn netlink_overrun(&self) {
+        if self.netlink_no_enobufs.load(Ordering::Acquire)
+            || self.netlink_congested.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.set_pending_error(SockError::NoBufs);
+        // One of the two is what a poller of this socket waits on.
+        self.netlink_readiness.notify(narf_filesystem::POLL_ERR);
+        self.uevent_readiness.notify(narf_filesystem::POLL_ERR);
+    }
+
+    /// `datagram_poll`: a pending `sk_err` of a netlink socket is `POLL_ERR`.
+    pub(super) fn netlink_error_bits(&self) -> u32 {
+        if self.domain == AF_NETLINK && self.pending_error.lock().is_some() {
+            narf_filesystem::POLL_ERR
+        } else {
+            0
+        }
+    }
+
+    /// Queue `message` from the kernel to `group`, or to this socket alone
+    /// with 0. `false` if it is lost.
+    pub(super) fn queue_netlink_message(&self, group: u32, message: &[u8]) -> bool {
+        if !self.netlink_charge(message.len()) {
+            self.netlink_overrun();
+            return false;
+        }
+        if let Some(queue) = self.state.lock().netlink_queue() {
+            queue.push_back(message.to_vec());
+            self.netlink_reply_groups.lock().push_back(group);
+        } else {
+            self.netlink_uncharge(message.len());
+            return false;
+        }
+        self.wake_netlink_readable();
+        true
+    }
+
+    /// Queue the kernel's `replies` to one request of this socket. Those that
+    /// do not fit are lost.
+    ///
+    /// Linux makes a dump as it is read, and starts as long as the socket has
+    /// room. Here all of it is made at once, so once it starts it is queued to
+    /// its end, whatever its size.
+    pub(super) fn queue_netlink_replies(&self, mut replies: Vec<Vec<u8>>) -> Result<(), SockError> {
+        let mut dump: Option<bool> = None;
+        let mut lost = false;
+        replies.retain(|reply| {
+            let (kind, flags) = type_and_flags(reply);
+            let kept = match dump {
+                Some(true) if flags & NLM_F_MULTI != 0 => {
+                    self.netlink_rmem
+                        .fetch_add(skb_truesize(reply.len(), 0), Ordering::AcqRel);
+                    true
+                }
+                Some(false) if flags & NLM_F_MULTI != 0 => false,
+                _ => self.netlink_charge(reply.len()),
+            };
+            dump = (flags & NLM_F_MULTI != 0 && kind != NLMSG_DONE).then_some(kept);
+            lost |= !kept;
+            kept
+        });
+        if lost {
+            self.netlink_overrun();
+        }
+        if replies.is_empty() {
+            return Ok(());
+        }
+        if let Some(queue) = self.state.lock().netlink_queue() {
+            self.netlink_reply_groups
+                .lock()
+                .extend(core::iter::repeat_n(0, replies.len()));
+            queue.extend(replies);
+        } else {
+            for reply in &replies {
+                self.netlink_uncharge(reply.len());
+            }
+            return Err(SockError::InvalidArg);
+        }
+        self.wake_netlink_readable();
+        Ok(())
+    }
+}

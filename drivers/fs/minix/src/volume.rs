@@ -350,6 +350,9 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
                 return Err(FsError::Unsupported);
             }
         };
+        if !sb.is_valid() {
+            return Err(FsError::InvalidData);
+        }
 
         let volume = Arc::new_cyclic(|self_weak| MinixVolume {
             device,
@@ -803,9 +806,23 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
 
     /// Read the full directory contents of `inode` (which must be a
     /// directory) into a `Vec<u8>` and return it. Sized at
-    /// `inode.size` bytes.
+    /// `inode.size` bytes. A directory has no holes, so one larger than the
+    /// data zones, or than the device, is damaged (`EUCLEAN`).
     pub async fn read_dir_bytes(&self, inode: &super::inode::Inode) -> Result<Vec<u8>, FsError> {
-        let mut out = vec![0u8; inode.size as usize];
+        let zones = u64::from(self.sb.nzones - self.sb.first_data_zone);
+        let on_device = self
+            .device
+            .capacity_blocks()
+            .saturating_mul(u64::from(self.device.logical_block_size()));
+        let most = (zones * u64::from(self.sb.zone_size())).min(on_device);
+        if u64::from(inode.size) > most {
+            return Err(FsError::Corrupted);
+        }
+        let len = inode.size as usize;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| FsError::OutOfMemory)?;
+        out.resize(len, 0u8);
         let n = self.read_file(inode, 0, &mut out).await?;
         out.truncate(n);
         Ok(out)

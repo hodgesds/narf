@@ -22,10 +22,36 @@ use super::{Backend, Error, GroupOwner, Session, State, StationLink};
 use crate::mt7921::association::{Security, TxPermission};
 use crate::mt7921::p2p_wire::Network;
 use crate::mt7921::vif_slots::{Link, Vif};
+use alloc::boxed::Box;
+use core::future::Future;
 use core::ops::{Deref, DerefMut};
+use core::pin::Pin;
+use core::task::{Context, Poll};
 
 /// Captured packets one link may hold for its owner before the oldest drop.
 const DEMUX_DEPTH: usize = 64;
+
+/// `make`'s future on the heap, built and polled in functions of its own.
+/// Awaiting an `async fn` directly, or in a plain box, lets the compiler
+/// inline its poll, and the caller's stack frame then holds the locals of
+/// every step of a join at once.
+#[inline(never)]
+pub(super) fn apart<F>(make: impl FnOnce() -> F) -> Apart<F> {
+    Apart(Box::pin(make()))
+}
+
+/// See [`apart`].
+#[must_use = "futures do nothing unless awaited"]
+pub(super) struct Apart<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for Apart<F> {
+    type Output = F::Output;
+
+    #[inline(never)]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.0.as_mut().poll(cx)
+    }
+}
 
 /// Which owner a `data_pending` entry belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,8 +539,11 @@ impl<B: Backend> Session<B> {
     ) -> Result<u16, Error> {
         let result = {
             let mut role = self.enter_group(link)?;
-            role.associate_station_as(bss, ssid, security, permission, extra_ies, network)
-                .await
+            let session: &mut Self = &mut role;
+            apart(move || {
+                session.associate_station_as(bss, ssid, security, permission, extra_ies, network)
+            })
+            .await
         };
         // The join renewed the shared capture epoch; reopen it for the home.
         let capture = self.sync_receive_capture();
@@ -569,6 +598,12 @@ impl<B: Backend> Session<B> {
         let negotiated = result?;
         capture?;
         Ok(negotiated)
+    }
+    /// The key and block-ack work that follows a group join.
+    pub(super) async fn settle_group(&mut self, link: Link) -> Result<(), Error> {
+        self.service_group_keys(link).await?;
+        self.negotiate_group_transmit_ba(link).await?;
+        self.service_group_keys(link).await
     }
     /// An independent originator agreement for an unused group-link TID.
     pub(super) async fn negotiate_group_transmit_ba_tid(

@@ -65,6 +65,10 @@ rejects the mount with `FsError::Unsupported` otherwise.
   identifier on each descriptor; the test fixture also fills in
   TagChecksum + DescriptorCRC + DescriptorCRCLength so a future
   hardening pass can require those.
+- **Extent bounds:** A directory whose information length is more than
+  the device holds is `Corrupted` (`EUCLEAN`), and an extent that runs past
+  the end of the device is `EIO`; neither length is allocated before that
+  check. An extent that is not recorded ends the directory.
 
 ## 5. Architecture notes
 

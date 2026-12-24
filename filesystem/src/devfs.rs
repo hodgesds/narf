@@ -1427,6 +1427,10 @@ impl FileOps for DevConsole {
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.port().fg_pgrp())
     }
+    fn tty_acquire_controlling(&self, _arg: usize, readable: bool) -> Result<bool, crate::FsError> {
+        crate::console_tty::tiocsctty(self.port(), readable)?;
+        Ok(true)
+    }
     fn tty_tostop(&self) -> bool {
         self.port().tostop()
     }
@@ -1551,6 +1555,9 @@ impl FileOps for DevConsole {
                     ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty
                 ) || self.port().kind() != crate::console_tty::PortKind::Serial)
             {
+                if !crate::console_tty::may_switch_vt(self.port()) {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
                 let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
                 crate::vt::wait_active(target).await?;
                 Ok(0)
@@ -1693,13 +1700,13 @@ impl FileOps for DevConsole {
                 // per-task ctty table lives in userspace; reach it via the
                 // hook installed at boot (see `install_ctty_hooks`).
                 let _ = arg;
-                crate::console_tty::tiocsctty(self.port());
+                crate::console_tty::tiocsctty(self.port(), true)?;
                 Ok(0)
             }
             TIOCNOTTY => {
                 // Give up the controlling terminal (login's pre-claim reset).
                 let _ = arg;
-                crate::console_tty::tiocnotty();
+                crate::console_tty::tiocnotty(self.port())?;
                 Ok(0)
             }
             TIOCGSID => {
@@ -1772,6 +1779,9 @@ impl FileOps for DevConsole {
                 vt_keyboard_ioctl(this_vt, cmd, arg)
             }
             KDSETMODE => {
+                if !crate::console_tty::may_switch_vt(self.port()) {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
                 // KD_TEXT / KD_GRAPHICS. NARF has one framebuffer console and a
                 // Wayland compositor drives the GPU directly, so the mode is
                 // advisory — accept it so the compositor's "take over the VT"
@@ -1801,12 +1811,18 @@ impl FileOps for DevConsole {
                 Ok(0)
             }
             VT_ACTIVATE => {
+                if !crate::console_tty::may_switch_vt(self.port()) {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
                 let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
                 crate::vt::activate(target)
                     .map(|()| 0)
                     .map_err(|()| crate::FsError::InvalidData)
             }
             VT_WAITACTIVE => {
+                if !crate::console_tty::may_switch_vt(self.port()) {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
                 // The async ioctl_user path waits on a durable wake. Direct
                 // sync callers may only succeed when the target is active.
                 if !(1..=crate::vt::MAX_VT as usize).contains(&arg) {
@@ -1824,6 +1840,9 @@ impl FileOps for DevConsole {
                 Ok(0)
             }
             VT_SETMODE => {
+                if !crate::console_tty::may_switch_vt(self.port()) {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_mode *`) itself.
                 let (mode, waitv, relsig, acqsig, frsig) = unsafe { read_user_vt_mode(arg)? };
                 crate::vt::set_mode(
@@ -1839,9 +1858,14 @@ impl FileOps for DevConsole {
                 .map(|()| 0)
                 .map_err(|()| crate::FsError::InvalidData)
             }
-            VT_RELDISP => crate::vt::release_display(this_vt, arg as u64)
-                .map(|()| 0)
-                .map_err(|()| crate::FsError::InvalidData),
+            VT_RELDISP => {
+                if !crate::console_tty::may_switch_vt(self.port()) {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
+                crate::vt::release_display(this_vt, arg as u64)
+                    .map(|()| 0)
+                    .map_err(|()| crate::FsError::InvalidData)
+            }
             _ => Err(crate::FsError::Unsupported),
         }
     }

@@ -551,7 +551,11 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             .checked_mul(self.slots_per_cluster())
             .filter(|&n| n <= MAX_DIR_SLOTS)
             .ok_or_else(io_err)?;
-        let mut slots = vec![[0u8; DIR_ENTRY_SIZE]; total_slots as usize];
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(total_slots as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
+        slots.resize(total_slots as usize, [0u8; DIR_ENTRY_SIZE]);
         let lbs = self.volume.bytes_per_sector as usize;
         let mut sector = vec![0u8; lbs];
         for (ci, &cluster) in clusters.iter().enumerate() {
@@ -810,6 +814,13 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             return Ok(clusters);
         }
         let shortfall = needed - clusters.len() as u32;
+        if shortfall > self.volume.boot.cluster_count {
+            return Err(FsError::NoSpace);
+        }
+        // Before anything is allocated on the disk.
+        clusters
+            .try_reserve(shortfall as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
         let new_clusters = self.volume.alloc_cluster_list(shortfall).await?;
         if clusters.is_empty() {
             self.state.lock().first_cluster = new_clusters[0];
@@ -847,7 +858,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         if (clusters.len() as u32) <= keep {
             return Ok(());
         }
-        let tail: Vec<u32> = clusters[keep as usize..].to_vec();
+        let tail = &clusters[keep as usize..];
         if keep > 0 && !no_fat {
             // Cut the retained chain before freeing the tail.
             self.volume
@@ -855,7 +866,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
                 .await?;
             self.volume.sync_flush().await?;
         }
-        self.volume.free_cluster_list(&tail).await
+        self.volume.free_cluster_list(tail).await
     }
 
     /// Write `buf` at `offset` into the stream occupying
@@ -1031,7 +1042,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             .checked_add(buf.len() as u64)
             .ok_or(FsError::FileTooLarge)?;
         let bpc = u64::from(self.volume.bytes_per_cluster);
-        let needed = end.div_ceil(bpc) as u32;
+        let needed = u32::try_from(end.div_ceil(bpc)).map_err(|_| FsError::FileTooLarge)?;
         // Bump before the bytes move (#681).
         self.volume.bump_cache_generation(self.ino);
         let (old_data, old_valid) = {
@@ -1110,13 +1121,14 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
                 g.stat.blocks = len.div_ceil(u64::from(self.volume.bytes_per_sector));
             }
             self.publish_entry_locked(true).await?;
-            let keep = len.div_ceil(bpc) as u32;
+            // More than `u32::MAX` clusters is more than the chain has.
+            let keep = u32::try_from(len.div_ceil(bpc)).unwrap_or(u32::MAX);
             self.free_tail_locked(keep, old_head, old_no_fat, old_data)
                 .await?;
             return Ok(());
         }
         if len > old_data {
-            let needed = len.div_ceil(bpc) as u32;
+            let needed = u32::try_from(len.div_ceil(bpc)).map_err(|_| FsError::FileTooLarge)?;
             let clusters = self.extend_chain_locked(needed).await?;
             self.zero_stream_locked(&clusters, old_valid, len).await?;
             self.volume.sync_flush().await?;
@@ -1153,7 +1165,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         self.volume.bump_cache_generation(self.ino);
         let end = offset.checked_add(len).ok_or(FsError::FileTooLarge)?;
         let bpc = u64::from(self.volume.bytes_per_cluster);
-        let needed = end.div_ceil(bpc) as u32;
+        let needed = u32::try_from(end.div_ceil(bpc)).map_err(|_| FsError::FileTooLarge)?;
         let clusters = self.extend_chain_locked(needed).await?;
         let (old_data, old_valid) = {
             let g = self.state.lock();

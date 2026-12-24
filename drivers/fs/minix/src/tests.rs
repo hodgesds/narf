@@ -2892,3 +2892,81 @@ fn smoke_minix_mknod_and_metadata() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/minix", smoke_minix_mknod_and_metadata);
+
+// ── Damaged volumes ─────────────────────────────────────────────────
+
+/// A superblock Linux `minix_fill_super` refuses is refused here with
+/// `InvalidData` (`EINVAL`), before anything is computed from it.
+fn smoke_minix_mount_refuses_impossible_geometry() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    // Offset and value of a 16-bit superblock field.
+    let cases: [(&'static str, usize, u16); 13] = [
+        ("a block size of 32 was accepted", 24, 32),
+        ("a block size of 512 was accepted", 24, 512),
+        ("a block size of 1000 was accepted", 24, 1000),
+        ("a block size of 8192 was accepted", 24, 8192),
+        ("zones of two blocks were accepted", 10, 1),
+        ("zones of 2^255 blocks were accepted", 10, 255),
+        ("0 inodes were accepted", 0, 0),
+        ("more inodes than the bitmap covers were accepted", 0, 9000),
+        ("no inode bitmap was accepted", 4, 0),
+        ("no zone bitmap was accepted", 6, 0),
+        ("data zones over the inode table were accepted", 8, 4),
+        ("data zones past the last zone were accepted", 8, 32),
+        ("more zones than the bitmap covers were accepted", 20, 9000),
+    ];
+    let mount = |img| {
+        let device = RamBlockDevice::from_image(512, img);
+        poll_once(MinixVolume::mount(device, DomainId::DRIVER_0))
+    };
+    for (what, offset, value) in cases {
+        let mut img = build_minix3_image(b"");
+        img[1024 + offset..1024 + offset + 2].copy_from_slice(&value.to_le_bytes());
+        if !matches!(mount(img), Some(Err(FsError::InvalidData))) {
+            return TestResult::Fail(what);
+        }
+    }
+    if !matches!(mount(build_minix3_image(b"")), Some(Ok(_))) {
+        return TestResult::Fail("the undamaged image did not mount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix",
+    smoke_minix_mount_refuses_impossible_geometry
+);
+
+/// A directory larger than the volume's data zones is damaged: it reads as
+/// `Corrupted` (`EUCLEAN`).
+fn smoke_minix_directory_larger_than_the_volume_is_refused() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    // The data zones of the fixture: 6..32, 1 KiB each.
+    const DATA_BYTES: u32 = 26 * 1024;
+    for size in [DATA_BYTES + 1, 64 << 20, u32::MAX] {
+        let mut img = build_minix3_image(b"");
+        let i_size = 4 * 1024 + 8;
+        img[i_size..i_size + 4].copy_from_slice(&size.to_le_bytes());
+        let device = RamBlockDevice::from_image(512, img);
+        let volume = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        if !matches!(
+            poll_once(volume.root().lookup_async("hi.txt")),
+            Some(Err(FsError::Corrupted))
+        ) {
+            return TestResult::Fail("a directory larger than the volume was read");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix",
+    smoke_minix_directory_larger_than_the_volume_is_refused
+);

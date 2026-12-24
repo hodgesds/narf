@@ -72,11 +72,14 @@ mod asym_tmpl;
 pub mod drbg;
 pub mod generic;
 pub mod jent;
+mod stream;
 pub mod templates_net;
 mod templates_sym;
 pub mod testmgr;
 mod units;
 pub mod user;
+
+pub use stream::HashStream;
 
 use alloc::boxed::Box;
 use alloc::format;

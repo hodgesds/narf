@@ -7,6 +7,8 @@
 //! Based on Microsoft FAT Gen1 Specification (v1.03), pages 23-33.
 //! URL: https://download.microsoft.com/download/7/0/3/70320475-7281-420b-8594-531a7bc86e42/fatgen103.pdf
 
+use super::FatVersion;
+
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct DirEntry {
@@ -64,8 +66,14 @@ impl DirEntry {
         self.attr == attr::LONG_NAME
     }
 
-    pub fn first_cluster(&self) -> u32 {
-        ((self.fst_clus_hi as u32) << 16) | (self.fst_clus_lo as u32)
+    /// `fat_get_start`: the high half is a cluster number's only on FAT32.
+    /// Elsewhere OS/2 and Windows NT keep an extended-attribute handle there.
+    pub fn first_cluster(&self, version: FatVersion) -> u32 {
+        let low = u32::from(self.fst_clus_lo);
+        match version {
+            FatVersion::Fat32 => (u32::from(self.fst_clus_hi) << 16) | low,
+            FatVersion::Fat12 | FatVersion::Fat16 => low,
+        }
     }
 }
 

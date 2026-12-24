@@ -34,7 +34,11 @@ use crate::volume::BtrfsVolume;
 ///
 /// No extent decodes to more than [`MAX_UNCOMPRESSED`]; a stream that tries
 /// is corrupt, and is refused before its output takes the memory.
-fn decompress(compression: u8, input: &[u8], sectorsize: usize) -> Result<Vec<u8>, FsError> {
+pub(crate) fn decompress(
+    compression: u8,
+    input: &[u8],
+    sectorsize: usize,
+) -> Result<Vec<u8>, FsError> {
     match compression {
         format::COMPRESS_ZLIB => inflate_zlib(input),
         format::COMPRESS_ZSTD => decode_zstd(input),
@@ -79,11 +83,39 @@ fn inflate_zlib(mut input: &[u8]) -> Result<Vec<u8>, FsError> {
     }
 }
 
+/// The history a zstd frame's decoder must keep, from its header (RFC 8878
+/// section 3.1.1.1): the window descriptor, or the content size of a
+/// single-segment frame. `None` when the header is cut short.
+fn zstd_window(frame: &[u8]) -> Option<u64> {
+    let descriptor = *frame.get(4)?;
+    if descriptor & 0x20 == 0 {
+        let window = *frame.get(5)?;
+        let base = 1u64 << (10 + (window >> 3));
+        return Some(base + base / 8 * u64::from(window & 7));
+    }
+    let at = 5 + [0usize, 1, 2, 4][usize::from(descriptor & 3)];
+    let len = [1usize, 2, 4, 8][usize::from(descriptor >> 6)];
+    let size = frame
+        .get(at..at + len)?
+        .iter()
+        .rev()
+        .fold(0u64, |size, &byte| (size << 8) | u64::from(byte));
+    // The two-byte form stores the size less 256.
+    Some(if len == 2 { size + 256 } else { size })
+}
+
 /// A zstd frame, decoded by a pooled frame decoder, straight into the output
 /// (ruzstd's `read_to_end` stages through a 16 KiB stack buffer of its own).
+///
+/// The decoder holds back up to a window of output before it returns any, so
+/// the window has the same limit as the data: Linux gives its decoder
+/// `ZSTD_BTRFS_MAX_WINDOWLOG` (17), and that refuses a frame that needs more.
 fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, FsError> {
     use ruzstd::io::Read;
     const STEP: usize = 64 * 1024;
+    if zstd_window(input).is_none_or(|window| window > MAX_UNCOMPRESSED as u64) {
+        return Err(FsError::InvalidData);
+    }
     let mut ws = crate::workspace::ZSTD.get();
     let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_decoder(input, &mut *ws)
         .map_err(|_| FsError::InvalidData)?;
@@ -394,6 +426,11 @@ async fn read_compressed_cached<B: BlockDevice + 'static>(
     file_pos: Option<(u64, u64)>,
 ) -> Result<alloc::sync::Arc<Vec<u8>>, FsError> {
     use crate::decompress_cache as cache;
+    // `BTRFS_MAX_COMPRESSED`: a compressed extent is never larger on disk
+    // than the most data it can hold, whatever its item says.
+    if id.disk_num_bytes > cache::MAX_DISK_BYTES {
+        return Err(FsError::InvalidData);
+    }
     // Keyed by the shared core, not this mount's view: every subvolume mount
     // of one filesystem shares the cache, and a write through any of them
     // invalidates it.

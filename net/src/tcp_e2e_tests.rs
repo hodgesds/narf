@@ -422,6 +422,9 @@ fn advance_clock() -> bool {
     }
     for &id in &ids {
         let due = __with_tcb_mut(id, |t| {
+            // These timers are at least 200 ms apart and back off: the jump
+            // takes the clock past `TCP_INVALID_RATELIMIT_NS`.
+            t.last_oow_ack_cycles = 0;
             let mut due = false;
             if t.retx_deadline_cycles != 0 && !t.retx_queue.is_empty() {
                 t.retx_deadline_cycles = 1;

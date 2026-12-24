@@ -756,9 +756,9 @@ pub fn encap_rcv_v4(
             fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params));
         }
     }
-    if iface::lookup(&name).is_some_and(|d| d.link_up) {
-        let mut buf = inner.to_vec();
-        iface::on_native_rx_frame(&name, &mut buf);
+    if let Some(ndev) = iface::lookup(&name).filter(|d| d.link_up) {
+        // `gro_cells_receive`: after the packet around it.
+        crate::softnet::netif_rx(&ndev, inner.to_vec(), crate::softnet::Entry::Frame);
     }
     true
 }
