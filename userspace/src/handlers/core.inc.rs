@@ -1693,6 +1693,9 @@ pub fn init_per_task_state() {
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).
     crate::socket::xfrm::install_proc();
+    // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
+    // numbers.
+    crate::ping_group::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));
@@ -3603,7 +3606,7 @@ fn mode_permits_open(
     let stat = ops.stat();
     let (file_uid, file_gid) = ops.owners();
     let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-    let owner = current_host_fsuid(task) == file_uid;
+    let owner = current_host_fsuid(task) == file_uid || ops.grants_owner_mode();
     // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
     // already mirrored into the mode's owner triplet, and no named ACL
     // entry may override it. The overwhelmingly common open-by-owner can
@@ -21076,7 +21079,7 @@ fn uid_to_user(task: u64, uid: u32) -> u32 {
     }
 }
 
-fn gid_to_user(task: u64, gid: u32) -> u32 {
+pub(crate) fn gid_to_user(task: u64, gid: u32) -> u32 {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task)

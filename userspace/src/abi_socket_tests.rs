@@ -13880,6 +13880,8 @@ fn smoke_abi_socket_ping_honours_device_source_and_recvttl() -> TestResult {
         }
         A_TX.lock().clear();
         B_TX.lock().clear();
+        let ping_groups = narf_net::icmp_sock::ping_group_range(0);
+        narf_net::icmp_sock::set_ping_group_range(0, (0, 0));
         let result = (|| -> Result<(), &'static str> {
             // Bound to B: the request leaves B from B's address.
             let bound = match socket_errno(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)? {
@@ -13954,6 +13956,7 @@ fn smoke_abi_socket_ping_honours_device_source_and_recvttl() -> TestResult {
             sockopt_close(&[bound, sourced]);
             Ok(())
         })();
+        narf_net::icmp_sock::set_ping_group_range(0, ping_groups);
         narf_net::iface::del_addr(A, A_IP, 22);
         narf_net::iface::del_addr(B, B_IP, 22);
         result

@@ -2191,6 +2191,13 @@ pub trait FileOps: Send + Sync {
         (0, 0)
     }
 
+    /// Whether the calling task gets what the mode gives the owner although it
+    /// is not the owner (`net_ctl_permissions`: CAP_NET_ADMIN over the
+    /// namespace that a `net.*` sysctl belongs to).
+    fn grants_owner_mode(&self) -> bool {
+        false
+    }
+
     /// Update `st_uid` / `st_gid`. Default returns Unsupported;
     /// FSes that persist owners override.
     fn set_owners<'a>(&'a self, _uid: u32, _gid: u32) -> FsFuture<'a, ()> {

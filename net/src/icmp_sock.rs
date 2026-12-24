@@ -10,7 +10,7 @@
 //! - Linux net/ipv4/icmp.c — `icmp_rcv` dispatch (line ~1067),
 //!   echo-request/reply handling (`icmp_echo`, `ping_rcv`), error
 //!   routing back to originating sockets (`icmp_err` / `udp_err`),
-//!   ping_group_range checks.
+//!   ping_group_range.
 //! - Linux net/ipv4/raw.c — raw socket RX delivery (`raw_rcv`), filter.
 //!
 //! Two socket kinds:
@@ -60,6 +60,31 @@ use crate::udp_sock::{deliver_icmp_error_in, SockError};
 pub mod raw;
 
 static NEXT_ECHO_ID: AtomicU16 = AtomicU16::new(1);
+
+// ── Who may open an echo socket ────────────────────────────────────
+
+/// `inet_init_net`: "Sane defaults - nobody may create ping sockets. Boot
+/// scripts should set this to distro-specific group."
+pub const NO_PING_GROUPS: (u32, u32) = (1, 0);
+
+/// `net.ipv4.ping_group_range` of the namespaces where it was set: the first
+/// and the last group, as the initial user namespace numbers them.
+static PING_GROUP_RANGE: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// `inet_get_ping_group_range_net`.
+pub fn ping_group_range(net_ns_id: u64) -> (u32, u32) {
+    PING_GROUP_RANGE
+        .lock()
+        .get(&net_ns_id)
+        .copied()
+        .unwrap_or(NO_PING_GROUPS)
+}
+
+/// `set_ping_group_range`.
+pub fn set_ping_group_range(net_ns_id: u64, range: (u32, u32)) {
+    PING_GROUP_RANGE.lock().insert(net_ns_id, range);
+}
 
 // ── Received ICMP datagram ─────────────────────────────────────────
 
@@ -643,6 +668,7 @@ pub fn icmp_raw_close(sock: &Arc<IcmpRawSocket>) {
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
+    PING_GROUP_RANGE.lock().remove(&net_ns_id);
     for shard in &ECHO_SOCKETS {
         shard
             .sockets

@@ -1857,6 +1857,12 @@ socket's pending-reply queue and readiness state under its own lock; it never
 holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
+`icmp_sock::ping_group_range(ns)` is the namespace's `net.ipv4.ping_group_range`,
+nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` is
+`EACCES` unless the caller's effective or a supplementary group is in it,
+whatever its capabilities (`ping_init_sock`). The 0644 file shows and takes ids
+of the caller's user namespace: one that has no group there is `EINVAL`, and an
+upper bound below the lower one means nobody (`ipv4_ping_group_range`).
 `icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
 every identifier of the namespace is held (`ping_get_port`); identifier 0 is
 never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
@@ -3299,11 +3305,26 @@ padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
 options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). A J1939 clear-to-send for packet 0 cancels the
+protocol timer (`can::tick`). A J1939 clear-to-send for packet 0, or for more
+packets at once than the message has (255 of an extended one), cancels the
 transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
-the sender's socket `ENOTRECOVERABLE`. A socket holds one J1939 receive session
-per address pair and transport, a later request-to-send replacing the earlier
-(`j1939_session_match`). The in-tree controller is Bosch M_CAN
+the sender's socket `ENOTRECOVERABLE`. One on top of another that nothing was
+sent for cancels it too, with reason 8 (`J1939_XTP_ABORT_DUP_SEQ`) and `EPROTO`;
+one for no packets holds the transfer for 550 ms. A clear-to-send for a message
+that is not being sent is refused with reason 14 and changes nothing
+(`j1939_xtp_rx_cts_one`, `j1939_xtp_rx_cmd_bad_pgn`). A receiver grants what is
+left of the message, at most what the request-to-send allows and 255 packets,
+and an extended grant names its first packet. A sender whose transfer the peer
+aborts, or that times out, gets the errno of the reason
+(`j1939_xtp_abort_to_errno`). A socket holds one J1939 receive session per
+address pair and transport (`j1939_session_match`): while it runs, a
+request-to-send for another message is refused with reason 1, and one for the
+same message ends it (`j1939_xtp_rx_rts_session_active`). Messages of up to 1785
+bytes take TP and longer ones ETP; a request for the wrong one is refused with
+reason 5. Protocol frames that the controller has no room for (`ENOBUFS`) wait
+in their order and are tried again every millisecond, for up to a second; then
+they are dropped and the interface's J1939 sends end with `ENETUNREACH`
+(`j1939_tp_txtimer`). The in-tree controller is Bosch M_CAN
 (`drivers/net/src/m_can.rs`, DT `bosch,m_can`).
 
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
