@@ -1850,7 +1850,8 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   remains logically parked while Draining/Offline. A bounded acknowledgement
   timeout or a pinned task returns `HotPlugError::Busy`; otherwise the core
   migrates the queue without holding source and destination locks together
-  before publishing `Offline`.
+  before publishing `Offline`. Its hrtimers, its timer-wheel timers and the
+  objects it retired to RCU (`rcu::migrate_callbacks`) move to the calling CPU.
 - Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
   integration gates. Logical queue drain completion is not proof firmware has
   powered the CPU down.

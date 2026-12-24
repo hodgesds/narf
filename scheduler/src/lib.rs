@@ -12390,7 +12390,7 @@ pub fn run_forever() -> ! {
         // See run_until_empty's idle path: under user-task SMP an AP
         // must re-enable IRQs before halting so it can wake to service
         // a peer's TLB-shootdown IPI (a parked user task left IF=0),
-        // and before the RCU drain below, which walks every waiting entry.
+        // and before the RCU drain below, which may run destructors.
         if user_task_smp_enabled() {
             // SAFETY: between-polls idle; no IRQ-unsafe lock held.
             unsafe {

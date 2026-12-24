@@ -13,10 +13,12 @@
 //!   bumps it; the guard's `Drop` bumps it down. A CPU counts as
 //!   quiescent for epoch `E` when it stores `E` into `last_quiescent`
 //!   *and* `active_readers == 0` at that moment.
-//! - A **per-CPU intrusive deferred-drop list** stamped with the enqueue
-//!   epoch, threaded through a header inside each managed allocation.
-//!   Draining happens either in `sync()` or (Stage-3 main track) from
-//!   a per-domain reclamation-worker Future.
+//! - A **per-CPU segmented deferred-drop list** ([`DeferBucket`]), threaded
+//!   through a header inside each managed allocation. Entries sit in segments
+//!   by the epoch they wait for, so that a segment whose grace period has
+//!   ended leaves as a whole and an entry that must wait is never visited.
+//! - **Queues of ready entries** ([`OffloadQueue`]), whose destructors run in
+//!   bounded batches, by the reclaim workers once they exist.
 //!
 //! Scope (this crate):
 //! - `all_cpus_past` is a real wait now that APs are up: peers cross the
@@ -24,7 +26,7 @@
 //!   publishes the `u64::MAX` "inactive" sentinel so it never holds a
 //!   grace period open.
 //! - `MAX_CPUS` from `narf_lib::percpu::MAX_CPUS` caps the arrays.
-//! - Reclamation runs in-line on `sync()`; no worker Future yet.
+//! - `sync()` runs what it waited for itself, before it returns.
 //!
 //! Invariants (spec §4): an object queued at epoch `E` is not dropped
 //! until every CPU has `last_quiescent >= E`, observed with
@@ -32,14 +34,15 @@
 //! do not span `.await`, so at any quiescent moment `active_readers` is
 //! 0 for this CPU anyway.
 
-use core::cell::UnsafeCell;
 use core::future::Future;
 use core::pin::Pin;
+use core::ptr::NonNull;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::DeferHdr;
 
@@ -63,8 +66,14 @@ pub(crate) struct CpuCell {
     /// Monotonic timestamp of the latest quiescent report. Zero denotes an
     /// inactive CPU and is ignored by stall detection.
     last_quiescent_ns: AtomicU64,
-    /// Deferred-drop bucket — written only from this CPU.
-    bucket: UnsafeCell<DeferBucket>,
+    /// [`DeferBucket::due`] of `bucket`, readable without its lock.
+    due: AtomicU64,
+    /// The CPU that last held up `due`. Looked at first, so that a report
+    /// under a long grace period reads one other CPU's cell and not all.
+    holdout: AtomicUsize,
+    /// This CPU's waiting entries. The lock is this CPU's own, except when the
+    /// entries of an offline CPU are taken over ([`migrate_callbacks`]).
+    bucket: IrqSafeSpinLock<DeferBucket>,
 }
 
 impl CpuCell {
@@ -78,13 +87,20 @@ impl CpuCell {
         active_readers: AtomicUsize::new(0),
         last_quiescent: AtomicU64::new(u64::MAX),
         last_quiescent_ns: AtomicU64::new(0),
-        bucket: UnsafeCell::new(DeferBucket::new()),
+        due: AtomicU64::new(u64::MAX),
+        holdout: AtomicUsize::new(0),
+        bucket: IrqSafeSpinLock::new(DeferBucket::new()),
     };
-}
 
-// SAFETY: the `UnsafeCell<DeferBucket>` is only ever accessed through
-// `with_bucket`, by the CPU it belongs to and with interrupts masked.
-unsafe impl Sync for CpuCell {}
+    /// Run `f` on this cell's bucket, with interrupts masked and the bucket's
+    /// lock held. `f` must not retire anything: that takes the lock again.
+    fn with_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> R {
+        let mut bucket = self.bucket.lock();
+        let result = f(&mut bucket);
+        self.due.store(bucket.due(), Ordering::Relaxed);
+        result
+    }
+}
 
 static CPUS: [CpuCell; MAX_CPUS] = [const { CpuCell::NEW }; MAX_CPUS];
 
@@ -155,97 +171,291 @@ fn this_cpu() -> &'static CpuCell {
 // per publish) unsafe to write without a hand-rolled drain on the side.
 
 /// A chain of retired nodes its holder owns exclusively, linked through
-/// `next` and ending in null. Moving or joining whole chains is a few stores
-/// however long they are. Not `Copy`: each node is on one chain.
+/// `next` and ending in null, oldest first. Moving or joining whole chains is
+/// a few stores however long they are. Not `Copy`: each node is on one chain.
 #[derive(Debug)]
 pub(super) struct Chain {
     head: *mut DeferHdr,
     /// The last node; meaningful only while `head` is non-null.
     tail: *mut DeferHdr,
     len: usize,
-    /// No node was retired at a later epoch than this.
+    /// No node was retired at a later epoch than this. Zero when empty.
     newest: u64,
 }
 
+// SAFETY: a chain owns its nodes outright, and a node's value is `Send`
+// (`crate::alloc_node`), so the chain may move to another CPU.
+unsafe impl Send for Chain {}
+
 impl Chain {
-    const EMPTY: Self = Self {
+    pub(super) const EMPTY: Self = Self {
         head: core::ptr::null_mut(),
         tail: core::ptr::null_mut(),
         len: 0,
         newest: 0,
     };
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.head.is_null()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
     }
 
     fn take(&mut self) -> Self {
         core::mem::replace(self, Self::EMPTY)
     }
 
-    /// Add one stamped node.
+    /// A chain of one stamped node.
     ///
     /// # Safety
     /// `node` is live, on no other chain, and becomes this chain's.
-    unsafe fn push(&mut self, node: *mut DeferHdr) {
-        if self.head.is_null() {
-            self.tail = node;
-        }
+    pub(super) unsafe fn single(node: *mut DeferHdr) -> Self {
         // SAFETY: the caller hands over a live node.
-        unsafe {
-            (*node).next = self.head;
-            self.newest = self.newest.max((*node).epoch);
+        let newest = unsafe {
+            (*node).next = core::ptr::null_mut();
+            (*node).epoch
+        };
+        Self {
+            head: node,
+            tail: node,
+            len: 1,
+            newest,
         }
-        self.head = node;
-        self.len += 1;
     }
 
-    /// Put `other`'s nodes in front of this chain's. Order carries no
-    /// meaning: whether a node has expired is decided by its own epoch.
-    fn join(&mut self, other: Self) {
+    /// Put `other`'s nodes behind this chain's.
+    fn append(&mut self, other: Self) {
         if other.is_empty() {
             return;
         }
-        if self.head.is_null() {
-            self.tail = other.tail;
+        if self.is_empty() {
+            *self = other;
+            return;
         }
-        // SAFETY: `other` owned its nodes and is consumed here; a nonempty
-        // chain's `tail` is its live last node.
-        unsafe { (*other.tail).next = self.head };
-        self.head = other.head;
+        // SAFETY: a nonempty chain's `tail` is its live last node, and this
+        // chain owns it.
+        unsafe { (*self.tail).next = other.head };
+        self.tail = other.tail;
         self.len += other.len;
         self.newest = self.newest.max(other.newest);
     }
 
-    /// A chain of one, for tests that supply their own nodes.
-    ///
-    /// # Safety
-    /// As for [`Self::push`].
-    pub(super) unsafe fn __test_single(node: *mut DeferHdr) -> Self {
-        let mut chain = Self::EMPTY;
-        // SAFETY: forwarded from the caller.
-        unsafe { chain.push(node) };
-        chain
+    /// Take the first node off. The caller owns it from here.
+    fn pop(&mut self) -> Option<NonNull<DeferHdr>> {
+        let node = NonNull::new(self.head)?;
+        // SAFETY: the chain owns its head, a live node.
+        self.head = unsafe { node.as_ref().next };
+        self.len -= 1;
+        if self.head.is_null() {
+            *self = Self::EMPTY;
+        }
+        Some(node)
     }
 }
 
-/// This CPU's retired entries, owned solely by this CPU.
-struct DeferBucket {
-    /// Where entries are retired to.
-    open: Chain,
-    /// Closed to new entries by [`report_quiescent_from_user_tick`], to be
-    /// handed over whole once its newest entry has expired.
-    sealed: Chain,
+/// Segments of a [`DeferBucket`]: Linux's `RCU_WAIT_TAIL`,
+/// `RCU_NEXT_READY_TAIL` and `RCU_NEXT_TAIL`. What Linux keeps in
+/// `RCU_DONE_TAIL` is on an [`OffloadQueue`] here.
+const SEGMENTS: usize = 3;
+/// The segment that entries are retired to.
+const NEXT: usize = SEGMENTS - 1;
+
+/// One CPU's retired entries that wait for a grace period — Linux's
+/// `struct rcu_segcblist` (`kernel/rcu/rcu_segcblist.c`).
+///
+/// The segments are in order of age. The first ones are closed: nothing joins
+/// them that would make them wait longer. The last one collects new entries.
+/// A segment leaves as a whole once its newest entry's grace period has ended,
+/// so the work done here depends on the number of segments, not of entries.
+#[derive(Debug)]
+pub(super) struct DeferBucket {
+    segments: [Chain; SEGMENTS],
+    /// The epoch the first segment waits for, and since when: the start of the
+    /// wait, or the last time the CPUs that hold it up were asked.
+    gp_epoch: u64,
+    gp_since_ns: u64,
+    /// Entries that waited when those CPUs were last asked because the list
+    /// had grown (Linux `rdp->qlen_last_fqs_check`).
+    forced_len: usize,
+    /// Entries looked at since boot. Entries that only wait add nothing.
+    visits: u64,
 }
 
 impl DeferBucket {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            open: Chain::EMPTY,
-            sealed: Chain::EMPTY,
+            segments: [const { Chain::EMPTY }; SEGMENTS],
+            gp_epoch: 0,
+            gp_since_ns: 0,
+            forced_len: 0,
+            visits: 0,
         }
     }
+
+    /// Entries that wait.
+    pub(super) fn len(&self) -> usize {
+        self.segments.iter().map(|segment| segment.len).sum()
+    }
+
+    pub(super) fn visits(&self) -> u64 {
+        self.visits
+    }
+
+    /// Nothing can leave before every CPU has been quiescent in a later epoch
+    /// than this. `u64::MAX` when nothing waits.
+    pub(super) fn due(&self) -> u64 {
+        self.segments
+            .iter()
+            .find(|segment| !segment.is_empty())
+            .map_or(u64::MAX, |segment| segment.newest)
+    }
+
+    /// The latest epoch an entry was retired at. Zero when nothing waits.
+    fn newest(&self) -> u64 {
+        self.segments
+            .iter()
+            .fold(0, |newest, segment| newest.max(segment.newest))
+    }
+
+    /// Put `chain` at the end of segment `at`.
+    fn splice(&mut self, at: usize, chain: Chain) {
+        self.visits += u64::from(!self.segments[at].is_empty() && !chain.is_empty());
+        self.segments[at].append(chain);
+    }
+
+    /// Retire a stamped node (`rcu_segcblist_enqueue`).
+    ///
+    /// # Safety
+    /// `node` is live, on no chain, and becomes this bucket's.
+    pub(super) unsafe fn push(&mut self, node: *mut DeferHdr) {
+        // SAFETY: the caller hands over a live node.
+        let node = unsafe { Chain::single(node) };
+        // A new epoch: the entries of the last one need not wait for this one.
+        if node.newest > self.segments[NEXT].newest {
+            self.close_next();
+        }
+        self.splice(NEXT, node);
+    }
+
+    /// Close the collecting segment (`rcu_segcblist_accelerate`): it joins the
+    /// last closed segment if that waits at least as long, or takes a free
+    /// place. With neither it goes on collecting.
+    fn close_next(&mut self) {
+        let last = (0..NEXT).rev().find(|&at| !self.segments[at].is_empty());
+        let at = match last {
+            Some(at) if self.segments[at].newest >= self.segments[NEXT].newest => at,
+            Some(at) => at + 1,
+            None => 0,
+        };
+        if at != NEXT {
+            let next = self.segments[NEXT].take();
+            self.splice(at, next);
+        }
+    }
+
+    /// Take out the segments whose grace period has ended, given that every
+    /// CPU has been quiescent in epoch `passed` or later (zero: not known),
+    /// and close up the rest (`rcu_segcblist_advance`).
+    pub(super) fn advance(&mut self, passed: u64, now_ns: u64) -> Chain {
+        let mut ready = Chain::EMPTY;
+        for segment in &mut self.segments {
+            if segment.newest >= passed {
+                break;
+            }
+            self.visits += u64::from(!ready.is_empty() && !segment.is_empty());
+            ready.append(segment.take());
+        }
+        if self.segments[0].is_empty() {
+            self.segments[0] = self.segments[1].take();
+        }
+        self.close_next();
+        if self.gp_epoch != self.segments[0].newest {
+            self.gp_epoch = self.segments[0].newest;
+            self.gp_since_ns = now_ns;
+        }
+        if self.segments[0].is_empty() {
+            self.forced_len = 0;
+        }
+        ready
+    }
+
+    /// Take the oldest entry if it was retired before epoch `passed`, in
+    /// which, or later, every CPU has been quiescent. For the explicit waits:
+    /// newer entries in the same segment do not hold it back.
+    pub(super) fn pop_expired(&mut self, passed: u64) -> Option<NonNull<DeferHdr>> {
+        let segment = self.segments.iter_mut().find(|s| !s.is_empty())?;
+        self.visits += 1;
+        // SAFETY: a nonempty chain's `head` is a live node it owns.
+        if unsafe { (*segment.head).epoch } < passed {
+            segment.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Whether to ask the CPUs that hold up the first segment for a quiescent
+    /// state now. Linux does in two cases: the list grew by `qhimark` since it
+    /// last did (`call_rcu_core`), or the grace period is old
+    /// (`rcu_watching_snap_recheck`), which comes sooner when the list is very
+    /// long (`rcu_state.cbovld`).
+    pub(super) fn should_force(&mut self, now_ns: u64) -> bool {
+        let waiting = self.len();
+        if waiting + QHIMARK < self.forced_len {
+            self.forced_len = waiting;
+        }
+        let patience = if waiting >= QOVLD {
+            EXPEDITE_REKICK_NS
+        } else {
+            SCHED_QS_NS
+        };
+        let grown = waiting > self.forced_len + QHIMARK;
+        if !grown && now_ns.saturating_sub(self.gp_since_ns) < patience {
+            return false;
+        }
+        if grown {
+            self.forced_len = waiting;
+        }
+        self.gp_since_ns = now_ns;
+        true
+    }
+
+    /// Take everything out, oldest first.
+    fn take_all(&mut self) -> Chain {
+        let mut all = Chain::EMPTY;
+        for segment in &mut self.segments {
+            all.append(segment.take());
+        }
+        all
+    }
 }
+
+// Linux's callback limits (`kernel/rcu/tree.c`).
+//
+// LINUX-GAP: `rcutree.blimit`, `qhimark`, `qlowmark`, `qovld`, `rcu_divisor`
+// and `rcu_resched_ns` are not read from the command line.
+
+/// Destructors a batch runs before it leaves the rest for the next one
+/// (`blimit`), and during a flood (`DEFAULT_MAX_RCU_BLIMIT`).
+pub(super) const BLIMIT: usize = 10;
+const MAX_BLIMIT: usize = 10_000;
+/// Entries that make a flood, and that end it (`qhimark`, `qlowmark`).
+pub(super) const QHIMARK: usize = 10_000;
+const QLOWMARK: usize = 100;
+/// Waiting entries from which the grace period is pushed all the time
+/// (`qovld`).
+pub(super) const QOVLD: usize = 2 * QHIMARK;
+/// A batch runs at least one in `1 << 7` of the ready entries, so that a long
+/// queue shrinks (`rcu_divisor`).
+const BATCH_SHIFT: u32 = 7;
+/// A batch of more than [`TIMED_BATCH`] ends after this long
+/// (`rcu_resched_ns`). The clock is read every 32 destructors.
+const BATCH_NS: u64 = 3_000_000;
+const TIMED_BATCH: usize = 100;
+/// The age at which a grace period's missing CPUs are asked for a quiescent
+/// state (`jiffies_to_sched_qs`, a tenth of a second).
+pub(super) const SCHED_QS_NS: u64 = 100_000_000;
 
 // ── Pin / unpin ─────────────────────────────────────────────────────
 
@@ -296,7 +506,7 @@ pub(crate) fn reader_nesting() -> usize {
 
 /// Declare a quiescent state on the current CPU. Stores the current
 /// global epoch into this CPU's `last_quiescent` slot (monotonic) and
-/// drains any locally-reclaimable deferred drops.
+/// sees to this CPU's deferred drops ([`process_callbacks`]).
 ///
 /// Safe no-op when a guard is still live on this CPU — advancing in
 /// that case would allow reclamation under a live reader's feet.
@@ -305,25 +515,26 @@ pub(crate) fn reader_nesting() -> usize {
 /// code holds `scheduler::preempt_disable()`. Moved between the reader check
 /// and the store, it would report for a CPU that may have readers by then.
 pub fn report_quiescent() {
-    if record_quiescent(this_cpu()) {
-        drain_local_bucket(false);
+    if let Some(now_ns) = record_quiescent(this_cpu()) {
+        process_callbacks(now_ns);
     }
 }
 
 /// [`report_quiescent`] for the grace-period waits, which a kernel task that
 /// the timer can move may be running: it stays put for the report itself.
 fn report_quiescent_from_wait() {
-    if narf_lib::sync::without_interrupts(|| record_quiescent(this_cpu())) {
-        drain_local_bucket(false);
+    if let Some(now_ns) = narf_lib::sync::without_interrupts(|| record_quiescent(this_cpu())) {
+        process_callbacks(now_ns);
     }
 }
 
-/// Publish a quiescent state for this CPU and touch nothing else. Returns
-/// `false`, having published nothing, while a guard is live here.
+/// Publish a quiescent state for this CPU and touch nothing else. Returns the
+/// time of the report, or `None`, having published nothing, while a guard is
+/// live here.
 #[inline]
-fn record_quiescent(cell: &CpuCell) -> bool {
+fn record_quiescent(cell: &CpuCell) -> Option<u64> {
     if cell.active_readers.load(Ordering::Acquire) != 0 {
-        return false;
+        return None;
     }
     let now = GLOBAL_EPOCH.load(Ordering::Acquire);
     let prev = cell.last_quiescent.load(Ordering::Relaxed);
@@ -334,9 +545,9 @@ fn record_quiescent(cell: &CpuCell) -> bool {
     if prev == u64::MAX || now > prev {
         cell.last_quiescent.store(now, Ordering::Release);
     }
-    cell.last_quiescent_ns
-        .store(narf_time::monotonic_ns(), Ordering::Release);
-    true
+    let now_ns = narf_time::monotonic_ns();
+    cell.last_quiescent_ns.store(now_ns, Ordering::Release);
+    Some(now_ns)
 }
 
 /// [`report_quiescent`] for a timer tick that interrupted user mode — Linux
@@ -352,34 +563,18 @@ fn record_quiescent(cell: &CpuCell) -> bool {
 /// Because interrupts are masked, its cost does not depend on how much is
 /// retired, and no destructor runs:
 ///
-/// - Entries move as whole chains, by pointer, as in Linux's
-///   `rcu_segcblist_advance`. What has collected is sealed; once the newest
-///   entry of the sealed chain has expired the chain goes to the reclaim
-///   worker and the next is sealed. Entries retired meanwhile join the open
-///   chain, so steady retirement cannot keep a sealed one from expiring.
-/// - The other CPUs' epochs are read only while a sealed chain waits.
+/// - Entries move as whole segments, by pointer ([`DeferBucket::advance`]).
+///   Those whose grace period has ended go to the reclaim worker.
 /// - With no worker installed the entries wait for the next poll boundary.
 pub fn report_quiescent_from_user_tick() {
-    let cell = this_cpu();
-    if !record_quiescent(cell) {
+    let Some(now_ns) = record_quiescent(this_cpu()) else {
         return;
-    }
+    };
     let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
-    if hook == 0 || pending_len() == 0 {
+    if hook == 0 {
         return;
     }
-    let ready = with_bucket(|bucket| {
-        let expired = !bucket.sealed.is_empty() && bucket.sealed.newest < min_last_quiescent();
-        let ready = if expired {
-            bucket.sealed.take()
-        } else {
-            Chain::EMPTY
-        };
-        if bucket.sealed.is_empty() {
-            bucket.sealed = bucket.open.take();
-        }
-        ready
-    });
+    let ready = advance_callbacks(now_ns);
     if !ready.is_empty() {
         offload(ready, hook);
     }
@@ -422,41 +617,39 @@ fn census_cells() -> impl Iterator<Item = (usize, &'static CpuCell)> {
 /// The bump is gated on this CPU having already reported quiescence for
 /// the current epoch, so at most one new epoch is published per
 /// completed local grace period (the `compare_exchange` loses harmlessly
-/// when a peer CPU publishes first). No quiescent state is reported
+/// when a peer CPU publishes first). It is also gated on an entry that was
+/// retired in the current epoch: the older ones have the later epoch they
+/// need, and another would not end their grace period any sooner (Linux
+/// `rcu_start_this_gp` asks for none twice). No quiescent state is reported
 /// here — draining still happens only at the executor's own (correctly
 /// suppressed-on-preemption) `report_quiescent` boundaries.
 pub fn advance_epoch_if_pending() {
     let cell = this_cpu();
-    if pending_len() == 0 {
+    if cell.due.load(Ordering::Relaxed) == u64::MAX {
         return;
     }
+    let newest = with_bucket(|bucket| bucket.newest());
     let now = GLOBAL_EPOCH.load(Ordering::Acquire);
-    if cell.last_quiescent.load(Ordering::Acquire) >= now {
+    if newest >= now && cell.last_quiescent.load(Ordering::Acquire) >= now {
         let _ = GLOBAL_EPOCH.compare_exchange(now, now + 1, Ordering::AcqRel, Ordering::Relaxed);
     }
 }
 
-/// Run `f` on the current CPU's bucket, with interrupts masked. That makes this
-/// CPU the bucket's sole accessor: no other CPU touches it, and an interrupt
-/// handler that retires an object here has to wait.
+/// Run `f` on the current CPU's bucket: [`CpuCell::with_bucket`]. An interrupt
+/// handler that retires an object here has to wait. (An NMI handler must not
+/// retire anything: it could interrupt `f`.)
 ///
-/// The CPU is looked up after masking. Looked up before, the caller could be
-/// moved in between and change a bucket that its owner is changing too.
-///
-/// `f` must not retire anything, which would reenter the bucket.
+/// The CPU is looked up with interrupts masked. Looked up before, the caller
+/// could be moved in between and retire to a CPU that has gone idle since.
 #[inline]
 fn with_bucket<R>(f: impl FnOnce(&mut DeferBucket) -> R) -> R {
-    narf_lib::sync::without_interrupts(|| {
-        // SAFETY: interrupts are masked, so this CPU stays the current one and
-        // nothing else accesses its bucket until `f` returns.
-        f(unsafe { &mut *this_cpu().bucket.get() })
-    })
+    narf_lib::sync::without_interrupts(|| this_cpu().with_bucket(f))
 }
 
 /// Entries in this CPU's own bucket.
 #[inline]
 fn pending_len() -> usize {
-    with_bucket(|bucket| bucket.open.len + bucket.sealed.len)
+    with_bucket(|bucket| bucket.len())
 }
 
 /// Leave the idle state ("extended quiescent state") before running anything
@@ -539,15 +732,18 @@ pub fn reenter_idle() {
 /// the `u64::MAX` "inactive" sentinel so subsequent `sync()` calls
 /// don't wait on a CPU that may not poll again before its next
 /// wake. The CPU must call [`exit_idle`] when it wakes, before it reads
-/// anything RCU-protected. Drains the local bucket first so
-/// any pending deferred drops are reclaimed before this CPU stops
-/// reporting.
+/// anything RCU-protected. Reports a quiescent state first, so that
+/// deferred drops that waited only for this CPU are reclaimed before it
+/// stops reporting.
 pub fn report_idle() {
     let cell = this_cpu();
-    if cell.active_readers.load(Ordering::Acquire) != 0 {
+    let Some(now_ns) = record_quiescent(cell) else {
         return;
-    }
-    drain_local_bucket(false);
+    };
+    process_callbacks(now_ns);
+    // With no worker, what a batch left waits for this CPU, which has nothing
+    // else to do now. (Nor does Linux hold an idle CPU to its batch limit.)
+    while OFFLOAD_WAKE.load(Ordering::Acquire) == 0 && OFFLOADED[census_cpu()].run_batch() != 0 {}
     cell.last_quiescent.store(u64::MAX, Ordering::Release);
     cell.last_quiescent_ns.store(0, Ordering::Release);
 }
@@ -561,64 +757,127 @@ pub fn report_idle() {
 // re-took the GPU request gate its caller held and the CPU spun forever.
 //
 // With a wake hook installed, the implicit drains (`report_quiescent`,
-// `report_idle`) splice grace-period-expired nodes onto a worker's pending
-// list and call the hook. Each worker owns a separate queue so callbacks from
+// `report_idle`) append grace-period-expired nodes to a worker's queue and
+// call the hook. Each worker owns a separate queue so callbacks from
 // every CPU need not serialize behind one BSP task. Wakeups coalesce within
-// each queue. Without a hook
-// (early boot, kernel tests) drains stay inline. The explicit grace-period
-// waits (`sync_until`, `SyncFuture`) keep their "dropped on return" contract by
-// also running the pending list.
+// each queue. Without a hook (early boot, kernel tests) each CPU has its queue
+// and runs it inline. Either way destructors run in bounded batches, as in
+// Linux's `rcu_do_batch`: the worker lets its CPU reach a quiescent state
+// between two of them, and an inline drain goes on at the next quiescent
+// report. The explicit grace-period waits (`sync_until`, `SyncFuture`) keep
+// their "dropped on return" contract by also emptying the queues.
 
 /// Wake hook (`fn(usize)`), or 0 when none is installed.
 static OFFLOAD_WAKE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static OFFLOAD_WORKERS: AtomicUsize = AtomicUsize::new(1);
 
+/// Entries whose grace period has ended, oldest first: Linux's
+/// `RCU_DONE_TAIL` segment.
 #[repr(align(64))]
 pub(super) struct OffloadQueue {
-    head: core::sync::atomic::AtomicPtr<DeferHdr>,
-    kicked: core::sync::atomic::AtomicBool,
+    ready: IrqSafeSpinLock<Chain>,
+    /// Length of `ready`, readable without its lock.
+    len: AtomicUsize,
+    /// A wake was sent for what is queued.
+    kicked: AtomicBool,
+    /// A batch is running. A destructor that reports a quiescent state must
+    /// not start another one on top of it.
+    running: AtomicBool,
+    /// The queue grew past [`QHIMARK`] and has not shrunk to [`QLOWMARK`].
+    flooded: AtomicBool,
 }
 
 impl OffloadQueue {
     pub(super) const fn new() -> Self {
         Self {
-            head: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            kicked: core::sync::atomic::AtomicBool::new(false),
+            ready: IrqSafeSpinLock::new(Chain::EMPTY),
+            len: AtomicUsize::new(0),
+            kicked: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            flooded: AtomicBool::new(false),
         }
     }
 
-    /// Publish an exclusively owned, grace-period-expired chain. Return true
-    /// when its worker needs a wake. The producer never dereferences a shared
-    /// head: a consumer can detach and destroy it concurrently.
+    pub(super) fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    /// Append an exclusively owned, grace-period-expired chain.
     ///
     /// # Safety
-    /// `ready` must be nonempty, and every node's grace period must have
-    /// elapsed. Ownership transfers to this queue.
-    pub(super) unsafe fn push(&self, ready: Chain) -> bool {
-        // SAFETY: the caller owns this nonempty chain until the publishing CAS.
-        unsafe {
-            let mut head = self.head.load(Ordering::Relaxed);
-            loop {
-                (*ready.tail).next = head;
-                match self.head.compare_exchange_weak(
-                    head,
-                    ready.head,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => head = current,
-                }
-            }
-        }
-        !self.kicked.swap(true, Ordering::AcqRel)
+    /// Every node's grace period must have elapsed. Ownership transfers to
+    /// this queue.
+    pub(super) unsafe fn push(&self, chain: Chain) {
+        let mut ready = self.ready.lock();
+        ready.append(chain);
+        self.len.store(ready.len, Ordering::Release);
     }
 
-    pub(super) fn take(&self) -> *mut DeferHdr {
-        // Clear BEFORE detaching: a later publication must wake another run,
-        // including when this consumer is still executing its private batch.
+    fn pop(&self) -> Option<NonNull<DeferHdr>> {
+        let mut ready = self.ready.lock();
+        let node = ready.pop();
+        self.len.store(ready.len, Ordering::Release);
+        node
+    }
+
+    /// Whether to wake the worker: something is queued, and no wake was sent
+    /// since the last batch began.
+    pub(super) fn needs_wake(&self) -> bool {
+        self.len() != 0 && !self.kicked.swap(true, Ordering::AcqRel)
+    }
+
+    /// Destructors the next batch may run (`rcu_do_batch`'s `bl`).
+    fn batch_limit(&self) -> usize {
+        let ready = self.len();
+        if ready > QHIMARK {
+            self.flooded.store(true, Ordering::Relaxed);
+        } else if ready <= QLOWMARK {
+            self.flooded.store(false, Ordering::Relaxed);
+        }
+        let limit = if self.flooded.load(Ordering::Relaxed) {
+            MAX_BLIMIT
+        } else {
+            BLIMIT
+        };
+        limit.max(ready >> BATCH_SHIFT)
+    }
+
+    /// Run one bounded batch and leave the rest queued. Returns how many
+    /// destructors ran.
+    pub(super) fn run_batch(&self) -> usize {
+        if self.running.swap(true, Ordering::Acquire) {
+            return 0;
+        }
+        // Clear BEFORE taking the first node: an entry queued from here on
+        // must send another wake, as this batch may not get to it.
         self.kicked.store(false, Ordering::Release);
-        self.head.swap(core::ptr::null_mut(), Ordering::AcqRel)
+        let limit = self.batch_limit();
+        let deadline_ns = if limit > TIMED_BATCH {
+            narf_time::monotonic_ns().saturating_add(BATCH_NS)
+        } else {
+            u64::MAX
+        };
+        // SAFETY: `push` took only nodes whose grace period has elapsed, and
+        // `pop` hands each to one caller.
+        let ran = unsafe { run_droppers(limit, deadline_ns, || self.pop()) };
+        self.running.store(false, Ordering::Release);
+        ran
+    }
+
+    /// Run everything queued by now, for the explicit grace-period waits.
+    pub(super) fn drain(&self) -> usize {
+        let mut left = self.len();
+        if left == 0 {
+            return 0;
+        }
+        self.kicked.store(false, Ordering::Release);
+        // The queue is in order: what was queued by now is gone after `left`.
+        let next = || {
+            left = left.checked_sub(1)?;
+            self.pop()
+        };
+        // SAFETY: as in `run_batch`.
+        unsafe { run_droppers(usize::MAX, u64::MAX, next) }
     }
 }
 
@@ -632,6 +891,13 @@ pub fn set_reclaim_offload(workers: usize, wake: fn(usize)) {
     assert!((1..=MAX_CPUS).contains(&workers));
     OFFLOAD_WORKERS.store(workers, Ordering::Relaxed);
     OFFLOAD_WAKE.store(wake as usize, Ordering::Release);
+    // What an inline batch left on a queue is the worker's from here on.
+    for (worker, queue) in OFFLOADED.iter().enumerate().take(workers) {
+        queue.kicked.store(false, Ordering::Release);
+        if queue.needs_wake() {
+            wake(worker);
+        }
+    }
 }
 
 /// Remove the wake hook: implicit drains run destructors inline again.
@@ -643,59 +909,79 @@ pub fn clear_reclaim_offload() {
 /// Drain all worker queues, including queues left over after clearing the hook.
 /// Used by the explicit grace-period waits.
 pub fn run_offloaded_reclaim() -> usize {
-    (0..MAX_CPUS).map(run_offloaded_reclaim_for).sum()
+    OFFLOADED.iter().map(OffloadQueue::drain).sum()
 }
 
-/// Run the ready callbacks assigned to one worker; returns how many ran.
+/// Run one bounded batch of the ready callbacks assigned to one worker and
+/// wake the worker again if some are left; returns how many ran.
 pub fn run_offloaded_reclaim_for(worker: usize) -> usize {
-    let list = OFFLOADED[worker].take();
-    // SAFETY: every node on the list was spliced on by `offload_or_run` after
-    // its grace period elapsed, and the swap above made this call its sole
-    // owner.
-    unsafe { run_droppers(list) }
+    let queue = &OFFLOADED[worker];
+    let ran = queue.run_batch();
+    let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
+    if hook != 0 && queue.needs_wake() {
+        wake_worker(worker, hook);
+    }
+    ran
 }
 
-/// Run each node's dropper; returns how many ran.
+/// Run the droppers of the nodes `next` hands out until it has none, `limit`
+/// have run or `deadline_ns` has passed; returns how many ran.
 ///
 /// # Safety
-/// `list` is a chain of nodes whose grace period has elapsed and which the
-/// caller exclusively owns.
-pub(super) unsafe fn run_droppers(mut list: *mut DeferHdr) -> usize {
-    if list.is_null() {
+/// `next` hands out nodes whose grace period has elapsed and which the caller
+/// exclusively owns.
+unsafe fn run_droppers(
+    limit: usize,
+    deadline_ns: u64,
+    mut next: impl FnMut() -> Option<NonNull<DeferHdr>>,
+) -> usize {
+    let Some(mut node) = next() else {
         return 0;
-    }
+    };
     // One callback batch is Linux's `rcu_do_batch` from `RCU_SOFTIRQ`.
     let _softirq = narf_lib::kstat::softirq_enter(narf_lib::kstat::vector::RCU);
     let mut ran = 0usize;
-    while !list.is_null() {
+    loop {
         // SAFETY: per the contract — an owned, reclaimable node. `dropper`
         // was installed by `alloc_node` for this node's own `T`.
         unsafe {
-            let next = (*list).next;
-            if let Some(f) = (*list).dropper {
-                f(list);
+            if let Some(f) = (*node.as_ptr()).dropper {
+                f(node.as_ptr());
             }
-            list = next;
         }
         ran += 1;
+        // `rcu_do_batch_check_time`.
+        let late =
+            ran % 32 == 0 && deadline_ns != u64::MAX && narf_time::monotonic_ns() >= deadline_ns;
+        if ran >= limit || late {
+            break;
+        }
+        match next() {
+            Some(following) => node = following,
+            None => break,
+        }
     }
     DESTROYED[census_cpu()].fetch_add(ran as u64, Ordering::Relaxed);
     ran
 }
 
-/// Hand `ready` (owned, grace period elapsed) to the worker, or run it inline
-/// when no worker hook is installed.
+/// Hand `ready` (owned, grace period elapsed) to the worker. When no worker
+/// hook is installed, queue it on this CPU and run one batch of what is queued
+/// there inline.
 pub(super) fn offload_or_run(ready: Chain) {
-    if ready.is_empty() {
-        return;
-    }
     let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
     if hook == 0 {
-        // SAFETY: `ready` is owned and reclaimable (caller contract).
-        unsafe { run_droppers(ready.head) };
-        return;
+        let queue = &OFFLOADED[census_cpu()];
+        if !ready.is_empty() {
+            // SAFETY: `ready` is owned and reclaimable (caller contract).
+            unsafe { queue.push(ready) };
+        }
+        if queue.len() != 0 {
+            let _ = queue.run_batch();
+        }
+    } else if !ready.is_empty() {
+        offload(ready, hook);
     }
-    offload(ready, hook);
 }
 
 /// Hand a nonempty `ready` (owned, grace period elapsed) to a worker and wake
@@ -706,13 +992,20 @@ fn offload(ready: Chain, hook: usize) {
     // existing worker. The hook's acquire publishes the boot-time worker count.
     let worker =
         narf_arch::current_cpu_id().raw() as usize % OFFLOAD_WORKERS.load(Ordering::Relaxed);
-    // SAFETY: the caller owns a nonempty chain whose grace period elapsed.
-    if unsafe { OFFLOADED[worker].push(ready) } {
-        // SAFETY: only `set_reclaim_offload` stores this cell, always with a
-        // `fn(usize)` cast to usize.
-        let wake: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(hook) };
-        wake(worker);
+    let queue = &OFFLOADED[worker];
+    // SAFETY: the caller owns a chain whose grace period elapsed.
+    unsafe { queue.push(ready) };
+    if queue.needs_wake() {
+        wake_worker(worker, hook);
     }
+}
+
+/// Call `hook`, a non-zero value of [`OFFLOAD_WAKE`], for `worker`.
+fn wake_worker(worker: usize, hook: usize) {
+    // SAFETY: only `set_reclaim_offload` stores that cell, always with a
+    // `fn(usize)` cast to usize.
+    let wake: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(hook) };
+    wake(worker);
 }
 
 // ── Deferred-drop enqueue / drain ───────────────────────────────────
@@ -730,32 +1023,75 @@ pub(crate) fn defer_node(node: *mut DeferHdr) {
     if node.is_null() {
         return;
     }
-    // Order the caller's unpublish before the epoch read: a CPU leaving idle
-    // adopts the epoch and fences before its first RCU load (see
-    // `exit_idle`), so either it cannot load this object any more, or this
-    // read sees an epoch no older than the one it adopted.
-    fence(Ordering::SeqCst);
-    let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
     // Masked: this is reachable from both task context and interrupt handlers
     // (one that drops an RCU-protected object retires it here), and a drain
     // changes the same bucket.
     with_bucket(|bucket| {
+        // Order the caller's unpublish before the epoch read: a CPU leaving
+        // idle adopts the epoch and fences before its first RCU load (see
+        // `exit_idle`), so either it cannot load this object any more, or this
+        // read sees an epoch no older than the one it adopted.
+        fence(Ordering::SeqCst);
+        // Read under the lock, so that a bucket's entries are in epoch order.
+        let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
         // SAFETY: the caller hands over a live node that no new reader can
         // reach, so writing its header races nothing.
         unsafe {
             (*node).epoch = epoch;
-            bucket.open.push(node);
+            bucket.push(node);
         }
     });
     RETIRED[census_cpu()].fetch_add(1, Ordering::Relaxed);
 }
 
-/// `inline`: run ready destructors here (the explicit grace-period waits) or
-/// hand them to the reclaim worker when one is installed (implicit drains).
+/// See to this CPU's callbacks at a quiescent report — Linux's `rcu_core`:
+/// hand on those whose grace period has ended and run or offload one batch.
 ///
-/// A caller the timer moves to another CPU partway puts the rest back there.
-/// That is sound: a node waits for its own epoch, whichever bucket it is in.
-fn drain_local_bucket(inline: bool) {
+/// A caller the timer moves to another CPU partway works on both CPUs' lists.
+/// That is sound: an entry waits for its own epoch, whichever list it is in.
+fn process_callbacks(now_ns: u64) {
+    offload_or_run(advance_callbacks(now_ns));
+}
+
+/// Take the entries whose grace period has ended out of this CPU's bucket, and
+/// ask the CPUs that hold up the others for a quiescent state when it is time
+/// ([`DeferBucket::should_force`]).
+///
+/// The cost does not depend on how many entries wait. While nothing can have
+/// ended it is two loads; under an open grace period it is one load of the CPU
+/// that holds it up and a constant amount of work under the bucket's lock.
+///
+/// LINUX-GAP: `call_rcu` itself looks at the list's length, and the grace-period
+/// kthread at the grace period's age. Here both wait for this CPU to report.
+fn advance_callbacks(now_ns: u64) -> Chain {
+    let cell = this_cpu();
+    let due = cell.due.load(Ordering::Relaxed);
+    let epoch = GLOBAL_EPOCH.load(Ordering::Relaxed);
+    if due >= epoch {
+        return Chain::EMPTY;
+    }
+    let passed = passed_epoch(cell, due);
+    let (ready, waits_for) = with_bucket(|bucket| {
+        let ready = bucket.advance(passed, now_ns);
+        // Only for an epoch that is open: no CPU can report a later one.
+        let target = bucket.due().saturating_add(1);
+        let force = target <= epoch && bucket.should_force(now_ns);
+        (ready, force.then_some(target))
+    });
+    if let Some(target) = waits_for {
+        force_quiescent_states(target, now_ns);
+    }
+    ready
+}
+
+/// The epoch in which, or later, every CPU has been quiescent: an entry
+/// retired before it is free to go. Zero while a CPU has not been since epoch
+/// `due`, when nothing that is due at `due` or later can go.
+fn passed_epoch(cell: &CpuCell, due: u64) -> u64 {
+    let holdout = cell.holdout.load(Ordering::Relaxed);
+    if CPUS[holdout].last_quiescent.load(Ordering::Relaxed) <= due {
+        return 0;
+    }
     // The scan skips an idle CPU, which may wake before the scan ends and read
     // objects that are retired only then: free nothing stamped from here on.
     // (The executor's own report bounds the scan the same way, but a waiting
@@ -763,60 +1099,53 @@ fn drain_local_bucket(inline: bool) {
     // before the fence the scan starts with, and a CPU the scan found idle
     // passes its own fence later than that, before its first load. So this
     // load has to stay ahead of the scan.
-    let before = GLOBAL_EPOCH.load(Ordering::SeqCst);
-    let min_q = min_last_quiescent().min(before);
-    // Phase 1 — IRQ-masked: DETACH everything. Without the mask an IRQ
-    // calling `defer_node` mid-walk would splice onto a head we are
-    // simultaneously rewriting and one of the two nodes would be lost.
-    //
-    // Detaching wholesale, rather than walking in place, means an IRQ that
-    // fires between phases simply starts a fresh chain in the (now empty)
-    // bucket — nothing to reconcile, and no entry can be dropped.
-    let mut list = with_bucket(|bucket| {
-        let mut all = bucket.open.take();
-        all.join(bucket.sealed.take());
-        all
-    })
-    .head;
-
-    // Phase 2 — IRQs enabled: partition into reclaimable and still-waiting.
-    // Pure pointer walking over nodes this call now owns exclusively; no
-    // other CPU and no IRQ can see them, because they are off the bucket.
-    let mut ready = Chain::EMPTY;
-    let mut keep = Chain::EMPTY;
-    while !list.is_null() {
-        // SAFETY: every node on this list was spliced on by `defer_node`
-        // and is still live — nothing reclaims a node but this function and
-        // the worker it hands to, and this call owns the detached list
-        // outright. `next` is read before the node is linked elsewhere.
-        unsafe {
-            let next = (*list).next;
-            if (*list).epoch < min_q {
-                ready.push(list);
-            } else {
-                keep.push(list);
-            }
-            list = next;
+    let mut passed = GLOBAL_EPOCH.load(Ordering::SeqCst);
+    // Pairs with the fence in `exit_idle`, as in `min_last_quiescent`.
+    fence(Ordering::SeqCst);
+    for (cpu, other) in census_cells() {
+        let last = other.last_quiescent.load(Ordering::Acquire);
+        if last <= due {
+            cell.holdout.store(cpu, Ordering::Relaxed);
+            return 0;
         }
+        passed = passed.min(last);
     }
+    passed
+}
 
-    // Phase 3 — IRQ-masked: put the still-waiting nodes back, in front of
-    // anything an IRQ pushed while phase 2 ran.
-    if !keep.is_empty() {
-        with_bucket(|bucket| bucket.open.join(keep));
-    }
+/// When a CPU last asked others for a quiescent state on behalf of its
+/// waiting entries.
+static LAST_FORCED_NS: AtomicU64 = AtomicU64::new(0);
 
-    // Phase 4 — outside the mask: a dropper is arbitrary `Drop` code that may
-    // be slow or re-enter `defer_node` (retiring something further), which
-    // must be free to take its own mask and splice. Every node on `ready` has
-    // an elapsed grace period: every CPU reported quiescence past its
-    // retirement epoch, so no reader is viewing it.
-    if inline {
-        // SAFETY: `ready` is owned and reclaimable (above).
-        unsafe { run_droppers(ready.head) };
-    } else {
-        offload_or_run(ready);
+/// Ask every CPU that has not been quiescent in epoch `target` or later for a
+/// quiescent state — Linux's `rcu_force_quiescent_state`. The interrupt that
+/// an expedited grace period sends does it. One CPU at a time: not if another
+/// did within [`EXPEDITE_REKICK_NS`].
+fn force_quiescent_states(target: u64, now_ns: u64) {
+    let last = LAST_FORCED_NS.load(Ordering::Relaxed);
+    if now_ns.saturating_sub(last) >= EXPEDITE_REKICK_NS
+        && LAST_FORCED_NS
+            .compare_exchange(last, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let _ = expedite_kick(target);
     }
+}
+
+/// Take over the entries that wait on CPU `from`, which went offline and will
+/// not report again — Linux's `rcutree_migrate_callbacks`. They wait on for
+/// their own epochs, on this CPU. (Ready entries need no move: they belong to
+/// a worker, not to a CPU.)
+pub fn migrate_callbacks(from: usize) {
+    move_callbacks(from, census_cpu());
+}
+
+pub(super) fn move_callbacks(from: usize, to: usize) {
+    if from == to || from >= MAX_CPUS {
+        return;
+    }
+    let orphans = CPUS[from].with_bucket(DeferBucket::take_all);
+    CPUS[to].with_bucket(|bucket| bucket.splice(NEXT, orphans));
 }
 
 fn min_last_quiescent() -> u64 {
@@ -941,7 +1270,8 @@ pub fn sync_expedited_until(deadline_ns: u64) -> bool {
 /// Installed by `narf-interrupts`: interrupt every CPU in the mask.
 static EXPEDITE_KICK: AtomicUsize = AtomicUsize::new(0);
 
-/// Per CPU: an expedited grace period is waiting for this CPU.
+/// Per CPU: an expedited grace period, or one that is overdue
+/// ([`force_quiescent_states`]), is waiting for this CPU.
 static EXPEDITE_REQUESTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 /// Expedited grace periods started (each kicks its lagging CPUs once, then
@@ -958,8 +1288,8 @@ pub fn set_expedite_kick(f: fn(cpus: &CpuMask)) {
     EXPEDITE_KICK.store(f as usize, Ordering::Release);
 }
 
-/// Target side, from the kick's interrupt handler: whether an expedited
-/// grace period asked this CPU for a quiescent state (consumed). The
+/// Target side, from the kick's interrupt handler: whether an expedited or
+/// overdue grace period asked this CPU for a quiescent state (consumed). The
 /// caller requests a reschedule when it returns `true`. One relaxed load
 /// when nothing is pending.
 #[inline]
@@ -1087,14 +1417,24 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
         core::hint::spin_loop();
     }
 
-    // Only this CPU's bucket: each CPU drains its own at its own quiescent
-    // points, and reaching in would race the owner's `UnsafeCell`. Then the
-    // offloaded list: the quiescent reports above may have handed this
-    // wait's nodes to the worker, and `sync` promises they are dropped. (What
-    // a caller retired on a CPU it has since left, that CPU reclaims.)
-    drain_local_bucket(true);
-    let _ = run_offloaded_reclaim();
+    reclaim_waited(target);
     true
+}
+
+/// Run what the caller of an explicit wait retired before it, now that every
+/// CPU has been quiescent in epoch `target` or later.
+///
+/// Only this CPU's bucket: each CPU sees to its own at its own quiescent
+/// points. Then the ready queues: the quiescent reports of the wait may have
+/// put the caller's entries there, and `sync` promises they are dropped. (What
+/// a caller retired on a CPU it has since left, that CPU reclaims.)
+fn reclaim_waited(target: u64) {
+    let next = || with_bucket(|bucket| bucket.pop_expired(target));
+    // SAFETY: an entry stamped before `target` was unlinked before that epoch
+    // opened, and every CPU has been quiescent since. `pop_expired` hands it
+    // to this caller alone.
+    let _ = unsafe { run_droppers(usize::MAX, u64::MAX, next) };
+    let _ = run_offloaded_reclaim();
 }
 
 fn all_cpus_past(target: u64) -> bool {
@@ -1152,8 +1492,7 @@ impl Future for SyncFuture {
         // Outer poll itself is a quiescent moment on this CPU.
         report_quiescent_from_wait();
         if all_cpus_past(this.target) {
-            drain_local_bucket(true);
-            let _ = run_offloaded_reclaim();
+            reclaim_waited(this.target);
             return Poll::Ready(());
         }
         // No poll cap. Completing after 64 polls regardless told the
@@ -1190,7 +1529,8 @@ pub fn __test_oldest_deferred_epoch_this_cpu() -> Option<u64> {
         // SAFETY: every node in the bucket is live until a drain detaches it.
         unsafe {
             let mut oldest: Option<u64> = None;
-            for mut node in [bucket.open.head, bucket.sealed.head] {
+            for segment in &bucket.segments {
+                let mut node = segment.head;
                 while !node.is_null() {
                     let epoch = (*node).epoch;
                     oldest = Some(oldest.map_or(epoch, |old| old.min(epoch)));
@@ -1200,6 +1540,12 @@ pub fn __test_oldest_deferred_epoch_this_cpu() -> Option<u64> {
             oldest
         }
     })
+}
+
+/// Test-only: [`DeferBucket::visits`] of this CPU's bucket.
+#[doc(hidden)]
+pub fn __test_visits_this_cpu() -> u64 {
+    with_bucket(|bucket| bucket.visits())
 }
 
 /// Global epoch at this moment.

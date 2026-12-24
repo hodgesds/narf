@@ -168,6 +168,8 @@ pub fn cpu_take_offline(
     // timer-wheel timers here too.
     narf_time::timer_migration::tmigr_cpu_offline(id as usize);
     narf_time::timer::timers_dead_cpu(id as usize);
+    // `rcutree_migrate_callbacks`: what it retired waits on here.
+    narf_rcu::migrate_callbacks(id as usize);
     policy::notify_cpu_state(cpu, CpuState::Offline, None);
     Ok(())
 }

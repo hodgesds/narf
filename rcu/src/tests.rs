@@ -232,11 +232,11 @@ fn smoke_rcu_ready_destructors_offload_to_worker() -> TestResult {
     WAKES.store(0, Ordering::Relaxed);
     crate::set_reclaim_offload(1, wake);
     // `alloc_node` creates an owned, live `DeferNode`; passing it directly to
-    // the handoff models exactly the node list `drain_local_bucket` owns once
-    // it has proved the grace period elapsed.
+    // the handoff models exactly the chain `advance_callbacks` owns once it has
+    // proved the grace period elapsed.
     let ready = crate::alloc_node(Box::new(Canary));
     // SAFETY: the node is live, new, and handed over here.
-    crate::qsbr::offload_or_run(unsafe { crate::qsbr::Chain::__test_single(ready.cast()) });
+    crate::qsbr::offload_or_run(unsafe { crate::qsbr::Chain::single(ready.cast()) });
     let inline_drops = DROPS.load(Ordering::Relaxed);
     let wakes = WAKES.load(Ordering::Relaxed);
     let ran = crate::run_offloaded_reclaim();
@@ -271,66 +271,475 @@ fn smoke_rcu_ready_destructors_offload_to_worker() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_ready_destructors_offload_to_worker);
 
-/// Force a producer to publish while the consumer owns a detached batch.
-/// The later batch must request a new wake, and another worker's callbacks
-/// must remain independent. Local queues exclude unrelated SMP retirements.
-fn smoke_rcu_offload_queues_detach_and_rearm_independently() -> TestResult {
-    use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+/// A node for the queue tests: when it is destroyed it adds itself to a log.
+#[derive(Clone)]
+struct DropLog(alloc::sync::Arc<narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<usize>>>);
 
-    struct Canary(Arc<AtomicUsize>, usize);
+impl DropLog {
+    fn new() -> Self {
+        Self(alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+            alloc::vec::Vec::new(),
+        )))
+    }
+
+    /// A live node named `id`, as if retired in `epoch`.
+    fn node(&self, id: usize, epoch: u64) -> *mut crate::DeferHdr {
+        struct Logged(DropLog, usize);
+        impl Drop for Logged {
+            fn drop(&mut self) {
+                self.0 .0.lock().push(self.1);
+            }
+        }
+        let node: *mut crate::DeferHdr = crate::alloc_node(Logged(self.clone(), id)).cast();
+        // SAFETY: the node was just allocated and is on no list.
+        unsafe { (*node).epoch = epoch };
+        node
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    /// Whether exactly the nodes `0..count` were destroyed, in that order.
+    fn is_in_order(&self, count: usize) -> bool {
+        let log = self.0.lock();
+        log.len() == count && log.iter().enumerate().all(|(at, &id)| at == id)
+    }
+}
+
+/// An entry queued while a batch runs must request a new wake, because the
+/// batch may not get to it, and another worker's callbacks must remain
+/// independent. Queues of the test's own exclude unrelated SMP retirements.
+fn smoke_rcu_offload_queues_rearm_independently() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static FIRST: crate::qsbr::OffloadQueue = crate::qsbr::OffloadQueue::new();
+    static SECOND: crate::qsbr::OffloadQueue = crate::qsbr::OffloadQueue::new();
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    static REARMED: AtomicBool = AtomicBool::new(false);
+
+    struct Canary(usize);
     impl Drop for Canary {
         fn drop(&mut self) {
-            self.0.fetch_add(self.1, Ordering::Relaxed);
+            DROPS.fetch_add(self.0, Ordering::Relaxed);
         }
     }
-    let drops = Arc::new(AtomicUsize::new(0));
-    let node = |weight| {
-        let node = crate::alloc_node(Canary(drops.clone(), weight)).cast();
-        // SAFETY: the node is live, new, and owned by the chain from here.
-        unsafe { crate::qsbr::Chain::__test_single(node) }
-    };
-    let first = crate::qsbr::OffloadQueue::new();
-    let second = crate::qsbr::OffloadQueue::new();
+    /// Queues one more entry from inside the batch that destroys it.
+    struct Producer;
+    impl Drop for Producer {
+        fn drop(&mut self) {
+            push(&FIRST, crate::alloc_node(Canary(8)).cast());
+            REARMED.store(FIRST.needs_wake(), Ordering::Relaxed);
+        }
+    }
+    fn push(queue: &crate::qsbr::OffloadQueue, node: *mut crate::DeferHdr) {
+        // SAFETY: the node is new, owned by this call, and models a callback
+        // whose grace period the caller has already proved over.
+        unsafe { queue.push(crate::qsbr::Chain::single(node)) };
+    }
 
-    // SAFETY: each newly allocated node is exclusively owned and models a
-    // callback for which the caller has already proved a grace period.
-    let (wake_first, coalesced, wake_second) = unsafe {
-        (
-            first.push(node(1)),
-            !first.push(node(2)),
-            second.push(node(4)),
-        )
-    };
-    let detached = first.take();
-    // Publish before destroying `detached`, as a producer racing a worker can.
-    // SAFETY: same owned, already-ready node invariant as above.
-    let rearmed = unsafe { first.push(node(8)) };
-    // SAFETY: take transfers exclusive ownership of ready callbacks.
-    let ran_first = unsafe { crate::qsbr::run_droppers(detached) };
-    let after_first = drops.load(Ordering::Relaxed);
-    // SAFETY: each take transfers a separate owned chain.
-    let ran_second = unsafe { crate::qsbr::run_droppers(second.take()) };
-    let after_second = drops.load(Ordering::Relaxed);
-    // SAFETY: this is the new batch, independent of the detached old batch.
-    let ran_next = unsafe { crate::qsbr::run_droppers(first.take()) };
-    let after_next = drops.load(Ordering::Relaxed);
-    if !(wake_first && coalesced && wake_second && rearmed) {
+    // An earlier run may have left its wake marked as sent.
+    let _ = (FIRST.run_batch(), SECOND.run_batch());
+    DROPS.store(0, Ordering::Relaxed);
+    REARMED.store(false, Ordering::Relaxed);
+    push(&FIRST, crate::alloc_node(Canary(1)).cast());
+    let wake_first = FIRST.needs_wake();
+    push(&FIRST, crate::alloc_node(Producer).cast());
+    let coalesced = !FIRST.needs_wake();
+    push(&SECOND, crate::alloc_node(Canary(4)).cast());
+    let wake_second = SECOND.needs_wake();
+
+    let ran_first = FIRST.run_batch();
+    let after_first = DROPS.load(Ordering::Relaxed);
+    let ran_second = SECOND.run_batch();
+    let after_second = DROPS.load(Ordering::Relaxed);
+    let idle = !FIRST.needs_wake() && !SECOND.needs_wake();
+
+    if !(wake_first && coalesced && wake_second) || !REARMED.load(Ordering::Relaxed) {
         return TestResult::Fail("worker wake was lost, uncoalesced, or shared across queues");
     }
-    if (ran_first, ran_second, ran_next) != (2, 1, 1)
-        || (after_first, after_second, after_next) != (3, 7, 15)
-        || !first.take().is_null()
-        || !second.take().is_null()
-    {
+    if (ran_first, ran_second) != (3, 1) || (after_first, after_second) != (9, 13) || !idle {
         return TestResult::Fail("worker batches were mixed, lost, or reclaimed twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_offload_queues_rearm_independently);
+
+/// Entries that wait are not looked at, however often the CPU reports, and
+/// each segment leaves as a whole once its own grace period has ended: oldest
+/// first, with every entry in the order it was retired and none early.
+fn smoke_rcu_segments_leave_without_a_visit_to_what_waits() -> TestResult {
+    use crate::qsbr::{Chain, DeferBucket, OffloadQueue};
+    const PER_EPOCH: usize = 1_000;
+    const EPOCHS: core::ops::Range<u64> = 5..9;
+    const TOTAL: usize = 4 * PER_EPOCH;
+
+    let log = DropLog::new();
+    let mut bucket = DeferBucket::new();
+    let ready = OffloadQueue::new();
+    let mut id = 0;
+    for epoch in EPOCHS {
+        for _ in 0..PER_EPOCH {
+            // SAFETY: the node is new and becomes the bucket's.
+            unsafe { bucket.push(log.node(id, epoch)) };
+            id += 1;
+        }
+    }
+
+    // The grace period stays open: a report knows that no CPU, or not every
+    // CPU, has been quiescent since the oldest entries were retired.
+    let before = bucket.visits();
+    let mut early = 0;
+    for _ in 0..1_000 {
+        for passed in [0, 5] {
+            early += bucket.advance(passed, 0).len();
+        }
+    }
+    let visits = bucket.visits() - before;
+
+    // Epochs pass one by one. The last segment holds what was retired in 7 and
+    // in 8, because two older ones were closed already.
+    let mut left = [0; 4];
+    for (at, passed) in (6..10).enumerate() {
+        let chain: Chain = bucket.advance(passed, 0);
+        left[at] = chain.len();
+        // SAFETY: the epochs of this test's own have passed, and it owns the
+        // chain.
+        unsafe { ready.push(chain) };
+    }
+    let waits = bucket.len();
+    let ran = ready.drain();
+
+    if early != 0 {
+        return TestResult::Fail("an entry left before its grace period ended");
+    }
+    if visits != 0 {
+        return TestResult::Fail("reports under an open grace period visited waiting entries");
+    }
+    if left != [PER_EPOCH, PER_EPOCH, 0, 2 * PER_EPOCH] || waits != 0 {
+        return TestResult::Fail("a segment did not leave when its own grace period ended");
+    }
+    if ran != TOTAL || !log.is_in_order(TOTAL) {
+        return TestResult::Fail("entries were lost, destroyed twice or out of order");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "rcu",
-    smoke_rcu_offload_queues_detach_and_rearm_independently
+    smoke_rcu_segments_leave_without_a_visit_to_what_waits
 );
+
+/// An explicit wait takes what was retired before it, also when newer entries
+/// share the segment, and leaves those.
+fn smoke_rcu_expired_entries_leave_a_shared_segment() -> TestResult {
+    use crate::qsbr::{Chain, DeferBucket, OffloadQueue};
+    let log = DropLog::new();
+    let mut bucket = DeferBucket::new();
+    let ready = OffloadQueue::new();
+    for (id, epoch) in [3, 4, 5, 6, 6, 7].into_iter().enumerate() {
+        // SAFETY: the node is new and becomes the bucket's.
+        unsafe { bucket.push(log.node(id, epoch)) };
+    }
+    while let Some(node) = bucket.pop_expired(6) {
+        // SAFETY: the bucket gave the node up.
+        unsafe { ready.push(Chain::single(node.as_ptr())) };
+    }
+    let expired = ready.drain();
+    let in_order = log.is_in_order(3);
+    let waits = bucket.len();
+    // SAFETY: nothing reads this test's own nodes.
+    unsafe { ready.push(bucket.advance(8, 0)) };
+    let rest = ready.drain();
+    if expired != 3 || !in_order || waits != 3 {
+        return TestResult::Fail("an explicit wait took the wrong entries");
+    }
+    if rest != 3 || !log.is_in_order(6) {
+        return TestResult::Fail("the entries an explicit wait left were lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_expired_entries_leave_a_shared_segment);
+
+/// Destructors run in batches: `blimit`, or one in 128 of a longer queue, with
+/// the rest left for the next batch. A flood lifts the limit, until the queue
+/// is short again.
+fn smoke_rcu_destructors_run_in_bounded_batches() -> TestResult {
+    use crate::qsbr::{Chain, OffloadQueue, BLIMIT, QHIMARK};
+    const LONG: usize = 128 * (BLIMIT + 6);
+
+    let fill = |queue: &OffloadQueue, log: &DropLog, count: usize| {
+        for id in 0..count {
+            // SAFETY: the node is new, owned here, and read by nothing.
+            unsafe { queue.push(Chain::single(log.node(id, 0))) };
+        }
+    };
+    let log = DropLog::new();
+    let queue = OffloadQueue::new();
+    fill(&queue, &log, LONG);
+    let long_batch = queue.run_batch();
+    let left = queue.len();
+    let mut worst = 0;
+    // Every batch runs at least one, so this ends.
+    for _ in 0..LONG {
+        match queue.run_batch() {
+            0 => break,
+            ran => worst = worst.max(ran),
+        }
+    }
+    if long_batch != BLIMIT + 6 || left != LONG - long_batch || worst > long_batch {
+        return TestResult::Fail("a batch ran more destructors than its limit");
+    }
+    if !log.is_in_order(LONG) {
+        return TestResult::Fail("batches lost or reordered entries");
+    }
+
+    let flood = DropLog::new();
+    fill(&queue, &flood, QHIMARK + 1);
+    // Bounded by time now, which is looked at every 32 destructors.
+    let flood_batch = queue.run_batch();
+    for _ in 0..QHIMARK {
+        if queue.len() <= BLIMIT || queue.run_batch() == 0 {
+            break;
+        }
+    }
+    let _ = queue.drain();
+    if flood_batch < 32 || flood_batch > QHIMARK {
+        return TestResult::Fail("a flood did not lift the batch limit");
+    }
+    if !flood.is_in_order(QHIMARK + 1) {
+        return TestResult::Fail("a flood lost or reordered entries");
+    }
+    let after = DropLog::new();
+    fill(&queue, &after, 2 * BLIMIT);
+    let short_batch = queue.run_batch();
+    let _ = queue.drain();
+    if short_batch != BLIMIT {
+        return TestResult::Fail("the batch limit did not come back after a flood");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_destructors_run_in_bounded_batches);
+
+/// When the CPUs that hold up a grace period are asked for a quiescent state:
+/// after a tenth of a second, at once when the list grew by `qhimark`, and
+/// every millisecond while it is very long.
+fn smoke_rcu_long_waits_ask_for_quiescent_states() -> TestResult {
+    use crate::qsbr::{DeferBucket, OffloadQueue, EXPEDITE_REKICK_NS, QHIMARK, QOVLD, SCHED_QS_NS};
+    const START: u64 = 1_000_000;
+    let log = DropLog::new();
+    let mut bucket = DeferBucket::new();
+    let fill = |bucket: &mut DeferBucket, count: usize| {
+        while bucket.len() < count {
+            // SAFETY: the node is new and becomes the bucket's.
+            unsafe { bucket.push(log.node(0, 1)) };
+        }
+        let _ = bucket.advance(0, START);
+    };
+    fill(&mut bucket, 1);
+    let young = bucket.should_force(START + SCHED_QS_NS - 1);
+    let old = bucket.should_force(START + SCHED_QS_NS);
+    let asked = START + SCHED_QS_NS;
+    let again = bucket.should_force(asked + SCHED_QS_NS - 1);
+    fill(&mut bucket, QHIMARK + 1);
+    let grown = bucket.should_force(asked + 1);
+    let still = bucket.should_force(asked + 2);
+    fill(&mut bucket, QOVLD);
+    let soon = bucket.should_force(asked + 1 + EXPEDITE_REKICK_NS);
+
+    let ready = OffloadQueue::new();
+    // SAFETY: nothing reads this test's own nodes.
+    unsafe { ready.push(bucket.advance(2, 0)) };
+    let _ = ready.drain();
+    if young || again || still {
+        return TestResult::Fail("a young grace period interrupted other CPUs");
+    }
+    if !old {
+        return TestResult::Fail("an old grace period asked for no quiescent state");
+    }
+    if !grown || !soon {
+        return TestResult::Fail("a long list asked for no quiescent state");
+    }
+    if log.len() != QOVLD || bucket.len() != 0 {
+        return TestResult::Fail("the waiting entries were not each destroyed once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_long_waits_ask_for_quiescent_states);
+
+/// An offline CPU slot that a test can make lag a grace period.
+fn spare_cpu() -> Option<usize> {
+    let online = narf_lib::smp::cpu_count() as usize;
+    (online..narf_lib::percpu::MAX_CPUS)
+        .rev()
+        .find(|&cpu| !narf_lib::smp::is_online(cpu as u32))
+}
+
+/// The same through the real reports: while one CPU keeps the grace period
+/// open, a thousand reports leave this CPU's waiting objects alone, and the
+/// lagging CPU is interrupted. Once it has caught up, each object is destroyed
+/// once, a batch per report.
+fn smoke_rcu_reports_leave_waiting_objects_alone() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
+
+    const N: usize = 2_000;
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    static KICKED: AtomicCpuMask = AtomicCpuMask::new();
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn record(mask: &CpuMask) {
+        KICKED.fetch_or(mask, Ordering::AcqRel);
+    }
+
+    let Some(spare) = spare_cpu() else {
+        return TestResult::Skip("no offline CPU slot to stand in for a lagging CPU");
+    };
+    crate::clear_reclaim_offload();
+    crate::sync();
+    DROPS.store(0, Ordering::Relaxed);
+    KICKED.store(&CpuMask::EMPTY, Ordering::Release);
+    let hook = crate::qsbr::__swap_expedite_kick_for_test(Some(record));
+    let result = (|| {
+        if !crate::qsbr::__test_set_offline_cpu_quiescent(spare, crate::qsbr::global_epoch()) {
+            return Err("could not make the spare CPU lag");
+        }
+        for _ in 0..N {
+            crate::retire_box(Box::new(Canary));
+        }
+        crate::report_quiescent();
+        crate::advance_epoch_if_pending();
+        let before = crate::qsbr::__test_visits_this_cpu();
+        for _ in 0..1_000 {
+            crate::report_quiescent();
+        }
+        let visits = crate::qsbr::__test_visits_this_cpu() - before;
+        if DROPS.load(Ordering::Relaxed) != 0 {
+            return Err("an object that a lagging CPU may read was destroyed");
+        }
+        // An interrupt may retire something meanwhile; nothing near N.
+        if visits > 100 {
+            return Err("reports under an open grace period visited waiting objects");
+        }
+        let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+        while !KICKED.contains(spare, Ordering::Acquire) {
+            crate::report_quiescent();
+            if narf_time::monotonic_ns() >= deadline {
+                return Err("the CPU that held the grace period open was never asked");
+            }
+            core::hint::spin_loop();
+        }
+        let _ = crate::qsbr::__test_set_offline_cpu_quiescent(spare, u64::MAX);
+        let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+        while DROPS.load(Ordering::Relaxed) < N && narf_time::monotonic_ns() < deadline {
+            crate::report_quiescent();
+            core::hint::spin_loop();
+        }
+        Ok(())
+    })();
+    let _ = crate::qsbr::__test_set_offline_cpu_quiescent(spare, u64::MAX);
+    let _ = crate::qsbr::__test_expedite_requested(spare, true);
+    let _ = crate::qsbr::__swap_expedite_kick_for_test(hook);
+    let dropped = DROPS.load(Ordering::Relaxed);
+    crate::sync();
+    if let Err(why) = result {
+        return TestResult::Fail(why);
+    }
+    if dropped != N || DROPS.load(Ordering::Relaxed) != N {
+        return TestResult::Fail("reports did not destroy each object once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_reports_leave_waiting_objects_alone);
+
+/// `sync` returns only after everything this CPU retired before it has been
+/// destroyed, although a report takes one batch at a time and with a worker
+/// that never runs: over many epochs, and far more than a batch.
+fn smoke_rcu_sync_waits_for_more_than_a_batch() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const EPOCHS: usize = 8;
+    const PER_EPOCH: usize = 200;
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn wake(_worker: usize) {}
+
+    let run = || {
+        DROPS.store(0, Ordering::Relaxed);
+        for _ in 0..EPOCHS {
+            for _ in 0..PER_EPOCH {
+                crate::retire_box(Box::new(Canary));
+            }
+            crate::report_quiescent();
+            crate::advance_epoch_if_pending();
+        }
+        crate::sync();
+        DROPS.load(Ordering::Relaxed)
+    };
+    crate::clear_reclaim_offload();
+    crate::sync();
+    let inline = run();
+    crate::set_reclaim_offload(1, wake);
+    let offloaded = run();
+    crate::clear_reclaim_offload();
+    crate::sync();
+    if inline != EPOCHS * PER_EPOCH || offloaded != EPOCHS * PER_EPOCH {
+        return TestResult::Fail("sync returned with an object left that was retired before it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_sync_waits_for_more_than_a_batch);
+
+/// The entries of a CPU that went offline wait on another one, for the same
+/// grace period, and are destroyed there.
+fn smoke_rcu_offline_cpu_entries_move() -> TestResult {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const N: usize = 40;
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let Some(spare) = spare_cpu() else {
+        return TestResult::Skip("no offline CPU slot to take entries from");
+    };
+    let cpu = narf_lib::percpu::current_cpu();
+    crate::sync();
+    DROPS.store(0, Ordering::Relaxed);
+    for _ in 0..N {
+        crate::retire_box(Box::new(Canary));
+    }
+    // As if the offline CPU had retired them.
+    crate::qsbr::move_callbacks(cpu, spare);
+    crate::sync();
+    let without_move = DROPS.load(Ordering::Relaxed);
+    crate::qsbr::migrate_callbacks(spare);
+    let at_move = DROPS.load(Ordering::Relaxed);
+    crate::sync();
+    if without_move != 0 || at_move != 0 {
+        return TestResult::Fail("entries were destroyed before they were taken over");
+    }
+    if DROPS.load(Ordering::Relaxed) != N {
+        return TestResult::Fail("the entries of an offline CPU were lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_offline_cpu_entries_move);
 
 /// Retiring far more objects than the old fixed bucket held must reclaim
 /// EVERY one of them.
@@ -1449,8 +1858,10 @@ fn smoke_rcu_user_tick_without_worker_leaves_destructors() -> TestResult {
         }
     }
 
-    DROPS.store(0, Ordering::Relaxed);
     crate::clear_reclaim_offload();
+    // A poll boundary runs one batch: leave nothing older in front.
+    crate::sync();
+    DROPS.store(0, Ordering::Relaxed);
     crate::report_quiescent();
     crate::retire_box(Box::new(Canary));
     // The entry's epoch is no later than this, whatever other CPUs opened.

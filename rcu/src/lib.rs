@@ -427,8 +427,8 @@ pub fn defer_drop<T: Send + 'static>(owned: Owned<T>, _g: &ReadGuard) {
 /// quiescent point beyond the current epoch. Use when a raw `*mut T`
 /// derived from this box may still be held by another CPU that hasn't
 /// yet reached a quiescent state — freeing synchronously would let that
-/// CPU dereference freed memory. Allocation-free and IRQ-safe (the
-/// enqueue writes into a fixed per-CPU bucket under an IRQ mask).
+/// CPU dereference freed memory. Safe in an interrupt handler, not in an NMI
+/// (the enqueue takes the CPU's own bucket lock with interrupts masked).
 ///
 /// Reclamation progress: retired entries become reclaimable only once a
 /// LATER global epoch exists and every CPU has reported quiescence under
@@ -498,11 +498,18 @@ pub fn run_offloaded_reclaim() -> usize {
     qsbr::run_offloaded_reclaim()
 }
 
-/// Run ready callbacks assigned to `worker` (less than the installed worker
-/// count). Queue ownership follows the worker even when it migrates CPUs.
+/// Run one bounded batch of the ready callbacks assigned to `worker` (less than
+/// the installed worker count), and wake the worker again if some are left.
+/// Queue ownership follows the worker even when it migrates CPUs.
 #[inline]
 pub fn run_offloaded_reclaim_for(worker: usize) -> usize {
     qsbr::run_offloaded_reclaim_for(worker)
+}
+
+/// Take over what waits for a grace period on CPU `from`, which went offline —
+/// Linux's `rcutree_migrate_callbacks`.
+pub fn migrate_callbacks(from: usize) {
+    qsbr::migrate_callbacks(from);
 }
 
 /// Lock-free watchdog snapshot of active CPUs that have not crossed a QSBR
@@ -515,7 +522,7 @@ pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> narf_lib::cpumask::Cp
 /// Executor maintenance hook: open the next grace period when this CPU
 /// holds deferred objects that the current epoch can never release. See
 /// [`qsbr::advance_epoch_if_pending`]. Called once per executor round;
-/// near-free when the local defer bucket is empty.
+/// one load when the local defer bucket is empty.
 #[inline]
 pub fn advance_epoch_if_pending() {
     qsbr::advance_epoch_if_pending();
