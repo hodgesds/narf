@@ -6700,19 +6700,17 @@ fn smoke_kabi_printk_rejects_bad_input() -> TestResult {
 kernel_test_in!("modules/kabi", smoke_kabi_printk_rejects_bad_input);
 
 /// The heap pair must round-trip, including the layouts it documents as
-/// rejected.
+/// rejected. A module calls it from its domain's scope, so this does too: from
+/// FRAME it is refused (`smoke_kabi_kmalloc_refuses_without_fallback`).
 fn smoke_kabi_kmalloc_round_trip() -> TestResult {
-    // SAFETY: valid layout.
-    let p = unsafe { narf_kmalloc(64, 8) };
-    if p.is_null() {
-        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
-    }
-    // SAFETY: `p` names 64 writable bytes just allocated.
-    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
-    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
-    let readback = unsafe { *p };
-    // SAFETY: as above; freed exactly once.
-    unsafe { narf_kfree(p, 64, 8) };
+    let scope = crate::domain::enter(narf_lib::id::DomainId::SCRATCH);
+    let result = kmalloc_round_trip_in_scope();
+    crate::domain::exit(scope);
+    result
+}
+
+fn kmalloc_round_trip_in_scope() -> TestResult {
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
 
     // Zero size and a non-power-of-two alignment are both invalid layouts.
     // SAFETY: no allocation is performed for either.
@@ -6721,12 +6719,27 @@ fn smoke_kabi_kmalloc_round_trip() -> TestResult {
     let bad_align = unsafe { narf_kmalloc(64, 3) };
     // SAFETY: null is documented as a no-op.
     unsafe { narf_kfree(core::ptr::null_mut(), 64, 8) };
-
-    if readback != 0xA5 {
-        return TestResult::Fail("kmalloc'd memory did not hold what was written");
-    }
     if !zero.is_null() || !bad_align.is_null() {
         return TestResult::Fail("narf_kmalloc accepted an invalid layout");
+    }
+
+    let unprotected = refusal_count(AllocRefusal::NoProtectionBackend);
+    // SAFETY: valid layout.
+    let p = unsafe { narf_kmalloc(64, 8) };
+    if p.is_null() {
+        if refusal_count(AllocRefusal::NoProtectionBackend) != unprotected {
+            return TestResult::Skip("no domain protection backend on this CPU");
+        }
+        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
+    }
+    // SAFETY: `p` names 64 writable bytes just allocated.
+    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
+    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
+    let readback = unsafe { *p };
+    // SAFETY: as above; freed exactly once.
+    unsafe { narf_kfree(p, 64, 8) };
+    if readback != 0xA5 {
+        return TestResult::Fail("kmalloc'd memory did not hold what was written");
     }
     TestResult::Pass
 }
