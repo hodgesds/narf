@@ -5329,8 +5329,9 @@ impl TaskSpec {
     /// Not `const`: the affinity depends on the runtime enable flag.
     pub fn user_task() -> Self {
         let affinity = if user_task_smp_enabled() {
-            // Prefer APs so the RX forwarder (BSP) and request processing
-            // pipeline across cores. On a two-CPU topology the placement
+            // Prefer the CPUs without an RX forwarder, so that receiving and
+            // request processing pipeline across cores, or the APs when there
+            // is no forwarder. On a two-CPU topology the placement
             // policy includes both CPUs: excluding the BSP there would put
             // every user process on the sole AP and serialize fork bursts.
             // See `user_ap_affinity`.
@@ -6738,13 +6739,13 @@ fn user_placement_cpus(online: &CpuMask, forwarders: &CpuMask) -> CpuMask {
     free
 }
 
-/// Convert the online AP candidate list into a user-task affinity.
+/// Convert the CPUs of [`user_placement_cpus`] into a user-task affinity.
 ///
-/// The sole-AP topology is special only in the mathematical sense: an
-/// AP-only round robin has one element and therefore performs no balancing.
+/// The sole-AP topology is special only in the mathematical sense: a round
+/// robin over one AP has one element and therefore performs no balancing.
 /// Include the BSP in that degenerate case so consecutive user-task spawns
-/// alternate across both allowed CPUs. Larger topologies retain the AP-only
-/// pipeline that keeps ordinary user work away from BSP housekeeping.
+/// alternate across both allowed CPUs. With more CPUs the round robin takes
+/// the list as it is, which has the BSP when RX forwarders are on others.
 fn user_affinity_from_aps(aps: &CpuMask, sequence: u32) -> Affinity {
     let boot = crate::affinity::CpuId::BOOT.0 as usize;
     // A sole AP shares initial placement with the BSP (see `user_ap_affinity`).
