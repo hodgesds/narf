@@ -7654,15 +7654,9 @@ where
             awake.boost.inherit(&parent.boost);
         }
     }
-    // Preserve the load-aware admission decision through the child's first
-    // dispatch. Without this short locality window, an idle CPU can steal a
-    // freshly admitted remote child while the forking parent is still filling
-    // the other CPUs, then receive its own child and create a lasting
-    // collision. Later dispatches refresh this same Linux `se.exec_start`-
-    // shaped timestamp normally.
-    awake
-        .last_run_cycles
-        .store(narf_time::now_cycles(), Ordering::Release);
+    // `last_run_cycles` stays 0 until the first dispatch, as Linux
+    // `__sched_fork` leaves `se.exec_start`: a task that never ran has no warm
+    // cache, so an idle CPU may take it at once.
     // Publish execution liveness before any registry or run-queue lookup can
     // expose the task to the OOM selector/reaper.
     addr_space.scheduler_attach_user_task();

@@ -39,12 +39,13 @@ fn parent_rotated_cpu(
     )
 }
 
-/// Place a parent's first process child on the next online allowed CPU, then
-/// rotate that parent's later process children over the remaining CPUs. This
-/// avoids initially queueing a runnable child behind its still-running parent,
-/// while a per-parent cursor prevents helper forks made by one child from
-/// consuming another parent's placement sequence. This is shared by `fork(2)`
-/// and process-creating `clone(2)`/`clone3(2)`; pthread siblings remain local.
+/// Place a parent's first child on the next online allowed CPU, then rotate
+/// that parent's later children over the remaining CPUs. This avoids initially
+/// queueing a runnable child behind its still-running parent, while a
+/// per-parent cursor prevents helper forks made by one child from consuming
+/// another parent's placement sequence. `fork(2)` and every
+/// `clone(2)`/`clone3(2)` share it, `CLONE_THREAD` included (Linux
+/// `wake_up_new_task`: WF_FORK whatever the flags).
 ///
 /// The rotation only supplies the *preferred* CPU. Placement itself goes
 /// through `select_fork_cpu_prefer_current`, which load-balances: the

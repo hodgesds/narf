@@ -1694,6 +1694,19 @@ fn smoke_scheduler_spawn_user_carries_address_space() -> TestResult {
         }
         None => return TestResult::Fail("spawn_user did not attach AS"),
     }
+    // It has not run yet, so no warm cache holds it here, whatever the
+    // migration cost (Linux `__sched_fork`: `se.exec_start` is 0).
+    let hot = crate::READY.iter().any(|queue| {
+        queue.lock().as_ref().is_some_and(|ready| {
+            ready.iter().any(|slot| {
+                slot.id == tid
+                    && crate::migration_hot_for(slot, narf_time::now_cycles(), u64::MAX - 1)
+            })
+        })
+    });
+    if hot {
+        return TestResult::Fail("a user task was cache-hot before its first run");
+    }
 
     crate::run_until_empty();
 

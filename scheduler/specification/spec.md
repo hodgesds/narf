@@ -1313,11 +1313,13 @@ pub struct TaskSpec {
   within `allowed` under load. Idle balancing does not detach a victim's
   final runnable task: the currently executing task and dispatchable queued
   slots together must exceed one before a thief may take a queued slot. A task
-  that was admitted or ran within the migration-cost window
+  that ran within the migration-cost window
   (`tunables::migration_cost_ns`, Linux `sysctl_sched_migration_cost`:
   500 us, `u32::MAX` every task hot, 0 none) is cache-hot and is not an
-  idle-steal or push candidate; explicit affinity and CPU-lifecycle moves are
-  exempt. A newly-idle steal moves one task (`detach_tasks` on a preemptible
+  idle-steal or push candidate; a new task that has not run yet is not hot
+  (Linux `__sched_fork`: `se.exec_start` is 0), and explicit affinity and
+  CPU-lifecycle moves are exempt.
+  A newly-idle steal moves one task (`detach_tasks` on a preemptible
   kernel); a pass run by a CPU an idle-balance kick woke moves half the
   victim's runnable tasks, at least one and at most `tunables::nr_migrate`
   (`sysctl_sched_nr_migrate`, 32; 0 stops idle balancing), each re-checked
@@ -1461,8 +1463,9 @@ pub struct TaskSpec {
   this CPU handed out last (Linux `__set_cpus_allowed_ptr_locked`,
   `cpumask_any_and_distribute`), so a group moved into a cpuset is spread over
   its CPUs.
-- Process-fork placement may take a non-blocking snapshot of every allowed,
-  online run queue. Its load includes dispatchable queued slots, staged wake
+- Fork placement, for a new process and a new thread alike (Linux
+  `wake_up_new_task` passes `WF_FORK` for both), may take a non-blocking
+  snapshot of every allowed, online run queue. Its load includes dispatchable queued slots, staged wake
   inbox entries, and the currently executing task. A contended queue is
   conservatively busy. The caller's per-parent rotating preference wins a tie
   or a one-task load difference, accounting for the parent which is still

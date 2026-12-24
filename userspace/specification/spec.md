@@ -2562,16 +2562,14 @@ own-stack task folds scheduler slices and syscall spans directly through its
 published task pointer, while compatibility ledgers remain only as a fallback
 for legacy/test contexts and are included in read/reset operations. A task
 never charges another task through this pointer: an expected TID must match.
-`CLONE_THREAD` children inherit the creator CPU as a soft initial preference
-while retaining the full allowed affinity mask, preserving shared-mm locality
-without preventing idle-CPU stealing. Process children use the scheduler's
-non-blocking allowed-queue load snapshot, including running and staged-wake
-work. A per-parent cursor rotates the preferred queue across the allowed mask;
+Every new task, a `CLONE_THREAD` sibling as much as a process child, is placed
+by the scheduler's non-blocking allowed-queue load snapshot, including running
+and staged-wake work (Linux `wake_up_new_task` passes `WF_FORK` for both).
+A per-parent cursor rotates the preferred queue across the allowed mask;
 that preference wins ties and a one-task load difference (the still-running
 forking parent), so a burst of siblings stays distributed even if earlier
 children park during setup, and helper forks cannot consume another parent's
 sequence. The same rotation is the fallback if no queue snapshot is available.
-Process-local thread clones retain shared-memory locality.
 Fork/clone children inherit the parent's live FP/SIMD image on both
 architectures. On x86_64 this includes x87 control/data plus the boot-enabled
 XMM/YMM/ZMM xstate, matching Linux `fpu_clone`; fork also snapshots live

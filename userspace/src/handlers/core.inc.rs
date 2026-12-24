@@ -15805,29 +15805,14 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         child_spec.affinity.allowed,
         inherited.is_some(),
     );
-    if share_thread {
-        // `CLONE_THREAD` shares the parent's mm and usually its hottest data.
-        // Keep Linux's clone wake-affinity shape: start the sibling on the
-        // creating CPU instead of consuming the global new-process round-robin
-        // preference. This is only a soft hint (`allowed` remains unchanged),
-        // so an idle CPU can still steal the thread when that is beneficial.
-        let parent_cpu = narf_scheduler::CpuId(narf_lib::percpu::current_cpu() as u32);
-        if child_spec.affinity.allowed.contains(parent_cpu) {
-            child_spec.affinity.preferred = Some(parent_cpu);
-        }
-    } else {
-        // A clone that creates a process follows the same initial-placement
-        // policy as fork. Linux passes WF_FORK to wake_up_new_task() for both
-        // and balances across the allowed scheduling domain. Keeping the
-        // generic AP-only user-task preference here can stall a burst when
-        // every AP is occupied by a parent entering __WCLONE wait4 and no
-        // child is initially queued on the idle BSP; eventual stealing is not
-        // a first-run liveness guarantee. Include every online allowed CPU, as
-        // the fork path does. The hint remains soft and ordinary stealing
-        // remains available after first placement.
-        if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed) {
-            child_spec.affinity.preferred = Some(cpu);
-        }
+    // Every clone, a `CLONE_THREAD` sibling too, starts where a fork would:
+    // Linux `wake_up_new_task` passes WF_FORK for all of them and balances over
+    // the allowed CPUs. A sibling put behind its running creator would wait for
+    // it. The generic AP-only user-task preference could stall a burst when
+    // every AP is held by a parent entering __WCLONE wait4 and no child is
+    // queued on the idle BSP, so every online allowed CPU counts.
+    if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed) {
+        child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {
         Some(state) => crate::user_task::prepare_user_process_resume(
