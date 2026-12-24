@@ -116,8 +116,23 @@ pub(super) fn update_speed_duplex(slave: &mut Slave, dev: Option<&NetIfaceSnapsh
 /// `bond_update_slave_arr`: what the hashing modes choose from — the slaves
 /// that can transmit (`bond_slave_can_tx`), in 802.3ad mode the ports of the
 /// active aggregator among them.
+///
+/// The devices are looked up with no lock held, so this ends only once they
+/// are as the array has them: of two callers the later one may have looked
+/// earlier.
 pub(super) fn bond_update_slave_arr(bond: &BondDev) {
-    let up = slaves_up(bond);
+    let mut up = slaves_up(bond);
+    loop {
+        set_slave_arr(bond, &up);
+        let now = slaves_up(bond);
+        if now == up {
+            return;
+        }
+        up = now;
+    }
+}
+
+fn set_slave_arr(bond: &BondDev, up: &UpSet) {
     let mut guard = bond.state.lock();
     let s = &mut *guard;
     let ad = s.params.mode == BOND_MODE_8023AD;
@@ -152,32 +167,46 @@ fn bond_speed(s: &BondState) -> (Option<u32>, Option<LinkDuplex>) {
     (speed, duplex)
 }
 
+/// The carrier, speed and duplex the bond should have.
+type Link = (bool, Option<u32>, Option<LinkDuplex>);
+
+fn bond_link(bond: &BondDev) -> Link {
+    let s = bond.state.lock();
+    let carrier = if s.params.mode == BOND_MODE_8023AD {
+        ad::has_carrier(&s)
+    } else {
+        s.slaves.iter().any(|sl| sl.link == BOND_LINK_UP)
+    };
+    if carrier {
+        let (speed, duplex) = bond_speed(&s);
+        (true, speed, duplex)
+    } else {
+        (false, None, None)
+    }
+}
+
 /// `bond_set_carrier`: the bond has carrier while a slave's link is up; an
 /// 802.3ad bond needs an active aggregator with `min_links` ports
-/// (`bond_3ad_set_carrier`). Returns whether it changed.
-pub(super) fn bond_set_carrier(bond: &BondDev) -> bool {
-    let (carrier, speed, duplex) = {
-        let s = bond.state.lock();
-        let carrier = if s.params.mode == BOND_MODE_8023AD {
-            ad::has_carrier(&s)
-        } else {
-            s.slaves.iter().any(|sl| sl.link == BOND_LINK_UP)
+/// (`bond_3ad_set_carrier`).
+///
+/// The 802.3ad machines call it without rtnl, and it is set with no lock
+/// held: this ends only once what was set is still right.
+pub(super) fn bond_set_carrier(bond: &BondDev) {
+    let mut link = bond_link(bond);
+    loop {
+        let Some(dev) = bond.dev() else {
+            return;
         };
-        let (speed, duplex) = if carrier {
-            bond_speed(&s)
-        } else {
-            (None, None)
-        };
-        (carrier, speed, duplex)
-    };
-    let Some(dev) = bond.dev() else {
-        return false;
-    };
-    let changed = dev.carrier != carrier;
-    if changed || dev.speed_mbps != speed || dev.duplex != duplex {
-        iface::set_link_metadata(&bond.name, carrier, speed, duplex);
+        let (carrier, speed, duplex) = link;
+        if (dev.carrier, dev.speed_mbps, dev.duplex) != link {
+            iface::set_link_metadata(&bond.name, carrier, speed, duplex);
+        }
+        let now = bond_link(bond);
+        if now == link {
+            return;
+        }
+        link = now;
     }
-    changed
 }
 
 /// `NETDEV_UP` / `NETDEV_CHANGE` / `NETDEV_DOWN` of a slave
@@ -206,13 +235,22 @@ pub(super) fn bond_slave_link_event(bond: &BondDev, ifindex: u32, event: u32) {
     if hashes {
         bond_update_slave_arr(bond);
     }
-    let (speed, duplex) = bond_speed(&bond.state.lock());
-    let _ = iface::with_features(&bond.name, |e| {
-        if e.carrier {
-            e.speed_mbps = speed;
-            e.duplex = duplex;
+    let mut link = bond_speed(&bond.state.lock());
+    loop {
+        let (speed, duplex) = link;
+        let _ = iface::with_features(&bond.name, |e| {
+            if e.carrier {
+                e.speed_mbps = speed;
+                e.duplex = duplex;
+            }
+        });
+        // As in `bond_set_carrier`.
+        let now = bond_speed(&bond.state.lock());
+        if now == link {
+            return;
         }
-    });
+        link = now;
+    }
 }
 
 /// `netdev_compute_master_upper_features`: an offload is the bond's while
