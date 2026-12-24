@@ -293,7 +293,12 @@ fn access_file(
     };
     let is_dir = st.mode.file_type == narf_filesystem::FileType::Dir;
     let owners = file.owners();
-    if !access_permitted(mode, st.mode.perms, owners, is_dir, acl.as_ref(), eaccess) {
+    let mut perms = st.mode.perms;
+    if file.grants_owner_mode() {
+        // As the owner's, whoever asks.
+        perms = ((perms >> 6) & 0o7) * 0o111;
+    }
+    if !access_permitted(mode, perms, owners, is_dir, acl.as_ref(), eaccess) {
         ctx.set_return(errno_ret(EACCES));
         return;
     }

@@ -983,14 +983,14 @@ kernel_test_in!(
 );
 
 /// Each IPv6 neighbour has its own queue: a full one drops its own packets
-/// only, `gc_thresh3` neighbours have one at once, and one that did not
-/// answer in three seconds loses it and is asked for anew.
+/// only, `gc_thresh3` neighbours have one at once, and it ends when the
+/// neighbour gets an address, is given up or is removed.
 fn smoke_udp6_neighbor_queues_have_their_own_limits() -> TestResult {
     use crate::arp_cache::{GC_THRESH3, UNRES_QLEN_BYTES};
     use crate::ipv6::ndp;
     use crate::ipv6_stack::{
-        __pending_udp6_test_count as count, __pending_udp6_test_insert as insert,
-        expire_unresolved, neighbor_resolved, remove_namespace,
+        __pending_udp6_test_count as count, __pending_udp6_test_insert as insert, neighbor_failed,
+        neighbor_resolved, remove_namespace,
     };
     const NS: u64 = 7010;
     const NAME: &str = "ns6-limits";
@@ -1002,7 +1002,7 @@ fn smoke_udp6_neighbor_queues_have_their_own_limits() -> TestResult {
     };
     let run = (|| -> Result<(), &'static str> {
         // What other tests left waiting would count towards the limit.
-        expire_unresolved(u64::MAX);
+        crate::ipv6_stack::__reset_for_test();
         for _ in 0..500 {
             insert(NS, NAME, addr(1));
         }
@@ -1033,23 +1033,26 @@ fn smoke_udp6_neighbor_queues_have_their_own_limits() -> TestResult {
             is_router: false,
             deadline_ns: 0,
         };
-        ndp::neigh_upsert_in(NS, entry(addr(500), None));
+        let held = count(NS);
         ndp::neigh_upsert_in(NS, entry(addr(501), Some(MAC)));
-        let now = narf_scheduler::narf_time::monotonic_ns();
-        expire_unresolved(now + 4_000_000_000);
-        if count(NS) != 0 {
+        if count(NS) != held - 1 {
+            return Err("an address given by hand did not release what waited for it");
+        }
+        neighbor_failed(NS, NAME, addr(502));
+        if count(NS) != held - 2 {
             return Err("a neighbour that did not answer kept its queue");
         }
-        let left: alloc::vec::Vec<_> = ndp::neigh_list_in(NS).iter().map(|n| n.ip).collect();
-        if left != [addr(501)] {
-            return Err("want the unresolved entry gone and the known one kept");
+        ndp::neigh_upsert_in(NS, entry(addr(500), None));
+        insert(NS, NAME, addr(500));
+        let before = count(NS);
+        ndp::neigh_remove_in(NS, NAME, &addr(500));
+        if count(NS) != before - 1 {
+            return Err("a neighbour that was removed kept its queue");
         }
         Ok(())
     })();
     remove_namespace(NS);
-    for i in [500, 501] {
-        ndp::neigh_remove_in(NS, NAME, &addr(i));
-    }
+    ndp::remove_namespace(NS);
     match run {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),

@@ -53,6 +53,8 @@ struct RadioModel {
     offchannel: Option<offchannel_native::Fixture>,
     ps: Option<power_save_tests::Fixture>,
     ps_default_off: bool,
+    /// The channel list a further association must send before its START.
+    channel_list: Option<Vec<u8>>,
     frequency: u16,
     chain_mask: u8,
     chain_sent: Vec<Vec<u8>>,
@@ -474,6 +476,16 @@ impl Hif for RadioModel {
         if power_save_tests::handles(self.inner.inner.dialect, &bytes[8..]) {
             return power_save_tests::send(self, bytes).await;
         }
+        if self.channel_list.as_deref() == Some(&bytes[8..]) {
+            self.channel_list = None;
+            self.sent.push(bytes.to_vec());
+            let credits = bytes.len().div_ceil(256) as u8;
+            self.inner.inner.rx.push_back((
+                2,
+                vec![2, 2, 8, 0, 8, 0, 0, 0, 1, 4, 0, 0, 2, credits, 0, 0],
+            ));
+            return Ok(());
+        }
         if self.associated.as_ref().is_some_and(|fixture| {
             associated_scan_tests::handles(fixture, self.inner.inner.dialect, &bytes[8..])
         }) {
@@ -574,7 +586,8 @@ impl Hif for RadioModel {
                     expected.drain(at + 12..at + 16);
                 }
             }
-            self.scan += 1;
+            // The 12-bit ids start again at 1.
+            self.scan = self.scan % 4095 + 1;
             u32at(
                 &mut expected,
                 if dialect == Dialect::Tlv { 8 } else { 4 },
@@ -824,6 +837,7 @@ fn radio_boot_source_ap(
         ps: None,
         wow: None,
         ps_default_off: false,
+        channel_list: None,
         frequency: 2412,
         chain_mask: (((1u32 << rf_chains.min(4)) - 1)
             & if dialect == Dialect::TenFour { 15 } else { 7 }) as u8,
@@ -935,6 +949,28 @@ fn smoke_ath10k_composed_wmi_passive_scan_all_dialects() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath10k/wmi-runtime",
     smoke_ath10k_composed_wmi_passive_scan_all_dialects
+);
+/// Scans go on after the last scan id was used.
+fn smoke_ath10k_scan_ids_start_again_after_the_last_one() -> TestResult {
+    let mut r = radio_boot(4, Dialect::Tlv);
+    if !matches!(once(r.start(&[2412, 5180])), Poll::Ready(Ok(_))) {
+        return TestResult::Fail("radio start");
+    }
+    r.scans_used_for_test(4094);
+    r.htt.wmi.htc.transport.scan = 4094;
+    for _ in 0..3 {
+        if !matches!(
+            drive(r.passive_scan(&[2412, 5180])),
+            Poll::Ready(Ok(report)) if report.bss.len() == 1
+        ) {
+            return TestResult::Fail("a scan failed after the scan ids were used up");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/wmi-runtime",
+    smoke_ath10k_scan_ids_start_again_after_the_last_one
 );
 fn smoke_ath10k_scan_cancel_or_bad_terminal_retains_radio_owner() -> TestResult {
     for stall in [0, 2] {

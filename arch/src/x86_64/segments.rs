@@ -329,6 +329,18 @@ pub fn cpu_tls() -> [u64; GDT_ENTRY_TLS_ENTRIES] {
     tls
 }
 
+/// The base of the segment `sel` names for the task that `tls` is of (Linux
+/// `get_segment_base`, `arch/x86/events/core.c`): that of a TLS slot, and 0
+/// for the flat segments and for an LDT selector, as no LDT is ever installed.
+pub fn segment_base(sel: u16, tls: &[u64; GDT_ENTRY_TLS_ENTRIES]) -> u64 {
+    let index = usize::from(sel >> 3);
+    if sel & 4 != 0 || !(GDT_ENTRY_TLS_MIN..=GDT_ENTRY_TLS_MAX).contains(&index) {
+        return 0;
+    }
+    let desc = tls[index - GDT_ENTRY_TLS_MIN];
+    ((desc >> 16) & 0x00FF_FFFF) | ((desc >> 56) << 24)
+}
+
 /// Is `desc` a present DPL-3 code/data descriptor a data segment register
 /// may hold (data, or readable code)?
 fn desc_user_loadable(desc: u64) -> bool {
@@ -553,6 +565,14 @@ fn smoke_ia32_user_desc_encoding_matches_linux() -> TestResult {
         limit,
         flags,
     };
+    let tls = [0, GLIBC_TLS_DESC, 0];
+    if segment_base(0x6b, &tls) != u64::from(GLIBC_TLS.base_addr)
+        || [0x23, 0x2b, 0x33, 0x63, 0x6f, 0xfff3]
+            .iter()
+            .any(|&sel| segment_base(sel, &tls) != 0)
+    {
+        return TestResult::Fail("segment_base does not read the TLS slot alone");
+    }
     if !tls_desc_okay(&GLIBC_TLS) || fill_ldt(&GLIBC_TLS) != GLIBC_TLS_DESC {
         return TestResult::Fail("glibc's TLS user_desc did not encode as fill_ldt does");
     }

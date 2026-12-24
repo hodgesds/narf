@@ -115,6 +115,15 @@ __narf_vector_table:
 
 .size __narf_vector_table, . - __narf_vector_table
 
+/* The handler's frame record links to the trap frame at SP, marked by bit 0,
+ * so that a walk of the frame pointers goes on at the interrupted
+ * instruction, with the registers of the frame (Linux arm64 puts a
+ * `frame_record_meta` there). RESTORE_ALL_GPRS puts the interrupted x29
+ * back. */
+.macro LINK_TRAP_FRAME
+    add     x29, sp, #1
+.endm
+
 /* ──────────────────────────────────────────────────────────────
  * Save all 31 GPRs on the current stack. Returns with x0 = frame
  * pointer (= current SP). Assumes entry from the vector table, so
@@ -269,6 +278,7 @@ __narf_vector_table:
 .type __narf_vec_irq, @function
 __narf_vec_irq:
     SAVE_ALL_GPRS
+    LINK_TRAP_FRAME
     mov     x0, sp
     bl      rust_aarch64_irq
     RESTORE_ALL_GPRS
@@ -367,6 +377,7 @@ run_aarch64_irq_dispatch_on_stack:
 .type __narf_vec_sync_spx, @function
 __narf_vec_sync_spx:
     SAVE_ALL_GPRS
+    LINK_TRAP_FRAME
     mov     x0, sp
     bl      rust_aarch64_sync_dispatch
     /* For SVC-class sync exceptions the dispatcher writes the
@@ -397,6 +408,7 @@ __narf_vec_sync_sp0:
 .type __narf_vec_sync_el0, @function
 __narf_vec_sync_el0:
     SAVE_ALL_GPRS
+    LINK_TRAP_FRAME
     /* CPU time: the user span ends (IRQs masked by exception entry). */
     bl      narf_cputime_user_exit
     mov     x0, sp

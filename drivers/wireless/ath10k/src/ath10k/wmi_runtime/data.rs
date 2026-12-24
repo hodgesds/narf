@@ -153,6 +153,13 @@ impl State {
     pub(super) fn owns_msdu(&self, id: u16) -> bool {
         self.pending.owns(id)
     }
+    /// These MSDU ids were freed before firmware ever saw them.
+    pub(super) fn forget_msdus(&mut self, ids: &[u16]) {
+        self.pending.forget(ids);
+    }
+    pub(super) fn lost(&self) -> bool {
+        self.failed
+    }
     pub(super) fn protection_idle(&self) -> bool {
         self.pending.is_empty()
     }
@@ -365,17 +372,10 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
     /// mac80211 `ieee80211_set_disassoc` sends Deauthentication (reason 3,
     /// DEAUTH_LEAVING) on a local disconnect; under PMF it must be
     /// CCMP-protected with the PTK before the keys are retired.
-    pub(super) fn pmf_deauthentication(&mut self) -> Result<Option<Vec<u8>>, Error> {
+    pub(super) fn deauthentication(&mut self) -> Result<Option<Vec<u8>>, Error> {
         let own = self.station_own()?;
         let bssid = self.station.peer.as_ref().ok_or(Error::Failed)?.bssid;
-        let Some(security) = self
-            .station
-            .data
-            .as_mut()
-            .filter(|d| !d.failed)
-            .and_then(|d| d.security.as_deref_mut())
-            .filter(|s| s.pmf() && s.port_open())
-        else {
+        let Some(data) = self.station.data.as_mut().filter(|d| !d.failed) else {
             return Ok(None);
         };
         let mut frame = alloc::vec![0xc0, 0, 0, 0];
@@ -383,6 +383,12 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         frame.extend_from_slice(&own);
         frame.extend_from_slice(&bssid);
         frame.extend_from_slice(&[0, 0, 3, 0]);
+        let Some(security) = data.security.as_deref_mut().filter(|s| s.pmf()) else {
+            return Ok(Some(frame));
+        };
+        if !security.port_open() {
+            return Ok(None);
+        }
         protect_management(security, &frame, self.station.peer_pmf_offload).map(Some)
     }
     /// Program committed keys one at a time (Linux mac.c
@@ -729,14 +735,20 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             return Err(Error::Unsupported);
         }
         self.check_data_policy(domain)?;
-        if self
+        let wide = self
             .station
             .peer
             .as_ref()
             .and_then(|p| p.ht)
-            .is_some_and(|h| h.secondary.is_some())
-        {
-            self.set_station_protection(super::protection::Request::HT40, || {
+            .is_some_and(|h| h.secondary.is_some());
+        // The vdev keeps what an earlier association programmed.
+        let protection = if wide {
+            super::protection::Request::HT40
+        } else {
+            super::protection::Request::default()
+        };
+        if wide || self.station.protection.is_some_and(|p| p != protection) {
+            self.set_station_protection(protection, || {
                 validate()?;
                 Ok(domain.clone())
             })

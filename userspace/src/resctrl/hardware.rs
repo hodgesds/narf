@@ -130,7 +130,12 @@ fn call(cpu: usize, op: u8, arg: u64) -> Result<u64, FsError> {
                     return Err(FsError::Busy);
                 }
             }
-            _ => core::hint::spin_loop(),
+            _ => {
+                // Interrupts are masked here, and the target may be waiting
+                // for this CPU before it takes the command.
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
         }
     }
 }

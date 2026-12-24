@@ -664,6 +664,109 @@ pub fn set_perf_event_mlock_kb(kb: i32) {
     PERF_EVENT_MLOCK_KB.store(kb, Ordering::Release);
 }
 
+/// Boot value of `kernel.perf_event_max_stack` (`PERF_MAX_STACK_DEPTH`).
+pub const PERF_EVENT_MAX_STACK_DEFAULT: i32 = 127;
+/// Boot value of `kernel.perf_event_max_contexts_per_stack`
+/// (`PERF_MAX_CONTEXTS_PER_STACK`).
+pub const PERF_EVENT_MAX_CONTEXTS_DEFAULT: i32 = 8;
+
+/// The limits of perf's call chains and the events they hold for
+/// (`kernel/events/callchain.c`).
+struct PerfCallchain {
+    /// `nr_callchain_events`.
+    events: usize,
+    /// `sysctl_perf_event_max_stack`.
+    max_stack: i32,
+    /// `sysctl_perf_event_max_contexts_per_stack`.
+    max_contexts: i32,
+}
+
+/// `callchain_mutex` and what it guards.
+static PERF_CALLCHAIN: IrqSafeSpinLock<PerfCallchain> = IrqSafeSpinLock::new(PerfCallchain {
+    events: 0,
+    max_stack: PERF_EVENT_MAX_STACK_DEFAULT,
+    max_contexts: PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+});
+
+/// The live `kernel.perf_event_max_stack`: how many addresses a call chain
+/// has at most, and what an event that names no limit gets.
+pub fn perf_event_max_stack() -> i32 {
+    PERF_CALLCHAIN.lock().max_stack
+}
+
+/// The live `kernel.perf_event_max_contexts_per_stack`: how many context
+/// markers a call chain has at most.
+pub fn perf_event_max_contexts_per_stack() -> i32 {
+    PERF_CALLCHAIN.lock().max_contexts
+}
+
+/// An event that samples call chains (`get_callchain_buffers`,
+/// `put_callchain_buffers` on drop). While there is one, neither limit can be
+/// changed.
+#[derive(Debug)]
+pub struct PerfCallchainUser {
+    max_contexts: i32,
+}
+
+impl PerfCallchainUser {
+    /// For an event of up to `max_stack` addresses; `None` if the limit is
+    /// lower, which `perf_event_open` reports as `EOVERFLOW`.
+    pub fn new(max_stack: i32) -> Option<Self> {
+        let mut callchain = PERF_CALLCHAIN.lock();
+        if max_stack > callchain.max_stack {
+            return None;
+        }
+        callchain.events += 1;
+        Some(Self {
+            max_contexts: callchain.max_contexts,
+        })
+    }
+
+    /// `kernel.perf_event_max_contexts_per_stack`, for as long as this lives.
+    pub fn max_contexts(&self) -> i32 {
+        self.max_contexts
+    }
+}
+
+impl Drop for PerfCallchainUser {
+    fn drop(&mut self) {
+        PERF_CALLCHAIN.lock().events -= 1;
+    }
+}
+
+/// `perf_event_max_stack_handler`: the value is checked first, and a good one
+/// is still refused, with `EBUSY`, while an event samples call chains.
+fn write_perf_callchain_limit(
+    v: &str,
+    max: i64,
+    limit: impl FnOnce(&mut PerfCallchain) -> &mut i32,
+) -> Result<(), FsError> {
+    let new = parse_dointvec_minmax(v, 0, max)?;
+    let mut guard = PERF_CALLCHAIN.lock();
+    let callchain: &mut PerfCallchain = &mut guard;
+    if callchain.events != 0 {
+        return Err(FsError::Busy);
+    }
+    *limit(callchain) = new as i32;
+    Ok(())
+}
+
+fn read_perf_event_max_stack() -> String {
+    format!("{}\n", perf_event_max_stack())
+}
+/// `extra1 = SYSCTL_ZERO`, `extra2 = &six_hundred_forty_kb`.
+fn write_perf_event_max_stack(v: &str) -> Result<(), FsError> {
+    write_perf_callchain_limit(v, 640 * 1024, |callchain| &mut callchain.max_stack)
+}
+
+fn read_perf_event_max_contexts_per_stack() -> String {
+    format!("{}\n", perf_event_max_contexts_per_stack())
+}
+/// `extra1 = SYSCTL_ZERO`, `extra2 = SYSCTL_ONE_THOUSAND`.
+fn write_perf_event_max_contexts_per_stack(v: &str) -> Result<(), FsError> {
+    write_perf_callchain_limit(v, 1000, |callchain| &mut callchain.max_contexts)
+}
+
 fn read_kptr_restrict() -> String {
     format!("{}\n", kptr_restrict())
 }
@@ -1101,6 +1204,19 @@ pub fn register_all() {
         path: "kernel/perf_event_mlock_kb",
         read: read_perf_event_mlock_kb,
         write: Some(write_perf_event_mlock_kb),
+        perms: 0o644,
+    });
+    // `kernel/events/callchain.c::callchain_sysctl_table`.
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_stack",
+        read: read_perf_event_max_stack,
+        write: Some(write_perf_event_max_stack),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_contexts_per_stack",
+        read: read_perf_event_max_contexts_per_stack,
+        write: Some(write_perf_event_max_contexts_per_stack),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1564,6 +1680,79 @@ fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_mlock_kb
+);
+
+/// The call-chain limits boot at 127 and 8, take 0 to 640 Ki and 0 to 1000,
+/// and refuse a change with EBUSY, after the range check, while an event
+/// samples call chains. An event over the limit is refused.
+fn smoke_kernel_perf_callchain_limits() -> TestResult {
+    register_all();
+    if PERF_CALLCHAIN.lock().events != 0 {
+        return TestResult::Skip("an event samples call chains");
+    }
+    let before = (perf_event_max_stack(), perf_event_max_contexts_per_stack());
+    let verdict = (|| {
+        if before
+            != (
+                PERF_EVENT_MAX_STACK_DEFAULT,
+                PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+            )
+        {
+            return Err("the call-chain limits do not boot at 127 and 8");
+        }
+        for (path, top) in [
+            ("kernel/perf_event_max_stack", 655_360),
+            ("kernel/perf_event_max_contexts_per_stack", 1000),
+        ] {
+            let f = lookup_sys(path).ok_or("a call-chain limit is missing")?;
+            if f.perms() != 0o644 || !f.writable() {
+                return Err("a call-chain limit is not a writable 0644 file");
+            }
+            let over = format!("{}\n", top + 1);
+            if !matches!(f.write(over.as_bytes()), Err(FsError::InvalidData))
+                || !matches!(f.write(b"-1\n"), Err(FsError::InvalidData))
+            {
+                return Err("a call-chain limit took a value out of range");
+            }
+            let top = format!("{top}\n");
+            if f.write(b"0\n").is_err()
+                || f.write(top.as_bytes()).is_err()
+                || read_sys(path).as_deref() != Some(top.as_str())
+            {
+                return Err("a call-chain limit did not take the ends of its range");
+            }
+            if f.write(b"5\n").is_err() {
+                return Err("a call-chain limit did not take 5");
+            }
+            let user = PerfCallchainUser::new(5).ok_or("an event within the limit was refused")?;
+            if !matches!(f.write(b"6\n"), Err(FsError::Busy))
+                || !matches!(f.write(b"-1\n"), Err(FsError::InvalidData))
+                || read_sys(path).as_deref() != Some("5\n")
+            {
+                return Err("a call-chain limit changed under an event");
+            }
+            if PerfCallchainUser::new(perf_event_max_stack() + 1).is_some() {
+                return Err("an event over the limit was let in");
+            }
+            drop(user);
+            if f.write(b"6\n").is_err() {
+                return Err("a call-chain limit stayed busy after its last event");
+            }
+        }
+        Ok(())
+    })();
+    {
+        let mut callchain = PERF_CALLCHAIN.lock();
+        (callchain.max_stack, callchain.max_contexts) = before;
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_callchain_limits
 );
 
 /// domainname reads back the boot default, "(none)\n".

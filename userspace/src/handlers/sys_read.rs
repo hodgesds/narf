@@ -234,7 +234,11 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     if endpoint.ops.sync_io() {
         if let Some(io) = endpoint.ops.user_io() {
             // `sg_check_file_access`.
-            if !endpoint.description.opener().is_some_and(|c| c.is_current(task)) {
+            if !endpoint
+                .description
+                .opener()
+                .is_some_and(|c| c.is_current(task))
+            {
                 ctx.set_return(errno_ret(EPERM));
                 return;
             }

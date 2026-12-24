@@ -206,6 +206,10 @@ pub fn with_interrupted_state<R>(
     state: Option<&InterruptedUserState>,
     body: impl FnOnce() -> R,
 ) -> R;
+/// The registers the handler interrupted, of user mode or of the kernel
+/// (`user` says which; `sp` is the interrupted mode's own).
+pub fn interrupted_state() -> Option<InterruptedUserState>;
+/// The same, `None` when it interrupted the kernel.
 pub fn interrupted_user_state() -> Option<InterruptedUserState>;
 
 #[cfg(target_arch = "x86_64")]
@@ -557,15 +561,18 @@ low bits must be zero.
 
 The x86 shootdown mask is a logical-CPU bitmap. Implementations intersect it
 with the online set and remove the sender, publish pending state only for the
-remaining CPUs, send fixed-destination x2APIC IPIs only to those CPUs, and wait
-only for the corresponding per-request completion bits. Concurrent senders own
-disjoint source lanes; a target-side pending-source bitmap coalesces only the
-IPI while preserving every request, and each source serializes reuse of its
-lane until all requested targets complete. The cumulative ACK, ever-received,
-and INVPCID-path counters live in one cache-line-isolated record per CPU. The
-receiver updates only its local record, and readers aggregate across CPUs only
-when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`, and
-`shoot_full` helpers remain all-online-peer compatibility wrappers.
+remaining CPUs, send fixed-destination x2APIC IPIs only to those CPUs, and
+wait only for the corresponding per-request completion bits. While it waits,
+the sender serves the shootdowns, `membarrier` rendezvous and single-CPU
+calls that other CPUs ask of it, since a target may be waiting for the sender
+with interrupts masked. Concurrent senders own disjoint source lanes; a
+target-side pending-source bitmap coalesces only the IPI while preserving
+every request, and each source serializes reuse of its lane until all
+requested targets complete. The cumulative ACK, ever-received, and
+INVPCID-path counters live in one cache-line-isolated record per CPU. The
+receiver updates only its local record, and readers aggregate across CPUs
+only when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`,
+and `shoot_full` helpers remain all-online-peer compatibility wrappers.
 
 On aarch64, tagged memory requests use Inner Shareable TLBI operations and do
 not enter the SGI bridge. The bridge remains responsible for untagged local
@@ -871,10 +878,11 @@ pattern.
 
 The in-kernel trap entry (`frame/`) calls
 `narf_interrupts::on_irq_with_user_state(vector, state)` followed by `eoi()`.
-The state contains the architecture's native register image when the IRQ
-interrupted userspace. Synthetic/test callers may use `on_irq(vector)`, which
-supplies no user state. A synchronous handler can read the contextual value
-through `interrupted_user_state()` (or its IP through `interrupted_ip()`) only
+The state contains the architecture's native register image, of userspace or of
+the kernel, whichever the IRQ interrupted. Synthetic/test callers may use
+`on_irq(vector)`, which supplies no state. A synchronous handler can read the
+contextual value through `interrupted_state()` or, when only userspace matters,
+`interrupted_user_state()` (or its IP through `interrupted_ip()`) only
 during its handler walk. Dispatch otherwise preserves the `on_irq` contract:
 
 ```rust

@@ -10,10 +10,13 @@
 //!   silently restoring a fresh socket would corrupt the peer's
 //!   view. Any TCP state other than LISTEN/CLOSE refuses, whatever
 //!   the recorded ports say.
-//! - **Listening TCP, bound/unconnected UDP, and bound/listening
-//!   unix sockets are plannable**: bind address, port, backlog,
-//!   shutdown mask, and (for unix) pathname/abstract name are all
-//!   in the image and recreation is bind+listen with no peer state.
+//! - **Listening/bound TCP, bound/unconnected UDP, and
+//!   bound/listening unix sockets are plannable**: bind address,
+//!   port, backlog, shutdown mask, `SOCK_NONBLOCK`/`SOCK_CLOEXEC`
+//!   type flags, `IPV6_V6ONLY`, and (for unix) pathname/abstract
+//!   name are all in the image and recreation is create+bind+
+//!   listen with no peer state ([`crate::socket_exec`] executes
+//!   the plan against a real OS binding).
 //! - **Connected unix and connected UDP refuse by name** until
 //!   peer-pair reconstruction and `sk-queues` (queued datagrams /
 //!   stream bytes, not in the pinned subset) land — restoring the
@@ -28,7 +31,10 @@
 //! [`crate::classify_fd`]) — a missing head is a corrupt or
 //! incomplete image set, not a socket to approximate.
 //!
-//! This module still restores nothing: it decodes and plans.
+//! This module decodes and plans; [`crate::socket_exec`]
+//! executes the plan (create at the exact fd, v6only, bind,
+//! sockname verification, listen, recorded shutdown, reverse
+//! unwind).
 //!
 //! Format grounding: upstream CRIU `images/sk-inet.proto`
 //! (`inet_sk_entry { id = 1, ino = 2, family = 3, type = 4,
@@ -62,6 +68,12 @@ pub const AF_INET6: u32 = 10;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 pub const SOCK_SEQPACKET: u32 = 5;
+/// `AF_UNIX` (Linux).
+pub const AF_UNIX: u32 = 1;
+/// `SOCK_NONBLOCK` type flag (Linux).
+pub const SOCK_NONBLOCK: u32 = 0x800;
+/// `SOCK_CLOEXEC` type flag (Linux).
+pub const SOCK_CLOEXEC: u32 = 0x8_0000;
 /// `SOCK_NONBLOCK` / `SOCK_CLOEXEC` bits that may ride in `type`.
 const SOCK_TYPE_FLAGS: u32 = 0x800 | 0x8_0000;
 /// Cap for untrusted socket input (see crate-level caps).
@@ -373,6 +385,13 @@ pub enum PlannedSocketKind {
         backlog: u32,
         shutdown: u32,
     },
+    /// Bound to an address/port but never listened/connected.
+    TcpBound {
+        family: u32,
+        addr: Vec<u32>,
+        port: u32,
+        shutdown: u32,
+    },
     /// Created but never bound/connected.
     TcpUnconnected {
         family: u32,
@@ -408,6 +427,14 @@ pub struct PlannedSocket {
     pub fd: u32,
     pub id: u32,
     pub kind: PlannedSocketKind,
+    /// Recorded `SOCK_NONBLOCK`/`SOCK_CLOEXEC` type flags,
+    /// applied at create; dropping them would restore a
+    /// socket with different blocking/exec semantics.
+    pub sock_flags: u32,
+    /// Recorded `IPV6_V6ONLY` for AF_INET6 inet sockets,
+    /// applied before bind; `None` = not recorded (kernel
+    /// default stands). Always `None` for unix sockets.
+    pub v6only: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,27 +574,35 @@ fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
                     })
                 }
                 TCP_CLOSE if e.dst_port == 0 => {
-                    // Bound-but-not-listening: the recorded bind
-                    // address/port is real state TcpUnconnected
-                    // cannot carry; dropping it would restore a
-                    // different socket. Refuse by name until a
-                    // bound-TCP kind exists.
-                    if e.src_port != 0 || e.src_addr.iter().any(|w| *w != 0) {
-                        return Err(unsupported(alloc::format!(
-                            "fd {fd}: bound-but-not-listening TCP socket \
-                             (src port {}); bound-TCP restore is not in this slice",
-                            e.src_port
-                        )));
-                    }
                     if e.dst_addr.iter().any(|w| *w != 0) {
                         return Err(invalid(alloc::format!(
                             "fd {fd}: unconnected TCP socket with a peer address"
                         )));
                     }
-                    Ok(PlannedSocketKind::TcpUnconnected {
-                        family: e.family,
-                        shutdown: e.shutdown,
-                    })
+                    // Bound-but-not-listening is real state:
+                    // bind without listen recreates it exactly.
+                    // A recorded address with port 0 cannot be
+                    // a bound socket (bind assigns a port), so
+                    // that shape is a corrupt image, not an
+                    // ephemeral bind to approximate.
+                    if e.src_port == 0 && e.src_addr.iter().any(|w| *w != 0) {
+                        return Err(invalid(alloc::format!(
+                            "fd {fd}: TCP socket with a bind address but port 0"
+                        )));
+                    }
+                    if e.src_port != 0 {
+                        Ok(PlannedSocketKind::TcpBound {
+                            family: e.family,
+                            addr: e.src_addr.clone(),
+                            port: e.src_port,
+                            shutdown: e.shutdown,
+                        })
+                    } else {
+                        Ok(PlannedSocketKind::TcpUnconnected {
+                            family: e.family,
+                            shutdown: e.shutdown,
+                        })
+                    }
                 }
                 // Connected TCP refuse-by-name v1 stands: no
                 // TCP-repair seam, whatever the ports claim.
@@ -592,6 +627,14 @@ fn plan_inet(fd: u32, e: &InetSkEntry) -> Result<PlannedSocketKind> {
                      queued datagrams (sk-queues) are not in this slice",
                     e.src_port,
                     e.dst_port
+                )));
+            }
+            if e.src_port == 0 && e.src_addr.iter().any(|w| *w != 0) {
+                // bind() assigns a port immediately; a recorded
+                // address with port 0 is corrupt, and planning
+                // UdpUnbound would silently drop the address.
+                return Err(invalid(alloc::format!(
+                    "fd {fd}: UDP socket with a bind address but port 0"
                 )));
             }
             if e.src_port == 0 {
@@ -662,7 +705,10 @@ fn plan_unix(fd: u32, e: &UnixSkEntry, all: &[UnixSkEntry]) -> Result<PlannedSoc
     // sun_path is 108 bytes including the NUL: a longer name
     // cannot be rebound as recorded. A relative pathname would
     // rebind under the restorer's cwd, a different socket.
-    if e.name.len() > 108 {
+    // Abstract names may fill all 108 sun_path bytes (no NUL
+    // terminator); a pathname needs room for the terminator.
+    let name_max = if e.name.first() == Some(&0) { 108 } else { 107 };
+    if e.name.len() > name_max {
         return Err(invalid(alloc::format!(
             "fd {fd}: unix socket name is {} bytes, over the sun_path bound",
             e.name.len()
@@ -771,7 +817,7 @@ pub fn plan_sockets(
                 entry.id
             )));
         }
-        let kind = match entry.fd_type {
+        let (kind, sock_flags, v6only) = match entry.fd_type {
             FdType::InetSk => {
                 let e = inet.iter().find(|s| s.id == entry.id).ok_or_else(|| {
                     invalid(alloc::format!(
@@ -780,7 +826,11 @@ pub fn plan_sockets(
                         entry.id
                     ))
                 })?;
-                plan_inet(entry.fd, e)?
+                (
+                    plan_inet(entry.fd, e)?,
+                    e.sock_type & SOCK_TYPE_FLAGS,
+                    e.v6only,
+                )
             }
             FdType::UnixSk => {
                 let e = unix.iter().find(|s| s.id == entry.id).ok_or_else(|| {
@@ -790,7 +840,11 @@ pub fn plan_sockets(
                         entry.id
                     ))
                 })?;
-                plan_unix(entry.fd, e, unix)?
+                (
+                    plan_unix(entry.fd, e, unix)?,
+                    e.sock_type & SOCK_TYPE_FLAGS,
+                    None,
+                )
             }
             _ => continue,
         };
@@ -798,6 +852,8 @@ pub fn plan_sockets(
             fd: entry.fd,
             id: entry.id,
             kind,
+            sock_flags,
+            v6only,
         });
     }
     Ok(SocketPlan { sockets })
@@ -901,6 +957,52 @@ mod w2l5_connected_tcp_tests {
         // Peer recorded under a LISTEN claim still refuses.
         let e = entry(IPPROTO_TCP, TCP_LISTEN, 443);
         assert_eq!(inet_socket_refusal(&e), Some(InetRefusal::ConnectedTcp));
+    }
+
+    fn fdinfo(id: u32, fd: u32) -> FdinfoEntry {
+        FdinfoEntry {
+            id,
+            flags: 0,
+            fd_type: FdType::InetSk,
+            fd,
+        }
+    }
+
+    #[test]
+    fn bound_tcp_plans_with_flags_and_v6only_carried() {
+        // Bound-but-not-listening TCP is plannable (bind, no
+        // listen), and the recorded type flags / v6only reach
+        // the executor instead of being dropped.
+        let mut e = entry(IPPROTO_TCP, TCP_CLOSE, 0);
+        e.family = AF_INET6;
+        e.sock_type = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
+        e.src_addr = alloc::vec![0, 0, 0, 0x0100_0000];
+        e.v6only = Some(true);
+        let plan = plan_sockets(&[fdinfo(1, 5)], &[e], &[]).expect("bound tcp plans");
+        assert_eq!(plan.sockets.len(), 1);
+        assert!(matches!(
+            plan.sockets[0].kind,
+            PlannedSocketKind::TcpBound { port: 8080, .. }
+        ));
+        assert_eq!(plan.sockets[0].sock_flags, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        assert_eq!(plan.sockets[0].v6only, Some(true));
+    }
+
+    #[test]
+    fn address_with_port_zero_refuses_instead_of_dropping() {
+        for proto in [IPPROTO_TCP, IPPROTO_UDP] {
+            let mut e = entry(proto, TCP_CLOSE, 0);
+            e.sock_type = if proto == IPPROTO_TCP {
+                SOCK_STREAM
+            } else {
+                SOCK_DGRAM
+            };
+            e.src_port = 0;
+            e.src_addr = alloc::vec![0x0100_007f];
+            let err =
+                plan_sockets(&[fdinfo(1, 5)], &[e], &[]).expect_err("addr with port 0 refuses");
+            assert!(alloc::format!("{err}").contains("port 0"), "{err}");
+        }
     }
 
     #[test]

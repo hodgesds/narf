@@ -572,6 +572,44 @@ kernel_test_in!(
     smoke_ipout_unanswered_neighbour_does_not_block_others
 );
 
+/// `arp_error_report`: a neighbour that does not answer is an unreachable host
+/// to the socket whose datagram waited for it. One datagram is one error,
+/// however many fragments it had.
+fn smoke_ipout_unanswered_neighbour_is_reported() -> TestResult {
+    run((|| {
+        reset();
+        let tx = udp_sock(39217, IP_PMTUDISC_WANT)?;
+        udp_connect(&tx, SocketAddrV4::new(UNRESOLVED, 39218));
+        if udp_send(&tx, &pattern(4000), None) != Ok(4000) {
+            udp_close(&tx);
+            return Err("a send to an unresolved neighbour was not accepted");
+        }
+        for _ in 0..8 {
+            crate::arp_cache::__force_retrans_due(IFACE, UNRESOLVED);
+            crate::tcp_stack::neigh_tick();
+        }
+        let waiting = crate::arp_cache::__pending_count(IFACE, UNRESOLVED);
+        let errors: Vec<(u8, u8, [u8; 4])> = tx
+            .err_queue
+            .lock()
+            .iter()
+            .map(|e| (e.icmp_type, e.icmp_code, e.from_ip))
+            .collect();
+        udp_close(&tx);
+        if waiting != 0 {
+            return Err("a neighbour that was given up kept its queue");
+        }
+        if errors != [(3, 1, LOCAL)] {
+            return Err("want one host unreachable for the datagram");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/ip_output",
+    smoke_ipout_unanswered_neighbour_is_reported
+);
+
 // ── ICMP ────────────────────────────────────────────────────────────────────
 
 /// `ping -s 4000`: the echo request leaves as three fragments whose data is
