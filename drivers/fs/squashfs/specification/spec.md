@@ -46,6 +46,9 @@ The implementation does not add or alter a VFS trait.
 - Metadata cursors can advance only through validated non-empty blocks.
 - ID, fragment, and xattr index pointers must be monotonic and precede their
   uncompressed index table.
+- An index table lies inside `s_bytes_used`, checked before memory is set
+  aside for it. Every size from the image that the format does not cap
+  allocates fallibly (`OutOfMemory`).
 - Root mount is published only after the root inode decodes as a directory.
 - Every mutating file/directory operation that can report an error returns
   `FsError::ReadOnly`.

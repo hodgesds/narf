@@ -478,3 +478,28 @@ kernel_test_in!(
     "drivers/fs/squashfs",
     smoke_squashfs_mmap_cache_generation_constant_across_opens
 );
+
+/// The size of an index table comes from the superblock's counts, so a table
+/// that does not lie inside the image refuses the mount (`EINVAL`) before
+/// memory is set aside for it.
+fn smoke_squashfs_index_table_past_the_image_is_refused() -> TestResult {
+    use narf_filesystem::FsError;
+
+    // `fragments`, with the fragment table at an offset the image has.
+    for fragments in [FIXTURE.len() as u32 * 64, u32::MAX] {
+        let mut image = FIXTURE.to_vec();
+        image[16..20].copy_from_slice(&fragments.to_le_bytes());
+        image[80..88].copy_from_slice(&96u64.to_le_bytes());
+        if !matches!(mount_image(image), Err(FsError::InvalidData)) {
+            return TestResult::Fail("a fragment table past the image was accepted");
+        }
+    }
+    if mount_image(FIXTURE.to_vec()).is_err() {
+        return TestResult::Fail("the undamaged image did not mount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/squashfs",
+    smoke_squashfs_index_table_past_the_image_is_refused
+);

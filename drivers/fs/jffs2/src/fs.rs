@@ -305,6 +305,11 @@ pub(crate) fn eio() -> FsError {
     FsError::Io(narf_block::BlockError::IOError)
 }
 
+/// Most data one node expands to. Linux `kmalloc`s the whole node to read it
+/// (`jffs2_read_dnode`), which fails with `-ENOMEM` above `KMALLOC_MAX_SIZE`,
+/// 4 MiB with 4 KiB pages; what it writes is never more than a page.
+const MAX_NODE_DATA: u32 = 4 << 20;
+
 impl Jffs2 {
     /// A filesystem with every block in `state`, before a scan fills it.
     pub(crate) fn blank(mtd: Arc<MtdInfo>, opts: Options) -> Result<Self, FsError> {
@@ -535,6 +540,9 @@ impl Jffs2 {
         let end = start.saturating_add(len);
         let mut losers = Vec::new();
         cut_range(inode, start, end, &mut losers);
+        // A length from the flash that would pass the end of the 32-bit file
+        // space is cut to it, so `start + len` never overflows.
+        let len = end - start;
         if len > 0 {
             inode.frags.insert(start, Frag { len, node });
             if let Some(dn) = inode.dnodes.get_mut(&node) {
@@ -609,6 +617,9 @@ impl Jffs2 {
             .get(&ino)
             .and_then(|i| i.dnodes.get(&ofs))
             .ok_or_else(eio)?;
+        if dn.dsize > MAX_NODE_DATA {
+            return Err(FsError::OutOfMemory);
+        }
         let mut out = alloc::vec![0u8; dn.dsize as usize];
         if dn.compr != JFFS2_COMPR_ZERO {
             let mut raw = alloc::vec![0u8; dn.csize as usize];
@@ -654,15 +665,18 @@ impl Jffs2 {
             pieces.push((k, *f));
         }
         for (k, f) in pieces {
-            let dn_off = self.inodes[&ino].dnodes.get(&f.node).map(|d| d.offset);
-            let Some(node_offset) = dn_off else {
+            let Some(dn) = self.inodes[&ino].dnodes.get(&f.node).copied() else {
                 return Err(eio());
             };
-            let data = self.node_data(ino, f.node)?;
             let lo = k.max(start);
             let hi = (k + f.len).min(end);
-            let src = (lo - node_offset) as usize;
+            let src = (lo - dn.offset) as usize;
             let len = (hi - lo) as usize;
+            if dn.compr == JFFS2_COMPR_ZERO {
+                // A hole of any size: `buf` already reads as zeros.
+                continue;
+            }
+            let data = self.node_data(ino, f.node)?;
             if src + len > data.len() {
                 return Err(eio());
             }
