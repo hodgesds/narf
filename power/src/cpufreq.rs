@@ -459,6 +459,7 @@ async fn worker(cpu: usize) {
     // The policy's boost state (cpufreq_online's policy_set_boost).
     crate::cpufreq_boost::cpu_online(cpu);
     if backend() == Backend::IntelHwp {
+        crate::hybrid_capacity::cpu_online();
         // A successful WRMSR records intent. Read the hardware on its owning
         // CPU once so a low measured rate can be compared to the actual window.
         let (requested, observed) = {
@@ -1474,6 +1475,24 @@ fn seed_intel_hwp_current() -> Result<(), CpuFreqError> {
     slot.hwp_epp_supported = crate::hwp::HwpFeatures::probe().epp;
     // Apply the initial range on each logical CPU before its first timer tick.
     program_hwp(slot).map(|_| ())
+}
+
+/// The HWP capabilities of every online CPU, as each one read its own. `None`
+/// while one of them has no policy yet.
+pub(crate) fn hwp_perfs() -> Option<Vec<crate::hybrid_capacity::HwpPerf>> {
+    if backend() != Backend::IntelHwp {
+        return None;
+    }
+    let count = (narf_lib::smp::cpu_count() as usize).min(MAX_CPUS);
+    let mut perfs = Vec::with_capacity(count);
+    let slots = PERCPU.lock();
+    let online = (0..count as u32).filter(|&cpu| narf_lib::smp::is_online(cpu));
+    let known = online.map(|cpu| crate::hybrid_capacity::HwpPerf {
+        cpu,
+        highest: slots[cpu as usize].hw_max_perf,
+        guaranteed: slots[cpu as usize].nominal_perf,
+    });
+    crate::hybrid_capacity::all_perfs(known, &mut perfs).then_some(perfs)
 }
 
 fn seed_current_cpu(cpu: usize) -> Result<(), CpuFreqError> {

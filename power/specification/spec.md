@@ -348,6 +348,18 @@ measured busy frequency; `cpuinfo_transition_latency` is `-1` (unknown).
 `scaling_cur_freq` stays owned by the telemetry bridge. A CPU without a
 policy reads empty and refuses stores with EINVAL.
 
+**What Intel's HWP tells the scheduler** (`power/src/hybrid_capacity.rs`, Linux
+`drivers/cpufreq/intel_pstate.c`). Once every online CPU has its HWP policy, one
+task ranks them by their highest performance, from `_CPC` or, without one or
+when it says 255, from `IA32_HWP_CAPABILITIES`. If the values differ, asym
+packing is turned on (`sched_set_itmt_support`). On a hybrid part whose cores
+have one thread each, the same HWP values become the CPUs' capacities instead
+(`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the guaranteed ones, and
+each CPU's frequency is measured against its own highest one
+(`arch_set_cpu_capacity`). `intel_pstate=no_cas` on the command line keeps the
+ranking. Not here: the energy model (`hybrid_register_perf_domain`) and the HWP
+notification interrupt, after which Linux reads the capabilities again.
+
 On `amd-pstate-epp` the files are those of Linux's `setpolicy` driver
 (`cpufreq.c`, `amd-pstate.c`; see "amd-pstate (active mode)" below):
 `scaling_available_governors` is `performance powersave`, and
