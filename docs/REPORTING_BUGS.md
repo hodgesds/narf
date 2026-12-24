@@ -95,8 +95,9 @@ before answering yes.
 
 ## Reading a saved panic
 
-When NARF panics on a machine that booted through UEFI, it saves the last
-10 KiB of the kernel log, with the panic report at the end, in EFI variables.
+When NARF panics on a machine that booted through UEFI, it saves the end of the
+kernel log, with the panic report last, in EFI variables. They take about
+10 KiB and hold a little more of the log than that, since they are compressed.
 They stay there over a restart and a power-off. The format is the one Linux's
 `efi_pstore` uses, so either system can read them.
 
@@ -133,6 +134,7 @@ Boot parameters, the same as in Linux:
 | `panic_sys_info=mem` | Print the free memory after the report. NARF has no report for Linux's other names. |
 | `panic_console_replay` | Print the whole log once more after the report, on the screen and the serial port. |
 | `pstore.kmsg_bytes=N` | How much of the log to save. |
+| `pstore.compress=none` | Save the log as plain text, which holds less of it. |
 | `efi_pstore.record_size=N` | Bytes per variable, at least 1024. |
 | `efi_pstore.pstore_disable=1` | Save nothing in EFI variables. |
 | `printk.always_kmsg_dump=1` | Save the log on an orderly restart too. |

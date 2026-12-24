@@ -82,18 +82,25 @@ impl EfiVars for Firmware {
     }
 }
 
-/// `efi_pstore_write`: save one plain log record. Does not allocate or wait.
-pub(super) fn write(
-    vars: &mut dyn EfiVars,
-    part: u32,
-    count: i32,
-    time: i64,
-    data: &[u8],
-) -> Result<(), EfiStatus> {
+/// What a log record's name says about it.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct RecordId {
+    pub(super) part: u32,
+    pub(super) count: i32,
+    pub(super) time: i64,
+    pub(super) compressed: bool,
+}
+
+/// `efi_pstore_write`: save one log record. Does not allocate or wait.
+pub(super) fn write(vars: &mut dyn EfiVars, id: RecordId, data: &[u8]) -> Result<(), EfiStatus> {
+    let RecordId {
+        part, count, time, ..
+    } = id;
+    let form = if id.compressed { 'C' } else { 'D' };
     let mut ascii = [0u8; NAME_LEN];
     let len = format_into(
         &mut ascii[..NAME_LEN - 1],
-        format_args!("dump-type{TYPE_DMESG}-{part}-{count}-{time}-D"),
+        format_args!("dump-type{TYPE_DMESG}-{part}-{count}-{time}-{form}"),
     );
     let name = ascii.map(u16::from);
     check_room(vars, (data.len() + 2 * len) as u64)?;

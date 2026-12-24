@@ -4589,9 +4589,15 @@ pstore (`filesystem/src/pstore.rs`, Linux `fs/pstore` with
 Its `kmsg_dump` dumper (`console/` §3.2) writes the newest `kmsg_bytes` of the
 log into EFI variables under `LINUX_EFI_CRASH_GUID`, each with the attributes
 `NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS`, at most `record_size`
-bytes and the name `dump-type0-<part>-<count>-<time>-D`. The data is the line
-`<Reason>#<count> Part<part>` and then whole log records. Part 1 is the
-newest. The dump allocates nothing, only tries its buffer's lock, uses the
+bytes and the name `dump-type0-<part>-<count>-<time>-<C|D>`. The data is the
+line `<Reason>#<count> Part<part>` and then whole log records. Part 1 is the
+newest. The text of a record is up to 100/60 of `record_size` long and is
+written as a raw deflate stream (`C`). When that does not fit, the first
+`record_size` bytes are written plain (`D`), as Linux does. `kmsg_bytes` counts
+the bytes written. The compressor's state (about 320 KiB) and its text buffer
+are allocated at registration. Each stream ends in a full flush and an empty
+last block, which leaves the state ready for the next one, since resetting it
+may take 64 KiB of stack. The dump allocates nothing, only tries its buffer's lock, uses the
 non-blocking EFI calls, and goes on after a failed write. It writes nothing
 
 - under `narf.disks=root-ro`;
@@ -4610,12 +4616,13 @@ variable. Under `root-ro` the mount is read-only. `kmsg_bytes=` is a mount and
 remount option. A mount without a backend is empty.
 
 Parameters: `pstore.backend=` (only `efi_pstore` exists), `pstore.kmsg_bytes=`
-(10240), `efi_pstore.record_size=` (1024, also the minimum),
+(10240), `pstore.compress=` (`deflate`; `none` writes plain records, any other
+value is `deflate` too), `efi_pstore.record_size=` (1024, also the minimum),
 `efi_pstore.pstore_disable=`, all 0444 in `/sys/module/<module>/parameters`,
-and `printk.always_kmsg_dump=` (0644). LINUX-GAP: records are written
-uncompressed, as with `pstore.compress=none`; there is no `pstore.compress`,
-`pstore.update_ms`, console, ftrace or pmsg record, and no ERST or ramoops
-backend.
+`printk.always_kmsg_dump=` (0644) and `pstore.update_ms=` (0600, -1).
+LINUX-GAP: `update_ms` is kept and shown only. Linux looks that often for the
+record of an oops that the system survived, and here an oops always panics.
+There is no console, ftrace or pmsg record, and no ERST or ramoops backend.
 
 ### 3.10 Overlay filesystem compatibility
 

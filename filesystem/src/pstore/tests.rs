@@ -24,7 +24,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::efi::{EfiVars, Name, MIN_RESERVE};
 use super::fs::{kmsg_bytes_option, PstoreFs};
-use super::{dump, may_write, Dump, Params, BUFFER, DUMP_COUNT, KMSG_BYTES};
+use super::{dump, may_write, Buffers, Compressor, Dump, Params, BUFFER, DUMP_COUNT, KMSG_BYTES};
 use crate::efivarfs::LINUX_EFI_CRASH_GUID;
 use crate::procfs::poll_once;
 use crate::{DirOps, FileOps, FsError, FsInstance};
@@ -110,16 +110,20 @@ impl EfiVars for Fake {
 }
 
 /// Save a log whose blocks from the newest to the oldest are filled with the
-/// bytes of `log`, in records of 1024 bytes.
+/// bytes of `log`, in plain records of 1024 bytes.
 fn save(store: &Fake, kmsg_bytes: u32, log: &[u8]) -> Result<(), EfiStatus> {
     let mut log = log.iter();
+    let mut buffers = Buffers {
+        record: vec![0u8; 1024].into(),
+        compressor: None,
+    };
     let dump = Dump {
         reason: "Panic",
         count: 3,
         time: 1_700_000_000,
         kmsg_bytes,
     };
-    dump.save(&mut store.clone(), &mut [0u8; 1024], |block| {
+    dump.save(&mut store.clone(), &mut buffers, |block| {
         block.fill(*log.next()?);
         Some(block.len())
     })
@@ -153,6 +157,95 @@ fn smoke_pstore_dump_names_and_parts() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pstore", smoke_pstore_dump_names_and_parts);
+
+/// A compressed record holds more text than its size, reads back whole, and is
+/// marked `C`. A block that does not shrink is cut to the record and marked `D`,
+/// and does not spoil the block after it.
+fn smoke_pstore_dump_compresses() -> TestResult {
+    let line = |n: usize| format!("<6>[{n:5}.{:06}] usb 1-{}: new device\n", n * 7919, n % 9);
+    let log_text = |len: usize| -> Vec<u8> {
+        let mut text: Vec<u8> = (0..len)
+            .flat_map(|n| line(n).into_bytes())
+            .take(len)
+            .collect();
+        text[len - 1] = b'\n';
+        text
+    };
+    let noise = |len: usize| -> Vec<u8> {
+        let mut x = 0x9e37_79b9u32;
+        core::iter::repeat_with(|| {
+            // xorshift32
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 24) as u8
+        })
+        .take(len)
+        .collect()
+    };
+    let Some(compressor) = Compressor::new(1024) else {
+        return TestResult::Fail("no memory for the test");
+    };
+    if compressor.text.len() != 1706 {
+        return TestResult::Fail("a record's text may be 100/60 of its size, as in Linux");
+    }
+    let mut buffers = Buffers {
+        record: vec![0u8; 1024].into(),
+        compressor: Some(compressor),
+    };
+    let store = Fake::new(Ok(1 << 20));
+    let dump = Dump {
+        reason: "Panic",
+        count: 3,
+        time: 5,
+        kmsg_bytes: 10240,
+    };
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let saved = dump.save(&mut store.clone(), &mut buffers, |block| {
+        let text = match blocks.len() {
+            0 | 2 => log_text(block.len()),
+            1 => noise(block.len()),
+            _ => return None,
+        };
+        block.copy_from_slice(&text);
+        blocks.push(text);
+        Some(block.len())
+    });
+    if saved.is_err()
+        || store.names()
+            != [
+                "dump-type0-1-3-5-C",
+                "dump-type0-2-3-5-D",
+                "dump-type0-3-3-5-C",
+            ]
+    {
+        return TestResult::Fail("the records are not marked as compressed and plain");
+    }
+    if store
+        .0
+        .lock()
+        .vars
+        .iter()
+        .any(|(_, _, data)| data.len() > 1024)
+    {
+        return TestResult::Fail("a record is larger than its buffer");
+    }
+    let root = store.mount(true);
+    for (part, block) in blocks.iter().enumerate() {
+        let part = part + 1;
+        let mut text = format!("Panic#3 Part{part}\n").into_bytes();
+        text.extend_from_slice(block);
+        if part == 2 {
+            text.truncate(1024);
+        }
+        let name = format!("dmesg-efi_pstore-{}003", 500 + part);
+        if !root.lookup(&name).is_some_and(|file| read(&file) == text) {
+            return TestResult::Fail("a record does not read back as it was saved");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/pstore", smoke_pstore_dump_compresses);
 
 /// A record is written only while the reserve stays free, and never when the
 /// firmware does not answer.
@@ -378,6 +471,7 @@ kernel_test_in!("filesystem/pstore", smoke_pstore_compressed_records);
 fn smoke_pstore_parameters() -> TestResult {
     let params = |backend: Option<&str>, kmsg_bytes, record_size, disabled| Params {
         backend: backend.map(String::from),
+        compress: None,
         kmsg_bytes,
         record_size,
         disabled,
@@ -400,6 +494,16 @@ fn smoke_pstore_parameters() -> TestResult {
     ] {
         if Params::parse(cmdline) != expected {
             return TestResult::Fail("a boot parameter was read wrongly");
+        }
+    }
+    for (cmdline, compresses) in [
+        ("", true),
+        ("pstore.compress=deflate", true),
+        ("pstore.compress=lz4", true),
+        ("pstore.compress=none", false),
+    ] {
+        if Params::parse(cmdline).compresses() != compresses {
+            return TestResult::Fail("only pstore.compress=none turns compression off");
         }
     }
     TestResult::Pass
