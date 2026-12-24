@@ -1372,4 +1372,57 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_id_of_a_new_bridge);
+
+    /// Run executor rounds until `done` or five seconds pass.
+    fn rounds_until(mut done: impl FnMut() -> bool) -> bool {
+        let now = narf_scheduler::narf_time::monotonic_ns;
+        let end = now() + 5_000_000_000;
+        while now() < end {
+            let _ = narf_scheduler::poll_one_round();
+            if done() {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        done()
+    }
+
+    /// The kernel timer behind the timers of the bridges, and its work: they
+    /// run without a test that calls them.
+    fn smoke_bridge_timers_run() -> TestResult {
+        result((|| {
+            setup()?;
+            // 10 ms, which only a bridge without STP takes. Its ports forward at
+            // once and have the timer all the same.
+            if set_bridge(IFLA_BR_FORWARD_DELAY, 1) != 0 {
+                return Err("forward_delay");
+            }
+            let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            iface::set_link_state(P0, false);
+            iface::set_link_state(P0, true);
+            let ended = || {
+                bridge_by_name(BRIDGE).is_some_and(|bridge| {
+                    bridge.ports.iter().any(|p| {
+                        p.ifindex == port
+                            && p.state == BR_STATE_FORWARDING
+                            && p.forward_delay_timer.is_none()
+                    })
+                })
+            };
+            if !rounds_until(ended) {
+                return Err("the forward delay never ends");
+            }
+            // The first BPDU goes out after a hello time of one second.
+            if set_bridge(IFLA_BR_HELLO_TIME, 100) != 0 {
+                return Err("hello_time");
+            }
+            *TX0.lock() = 0;
+            set_stp(1)?;
+            if *TX0.lock() != 0 || !rounds_until(|| *TX0.lock() != 0) {
+                return Err("the bridge does not send a BPDU after the hello time");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_timers_run);
 }
