@@ -1580,6 +1580,11 @@ from the caller's table; process_id supplies its Linux thread-group ID.
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
+Any number of loop devices may stand on one another: a request goes on in a
+task of its own where the stack of its submitter runs low, charged to the same
+process, and is an I/O error when there is no memory for a stack or when it has
+been handed on more often than there are loop devices. `LOOP_CHANGE_FD`
+takes only a file that gives the device the same number of sectors.
 Its default FileOps implementation delegates to the existing ioctl hook;
 overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
@@ -1783,6 +1788,17 @@ back to matching `/dev/pts` `d_ino` against `fstat` of the terminal.
 `pts_index_under(dir, pty_id)` is the pty's index when `dir` is the root of
 the instance it lives on (`devpts_mntget`'s superblock test), which is how
 the syscall layer names a `TIOCGPTPEER` slave.
+A hangup of the slave (the master's close, `TIOCVHANGUP` with `CAP_SYS_ADMIN`
+on the slave, `pty_vhangup(id)` for `vhangup(2)`) ends every `PtySlave` opened
+before it: reads return 0, writes and ioctls `EIO` (`TIOCSPGRP` `ENOTTY`), poll
+reports everything, `tty_id()` is `None`. It drops the queued input, resets the
+termios, takes the terminal from its session through the hook of
+`install_pty_hangup_hook(fn(pty id, session, foreground group))`, and leaves a
+slave that can be opened again unless the master is closed. The master reports
+the hangup once the last of those files is closed. `TIOCVHANGUP` on the master
+hangs up the master's own file only. `pty_release_session(id, session)` clears
+the control record for a session that gives the terminal up and returns the
+foreground group it had.
 The Linux open path treats `/dev/tty` as the caller's controlling-terminal
 multiplexer: it selects the recorded console or PTY slave, preserves the 5:0
 path-node identity, and reports `ENXIO` for a detached session. `O_PATH`
@@ -1825,9 +1841,13 @@ record to the Linux-compat syscall policy. A console tty implements
 it lives with the syscall layer's tables, reached through the hooks of
 `console_tty::install_ctty_hooks` (acquire, is-it-the-caller's, detach, session
 id). Other objects retain the default `None`/`false` behavior. The VT ioctls
-that switch, answer a switch or set the display mode (`VT_ACTIVATE`,
-`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`) need `console_tty::may_switch_vt`: the terminal is the caller's
-controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
+that change something (`VT_ACTIVATE`, `VT_WAITACTIVE`, `VT_SETMODE`,
+`VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`, `KDSKBDIACR`, `KDSKBDIACRUC`,
+`KDSIGACCEPT` and every `KDFONTOP` but the get) need `console_tty::vt_perm`: the
+terminal is the caller's controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
+`KDSIGACCEPT` needs `CAP_KILL` as well, and `KDSKBENT` and `KDSKBSENT`, whose
+tables every VT shares, need `CAP_SYS_TTY_CONFIG` itself. `KDSKBMETA` needs
+neither.
 
 With `linux-compat`, `MqueueFs::new(ipc_namespace_id)` exposes the same live
 queue objects used by `mq_open`/`mq_unlink`/send/receive/notify/getsetattr.

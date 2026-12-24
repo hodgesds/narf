@@ -68,9 +68,9 @@
 //! frozen (`EBUSY`).
 //!
 //! Requests run in syscall context with the crypto API's synchronous
-//! wait ([`narf_crypto::api::run_sync`]); no lock is held across one. An
-//! operation socket runs one request at a time: a second caller racing on
-//! the same socket gets `EBUSY` where Linux would sleep on the socket lock.
+//! wait ([`narf_crypto::api::run_sync`]); no spinlock is held across one. An
+//! operation socket runs one request at a time: a second caller sleeps on the
+//! socket's lock ([`OpSock::lock_sock`]).
 //!
 //! Keys live in the crypto API's handles, which wipe them on drop; queued
 //! input, partial digests and results are wiped when consumed or when
@@ -82,6 +82,7 @@
 
 use super::*;
 
+use crate::exec_lock::{Interrupted, SleepLock};
 use narf_crypto::api::{
     self as capi,
     user::{self as cuser, UserTfm},
@@ -302,57 +303,6 @@ impl Binding {
     }
 }
 
-/// A digest that more input follows for (`MSG_MORE`).
-enum OpenHash {
-    /// The running state of the hash, as Linux keeps it.
-    Stream(Box<HashStream>),
-    /// The input so far, for a hash that takes its message whole.
-    Whole(Zeroizing<Vec<u8>>),
-}
-
-impl OpenHash {
-    /// `crypto_ahash_init`.
-    fn new(tfm: &HashTfm) -> Result<Self, i32> {
-        match tfm.stream() {
-            Some(Ok(stream)) => Ok(Self::Stream(Box::new(stream))),
-            Some(Err(e)) => Err(crypto_errno(e)),
-            None => Ok(Self::Whole(Zeroizing::new(Vec::new()))),
-        }
-    }
-
-    /// `crypto_ahash_update`. At most `limit` bytes of input are kept.
-    fn update(&mut self, data: &[u8], limit: usize) -> Result<(), i32> {
-        match self {
-            Self::Stream(stream) => {
-                stream.update(data);
-                Ok(())
-            }
-            Self::Whole(kept) if data.len() > limit.saturating_sub(kept.len()) => Err(ENOMEM),
-            Self::Whole(kept) => append_wiped(kept, data),
-        }
-    }
-
-    /// `crypto_ahash_final`.
-    fn finish(self, tfm: &HashTfm) -> Result<Zeroizing<Vec<u8>>, i32> {
-        match self {
-            Self::Stream(stream) => Ok(Zeroizing::new(stream.finish())),
-            Self::Whole(mut kept) => hash_whole(tfm, core::mem::take(&mut *kept)),
-        }
-    }
-
-    /// `crypto_ahash_export` and `_import` into another socket.
-    fn try_clone(&self) -> Result<Self, i32> {
-        match self {
-            Self::Stream(stream) => Ok(Self::Stream(stream.clone())),
-            Self::Whole(kept) => {
-                let mut copy = Zeroizing::new(Vec::new());
-                append_wiped(&mut copy, kept)?;
-                Ok(Self::Whole(copy))
-            }
-        }
-    }
-}
-
 /// `crypto_ahash_digest` by the driver of `tfm`.
 fn hash_whole(tfm: &HashTfm, message: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, i32> {
     capi::run_sync(tfm.digest(message))
@@ -362,18 +312,17 @@ fn hash_whole(tfm: &HashTfm, message: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, i32
 
 /// What a send leaves of its digest.
 enum FedHash {
-    Open(OpenHash),
+    Open(Box<HashStream>),
     Finished(Zeroizing<Vec<u8>>),
 }
 
 /// Input for the digest `open`, or for a new one, which ends with it unless
 /// `more` follows. After an error the digest is gone.
 fn feed_hash(
-    open: Option<OpenHash>,
+    open: Option<Box<HashStream>>,
     tfm: &HashTfm,
     data: &[u8],
     more: bool,
-    limit: usize,
 ) -> Result<FedHash, i32> {
     if open.is_none() && !more && data.len() <= HASH_MAX_WHOLE {
         let mut message = Zeroizing::new(Vec::new());
@@ -382,19 +331,21 @@ fn feed_hash(
     }
     let mut open = match open {
         Some(open) => open,
-        None => OpenHash::new(tfm)?,
+        None => Box::new(tfm.stream().map_err(crypto_errno)?),
     };
-    open.update(data, limit)?;
-    if more {
-        return Ok(FedHash::Open(open));
-    }
-    open.finish(tfm).map(FedHash::Finished)
+    open.update(data);
+    Ok(if more {
+        FedHash::Open(open)
+    } else {
+        FedHash::Finished(Zeroizing::new(open.finish()))
+    })
 }
 
 #[derive(Default)]
 struct HashCtx {
-    /// The open digest (`hash_ctx::more`).
-    open: Option<OpenHash>,
+    /// The digest that more input follows for (`hash_ctx::more`): the
+    /// running state of the hash, as Linux keeps it, and not the input.
+    open: Option<Box<HashStream>>,
     /// A finished digest the next `recv` returns.
     result: Option<Zeroizing<Vec<u8>>>,
 }
@@ -470,19 +421,26 @@ enum OpKind {
     Rng(RngCtx),
 }
 
-struct OpCtx {
-    /// A request of this socket is running outside the lock.
-    busy: bool,
-    kind: OpKind,
-}
-
 /// An operation socket accepted from a bound socket.
 pub(crate) struct OpSock {
     binding: Arc<Binding>,
     /// Accepted before the transform had its key; every call re-checks
     /// (`nokey_refcnt` of the child).
     nokey: AtomicBool,
-    ctx: IrqSafeSpinLock<OpCtx>,
+    /// `lock_sock`: held by a call from start to end, over its request too.
+    lock: SleepLock,
+    /// Changed only by the holder of `lock`; poll reads it.
+    ctx: IrqSafeSpinLock<OpKind>,
+}
+
+/// The lock of an operation socket, held.
+struct SockGuard<'a>(&'a OpSock);
+
+impl Drop for SockGuard<'_> {
+    /// `release_sock`.
+    fn drop(&mut self) {
+        self.0.lock.release(true);
+    }
 }
 
 impl OpSock {
@@ -494,8 +452,19 @@ impl OpSock {
         Arc::new(OpSock {
             binding,
             nokey: AtomicBool::new(nokey),
-            ctx: IrqSafeSpinLock::new(OpCtx { busy: false, kind }),
+            lock: SleepLock::default(),
+            ctx: IrqSafeSpinLock::new(kind),
         })
+    }
+
+    /// `lock_sock`: sleep until no other call uses the socket, whatever
+    /// signals come. A caller without a stack of its own to sleep on gets
+    /// `EBUSY` instead.
+    fn lock_sock(&self) -> Result<SockGuard<'_>, i32> {
+        match self.lock.acquire(true, |_| false) {
+            Ok(()) => Ok(SockGuard(self)),
+            Err(Interrupted) => Err(EBUSY),
+        }
     }
 
     /// `*_check_key`: a nokey socket becomes keyed once the bound socket
@@ -514,7 +483,7 @@ impl OpSock {
     }
 
     fn poll_mask(&self) -> u32 {
-        match &self.ctx.lock().kind {
+        match &*self.ctx.lock() {
             OpKind::Cipher(c) => c.poll_mask(),
             // `algif_hash` and `algif_rng` have no poll: never ready.
             OpKind::Hash(_) | OpKind::Rng(_) => 0,
@@ -523,7 +492,7 @@ impl OpSock {
 
     /// The readiness a parked send or receive waits on.
     fn wake_mask(&self) -> u32 {
-        match &self.ctx.lock().kind {
+        match &*self.ctx.lock() {
             OpKind::Cipher(c) => c.wake_mask(),
             // Their sends and receives never wait.
             OpKind::Hash(_) | OpKind::Rng(_) => 0,
@@ -741,6 +710,16 @@ impl SocketFile {
             SocketState::Alg(AlgState::Op(op)) => Snapshot::Op(op.clone()),
             _ => Snapshot::Unbound,
         }
+    }
+
+    /// Run `during` while another call has this operation socket.
+    #[doc(hidden)]
+    pub(crate) fn __test_while_busy<R>(&self, during: impl FnOnce() -> R) -> Option<R> {
+        let Snapshot::Op(op) = self.alg_snapshot() else {
+            return None;
+        };
+        let _held = op.lock_sock().ok()?;
+        Some(during())
     }
 
     /// `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)`.
@@ -984,18 +963,17 @@ impl SocketFile {
                 if let Err(e) = op.check_key() {
                     return err(e);
                 }
-                let cloned = {
-                    let ctx = op.ctx.lock();
-                    if ctx.busy {
-                        return err(EBUSY);
-                    }
-                    let OpKind::Hash(h) = &ctx.kind else {
-                        return err(EOPNOTSUPP);
-                    };
-                    match h.open.as_ref().map(OpenHash::try_clone).transpose() {
-                        Ok(open) => HashCtx { open, result: None },
-                        Err(e) => return err(e),
-                    }
+                let _locked = match op.lock_sock() {
+                    Ok(locked) => locked,
+                    Err(e) => return err(e),
+                };
+                let cloned = match &*op.ctx.lock() {
+                    // `crypto_ahash_export`, and `_import` into the new socket.
+                    OpKind::Hash(h) => HashCtx {
+                        open: h.open.clone(),
+                        result: None,
+                    },
+                    _ => return err(EOPNOTSUPP),
                 };
                 OpSock::new(op.binding.clone(), false, OpKind::Hash(cloned))
             }
@@ -1036,6 +1014,10 @@ impl SocketFile {
         if let Err(e) = op.check_key() {
             return err(e);
         }
+        let locked = match op.lock_sock() {
+            Ok(locked) => locked,
+            Err(e) => return err(e),
+        };
         let result = match op.binding.snapshot() {
             Tfm::Hash(tfm) => self.alg_hash_send(&op, &tfm, buf, flags),
             Tfm::Skcipher(tfm) => {
@@ -1044,6 +1026,7 @@ impl SocketFile {
             Tfm::Aead(tfm) => self.alg_cipher_send(&op, tfm.info().iv_size, buf, flags, control),
             Tfm::Rng(_) => self.alg_rng_send(&op, buf),
         };
+        drop(locked);
         self.alg_wake(&op);
         result
     }
@@ -1053,10 +1036,7 @@ impl SocketFile {
         let more = flags & MSG_MORE != 0;
         let open = {
             let mut ctx = op.ctx.lock();
-            if ctx.busy {
-                return err(EBUSY);
-            }
-            let OpKind::Hash(h) = &mut ctx.kind else {
+            let OpKind::Hash(h) = &mut *ctx else {
                 return err(EOPNOTSUPP);
             };
             if h.open.is_none() {
@@ -1068,14 +1048,11 @@ impl SocketFile {
             } else if buf.is_empty() && more {
                 return SocketOpResult::Ok(0);
             }
-            let open = h.open.take();
-            ctx.busy = true;
-            open
+            h.open.take()
         };
-        let fed = feed_hash(open, tfm, buf, more, self.alg_limit());
+        let fed = feed_hash(open, tfm, buf, more);
         let mut ctx = op.ctx.lock();
-        ctx.busy = false;
-        let OpKind::Hash(h) = &mut ctx.kind else {
+        let OpKind::Hash(h) = &mut *ctx else {
             return err(EOPNOTSUPP);
         };
         match fed {
@@ -1111,10 +1088,7 @@ impl SocketFile {
         }
         let limit = self.alg_limit();
         let mut ctx = op.ctx.lock();
-        if ctx.busy {
-            return err(EBUSY);
-        }
-        let OpKind::Cipher(c) = &mut ctx.kind else {
+        let OpKind::Cipher(c) = &mut *ctx else {
             return err(EOPNOTSUPP);
         };
         c.limit = limit;
@@ -1153,7 +1127,7 @@ impl SocketFile {
     /// rng operation sockets have no sendmsg.
     fn alg_rng_send(&self, op: &OpSock, buf: &[u8]) -> SocketOpResult {
         let mut ctx = op.ctx.lock();
-        let OpKind::Rng(r) = &mut ctx.kind else {
+        let OpKind::Rng(r) = &mut *ctx else {
             return err(EOPNOTSUPP);
         };
         if !r.test {
@@ -1176,12 +1150,17 @@ impl SocketFile {
         if let Err(e) = op.check_key() {
             return err(e);
         }
+        let locked = match op.lock_sock() {
+            Ok(locked) => locked,
+            Err(e) => return err(e),
+        };
         let result = match op.binding.snapshot() {
             Tfm::Hash(tfm) => self.alg_hash_recv(&op, &tfm, buf),
             Tfm::Skcipher(tfm) => self.alg_skcipher_recv(&op, &tfm, buf),
             Tfm::Aead(tfm) => self.alg_aead_recv(&op, &tfm, buf),
             Tfm::Rng(shared) => self.alg_rng_recv(&op, &shared, buf),
         };
+        drop(locked);
         self.alg_wake(&op);
         result
     }
@@ -1192,26 +1171,15 @@ impl SocketFile {
         let ds = tfm.digest_size();
         let (open, finished) = {
             let mut ctx = op.ctx.lock();
-            if ctx.busy {
-                return err(EBUSY);
-            }
-            let OpKind::Hash(h) = &mut ctx.kind else {
+            let OpKind::Hash(h) = &mut *ctx else {
                 return err(EOPNOTSUPP);
             };
-            let (open, finished) = (h.open.take(), h.result.take());
-            ctx.busy = open.is_some() || finished.is_none();
-            (open, finished)
+            (h.open.take(), h.result.take())
         };
         let digest = match (open, finished) {
+            (Some(open), _) => Ok(Zeroizing::new(open.finish())),
             (None, Some(digest)) => Ok(digest),
-            (open, _) => {
-                let digest = match open {
-                    Some(open) => open.finish(tfm),
-                    None => hash_whole(tfm, Vec::new()),
-                };
-                op.ctx.lock().busy = false;
-                digest
-            }
+            (None, None) => hash_whole(tfm, Vec::new()),
         };
         let digest = match digest {
             Ok(d) => d,
@@ -1239,10 +1207,7 @@ impl SocketFile {
         let bs = chunk_size(info);
         let (input, enc, iv) = {
             let mut ctx = op.ctx.lock();
-            if ctx.busy {
-                return err(EBUSY);
-            }
-            let OpKind::Cipher(c) = &mut ctx.kind else {
+            let OpKind::Cipher(c) = &mut *ctx else {
                 return err(EOPNOTSUPP);
             };
             let used = c.queue.len();
@@ -1262,7 +1227,6 @@ impl SocketFile {
             if len == 0 {
                 return SocketOpResult::Received { n: 0, peer: None };
             }
-            ctx.busy = true;
             (input, enc, iv)
         };
         let mut input = input;
@@ -1278,14 +1242,12 @@ impl SocketFile {
             tfm.decrypt(&iv, data)
         };
         let out = capi::run_sync(fut).map(Zeroizing::new);
-        let mut ctx = op.ctx.lock();
-        ctx.busy = false;
         let out = match out {
             Ok(o) if o.len() == len => o,
             Ok(_) => return err(EINVAL),
             Err(e) => return err(crypto_errno(e)),
         };
-        if let OpKind::Cipher(c) = &mut ctx.kind {
+        if let OpKind::Cipher(c) = &mut *op.ctx.lock() {
             let last_ct = if enc {
                 &out[len.saturating_sub(iv.len())..]
             } else {
@@ -1295,7 +1257,6 @@ impl SocketFile {
                 c.iv = Zeroizing::new(next);
             }
         }
-        drop(ctx);
         buf[..len].copy_from_slice(&out);
         SocketOpResult::Received { n: len, peer: None }
     }
@@ -1306,10 +1267,7 @@ impl SocketFile {
         let authsize = tfm.tag_len();
         let (input, enc, iv, assoclen, outlen) = {
             let mut ctx = op.ctx.lock();
-            if ctx.busy {
-                return err(EBUSY);
-            }
-            let OpKind::Cipher(c) = &mut ctx.kind else {
+            let OpKind::Cipher(c) = &mut *ctx else {
                 return err(EOPNOTSUPP);
             };
             if !c.init || c.more {
@@ -1340,7 +1298,6 @@ impl SocketFile {
             let input = take_front(&mut c.queue, assoclen + text);
             c.init = c.more;
             let iv = Zeroizing::new(c.iv.to_vec());
-            ctx.busy = true;
             (input, enc, iv, assoclen, outlen)
         };
         let aad = input[..assoclen].to_vec();
@@ -1351,7 +1308,6 @@ impl SocketFile {
             tfm.open(&iv, aad, text)
         };
         let out = capi::run_sync(fut).map(Zeroizing::new);
-        op.ctx.lock().busy = false;
         let out = match out {
             Ok(o) => o,
             Err(e) => return err(crypto_errno(e)),
@@ -1376,7 +1332,7 @@ impl SocketFile {
     ) -> SocketOpResult {
         let addtl = {
             let mut ctx = op.ctx.lock();
-            match &mut ctx.kind {
+            match &mut *ctx {
                 OpKind::Rng(r) => r.addtl.take(),
                 _ => return err(EOPNOTSUPP),
             }

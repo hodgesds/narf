@@ -200,8 +200,8 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    if let Some(ret) = tty_background_access(task, endpoint.ops.as_ref(), false) {
-        ctx.set_return(SyscallReturn::ok(ret as u64));
+    if let Err(denied) = tty_job_control(task, endpoint.ops.as_ref()) {
+        denied.finish(ctx);
         return;
     }
 

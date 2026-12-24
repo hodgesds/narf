@@ -174,8 +174,7 @@ when an address is requested); accepted before the key, it answers `ENOKEY`
 until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
 short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
 digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
-none of its input; a hash without one keeps its input, up to the queue limit
-of a cipher socket (`ENOMEM` past it). Cipher
+none of its input, so its message may be of any length. Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
@@ -186,8 +185,8 @@ instantiated on `bind` as on any crypto API lookup. AEAD
 input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
 sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
 `af_alg_poll` for cipher sockets and reports nothing for hash and rng
-sockets. Two concurrent requests on one operation socket: the second is
-`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+sockets. Of two concurrent calls on one operation socket the second sleeps
+until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
 
@@ -1021,19 +1020,39 @@ translated only by the querying `TIOCGPGRP`/`TIOCGSID` syscall. A slave query
 requires that slave to be the caller's controlling tty; a master query bypasses
 that ownership check. `TIOCSPGRP` on either endpoint requires the caller to
 control the slave and distinguishes `ENOTTY`, `EFAULT`, `EINVAL`, `ESRCH`, and
-`EPERM` in Linux order. NARF has no authenticated ambient `CAP_SYS_ADMIN`
-bridge, so for a pty, tty stealing and the unreadable-fd privileged bypass fail
-closed with `EPERM`; emulated capset masks and uid zero never authorize them.
+`EPERM` in Linux order. `CAP_SYS_ADMIN` takes a pty that another session has
+when the `TIOCSCTTY` argument is 1, which leaves that session without a
+terminal, and acquires one through an unreadable fd. `TIOCNOTTY` is `ENOTTY`
+unless the fd is a slave that is the caller's controlling tty. A member of the
+session gives it up for itself; the leader gives it up for the session, with
+`SIGHUP` and `SIGCONT` to the foreground process group. A leader that exits
+does the same with `SIGHUP` alone. When the slave is hung up (the master
+closes, `TIOCVHANGUP`, or `vhangup(2)` by a process whose controlling tty it
+is) the session loses it, its leader gets `SIGHUP` and `SIGCONT`, and the
+foreground process group gets both when that leader exits, or at once if it is
+gone. Every one of these leaves the terminal free for another session.
+A process whose group is not in the foreground of its controlling tty stops
+with `SIGTTIN` when it reads it and with `SIGTTOU` when it changes it
+(`TCSETS*`, `TIOCSPGRP`, `TCSBRK`, `TCXONC`, `TCFLSH`, `TIOCSETD`), before the
+argument is looked at, and makes the call again when it continues
+(`tty_check_change`). With `SIGTTOU` blocked or ignored the change goes ahead;
+with `SIGTTIN` blocked or ignored the read is `EIO`. An orphaned group gets no
+signal but `EIO` (`TIOCSPGRP` `ENOTTY`). A group that an exit orphans while one
+of its processes is stopped gets `SIGHUP` and `SIGCONT`
+(`kill_orphaned_pgrp`).
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
 session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
 acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a console tty other
-than `/dev/console` and `/dev/tty0` for reading without `O_NOCTTY` acquires it
-for a session leader that has no terminal, if no session holds it. A read from
-the background is checked with the same test of ownership, and `TIOCNOTTY` on a
-console tty that is not the caller's terminal is `ENOTTY`.
+fd) whatever the argument, and leaves it to both. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`,
+by path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+terminal, if no session holds it. A read from the background is checked with
+the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
+caller's terminal is `ENOTTY`. When a session leader exits, the foreground
+process group of its console gets `SIGHUP`, but the files that are still open
+on it are not hung up.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs

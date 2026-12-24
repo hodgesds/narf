@@ -1336,8 +1336,8 @@ fn smoke_console_ioctl_unknown_cmd_returns_enotty() -> TestResult {
 kernel_test_in!("userspace", smoke_console_ioctl_unknown_cmd_returns_enotty);
 
 // KDSIGACCEPT (0x4B4E) — systemd-PID-1 arms the console kbrequest signal
-// during early init. NARF accepts it as a no-op success so the boot log
-// doesn't carry "Failed to enable kbrequest handling".
+// during early init. The caller has every capability here, so it succeeds:
+// otherwise the boot log carries "Failed to enable kbrequest handling".
 #[allow(dead_code)] // TODO(narf): used only on x86_64 today
 fn smoke_console_ioctl_kdsigaccept_ok() -> TestResult {
     use crate::{
@@ -1385,12 +1385,12 @@ fn smoke_console_ioctl_kdsigaccept_ok() -> TestResult {
             false
         }
     }
-    // arg1 = KDSIGACCEPT; arg2 carries the requested signal number (ignored).
+    // arg1 = KDSIGACCEPT; arg2 is the requested signal's number.
     let mut ctx = FakeCtx {
         args: SyscallArgs {
             arg0: 0, // /dev/console (fd 0)
             arg1: fd::KDSIGACCEPT as u64,
-            arg2: 10, // SIGUSR1 — accepted and ignored
+            arg2: 10, // SIGUSR1
             ..SyscallArgs::default()
         },
         ret: None,
