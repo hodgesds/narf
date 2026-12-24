@@ -3956,7 +3956,8 @@ kernel_test_in!(
 //
 // The frame allocator charges user pages to the allocating task's memory
 // cgroup, records the cgroup on the frame, and uncharges that recorded cgroup
-// when the page is finally freed. Kernel memory is never charged. These tests
+// when the page is finally freed. A kernel allocation charges nothing by
+// itself; the owner of an object may (`narf_memory::KernelCharge`). These tests
 // drive real allocations with a test pid provider that names the "current"
 // task, so the charge and the free can come from different tasks.
 

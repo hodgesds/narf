@@ -23,7 +23,7 @@
 //! group validation rules are testable without a PMU (QEMU TCG has none).
 
 use alloc::boxed::Box;
-use alloc::vec;
+use alloc::vec::Vec;
 use narf_lib::cpumask::CpuMask;
 
 /// `ctx_task` value of a CPU on which no tracked task is switched in.
@@ -42,11 +42,15 @@ pub(crate) struct CpuVec<T: Copy> {
 }
 
 impl<T: Copy> CpuVec<T> {
-    pub(crate) fn new(absent: T, cpus: usize) -> Self {
-        Self {
-            vals: vec![absent; cpus].into_boxed_slice(),
+    /// `None` when there is no memory for it.
+    pub(crate) fn try_new(absent: T, cpus: usize) -> Option<Self> {
+        let mut vals = Vec::new();
+        vals.try_reserve_exact(cpus).ok()?;
+        vals.resize(cpus, absent);
+        Some(Self {
+            vals: vals.into_boxed_slice(),
             absent,
-        }
+        })
     }
 
     /// Whether `cpu` has a value of its own.
@@ -101,14 +105,19 @@ pub(crate) struct TimeLedger {
 }
 
 impl TimeLedger {
-    /// A ledger for CPU ids `0..cpus`.
-    pub(crate) fn new(cpus: usize) -> Self {
-        Self {
+    /// A ledger for CPU ids `0..cpus`, `None` without memory for it.
+    pub(crate) fn try_new(cpus: usize) -> Option<Self> {
+        Some(Self {
             enabled_total: 0,
             running_total: 0,
-            enabled_since: CpuVec::new(0, cpus),
-            running_since: CpuVec::new(0, cpus),
-        }
+            enabled_since: CpuVec::try_new(0, cpus)?,
+            running_since: CpuVec::try_new(0, cpus)?,
+        })
+    }
+
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn new(cpus: usize) -> Self {
+        Self::try_new(cpus).expect("memory for a test's ledger")
     }
 
     /// Whether the event is INACTIVE or ACTIVE in a context switched in on
@@ -210,13 +219,24 @@ pub(crate) struct SchedState<C: Copy> {
 
 impl<C: Copy> SchedState<C> {
     /// State for CPU ids `0..cpus`; a live event passes
-    /// `narf_lib::smp::cpu_id_bound()`.
+    /// `narf_lib::smp::cpu_id_bound()`. `None` when there is no memory for it.
+    pub(crate) fn try_new(cpus: usize) -> Option<Self> {
+        Some(Self {
+            slots: CpuVec::try_new(None, cpus)?,
+            ctx_task: CpuVec::try_new(NO_TASK, cpus)?,
+            times: TimeLedger::try_new(cpus)?,
+        })
+    }
+
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn new(cpus: usize) -> Self {
-        Self {
-            slots: CpuVec::new(None, cpus),
-            ctx_task: CpuVec::new(NO_TASK, cpus),
-            times: TimeLedger::new(cpus),
-        }
+        Self::try_new(cpus).expect("memory for a test's scheduling state")
+    }
+
+    /// The heap memory of a state for `cpus` CPU ids: the slot, the task and
+    /// the two open intervals of each.
+    pub(crate) const fn footprint(cpus: usize) -> usize {
+        cpus * (core::mem::size_of::<Option<Slot<C>>>() + 3 * core::mem::size_of::<u64>())
     }
 
     /// Whether the event keeps state for `cpu`. It cannot count on a CPU

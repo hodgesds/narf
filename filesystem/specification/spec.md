@@ -1912,16 +1912,18 @@ without it, no PSI cgroup ABI is present. The current PSI implementation
 reports Linux-shaped zero counters and does not yet implement pressure-trigger
 writes or poll notifications.
 
-What the memory controller charges is user memory only, as in Linux without
-`__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
+What the memory controller charges by itself is user memory only, as in Linux
+without `__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
 tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
-is charged to no cgroup, so no kernel allocation can be refused by a cgroup
-limit. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
+is charged to no cgroup when it is allocated, so no kernel allocation can be
+refused by a cgroup limit. The owner of an object that a task has the kernel
+make may charge it (`narf_memory::KernelCharge`, today a perf event); that is
+`kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
 1..=65535); the allocator records it on each charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
-running at the time. `memory.current` therefore equals the user memory a
-cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
+running at the time. `memory.current` therefore equals the user memory and the
+charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
 offline but keeps its id and counters until `memory.current` and
 `memory.swap.current` reach 0, so
@@ -4728,8 +4730,8 @@ pub fn persistent_expiry() -> u32;             // boots 259200
 
 // procfs::sys_kernel
 pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2; boots 0
-pub const PERF_EVENT_PARANOID_DEFAULT: i32; // 1
-pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid; boots 1
+pub const PERF_EVENT_PARANOID_DEFAULT: i32; // 2
+pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid; boots 2
 pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else InvalidData
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
@@ -4756,17 +4758,16 @@ continue, any other offset re-renders from the start).
 
 `kernel.kptr_restrict` is a 0644 sysctl, `proc_dointvec_minmax_sysadmin`
 over `[0, 2]`: a write needs `CAP_SYS_ADMIN` (`EPERM` otherwise, whatever the
-file mode allowed) and anything else is `EINVAL`. It boots at **0**, Linux's
-compiled-in value, and `kernel.perf_event_paranoid` boots at **1**: the pair
-under which an unprivileged `perf record -p PID` sees `_stext`, records its
-kernel reference relocation symbol, and may take kernel samples for its own
-task. Linux distributions raise both from sysctl.d (systemd's
-`50-default.conf`: `kptr_restrict=1`, `perf_event_paranoid=3`) and give perf
-file capabilities instead; NARF has no sysctl.d pass, so booting at the
-distribution values left an ordinary user's perf with zeroed addresses. The
-distribution posture is an administrator's explicit
-`sysctl kernel.kptr_restrict=1 kernel.perf_event_paranoid=3`; **2** (hidden
-from everyone) likewise, never the boot state.
+file mode allowed) and anything else is `EINVAL`. It boots at **0** and
+`kernel.perf_event_paranoid` at **2**, Linux's compiled-in values: an ordinary
+user profiles its own tasks in user mode and reads zeros from
+`/proc/kallsyms`; kernel samples need `CAP_PERFMON`, addresses `CAP_SYSLOG`.
+`sysctl.kernel.perf_event_paranoid=1` on the kernel command line
+(`do_sysctl_args`; `apply_boot_args` reads this one name) or a write of 1
+lets every user profile the kernel for its own tasks and, at
+`kptr_restrict` 0, read the addresses that takes.
+`kernel.dmesg_restrict` is a read-only 1, the value of a Linux built with
+`CONFIG_SECURITY_DMESG_RESTRICT`: `syslog(2)` needs `CAP_SYSLOG`.
 
 `ProcFile` gains a per-open hook, the analogue of `proc_ops::proc_open`:
 
