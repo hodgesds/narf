@@ -23,8 +23,10 @@
 //! `size / frame_size` and is capped at 2^31 so wrap-arithmetic on
 //! the indices can't alias.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Invoke};
@@ -112,6 +114,8 @@ pub struct Umem {
     /// are remapped directly to `desc.base_phys` so they share physical RAM
     /// without mirroring.
     kernel_mirror_addr: AtomicU64,
+    /// What its owner was charged for the backing store, given back with it.
+    _account: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl core::fmt::Debug for Umem {
@@ -132,6 +136,13 @@ impl Umem {
     /// Linux ref: `xdp_umem_create` /
     /// `xdp_umem_reg` in `net/xdp/xdp_umem.c`.
     pub fn register(size: u32, frame_size: u32) -> Result<Arc<Self>, UmemError> {
+        Self::register_accounted(size, frame_size, None)
+    }
+
+    /// The number of frames of a region that [`Self::register`] can make, if
+    /// there is memory for it. The error is `InvalidFrameSize`,
+    /// `InvalidSize` or `TooManyFrames`.
+    pub fn check_geometry(size: u32, frame_size: u32) -> Result<u32, UmemError> {
         if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE).contains(&frame_size) || !frame_size.is_power_of_two()
         {
             return Err(UmemError::InvalidFrameSize);
@@ -143,6 +154,17 @@ impl Umem {
         if nb_frames > MAX_NB_FRAMES {
             return Err(UmemError::TooManyFrames);
         }
+        Ok(nb_frames)
+    }
+
+    /// [`Self::register`] for an owner who was charged for the memory:
+    /// `account` is dropped when the backing store is freed.
+    pub fn register_accounted(
+        size: u32,
+        frame_size: u32,
+        account: Option<Box<dyn Any + Send + Sync>>,
+    ) -> Result<Arc<Self>, UmemError> {
+        let nb_frames = Self::check_geometry(size, frame_size)?;
         // Backing store. The DmaBuffer is page-rounded; we use `size`
         // up to the buffer's actual length as the live region.
         let buf = narf_io::alloc_coherent(size as usize, DomainId::USERSPACE_K)
@@ -163,6 +185,7 @@ impl Umem {
             revoked: AtomicBool::new(false),
             leased: (0..nb_frames).map(|_| AtomicU8::new(0)).collect(),
             kernel_mirror_addr: AtomicU64::new(0),
+            _account: account,
         }))
     }
 

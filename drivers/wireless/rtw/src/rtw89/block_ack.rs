@@ -28,6 +28,11 @@ pub(super) const STATUS_REQUEST_DECLINED: u16 = 37;
 pub(super) const STATUS_INVALID_QOS_PARAM: u16 = 38;
 /// `WLAN_REASON_QSTA_TIMEOUT`.
 pub(super) const REASON_TIMEOUT: u16 = 39;
+/// `WLAN_REASON_QSTA_REQUIRE_SETUP`.
+pub(super) const REASON_REQUIRE_SETUP: u16 = 38;
+/// `WLAN_EID_ADDBA_EXT` and its `IEEE80211_ADDBA_EXT_NO_FRAG`.
+const EID_ADDBA_EXT: u8 = 159;
+const ADDBA_EXT_NO_FRAG: u8 = 1;
 
 /// Parsed ADDBA Request (IEEE 802.11 9.6.4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +44,8 @@ pub(super) struct Request {
     pub(super) buf_size: u16,
     pub(super) timeout: u16,
     pub(super) ssn: u16,
+    /// Data octet of the ADDBA Extension element, 0 without one.
+    pub(super) ext: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +73,20 @@ fn le16(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]))
 }
 
+/// `ieee80211_retrieve_addba_ext_data`: the element's data octet, else 0.
+fn extension(mut elements: &[u8]) -> u8 {
+    while let [id, length, rest @ ..] = elements {
+        let Some(body) = rest.get(..usize::from(*length)) else {
+            return 0;
+        };
+        if *id == EID_ADDBA_EXT {
+            return body.first().copied().unwrap_or(0);
+        }
+        elements = &rest[body.len()..];
+    }
+    0
+}
+
 /// Unprotected unicast Block Ack action (category 3) from `peer` to `own`.
 pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<Action> {
     if frame.len() < 26
@@ -91,6 +112,7 @@ pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<
                 buf_size: capab >> 6,
                 timeout,
                 ssn: ssc >> 4,
+                ext: extension(frame.get(33..).unwrap_or(&[])),
             })
         }
         1 => {
@@ -115,18 +137,23 @@ pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<
     })
 }
 
+/// `IEEE80211_MAX_AMPDU_BUF_HT` and `IEEE80211_MAX_AMPDU_BUF_HE`: the most a
+/// peer of that kind may ask for.
+const PEER_BUF_HT: u16 = 64;
+const PEER_BUF_HE: u16 = 256;
+
 /// `__ieee80211_start_rx_ba_session` admission: (status, buffer size).
-/// Only an HT link may run Block Ack; delayed policy is refused because
-/// rtw89 does not advertise `IEEE80211_HT_CAP_DELAY_BA`. An oversize
-/// `buf_size` is clamped to `MAX_BUF`, not declined: Linux
-/// `agg-rx.c` clamps to `sta->max_rx_aggregation_subframes` (64 for
-/// rtw89) and replies SUCCESS, so an HE AP requesting 128/256 still
-/// gets an aggregation session (issue #2947 divergence D5).
-pub(super) fn decide(request: &Request, ht: bool) -> (u16, u16) {
-    if !ht || request.tid > 7 {
+/// A peer needs HT or HE; on 6 GHz it has HE alone. Delayed policy is refused
+/// because rtw89 does not advertise `IEEE80211_HT_CAP_DELAY_BA`, and so is a
+/// buffer larger than the peer's kind may have. A valid size above `MAX_BUF`
+/// (`sta->max_rx_aggregation_subframes`) is clamped and accepted, so an HE
+/// peer that asks for 128 or 256 gets its session.
+pub(super) fn decide(request: &Request, ht: bool, he: bool) -> (u16, u16) {
+    if !ht && !he || request.tid > 7 {
         return (STATUS_REQUEST_DECLINED, 0);
     }
-    if request.policy != 1 {
+    let most = if he { PEER_BUF_HE } else { PEER_BUF_HT };
+    if request.policy != 1 || request.buf_size > most {
         return (STATUS_INVALID_QOS_PARAM, 0);
     }
     let buf = if request.buf_size == 0 {
@@ -148,13 +175,16 @@ fn header(own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
 
 /// `ieee80211_send_addba_resp`: policy immediate, A-MSDU supported
 /// (Linux rtw89 sets `SUPPORTS_AMSDU_IN_AMPDU`, core.c; the station
-/// de-aggregates RX A-MSDU, audit #2947 D4/D6), the request's timeout.
+/// de-aggregates RX A-MSDU, audit #2947 D4/D6), the request's timeout. An HE
+/// peer also gets the extension element of `ieee80211_add_addbaext`: no
+/// fragments in the A-MPDU, unless its own element asks for less.
 pub(super) fn addba_response(
     own: [u8; 6],
     peer: [u8; 6],
     request: &Request,
     status: u16,
     buf: u16,
+    he: bool,
 ) -> Vec<u8> {
     let mut bytes = header(own, peer);
     let capab = 1u16 | 1 << 1 | u16::from(request.tid & 0xf) << 2 | buf << 6;
@@ -162,6 +192,13 @@ pub(super) fn addba_response(
     bytes.extend_from_slice(&status.to_le_bytes());
     bytes.extend_from_slice(&capab.to_le_bytes());
     bytes.extend_from_slice(&request.timeout.to_le_bytes());
+    if he {
+        let data = match request.ext {
+            0 => ADDBA_EXT_NO_FRAG,
+            asked => ADDBA_EXT_NO_FRAG & asked,
+        };
+        bytes.extend_from_slice(&[EID_ADDBA_EXT, 1, data]);
+    }
     bytes
 }
 
@@ -173,6 +210,11 @@ pub(super) fn delba(own: [u8; 6], peer: [u8; 6], tid: u8, reason: u16) -> Vec<u8
     bytes.extend_from_slice(&params.to_le_bytes());
     bytes.extend_from_slice(&reason.to_le_bytes());
     bytes
+}
+
+/// One of our `delba` frames for `tid`.
+pub(super) fn ends_session(frame: &[u8], tid: u8) -> bool {
+    frame.get(24..26) == Some(&[3, 2][..]) && le16(frame, 26) == Some(u16::from(tid & 0xf) << 12)
 }
 
 /// `ieee80211_send_delba` from the originator side (`WLAN_BACK_INITIATOR`).
@@ -220,7 +262,7 @@ pub(super) fn addba_request(
     bytes.extend_from_slice(&0u16.to_le_bytes());
     bytes.extend_from_slice(&((ssn & 0x0fff) << 4).to_le_bytes());
     if he {
-        bytes.extend_from_slice(&[159, 1, 1]);
+        bytes.extend_from_slice(&[EID_ADDBA_EXT, 1, ADDBA_EXT_NO_FRAG]);
     }
     bytes
 }
@@ -396,9 +438,15 @@ pub(super) fn bar(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<(u8, u16)
     Some(((control >> 12) as u8, le16(frame, 18)? >> 4))
 }
 
-/// QoS DATA (TID, sequence) for reorder admission.
+/// QoS DATA (TID, sequence) for reorder admission. Group and No Ack frames have
+/// no place in the order (`ieee80211_rx_reorder_ampdu`).
 pub(super) fn qos_sequence(frame: &[u8]) -> Option<(u8, u16)> {
-    if frame.len() < 26 || frame[0] != 0x88 || frame[22] & 0xf != 0 {
+    if frame.len() < 26
+        || frame[0] != 0x88
+        || frame[4] & 1 != 0
+        || frame[22] & 0xf != 0
+        || frame[24] & 0x60 == 0x20
+    {
         return None;
     }
     Some((
@@ -413,6 +461,31 @@ pub(super) struct Session<T> {
     pub(super) timeout_tu: u16,
     pub(super) last_ms: u64,
     pub(super) ssn: u16,
+    /// Dialog token of the request that started it (`tid_rx_token`).
+    pub(super) token: u8,
+    /// A frame of the session's own sequence range was seen.
+    pub(super) started: bool,
+}
+impl<T> Session<T> {
+    /// `ieee80211_sta_manage_reorder_buf`: until the session has started, a
+    /// frame older than its SSN was sent before it and goes up as it came.
+    pub(super) fn precedes(&mut self, sequence: u16) -> bool {
+        if !self.started {
+            let head = self.reorder.head();
+            self.started = head.is_none_or(|head| sequence.wrapping_sub(head) & 4095 <= 2048);
+        }
+        !self.started
+    }
+    /// Status for a request that repeats the session's own token, which
+    /// starts nothing new: the timeout cannot change
+    /// (`__ieee80211_start_rx_ba_session`).
+    pub(super) fn repeated(&self, request: &Request) -> Option<u16> {
+        (self.token == request.token).then_some(if self.timeout_tu == request.timeout {
+            STATUS_SUCCESS
+        } else {
+            STATUS_REQUEST_DECLINED
+        })
+    }
 }
 
 #[cfg(feature = "kernel-test")]

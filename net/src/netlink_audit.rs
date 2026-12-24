@@ -15,7 +15,6 @@ use alloc::vec::Vec;
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
-const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
 
@@ -95,9 +94,6 @@ fn build_one(request: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
     let kind = u16::from_ne_bytes(request[4..6].try_into().map_err(|_| ())?);
     let flags = u16::from_ne_bytes(request[6..8].try_into().map_err(|_| ())?);
     let seq = u32::from_ne_bytes(request[8..12].try_into().map_err(|_| ())?);
-    if flags & NLM_F_REQUEST == 0 {
-        return Ok(alloc::vec![error(EINVAL, seq, request)]);
-    }
     let mut replies = match kind {
         AUDIT_GET => alloc::vec![status(seq)],
         // `audit_receive_msg` answers AUDIT_LIST_RULES with the rule list
@@ -156,6 +152,8 @@ pub fn build_replies(datagram: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
 mod tests {
     use super::*;
 
+    const NLM_F_REQUEST: u16 = 1;
+
     fn request(kind: u16, flags: u16, seq: u32) -> Vec<u8> {
         frame(kind, flags | NLM_F_REQUEST, seq, &[])
     }
@@ -186,6 +184,18 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/netlink_audit", set_requires_native_authority);
+
+    /// `audit_receive` does not ask for `NLM_F_REQUEST`.
+    fn a_message_need_not_be_a_request() -> narf_kernel_test::TestResult {
+        let replies = build_replies(&frame(AUDIT_GET, 0, 7, &[])).unwrap();
+        narf_kernel_test::kt_assert_eq!(replies.len(), 1);
+        narf_kernel_test::kt_assert_eq!(
+            u16::from_ne_bytes(replies[0][4..6].try_into().unwrap()),
+            AUDIT_GET
+        );
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_audit", a_message_need_not_be_a_request);
 
     fn userspace_records_are_acknowledged_when_audit_is_disabled() -> narf_kernel_test::TestResult {
         let replies = build_replies(&request(AUDIT_FIRST_USER_MSG, NLM_F_ACK, 9)).unwrap();

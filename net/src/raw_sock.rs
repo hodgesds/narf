@@ -923,23 +923,24 @@ impl PacketSock {
         self.sendmsg_sockc(data, name, sockc, launch_time_ns, priority)
     }
 
-    /// `packet_sendmsg` → `packet_snd` with the send's `sockcm_cookie`:
-    /// its `tsflags` (`skb_setup_tx_timestamp`: `SKBTX_HW_TSTAMP`,
-    /// `SKBTX_SW_TSTAMP`, `SKBTX_SCHED_TSTAMP` and the `OPT_ID` key), the
-    /// launch time (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`,
-    /// the socket's `SO_PRIORITY`: `packet_snd` sets it on every frame).
-    pub fn sendmsg_sockc(
-        self: &Arc<Self>,
-        data: &[u8],
-        name: Option<&[u8]>,
-        sockc: crate::sock_tstamp::Sockcm,
-        launch_time_ns: Option<u64>,
-        priority: u32,
-    ) -> Result<usize, i32> {
-        if self.sock_type == SOCK_PACKET {
-            return self.sendmsg_spkt(data, name);
+    /// The link-layer header that a frame to send brings itself, on top of the
+    /// device's MTU.
+    fn snd_reserve(&self) -> usize {
+        if self.sock_type == SOCK_RAW {
+            ETH_HDR_LEN
+        } else {
+            0
         }
-        let len = data.len();
+    }
+
+    /// What `packet_snd` settles before it copies a frame of `len` bytes: the
+    /// device, the protocol and the link-layer destination, and that the
+    /// device is up and may take that much.
+    fn snd_target(
+        &self,
+        len: usize,
+        name: Option<&[u8]>,
+    ) -> Result<(NetDev, u16, Option<[u8; 6]>), i32> {
         let (dev, proto, daddr): (Option<NetDev>, u16, Option<[u8; 6]>) = match name {
             None => {
                 let (dev_index, num) = {
@@ -986,24 +987,51 @@ impl PacketSock {
         if !dev.up {
             return Err(errno::ENETDOWN);
         }
-        let reserve = if self.sock_type == SOCK_RAW {
-            ETH_HDR_LEN
-        } else {
-            0
-        };
-        let mtu = dev.mtu as usize;
-        if len > mtu + reserve + VLAN_HLEN {
+        if len > dev.mtu as usize + self.snd_reserve() + VLAN_HLEN {
             return Err(errno::EMSGSIZE);
         }
+        // `dev_hard_header` → `eth_header`, which only loopback lets go
+        // without a destination.
+        if self.sock_type == SOCK_DGRAM && daddr.is_none() && dev.hatype != ARPHRD_LOOPBACK {
+            return Err(errno::EINVAL);
+        }
+        Ok((dev, proto, daddr))
+    }
+
+    /// The errno with which a send of `len` bytes fails before its data is
+    /// copied, if it does.
+    pub fn check_send(&self, len: usize, name: Option<&[u8]>) -> Result<(), i32> {
+        if self.sock_type == SOCK_PACKET {
+            self.spkt_target(len, name).map(|_| ())
+        } else {
+            self.snd_target(len, name).map(|_| ())
+        }
+    }
+
+    /// `packet_sendmsg` → `packet_snd` with the send's `sockcm_cookie`:
+    /// its `tsflags` (`skb_setup_tx_timestamp`: `SKBTX_HW_TSTAMP`,
+    /// `SKBTX_SW_TSTAMP`, `SKBTX_SCHED_TSTAMP` and the `OPT_ID` key), the
+    /// launch time (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`,
+    /// the socket's `SO_PRIORITY`: `packet_snd` sets it on every frame).
+    pub fn sendmsg_sockc(
+        self: &Arc<Self>,
+        data: &[u8],
+        name: Option<&[u8]>,
+        sockc: crate::sock_tstamp::Sockcm,
+        launch_time_ns: Option<u64>,
+        priority: u32,
+    ) -> Result<usize, i32> {
+        if self.sock_type == SOCK_PACKET {
+            return self.sendmsg_spkt(data, name);
+        }
+        let len = data.len();
+        let (dev, proto, daddr) = self.snd_target(len, name)?;
+        let reserve = self.snd_reserve();
+        let mtu = dev.mtu as usize;
         let frame = if self.sock_type == SOCK_DGRAM {
             // `dev_hard_header` → `eth_header`.
-            let daddr = match daddr {
-                Some(a) => a,
-                None if dev.hatype == ARPHRD_LOOPBACK => [0; 6],
-                None => return Err(errno::EINVAL),
-            };
             let mut frame = Vec::with_capacity(ETH_HDR_LEN + len);
-            frame.extend_from_slice(&daddr);
+            frame.extend_from_slice(&daddr.unwrap_or_default());
             frame.extend_from_slice(&dev.dev_addr);
             let h_proto = if proto != ETH_P_802_3 && proto != ETH_P_802_2 {
                 proto
@@ -1105,8 +1133,9 @@ impl PacketSock {
         self.sync_readiness(&g);
         Ok(record)
     }
-    /// `packet_sendmsg_spkt`.
-    fn sendmsg_spkt(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
+    /// What `packet_sendmsg_spkt` settles before it copies a frame of `len`
+    /// bytes: the device and the protocol.
+    fn spkt_target(&self, len: usize, name: Option<&[u8]>) -> Result<(NetDev, u16), i32> {
         let Some(sa) = name else {
             return Err(errno::ENOTCONN);
         };
@@ -1130,15 +1159,20 @@ impl PacketSock {
         if !dev.up {
             return Err(errno::ENETDOWN);
         }
-        let len = data.len();
-        let mtu = dev.mtu as usize;
-        if len > mtu + ETH_HDR_LEN + VLAN_HLEN {
+        if len > dev.mtu as usize + ETH_HDR_LEN + VLAN_HLEN {
             return Err(errno::EMSGSIZE);
         }
+        Ok((dev, proto))
+    }
+
+    /// `packet_sendmsg_spkt`.
+    fn sendmsg_spkt(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
+        let len = data.len();
+        let (dev, proto) = self.spkt_target(len, name)?;
         if len < ETH_HDR_LEN {
             return Err(errno::EINVAL);
         }
-        if len > mtu + ETH_HDR_LEN && !extra_vlan_len_allowed(&dev, data) {
+        if len > dev.mtu as usize + ETH_HDR_LEN && !extra_vlan_len_allowed(&dev, data) {
             return Err(errno::EMSGSIZE);
         }
         let Some(snap) = crate::iface::by_index_in(self.net_ns_id, dev.ifindex) else {

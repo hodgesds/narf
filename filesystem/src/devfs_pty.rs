@@ -618,6 +618,51 @@ struct PtyControl {
     fg_pgrp: u64,
 }
 
+/// `tty->atomic_write_lock`: a `write(2)` holds it until its last byte is in
+/// the other end's queue, so two writes that wait for room do not mix.
+#[derive(Debug)]
+pub struct WriteLock {
+    held: AtomicBool,
+    wait: narf_lib::readiness::WaitQueue,
+}
+
+impl WriteLock {
+    const fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            wait: narf_lib::readiness::WaitQueue::new(),
+        }
+    }
+
+    /// `mutex_trylock`.
+    pub fn try_lock(&self) -> bool {
+        self.held
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Release the lock and wake whoever waits for it.
+    pub fn unlock(&self) {
+        self.held.store(false, Ordering::Release);
+        self.wait.wake(crate::POLL_OUT);
+    }
+
+    /// Whether the lock is free, for a waiter to try again.
+    pub fn is_free(&self) -> bool {
+        !self.held.load(Ordering::Acquire)
+    }
+
+    /// Have `waker` woken when the lock is released, for the waiter `id`.
+    pub fn arm(&self, id: u64, waker: &core::task::Waker) {
+        let _ = self.wait.arm(id, crate::POLL_OUT, waker, || 0);
+    }
+
+    /// Forget the waiter `id`.
+    pub fn disarm(&self, id: u64) {
+        self.wait.disarm(id);
+    }
+}
+
 /// Shared state for one pseudoterminal pair.
 ///
 /// Linux ref: `drivers/tty/pty.c` `struct tty_struct` (paired)
@@ -747,6 +792,11 @@ pub struct Pty {
     /// the other.
     pub(crate) master_closed: AtomicBool,
 
+    /// How often the slave was hung up. `__tty_hangup` gives every open file
+    /// of the tty `hung_up_tty_fops`; a [`PtySlave`] opened before the last
+    /// hangup is such a file, one opened after it is not.
+    hangups: AtomicU32,
+
     /// Wave-76: slave-lock flag (TIOCSPTLCK). After ptmx_open the slave
     /// is locked; userspace calls unlockpt() / TIOCSPTLCK(0) before
     /// `open("/dev/pts/N")`. While locked, `DevPts::lookup` returns
@@ -760,6 +810,10 @@ pub struct Pty {
     /// `pty.c`: `tty->link->packet`. KDE's KPtyDevice (konsole) enables this
     /// and relies on the framing; without it its read loop desyncs.
     pub(crate) packet: AtomicBool,
+
+    /// One `write(2)` at a time on each end.
+    master_writer: WriteLock,
+    slave_writer: WriteLock,
 }
 
 impl core::fmt::Debug for Pty {
@@ -843,9 +897,7 @@ impl Pty {
                 st.held() + Self::MASTER_WRITE_MIN_ROOM <= PTY_INPUT_MAX,
             )
         };
-        // With no slave open a write into a full queue fails instead of
-        // waiting, so it does not block either.
-        if room || self.slave_opens.load(Ordering::Acquire) == 0 {
+        if room {
             mask |= crate::POLL_OUT;
         }
         if !stopped && self.slave_tx_to_master.len() > 0 {
@@ -866,13 +918,11 @@ impl Pty {
     const SLAVE_WRITE_MIN_ROOM: usize = 8;
 
     /// Level readiness of the SLAVE endpoint — shared by `PtySlave::poll_readiness`
-    /// and [`Self::sync_slave_readiness`]. Takes the input lock; callers must NOT
-    /// already hold it.
+    /// (for a file that is not hung up) and [`Self::sync_slave_readiness`].
+    /// Takes the input lock; callers must NOT already hold it.
     pub(crate) fn slave_poll_mask(&self) -> u32 {
         let mut mask = 0;
-        if self.master_closed.load(Ordering::Acquire)
-            || self.slave_tx_to_master.free_space() >= Self::SLAVE_WRITE_MIN_ROOM
-        {
+        if self.slave_tx_to_master.free_space() >= Self::SLAVE_WRITE_MIN_ROOM {
             mask |= crate::POLL_OUT;
         }
         // `input_available_p`: a completed line, raw bytes, or a pending `^D`
@@ -880,9 +930,6 @@ impl Pty {
         // EOF counts: a `^D` on an empty line must wake the parked reader.
         if !self.input.lock().would_block() {
             mask |= crate::POLL_IN;
-        }
-        if self.master_closed.load(Ordering::Acquire) {
-            mask |= crate::POLL_HUP;
         }
         mask
     }
@@ -1270,22 +1317,50 @@ impl Pty {
         Ok(0)
     }
 
-    /// `TIOCVHANGUP`: force a hangup on this terminal.
+    /// `__tty_hangup` of the slave: every file open on it is hung up, console
+    /// output is no longer redirected to it, and the session that has it as
+    /// its controlling terminal loses it, with SIGHUP and SIGCONT to its
+    /// leader. What is left is the terminal as it was made
+    /// (`TTY_DRIVER_RESET_TERMIOS`, no input queued), and it can be opened
+    /// again: agetty, login and systemd's `TTYVHangup=` hang a terminal up in
+    /// order to be alone on it, and then open it.
     ///
-    /// `tty_io.c:2729` gates it on CAP_SYS_ADMIN. The effect is what the
-    /// master closing already produces — readers see EOF and pollers HUP —
-    /// so it reuses that path rather than inventing a second one.
-    fn vhangup(&self) -> Result<u64, FsError> {
-        if !caller_capable(CAP_SYS_ADMIN) {
-            return Err(FsError::OperationNotPermitted); // EPERM
+    /// The master learns of it when the hung-up files are closed. Until then
+    /// they count in `slave_opens`, as they do in `tty->count`.
+    fn hang_up_slave(&self) {
+        drop(crate::console_tty::clear_redirect_to_tty(self.id));
+        let (queued, ctrl) = {
+            // `tty_lock`: a slave that is opened meanwhile is opened after all
+            // of this, so neither its session nor its termios is lost.
+            let _txn = TIOCSCTTY_TXN.lock();
+            self.hangups.fetch_add(1, Ordering::AcqRel);
+            let queued = {
+                let mut input = self.input.lock();
+                *self.termios.lock() = Termios::default();
+                core::mem::take(&mut *input)
+            };
+            *self.output.lock() = crate::ntty::OutputState::new();
+            self.pktstatus.store(0, Ordering::Release);
+            (queued, core::mem::take(&mut *self.ctrl.lock()))
+        };
+        drop(queued);
+        if ctrl.sid != 0 {
+            session_lost_tty(self.id, ctrl);
         }
-        self.master_closed.store(true, Ordering::Release);
-        self.slave_opens.store(0, Ordering::Release);
-        self.slave_ever_opened.store(true, Ordering::Release);
-        // Both ends just hung up — wake their parked readers/pollers.
-        self.sync_slave_readiness();
+        self.slave_wait.wake(HUNG_UP_MASK);
+        // The queue has room again for a waiting master write.
         self.sync_master_readiness();
-        Ok(0)
+    }
+
+    /// Clear the session and the foreground group, if the session is `sid`,
+    /// and return what they were.
+    fn take_session(&self, sid: u64) -> PtyControl {
+        let _txn = TIOCSCTTY_TXN.lock();
+        let mut ctrl = self.ctrl.lock();
+        if sid != ctrl.sid {
+            return PtyControl::default();
+        }
+        core::mem::take(&mut *ctrl)
     }
 
     /// Raise packet-mode control bits for the master to collect.
@@ -1494,10 +1569,21 @@ impl Pty {
         }
     }
 
-    fn acquire_controlling_tty(&self, arg: usize, readable: bool) -> Result<(), FsError> {
+    /// `by` is the slave's file, or `None` for the master's.
+    fn acquire_controlling_tty(
+        &self,
+        by: Option<&PtySlave>,
+        arg: usize,
+        readable: bool,
+    ) -> Result<(), FsError> {
         // Linux maps a PTY master to its slave-side `real_tty` before job
         // control ioctls, so both endpoints share this transaction.
         let _txn = TIOCSCTTY_TXN.lock();
+        // A hangup ends the session under the same lock, once its files are
+        // hung up.
+        if by.is_some_and(PtySlave::hung_up) {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
         let hook = (*CTTY_HOOK.lock()).ok_or(FsError::Unsupported)?;
         let tty_sid = self.ctrl.lock().sid;
         let (sid, pgid) = hook(self.id, tty_sid, arg, readable)?;
@@ -1531,10 +1617,13 @@ impl Pty {
             // Linux: ptmx_open() starts with the slave locked. unlockpt()
             // clears via TIOCSPTLCK(0) before the slave can be opened.
             locked: AtomicBool::new(true),
+            hangups: AtomicU32::new(0),
             slave_opens: AtomicU32::new(0),
             slave_ever_opened: AtomicBool::new(false),
             master_closed: AtomicBool::new(false),
             packet: AtomicBool::new(false),
+            master_writer: WriteLock::new(),
+            slave_writer: WriteLock::new(),
         }
     }
 }
@@ -1875,6 +1964,30 @@ fn jobctl_query(pgrp: u64) -> Option<(u64, u64)> {
     Some(hook(pgrp))
 }
 
+/// `fn(pty id, session, foreground process group)`: the session's controlling
+/// terminal was hung up (`tty_signal_session_leader`), installed by userspace.
+type HangupHook = fn(u32, u64, u64);
+
+static HANGUP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what a hangup does to the session whose terminal it is.
+pub fn install_pty_hangup_hook(hook: HangupHook) {
+    HANGUP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Tell the session in `ctrl` that pty `id` is no longer its terminal.
+fn session_lost_tty(id: u32, ctrl: PtyControl) {
+    let raw = HANGUP_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: `raw` was stored by `install_pty_hangup_hook` from a
+    // `HangupHook`, the only writer of this slot, and function pointers are
+    // never unmapped.
+    let hook: HangupHook = unsafe { core::mem::transmute(raw) };
+    hook(id, ctrl.sid, ctrl.fg_pgrp);
+}
+
 /// `fn(capability) -> bool` for the calling task, installed by userspace.
 type CapHook = fn(u32) -> bool;
 
@@ -2035,6 +2148,20 @@ pub fn pty_index(id: u32) -> Option<u32> {
 /// for a process whose controlling terminal is that pty.
 pub fn pty_fg_pgrp(id: u32) -> u64 {
     pty_by_id(id).map(|p| p.ctrl.lock().fg_pgrp).unwrap_or(0)
+}
+
+/// `disassociate_ctty`: session `sid` gives up pty `id`. Returns the
+/// foreground process group that it had there, 0 for none or when the pty is
+/// not that session's.
+pub fn pty_release_session(id: u32, sid: u64) -> u64 {
+    pty_by_id(id).map_or(0, |pty| pty.take_session(sid).fg_pgrp)
+}
+
+/// `tty_vhangup` on the slave of pty `id` (`vhangup(2)`).
+pub fn pty_vhangup(id: u32) {
+    if let Some(pty) = pty_by_id(id) {
+        pty.hang_up_slave();
+    }
 }
 
 /// `TIOCGPTPEER` (`ptm_open_peer`): open a fresh slave of the master whose
@@ -2238,6 +2365,9 @@ pub struct PtyMaster {
     pty: Arc<Pty>,
     /// The ptmx node this master was opened through; see `stat`.
     node: Arc<dyn FileOps>,
+    /// `TIOCVHANGUP` on the master hangs up the master's own file and leaves
+    /// the slave as it is.
+    hung_up: AtomicBool,
 }
 
 impl core::fmt::Debug for PtyMaster {
@@ -2250,27 +2380,42 @@ impl core::fmt::Debug for PtyMaster {
 
 impl PtyMaster {
     pub fn new(pty: Arc<Pty>, node: Arc<dyn FileOps>) -> Self {
-        Self { pty, node }
+        Self {
+            pty,
+            node,
+            hung_up: AtomicBool::new(false),
+        }
     }
 
     /// The pty's index within its devpts instance (`TIOCGPTN`).
     pub fn index(&self) -> u32 {
         self.pty.index
     }
+
+    /// `tty_hung_up_p` for this file.
+    fn hung_up(&self) -> bool {
+        self.hung_up.load(Ordering::Acquire)
+    }
+
+    fn poll_mask(&self) -> u32 {
+        if self.hung_up() {
+            HUNG_UP_MASK
+        } else {
+            self.pty.master_poll_mask()
+        }
+    }
 }
 
 impl Drop for PtyMaster {
     fn drop(&mut self) {
         // Linux `pty_close`: the master's close sets TTY_OTHER_CLOSED on the
-        // peer AND `tty_vhangup`s it, so a slave still reading must now see
-        // end-of-file rather than wait for a writer that can never return.
-        self.pty.master_closed.store(true, Ordering::Release);
-        // `__tty_hangup` also drops a TIOCCONS redirect to the hung-up slave:
-        // console output must not keep going to a pty nobody reads.
+        // peer, takes its node away and `tty_vhangup`s it, so a slave still
+        // reading must now see end-of-file rather than wait for a writer that
+        // can never return.
+        // The redirect goes first: a hung-up file has no tty id to find it by.
         drop(crate::console_tty::clear_redirect_to_tty(self.pty.id));
-        // Wake a slave parked in read/poll so it sees the EOF/HUP now instead of
-        // waiting for a writer that can never return.
-        self.pty.sync_slave_readiness();
+        self.pty.master_closed.store(true, Ordering::Release);
+        self.pty.hang_up_slave();
         ptmx_close(&self.pty);
     }
 }
@@ -2280,6 +2425,10 @@ impl FileOps for PtyMaster {
     /// Linux ref: `pty.c pty_read` → `tty_buffer_request_room` →
     ///   drains `tty->link->read_buf`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        if self.hung_up() {
+            // `hung_up_tty_read`.
+            return Box::pin(async { Ok(0) });
+        }
         // Packet mode (TIOCPKT): every read is framed as [status][data...].
         // Linux `pty_read` prefixes the control byte to the drained bytes;
         // with no pending control event the byte is TIOCPKT_DATA and ordinary
@@ -2361,6 +2510,10 @@ impl FileOps for PtyMaster {
     /// (^C/^\/^Z) raise a signal to this PTY's foreground process group.
     /// Linux ref: `pty.c pty_write` → `n_tty_receive_buf` on `tty->link`.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        if self.hung_up() {
+            // `hung_up_tty_write`.
+            return Box::pin(async { Err(FsError::Io(narf_block::BlockError::IOError)) });
+        }
         // A write stops early when the slave's queue is full, or once it has
         // echoed more than the master could hold: a short count, as from any
         // tty that ran out of room.
@@ -2379,12 +2532,12 @@ impl FileOps for PtyMaster {
         // wake konsole's shell needs) and echoed bytes to the MASTER reader.
         self.pty.sync_slave_readiness();
         self.pty.sync_master_readiness();
+        // It makes no difference whether a slave is open. `n_tty_write` fails
+        // with EIO when `!tty->link->count`, but `pty_common_install` counts
+        // the master in the slave's `count`: input written before the slave is
+        // opened waits for it, and one that is opened later makes room.
         let result = if n > 0 || buf.is_empty() {
             Ok(n)
-        } else if self.pty.slave_opens.load(Ordering::Acquire) == 0 {
-            // `n_tty_write`: `if (tty->link && !tty->link->count)` is -EIO.
-            // Nobody holds the slave, so waiting for it to read has no end.
-            Err(FsError::Io(narf_block::BlockError::IOError))
         } else {
             Err(FsError::WouldBlock)
         };
@@ -2421,11 +2574,15 @@ impl FileOps for PtyMaster {
     /// downcast on `Arc<dyn FileOps>`. The value is the pty's system-wide id
     /// (see [`pty_by_id`]).
     fn as_pty_master_id(&self) -> Option<u32> {
-        Some(self.pty.id)
+        (!self.hung_up()).then_some(self.pty.id)
     }
 
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.pty.ctrl.lock().fg_pgrp)
+    }
+
+    fn tty_write_lock(&self) -> Option<&WriteLock> {
+        Some(&self.pty.master_writer)
     }
 
     fn tty_session(&self) -> Option<u64> {
@@ -2441,7 +2598,7 @@ impl FileOps for PtyMaster {
     // machinery; without the feature this override drops to the trait default
     // (`Ok(false)` — TIOCSCTTY is a no-op on non-Linux-ABI builds).
     fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
-        self.pty.acquire_controlling_tty(arg, readable)?;
+        self.pty.acquire_controlling_tty(None, arg, readable)?;
         Ok(true)
     }
 
@@ -2454,6 +2611,9 @@ impl FileOps for PtyMaster {
     /// - `TIOCGPTPEER`  — NOT handled here; the syscall layer special-cases
     ///   it to allocate a fresh fd in the caller's table.
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        if self.hung_up() {
+            return Err(hung_up_tty_ioctl(cmd));
+        }
         match cmd {
             TIOCGPTN => {
                 // SAFETY: ioctl syscall context; the helper checks `arg` itself.
@@ -2478,7 +2638,7 @@ impl FileOps for PtyMaster {
                 self.pty.set_fg_pgrp(pgrp)
             }
             TIOCSCTTY => {
-                self.pty.acquire_controlling_tty(arg, true)?;
+                self.pty.acquire_controlling_tty(None, arg, true)?;
                 Ok(0)
             }
             TIOCGWINSZ => {
@@ -2581,7 +2741,14 @@ impl FileOps for PtyMaster {
                 let b = unsafe { read_user_u8(arg)? };
                 self.pty.insert_input_byte(b)
             }
-            TIOCVHANGUP => self.pty.vhangup(),
+            TIOCVHANGUP => {
+                if !caller_capable(CAP_SYS_ADMIN) {
+                    return Err(FsError::OperationNotPermitted); // EPERM
+                }
+                self.hung_up.store(true, Ordering::Release);
+                self.pty.master_wait.wake(HUNG_UP_MASK);
+                Ok(0)
+            }
             TIOCGLCKTRMIOS => {
                 let l = *self.pty.locked_termios.lock();
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
@@ -2678,7 +2845,7 @@ impl FileOps for PtyMaster {
     /// (`pty.c` `set_bit`/`clear_bit` on `tty->link->flags`), which the
     /// open counter reproduces.
     fn poll_readiness(&self) -> u32 {
-        self.pty.master_poll_mask()
+        self.poll_mask()
     }
 
     /// The master's readiness transitions asynchronously (a slave write, the
@@ -2701,7 +2868,7 @@ impl FileOps for PtyMaster {
         Some(
             self.pty
                 .master_wait
-                .arm(id, interest, waker, || self.pty.master_poll_mask()),
+                .arm(id, interest, waker, || self.poll_mask()),
         )
     }
 
@@ -2714,7 +2881,7 @@ impl FileOps for PtyMaster {
         Some(
             self.pty
                 .master_wait
-                .arm_persistent(id, interest, waker, || self.pty.master_poll_mask()),
+                .arm_persistent(id, interest, waker, || self.poll_mask()),
         )
     }
 
@@ -2731,6 +2898,8 @@ impl FileOps for PtyMaster {
 /// Linux ref: `drivers/tty/pty.c` `pts_unix98_ops`
 pub struct PtySlave {
     pty: Arc<Pty>,
+    /// `Pty::hangups` when this file was opened.
+    opened_at: u32,
 }
 
 /// Closing the last slave is the HANGUP the master read waits for.
@@ -2760,7 +2929,44 @@ impl PtySlave {
     pub fn new(pty: Arc<Pty>) -> Self {
         pty.slave_opens.fetch_add(1, Ordering::AcqRel);
         pty.slave_ever_opened.store(true, Ordering::Release);
-        Self { pty }
+        let opened_at = {
+            // Not while the slave is being hung up.
+            let _txn = TIOCSCTTY_TXN.lock();
+            pty.hangups.load(Ordering::Acquire)
+        };
+        Self { pty, opened_at }
+    }
+
+    /// `tty_hung_up_p` for this file: the slave was hung up since it was
+    /// opened, by `TIOCVHANGUP`, `vhangup(2)` or the master's close.
+    fn hung_up(&self) -> bool {
+        self.pty.master_closed.load(Ordering::Acquire)
+            || self.pty.hangups.load(Ordering::Acquire) != self.opened_at
+    }
+
+    fn poll_mask(&self) -> u32 {
+        if self.hung_up() {
+            HUNG_UP_MASK
+        } else {
+            self.pty.slave_poll_mask()
+        }
+    }
+}
+
+/// What poll reports for a tty file that is hung up (`hung_up_tty_poll`).
+const HUNG_UP_MASK: u32 = crate::POLL_IN
+    | crate::POLL_OUT
+    | crate::POLL_ERR
+    | crate::POLL_HUP
+    | crate::POLL_RDNORM
+    | crate::POLL_WRNORM;
+
+/// `hung_up_tty_ioctl`: `cmd == TIOCSPGRP ? -ENOTTY : -EIO`.
+fn hung_up_tty_ioctl(cmd: u32) -> FsError {
+    if cmd == TIOCSPGRP {
+        FsError::Unsupported // the ioctl path's ENOTTY
+    } else {
+        FsError::Io(narf_block::BlockError::IOError)
     }
 }
 
@@ -2774,6 +2980,10 @@ impl FileOps for PtySlave {
     ///
     /// Linux ref: `n_tty.c n_tty_read` → canonical buffer drain.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        if self.hung_up() {
+            // `hung_up_tty_read`: end-of-file, whatever is still queued.
+            return Box::pin(async { Ok(0) });
+        }
         // Non-canonical reads answer to VMIN/VTIME, which decide whether
         // enough has arrived (or waited long enough) to return at all.
         // Canonical mode does not consult them — Linux leaves `minimum` and
@@ -2782,10 +2992,8 @@ impl FileOps for PtySlave {
         if !t.icanon() {
             let avail = self.pty.input.lock().readable();
             let gate = self.pty.noncanon_read_gate(&t, avail);
-            let hung_up = self.pty.master_closed.load(Ordering::Acquire);
-            if gate == ReadGate::Block && !hung_up {
-                // Not satisfied and no timer has expired. A hung-up master
-                // is still a real EOF, so it overrides the wait.
+            if gate == ReadGate::Block {
+                // Not satisfied and no timer has expired.
                 return Box::pin(async move { Err(FsError::WouldBlock) });
             }
             if avail == 0 {
@@ -2818,13 +3026,10 @@ impl FileOps for PtySlave {
             // as a genuine EOF a shell must see exactly once. `take_eof()`
             // consumes that latch and reports it; anything else is "no
             // completed line yet", which is would-block, not end-of-file.
-            // A hung-up master is also a real EOF (Linux `tty_read` /
-            // `tty_hung_up_p`).
             let latched_eof = state.take_eof();
-            let hung_up = self.pty.master_closed.load(Ordering::Acquire);
             drop(state);
             return Box::pin(async move {
-                if latched_eof || hung_up {
+                if latched_eof {
                     Ok(0)
                 } else {
                     Err(FsError::WouldBlock)
@@ -2851,10 +3056,10 @@ impl FileOps for PtySlave {
     /// libc readers of a slave opened O_NONBLOCK expect EAGAIN on an empty
     /// queue, not a phantom EOF. Gated the same way, so `^D` still lands.
     fn nonblock_read_eagain(&self) -> bool {
-        // Same hangup exception: after the master closes, an O_NONBLOCK
-        // slave read reports EOF (0), not EAGAIN — there is nothing left
-        // that could ever arrive.
-        self.pty.input.lock().would_block() && !self.pty.master_closed.load(Ordering::Acquire)
+        // Same hangup exception: an O_NONBLOCK read of a hung-up slave
+        // reports EOF (0), not EAGAIN — there is nothing left that could
+        // ever arrive.
+        !self.hung_up() && self.pty.input.lock().would_block()
     }
 
     /// Write bytes; with ECHO on, also copies them to `slave_tx_to_master`
@@ -2872,6 +3077,10 @@ impl FileOps for PtySlave {
         // This is the `tty->ops->write` side of `do_output_char`; ECHO is
         // NOT involved here. Echo reflects INPUT — bytes the master wrote —
         // and is applied on the master write path by `ntty::feed_byte`.
+        if self.hung_up() {
+            // `hung_up_tty_write`.
+            return Box::pin(async { Err(FsError::Io(narf_block::BlockError::IOError)) });
+        }
         if buf.is_empty() {
             return Box::pin(async move { Ok(0) });
         }
@@ -2883,9 +3092,6 @@ impl FileOps for PtySlave {
                 .push_processed(&mut out, &t, buf)
         };
         if consumed == 0 {
-            if self.pty.master_closed.load(Ordering::Acquire) {
-                return Box::pin(async move { Err(FsError::Io(narf_block::BlockError::IOError)) });
-            }
             return Box::pin(async move { Err(FsError::WouldBlock) });
         }
         // The master (terminal emulator) may be parked reading this output, and
@@ -2974,6 +3180,9 @@ impl FileOps for PtySlave {
     /// - `TIOCSCTTY`  — install this PTY as the caller's controlling tty
     ///   via the userspace registry (see `set_controlling_tty_hook`).
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        if self.hung_up() {
+            return Err(hung_up_tty_ioctl(cmd));
+        }
         match cmd {
             TIOCGPTN => {
                 // SAFETY: ioctl syscall context; the helper checks `arg` itself.
@@ -2992,7 +3201,7 @@ impl FileOps for PtySlave {
                 self.pty.set_fg_pgrp(pgrp)
             }
             TIOCSCTTY => {
-                self.pty.acquire_controlling_tty(arg, true)?;
+                self.pty.acquire_controlling_tty(Some(self), arg, true)?;
                 Ok(0)
             }
             TIOCGSID => {
@@ -3101,7 +3310,13 @@ impl FileOps for PtySlave {
                 let b = unsafe { read_user_u8(arg)? };
                 self.pty.insert_input_byte(b)
             }
-            TIOCVHANGUP => self.pty.vhangup(),
+            TIOCVHANGUP => {
+                if !caller_capable(CAP_SYS_ADMIN) {
+                    return Err(FsError::OperationNotPermitted); // EPERM
+                }
+                self.pty.hang_up_slave();
+                Ok(0)
+            }
             TIOCGLCKTRMIOS => {
                 let l = *self.pty.locked_termios.lock();
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct termios *`) itself.
@@ -3148,7 +3363,7 @@ impl FileOps for PtySlave {
     /// readable byte; POLLOUT always. Mirrors the ConsoleFile pattern but
     /// reads from the per-PTY discipline instead of the global input ring.
     fn poll_readiness(&self) -> u32 {
-        self.pty.slave_poll_mask()
+        self.poll_mask()
     }
 
     /// The slave's readiness transitions asynchronously (a master write feeding
@@ -3169,7 +3384,7 @@ impl FileOps for PtySlave {
         Some(
             self.pty
                 .slave_wait
-                .arm(id, interest, waker, || self.pty.slave_poll_mask()),
+                .arm(id, interest, waker, || self.poll_mask()),
         )
     }
 
@@ -3182,7 +3397,7 @@ impl FileOps for PtySlave {
         Some(
             self.pty
                 .slave_wait
-                .arm_persistent(id, interest, waker, || self.pty.slave_poll_mask()),
+                .arm_persistent(id, interest, waker, || self.poll_mask()),
         )
     }
 
@@ -3192,14 +3407,19 @@ impl FileOps for PtySlave {
     }
 
     /// Job control: the slave's tty id is its pty's system-wide id — the
-    /// `/dev/pts/<N>` index is only unique within one devpts instance.
+    /// `/dev/pts/<N>` index is only unique within one devpts instance. A
+    /// hung-up file is no terminal to job control any more.
     fn tty_id(&self) -> Option<u32> {
-        Some(self.pty.id)
+        (!self.hung_up()).then_some(self.pty.id)
     }
 
     /// Job control: this PTY's foreground process group (0 = unset).
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.pty.ctrl.lock().fg_pgrp)
+    }
+
+    fn tty_write_lock(&self) -> Option<&WriteLock> {
+        Some(&self.pty.slave_writer)
     }
 
     fn tty_session(&self) -> Option<u64> {
@@ -3214,7 +3434,8 @@ impl FileOps for PtySlave {
     // See the master-side override above: gated to match the `linux-compat`
     // CTTY machinery, falling back to the trait default when the feature is off.
     fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
-        self.pty.acquire_controlling_tty(arg, readable)?;
+        self.pty
+            .acquire_controlling_tty(Some(self), arg, readable)?;
         Ok(true)
     }
 

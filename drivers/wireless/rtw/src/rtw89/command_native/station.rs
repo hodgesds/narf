@@ -506,7 +506,7 @@ impl power::Io for Access<'_> {
             if u64::from(a) == queue.regs().idx {
                 return self.native.with_ordinary_current(|native| {
                     native
-                        .fragment_part_current(&part, part.bytes(), true, true)
+                        .fragment_part_current(&part, part.bytes(), true)
                         .map_err(|_| power::Error::Access)?;
                     control::awake(&mut native.io)?;
                     native.io.write16(a, v)
@@ -689,8 +689,7 @@ unsafe impl packet::Port for Access<'_> {
         {
             return Err(packet::Error::Access);
         }
-        self.native
-            .fragment_part_current(part, part.bytes(), true, false)
+        self.native.fragment_part_current(part, part.bytes(), false)
     }
     fn fragment_publish<T>(
         &mut self,
@@ -716,7 +715,7 @@ unsafe impl packet::Port for Access<'_> {
             qualification.with_current(|| {
                 Ok((|| {
                     self.native
-                        .fragment_part_current(part, part.bytes(), true, false)?;
+                        .fragment_part_current(part, part.bytes(), false)?;
                     control::awake(&mut self.native.io)?;
                     operation(self)
                 })())

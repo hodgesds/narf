@@ -41,8 +41,9 @@
 //!   so a caller can assert the unwind, not trust it.
 //!
 //! Socket seam operations in the plan are not this module's
-//! area (#4262): they are validated with the rest of the seam
-//! list and left untouched. Connected TCP, io_uring, BPF and
+//! area: they are validated with the rest of the seam list
+//! and left untouched here; [`crate::socket_exec`] executes
+//! them. Connected TCP, io_uring, BPF and
 //! GPU/device fds refuse by name upstream and again here for
 //! stdio, and have no operation in this module. Fork, stdio
 //! installation, signals and resume remain the #4157
@@ -219,7 +220,7 @@ fn refused<E>(what: String) -> MappedExecError<E> {
 /// population dispositions (re-derived, never trusted from
 /// the caller) and the pages-image length, all before the
 /// first OS call. Socket seam operations are validated and
-/// left for the socket executor (#4262).
+/// left for [`crate::socket_exec`].
 pub fn execute_mapped_files<O: MappedFileOs>(
     plan: &RestorePlan,
     ghosts: &[(u32, GhostFile)],
@@ -420,7 +421,7 @@ fn run_inner<O: MappedFileOs>(
 
     // Seam operations in order: opens, ghost materialisation,
     // anon-shared creation, maps, temp closes. Socket ops are
-    // the socket executor's (#4262) and are skipped here.
+    // [`crate::socket_exec`]'s and are skipped here.
     for op in &plan.seams {
         match op {
             SeamOp::OpenMappedFile {
@@ -1007,6 +1008,8 @@ mod tests {
                     family: 2,
                     shutdown: 0,
                 },
+                sock_flags: 0,
+                v6only: None,
             }],
         };
         extend_with_mapped_files_sockets_and_seams(

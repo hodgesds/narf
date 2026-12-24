@@ -197,15 +197,18 @@ pub fn pm_report_max_hw_sleep(t: u64) {
 
 /// Linux errno values used below.
 const EPERM: i32 = 1;
+const EAGAIN: i32 = 11;
 const EBUSY: i32 = 16;
-const EOPNOTSUPP: i32 = 95;
+const EINVAL: i32 = 22;
 
 /// The (negative) errno a suspend failure records:
 /// - `AuthorityRevoked` → `-EPERM` (the caller may not suspend);
 /// - `AlreadySuspending` → `-EBUSY` (`enter_state`'s
 ///   `system_transition_mutex` trylock);
-/// - `NotImplemented` → `-EOPNOTSUPP` (the platform step is not offered or
-///   not enabled on this machine);
+/// - `NotImplemented` → `-EINVAL` (`enter_state`'s `!valid_state`: the state
+///   cannot be entered on this machine);
+/// - `UnsupportedTest` → `-EAGAIN` (`enter_state`, suspend-to-idle under
+///   `pm_test` `processors` or `core`);
 /// - `Aborted` → `-EBUSY` (a device or prepare hook refused, or a wakeup
 ///   event arrived: `dpm_suspend`'s `-EBUSY` for a pending wakeup; a
 ///   driver's own errno is not carried through the fan-out report).
@@ -213,7 +216,8 @@ pub fn suspend_errno(error: SuspendError) -> i32 {
     -match error {
         SuspendError::AuthorityRevoked => EPERM,
         SuspendError::AlreadySuspending => EBUSY,
-        SuspendError::NotImplemented => EOPNOTSUPP,
+        SuspendError::NotImplemented => EINVAL,
+        SuspendError::UnsupportedTest => EAGAIN,
         SuspendError::Aborted => EBUSY,
     }
 }

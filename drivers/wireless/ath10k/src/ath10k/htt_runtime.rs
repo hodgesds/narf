@@ -352,6 +352,45 @@ impl<T: Hif + HostMemory + HttMemory> Runtime<T> {
         self.failed = false;
         Ok(id)
     }
+    /// Before a peer is deleted: free the frames still queued for it that
+    /// were never published, and return their ids.
+    pub(super) fn retire_pfc_peer(&mut self, ids: &[u64; 32]) -> Result<Vec<u16>, Error> {
+        let Some(owner) = self.pfc.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let dropped = owner.retire_peer(ids)?;
+        if !dropped.is_empty() {
+            self.wmi.htc.transport.complete_htt_tx(&dropped, false)?;
+            self.publish_pfc_state()?;
+        }
+        Ok(dropped)
+    }
+    /// Whether a fetch request of the firmware has no answer yet.
+    pub(super) fn pfc_requested(&self) -> bool {
+        self.pfc.as_ref().is_some_and(|owner| owner.requested())
+    }
+    /// Answer the firmware's fetch requests without publishing a frame, while
+    /// no station packet path may.
+    pub(super) fn refuse_pfc_fetches(&mut self) -> Result<(), Error> {
+        if !self.pfc_requested() {
+            return Ok(());
+        }
+        if self.failed || self.ready.is_none() {
+            return Err(Error::Failed);
+        }
+        self.failed = true;
+        while self.wmi.htc.htt_source_ready()? {
+            let owner = self.pfc.as_mut().ok_or(Error::Failed)?;
+            let Some(work) = owner.refusal()? else {
+                break;
+            };
+            self.wmi.htc.begin_htt(work.bytes())?;
+            self.pfc.as_mut().ok_or(Error::Failed)?.published(work)?;
+        }
+        self.publish_pfc_state()?;
+        self.failed = false;
+        Ok(())
+    }
     /// Only the live station packet path calls this after its current
     /// association/policy/key/timeout checks. Generic scan/management polling
     /// never publishes a retained data entry for a retired controlled port.

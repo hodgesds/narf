@@ -587,7 +587,7 @@ fn try_record_lock(
                 end: lock.end.min(OFFSET_MAX as u64) as i64,
             }),
             Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
-                locks::probe(locks::FileKey::of(&ops), request)
+                locks::probe(description.lock_key(&ops), request)
             }
             Some(Err(error)) => return Err(copy_fs_errno(error)),
         };
@@ -621,7 +621,7 @@ fn try_record_lock(
         return Ok(LockEnd::Granted);
     }
 
-    let file = locks::FileKey::of(&ops);
+    let file = description.lock_key(&ops);
     match poll_blocking(ops.set_lock(request.owner, native, is_wait)) {
         Some(Ok(())) => {}
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => {

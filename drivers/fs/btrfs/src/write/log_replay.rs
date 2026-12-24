@@ -237,10 +237,19 @@ fn disk_extent(key: &BtrfsKey, body: &[u8]) -> Result<Option<(u64, u64)>, FsErro
 /// only for files the committed tree does not have. The read-write gate
 /// asks before it lets a filesystem with a pending log be written
 /// (`BtrfsVolume::apply_rw_gate`); a log beyond this (a directory's, which
-/// Linux writes) leaves the mount read-only and the log in place for a
-/// mount that can replay it.
-pub(crate) async fn replayable<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
-    check_logs(vol).await.unwrap_or(false)
+/// Linux writes) is `Unsupported`, one that does not read is what the read
+/// failed with. Either fails the mount and leaves the log in place for one
+/// that can replay it.
+pub(crate) async fn replayable<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+) -> Result<(), FsError> {
+    match check_logs(vol).await {
+        Ok(true) => Ok(()),
+        // `NotFound` is a subvolume or tree the log needs, not the device
+        // the mount named.
+        Ok(false) | Err(FsError::NotFound) => Err(FsError::Unsupported),
+        Err(error) => Err(error),
+    }
 }
 
 async fn check_logs<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<bool, FsError> {

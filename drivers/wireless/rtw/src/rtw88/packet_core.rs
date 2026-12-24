@@ -635,9 +635,6 @@ impl Core {
         if !pending.consumed || pending.sequence.is_some() && pending.report.is_none() {
             return Ok(None);
         }
-        if pending.report == Some(false) {
-            return Err(Error::Packet);
-        }
         let memory = self.frame.as_ref().ok_or(Error::State)?;
         let bytes = port.memory(|| copy_from(memory, format::TX_DESC, pending.length))?;
         let receipt = Receipt {

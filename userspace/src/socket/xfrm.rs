@@ -109,14 +109,16 @@ impl SocketFile {
                     return result;
                 }
                 let portid = self.ensure_netlink_portid();
-                for request in netlink_queue::requests(buf, false) {
-                    let replies = narf_net::xfrm::netlink::handle(
-                        self.net_ns_id(),
-                        self.netlink_net_admin(),
-                        portid,
-                        request,
-                    );
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                for (request, answer) in netlink_queue::requests(buf, portid, false) {
+                    let replies = answer.unwrap_or_else(|| {
+                        narf_net::xfrm::netlink::handle(
+                            self.net_ns_id(),
+                            self.netlink_net_admin(),
+                            portid,
+                            request,
+                        )
+                    });
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }

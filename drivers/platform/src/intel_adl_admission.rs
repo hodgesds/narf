@@ -33,7 +33,7 @@
 //! This module claims exactly those three IDs so a boot transcript
 //! names them, then refuses the bind: `probe` writes no config
 //! space, BAR or MMIO, sets no command bits, and returns
-//! `ProbeError::Other` with the reason. (The eSPI entry reads two
+//! `ProbeError::NotDriven` with the reason. (The eSPI entry reads two
 //! config dwords for the decode above; reads only.) The device
 //! stays unbound — the honest, Linux-parity state — instead of
 //! being silently skipped or, worse, recorded as bound by a
@@ -201,7 +201,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             admission.name,
         );
     }
-    Err(ProbeError::Other(admission.refusal))
+    Err(ProbeError::NotDriven(admission.refusal))
 }
 
 /// Register one exact match per admitted device ID.

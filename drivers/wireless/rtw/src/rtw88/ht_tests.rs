@@ -1016,7 +1016,8 @@ pub(super) fn reentrant_receive_epoch<F: Fixture + Send + Sync + 'static>(
             if open != (mode == 0) {
                 valid.store(false, Ordering::Release);
             }
-            if mode != 0 && !target.received().is_empty() {
+            // The rekey leaves the batch in the receive ring alone.
+            if mode != 0 && target.received().len() != 2 {
                 valid.store(false, Ordering::Release);
             }
             if mode == 2 {
@@ -1037,12 +1038,15 @@ pub(super) fn reentrant_receive_epoch<F: Fixture + Send + Sync + 'static>(
         }));
         let restore = RestoreReceive;
         narf_net::iface::install_rx_handler(intercepted_receive);
+        let _ = f.received();
         f.inject(&original, 19, 0);
         f.pump();
-        let expected = if mode == 0 {
-            vec![first, second]
-        } else {
+        // While the reply is on the air the port is closed for a batch that is
+        // already on its way up. Once it is out, a rekey retires nothing.
+        let expected = if mode == 1 {
             vec![first]
+        } else {
+            vec![first, second]
         };
         if *seen.lock() != expected
             || !okay.load(Ordering::Acquire)
