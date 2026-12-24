@@ -310,9 +310,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   queue (`hci_sock::drain_event` reads it once a pump is active), ACL frames
   are reassembled per connection and routed by CID — ATT to the
   per-controller `GattServer`, SMP to a per-connection SMP session
-  (`smp::Responder` for peer-initiated pairings, `smp::Initiator`
-  when the peer sends a Security Request or the application calls
-  `pump::smp_initiate_pairing`) driven by the production
+  (`smp::Responder` for a Pairing Request to the Peripheral,
+  `smp::Initiator` when the peer of a Central link sends a Security
+  Request that no bond answers or the application calls
+  `pump::smp_initiate_pairing`; other PDUs start nothing, and SMP is
+  served on LE links only) driven by the production
   `pump::NarfSmpCrypto` (narf-crypto P-256 /
   AES-CMAC / hardware RNG), signalling channels answered per §L2CAP.
   Connection tracking also mirrors into sysfs: connect gains the
@@ -398,8 +400,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   peer is INVALID_PARAMS, as in the kernel.
   SET_IO_CAPABILITY stores the
   controller-wide IO capability used by responder pairings and
-  Security-Request-triggered initiations. The MITM user flows run
-  through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
+  Security-Request-triggered initiations. A Just Works pairing the
+  peer asked for (or an outbound channel needed) waits for the user:
+  USER_CONFIRM_REQUEST with `confirm_hint` 1 and value 0. A peer that
+  wants to bond is refused (Pairing Not Supported) until SET_BONDABLE.
+  Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
+  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back. The MITM user
+  flows run through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
   PASSKEY_NOTIFY events and USER_CONFIRM_REPLY / NEG_REPLY,
   USER_PASSKEY_REPLY / NEG_REPLY commands; ADD/REMOVE_REMOTE_OOB_DATA
   hold the peer's P-256 OOB data for the pump (LE: 71-byte form,
@@ -497,9 +504,32 @@ identity and complete firmware/protocol enable before generic HCI commands.
   L2CAP/RFCOMM sockets is wired to the pump's existing channel
   servers through the filesystem broker
   (`narf_filesystem::bluetooth`, installed by the `bluetooth-mgmt`
-  initcall). `pump::register_psm` / `unregister_psm` register a
-  listening PSM as a Generic staging server (LE CoC or BR/EDR);
-  service PSMs (SDP 0x0001, RFCOMM 0x0003) refuse with InUse.
+  initcall). `pump::register_listener` / `update_listener` /
+  `unregister_listener` take a `BtListener`: an LE or BR/EDR PSM
+  served by a Generic staging server, or an RFCOMM server channel,
+  with the socket's `BT_SECURITY_*` level and its `listen` backlog
+  (`register_psm` / `unregister_psm` are the same at level LOW
+  without a backlog limit). Service PSMs (SDP 0x0001, RFCOMM 0x0003)
+  and a number that already has a listener refuse with InUse. They
+  work also while a pump step has the core. A channel is refused (No
+  Resources, or DM for a DLC) once more than `backlog` wait for
+  `accept`, as Linux's `sk_acceptq_is_full`, and a SABM for a server
+  channel nobody listens on is answered DM.
+  Link security (Linux `hci_conn_security`, `l2cap_security_cfm`,
+  `rfcomm_check_security`): SDP is open to any BR/EDR link; every
+  other BR/EDR service needs encryption with a key of at least 7
+  bytes, read with Read Encryption Key Size (Vol 4 Part E §7.5.7)
+  after each Encryption Change. LOW asks nothing of an LE link;
+  MEDIUM asks for encryption, HIGH for a key from an authenticated
+  pairing, FIPS also for P-256 and 16 bytes. A BR/EDR request that
+  comes before a paired link is encrypted, or before its key length
+  is known, is answered Pending (a SABM waits unanswered) while the
+  link is authenticated and encrypted, then accepted or refused with
+  Security Block; without a stored key it is refused at once. LE
+  requests are refused with Insufficient Encryption or Insufficient
+  Authentication. When encryption stops, HIGH and FIPS channels are
+  closed. `pump::link_state` reports a link's level, key length and
+  whether its transmit queue has room.
   `pump::take_pending_channel` / `pending_channel` claim/peek the
   oldest unclaimed peer-opened channel for a listener's PSM;
   `pump::send_channel` sends one SDU (LE CoC: K-frame segmentation
@@ -518,14 +548,28 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (handle, local CID, DLCI) and are released at every
   channel-removal site, so a reused CID is never shadowed. The
   pump publishes `narf_filesystem::bluetooth::publish_bt_channel_event`
-  when a Generic channel opens or data lands on a
-  socket-claimable channel, so parked poll/accept waiters re-run
-  their readiness scan. Outbound opens (#1532):
-  `pump::connect` / `connect_ready` / `cancel_connect` (registered
+  when a Generic channel opens, data lands on a
+  socket-claimable channel or a link ends, and after every step that
+  did work, once its core is back in the slot, so parked poll/accept
+  waiters re-run their readiness scan. Queue limits: a channel, DLC or SCO link
+  holds at most Linux's default `sk_rcvbuf` (212,992 bytes, each
+  frame charged 576 beside its length) for its reader. An LE channel
+  gets credits only for what fits; a DLC stops its peer with MSC FC
+  at the limit, resumes it on read, and is closed at twice the
+  limit; other channels drop and count (`frames_dropped_rx_full`).
+  Socket sends report Busy while the link has as much queued for
+  transmission, with a channel event when it is down to half; a link
+  on which the pump's own answers reach twice that is disconnected
+  (a socket's SDU does not count towards it). Outbound opens
+  (#1532): `pump::connect_secured` (`connect` at level LOW) /
+  `connect_ready` / `cancel_connect` (registered
   as the filesystem broker's `bt_connect` / `bt_connect_ready` /
   `bt_cancel_connect`) start-or-poll an outbound LE CoC, BR/EDR
   Connection Request, or RFCOMM SABM/DLC open: the first call
-  starts the open and reports Pending, a later call completes it
+  starts the open and reports Pending — a link below the asked level
+  is authenticated and encrypted (BR/EDR) or encrypted from its bond
+  or paired (LE central) before the request is sent, and a link that
+  cannot get there is Refused(Security Block) — a later call completes it
   (Open / OpenRfcomm) or reports the terminal Refused / Failed
   outcome; cancelling drops the record and tears down any
   half-opened channel. Out of scope here: fixed-CID
@@ -687,9 +731,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   signalling-command codec + iterator, dynamic CID allocator, LE
   credit-based connection request/response + flow-control builders
   with §4.23 result codes.
-- **L2CAP channel servers** (`l2cap_server`): PSM → server registry
+- **L2CAP channel servers** (`l2cap_server`): registry of services by
+  `ServiceSpace` (BR/EDR PSM, LE PSM, RFCOMM server channel), each a
+  `Listener` with its kind, security level and backlog
   (SDP + RFCOMM pre-registered on BR/EDR, LE services register
-  explicitly), per-connection LE credit-based channels (credit
+  explicitly), bounded receive queues (`RxQueue`), per-connection LE credit-based channels (credit
   accounting with top-up grants, K-frame → SDU reassembly with the
   2-byte length prefix, oversize/over-MPS/overrun → channel drop)
   and BR/EDR channels (SDP / RFCOMM session / generic staging).
@@ -736,7 +782,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   values. The IO capability (and its MITM bit) is configurable
   per session via `with_io_capability`, not hardcoded. Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
-  DH, AES-CMAC, RNG).
+  DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
+  and DH returns `None` for a point off the curve. A session draws
+  its nonce, key pair, IRK and CSRK before its first PDU and fails
+  (Pairing Failed 0x08) at the feature exchange when any is missing.
+  Both roles refuse a peer key that is not on P-256 or repeats their
+  own X coordinate (0x08) before they answer it. With
+  `confirm_just_works` a Just Works session parks at WaitUserConfirm
+  until the user answers.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
   bonding (both Bonding_Flags == 01) and Phase 3 key distribution
   (§3.6.1: IdKey + Sign, negotiated as the intersection of the two
@@ -747,8 +800,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
   Central, in IRK / identity-address / CSRK order. A completed
   bonded pairing persists in the per-controller `BondStore`
-  (peer address + LTK + EDIV/Rand, both zero for SC, + peer IRK /
-  identity address / CSRK); LE LTK Requests are answered from the
+  (peer address + LTK and its size + EDIV/Rand, both zero for SC, +
+  peer IRK / identity address / CSRK); LE LTK Requests are answered from the
   in-progress AuthComplete session first, then from the store on
   exact peer + EDIV/Rand match, else negative-replied. The pump
   exposes `smp_initiate_pairing` (application trigger, IO
@@ -837,7 +890,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   per DLC (modem signals, line status, negotiated MTU, port
   settings, aggregate flow; getters on the session); unknown MCC
   types get NSC, malformed MCCs are dropped, MCCs before mux-open
-  get DM, and MCC responses update state unanswered. PN negotiates
+  get DM, and MCC responses update state unanswered (an MSC response
+  repeats our own signals and changes nothing). PN negotiates
   down to no credit-based flow control (CL=0, K=0 — the session
   never returns credits) and MTU ≤ 127.
 - **HOGP** (`hogp`): HID-over-GATT profile builder. Composes the

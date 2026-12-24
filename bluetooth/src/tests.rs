@@ -581,11 +581,11 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
     /// machine. Production wires real P-256 + AES-CMAC.
     struct StubCrypto;
     impl SmpCrypto for StubCrypto {
-        fn p256_keygen(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
-            ([0x11; 32], [0x22; 32], [0x33; 32])
+        fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+            Some(([0x11; 32], [0x22; 32], [0x33; 32]))
         }
-        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> [u8; 32] {
-            [0x44; 32]
+        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+            Some([0x44; 32])
         }
         fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
             // Deterministic XOR digest — tests only.
@@ -598,8 +598,8 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
             }
             out
         }
-        fn rand128(&self) -> [u8; 16] {
-            [0x55; 16]
+        fn rand128(&self) -> Option<[u8; 16]> {
+            Some([0x55; 16])
         }
     }
 
@@ -757,11 +757,11 @@ fn smoke_smp_initiator_rejects_tampered_values() -> TestResult {
 
     struct StubCrypto;
     impl SmpCrypto for StubCrypto {
-        fn p256_keygen(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
-            ([0x11; 32], [0x22; 32], [0x33; 32])
+        fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+            Some(([0x11; 32], [0x22; 32], [0x33; 32]))
         }
-        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> [u8; 32] {
-            [0x44; 32]
+        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+            Some([0x44; 32])
         }
         fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
             let mut out = [0u8; 16];
@@ -773,8 +773,8 @@ fn smoke_smp_initiator_rejects_tampered_values() -> TestResult {
             }
             out
         }
-        fn rand128(&self) -> [u8; 16] {
-            [0x55; 16]
+        fn rand128(&self) -> Option<[u8; 16]> {
+            Some([0x55; 16])
         }
     }
 
@@ -864,15 +864,15 @@ kernel_test_in!("bluetooth/smp", smoke_smp_loopback_full_exchange);
 fn run_loopback_exchange() -> Result<(), &'static str> {
     use crate::smp::{Initiator, PairingState, Pdu, Responder, ResponderState, SmpCrypto};
 
-    /// Stub whose nonce is its seed byte, so the two roles draw
-    /// distinct Na / Nb.
+    /// Stub whose nonce and public key are its seed byte, so the two
+    /// roles draw distinct Na / Nb and distinct key pairs.
     struct StubCrypto(u8);
     impl SmpCrypto for StubCrypto {
-        fn p256_keygen(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
-            ([0x11; 32], [0x22; 32], [0x33; 32])
+        fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+            Some(([0x11; 32], [self.0; 32], [0x33; 32]))
         }
-        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> [u8; 32] {
-            [0x44; 32]
+        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+            Some([0x44; 32])
         }
         fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
             let mut out = [0u8; 16];
@@ -884,8 +884,8 @@ fn run_loopback_exchange() -> Result<(), &'static str> {
             }
             out
         }
-        fn rand128(&self) -> [u8; 16] {
-            [self.0; 16]
+        fn rand128(&self) -> Option<[u8; 16]> {
+            Some([self.0; 16])
         }
     }
 
@@ -980,17 +980,249 @@ fn run_loopback_exchange() -> Result<(), &'static str> {
     Ok(())
 }
 
+// ── SMP: which public keys, and which sessions, are refused ────────
+
+/// Crypto stub for the refusal tests: `seed` tells the two roles apart,
+/// `on_curve` is the curve's verdict on the peer's point, `entropy` is
+/// how many more draws the entropy source answers.
+struct GateCrypto {
+    seed: u8,
+    on_curve: bool,
+    entropy: core::cell::Cell<usize>,
+}
+
+impl GateCrypto {
+    fn new(seed: u8) -> Self {
+        Self {
+            seed,
+            on_curve: true,
+            entropy: core::cell::Cell::new(usize::MAX),
+        }
+    }
+
+    fn draw(&self) -> Option<()> {
+        self.entropy.set(self.entropy.get().checked_sub(1)?);
+        Some(())
+    }
+}
+
+impl crate::smp::SmpCrypto for GateCrypto {
+    fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+        self.draw()?;
+        Some(([0x11; 32], [self.seed; 32], [0x33; 32]))
+    }
+    fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+        self.on_curve.then_some([0x44; 32])
+    }
+    fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
+        let mut out = *key;
+        for (i, b) in data.iter().enumerate() {
+            out[i % 16] ^= *b;
+        }
+        out
+    }
+    fn rand128(&self) -> Option<[u8; 16]> {
+        self.draw()?;
+        Some([self.seed; 16])
+    }
+}
+
+/// Feature exchange with bonding, Secure Connections and no keys to
+/// distribute, so a pairing ends with the DHKey Checks.
+fn gate_features(code: u8) -> crate::smp::Pdu {
+    crate::smp::PairingFeatureExchange {
+        io_capability: crate::smp::IoCapability::NoInputNoOutput as u8,
+        oob_data_flag: 0,
+        auth_req: crate::smp::AUTH_BONDING | crate::smp::AUTH_SC,
+        max_encryption_key_size: 16,
+        initiator_key_distribution: 0,
+        responder_key_distribution: 0,
+    }
+    .encode(code)
+}
+
+fn gate_public_key(x: u8) -> crate::smp::Pdu {
+    let mut payload = vec![x; 32];
+    payload.extend_from_slice(&[0x33; 32]);
+    crate::smp::Pdu {
+        code: crate::smp::SMP_PAIRING_PUBLIC_KEY,
+        payload,
+    }
+}
+
+/// Both roles take a peer key that is on the curve and not their own,
+/// and refuse one that is off the curve or repeats their X coordinate
+/// without answering it.
+fn smoke_smp_public_key_validated_both_roles() -> TestResult {
+    use crate::smp::{Initiator, PairingError, PairingState, Responder, ResponderState};
+
+    for (peer_x, on_curve, want) in [
+        (0x66u8, true, None),
+        (0x66, false, Some(PairingError::InvalidPublicKey)),
+        (0x22, true, Some(PairingError::InvalidPublicKey)),
+    ] {
+        let crypto = || GateCrypto {
+            on_curve,
+            ..GateCrypto::new(0x22)
+        };
+        let mut i = Initiator::new(crypto(), [1; 7], [2; 7]);
+        let _ = i.start();
+        if i.feed(&gate_features(crate::smp::SMP_PAIRING_RESPONSE))
+            .is_err()
+        {
+            return TestResult::Fail("initiator refused the feature exchange");
+        }
+        let got = i.feed(&gate_public_key(peer_x)).err();
+        if got != want || (want.is_some() && i.state != PairingState::Failed) {
+            return TestResult::Fail("initiator judged the peer public key wrongly");
+        }
+
+        let mut r = Responder::new(crypto(), [1; 7], [2; 7]);
+        if r.feed(&gate_features(crate::smp::SMP_PAIRING_REQUEST))
+            .is_err()
+        {
+            return TestResult::Fail("responder refused the feature exchange");
+        }
+        let got = r.feed(&gate_public_key(peer_x)).err();
+        if got != want || (want.is_some() && r.state != ResponderState::Failed) {
+            return TestResult::Fail("responder judged the peer public key wrongly");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_public_key_validated_both_roles);
+
+/// A session whose entropy source gave out — on any of the draws it
+/// starts with — fails at the feature exchange, before it has sent a
+/// public key.
+fn smoke_smp_no_entropy_fails_before_any_key() -> TestResult {
+    use crate::smp::{Initiator, PairingError, Responder};
+
+    for draws in 0..4usize {
+        let crypto = || {
+            let c = GateCrypto::new(0x22);
+            c.entropy.set(draws);
+            c
+        };
+        let mut i = Initiator::new(crypto(), [1; 7], [2; 7]);
+        let _ = i.start();
+        if i.feed(&gate_features(crate::smp::SMP_PAIRING_RESPONSE)) != Err(PairingError::NoEntropy)
+        {
+            return TestResult::Fail("initiator went on without entropy");
+        }
+        let mut r = Responder::new(crypto(), [1; 7], [2; 7]);
+        if r.feed(&gate_features(crate::smp::SMP_PAIRING_REQUEST)) != Err(PairingError::NoEntropy) {
+            return TestResult::Fail("responder went on without entropy");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_no_entropy_fails_before_any_key);
+
+type GatePair = (
+    crate::smp::Initiator<GateCrypto>,
+    crate::smp::Responder<GateCrypto>,
+);
+
+/// Just Works with the user asked on both sides. Returns the two
+/// sessions with the responder holding the initiator's DHKey Check.
+fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
+    use crate::smp::{Initiator, PairingState, Pdu, Responder, ResponderState, SmpAttention};
+
+    fn one(v: Result<Vec<Pdu>, crate::smp::PairingError>) -> Result<Pdu, &'static str> {
+        match v {
+            Ok(mut v) if v.len() == 1 => Ok(v.remove(0)),
+            _ => Err("a pairing step did not answer with one PDU"),
+        }
+    }
+
+    let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
+    let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
+    i.confirm_just_works = true;
+    r.confirm_just_works = true;
+    let req = i.start();
+    let rsp = one(r.feed(&req))?;
+    let pka = one(i.feed(&rsp))?;
+    let pkb = one(r.feed(&pka))?;
+    let ca = one(i.feed(&pkb))?;
+    let answer = r.feed(&ca).map_err(|_| "responder rejected Ca")?;
+    if answer.len() != 2 {
+        return Err("responder did not answer Ca with Cb and Nb");
+    }
+    let _ = i.feed(&answer[0]).map_err(|_| "initiator rejected Cb")?;
+    let out = i.feed(&answer[1]).map_err(|_| "initiator rejected Nb")?;
+    if !out.is_empty()
+        || i.state != PairingState::WaitUserConfirm
+        || i.take_attention() != Some(SmpAttention::AuthorizePairing)
+    {
+        return Err("initiator went on without asking its user");
+    }
+    let out = i
+        .confirm_numeric_comparison(true)
+        .map_err(|_| "initiator refused its user's yes")?;
+    if out.len() != 2 {
+        return Err("initiator did not send Na and Ea after the yes");
+    }
+    let quiet = r.feed(&out[0]).map_err(|_| "responder rejected Na")?;
+    if !quiet.is_empty()
+        || r.state != ResponderState::WaitUserConfirm
+        || r.take_attention() != Some(SmpAttention::AuthorizePairing)
+    {
+        return Err("responder went on without asking its user");
+    }
+    // The initiator's DHKey Check does not wait for our user.
+    let quiet = r.feed(&out[1]).map_err(|_| "responder rejected Ea")?;
+    if !quiet.is_empty() || r.state != ResponderState::WaitUserConfirm {
+        return Err("responder answered Ea before its user did");
+    }
+    Ok((i, r))
+}
+
+/// Just Works completes when the user says yes, on both roles, even
+/// when the peer's DHKey Check is there first; a no ends it.
+fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
+    use crate::smp::{PairingError, PairingState, ResponderState};
+
+    let (mut i, mut r) = match run_just_works_to_consent() {
+        Ok(p) => p,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let eb = match r.confirm_numeric_comparison(true) {
+        Ok(out) if out.len() == 1 => out,
+        _ => return TestResult::Fail("responder did not answer the held DHKey Check"),
+    };
+    if i.feed(&eb[0]).is_err()
+        || i.state != PairingState::Done
+        || r.state != ResponderState::Done
+        || i.ltk != r.ltk
+    {
+        return TestResult::Fail("accepted Just Works pairing did not complete");
+    }
+
+    let (_, mut r) = match run_just_works_to_consent() {
+        Ok(p) => p,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if r.confirm_numeric_comparison(false) != Err(PairingError::NumericComparisonRejected)
+        || r.state != ResponderState::Failed
+    {
+        return TestResult::Fail("declined Just Works pairing did not fail");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_just_works_waits_for_the_user);
+
 // ── SMP Numeric Comparison + Responder ─────────────────────────────
 
 fn smoke_smp_numeric_comparison_value_six_digits() -> TestResult {
     use crate::smp::{numeric_comparison_value, SmpCrypto};
     struct StubCrypto;
     impl SmpCrypto for StubCrypto {
-        fn p256_keygen(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
-            ([0; 32], [0; 32], [0; 32])
+        fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+            Some(([0; 32], [0; 32], [0; 32]))
         }
-        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> [u8; 32] {
-            [0; 32]
+        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+            Some([0; 32])
         }
         fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
             // Deterministic — first 4 bytes of a synthetic digest
@@ -1004,8 +1236,8 @@ fn smoke_smp_numeric_comparison_value_six_digits() -> TestResult {
             }
             out
         }
-        fn rand128(&self) -> [u8; 16] {
-            [0; 16]
+        fn rand128(&self) -> Option<[u8; 16]> {
+            Some([0; 16])
         }
     }
 
@@ -1034,11 +1266,11 @@ fn smoke_smp_responder_full_walk() -> TestResult {
 
     struct StubCrypto;
     impl SmpCrypto for StubCrypto {
-        fn p256_keygen(&self) -> ([u8; 32], [u8; 32], [u8; 32]) {
-            ([1; 32], [2; 32], [3; 32])
+        fn p256_keygen(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+            Some(([1; 32], [2; 32], [3; 32]))
         }
-        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> [u8; 32] {
-            [4; 32]
+        fn p256_dh(&self, _: &[u8; 32], _: &[u8; 32], _: &[u8; 32]) -> Option<[u8; 32]> {
+            Some([4; 32])
         }
         fn aes_cmac(&self, key: &[u8; 16], data: &[u8]) -> [u8; 16] {
             let mut out = [0u8; 16];
@@ -1050,8 +1282,8 @@ fn smoke_smp_responder_full_walk() -> TestResult {
             }
             out
         }
-        fn rand128(&self) -> [u8; 16] {
-            [0x55; 16]
+        fn rand128(&self) -> Option<[u8; 16]> {
+            Some([0x55; 16])
         }
     }
 

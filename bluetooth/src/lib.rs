@@ -273,8 +273,8 @@ pub fn register_initcalls() {
         // (issue #814) so AF_BLUETOOTH listen/accept/send/recv reach
         // the pump's server-side channels.
         narf_filesystem::bluetooth::install_bt_l2cap_handlers(
-            crate::pump::register_psm,
-            crate::pump::unregister_psm,
+            crate::pump::register_listener,
+            crate::pump::unregister_listener,
             crate::pump::take_pending_channel,
             crate::pump::pending_channel,
             crate::pump::send_channel,
@@ -302,9 +302,15 @@ pub fn register_initcalls() {
         // #1532) so AF_BLUETOOTH connect() reaches the pump's
         // L2CAP/RFCOMM channel-open client.
         narf_filesystem::bluetooth::install_bt_connect_handlers(
-            crate::pump::connect,
+            crate::pump::connect_secured,
             crate::pump::connect_ready,
             crate::pump::cancel_connect,
+        );
+        // Listeners' security levels, and what a socket asks of the
+        // link under its channel.
+        narf_filesystem::bluetooth::install_bt_link_handlers(
+            crate::pump::update_listener,
+            crate::pump::link_state,
         );
         // Stage: install the SCO socket handlers (issue #814) so
         // AF_BLUETOOTH SCO connect/send/recv reach the pump's SCO

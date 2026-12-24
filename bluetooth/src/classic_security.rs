@@ -224,6 +224,10 @@ pub struct Pairing {
     pub flush_key: bool,
     /// The user answer the pairing is waiting for, if any.
     pub waiting: Option<UserWait>,
+    /// A channel on this link needs a key protected against a middleman
+    /// (Linux `pending_sec_level` above `BT_SECURITY_MEDIUM`). The MITM
+    /// bit of `auth_type` only says that this host would like one.
+    pub mitm_required: bool,
 }
 
 impl Pairing {
@@ -245,6 +249,7 @@ impl Pairing {
             pin_len: 0,
             flush_key: false,
             waiting: None,
+            mitm_required: false,
         }
     }
 
@@ -337,7 +342,7 @@ pub fn user_confirm_answer(p: &Pairing, have_key: bool) -> ConfirmAnswer {
     let loc_mitm = p.auth_type & 0x01 != 0;
     let rem_mitm = p.remote_auth & 0x01 != 0;
     // We need MITM but the peer cannot provide it.
-    if loc_mitm && p.remote_cap == IO_NO_INPUT_OUTPUT {
+    if p.mitm_required && p.remote_cap == IO_NO_INPUT_OUTPUT {
         return ConfirmAnswer::Reject;
     }
     // No side requires MITM: Just Works.
@@ -552,14 +557,25 @@ mod tests {
             return TestResult::Fail("initiating IO capability reply wrong");
         }
         // MITM needed but the peer is NoIO: rejected.
-        let p = pairing(
+        let mut p = pairing(
             IO_DISPLAY_YES_NO,
             AT_DEDICATED_BONDING_MITM,
             IO_NO_INPUT_OUTPUT,
             0x02,
         );
+        p.mitm_required = true;
         if user_confirm_answer(&p, false) != ConfirmAnswer::Reject {
             return TestResult::Fail("MITM pairing with a NoIO peer was not rejected");
+        }
+        // MITM wished for only: the pairing we started goes on as Just
+        // Works, and one the peer started is for the user to authorise.
+        p.mitm_required = false;
+        let peers = user_confirm_answer(&p, false);
+        p.auth_pending = true;
+        if peers != (ConfirmAnswer::Ask { confirm_hint: 1 })
+            || user_confirm_answer(&p, false) != ConfirmAnswer::AutoAccept
+        {
+            return TestResult::Fail("a NoIO peer could not pair without MITM");
         }
         // Just Works with a key already held: the user decides.
         let p = pairing(

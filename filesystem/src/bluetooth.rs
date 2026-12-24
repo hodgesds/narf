@@ -212,7 +212,46 @@ pub fn publish_mgmt_event(event: &[u8]) {
 // nothing is installed, so a socket op on a stack-less boot fails
 // closed instead of touching an absent pump.
 
-/// Outcome of registering a PSM for a listening L2CAP socket.
+/// Link security levels of a Bluetooth socket (Linux `BT_SECURITY_*`,
+/// `struct bt_security.level`). SDP asks for nothing and is not for
+/// sockets; LOW is a socket's default.
+pub const BT_SECURITY_SDP: u8 = 0;
+/// Encrypted wherever the link type offers it (every BR/EDR link).
+pub const BT_SECURITY_LOW: u8 = 1;
+/// Encrypted, with a key from any pairing.
+pub const BT_SECURITY_MEDIUM: u8 = 2;
+/// Encrypted, with a key from a pairing protected against a middleman.
+pub const BT_SECURITY_HIGH: u8 = 3;
+/// HIGH, with P-256 and AES-CCM and a full-length key.
+pub const BT_SECURITY_FIPS: u8 = 4;
+
+/// One listening L2CAP or RFCOMM socket, as the pump serves it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BtListener {
+    /// LE or BR/EDR PSM, or the RFCOMM server channel when `rfcomm`.
+    pub psm: u16,
+    pub le: bool,
+    pub rfcomm: bool,
+    /// Weakest `BT_SECURITY_*` level a link may have to open a channel.
+    pub sec_level: u8,
+    /// `listen(2)` backlog: channels that may wait for `accept`.
+    pub backlog: u32,
+}
+
+/// What a socket may want to know of the link under its channel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BtLinkState {
+    /// The link's transmit queue has room: a send would not wait.
+    pub tx_ready: bool,
+    /// `BT_SECURITY_*` level the link has (Linux `hcon->sec_level`).
+    pub sec_level: u8,
+    /// Encryption key length in bytes, 0 while the link is not
+    /// encrypted (Linux `hcon->enc_key_size`).
+    pub key_size: u8,
+}
+
+/// Outcome of registering a PSM for a listening L2CAP socket, or a
+/// server channel for a listening RFCOMM socket.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BtRegisterStatus {
     /// The PSM is now served by the generic staging server.
@@ -229,7 +268,8 @@ pub enum BtRegisterStatus {
 pub enum BtSendError {
     /// No pump exists for this controller index.
     NoPump,
-    /// A pump step currently owns the core; retry after the step.
+    /// A pump step currently owns the core, or the link's transmit
+    /// queue is full; retry after the next channel event.
     Busy,
     /// No such open channel (closed by the peer, or never opened).
     NoChannel,
@@ -256,8 +296,8 @@ pub type BtPendingChannel = (u16, u16, u16, [u8; 7]);
 /// local CID, the peer's CID, the DLCI, and the peer address.
 pub type BtPendingRfcomm = (u16, u16, u16, u8, [u8; 7]);
 
-pub type BtRegisterPsmHandler = fn(dev: u16, psm: u16, le: bool) -> BtRegisterStatus;
-pub type BtUnregisterPsmHandler = fn(dev: u16, psm: u16, le: bool);
+pub type BtRegisterPsmHandler = fn(dev: u16, listener: BtListener) -> BtRegisterStatus;
+pub type BtUnregisterPsmHandler = fn(dev: u16, listener: BtListener);
 pub type BtTakePendingChannelHandler = fn(dev: u16, psm: u16, le: bool) -> Option<BtPendingChannel>;
 pub type BtPendingChannelHandler = fn(dev: u16, psm: u16, le: bool) -> bool;
 pub type BtSendChannelHandler =
@@ -376,8 +416,10 @@ pub enum BtConnectStatus {
     UnknownPeer,
 }
 
+/// `sec_level` is the `BT_SECURITY_*` level the link must have before the
+/// channel is asked for; it counts on the call that starts the open.
 pub type BtConnectHandler =
-    fn(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> BtConnectStatus;
+    fn(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool, sec_level: u8) -> BtConnectStatus;
 pub type BtConnectReadyHandler =
     fn(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> bool;
 /// Cancel handler: `true` when an in-flight outbound open was
@@ -404,19 +446,27 @@ pub fn install_bt_connect_handlers(
 }
 
 /// Start (or poll) an outbound L2CAP/RFCOMM channel open to `peer`
-/// on controller `dev`. See [`BtConnectStatus`].
-pub fn bt_connect(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> BtConnectStatus {
+/// on controller `dev`, over a link of at least `sec_level`. See
+/// [`BtConnectStatus`].
+pub fn bt_connect(
+    dev: u16,
+    peer: [u8; 7],
+    psm: u16,
+    le: bool,
+    rfcomm: bool,
+    sec_level: u8,
+) -> BtConnectStatus {
     let h = BT_CONNECT.load(Ordering::Acquire);
     if h == 0 {
         return BtConnectStatus::NoPump;
     }
     // SAFETY: only ever stored as `BtConnectHandler as usize`.
     let f: BtConnectHandler = unsafe { core::mem::transmute::<usize, BtConnectHandler>(h) };
-    f(dev, peer, psm, le, rfcomm)
+    f(dev, peer, psm, le, rfcomm, sec_level)
 }
 
-/// Whether an outbound open to `peer` has completed and is ready
-/// to take (non-consuming peek for poll writability).
+/// Whether an outbound open to `peer` has ended, well or not, and its
+/// outcome is ready to take (non-consuming peek for poll writability).
 pub fn bt_connect_ready(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> bool {
     let h = BT_CONNECT_READY.load(Ordering::Acquire);
     if h == 0 {
@@ -444,22 +494,21 @@ pub fn bt_cancel_connect(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bo
     let _ = f(dev, peer, psm, le, rfcomm);
 }
 
-/// Register `psm` on controller `dev`'s pump for a listening socket
-/// (`le`: LE CoC PSM vs BR/EDR PSM). `NoPump` when no stack is
-/// installed.
-pub fn bt_register_psm(dev: u16, psm: u16, le: bool) -> BtRegisterStatus {
+/// Register `listener` on controller `dev`'s pump. `NoPump` when no
+/// stack is installed.
+pub fn bt_register_psm(dev: u16, listener: BtListener) -> BtRegisterStatus {
     let h = BT_REGISTER_PSM.load(Ordering::Acquire);
     if h == 0 {
         return BtRegisterStatus::NoPump;
     }
     // SAFETY: only ever stored as `BtRegisterPsmHandler as usize`.
     let f: BtRegisterPsmHandler = unsafe { core::mem::transmute::<usize, BtRegisterPsmHandler>(h) };
-    f(dev, psm, le)
+    f(dev, listener)
 }
 
-/// Release a PSM registered by [`bt_register_psm`]. No-op when no
+/// Release a listener registered by [`bt_register_psm`]. No-op when no
 /// stack is installed or the PSM is service-owned.
-pub fn bt_unregister_psm(dev: u16, psm: u16, le: bool) {
+pub fn bt_unregister_psm(dev: u16, listener: BtListener) {
     let h = BT_UNREGISTER_PSM.load(Ordering::Acquire);
     if h == 0 {
         return;
@@ -467,7 +516,46 @@ pub fn bt_unregister_psm(dev: u16, psm: u16, le: bool) {
     // SAFETY: only ever stored as `BtUnregisterPsmHandler as usize`.
     let f: BtUnregisterPsmHandler =
         unsafe { core::mem::transmute::<usize, BtUnregisterPsmHandler>(h) };
-    f(dev, psm, le)
+    f(dev, listener)
+}
+
+/// Give a listener registered by [`bt_register_psm`] another security
+/// level or backlog. Channels already open keep what they have.
+pub type BtUpdateListenerHandler = fn(dev: u16, listener: BtListener);
+/// The state of the link `handle`, or `None` when it is gone.
+pub type BtLinkStateHandler = fn(dev: u16, handle: u16) -> Option<BtLinkState>;
+
+static BT_UPDATE_LISTENER: AtomicUsize = AtomicUsize::new(0);
+static BT_LINK_STATE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the link-security handlers (narf_bluetooth::pump).
+pub fn install_bt_link_handlers(update: BtUpdateListenerHandler, state: BtLinkStateHandler) {
+    BT_UPDATE_LISTENER.store(update as usize, Ordering::Release);
+    BT_LINK_STATE.store(state as usize, Ordering::Release);
+}
+
+/// See [`BtUpdateListenerHandler`]. No-op when no stack is installed.
+pub fn bt_update_listener(dev: u16, listener: BtListener) {
+    let h = BT_UPDATE_LISTENER.load(Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: only ever stored as `BtUpdateListenerHandler as usize`.
+    let f: BtUpdateListenerHandler =
+        unsafe { core::mem::transmute::<usize, BtUpdateListenerHandler>(h) };
+    f(dev, listener)
+}
+
+/// The state of the link `handle` on controller `dev`. `None` when the
+/// link is gone or no stack is installed.
+pub fn bt_link_state(dev: u16, handle: u16) -> Option<BtLinkState> {
+    let h = BT_LINK_STATE.load(Ordering::Acquire);
+    if h == 0 {
+        return None;
+    }
+    // SAFETY: only ever stored as `BtLinkStateHandler as usize`.
+    let f: BtLinkStateHandler = unsafe { core::mem::transmute::<usize, BtLinkStateHandler>(h) };
+    f(dev, handle)
 }
 
 /// Claim the oldest unclaimed channel opened by a peer to `psm` on
@@ -1032,7 +1120,7 @@ pub fn bt_iso_available() -> bool {
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 40] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 42] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
@@ -1058,6 +1146,8 @@ static PROVIDER_SLOTS: [&AtomicUsize; 40] = [
     &BT_CONNECT,
     &BT_CONNECT_READY,
     &BT_CANCEL_CONNECT,
+    &BT_UPDATE_LISTENER,
+    &BT_LINK_STATE,
     &BT_SCO_CONNECT,
     &BT_SCO_CONNECT_STATUS,
     &BT_SEND_SCO,
@@ -1081,7 +1171,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 40] = [
 /// counts).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ProviderSnapshot([usize; 40]);
+pub struct ProviderSnapshot([usize; 42]);
 
 /// Snapshot every provider slot (tests).
 #[doc(hidden)]

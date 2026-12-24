@@ -479,7 +479,7 @@ impl ClassicCentral {
             p.clock_offset = entry.clock_offset;
             return;
         }
-        self.peers.push(ClassicPeer {
+        let peer = ClassicPeer {
             bd_addr: entry.bd_addr,
             page_scan_repetition_mode: entry.page_scan_repetition_mode,
             class_of_device: entry.class_of_device,
@@ -487,7 +487,8 @@ impl ClassicCentral {
             rssi: None,
             name: [0u8; 248],
             name_len: 0,
-        });
+        };
+        gap::remember_peer(&mut self.peers, peer);
     }
 
     /// Record a discovered peer from an Inquiry Result with RSSI
@@ -502,7 +503,7 @@ impl ClassicCentral {
             p.rssi = Some(entry.rssi);
             return;
         }
-        self.peers.push(ClassicPeer {
+        let peer = ClassicPeer {
             bd_addr: entry.bd_addr,
             page_scan_repetition_mode: entry.page_scan_repetition_mode,
             class_of_device: entry.class_of_device,
@@ -510,7 +511,8 @@ impl ClassicCentral {
             rssi: Some(entry.rssi),
             name: [0u8; 248],
             name_len: 0,
-        });
+        };
+        gap::remember_peer(&mut self.peers, peer);
     }
 
     /// Record a discovered peer from an Extended Inquiry Result
@@ -546,7 +548,7 @@ impl ClassicCentral {
         if let Some(name) = eir_name {
             Self::store_name(&mut peer, name);
         }
-        self.peers.push(peer);
+        gap::remember_peer(&mut self.peers, peer);
     }
 
     /// Store `name` bytes into a peer entry, truncating to the
