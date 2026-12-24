@@ -142,7 +142,7 @@ const USER_MODE_CRATES: &[&str] = &[
 ];
 
 /// Native submission ring (`native-ring` shard, its own feature build). A
-/// changed file that names the feature selects the shard as well
+/// change to an item or module that names the feature selects it as well
 /// ([`DiffFacts::native_ring_files`]).
 const NATIVE_RING_CRATES: &[&str] = &["narf-abi", "narf-ipc", "narf-scheduler", KERNEL_BIN];
 
@@ -174,6 +174,7 @@ const BOTH_ARCH_CRATES: &[&str] = &[
     "narf-initramfs",
     "narf-interrupts",
     "narf-memory",
+    "narf-scheduler",
     KERNEL_BIN,
 ];
 
@@ -181,8 +182,20 @@ const BOTH_ARCH_CRATES: &[&str] = &[
 /// compiled on both architectures often enough, but only an aarch64 boot
 /// (devicetree, GIC, PSCI) really runs it.
 const ARM_PATH_WORDS: &[&str] = &[
-    "aarch64", "arm64", "dt", "fdt", "gic", "pl011", "pl022", "pl031", "psci", "scmi", "smccc",
-    "smmu", "smmuv3",
+    "aarch64", "ahb", "arm64", "dt", "dwc2", "dwc3", "fdt", "gic", "pl011", "pl022", "pl031",
+    "psci", "scmi", "smccc", "qcom", "smmu", "smmuv3",
+];
+
+/// Names that make the item around them matter to an aarch64 boot: a
+/// `target_arch` condition, a devicetree match or a devicetree probe
+/// (x86_64 boots from ACPI). They count inside longer names too.
+const ARCH_WORDS: &[&str] = &[
+    "target_arch",
+    "DtPlatform",
+    "DtMatch",
+    "dt_probe",
+    "probe_dt",
+    "dt_pwm_fan",
 ];
 
 /// The same for Raspberry Pi 4 hardware, which only `boot-smoke`'s raspi4b
@@ -594,13 +607,17 @@ fn direct_dependents(seeds: &BTreeSet<String>, crates: &[CrateInfo]) -> BTreeSet
 /// to a full run and leaves architecture selection to paths and crates.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiffFacts {
-    /// Changed files with a `target_arch` condition in them, or whose own
-    /// `mod` declaration has one that lets them build on aarch64.
+    /// Files whose changed lines are in an item that names one of
+    /// [`ARCH_WORDS`], or names such an item of the same file, and is not for
+    /// x86_64 only (the edges of such an item count, and so does code taken
+    /// out of it); or whose own `mod` declaration has a `target_arch`
+    /// condition that lets them build on aarch64.
     pub arch_conditional_files: BTreeSet<String>,
     /// Crates that compile a changed file they do not own, through
     /// `#[path]` or `include*!`. No Cargo dependency shows this.
     pub including_crates: BTreeSet<String>,
-    /// Changed code files that name the `native-ring` feature.
+    /// Files whose changed lines are in an item that names the `native-ring`
+    /// feature, or whose own `mod` declaration does.
     pub native_ring_files: BTreeSet<String>,
     /// `Cargo.lock` changed only in workspace members' own entries: no
     /// external package was added, removed or moved to another version, so
@@ -1146,14 +1163,14 @@ fn dual_build_crates(json: &serde_json::Value) -> BTreeSet<String> {
 }
 
 /// True when the `cfg` predicate `pred` (the tokens inside `cfg(...)`) can
-/// only hold with the `module` feature on: `feature = "module"`, or an
-/// `all(...)` with such a conjunct. `any`, `not` and everything else are
-/// treated as possibly-builtin.
-fn cfg_implies_module(pred: &[proc_macro2::TokenTree]) -> bool {
+/// only hold with `key = "value"`: that very option, or an `all(...)` with
+/// such a conjunct. `any`, `not` and everything else are treated as possibly
+/// holding without it.
+fn cfg_implies(pred: &[proc_macro2::TokenTree], key: &str, value: &str) -> bool {
     use proc_macro2::{Delimiter, TokenTree};
     match pred {
         [TokenTree::Ident(f), TokenTree::Punct(eq), TokenTree::Literal(lit)] => {
-            f == "feature" && eq.as_char() == '=' && lit.to_string() == "\"module\""
+            f == key && eq.as_char() == '=' && lit.to_string().trim_matches('"') == value
         }
         [TokenTree::Ident(all), TokenTree::Group(g)]
             if all == "all" && g.delimiter() == Delimiter::Parenthesis =>
@@ -1161,14 +1178,14 @@ fn cfg_implies_module(pred: &[proc_macro2::TokenTree]) -> bool {
             let tokens: Vec<TokenTree> = g.stream().into_iter().collect();
             tokens
                 .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
-                .any(cfg_implies_module)
+                .any(|p| cfg_implies(p, key, value))
         }
         _ => false,
     }
 }
 
-/// One outer attribute (`#[...]` contents) gates its item on `module`.
-fn attr_implies_module(attr: &proc_macro2::Group) -> bool {
+/// One attribute (`#[...]` contents) gates its item on `key = "value"`.
+fn attr_implies(attr: &proc_macro2::Group, key: &str, value: &str) -> bool {
     use proc_macro2::{Delimiter, TokenTree};
     let tokens: Vec<TokenTree> = attr.stream().into_iter().collect();
     match tokens.as_slice() {
@@ -1176,7 +1193,7 @@ fn attr_implies_module(attr: &proc_macro2::Group) -> bool {
             if cfg == "cfg" && g.delimiter() == Delimiter::Parenthesis =>
         {
             let pred: Vec<TokenTree> = g.stream().into_iter().collect();
-            cfg_implies_module(&pred)
+            cfg_implies(&pred, key, value)
         }
         _ => false,
     }
@@ -1255,7 +1272,8 @@ fn collect_mod_decls(
                 if let Some(TokenTree::Ident(name)) = tokens.get(i + 1) {
                     let name = name.to_string();
                     let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
-                    let child_gated = gated || attrs.iter().any(attr_implies_module);
+                    let child_gated =
+                        gated || attrs.iter().any(|a| attr_implies(a, "feature", "module"));
                     let relocated = attrs.iter().any(attr_mentions_path);
                     let child_dir = format!("{mod_dir}/{name}");
                     match tokens.get(i + 2) {
@@ -2312,27 +2330,32 @@ fn diff_facts(root: &Path, from: &str, head: &str, files: &[String]) -> Result<D
     if files.is_empty() {
         return Ok(facts);
     }
-    let mut mentions = |pattern: &str, out: fn(&mut DiffFacts) -> &mut BTreeSet<String>| {
-        for rev in [from, head] {
+    let mut mentions = |words: &[&str], out: fn(&mut DiffFacts) -> &mut BTreeSet<String>| {
+        for (rev, new_side) in [(from, false), (head, true)] {
             let mut cmd = Command::new("git");
-            cmd.args(["grep", "-l", "-I", "-z", "-F"]).current_dir(root);
-            let found = cmd.args(["-e", pattern, rev, "--"]).args(files).output()?;
+            cmd.args(["grep", "-l", "-a", "-z", "-F"]).current_dir(root);
+            for word in words {
+                cmd.args(["-e", word]);
+            }
+            let found = cmd.args([rev, "--"]).args(files).output()?;
             // Exit status 1 is "no match"; anything above is a failure.
             if found.status.code().is_none_or(|c| c > 1) {
                 bail!("git grep: {}", String::from_utf8_lossy(&found.stderr));
             }
             let prefix = format!("{rev}:");
-            out(&mut facts).extend(
-                String::from_utf8_lossy(&found.stdout)
-                    .split('\0')
-                    .filter_map(|l| l.strip_prefix(&prefix))
-                    .map(String::from),
-            );
+            for file in String::from_utf8_lossy(&found.stdout)
+                .split('\0')
+                .filter_map(|l| l.strip_prefix(&prefix))
+            {
+                if changes_item_naming(root, (from, head), file, new_side, words)? {
+                    out(&mut facts).insert(file.to_string());
+                }
+            }
         }
         anyhow::Ok(())
     };
-    mentions("target_arch", |f| &mut f.arch_conditional_files)?;
-    mentions("native-ring", |f| &mut f.native_ring_files)?;
+    mentions(ARCH_WORDS, |f| &mut f.arch_conditional_files)?;
+    mentions(&["native-ring"], |f| &mut f.native_ring_files)?;
     if files.iter().any(|f| f == "Cargo.lock") {
         let external = |rev: &str| -> Result<BTreeSet<String>> {
             let out = Command::new("git")
@@ -2349,6 +2372,530 @@ fn diff_facts(root: &Path, from: &str, head: &str, files: &[String]) -> Result<D
     Ok(facts)
 }
 
+/// Whether the diff changes a line of an item that names one of `words`, on the old
+/// (`from`) or new (`head`) side. A big file has one such item for a hundred
+/// that do not care, so the file alone says little. Anything but Rust source
+/// that tokenizes counts as a whole.
+fn changes_item_naming(
+    root: &Path,
+    (from, head): (&str, &str),
+    file: &str,
+    new_side: bool,
+    words: &[&str],
+) -> Result<bool> {
+    if !file.ends_with(".rs") {
+        return Ok(true);
+    }
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git").args(args).current_dir(root).output()?;
+        if !out.status.success() {
+            bail!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let rev = if new_side { head } else { from };
+    let Ok(tokens) = git(&["show", &format!("{rev}:{file}")])?.parse() else {
+        return Ok(true);
+    };
+    let items = arch_items(tokens, words);
+    let range = format!("{from}..{head}");
+    let mut args = vec![
+        "diff",
+        "--text",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+    ];
+    args.extend([
+        "--no-renames",
+        "--inter-hunk-context=0",
+        "-U0",
+        &range,
+        "--",
+    ]);
+    args.push(file);
+    let diff = git(&args)?;
+    // The marks of a block comment belong to no item, but decide which items
+    // there are.
+    if diff
+        .lines()
+        .any(|l| l.starts_with(['+', '-']) && (l.contains("/*") || l.contains("*/")))
+    {
+        return Ok(true);
+    }
+    let (lines, uneven) = changed_lines(&diff, new_side)?;
+    // Code that leaves an x86_64-only item may now build on aarch64, and
+    // code that enters one no longer does. New code there says nothing, so
+    // the second needs lines that went away somewhere.
+    let moved = !new_side || !changed_lines(&diff, false)?.1.is_empty();
+    let touches = |lines: &[Lines], items: &[Lines]| {
+        lines
+            .iter()
+            .any(|(a, b)| items.iter().any(|(start, end)| a <= end && start <= b))
+    };
+    Ok(touches(&lines, &items.lines) || (moved && touches(&uneven, &items.x86_only)))
+}
+
+/// First and last line of something.
+type Lines = (usize, usize);
+
+/// The line ranges a `-U0` diff changes on one side, and those of them with
+/// fewer lines on the other side: a move often leaves a comment behind.
+fn changed_lines(diff: &str, new_side: bool) -> Result<(Vec<Lines>, Vec<Lines>)> {
+    let mut out = (Vec::new(), Vec::new());
+    for line in diff.lines().filter(|l| l.starts_with("@@ ")) {
+        let side = |mark: char| -> Result<(usize, usize)> {
+            let side = line
+                .split(' ')
+                .skip(1)
+                .take(2)
+                .find_map(|part| part.strip_prefix(mark))
+                .with_context(|| format!("hunk header `{line}`"))?;
+            let (start, count) = side.split_once(',').unwrap_or((side, "1"));
+            Ok((start.parse()?, count.parse()?))
+        };
+        let (old, new) = (side('-')?, side('+')?);
+        let ((start, count), (_, other)) = if new_side { (new, old) } else { (old, new) };
+        if count > 0 {
+            let lines = (start, start + count - 1);
+            out.0.push(lines);
+            if other < count {
+                out.1.push(lines);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What [`items_naming`] finds in a file.
+#[derive(Default)]
+struct NamingItems {
+    /// The items that name one of the words.
+    lines: Vec<Lines>,
+    /// The names those items define or import.
+    defined: BTreeSet<String>,
+    /// The names in code behind an attribute that asks for one of the words
+    /// (for [`ARCH_WORDS`]: that can hold on aarch64), beside a `DtMatch` or
+    /// in a devicetree probe.
+    used: BTreeSet<String>,
+    /// The items that only x86_64 compiles.
+    x86_only: Vec<Lines>,
+}
+
+/// [`items_naming`], and the items one step away in the same file. For
+/// [`ARCH_WORDS`] those that name such an item: `if addr < USER_VA_LIMIT`
+/// says nothing about an architecture, but means something else on each when
+/// the constant has two definitions. And those that define what gated code
+/// uses: no other boot may run a helper that only aarch64 code calls.
+fn arch_items(tokens: proc_macro2::TokenStream, words: &[&str]) -> NamingItems {
+    let arch = words.contains(&"target_arch");
+    let mut items = NamingItems::default();
+    items_naming(tokens.clone(), &Words::Part(words), &mut items);
+    let mut near = NamingItems::default();
+    if arch && !items.defined.is_empty() {
+        items_naming(tokens.clone(), &Words::Whole(&items.defined), &mut near);
+    }
+    if !items.used.is_empty() {
+        items_naming(tokens, &Words::Defined(&items.used, arch), &mut near);
+    }
+    items.lines.append(&mut near.lines);
+    items.lines.sort_unstable();
+    items.lines.dedup();
+    items
+}
+
+/// The words [`items_naming`] looks for.
+enum Words<'a> {
+    /// Also inside longer names and literals.
+    Part(&'a [&'a str]),
+    /// As an identifier of its own.
+    Whole(&'a BTreeSet<String>),
+    /// As a name that the item defines, and whether this is about aarch64.
+    Defined(&'a BTreeSet<String>, bool),
+}
+
+impl Words<'_> {
+    fn named_by(&self, token: &proc_macro2::TokenTree) -> bool {
+        use proc_macro2::TokenTree;
+        match (token, self) {
+            (TokenTree::Group(g), _) => g.stream().into_iter().any(|t| self.named_by(&t)),
+            (TokenTree::Ident(_) | TokenTree::Literal(_), Words::Part(words)) => {
+                let text = token.to_string();
+                words.iter().any(|w| text.contains(w))
+            }
+            (TokenTree::Ident(id), Words::Whole(names)) => names.contains(&id.to_string()),
+            _ => false,
+        }
+    }
+
+    fn named_in(&self, item: &[proc_macro2::TokenTree]) -> bool {
+        if let Words::Defined(names, _) = self {
+            let mut defined = BTreeSet::new();
+            defined_names(item, &mut defined);
+            return !defined.is_disjoint(names);
+        }
+        item.iter().any(|t| self.named_by(t))
+    }
+
+    /// Whether the question is what an aarch64 boot could show.
+    fn about_arch(&self) -> bool {
+        match self {
+            Words::Part(words) => words.contains(&"target_arch"),
+            Words::Whole(_) => true,
+            Words::Defined(_, arch) => *arch,
+        }
+    }
+}
+
+/// Whether the text of an attribute has a `target_arch` condition that can
+/// hold on aarch64: it is named, or something is negated.
+fn may_hold_on_aarch64(attr: &str) -> bool {
+    attr.contains("target_arch") && (attr.contains("aarch64") || attr.contains("not"))
+}
+
+/// Every identifier in a token.
+fn all_idents(token: &proc_macro2::TokenTree, out: &mut BTreeSet<String>) {
+    use proc_macro2::TokenTree;
+    match token {
+        TokenTree::Group(g) => g.stream().into_iter().for_each(|t| all_idents(&t, out)),
+        TokenTree::Ident(id) => {
+            out.insert(id.to_string());
+        }
+        _ => {}
+    }
+}
+
+/// The names in the statements, arms and values at any depth that have an
+/// attribute which `gate` matches, or that a `cfg!` with one of `words`
+/// decides about. For the latter both branches count.
+fn names_under_gates(
+    tokens: &[proc_macro2::TokenTree],
+    words: &Words<'_>,
+    gate: &dyn Fn(&proc_macro2::TokenTree) -> bool,
+    out: &mut BTreeSet<String>,
+) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    for (i, token) in tokens.iter().enumerate() {
+        if let TokenTree::Group(g) = token {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            names_under_gates(&inner, words, gate, out);
+            continue;
+        }
+        let start = match (tokens.get(i + 1), tokens.get(i + 2)) {
+            (Some(attr @ TokenTree::Group(_)), _) if punct(Some(token), '#') && gate(attr) => i + 2,
+            (bang, Some(cfg @ TokenTree::Group(_)))
+                if punct(bang, '!')
+                    && matches!(token, TokenTree::Ident(id) if id == "cfg")
+                    && words.named_by(cfg) =>
+            {
+                i + 3
+            }
+            _ => continue,
+        };
+        // A `let` ends at its `;`, whatever commas its type has.
+        let is_let = matches!(tokens.get(start), Some(TokenTree::Ident(id)) if id == "let");
+        for (j, gated) in tokens.iter().enumerate().skip(start) {
+            all_idents(gated, out);
+            let next = tokens.get(j + 1);
+            let goes_on = is_let
+                || matches!(next, Some(TokenTree::Ident(id)) if id == "else")
+                || ['.', '?'].iter().any(|c| punct(next, *c));
+            let brace = matches!(gated, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace);
+            if punct(Some(gated), ';')
+                || (punct(Some(gated), ',') && !is_let)
+                || (brace && !goes_on)
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// Whether a `*` is among the tokens or inside their groups.
+fn has_star(tokens: &[proc_macro2::TokenTree]) -> bool {
+    use proc_macro2::TokenTree;
+    tokens.iter().any(|t| match t {
+        TokenTree::Punct(p) => p.as_char() == '*',
+        TokenTree::Group(g) => has_star(&g.stream().into_iter().collect::<Vec<_>>()),
+        _ => false,
+    })
+}
+
+/// The name after the defining keyword at `i`, if there is one.
+fn name_defined_at(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<String> {
+    use proc_macro2::TokenTree;
+    const DEFINE: &[&str] = &[
+        "fn", "const", "static", "type", "struct", "enum", "union", "trait", "mod",
+    ];
+    let Some(TokenTree::Ident(word)) = tokens.get(i) else {
+        return None;
+    };
+    if !DEFINE.contains(&word.to_string().as_str()) {
+        return None;
+    }
+    let name = match tokens.get(i + 1) {
+        Some(TokenTree::Ident(id)) if id == "mut" => tokens.get(i + 2),
+        other => other,
+    };
+    match name {
+        // `const fn`, `const unsafe extern "C" fn`.
+        Some(TokenTree::Ident(id))
+            if ["fn", "unsafe", "extern", "async"].iter().any(|k| id == k) =>
+        {
+            None
+        }
+        Some(TokenTree::Ident(id)) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The names an item defines, or imports under. An `impl`, an `extern` block
+/// and a macro call have none of their own, so what is defined inside counts.
+fn defined_names(item: &[proc_macro2::TokenTree], out: &mut BTreeSet<String>) {
+    use proc_macro2::TokenTree;
+    let mut item = item;
+    while let [TokenTree::Punct(p), _, rest @ ..] = item {
+        if p.as_char() != '#' {
+            break;
+        }
+        item = rest;
+    }
+    for (i, token) in item.iter().enumerate() {
+        if !matches!(token, TokenTree::Ident(_)) {
+            continue;
+        }
+        match token.to_string().as_str() {
+            "use" => {
+                imported_names(&item[i + 1..], out);
+                return;
+            }
+            "macro_rules" => {
+                if let Some(TokenTree::Ident(id)) = item.get(i + 2) {
+                    out.insert(id.to_string());
+                }
+                return;
+            }
+            "impl" => break,
+            _ => {
+                if let Some(name) = name_defined_at(item, i) {
+                    // `const _: () = assert!(..)` defines nothing.
+                    if name != "_" {
+                        out.insert(name);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    for token in item {
+        if let TokenTree::Group(g) = token {
+            names_defined_inside(&g.stream().into_iter().collect::<Vec<_>>(), out);
+        }
+    }
+}
+
+/// The names behind the defining keywords at any depth.
+fn names_defined_inside(tokens: &[proc_macro2::TokenTree], out: &mut BTreeSet<String>) {
+    for (i, token) in tokens.iter().enumerate() {
+        if let proc_macro2::TokenTree::Group(g) = token {
+            names_defined_inside(&g.stream().into_iter().collect::<Vec<_>>(), out);
+        } else if let Some(name) = name_defined_at(tokens, i).filter(|n| n != "_") {
+            out.insert(name);
+        }
+    }
+}
+
+/// The last segments of the paths in a `use`.
+fn imported_names(tokens: &[proc_macro2::TokenTree], out: &mut BTreeSet<String>) {
+    use proc_macro2::TokenTree;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                imported_names(&inner, out);
+                // `a::{self}` imports `a`; `self as b` was counted as `b`.
+                let own = inner.iter().enumerate().any(|(j, t)| {
+                    matches!(t, TokenTree::Ident(id) if id == "self")
+                        && !matches!(inner.get(j + 1), Some(TokenTree::Ident(_)))
+                });
+                let parent = i.checked_sub(3).and_then(|j| tokens.get(j));
+                if let (true, Some(TokenTree::Ident(id))) = (own, parent) {
+                    out.insert(id.to_string());
+                }
+            }
+            TokenTree::Ident(id) => {
+                let last = matches!(tokens.get(i + 1), None | Some(TokenTree::Punct(_)))
+                    && !matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+                if last && !["self", "_"].iter().any(|k| id == k) {
+                    out.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether an `=` in the item is part of its header, as in
+/// `fn f() -> impl Future<Output = T> {`, and does not start a value.
+fn eq_is_in_header(item: &[proc_macro2::TokenTree]) -> bool {
+    use proc_macro2::TokenTree;
+    item.iter()
+        .enumerate()
+        .find_map(|(i, token)| {
+            let TokenTree::Ident(id) = token else {
+                return None;
+            };
+            match id.to_string().as_str() {
+                "fn" | "impl" | "trait" | "struct" | "enum" | "union" => Some(true),
+                // `const fn`, `const unsafe extern "C" fn`.
+                "const"
+                    if matches!(item.get(i + 1), Some(TokenTree::Ident(next))
+                    if ["fn", "unsafe", "extern", "async"].iter().any(|k| next == k)) =>
+                {
+                    None
+                }
+                "const" | "static" | "type" | "let" | "use" => Some(false),
+                _ => None,
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Collect the line ranges of the items that name one of `words`, attributes
+/// included. A module, `impl` or `trait` whose own header does not name it is
+/// judged member by member. Where an item's end is unclear the range runs on
+/// into the next one, never short.
+///
+/// For [`ARCH_WORDS`] the question is what an aarch64 boot could show, so an
+/// item that only x86_64 compiles contributes just its edges: the gate, down
+/// to the line that says what is gated, and the last line. Moving either
+/// changes what aarch64 compiles.
+fn items_naming(tokens: proc_macro2::TokenStream, words: &Words<'_>, out: &mut NamingItems) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let x86_only = |t: &TokenTree| {
+        words.about_arch()
+            && matches!(t, TokenTree::Group(g) if attr_implies(g, "target_arch", "x86_64"))
+    };
+    let lines = |a: &TokenTree, b: &TokenTree| (a.span().start().line, b.span().end().line);
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut start = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        let item = &tokens[start..=i];
+        // `#![cfg(..)]` holds for everything around it.
+        if item.len() == 3 && punct(item.first(), '#') && punct(item.get(1), '!') {
+            if x86_only(token) {
+                out.lines.push(lines(token, token));
+                return;
+            }
+            if words.named_by(token) {
+                out.lines.push((1, usize::MAX));
+            }
+            start = i + 1;
+            continue;
+        }
+        let body = match token {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => Some(g),
+            _ => None,
+        };
+        // A brace ends an item, except in a value (`static A: T = T { .. };`),
+        // before an `else` and as a const generic argument.
+        let goes_on = matches!(tokens.get(i + 1), Some(TokenTree::Ident(id)) if id == "else")
+            || [',', '>', '.', '?']
+                .iter()
+                .any(|c| punct(tokens.get(i + 1), *c));
+        let ends = i + 1 == tokens.len()
+            || punct(Some(token), ';')
+            || (body.is_some()
+                && !goes_on
+                && (eq_is_in_header(item) || !item.iter().any(|t| punct(Some(t), '='))));
+        if !ends {
+            continue;
+        }
+        start = i + 1;
+        // Outer attributes come first, as `#` and `[..]` pairs. A brace before
+        // the last token, or a match arm's arrow, may mean the range ran on
+        // past what they gate.
+        let gate = item
+            .chunks(2)
+            .take_while(|pair| punct(pair.first(), '#'))
+            .find_map(|pair| pair.get(1).filter(|t| x86_only(t)));
+        let one = !item[..item.len() - 1]
+            .iter()
+            .any(|t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace))
+            && !item
+                .windows(2)
+                .any(|w| punct(w.first(), '=') && punct(w.get(1), '>'));
+        if let (Some(gate), true) = (gate, one) {
+            let gated = item
+                .chunks(2)
+                .find(|pair| !punct(pair.first(), '#'))
+                .and_then(|pair| pair.first());
+            let (first, header) = lines(gate, gated.unwrap_or(token));
+            out.lines.push((first, header));
+            let end = token.span().end().line;
+            if end > header {
+                out.lines.push((end, end));
+            }
+            out.x86_only.push(lines(gate, token));
+            continue;
+        }
+        let keyword = |k: &str| {
+            item.iter()
+                .any(|t| matches!(t, TokenTree::Ident(id) if id == k))
+        };
+        let container = !keyword("fn")
+            && !punct(item.get(item.len().wrapping_sub(2)), '!')
+            && ["mod", "impl", "trait"].iter().any(|k| keyword(k));
+        // Code that names a module uses something in it, and that counts.
+        let judged_whole = words.named_in(&item[..item.len() - 1])
+            && (keyword("trait") || !matches!(words, Words::Defined(..)));
+        match body {
+            Some(g) if container && !judged_whole => {
+                items_naming(g.stream(), words, out);
+            }
+            _ if words.named_in(item) => {
+                out.lines.push(lines(&item[0], token));
+                let mut own = BTreeSet::new();
+                defined_names(item, &mut own);
+                if let Words::Part(parts) = words {
+                    let gate = |t: &TokenTree| {
+                        if words.about_arch() {
+                            may_hold_on_aarch64(&t.to_string())
+                        } else {
+                            words.named_by(t)
+                        }
+                    };
+                    let gated = item
+                        .chunks(2)
+                        .take_while(|pair| punct(pair.first(), '#'))
+                        .filter_map(|pair| pair.get(1))
+                        .any(gate);
+                    let mut names = BTreeSet::new();
+                    item.iter().for_each(|t| all_idents(t, &mut names));
+                    if gated
+                        || (words.about_arch() && names.contains("DtMatch"))
+                        || own.iter().any(|n| parts.iter().any(|w| n.contains(w)))
+                    {
+                        out.used.append(&mut names);
+                    } else {
+                        names_under_gates(item, words, &gate, &mut out.used);
+                    }
+                }
+                out.defined.append(&mut own);
+                // Any name in the file may come from a glob import.
+                if words.about_arch() && keyword("use") && has_star(item) {
+                    out.lines.push((1, usize::MAX));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Add what the source tree says about the changed files: which crates
 /// compile them from outside ([`DiffFacts::including_crates`]), and which of
 /// them are only declared for some architectures.
@@ -2362,7 +2909,8 @@ fn source_facts(
         let text =
             std::fs::read_to_string(root.join(&file)).with_context(|| format!("read {file}"))?;
         let arch = text.contains("target_arch");
-        if !arch && !text.contains("path") && !text.contains("include") {
+        let ring = text.contains("native-ring");
+        if !arch && !ring && !text.contains("path") && !text.contains("include") {
             continue;
         }
         let Ok(tokens) = text.parse::<proc_macro2::TokenStream>() else {
@@ -2370,28 +2918,50 @@ fn source_facts(
         };
         let (dir, name) = file.rsplit_once('/').unwrap_or(("", &file));
         let stem_dir = file.strip_suffix(".rs").unwrap_or(&file);
-        if arch {
-            let mod_dir = match name {
-                "lib.rs" | "main.rs" | "mod.rs" => dir,
-                _ => stem_dir,
-            };
+        let mod_dir = match name {
+            "lib.rs" | "main.rs" | "mod.rs" => dir,
+            _ => stem_dir,
+        };
+        // The changed files behind the `mod` lines whose attributes match.
+        let behind = |gate: &dyn Fn(&str) -> bool| {
             let mut gated = Vec::new();
-            aarch64_gated_mods(tokens.clone(), &mut gated);
+            gated_mods(tokens.clone(), gate, &mut gated);
+            let mut out = BTreeSet::new();
             for target in gated {
-                let (flat, nested) = match target {
-                    GatedMod::Named(m) => (format!("{mod_dir}/{m}.rs"), format!("{mod_dir}/{m}/")),
-                    GatedMod::At(p) => match normalize_rel(&format!("{dir}/{p}")) {
-                        Some(p) => (p.clone(), format!("{}/", p.trim_end_matches(".rs"))),
-                        None => continue,
-                    },
+                let paths = match target {
+                    // An `include!`d file declares its modules beside itself.
+                    GatedMod::Named(m) => vec![
+                        format!("{mod_dir}/{m}.rs"),
+                        format!("{mod_dir}/{m}/"),
+                        format!("{dir}/{m}.rs"),
+                        format!("{dir}/{m}/"),
+                    ],
+                    GatedMod::At(p) => normalize_rel(&format!("{dir}/{p}"))
+                        .map(|p| vec![format!("{}/", p.trim_end_matches(".rs")), p])
+                        .unwrap_or_default(),
                 };
-                facts.arch_conditional_files.extend(
+                out.extend(
                     files
                         .iter()
-                        .filter(|f| **f == flat || f.starts_with(&nested))
+                        .filter(|f| {
+                            paths
+                                .iter()
+                                .any(|p| *f == p || (p.ends_with('/') && f.starts_with(p.as_str())))
+                        })
                         .cloned(),
                 );
             }
+            out
+        };
+        if arch {
+            facts
+                .arch_conditional_files
+                .extend(behind(&may_hold_on_aarch64));
+        }
+        if ring {
+            facts
+                .native_ring_files
+                .extend(behind(&|a| a.contains("native-ring")));
         }
         let mut refs = Vec::new();
         source_file_refs(tokens, &mut refs);
@@ -2411,17 +2981,19 @@ fn source_facts(
     Ok(())
 }
 
-/// A file-backed `mod` that `cfg(target_arch)` keeps to some architectures.
+/// A file-backed `mod` with a condition on it.
 enum GatedMod {
     Named(String),
     /// Relocated by `#[path]`.
     At(String),
 }
 
-/// Collect the `mod x;` declarations whose attributes condition them on
-/// `target_arch` in a way that can hold on aarch64: the condition names it,
-/// or negates something.
-fn aarch64_gated_mods(tokens: proc_macro2::TokenStream, out: &mut Vec<GatedMod>) {
+/// Collect the `mod x;` declarations with an attribute that `gate` matches.
+fn gated_mods(
+    tokens: proc_macro2::TokenStream,
+    gate: &dyn Fn(&str) -> bool,
+    out: &mut Vec<GatedMod>,
+) {
     use proc_macro2::{Delimiter, TokenTree};
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut attrs: Vec<proc_macro2::TokenStream> = Vec::new();
@@ -2437,7 +3009,7 @@ fn aarch64_gated_mods(tokens: proc_macro2::TokenStream, out: &mut Vec<GatedMod>)
             // Visibility between the attributes and `mod`.
             TokenTree::Ident(id) if id == "pub" => {}
             TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {
-                aarch64_gated_mods(g.stream(), out);
+                gated_mods(g.stream(), gate, out);
             }
             TokenTree::Ident(id) if id == "mod" => {
                 let (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(end))) =
@@ -2446,10 +3018,7 @@ fn aarch64_gated_mods(tokens: proc_macro2::TokenStream, out: &mut Vec<GatedMod>)
                     attrs.clear();
                     continue;
                 };
-                let gated = attrs.iter().any(|a| {
-                    let a = a.to_string();
-                    a.contains("target_arch") && (a.contains("aarch64") || a.contains("not"))
-                });
+                let gated = attrs.iter().any(|a| gate(&a.to_string()));
                 if gated && end.as_char() == ';' {
                     let mut paths = Vec::new();
                     for a in &attrs {
@@ -2477,7 +3046,7 @@ fn aarch64_gated_mods(tokens: proc_macro2::TokenStream, out: &mut Vec<GatedMod>)
                 attrs.clear();
             }
             TokenTree::Group(g) => {
-                aarch64_gated_mods(g.stream(), out);
+                gated_mods(g.stream(), gate, out);
                 attrs.clear();
             }
             _ => attrs.clear(),
@@ -3966,12 +4535,15 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let metadata = load_metadata(&root).expect("metadata loads");
         let crates = workspace_crates(&metadata).expect("workspace loads");
-        let facts_for = |file: &str| {
-            assert!(root.join(file).is_file(), "{file} moved; pick another");
+        let facts_for_all = |files: &[String]| {
+            for file in files {
+                assert!(root.join(file).is_file(), "{file} moved; pick another");
+            }
             let mut facts = DiffFacts::default();
-            source_facts(&root, &crates, &[file.to_string()], &mut facts).expect("tree scans");
+            source_facts(&root, &crates, files, &mut facts).expect("tree scans");
             facts
         };
+        let facts_for = |file: &str| facts_for_all(&[file.to_string()]);
         // Shared by `#[path]` with NIC `.ko`s that do not depend on its owner.
         let nic = facts_for("drivers/net/module_platform.rs").including_crates;
         assert!(nic.contains("narf-drivers-net-tg3"), "{nic:?}");
@@ -3979,6 +4551,10 @@ mod tests {
         // The condition is on the `mod` line in the parent.
         let file = "power/src/psci_idle.rs";
         assert!(facts_for(file).arch_conditional_files.contains(file));
+        // The same for the native ring; this parent is an `include!`d file.
+        let ring = ["sys_ring_kick", "sys_bootstrap", "native_authority_tests"]
+            .map(|f| format!("userspace/src/handlers/{f}.rs"));
+        assert_eq!(facts_for_all(&ring).native_ring_files, ring.into());
         // A test elsewhere reads this driver's source text.
         let read = facts_for("drivers/net/realtek/src/r8169.rs").including_crates;
         assert!(read.contains("narf-drivers-net"), "{read:?}");
@@ -3987,10 +4563,369 @@ mod tests {
     }
 
     #[test]
+    fn arch_items_are_found_by_line() {
+        let ranges = |src: &str| {
+            let mut out = NamingItems::default();
+            items_naming(src.parse().unwrap(), &Words::Part(ARCH_WORDS), &mut out);
+            out.lines
+        };
+        let src = r#"use a::b;
+#[cfg(target_arch = "x86_64")]
+use a::c;
+fn plain() -> impl Fn() {
+    body();
+}
+/// Doc.
+fn inline() {
+    if cfg!(target_arch = "aarch64") {
+        body();
+    }
+}
+impl T {
+    fn one() {}
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn two() {
+        body();
+    }
+    fn three() {}
+}
+mod tests {
+    mod deep {
+        #[cfg(target_arch = "aarch64")]
+        const X: u32 = 1;
+        // target_arch in a comment is not a condition.
+        const Y: u32 = 2;
+    }
+}
+#[cfg(target_arch = "aarch64")]
+impl U {
+    fn four() {}
+}
+static A: S = S {
+    v: if cfg!(target_arch = "x86_64") { 1 } else { 2 },
+};
+fn last() {}
+cfg_if! { if #[cfg(target_arch = "x86_64")] {
+    fn a() {}
+} }
+"#;
+        assert_eq!(
+            ranges(src),
+            [
+                (2, 3),
+                (7, 12),
+                (15, 18),
+                (23, 24),
+                (29, 32),
+                (33, 35),
+                (37, 39)
+            ]
+        );
+        assert_eq!(
+            ranges("#![no_std]\n#![cfg(target_arch = \"x86_64\")]\nfn a() {}"),
+            [(2, 2)]
+        );
+        assert_eq!(
+            ranges("#![cfg(not(target_arch = \"x86_64\"))]\nfn a() {}"),
+            [(1, usize::MAX)]
+        );
+        // Only x86_64 compiles these, whatever their bodies say; the edges
+        // still count, since moving them changes what aarch64 compiles.
+        let src = "/// Doc.\n#[cfg(all(test, target_arch = \"x86_64\"))]\nmod t {\n\
+                   fn a() { cfg!(target_arch = \"aarch64\") }\n}\n\
+                   #[cfg(any(test, target_arch = \"x86_64\"))]\nfn b() {}";
+        assert_eq!(ranges(src), [(2, 3), (5, 5), (6, 7)]);
+        // `Item = u8` is no value: the `impl` ends at its brace.
+        let src = "#[cfg(target_arch = \"x86_64\")]\nimpl A for B where C: I<Item = u8> {}\n\
+                   fn b() { cfg!(target_arch = \"aarch64\") }\nuse c;";
+        assert_eq!(ranges(src), [(1, 2), (3, 3)]);
+        // Match arms in an `include!`d file: too wide is fine, too narrow is not.
+        assert_eq!(
+            ranges("1 => { a() }\n2 => if cfg!(target_arch = \"x86_64\") {\n b() }\n3 => c()"),
+            [(1, 4)]
+        );
+        // A brace that does not end its item.
+        let gate = "#[cfg(target_arch = \"aarch64\")]\n";
+        assert_eq!(
+            ranges(&format!("{gate}impl A<{{ N }}> {{\n x();\n}}")),
+            [(1, 4)]
+        );
+        assert_eq!(
+            ranges(&format!("{gate}fn f() -> A<{{ N }}> {{\n x();\n}}")),
+            [(1, 4)]
+        );
+        assert_eq!(
+            ranges("if cfg!(target_arch = \"x86_64\") {\n a()\n} else {\n b()\n}"),
+            [(1, 5)]
+        );
+        // Match arms run together, so the first one's gate says nothing.
+        let arms = "#[cfg(target_arch = \"x86_64\")]\n1 => a(),\n2 => b(),\n";
+        assert_eq!(ranges(&format!("{arms}{gate}3 => c(),")), [(1, 5)]);
+        // Devicetree code is Arm code here.
+        assert_eq!(ranges("fn a() {}\nfn fan_dt_probe() {\n x()\n}"), [(2, 4)]);
+        assert_eq!(
+            ranges("fn a() {}\nfn b() {\n BusKind::DtPlatform\n}"),
+            [(2, 4)]
+        );
+        let mut ring = NamingItems::default();
+        let src = "fn a() {}\n#[cfg(feature = \"native-ring\")]\nfn b() {}";
+        items_naming(
+            src.parse().unwrap(),
+            &Words::Part(&["native-ring"]),
+            &mut ring,
+        );
+        assert_eq!(ring.lines, [(2, 3)]);
+    }
+
+    #[test]
+    fn users_of_an_arch_item_count_one_step() {
+        let src = r#"#[cfg(target_arch = "x86_64")]
+const LIMIT: u64 = 1;
+#[cfg(not(target_arch = "x86_64"))]
+const LIMIT: u64 = 2;
+fn ok(a: u64) -> bool {
+    a < LIMIT
+}
+fn caller() {
+    ok(1);
+}
+#[cfg(target_arch = "aarch64")]
+pub(crate) use a::{self, b::{Deep, c as renamed}, last};
+mod m {
+    fn x() { renamed(); }
+    fn y() { c(); b(); }
+    fn z() { Deep; a(); }
+}
+#[cfg(target_arch = "x86_64")]
+fn only_x86() {}
+#[cfg(target_arch = "x86_64")]
+mod t {
+    fn u() { LIMIT; }
+}
+impl S {
+    fn both(&self) {
+        cfg!(target_arch = "x86_64");
+    }
+    fn user(&self) {
+        self.both();
+    }
+    fn free(&self) { only_x86(); }
+}
+#[cfg(not(target_arch = "x86_64"))]
+const _: () = ();
+fn stream() -> impl I<Item = u8> {
+    let _ = crate::x();
+}
+fn second() {
+    cfg!(target_arch = "aarch64");
+}
+fn third() {
+    second();
+}
+"#;
+        let items = arch_items(src.parse().unwrap(), ARCH_WORDS);
+        let names: Vec<&str> = items.defined.iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["Deep", "LIMIT", "a", "both", "last", "renamed", "second"]
+        );
+        let hit = |line| items.lines.iter().any(|(a, b)| (*a..=*b).contains(&line));
+        for line in [4, 6, 12, 14, 16, 21, 23, 26, 29, 34, 39, 42] {
+            assert!(hit(line), "{line}");
+        }
+        for line in [9, 15, 22, 31, 36] {
+            assert!(!hit(line), "{line}");
+        }
+        assert_eq!(items.x86_only[0], (1, 2));
+        assert!(items.x86_only.contains(&(20, 23)));
+        // The feature is not something a caller inherits.
+        let src = "#[cfg(feature = \"native-ring\")]\nfn a() {}\nfn b() { a() }";
+        let ring = arch_items(src.parse().unwrap(), &["native-ring"]);
+        assert_eq!(ring.lines, [(1, 2)]);
+    }
+
+    #[test]
+    fn what_an_arch_item_uses_counts_one_step() {
+        let lines = |src: &str, words: &[&str]| arch_items(src.parse().unwrap(), words).lines;
+        let gate = "#[cfg(target_arch = \"aarch64\")]\n";
+        // No x86_64 boot could see a wrong value here.
+        let src = format!("const A: u8 = 1;\nconst B: u8 = 2;\n{gate}const C: u8 = A;");
+        assert_eq!(lines(&src, ARCH_WORDS), [(1, 1), (3, 4)]);
+        let src = "fn a() {}\nfn b() {}\nfn c() {\n #[cfg(not(target_arch = \"x86_64\"))]\n\
+                   a();\n b();\n}";
+        assert_eq!(lines(src, ARCH_WORDS), [(1, 1), (3, 7)]);
+        // What only x86_64 code uses runs there.
+        let src = "fn a() {}\n#[cfg(target_arch = \"x86_64\")]\nfn c() { a() }";
+        assert_eq!(lines(src, ARCH_WORDS), [(2, 3)]);
+        // A gate can be anywhere in the body.
+        let used = |gated: &str| {
+            let src = format!("fn a() {{}}\nfn b() {{}}\nfn c() {{\n{gated}\n}}");
+            lines(&src, ARCH_WORDS)
+        };
+        let arm = "#[cfg(target_arch = \"aarch64\")]";
+        for gated in [
+            format!("if x == 0 {{ return; }} {arm} {{ a() }} b()"),
+            format!("let v = {{ {arm} a(); 1 }}; b()"),
+            format!("{arm} let v: M<u8, u8> = a(); b()"),
+            format!("match x {{ 1 => b(), {arm} 2 => a(), _ => b() }}"),
+            "if cfg!(target_arch = \"x86_64\") { x() } else { a() } b()".to_string(),
+        ] {
+            assert_eq!(used(&gated), [(1, 1), (3, 5)], "{gated}");
+        }
+        let src = "fn a() {}\nfn b() {}\nfn dt_probe() { a() }";
+        assert_eq!(lines(src, ARCH_WORDS), [(1, 1), (3, 3)]);
+        // The members of a module that is named, not all of it.
+        let src = format!("mod m {{\n fn a() {{}}\n fn b() {{}}\n}}\n{gate}use m::a;");
+        assert_eq!(lines(&src, ARCH_WORDS), [(2, 2), (5, 6)]);
+        let src = "fn fan() {}\nfn b() {}\nstatic M: DtMatch = DtMatch { probe: fan };";
+        assert_eq!(lines(src, ARCH_WORDS), [(1, 1), (3, 3)]);
+        let src = "fn a() {}\nfn b() {}\n#[cfg(feature = \"native-ring\")]\nfn c() { a() }";
+        assert_eq!(lines(src, &["native-ring"]), [(1, 1), (3, 4)]);
+    }
+
+    #[test]
+    fn names_defined_inside_an_item_count() {
+        let names = |src: &str| {
+            let tokens: Vec<_> = src
+                .parse::<proc_macro2::TokenStream>()
+                .unwrap()
+                .into_iter()
+                .collect();
+            let mut out = BTreeSet::new();
+            defined_names(&tokens, &mut out);
+            out
+        };
+        assert_eq!(
+            names("#[a] unsafe impl<const N: usize> T for [u8; N] { const fn f() {} type U = V; }"),
+            strings(&["U", "f"])
+        );
+        assert_eq!(names("extern \"C\" { fn a(b: u8); }"), strings(&["a"]));
+        assert_eq!(
+            names("cfg_if! { if #[c] { const A: u8 = 1; } else { fn b() {} } }"),
+            strings(&["A", "b"])
+        );
+        assert_eq!(
+            names("macro_rules! m { () => { fn x() {} } }"),
+            strings(&["m"])
+        );
+        assert_eq!(
+            names("pub const unsafe fn g() { fn h() {} }"),
+            strings(&["g"])
+        );
+        assert_eq!(
+            names("use a::b::{self, c::{self as d}, e};"),
+            strings(&["b", "d", "e"])
+        );
+        // Anything in the file may come from a glob.
+        let src = "#[cfg(target_arch = \"aarch64\")]\nuse arm::*;\nfn a() {}";
+        let lines = arch_items(src.parse().unwrap(), ARCH_WORDS).lines;
+        assert!(lines.contains(&(1, usize::MAX)), "{lines:?}");
+    }
+
+    #[test]
+    fn changed_lines_are_read_from_hunk_headers() {
+        let diff = "--- a/x\n+++ b/x\n@@ -3 +3,2 @@ fn a\n-x\n+y\n+z\n@@ -10,4 +11,0 @@\n-q\n";
+        assert_eq!(
+            changed_lines(diff, false).unwrap(),
+            (vec![(3, 3), (10, 13)], vec![(10, 13)])
+        );
+        assert_eq!(
+            changed_lines(diff, true).unwrap(),
+            (vec![(3, 4)], vec![(3, 4)])
+        );
+        assert!(changed_lines("@@ garbled", true).is_err());
+    }
+
+    #[test]
+    fn diff_facts_judge_the_changed_lines() {
+        let dir = std::env::temp_dir().join(format!("narf-affected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        let commit = |text: &str, manifest: &str| {
+            std::fs::write(dir.join("a.rs"), text).unwrap();
+            std::fs::write(dir.join("b.toml"), manifest).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "x"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let gated = "#[cfg(target_arch = \"aarch64\")]\nfn a() {\n    1;\n}\n";
+        let base = commit(&format!("{gated}fn b() {{\n    2;\n}}\n"), "k = 1");
+        let plain = commit(&format!("{gated}fn b() {{\n    3;\n}}\n"), "k = 1");
+        let gone = commit("fn b() {\n    3;\n}\n", "k = 1");
+        let config = commit("fn b() {\n    3;\n}\n", "[target.'cfg(target_arch)']");
+        let x86 = "#[cfg(target_arch = \"x86_64\")]\n";
+        let old = commit(&format!("{x86}fn a() {{\n    1;\n}}\nfn b() {{}}\n"), "");
+        let body = commit(&format!("{x86}fn a() {{\n    2;\n}}\nfn b() {{}}\n"), "");
+        let taken = commit(&format!("{x86}fn b() {{}}\n"), "");
+        let both = |t: &str, u: &str| {
+            format!(
+                "{x86}mod t {{\nfn a() {{}}\n{t}fn e() {{}}\n}}\nmod u {{\nfn b() {{}}\n{u}}}\n"
+            )
+        };
+        let inside = commit(&both("fn c() {\n}\n", ""), "");
+        let moved = commit(&both("// Moved.\n", "fn c() {\n}\n"), "");
+        let shared = commit("fn s() {\n    1;\n}\nfn b() {}\n", "");
+        let into = commit(
+            &format!("{x86}mod t {{\nfn a() {{}}\nfn s() {{\n    1;\n}}\n}}\nfn b() {{}}\n"),
+            "",
+        );
+        let grown = commit(
+            &format!(
+                "{x86}mod t {{\nfn a() {{}}\nfn n() {{}}\nfn s() {{\n    1;\n}}\n}}\nfn b() {{}}\n"
+            ),
+            "",
+        );
+        let off = commit(&format!("/*\n{gated}*/\nfn b() {{}}\n"), "");
+        let on = commit(&format!("{gated}fn b() {{}}\n"), "");
+        let binary = commit(&format!("{gated}// \0\n"), "");
+        let edited = commit(&format!("{}// \0\n", gated.replace('1', "2")), "");
+        let files = ["a.rs".to_string(), "b.toml".to_string()];
+        let arch = |from: &str, to: &str| {
+            diff_facts(&dir, from, to, &files)
+                .unwrap()
+                .arch_conditional_files
+        };
+        assert_eq!(arch(&base, &plain), strings(&[]), "only `b` changed");
+        assert_eq!(arch(&plain, &gone), strings(&["a.rs"]), "removed code");
+        assert_eq!(arch(&gone, &config), strings(&["b.toml"]), "not Rust");
+        assert_eq!(arch(&old, &body), strings(&[]), "only x86_64 compiles it");
+        assert_eq!(
+            arch(&body, &taken),
+            strings(&["a.rs"]),
+            "the gate moved to `b`"
+        );
+        assert_eq!(arch(&inside, &moved), strings(&["a.rs"]), "out of `t`");
+        assert_eq!(arch(&moved, &inside), strings(&["a.rs"]), "back into `t`");
+        assert_eq!(arch(&shared, &into), strings(&["a.rs"]), "into `t`");
+        assert_eq!(arch(&into, &grown), strings(&[]), "new code in `t`");
+        assert_eq!(arch(&off, &on), strings(&["a.rs"]), "out of a comment");
+        assert_eq!(arch(&binary, &edited), strings(&["a.rs"]), "a NUL byte");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn mod_arch_gates_are_read_from_their_attributes() {
         let gated = |src: &str| {
             let mut out = Vec::new();
-            aarch64_gated_mods(src.parse().unwrap(), &mut out);
+            let gate = |a: &str| a.contains("aarch64") || a.contains("not");
+            gated_mods(src.parse().unwrap(), &gate, &mut out);
             out.into_iter()
                 .map(|m| match m {
                     GatedMod::Named(n) => n,
