@@ -6,7 +6,8 @@
 // - include/uapi/linux/perf_event.h (GPL-2.0-only WITH Linux-syscall-note)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/include/uapi/linux/perf_event.h
 //   Original authors: Linutronix GmbH, Thomas Gleixner, Red Hat, Inc., Ingo Molnar, Red Hat, Inc., Peter Zijlstra
-// Modified for NARF, 2026-12-11: PERF_SAMPLE_MAX and
+// Modified for NARF, 2026-12-24: PERF_CONTEXT_* and the defer_callchain and
+// defer_output attribute flags added. 2026-12-11: PERF_SAMPLE_MAX and
 // PERF_ATTR_FLAG_INHERIT_THREAD added. Attribution updated 2026-12-04.
 // License texts are in the repository LICENSES directory.
 
@@ -195,6 +196,8 @@ pub const PERF_ATTR_FLAG_BUILD_ID: u64 = 1 << 34;
 pub const PERF_ATTR_FLAG_INHERIT_THREAD: u64 = 1 << 35;
 pub const PERF_ATTR_FLAG_REMOVE_ON_EXEC: u64 = 1 << 36;
 pub const PERF_ATTR_FLAG_SIGTRAP: u64 = 1 << 37;
+pub const PERF_ATTR_FLAG_DEFER_CALLCHAIN: u64 = 1 << 38;
+pub const PERF_ATTR_FLAG_DEFER_OUTPUT: u64 = 1 << 39;
 
 /// `perf_event_attr::aux_action` (the word Linux unions with
 /// `aux_start_paused`, `aux_pause`, `aux_resume` and `__reserved_3`).
@@ -242,6 +245,11 @@ pub const PERF_RECORD_MISC_EXACT_IP: u16 = 1 << 14;
 pub const PERF_SAMPLE_REGS_ABI_NONE: u64 = 0;
 pub const PERF_SAMPLE_REGS_ABI_32: u64 = 1;
 pub const PERF_SAMPLE_REGS_ABI_64: u64 = 2;
+
+/// `enum perf_callchain_context`: the entries of a call chain that say whose
+/// addresses follow.
+pub const PERF_CONTEXT_KERNEL: u64 = -128i64 as u64;
+pub const PERF_CONTEXT_USER: u64 = -512i64 as u64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]

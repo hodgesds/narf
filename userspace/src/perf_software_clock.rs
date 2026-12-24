@@ -84,7 +84,7 @@ struct ClockTimer {
     active: AtomicBool,
     task: AtomicU64,
     flags: u64,
-    stack_bytes: usize,
+    needs: Needs,
     /// `event->clock`.
     perf_clock: PerfClock,
 }
@@ -131,7 +131,7 @@ fn clock_expired(timer: &HrTimer) -> HrtimerRestart {
             cpu,
             clock.event_id,
             clock.last_period,
-            clock.stack_bytes,
+            clock.needs,
             clock.perf_clock,
         );
         queue_sample_drain(cpu);
@@ -173,7 +173,7 @@ impl SoftwareClock {
     /// `None` when there is no memory for it.
     pub(super) fn try_new(id: u64, target: u64, attr: &PerfEventAttr, cpus: usize) -> Option<Self> {
         let period = period(attr);
-        let stack_bytes = user_stack_capture_bytes(attr);
+        let needs = Needs::of(attr);
         // perf_event_open checked the clock before the event got here.
         let perf_clock = PerfClock::for_event(attr).unwrap_or(PerfClock::Local);
         let mut timers = Vec::new();
@@ -193,7 +193,7 @@ impl SoftwareClock {
                 active: AtomicBool::new(false),
                 task: AtomicU64::new(u64::MAX),
                 flags: attr.flags,
-                stack_bytes,
+                needs,
                 perf_clock,
             });
         }

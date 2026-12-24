@@ -629,7 +629,10 @@ fn lock_hrtimer_base(timer: &HrTimer) -> Locked {
     loop {
         let c = timer.cpu.load(Ordering::Acquire);
         match c {
-            CPU_MIGRATING => core::hint::spin_loop(),
+            CPU_MIGRATING => {
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
             CPU_UNBOUND => {
                 if timer
                     .cpu
@@ -916,11 +919,16 @@ pub fn hrtimer_try_to_cancel(timer: &HrTimer) -> i32 {
 }
 
 /// `hrtimer_cancel`: cancel and wait for a running callback to finish. Must
-/// not be called from the timer's own callback.
+/// not be called from the timer's own callback. The caller may have
+/// interrupts masked: what the callback waits for on this CPU (a TLB flush, a
+/// barrier, a cross-CPU call) is served meanwhile.
 pub fn hrtimer_cancel(timer: &HrTimer) -> bool {
     loop {
         match hrtimer_try_to_cancel(timer) {
-            -1 => core::hint::spin_loop(),
+            -1 => {
+                narf_lib::sync::service_masked_spin();
+                core::hint::spin_loop();
+            }
             r => return r == 1,
         }
     }

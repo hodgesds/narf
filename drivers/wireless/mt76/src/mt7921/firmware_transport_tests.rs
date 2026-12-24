@@ -1224,7 +1224,8 @@ impl Backend for Model {
                     return Ok(());
                 }
                 if ap.phase() != narf_wifi_fixtures::ApPhase::Authorized
-                    || !matches!(frame.len(), 30 | 33)
+                    // 36: an ADDBA response to an HE peer, with the extension.
+                    || !matches!(frame.len(), 30 | 33 | 36)
                     || frame[1..4] != [protected, 0, 0]
                     || frame[4..10] != beacon[10..16]
                     || frame[10..16] != [2, 0x11, 0x22, 0x33, 0x44, 0x55]
@@ -1250,8 +1251,7 @@ impl Backend for Model {
                 } else if frame[24..26] == [3, 0] {
                     let parameters = u16::from_le_bytes([frame[27], frame[28]]);
                     let tid = (parameters >> 2) & 15;
-                    if frame[26] == 0
-                        || tid >= 8
+                    if tid >= 8
                         || parameters & !0x3c != 0x1003
                         || frame[29..31] != [0; 2]
                         || frame[31] & 15 != 0

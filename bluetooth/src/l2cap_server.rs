@@ -38,8 +38,8 @@
 //!   allow. A peer whose reader keeps up never stalls; one whose
 //!   reader stopped is granted nothing until the queue is read.
 //! - Received data that waits for a reader is charged like Linux's
-//!   socket buffers and held to its default `sk_rcvbuf`
-//!   ([`RX_QUEUE_LIMIT`]).
+//!   socket buffers and held to the socket's `SO_RCVBUF`, which is
+//!   `net.core.rmem_default` until the socket sets it.
 //! - An SDU whose declared length exceeds MTU, a K-frame larger than
 //!   MPS, or a segment run that overruns the declared length is a
 //!   peer protocol violation: the channel is dropped (the pump
@@ -54,14 +54,11 @@
 //!
 //! [`BREDR_LOCAL_MTU`]: crate::l2cap::BREDR_LOCAL_MTU
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::rfcomm_session::RfcommSession;
 use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_SDP};
-
-/// Most data one channel holds for its reader: Linux's default
-/// `sk_rcvbuf` (`net.core.rmem_default`).
-pub const RX_QUEUE_LIMIT: usize = 212_992;
 
 /// Charge of one queued frame beside its bytes, so that empty and
 /// one-byte frames count too: Linux's `sk_buff` truesize overhead.
@@ -70,47 +67,77 @@ const RX_FRAME_OVERHEAD: usize = narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
 /// Frames received on one channel, waiting for its reader. The charge
 /// is each frame's length plus [`RX_FRAME_OVERHEAD`]; like Linux's
 /// `sock_queue_rcv_skb`, a frame is taken while the charge is below the
-/// limit and dropped once it has reached it.
-#[derive(Debug, Default)]
+/// limit, the socket's `SO_RCVBUF`, and dropped once it has reached it.
+#[derive(Debug)]
 pub struct RxQueue {
-    frames: Vec<Vec<u8>>,
+    frames: VecDeque<Vec<u8>>,
+    /// Bytes in `frames`.
+    bytes: usize,
     charge: usize,
+    limit: usize,
+}
+
+impl Default for RxQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RxQueue {
-    pub const fn new() -> Self {
+    /// A queue with the limit a new socket has.
+    pub fn new() -> Self {
+        Self::with_limit(narf_filesystem::procfs::sys_net::rmem_default())
+    }
+
+    pub const fn with_limit(limit: usize) -> Self {
         Self {
-            frames: Vec::new(),
+            frames: VecDeque::new(),
+            bytes: 0,
             charge: 0,
+            limit,
         }
     }
 
-    /// Queue `frame` while the charge is below [`RX_QUEUE_LIMIT`].
-    /// False when it was dropped instead.
-    pub fn push(&mut self, frame: Vec<u8>) -> bool {
-        self.push_below(frame, RX_QUEUE_LIMIT)
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
-    /// [`Self::push`] against another limit, for a protocol that stops
-    /// its peer at [`RX_QUEUE_LIMIT`] and still takes what was already
-    /// on its way.
+    /// Hold to `limit` from here on. What is queued stays.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
+    /// Queue `frame` while the charge is below the limit. False when it
+    /// was dropped instead.
+    pub fn push(&mut self, frame: Vec<u8>) -> bool {
+        self.push_below(frame, self.limit)
+    }
+
+    /// [`Self::push`] against another limit, for a protocol that keeps its
+    /// peer from sending too much and takes what it did let it send.
     pub fn push_below(&mut self, frame: Vec<u8>, limit: usize) -> bool {
         if self.charge >= limit {
             return false;
         }
+        self.bytes += frame.len();
         self.charge += frame.len() + RX_FRAME_OVERHEAD;
-        self.frames.push(frame);
+        self.frames.push_back(frame);
         true
     }
 
-    /// The limit is reached: the peer should stop sending.
-    pub fn is_full(&self) -> bool {
-        self.charge >= RX_QUEUE_LIMIT
+    /// Bytes waiting for the reader.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
-    /// Charge still free below [`RX_QUEUE_LIMIT`].
+    /// What the queued frames count for against the limit.
+    pub fn charge(&self) -> usize {
+        self.charge
+    }
+
+    /// Charge still free below the limit.
     pub fn room(&self) -> usize {
-        RX_QUEUE_LIMIT.saturating_sub(self.charge)
+        self.limit.saturating_sub(self.charge)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,8 +146,18 @@ impl RxQueue {
 
     /// Hand every queued frame to the reader.
     pub fn take(&mut self) -> Vec<Vec<u8>> {
-        self.charge = 0;
-        core::mem::take(&mut self.frames)
+        self.take_up_to(usize::MAX)
+    }
+
+    /// Hand the `most` oldest frames to the reader, or all if there are no
+    /// more.
+    pub fn take_up_to(&mut self, most: usize) -> Vec<Vec<u8>> {
+        let count = most.min(self.frames.len());
+        let taken: Vec<Vec<u8>> = self.frames.drain(..count).collect();
+        let bytes: usize = taken.iter().map(Vec::len).sum();
+        self.bytes -= bytes;
+        self.charge -= bytes + count * RX_FRAME_OVERHEAD;
+        taken
     }
 }
 
@@ -389,9 +426,20 @@ impl LeCocChannel {
     /// Drain completed SDUs (clears the queue). The room this makes may
     /// leave a top-up due; the pump checks [`Self::take_top_up`].
     pub fn take_rx(&mut self) -> Vec<Vec<u8>> {
-        let sdus = self.rx.take();
+        self.take_rx_up_to(usize::MAX)
+    }
+
+    /// [`Self::take_rx`] for no more than `most` SDUs.
+    pub fn take_rx_up_to(&mut self, most: usize) -> Vec<Vec<u8>> {
+        let sdus = self.rx.take_up_to(most);
         self.restock();
         sdus
+    }
+
+    /// Hold to a socket's `SO_RCVBUF`. More room may leave a top-up due.
+    pub fn set_rx_limit(&mut self, limit: usize) {
+        self.rx.set_limit(limit);
+        self.restock();
     }
 
     /// Bring a grant that has run low back up to
@@ -452,7 +500,9 @@ impl LeCocChannel {
         if self.reassembly.len() == expected {
             let sdu = core::mem::take(&mut self.reassembly);
             self.reassembly_expected = None;
-            let _ = self.rx.push(sdu);
+            // The peer was given credit for it, so it is taken also when
+            // the limit has come down since.
+            let _ = self.rx.push_below(sdu, usize::MAX);
             return LeReceiveOutcome::ConsumedSdu;
         }
         LeReceiveOutcome::Consumed
@@ -728,22 +778,32 @@ mod tests {
     );
 
     /// A receive queue takes frames up to its limit, counts empty ones,
-    /// and takes them again once it was read.
+    /// and takes them again once it was read or given a higher limit.
     fn rx_queue_holds_to_its_limit() -> TestResult {
         for len in [0usize, 1000] {
             let mut q = RxQueue::new();
             let mut taken = 0usize;
             while q.push(alloc::vec![0; len]) {
                 taken += 1;
-                if taken > RX_QUEUE_LIMIT {
+                if taken > q.limit() {
                     return TestResult::Fail("the queue never filled");
                 }
             }
             let each = len + RX_FRAME_OVERHEAD;
-            if taken != RX_QUEUE_LIMIT.div_ceil(each) || !q.is_full() || q.room() != 0 {
+            if taken != q.limit().div_ceil(each) || q.room() != 0 || q.bytes() != taken * len {
                 return TestResult::Fail("the queue did not stop at its limit");
             }
-            if q.take().len() != taken || !q.is_empty() || !q.push(alloc::vec![0; len]) {
+            if q.take_up_to(1).len() != 1
+                || q.bytes() != (taken - 1) * len
+                || !q.push(alloc::vec![0; len])
+            {
+                return TestResult::Fail("reading one frame should make room for one");
+            }
+            q.set_limit(q.charge() + 1);
+            if !q.push(alloc::vec![0; len]) || q.push(alloc::vec![0; len]) {
+                return TestResult::Fail("a higher limit should take one frame more");
+            }
+            if q.take().len() != taken + 1 || !q.is_empty() || !q.push(alloc::vec![0; len]) {
                 return TestResult::Fail("a read queue should take frames again");
             }
         }
@@ -761,11 +821,11 @@ mod tests {
         while ch.receive(&[0x01, 0x00, b'x']) == LeReceiveOutcome::ConsumedSdu {
             sent += 1;
             granted += ch.take_top_up() as usize;
-            if sent > RX_QUEUE_LIMIT {
+            if sent > ch.rx.limit() {
                 return TestResult::Fail("credits were granted without end");
             }
         }
-        if sent != granted || ch.local_credits != 0 || ch.rx.is_full() {
+        if sent != granted || ch.local_credits != 0 || ch.rx.room() == 0 {
             return TestResult::Fail("the grant did not stay within the queue");
         }
         if ch.take_rx().len() != sent {
@@ -774,6 +834,28 @@ mod tests {
         if ch.take_top_up() != LE_COC_INITIAL_CREDITS || ch.local_credits != LE_COC_INITIAL_CREDITS
         {
             return TestResult::Fail("reading the queue did not renew the grant");
+        }
+
+        // A smaller buffer gets a smaller grant, but loses nothing of the
+        // one already given.
+        ch.set_rx_limit(2304);
+        let mut sent = 0usize;
+        while ch.receive(&[0x01, 0x00, b'x']) == LeReceiveOutcome::ConsumedSdu {
+            sent += 1;
+        }
+        if ch.take_top_up() != 0
+            || sent != LE_COC_INITIAL_CREDITS as usize
+            || ch.take_rx().len() != sent
+        {
+            return TestResult::Fail("an SDU sent within the old grant was lost");
+        }
+        let fits = 2304 / (LE_COC_MPS + RX_FRAME_OVERHEAD as u16);
+        if ch.take_top_up() != fits || fits == 0 {
+            return TestResult::Fail("the grant did not follow the smaller buffer");
+        }
+        ch.set_rx_limit(212_992);
+        if ch.take_top_up() != LE_COC_INITIAL_CREDITS - fits {
+            return TestResult::Fail("a larger buffer did not raise the grant");
         }
         TestResult::Pass
     }

@@ -40,7 +40,7 @@
 //! uncontested in IRQ context on the same CPU. Cross-CPU concurrent
 //! delivery of the same vector serializes via the spinlock.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::Waker;
 
 use alloc::vec::Vec;
@@ -440,6 +440,7 @@ pub fn is_masked(vector: u8) -> bool {
 /// than safety.
 pub fn synchronize_irq(vector: u8) {
     while SLOTS[vector as usize].in_flight.load(Ordering::Acquire) > 0 {
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }
@@ -466,10 +467,12 @@ pub fn on_irq(vector: u8) {
     dispatch_irq(vector);
 }
 
-/// Interrupted native register snapshot. x86 stores AX..SS at 0..12 and
-/// R8..R15 at 12..20 (no DS/ES/FS/GS slots); aarch64 stores X0..X30, SP, PC,
-/// PSTATE. `abi == 1` is the trap's native-64 marker, not Linux's ABI enum.
-/// The perf exporter translates both numbering and ABI tag to the wire format.
+/// Interrupted native register snapshot, of user mode or (`user` false) of the
+/// kernel. x86 stores AX..SS at 0..12 and R8..R15 at 12..20 (no DS/ES/FS/GS
+/// slots); aarch64 stores X0..X30, SP, PC, PSTATE. `sp` is the stack pointer of
+/// the mode that was interrupted. `abi == 1` is the trap's native-64 marker,
+/// not Linux's ABI enum. The perf exporter translates both numbering and ABI
+/// tag to the wire format.
 #[derive(Clone, Copy, Debug)]
 pub struct InterruptedUserState {
     pub user: bool,
@@ -479,8 +482,21 @@ pub struct InterruptedUserState {
     pub regs: [u64; 34],
 }
 
-static INTERRUPTED_USER_VALID: [AtomicBool; PERCPU_FIRES_MAX] =
-    [const { AtomicBool::new(false) }; PERCPU_FIRES_MAX];
+/// What an interrupted-register slot holds.
+const NO_STATE: u8 = 0;
+const USER_STATE: u8 = 1;
+const KERNEL_STATE: u8 = 2;
+
+const fn state_kind(state: &InterruptedUserState) -> u8 {
+    if state.user {
+        USER_STATE
+    } else {
+        KERNEL_STATE
+    }
+}
+
+static INTERRUPTED_KIND: [AtomicU8; PERCPU_FIRES_MAX] =
+    [const { AtomicU8::new(NO_STATE) }; PERCPU_FIRES_MAX];
 static INTERRUPTED_USER_ABI: [AtomicU64; PERCPU_FIRES_MAX] =
     [const { AtomicU64::new(0) }; PERCPU_FIRES_MAX];
 static INTERRUPTED_USER_SP: [AtomicU64; PERCPU_FIRES_MAX] =
@@ -495,7 +511,7 @@ pub fn on_irq_with_context(vector: u8, interrupted_ip: u64) {
     on_irq_with_user_state(vector, interrupted_ip, None);
 }
 
-/// Dispatch an IRQ while publishing the complete interrupted userspace state.
+/// Dispatch an IRQ while publishing the complete interrupted register state.
 /// The snapshot is copied into per-CPU atomics before any handler runs and is
 /// restored before return, so nested dispatch cannot erase its caller's
 /// snapshot and hard-IRQ consumers never retain a trap-frame pointer.
@@ -523,7 +539,7 @@ pub fn with_interrupted_state<R>(
     narf_lib::sync::without_interrupts(|| {
         let cpu = current_cpu_index();
         let previous_ip = INTERRUPTED_IP[cpu].load(Ordering::Acquire);
-        let previous_state = interrupted_user_state();
+        let previous_state = irq_state(cpu);
         publish_interrupted_state(cpu, interrupted_ip, state);
         let result = body();
         publish_interrupted_state(cpu, previous_ip, previous_state.as_ref());
@@ -536,15 +552,15 @@ fn publish_interrupted_state(
     interrupted_ip: u64,
     state: Option<&InterruptedUserState>,
 ) {
-    INTERRUPTED_USER_VALID[cpu].store(false, Ordering::Release);
+    INTERRUPTED_KIND[cpu].store(NO_STATE, Ordering::Release);
     INTERRUPTED_IP[cpu].store(interrupted_ip, Ordering::Release);
-    if let Some(state) = state.filter(|state| state.user) {
+    if let Some(state) = state {
         INTERRUPTED_USER_ABI[cpu].store(state.abi, Ordering::Relaxed);
         INTERRUPTED_USER_SP[cpu].store(state.sp, Ordering::Relaxed);
         for (dst, value) in INTERRUPTED_USER_REGS[cpu].iter().zip(state.regs) {
             dst.store(value, Ordering::Relaxed);
         }
-        INTERRUPTED_USER_VALID[cpu].store(true, Ordering::Release);
+        INTERRUPTED_KIND[cpu].store(state_kind(state), Ordering::Release);
     }
 }
 
@@ -683,13 +699,25 @@ pub fn interrupted_ip() -> u64 {
 }
 
 /// Complete user register state for the NMI, or else the IRQ, currently
-/// dispatched on this CPU.
+/// dispatched on this CPU; `None` when it interrupted the kernel.
 pub fn interrupted_user_state() -> Option<InterruptedUserState> {
+    interrupted_state().filter(|state| state.user)
+}
+
+/// The registers the NMI, or else the IRQ, currently dispatched on this CPU
+/// interrupted, in user mode or in the kernel (Linux `get_irq_regs`).
+pub fn interrupted_state() -> Option<InterruptedUserState> {
     let cpu = current_cpu_index();
     if in_nmi_on(cpu) {
-        return NMI_STATE[cpu].user_state();
+        return NMI_STATE[cpu].state();
     }
-    if !INTERRUPTED_USER_VALID[cpu].load(Ordering::Acquire) {
+    irq_state(cpu)
+}
+
+/// The IRQ snapshot of `cpu`.
+fn irq_state(cpu: usize) -> Option<InterruptedUserState> {
+    let kind = INTERRUPTED_KIND[cpu].load(Ordering::Acquire);
+    if kind == NO_STATE {
         return None;
     }
     let mut regs = [0; 34];
@@ -697,7 +725,7 @@ pub fn interrupted_user_state() -> Option<InterruptedUserState> {
         *dst = source.load(Ordering::Relaxed);
     }
     Some(InterruptedUserState {
-        user: true,
+        user: kind == USER_STATE,
         abi: INTERRUPTED_USER_ABI[cpu].load(Ordering::Relaxed),
         ip: INTERRUPTED_IP[cpu].load(Ordering::Relaxed),
         sp: INTERRUPTED_USER_SP[cpu].load(Ordering::Relaxed),
@@ -717,7 +745,7 @@ pub fn interrupted_user_state() -> Option<InterruptedUserState> {
 struct NmiState {
     depth: AtomicU32,
     ip: AtomicU64,
-    user_valid: AtomicBool,
+    kind: AtomicU8,
     user_abi: AtomicU64,
     user_sp: AtomicU64,
     user_regs: [AtomicU64; 34],
@@ -727,14 +755,15 @@ impl NmiState {
     const NEW: Self = Self {
         depth: AtomicU32::new(0),
         ip: AtomicU64::new(0),
-        user_valid: AtomicBool::new(false),
+        kind: AtomicU8::new(NO_STATE),
         user_abi: AtomicU64::new(0),
         user_sp: AtomicU64::new(0),
         user_regs: [const { AtomicU64::new(0) }; 34],
     };
 
-    fn user_state(&self) -> Option<InterruptedUserState> {
-        if !self.user_valid.load(Ordering::Acquire) {
+    fn state(&self) -> Option<InterruptedUserState> {
+        let kind = self.kind.load(Ordering::Acquire);
+        if kind == NO_STATE {
             return None;
         }
         let mut regs = [0; 34];
@@ -742,7 +771,7 @@ impl NmiState {
             *dst = source.load(Ordering::Relaxed);
         }
         Some(InterruptedUserState {
-            user: true,
+            user: kind == USER_STATE,
             abi: self.user_abi.load(Ordering::Relaxed),
             ip: self.ip.load(Ordering::Relaxed),
             sp: self.user_sp.load(Ordering::Relaxed),
@@ -768,21 +797,21 @@ pub fn in_nmi() -> bool {
 
 /// [`on_nmi`] with the interrupted context published to the handlers, so a
 /// PMI delivered as an NMI samples where it landed ([`interrupted_ip`],
-/// [`interrupted_user_state`]).
+/// [`interrupted_state`]).
 pub fn on_nmi_with_state(interrupted_ip: u64, state: Option<&InterruptedUserState>) {
     let cpu = current_cpu_index();
     let nmi = &NMI_STATE[cpu];
     let outer = nmi.depth.fetch_add(1, Ordering::AcqRel) != 0;
     if !outer {
-        nmi.user_valid.store(false, Ordering::Release);
+        nmi.kind.store(NO_STATE, Ordering::Release);
         nmi.ip.store(interrupted_ip, Ordering::Release);
-        if let Some(state) = state.filter(|state| state.user) {
+        if let Some(state) = state {
             nmi.user_abi.store(state.abi, Ordering::Relaxed);
             nmi.user_sp.store(state.sp, Ordering::Relaxed);
             for (dst, value) in nmi.user_regs.iter().zip(state.regs) {
                 dst.store(value, Ordering::Relaxed);
             }
-            nmi.user_valid.store(true, Ordering::Release);
+            nmi.kind.store(state_kind(state), Ordering::Release);
         }
     }
     on_nmi();

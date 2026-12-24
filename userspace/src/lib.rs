@@ -88,6 +88,7 @@ pub mod mount_api;
 pub mod mqueue;
 #[cfg(feature = "container")]
 pub mod namespaces;
+mod net_sysctl;
 pub mod network_daemon;
 mod new_frames;
 pub mod ns_ucount;
@@ -98,6 +99,7 @@ pub mod pid_idr;
 #[cfg(feature = "container")]
 pub mod pid_ns;
 pub mod pidfd;
+mod ping_group;
 pub mod pipe;
 pub mod poll;
 pub mod posix_timer;
@@ -251,6 +253,7 @@ mod abi_perf_tests;
 mod abi_pid_alloc_tests;
 mod abi_pidfd_signal_tests;
 mod abi_pidns_tests;
+mod abi_ping_group_tests;
 mod abi_pkey_tests;
 mod abi_populate_tests;
 mod abi_proc2_tests;

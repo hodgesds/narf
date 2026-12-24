@@ -9,22 +9,12 @@ bzImage from inside it, `kexec -e`, and require NARF serial evidence
 printed before `kexec -e` proves nothing, and the classifier rejects
 it.
 
-## Status (honest)
+## Coverage
 
-- Slice 1b image emission (#4056, `cargo narf build bzimage`) and
-  the kexec-demo static preset (#4145) are merged, so a real NARF
-  bzImage exists to feed the harness.
-- Execution route is CI: `.github/workflows/kexec-guest.yml`
-  (path-scoped PRs, manual dispatch, weekly) builds the kexec-demo
-  bzImage, boots the runner distro's Linux kernel as guest, and runs
-  this harness at `--cpus 4`, uploading the serial log. Local QEMU
-  remains on HOLD (Daniel, 2026-11-08), so no local guest run is
-  claimed. Until a workflow run completes, there is **no boot
-  claim**; `--self-test` (marker classification, header check,
-  initramfs staging incl. `--guest-libs`) is synthetic-input only.
-- Distro kexec-tools ships no static binary: `--guest-libs DIR`
-  mirrors a dynamic kexec's loader+shared libs at absolute paths
-  into the guest initramfs so its PT_INTERP resolves there.
+`.github/workflows/kexec-guest.yml` builds the static `kexec-demo`
+bzImage and runs `--uname-both --cpus 4`. That checks userspace entry.
+The separate `--driver-modules` mode below exercises devices across
+the handoff. `--self-test` only checks synthetic inputs.
 
 ## Prerequisites
 
@@ -34,25 +24,27 @@ otherwise TCG with a warning.
 
 Inputs you supply:
 
-- **NARF bzImage** — from slice 1b once merged. The harness checks
+- **NARF bzImage** — from `cargo narf build bzimage`. The harness checks
   the setup-header boot flag (`0xAA55` at `0x1fe`) and `HdrS` magic
   (at `0x202`) and refuses anything else, so a kernel ELF fails here
   with a named reason instead of inside the guest.
 - **Linux guest kernel** — x86_64 bzImage with `CONFIG_KEXEC=y` and a
   serial console. Lockdown/Secure Boot signature enforcement is a
   slice 5 question; this harness runs SB-off, as scoped.
-- **Static busybox + static kexec** (kexec-tools) for the guest
-  initramfs. Dynamic binaries have no loader there; the harness
-  warns when `file` says a supplied binary is dynamically linked.
+- **Static busybox + kexec-tools ≥ 2.0.30** for the guest initramfs.
+  Older loaders can place the image below its 256 MiB link base
+  (see [placement limits](KEXEC.md#honest-limits)). For a dynamic
+  kexec binary, mirror the loader and libraries reported by `ldd` at
+  their absolute paths under `--guest-libs DIR`.
 - Optionally a **NARF initrd**, passed through `kexec --initrd`.
 
 ## Run
 
 ```sh
 packaging/test-kexec-guest.sh \
-    --bzimage target/narf-bzimage \
+    --bzimage target/narf-bzImage \
     --linux-kernel /path/to/linux-bzImage \
-    --narf-initrd /path/to/narf-initrd \
+    --uname-both --append 'console=ttyS0 init=/bin/busybox -- sh /uname.sh' \
     --kexec /path/to/static/kexec \
     --busybox /path/to/static/busybox \
     --cpus 4 --timeout 300 --log /tmp/kexec-serial.log
@@ -61,15 +53,67 @@ packaging/test-kexec-guest.sh \
 Defaults: `--append "console=ttyS0 init=/usr/lib/systemd/systemd"`
 (the append string is transport only; NARF interprets its own
 cmdline namespace), `--expect "hello from a bare kernel"` (the first
-banner every boot path prints — proves entry shim + `boot_params`
-parser + `_start` handoff), 2 vCPUs, 2048 MiB, 180 s timeout. Pass a
-later `--expect` marker from the image under test for a
-userspace-reached verdict instead of banner-only.
+banner every boot path prints), 2 vCPUs, 2048 MiB, 180 s timeout.
+Even with the default banner, a pass requires both uname markers
+and no panic after the exec marker.
 
 The guest initramfs is generated per run: busybox, kexec, the NARF
 bzImage (and initrd) embedded, `/init` mounts proc/sys/dev, prints
 the markers below, loads, syncs, and execs. The append string
 travels as a file inside the initramfs, never as interpolated shell.
+
+## Exercise loadable drivers across kexec
+
+Use a test kernel built with three in-tree modules. The config allows
+these unsigned modules for this guest test. The static `kexec-demo`
+preset has the same drivers built in and cannot substitute for it.
+
+```sh
+mkdir -p target
+cat >target/kexec-drivers.toml <<'EOF'
+[drivers.net]
+e1000 = "m"
+[drivers.storage]
+nvme = "m"
+[drivers.virtio]
+blk = "m"
+EOF
+cargo narf build bzimage --arch=x86_64 --config target/kexec-drivers.toml \
+    --features narf-drivers-net/qemu-static-ipv4 \
+    --append 'console=ttyS0 init=/bin/busybox -- sh /uname.sh' \
+    --output target/narf-bzImage
+cargo narf build bzimage --verify target/narf-bzImage
+```
+
+Set `MODULES` to the directory containing the three `.ko` files printed
+by this build under `target/narf-compositions/<id>/modules/x86_64-unknown-none`.
+The harness stages them in the NARF initramfs and sets `modules_load=`
+and `init=` itself. The QEMU-only IPv4 feature configures the first NIC
+as `10.0.2.15/24` on NARF. Use a static BusyBox with `sh`, `insmod`, `ifconfig`,
+`sleep`, `sync`, `head`, `tftp`, `uname` and `poweroff`.
+
+Linux needs e1000, NVMe and virtio-blk too. For any drivers built as
+Linux modules, place uncompressed `.ko` files matching the **guest**
+kernel under `$GUEST_LIBS/linux-modules/` in lexical dependency order.
+For example, with Debian 6.12 amd64 and built-in virtio PCI, use
+`01-e1000.ko`, `02-nvme-auth.ko`, `03-nvme-core.ko`, `04-nvme.ko` and
+`05-virtio_blk.ko`. Leave that subdirectory absent for built-in drivers.
+
+```sh
+packaging/test-kexec-guest.sh --driver-modules "$MODULES" \
+    --bzimage target/narf-bzImage --linux-kernel "$LINUX_KERNEL" \
+    --guest-libs "$GUEST_LIBS" --busybox "$BUSYBOX" --kexec "$KEXEC" \
+    --cpus 4 --timeout 600 --log target/kexec-drivers.log
+```
+
+Q35 provides the ACPI MCFG table NARF needs to enumerate PCI devices.
+Linux writes a marker to each scratch disk and fetches a file over
+e1000 from QEMU's private TFTP directory. NARF must autoload and probe
+all three modules, read Linux's markers, replace and read them back,
+and fetch a second file. After QEMU exits the harness compares both
+8 MiB images against the expected bytes. No host disks are attached.
+Replaying with `--classify LOG --driver-modules "$MODULES"` checks
+only the serial evidence.
 
 ## Markers and exit codes
 
@@ -112,8 +156,7 @@ the serial log rather than assuming:
 
 ## Remainder after this harness
 
-1. Record the first CI workflow verdict on #4008; fix what it finds
-   in the shim / parser / AP / device paths, in their own slices.
+1. Track CI and guest device results on #4008.
 2. AP slice 3 audit finding (fixed with the CI wiring): AP bringup
    excluded MADT CPU 0 as "the BSP", but after kexec purgatory's CPU
    need not be MADT-first — `start_aps` now excludes the running

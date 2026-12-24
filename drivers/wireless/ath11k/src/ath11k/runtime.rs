@@ -2202,7 +2202,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         }
         self.drain_rx_ppdu_stats();
         // The MHI controller + QMI handle: on their interrupt, else every
-        // QMI_SERVICE_MS (the poll fallback).
+        // QMI_SERVICE_MS (the poll fallback). The fallback looks at the
+        // rings in host memory only: the device may be asleep.
         if self.core.qmi.irq_pending() || now >= self.qmi_service_at {
             if let Some(n) = self.core.qmi.service() {
                 self.fw_notify(n);

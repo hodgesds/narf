@@ -104,6 +104,9 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         if !drained {
             return Err(Error::Exhausted);
         }
+        // From here the vdev may hold it, also if this owner fails: the vdev
+        // outlives the association, and the next one starts from this.
+        self.station.protection = Some(request);
         for command in commands {
             checked_policy(
                 async {
@@ -149,7 +152,6 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         }
         validate()?;
         crate::ath10k::firmware_source::invoke(source.as_ref(), || {
-            self.station.protection = Some(request);
             self.failed = false;
         })
         .map_err(|_| Error::Failed)?;

@@ -176,6 +176,7 @@ impl FieldElement {
 }
 
 /// Poly1305 state machine.
+#[derive(Clone)]
 pub struct Poly1305 {
     h: FieldElement,
     r: FieldElement,

@@ -338,6 +338,27 @@ impl ThermalZone {
         (!self.passive_cooling_list().processors.is_empty()).then_some(trip)
     }
 
+    /// How often the firmware wants the zone read ([`Delays`]).
+    pub fn polling_delays(&self) -> Delays {
+        let integer = |leaf: &str| {
+            let mut path = self.path.clone();
+            path.push('.');
+            path.push_str(leaf);
+            evaluate_object_int(&path)
+        };
+        let passive_ms = if self.processor_passive_trip_milli_c().is_some() {
+            integer("_TFP")
+                .or_else(|| integer("_TSP").map(|ds| ds.saturating_mul(100)))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Delays {
+            polling_ms: integer("_TZP").unwrap_or(0).saturating_mul(100),
+            passive_ms,
+        }
+    }
+
     /// Helper: read an object (Method or Name) that yields a plain
     /// integer.
     fn read_int(&self, leaf: &str) -> Option<u64> {
@@ -451,8 +472,16 @@ pub fn enumerate() -> Vec<ThermalZone> {
 //
 // This bridge is the SINGLE ACPI→generic registration/sampling path
 // (#910): `drivers/platform`'s thermal initcall calls
-// `register_with_generic_registry` and polls via `sample_all`; the
-// platform crate carries no zone model of its own.
+// `register_with_generic_registry` and runs `monitor`; the platform
+// crate carries no zone model of its own.
+//
+// When a zone is read (Linux `thermal_core.c` `monitor_thermal_zone` and
+// `thermal.c` `acpi_thermal_notify`): once when registered, when the
+// firmware sends `Notify (zone, 0x80 / 0x81 / 0x82)`, after a resume, and
+// periodically only if the firmware asks for it: every `_TZP`, or every
+// `_TFP` / `_TSP` while above the passive trip. A zone without them is not
+// polled. `_TMP` is AML that may sleep and wait for the EC, so it runs in
+// `monitor`'s task with interrupts on and without the bridge's lock.
 //
 // Mapping rules (the trip-point precedence at `classify()` decides):
 //   crit_milli  ← _CRT  (fall back to _HOT, else i32::MAX)
@@ -472,27 +501,137 @@ pub fn enumerate() -> Vec<ThermalZone> {
 use crate::thermal as generic;
 use alloc::vec::Vec as AVec;
 use core::fmt::Write;
+use core::future::Future;
 use core::sync::atomic::{AtomicU8, Ordering};
+use core::task::{Poll, Waker};
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_time::timer::{jiffies, msecs_to_jiffies, round_jiffies_relative, HZ};
 
 /// One ACPI zone in the generic registry.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Bridged {
     /// The zone's ACPI path.
     path: String,
     /// Its generic registry id.
     id: u32,
-    /// Whether the zone passively cools processors.
-    cools_processors: bool,
+    /// The trip above which the zone passively cools processors, if it does.
+    passive_trip: Option<i32>,
+    /// `tz->passive`: the last reading was at or above that trip.
+    passive: bool,
     /// The cooling level this zone last asked of the processors; 0 for
     /// a zone that does not cool them.
     processor_level: u8,
+    /// `polling_delay_jiffies` (`_TZP`); 0 for none.
+    polling_delay: u64,
+    /// `passive_delay_jiffies` (`_TFP` / `_TSP`); 0 for none.
+    passive_delay: u64,
+    /// `recheck_delay_jiffies`: the wait before the next attempt to read a
+    /// `_TMP` that failed.
+    recheck_delay: u64,
+    /// The jiffy of the next check; `None` until something asks for one.
+    next_check: Option<u64>,
+    /// The firmware changed the trip points or their devices.
+    trips_changed: bool,
 }
 
-/// The bridged zones, held for the lifetime of the boot. Used by
-/// `sample_all()` to push fresh `_TMP` readings.
+/// `THERMAL_RECHECK_DELAY` and `THERMAL_MAX_RECHECK_DELAY`, jiffies.
+const RECHECK_DELAY: u64 = HZ / 4;
+const MAX_RECHECK_DELAY: u64 = 120 * HZ;
+
+/// `ACPI_THERMAL_NOTIFY_TEMPERATURE`, `_THRESHOLDS`, `_DEVICES`.
+const NOTIFY_TEMPERATURE: u64 = 0x80;
+const NOTIFY_THRESHOLDS: u64 = 0x81;
+const NOTIFY_DEVICES: u64 = 0x82;
+
+impl Bridged {
+    /// A zone just registered: it is checked at once
+    /// (`thermal_zone_device_enable`).
+    fn new(path: String, id: u32, passive_trip: Option<i32>, delays: Delays) -> Self {
+        Self {
+            path,
+            id,
+            passive_trip,
+            passive: false,
+            processor_level: 0,
+            polling_delay: msecs_to_jiffies(delays.polling_ms),
+            passive_delay: msecs_to_jiffies(delays.passive_ms),
+            recheck_delay: RECHECK_DELAY,
+            next_check: Some(jiffies()),
+            trips_changed: false,
+        }
+    }
+
+    /// `monitor_thermal_zone`: when to look again after a `_TMP` that was
+    /// evaluated, with its reading if it was a temperature.
+    fn schedule(&mut self, reading: Option<i32>) {
+        if let Some(milli_c) = reading {
+            self.recheck_delay = RECHECK_DELAY;
+            self.passive = self.passive_trip.is_some_and(|trip| milli_c >= trip);
+        }
+        let delay = if self.passive && self.passive_delay != 0 {
+            self.passive_delay
+        } else {
+            self.polling_delay
+        };
+        if delay != 0 {
+            self.check_in(delay);
+        }
+    }
+
+    /// `thermal_zone_recheck` after a `_TMP` that failed: look again after a
+    /// delay that grows by half each time. Returns whether the zone was given
+    /// up instead: it is not read again until the firmware or a resume asks.
+    fn schedule_recheck(&mut self) -> bool {
+        let delay = self.recheck_delay;
+        self.recheck_delay += (delay / 2).max(1);
+        if self.recheck_delay > MAX_RECHECK_DELAY {
+            self.recheck_delay = RECHECK_DELAY;
+            return true;
+        }
+        self.check_in(delay);
+        false
+    }
+
+    /// `thermal_zone_device_set_polling`, which keeps an earlier request that
+    /// came in while the zone was being read.
+    fn check_in(&mut self, delay: u64) {
+        let delay = if delay > HZ {
+            round_jiffies_relative(delay)
+        } else {
+            delay
+        };
+        let at = jiffies().saturating_add(delay);
+        self.next_check = Some(self.next_check.map_or(at, |queued| queued.min(at)));
+    }
+}
+
+/// The polling delays the firmware asks for, in milliseconds; 0 for none.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Delays {
+    /// `_TZP`, given in tenths of a second
+    /// (`acpi_thermal_get_polling_frequency`).
+    pub polling_ms: u64,
+    /// While above the passive trip: `_TFP` in milliseconds, else `_TSP` in
+    /// tenths of a second (`passive_trip_params_init`). Only a zone with a
+    /// passive trip has one.
+    pub passive_ms: u64,
+}
+
+impl Delays {
+    /// `thermal_zone_device_register_with_trips` refuses (-EINVAL) a zone
+    /// polled less often while passive than otherwise.
+    fn valid(&self) -> bool {
+        self.polling_ms == 0 || self.passive_ms <= self.polling_ms
+    }
+}
+
+/// The bridged zones, held for the lifetime of the boot. The lock is for
+/// short copies: no AML is evaluated and no cooling device driven under it.
 static BRIDGE: IrqSafeSpinLock<AVec<Bridged>> = IrqSafeSpinLock::new(AVec::new());
+
+/// [`monitor`]'s waker, for a check asked for while it sleeps.
+static MONITOR_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
 
 /// The cooling level last driven to the processors.
 static PROCESSOR_PASSIVE_LEVEL: AtomicU8 = AtomicU8::new(0);
@@ -503,17 +642,35 @@ pub fn processor_passive_level() -> u8 {
     PROCESSOR_PASSIVE_LEVEL.load(Ordering::Acquire)
 }
 
-/// A reading of one bridged zone: into the generic registry, and, for a
-/// zone that cools processors, into the level it asks of them. Returns
+/// A reading of the bridged zone at `index`: into the generic registry, and,
+/// for a zone that cools processors, into the level it asks of them. Returns
 /// whether the registry took the reading.
-fn record_sample(zone: &mut Bridged, milli_c: i32) -> bool {
-    let Ok(state) = generic::record_temp(zone.id, milli_c) else {
+fn record_sample(index: usize, milli_c: i32) -> bool {
+    let Some((id, cools_processors)) = BRIDGE
+        .lock()
+        .get(index)
+        .map(|z| (z.id, z.passive_trip.is_some()))
+    else {
         return false;
     };
-    if zone.cools_processors {
-        zone.processor_level = generic::policy_level(zone.id, state, milli_c).unwrap_or(0);
-    }
+    // Not under the bridge lock: a crossing drives the fans, which is AML.
+    let Ok(state) = generic::record_temp(id, milli_c) else {
+        return false;
+    };
+    let level = if cools_processors {
+        generic::policy_level(id, state, milli_c).unwrap_or(0)
+    } else {
+        0
+    };
+    with_zone(index, id, |zone| zone.processor_level = level);
     true
+}
+
+/// Run `f` on the zone at `index` if it still is the one with registry `id`.
+fn with_zone(index: usize, id: u32, f: impl FnOnce(&mut Bridged)) {
+    if let Some(zone) = BRIDGE.lock().get_mut(index).filter(|z| z.id == id) {
+        f(zone);
+    }
 }
 
 /// Drive the processors to the highest level the bound zones ask for,
@@ -527,8 +684,7 @@ fn drive_processor_passive(level: u8) {
 }
 
 /// Discover every ACPI Thermal Zone, register it with the generic
-/// `crate::thermal` registry, and remember the (path → id) mapping so
-/// `sample_all` can push live `_TMP` readings later.
+/// `crate::thermal` registry, and remember it for [`monitor`].
 ///
 /// Returns the number of zones newly registered. Idempotent — call
 /// once at Stage::Subsys (from `drivers/platform`'s thermal initcall)
@@ -539,87 +695,231 @@ fn drive_processor_passive(level: u8) {
 /// cannot register is exactly the dead-loop failure mode this bridge
 /// exists to eliminate, and it must be visible in the boot log.
 pub fn register_with_generic_registry(cap: &Cap<generic::Thermal, Grant>) -> usize {
-    let mut failures: AVec<(String, generic::ThermalError)> = AVec::new();
-    let newly_registered = {
-        let mut bridge = BRIDGE.lock();
-        let mut newly_registered = 0usize;
-        for zone in enumerate() {
-            if bridge.iter().any(|b| b.path == zone.path) {
-                continue;
+    let mut newly_registered = 0usize;
+    for zone in enumerate() {
+        if BRIDGE.lock().iter().any(|b| b.path == zone.path) {
+            continue;
+        }
+        // Skip sensorless zones — generic registry assumes a
+        // temperature can always be reported, and ACPI zones that
+        // exist purely to host trip-points without a `_TMP` aren't
+        // useful to cooling policy.
+        if zone.temperature_c_milli().is_err() {
+            continue;
+        }
+        let trips = zone.trip_points();
+        let crit_milli = trips
+            .critical_milli_c
+            .or(trips.hot_milli_c)
+            .unwrap_or(i32::MAX);
+        let warn_milli = warn_threshold(&trips, crit_milli);
+        let delays = zone.polling_delays();
+        if !delays.valid() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  acpi-thermal: zone {} not registered: its passive polling delay ({} ms) is above its polling delay ({} ms)",
+                zone.path, delays.passive_ms, delays.polling_ms
+            );
+            continue;
+        }
+        match generic::register_zone(cap, &zone.path, warn_milli, crit_milli) {
+            Ok(id) => {
+                let bridged = Bridged::new(
+                    zone.path.clone(),
+                    id,
+                    zone.processor_passive_trip_milli_c(),
+                    delays,
+                );
+                BRIDGE.lock().push(bridged);
+                narf_aml::sync::register_notify_handler(&zone.path, thermal_notify);
+                newly_registered += 1;
             }
-            // Skip sensorless zones — generic registry assumes a
-            // temperature can always be reported, and ACPI zones that
-            // exist purely to host trip-points without a `_TMP` aren't
-            // useful to cooling policy.
-            if zone.temperature_c_milli().is_err() {
-                continue;
-            }
-            let trips = zone.trip_points();
-            let crit_milli = trips
-                .critical_milli_c
-                .or(trips.hot_milli_c)
-                .unwrap_or(i32::MAX);
-            let warn_milli = trips
-                .passive_milli_c
-                .or(trips.active_milli_c[0])
-                .unwrap_or(crit_milli / 2);
-            match generic::register_zone(cap, &zone.path, warn_milli, crit_milli) {
-                Ok(id) => {
-                    bridge.push(Bridged {
-                        path: zone.path.clone(),
-                        id,
-                        cools_processors: zone.processor_passive_trip_milli_c().is_some(),
-                        processor_level: 0,
-                    });
-                    newly_registered += 1;
-                }
-                Err(e) => failures.push((zone.path.clone(), e)),
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  acpi-thermal: zone {} failed to register with the generic registry: {:?}",
+                    zone.path,
+                    e
+                );
             }
         }
-        newly_registered
-    };
-    // Log after dropping the bridge lock — console writes don't belong
-    // under an IRQ-safe spinlock.
-    for (path, e) in &failures {
-        let _ = writeln!(
-            narf_console::Writer,
-            "  acpi-thermal: zone {} failed to register with the generic registry: {:?}",
-            path,
-            e
-        );
     }
     newly_registered
 }
 
-/// Walk every bridged zone, read its current `_TMP`, and push the
-/// reading into the generic registry. Returns the count of successful
-/// samples. Sensor-offline zones are quietly skipped (the registry
-/// keeps its last reading rather than poisoning the average).
-///
-/// Then the processors are driven to the highest passive cooling level
-/// the zones bound to them ask for, when it changed. A zone that could
-/// not be read keeps the level it last asked for.
-///
-/// Call from a periodic pump — Linux's thermal core polls at ~1 Hz;
-/// match that or slower to keep AML eval cost off the critical path.
-/// Task context: a change of the processor level is applied on every
-/// CPU before this returns.
-pub fn sample_all() -> usize {
-    let mut succeeded = 0usize;
-    let mut processor_level = 0u8;
-    for bridged in BRIDGE.lock().iter_mut() {
-        let zone = ThermalZone {
-            path: bridged.path.clone(),
-        };
-        if let Ok(milli_c) = zone.temperature_c_milli() {
-            if record_sample(bridged, milli_c) {
-                succeeded += 1;
-            }
-        }
-        processor_level = processor_level.max(bridged.processor_level);
+/// The generic registry's warn threshold for a zone with `trips`.
+fn warn_threshold(trips: &ThermalTripPoints, crit_milli: i32) -> i32 {
+    trips
+        .passive_milli_c
+        .or(trips.active_milli_c[0])
+        .unwrap_or(crit_milli / 2)
+}
+
+/// `acpi_thermal_notify`: the firmware reports a temperature change or new
+/// trip points. The AML that sent it is still running, so the zone is only
+/// queued for a check (`acpi_queue_thermal_check`).
+fn thermal_notify(path: &str, event: u64) {
+    let trips_changed = match event {
+        NOTIFY_TEMPERATURE => false,
+        NOTIFY_THRESHOLDS | NOTIFY_DEVICES => true,
+        _ => return,
+    };
+    if let Some(zone) = BRIDGE.lock().iter_mut().find(|z| z.path == path) {
+        zone.trips_changed |= trips_changed;
+        zone.next_check = Some(jiffies());
     }
-    drive_processor_passive(processor_level);
+    wake_monitor();
+}
+
+/// Queue a check of every zone (`acpi_thermal_complete`, after a resume).
+/// Does not sleep.
+pub fn queue_check_all() {
+    for zone in BRIDGE.lock().iter_mut() {
+        zone.next_check = Some(jiffies());
+    }
+    wake_monitor();
+}
+
+fn wake_monitor() {
+    let waker = MONITOR_WAKER.lock().take();
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// `acpi_thermal_adjust_trip`: read the trip points of the zone at `index`
+/// again after the firmware changed them. The critical trip stays, as there.
+fn update_trips(index: usize, id: u32, zone: &ThermalZone) {
+    let trips = zone.trip_points();
+    let passive_trip = zone.processor_passive_trip_milli_c();
+    let crit_milli = trips
+        .critical_milli_c
+        .or(trips.hot_milli_c)
+        .unwrap_or(i32::MAX);
+    let _ = generic::set_zone_warn(id, warn_threshold(&trips, crit_milli));
+    with_zone(index, id, |z| {
+        z.passive_trip = passive_trip;
+        if passive_trip.is_none() {
+            z.passive = false;
+            z.processor_level = 0;
+        }
+    });
+}
+
+/// `thermal_zone_device_update` for the zone at `index`: read `_TMP`, push it
+/// into the generic registry and decide when to look again. Returns whether
+/// the registry took a reading.
+fn check_zone(index: usize) -> bool {
+    let (path, id, trips_changed) = {
+        let mut bridge = BRIDGE.lock();
+        let Some(zone) = bridge.get_mut(index) else {
+            return false;
+        };
+        zone.next_check = None;
+        let trips_changed = core::mem::take(&mut zone.trips_changed);
+        (zone.path.clone(), zone.id, trips_changed)
+    };
+    let zone = ThermalZone { path };
+    if trips_changed {
+        update_trips(index, id, &zone);
+    }
+    match zone.temperature_c_milli() {
+        Ok(milli_c) => {
+            let taken = record_sample(index, milli_c);
+            with_zone(index, id, |z| z.schedule(Some(milli_c)));
+            taken
+        }
+        // No valid value, but the sensor answered: only the polling goes on.
+        Err(ThermalError::SensorOffline) => {
+            with_zone(index, id, |z| z.schedule(None));
+            false
+        }
+        Err(ThermalError::MethodMissing) => {
+            let mut given_up = false;
+            with_zone(index, id, |z| given_up = z.schedule_recheck());
+            if given_up {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "acpi-thermal: zone {}: unable to get temperature, not checked until notified",
+                    zone.path
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Check the zones `due` picks, then drive the processors to the highest
+/// passive cooling level the zones bound to them ask for, when it changed. A
+/// zone that was not read, or could not be, keeps the level it last asked for.
+/// Returns the count of readings taken.
+fn check_zones(due: impl Fn(&Bridged) -> bool) -> usize {
+    let count = BRIDGE.lock().len();
+    let mut succeeded = 0usize;
+    for index in 0..count {
+        let picked = BRIDGE.lock().get(index).is_some_and(&due);
+        if picked && check_zone(index) {
+            succeeded += 1;
+        }
+    }
+    let level = BRIDGE
+        .lock()
+        .iter()
+        .map(|z| z.processor_level)
+        .max()
+        .unwrap_or(0);
+    drive_processor_passive(level);
     succeeded
+}
+
+/// Read every bridged zone now, whatever its delays. Returns the count of
+/// successful samples.
+///
+/// Task context, no lock held: `_TMP` and the fans are AML, which may sleep,
+/// and a change of the processor level is applied on every CPU before this
+/// returns.
+pub fn sample_all() -> usize {
+    check_zones(|_| true)
+}
+
+/// The jiffy at which the next zone is due, if any is.
+fn next_check() -> Option<u64> {
+    BRIDGE.lock().iter().filter_map(|z| z.next_check).min()
+}
+
+/// The thermal zones' work (Linux: the `thermal_events` workqueue's
+/// `poll_queue` and `acpi_thermal_pm`): check each zone when it is due and
+/// sleep in between, without a timer when none is. Never returns; run it in a
+/// task with its own stack.
+pub async fn monitor() {
+    loop {
+        let now = jiffies();
+        check_zones(|zone| zone.next_check.is_some_and(|at| at <= now));
+        // Asked for earlier than the sleep below knows about.
+        let expected = next_check();
+        let asked = core::future::poll_fn(|cx| {
+            *MONITOR_WAKER.lock() = Some(cx.waker().clone());
+            if next_check() == expected {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        match expected {
+            Some(at) => {
+                let mut asked = core::pin::pin!(asked);
+                let mut timer = core::pin::pin!(narf_time::sleep_until_jiffies(at, 0));
+                core::future::poll_fn(|cx| {
+                    if asked.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                    timer.as_mut().poll(cx)
+                })
+                .await;
+            }
+            None => asked.await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1042,21 +1342,16 @@ mod tests {
         // The paths name no AML object: `sample_all` reads no `_TMP`, and
         // each zone keeps the level its last reading asked for.
         *BRIDGE.lock() = alloc::vec![
-            Bridged {
-                path: String::from("\\TZR0"),
-                id: placeholder,
-                cools_processors: false,
-                processor_level: 0,
-            },
-            Bridged {
-                path: String::from("\\TZR1"),
-                id: cpu_zone,
-                cools_processors: true,
-                processor_level: 0,
-            },
+            Bridged::new(String::from("\\TZR0"), placeholder, None, Delays::default(),),
+            Bridged::new(
+                String::from("\\TZR1"),
+                cpu_zone,
+                Some(80_000),
+                Delays::default(),
+            ),
         ];
         let reading = |index: usize, milli_c: i32| {
-            let taken = record_sample(&mut BRIDGE.lock()[index], milli_c);
+            let taken = record_sample(index, milli_c);
             sample_all();
             taken
         };
@@ -1109,5 +1404,213 @@ mod tests {
     kernel_test_in!(
         "power/acpi_thermal",
         smoke_acpi_thermal_processor_cooling_follows_bound_zones
+    );
+
+    /// Run `f` on an empty bridge and a fresh registry; both are put back.
+    fn with_empty_bridge(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+        let saved = core::mem::take(&mut *BRIDGE.lock());
+        generic::__test_reset();
+        generic::init();
+        let r = f();
+        *BRIDGE.lock() = saved;
+        generic::__test_reset();
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+
+    /// The firmware's delays decide when a zone is read again
+    /// (`monitor_thermal_zone`): `_TZP`, above the passive trip `_TSP`, and
+    /// never without them.
+    fn smoke_acpi_thermal_polls_only_at_firmware_rates() -> TestResult {
+        let zone = |polling_ms, passive_ms| {
+            let mut z = Bridged::new(
+                String::from("\\TZS0"),
+                0,
+                Some(80_000),
+                Delays {
+                    polling_ms,
+                    passive_ms,
+                },
+            );
+            z.next_check = None;
+            z
+        };
+        let due_in = |z: &Bridged, now: u64| z.next_check.map(|at| at.saturating_sub(now));
+
+        let mut unpolled = zone(0, 0);
+        unpolled.schedule(Some(40_000));
+        unpolled.schedule(Some(90_000));
+        if unpolled.next_check.is_some() {
+            return TestResult::Fail("a zone without _TZP and _TSP must not be polled");
+        }
+        let mut z = zone(0, 500);
+        z.schedule(Some(40_000));
+        if z.next_check.is_some() {
+            return TestResult::Fail("_TSP applies only above the passive trip");
+        }
+        let now = jiffies();
+        z.schedule(Some(80_000));
+        if !due_in(&z, now).is_some_and(|d| (HZ / 2..HZ).contains(&d)) {
+            return TestResult::Fail("a zone at its passive trip must be polled every _TSP");
+        }
+        // Rounded to a whole second, as every delay above one.
+        let mut z = zone(30_000, 500);
+        let now = jiffies();
+        z.schedule(Some(40_000));
+        if !due_in(&z, now).is_some_and(|d| (28 * HZ..33 * HZ).contains(&d)) {
+            return TestResult::Fail("a zone must be polled every _TZP");
+        }
+        // A check asked for while the zone was read is not put off.
+        z.next_check = Some(now);
+        z.schedule(Some(40_000));
+        if z.next_check != Some(now) {
+            return TestResult::Fail("a queued check must survive the next poll's timer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/acpi_thermal",
+        smoke_acpi_thermal_polls_only_at_firmware_rates
+    );
+
+    /// `thermal_zone_recheck`: a `_TMP` that keeps failing is tried again
+    /// after growing delays and then given up.
+    fn smoke_acpi_thermal_failed_read_backs_off() -> TestResult {
+        let mut z = Bridged::new(String::from("\\TZS1"), 0, None, Delays::default());
+        let mut last = 0;
+        for _ in 0..64 {
+            z.next_check = None;
+            let delay = z.recheck_delay;
+            if z.schedule_recheck() {
+                if z.next_check.is_some() || z.recheck_delay != RECHECK_DELAY {
+                    return TestResult::Fail("a zone given up must wait for the firmware");
+                }
+                return if last > 60 * HZ {
+                    TestResult::Pass
+                } else {
+                    TestResult::Fail("a failing zone was given up too early")
+                };
+            }
+            if delay <= last || z.next_check.is_none() {
+                return TestResult::Fail("the delay of a failing zone must grow");
+            }
+            last = delay;
+        }
+        TestResult::Fail("a zone that never answers must be given up")
+    }
+    kernel_test_in!(
+        "power/acpi_thermal",
+        smoke_acpi_thermal_failed_read_backs_off
+    );
+
+    /// `acpi_thermal_notify` queues a check of the zone it names, and of no
+    /// other; new trip points are read again with it.
+    fn notify_queues_a_check() -> Result<(), &'static str> {
+        let idle = |path: &str| {
+            let mut z = Bridged::new(String::from(path), 0, None, Delays::default());
+            z.next_check = None;
+            z
+        };
+        *BRIDGE.lock() = alloc::vec![idle("\\TZN0"), idle("\\TZN1")];
+        let queued = || {
+            BRIDGE
+                .lock()
+                .iter()
+                .map(|z| (z.next_check.is_some(), z.trips_changed))
+                .collect::<AVec<_>>()
+        };
+        thermal_notify("\\TZN1", 0x42);
+        if queued() != [(false, false), (false, false)] {
+            return Err("an unknown notification must be ignored");
+        }
+        thermal_notify("\\TZN1", NOTIFY_TEMPERATURE);
+        if queued() != [(false, false), (true, false)] {
+            return Err("a temperature notification must queue its zone's check");
+        }
+        thermal_notify("\\TZN0", NOTIFY_THRESHOLDS);
+        if queued() != [(true, true), (true, false)] {
+            return Err("a threshold notification must have the trips read again");
+        }
+        // Neither path names an AML object: both checks run and are used up,
+        // and the failed `_TMP` of each is tried again.
+        if check_zones(|z| z.next_check.is_some()) != 0 {
+            return Err("a zone without _TMP gave a reading");
+        }
+        if queued() != [(true, false), (true, false)] {
+            return Err("a check must take its request");
+        }
+        Ok(())
+    }
+
+    fn smoke_acpi_thermal_notify_queues_a_check() -> TestResult {
+        with_empty_bridge(notify_queues_a_check)
+    }
+    kernel_test_in!(
+        "power/acpi_thermal",
+        smoke_acpi_thermal_notify_queues_a_check
+    );
+
+    /// A crossing drives the fans, whose AML may sleep: with the interrupts of
+    /// the caller and with no lock of the bridge or of the registry held.
+    fn crossing_drives_without_locks() -> Result<(), &'static str> {
+        use core::sync::atomic::AtomicU32;
+
+        const REGISTRY_FREE: u32 = 1;
+        const BRIDGE_FREE: u32 = 2;
+        const SAME_INTERRUPTS: u32 = 4;
+        #[derive(Debug)]
+        struct Probe {
+            interrupts: bool,
+            seen: AtomicU32,
+        }
+        impl generic::CoolingDevice for Probe {
+            fn name(&self) -> &'static str {
+                "probe"
+            }
+            fn set_level(&self, _level: u8) {
+                let mut seen = 0;
+                if !generic::__test_registry_locked() {
+                    seen |= REGISTRY_FREE;
+                }
+                if BRIDGE.try_lock().is_some() {
+                    seen |= BRIDGE_FREE;
+                }
+                if narf_arch::interrupts_enabled() == self.interrupts {
+                    seen |= SAME_INTERRUPTS;
+                }
+                self.seen.store(seen, Ordering::Release);
+            }
+        }
+        let cap = crate::bootstrap_thermal_authority();
+        let probe = alloc::sync::Arc::new(Probe {
+            interrupts: narf_arch::interrupts_enabled(),
+            seen: AtomicU32::new(0),
+        });
+        generic::register_cooling_device(&cap, probe.clone()).map_err(|_| "device registration")?;
+        let id = generic::register_zone(&cap, "\\TZL0", 70_000, 90_000)
+            .map_err(|_| "zone registration")?;
+        *BRIDGE.lock() = alloc::vec![Bridged::new(
+            String::from("\\TZL0"),
+            id,
+            None,
+            Delays::default(),
+        )];
+        if !record_sample(0, 75_000) || generic::current_cooling_level() != Some(128) {
+            return Err("the crossing was not recorded");
+        }
+        if probe.seen.load(Ordering::Acquire) != REGISTRY_FREE | BRIDGE_FREE | SAME_INTERRUPTS {
+            return Err("a cooling device was driven under a lock or with interrupts masked");
+        }
+        Ok(())
+    }
+
+    fn smoke_acpi_thermal_crossing_drives_without_locks() -> TestResult {
+        with_empty_bridge(crossing_drives_without_locks)
+    }
+    kernel_test_in!(
+        "power/acpi_thermal",
+        smoke_acpi_thermal_crossing_drives_without_locks
     );
 }
