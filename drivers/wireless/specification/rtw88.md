@@ -1497,7 +1497,9 @@ signed-source gate and native PCI authority/device; each invocation validates
 the live sources/current policy and actual BME/MEM/INTX state before enclosing
 the carrier or frame publication. The station uses it after the last native
 RX-idle read, before M4 key admission, established state and releasing received
-Ethernet. The interface independently uses it for activation, post-await
+Ethernet. A step that used its whole 64-frame receive budget releases its
+Ethernet without that idle read, through the same scope; key admission and
+established state still wait for idle. The interface independently uses it for activation, post-await
 carrier, TX/RX ring publication after allocation and each final network-stack
 callback. The stack callback retains no device/ring/admission locks, so an
 ARP/ND reply can reenter enqueue safely. Native read success and earlier
