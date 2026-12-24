@@ -32,8 +32,9 @@ initialization returns without reconnecting regions or replacing the EC.
 executor and state providers. Wireless drivers receive no ambient Power grant.
 
 `ec::dispatch_sci` reads real fixed-FADT status and calls the allocation-free
-`power::pci_wake::note_gpe_irq` for each observed GPE before W1C-clear/deferred
-dispatch. Ordinary EC/AML/subscriber work retains its task-context path;
+`power::pci_wake::note_gpe_irq` for each observed GPE before its deferred
+dispatch. It turns the GPE off until the task has served it, and the handler
+reports `IrqStatus::None` when no enabled event was found. Ordinary EC/AML/subscriber work retains its task-context path;
 entering a parked CPU does not depend on that task being scheduled.
 
 Platform suspend/freeze service actions schedule the corresponding async
