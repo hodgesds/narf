@@ -951,19 +951,21 @@ pub fn alloc_shared_anonymous_frame(
 
 /// The copy a write to a shared private page at `va` makes (Linux
 /// `folio_prealloc` → `vma_alloc_folio`). With nothing left on the nodes the
-/// policy allows, the write waits for one reclaim cycle there and tries once
-/// more; then the copy comes from any node. Linux would go on to its OOM killer
-/// there, and refusing the write would kill the writer with SIGSEGV. Call it
-/// with no lock held.
-pub(crate) fn alloc_cow_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError> {
+/// policy allows, the first try fails with the ticket of a reclaim cycle there.
+/// The caller waits for that and asks again with `waited`; then the copy comes
+/// from any node if it must. Linux would go on to its OOM killer there, and
+/// refusing the write would kill the writer with SIGSEGV.
+pub(crate) fn alloc_cow_frame(
+    space: u64,
+    va: u64,
+    waited: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     let policy = policy_of(PolicyOf::Mapping { space, va });
-    let mut copy = alloc_by(policy, Charge::CowBreak);
-    if let Err(error) = copy {
-        if crate::reclaim::wait_to_retry(error, 0) {
-            copy = alloc_by(policy, Charge::CowBreak);
-        }
+    match alloc_by(policy, Charge::CowBreak) {
+        Ok(copy) => Ok(copy),
+        Err(error @ FrameAllocError::ReservePressure(_)) if !waited => Err(error),
+        Err(_) => u_alloc_on(frame::local_node(), Charge::CowBreak),
     }
-    copy.or_else(|_| u_alloc_on(frame::local_node(), Charge::CowBreak))
 }
 
 /// The page a private mapping of a file keeps at `va` of address space `space`

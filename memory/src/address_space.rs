@@ -15761,12 +15761,54 @@ impl AddressSpace {
     /// debugger plants a breakpoint without writing through to the frame the
     /// tracee's parent (or the vDSO master) still maps.
     ///
+    /// When the nodes the mapping's memory policy allows are full, this waits
+    /// for one reclaim cycle there if the caller may sleep.
+    ///
     /// # Safety
     /// As [`Self::cow_split_on_write`].
     pub(crate) unsafe fn cow_split_mode(
         &self,
         vaddr: VirtAddr,
         force: bool,
+    ) -> Result<(), AddressSpaceError> {
+        // SAFETY: forwarded caller contract.
+        let first = unsafe { self.cow_split_attempt(vaddr, force, false) };
+        let Err(AddressSpaceError::ReclaimPressure(ticket)) = first else {
+            return first;
+        };
+        let pressure = crate::FrameAllocError::ReservePressure(ticket);
+        let _ = crate::reclaim::wait_to_retry(pressure, 0);
+        // SAFETY: forwarded caller contract.
+        unsafe { self.cow_split_attempt(vaddr, force, true) }
+    }
+
+    /// [`Self::cow_split_on_write`] for a page fault, which does its own
+    /// waiting: `ReclaimPressure` carries the ticket of a reclaim cycle on a
+    /// node the mapping's memory policy allows, and nothing has changed. After
+    /// the wait the fault asks again with `waited`, and that takes the copy from
+    /// any node before it fails.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_on_write`].
+    pub unsafe fn cow_split_for_fault(
+        &self,
+        vaddr: VirtAddr,
+        waited: bool,
+    ) -> Result<(), AddressSpaceError> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.cow_split_attempt(vaddr, false, waited) }
+    }
+
+    /// One try of [`Self::cow_split_mode`]; see [`Self::cow_split_for_fault`]
+    /// for `waited`.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_on_write`].
+    unsafe fn cow_split_attempt(
+        &self,
+        vaddr: VirtAddr,
+        force: bool,
+        waited: bool,
     ) -> Result<(), AddressSpaceError> {
         let splittable = |perms: RegionPerms| {
             if force {
@@ -15849,16 +15891,16 @@ impl AddressSpace {
         // `AllocContext::UserReserve` stays `Movable` (frees in bulk on teardown)
         // but may consume the reserve, matching Linux's CoW-break policy.
         // The copy goes where the mapping's memory policy puts it.
-        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v) {
+        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v, waited) {
             Ok(frame) => frame,
-            Err(_) => {
+            Err(error) => {
                 let mut regions = self.regions.lock();
                 if regions.cow_pages.get(&v).copied() == Some(ticket) {
                     regions.cow_pages.remove(&v);
                 }
                 drop(regions);
                 crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
-                return Err(AddressSpaceError::OutOfRange);
+                return Err(anonymous_demand_alloc_error(error));
             }
         };
         let new_phys = new_frame.start_address();
