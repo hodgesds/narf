@@ -241,13 +241,29 @@ fn check_vlan_id(dev: Option<&NetIfaceSnapshot>, skb: &mut RxSkb<'_>) -> Next {
 /// (`RX_HANDLER_CONSUMED`; `RX_HANDLER_ANOTHER` re-delivers on its own device
 /// and answers consumed). A handler that left a window of the frame
 /// (`RX_HANDLER_PASS` after decapsulation) hands that window on as the frame.
+///
+/// Linux hands the handler the skb, whose tag is `skb->vlan_all` whether the
+/// device or `skb_vlan_untag` split it off. Here the handler sees the bytes
+/// and an [`crate::RxMeta`]: an 802.1Q tag goes into `RxMeta::vlan_tag`, which
+/// holds no protocol, so an 802.1ad one goes back into the bytes. A tag that
+/// a VLAN device took (`vlan_do_receive`) is gone from both.
 fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
     if crate::iface::netdev_rx_handler(&dev.name).is_none() {
         return true;
     }
-    let meta = skb.meta;
+    let mut meta = skb.meta;
+    meta.vlan_tag = None;
     let queue = skb.queue;
-    let frame = skb.frame.to_mut();
+    let mut retagged = None;
+    match skb.vlan {
+        Some((tci, crate::raw_sock::ETH_P_8021Q)) => meta.vlan_tag = Some(tci),
+        Some((tci, proto)) => retagged = Some(insert_vlan_tag(&skb.frame, proto, tci)),
+        None => {}
+    }
+    let frame = match retagged.as_mut() {
+        Some(frame) => frame,
+        None => skb.frame.to_mut(),
+    };
     match crate::iface::run_rx_handler(dev, frame, &meta, queue) {
         crate::iface::RxHandlerResult::Consumed => false,
         crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
@@ -261,6 +277,18 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         }
         crate::iface::RxHandlerResult::Pass(_) => true,
     }
+}
+
+/// `vlan_insert_tag` (`include/linux/if_vlan.h`): `frame` with the tag
+/// `(tci, proto)` after its MAC addresses.
+fn insert_vlan_tag(frame: &[u8], proto: u16, tci: u16) -> Vec<u8> {
+    let mut tagged = Vec::with_capacity(frame.len() + VLAN_HLEN);
+    let split = frame.len().min(12);
+    tagged.extend_from_slice(&frame[..split]);
+    tagged.extend_from_slice(&proto.to_be_bytes());
+    tagged.extend_from_slice(&tci.to_be_bytes());
+    tagged.extend_from_slice(&frame[split..]);
+    tagged
 }
 
 /// `do_xdp_generic` for the device a VLAN device took the frame over to
