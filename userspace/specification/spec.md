@@ -3467,11 +3467,14 @@ readiness callbacks, refresh expiry or reference destruction. It emits
 poll/epoll readers.
 If that IRQ ring is full, loss is aggregated by the event ID active on each
 overflowed physical counter, so later counter reuse cannot transfer loss to a
-different event. Staged samples are written oldest first, to the event that
-took them even if it was disabled or its task has exited since:
-`PERF_EVENT_IOC_DISABLE` and `PERF_EVENT_IOC_REFRESH` have them in the ring
-before they return, and a thread's exit has them there before its
-`PERF_RECORD_EXIT` and its events' `POLLHUP`.
+different event; 256 events, and as many tracepoints, can lose records on one
+CPU between two drains and have each loss counted. Staged samples are written
+oldest first, to the event that took them even if it was disabled or its task
+has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
+of an event that is on, and the close of an event's descriptor have them in the
+ring before they return. An exiting thread's events leave its CPU first, then
+what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
+events' `POLLHUP` (`perf_event_exit_task_context`).
 Task-scoped samples are admitted by task/inheritance ownership; system-wide
 samples are admitted by the pending slot's source CPU matching the event's
 owning CPU, without requiring a synthetic target task.
@@ -3572,7 +3575,8 @@ task's registered address-space mapping and reports its real 4 KiB, 2 MiB, or
 union views are mutually exclusive.
 `PERF_EVENT_IOC_PERIOD` (`_perf_event_period`) works on any sampling event,
 disabled or running on whatever CPU, where a call on that CPU
-(`smp_call::call_on_cpu`) starts a whole period at once and ends a throttle. An
+(`smp_call::call_on_cpu`) starts a whole period at once and ends a throttle; a
+counter that the event leaves meanwhile keeps nothing of the old period. An
 event with a frequency takes a new frequency, up to
 `kernel.perf_event_max_sample_rate`; any other a new period. `EINVAL` is for an
 event that does not sample, 0, a frequency above the limit, a period with its

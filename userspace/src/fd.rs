@@ -2506,6 +2506,7 @@ fn release_closed(task: u64, file: ClosedFile) {
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);
+    crate::perf_event::note_close(&file.ops);
     // `__fput` drops the description's locks before it calls `->release`.
     drop(file.description);
     drop(file.ops);

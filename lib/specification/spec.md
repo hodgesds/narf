@@ -687,8 +687,10 @@ and `kernel.perf_cpu_time_max_percent` (`filesystem/` serves the files,
 of each CPU. When it is over `10^9 / rate * percent / 100` ns, that allowed
 length becomes the average and a quarter, and the rate what fits the CPU share
 with it, at least one sample a tick; `take_report` has it printed later. The
-percentages 0 and 100 switch this off, and the rate then takes no write. All
-state is atomic.
+percentages 0 and 100 switch this off, and the rate then takes no write. One
+write of either value is served at a time, and an average that was over an
+allowed length which a write has replaced meanwhile changes nothing. What the
+interrupt uses is atomic.
 
 ## 4. Invariants & safety properties
 

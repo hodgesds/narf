@@ -27,7 +27,7 @@
 //! - `arch/x86/events/intel/core.c` — `intel_pmu_handle_irq`,
 //!   `handle_pmi_common`, `intel_pmu_reset`, the `limit_period` hooks.
 //! - `arch/x86/events/amd/core.c` — `amd_pmu_v2_handle_irq`,
-//!   `amd_pmu_handle_irq`.
+//!   `amd_pmu_handle_irq`, `amd_pmu_wait_on_overflow`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -36,6 +36,7 @@ use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use super::super::pmu_events::{PmuModel, INTEL_ARCH_EVENT_MASK, INTEL_PMC_IDX_FIXED};
 use super::super::pmu_hybrid::{CorePmu, HwEvent};
 use super::super::probe::nested_register_access;
+use super::super::tsc;
 use super::{
     amd_ctl_msr, amd_ctr_msr, amd_perfmon_v2, apply_privilege_filter, clear_slot_overflow_status,
     current_inventory, detect, event_to_evtsel, fixed_ring_bits, intel_max_period,
@@ -61,6 +62,8 @@ const GLOBAL_STATUS_NO_OVERFLOW: u64 = (1 << 63) | (1 << 60) | (1 << 58);
 /// `intel_pmu_handle_irq` resets the PMU when it finds new overflows more
 /// often than this in one interrupt.
 const MAX_STATUS_LOOPS: u32 = 100;
+/// `OVERFLOW_WAIT_COUNT`, of a microsecond each.
+const OVERFLOW_WAIT_US: u64 = 50;
 
 /// `hwc->sample_period`, `hwc->period_left` and `hwc->last_period`: how far
 /// apart a counter's overflows are, how many events are left to the next (not
@@ -340,6 +343,13 @@ impl Backend {
             (1 << self.width) - 1
         }
     }
+
+    /// Whether a sampling counter that reads `raw` has passed zero since it was
+    /// loaded (`amd_pmu_test_overflow_topbit`): what it is loaded with has the
+    /// top bit set.
+    const fn passed_zero(&self, raw: u64) -> bool {
+        raw & (1 << (self.width - 1)) == 0
+    }
 }
 
 /// Each CPU's [`Backend`], packed; 0 until a counter there first samples.
@@ -421,6 +431,8 @@ static COUNTERS: [[CounterState; SAMPLE_SLOTS]; MAX_CPUS] =
 static SAMPLING_MASK: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 /// Bit N = [`stop_slot`] stopped the counter of slot N (`PERF_HES_STOPPED`).
 static STOPPED_MASK: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// The CPU is in [`handle_overflow_interrupt`].
+static HANDLING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// The interrupt found new overflows [`MAX_STATUS_LOOPS`] times over.
 static LOOP_STUCK: AtomicBool = AtomicBool::new(false);
 
@@ -505,6 +517,29 @@ fn counter_on(backend: &Backend, slot: usize, control: u64) {
     }
 }
 
+/// `amd_pmu_wait_on_overflow`: before the counter of `slot`, which is off, stops
+/// sampling on this CPU, let the interrupt of an overflow that it already had
+/// serve it. On AMD that interrupt can come late; it would find nothing then.
+/// Does nothing in the interrupt itself.
+fn wait_on_overflow(cpu: usize, backend: &Backend, slot: usize) {
+    if backend.vendor != PmuVendor::Amd || HANDLING[cpu].load(Ordering::Relaxed) {
+        return;
+    }
+    let pending = || {
+        active_mask(cpu) & (1 << slot) != 0
+            && if backend.source == OverflowSource::AmdStatus {
+                rdmsr_or_gp(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS).unwrap_or(0) & (1 << slot) != 0
+            } else {
+                backend.passed_zero(read_slot(backend, slot))
+            }
+    };
+    let limit = tsc::frequency_hz() / 1_000_000 * OVERFLOW_WAIT_US;
+    let start = tsc::rdtsc();
+    while pending() && tsc::rdtsc().wrapping_sub(start) < limit {
+        core::hint::spin_loop();
+    }
+}
+
 /// `x86_perf_event_update`: add what the counter counted since the last look
 /// to its count and take it off `period_left`. Returns the raw value.
 fn update(backend: &Backend, state: &CounterState, slot: usize) -> u64 {
@@ -558,6 +593,7 @@ fn stop_sampling(cpu: usize, slot: usize) {
     if SAMPLING_MASK[cpu].load(Ordering::Acquire) & bit != 0 {
         if STOPPED_MASK[cpu].load(Ordering::Acquire) & bit == 0 {
             counter_off(&backend, slot);
+            wait_on_overflow(cpu, &backend, slot);
         }
         SAMPLING_MASK[cpu].fetch_and(!bit, Ordering::AcqRel);
         let _ = update(&backend, &COUNTERS[cpu][slot], slot);
@@ -615,6 +651,9 @@ pub unsafe fn arm_sampling_with_reload(
     );
     select.apic_int = true;
     stop_sampling(cpu, slot);
+    // A counter counts from its allocation on. It must not reach its overflow
+    // before the status bit is cleared below, which would take that along.
+    counter_off(&backend, slot);
     let sampler = &COUNTERS[cpu][slot];
     sampler.set_sample_period(state);
     sampler.limit.store(
@@ -733,8 +772,10 @@ pub fn slot_last_period(cpu: usize, slot: usize) -> u64 {
 
 /// The end of `perf_adjust_period`: `slot` of this CPU samples every `period`
 /// events from its next overflow on, or from now on when what is left to that
-/// one is more than eight times as long. For the overflow interrupt, or with
-/// interrupts masked.
+/// one is more than eight times as long. A counter that passed zero without an
+/// interrupt for it is loaded again, as the tick does with `PERF_EF_RELOAD`.
+/// For the overflow interrupt, or with interrupts masked right after
+/// [`slot_count`].
 pub fn set_slot_period(slot: usize, period: u64) {
     let cpu = current_cpu();
     let (Some(state), Some(backend)) = (
@@ -745,8 +786,11 @@ pub fn set_slot_period(slot: usize, period: u64) {
     };
     state.period.store(period, Ordering::Relaxed);
     let far = i64::try_from(period).map_or(i64::MAX, |period| period.saturating_mul(8));
-    if state.left.load(Ordering::Relaxed) as i64 > far {
-        restart(cpu, &backend, state, slot);
+    if state.left.load(Ordering::Relaxed) as i64 > far
+        || SAMPLING_MASK[cpu].load(Ordering::Acquire) & (1 << slot) != 0
+            && backend.passed_zero(state.prev.load(Ordering::Relaxed))
+    {
+        restart(cpu, &backend, state, slot, Some(far));
     }
 }
 
@@ -768,22 +812,26 @@ pub fn restart_slot(slot: usize, period: Option<u64>) -> bool {
     if let Some(period) = period {
         state.period.store(period, Ordering::Relaxed);
     }
-    restart(cpu, &backend, state, slot);
+    restart(cpu, &backend, state, slot, None);
     start_slot(slot);
     true
 }
 
-/// Load the counter of `slot` for a full period, standing still meanwhile.
-fn restart(cpu: usize, backend: &Backend, state: &CounterState, slot: usize) {
-    let bit = 1u32 << slot;
-    let runs = SAMPLING_MASK[cpu].load(Ordering::Acquire) & bit != 0
-        && STOPPED_MASK[cpu].load(Ordering::Acquire) & bit == 0;
+/// Load the counter of `slot` anew, standing still meanwhile. What is left of
+/// its period is dropped if that is more than `keep`.
+fn restart(cpu: usize, backend: &Backend, state: &CounterState, slot: usize, keep: Option<i64>) {
+    // Read first: the interrupt may stop the counter at any time, and then
+    // these are not its control bits any more.
     let control = control_of(backend, slot);
+    let runs = active_mask(cpu) & (1 << slot) != 0;
     if runs {
         counter_off(backend, slot);
+        wait_on_overflow(cpu, backend, slot);
     }
     let _ = update(backend, state, slot);
-    state.left.store(0, Ordering::Relaxed);
+    if keep.is_none_or(|keep| state.left.load(Ordering::Relaxed) as i64 > keep) {
+        state.left.store(0, Ordering::Relaxed);
+    }
     let _ = load_next(backend, state, slot);
     if runs {
         counter_on(backend, slot, control);
@@ -806,6 +854,10 @@ pub fn stop_slot(slot: usize) {
     // Read before the bit is set: from then on every update of the fixed
     // counters' control leaves this counter's enables clear.
     let control = control_of(&backend, slot);
+    if backend.vendor == PmuVendor::Amd && active_mask(cpu) & bit != 0 {
+        counter_off(&backend, slot);
+        wait_on_overflow(cpu, &backend, slot);
+    }
     if STOPPED_MASK[cpu].fetch_or(bit, Ordering::AcqRel) & bit != 0 {
         return;
     }
@@ -823,10 +875,20 @@ pub fn start_slot(slot: usize) {
         return;
     };
     let bit = 1u32 << slot;
-    if STOPPED_MASK[cpu].fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+    if STOPPED_MASK[cpu].load(Ordering::Acquire) & bit == 0 {
         return;
     }
+    // All this while the slot is still stopped, so that the interrupt leaves it
+    // alone: it may stop it again as soon as the bit is clear.
     let control = state.control.load(Ordering::Relaxed);
+    if SAMPLING_MASK[cpu].load(Ordering::Acquire) & bit != 0
+        && backend.passed_zero(update(&backend, state, slot))
+    {
+        // It overflowed as it was stopped, and the interrupt does not serve a
+        // stopped counter.
+        let _ = load_next(&backend, state, slot);
+    }
+    STOPPED_MASK[cpu].fetch_and(!bit, Ordering::AcqRel);
     counter_on(&backend, slot, control);
     settle(cpu, &backend, state, slot, control);
 }
@@ -835,13 +897,28 @@ pub fn start_slot(slot: usize) {
 /// [`enable_all`] gets the returned value. Interrupts masked. A PMU without a
 /// global control goes on.
 pub fn disable_all() -> u64 {
-    let msr = match backend(current_cpu()).map(|backend| backend.source) {
-        Some(OverflowSource::IntelStatus) => MSR_IA32_PERF_GLOBAL_CTRL,
-        Some(OverflowSource::AmdStatus) => MSR_AMD64_PERF_CNTR_GLOBAL_CTL,
-        Some(OverflowSource::SignBit) | None => return 0,
+    let cpu = current_cpu();
+    let Some(backend) = backend(cpu) else {
+        return 0;
     };
-    let control = rdmsr_or_gp(msr).unwrap_or(0);
-    let _ = wrmsr_or_gp(msr, 0);
+    let msr = match backend.source {
+        OverflowSource::IntelStatus => Some(MSR_IA32_PERF_GLOBAL_CTRL),
+        OverflowSource::AmdStatus => Some(MSR_AMD64_PERF_CNTR_GLOBAL_CTL),
+        OverflowSource::SignBit => None,
+    };
+    let control = msr.map_or(0, |msr| {
+        let control = rdmsr_or_gp(msr).unwrap_or(0);
+        let _ = wrmsr_or_gp(msr, 0);
+        control
+    });
+    // amd_pmu_check_overflow
+    if backend.vendor == PmuVendor::Amd {
+        let mut active = active_mask(cpu);
+        while active != 0 {
+            wait_on_overflow(cpu, &backend, active.trailing_zeros() as usize);
+            active &= active - 1;
+        }
+    }
     control
 }
 
@@ -910,6 +987,7 @@ pub unsafe fn handle_overflow_interrupt(client: &mut impl PmiClient) -> PmiOutco
         if backend.ack == LvtAck::Early {
             client.unmask();
         }
+        HANDLING[cpu].store(true, Ordering::Relaxed);
         let control = disable_all();
         let handled = match backend.source {
             OverflowSource::IntelStatus => handle_intel_status(cpu, &backend, client),
@@ -920,6 +998,7 @@ pub unsafe fn handle_overflow_interrupt(client: &mut impl PmiClient) -> PmiOutco
             client.unmask();
         }
         enable_all(control);
+        HANDLING[cpu].store(false, Ordering::Relaxed);
         if backend.ack == LvtAck::Late {
             client.unmask();
         }
@@ -1041,8 +1120,7 @@ fn handle_sign_bits(cpu: usize, backend: &Backend, client: &mut impl PmiClient) 
         }
         let state = &COUNTERS[cpu][slot];
         let last_period = state.last.load(Ordering::Relaxed);
-        let raw = update(backend, state, slot);
-        if raw & (1 << (backend.width - 1)) != 0 {
+        if !backend.passed_zero(update(backend, state, slot)) {
             continue;
         }
         handled += 1;
@@ -1123,6 +1201,15 @@ mod tests {
         let (_, load, ended) = next(long, second.left - load as i64, long);
         if ended || load != long - 2 * max {
             return TestResult::Fail("the last part of a long period is wrong");
+        }
+        // What is loaded has the top bit set, and counting past zero clears it.
+        let loaded = |load: u64| 0u64.wrapping_sub(load) & AMD.value_mask();
+        if AMD.passed_zero(loaded(2))
+            || AMD.passed_zero(loaded(max))
+            || !AMD.passed_zero(0)
+            || !AMD.passed_zero(30)
+        {
+            return TestResult::Fail("the top bit does not say whether a counter passed zero");
         }
         // Without full-width writes an Intel counter holds 31 bits.
         let legacy = Backend {

@@ -789,6 +789,22 @@ fn smoke_perf_throttle_records_and_refresh() -> TestResult {
         if crate::perf_event::event_refresh_state_for_test(fd) != Some((false, 0, true)) {
             return Err("the last overflow of the budget did not disable the event");
         }
+        // The same, with an enable right after the overflow: the event is on
+        // again, without a budget.
+        if ioctl(PERF_EVENT_IOC_REFRESH, 1) != Some(0) {
+            return Err("PERF_EVENT_IOC_REFRESH did not start the event again");
+        }
+        irq.fire(fd, true);
+        if ioctl(PERF_EVENT_IOC_ENABLE, 0) != Some(0) {
+            return Err("clock enable failed");
+        }
+        crate::perf_event::drain_irq_samples();
+        if !matches!(
+            crate::perf_event::event_refresh_state_for_test(fd),
+            Some((true, 0, _))
+        ) {
+            return Err("an enable after the end of a budget did not last");
+        }
         let _ = call(Syscall::Close.raw(), a0(fd as u64));
         Ok(())
     })
@@ -797,6 +813,68 @@ fn smoke_perf_throttle_records_and_refresh() -> TestResult {
 kernel_test_in!(
     "syscall_abi/perf_software_clock",
     smoke_perf_throttle_records_and_refresh
+);
+
+/// The samples an event took are in its ring once its descriptor is closed, as
+/// Linux's overflow handler has put them there, and a counter that the event
+/// leaves while it gets a new period keeps nothing of the old one.
+#[cfg(feature = "kernel-test")]
+fn smoke_perf_close_delivers_staged_samples() -> TestResult {
+    with_setup(|| {
+        let irq = TestIrq::new()?;
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_CPU_CLOCK,
+            // An hour: it must not expire on its own during the test.
+            sample_period_or_freq: 3_600_000_000_000,
+            sample_type: PERF_SAMPLE_IP,
+            flags: PERF_ATTR_FLAG_DISABLED,
+            ..PerfEventAttr::default()
+        };
+        let fd = match call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        ) {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("clock open failed"),
+        };
+        let ops = crate::fd::with_table(FAKE_TASK, |table| {
+            table.get(fd).map(|entry| entry.ops.clone())
+        })
+        .flatten()
+        .ok_or("clock fd missing")?;
+        let ring = ops
+            .mmap_backing(0, 2 * 4096)
+            .map_err(|_| "clock mmap failed")?;
+        let frames = ring.frames.clone();
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
+        ) != Some(0)
+        {
+            return Err("clock enable failed");
+        }
+        irq.fire(fd, true);
+        if call(Syscall::Close.raw(), a0(fd as u64)) != Some(0) {
+            return Err("closing a sampled event failed");
+        }
+        if read_word(frames[0], 1024) != 16 || read_word(frames[1], 8) != 0x1234_5678 {
+            return Err("closing an event lost the sample it had taken");
+        }
+        if crate::perf_event::period_left_kept_for_test(&ops, false) != Some(77)
+            || crate::perf_event::period_left_kept_for_test(&ops, true) != Some(0)
+            || crate::perf_event::period_left_kept_for_test(&ops, false) != Some(77)
+        {
+            return Err("a new period began with what was left of the old one");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf_software_clock",
+    smoke_perf_close_delivers_staged_samples
 );
 
 #[cfg(target_arch = "x86_64")]

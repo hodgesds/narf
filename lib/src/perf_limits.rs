@@ -9,11 +9,13 @@
 //! which lowers the rate when the overflow interrupts take longer than that
 //! share allows (`kernel/events/core.c`). It lives here because the sysctl
 //! files (`filesystem/`) and the overflow interrupt (`userspace/`) both need
-//! it. Everything is atomics: [`sample_event_took`] runs in an NMI.
+//! it. Everything the interrupt touches is atomics: [`sample_event_took`] runs
+//! in an NMI.
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use crate::percpu::MAX_CPUS;
+use crate::sync::IrqSafeSpinLock;
 
 /// Linux `HZ`: the timer ticks per second. `narf_time::timer::HZ`, which this
 /// crate cannot name; the perf core asserts that they are equal.
@@ -48,6 +50,8 @@ pub struct TookTooLong {
 /// The limits. The kernel has one ([`LIMITS`]); a test makes its own.
 #[derive(Debug)]
 pub struct Limits {
+    /// One write of a sysctl at a time. [`Self::sample_took`] does not take it.
+    writer: IrqSafeSpinLock<()>,
     /// `sysctl_perf_event_sample_rate`.
     sample_rate: AtomicI32,
     /// `sysctl_perf_cpu_time_max_percent`.
@@ -74,6 +78,7 @@ impl Limits {
     pub const fn new() -> Self {
         let period = NSEC_PER_SEC / DEFAULT_MAX_SAMPLE_RATE as u64;
         Self {
+            writer: IrqSafeSpinLock::new(()),
             sample_rate: AtomicI32::new(DEFAULT_MAX_SAMPLE_RATE),
             cpu_time_max_percent: AtomicI32::new(DEFAULT_CPU_TIME_MAX_PERCENT),
             max_samples_per_tick: AtomicU64::new((DEFAULT_MAX_SAMPLE_RATE as u64).div_ceil(HZ)),
@@ -111,6 +116,7 @@ impl Limits {
     /// `perf_event_max_sample_rate_handler`: a write is refused while the
     /// throttle is off, and the rate is at least 1.
     pub fn set_max_sample_rate(&self, rate: i32) -> Result<(), InvalidLimit> {
+        let _writer = self.writer.lock();
         if matches!(self.cpu_time_max_percent(), 0 | 100) || rate < 1 {
             return Err(InvalidLimit);
         }
@@ -129,6 +135,7 @@ impl Limits {
         if !(0..=100).contains(&percent) {
             return Err(InvalidLimit);
         }
+        let _writer = self.writer.lock();
         self.cpu_time_max_percent.store(percent, Ordering::Relaxed);
         let throttle = !matches!(percent, 0 | 100);
         if throttle {
@@ -159,14 +166,23 @@ impl Limits {
         if average <= max_len {
             return false;
         }
-        self.report_average.store(average, Ordering::Relaxed);
-        self.report_allowed.store(max_len, Ordering::Relaxed);
         // "Compute a throttle threshold 25% below the current duration."
         let allowed = average + average / 4;
         let percent = u64::try_from(self.cpu_time_max_percent()).unwrap_or(0);
         let share = TICK_NSEC / 100 * percent;
         let max = if allowed < share { share / allowed } else { 1 };
-        self.sample_allowed_ns.store(allowed, Ordering::Relaxed);
+        // A write of a sysctl, or another CPU, has set a new allowed length
+        // since: this average says nothing about that one.
+        if matches!(percent, 0 | 100)
+            || self
+                .sample_allowed_ns
+                .compare_exchange(max_len, allowed, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        self.report_average.store(average, Ordering::Relaxed);
+        self.report_allowed.store(max_len, Ordering::Relaxed);
         self.max_samples_per_tick.store(max, Ordering::Relaxed);
         let rate = max * HZ;
         self.sample_rate

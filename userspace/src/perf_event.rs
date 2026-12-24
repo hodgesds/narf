@@ -576,7 +576,9 @@ const SAMPLE_COUNTER_SLOTS: usize = narf_arch::x86_64::pmu::SAMPLE_SLOTS;
 #[cfg(target_arch = "aarch64")]
 const SAMPLE_COUNTER_SLOTS: usize = 8;
 const PENDING_SAMPLE_DEPTH: usize = 64;
-const PENDING_LOSS_BUCKETS: usize = 16;
+/// The events, or tracepoints, that can lose records on one CPU between two
+/// drains and have each loss counted.
+const PENDING_LOSS_BUCKETS: usize = 256;
 const PENDING_TRACE_DEPTH: usize = 64;
 
 #[cfg(target_arch = "x86_64")]
@@ -947,11 +949,15 @@ const PENDING_TRACE_BYTES: usize = 256;
 struct CpuSampleRings {
     samples: [PendingSample; PENDING_SAMPLE_DEPTH],
     traces: [PendingTrace; PENDING_TRACE_DEPTH],
+    /// The samples that found no free slot, by event id.
+    sample_losses: LossTable,
+    /// The tracepoint records that found none, by tracepoint id.
+    trace_losses: LossTable,
 }
 
 /// Each CPU's [`CpuSampleRings`], allocated zeroed on the heap when the first
 /// sampling or tracepoint event opens, and never freed. They are about
-/// 575 KiB per CPU, so they are not a `MAX_CPUS`-sized static: at 1024 CPUs
+/// 590 KiB per CPU, so they are not a `MAX_CPUS`-sized static: at 1024 CPUs
 /// that would put over 550 MiB in `.bss` for a facility most boots never use.
 static SAMPLE_RINGS: [AtomicPtr<CpuSampleRings>; SAMPLE_CPU_SLOTS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; SAMPLE_CPU_SLOTS];
@@ -968,8 +974,8 @@ fn sample_rings(cpu: usize) -> Option<&'static CpuSampleRings> {
 /// (`narf_lib::smp::cpu_id_bound`, which covers every CPU the firmware
 /// reported). Called from `perf_event_open`, where allocation is allowed;
 /// the producers, which run in IRQ/NMI context, only load the published
-/// pointer and count a loss when there is none. Returns `false` when memory
-/// ran out.
+/// pointer; there is one before any event can take a sample. Returns `false`
+/// when memory ran out.
 fn ensure_sample_rings() -> bool {
     let layout = core::alloc::Layout::new::<CpuSampleRings>();
     for slot in SAMPLE_RINGS.iter().take(narf_lib::smp::cpu_id_bound()) {
@@ -1001,12 +1007,8 @@ fn ensure_sample_rings() -> bool {
 }
 static PENDING_SAMPLE_CURSOR: [AtomicUsize; SAMPLE_CPU_SLOTS] =
     [const { AtomicUsize::new(0) }; SAMPLE_CPU_SLOTS];
-static PENDING_LOSSES: [[PendingLoss; PENDING_LOSS_BUCKETS]; SAMPLE_CPU_SLOTS] =
-    [const { [const { PendingLoss::new() }; PENDING_LOSS_BUCKETS] }; SAMPLE_CPU_SLOTS];
 static PENDING_TRACE_CURSOR: [AtomicUsize; SAMPLE_CPU_SLOTS] =
     [const { AtomicUsize::new(0) }; SAMPLE_CPU_SLOTS];
-static PENDING_TRACE_LOSSES: [[PendingLoss; PENDING_LOSS_BUCKETS]; SAMPLE_CPU_SLOTS] =
-    [const { [const { PendingLoss::new() }; PENDING_LOSS_BUCKETS] }; SAMPLE_CPU_SLOTS];
 static TRACE_OBSERVERS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SAMPLE_IDS: [[AtomicU64; SAMPLE_COUNTER_SLOTS]; SAMPLE_CPU_SLOTS] =
     [const { [const { AtomicU64::new(0) }; SAMPLE_COUNTER_SLOTS] }; SAMPLE_CPU_SLOTS];
@@ -1475,8 +1477,13 @@ fn remote_pmu_call(
     cpu: usize,
     command: RemotePmuCommand,
 ) -> Result<RemotePmuReply, narf_arch::x86_64::pmu::PmuError> {
-    if cpu == narf_lib::percpu::current_cpu() {
-        return Ok(execute_pmu_command(command));
+    // With interrupts masked, as it runs on another CPU: the tick changes the
+    // same counters, and this must not move to another CPU halfway.
+    let here = narf_lib::sync::without_interrupts(|| {
+        (cpu == narf_lib::percpu::current_cpu()).then(|| execute_pmu_command(command))
+    });
+    if let Some(reply) = here {
+        return Ok(reply);
     }
     if cpu >= narf_lib::percpu::MAX_CPUS || !narf_lib::smp::is_online(cpu as u32) {
         return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
@@ -1707,10 +1714,12 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         }
         _ => return TestResult::Fail("remote counter allocation did not reach its destination"),
     };
-    // A distinctive base: the fallback must return exactly this, not 0
-    // (0 would corrupt `disable`/`snapshot` via `raw - base` wrapping).
+    // What a sampling counter has counted is in memory, and the fallback must
+    // return exactly that: neither the base of the last enable, which would
+    // take back what was counted since, nor a made-up value.
     const BASE: u64 = 0x5A5A_5A5A_5A5A_5A5A;
     const PERIOD: u64 = 100_000;
+    let counted = narf_arch::x86_64::pmu::slot_count(cpu, x86_sample_slot(&counter));
     let mut event = PerfEventFile {
         attr: PerfEventAttr::default(),
         _charge: KernelCharge::default(),
@@ -1744,6 +1753,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         )),
         sample_period: AtomicU64::new(PERIOD),
         sample_period_left: AtomicU64::new(PERIOD),
+        period_reset: AtomicBool::new(false),
         running_period: AtomicU64::new(PERIOD),
         last_sample_period: AtomicU64::new(PERIOD),
         sample_frequency: AtomicU64::new(0),
@@ -1799,9 +1809,9 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         return TestResult::Fail("test event lost its counter");
     };
     release_pmu_on(counter);
-    if value != BASE {
+    if value != counted {
         return TestResult::Fail(
-            "raw_count on a timed-out remote call did not return the last folded value",
+            "raw_count on a timed-out remote call did not return the count in memory",
         );
     }
     TestResult::Pass
@@ -1932,8 +1942,8 @@ fn release_pmu_on(counter: narf_arch::x86_64::pmu::PmuCounter) {
         // A live counter on a CPU in a PMI storm may not answer in time
         // (#3131): the remote call returns Err instead of wedging, and a
         // failed release must not panic the caller — every caller is a
-        // discard/error path (open validation, `set_sample_period`,
-        // failed fd install), and none depends on the release having
+        // discard/error path (open validation, failed fd install), and
+        // none depends on the release having
         // completed synchronously. There is nothing to fall back to: the
         // counter is being discarded. Do NOT retry or park it for the mux
         // timer — the target may still have executed the release late
@@ -2139,21 +2149,122 @@ impl PendingStack {
     }
 }
 
+/// The lost records of one id. `state` is 0 for a free bucket, 2 for one in
+/// use, and 1 while one side has it for itself.
 struct PendingLoss {
     state: AtomicU8,
-    event_id: AtomicU64,
+    id: AtomicU64,
     count: AtomicU64,
 }
 
-impl PendingLoss {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            event_id: AtomicU64::new(0),
-            count: AtomicU64::new(0),
+/// What the staging of one CPU had no room for, by id. All-zero bytes are the
+/// empty table.
+struct LossTable {
+    /// Something was recorded since the last [`Self::take`].
+    any: AtomicBool,
+    buckets: [PendingLoss; PENDING_LOSS_BUCKETS],
+}
+
+impl LossTable {
+    /// Count one lost record of `id`. For any context: an NMI passes over the
+    /// bucket that the code it interrupted has.
+    fn record(&self, id: u64) {
+        for bucket in &self.buckets {
+            let state = bucket.state.load(Ordering::Acquire);
+            if state == 1 || (state == 2 && bucket.id.load(Ordering::Relaxed) != id) {
+                continue;
+            }
+            if bucket
+                .state
+                .compare_exchange(state, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            // A bucket in use may have changed hands before it was claimed.
+            let claimed = if state == 0 {
+                bucket.id.store(id, Ordering::Relaxed);
+                bucket.count.store(1, Ordering::Relaxed);
+                true
+            } else if bucket.id.load(Ordering::Relaxed) == id {
+                bucket.count.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            };
+            bucket.state.store(2, Ordering::Release);
+            if claimed {
+                self.any.store(true, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    /// Hand each id with its lost records to `lost`, and forget them.
+    fn take(&self, mut lost: impl FnMut(u64, u64)) {
+        if !self.any.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        for bucket in &self.buckets {
+            if bucket
+                .state
+                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            let id = bucket.id.load(Ordering::Relaxed);
+            let count = bucket.count.load(Ordering::Relaxed);
+            bucket.state.store(0, Ordering::Release);
+            lost(id, count);
         }
     }
 }
+
+/// Many more events than a CPU has counters lose records before a drain looks:
+/// each gets back what it lost, once.
+#[cfg(feature = "kernel-test")]
+fn smoke_perf_losses_are_counted_for_every_event() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let layout = core::alloc::Layout::new::<LossTable>();
+    // SAFETY: `layout` has a non-zero size.
+    let table = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<LossTable>();
+    if table.is_null() {
+        return TestResult::Skip("no memory for a loss table");
+    }
+    // SAFETY: allocated above by the global allocator with the type's layout,
+    // and all-zero bytes are the empty table.
+    let table = unsafe { Box::from_raw(table) };
+    const EVENTS: u64 = 200;
+    for round in 0..3 {
+        for id in 1..=EVENTS {
+            if round < id % 3 + 1 {
+                table.record(id);
+            }
+        }
+    }
+    let (mut events, mut wrong) = (0, 0);
+    table.take(|id, count| {
+        events += 1;
+        wrong += u64::from(count != id % 3 + 1);
+    });
+    if events != EVENTS || wrong != 0 {
+        return TestResult::Fail("a lost record was not counted for its event");
+    }
+    let mut left = 0;
+    table.take(|_, count| left += count);
+    table.record(7);
+    table.take(|id, count| left += id * 10 + count);
+    if left != 71 {
+        return TestResult::Fail("a lost record was counted twice or not at all");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_losses_are_counted_for_every_event
+);
 
 /// One staged tracepoint record; all-zero bytes are the empty slot, as
 /// for [`PendingSample`].
@@ -2429,6 +2540,10 @@ struct PerfEventFile {
     sample_period: AtomicU64,
     /// `hwc->period_left`: an `i64` on x86_64.
     sample_period_left: AtomicU64,
+    /// `PERF_EVENT_IOC_PERIOD` is under way: a counter that the event leaves
+    /// meanwhile, maybe before it had the new period, keeps nothing of the
+    /// running one.
+    period_reset: AtomicBool,
     /// `hwc->last_period`: the period that ran when the event last left its
     /// counter.
     #[cfg(target_arch = "x86_64")]
@@ -3174,10 +3289,11 @@ impl PerfEventFile {
             // time (#3131): the remote call returns Err instead of
             // wedging, and a failed read must not panic the caller
             // (`disable`/`enable`/`reset`/`read` all flow through here).
-            // Report the last folded value — `count_base`, so every
-            // caller's `raw - base` delta is exactly zero — and kick the
-            // owner's mux timer so the work is retried when the storm
-            // passes.
+            // Report the last value there is, and kick the owner's mux timer
+            // so the work is retried when the storm passes. A sampling
+            // counter keeps its count in memory, up to date as of its last
+            // overflow or stop; for any other it is `count_base`, so every
+            // caller's `raw - base` delta is exactly zero.
             let live = if period != 0 {
                 sampling_count_on(counter).ok()
             } else {
@@ -3190,8 +3306,13 @@ impl PerfEventFile {
             return match live {
                 Some(value) => value,
                 None => {
-                    perf_mux_kick(counter.cpu as usize);
-                    self.count_base.load(Ordering::Acquire)
+                    let cpu = counter.cpu as usize;
+                    perf_mux_kick(cpu);
+                    if period != 0 {
+                        narf_arch::x86_64::pmu::slot_count(cpu, x86_sample_slot(&counter))
+                    } else {
+                        self.count_base.load(Ordering::Acquire)
+                    }
                 }
             };
         }
@@ -3614,7 +3735,7 @@ impl PerfEventFile {
         if self.sample_period.load(Ordering::Acquire) != 0 {
             // SAFETY: switch-out runs on the CPU owning this live counter.
             if let Ok(left) = unsafe { counter.period_left() } {
-                self.sample_period_left.store(left, Ordering::Release);
+                self.keep_period_left(left);
             }
             self.keep_frequency_period(cpu, counter.sample_slot());
         }
@@ -3789,9 +3910,19 @@ impl PerfEventFile {
             self.sample_period
                 .store(state.period.max(1), Ordering::Release);
         }
-        self.sample_period_left
-            .store(state.left as u64, Ordering::Release);
+        self.keep_period_left(state.left as u64);
         self.running_period.store(state.last, Ordering::Release);
+    }
+
+    /// Keep what is left of the period of a counter that the event leaves:
+    /// nothing while [`Self::set_sample_period`] starts a new one.
+    fn keep_period_left(&self, left: u64) {
+        let left = if self.period_reset.load(Ordering::Acquire) {
+            0
+        } else {
+            left
+        };
+        self.sample_period_left.store(left, Ordering::Release);
     }
 
     /// Keep the period that the frequency control left the counter `slot` of
@@ -3873,6 +4004,9 @@ impl PerfEventFile {
             } else {
                 self.sample_period.store(value, Ordering::Release);
             }
+            // From here on a switch-out, which holds this lock too, keeps
+            // nothing of the old period, so a switch-in starts a new one.
+            self.period_reset.store(true, Ordering::Release);
             self.sample_period_left.store(0, Ordering::Release);
             if self.pmu_counter.is_some() {
                 CpuMask::single(self.target_cpu as usize)
@@ -3884,17 +4018,9 @@ impl PerfEventFile {
         for cpu in cpus.iter() {
             rate::change_period(cpu, self.id, frequency, value);
         }
-        // One that left its counter meanwhile kept what was left of the old
-        // period.
-        let state = self.sched.lock();
-        let stopped = if self.pmu_counter.is_some() {
-            !self.enabled.load(Ordering::Acquire)
-        } else {
-            state.active_cpus().is_empty()
-        };
-        if stopped {
-            self.sample_period_left.store(0, Ordering::Release);
-        }
+        // Every counter the event has by now runs the new period.
+        let _state = self.sched.lock();
+        self.period_reset.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -5326,6 +5452,15 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
     // own context's events and to the CPU-wide events of the CPU it exits
     // on; `ppid` and `ptid` are both the real parent's pid. The samples the
     // thread took come before that record, and before its events poll HUP.
+    // "Report the task dead after unscheduling the events so that we won't get
+    // any samples after PERF_RECORD_EXIT."
+    {
+        let registry = PERF_EVENT_REGISTRY.lock();
+        let cpu = narf_lib::percpu::current_cpu();
+        if CPU_CTX_TASK[cpu].load(Ordering::Acquire) == tid {
+            switch_task_events(&registry, tid, false, cpu);
+        }
+    }
     drain_irq_samples();
     let parent_pid = crate::handlers::parent_of_get(pid).unwrap_or(0);
     let exit_tid = perf_task_identity(tid).1;
@@ -5373,6 +5508,18 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
                     if cpu == narf_lib::percpu::current_cpu() {
                         event.retire_slot(cpu, slot);
                     } else {
+                        // What a sampling counter counted up to its last
+                        // overflow is in memory.
+                        #[cfg(target_arch = "x86_64")]
+                        if event.sample_period.load(Ordering::Acquire) != 0 {
+                            let count = narf_arch::x86_64::pmu::slot_count(
+                                cpu,
+                                x86_sample_slot(&slot.counter),
+                            );
+                            event
+                                .count_accumulated
+                                .fetch_add(count.wrapping_sub(slot.prev), Ordering::AcqRel);
+                        }
                         clear_active_sample(cpu, sample_slot_of(&slot.counter), &event);
                         release_slot_counter(cpu, slot.counter);
                     }
@@ -5445,30 +5592,8 @@ fn record_pending_loss(cpu: usize, counters: u32) {
 }
 
 fn record_event_loss(cpu: usize, event_id: u64) {
-    for bucket in &PENDING_LOSSES[cpu] {
-        let state = bucket.state.load(Ordering::Acquire);
-        if state == 2
-            && bucket.event_id.load(Ordering::Relaxed) == event_id
-            && bucket
-                .state
-                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            bucket.count.fetch_add(1, Ordering::Relaxed);
-            bucket.state.store(2, Ordering::Release);
-            break;
-        }
-        if state == 0
-            && bucket
-                .state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            bucket.event_id.store(event_id, Ordering::Relaxed);
-            bucket.count.store(1, Ordering::Relaxed);
-            bucket.state.store(2, Ordering::Release);
-            break;
-        }
+    if let Some(rings) = sample_rings(cpu) {
+        rings.sample_losses.record(event_id);
     }
 }
 
@@ -5531,30 +5656,8 @@ fn capture_trace(type_id: u64, bytes: &[u8]) {
 }
 
 fn record_trace_loss(cpu: usize, type_id: u64) {
-    for bucket in &PENDING_TRACE_LOSSES[cpu] {
-        let state = bucket.state.load(Ordering::Acquire);
-        if state == 2
-            && bucket.event_id.load(Ordering::Relaxed) == type_id
-            && bucket
-                .state
-                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            bucket.count.fetch_add(1, Ordering::Relaxed);
-            bucket.state.store(2, Ordering::Release);
-            return;
-        }
-        if state == 0
-            && bucket
-                .state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            bucket.event_id.store(type_id, Ordering::Relaxed);
-            bucket.count.store(1, Ordering::Relaxed);
-            bucket.state.store(2, Ordering::Release);
-            return;
-        }
+    if let Some(rings) = sample_rings(cpu) {
+        rings.trace_losses.record(type_id);
     }
 }
 
@@ -6117,7 +6220,19 @@ fn flush_irq_samples() {
     while SAMPLE_DRAINERS.load(Ordering::Acquire) != 0
         && narf_time::local_clock().saturating_sub(start) < WAIT_NS
     {
+        // The caller may have interrupts masked.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
+    }
+}
+
+/// `ops`, taken from a descriptor, is about to be dropped. The samples that an
+/// event took go to its ring first, as Linux's overflow handler has put them
+/// there: the ring can outlast the event, in a mapping or as another event's.
+/// Not with a lock held.
+pub(crate) fn note_close(ops: &Arc<dyn FileOps>) {
+    if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) != 0 && as_perf_event(ops).is_some() {
+        drain_irq_samples();
     }
 }
 
@@ -6141,34 +6256,13 @@ pub(crate) fn drain_irq_samples() {
 fn drain_irq_samples_active(cpus: &CpuMask) {
     let mut notify = false;
     let mut snapshot = DrainSnapshot::new();
-    {
-        for (cpu, buckets) in PENDING_LOSSES.iter().enumerate() {
-            if !cpus.contains(cpu) {
-                continue;
+    for rings in cpus.iter().filter_map(sample_rings) {
+        rings.sample_losses.take(|event_id, lost| {
+            let events = snapshot.all();
+            if let Some(event) = events.iter().find(|event| event.id == event_id) {
+                event.count_lost(lost);
             }
-            for bucket in buckets {
-                if bucket
-                    .state
-                    .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_err()
-                {
-                    continue;
-                }
-                let event_id = bucket.event_id.load(Ordering::Relaxed);
-                let lost = bucket.count.swap(0, Ordering::Relaxed);
-                if lost != 0 {
-                    let events = snapshot.all();
-                    for event in events {
-                        if event.id == event_id {
-                            event.count_lost(lost);
-                            break;
-                        }
-                    }
-                }
-                bucket.event_id.store(0, Ordering::Relaxed);
-                bucket.state.store(0, Ordering::Release);
-            }
-        }
+        });
     }
     for source_cpu in cpus.iter() {
         let Some(rings) = sample_rings(source_cpu) else {
@@ -6266,29 +6360,14 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             pending.state.store(0, Ordering::Release);
         }
     }
-    for (cpu, buckets) in PENDING_TRACE_LOSSES.iter().enumerate() {
-        if !cpus.contains(cpu) {
-            continue;
-        }
-        for bucket in buckets {
-            if bucket
-                .state
-                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-            {
-                continue;
-            }
-            let type_id = bucket.event_id.load(Ordering::Relaxed);
-            let lost = bucket.count.swap(0, Ordering::Relaxed);
-            let events = snapshot.all();
-            for event in events {
+    for rings in cpus.iter().filter_map(sample_rings) {
+        rings.trace_losses.take(|type_id, lost| {
+            for event in snapshot.all() {
                 if event.attr.type_ == PERF_TYPE_TRACEPOINT && event.attr.config == type_id {
                     event.count_lost(lost);
                 }
             }
-            bucket.event_id.store(0, Ordering::Relaxed);
-            bucket.state.store(0, Ordering::Release);
-        }
+        });
     }
     for source_cpu in cpus.iter() {
         let Some(rings) = sample_rings(source_cpu) else {
@@ -6537,6 +6616,20 @@ pub(crate) fn software_clock_left_for_test(fd_num: u32) -> Option<u64> {
     })??;
     let clock = as_perf_event(&file)?.software_clock.as_ref()?;
     clock.left_for_test(narf_lib::percpu::current_cpu())
+}
+
+/// What the event keeps of a period of which 77 events were left when it left
+/// its counter, while `PERF_EVENT_IOC_PERIOD` was under way or not.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn period_left_kept_for_test(
+    file: &Arc<dyn FileOps>,
+    period_reset: bool,
+) -> Option<u64> {
+    let event = as_perf_event(file)?;
+    event.period_reset.store(period_reset, Ordering::Release);
+    event.keep_period_left(77);
+    event.period_reset.store(false, Ordering::Release);
+    Some(event.sample_period_left.load(Ordering::Acquire))
 }
 
 /// [`on_timer_tick`] now, whenever the last one was.
@@ -7317,7 +7410,16 @@ impl FileOps for PerfEventFile {
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         match cmd {
             PERF_EVENT_IOC_ENABLE => {
-                self.for_group(arg, PerfEventFile::enable)?;
+                self.for_group(arg, |event| {
+                    // An overflow that ended a `PERF_EVENT_IOC_REFRESH` budget
+                    // has disabled its event by now, not only stopped it.
+                    if event.enabled.load(Ordering::Acquire)
+                        && event.sample_period.load(Ordering::Acquire) != 0
+                    {
+                        flush_irq_samples();
+                    }
+                    event.enable();
+                })?;
                 Ok(0)
             }
             PERF_EVENT_IOC_DISABLE => {
@@ -8489,6 +8591,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         )),
         sample_period: AtomicU64::new(sample_period),
         sample_period_left: AtomicU64::new(sample_period),
+        period_reset: AtomicBool::new(false),
         #[cfg(target_arch = "x86_64")]
         running_period: AtomicU64::new(sample_period),
         last_sample_period: AtomicU64::new(sample_period),

@@ -584,7 +584,10 @@ pub unsafe fn pmu::alloc_counter_filtered(
 // (GP N = N, fixed N = 8 + N). x86_perf_event_set_period: periods longer than
 // the counter are loaded in parts, `left < 2` becomes 2, and the CPU model's
 // limit_period hook applies. Arming, pausing and reading run on the counter's
-// CPU with interrupts masked.
+// CPU with interrupts masked. A counter is off from before it is loaded until
+// its old status bit is clear. On AMD a counter that is turned off outside the
+// overflow interrupt gets up to 50 us for the interrupt of an overflow it
+// already had (amd_pmu_wait_on_overflow).
 #[cfg(target_arch = "x86_64")]
 pub struct pmu::SamplePeriod { period: u64, left: i64, last: u64 }
 #[cfg(target_arch = "x86_64")]
@@ -632,7 +635,7 @@ pub fn disable_all() -> u64;             // perf_pmu_disable; the value for:
 pub fn enable_all(control: u64);         // perf_pmu_enable
 pub fn in_interrupt<T>(f: impl FnOnce() -> T) -> T;
 pub fn stop_slot(slot: usize);           // pmu->stop, the event keeps the counter
-pub fn start_slot(slot: usize);          // pmu->start
+pub fn start_slot(slot: usize);          // pmu->start; loads what passed zero
 pub fn restart_slot(slot: usize, period: Option<u64>) -> bool; // __perf_event_period
 pub fn set_slot_period(slot: usize, period: u64);              // perf_adjust_period
 pub fn slot_period(cpu: usize, slot: usize) -> u64;            // sample_period
