@@ -1787,13 +1787,28 @@ kernel_test_in!(
 /// catch a missing wake, because a fresh scan finds the data whether or not
 /// anything was ever notified. Both halves are asserted here for the same
 /// reason they are on the listener test:
-///   1. `send()` must bump the readiness generation — the channel that
-///      breaks an infinite park out of its re-park loop.
+///   1. `send()` must wake the task parked on the I/O waiter registry and
+///      bump the readiness generation — the channel that breaks an infinite
+///      park out of its re-park loop. It leaves both out while nobody is
+///      parked there (`RingBuf::wake_reader`), so a waiter is registered
+///      first, as the park does.
 ///   2. the re-executed scan must then report the fd ready.
 ///
 /// Half 1 failing is invisible to every timeout-0 epoll test in the file.
 fn smoke_abi_socket_connected_pair_send_wakes_parked_epoll() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    struct Parked(AtomicU32);
+    impl alloc::task::Wake for Parked {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     with_setup(|| {
+        crate::handlers::io_waker_init();
+        narf_net::readiness::set_hook(crate::handlers::wake_io_waiters);
         let (tx, rx) = make_pair(SOCK_STREAM | SOCK_NONBLOCK)?;
         let epfd = add_level_epollin(rx)?;
 
@@ -1803,13 +1818,18 @@ fn smoke_abi_socket_connected_pair_send_wakes_parked_epoll() -> TestResult {
             return Err("idle socketpair reported epoll-ready before any send");
         }
 
+        let parked = Arc::new(Parked(AtomicU32::new(0)));
+        if crate::handlers::register_io_waiter(FAKE_TASK, parked.clone().into()) {
+            return Err("a wake was latched before any send");
+        }
         let before = narf_net::readiness::generation();
         let wire = b"udev-device-event";
-        if call(
+        let sent = call(
             Syscall::SocketSend.raw(),
             a3(tx, wire.as_ptr() as u64, wire.len() as u64, 0),
-        ) != Some(wire.len() as i64)
-        {
+        );
+        crate::handlers::drop_io_waiter(FAKE_TASK);
+        if sent != Some(wire.len() as i64) {
             return Err("send on the connected pair failed");
         }
 
@@ -1819,6 +1839,9 @@ fn smoke_abi_socket_connected_pair_send_wakes_parked_epoll() -> TestResult {
         // the udev workers show.
         if narf_net::readiness::generation() <= before {
             return Err("send() published no readiness wake for a parked epoll waiter");
+        }
+        if parked.0.load(Ordering::Acquire) != 1 {
+            return Err("send() did not wake the parked epoll waiter");
         }
         // Half 2: the scan a woken waiter re-executes must see the data.
         if epoll_ready_now(epfd)? != 1 {
