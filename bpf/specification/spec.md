@@ -887,8 +887,9 @@ a caller-supplied raw context, and direct `Object` loads stay opaque.
 
 **4.13 — Dynamic packet reads need both relational proof and a live runtime
 region.** A same-key `data`/`data_end` comparison may certify only the prefix
-its constant offset proves, and no other pointer comparison changes memory
-access rights. `run_xdp` is the sole constructor of the real-address context;
+its constant offset proves, for offsets up to `0xffff` (Linux's
+`MAX_PACKET_OFF`), and no other pointer comparison changes memory access
+rights. `run_xdp` is the sole constructor of the real-address context;
 its callers may supply only a Rust slice, and raw execution cannot forge the
 context. The interpreter checks the borrowed slice again, while native code is
 admitted only at a verifier-certified access site. The borrow ends synchronously
@@ -901,6 +902,15 @@ caller frames are bounded by `MAX_CALL_DEPTH`, retain only BPF R6-R10 plus the
 return id, and are validated against the invocation's owned stack before Rust
 polls a suspending kfunc. Malformed depth, frame-pointer progression, resume id,
 or return id stops the invocation; it cannot select an indirect branch target.
+
+**4.15 — Pointer arithmetic never yields a known number.** Subtracting two
+pointers outside an arena gives an unknown scalar, whatever they point at, as
+`adjust_reg_min_max_vals()` does; only a comparison bounds it. A pointer that
+may be null cannot be shifted before it is tested (`VerifyError::PossiblyNull`),
+and a test against zero decides a shifted pointer only while its offset is
+within `±(1 << 29)` (Linux's `BPF_MAX_VAR_OFF`) of a kernel address. A packet
+pointer's base is only known not to be zero, so for one the offset must also
+not be negative.
 
 ## 5. Architecture notes
 

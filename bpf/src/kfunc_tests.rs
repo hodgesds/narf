@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_bpf_isa::encode::encode;
-use narf_bpf_isa::{CallTarget, CondOp, Decoded, Imm64, Insn, Reg, Source};
+use narf_bpf_isa::{AluOp, CallTarget, CondOp, Decoded, Imm64, Insn, Reg, Size, Source};
 use narf_bpf_verifier::kfunc::{ArgFlags, Context, PtrKind, TypeKind, ValidityDomain};
 use narf_bpf_verifier::VerifyError;
 use narf_capabilities::{Cap, Grant};
@@ -137,6 +137,24 @@ fn mov_reg(dst: u8, src: u8) -> Decoded {
         dst: r(dst),
         src: Source::Reg(r(src)),
         sign_extend: None,
+    }
+}
+
+fn alu_imm(op: AluOp, dst: u8, v: i32) -> Decoded {
+    Decoded::Alu {
+        wide: true,
+        op,
+        dst: r(dst),
+        src: Source::Imm(v),
+    }
+}
+
+fn alu_reg(op: AluOp, dst: u8, src: u8) -> Decoded {
+    Decoded::Alu {
+        wide: true,
+        op,
+        dst: r(dst),
+        src: Source::Reg(r(src)),
     }
 }
 
@@ -913,6 +931,110 @@ fn smoke_bpf_kfunc_prog_untested_null_rejected_neg() -> TestResult {
     wrap(body_prog_untested_null_rejected())
 }
 kernel_test_in!("bpf", smoke_bpf_kfunc_prog_untested_null_rejected_neg);
+
+/// The null test comes before the arithmetic, on a real nullable kfunc result.
+fn body_prog_untested_null_shift_rejected() -> R {
+    let map = a_map()?;
+    let e = load(
+        "null_shift",
+        &[
+            ld_map(1),
+            call(ACQUIRE),
+            alu_imm(AluOp::Add, 0, 8),
+            jeq_imm(0, 0, 3),
+            alu_imm(AluOp::Sub, 0, 8),
+            mov_reg(1, 0),
+            call(RELEASE),
+            mov_imm(0, 0),
+            EXIT,
+        ],
+        Context::Atomic,
+        &map,
+    )
+    .err()
+    .ok_or("a nullable reference was shifted before its null test")?;
+    match verify_error(&e) {
+        Some(VerifyError::PossiblyNull { reg: 0, .. }) => Ok(()),
+        _ => Err("a shifted untested reference was rejected, but not as PossiblyNull on R0"),
+    }
+}
+fn smoke_bpf_kfunc_prog_untested_null_shift_rejected_neg() -> TestResult {
+    wrap(body_prog_untested_null_shift_rejected())
+}
+kernel_test_in!("bpf", smoke_bpf_kfunc_prog_untested_null_shift_rejected_neg);
+
+/// The difference of two map handles is a number the verifier does not know:
+/// it cannot place a frame access, and at run time it is not zero.
+fn body_prog_map_difference_is_unknown() -> R {
+    let (a, b) = (a_map()?, a_map()?);
+    let load = |name: &str, tail: &[Decoded]| {
+        let mut items = alloc::vec![
+            ld_map(1),
+            Decoded::LoadImm64 {
+                dst: r(2),
+                value: Imm64::MapFd(MAP_FD + 1),
+            },
+            alu_reg(AluOp::Sub, 1, 2),
+        ];
+        items.extend_from_slice(tail);
+        BpfProg::load(
+            load_cap(),
+            LoadRequest {
+                name: alloc::string::String::from(name),
+                insns: asm(&items),
+                context: Context::Atomic,
+                maps: alloc::vec![(MAP_FD, Arc::clone(&a)), (MAP_FD + 1, Arc::clone(&b))],
+                map_indices: Vec::new(),
+                load_references: Vec::new(),
+            },
+        )
+    };
+
+    let e = load(
+        "map_diff_frame",
+        &[
+            mov_reg(3, 10),
+            alu_imm(AluOp::Add, 3, -8),
+            alu_reg(AluOp::Add, 3, 1),
+            Decoded::Store {
+                size: Size::Dw,
+                dst: r(3),
+                off: 0,
+                src: Source::Imm(0),
+            },
+            mov_imm(0, 0),
+            EXIT,
+        ],
+    )
+    .err()
+    .ok_or("a frame store at a map-handle difference verified")?;
+    if !matches!(verify_error(&e), Some(VerifyError::OutOfBounds { .. })) {
+        return Err("a store at a map-handle difference was rejected, but not as OutOfBounds");
+    }
+
+    let prog = load(
+        "map_diff_test",
+        &[mov_imm(0, 0), jeq_imm(1, 0, 1), mov_imm(0, 1), EXIT],
+    )
+    .map_err(|_| "comparing a map-handle difference did not verify")?;
+    for out in [
+        prog.run_atomic([0; crate::interp::MAX_CTX_WORDS], 0),
+        prog.run_atomic_interpreted([0; crate::interp::MAX_CTX_WORDS], 0),
+    ] {
+        if out
+            .ok_or("the per-CPU stack provider declined the run")?
+            .value()
+            != 1
+        {
+            return Err("two distinct maps compared as one address");
+        }
+    }
+    Ok(())
+}
+fn smoke_bpf_kfunc_prog_map_difference_is_unknown() -> TestResult {
+    wrap(body_prog_map_difference_is_unknown())
+}
+kernel_test_in!("bpf", smoke_bpf_kfunc_prog_map_difference_is_unknown);
 
 /// An `Owned<T>` survives an await, because a refcount holds the object alive.
 ///

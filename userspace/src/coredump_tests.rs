@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::{FsFuture, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::PhysAddr;
 
 /// `MMF_DUMP_FILTER_DEFAULT`.
 const DEFAULT_FILTER: u32 = 0x33;
@@ -193,15 +194,26 @@ fn smoke_coredump_skips_device_mappings() -> TestResult {
         perms: RegionPerms(RegionPerms::READ.0 | RegionPerms::WRITE.0),
         ..device.clone()
     };
-    if dump_len(&device, DEFAULT_FILTER) != 0 {
+    // What these mappings are says how much of them is dumped, not a page.
+    let space = AddressSpace::empty();
+    if dump_len(&space, &device, DEFAULT_FILTER) != 0 {
         return TestResult::Fail("device (VRAM BAR) mapping would be read into the core");
     }
-    if dump_len(&write_back, DEFAULT_FILTER) != 4096 || dump_len(&anon, DEFAULT_FILTER) != 4096 {
+    if dump_len(&space, &write_back, DEFAULT_FILTER) != 4096
+        || dump_len(&space, &anon, DEFAULT_FILTER) != 4096
+    {
         return TestResult::Fail("write-back mappings must still be dumped");
     }
     // The per-page guard: a non-RAM frame is never dereferenced.
     if narf_memory::frame::is_system_ram(bar) {
         return TestResult::Fail("a 992 GiB BAR frame classified as System RAM");
+    }
+    let at = write_back.base.as_u64();
+    if space.map_region(write_back).is_err() {
+        return TestResult::Fail("device mapping fixture");
+    }
+    if space.read_dump_page(at, &mut [0; 4]) {
+        return TestResult::Fail("a non-RAM frame was read for the core");
     }
     TestResult::Pass
 }
@@ -237,11 +249,12 @@ fn smoke_coredump_skips_dont_dump_mappings() -> TestResult {
         ..ring.clone()
     };
     let dont_dump = [(0x7000_0000, 4096)];
-    let verdict = if vma_dump_size(&ring, 0xff, &[]) != 4096 {
+    let space = AddressSpace::empty();
+    let verdict = if vma_dump_size(&space, &ring, 0xff, &[]) != 4096 {
         Some("a shared RAM mapping was not dumped without VM_DONTDUMP")
-    } else if vma_dump_size(&ring, 0xff, &dont_dump) != 0 {
+    } else if vma_dump_size(&space, &ring, 0xff, &dont_dump) != 0 {
         Some("a VM_DONTDUMP mapping was dumped")
-    } else if vma_dump_size(&after, 0xff, &dont_dump) != 4096 {
+    } else if vma_dump_size(&space, &after, 0xff, &dont_dump) != 4096 {
         Some("the mapping after a VM_DONTDUMP one was left out")
     } else {
         None
@@ -290,12 +303,21 @@ fn smoke_coredump_filter_selects_mappings() -> TestResult {
         (1 << 3, [0, 0, WHOLE, 0, 0]),
         (1 << 4, [0, 0, 0, 4096, 4096]),
     ];
+    // What the ELF header is read from: shared, so that the test keeps its
+    // frame.
+    let space = AddressSpace::empty();
+    if space.map_region(region(P::READ.0 | P::SHARED.0)).is_err() {
+        narf_memory::free_frame(owned);
+        return TestResult::Fail("mapping fixture");
+    }
     let right = table.iter().all(|(filter, want)| {
-        [&anonymous, &shmem, &file, &text, &data].map(|region| dump_len(region, *filter)) == *want
+        [&anonymous, &shmem, &file, &text, &data].map(|region| dump_len(&space, region, *filter))
+            == *want
     });
     // SAFETY: as above.
     unsafe { page.write([0; 4]) };
-    let plain = dump_len(&text, DEFAULT_FILTER);
+    let plain = dump_len(&space, &text, DEFAULT_FILTER);
+    drop(space);
     narf_memory::free_frame(owned);
     if !right {
         return TestResult::Fail("a filter bit selected the wrong mappings");
@@ -307,6 +329,93 @@ fn smoke_coredump_filter_selects_mappings() -> TestResult {
 }
 kernel_test_in!("userspace/coredump", smoke_coredump_filter_selects_mappings);
 
+/// `get_dump_page`: the core has what the process maps when a page's turn
+/// comes, whatever the page's protection, and zeros where a task that shares
+/// the memory has unmapped a page since the dump began. The unmapped page's
+/// frame is not looked at again.
+fn smoke_coredump_pages_are_the_process_own() -> TestResult {
+    use narf_memory::address_space::{Region, RegionPerms as P};
+    const BASE: u64 = 0x7000_0000;
+    let mut frames = Vec::new();
+    for byte in [0x41u8, 0x42] {
+        let Ok(frame) = narf_memory::alloc_frame() else {
+            for frame in frames {
+                narf_memory::free_frame(frame);
+            }
+            return TestResult::Skip("out of frames");
+        };
+        // SAFETY: a fresh frame, mapped by the direct map and nobody else's.
+        unsafe {
+            frame
+                .start_address()
+                .kernel_mut_ptr::<u8>()
+                .write_bytes(byte, 4096)
+        };
+        frames.push(frame);
+    }
+    let region = |pages: usize, perms: P| Region {
+        base: narf_memory::VirtAddr::new(BASE),
+        len: pages as u64 * 4096,
+        perms,
+        phys: frames[..pages]
+            .iter()
+            .map(|frame| frame.start_address())
+            .collect(),
+    };
+    let space = AddressSpace::empty();
+    let verdict = (|| -> Result<(), &'static str> {
+        // Shared, so that the test keeps the frames.
+        space
+            .map_region(region(2, P(P::READ.0 | P::SHARED.0)))
+            .map_err(|_| "mapping fixture")?;
+        let snapshot = space.regions_snapshot();
+        let loads = [Elf64_Phdr {
+            p_type: 1,
+            p_offset: 4096,
+            p_filesz: 2 * 4096,
+            ..Default::default()
+        }];
+        let dump = || -> Result<[u8; 4], &'static str> {
+            let file = Arc::new(Capture::new(usize::MAX, usize::MAX));
+            let sink = DumpSink::File(file.clone());
+            write_segments(0, &space, &snapshot, &loads, &sink, u64::MAX)
+                .map_err(|_| "writing the segments failed")?;
+            let bytes = file.bytes.lock();
+            if bytes.len() != 3 * 4096 {
+                return Err("the segment has the wrong size");
+            }
+            Ok([
+                bytes[4096],
+                bytes[2 * 4096 - 1],
+                bytes[2 * 4096],
+                bytes[3 * 4096 - 1],
+            ])
+        };
+        if dump()? != [0x41, 0x41, 0x42, 0x42] {
+            return Err("a mapped page is not in the core");
+        }
+        space
+            .unmap_region(narf_memory::VirtAddr::new(BASE))
+            .map_err(|_| "unmap fixture")?;
+        space
+            .map_region(region(1, P::SHARED))
+            .map_err(|_| "PROT_NONE mapping fixture")?;
+        if dump()? != [0x41, 0x41, 0, 0] {
+            return Err("the core has a page that the process no longer maps");
+        }
+        Ok(())
+    })();
+    drop(space);
+    for frame in frames {
+        narf_memory::free_frame(frame);
+    }
+    verdict.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "userspace/coredump",
+    smoke_coredump_pages_are_the_process_own
+);
+
 fn smoke_coredump_sparse_anonymous_trimmed() -> TestResult {
     use narf_memory::address_space::{Region, RegionPerms};
     let anon_perms = RegionPerms(RegionPerms::READ.0 | RegionPerms::WRITE.0);
@@ -316,7 +425,8 @@ fn smoke_coredump_sparse_anonymous_trimmed() -> TestResult {
         perms: anon_perms,
         phys: narf_memory::region_backing::RegionBacking::new(),
     };
-    if dump_len(&empty_region, DEFAULT_FILTER) != 0 {
+    let space = AddressSpace::empty();
+    if dump_len(&space, &empty_region, DEFAULT_FILTER) != 0 {
         return TestResult::Fail("unbacked sparse region must dump 0 bytes");
     }
 
@@ -335,7 +445,7 @@ fn smoke_coredump_sparse_anonymous_trimmed() -> TestResult {
         perms: anon_perms,
         phys: sparse_backing,
     };
-    if dump_len(&sparse_region, DEFAULT_FILTER) != 3 * 4096 {
+    if dump_len(&space, &sparse_region, DEFAULT_FILTER) != 3 * 4096 {
         return TestResult::Fail("sparse region must only dump up to highest resident page");
     }
     TestResult::Pass

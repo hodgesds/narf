@@ -4681,6 +4681,92 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_rdonly_stays_read_only
 );
 
+/// `folio_migrate_mapping` refuses a page with more references than the
+/// mappings it is about to move: `move_pages` leaves a segment's page alone
+/// while a fork's child that has no task yet maps it. With every mapping at
+/// hand the page moves, for all of them, with its contents and its references.
+fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
+    use narf_memory::AddressSpaceError;
+
+    const STAMP: u64 = 0x73_6861_7265_6421;
+    with_setup(|| {
+        with_ipc_shm_as(|parent| {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            let backing = |space: &AddressSpace| {
+                space
+                    .lookup(VirtAddr::new(base))
+                    .and_then(|region| region.phys.first().map(|phys| phys.raw()))
+            };
+            let verdict = (|| -> Result<(), &'static str> {
+                let old = backing(parent).ok_or("the attachment has no page")?;
+                // SAFETY: the segment's own page, which nothing else uses.
+                unsafe {
+                    PhysAddr::new(old)
+                        .kernel_mut_ptr::<u64>()
+                        .write_volatile(STAMP)
+                };
+                let move_page = |spaces: &[Arc<AddressSpace>]| -> Result<u64, AddressSpaceError> {
+                    let new = narf_memory::alloc_frame()
+                        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+                    let phys = new.start_address().raw();
+                    narf_memory::with_shared_mapping_transaction(|| {
+                        crate::handlers::move_registry_frame(vtable, spaces, old, new)
+                    })
+                    .map(|()| phys)
+                };
+
+                // SAFETY: the parent has a live root; the test owns the child.
+                let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork failed")?;
+                let child = Arc::new(child);
+                if (vtable.frame_refs)(old) != 2 {
+                    return Err("a fork did not take a reference to the segment's page");
+                }
+                if move_page(&[Arc::clone(parent)]) != Err(AddressSpaceError::Pinned) {
+                    return Err("a page moved away from under a mapping");
+                }
+                if backing(parent) != Some(old)
+                    || backing(&child) != Some(old)
+                    || (vtable.frame_refs)(old) != 2
+                {
+                    return Err("a refused move changed something");
+                }
+
+                let new = move_page(&[Arc::clone(parent), Arc::clone(&child)])
+                    .map_err(|_| "a page did not move with all its mappings")?;
+                if backing(parent) != Some(new) || backing(&child) != Some(new) {
+                    return Err("a mapping stayed behind");
+                }
+                if (vtable.frame_refs)(new) != 2 || (vtable.owns_frame)(old) {
+                    return Err("the references did not move with the page");
+                }
+                // SAFETY: the registry keeps the new page for the mappings.
+                let seen = unsafe { PhysAddr::new(new).kernel_ptr::<u64>().read_volatile() };
+                if seen != STAMP {
+                    return Err("the contents did not move with the page");
+                }
+                drop(child);
+                if (vtable.frame_refs)(new) != 1 {
+                    return Err("the child's exit did not drop its reference");
+                }
+                Ok(())
+            })();
+            let _ = call(Syscall::Shmdt.raw(), a0(base));
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            verdict
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_page_moves_only_with_every_mapping
+);
+
 fn smoke_abi_ipc_mremap_fixed_detaches_destination_shm() -> TestResult {
     with_setup(|| {
         with_ipc_shm_as(|as_ref| {

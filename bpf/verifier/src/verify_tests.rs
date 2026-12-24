@@ -358,6 +358,40 @@ fn dynamic_region_check_must_cover_the_whole_access() {
 }
 
 #[test]
+fn dynamic_region_check_ignores_offsets_that_could_wrap() {
+    // Linux's `MAX_PACKET_OFF` is the largest offset a check proves.
+    check_ctx(&packet_read_program(0xffff, 12, Size::H), PACKET_CTX)
+        .expect("data + 0xffff <= data_end proves the header");
+    assert_eq!(
+        check_ctx(&packet_read_program(0x1_0000, 12, Size::H), PACKET_CTX)
+            .expect_err("an offset past MAX_PACKET_OFF proves nothing"),
+        VerifyError::OutOfBounds { at: 5 }
+    );
+    assert_eq!(
+        check_ctx(
+            &[
+                ldx(Size::Dw, 2, 1, 0),
+                ldx(Size::Dw, 3, 1, 8),
+                movr(4, 2),
+                Decoded::LoadImm64 {
+                    dst: r(5),
+                    value: Imm64::Value(i64::MAX as u64),
+                },
+                alur(AluOp::Add, 4, 5),
+                jmpr(CondOp::Gt, 4, 3, 2),
+                ldx(Size::H, 0, 2, 12),
+                EXIT,
+                mov(0, 0),
+                EXIT,
+            ],
+            PACKET_CTX,
+        )
+        .expect_err("a sum that wraps proves nothing"),
+        VerifyError::OutOfBounds { at: 7 }
+    );
+}
+
+#[test]
 fn dynamic_region_end_is_not_dereferenceable() {
     assert_eq!(
         check_ctx(
@@ -725,6 +759,226 @@ fn the_difference_of_two_stack_pointers_is_a_scalar() {
         EXIT,
     ]);
     assert_eq!(v.max_stack_bytes, 0);
+}
+
+#[test]
+fn the_difference_of_two_pointers_has_no_known_value() {
+    // Two pointers of one kind need not share a base, so a frame offset built
+    // from their difference is unbounded.
+    let maps = [MAP8, MapDesc { fd: 4, ..MAP8 }];
+    let pairs = [
+        [ld_map_fd(1, 3), ld_map_fd(2, 4)],
+        [ld_map_value(1, 3, 0), ld_map_value(2, 4, 0)],
+        [ld_map_fd(1, 3), ld_map_value(2, 3, 0)],
+    ];
+    for [a, b] in pairs {
+        let e = check_maps(
+            &[
+                a,
+                b,
+                alur(AluOp::Sub, 1, 2),
+                st(Size::Dw, 10, -8, 0),
+                movr(3, 10),
+                alu(AluOp::Add, 3, -8),
+                alur(AluOp::Add, 3, 1),
+                ldx(Size::Dw, 0, 3, 0),
+                EXIT,
+            ],
+            &maps,
+        )
+        .expect_err("a frame access at a pointer difference must be rejected");
+        // `at: 9`: each `LD_IMM64` is two slots wide.
+        assert_eq!(e, VerifyError::OutOfBounds { at: 9 });
+    }
+}
+
+#[test]
+fn the_difference_of_two_pointers_is_usable_once_compared() {
+    // `len = data_end - data` in both widths LLVM emits, then a comparison
+    // that bounds it well enough to index the frame.
+    for wide in [true, false] {
+        check_ctx(
+            &[
+                ldx(Size::Dw, 2, 1, 0),
+                ldx(Size::Dw, 3, 1, 8),
+                Decoded::Alu {
+                    wide,
+                    op: AluOp::Sub,
+                    dst: r(3),
+                    src: Source::Reg(r(2)),
+                },
+                st(Size::Dw, 10, -8, 0),
+                mov(0, 0),
+                jmp(CondOp::Gt, 3, 7, 4),
+                movr(4, 10),
+                alu(AluOp::Add, 4, -8),
+                alur(AluOp::Add, 4, 3),
+                ldx(Size::B, 0, 4, 0),
+                EXIT,
+            ],
+            PACKET_CTX,
+        )
+        .unwrap_or_else(|e| panic!("a compared packet length must verify, got {e:?}"));
+    }
+}
+
+#[test]
+fn a_possibly_null_pointer_may_not_be_shifted() {
+    // The null test comes before the arithmetic.
+    let k = [reserve_kfunc(), submit_kfunc()];
+    for op in [AluOp::Add, AluOp::Sub] {
+        assert_eq!(
+            check_full(
+                &[
+                    mov(1, 64),
+                    call(0),
+                    alu(op, 0, 8),
+                    jmp(CondOp::Eq, 0, 0, 2),
+                    movr(1, 0),
+                    call(1),
+                    mov(0, 0),
+                    EXIT,
+                ],
+                &[],
+                &k,
+                Context::Atomic,
+            )
+            .expect_err("an untested nullable pointer must not be shifted"),
+            VerifyError::PossiblyNull { at: 2, reg: 0 }
+        );
+    }
+
+    // Tested first, the same arithmetic is ordinary.
+    check_full(
+        &[
+            mov(1, 64),
+            call(0),
+            jmp(CondOp::Eq, 0, 0, 5),
+            movr(6, 0),
+            alu(AluOp::Add, 6, 8),
+            st(Size::Dw, 6, 0, 1),
+            movr(1, 0),
+            call(1),
+            mov(0, 0),
+            EXIT,
+        ],
+        &[],
+        &k,
+        Context::Atomic,
+    )
+    .expect("a tested pointer may be shifted within its region");
+}
+
+#[test]
+fn a_zero_test_decides_only_a_pointer_that_cannot_be_zero() {
+    // The taken edge reads a register nothing wrote, so whether the verifier
+    // looked at it is visible in the verdict.
+    let unread = VerifyError::UninitRegister { at: 6, reg: 7 };
+
+    // A few bytes past a kernel address is not zero: the edge is dead.
+    check_maps(
+        &[
+            ld_map_value(1, 3, 0),
+            alu(AluOp::Add, 1, 4),
+            jmp(CondOp::Eq, 1, 0, 2),
+            mov(0, 0),
+            EXIT,
+            movr(0, 7),
+            EXIT,
+        ],
+        &[MAP8],
+    )
+    .expect("a map value pointer plus four is never zero");
+
+    // An unknown shift can reach any value.
+    assert_eq!(
+        check_ctx(
+            &[
+                ldx(Size::Dw, 2, 1, 0),
+                movr(3, 10),
+                alur(AluOp::Add, 3, 2),
+                jmp(CondOp::Eq, 3, 0, 2),
+                mov(0, 0),
+                EXIT,
+                movr(0, 7),
+                EXIT,
+            ],
+            &[ArgDesc::SCALAR64],
+        )
+        .expect_err("an unboundedly shifted pointer may be zero"),
+        unread
+    );
+
+    // An arena pointer is a small handle, so even a small shift can.
+    let k = [kfunc(
+        "arena_base",
+        NO_ARGS,
+        ptr_desc(PtrKind::Arena, ValidityDomain::Static, ArgFlags::NONE),
+        Context::Atomic,
+    )];
+    assert_eq!(
+        check_full(
+            &[
+                mov(6, 0),
+                call(0),
+                alu(AluOp::Sub, 0, 4096),
+                jmp(CondOp::Eq, 0, 0, 2),
+                mov(0, 0),
+                EXIT,
+                movr(0, 7),
+                EXIT,
+            ],
+            &[],
+            &k,
+            Context::Atomic,
+        )
+        .expect_err("a shifted arena handle may be zero"),
+        unread
+    );
+
+    // A packet's base is only known not to be zero, so below it is not.
+    assert_eq!(
+        check_ctx(
+            &[
+                ldx(Size::Dw, 2, 1, 0),
+                mov(6, 0),
+                alu(AluOp::Sub, 2, 1),
+                jmp(CondOp::Eq, 2, 0, 2),
+                mov(0, 0),
+                EXIT,
+                movr(0, 7),
+                EXIT,
+            ],
+            PACKET_CTX,
+        )
+        .expect_err("a packet pointer moved below its start may be zero"),
+        unread
+    );
+}
+
+#[test]
+fn a_zero_that_may_come_from_the_offset_keeps_the_reference() {
+    let k = [reserve_kfunc(), submit_kfunc()];
+    let e = check_full(
+        &[
+            ldx(Size::Dw, 7, 1, 0),
+            mov(1, 64),
+            call(0),
+            jmp(CondOp::Eq, 0, 0, 5),
+            movr(6, 0),
+            alur(AluOp::Add, 6, 7),
+            jmp(CondOp::Eq, 6, 0, 2),
+            movr(1, 0),
+            call(1),
+            mov(0, 0),
+            EXIT,
+        ],
+        &[ArgDesc::SCALAR64],
+        &k,
+        Context::Atomic,
+    )
+    .expect_err("the reservation is still held on the zero edge");
+    assert!(matches!(e, VerifyError::LeakedReference { .. }), "{e:?}");
 }
 
 #[test]

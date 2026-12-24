@@ -14405,17 +14405,19 @@ kernel_test_in!("memory", smoke_mempolicy_active_default_sentinel_round_trip);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
+    use crate::address_space::migrate_shared_frame_locked;
     use crate::x86_64::paging;
-    use crate::{AddressSpace, PhysFrame, Region, RegionPerms, VirtAddr};
+    use crate::{AddressSpace, AddressSpaceError, PhysFrame, Region, RegionPerms, VirtAddr};
+    use alloc::sync::Arc;
 
     // SAFETY: test context has paging enabled and owns both fresh roots.
     let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(aspace) => aspace,
+        Ok(aspace) => Arc::new(aspace),
         Err(_) => return TestResult::Skip("first AS allocation failed"),
     };
     // SAFETY: same as above.
     let b = match unsafe { AddressSpace::new_for_user() } {
-        Ok(aspace) => aspace,
+        Ok(aspace) => Arc::new(aspace),
         Err(_) => return TestResult::Skip("second AS allocation failed"),
     };
     let old = match crate::alloc_frame() {
@@ -14440,13 +14442,18 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         // SAFETY: fresh valid root and registered live frame.
         unsafe { aspace.materialize() }.expect("materialize shared alias");
     }
+    // One that does not map the page has no part in it.
+    let bystander = Arc::new(AddressSpace::empty());
+    let spaces = [a.clone(), b.clone(), bystander];
     let replaced = crate::with_shared_mapping_transaction(|| {
-        // SAFETY: both frames and roots remain live for the transaction.
-        let left = unsafe { a.replace_shared_frame(old, new) };
+        // SAFETY: both frames and roots remain live for the transaction, and
+        // no owner above the aliases has references to hand on.
+        let missing_one = unsafe { migrate_shared_frame_locked(&spaces[..1], old, new, 2) };
         // SAFETY: same transaction and lifetime proof.
-        let right = unsafe { b.replace_shared_frame(old, new) };
-        (left, right)
+        let every = unsafe { migrate_shared_frame_locked(&spaces, old, new, 2) };
+        (missing_one, every)
     });
+    drop(spaces);
     // SAFETY: read-only walks of live page-table roots.
     let translated = unsafe {
         (
@@ -14479,18 +14486,23 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         punched_shared,
         aliases_gone,
     ) {
-        ((Ok(1), Ok(1)), (Some(left), Some(right)), Ok(true), Ok(()), true)
-            if left == new && right == new && {
-                #[cfg(feature = "kernel-test")]
-                {
-                    unmap_paths_after.0 == unmap_paths_before.0
-                        && unmap_paths_after.1 == unmap_paths_before.1 + 2
-                }
-                #[cfg(not(feature = "kernel-test"))]
-                {
-                    true
-                }
-            } =>
+        (
+            (Err(AddressSpaceError::Pinned), Ok(())),
+            (Some(left), Some(right)),
+            Ok(true),
+            Ok(()),
+            true,
+        ) if left == new && right == new && {
+            #[cfg(feature = "kernel-test")]
+            {
+                unmap_paths_after.0 == unmap_paths_before.0
+                    && unmap_paths_after.1 == unmap_paths_before.1 + 2
+            }
+            #[cfg(not(feature = "kernel-test"))]
+            {
+                true
+            }
+        } =>
         {
             TestResult::Pass
         }
