@@ -2934,6 +2934,254 @@ kernel_test_in!(
     smoke_scheduler_misfit_task_leaves_a_small_cpu
 );
 
+/// Which CPUs a synchronous wake brings its wakee to (Linux
+/// `select_task_rq_fair` and `wake_affine_idle` with `WF_SYNC`): this one while
+/// the waker is all it runs, unless it is isolated, or the wakee's CPU is, or
+/// it is going offline.
+fn smoke_scheduler_sync_wake_affine_rules() -> TestResult {
+    reset_probes();
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let partner = crate::new_wake_cell(TaskId(u64::MAX - 1), stuck.0 as u32, true);
+    let state = crate::policy::cpu_state(CpuId(me as u32));
+    // The test thread is no task. Interrupts stay masked while it pretends to
+    // be one.
+    let wanted = |running: bool, peer: bool, state_now: CpuState| {
+        narf_lib::sync::without_interrupts(|| {
+            crate::CURRENT_TASK[me].store(if running { u64::MAX } else { 0 }, Ordering::Release);
+            crate::publish_runnable_peer(me, peer);
+            crate::policy::__test_set_cpu_state(CpuId(me as u32), state_now);
+            let wanted = crate::sync_wake_affine_wanted(stuck.0, me, &partner);
+            crate::policy::__test_set_cpu_state(CpuId(me as u32), state);
+            crate::publish_runnable_peer(me, false);
+            crate::CURRENT_TASK[me].store(0, Ordering::Release);
+            wanted
+        })
+    };
+    let lone = wanted(true, false, CpuState::Active);
+    let crowded = wanted(true, true, CpuState::Active);
+    let interrupt = wanted(false, false, CpuState::Active);
+    let draining = wanted(true, false, CpuState::Draining);
+    crate::isolation::set_isolated_cpus(&CpuMask::single(me));
+    let from_isolated = wanted(true, false, CpuState::Active);
+    crate::isolation::set_isolated_cpus(&CpuMask::single(stuck.0));
+    let of_isolated = wanted(true, false, CpuState::Active);
+    crate::isolation::set_isolated_cpus(&CpuMask::EMPTY);
+    partner.direct_eligible.store(false, Ordering::Release);
+    let special = wanted(true, false, CpuState::Active);
+    stuck.release();
+    if !lone {
+        return TestResult::Fail("a waker alone on its CPU did not want its partner there");
+    }
+    if crowded {
+        return TestResult::Fail("synchronous wakes pile up on a CPU that has other work");
+    }
+    if interrupt {
+        return TestResult::Fail("a wake from an interrupt counted as one of a task");
+    }
+    if draining {
+        return TestResult::Fail("a CPU going offline collected a wakee");
+    }
+    if from_isolated || of_isolated {
+        return TestResult::Fail("a synchronous wake crossed an isolated CPU's border");
+    }
+    if special {
+        return TestResult::Fail("a wakee with a budget, class or priority of its own was moved");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/wake", smoke_scheduler_sync_wake_affine_rules);
+
+/// Put probe `slot` to sleep on `home`, with what a plain user task publishes
+/// and a kernel task leaves off: a waker may switch to it directly.
+fn sleeping_partner_on(
+    slot: usize,
+    home: usize,
+    affinity: Option<Affinity>,
+) -> Option<(TaskId, Arc<WakeCell>)> {
+    let (id, cell) = park_probe_on(slot, 1, home, affinity)?;
+    cell.direct_eligible.store(true, Ordering::Release);
+    Some((id, cell))
+}
+
+static PARTNER_WOKEN: AtomicBool = AtomicBool::new(false);
+static PARTNER_WAKER_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Wake the task `id` synchronously from a task on `cpu`, which runs on for as
+/// long as `hold` says, until [`PARTNER_WAKER_RELEASE`].
+fn sync_wake_from(cpu: usize, waker: Waker, id: TaskId, hold: bool) {
+    PARTNER_WOKEN.store(false, Ordering::Release);
+    PARTNER_WAKER_RELEASE.store(false, Ordering::Release);
+    crate::spawn_with_spec(
+        async move {
+            crate::wake_urgent_task(&waker, id.raw());
+            PARTNER_WOKEN.store(true, Ordering::Release);
+            if hold {
+                wait_for(HOLD_LIMIT_NS, || {
+                    PARTNER_WAKER_RELEASE.load(Ordering::Acquire)
+                });
+            }
+        },
+        TaskSpec {
+            affinity: Affinity::pinned(CpuId(cpu as u32)),
+            ..TaskSpec::kernel_any()
+        },
+    );
+}
+
+/// A waker on a secondary CPU that sleeps after a synchronous wake gets its
+/// partner there, as one on the boot CPU does. A partner that may not run
+/// there stays on its CPU.
+fn smoke_scheduler_sync_wake_brings_partner_to_a_secondary_cpu() -> TestResult {
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let Some(ap) = live_aps().first() else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    let pinned = Affinity::pinned(CpuId(me as u32));
+    let (Some((free, _)), Some((bound, _))) = (
+        sleeping_partner_on(0, me, None),
+        sleeping_partner_on(1, me, Some(pinned)),
+    ) else {
+        reset_probes();
+        return TestResult::Fail("could not park the partners on this CPU");
+    };
+    let (Some(free_waker), Some(bound_waker)) = (take_waker(0), take_waker(1)) else {
+        reset_probes();
+        return TestResult::Fail("the partners published no waker");
+    };
+    // This CPU does not poll, so only the waker's CPU can run a partner.
+    sync_wake_from(ap, free_waker, free, false);
+    let came = wait_for(1_000_000_000, || polls(0) == 2);
+    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    sync_wake_from(ap, bound_waker, bound, false);
+    let woken = wait_for(1_000_000_000, || PARTNER_WOKEN.load(Ordering::Acquire));
+    let stayed = polls(1) == 1;
+    crate::poll_one_round();
+    let ran_here = polls(1) == 2 && PROBE_LAST_CPU[1].load(Ordering::Acquire) == me;
+    reset_probes();
+    if !came || ran_on != ap {
+        return TestResult::Fail("a waker on a secondary CPU did not get its partner there");
+    }
+    if !woken || !stayed || !ran_here {
+        return TestResult::Fail("a synchronous wake moved a partner its affinity pins");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_scheduler_sync_wake_brings_partner_to_a_secondary_cpu
+);
+
+/// A waker that goes on running after its synchronous wake does not keep the
+/// partner it brought over: a CPU with nothing to do takes it.
+fn smoke_scheduler_sync_waker_that_runs_on_gives_partner_up() -> TestResult {
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let Some(ap) = live_aps().first() else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    let Some((id, cell)) = sleeping_partner_on(0, me, None) else {
+        reset_probes();
+        return TestResult::Fail("could not park the partner on this CPU");
+    };
+    let Some(waker) = take_waker(0) else {
+        reset_probes();
+        return TestResult::Fail("the partner published no waker");
+    };
+    sync_wake_from(ap, waker, id, true);
+    let woken = wait_for(1_000_000_000, || PARTNER_WOKEN.load(Ordering::Acquire));
+    let queued_there = cell.cpu.load(Ordering::Acquire) as usize == ap && polls(0) == 1;
+    let_cool();
+    // What an idle CPU does (`try_steal_one`); no other CPU steals in this test.
+    let taken = wait_for(WAKE_BOUND_NS, || pull(ap, me));
+    crate::poll_one_round();
+    let ran = polls(0) == 2 && PROBE_LAST_CPU[0].load(Ordering::Acquire) == me;
+    PARTNER_WAKER_RELEASE.store(true, Ordering::Release);
+    // Let the waker finish before the next test resets the queues.
+    let _ = wait_for(1_000_000_000, || !crate::cpu_running_task(CpuId(ap as u32)));
+    reset_probes();
+    if !woken || !queued_there {
+        return TestResult::Fail("the partner was not queued behind its running waker");
+    }
+    if !taken || !ran {
+        return TestResult::Fail("a waker that runs on kept its partner from an idle CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_scheduler_sync_waker_that_runs_on_gives_partner_up
+);
+
+/// A synchronous wake that is not affine, here because the waker's CPU has
+/// other work, is an ordinary wake: a partner whose own CPU is busy goes to an
+/// idle one (Linux `select_idle_sibling`). It used to stay behind its CPU's
+/// running task.
+fn smoke_scheduler_sync_wake_finds_an_idle_cpu() -> TestResult {
+    reset_probes();
+    if !narf_arch::interrupts_enabled() {
+        return TestResult::Skip("a wake with interrupts masked is not placed");
+    }
+    let aps = live_aps();
+    if aps.is_empty() {
+        return TestResult::Skip("needs a second CPU that really came up");
+    }
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let Some((id, cell)) = sleeping_partner_on(0, stuck.0, None) else {
+        stuck.release();
+        return TestResult::Fail("could not park the partner on the busy CPU");
+    };
+    let Some(waker) = take_waker(0) else {
+        stuck.release();
+        return TestResult::Fail("the partner published no waker");
+    };
+    crate::enable_work_stealing();
+    let moved = wait_for(1_000_000_000, || {
+        let waker = waker.clone();
+        crate::spawn_with_spec(
+            async move {
+                crate::publish_runnable_peer(me, true);
+                crate::wake_urgent_task(&waker, id.raw());
+            },
+            TaskSpec {
+                affinity: Affinity::pinned(CpuId(me as u32)),
+                ..TaskSpec::kernel_any()
+            },
+        );
+        crate::poll_one_round();
+        if cell.cpu.load(Ordering::Acquire) as usize != stuck.0 {
+            return true;
+        }
+        // An idle CPU comes out of its idle loop now and then, and at this
+        // moment none was in it. Put the partner back to sleep and try again.
+        crate::unlink_parked_wake(stuck.0, &cell);
+        cell.flag.store(false, Ordering::SeqCst);
+        false
+    });
+    let ran = wait_for(1_000_000_000, || !moved || polls(0) == 2);
+    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    crate::disable_work_stealing();
+    crate::publish_runnable_peer(me, false);
+    stuck.release();
+    if !moved {
+        return TestResult::Fail("a synchronous wake left its wakee behind a busy CPU");
+    }
+    if !ran || !aps.contains(ran_on) {
+        return TestResult::Fail("the wakee did not run on the idle CPU it was moved to");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_scheduler_sync_wake_finds_an_idle_cpu
+);
+
 /// Runs `ticks` times; each run takes one timer tick's balance decision and
 /// then comes back to the executor still runnable, as a preempted task does.
 struct TickedProbe {
