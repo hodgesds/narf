@@ -1346,7 +1346,7 @@ impl Transaction {
         let handle = chain.handle;
         let chain = table.take_chain(handle).ok_or(ENOENT)?;
         for rule in &chain.rules {
-            events.rule(&message, true, table, &chain, rule);
+            events.rule(&message, None, table, &chain, rule);
         }
         let show = |listing: &Listing| listing.chain(table, &chain);
         events.push(&message, 0, true, show);
