@@ -14,6 +14,10 @@
 //! moves a task away from one. Placement by affinity is unchanged: a task whose
 //! cpuset is the partition still runs on its CPUs.
 //!
+//! Kernel tasks that may run anywhere, the workers of unbound workqueues among
+//! them, stay on the other CPUs (Linux `housekeeping_cpumask(HK_TYPE_DOMAIN)`):
+//! a change of the set moves them. Those bound to a CPU keep it.
+//!
 //! The cpuset controller publishes the set ([`set_isolated_cpus`]);
 //! `cpuset.cpus.isolated` reads it back.
 
@@ -21,16 +25,38 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
+use crate::affinity::CpuSet;
+
 static ISOLATED: AtomicCpuMask = AtomicCpuMask::new();
 /// Whether any CPU is isolated: the balance paths' one load when none is.
 static ANY: AtomicBool = AtomicBool::new(false);
 
-/// Replace the isolated set (`isolated_cpus`).
+/// Replace the isolated set (`isolated_cpus`), and move the unbound kernel
+/// tasks off its CPUs or back (`housekeeping_update`).
 pub fn set_isolated_cpus(mask: &CpuMask) {
+    let changed = isolated_cpus() != *mask;
     for cpu in 0..narf_lib::percpu::MAX_CPUS {
         ISOLATED.assign(cpu, mask.contains(cpu), Ordering::Release);
     }
     ANY.store(!mask.is_empty(), Ordering::Release);
+    if changed {
+        crate::update_unbound_kernel_tasks();
+    }
+}
+
+/// Linux `housekeeping_cpumask(HK_TYPE_DOMAIN)`: the CPUs for kernel tasks
+/// that are bound to none. All of them when no other is online.
+pub(crate) fn housekeeping_cpus() -> CpuSet {
+    let isolated = isolated_cpus();
+    if isolated.is_empty() {
+        return CpuSet::ALL;
+    }
+    let rest = CpuSet::from_mask(CpuMask::FULL.and_not(&isolated));
+    if rest.intersection(crate::online_cpu_set()).is_empty() {
+        CpuSet::ALL
+    } else {
+        rest
+    }
 }
 
 /// The CPUs isolated from load balancing.
@@ -106,4 +132,63 @@ mod tests {
         result
     }
     kernel_test_in!("scheduler/isolation", smoke_isolated_cpu_leaves_balancing);
+
+    /// `kthreads_update_housekeeping`: kernel tasks that may run anywhere leave
+    /// a CPU when it becomes isolated and start elsewhere; those bound to it
+    /// stay, and only those refuse a new affinity from user space.
+    fn smoke_isolated_cpu_sheds_unbound_kernel_tasks() -> TestResult {
+        use crate::{Affinity, TaskSpec};
+
+        let online = crate::online_cpu_set().mask();
+        let Some(cpu) = online.last().filter(|_| online.count() >= 2) else {
+            return TestResult::Skip("needs two online CPUs");
+        };
+        let isolated = CpuId(cpu as u32);
+        crate::__reset_queues_for_test();
+        let spawn = |affinity| {
+            crate::spawn_with_spec(
+                core::future::pending::<()>(),
+                TaskSpec {
+                    affinity,
+                    ..TaskSpec::kernel_any()
+                },
+            )
+        };
+        let before = spawn(Affinity::any());
+        let bound = spawn(Affinity::pinned(isolated));
+        set_isolated_cpus(&CpuMask::single(cpu));
+        // A wish for the isolated CPU counts for nothing either.
+        let during = spawn(Affinity {
+            allowed: CpuSet::ALL,
+            preferred: Some(isolated),
+        });
+        let rest = Some(CpuSet::from_mask(CpuMask::FULL.without(cpu)));
+        let masks = [before, during, bound].map(crate::task_affinity);
+        let fixed = [before, during, bound].map(crate::task_affinity_is_bound);
+        set_isolated_cpus(&CpuMask::EMPTY);
+        let after = [before, during, bound].map(crate::task_affinity);
+        // The kernel itself may move a bound task (an interrupt thread).
+        let moved = crate::set_task_affinity(bound, CpuSet::single(CpuId(0))).is_ok()
+            && crate::task_affinity(bound) == Some(CpuSet::single(CpuId(0)));
+        crate::__reset_queues_for_test();
+
+        if masks != [rest, rest, Some(CpuSet::single(isolated))] {
+            return TestResult::Fail("isolating a CPU left an unbound kernel task on it");
+        }
+        if fixed != [false, false, true] {
+            return TestResult::Fail("only a bound kernel task has a fixed affinity");
+        }
+        let all = Some(CpuSet::ALL);
+        if after != [all, all, Some(CpuSet::single(isolated))] {
+            return TestResult::Fail("unbound kernel tasks did not get the CPU back");
+        }
+        if !moved {
+            return TestResult::Fail("the kernel could not move a bound task");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/isolation",
+        smoke_isolated_cpu_sheds_unbound_kernel_tasks
+    );
 }

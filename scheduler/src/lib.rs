@@ -5390,6 +5390,7 @@ pub fn __waker_flag_for_test(waker: &Waker) -> Option<bool> {
 #[derive(Copy, Clone)]
 struct TaskAffinityEntry {
     id: TaskId,
+    placement: Placement,
     /// `sched_setaffinity(2)` mask (or the spawn mask until the task
     /// first sets one). Restored verbatim when the cpuset constraint
     /// is detached.
@@ -5408,6 +5409,30 @@ struct TaskAffinityEntry {
     /// the child to its cgroup before publishing it). Registration
     /// merges into such an entry instead of dropping its cpuset mask.
     registered: bool,
+}
+
+/// What decides where a task may run besides its own masks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Placement {
+    /// A user task.
+    User,
+    /// A kernel task that may run anywhere: Linux keeps such a kthread on the
+    /// housekeeping CPUs, away from isolated ones (`kthread_affine_node`).
+    Unbound,
+    /// A kernel task that its spawner bound to some CPUs (`kthread_bind`,
+    /// `PF_NO_SETAFFINITY`).
+    Bound,
+}
+
+impl Placement {
+    /// Of a kernel task spawned with `affinity`.
+    fn of_kernel_task(affinity: &Affinity) -> Self {
+        if affinity.allowed == CpuSet::ALL {
+            Self::Unbound
+        } else {
+            Self::Bound
+        }
+    }
 }
 
 /// Compose the effective dispatch mask from the user and cpuset masks.
@@ -5457,22 +5482,46 @@ fn task_affinity_shard(id: TaskId) -> usize {
     id.raw() as usize % narf_lib::percpu::MAX_CPUS
 }
 
+/// Register a kernel task.
 fn register_task_affinity(
     id: TaskId,
     affinity: Affinity,
     realtime_pinned: bool,
 ) -> (u64, Affinity) {
-    register_task_affinity_with_inheritance(id, affinity, realtime_pinned, false)
+    let placement = Placement::of_kernel_task(&affinity);
+    register_placed_task(id, placement, affinity, realtime_pinned, false)
 }
 
+/// Register a user task.
 fn register_task_affinity_with_inheritance(
     id: TaskId,
     affinity: Affinity,
     realtime_pinned: bool,
     inherit_request: bool,
 ) -> (u64, Affinity) {
+    register_placed_task(
+        id,
+        Placement::User,
+        affinity,
+        realtime_pinned,
+        inherit_request,
+    )
+}
+
+fn register_placed_task(
+    id: TaskId,
+    placement: Placement,
+    mut affinity: Affinity,
+    realtime_pinned: bool,
+    inherit_request: bool,
+) -> (u64, Affinity) {
     let shard = task_affinity_shard(id);
     let mut entries = TASK_AFFINITY[shard].lock();
+    // Under the shard's lock: a change of the isolated CPUs either is seen
+    // here, or finds this entry (`update_unbound_kernel_tasks`).
+    if placement == Placement::Unbound {
+        affinity.allowed = isolation::housekeeping_cpus();
+    }
     // A pending entry (cpuset attach and/or an explicit setaffinity
     // that landed before spawn publication) carries state newer than
     // the spawn spec: keep its cpuset mask, and keep its user mask
@@ -5494,6 +5543,7 @@ fn register_task_affinity_with_inheritance(
     let affinity = effective_affinity(user_mask, cpuset_mask, affinity.preferred);
     entries.push(TaskAffinityEntry {
         id,
+        placement,
         user_mask,
         cpuset_mask,
         affinity,
@@ -5740,6 +5790,55 @@ pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
         .map(|entry| entry.user_mask)
 }
 
+/// Whether the kernel bound `id` to its CPUs (Linux `PF_NO_SETAFFINITY`), so
+/// that a request from user space to move it is refused. The kernel itself may
+/// still move it with [`set_task_affinity`], as an interrupt thread follows its
+/// interrupt.
+pub fn task_affinity_is_bound(id: TaskId) -> bool {
+    TASK_AFFINITY[task_affinity_shard(id)]
+        .lock()
+        .iter()
+        .any(|entry| entry.id == id && entry.placement == Placement::Bound)
+}
+
+/// Move the kernel tasks that may run anywhere to the housekeeping CPUs after
+/// the isolated set changed: Linux `housekeeping_update` with
+/// `kthreads_update_housekeeping` and `workqueue_unbound_housekeeping_update`.
+/// Like Linux, this replaces a mask that `sched_setaffinity` gave such a task.
+///
+/// Takes one lock at a time and visits each task that has to change once.
+pub(crate) fn update_unbound_kernel_tasks() {
+    for (shard, tasks) in TASK_AFFINITY.iter().enumerate() {
+        loop {
+            let changed = {
+                let mut entries = tasks.lock();
+                let allowed = isolation::housekeeping_cpus();
+                entries
+                    .iter_mut()
+                    .find(|entry| {
+                        entry.placement == Placement::Unbound && entry.user_mask != allowed
+                    })
+                    .map(|entry| {
+                        entry.user_mask = allowed;
+                        entry.affinity = effective_affinity(
+                            allowed,
+                            entry.cpuset_mask,
+                            entry.affinity.preferred,
+                        );
+                        let generation = TASK_AFFINITY_GENERATION[shard]
+                            .fetch_add(1, Ordering::Release)
+                            .wrapping_add(1);
+                        (entry.id, entry.affinity, generation)
+                    })
+            };
+            let Some((id, affinity, generation)) = changed else {
+                break;
+            };
+            publish_task_affinity(id, affinity, generation);
+        }
+    }
+}
+
 /// Failure from [`set_task_affinity`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SetAffinityError {
@@ -5827,6 +5926,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
         if !entries.iter().any(|entry| entry.id == id) {
             entries.push(TaskAffinityEntry {
                 id,
+                placement: Placement::User,
                 user_mask: CpuSet::ALL,
                 cpuset_mask: CpuSet::ALL,
                 affinity: Affinity::any(),
