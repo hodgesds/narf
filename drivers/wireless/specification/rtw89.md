@@ -1603,12 +1603,14 @@ and aarch64.
 
 ### Recipient Block Ack and RX reordering
 
-On an open HT link the station acts as the mac80211 recipient for rtw89
+On an open HT or HE link the station acts as the mac80211 recipient for rtw89
 (`AMPDU_AGGREGATION` without `SUPPORTS_REORDERING_BUFFER`). `block_ack.rs`
 decodes unprotected Block Ack actions from the bound AP and admits ADDBA
-Requests like `__ieee80211_start_rx_ba_session`: non-HT links decline (37),
-delayed policy or a buffer above `max_rx_agg_num` 64 is invalid (38), a zero
-buffer means 64. A repeated request on a live TID replaces the session.
+Requests like `__ieee80211_start_rx_ba_session`: a link without HT and HE
+declines (37), and delayed policy or a buffer above what the peer may have (64
+for HT, 256 for HE) is invalid (38). On 6 GHz the peer has HE and no HT. A valid
+buffer above `max_rx_agg_num` 64 is accepted as 64, and a zero buffer means 64.
+A repeated request on a live TID replaces the session.
 The async owner then issues `rtw89_fw_h2c_ba_cam` through
 `Controller::configure_ba` (BA CAM v0: VALID, INIT_REQ, ENTRY_IDX, TID,
 MACID0, BMAP_SIZE, SSN; DONE_ACK) with the Linux static-entry policy (two

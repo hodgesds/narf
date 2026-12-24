@@ -115,18 +115,23 @@ pub(super) fn parse_action(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<
     })
 }
 
+/// `IEEE80211_MAX_AMPDU_BUF_HT` and `IEEE80211_MAX_AMPDU_BUF_HE`: the most a
+/// peer of that kind may ask for.
+const PEER_BUF_HT: u16 = 64;
+const PEER_BUF_HE: u16 = 256;
+
 /// `__ieee80211_start_rx_ba_session` admission: (status, buffer size).
-/// Only an HT link may run Block Ack; delayed policy is refused because
-/// rtw89 does not advertise `IEEE80211_HT_CAP_DELAY_BA`. An oversize
-/// `buf_size` is clamped to `MAX_BUF`, not declined: Linux
-/// `agg-rx.c` clamps to `sta->max_rx_aggregation_subframes` (64 for
-/// rtw89) and replies SUCCESS, so an HE AP requesting 128/256 still
-/// gets an aggregation session (issue #2947 divergence D5).
-pub(super) fn decide(request: &Request, ht: bool) -> (u16, u16) {
-    if !ht || request.tid > 7 {
+/// A peer needs HT or HE; on 6 GHz it has HE alone. Delayed policy is refused
+/// because rtw89 does not advertise `IEEE80211_HT_CAP_DELAY_BA`, and so is a
+/// buffer larger than the peer's kind may have. A valid size above `MAX_BUF`
+/// (`sta->max_rx_aggregation_subframes`) is clamped and accepted, so an HE
+/// peer that asks for 128 or 256 gets its session.
+pub(super) fn decide(request: &Request, ht: bool, he: bool) -> (u16, u16) {
+    if !ht && !he || request.tid > 7 {
         return (STATUS_REQUEST_DECLINED, 0);
     }
-    if request.policy != 1 {
+    let most = if he { PEER_BUF_HE } else { PEER_BUF_HT };
+    if request.policy != 1 || request.buf_size > most {
         return (STATUS_INVALID_QOS_PARAM, 0);
     }
     let buf = if request.buf_size == 0 {

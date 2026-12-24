@@ -1807,7 +1807,7 @@ impl State {
                     if !self.answer_room() {
                         return Ok(None);
                     }
-                    let (status, buf) = ba::decide(&request, self.ht);
+                    let (status, buf) = ba::decide(&request, self.ht, self.he);
                     if status == ba::STATUS_SUCCESS {
                         let tid = usize::from(request.tid);
                         if self.ba[tid].take().is_some() {

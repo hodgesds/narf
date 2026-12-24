@@ -66,41 +66,30 @@ fn smoke_rtw89_block_ack_addba_delba_bar_codecs() -> TestResult {
     {
         return TestResult::Fail("DELBA decode differs");
     }
-    // Admission: immediate+buf<=64 ok (A-MSDU offered in reply), delayed
-    // -> 38, oversize clamped to 64 with SUCCESS (Linux agg-rx.c clamp
-    // to max_rx_aggregation_subframes, issue #2947 D5), non-HT -> 37,
-    // buf0 -> 64.
-    if decide(&request, true) != (STATUS_SUCCESS, 32)
-        || decide(
-            &Request {
-                policy: 0,
-                ..request
-            },
-            true,
-        )
-        .0 != STATUS_INVALID_QOS_PARAM
-        || decide(
-            &Request {
-                buf_size: 65,
-                ..request
-            },
-            true,
-        ) != (STATUS_SUCCESS, 64)
-        || decide(
-            &Request {
-                buf_size: 256,
-                ..request
-            },
-            true,
-        ) != (STATUS_SUCCESS, 64)
-        || decide(&request, false).0 != STATUS_REQUEST_DECLINED
-        || decide(
-            &Request {
-                buf_size: 0,
-                ..request
-            },
-            true,
-        ) != (STATUS_SUCCESS, 64)
+    // Admission: delayed policy -> 38, neither HT nor HE -> 37, buf 0 -> 64.
+    // An HT peer may ask for 64 at most, an HE peer for 256; what is valid but
+    // above max_rx_aggregation_subframes is clamped to 64 and accepted.
+    let with = |policy, buf_size| Request {
+        policy,
+        buf_size,
+        ..request
+    };
+    let (accepted, invalid) = (STATUS_SUCCESS, STATUS_INVALID_QOS_PARAM);
+    if [
+        (with(1, 32), true, false, (accepted, 32)),
+        (with(0, 32), true, false, (invalid, 0)),
+        (with(1, 0), true, false, (accepted, 64)),
+        (with(1, 65), true, false, (invalid, 0)),
+        (with(1, 256), true, true, (accepted, 64)),
+        (with(1, 257), true, true, (invalid, 0)),
+        // 6 GHz: the peer has HE and no HT capabilities.
+        (with(1, 32), false, true, (accepted, 32)),
+        (with(1, 0), false, true, (accepted, 64)),
+        (with(0, 32), false, true, (invalid, 0)),
+        (with(1, 32), false, false, (STATUS_REQUEST_DECLINED, 0)),
+    ]
+    .iter()
+    .any(|(request, ht, he, answer)| decide(request, *ht, *he) != *answer)
     {
         return TestResult::Fail("ADDBA admission differs from mac80211");
     }
