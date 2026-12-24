@@ -446,6 +446,9 @@ struct DeviceState {
     /// Transfers of a command left that the chip loses a part of: it
     /// expects no more bytes after the first ones.
     tis_lossy: u32,
+    /// Transfers of a command left whose first byte takes STS.VALID away
+    /// until the transfer is aborted.
+    tis_no_valid: u32,
 }
 
 impl DeviceState {
@@ -517,6 +520,7 @@ impl FakeTpmDevice {
             tis_tx: Vec::new(),
             tis_tx_pos: 0,
             tis_lossy: 0,
+            tis_no_valid: 0,
         };
         if tis {
             // INTF_ID: type 0xF (TIS-only), version 1. DID_VID:
@@ -605,6 +609,16 @@ impl FakeTpmDevice {
     }
     fn tis_lossy(&self) -> u32 {
         self.state.lock().tis_lossy
+    }
+    /// Lose STS.VALID in the next `transfers` commands, on a chip of
+    /// `vendor`.
+    fn set_tis_no_valid(&self, transfers: u32, vendor: u16) {
+        let mut st = self.state.lock();
+        st.tis_no_valid = transfers;
+        st.set32(tpm::REG_TIS_DID_VID, 0x0001_0000 | u32::from(vendor));
+    }
+    fn tis_no_valid(&self) -> u32 {
+        self.state.lock().tis_no_valid
     }
     /// Whether `TPM2_SelfTest` has run in this power cycle.
     fn self_test_done(&self) -> bool {
@@ -1649,9 +1663,15 @@ impl FakeTpmDevice {
     // ── TIS front end ────────────────────────────────────────────
 
     fn tis_sts(&self, st: &DeviceState) -> u8 {
-        let mut s = TIS_STS_VALID;
+        let mut s = 0;
+        if st.tis_no_valid == 0 || st.tis_rx.is_empty() {
+            s |= TIS_STS_VALID;
+        }
         if st.tis_cmd_ready {
-            s |= TIS_STS_CMD_READY;
+            // Set until the command's first byte (TIS §5.6).
+            if st.tis_rx.is_empty() {
+                s |= TIS_STS_CMD_READY;
+            }
             // EXPECT follows the command's first byte and is there until
             // the last one, by the size in its header; a TPM that is
             // merely ready does not set it (TIS §5.6).
@@ -1802,6 +1822,7 @@ impl CrbRegs for FakeTpmDevice {
                             st.tis_cmd_ready = true;
                             if !st.tis_rx.is_empty() {
                                 st.tis_lossy = st.tis_lossy.saturating_sub(1);
+                                st.tis_no_valid = st.tis_no_valid.saturating_sub(1);
                             }
                             st.tis_rx.clear();
                             st.tis_tx.clear();
@@ -4571,6 +4592,44 @@ fn smoke_tpm_tis_lost_bytes_are_sent_again() -> TestResult {
 kernel_test_in!(
     "drivers/platform/tpm-ops",
     smoke_tpm_tis_lost_bytes_are_sent_again
+);
+
+#[inline(never)]
+fn tis_chip_without_valid(transfers: u32, vendor: u16) -> Arc<FakeTpmDevice> {
+    let dev = Arc::new(FakeTpmDevice::tis());
+    dev.set_tis_no_valid(transfers, vendor);
+    dev
+}
+
+/// Linux `TPM_TIS_STATUS_VALID_RETRY`: when STS.VALID stays away, an
+/// Infineon chip is sent the command again (`-EAGAIN`). Any other chip has
+/// run out of time (`-ETIME`).
+fn smoke_tpm_tis_infineon_without_valid_is_sent_again() -> TestResult {
+    const INFINEON: u16 = 0x15D1;
+    const NUVOTON: u16 = 0x1050;
+
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    let dev = tis_chip_without_valid(1, INFINEON);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if !matches!(&resp, Ok(r) if r.len() == 10) || !dev.is_started() {
+        return TestResult::Fail("a command whose VALID got stuck was not sent again");
+    }
+    let dev = tis_chip_without_valid(2, NUVOTON);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if resp != Err(tpm::TpmError::BusyTimeout) {
+        return TestResult::Fail("another vendor's chip without VALID reported no timeout");
+    }
+    if dev.tis_no_valid() != 1 {
+        return TestResult::Fail("another vendor's chip was not tried exactly once");
+    }
+    if dev.is_started() || dev.tis_locality() {
+        return TestResult::Fail("a failed command ran, or left the locality held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_tis_infineon_without_valid_is_sent_again
 );
 
 /// Spawn a plain kernel task that only this CPU runs.

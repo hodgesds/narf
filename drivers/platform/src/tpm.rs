@@ -172,6 +172,8 @@ const TIMEOUT_B_MS: u64 = 4_000;
 const TIMEOUT_C_MS: u64 = 200;
 /// `TPM_RETRY`: how often a command that got lost on its way is sent.
 const TPM_RETRY: u32 = 50;
+/// `TPM_VID_IFX`: Infineon, in the low half of DID_VID.
+const TIS_VENDOR_INFINEON: u32 = 0x15D1;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TpmKind {
@@ -193,7 +195,8 @@ pub enum TpmError {
     /// failed.
     BufferAlloc,
     BadResponse,
-    /// The chip lost part of a command on its way (`-EIO`).
+    /// The chip lost part of a command on its way (`-EIO`), or an
+    /// Infineon chip did not say whether it has it (`-EAGAIN`).
     Io,
 }
 
@@ -288,9 +291,9 @@ impl ChipState {
 
 /// Have the chip give up the command in progress (Linux `crb_cancel`)
 /// and wait until it has. An error means that it still runs: no other
-/// command may go out. A TIS chip needs nothing here: the commandReady
-/// that starts every command aborts the one before (Linux
-/// `tpm_tis_ready`, that driver's `cancel`).
+/// command may go out. A TIS chip needs nothing here: one that is still
+/// at a command is not ready, and the commandReady that the next one then
+/// starts with aborts it (Linux `tpm_tis_ready`, that driver's `cancel`).
 async fn cancel<R: CrbRegs>(regs: &R, wire: Wire) -> Result<(), TpmError> {
     if matches!(wire, Wire::Tis) {
         return Ok(());
@@ -1064,10 +1067,15 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
         let b = regs.rd8(REG_TIS_DATA_FIFO);
         out.push(b);
         if out.len() > 0x1000 {
+            regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
             tis_release(regs);
             return Err(TpmError::BadResponse);
         }
     }
+    // Ready for the next command, as at the end of Linux's `tpm_tis_recv`:
+    // it finds the chip so, and need not ask for that right after it took
+    // the locality.
+    regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
     // 7. Release locality (#942): write TPM_ACCESS.activeLocality
     // (TIS v1.21 §5.6 step 7; Linux `tpm_tis_release_locality`,
     // called after every recv). The next submit re-requests the
@@ -1103,13 +1111,15 @@ async fn tis_fill_fifo<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError>
     let Some((last, head)) = cmd.split_last() else {
         return Err(TpmError::BadResponse);
     };
-    // Assert commandReady (TIS §5.6). A powered-on TPM presents
-    // commandReady set, but the device clears it when it takes a command
-    // at GO; from the second command on, the host must re-assert it and
-    // observe it set before the FIFO writes, or the device drops the
-    // bytes (#942).
-    regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
-    tis_wait_status(regs, TIS_STS_CMD_READY, TIMEOUT_B_MS).await?;
+    // commandReady must be set before the FIFO writes, or the device drops
+    // the bytes (TIS §5.6, #942). A device in the middle of a command or a
+    // response does not have it, and leaves that when it is asked to be
+    // ready. One that is ready is not asked: Infineon's STS can stick when
+    // commandReady follows the locality request too soon.
+    if tis_status(regs) & TIS_STS_CMD_READY == 0 {
+        regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
+        tis_wait_status(regs, TIS_STS_CMD_READY, TIMEOUT_B_MS).await?;
+    }
     // As many bytes at a time as the chip has room for. After each lot
     // it says whether it expects more: EXPECT must stay set up to the
     // last byte, which clears it. Anything else means that bytes were
@@ -1156,7 +1166,13 @@ async fn tis_wait_status<R: CrbRegs>(regs: &R, mask: u8, timeout_ms: u64) -> Res
 /// Whether the chip expects more bytes of the command, as `more` says it
 /// must.
 async fn tis_check_expect<R: CrbRegs>(regs: &R, more: bool) -> Result<(), TpmError> {
-    tis_wait_status(regs, TIS_STS_VALID, TIMEOUT_C_MS).await?;
+    if let Err(e) = tis_wait_status(regs, TIS_STS_VALID, TIMEOUT_C_MS).await {
+        // Linux `TPM_TIS_STATUS_VALID_RETRY`: an Infineon chip's STS can
+        // stick without VALID. More time does not help, but sending the
+        // command again does.
+        let sticks = regs.rd32(REG_TIS_DID_VID) & 0xFFFF == TIS_VENDOR_INFINEON;
+        return Err(if sticks { TpmError::Io } else { e });
+    }
     if (tis_status(regs) & TIS_STS_EXPECT != 0) == more {
         Ok(())
     } else {

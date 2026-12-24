@@ -228,7 +228,9 @@ contract:
   chip has let go of it. A TIS command goes out in lots of burstCount
   bytes; when EXPECT is not as it must be after a lot, the command is
   aborted and sent again, at most 50 times, then fails
-  (`tpm_tis_send_data`, `tpm_tis_send_main`).
+  (`tpm_tis_send_data`, `tpm_tis_send_main`). An Infineon chip (vendor
+  0x15D1) that does not set STS.VALID after a lot is treated the same way
+  (`TPM_TIS_STATUS_VALID_RETRY`); on any other chip that is a timeout.
 - **System sleep.** The chip is a `narf_power::device_pm` device. Its
   suspend callback takes the mutex, submits `TPM2_Shutdown(STATE)` and
   refuses commands (`NotPresent`) until the resume (`tpm_pm_suspend`,
