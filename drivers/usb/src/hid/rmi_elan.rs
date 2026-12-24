@@ -2375,7 +2375,10 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             // re-enters ATTN mode.
             use narf_input_driver::usb_rmi_dispatch::{dispatch_report, DispatchAction};
             let now_ms = narf_time::monotonic_ns() / 1_000_000;
-            match dispatch_report(report, false, &mut binding.mouse_gate.lock(), now_ms) {
+            // The gate is taken again below, so its guard must not live on as
+            // a temporary of the `match`.
+            let action = dispatch_report(report, false, &mut binding.mouse_gate.lock(), now_ms);
+            match action {
                 DispatchAction::Attn => pump_rmi_report(binding, probe, transport, report),
                 DispatchAction::ScheduleAttnRestore => {
                     let _ = transport.lock().set_attn_mode();

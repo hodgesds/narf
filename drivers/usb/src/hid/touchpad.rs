@@ -692,7 +692,10 @@ pub fn resume_touchpads(controller: u8, reset_resume: bool) -> usize {
         };
         let obligations = resume_obligations(&plan);
         let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
-        match usb_resume_action(reset_resume, *pad.mode_applied.lock(), held) {
+        // Read before the match: a guard in its head would be held through the
+        // arms, which take the same lock.
+        let applied = *pad.mode_applied.lock();
+        match usb_resume_action(reset_resume, applied, held) {
             UsbResumeAction::ReleaseAndReapplyMode => {
                 pad.ptp_evdev.lock().release_all(&pad.evdev_node);
                 if let Some(mt) = &pad.mt {
