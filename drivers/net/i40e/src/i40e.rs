@@ -2086,7 +2086,15 @@ impl Hardware {
         let wb = unsafe { read_desc(&self.atq, slot) };
         transaction.complete = true;
         drop(slot_g);
-        let bytes = self.atq_buf_bytes(slot, (buf_len as usize).min(wb.datalen as usize));
+        // `i40e_asq_send_command` copies the whole buffer back. Here an answer
+        // to a question ends where the firmware says; a buffer that was sent
+        // keeps what the firmware did not write over.
+        let len = if buf_in.is_some() {
+            buf_len
+        } else {
+            buf_len.min(wb.datalen)
+        };
+        let bytes = self.atq_buf_bytes(slot, len.into());
         Ok((bytes, wb))
     }
 

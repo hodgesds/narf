@@ -159,6 +159,8 @@ impl Firmware {
                 }
                 0x0250 => {
                     let count = usize::from(u16::from_le_bytes([d.params[0], d.params[1]]));
+                    // Every element is written back, whatever `datalen` says.
+                    d.datalen = 16;
                     for element in buf[..count * 16].chunks_exact_mut(16) {
                         let mut addr = [0; 6];
                         addr.copy_from_slice(&element[..6]);
