@@ -84,6 +84,17 @@ pub(crate) fn fold_into_seed(seed: &mut [u8; 32]) {
     taken.fold(seed);
 }
 
+/// A digest of the accumulated device timings, which stay for the next seed.
+pub(crate) fn digest() -> [u8; 32] {
+    let (words, events) = {
+        let input = INPUT.lock();
+        (input.words, input.events)
+    };
+    let mut digest = [0u8; 32];
+    Input { words, events }.fold(&mut digest);
+    digest
+}
+
 // ── Tests ────────────────────────────────────────────────────────────
 
 fn device_input_folds_only_what_arrived() -> narf_kernel_test::TestResult {

@@ -497,6 +497,12 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits
   independently of readiness, so seedrng can size its saved seed.
+- `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
+  `boot_id` (one per boot, drawn at the first read) are pool output, as in
+  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
+  for identifiers only. While the pool is unseeded it answers from a hash
+  chain over the clocks, the device timings and the CPU's random
+  instruction, which is not credited and never reaches the pool.
 
 ### 3.0b Inode timestamps
 

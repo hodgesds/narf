@@ -723,3 +723,22 @@ fn csprng_native_contract() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/csprng", csprng_native_contract);
+
+/// `random_id_bytes` answers without a seed: every 32 bytes and every call
+/// differ, and an answer that is no multiple of 32 is filled to its end.
+fn csprng_unseeded_answers_differ() -> TestResult {
+    let (mut a, mut b) = ([0u8; 80], [0u8; 80]);
+    fill_unseeded(&mut a);
+    fill_unseeded(&mut b);
+    let mut blocks: alloc::vec::Vec<&[u8]> = a.chunks(16).chain(b.chunks(16)).collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    if blocks.len() != 10 {
+        return TestResult::Fail("an unseeded answer repeats itself");
+    }
+    if blocks.contains(&&[0u8; 16][..]) {
+        return TestResult::Fail("an unseeded answer left part of the buffer unwritten");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_unseeded_answers_differ);
