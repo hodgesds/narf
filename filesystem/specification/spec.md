@@ -1974,6 +1974,8 @@ whose CPUs are the kernel's decision, one bound to a CPU
 or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
 `PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
 descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
+`mkdir` over `cgroup.max.depth` or `cgroup.max.descendants` of a cgroup above is
+`EAGAIN` (`cgroup_check_hierarchy_limits`). A
 refused move leaves the task charged where it was, whatever the limits there;
 moving a task that exits meanwhile is `ESRCH`.
 

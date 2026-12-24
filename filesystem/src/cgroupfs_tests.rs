@@ -5808,3 +5808,311 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_xattrs_go_with_the_cgroup
 );
+
+// ── Trees as deep as userspace makes them ───────────────────────────
+
+/// Levels of the trees below: far more than the kernel stack has room for if
+/// each one took a call.
+const DEEP: usize = 1500;
+
+/// Run `f` with the last of [`DEEP`] cgroups, each inside the one before it and
+/// the first inside `top`. `control` is written to `cgroup.subtree_control` of
+/// every one that gets a child. They are removed again afterwards.
+fn with_deep_tree(
+    top: &Arc<dyn DirOps>,
+    control: Option<&[u8]>,
+    f: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut dirs = alloc::vec![top.clone()];
+    let mut result = Ok(());
+    while dirs.len() <= DEEP {
+        let last = dirs[dirs.len() - 1].clone();
+        if control.is_some_and(|c| write_attr(&last, "cgroup.subtree_control", c).is_err()) {
+            result = Err("a level refused cgroup.subtree_control");
+            break;
+        }
+        let Some(Ok(next)) = poll_once(last.mkdir("d")) else {
+            result = Err("a level refused a child");
+            break;
+        };
+        dirs.push(next);
+    }
+    if result.is_ok() {
+        result = f(&dirs[dirs.len() - 1]);
+    }
+    while dirs.len() > 1 {
+        dirs.pop();
+        if poll_once(dirs[dirs.len() - 1].rmdir("d")) != Some(Ok(())) {
+            result = result.and(Err("an empty level could not be removed"));
+        }
+    }
+    result
+}
+
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+
+/// The files of a cgroup that tell or change something about all below it work
+/// at any depth, and so does letting go of a removed tree.
+fn smoke_cgroup_deep_tree() -> TestResult {
+    let root = root_dir();
+    let pid: u64 = 4_100_371_301;
+    let Some(Ok(top)) = poll_once(root.mkdir("t_deep")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let says = |dir: &Arc<dyn DirOps>, file: &str, line: &str| {
+        read_attr(dir, file).is_some_and(|text| text.lines().any(|l| l == line))
+    };
+    let mut kept = None;
+    let result = with_deep_tree(&top, None, |leaf| {
+        kept = Some(leaf.clone());
+        if !says(
+            &top,
+            "cgroup.stat",
+            &alloc::format!("nr_descendants {DEEP}"),
+        ) {
+            return Err("cgroup.stat does not count every level");
+        }
+        if !says(&top, "cgroup.events", "populated 0") {
+            return Err("an empty tree is populated");
+        }
+        if attach_pid(leaf, pid).is_err() {
+            return Err("the last level refused a process");
+        }
+        if !says(&top, "cgroup.events", "populated 1") {
+            return Err("a process in the last level does not populate the first");
+        }
+        if read_attr(&top, "cpu.stat").is_none() {
+            return Err("cpu.stat cannot be read");
+        }
+        if write_attr(&top, "cgroup.freeze", b"1").is_err()
+            || !says(leaf, "cgroup.events", "frozen 1")
+        {
+            return Err("freezing the first level does not freeze the last");
+        }
+        if write_attr(&top, "cgroup.freeze", b"0").is_err()
+            || !says(leaf, "cgroup.events", "frozen 0")
+        {
+            return Err("thawing the first level does not thaw the last");
+        }
+        task_exited(pid);
+        if !says(&top, "cgroup.events", "populated 0") {
+            return Err("the tree is populated after its last process left");
+        }
+        Ok(())
+    });
+    task_exited(pid);
+    let counted_out = says(&top, "cgroup.stat", "nr_descendants 0");
+    // The last level alone still holds every one above it.
+    drop(kept);
+    let _ = poll_once(root.rmdir("t_deep"));
+    if result.is_ok() && !counted_out {
+        return TestResult::Fail("cgroup.stat counts removed levels");
+    }
+    verdict(result)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_tree);
+
+/// `cgroup_check_hierarchy_limits`: `mkdir` over `cgroup.max.descendants` or
+/// `cgroup.max.depth` of a cgroup above is `EAGAIN`, and a removed cgroup makes
+/// room again.
+fn smoke_cgroup_mkdir_keeps_the_limits() -> TestResult {
+    let root = root_dir();
+    let Some(Ok(top)) = poll_once(root.mkdir("t_treemax")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let refused = |dir: &Arc<dyn DirOps>| {
+        matches!(poll_once(dir.mkdir("over")), Some(Err(FsError::TryAgain)))
+    };
+    let result = (|| {
+        write_attr(&top, "cgroup.max.descendants", b"2")
+            .map_err(|()| "cgroup.max.descendants refused a number")?;
+        let Some(Ok(a)) = poll_once(top.mkdir("a")) else {
+            return Err("mkdir under the limit failed");
+        };
+        let Some(Ok(b)) = poll_once(a.mkdir("b")) else {
+            return Err("mkdir under the limit failed");
+        };
+        if !refused(&top) || !refused(&b) {
+            return Err("more descendants were made than cgroup.max.descendants");
+        }
+        if poll_once(a.rmdir("b")) != Some(Ok(()))
+            || poll_once(a.mkdir("b")).is_none_or(|r| r.is_err())
+        {
+            return Err("a removed cgroup still counts");
+        }
+        write_attr(&top, "cgroup.max.descendants", b"max")
+            .and_then(|()| write_attr(&top, "cgroup.max.depth", b"2"))
+            .map_err(|()| "cgroup.max.depth refused a number")?;
+        let Some(b) = a.lookup_dir("b") else {
+            return Err("a cgroup is missing");
+        };
+        if !refused(&b) {
+            return Err("a cgroup was made deeper than cgroup.max.depth");
+        }
+        Ok(())
+    })();
+    if let Some(a) = top.lookup_dir("a") {
+        if let Some(b) = a.lookup_dir("b") {
+            let _ = poll_once(b.rmdir("over"));
+        }
+        let _ = poll_once(a.rmdir("b"));
+    }
+    for name in ["a", "over"] {
+        let _ = poll_once(top.rmdir(name));
+    }
+    let _ = poll_once(root.rmdir("t_treemax"));
+    verdict(result)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_mkdir_keeps_the_limits);
+
+/// `populated` follows each of a cgroup's processes and children, not only the
+/// first that comes or the last that goes.
+fn smoke_cgroup_populated_counts() -> TestResult {
+    let root = root_dir();
+    let (a, b, c): (u64, u64, u64) = (4_100_371_311, 4_100_371_312, 4_100_371_313);
+    let Some(Ok(top)) = poll_once(root.mkdir("t_popcount")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let populated = || read_attr(&top, "cgroup.events").is_some_and(|t| t.contains("populated 1"));
+    let result = (|| {
+        let Some(Ok(one)) = poll_once(top.mkdir("one")) else {
+            return Err("mkdir failed");
+        };
+        let Some(Ok(two)) = poll_once(top.mkdir("two")) else {
+            return Err("mkdir failed");
+        };
+        for (dir, pid) in [(&one, a), (&one, b), (&two, c)] {
+            if attach_pid(dir, pid).is_err() || !populated() {
+                return Err("a process in a child does not populate the parent");
+            }
+        }
+        task_exited(a);
+        if !populated() {
+            return Err("one of two processes left and the parent is empty");
+        }
+        // From one child to the other: `one` is empty after it, `two` is not.
+        if attach_pid(&two, b).is_err() || !populated() {
+            return Err("a move between two children empties the parent");
+        }
+        task_exited(c);
+        if !populated() {
+            return Err("a process is left and the parent is empty");
+        }
+        task_exited(b);
+        if populated() {
+            return Err("every process left and the parent is populated");
+        }
+        Ok(())
+    })();
+    for pid in [a, b, c] {
+        task_exited(pid);
+    }
+    for name in ["one", "two"] {
+        let _ = poll_once(top.rmdir(name));
+    }
+    let _ = poll_once(root.rmdir("t_popcount"));
+    verdict(result)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_populated_counts);
+
+/// The first and the last of [`DEEP`] states of `ctrl`, each the parent of the
+/// next. Only the last one keeps those between them.
+#[cfg(any(feature = "cgroup-cpu", feature = "cgroup-cpuset"))]
+fn deep_states(
+    ctrl: &dyn crate::cgroupfs::Controller,
+) -> [Arc<dyn crate::cgroupfs::ControllerState>; 2] {
+    let first = ctrl.new_state(None);
+    let mut last = first.clone();
+    for _ in 1..DEEP {
+        last = ctrl.new_state(Some(last));
+    }
+    [first, last]
+}
+
+/// `cpu.weight` of the first level counts in the last one's effective weight.
+#[cfg(feature = "cgroup-cpu")]
+fn smoke_cgroup_deep_cpu_states() -> TestResult {
+    let pid: u64 = 4_100_371_321;
+    let [first, last] = deep_states(&crate::cgroupfs::cpu::CpuController);
+    last.on_attach(pid);
+    let written = first.write("cpu.weight", b"200").is_ok();
+    let config = narf_scheduler::cgroup_cpu_config_for_key(pid);
+    last.on_detach(pid);
+    drop(last);
+    if !written || config.is_none_or(|config| config.weight != 200) {
+        return TestResult::Fail("the weight of the first level did not reach the last");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpu")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_cpu_states);
+
+/// `cpuset.cpus` of the first level bounds the last one's effective set.
+#[cfg(feature = "cgroup-cpuset")]
+fn smoke_cgroup_deep_cpuset_states() -> TestResult {
+    const EFFECTIVE: &str = "cpuset.cpus.effective";
+    let pid: u64 = 4_100_371_331;
+    let [first, last] = deep_states(&crate::cgroupfs::cpuset::CpuSetController);
+    let inherited = last.read(EFFECTIVE) == first.read(EFFECTIVE);
+    last.on_attach(pid);
+    let narrowed = first.write("cpuset.cpus", b"0").is_ok() && last.read(EFFECTIVE) == "0\n";
+    let isolated = first.read("cpuset.cpus.isolated");
+    last.on_detach(pid);
+    drop(last);
+    if !inherited {
+        return TestResult::Fail("the last level does not inherit the first one's CPUs");
+    }
+    if !narrowed {
+        return TestResult::Fail("narrowing the first level did not reach the last");
+    }
+    if isolated != "\n" {
+        return TestResult::Fail("CPUs are isolated without an isolated partition");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "cgroup-cpuset")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_cpuset_states);
+
+/// An event of the last level counts in the first, and the states go when the
+/// last one does.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_cgroup_deep_memory_states() -> TestResult {
+    use crate::cgroupfs::{memory, with_chain_states};
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+
+    let pid: u64 = 4_200_000_341;
+    with_root_controller("memory", "t_deep_memory", |top| {
+        let mut kept = None;
+        let result = with_deep_tree(top, Some(b"+memory"), |leaf| {
+            if attach_pid(leaf, pid).is_err() || write_attr(leaf, "memory.high", b"4096").is_err() {
+                return Err("the last level could not be set up");
+            }
+            with_chain_states(pid, "memory", |state| {
+                if kept.is_none() {
+                    kept = Some(state.clone());
+                }
+            });
+            let charged = memory::charge_hook_for_test(pid, 8192);
+            let events = read_attr(top, "memory.events").unwrap_or_default();
+            if charged {
+                let _ = memory::charge_hook_for_test(pid, -8192);
+            }
+            let node = narf_memory::frame::local_node();
+            let _ = narf_memory::reclaim::take_reclaim_request(node);
+            if !charged || !events.contains("high 1") {
+                return Err("an event of the last level is not counted in the first");
+            }
+            Ok(())
+        });
+        task_exited(pid);
+        drop(kept);
+        verdict(result)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_memory_states);
