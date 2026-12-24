@@ -1115,13 +1115,20 @@ static ASSUME_SMT: AtomicBool = AtomicBool::new(false);
 /// Make the prctl work on a machine without SMT. Each CPU is then a core. Undone,
 /// it turns core scheduling off at once if the test has dropped its cookies: the
 /// next test does not expect it.
-#[cfg(feature = "kernel-test")]
+///
+/// It is there in every build, as the tests of the system calls are compiled in
+/// every build, and does nothing without `kernel-test`.
 #[doc(hidden)]
 pub fn __test_assume_smt(on: bool) {
-    ASSUME_SMT.store(on, Ordering::Relaxed);
-    if !on {
-        retire(u64::MAX);
+    #[cfg(feature = "kernel-test")]
+    {
+        ASSUME_SMT.store(on, Ordering::Relaxed);
+        if !on {
+            retire(u64::MAX);
+        }
     }
+    #[cfg(not(feature = "kernel-test"))]
+    let _ = on;
 }
 
 #[cfg(feature = "kernel-test")]

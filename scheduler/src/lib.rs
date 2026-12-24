@@ -159,9 +159,7 @@ pub use cgroup::{
     install_memory_pid_provider, install_memory_pid_resolver, install_process_task_resolver,
     install_task_tid_resolver, set_cgroup_quota_group, AffinityHook, CgroupQuotaStats,
 };
-#[cfg(feature = "kernel-test")]
-pub use core_sched::__test_assume_smt;
-pub use core_sched::core_sched_available;
+pub use core_sched::{__test_assume_smt, core_sched_available};
 pub use cpu_lifecycle::{
     cpu_bring_up, cpu_online, cpu_take_offline, online_count, CpuLifecycle, HotPlugError,
 };
