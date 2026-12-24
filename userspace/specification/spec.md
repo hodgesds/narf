@@ -860,8 +860,8 @@ restriction, leaves a lazy anonymous source range, and transfers its lock
 contract to the destination. A non-fixed private MAYMOVE destination uses the
 same first-gap search as mmap while the address-space transaction is held, so
 released holes are reused and a failed relocation consumes no cursor space.
-One-Region base-page shared mappings support
-ordinary shrink, in-place grow, MAYMOVE/FIXED relocation and equal-length
+One-Region base-page shared mappings (a grown one ends in SIGBUS where its
+object does) support ordinary shrink, in-place grow, MAYMOVE/FIXED relocation and equal-length
 DONTUNMAP, plus the historical `old_len == 0` duplication form. Ordinary
 relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP

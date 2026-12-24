@@ -308,6 +308,16 @@ fn retain_shared_frames(region: &Region) {
     }
 }
 
+/// Whether a page without a frame in a region of these `perms` lies past the end
+/// of the object that the region maps. The frames of a shared region belong to
+/// its object (a SysV segment, a device buffer), and unless the region asks its
+/// file for a missing one (`FILE_DEMAND`) it was mapped with all there are:
+/// `mremap` grew it. A fault there is SIGBUS (`shmem_fault`), never a new
+/// anonymous page, which no owner of the region's frames would free.
+fn past_shared_object(perms: RegionPerms) -> bool {
+    perms.contains(RegionPerms::SHARED) && !perms.contains(RegionPerms::FILE_DEMAND)
+}
+
 /// `slots` (backing for the pages from `base`) with every guard-marked page
 /// zeroed. Leaf installers treat a zero slot as lazy and leave it unmapped,
 /// so a guarded SHARED page — which keeps its borrowed frame until
@@ -10691,6 +10701,9 @@ impl AddressSpace {
             repair_backed(phys, perms)?;
             return Ok(DemandPageClaim::Resolved);
         }
+        if past_shared_object(perms) {
+            return Err(AddressSpaceError::Bus);
+        }
         if let Some(ticket) = regions.demand_pages.get(v) {
             return Ok(DemandPageClaim::InProgress(ticket));
         }
@@ -10822,7 +10835,10 @@ impl AddressSpace {
             };
             // `handle_pte_marker` and the PROT_NONE admission, as in
             // claim_demand_page_mode with force = false.
-            if perms.prot_only().0 == 0 || regions.guard_pages.contains(&v) {
+            if perms.prot_only().0 == 0
+                || regions.guard_pages.contains(&v)
+                || past_shared_object(perms)
+            {
                 continue;
             }
             if regions.swap_pages.contains_key(&v) || regions.demand_pages.get(v).is_some() {

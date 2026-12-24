@@ -2600,6 +2600,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   hook; a cancelled plain `SHARED` file page remains owned by its VMA backing
   object; a cancelled private file page returns directly to the frame
   allocator.
+- A shared region without `FILE_DEMAND` maps frames that its owner handed over
+  when it was made (a SysV segment, a device buffer). It never gets another: a
+  fault on a page without a frame, which only `mremap` growth leaves, is `Bus`.
 - An anonymous demand fault refused by the protected user reserve reports
   the typed `FrameAllocError::ReservePressure` directly from the allocator;
   fallback policy walks preserve that result rather than collapsing it into
