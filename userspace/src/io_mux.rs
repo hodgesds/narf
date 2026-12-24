@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, POLL_ERR, POLL_IN, POLL_OUT};
+use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── eventfd ─────────────────────────────────────────────────────
@@ -401,10 +401,8 @@ fn timerfd_clock_was_set() {
         if s.moffs != moffs {
             s.moffs = None;
             s.expirations = s.expirations.saturating_add(1);
-            // `timerfd_poll` reports the cancellation as EPOLLERR beside
-            // EPOLLIN; publish both so an ERR-only interest wakes too.
-            tfd.readiness
-                .set_event(POLL_IN | POLL_ERR, 0, POLL_IN | POLL_ERR);
+            // "wake_up_locked_poll(&ctx->wqh, EPOLLIN);"
+            tfd.readiness.set_event(POLL_IN, 0, POLL_IN);
         }
     }
 }
@@ -415,13 +413,6 @@ pub(crate) fn install_clock_was_set_hook() {
 }
 
 impl TimerState {
-    /// Whether a cancellation is waiting to be reported, without consuming
-    /// it: `timerfd_poll` reports EPOLLERR for it, while the read/settime
-    /// that reports ECANCELED is what consumes it.
-    fn canceled_pending(&self) -> bool {
-        self.might_cancel && self.moffs.is_none()
-    }
-
     /// `timerfd_canceled`: whether the clock was set since the timer was. Says
     /// so once.
     fn canceled(&mut self) -> bool {
@@ -620,7 +611,7 @@ impl TimerFd {
         s.interval_ns = interval_ns;
         s.expirations = 0;
         s.expired = false;
-        self.readiness.set(0, POLL_IN | POLL_ERR);
+        self.readiness.set(0, POLL_IN);
         if s.next_fire_ns != 0 {
             self.start(s.next_fire_ns);
             if s.canceled() {
@@ -755,7 +746,7 @@ impl FileOps for TimerFd {
             if core::mem::take(&mut s.expired) {
                 s.next_fire_ns = 0;
             }
-            self.readiness.set(0, POLL_IN | POLL_ERR);
+            self.readiness.set(0, POLL_IN);
             return Err(FsError::Canceled);
         }
         if s.expirations == 0 {
@@ -769,7 +760,7 @@ impl FileOps for TimerFd {
         s.expirations = 0;
         // Clear under the same hold the expiry publishes under, so the
         // last writer of the cell is the last change to `expirations`.
-        self.readiness.set(0, POLL_IN | POLL_ERR);
+        self.readiness.set(0, POLL_IN);
         if let Some(next) = restart {
             self.start(next);
         }
@@ -795,14 +786,14 @@ impl FileOps for TimerFd {
 
     fn poll_readiness(&self) -> u32 {
         self.tick();
-        let s = self.state.lock();
-        // `timerfd_poll`: EPOLLIN for pending expirations, EPOLLERR while
-        // a CLOCK_REALTIME cancellation is unreported. Reporting IN alone
-        // hid the cancellation from an epoll that filters on ERR, and a
-        // level-triggered waiter that drained the count without reading
-        // the ECANCELED had no error left to observe.
-        (if s.expirations > 0 { POLL_IN } else { 0 })
-            | (if s.canceled_pending() { POLL_ERR } else { 0 })
+        // `timerfd_poll`: "if (ctx->ticks) events |= EPOLLIN;" and nothing
+        // else. A cancellation counts as a tick, and the read that EPOLLIN
+        // asks for says ECANCELED.
+        if self.state.lock().expirations > 0 {
+            POLL_IN
+        } else {
+            0
+        }
     }
 
     /// The fd's hrtimer raises POLL_IN on this cell when it expires, so a
@@ -1307,10 +1298,10 @@ mod tests {
     }
     kernel_test_in!("userspace/io_mux", smoke_timerfd_poll_deadline_never_past);
 
-    // `timerfd_poll`: an unreported CLOCK_REALTIME cancellation is
-    // EPOLLERR beside EPOLLIN, and polling must not consume it — the
-    // read still reports ECANCELED, after which the error is gone.
-    fn smoke_timerfd_canceled_poll_reports_err() -> TestResult {
+    // `timerfd_poll`: an unreported CLOCK_REALTIME cancellation is EPOLLIN
+    // and not EPOLLERR, and polling must not consume it: the read still
+    // reports ECANCELED, after which the fd is not readable.
+    fn smoke_timerfd_canceled_polls_readable() -> TestResult {
         use narf_scheduler::narf_time::hrtimer::ClockId;
         let tfd = TimerFd::new(ClockId::Realtime);
         {
@@ -1319,10 +1310,10 @@ mod tests {
             s.moffs = None;
             s.expirations = 1;
         }
-        if tfd.poll_readiness() != POLL_IN | POLL_ERR {
-            return TestResult::Fail("canceled timerfd must poll IN|ERR");
+        if tfd.poll_readiness() != POLL_IN {
+            return TestResult::Fail("a canceled timerfd must poll EPOLLIN alone");
         }
-        if tfd.poll_readiness() != POLL_IN | POLL_ERR {
+        if tfd.poll_readiness() != POLL_IN {
             return TestResult::Fail("polling consumed the timerfd cancellation");
         }
         let mut buf = [0u8; 8];
@@ -1334,7 +1325,7 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("userspace/io_mux", smoke_timerfd_canceled_poll_reports_err);
+    kernel_test_in!("userspace/io_mux", smoke_timerfd_canceled_polls_readable);
 
     /// `/proc/<pid>/fdinfo/<fd>` carries each event fd's own state, as
     /// Linux's `show_fdinfo` hooks print it: a hung eventfd consumer's

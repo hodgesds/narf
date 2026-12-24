@@ -2261,8 +2261,9 @@ A relative value on CLOCK_REALTIME puts a timer or a timerfd on CLOCK_MONOTONIC,
 so that setting the clock does not move it; on an alarm clock it stays on that
 clock. TFD_TIMER_CANCEL_ON_SET puts an absolute timerfd on CLOCK_REALTIME or its
 alarm clock on a list that each step of the clock walks
-(`io_mux::timerfd_clock_was_set`): its waiters wake, and the next read,
-`timerfd_settime` or TFD_IOC_SET_TICKS is `ECANCELED`, once.
+(`io_mux::timerfd_clock_was_set`): its waiters wake with `EPOLLIN` (never
+`EPOLLERR`, as in `timerfd_poll`), and the next read, `timerfd_settime` or
+TFD_IOC_SET_TICKS is `ECANCELED`, once.
 `clock_nanosleep` takes the same clocks (`posix_timer::sleep_clock_of`), except
 the calling thread's own CPU-time clock, which stands still while it sleeps:
 CLOCK_THREAD_CPUTIME_ID is `EOPNOTSUPP` and the same clock by id `EINVAL`.
