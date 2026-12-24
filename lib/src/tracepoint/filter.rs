@@ -232,7 +232,11 @@ impl Filter {
     pub fn compile(format: &Format, text: &str, symbols: Symbols) -> Result<Self, FilterError> {
         let text = text.as_bytes();
         check_nesting(text)?;
-        if text.iter().all(|&byte| is_space(byte)) {
+        // process_preds: "if (!nr_preds) return -EINVAL;".
+        if text
+            .iter()
+            .all(|&byte| is_space(byte) || matches!(byte, b'(' | b')'))
+        {
             return Err(INVALID);
         }
         let mut steps: Vec<Step> = Vec::new();

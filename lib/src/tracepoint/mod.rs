@@ -244,7 +244,7 @@ events! {
             field("bool", "was_armed", 1, false),
         ],
         concat!(
-            r#""hrtimer=%p function=%ps expires=%llu softexpires=%llu " "mode=%s was_armed=%d", REC->hrtimer, REC->function, (unsigned long long) REC->expires, (unsigned long long) REC->softexpires, "#,
+            r#""hrtimer=%p function=%ps expires=%llu softexpires=%llu mode=%s was_armed=%d", REC->hrtimer, REC->function, (unsigned long long) REC->expires, (unsigned long long) REC->softexpires, "#,
             hrtimer_mode!(),
             ", REC->was_armed",
         );
@@ -296,7 +296,7 @@ events! {
         r#""pid=%d oldcomm=%s newcomm=%s oom_score_adj=%hd", REC->pid, REC->oldcomm, REC->newcomm, REC->oom_score_adj"#;
     ContentionBegin, "lock", "contention_begin",
         &[pointer("lock_addr"), uint("flags")],
-        r#""%p (flags=%s)", REC->lock_addr, __print_flags(REC->flags, "|", { (1U << 0), "SPIN" }, { (1U << 1), "READ" }, { (1U << 2), "WRITE" }, { (1U << 3), "RT" }, { (1U << 4), "PERCPU" }, { (1U << 5), "MUTEX" })"#;
+        r#""%p (flags=%s)", REC->lock_addr, __print_flags(REC->flags, "|", { (1U << 0), "SPIN" }, { (1U << 1), "READ" }, { (1U << 2), "WRITE" }, { (1U << 3), "RT" }, { (1U << 4), "PERCPU" }, { (1U << 5), "MUTEX" } )"#;
     ContentionEnd, "lock", "contention_end",
         &[pointer("lock_addr"), int("ret")],
         r#""%p (ret=%d)", REC->lock_addr, REC->ret"#;
@@ -392,8 +392,8 @@ pub struct Emission<'a> {
     pub current: Option<&'a TaskInfo>,
     /// The event is about the task's user mode (`user_mode(regs)`).
     pub user_mode: bool,
-    /// The frame pointer of [`submit`]. The frame above it is that of the
-    /// event's function, and the one above that the site's.
+    /// The frame pointer of [`submit`]. The return address in this frame is in
+    /// the event's function, and the one in the next frame at the site.
     pub frame: u64,
 }
 

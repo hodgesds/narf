@@ -196,6 +196,8 @@ fn smoke_tracepoint_format_text_is_linux() -> TestResult {
         ("syscalls", "sys_enter_write", "\nprint fmt: \"fd: 0x%08lx, buf: 0x%08lx (%s), count: 0x%08lx\", ((unsigned long)(REC->fd)), ((unsigned long)(REC->buf)), __print_dynamic_array(__buf_val, 1), ((unsigned long)(REC->count))\n"),
         ("syscalls", "sys_enter_sethostname", "\nprint fmt: \"name: 0x%08lx \\\"%s\\\", len: 0x%08lx\", ((unsigned long)(REC->name)), __get_str(__name_val), ((unsigned long)(REC->len))\n"),
         ("syscalls", "sys_exit_write", "\nprint fmt: \"0x%lx\", REC->ret\n"),
+        ("timer", "hrtimer_start", " softexpires=%llu mode=%s was_armed=%d\", REC->hrtimer, "),
+        ("lock", "contention_begin", ", { (1U << 5), \"MUTEX\" } )\n"),
     ];
     for (system, name, line) in lines {
         match format_of(system, name) {
@@ -440,6 +442,7 @@ fn smoke_tracepoint_filters_follow_linux() -> TestResult {
     }
     let wrong = [
         ("", 22),
+        ("()", 22),
         ("nothing == 1", 22),
         ("pid", 22),
         ("pid = 1", 22),

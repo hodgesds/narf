@@ -4,7 +4,7 @@
 //! Tracepoint events from the hit to the count and the ring, on the test's own
 //! task.
 
-use super::{unobserved, Tp};
+use super::{unobserved, Tp, MIGRATED_PID, NEXT_PID};
 use crate::abi_test_support::*;
 use alloc::vec::Vec;
 use narf_lib::tracepoint::{self, format, syscalls, TaskInfo, STATE_INTERRUPTIBLE};
@@ -21,7 +21,7 @@ fn open(id: u16, samples: bool, group: Option<u32>) -> Result<u32, &'static str>
         size: core::mem::size_of::<PerfEventAttr>() as u32,
         config: u64::from(id),
         sample_period_or_freq: u64::from(samples),
-        sample_type: 1 << 10, // PERF_SAMPLE_RAW
+        sample_type: 1 | (1 << 10), // PERF_SAMPLE_IP | PERF_SAMPLE_RAW
         flags: u64::from(group.is_none()),
         ..PerfEventAttr::default()
     };
@@ -56,8 +56,8 @@ fn count(fd: u32) -> Option<u64> {
     (call(Syscall::Read.raw(), args) == Some(8)).then_some(value)
 }
 
-/// The raw data of the samples that `emit` makes for `fd`.
-fn records(fd: u32, emit: impl FnOnce()) -> Result<Vec<Vec<u8>>, &'static str> {
+/// The address and the raw data of the samples that `emit` makes for `fd`.
+fn samples(fd: u32, emit: impl FnOnce()) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
     let ops = crate::fd::with_table(FAKE_TASK, |table| {
         table.get(fd).map(|entry| entry.ops.clone())
     })
@@ -81,18 +81,26 @@ fn records(fd: u32, emit: impl FnOnce()) -> Result<Vec<Vec<u8>>, &'static str> {
     while let Some((header, _)) = data.split_first_chunk::<8>() {
         let ty = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]);
         let size = usize::from(u16::from_ne_bytes([header[6], header[7]]));
-        if ty != 9 || size < 12 || size > data.len() {
+        if ty != 9 || size < 20 || size > data.len() {
             return Err("the ring has something else than samples");
         }
         let (record, rest) = data.split_at(size);
-        let raw = u32::from_ne_bytes([record[8], record[9], record[10], record[11]]) as usize;
-        if 12 + raw != size {
+        let mut ip = [0u8; 8];
+        ip.copy_from_slice(&record[8..16]);
+        let raw = u32::from_ne_bytes([record[16], record[17], record[18], record[19]]) as usize;
+        if 20 + raw != size {
             return Err("the raw data of a sample is not the rest of it");
         }
-        found.push(record[12..].to_vec());
+        found.push((u64::from_ne_bytes(ip), record[20..].to_vec()));
         data = rest;
     }
     Ok(found)
+}
+
+/// The raw data of the samples that `emit` makes for `fd`.
+fn records(fd: u32, emit: impl FnOnce()) -> Result<Vec<Vec<u8>>, &'static str> {
+    let samples = samples(fd, emit)?;
+    Ok(samples.into_iter().map(|(_, raw)| raw).collect())
 }
 
 /// The number in the field `name` of a record of the event `id`.
@@ -141,6 +149,52 @@ fn smoke_perf_trace_sample_has_the_record() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_perf_trace_sample_has_the_record);
+
+/// The address of a sample is that of the code that hit the tracepoint, and not
+/// of the tracepoint's own (`perf_fetch_caller_regs`).
+fn smoke_perf_trace_sample_is_at_the_site() -> TestResult {
+    #[inline(never)]
+    fn site() {
+        syscalls::enter(3, &[0; 6], true, no_memory);
+        // Keep the call above from being a tail call, which leaves no frame.
+        core::hint::black_box(());
+    }
+    with_setup(|| {
+        let fd = open_enabled(Tp::SysEnter.id(), true)?;
+        let seen = samples(fd, site)?;
+        close(fd);
+        let [(ip, _)] = seen.as_slice() else {
+            return Err("one hit did not make one sample");
+        };
+        if ip.wrapping_sub(site as *const () as u64) > 4096 {
+            return Err("a sample is not at the site of its tracepoint");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_perf_trace_sample_is_at_the_site);
+
+/// Where the reader looks for its own pid is where the events have a pid.
+fn smoke_perf_trace_knows_events_of_the_reader() -> TestResult {
+    for (event, name, offset) in [
+        (Tp::SchedSwitch, "next_pid", NEXT_PID),
+        (Tp::SchedMigrateTask, "pid", MIGRATED_PID),
+    ] {
+        let format = format::describe(event.id());
+        let field = format
+            .iter()
+            .flat_map(|format| &format.fields)
+            .find(|field| field.name == name);
+        if field.map(|field| field.offset) != Some(offset) {
+            return TestResult::Fail("an event has a pid elsewhere");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_trace_knows_events_of_the_reader
+);
 
 /// Each system call from user mode is one entry and one exit, in all events that
 /// tell of it.
@@ -276,7 +330,9 @@ fn smoke_perf_trace_sched_switch_is_of_who_leaves() -> TestResult {
             return Err("a task was not sampled once for its one sleep");
         };
         let id = Tp::SchedSwitch.id();
-        if field(id, left, "common_pid") != Some(41)
+        // common_pid
+        let of_who_leaves = left.get(4..8) == Some(&41i32.to_ne_bytes()[..]);
+        if !of_who_leaves
             || field(id, left, "prev_pid") != Some(41)
             || field(id, left, "prev_state") != Some(1)
             || field(id, left, "next_pid") != Some(51)

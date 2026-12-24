@@ -130,7 +130,13 @@ pub(super) fn open(
     } else {
         Needs::default()
     };
-    let event = TraceEvent {
+    // Before the event exists: its Drop gives it back.
+    if let Some(id) = linux_id(attr.config) {
+        if !tracepoint::use_event(id, true) {
+            return Err(EINVAL);
+        }
+    }
+    let event = Arc::new(TraceEvent {
         id,
         config: attr.config,
         cpu,
@@ -152,14 +158,7 @@ pub(super) fn open(
         limit: AtomicU32::new(0),
         meter: IrqSafeSpinLock::new(rate::TraceMeter::new(period, frequency)),
         filter: OnceLock::new(),
-    };
-    // Before the event exists: its Drop gives it back.
-    if let Some(id) = linux_id(attr.config) {
-        if !tracepoint::use_event(id, true) {
-            return Err(EINVAL);
-        }
-    }
-    let event = Arc::new(event);
+    });
     if event.needs.any() {
         let _registry = EVENTS.lock();
         CONTEXT_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -680,10 +679,10 @@ fn consume(emission: Emission<'_>) {
     }
     let irqs_off = !narf_arch::interrupts_enabled();
     exclusively(|cpu| {
-        let current = match emission.current {
-            Some(current) => *current,
-            None => running_task(),
-        };
+        let running = running_task();
+        let current = emission.current.copied().unwrap_or(running);
+        // One that runs on tells of itself too, of its CPU time at a tick.
+        let left = current.task != running.task;
         let record = emission.record;
         // tracing_generic_entry_update.
         let (flags, preempt_count) = narf_scheduler::task_trace::context_flags(irqs_off);
@@ -697,17 +696,26 @@ fn consume(emission: Emission<'_>) {
             count: emission.count,
             about_reader: is_about_reader(emission.id, record, &current, emission.target),
             record,
-            left: emission.current.is_some(),
+            left,
             current,
             target: emission.target,
             user_mode: emission.user_mode,
             site: Site {
                 frame: emission.frame,
-                skip: 2,
+                // The one in the event's function.
+                skip: 1,
             },
             time: narf_time::local_clock(),
             context: None,
         });
+        if left && emission.id == Tp::SchedSwitch.id() {
+            // What was kept is about this departure and no later one.
+            let contexts = CPUS[cpu].contexts.load(Ordering::Acquire);
+            if !contexts.is_null() {
+                // SAFETY: as in `Hit::find_context`.
+                unsafe { (*contexts).left_task = 0 };
+            }
+        }
     });
 }
 
@@ -789,10 +797,10 @@ fn hand_on(hit: &mut Hit<'_>) {
 }
 
 /// `trace_call_bpf`: run the tracepoint's programs, in the order they came.
-/// Whether the hit is still to be counted and sampled, which it is unless one
-/// of them returned 0.
+/// Whether the hit is still to be counted and sampled.
 fn programs_allow(config: u64, record: &[u8]) -> bool {
-    let mut all = u32::MAX;
+    // bpf_prog_run_array: "u32 ret = 1;" and "ret &= run_prog(prog, ctx);".
+    let mut all = 1;
     // SAFETY: a hit is being handed on.
     for program in unsafe { list_of(program_bucket(config)) } {
         if program.config == config {
@@ -1261,12 +1269,13 @@ fn announce_to_reader(cpu: usize) {
     }
 }
 
+/// Where `sched_switch` has `next_pid` and `sched_migrate_task` has `pid`.
+const NEXT_PID: usize = 56;
+const MIGRATED_PID: usize = 12;
+
 /// Whether the event `id` with this `record` is about the reader's own waking
 /// and sleeping, which samples of it must not cause again.
 fn is_about_reader(id: u16, record: &[u8], current: &TaskInfo, target: u64) -> bool {
-    /// Where `sched_switch` has `next_pid` and `sched_migrate_task` has `pid`.
-    const NEXT_PID: usize = 56;
-    const MIGRATED_PID: usize = 24;
     let reader = READER_TASK.load(Ordering::Relaxed);
     if reader == 0 {
         return false;
@@ -1391,7 +1400,13 @@ fn drain_cpu(cpu: usize, files: &mut Files) -> bool {
         return false;
     };
     let ring = this.ring.load(Ordering::Acquire);
-    if ring.is_null() || this.reading.swap(true, Ordering::AcqRel) {
+    if ring.is_null() {
+        return false;
+    }
+    if this.reading.swap(true, Ordering::AcqRel) {
+        // Whoever is at it leaves what came since it began. The reader, if this
+        // is the reader, is to look again.
+        NEWS.store(true, Ordering::SeqCst);
         return false;
     }
     let mut notify = false;
