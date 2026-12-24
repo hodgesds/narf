@@ -4324,10 +4324,26 @@ before creating a private network namespace.
 Two AF_INET stream sockets can bind and listen on the same wildcard address
 and port when `SO_BINDTODEVICE` names distinct interfaces. Each listener
 accepts connections arriving on its own interface. An unrestricted bind
-overlaps both device reservations. An AF_INET6 listener likewise accepts only
-connections arriving on the interface it is bound to, whether bound before or
-after `listen`. A connection to `::1` arrives on `lo`, and one to another
-address of this host on the interface that has the address.
+overlaps both device reservations. The same holds for AF_INET6 stream sockets,
+whether bound before or after `listen`. Of AF_INET6 stream sockets that all set
+`SO_REUSEADDR`, any number binds one port while none listens, and then one can
+listen. An IPv6 connection to `::1` arrives on
+`lo`, and one to another address of this host on the interface that has the
+address; a client bound to a different interface has no route there
+(`ENETUNREACH`), and without a listener for it the connection is
+`ECONNREFUSED`.
+
+An AF_INET6 stream socket binds to an address of this host only
+(`EADDRNOTAVAIL`, unless `IPV6_FREEBIND` or `IPV6_TRANSPARENT` is set). `connect`
+keeps the bound address and port and uses the routes of the bound interface. A
+link-local address in `bind` or `connect` needs an interface: a nonzero
+`sin6_scope_id` binds the socket to it, and with none, or in `connect` with
+another than the socket is bound to, the call is `EINVAL`. A tentative address
+cannot be bound yet. After a failed `connect` or `connect(AF_UNSPEC)` an AF_INET
+or AF_INET6 stream socket is still bound to what `bind` gave it. `getsockname`,
+`getpeername` and `accept` report that interface as the `sin6_scope_id` of a
+link-local address. `SO_BINDTODEVICE` on a connection to another host moves it
+to that interface.
 
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid

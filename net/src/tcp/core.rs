@@ -52,6 +52,7 @@ use narf_lib::errno;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::ipv6::addrs::AddrScope;
 use crate::local_ports::{LocalPorts, PortSet};
 use crate::pkt::{
     self, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
@@ -231,9 +232,10 @@ pub struct Tcb {
     /// peer itself on-link — `rt_nexthop`).
     pub nexthop: [u8; 4],
     /// `sk_bound_dev_if`: only segments that arrive on this device match the
-    /// socket; 0 is any device. An IPv4 connection's segments also leave
-    /// through it, with that device's neighbour as next hop; 0, and IPv6,
-    /// route each segment by destination.
+    /// socket, and a connection's segments leave through it, to a next hop
+    /// among that device's neighbours; 0 is any device, and routes each
+    /// segment by destination. An IPv6 connection with a link-local peer is
+    /// made bound: the peer's address means something on one link only.
     pub oif: u32,
     /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` through
     /// `rt_tos2priority`): every segment's `skb->priority`
@@ -551,6 +553,33 @@ fn ipv4_tcp_route_marked(
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
+/// The device and the next hop on it of an IPv6 flow to `peer`
+/// (`ip6_dst_lookup_flow`). With `oif` (`sk_bound_dev_if`) only the routes
+/// out of that device count, and unlike IPv4 a peer without one is not taken
+/// to be on its link. `None` is `ENETUNREACH`.
+fn ipv6_tcp_route(
+    net_ns_id: u64,
+    peer: &[u8; 16],
+    oif: u32,
+) -> Option<(iface::NetIfaceSnapshot, [u8; 16])> {
+    use crate::ipv6::route::{lookup_in, lookup_on_in, NextHop};
+    if oif != 0 {
+        let dev = iface::by_index_in(net_ns_id, oif)?;
+        let nexthop = match lookup_on_in(net_ns_id, peer, &dev.name) {
+            NextHop::Direct(_) => *peer,
+            NextHop::Gateway { gateway, .. } => gateway,
+            NextHop::Unreachable => return None,
+        };
+        return Some((dev, nexthop));
+    }
+    let (name, nexthop) = match lookup_in(net_ns_id, peer, None) {
+        NextHop::Direct(name) => (name, *peer),
+        NextHop::Gateway { iface, gateway } => (iface, gateway),
+        NextHop::Unreachable => return None,
+    };
+    Some((iface::lookup_in(net_ns_id, &name)?, nexthop))
+}
+
 /// The TX offload metadata for a frame emitted on `dev`: TSO (which implies L4
 /// checksum) when `tso_mss` is set and the device supports it, else L4 checksum
 /// alone when advertised, else none. Must agree with the `offload_csum`
@@ -740,7 +769,8 @@ fn emit_tcb_frame_on(
         let tcb = arc.lock();
         (tcb.remote_mac == [0u8; 6]).then_some((
             tcb.nexthop,
-            tcb.is_ipv6.then_some((tcb.local_addr6, tcb.remote_addr6)),
+            tcb.is_ipv6
+                .then_some((tcb.local_addr6, tcb.remote_addr6, tcb.oif)),
         ))
     };
     if let Some((nexthop, flow6)) = unresolved {
@@ -773,8 +803,8 @@ fn emit_tcb_frame_on(
         });
         match flow6 {
             None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
-            Some((local, remote)) => {
-                let nexthop = nexthop6(net_ns_id, &device, remote);
+            Some((local, remote, oif)) => {
+                let nexthop = nexthop6(net_ns_id, &device, remote, oif);
                 crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);
             }
         }
@@ -875,10 +905,11 @@ fn emit_tcb_frame_on(
     result
 }
 
-/// The neighbour that packets for `remote` go to on `device`.
-fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16]) -> [u8; 16] {
-    match crate::ipv6::route::lookup_in(net_ns_id, &remote, Some(device)) {
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == device => gateway,
+/// The neighbour that packets for `remote` of a connection bound to `oif` go
+/// to on `device`.
+fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16], oif: u32) -> [u8; 16] {
+    match ipv6_tcp_route(net_ns_id, &remote, oif) {
+        Some((dev, nexthop)) if dev.name == device => nexthop,
         _ => remote,
     }
 }
@@ -889,36 +920,11 @@ fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16]) -> [u8; 16] {
 /// (`tcp_v4_err`, `tcp_v6_err`): fatal in SYN-SENT (connect fails with
 /// EHOSTUNREACH), a soft error once established.
 fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
-    const ICMP_DEST_UNREACH: u8 = 3;
-    const ICMP_HOST_UNREACH: u8 = 1;
     let v6 = arc.lock().is_ipv6;
     let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
     };
-    if v6 {
-        apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
-        return;
-    }
-    let (ns, remote, rport, local, lport) = {
-        let t = arc.lock();
-        (
-            t.net_ns_id,
-            t.remote_addr,
-            t.remote_port,
-            t.local_addr,
-            t.local_port,
-        )
-    };
-    signal_icmp_error_in(
-        ns,
-        remote,
-        rport,
-        local,
-        lport,
-        ICMP_DEST_UNREACH,
-        ICMP_HOST_UNREACH,
-        seq,
-    );
+    apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
 }
 
 // ── per-connection timer (timer_list) ─────────────────────────────
@@ -1413,15 +1419,75 @@ static NEXT_TCB_ID: AtomicU32 = AtomicU32::new(1);
 //
 // Maintained centrally by `install_tcb`/`remove_tcb`, keyed off
 // immutable TCB fields (a TCB's 4-tuple and LISTEN role never change
-// after construction), so the indexes cannot drift from the by-id table.
+// after construction) and the device a connection is bound to, which only
+// `set_bound_device` changes, so the indexes cannot drift from the by-id
+// table.
 
 /// Number of connected-index shards (power of two).
 const CONN_SHARDS: usize = 32;
 
 /// Connected-TCB key: (remote_ip, remote_port, local_ip, local_port),
-/// IPs packed big-endian. Uniquely identifies a non-LISTEN TCB.
+/// IPs packed big-endian. Together with the device it is bound to it
+/// uniquely identifies a non-LISTEN TCB.
 type ConnKey = (u64, u32, u16, u32, u16);
 type ConnKey6 = (u64, [u8; 16], u16, [u8; 16], u16);
+
+/// Connected TCBs by 4-tuple and bound device (`Tcb::oif`, 0 for none). The
+/// same 4-tuple on two devices is two connections (`inet_match` compares the
+/// device).
+type ConnMap<K> = BTreeMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
+
+/// The connection that takes a segment for `key` that arrived on `dif`
+/// (`inet_sk_bound_dev_eq`): one bound to no device, or to that one. 0 is an
+/// arrival device the caller does not know, and matches any.
+fn conn_map_get<K: Ord + Copy>(
+    map: &ConnMap<K>,
+    key: K,
+    dif: u32,
+) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    map.get(&(key, 0))
+        .or_else(|| match dif {
+            0 => map
+                .range((key, 1)..=(key, u32::MAX))
+                .next()
+                .map(|(_, arc)| arc),
+            _ => map.get(&(key, dif)),
+        })
+        .cloned()
+}
+
+/// The device `arc` is filed under in `map`.
+fn conn_map_device<K: Ord + Copy>(
+    map: &ConnMap<K>,
+    key: K,
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+) -> Option<u32> {
+    map.range((key, 0)..=(key, u32::MAX))
+        .find(|(_, entry)| Arc::ptr_eq(entry, arc))
+        .map(|((_, oif), _)| *oif)
+}
+
+/// Take `arc` out of `map`, and no other connection.
+fn conn_map_remove<K: Ord + Copy>(map: &mut ConnMap<K>, key: K, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    if let Some(oif) = conn_map_device(map, key, arc) {
+        map.remove(&(key, oif));
+    }
+}
+
+/// File `arc` under the device `oif` instead. Where another connection has
+/// that place already, that one goes on taking the segments.
+fn conn_map_rebind<K: Ord + Copy>(
+    map: &mut ConnMap<K>,
+    key: K,
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    oif: u32,
+) {
+    if let Some(old) = conn_map_device(map, key, arc) {
+        if let Some(entry) = map.remove(&(key, old)) {
+            map.entry((key, oif)).or_insert(entry);
+        }
+    }
+}
 
 #[inline]
 fn conn_key(
@@ -1458,13 +1524,10 @@ fn conn_shard(k: &ConnKey) -> usize {
     (h as usize) & (CONN_SHARDS - 1)
 }
 
-#[allow(clippy::type_complexity)]
-static CONN_INDEX: [IrqSafeSpinLock<Option<BTreeMap<ConnKey, Arc<IrqSafeSpinLock<Tcb>>>>>;
-    CONN_SHARDS] = [const { IrqSafeSpinLock::new(None) }; CONN_SHARDS];
+static CONN_INDEX: [IrqSafeSpinLock<Option<ConnMap<ConnKey>>>; CONN_SHARDS] =
+    [const { IrqSafeSpinLock::new(None) }; CONN_SHARDS];
 
-#[allow(clippy::type_complexity)]
-static CONN_INDEX6: IrqSafeSpinLock<Option<BTreeMap<ConnKey6, Arc<IrqSafeSpinLock<Tcb>>>>> =
-    IrqSafeSpinLock::new(None);
+static CONN_INDEX6: IrqSafeSpinLock<Option<ConnMap<ConnKey6>>> = IrqSafeSpinLock::new(None);
 
 /// Listener index: (local_ip, local_port) → SO_REUSEPORT group. Far
 /// lower frequency than the connected path (per-SYN, not per-segment),
@@ -1479,24 +1542,30 @@ static LISTEN_INDEX6: IrqSafeSpinLock<
     Option<BTreeMap<(u64, [u8; 16], u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
 > = IrqSafeSpinLock::new(None);
 
-fn conn_index6_insert(key: ConnKey6, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index6_insert(key: ConnKey6, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     CONN_INDEX6
         .lock()
         .get_or_insert_with(BTreeMap::new)
-        .insert(key, arc.clone());
+        .insert((key, oif), arc.clone());
 }
 
-fn conn_index6_remove(key: ConnKey6) {
+fn conn_index6_remove(key: ConnKey6, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if let Some(map) = CONN_INDEX6.lock().as_mut() {
-        map.remove(&key);
+        conn_map_remove(map, key, arc);
     }
 }
 
+/// [`conn_index6_on`] for an arrival device that is not known.
 fn conn_index6_lookup(key: ConnKey6) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    conn_index6_on(key, 0)
+}
+
+/// See [`conn_map_get`].
+fn conn_index6_on(key: ConnKey6, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     CONN_INDEX6
         .lock()
         .as_ref()
-        .and_then(|map| map.get(&key).cloned())
+        .and_then(|map| conn_map_get(map, key, dif))
 }
 
 fn listen_index6_insert(
@@ -1552,21 +1621,28 @@ fn listen_index6_group(
     out
 }
 
-fn conn_index_insert(key: ConnKey, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
-    g.get_or_insert_with(BTreeMap::new).insert(key, arc.clone());
+    g.get_or_insert_with(BTreeMap::new)
+        .insert((key, oif), arc.clone());
 }
 
-fn conn_index_remove(key: ConnKey) {
+fn conn_index_remove(key: ConnKey, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
     if let Some(m) = g.as_mut() {
-        m.remove(&key);
+        conn_map_remove(m, key, arc);
     }
 }
 
+/// [`conn_index_on`] for an arrival device that is not known.
 fn conn_index_lookup(key: ConnKey) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    conn_index_on(key, 0)
+}
+
+/// See [`conn_map_get`].
+fn conn_index_on(key: ConnKey, dif: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     let g = CONN_INDEX[conn_shard(&key)].lock();
-    g.as_ref().and_then(|m| m.get(&key).cloned())
+    g.as_ref().and_then(|m| conn_map_get(m, key, dif))
 }
 
 fn listen_index_insert(
@@ -1635,6 +1711,7 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     let id = tcb.id;
     // Compute the index key from immutable fields BEFORE moving `tcb`.
     let is_listen = tcb.state == TcpState::Listen;
+    let oif = tcb.oif;
     let conn_k = (!is_listen && !tcb.is_ipv6).then(|| {
         conn_key(
             tcb.net_ns_id,
@@ -1676,10 +1753,10 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     }
     // Maintain the fast lookup index (outside the TCB_TABLE lock).
     if let Some(k) = conn_k {
-        conn_index_insert(k, &arc);
+        conn_index_insert(k, oif, &arc);
     }
     if let Some(k) = conn_k6 {
-        conn_index6_insert(k, &arc);
+        conn_index6_insert(k, oif, &arc);
     }
     if let Some((ns, la, lp)) = listen_k {
         listen_index_insert(ns, la, lp, &arc);
@@ -2064,9 +2141,9 @@ pub fn remove_tcb(id: u32) {
         } else if is_listen {
             listen_index_remove(ns, la, lp, &arc);
         } else if ipv6 {
-            conn_index6_remove((ns, ra6, rp, la6, lp));
+            conn_index6_remove((ns, ra6, rp, la6, lp), &arc);
         } else {
-            conn_index_remove(conn_key(ns, ra, rp, la, lp));
+            conn_index_remove(conn_key(ns, ra, rp, la, lp), &arc);
         }
         if purge_children {
             purge_listener_children(id, &accept_queue);
@@ -2238,6 +2315,12 @@ pub fn __reset_for_test() {
         if let Some(m) = g.as_mut() {
             m.clear();
         }
+    }
+    if let Some(m) = CONN_INDEX6.lock().as_mut() {
+        m.clear();
+    }
+    if let Some(m) = LISTEN_INDEX6.lock().as_mut() {
+        m.clear();
     }
     NEXT_TCB_ID.store(1, Ordering::Relaxed);
 }
@@ -2704,7 +2787,7 @@ pub struct ConnectOptions {
     pub syn_retries: u8,
     /// `inet->inet_saddr` of a bound socket; `None` takes the route's.
     pub local_addr: Option<[u8; 4]>,
-    /// The same of an IPv6 socket (`sk->sk_v6_rcv_saddr`).
+    /// `sk->sk_v6_rcv_saddr` of a bound AF_INET6 socket, for an IPv6 peer.
     pub local_addr6: Option<[u8; 16]>,
     /// `inet->inet_num` of a bound socket, kept by `inet_hash_connect`; 0
     /// picks an ephemeral port.
@@ -2824,7 +2907,7 @@ pub fn connect_start_in(
         // lock; whoever lost the race walks on.
         let _bind = CONNECT_BIND_LOCK.lock();
         let key = conn_key(net_ns_id, remote_addr, remote_port, local_addr, local_port);
-        if conn_index_lookup(key).is_some() {
+        if conn_index_on(key, options.oif).is_some() {
             // `inet_hash_connect`: a bound port is kept unless its 4-tuple is
             // taken (`__inet_check_established` → -EADDRNOTAVAIL).
             if options.local_port != 0 {
@@ -3096,40 +3179,41 @@ pub fn connect6_errno_with_options_in(
     connect_wait(id, options)
 }
 
-/// [`connect_start_in`] for IPv6 (`tcp_v6_connect`).
+/// [`connect_start_in`] for IPv6 (`tcp_v6_connect`). A link-local peer needs
+/// `options.oif`.
 pub fn connect6_start_in(
     net_ns_id: u64,
     remote_addr: [u8; 16],
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
-    // The caller has looked for a listener on this host's own addresses: what
-    // it asks for here is a closed port. No neighbour answers for them.
-    if remote_addr == [0; 16]
-        || remote_addr == crate::ipv6::addrs::LOOPBACK
-        || crate::ipv6::addrs::is_local_in(net_ns_id, &remote_addr)
-    {
+    // The caller has looked for a listener on this host's own addresses, or
+    // for a socket bound to a device on the addresses of that device: what it
+    // asks for here is a closed port. No neighbour answers for them.
+    let own = match options.oif {
+        0 => {
+            remote_addr == [0; 16]
+                || remote_addr == crate::ipv6::addrs::LOOPBACK
+                || crate::ipv6::addrs::is_local_in(net_ns_id, &remote_addr)
+        }
+        oif => iface::by_index_in(net_ns_id, oif).is_some_and(|dev| {
+            crate::ipv6::addrs::is_local_on_in(net_ns_id, &dev.name, &remote_addr)
+        }),
+    };
+    if own {
         return Err(errno::ECONNREFUSED as i32);
     }
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &remote_addr, None);
-    let (iface_name, neighbor) = match next_hop {
-        crate::ipv6::route::NextHop::Direct(iface) => (iface, remote_addr),
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => return Err(errno::ENETUNREACH as i32),
-    };
-    if iface::lookup_in(net_ns_id, &iface_name).is_none() {
-        return Err(errno::ENETUNREACH as i32);
-    }
+    let (dev, neighbor) =
+        ipv6_tcp_route(net_ns_id, &remote_addr, options.oif).ok_or(errno::ENETUNREACH as i32)?;
     // A bound source address is kept (`sk->sk_v6_rcv_saddr`).
     let local_addr = options
         .local_addr6
         .filter(|a| *a != [0; 16])
-        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr))
+        .or_else(|| crate::ipv6::addrs::pick_source_in(net_ns_id, &dev.name, &remote_addr))
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
     // An unknown neighbour is asked for when the SYN is sent, which waits for
     // its answer; the connect fails when there is none.
-    let mac =
-        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
+    let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor).unwrap_or([0; 6]);
     let id = fresh_tcb_id();
     let (id, arc) = loop {
         let local_port = if options.local_port != 0 {
@@ -3140,8 +3224,9 @@ pub fn connect6_start_in(
         };
         // As in `connect_start_in`.
         let _bind = CONNECT_BIND_LOCK.lock();
+        // `inet6_hash_connect`, `__inet6_check_established`.
         let key = (net_ns_id, remote_addr, remote_port, local_addr, local_port);
-        if conn_index6_lookup(key).is_some() {
+        if conn_index6_on(key, options.oif).is_some() {
             if options.local_port != 0 {
                 return Err(errno::EADDRNOTAVAIL as i32);
             }
@@ -3158,6 +3243,7 @@ pub fn connect6_start_in(
             iss,
         )
         .with_net_ns(net_ns_id);
+        tcb.oif = options.oif;
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -4252,6 +4338,93 @@ pub fn set_mark(id: u32, mark: u32) -> Result<(), ()> {
     Ok(())
 }
 
+/// The device connection or listener `id` is bound to (`sk_bound_dev_if`), 0
+/// for none.
+pub fn bound_device(id: u32) -> u32 {
+    lookup_tcb(id).map_or(0, |arc| arc.lock().oif)
+}
+
+/// `SO_BINDTODEVICE` on a socket the stack holds (`sock_bindtoindex_locked`):
+/// from now on it takes only what arrives on the device `oif`, or on any for
+/// 0. A connection leaves by the route it has with that (`sk_dst_reset`), to
+/// the neighbour on it.
+pub fn set_bound_device(id: u32, oif: u32) {
+    let Some(arc) = lookup_tcb(id) else {
+        return;
+    };
+    let (net_ns_id, mark, is_ipv6, local, remote, local6, remote6, local_port, remote_port) = {
+        let mut t = arc.lock();
+        if t.oif == oif {
+            return;
+        }
+        if t.state == TcpState::Listen {
+            t.oif = oif;
+            return;
+        }
+        (
+            t.net_ns_id,
+            t.mark,
+            t.is_ipv6,
+            t.local_addr,
+            t.remote_addr,
+            t.local_addr6,
+            t.remote_addr6,
+            t.local_port,
+            t.remote_port,
+        )
+    };
+    // An unresolved next hop is all zeroes; see `emit_tcb_frame_on`.
+    let mut egress = None;
+    let mut nexthop = remote;
+    let mut mac = None;
+    let mut max_mss = u16::MAX;
+    let mss_of = |mtu: u32, headers: u32| {
+        let mss = mtu.saturating_sub(headers).max(u32::from(MIN_MSS));
+        u16::try_from(mss).unwrap_or(u16::MAX)
+    };
+    if is_ipv6 {
+        if let Some((dev, neighbor)) = ipv6_tcp_route(net_ns_id, &remote6, oif) {
+            max_mss = mss_of(dev.mtu, 60);
+            mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor);
+            if mac.is_none() {
+                crate::ipv6_stack::start_neighbor_resolution(
+                    net_ns_id, &dev.name, local6, neighbor,
+                );
+            }
+        }
+    } else if let Ok(route) = ipv4_tcp_route_marked(net_ns_id, remote, oif, 0, mark) {
+        max_mss = mss_of(route.dev.mtu, 40);
+        mac = crate::arp_cache::lookup(&route.dev.name, route.nexthop);
+        nexthop = route.nexthop;
+        egress = Some(route.dev.into());
+    }
+    {
+        let mut t = arc.lock();
+        t.oif = oif;
+        t.remote_mac = mac.unwrap_or([0; 6]);
+        t.nexthop = nexthop;
+        t.egress = egress;
+        // `sk_tx_queue_clear`.
+        t.tx_bind = None;
+        // `tcp_current_mss`: segments have to fit the new device.
+        if t.opts.peer_mss > max_mss {
+            t.opts.peer_mss = max_mss;
+            t.cong.set_mss(u32::from(max_mss));
+        }
+    }
+    if is_ipv6 {
+        let key = (net_ns_id, remote6, remote_port, local6, local_port);
+        if let Some(map) = CONN_INDEX6.lock().as_mut() {
+            conn_map_rebind(map, key, &arc, oif);
+        }
+    } else {
+        let key = conn_key(net_ns_id, remote, remote_port, local, local_port);
+        if let Some(map) = CONN_INDEX[conn_shard(&key)].lock().as_mut() {
+            conn_map_rebind(map, key, &arc, oif);
+        }
+    }
+}
+
 /// `SO_MAX_PACING_RATE` on a connection: `sk->sk_max_pacing_rate`,
 /// the ceiling `tcp_update_pacing_rate` applies from the next segment
 /// (`sk->sk_pacing_rate` is also pulled down at once, as
@@ -4274,13 +4447,7 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
         }
         return iface::for_dst_in(t.net_ns_id, t.remote_addr);
     }
-    let next_hop = crate::ipv6::route::lookup_in(t.net_ns_id, &t.remote_addr6, None);
-    let name = match next_hop {
-        crate::ipv6::route::NextHop::Direct(name)
-        | crate::ipv6::route::NextHop::Gateway { iface: name, .. } => name,
-        crate::ipv6::route::NextHop::Unreachable => return None,
-    };
-    iface::lookup_in(t.net_ns_id, &name)
+    ipv6_tcp_route(t.net_ns_id, &t.remote_addr6, t.oif).map(|(dev, _)| dev)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6122,15 +6289,31 @@ pub fn handle_segment_in(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     handle_segment_on(net_ns_id, src, dst, segment, 0);
 }
 
-/// `inet_sk_bound_dev_eq` without an L3 master: a socket bound to a device
-/// (`sk_bound_dev_if`) matches only segments that arrived on it. `dif` 0 is
-/// a caller that does not know the arrival device, and matches any socket.
-fn bound_dev_matches(tcb: &Arc<IrqSafeSpinLock<Tcb>>, dif: u32) -> bool {
-    if dif == 0 {
-        return true;
+/// The listener of a `listen_index*_group` that takes a SYN which arrived on
+/// `dif` (`inet_lhash2_lookup`, `compute_score`): one on the segment's own
+/// address before a wildcard, and of those one bound to `dif` before an
+/// unbound one. One bound to another device takes nothing. `dif` 0 is a
+/// caller that does not know the arrival device, and matches any listener.
+fn select_listener(
+    group: Vec<Arc<IrqSafeSpinLock<Tcb>>>,
+    dif: u32,
+) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    let mut best: Option<(u8, Arc<IrqSafeSpinLock<Tcb>>)> = None;
+    for listener in group {
+        let (bound, wildcard) = {
+            let l = listener.lock();
+            // The address of the other family is all zeroes.
+            (l.oif, l.local_addr == [0; 4] && l.local_addr6 == [0; 16])
+        };
+        if dif != 0 && bound != 0 && bound != dif {
+            continue;
+        }
+        let score = 2 * u8::from(!wildcard) + u8::from(bound != 0);
+        if best.as_ref().is_none_or(|(top, _)| score > *top) {
+            best = Some((score, listener));
+        }
     }
-    let bound = tcb.lock().oif;
-    bound == 0 || bound == dif
+    best.map(|(_, listener)| listener)
 }
 
 /// [`handle_segment_in`] for a segment that arrived on device `dif`.
@@ -6141,14 +6324,9 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     };
     // Find a connected-TCB match first (O(1) sharded 4-tuple index, no
     // global lock); on miss, fall back to a matching LISTEN TCB.
-    let listener = || {
-        listen_index_group(net_ns_id, dst, hdr.dst_port)
-            .into_iter()
-            .find(|listen| bound_dev_matches(listen, dif))
-    };
-    if let Some(arc) = conn_index_lookup(conn_key(net_ns_id, src, hdr.src_port, dst, hdr.dst_port))
-        .filter(|arc| bound_dev_matches(arc, dif))
-    {
+    let listener = || select_listener(listen_index_group(net_ns_id, dst, hdr.dst_port), dif);
+    let key = conn_key(net_ns_id, src, hdr.src_port, dst, hdr.dst_port);
+    if let Some(arc) = conn_index_on(key, dif) {
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
@@ -6194,16 +6372,12 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         Err(_) => return,
     };
     let key = (net_ns_id, src, hdr.src_port, dst, hdr.dst_port);
-    let listener = || {
-        listen_index6_group(net_ns_id, dst, hdr.dst_port)
-            .into_iter()
-            .find(|listen| bound_dev_matches(listen, dif))
-    };
-    if let Some(arc) = conn_index6_lookup(key).filter(|arc| bound_dev_matches(arc, dif)) {
+    let listener = || select_listener(listen_index6_group(net_ns_id, dst, hdr.dst_port), dif);
+    if let Some(arc) = conn_index6_on(key, dif) {
         if time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen6(&listen_arc, src, dst, &hdr, segment);
+                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, dif);
                 return;
             }
         }
@@ -6213,7 +6387,7 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         process_in_state(&arc, [0; 4], [0; 4], &hdr, segment);
         if crate::xfrm::espintcp::any() {
             let id = arc.lock().id;
-            crate::xfrm::espintcp::after_segment(id, 0);
+            crate::xfrm::espintcp::after_segment(id, dif);
         }
         if crate::tcp_bpf::any() {
             let id = arc.lock().id;
@@ -6222,11 +6396,13 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         return;
     }
     if let Some(listener) = listener() {
-        accept_into_listen6(&listener, src, dst, &hdr, segment);
+        accept_into_listen6(&listener, src, dst, &hdr, segment, dif);
         return;
     }
     send_stateless_rst6(
         net_ns_id,
+        0,
+        dif,
         src,
         dst,
         &hdr,
@@ -6234,8 +6410,13 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
     );
 }
 
+/// `tcp_v6_send_reset`: answer a segment that belongs to no connection. `oif`
+/// is the device of the listener it reached, if any, and `dif` the one it
+/// arrived on, which is where a link-local peer is.
 fn send_stateless_rst6(
     net_ns_id: u64,
+    oif: u32,
+    dif: u32,
     src: [u8; 16],
     dst: [u8; 16],
     hdr: &TcpHeader,
@@ -6252,7 +6433,18 @@ fn send_stateless_rst6(
             + (hdr.flags & FLAG_FIN != 0) as u32;
         (0, hdr.sequence.wrapping_add(len), FLAG_RST | FLAG_ACK)
     };
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
+    // `tcp_v6_send_response`.
+    let oif = match crate::ipv6::addrs::scope_of(&src) {
+        AddrScope::LinkLocal if oif == 0 => dif,
+        _ => oif,
+    };
+    let preferred = (oif != 0)
+        .then(|| iface::by_index_in(net_ns_id, oif))
+        .flatten();
+    let next_hop = match &preferred {
+        Some(dev) => crate::ipv6::route::lookup_preferring_in(net_ns_id, &src, &dev.name),
+        None => crate::ipv6::route::lookup_in(net_ns_id, &src, None),
+    };
     let (iface_name, neighbor) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, src),
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
@@ -6451,12 +6643,18 @@ fn accept_into_listen6(
     dst: [u8; 16],
     hdr: &TcpHeader,
     segment: &[u8],
+    dif: u32,
 ) {
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
-            let net_ns_id = listen_arc.lock().net_ns_id;
+            let (net_ns_id, oif) = {
+                let l = listen_arc.lock();
+                (l.net_ns_id, l.oif)
+            };
             send_stateless_rst6(
                 net_ns_id,
+                oif,
+                dif,
                 src,
                 dst,
                 hdr,
@@ -6481,15 +6679,19 @@ fn accept_into_listen6(
             l.port_sharing,
         )
     };
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
-    let (iface_name, neighbor) = match next_hop {
-        crate::ipv6::route::NextHop::Direct(iface) => (iface, src),
-        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
-        crate::ipv6::route::NextHop::Unreachable => return,
+    // `tcp_v6_init_req`: a link-local peer is one only on the device its SYN
+    // arrived on, so the connection is bound to that.
+    let oif = match crate::ipv6::addrs::scope_of(&src) {
+        AddrScope::LinkLocal if oif == 0 => dif,
+        _ => oif,
+    };
+    // `inet6_csk_route_req`: without a route out of the listener's device
+    // the SYN is dropped.
+    let Some((dev, neighbor)) = ipv6_tcp_route(net_ns_id, &src, oif) else {
+        return;
     };
     // The SYN-ACK waits for an unknown neighbour (`emit_tcb_frame_on`).
-    let mac =
-        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
+    let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &dev.name, &neighbor).unwrap_or([0; 6]);
     // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
     let Some(parent_listener) = claim_syn_slot(listen_arc) else {
         return;
@@ -7134,7 +7336,6 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         remote_addr,
         remote_addr6,
         remote_port,
-        oif,
         id,
         parent_listener,
     ) = {
@@ -7148,7 +7349,6 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             t.remote_addr,
             t.remote_addr6,
             t.remote_port,
-            t.oif,
             t.id,
             t.parent_listener,
         )
@@ -7156,7 +7356,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     // Only a passive-open child joins an accept queue. A simultaneous
     // open completing here is an active connect(2) owned by its
     // socket; queueing (or overflow-resetting) it would steal it.
-    parent_listener?;
+    let parent = lookup_tcb(parent_listener?);
     // EVERY LISTEN TCB on this (addr, port). Normally exactly one, but a
     // `SO_REUSEPORT`/`SO_REUSEADDR` server (e.g. a multithreaded daemon
     // with one listener per worker thread, each its own kernel TCB)
@@ -7167,7 +7367,16 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     } else {
         listen_index_group(net_ns_id, local_addr, local_port)
     };
-    group.retain(|listener| listener.lock().oif == oif);
+    // `reuseport_select_sock`: the group is the listeners like the one that
+    // took the SYN, on the same address and device.
+    let place = |listener: &Arc<IrqSafeSpinLock<Tcb>>| {
+        let l = listener.lock();
+        (l.oif, l.local_addr, l.local_addr6)
+    };
+    match parent.as_ref().map(place) {
+        Some(parent) => group.retain(|listener| place(listener) == parent),
+        None => group.clear(),
+    }
     let listen_arc = match group.len() {
         // The listener is gone (closed mid-handshake, purge already
         // claimed or about to claim this child): reset and reap it
@@ -8302,6 +8511,7 @@ pub fn signal_icmp_error(
 ) {
     signal_icmp_error_in(
         0,
+        0,
         remote_ip,
         remote_port,
         local_ip,
@@ -8312,9 +8522,12 @@ pub fn signal_icmp_error(
     );
 }
 
+/// [`signal_icmp_error`] in a namespace, for an error that arrived on the
+/// device `dif` (`inet_iif` in `tcp_v4_err`), 0 if that is not known.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
+    dif: u32,
     remote_ip: [u8; 4],
     remote_port: u16,
     local_ip: [u8; 4],
@@ -8323,13 +8536,8 @@ pub fn signal_icmp_error_in(
     icmp_code: u8,
     seq: u32,
 ) {
-    let Some(arc) = conn_index_lookup(conn_key(
-        net_ns_id,
-        remote_ip,
-        remote_port,
-        local_ip,
-        local_port,
-    )) else {
+    let key = conn_key(net_ns_id, remote_ip, remote_port, local_ip, local_port);
+    let Some(arc) = conn_index_on(key, dif) else {
         return;
     };
     let err = match icmp_type {
@@ -8348,10 +8556,12 @@ pub fn signal_icmp_error_in(
 }
 
 /// Apply an ICMPv6 error about one of our IPv6 TCP segments to its
-/// connection (`tcp_v6_err`, `net/ipv6/tcp_ipv6.c`).
+/// connection (`tcp_v6_err`, `net/ipv6/tcp_ipv6.c`). `dif` is the device the
+/// error arrived on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn signal_icmp6_error_in(
     net_ns_id: u64,
+    dif: u32,
     remote_ip: [u8; 16],
     remote_port: u16,
     local_ip: [u8; 16],
@@ -8360,8 +8570,8 @@ pub(crate) fn signal_icmp6_error_in(
     icmp_code: u8,
     seq: u32,
 ) {
-    let Some(arc) = conn_index6_lookup((net_ns_id, remote_ip, remote_port, local_ip, local_port))
-    else {
+    let key = (net_ns_id, remote_ip, remote_port, local_ip, local_port);
+    let Some(arc) = conn_index6_on(key, dif) else {
         return;
     };
     // Linux `icmpv6_err_convert` (`net/ipv6/icmp.c:1305-1369`).
@@ -8395,15 +8605,22 @@ pub fn set_pmtudisc6(id: u32, pmtudisc: u32) {
 }
 
 /// A Packet Too Big quotes the segment `seq` of the connection `flow`:
-/// (namespace, remote address and port, local address and port). Returns
-/// whether that segment can be on its way (`between(seq, snd_una, snd_nxt)` in
-/// `tcp_v6_err`). If so, the connection takes `mtu` until `expires_ns` when it
-/// is smaller than what it has, and sends what is on its way again in smaller
-/// segments (`tcp_v6_mtu_reduced`, `tcp_simple_retransmit`): that is no sign of
-/// congestion and no timeout, so neither the RTO nor the attempts change.
+/// (namespace, remote address and port, local address and port). It arrived on
+/// the device `dif`. Returns whether that segment can be on its way
+/// (`between(seq, snd_una, snd_nxt)` in `tcp_v6_err`). If so, the connection
+/// takes `mtu` until `expires_ns` when it is smaller than what it has, and
+/// sends what is on its way again in smaller segments (`tcp_v6_mtu_reduced`,
+/// `tcp_simple_retransmit`): that is no sign of congestion and no timeout, so
+/// neither the RTO nor the attempts change.
 #[inline(never)]
-pub(crate) fn packet_too_big6(flow: ConnKey6, seq: u32, mtu: u32, expires_ns: u64) -> bool {
-    let Some(arc) = conn_index6_lookup(flow) else {
+pub(crate) fn packet_too_big6(
+    flow: ConnKey6,
+    dif: u32,
+    seq: u32,
+    mtu: u32,
+    expires_ns: u64,
+) -> bool {
+    let Some(arc) = conn_index6_on(flow, dif) else {
         return false;
     };
     let resend = {

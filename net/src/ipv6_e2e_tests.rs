@@ -55,6 +55,8 @@ use crate::pkt_ipv6::{
 };
 use crate::resolv_conf;
 
+mod bound_device;
+
 // ── TX-capture cell ─────────────────────────────────────────────────
 //
 // Each smoke registers a fresh capture fn and drains after each step.

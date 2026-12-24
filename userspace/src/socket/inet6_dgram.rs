@@ -14,7 +14,7 @@ const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const DGRAM_TRUESIZE_OVERHEAD: usize = 576;
 
-fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
+pub(super) fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
     if addr[..10] == [0; 10] && addr[10..12] == [0xff, 0xff] {
         Some([addr[12], addr[13], addr[14], addr[15]])
     } else {

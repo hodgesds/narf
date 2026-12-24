@@ -2442,25 +2442,61 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
 impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
-    fn update_listener_device(&self) {
+    fn update_bound_device(&self) {
         if !matches!(self.domain, AF_INET | AF_INET6) || self.kind != SOCK_STREAM {
             return;
         }
         self.tcp_update_bind();
-        if let SocketState::InetListener {
-            listen_id: Some(id),
-            ..
-        }
-        | SocketState::Inet6Listener {
-            listen_id: Some(id),
-            ..
-        } = &*self.state.lock()
-        {
-            if let Some(tcb) = narf_net::tcp_stack::lookup_tcb(*id) {
+        let connection = match &*self.state.lock() {
+            SocketState::InetListener {
+                listen_id: Some(id),
+                ..
+            }
+            | SocketState::Inet6Listener {
+                listen_id: Some(id),
+                ..
+            } => {
                 let oif = self.options.lock().bindtodevice_index;
-                tcb.lock().oif = oif;
+                narf_net::tcp::core::set_bound_device(*id, oif);
+                return;
+            }
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                *tcb_id
+            }
+            _ => return,
+        };
+        // A connection asks for its new neighbour, so not under the lock, but
+        // until it has the device that the option names by then.
+        loop {
+            let oif = self.options.lock().bindtodevice_index;
+            narf_net::tcp::core::set_bound_device(connection, oif);
+            if self.options.lock().bindtodevice_index == oif {
+                return;
             }
         }
+    }
+
+    /// Bind the socket to the device `ifindex`, 0 for none
+    /// (`sk->sk_bound_dev_if`), as `SO_BINDTODEVICE` reports it.
+    fn set_device_option(&self, ifindex: u32) {
+        let name = (ifindex != 0)
+            .then(|| sockopt::ifindex_name(self.net_ns_id(), ifindex))
+            .flatten();
+        let mut o = self.options.lock();
+        o.bindtodevice_index = ifindex;
+        o.bindtodevice = name;
+    }
+
+    /// `ipv6_iface_scope_id(addr, sk->sk_bound_dev_if)`: the `sin6_scope_id`
+    /// of a stream socket's name is the device it is bound to when the
+    /// address is link-local, else 0.
+    fn stream_sockaddr_in6(&self, addr: [u8; 16], port: u16) -> SockAddr {
+        let scope_id = if inet6_is_link_local(&addr) {
+            self.options.lock().bindtodevice_index
+        } else {
+            0
+        };
+        make_sockaddr_in6_scoped(addr, port, scope_id)
     }
 
     /// Called at every point a socket is wired to a kernel TCB (listen,
@@ -4253,14 +4289,16 @@ impl SocketFile {
                 family: AF_UNIX,
                 body: a.to_body(),
             }),
-            SocketState::Inet6Listener { addr, port, .. } => Some(make_sockaddr_in6(*addr, *port)),
+            SocketState::Inet6Listener { addr, port, .. } => {
+                Some(self.stream_sockaddr_in6(*addr, *port))
+            }
             SocketState::Inet6Connected {
                 local_addr,
                 local_port,
                 ..
-            } => Some(make_sockaddr_in6(*local_addr, *local_port)),
+            } => Some(self.stream_sockaddr_in6(*local_addr, *local_port)),
             SocketState::Inet6Wired { tcb_id, .. } => narf_net::tcp_stack::endpoints6(*tcb_id)
-                .map(|(local, port, _, _)| make_sockaddr_in6(local, port)),
+                .map(|(local, port, _, _)| self.stream_sockaddr_in6(local, port)),
             _ => None,
         }
     }
@@ -4326,13 +4364,13 @@ impl SocketFile {
                 peer_addr,
                 peer_port,
                 ..
-            } => Some(make_sockaddr_in6(*peer_addr, *peer_port)),
+            } => Some(self.stream_sockaddr_in6(*peer_addr, *peer_port)),
             SocketState::Inet6Wired {
                 tcb_id,
                 peer_addr,
                 peer_port,
             } => narf_net::tcp_stack::has_peer_name(*tcb_id)
-                .then(|| make_sockaddr_in6(*peer_addr, *peer_port)),
+                .then(|| self.stream_sockaddr_in6(*peer_addr, *peer_port)),
             _ => None,
         }
     }
@@ -4705,6 +4743,12 @@ fn read_u32(value: &[u8]) -> Result<u32, SockError> {
         .first_chunk()
         .map(|int| u32::from_ne_bytes(*int))
         .ok_or(SockError::InvalidArg)
+}
+
+/// `ipv6_addr_type(addr) & IPV6_ADDR_LINKLOCAL`: an address that names a host
+/// only together with a device.
+fn inet6_is_link_local(addr: &[u8; 16]) -> bool {
+    narf_net::ipv6::addrs::scope_of(addr) == narf_net::ipv6::addrs::AddrScope::LinkLocal
 }
 
 /// `do_ip_setsockopt`'s int decode: a full int when `optlen >= 4`, else the
@@ -10180,7 +10224,7 @@ impl SocketFile {
                     opts.bindtodevice_index = idx;
                 }
                 drop(opts);
-                self.update_listener_device();
+                self.update_bound_device();
                 SocketOpResult::Ok(0)
             }
             (SOL_SOCKET, SO_TYPE)
@@ -12420,6 +12464,8 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // The listener may be bound to another device since.
+                        child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
@@ -12651,8 +12697,12 @@ impl SocketFile {
                     None,
                 );
                 // `sk_clone_lock`: the child starts with the listener's
-                // timestamping state.
+                // timestamping state and device.
                 server_end.inherit_tstamp(&listener);
+                let bound = listener.options.lock().bindtodevice_index;
+                if bound != 0 {
+                    server_end.set_device_option(bound);
+                }
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
                     server_end.set_net_namespace(namespace);
@@ -13849,15 +13899,28 @@ impl SocketFile {
                 // `__inet6_bind`: a foreign family → EAFNOSUPPORT, then the
                 // privileged-port check (EACCES), double bind (EINVAL) and the
                 // port conflict (EADDRINUSE).
-                let (ip, port) = match inet6_sockaddr(&addr) {
+                let (ip, port, scope_id) = match inet6_sockaddr_scoped(&addr) {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if sockopt::is_multicast_v6(&ip) {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
                 if self.port_denied(port) {
                     return SocketOpResult::Err(SockError::Access);
                 }
+                if Self::inet_portless(&self.state.lock()).is_none() {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
+                if let Err(e) = self.inet6_bind_address(ip, scope_id) {
+                    return SocketOpResult::Err(e);
+                }
                 let mut state = self.state.lock();
                 if Self::inet_portless(&state).is_some() {
+                    // Once there is a port, IPV6_V6ONLY cannot change.
+                    if inet6_dgram::mapped_v4(&ip).is_some() && self.options.lock().ipv6_v6only {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
                     let port = match self.tcp_bind_port(TcpAddr::V6(ip), port) {
                         Ok(p) => p,
                         Err(e) => return SocketOpResult::Err(e),
@@ -13960,6 +14023,9 @@ impl SocketFile {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
                         *child.options.lock() = self.options.lock().clone();
+                        // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
+                        // for a link-local peer is where its SYN arrived.
+                        child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
                         child.apply_tcp_options_to_tcb(child_id);
                         let (_, _, peer_addr, peer_port) =
@@ -14034,90 +14100,34 @@ impl SocketFile {
                 if !Self::inet_stream_connectable(&self.state.lock()) {
                     return SocketOpResult::Err(SockError::AlreadyConnected);
                 }
-                let (ip, port) = match inet6_sockaddr(&addr) {
+                let (ip, port, scope_id) = match inet6_sockaddr_scoped(&addr) {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                // Mirror the IPv4 local-destination guard so a wildcard `[::]`
-                // listener only catches local addresses (unspecified `::`,
-                // `::1`, v4-mapped local addresses, or configured interface
-                // addresses in this namespace), never remote destinations.
-                let listener = {
-                    let unspecified = [0u8; 16];
-                    let net_ns_id = self.net_ns_id();
-                    let is_v4_mapped_local = ip[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
-                        && (ip[12..16] == [0, 0, 0, 0]
-                            || narf_net::iface::is_local_addr_in(
-                                net_ns_id,
-                                [ip[12], ip[13], ip[14], ip[15]],
-                            ));
-                    let is_local = ip == unspecified
-                        || ip == IN6ADDR_LOOPBACK
-                        || is_v4_mapped_local
-                        || narf_net::ipv6::addrs::is_local_in(net_ns_id, &ip);
-                    if is_local {
-                        // A connection to `::1` arrives on loopback, one to
-                        // another address of this host on that address's
-                        // device, and one from a bound socket on its device.
-                        let bound = self.options.lock().bindtodevice_index;
-                        let local_dev = if bound != 0 {
-                            bound
-                        } else {
-                            inet6_dgram::local_arrival_ifindex(net_ns_id, &ip, 0)
-                        };
-                        let listeners = INET6_LISTENERS.lock();
-                        let (map, addrs) = (listeners.as_ref(), [ip, unspecified]);
-                        inet_listen::listener_for(map, net_ns_id, addrs, port, local_dev)
-                    } else {
-                        None
-                    }
+                // `tcp_v6_connect`: an unspecified destination means loopback.
+                let ip = if ip == [0u8; 16] {
+                    IN6ADDR_LOOPBACK
+                } else {
+                    ip
                 };
-                let listener = match listener {
-                    Some(l) => l,
-                    None => {
-                        let (syn_retries, port_range) = {
-                            let o = self.options.lock();
-                            (o.tcp_syncnt as u8, o.ext.ip_local_port_range)
-                        };
-                        // As for IPv4, a bound socket keeps its name.
-                        let bound = match &*self.state.lock() {
-                            SocketState::Inet6Listener {
-                                addr,
-                                port,
-                                listening: false,
-                                ..
-                            } => Some((*addr, *port)),
-                            _ => None,
-                        };
-                        let options = narf_net::tcp_stack::ConnectOptions {
-                            syn_retries,
-                            local_addr6: bound.map(|(addr, _)| addr),
-                            local_port: bound.map_or(0, |(_, port)| port),
-                            port_range,
-                            port_sharing: self.tcp_port_sharing(),
-                            ..Default::default()
-                        };
-                        match narf_net::tcp_stack::connect6_start_in(
-                            self.net_ns_id(),
-                            ip,
-                            port,
-                            options,
-                        ) {
-                            Ok(tcb_id) => {
-                                return self.inet_connect_begun(
-                                    tcb_id,
-                                    SocketState::Inet6Wired {
-                                        tcb_id,
-                                        peer_addr: ip,
-                                        peer_port: port,
-                                    },
-                                );
-                            }
-                            Err(errno) => {
-                                return SocketOpResult::Err(SockError::from_stack(errno));
-                            }
-                        }
-                    }
+                let oif = match self.inet6_connect_device(&ip, scope_id) {
+                    Ok(oif) => oif,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
+                // As for IPv4, only a connection to an address of this host
+                // looks for a listener here, so that a wildcard `[::]` one
+                // never takes a connection to a remote destination.
+                let Some(local_dev) = self.inet6_local_device(&ip, oif) else {
+                    return self.inet6_connect_remote(ip, port, oif);
+                };
+                let listener = {
+                    let net_ns_id = self.net_ns_id();
+                    let listeners = INET6_LISTENERS.lock();
+                    let (map, addrs) = (listeners.as_ref(), [ip, [0u8; 16]]);
+                    inet_listen::listener_for(map, net_ns_id, addrs, port, local_dev)
+                };
+                let Some(listener) = listener else {
+                    return SocketOpResult::Err(SockError::ConnectionRefused);
                 };
                 // #1995 staging seam (kernel-test only): an armed hook runs
                 // here, after the registry lookup cloned the listener `Arc`
@@ -14132,16 +14142,9 @@ impl SocketFile {
                         hook(&listener);
                     }
                 }
-                // `tcp_v6_connect`: an unspecified destination means
-                // loopback (`if (ipv6_addr_any(&usin->sin6_addr)) ... =
-                // in6addr_loopback`); the source address and port are chosen
-                // as for IPv4, and the accepted child mirrors the four-tuple.
-                let dst_ip = if ip == [0u8; 16] {
-                    IN6ADDR_LOOPBACK
-                } else {
-                    ip
-                };
-                let (src_ip, src_port, claimed) = match self.inet6_loopback_source(dst_ip, port) {
+                // The source address and port are chosen as for IPv4, and the
+                // accepted child mirrors the four-tuple.
+                let (src_ip, src_port, claimed) = match self.inet6_loopback_source(ip, port) {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
@@ -14156,6 +14159,10 @@ impl SocketFile {
                     None,
                 );
                 server_end.inherit_tstamp(&listener);
+                // The device of `ir_iif`, as for a connection from elsewhere.
+                if inet6_is_link_local(&ip) || listener.options.lock().bindtodevice_index != 0 {
+                    server_end.set_device_option(local_dev);
+                }
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
                     server_end.set_net_namespace(namespace);
@@ -14167,11 +14174,11 @@ impl SocketFile {
                         rx: a_to_b.clone(),
                         peer_addr: src_ip,
                         peer_port: src_port,
-                        local_addr: dst_ip,
+                        local_addr: ip,
                         local_port: port,
                     };
                 }
-                server_end.tcp_inherit_port(&listener, TcpAddr::V6(dst_ip), port);
+                server_end.tcp_inherit_port(&listener, TcpAddr::V6(ip), port);
                 {
                     let mut lst = listener.state.lock();
                     if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
@@ -14215,7 +14222,7 @@ impl SocketFile {
                     *state = SocketState::Inet6Connected {
                         tx: a_to_b,
                         rx: b_to_a,
-                        peer_addr: dst_ip,
+                        peer_addr: ip,
                         peer_port: port,
                         local_addr: src_ip,
                         local_port: src_port,
@@ -14305,6 +14312,178 @@ impl SocketFile {
                 }
             }
             _ => SocketOpResult::Err(SockError::NotSupported),
+        }
+    }
+
+    /// The address part of `__inet6_bind` for a stream socket. A link-local
+    /// address needs a device: the one `sin6_scope_id` names, which the
+    /// socket is then bound to, or the one it is bound to already (EINVAL
+    /// without either). Any address but the unspecified one has to be this
+    /// host's and not tentative (EADDRNOTAVAIL, `ipv6_chk_addr`), a link-local
+    /// one or `::1` on that device.
+    fn inet6_bind_address(&self, ip: [u8; 16], scope_id: u32) -> Result<(), SockError> {
+        let ns = self.net_ns_id();
+        let (v6only, freebind, mut device) = {
+            let o = self.options.lock();
+            (
+                o.ipv6_v6only,
+                o.ip_freebind || o.ext.ip_transparent,
+                o.bindtodevice_index,
+            )
+        };
+        if let Some(v4) = inet6_dgram::mapped_v4(&ip) {
+            if v6only {
+                return Err(SockError::InvalidArg);
+            }
+            return if inet4_bindable(ns, u32::from_be_bytes(v4), freebind) {
+                Ok(())
+            } else {
+                Err(SockError::AddrNotAvail)
+            };
+        }
+        if ip == [0u8; 16] {
+            return Ok(());
+        }
+        let link_local = inet6_is_link_local(&ip);
+        if link_local && scope_id != 0 {
+            device = scope_id;
+        }
+        if link_local && device == 0 {
+            return Err(SockError::InvalidArg);
+        }
+        if device != 0 && sockopt::ifindex_name(ns, device).is_none() {
+            return Err(SockError::NoDevice);
+        }
+        let has = if ip == IN6ADDR_LOOPBACK {
+            self.inet6_local_device(&ip, device).is_some()
+        } else {
+            narf_net::ipv6::addrs::snapshot_in(ns).iter().any(|a| {
+                a.addr == ip
+                    && a.ifindex != 0
+                    && u32::from(a.flags) & narf_net::netlink_route::IFA_F_TENTATIVE == 0
+                    && (!link_local || a.ifindex == device)
+            })
+        };
+        if !freebind && !has {
+            return Err(SockError::AddrNotAvail);
+        }
+        if link_local && scope_id != 0 {
+            self.set_device_option(scope_id);
+        }
+        Ok(())
+    }
+
+    /// The address checks of `tcp_v6_connect`, and the device the connection
+    /// is bound to, 0 for none. A link-local peer binds the socket to the
+    /// device `sin6_scope_id` names.
+    fn inet6_connect_device(&self, ip: &[u8; 16], scope_id: u32) -> Result<u32, SockError> {
+        if sockopt::is_multicast_v6(ip) {
+            return Err(SockError::NetUnreach);
+        }
+        let (bound, v6only) = {
+            let o = self.options.lock();
+            (o.bindtodevice_index, o.ipv6_v6only)
+        };
+        if v6only && inet6_dgram::mapped_v4(ip).is_some() {
+            return Err(SockError::NetUnreach);
+        }
+        if !inet6_is_link_local(ip) {
+            return Ok(bound);
+        }
+        match (bound, scope_id) {
+            (0, 0) => Err(SockError::InvalidArg),
+            (0, _) => {
+                self.set_device_option(scope_id);
+                self.update_bound_device();
+                Ok(scope_id)
+            }
+            (_, 0) => Ok(bound),
+            _ if bound == scope_id => Ok(bound),
+            _ => Err(SockError::InvalidArg),
+        }
+    }
+
+    /// The device a packet from this host to `ip` arrives on, when `ip` is an
+    /// address of this host: `lo` for `::1`, and for any other the device
+    /// that has it (`ip6_rcv_core`: `IP6CB(skb)->iif`). `None` is an address
+    /// elsewhere, or for a socket bound to the device `oif` one that is not
+    /// on that device: no local route leads there (`rt6_score_route`).
+    fn inet6_local_device(&self, ip: &[u8; 16], oif: u32) -> Option<u32> {
+        let ns = self.net_ns_id();
+        if let Some(v4) = inet6_dgram::mapped_v4(ip) {
+            let local = v4 == [0; 4] || narf_net::iface::is_local_addr_in(ns, v4);
+            return local.then_some(if oif == 0 {
+                sockopt::LOOPBACK_IFINDEX
+            } else {
+                oif
+            });
+        }
+        if *ip == IN6ADDR_LOOPBACK {
+            return (oif == 0 || oif == sockopt::LOOPBACK_IFINDEX)
+                .then_some(sockopt::LOOPBACK_IFINDEX);
+        }
+        narf_net::ipv6::addrs::snapshot_in(ns)
+            .into_iter()
+            .filter(|a| a.addr == *ip && a.ifindex != 0)
+            .map(|a| a.ifindex)
+            .find(|dev| oif == 0 || *dev == oif)
+    }
+
+    /// `tcp_v6_connect` to another host: send the SYN from the socket's bound
+    /// address and port, by the routes of the device `oif` it is bound to.
+    /// LINUX-GAP: `tcp_v6_connect` opens an IPv4 connection to a v4-mapped
+    /// address; here only one of this host can be reached.
+    fn inet6_connect_remote(
+        self: &Arc<Self>,
+        peer_addr: [u8; 16],
+        peer_port: u16,
+        oif: u32,
+    ) -> SocketOpResult {
+        if inet6_dgram::mapped_v4(&peer_addr).is_some() {
+            return SocketOpResult::Err(SockError::NetUnreach);
+        }
+        let (syn_retries, port_range, priority, mark) = {
+            let o = self.options.lock();
+            (
+                o.tcp_syncnt as u8,
+                o.ext.ip_local_port_range,
+                o.ext.priority,
+                o.ext.mark,
+            )
+        };
+        // As for IPv4, a bound socket keeps its name.
+        let bound = match &*self.state.lock() {
+            SocketState::Inet6Listener {
+                addr,
+                port,
+                listening: false,
+                ..
+            } => Some((*addr, *port)),
+            _ => None,
+        };
+        let options = narf_net::tcp_stack::ConnectOptions {
+            syn_retries,
+            local_addr6: bound.map(|(addr, _)| addr),
+            local_port: bound.map_or(0, |(_, port)| port),
+            port_range,
+            oif,
+            priority,
+            mark,
+            port_sharing: self.tcp_port_sharing(),
+            ..Default::default()
+        };
+        let started =
+            narf_net::tcp_stack::connect6_start_in(self.net_ns_id(), peer_addr, peer_port, options);
+        match started {
+            Ok(tcb_id) => self.inet_connect_begun(
+                tcb_id,
+                SocketState::Inet6Wired {
+                    tcb_id,
+                    peer_addr,
+                    peer_port,
+                },
+            ),
+            Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
         }
     }
 
@@ -16292,8 +16471,8 @@ const INADDR_LOOPBACK: u32 = 0x7F00_0001;
 /// `in6addr_loopback`, `::1`.
 const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
-/// AF_INET6 listener registry keyed by (ipv6, port). Same loopback-
-/// only constraint as INET_LISTENERS.
+/// AF_INET6 listener registry, grouped by namespace, address and port. Same
+/// loopback-only constraint as INET_LISTENERS.
 static INET6_LISTENERS: IrqSafeSpinLock<Option<Inet6Map>> = IrqSafeSpinLock::new(None);
 
 /// Test-only staging seam for the #1995 ghost-connect window, AF_INET6
