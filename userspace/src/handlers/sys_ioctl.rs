@@ -794,10 +794,16 @@ impl DrmSyncFile {
             let cell = pending.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
             if self.ready.set(cell.clone()).is_ok() {
                 if let Some(cell) = cell {
-                    narf_scheduler::spawn(Self::watch_completion(
-                        Arc::downgrade(&cell),
-                        self.points.iter().map(SyncPoint::fork).collect(),
-                    ));
+                    // On any CPU, as Linux runs the callback wherever the
+                    // fence signals. The watch has its own points and shares
+                    // only the level with the pollers.
+                    narf_scheduler::spawn_with_spec(
+                        Self::watch_completion(
+                            Arc::downgrade(&cell),
+                            self.points.iter().map(SyncPoint::fork).collect(),
+                        ),
+                        narf_scheduler::TaskSpec::kernel_any(),
+                    );
                 }
             }
         }

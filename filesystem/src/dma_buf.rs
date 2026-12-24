@@ -442,7 +442,13 @@ impl DmaBufPoll {
         if self.active.fetch_or(event, Ordering::AcqRel) & event != 0 {
             return;
         }
-        narf_scheduler::spawn(Self::fence_cb(Arc::downgrade(self), event, fence));
+        // On any CPU, as Linux runs the callback wherever the fence signals.
+        // It looks at the fence the way the pollers do, in their system calls,
+        // and `active` and the wait queue are shared with those already.
+        narf_scheduler::spawn_with_spec(
+            Self::fence_cb(Arc::downgrade(self), event, fence),
+            narf_scheduler::TaskSpec::kernel_any(),
+        );
     }
 
     /// `dma_fence_add_callback(fence, .., dma_buf_poll_cb)`: once `fence`
@@ -876,6 +882,37 @@ mod poll_tests {
     kernel_test_in!(
         "filesystem/dma_buf",
         dma_buf_poll_wakes_when_another_task_signals_the_fence
+    );
+
+    /// The fence callback may run on any CPU: with this one, the boot CPU,
+    /// stuck in one long poll, a signalled fence still wakes the poller.
+    fn dma_buf_poll_wakes_without_the_boot_cpu() -> TestResult {
+        let buffer = DmaBufObject::new();
+        let writer = Fence::pending();
+        buffer.resv.add_fence(writer.clone(), DmaResvUsage::Write);
+        let (count, waker) = counting_waker();
+        let mut parked = false;
+        let woke = narf_scheduler::__wait_off_this_cpu_for_test(
+            || {
+                parked = buffer.arm_readiness(POLLER, POLL_IN, &waker).is_pending();
+                writer.done.store(true, Ordering::Release);
+                writer.irq.set(POLL_IN, 0);
+            },
+            || count.0.load(Ordering::SeqCst) != 0,
+            5_000_000_000,
+        );
+        buffer.disarm_readiness(POLLER);
+        if !parked {
+            return TestResult::Fail("buffer readable while its writer is pending");
+        }
+        if !woke {
+            return TestResult::Fail("the fence callback waited for the boot CPU");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/dma_buf",
+        dma_buf_poll_wakes_without_the_boot_cpu
     );
 
     /// An epoll registration stays on `dmabuf->poll`: a later fence, seen
