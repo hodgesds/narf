@@ -645,7 +645,8 @@ pub fn clear_shootdown_hook() {
 }
 
 /// Local INVLPG followed by a cross-CPU broadcast when the hook is
-/// installed. Use this from any path that *mutates* an existing
+/// installed, in one section in which the caller cannot move to another CPU
+/// (see [`invlpg_global_range`]). Use this from any path that *mutates* an existing
 /// mapping (remap or unmap) where stale TLB entries on peer CPUs
 /// would matter. Fresh mappings can use `invlpg` directly — no peer
 /// has the entry cached.
@@ -653,17 +654,19 @@ pub fn clear_shootdown_hook() {
 /// # Safety
 /// Same as `invlpg`.
 pub unsafe fn invlpg_global(virt: VirtAddr) {
-    // SAFETY: caller upholds invlpg's contract.
-    unsafe {
-        invlpg(virt);
-        flush_nonglobal_all_pcids_local();
-    }
-    let h = SHOOTDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
-    if h != 0 {
-        // SAFETY: stored as `TlbShootdownHook as usize`.
-        let f: TlbShootdownHook = unsafe { core::mem::transmute(h) };
-        f(virt.raw());
-    }
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: caller upholds invlpg's contract.
+        unsafe {
+            invlpg(virt);
+            flush_nonglobal_all_pcids_local();
+        }
+        let h = SHOOTDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
+        if h != 0 {
+            // SAFETY: stored as `TlbShootdownHook as usize`.
+            let f: TlbShootdownHook = unsafe { core::mem::transmute(h) };
+            f(virt.raw());
+        }
+    });
 }
 
 /// Optional cross-CPU TLB-shootdown range hook, paired with
@@ -681,7 +684,13 @@ pub fn set_range_shootdown_hook(hook: TlbShootdownRangeHook) {
 
 /// Local INVLPG over a contiguous range followed by a single-IPI
 /// cross-CPU broadcast when the range hook is installed. Falls back
-/// to per-page `invlpg_global` calls if the range hook is absent.
+/// to the single-page hook per page if the range hook is absent.
+///
+/// The broadcast names every CPU but the one that sends it, so that CPU must
+/// be the one that ran the local half. Interrupts stay masked across both, and
+/// the caller cannot move in between (Linux `flush_tlb_kernel_range` holds
+/// `preempt_disable`). The broadcast's wait masks them in any case and serves
+/// other CPUs' requests meanwhile. A receiver runs the same INVLPGs masked.
 ///
 /// # Safety
 /// Each page in `[va_base, va_base + pages*4096)` must have
@@ -690,18 +699,21 @@ pub unsafe fn invlpg_global_range(va_base: VirtAddr, pages: u64) {
     if pages == 0 {
         return;
     }
-    // Local INVLPG over each page, then every other PCID's copies.
-    for k in 0..pages {
-        let v = VirtAddr::new(va_base.raw() + k * 4096);
-        // SAFETY: per the function contract.
-        unsafe {
-            invlpg(v);
+    narf_lib::sync::without_interrupts(|| {
+        // Local INVLPG over each page, then every other PCID's copies.
+        for k in 0..pages {
+            let v = VirtAddr::new(va_base.raw() + k * 4096);
+            // SAFETY: per the function contract.
+            unsafe {
+                invlpg(v);
+            }
         }
-    }
-    // SAFETY: CPL=0 per the function contract.
-    unsafe { flush_nonglobal_all_pcids_local() };
-    // SAFETY: the local half was completed above for this exact range.
-    unsafe { invlpg_remote_range(va_base, pages) };
+        // SAFETY: CPL=0 per the function contract.
+        unsafe { flush_nonglobal_all_pcids_local() };
+        // SAFETY: the local half was completed above for this exact range, on
+        // this CPU, with interrupts masked since.
+        unsafe { invlpg_remote_range(va_base, pages) };
+    });
 }
 
 /// Per-CPU memo of CPUID(7,0).EBX[10] (INVPCID): 0 unknown, 1 absent,
@@ -759,13 +771,15 @@ pub unsafe fn flush_nonglobal_all_pcids_local() {
         unsafe { narf_arch::x86_64::pcid::invpcid_all_without_globals() };
     } else {
         use narf_arch::x86_64::cr::{read_cr4, write_cr4, CR4_PGE};
+        // Masked so that the value written back is this CPU's own and current,
+        // as in Linux.
         // SAFETY: each write differs from the previous value only in PGE;
         // any change of CR4.PGE invalidates all TLB entries for all PCIDs.
-        unsafe {
+        narf_lib::sync::without_interrupts(|| unsafe {
             let cr4 = read_cr4();
             write_cr4(cr4 ^ CR4_PGE);
             write_cr4(cr4);
-        }
+        });
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -777,8 +791,9 @@ pub unsafe fn flush_nonglobal_all_pcids_local() {
 /// ack-wait per page.
 ///
 /// Leaves are cleared under one `pt_lock` hold per batch of
-/// [`KERNEL_UNMAP_BATCH`] pages with a local INVLPG each; the lock is dropped
-/// before the cross-CPU invalidation (every online peer, idle ones included,
+/// [`KERNEL_UNMAP_BATCH`] pages; the lock is dropped before the invalidation,
+/// which covers this CPU and then the others without letting the caller move
+/// in between (every online peer, idle ones included,
 /// as `flush_tlb_kernel_range` does — a kernel mapping has no address-space
 /// owner to narrow by), then the batch's frames are released. Absent leaves
 /// are skipped. Returns the number of leaves removed.
@@ -804,19 +819,17 @@ pub unsafe fn unmap_kernel_pages(
                 let va = VirtAddr::new(chunk.raw() + k as u64 * 4096);
                 *slot = if is_canonical(va) {
                     // SAFETY: lock held, canonical and page-aligned (`base`
-                    // is); local INVLPG only, the batch flush follows.
-                    unsafe { unmap_4kb_locked(root, va, false, true) }.map_or(0, |pa| pa.raw())
+                    // is); the batch flush follows.
+                    unsafe { unmap_4kb_locked(root, va, false, false) }.map_or(0, |pa| pa.raw())
                 } else {
                     0
                 };
             }
         }
-        // SAFETY: every leaf of the chunk was cleared above and locally
-        // invalidated; this completes the other PCIDs and the peers.
-        unsafe {
-            flush_nonglobal_all_pcids_local();
-            invlpg_remote_range(chunk, n);
-        }
+        // Every CPU, this one included: the caller may be on another CPU by now
+        // than the one that cleared the leaves.
+        // SAFETY: every leaf of the chunk was cleared above.
+        unsafe { invlpg_global_range(chunk, n) };
         for &frame in frames.iter().take(n as usize) {
             if frame != 0 {
                 removed += 1;
@@ -832,14 +845,14 @@ pub unsafe fn unmap_kernel_pages(
 /// kernel stack is one batch. Bounded so the frame buffer stays small.
 pub const KERNEL_UNMAP_BATCH: usize = 32;
 
-/// Broadcast a range invalidation to peer CPUs without repeating the current
-/// CPU's invalidation. This is the second half of a batched page-table helper
-/// that already retired its local translations while holding the root lock.
+/// The second half of [`invlpg_global_range`]: broadcast a range invalidation
+/// to every CPU but this one.
 ///
 /// # Safety
 /// The caller must have completed a local invalidation covering the complete
-/// range after its final page-table write.
-pub(crate) unsafe fn invlpg_remote_range(va_base: VirtAddr, pages: u64) {
+/// range after its final page-table write, on this CPU, and must have kept
+/// interrupts masked from there to here.
+unsafe fn invlpg_remote_range(va_base: VirtAddr, pages: u64) {
     if pages == 0 {
         return;
     }
@@ -886,19 +899,22 @@ pub(crate) unsafe fn flush_user_tlb_local() {
         // SAFETY: INVPCID gated on support + PCIDE.
         unsafe { narf_arch::x86_64::pcid::invpcid_all_without_globals() };
     } else {
+        // Masked, or the caller could move in between and load the CR3 of the
+        // CPU it left, as in Linux `native_flush_tlb_local`.
         // SAFETY: rewriting the current CR3 at CPL=0 is always legal and
         // flushes all non-global entries (PCIDE=0 ⇒ single context).
-        unsafe {
+        narf_lib::sync::without_interrupts(|| unsafe {
             let c: u64;
             core::arch::asm!("mov {0}, cr3", out(reg) c, options(nomem, nostack, preserves_flags));
             core::arch::asm!("mov cr3, {0}", in(reg) c, options(nomem, nostack, preserves_flags));
-        }
+        });
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Flush EVERY non-global TLB entry — locally and (when the hook is
-/// installed) on every peer CPU with a single broadcast IPI. User
+/// installed) on every peer CPU with a single broadcast IPI, in one section
+/// as [`invlpg_global_range`]. User
 /// PTEs are never GLOBAL, so this covers any stale user-half entry
 /// regardless of which address space / PCID it belongs to. This is
 /// the Linux `flush_tlb_mm` analogue used by whole-AS batch
@@ -909,14 +925,16 @@ pub(crate) unsafe fn flush_user_tlb_local() {
 /// CPL=0 only. Callers relying on this for frame-reuse safety must
 /// call it BEFORE freeing the frames the walk unmapped.
 pub unsafe fn flush_user_tlb_all_cpus() {
-    // SAFETY: forwarded CPL=0 contract.
-    unsafe { flush_user_tlb_local() };
-    let h = FULL_SHOOTDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
-    if h != 0 {
-        // SAFETY: stored as `TlbFullShootdownHook as usize`.
-        let f: TlbFullShootdownHook = unsafe { core::mem::transmute(h) };
-        f();
-    }
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: forwarded CPL=0 contract.
+        unsafe { flush_user_tlb_local() };
+        let h = FULL_SHOOTDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
+        if h != 0 {
+            // SAFETY: stored as `TlbFullShootdownHook as usize`.
+            let f: TlbFullShootdownHook = unsafe { core::mem::transmute(h) };
+            f();
+        }
+    });
 }
 
 /// Invalidate the TLB for a single virtual address via `INVLPG`.
@@ -1558,7 +1576,8 @@ fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
 /// [`PtFlags::SOFT_CLEAN`] it stays read-only (`can_change_pte_writable`).
 /// The helper performs per-page INVLPG for runs up to 512 pages and one local
 /// non-global flush for larger runs. A caller whose address space can be active
-/// on peer CPUs must follow with [`invlpg_remote_range`] or a full remote flush.
+/// on peer CPUs must follow with a `tlb_shootdown` request, which covers this
+/// CPU again, since the caller may have moved.
 ///
 /// On failure, earlier replacements remain installed and every changed page in
 /// the span is locally invalidated before return.
@@ -1922,12 +1941,10 @@ pub unsafe fn free_empty_pt(root: PhysAddr, virt: VirtAddr) -> bool {
     if !freed {
         return false;
     }
-    // SAFETY: CPL=0; one page of the granule reaches every CPU's handler,
-    // whose INVLPG plus all-PCID flush drops all paging-structure caches.
-    unsafe {
-        flush_nonglobal_all_pcids_local();
-        invlpg_remote_range(VirtAddr::new(virt.raw() & !0x1F_FFFF), 1);
-    }
+    // SAFETY: CPL=0; one page of the granule is enough on every CPU, this one
+    // included: INVLPG plus the all-PCID flush drops all paging-structure
+    // caches.
+    unsafe { invlpg_global_range(VirtAddr::new(virt.raw() & !0x1F_FFFF), 1) };
     for frame in detached {
         if frame != 0 {
             crate::frame::free_frame(crate::frame::PhysFrame::new(PhysAddr::new(frame)));

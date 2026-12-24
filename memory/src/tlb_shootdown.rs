@@ -649,14 +649,7 @@ fn ipi_fanout(req: ShootdownRequest, targets: &CpuMask) {
 /// boots / when the filter culls every peer, the call reduces to a
 /// local INVPCID.
 pub fn shootdown(req: ShootdownRequest) {
-    apply_local(req);
-    local_stats()
-        .shootdown_count
-        .fetch_add(1, Ordering::Relaxed);
-
-    dispatch_remote(req, req, None, false);
-    #[cfg(any(test, feature = "kernel-test"))]
-    notify_completion_for_test(req);
+    invalidate_all_cpus(req, None, false);
 }
 
 /// [`shootdown`] for an invalidation of the address space whose page-table
@@ -666,14 +659,7 @@ pub fn shootdown(req: ShootdownRequest) {
 /// the root's PCID earlier is charged a flush on its next load of it, and an
 /// idle CPU flushes before it next dispatches (see the lazy-residency notes).
 pub fn shootdown_owned(owner_root: u64, req: ShootdownRequest) {
-    apply_local(req);
-    local_stats()
-        .shootdown_count
-        .fetch_add(1, Ordering::Relaxed);
-
-    dispatch_remote(req, req, Some(owner_root), false);
-    #[cfg(any(test, feature = "kernel-test"))]
-    notify_completion_for_test(req);
+    invalidate_all_cpus(req, Some(owner_root), false);
 }
 
 /// [`shootdown_owned`] for an invalidation that also retires page-table pages
@@ -685,12 +671,26 @@ pub fn shootdown_owned(owner_root: u64, req: ShootdownRequest) {
 /// deferred flush: they cannot walk it before their next load of it, which
 /// pays the debt first.
 pub fn shootdown_owned_freeing_tables(owner_root: u64, req: ShootdownRequest) {
-    apply_local(req);
-    local_stats()
-        .shootdown_count
-        .fetch_add(1, Ordering::Relaxed);
+    invalidate_all_cpus(req, Some(owner_root), true);
+}
 
-    dispatch_remote(req, req, Some(owner_root), true);
+/// Both halves of an invalidation in one section in which the caller cannot
+/// move to another CPU. The remote half covers every CPU but this one, so this
+/// one must be the CPU that ran the local half. If the caller moved in between,
+/// the CPU it arrived on would be flushed by neither.
+///
+/// Linux holds `get_cpu()` over `flush_tlb_mm_range` and `arch_tlbbatch_flush`.
+/// Here interrupts are masked: the wait for the targets masks them in any case,
+/// serving other CPUs' requests meanwhile, and a target runs the same local
+/// flush masked.
+fn invalidate_all_cpus(req: ShootdownRequest, owner_root: Option<u64>, freed_tables: bool) {
+    narf_lib::sync::without_interrupts(|| {
+        apply_local(req);
+        local_stats()
+            .shootdown_count
+            .fetch_add(1, Ordering::Relaxed);
+        dispatch_remote(req, owner_root, freed_tables);
+    });
     #[cfg(any(test, feature = "kernel-test"))]
     notify_completion_for_test(req);
 }
@@ -730,46 +730,19 @@ fn notify_completion_for_test(req: ShootdownRequest) {
     }
 }
 
-/// Complete only the remote half of an invalidation whose caller already
-/// performed the matching local operation after its final page-table write.
-pub fn shootdown_remote(req: ShootdownRequest) {
-    local_stats()
-        .shootdown_count
-        .fetch_add(1, Ordering::Relaxed);
-    dispatch_remote(req, req, None, false);
-}
-
-/// Remotely flush every non-global entry, but target only CPUs that may hold
-/// `residency_tag`. Retained for callers whose local phase deliberately uses a
-/// broader non-global flush while remote selection still knows one logical tag.
-pub fn shootdown_remote_full_for_tag(residency_tag: u16) {
-    local_stats()
-        .shootdown_count
-        .fetch_add(1, Ordering::Relaxed);
-    dispatch_remote(
-        ShootdownRequest::full(),
-        ShootdownRequest::for_tag(residency_tag),
-        None,
-        false,
-    );
-}
-
-fn dispatch_remote(
-    payload: ShootdownRequest,
-    residency: ShootdownRequest,
-    owner_root: Option<u64>,
-    freed_tables: bool,
-) {
+/// The remote half of [`invalidate_all_cpus`]: choose the CPUs other than this
+/// one that may hold a stale entry, interrupt them and wait. Runs with
+/// interrupts masked since before the local half.
+fn dispatch_remote(req: ShootdownRequest, owner_root: Option<u64>, freed_tables: bool) {
     // Pair the page-table writer's stores with a CPU's pre-context-load
     // residency publication. Without this StoreLoad barrier, both sides
     // could transiently miss one another on weakly ordered hardware (and on
     // x86 via the local store buffer) even though compiler ordering holds.
     core::sync::atomic::fence(Ordering::SeqCst);
 
-    // Tagged aarch64 TLBI operations already carry the Inner Shareable suffix;
-    // issuing an SGI would perform the same invalidation a second time.
-    #[cfg(target_arch = "aarch64")]
-    if payload.tag.is_some() {
+    // Every aarch64 TLBI in `apply_local` carries the Inner Shareable suffix
+    // and has completed on all CPUs.
+    if cfg!(target_arch = "aarch64") {
         local_stats()
             .local_only_count
             .fetch_add(1, Ordering::Relaxed);
@@ -790,20 +763,19 @@ fn dispatch_remote(
     // assembly, which publishes no residency and runs on an idle CPU's
     // interrupts before `mark_busy`: every online peer may hold them now.
     let domain_tag = matches!(
-        residency.tag,
+        req.tag,
         Some(tag) if tag != crate::asid_alloc::TAG_RESERVED && !deferrable_tag(tag)
     );
     let candidates = if domain_tag {
         narf_lib::smp::online_bitmap().without(narf_lib::percpu::current_cpu())
     } else {
-        residency_target_mask(residency)
+        residency_target_mask(req)
     };
-    // Owner-root targeting is an x86 tag-0 refinement; aarch64 tagged TLBI
-    // returned above and its untagged requests stay broadcast.
+    // Owner-root targeting is an x86 refinement; aarch64 returned above.
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (owner_root, freed_tables);
     #[cfg(target_arch = "x86_64")]
-    let candidates = match (residency.tag, owner_root) {
+    let candidates = match (req.tag, owner_root) {
         (Some(crate::asid_alloc::TAG_RESERVED), Some(root))
             if root != 0 && tag0_roots_tracked() =>
         {
@@ -874,7 +846,7 @@ fn dispatch_remote(
         .filtered_targets
         .fetch_add(targets.count() as u64, Ordering::Relaxed);
     stats.ipi_fanout_count.fetch_add(1, Ordering::Relaxed);
-    ipi_fanout(payload, &targets);
+    ipi_fanout(req, &targets);
 }
 
 /// Publish full-flush debt for currently idle candidates, then recheck the
@@ -1024,7 +996,7 @@ fn apply_local(req: ShootdownRequest) {
         (None, _, _) => {
             // SAFETY: same.
             unsafe {
-                sysreg::tlb_flush_all();
+                sysreg::tlbi_all_inner_shareable();
             }
         }
     }
@@ -1267,6 +1239,25 @@ fn smoke_tlb_shootdown_local_only_count_advances() -> TestResult {
 kernel_test_in!(
     "memory/tlb_shootdown",
     smoke_tlb_shootdown_local_only_count_advances
+);
+
+/// An untagged aarch64 request is one `TLBI ...IS`, which reaches every CPU in
+/// hardware. It used to flush this CPU only and send an interrupt that no CPU
+/// answers with a flush.
+#[cfg(target_arch = "aarch64")]
+fn smoke_tlb_untagged_request_is_broadcast_in_hardware() -> TestResult {
+    let sent = ipi_fanout_count();
+    let done = local_only_count();
+    shootdown(ShootdownRequest::full());
+    if ipi_fanout_count() != sent || local_only_count() == done {
+        return TestResult::Fail("an untagged request relied on an interrupt to reach other CPUs");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "memory/tlb_shootdown",
+    smoke_tlb_untagged_request_is_broadcast_in_hardware
 );
 
 fn smoke_tlb_lazy_residency_defers_and_claims() -> TestResult {

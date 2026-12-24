@@ -1887,8 +1887,11 @@ pub unsafe fn aarch64::paging::unmap_4kb_range(
 ) -> Result<u64, MapError>;
 
 /// Tagged invalidation applies locally and targets only conservatively
-/// resident busy peers. Remote-only variants are used after batched paging
-/// helpers have already completed their local invalidation phase.
+/// resident busy peers. The local flush, the choice of targets and the wait
+/// are one section with interrupts masked, so the CPU left out of the targets
+/// is the one that was flushed (`asid-pcid-isolation.md` §4.1). So are
+/// `x86_64::paging::{invlpg_global, invlpg_global_range,
+/// flush_user_tlb_all_cpus}`.
 pub fn tlb_shootdown::shootdown(req: ShootdownRequest);
 /// `shootdown` for the address space rooted at `owner_root`. A tag-0 request
 /// targets only CPUs whose live or announced CR3 root is the owner (while the
@@ -1912,7 +1915,8 @@ pub fn tlb_shootdown::shootdown_owned_freeing_tables(owner_root: u64, req: Shoot
 pub fn tlb_shootdown::root_holder_mask(root: u64) -> u64;
 /// Kernel-range unmap (Linux `vunmap_range` + one `flush_tlb_kernel_range`):
 /// clear up to 32 leaves per `pt_lock` hold, invalidate once on every online
-/// CPU, then release each frame. aarch64 loops `unmap_4kb` (TLBI ...IS).
+/// CPU, the calling one included, then release each frame. aarch64 loops
+/// `unmap_4kb` (TLBI ...IS).
 pub unsafe fn x86_64::paging::unmap_kernel_pages(root: PhysAddr, base: VirtAddr, pages: u64,
                                                  release: &mut dyn FnMut(PhysAddr)) -> u64;
 pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
@@ -1924,8 +1928,6 @@ pub unsafe fn aarch64::paging::unmap_kernel_pages(/* same */) -> u64;
 /// `unmap_kernel_pages`, `free_empty_pt`, and the untagged remote handler)
 /// runs this after its INVLPGs.
 pub unsafe fn x86_64::paging::flush_nonglobal_all_pcids_local();
-pub fn tlb_shootdown::shootdown_remote(req: ShootdownRequest);
-pub fn tlb_shootdown::shootdown_remote_full_for_tag(tag: u16);
 /// Residency is published before a context load and cleared only after a
 /// local invalidation. Publication and remote mask sampling use a StoreLoad
 /// barrier pair. Idle debt is discharged before the next task dispatch.

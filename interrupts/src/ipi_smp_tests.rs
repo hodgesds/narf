@@ -1248,3 +1248,152 @@ kernel_test_in!(
     "interrupts/tlb_smp",
     smoke_tlb_kernel_unmap_flushes_other_pcids
 );
+
+// ── One section for both halves of an invalidation ──────────────────────
+
+/// Which sender runs (its bit), the senders whose cross-CPU half was seen, and
+/// those that reached it with interrupts on.
+static SECTION_STEP: AtomicU64 = AtomicU64::new(0);
+static SECTION_SEEN: AtomicU64 = AtomicU64::new(0);
+static SECTION_OPEN: AtomicU64 = AtomicU64::new(0);
+static SECTION_STARTED_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn note_remote_half() {
+    let step = SECTION_STEP.load(Ordering::SeqCst);
+    SECTION_SEEN.fetch_or(step, Ordering::SeqCst);
+    if narf_arch::interrupts_enabled() {
+        SECTION_OPEN.fetch_or(step, Ordering::SeqCst);
+    }
+}
+
+/// The production senders behind the memory hooks. `note` puts
+/// [`note_remote_half`] in front of each.
+fn install_senders(note: bool) {
+    use crate::x86_64::ipi::{shoot_full, shoot_range, shoot_va};
+    use narf_memory::{paging, tlb_shootdown};
+    if note {
+        paging::set_shootdown_hook(|va| {
+            note_remote_half();
+            // SAFETY: the shootdown vector is live; called by a flush helper.
+            unsafe { shoot_va(va, 0) };
+        });
+        paging::set_range_shootdown_hook(|va, pages| {
+            note_remote_half();
+            // SAFETY: as above.
+            unsafe { shoot_range(va, pages, 0) };
+        });
+        paging::set_full_shootdown_hook(|| {
+            note_remote_half();
+            // SAFETY: as above.
+            unsafe { shoot_full() };
+        });
+        tlb_shootdown::set_ipi_fanout(|req, targets| {
+            note_remote_half();
+            crate::ipi_fanout_bridge(req, targets);
+        });
+    } else {
+        // SAFETY: as above.
+        paging::set_shootdown_hook(|va| unsafe { shoot_va(va, 0) });
+        // SAFETY: as above.
+        paging::set_range_shootdown_hook(|va, pages| unsafe { shoot_range(va, pages, 0) });
+        // SAFETY: as above.
+        paging::set_full_shootdown_hook(|| unsafe { shoot_full() });
+        crate::install_tlb_shootdown_bridge();
+    }
+}
+
+/// The cross-CPU half of a flush leaves out the CPU that sends it, so its task
+/// must not move between the local flush and the choice of targets. A task with
+/// interrupts on runs every sender, and each must reach its cross-CPU half with
+/// interrupts masked. Before the change a timer tick in between could move it.
+fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
+    use narf_memory::tlb_shootdown::{self, ShootdownRequest};
+    use narf_memory::x86_64::paging;
+    // A domain tag: its requests go to every online CPU, idle ones included.
+    const TAG: u16 = 1;
+    const NAMES: [&str; 7] = [
+        "one page",
+        "range",
+        "all CPUs",
+        "kernel unmap",
+        "shootdown",
+        "owned",
+        "owned, freed tables",
+    ];
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let Some(ptr) = narf_memory::vmalloc::valloc(4096) else {
+        return TestResult::Skip("vmalloc window exhausted");
+    };
+    KVA.store(ptr.as_ptr() as u64, Ordering::SeqCst);
+    SECTION_STEP.store(0, Ordering::SeqCst);
+    SECTION_SEEN.store(0, Ordering::SeqCst);
+    SECTION_OPEN.store(0, Ordering::SeqCst);
+    SECTION_STARTED_OPEN.store(false, Ordering::SeqCst);
+    PEER_DONE.store(false, Ordering::SeqCst);
+    install_senders(true);
+    narf_scheduler::spawn_with_spec(
+        async move {
+            SECTION_STARTED_OPEN.store(narf_arch::interrupts_enabled(), Ordering::SeqCst);
+            let kva = KVA.load(Ordering::SeqCst);
+            let va = VirtAddr::new(kva);
+            let req = ShootdownRequest::for_va(TAG, USER_VA);
+            for step in 0..NAMES.len() {
+                SECTION_STEP.store(1 << step, Ordering::SeqCst);
+                match step {
+                    // SAFETY: CPL=0; flushing a live kernel page is harmless.
+                    0 => unsafe { paging::invlpg_global(va) },
+                    // SAFETY: as above.
+                    1 => unsafe { paging::invlpg_global_range(va, 1) },
+                    // SAFETY: CPL=0.
+                    2 => unsafe { paging::flush_user_tlb_all_cpus() },
+                    3 => {
+                        if let Some(ptr) = core::ptr::NonNull::new(kva as *mut u8) {
+                            // SAFETY: allocated with this size and not used again.
+                            unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
+                        }
+                    }
+                    4 => tlb_shootdown::shootdown(req),
+                    5 => tlb_shootdown::shootdown_owned(0, req),
+                    _ => tlb_shootdown::shootdown_owned_freeing_tables(0, req),
+                }
+            }
+            SECTION_STEP.store(0, Ordering::SeqCst);
+            PEER_DONE.store(true, Ordering::SeqCst);
+        },
+        pinned(cpu),
+    );
+    // The harness may run this CPU masked, and it is a target of each flush.
+    let done = wait_for(2_000_000_000, || {
+        narf_lib::sync::service_masked_spin();
+        PEER_DONE.load(Ordering::SeqCst)
+    });
+    install_senders(false);
+    if !done {
+        return TestResult::Fail("the peer did not finish its flushes");
+    }
+    if !SECTION_STARTED_OPEN.load(Ordering::SeqCst) {
+        return TestResult::Skip("the peer's task ran with interrupts masked");
+    }
+    let seen = SECTION_SEEN.load(Ordering::SeqCst);
+    let open = SECTION_OPEN.load(Ordering::SeqCst);
+    for (step, name) in NAMES.iter().enumerate() {
+        if seen & (1 << step) == 0 || open & (1 << step) != 0 {
+            report(format_args!(
+                "{name}: seen {seen:#x}, with interrupts on {open:#x}"
+            ));
+        }
+    }
+    if seen != (1 << NAMES.len()) - 1 {
+        return TestResult::Fail("a flush did not reach the other CPUs");
+    }
+    if open != 0 {
+        return TestResult::Fail("a flush could move to another CPU between its two halves");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_flush_cannot_move_between_its_halves
+);

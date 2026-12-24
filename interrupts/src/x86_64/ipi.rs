@@ -381,7 +381,8 @@ pub unsafe fn poll_pending_shootdown() {
 /// - VECTOR_TLB_SHOOTDOWN must be installed in the IDT (BSP does
 ///   this before calling `start_aps`).
 /// - Caller must already have invalidated `va` on this CPU (locally
-///   `INVLPG`'d) — this routine handles only the *other* CPUs.
+///   `INVLPG`'d) and kept interrupts masked since. This routine handles only
+///   the *other* CPUs, so the caller must not have moved to one of them.
 pub unsafe fn shoot_va(va: u64, tag: u16) {
     // SAFETY: see shoot_range.
     unsafe {
@@ -443,6 +444,9 @@ pub unsafe fn shoot_range(va: u64, pages: u64, tag: u16) {
 /// same tuple. The per-source lock prevents local nesting/reuse while allowing
 /// different CPUs to publish concurrently. A target's pending-source bitmap
 /// acts as a lossless queue and permits one IPI to drain several senders.
+///
+/// Called with interrupts masked: the CPU left out of the targets, the owner
+/// of the lane and the CPU that waits are one and the same.
 ///
 /// # Safety
 /// Same preconditions as [`shoot_range`]. The request shape must be one
@@ -532,8 +536,10 @@ pub unsafe fn shoot_range_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuM
     if pages == 0 {
         return;
     }
-    // SAFETY: caller contract; a nonzero `pages` selects the range shape.
-    unsafe { shoot_request_mask(va, pages, tag, target_mask) };
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: caller contract; a nonzero `pages` selects the range shape.
+        unsafe { shoot_request_mask(va, pages, tag, target_mask) };
+    });
 }
 
 /// Broadcast a "flush every TLB entry tagged with `tag`" request to
@@ -575,8 +581,10 @@ pub unsafe fn shoot_tag_only_mask(tag: u16, target_mask: &CpuMask) {
         unsafe { shoot_full_mask(target_mask) };
         return;
     }
-    // SAFETY: caller contract; (pages=0, tag!=0) selects single-context flush.
-    unsafe { shoot_request_mask(0, 0, tag, target_mask) };
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: caller contract; (pages=0, tag!=0) selects single-context flush.
+        unsafe { shoot_request_mask(0, 0, tag, target_mask) };
+    });
 }
 
 /// Convenience wrapper for installing the shootdown handler on the
