@@ -48,6 +48,7 @@ mod inet_raw;
 mod ktls;
 #[cfg(feature = "kernel-test")]
 mod lock_order_tests;
+mod netlink_groups;
 mod netlink_port;
 mod netlink_queue;
 mod optmem;
@@ -1522,6 +1523,9 @@ pub struct SocketFile {
     /// Full Linux multicast group-number membership. `sockaddr_nl.nl_groups`
     /// mirrors groups 1..=32; SOL_NETLINK can address higher group numbers.
     netlink_memberships: IrqSafeSpinLock<BTreeSet<u32>>,
+    /// `nlk->ngroups`: the highest group the socket can be a member of
+    /// ([`Self::netlink_realloc_groups`]); 0 before it asks for one.
+    netlink_ngroups: AtomicU32,
     netlink_peer_portid: AtomicU32,
     /// `sk->sk_state == NETLINK_CONNECTED`: only the peer may send to it.
     netlink_connected: AtomicBool,
@@ -2784,6 +2788,7 @@ impl SocketFile {
             native_source: IrqSafeSpinLock::new(narf_net::native_emission::ProviderLifetime::new()),
             netlink_groups: AtomicU32::new(0),
             netlink_memberships: IrqSafeSpinLock::new(BTreeSet::new()),
+            netlink_ngroups: AtomicU32::new(0),
             netlink_peer_portid: AtomicU32::new(0),
             netlink_connected: AtomicBool::new(false),
             netlink_peer_groups: AtomicU32::new(0),
@@ -3219,14 +3224,21 @@ impl SocketFile {
             Some(v) => v,
             None => return SocketOpResult::Err(SockError::InvalidArg),
         };
-        if groups != 0 && !self.netlink_groups_allowed(true) {
-            return SocketOpResult::Err(SockError::PermDenied);
+        if groups != 0 {
+            if !self.netlink_groups_allowed(false) {
+                return SocketOpResult::Err(SockError::PermDenied);
+            }
+            self.netlink_realloc_groups();
         }
         // `netlink_bind`: an already-bound socket may bind again only to its
         // own portid (updating its groups); any other nl_pid is EINVAL.
         let current = self.netlink_portid.load(Ordering::Acquire);
         if current != 0 && requested != current {
             return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // `nlk->netlink_bind`: what the protocol itself asks for a group.
+        if groups != 0 && !self.netlink_groups_allowed(true) {
+            return SocketOpResult::Err(SockError::PermDenied);
         }
         if requested == 0 {
             self.ensure_netlink_portid();
@@ -3603,21 +3615,6 @@ impl SocketFile {
             .remove(&crate::handlers::current_task_id());
         (self.domain == AF_NETLINK && self.netlink_pktinfo.load(Ordering::Acquire))
             .then(|| group.unwrap_or(0))
-    }
-
-    /// Byte length of the `NETLINK_LIST_MEMBERSHIPS` bitmap this socket would
-    /// report: `ceil(highest_group / 32)` u32 words, expressed in bytes. Zero
-    /// when the socket has joined no multicast groups. Linux answers a
-    /// `getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, NULL, &len)` probe
-    /// with exactly this value so callers can size their buffer; sd-netlink's
-    /// `netlink_socket_get_multicast_groups()` issues that probe on every
-    /// `sd_netlink_open()` (loopback-setup, udev, rtnetlink).
-    pub fn netlink_list_memberships_len(&self) -> usize {
-        self.netlink_memberships
-            .lock()
-            .last()
-            .map(|group| (*group as usize).div_ceil(32) * 4)
-            .unwrap_or(0)
     }
 
     fn connect_netlink(&self, addr: &SockAddr) -> SocketOpResult {
@@ -9893,6 +9890,10 @@ impl SocketFile {
         if let Some(r) = self.sockopt_set_ext(level, name, value) {
             return r;
         }
+        // Only `netlink_setsockopt` knows this level (`ip_setsockopt`: -ENOPROTOOPT).
+        if level == SOL_NETLINK && self.domain != AF_NETLINK {
+            return SocketOpResult::Err(SockError::NoProtoOpt);
+        }
         if level == SOL_NETLINK {
             // `netlink_setsockopt` reads the int only when
             // `optlen >= sizeof(int)`; a shorter value is treated as 0.
@@ -9900,11 +9901,16 @@ impl SocketFile {
             let flag = value != 0;
             match name {
                 NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
-                    if !self.netlink_groups_allowed(name == NETLINK_ADD_MEMBERSHIP) {
+                    if !self.netlink_groups_allowed(false) {
                         return SocketOpResult::Err(SockError::PermDenied);
                     }
-                    if value == 0 {
+                    // "if (!val || val - 1 >= nlk->ngroups) return -EINVAL;"
+                    if value == 0 || value > self.netlink_realloc_groups() {
                         return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    // `nlk->netlink_bind`: what the protocol itself asks.
+                    if name == NETLINK_ADD_MEMBERSHIP && !self.netlink_groups_allowed(true) {
+                        return SocketOpResult::Err(SockError::PermDenied);
                     }
                     if name == NETLINK_ADD_MEMBERSHIP {
                         self.netlink_memberships.lock().insert(value);
@@ -10573,6 +10579,10 @@ impl SocketFile {
         {
             return SocketOpResult::Err(SockError::NoProtoOpt);
         }
+        // Only `netlink_getsockopt` knows this level.
+        if level == SOL_NETLINK && self.domain != AF_NETLINK {
+            return SocketOpResult::Err(SockError::NoProtoOpt);
+        }
         if level == SOL_SOCKET && name == SO_ERROR {
             // Linux `sk_getsockopt`: `-sock_error(sk)`, else the soft error,
             // each cleared once read. A kernel-TCP socket's errors live on its
@@ -10857,13 +10867,9 @@ impl SocketFile {
                 // holds. `OptValue { n }` therefore carries the required
                 // length, not the bytes written; the syscall handler copies
                 // `min(n, in_len)` bytes back and writes `n` into optlen.
+                let required = self.netlink_list_memberships_len();
+                let fill = core::cmp::min(buf.len() / 4 * 4, required);
                 let memberships = self.netlink_memberships.lock();
-                let words = memberships
-                    .last()
-                    .map(|group| (*group as usize).div_ceil(32))
-                    .unwrap_or(0);
-                let required = words * 4;
-                let fill = core::cmp::min(buf.len() / 4, words) * 4;
                 buf[..fill].fill(0);
                 for group in memberships.iter().copied() {
                     let word = (group as usize - 1) / 32;
@@ -19336,7 +19342,7 @@ kernel_test_in!(
 
 fn smoke_netlink_lists_high_membership_groups() -> TestResult {
     let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
-    for group in [2u32, 65] {
+    for group in [2u32, 33] {
         if !matches!(
             sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group.to_ne_bytes()),
             SocketOpResult::Ok(0)
@@ -19344,15 +19350,16 @@ fn smoke_netlink_lists_high_membership_groups() -> TestResult {
             return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected a valid group");
         }
     }
-    let mut bitmap = [0u8; 12];
+    let mut bitmap = [0u8; 8];
+    let len = sock.netlink_list_memberships_len();
     if !matches!(
         sock.handle_getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, &mut bitmap),
-        SocketOpResult::OptValue { n: 12 }
+        SocketOpResult::OptValue { n } if n == len && n >= 8
     ) {
         return TestResult::Fail("NETLINK_LIST_MEMBERSHIPS returned the wrong size");
     }
     if u32::from_ne_bytes(bitmap[0..4].try_into().unwrap_or([0; 4])) != 0b10
-        || u32::from_ne_bytes(bitmap[8..12].try_into().unwrap_or([0; 4])) != 1
+        || u32::from_ne_bytes(bitmap[4..8].try_into().unwrap_or([0; 4])) != 1
     {
         return TestResult::Fail("NETLINK_LIST_MEMBERSHIPS returned the wrong bitmap");
     }
@@ -19432,25 +19439,26 @@ fn smoke_netlink_list_memberships_reports_required_length() -> TestResult {
         return TestResult::Fail("empty membership set did not report zero length");
     }
     if !matches!(
-        sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &65u32.to_ne_bytes()),
+        sock.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &33u32.to_ne_bytes()),
         SocketOpResult::Ok(0)
     ) {
-        return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected group 65");
+        return TestResult::Fail("NETLINK_ADD_MEMBERSHIP rejected group 33");
     }
-    // group 65 needs 3 u32 words = 12 bytes. An empty query still reports 12.
+    // The RTNLGRP_MAX groups need two u32 words = 8 bytes, and an empty query
+    // reports them.
     if !matches!(
         sock.handle_getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, &mut empty),
-        SocketOpResult::OptValue { n: 12 }
-    ) || sock.netlink_list_memberships_len() != 12
+        SocketOpResult::OptValue { n: 8 }
+    ) || sock.netlink_list_memberships_len() != 8
     {
-        return TestResult::Fail("length query did not report the required 12 bytes");
+        return TestResult::Fail("length query did not report the required 8 bytes");
     }
-    // A short 4-byte buffer still reports the full 12-byte requirement and only
-    // fills the word it can hold (word 0, which has no bits for group 65).
+    // A short 4-byte buffer still reports the full 8-byte requirement and only
+    // fills the word it can hold (word 0, which has no bits for group 33).
     let mut short = [0xFFu8; 4];
     if !matches!(
         sock.handle_getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, &mut short),
-        SocketOpResult::OptValue { n: 12 }
+        SocketOpResult::OptValue { n: 8 }
     ) {
         return TestResult::Fail("short buffer did not report the full required length");
     }
@@ -19462,6 +19470,60 @@ fn smoke_netlink_list_memberships_reports_required_length() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_netlink_list_memberships_reports_required_length
+);
+
+/// `netlink_setsockopt`: a group above those of the protocol is `EINVAL`, to join
+/// and to leave, and joins nothing.
+fn smoke_netlink_groups_end_with_the_protocol() -> TestResult {
+    for (protocol, last) in [
+        (NETLINK_ROUTE, 39),
+        (NETLINK_USERSOCK, 32),
+        (NETLINK_KOBJECT_UEVENT, 32),
+        (NETLINK_SOCK_DIAG, 32),
+        (
+            NETLINK_GENERIC,
+            narf_net::netlink_generic::multicast_groups(),
+        ),
+    ] {
+        let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, protocol);
+        let ask =
+            |option, group: u32| sock.handle_setsockopt(SOL_NETLINK, option, &group.to_ne_bytes());
+        for option in [NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP] {
+            for group in [0, last + 1, 1000, u32::MAX] {
+                if !matches!(
+                    ask(option, group),
+                    SocketOpResult::Err(SockError::InvalidArg)
+                ) {
+                    return TestResult::Fail("a group that the protocol has not is not EINVAL");
+                }
+            }
+        }
+        if !sock.netlink_memberships.lock().is_empty() {
+            return TestResult::Fail("a refused group was joined");
+        }
+        if !matches!(ask(NETLINK_ADD_MEMBERSHIP, last), SocketOpResult::Ok(0))
+            || !sock.netlink_memberships.lock().contains(&last)
+        {
+            return TestResult::Fail("the last group of a protocol was refused");
+        }
+    }
+    let packet = SocketFile::with_protocol(AF_PACKET, SOCK_DGRAM, 0);
+    let udp = SocketFile::with_protocol(AF_INET, SOCK_DGRAM, 0);
+    let mut out = [0u8; 4];
+    if !matches!(
+        udp.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &1u32.to_ne_bytes()),
+        SocketOpResult::Err(SockError::NoProtoOpt)
+    ) || !matches!(
+        packet.handle_getsockopt(SOL_NETLINK, NETLINK_PKTINFO, &mut out),
+        SocketOpResult::Err(SockError::NoProtoOpt)
+    ) {
+        return TestResult::Fail("a socket that is not netlink took a SOL_NETLINK option");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_netlink_groups_end_with_the_protocol
 );
 
 fn smoke_netlink_pktinfo_tracks_received_multicast_group() -> TestResult {
