@@ -4860,6 +4860,7 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     let task_ctx_ptr = unsafe { &raw mut (*task_ptr).ctx };
     // SAFETY: same live task.
     stamp_depart(unsafe { &*task_ptr });
+    crate::task_trace::note_preempted(cpu);
     if direct_handoff_active(cpu) {
         // SAFETY: timer entry already masks interrupts and task_ptr is current.
         unsafe { finish_direct_handoff(cpu, task_ptr, true) };
@@ -5030,6 +5031,9 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     // poll_to_yield call exclusively owns this context save slot.
     let task_ctx = unsafe { &raw mut (*task_ptr).ctx };
     stamp_depart(task);
+    if !from_user {
+        crate::task_trace::note_preempted(cpu);
+    }
     if direct_handoff_active(cpu) {
         // SAFETY: exception entry masks interrupts and task_ptr is current.
         unsafe { finish_direct_handoff(cpu, task_ptr, true) };

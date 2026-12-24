@@ -110,6 +110,10 @@ impl IdlePlan {
     pub fn state(&self) -> IdleState {
         self.state
     }
+    /// The state's number in the CPU's table, as user space sees it.
+    pub fn state_index(&self) -> u32 {
+        u32::from(self.index)
+    }
     pub fn stop_tick(&self) -> bool {
         self.stop_tick
     }

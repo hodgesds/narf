@@ -38,6 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tracepoint::{self, Tp};
 
 /// `HZ`: jiffies per second.
 pub const HZ: u64 = 1000;
@@ -473,6 +474,16 @@ unsafe fn enqueue_timer(base: &TimerBase, w: &mut WheelInner, t: &TimerList) -> 
         *t.idx.get() = idx;
         w.pending_map[idx / LVL_SIZE] |= 1 << (idx % LVL_SIZE);
         t.pending.store(true, Ordering::Release);
+        if tracepoint::enabled(Tp::TimerStart) {
+            tracepoint::timer_start(
+                me as usize,
+                t.function as usize,
+                *t.expires.get(),
+                bucket_expiry,
+                jiffies(),
+                trace_flags(t.flags, base.cpu, idx),
+            );
+        }
         w.timers_pending = true;
         if bucket_expiry < w.next_expiry {
             w.next_expiry = bucket_expiry;
@@ -481,6 +492,21 @@ unsafe fn enqueue_timer(base: &TimerBase, w: &mut WheelInner, t: &TimerList) -> 
         }
         false
     }
+}
+
+/// `timer->flags` as Linux has it for a timer in the bucket `idx` of `cpu`.
+fn trace_flags(flags: u32, cpu: u32, idx: usize) -> u32 {
+    let deferrable = if flags & TIMER_DEFERRABLE != 0 {
+        0x0008_0000
+    } else {
+        0
+    };
+    let pinned = if flags & TIMER_PINNED != 0 {
+        0x0010_0000
+    } else {
+        0
+    };
+    (cpu & 0x0003_FFFF) | deferrable | pinned | ((idx as u32) << 22)
 }
 
 /// `detach_timer`. Returns false if `t` was not pending.
@@ -743,7 +769,13 @@ pub fn del_timer(t: &TimerList) -> bool {
             t.cpu.store(NO_CPU, Ordering::Release);
             false
         }
-        Locked::Base(_, mut g) => detach_timer(&mut g, t),
+        Locked::Base(_, mut g) => {
+            let pending = detach_timer(&mut g, t);
+            if pending {
+                tracepoint::timer_cancel(ptr::from_ref(t) as usize);
+            }
+            pending
+        }
     })
 }
 
@@ -759,7 +791,11 @@ pub fn try_to_del_timer_sync(t: &TimerList) -> i32 {
             if ptr::eq(g.running_timer, t as *const TimerList) {
                 -1
             } else {
-                i32::from(detach_timer(&mut g, t))
+                let pending = detach_timer(&mut g, t);
+                if pending {
+                    tracepoint::timer_cancel(ptr::from_ref(t) as usize);
+                }
+                i32::from(pending)
             }
         }
     })
@@ -878,8 +914,15 @@ fn run_base(base: &'static TimerBase) -> u64 {
             detach_timer(&mut g, t);
             g.running_timer = t;
             let f = t.function;
+            let clk = g.clk;
             drop(g);
+            if tracepoint::enabled(Tp::TimerExpireEntry) {
+                // `baseclk` is the bucket's: the clock runs one ahead here.
+                let baseclk = clk.wrapping_sub(1);
+                tracepoint::timer_expire_entry(head as usize, jiffies(), f as usize, baseclk);
+            }
             f(TimerRef(head));
+            tracepoint::timer_expire_exit(head as usize);
             ran += 1;
             // `t` may be freed by now: only its address is compared.
             g = base.inner.lock();

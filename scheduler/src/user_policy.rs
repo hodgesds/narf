@@ -470,6 +470,13 @@ fn publish_with_control(
             } else {
                 config.nice
             });
+        control.cputime.trace.set_prio(match config.policy {
+            // `effective_prio`: MAX_DL_PRIO - 1, MAX_RT_PRIO - 1 -
+            // rt_priority, and NICE_TO_PRIO(nice).
+            UserPolicy::Deadline => -1,
+            _ if config.policy.is_realtime() => 99 - i32::from(config.rt_priority),
+            _ => 120 + i32::from(config.nice),
+        });
         control.generation.fetch_add(1, Ordering::Release);
     }
     if let Some(cell) = control.cell.lock().upgrade() {

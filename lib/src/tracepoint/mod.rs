@@ -255,6 +255,12 @@ events! {
         &[pointer("hrtimer")], r#""hrtimer=%p", REC->hrtimer"#;
     HrtimerCancel, "timer", "hrtimer_cancel",
         &[pointer("hrtimer")], r#""hrtimer=%p", REC->hrtimer"#;
+    TimerStart, "timer", "timer_start",
+        &[
+            pointer("timer"), pointer("function"), ulong("expires"), ulong("bucket_expiry"),
+            ulong("now"), uint("flags"),
+        ],
+        r#""timer=%p function=%ps expires=%lu [timeout=%ld] bucket_expiry=%lu cpu=%u idx=%u flags=%s", REC->timer, REC->function, REC->expires, (long)REC->expires - REC->now, REC->bucket_expiry, REC->flags & 0x0003FFFF, REC->flags >> 22, __print_flags(REC->flags & (0x00040000 | 0x00080000 | 0x00100000 | 0x00200000), "|", { 0x00040000, "M" }, { 0x00080000, "D" }, { 0x00100000, "P" }, { 0x00200000, "I" })"#;
     TimerExpireEntry, "timer", "timer_expire_entry",
         &[pointer("timer"), ulong("now"), pointer("function"), ulong("baseclk")],
         r#""timer=%p function=%ps now=%lu baseclk=%lu", REC->timer, REC->function, REC->now, REC->baseclk"#;
@@ -399,6 +405,24 @@ static CONSUMER: OnceLock<Consumer> = OnceLock::new();
 /// Install the consumer of all records, once.
 pub fn set_consumer(consumer: Consumer) {
     let _ = CONSUMER.set(consumer);
+}
+
+/// Keeps the context that a task leaves its CPU with, for the `sched_switch`
+/// that follows on another stack.
+pub type ContextKeeper = fn(u64);
+
+static KEEPER: OnceLock<ContextKeeper> = OnceLock::new();
+
+/// Install what [`keep_context`] calls, once.
+pub fn set_context_keeper(keeper: ContextKeeper) {
+    let _ = KEEPER.set(keeper);
+}
+
+/// The running task `task` is about to leave this CPU.
+pub fn keep_context(task: u64) {
+    if let Some(keeper) = KEEPER.get() {
+        keeper(task);
+    }
 }
 
 /// The frame pointer of the calling function.
@@ -780,6 +804,15 @@ emitter! {
 emitter! {
     hrtimer_cancel, HrtimerCancel, 32, (timer: usize),
     |record| record.u64(timer as u64), Delivery::PLAIN
+}
+emitter! {
+    /// `flags` has the CPU in its low 18 bits and the bucket above bit 22.
+    timer_start, TimerStart, 64,
+    (timer: usize, function: usize, expires: u64, bucket_expiry: u64, now: u64, flags: u32),
+    |record| record
+        .u64(timer as u64).u64(function as u64).u64(expires).u64(bucket_expiry).u64(now)
+        .u32(flags),
+    Delivery::PLAIN
 }
 emitter! {
     timer_expire_entry, TimerExpireEntry, 64,

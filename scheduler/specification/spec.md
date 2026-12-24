@@ -1951,6 +1951,34 @@ it reads the stacks of `kstack::cpu_stacks()` and the current task's own, only
 upwards in each, does not return to one it left, and stops at an address that is
 not kernel text.
 
+### 3.8 Scheduler tracepoints (`narf_scheduler::task_trace`)
+
+The events of Linux's `include/trace/events/sched.h` that the scheduler makes
+itself (`narf_lib::tracepoint`). Everything they say of a task is in atomics of
+its `TaskCputime`, so an event takes no lock:
+
+- `sched_waking` and `sched_wakeup`, with `sched_stat_sleep`,
+  `sched_stat_iowait` and `sched_stat_blocked`, right before a wake makes a task
+  runnable that slept. Of racing wakers one tells of it. A wake that raced with
+  the task going to sleep is told of when the task comes to a CPU.
+- `sched_wakeup_new` when a task is first queued, and `sched_migrate_task` when
+  it is queued on another CPU than before.
+- `sched_stat_wait` when a task gets its CPU, and `sched_stat_runtime` at the
+  tick and when it leaves, each since the last one.
+- `sched_switch` when a CPU goes from one task, or the idle task, to another.
+  The executor runs in between; what the event says of the task that left, and
+  the call chain it left with (`tracepoint::keep_context`), are kept for the CPU
+  meanwhile. `prev_state` is `R`, `R+` for a preempted kernel, `S`, `D` for a
+  recorded uninterruptible wait or I/O, or `X` or `Z` for a task that is done.
+
+`set_task_ids`, `set_task_comm`, `set_task_zombie`: the process layer tells what
+user space calls a task. A kernel task is `ktask/<id>`, the idle task
+`swapper/<cpu>`. `current_info` names the running task in any context.
+
+The idle path reports `power:cpu_idle` around the wait, with the state's index.
+An event of that path can raise work for the CPU after its last check for work;
+the CPU then does not halt.
+
 ### Live Linux user-thread policies
 
 ```rust
