@@ -544,9 +544,24 @@ fn overrun_fn(t: &HrTimer) -> HrtimerRestart {
     HrtimerRestart::Restart
 }
 
+/// Expire this CPU's timers until it is out of the delay after a hang, which
+/// 100 ms bound. The tests that follow look at its next event too.
+fn wait_out_hang(cpu: usize) -> bool {
+    let end = crate::monotonic_ns() + 2_000_000_000;
+    while hrtimer::__test_hang_detected(cpu) {
+        if crate::monotonic_ns() > end {
+            return false;
+        }
+        hrtimer::hrtimer_run_softirq();
+        core::hint::spin_loop();
+    }
+    true
+}
+
 /// Callbacks that always run past the next expiry end the interrupt after the
 /// third run, and leave the clockevent a delay which a new, earlier timer does
-/// not cut short (`hrtimer_interrupt`, `__hrtimer_reprogram`).
+/// not cut short (`hrtimer_interrupt`, `__hrtimer_reprogram`). Once it is over
+/// the new timer fires.
 fn smoke_hrtimer_interrupt_backs_off_after_a_hang() -> TestResult {
     let overrun = Box::new(HrTimer::new(
         overrun_fn,
@@ -554,16 +569,22 @@ fn smoke_hrtimer_interrupt_backs_off_after_a_hang() -> TestResult {
         HrtimerMode::ABS_HARD,
     ));
     let other = counted(HrtimerMode::ABS_HARD);
+    let cpu = me();
+    if !wait_out_hang(cpu) {
+        return TestResult::Fail("the delay after an earlier hang did not end");
+    }
     OVERRUN_FIRED.store(0, Ordering::Release);
-    let outcome = narf_lib::sync::without_interrupts(|| -> Result<bool, &'static str> {
-        let cpu = me();
+    let check = || -> Result<(), &'static str> {
         // What is due already has its turn first.
         hrtimer::hrtimer_interrupt();
+        if hrtimer::__test_hang_detected(cpu) {
+            // A hang of this machine's own, whose delay this test cannot use.
+            return Ok(());
+        }
         // SAFETY: the Box keeps the timer in place; cancelled below.
         unsafe { hrtimer_start_range_ns(&overrun, 1, 0, HrtimerMode::ABS) };
         if hrtimer::next_event_ns_of(cpu) != Some(1) {
-            // Still in the delay of a hang of this machine's own.
-            return Ok(false);
+            return Err("a timer that is due was not the next event");
         }
         let before = hrtimer::cpu_base_stats(cpu).ok_or("no stats for this CPU")?;
         let started = crate::monotonic_ns();
@@ -590,15 +611,27 @@ fn smoke_hrtimer_interrupt_backs_off_after_a_hang() -> TestResult {
         if hrtimer::next_event_ns_of(cpu) != Some(event) {
             return Err("a new timer cut the delay after a hang short");
         }
-        Ok(true)
+        Ok(())
+    };
+    let outcome = narf_lib::sync::without_interrupts(|| {
+        let outcome = check();
+        // Before interrupts are back: it would overrun the next one too.
+        hrtimer_cancel(&overrun);
+        outcome
     });
-    hrtimer_cancel(&overrun);
+    let waiting = other.timer.is_queued();
+    let settled = wait_out_hang(cpu);
     hrtimer_cancel(&other.timer);
-    match outcome {
-        Ok(true) => TestResult::Pass,
-        Ok(false) => TestResult::Skip("this CPU was in the delay after a hang"),
-        Err(why) => TestResult::Fail(why),
+    if let Err(why) = outcome {
+        return TestResult::Fail(why);
     }
+    if !settled {
+        return TestResult::Fail("the delay after a hang did not end");
+    }
+    if waiting && other.fired.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("a timer started in the delay did not fire at its end");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "time/hrtimer",

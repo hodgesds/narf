@@ -62,6 +62,27 @@ fn read_count(fd: i64) -> Result<u64, &'static str> {
     }
 }
 
+/// The count, `time_enabled` and `time_running` of an event opened with both
+/// times in its `read_format`.
+fn read_times(fd: i64) -> Result<[u64; 3], &'static str> {
+    let mut buf = [0u64; 3];
+    match call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, 24),
+    ) {
+        Some(24) => Ok(buf),
+        _ => Err("perf event read did not return count and times"),
+    }
+}
+
+/// Let `ns` pass on the clock of the events.
+fn spin_ns(ns: u64) {
+    let start = narf_time::local_clock();
+    while narf_time::local_clock().saturating_sub(start) < ns {
+        core::hint::spin_loop();
+    }
+}
+
 fn enable(fd: i64) -> Result<(), &'static str> {
     if call(
         Syscall::Ioctl.raw(),
@@ -247,22 +268,7 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
             read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
             ..sw_attr(PERF_COUNT_SW_CPU_CLOCK)
         };
-        let read3 = |fd: i64| -> Result<[u64; 3], &'static str> {
-            let mut buf = [0u64; 3];
-            match call(
-                Syscall::Read.raw(),
-                a2(fd as u64, buf.as_mut_ptr() as u64, 24),
-            ) {
-                Some(24) => Ok(buf),
-                _ => Err("perf event read did not return count and times"),
-            }
-        };
-        let spin = || {
-            let start = narf_time::local_clock();
-            while narf_time::local_clock().saturating_sub(start) < 2_000_000 {
-                core::hint::spin_loop();
-            }
-        };
+        let spin = || spin_ns(2_000_000);
 
         // Enabled while the task is outside: no context, no time.
         let outside = perf_open(&attr, cg, cpu, -1, PERF_FLAG_PID_CGROUP)
@@ -271,7 +277,7 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
         let outcome = (|| {
             enable(outside)?;
             spin();
-            let [count, enabled, running] = read3(outside)?;
+            let [count, enabled, running] = read_times(outside)?;
             if count != 0 || enabled != 0 || running != 0 {
                 return Err("a cgroup clock ran with no task of its cgroup");
             }
@@ -291,7 +297,7 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
             }
             enable(inside)?;
             spin();
-            let [count, enabled, running] = read3(inside)?;
+            let [count, enabled, running] = read_times(inside)?;
             if count == 0 || running == 0 || running > enabled {
                 return Err("a cgroup clock did not count its member's time");
             }
@@ -313,7 +319,7 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
             if !crate::perf_event::cgroup_ctx_out_at_for_test(inside as u32, switched_at) {
                 return Err("no task context held the cgroup clock");
             }
-            if read3(inside)?[0] != 0 {
+            if read_times(inside)?[0] != 0 {
                 return Err("a cgroup clock wrapped below its reset");
             }
             if call(
@@ -323,7 +329,7 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
             {
                 return Err("PERF_EVENT_IOC_DISABLE failed");
             }
-            if read3(inside)?[0] != 0 {
+            if read_times(inside)?[0] != 0 {
                 return Err("disabling a cgroup clock folded a wrapped count");
             }
             Ok(())
@@ -336,6 +342,130 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_perf_cgroup_event_clock_follows_members
 );
+
+/// An event of the CPU in the group of a cgroup event is on only with its
+/// leader, but it is enabled all the time, as an event of its CPU is.
+fn smoke_perf_cgroup_group_has_a_cpu_member() -> TestResult {
+    with_cgroups(|cg| {
+        let cpu = narf_lib::percpu::current_cpu() as i64;
+        let attr = PerfEventAttr {
+            read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
+            ..sw_attr(PERF_COUNT_SW_CPU_CLOCK)
+        };
+        let leader = perf_open(&attr, cg, cpu, -1, PERF_FLAG_PID_CGROUP)
+            .filter(|fd| *fd >= 0)
+            .ok_or("a cgroup cpu-clock event did not open")?;
+        let Some(member) = perf_open(&attr, -1, cpu, leader, 0).filter(|fd| *fd >= 0) else {
+            close(leader);
+            return Err("a CPU event did not join a cgroup event's group");
+        };
+        let outcome = (|| {
+            enable(leader)?;
+            enable(member)?;
+            spin_ns(1_000_000);
+            // The test task is in the root, outside the cgroup.
+            if read_times(leader)? != [0; 3] {
+                return Err("a cgroup clock ran with no task of its cgroup");
+            }
+            let [count, enabled, running] = read_times(member)?;
+            if count != 0 || running != 0 {
+                return Err("a CPU member counted without its cgroup leader");
+            }
+            if enabled < 1_000_000 {
+                return Err("a CPU member was not enabled with no task of the cgroup");
+            }
+            if call(
+                Syscall::Ioctl.raw(),
+                a2(member as u64, PERF_EVENT_IOC_DISABLE, 0),
+            ) != Some(0)
+            {
+                return Err("PERF_EVENT_IOC_DISABLE failed");
+            }
+            let stopped = read_times(member)?[1];
+            spin_ns(100_000);
+            if read_times(member)?[1] != stopped {
+                return Err("a disabled CPU member was still enabled");
+            }
+            Ok(())
+        })();
+        close(member);
+        close(leader);
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_perf_cgroup_group_has_a_cpu_member);
+
+/// Moving the running task to another cgroup switches the CPU's cgroup events
+/// at once (`perf_cgroup_attach`), without a task switch.
+fn smoke_perf_cgroup_move_switches_events() -> TestResult {
+    /// Take this CPU's timer interrupt, which runs the mux timer, until `done`,
+    /// for at most a second.
+    fn interrupt_until(
+        done: impl Fn() -> Result<bool, &'static str>,
+    ) -> Result<bool, &'static str> {
+        let end = narf_time::monotonic_ns() + 1_000_000_000;
+        loop {
+            narf_time::hrtimer::hrtimer_interrupt();
+            if done()? {
+                return Ok(true);
+            }
+            if narf_time::monotonic_ns() > end {
+                return Ok(false);
+            }
+        }
+    }
+    with_cgroups(|cg| {
+        crate::perf_event::install_cgroup_hooks();
+        let attach = |path: &str| {
+            narf_filesystem::cgroupfs::attach_by_path(path, FAKE_TASK)
+                .map_err(|_| "moving the test task failed")
+        };
+        attach("/")?;
+        let cpu = narf_lib::percpu::current_cpu();
+        let attr = PerfEventAttr {
+            read_format: PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING,
+            ..sw_attr(PERF_COUNT_SW_CPU_CLOCK)
+        };
+        let fd = perf_open(&attr, cg, cpu as i64, -1, PERF_FLAG_PID_CGROUP)
+            .filter(|fd| *fd >= 0)
+            .ok_or("a cgroup cpu-clock event did not open")?;
+        let moves = || -> Result<(), &'static str> {
+            spin_ns(20_000);
+            if read_times(fd)? != [0; 3] {
+                return Err("a cgroup clock ran with no task of its cgroup");
+            }
+            attach("/t_perfcg/c")?;
+            if !interrupt_until(|| Ok(read_times(fd)?[0] != 0))? {
+                return Err("a cgroup event stayed off when a task moved in");
+            }
+            attach("/")?;
+            let is_off = || -> Result<bool, &'static str> {
+                let before = read_times(fd)?;
+                spin_ns(20_000);
+                Ok(read_times(fd)? == before)
+            };
+            if !interrupt_until(is_off)? {
+                return Err("a cgroup event stayed on when its task moved out");
+            }
+            Ok(())
+        };
+        let outcome = enable(fd).and_then(|()| {
+            // No task switch of the scheduler's own comes in between.
+            narf_lib::sync::without_interrupts(|| {
+                if narf_lib::percpu::current_cpu() != cpu {
+                    return Ok(());
+                }
+                crate::perf_event::on_task_switch(FAKE_TASK, true);
+                let outcome = moves();
+                crate::perf_event::on_task_switch(FAKE_TASK, false);
+                outcome
+            })
+        });
+        close(fd);
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_perf_cgroup_move_switches_events);
 
 /// #4100: `PERF_SAMPLE_CGROUP` is accepted and renders the sampled
 /// task's cgroup id (captured at sample time) after the IP field.

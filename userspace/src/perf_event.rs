@@ -303,6 +303,11 @@ static PERF_MUX_TIMERS: [narf_time::hrtimer::HrTimer; narf_lib::percpu::MAX_CPUS
     )
 };
     narf_lib::percpu::MAX_CPUS];
+/// `cpc->hrtimer_lock`: who starts a CPU's mux timer, and its callback when it
+/// pushes the expiry forward, exclude each other, so the expiry of a timer that
+/// is queued does not change.
+static PERF_MUX_LOCK: [IrqSafeSpinLock<()>; narf_lib::percpu::MAX_CPUS] =
+    [const { IrqSafeSpinLock::new(()) }; narf_lib::percpu::MAX_CPUS];
 /// `cpc->hrtimer_active`. Only a hint: a start racing a callback that
 /// returns NoRestart still leaves the timer queued.
 static PERF_MUX_ACTIVE: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
@@ -348,6 +353,33 @@ fn prepare_mux_timers() {
     PERF_MUX_PREPARED.fetch_or(&mask, Ordering::AcqRel);
 }
 
+/// Start the mux timer of `cpu`, whose base exists, to fire in `delay` ns.
+fn perf_mux_start(cpu: usize, delay: u64) {
+    let _starting = PERF_MUX_LOCK[cpu].lock();
+    // SAFETY: the timer is a static, never freed or moved.
+    unsafe {
+        narf_time::hrtimer::hrtimer_start_on(
+            &PERF_MUX_TIMERS[cpu],
+            cpu,
+            delay,
+            0,
+            narf_time::hrtimer::HrtimerMode::REL_PINNED
+                .union(narf_time::hrtimer::HrtimerMode::HARD),
+        );
+    }
+}
+
+/// `hrtimer_forward_now` of the mux timer of `cpu` in its callback. A start
+/// that came during the callback stands.
+fn perf_mux_forward(timer: &narf_time::hrtimer::HrTimer, cpu: usize, interval: u64) {
+    let _starting = PERF_MUX_LOCK[cpu].lock();
+    if !timer.is_queued() {
+        // hrtimer expiry is in the monotonic domain; `local_clock` drifts
+        // against it and must never be compared with it (time::wall).
+        timer.forward(narf_time::monotonic_ns(), interval);
+    }
+}
+
 /// Linux `perf_mux_hrtimer_restart`: arm `cpu`'s rotation timer one
 /// interval out unless it is already running. Called on the CPU itself
 /// after a scheduling pass left a flexible group waiting.
@@ -358,17 +390,7 @@ fn perf_mux_hrtimer_restart(cpu: usize) {
     {
         return;
     }
-    // SAFETY: the timer is a static, never freed or moved.
-    unsafe {
-        narf_time::hrtimer::hrtimer_start_on(
-            &PERF_MUX_TIMERS[cpu],
-            cpu,
-            PERF_MULTIPLEX_QUANTUM_NS,
-            0,
-            narf_time::hrtimer::HrtimerMode::REL_PINNED
-                .union(narf_time::hrtimer::HrtimerMode::HARD),
-        );
-    }
+    perf_mux_start(cpu, PERF_MULTIPLEX_QUANTUM_NS);
 }
 
 /// Run a scheduling pass on `cpu` as soon as possible: the hard-IRQ
@@ -380,17 +402,7 @@ fn perf_mux_kick(cpu: usize) {
         return;
     }
     PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
-    // SAFETY: the timer is a static, never freed or moved.
-    unsafe {
-        narf_time::hrtimer::hrtimer_start_on(
-            &PERF_MUX_TIMERS[cpu],
-            cpu,
-            0,
-            0,
-            narf_time::hrtimer::HrtimerMode::REL_PINNED
-                .union(narf_time::hrtimer::HrtimerMode::HARD),
-        );
-    }
+    perf_mux_start(cpu, 0);
 }
 
 /// Have `cpu` run [`perf_cgroup_switch`] for its running task as soon as
@@ -408,12 +420,15 @@ fn perf_cgroup_kick(cpu: usize) {
 /// them their counters. Runs in the mux timer's interrupt with the registry
 /// locked, which keeps the task-switch hook out.
 ///
-/// Between two tasks it does nothing: the switch hooks have taken the events
-/// out, or are going to look at them.
+/// Between two tasks it does nothing: the switch hook has taken the events out,
+/// or is going to look at them. The switch in is over, and `CPU_CTX_TASK` names
+/// the task, shortly before the CPU executes it.
 #[cfg(feature = "cgroup")]
 fn perf_cgroup_switch(cpu: usize, registry: &EventRegistry, now: u64) {
     let task = current_task_id();
-    if crate::task::running_cgroup_id(task).is_none() {
+    if CPU_CTX_TASK[cpu].load(Ordering::Acquire) != task
+        && crate::task::running_cgroup_id(task).is_none()
+    {
         return;
     }
     for weak in registry.list(EventList::Cgroup(cpu)) {
@@ -521,6 +536,9 @@ fn perf_mux_hrtimer_handler(
     for counter in orphans.into_iter().flatten() {
         release_local_counter(counter);
     }
+    // Before the look at the live events: a kick is for one that is live, and
+    // one that comes after this swap starts the timer again.
+    let cgroup_resched = PERF_CGROUP_RESCHED[cpu].swap(false, Ordering::AcqRel);
     if ACTIVE_PERF_EVENTS.load(Ordering::Acquire) == 0 {
         PERF_MUX_ACTIVE[cpu].store(false, Ordering::Release);
         PERF_MUX_ROTATE[cpu].store(false, Ordering::Release);
@@ -529,14 +547,13 @@ fn perf_mux_hrtimer_handler(
     // Another CPU may hold the registry while it waits for this CPU to take
     // a remote-PMU IPI; spinning here with interrupts masked would deadlock.
     let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
-        // hrtimer expiry is monotonic-domain; `now` is local_clock, which
-        // drifts against monotonic and must never be compared with it
-        // (time::wall). Forwarding by a local-clock value could push the
-        // retry far out or leave it in the past.
-        timer.forward(narf_time::monotonic_ns(), PERF_MUX_RETRY_NS);
+        if cgroup_resched {
+            PERF_CGROUP_RESCHED[cpu].store(true, Ordering::Release);
+        }
+        perf_mux_forward(timer, cpu, PERF_MUX_RETRY_NS);
         return HrtimerRestart::Restart;
     };
-    if PERF_CGROUP_RESCHED[cpu].swap(false, Ordering::AcqRel) {
+    if cgroup_resched {
         perf_cgroup_switch(cpu, &registry, now);
     }
     // perf_rotate_context rotates only a context marked rotate_necessary, at
@@ -558,7 +575,7 @@ fn perf_mux_hrtimer_handler(
     if sched::mux_handler_rearms(rotations, rotate_pending) {
         PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
         PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
-        timer.forward(narf_time::monotonic_ns(), PERF_MULTIPLEX_QUANTUM_NS);
+        perf_mux_forward(timer, cpu, PERF_MULTIPLEX_QUANTUM_NS);
         HrtimerRestart::Restart
     } else {
         HrtimerRestart::NoRestart
@@ -1833,6 +1850,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         target_pid: 0,
         target_cpu: cpu as i32,
         cgroup_id: 0,
+        cpu_time: false,
         inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
             live: Vec::new(),
             retired_software_ns: 0,
@@ -2595,6 +2613,10 @@ struct PerfEventFile {
     /// [`CGROUP_TARGET`]: it lives in the task contexts of the cgroup's
     /// tasks on `target_cpu`.
     cgroup_id: u64,
+    /// An event of the CPU in the group of a cgroup event. It is on with its
+    /// leader, but it is enabled for as long as the CPU's context has it: its
+    /// time is the context's and not the cgroup's (`perf_event_time`).
+    cpu_time: bool,
     inherited_tasks: IrqSafeSpinLock<InheritedTaskState>,
     lifecycle: IrqSafeSpinLock<()>,
     enabled: AtomicBool,
@@ -3016,7 +3038,11 @@ impl PerfEventFile {
     /// folded and released. Runs on `cpu`.
     fn task_ctx_out(&self, cpu: usize, task: u64, now: u64) {
         let mut state = self.sched.lock();
-        if let Some(slot) = state.task_ctx_out(cpu, task, now) {
+        let slot = state.task_ctx_out(cpu, task, now);
+        if self.cpu_time && self.enabled.load(Ordering::Acquire) {
+            state.times.start_enabled(cpu, now);
+        }
+        if let Some(slot) = slot {
             self.retire_slot(cpu, slot);
             self.userpage_after_switch(&state, now);
         }
@@ -3124,6 +3150,9 @@ impl PerfEventFile {
         let mut remote = CpuMask::EMPTY;
         {
             let mut state = self.sched.lock();
+            if self.cpu_time {
+                state.times.start_enabled(self.target_cpu as usize, now);
+            }
             if here && !state.ctx_in(cpu) {
                 state.set_ctx_task(cpu, task);
                 CPU_CTX_TASK[cpu].store(task, Ordering::Release);
@@ -5311,11 +5340,23 @@ fn perf_cgroup_connect(_fd: i32) -> Result<u64, i64> {
 /// (`perf_cgroup_match`). Allocation-free: the task-switch hook calls it.
 #[cfg(feature = "cgroup")]
 fn cgroup_has_task(cgroup_id: u64, task: u64) -> bool {
+    let (pid, tid) = cgroup_member_ids(task);
+    narf_filesystem::cgroupfs::task_in_cgroup_subtree(pid, tid, cgroup_id)
+}
+
+/// The process and the thread id by which the hierarchy knows `task`. The idle
+/// task, 0, has no process; to [`crate::handlers::task_to_pid_raw`] a 0 is the
+/// caller.
+#[cfg(feature = "cgroup")]
+fn cgroup_member_ids(task: u64) -> (Option<u64>, u64) {
+    if task == 0 {
+        return (None, 0);
+    }
     let pid = crate::handlers::task_to_pid_raw(task);
     let tid = crate::handlers::task_to_linux_tid_raw(task)
         .or(pid)
         .unwrap_or(task);
-    narf_filesystem::cgroupfs::task_in_cgroup_subtree(pid, tid, cgroup_id)
+    (pid, tid)
 }
 
 /// No cgroup event can be opened without cgroups.
@@ -5329,10 +5370,7 @@ fn cgroup_has_task(_cgroup_id: u64, _task: u64) -> bool {
 /// locks of the task and membership tables. A kernel task is in the root.
 #[cfg(feature = "cgroup")]
 fn task_cgroup_id(task: u64) -> u64 {
-    let pid = crate::handlers::task_to_pid_raw(task);
-    let tid = crate::handlers::task_to_linux_tid_raw(task)
-        .or(pid)
-        .unwrap_or(task);
+    let (pid, tid) = cgroup_member_ids(task);
     narf_filesystem::cgroupfs::task_cgroup_id(pid, tid)
 }
 
@@ -5451,7 +5489,11 @@ fn perf_event_cgroup(cgroup: &Arc<narf_filesystem::cgroupfs::Cgroup>) {
 
 /// Perf records use Linux process/thread IDs. Keep scheduler TaskIds only for
 /// internal event membership and address-space lookup: the allocators differ.
+/// The idle task has 0 for both; to the lookups a 0 is the caller.
 fn perf_task_identity(task: u64) -> (u32, u32) {
+    if task == 0 {
+        return (0, 0);
+    }
     let pid = crate::handlers::task_to_pid_raw(task).unwrap_or(task);
     let tid = crate::handlers::task_to_linux_tid_raw(task).unwrap_or(pid);
     (pid as u32, tid as u32)
@@ -8208,6 +8250,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     } else {
         0
     };
+    let names_cgroup = cgroup;
     // An event of the root cgroup is one of its CPU ([`CGROUP_TARGET`]).
     let cgroup = cgroup_id != 0 && cgroup_id != root_cgroup_id();
     let cpu_event = !has_task && !cgroup;
@@ -8590,6 +8633,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         target_pid,
         target_cpu: cpu,
         cgroup_id,
+        cpu_time: cgroup && !names_cgroup,
         inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
             live: Vec::new(),
             retired_software_ns: 0,

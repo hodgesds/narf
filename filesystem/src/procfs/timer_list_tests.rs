@@ -18,6 +18,7 @@ use core::pin::Pin;
 use core::task::{Context, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_time::clockevent::TickSchedStats;
 use narf_time::hrtimer::{CpuBaseStats, TimerSnapshot};
 use narf_time::timer::{WheelBaseStats, WheelTimerSnapshot};
 
@@ -62,6 +63,7 @@ fn synthetic() -> Vec<CpuTimerView> {
     };
     let mut clock_bases: Vec<ClockBaseView> = (0..8).map(|_| ClockBaseView::default()).collect();
     clock_bases[0] = ClockBaseView {
+        addr: 0xffff_8000_0012_3700,
         offset: 0,
         timers: vec![sleeper, plain],
         queued: 2,
@@ -107,6 +109,18 @@ fn synthetic() -> Vec<CpuTimerView> {
             max_hang_time: 34_567,
             nr_queued: 2,
         },
+        tick: TickSchedStats {
+            nohz: true,
+            last_tick: 90_000,
+            tick_stopped: true,
+            idle_calls: 9,
+            idle_sleeps: 8,
+            idle_entrytime: 95_000,
+            idle_waketime: 80_000,
+            last_jiffies: 99,
+            next_timer: 1_050_000,
+            idle_expires: narf_time::hrtimer::KTIME_MAX,
+        },
         clock_bases,
         wheel,
     }]
@@ -119,7 +133,7 @@ fn smoke_timer_list_prints_linux_print_timer_lines() -> TestResult {
     let text = render(100_000, 100, &synthetic(), &resolve, &names);
     let site = alloc::format!("{}:{}:{}", SITE.file(), SITE.line(), SITE.column());
     let want = [
-        String::from("Timer List Version: v0.10"),
+        String::from("Timer List Version: v0.11"),
         alloc::format!(
             "HRTIMER_MAX_CLOCK_BASES: {}",
             narf_time::hrtimer::HRTIMER_MAX_CLOCK_BASES
@@ -127,6 +141,7 @@ fn smoke_timer_list_prints_linux_print_timer_lines() -> TestResult {
         String::from("now at 100000 nsecs"),
         String::from("cpu: 0"),
         String::from(" clock 0:"),
+        String::from("  .base:       ffff800000123700"),
         String::from("  .resolution: 1 nsecs"),
         String::from("active timers:"),
         alloc::format!(
@@ -143,6 +158,17 @@ fn smoke_timer_list_prints_linux_print_timer_lines() -> TestResult {
         String::from("  .nr_retries     : 1"),
         String::from("  .nr_hangs       : 2"),
         String::from("  .max_hang_time  : 34567"),
+        String::from("  .nohz           : 1"),
+        String::from("  .highres        : 1"),
+        String::from("  .last_tick      : 90000 nsecs"),
+        String::from("  .tick_stopped   : 1"),
+        String::from("  .idle_calls     : 9"),
+        String::from("  .idle_sleeps    : 8"),
+        String::from("  .idle_entrytime : 95000 nsecs"),
+        String::from("  .idle_waketime  : 80000 nsecs"),
+        String::from("  .last_jiffies   : 99"),
+        String::from("  .next_timer     : 1050000"),
+        String::from("  .idle_expires   : 9223372036854775807 nsecs"),
         String::from("jiffies: 100"),
         String::from(" base 1 BASE_GLOBAL: .clk 100, .next_expiry 111, .nr_expired 3"),
         String::from(" base 2 BASE_DEF: .clk 100, .next_expiry none, .nr_expired 0"),

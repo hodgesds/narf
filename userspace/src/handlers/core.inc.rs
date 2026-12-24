@@ -4315,6 +4315,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
     })
     .flatten()
+    // A directory that is no file to its filesystem, such as a cgroup.
+    .or_else(|| {
+        let dir = resolve_dir_absolute(abs)?;
+        Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
+    })
     .ok_or(ESTALE)?;
     // `do_open_by_handle_at` opens through `path_openat`, with its
     // `security_file_open`.
@@ -4343,6 +4348,18 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
 // NARF marker so a foreign handle is rejected with ESTALE.
 
 const NARF_HANDLE_TYPE: i32 = 0x4e41; // "NA"
+
+/// `FILEID_KERNFS` (`include/linux/exportfs.h`): a handle on cgroupfs, which is
+/// the "64 bit unique kernfs id" of the file and nothing else. The id of a
+/// directory is its cgroup's.
+const FILEID_KERNFS: i32 = 0xfe;
+
+/// Whether the file at `path` has a [`FILEID_KERNFS`] handle. cgroupfs is the
+/// one kernfs that makes handles (`KERNFS_ROOT_SUPPORT_EXPORTOP`).
+fn has_kernfs_handle(path: &str) -> bool {
+    current_fs_arc_at(path)
+        .is_some_and(|fs| fs.magic() == narf_filesystem::super_magic::CGROUP2_SUPER_MAGIC)
+}
 
 // ── Dup family + fcntl ─────────────────────────────────────────────
 //

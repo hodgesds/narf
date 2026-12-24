@@ -1061,6 +1061,20 @@ pub fn root_cgroup_id() -> Option<u64> {
     CGROUP_ROOT.get().map(|root| root.ino)
 }
 
+/// The cgroup whose id is `id`, `None` once it is removed: Linux
+/// `cgroup_get_from_id`.
+pub fn cgroup_by_id(id: u64) -> Option<Arc<Cgroup>> {
+    let mut pending = Vec::from([CGROUP_ROOT.get()?.clone()]);
+    while let Some(cg) = pending.pop() {
+        if cg.ino == id {
+            return Some(cg);
+        }
+        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
+        pending.extend(children);
+    }
+    None
+}
+
 /// The cgroup at cgroupfs-relative `path` (`""` or `"/"` is the root).
 pub fn cgroup_by_path(path: &str) -> Option<Arc<Cgroup>> {
     let mut cur = root();

@@ -1160,8 +1160,15 @@ pub fn hrtimer_run_softirq() -> u64 {
                 g.softirq_activated = false;
                 g = run_queues(base, g, now, HRTIMER_ACTIVE_SOFT);
             }
-            drop(g);
-            let next = expire_hard(base);
+            // `hrtimer_update_softirq_timer`: the queue changed, so program
+            // the next event. Hard timers have their turn only when that is
+            // due, so the delay after a hang holds here too.
+            let next = if base.next_event.load(Ordering::Acquire) <= now {
+                drop(g);
+                expire_hard(base)
+            } else {
+                force_reprogram(base, &mut g)
+            };
             tick_program_event(next);
             next
         });
@@ -1330,6 +1337,18 @@ pub struct CpuBaseStats {
 /// that base's clock minus CLOCK_MONOTONIC, in ns.
 pub fn clock_base_offset(index: usize) -> i64 {
     base_offset(index)
+}
+
+/// The address of clock base `index` of `cpu`, as `print_base` prints it; 0
+/// when there is none.
+pub fn clock_base_addr(cpu: usize, index: usize) -> usize {
+    let Some(base) = cpu_base(cpu) else {
+        return 0;
+    };
+    let g = base.inner.lock();
+    g.clock_base
+        .get(index)
+        .map_or(0, |head| ptr::from_ref(head) as usize)
 }
 
 /// The counters of `cpu`'s base, if it was prepared.
@@ -1717,9 +1736,10 @@ impl Drop for SleepHandle {
     }
 }
 
+/// Whether `cpu` is in the delay after an expiry pass that gave up (test-only).
 #[doc(hidden)]
-pub fn __test_events_on(cpu: usize) -> u64 {
-    cpu_base(cpu).map_or(0, |b| b.nr_events.load(Ordering::Relaxed))
+pub fn __test_hang_detected(cpu: usize) -> bool {
+    cpu_base(cpu).is_some_and(|b| b.inner.lock().hang_detected)
 }
 
 /// Validate every clock base of `cpu` (test-only).

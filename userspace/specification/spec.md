@@ -2962,6 +2962,12 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
+and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
+under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
+`MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
+mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
+the files in it.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -3254,7 +3260,9 @@ and `PERF_SAMPLE_CGROUP` samples the id of the task's cgroup. A kernel built
 without the `cgroup` feature answers as Linux without `CONFIG_CGROUP_PERF`: both
 are `EINVAL`. A member that names a cgroup must name its leader's (`EINVAL`);
 one that is an event of the CPU joins the group of a cgroup event and counts
-with it. A member must inherit as its leader does (`EINVAL`).
+with it, though its `time_enabled` is that of the CPU and goes on while no task of
+the cgroup runs (`perf_event_time`). A member must inherit as its leader does
+(`EINVAL`).
 
 An event of the root cgroup is an event of its CPU: every task and the idle task
 are in the root. An event of another cgroup is on while a task of that cgroup or
