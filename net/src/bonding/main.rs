@@ -13,8 +13,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_scheduler::narf_time::timer::msecs_to_jiffies;
-
 use super::{
     bond_by_id, bond_by_name, bond_of_ifindex, eth_random_addr, netdev_event, valid_ether_addr,
     BondDev, BondParams, BondState, RxMode, Slave, BOND_FOM_ACTIVE, BOND_FOM_FOLLOW, BOND_FOM_NONE,
@@ -27,8 +25,9 @@ use super::{monitor, xmit};
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops;
+use crate::raw_sock::errno::ENOENT;
 use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
-use crate::rx_mode;
+use crate::rx_mode::{self, note_result, retry_busy};
 
 /// `bond_slave_is_up`: `netif_running && netif_carrier_ok`. A device that
 /// never reported carrier counts as having it.
@@ -205,7 +204,8 @@ pub(super) fn bond_compute_features(bond: &BondDev) {
 
 /// Bring a slave's receive filter from what the bond holds on it (`have`) to
 /// `want`. `have` follows every step that worked, so that a reference is
-/// taken once and given back once; the first error is returned.
+/// taken once and given back once. Returns -EBUSY when the slave is in the
+/// middle of another change, else the first error.
 fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i32> {
     if have == want {
         return Ok(());
@@ -222,23 +222,29 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
         if r.is_ok() {
             have.promisc = want.promisc;
         }
-        result = result.and(r);
+        note_result(&mut result, r);
     }
     if have.allmulti != want.allmulti {
         let r = iface::dev_set_allmulti(ns, ifindex, if want.allmulti { 1 } else { -1 });
         if r.is_ok() {
             have.allmulti = want.allmulti;
         }
-        result = result.and(r);
+        note_result(&mut result, r);
     }
     // `dev_uc_unsync` / `dev_mc_unsync`, then `dev_uc_sync` / `dev_mc_sync`.
     let mut kept = Vec::with_capacity(want.addrs.len());
     for (addr, unicast) in core::mem::take(&mut have.addrs) {
         if want.addrs.contains(&(addr, unicast)) {
             kept.push((addr, unicast));
-        } else {
+            continue;
+        }
+        match iface::dev_hw_addr_del(ns, ifindex, addr, unicast) {
             // -ENOENT: the device's lists were flushed (a namespace move).
-            let _ = iface::dev_hw_addr_del(ns, ifindex, addr, unicast);
+            Ok(()) | Err(ENOENT) => {}
+            r => {
+                kept.push((addr, unicast));
+                note_result(&mut result, r);
+            }
         }
     }
     for (addr, unicast) in &want.addrs {
@@ -249,7 +255,7 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
         if r.is_ok() {
             kept.push((*addr, *unicast));
         }
-        result = result.and(r);
+        note_result(&mut result, r);
     }
     have.addrs = kept;
     result
@@ -260,9 +266,19 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
 /// has one, else to every slave; its address lists go there too while the
 /// bond is up (`bond_hw_addr_flush` in `bond_close`).
 ///
+/// Like those it returns nothing. A slave in the middle of another change is
+/// told later.
+pub(super) fn bond_sync_rx_mode(bond: &BondDev) {
+    if bond_try_sync_rx_mode(bond) == Err(EBUSY) {
+        rx_mode::defer_busy(bond.ifindex);
+    }
+}
+
+/// [`bond_sync_rx_mode`] with its result.
+///
 /// A driver that waits may run a poll pass on top of this one, with the same
 /// rtnl owner. A mode changed there is left to the call below it.
-pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
+fn bond_try_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
     {
         let mut s = bond.state.lock();
         if s.rx_syncing {
@@ -309,7 +325,7 @@ fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
         .into_iter()
         .partition(|(_, _, want)| *want == RxMode::default());
     for (ifindex, mut have, want) in off.into_iter().chain(on) {
-        result = result.and(push_rx_mode(ifindex, &mut have, &want));
+        note_result(&mut result, push_rx_mode(ifindex, &mut have, &want));
         if let Some(sl) = bond.state.lock().slave_mut(ifindex) {
             sl.rx = have;
         }
@@ -527,7 +543,7 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
         )
     };
     if primary_mode {
-        let _ = bond_sync_rx_mode(bond);
+        bond_sync_rx_mode(bond);
     }
     lower_state_changed(&changed);
     if mode == BOND_MODE_ACTIVEBACKUP && new_active != 0 {
@@ -746,7 +762,7 @@ fn bond_enslave_dev(
     }
     add_slave(bond, slave, vids);
     // From here on the slave is one like the others: a failure releases it.
-    if let Err(e) = bond_sync_rx_mode(bond) {
+    if let Err(e) = bond_try_sync_rx_mode(bond) {
         let _ = bond_release_one(bond, slave.ifindex, None, None, false, false);
         return Err(e);
     }
@@ -961,15 +977,16 @@ pub(super) fn bond_release_one(
     }
     bond_compute_features(bond);
     vlan_vids_del(&slave.name, &slave.vids);
-    let _ = push_rx_mode(ifindex, &mut slave.rx, &RxMode::default());
+    // The bond forgets the slave here, so nothing can be left for later.
+    let _ = retry_busy(|| push_rx_mode(ifindex, &mut slave.rx, &RxMode::default()));
     // "close slave before restoring its mac address"
     if iface::lookup_ifindex(ifindex).is_some_and(|d| d.link_up) {
         iface::set_link_state(&slave.name, false);
     }
     if !keep_mac {
-        let _ = iface::try_set_mac(&slave.name, slave.perm_hwaddr);
+        let _ = retry_busy(|| iface::try_set_mac(&slave.name, slave.perm_hwaddr));
     }
-    let _ = iface::try_set_mtu(&slave.name, slave.original_mtu);
+    let _ = retry_busy(|| iface::try_set_mtu(&slave.name, slave.original_mtu));
     if !unregister {
         // `rtnetlink_event` of the NETDEV_CHANGEUPPER.
         netdev_event(&slave.name, nn::NETDEV_CHANGELOWERSTATE);
@@ -1010,7 +1027,7 @@ fn bond_open(bond: &Arc<BondDev>) {
         (s.params.miimon, s.params.can_use_xmit_hash())
     };
     // `dev_set_rx_mode` of `__dev_open`: the address lists go down.
-    let _ = bond_sync_rx_mode(bond);
+    bond_sync_rx_mode(bond);
     if miimon != 0 {
         monitor::queue_mii_work(bond, 0);
     }
@@ -1029,7 +1046,7 @@ pub(super) fn bond_close(bond: &Arc<BondDev>) {
         s.send_peer_notif = 0;
     }
     monitor::bond_work_cancel_all(bond);
-    let _ = bond_sync_rx_mode(bond);
+    bond_sync_rx_mode(bond);
 }
 
 /// The bond's `ndo_change_mtu`, `ndo_set_mac_address`, `ndo_change_rx_flags`
@@ -1078,11 +1095,7 @@ impl iface::DeviceControl for BondControl {
             rx_mode::defer(bond.ifindex, 1);
             return Ok(());
         };
-        // `ndo_change_rx_flags` and `ndo_set_rx_mode` return nothing. A slave
-        // in the middle of another change is told later.
-        if bond_sync_rx_mode(&bond) == Err(EBUSY) {
-            rx_mode::defer(bond.ifindex, msecs_to_jiffies(100));
-        }
+        bond_sync_rx_mode(&bond);
         Ok(())
     }
 
@@ -1126,7 +1139,8 @@ fn slave_names(bond: &BondDev) -> Vec<String> {
 }
 
 /// Apply `set` to each slave; on a failure put the ones already changed back
-/// with `undo` ("unwind from head to the slave that failed").
+/// with `undo` ("unwind from head to the slave that failed"). A slave whose
+/// receive mode is being set just now is waited for.
 fn for_each_slave_or_undo(
     bond: &BondDev,
     set: impl Fn(&str) -> Result<(), i32>,
@@ -1134,9 +1148,9 @@ fn for_each_slave_or_undo(
 ) -> Result<(), i32> {
     let names = slave_names(bond);
     for (i, name) in names.iter().enumerate() {
-        if let Err(e) = set(name) {
+        if let Err(e) = retry_busy(|| set(name)) {
             for done in &names[..i] {
-                let _ = undo(done);
+                let _ = retry_busy(|| undo(done));
             }
             return Err(e);
         }

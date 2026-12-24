@@ -3234,7 +3234,9 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   `rtnl_lock`: a receive mode comes from the receive path or with a lock
   held. It tries rtnl; while another owner has it, or the device is being
   configured, the registry keeps the mode and a work passes it on
-  (`rx_mode::defer`). MTU and address setters
+  (`rx_mode::defer`). A lower device that answers -EBUSY is told later too;
+  the device above keeps account of what the lower one has, and a slave that
+  is released or a MACsec device that is closed waits for it, at most 100 ms. MTU and address setters
   take rtnl before the transaction (`configures_under_rtnl`), and a
   transaction commits only the fields it changed. `packet_mc_add` and
   `packet_mc_drop` hold rtnl, not the socket's lock, while the device is
