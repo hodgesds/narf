@@ -106,6 +106,14 @@ pub struct Task {
     /// with a compare-exchange from `PARENT_PID_UNMIRRORED` so a
     /// concurrent reparent can never lose to a stale fill.
     parent_pid: AtomicU64,
+    /// The id of the cgroup this thread is in, 0 until it has a place in the
+    /// hierarchy: `cgroup_id(task_css_check(task, perf_event_cgrp_id)->cgroup)`.
+    ///
+    /// Linux reads it through `task->cgroups`. The membership tables here have
+    /// locks, and perf's overflow handler, which may be an NMI, takes none, so
+    /// every move leaves a copy in the task ([`refresh_cgroup_id`]).
+    #[cfg(feature = "cgroup")]
+    cgroup_id: AtomicU64,
     /// [`TASK_RUNNING`] | [`TASK_ZOMBIE`].
     pub state: AtomicU32,
     /// The PI futexes it owns and the one it waits for.
@@ -295,6 +303,8 @@ impl Task {
             process_group_id: AtomicU64::new(tid),
             process_group_pid: AtomicU64::new(pid),
             parent_pid: AtomicU64::new(PARENT_PID_UNMIRRORED),
+            #[cfg(feature = "cgroup")]
+            cgroup_id: AtomicU64::new(0),
             state: AtomicU32::new(TASK_RUNNING),
             futex_pi: crate::futex_pi::TaskPi::new(),
             network_admin: IrqSafeSpinLock::new(None),
@@ -693,6 +703,54 @@ fn cached_identity(task: &Task) -> (u64, u32, u32) {
         ids as u32,
         (ids >> 32) as u32,
     )
+}
+
+/// Copy the id of the cgroup that the thread `tid` is in to its [`Task`]. Every
+/// change of a thread's place calls this after it: a move, and the
+/// registration of a new thread, whichever of its place and its ids comes last.
+/// Returns whether the thread had another place before.
+///
+/// Two moves may race here. Each reads the tables again after its store, so the
+/// last store is of what the tables say.
+#[cfg(feature = "cgroup")]
+pub(crate) fn refresh_cgroup_id(tid: u64) -> bool {
+    let Some(task) = task_get(tid) else {
+        return false;
+    };
+    let pid = task.pid.load(Ordering::Acquire);
+    let linux_tid = crate::handlers::task_to_linux_tid_raw(tid).unwrap_or(pid);
+    let find = || narf_filesystem::cgroupfs::placed_cgroup_id(pid, linux_tid).unwrap_or(0);
+    let mut id = find();
+    let before = task.cgroup_id.swap(id, Ordering::AcqRel);
+    loop {
+        let now = find();
+        if now == id {
+            return before != 0 && before != id;
+        }
+        id = now;
+        task.cgroup_id.store(id, Ordering::Release);
+    }
+}
+
+/// The cgroup id of `tid` ([`Task::cgroup_id`]) while it is what this CPU
+/// executes. `None` for a kernel task, and between two tasks. Takes no lock and
+/// may run in an NMI.
+#[cfg(feature = "cgroup")]
+pub(crate) fn running_cgroup_id(tid: u64) -> Option<u64> {
+    let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `publish_current_task` installs `Arc::as_ptr(task)`, and the
+    // future of the task that this CPU executes retains that Arc.
+    let task = unsafe { &*ptr };
+    (task.tid == tid).then(|| task.cgroup_id.load(Ordering::Acquire))
+}
+
+/// [`Task::cgroup_id`] of a task that need not run.
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+pub(crate) fn cgroup_id_for_test(tid: u64) -> Option<u64> {
+    task_get(tid).map(|task| task.cgroup_id.load(Ordering::Acquire))
 }
 
 /// Inspect the mirror without requiring a live scheduler stack context.  The

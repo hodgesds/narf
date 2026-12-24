@@ -2962,6 +2962,12 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
+and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
+under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
+`MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
+mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
+the files in it.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -3249,10 +3255,30 @@ new event's records to the ring of the event `group_fd` names, as
 event's group; `group_fd` must still be a perf event (`EBADF`).
 `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is `EINVAL` among the attr
 checks. Otherwise `perf_cgroup_connect` takes `pid` as the descriptor of a
-cgroup directory (`EBADF` if it is none), and `PERF_SAMPLE_CGROUP` samples the
-id of the task's cgroup. A kernel built without the `cgroup` feature answers
-as Linux without `CONFIG_CGROUP_PERF`: both are `EINVAL`. A member must
-inherit as its leader does (`EINVAL`).
+cgroup directory (`EBADF` if it is none, `ENOENT` once the cgroup is removed),
+and `PERF_SAMPLE_CGROUP` samples the id of the task's cgroup. A kernel built
+without the `cgroup` feature answers as Linux without `CONFIG_CGROUP_PERF`: both
+are `EINVAL`. A member that names a cgroup must name its leader's (`EINVAL`);
+one that is an event of the CPU joins the group of a cgroup event and counts
+with it, though its `time_enabled` is that of the CPU and goes on while no task of
+the cgroup runs (`perf_event_time`). A member must inherit as its leader does
+(`EINVAL`).
+
+An event of the root cgroup is an event of its CPU: every task and the idle task
+are in the root. An event of another cgroup is on while a task of that cgroup or
+of one below it runs on the event's CPU. The task-switch hook switches it, and
+so does the CPU's mux timer, at once, when a running task is moved to another
+cgroup (`perf_cgroup_attach`) and when the event is enabled from another CPU.
+
+The overflow handler takes no lock for the cgroup id. Each task holds a copy of
+the id of its cgroup (`Task::cgroup_id`), which every move of the task renews,
+and the handler reads that of the task its CPU executes. For a kernel task, or
+between two tasks, it leaves the id open and the drain looks it up; a kernel
+task is in the root. `attr.cgroup` asks for a `PERF_RECORD_CGROUP` with the id
+and the path of each cgroup as it is made (`perf_event_cgroup`), on the events of
+the CPU that makes it and on those of the task. `name_to_handle_at` on a cgroup
+directory gives the same id in an 8-byte handle, by which perf finds the cgroups
+that exist already.
 
 Errors come in Linux's order. First what `perf_copy_attr` and the syscall
 check on the attr alone (size, reserved words, `sample_type` past
@@ -3802,8 +3828,10 @@ ledgers), and `PERF_COUNT_SW_PAGE_FAULTS`, `PERF_COUNT_SW_CONTEXT_SWITCHES`,
 `PERF_COUNT_SW_CGROUP_SWITCHES` (per-CPU counters in `narf_lib::perf` for
 CPU-wide events, direct attribution to task-bound events through the
 `note_sw_event` hook — fault entry for page faults, trap-handler heal sites
-for minor/major, the switch hook for context switches and migrations, the
-cgroup move commit for cgroup switches). All seven are counting-only:
+for minor/major, the switch hook for context switches, migrations and cgroup
+switches). A cgroup switch is a context switch between tasks of different
+cgroups, counted for the outgoing one; the idle task is in the root, and moving
+a task counts nothing (`perf_event_task_sched_out`). All seven are counting-only:
 sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY
