@@ -231,10 +231,14 @@ pub fn set_kernel_abi(hash: u32) {
 /// Per-symbol CRCs still do the fine-grained work; this catches the coarse
 /// "wrong kernel" case without per-symbol bookkeeping, which is the division
 /// of labour DESIGN.md describes.
+///
+/// Only the `kernel_abi!` surface counts. cargo-narf stamps a `.ko` with a
+/// hash over that table alone, so the frame's stack-protector pair
+/// ([`crate::kabi::RUNTIME_EXPORTS`]) is left out here too.
 pub fn compute_abi_hash() -> u32 {
     let g = KSYMTAB.lock();
     let mut acc: u32 = 0;
-    for e in g.iter() {
+    for e in g.iter().filter(|e| !is_runtime_export(e)) {
         // Fold name and CRC together so renaming a symbol is as visible as
         // changing its signature.
         let mut h: u32 = 0x811C_9DC5;
@@ -249,6 +253,12 @@ pub fn compute_abi_hash() -> u32 {
         acc = acc.wrapping_add(h);
     }
     acc
+}
+
+/// Whether `e` is the frame's compiler-runtime export, which is registered
+/// at boot from outside the `kernel_abi!` table.
+fn is_runtime_export(e: &KernelExport) -> bool {
+    e.owner == KERNEL_MODULE_ID && crate::kabi::RUNTIME_EXPORTS.contains(&e.name)
 }
 
 /// Read the currently-configured kernel ABI hash.
@@ -372,7 +382,9 @@ pub fn export_count() -> usize {
 /// Test helper: clear all exports and reset the init-context sentinel.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    KSYMTAB.lock().clear();
+    // The frame registers the stack-protector pair once, at boot, and only it
+    // knows the addresses: keep them, `register_all` below cannot restore them.
+    KSYMTAB.lock().retain(is_runtime_export);
     CURRENT_INIT_MODULE_ID.store(KERNEL_MODULE_ID.0, Ordering::Release);
     for owner in &CURRENT_EXECUTION_MODULE_ID {
         owner.store(KERNEL_MODULE_ID.0, Ordering::Release);

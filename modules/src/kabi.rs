@@ -109,6 +109,10 @@ macro_rules! register_kernel_abi_export {
 /// cargo-narf's symvers table carries the same values.
 pub const STACK_CHK_GUARD_CRC: u32 = crc_for_signature("__stack_chk_guard");
 pub const STACK_CHK_FAIL_CRC: u32 = crc_for_signature("__stack_chk_fail()");
+/// The names of that pair. They are compiler runtime, not part of the
+/// `kernel_abi!` table, so the ABI hash leaves them out (as cargo-narf's
+/// does) and their own CRCs guard them.
+pub const RUNTIME_EXPORTS: [&str; 2] = ["__stack_chk_guard", "__stack_chk_fail"];
 
 pub const fn crc_for_signature(sig: &str) -> u32 {
     let b = sig.as_bytes();
@@ -6677,6 +6681,23 @@ fn smoke_kabi_abi_hash_follows_the_table() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_abi_hash_follows_the_table);
+
+/// A reset restores the boot surface, and the stack-protector pair the frame
+/// registers is part of it: every `.ko` with a protected function needs it.
+fn smoke_kabi_reset_keeps_runtime_exports() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let mf = crate::manifest::Manifest::default();
+    for (name, crc) in RUNTIME_EXPORTS
+        .into_iter()
+        .zip([STACK_CHK_GUARD_CRC, STACK_CHK_FAIL_CRC])
+    {
+        if crate::symbols::resolve(name, Some(crc), &mf).is_err() {
+            return TestResult::Fail("reset dropped a stack-protector export");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_reset_keeps_runtime_exports);
 
 /// `narf_printk` must reject rather than dereference bad input — a module
 /// passing a null pointer is a bug to report, not a kernel fault.
