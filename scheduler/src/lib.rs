@@ -12371,6 +12371,16 @@ pub fn run_forever() -> ! {
         if narf_time::hrtimer::hrtimer_run_softirq() > 0 {
             continue;
         }
+        // See run_until_empty's idle path: under user-task SMP an AP
+        // must re-enable IRQs before halting so it can wake to service
+        // a peer's TLB-shootdown IPI (a parked user task left IF=0),
+        // and before the RCU drain below, which walks every waiting entry.
+        if user_task_smp_enabled() {
+            // SAFETY: between-polls idle; no IRQ-unsafe lock held.
+            unsafe {
+                narf_arch::enable_interrupts();
+            }
+        }
         // RCU maintenance before idling: open the next grace-period epoch
         // if this CPU still holds deferred reclamations, so peers' reports
         // can release them while we halt.
@@ -12382,15 +12392,6 @@ pub fn run_forever() -> ! {
         // between polls, and read guards may not span awaits per
         // rcu/ §3.7.
         narf_rcu::report_idle();
-        // See run_until_empty's idle path: under user-task SMP an AP
-        // must re-enable IRQs before halting so it can wake to service
-        // a peer's TLB-shootdown IPI (a parked user task left IF=0).
-        if user_task_smp_enabled() {
-            // SAFETY: between-polls idle; no IRQ-unsafe lock held.
-            unsafe {
-                narf_arch::enable_interrupts();
-            }
-        }
         // ── Dekker-participating empty-queue halt ──
         // This is the OTHER idle halt (run_until_empty's covers a CPU whose
         // queue still holds parked slots; this one covers a CPU whose queue
