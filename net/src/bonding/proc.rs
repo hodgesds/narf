@@ -91,7 +91,7 @@ pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
         return out;
     };
     let carrier = bond.dev().is_some_and(|d| d.carrier);
-    let _ = writeln!(out, "Ethernet Channel Bonding Driver: {UTS_RELEASE}\n");
+    let _ = writeln!(out, "Ethernet Channel Bonding Driver: v{UTS_RELEASE}\n");
     let s = bond.state.lock();
     let ad = s.params.mode == BOND_MODE_8023AD;
     let _ = show_master(&mut out, &s, carrier);

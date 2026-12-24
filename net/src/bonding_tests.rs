@@ -314,7 +314,7 @@ fn smoke_bond_proc_dev_show() -> TestResult {
         for want in [
             // `bond_info_show_header` prints UTS_RELEASE, not a version of
             // the driver's own, which this test used to expect.
-            "Ethernet Channel Bonding Driver: 7.0.0-narf\n",
+            "Ethernet Channel Bonding Driver: v7.0.0-narf\n",
             "Bonding Mode: fault-tolerance (active-backup)",
             "MII Status: up",
             "MII Polling Interval (ms): 100",
