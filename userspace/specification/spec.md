@@ -1474,9 +1474,9 @@ These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
 exclusive. The peer's publication selects one such waiter per event, wakes
-it with the scheduler's synchronous handoff (Linux `sock_def_readable` /
+it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) and takes its entry off the ring, so later sends do not
+preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
 a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
@@ -2561,7 +2561,8 @@ poll and persistent epoll observers still wake. This mirrors Linux's
 thundering herd without changing readiness or errno semantics. Final endpoint
 closure uses the corresponding wake-all path so every blocked peer runs to
 observe EOF or `EPIPE`. A normal pipe event wakes the exact exclusive blocker
-selected by the readiness cell with an ordinary wake and no preemption request,
+selected by the readiness cell with a synchronous wake and no preemption request,
+after the locks of the pipe are released (`narf_scheduler::SyncWakes`),
 for every transfer size: Linux's `WF_SYNC` pipe wakeup does not preempt the
 waker while `NEXT_BUDDY` is off, so a streaming writer keeps the CPU and fills
 the ring before the reader runs. A blocked read or write does not set
@@ -2626,16 +2627,15 @@ own-stack task folds scheduler slices and syscall spans directly through its
 published task pointer, while compatibility ledgers remain only as a fallback
 for legacy/test contexts and are included in read/reset operations. A task
 never charges another task through this pointer: an expected TID must match.
-`CLONE_THREAD` children inherit the creator CPU as a soft initial preference
-while retaining the full allowed affinity mask, preserving shared-mm locality
-without preventing idle-CPU stealing. Process children use the scheduler's
-non-blocking allowed-queue load snapshot, including running and staged-wake
-work. A per-parent cursor rotates the preferred queue across the allowed mask;
-that preference wins ties and a one-task load difference (the still-running
-forking parent), so a burst of siblings stays distributed even if earlier
-children park during setup, and helper forks cannot consume another parent's
-sequence. The same rotation is the fallback if no queue snapshot is available.
-Process-local thread clones retain shared-memory locality.
+Every new task, a `CLONE_THREAD` sibling as much as a process child, is placed
+by the scheduler's non-blocking allowed-queue load snapshot, including running
+and staged-wake work (Linux `wake_up_new_task` passes `WF_FORK` for both).
+A per-parent cursor rotates the CPU at which that search starts across the
+allowed mask, which decides between equal CPUs, so a burst of siblings stays
+distributed even if earlier children park during setup, and helper forks
+cannot consume another parent's sequence. The same rotation is the fallback if
+no queue snapshot is available. `execve` places the task once more, without its
+own load, before it loads the new image (Linux `bprm_execve`, `sched_exec`).
 Fork/clone children inherit the parent's live FP/SIMD image on both
 architectures. On x86_64 this includes x87 control/data plus the boot-enabled
 XMM/YMM/ZMM xstate, matching Linux `fpu_clone`; fork also snapshots live

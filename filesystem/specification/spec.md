@@ -1562,9 +1562,12 @@ ring or a read that drains it publishes the level without waking anyone; any
 other transfer by a caller that did not block makes no wake call and takes no
 lock. A caller that blocked earlier in the syscall relays one exclusive waiter
 on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
-Callers that may have re-executed after a park pass `slept = true`. Wakes are
-plain targeted wakes for every size: like Linux's `WF_SYNC` pipe wakeup with
-`NEXT_BUDDY` off, they never ask the scheduler to preempt the waker.
+Callers that may have re-executed after a park pass `slept = true`. The wake of
+the peer on an empty or full edge is a synchronous one (`WF_SYNC`) for every
+size, issued through `narf_scheduler::SyncWakes` once the locks of the pipe are
+released, so that the scheduler can place the peer; relays are plain targeted
+wakes. Like Linux's with `NEXT_BUDDY` off, none asks the scheduler to preempt the
+waker.
 `FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
 close wake every affected blocker.
 
@@ -1953,10 +1956,12 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. `rmdir` ends a cgroup for good, however long a mount or a descriptor
-still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
-leaves the task charged where it was, whatever the limits there; moving a task
-that exits meanwhile is `ESRCH`.
+perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
+`PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
+descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
+refused move leaves the task charged where it was, whatever the limits there;
+moving a task that exits meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup

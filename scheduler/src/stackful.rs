@@ -1799,31 +1799,92 @@ pub(crate) fn rearm_wake_after_preempt(task: &KernelTask) {
     }
 }
 
-/// Ask the currently-running direct-eligible task to requeue on `target_cpu`
-/// after its normal poll/yield boundary. This is the off-queue half of Linux's
-/// synchronous wake-affinity shape: the raw wake path cannot move the running
-/// slot itself, so it publishes a one-shot hint that the executor validates
-/// against the task's live affinity and CPU topology before migrating it.
+/// Run `f` on the wake cell of the task running on this CPU. `None` when no
+/// task runs on a stack of its own here.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn request_current_sync_requeue(target_cpu: u32) {
-    let cpu = this_cpu();
-    if target_cpu as usize == cpu || target_cpu as usize >= narf_lib::percpu::MAX_CPUS {
-        return;
-    }
-    let task = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
+pub(crate) fn with_current_wake_cell<R>(f: impl FnOnce(&crate::WakeCell) -> R) -> Option<R> {
+    // With interrupts masked the caller is not preempted, so this CPU's current
+    // task stays the one that runs here.
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return None;
+        }
+        // SAFETY: CURRENT names the synchronously running task. Its in-flight
+        // poll pins both KernelTask and the Arc stored in `wake_cell` until
+        // this function returns.
+        task_wake_cell(unsafe { &*task }).map(f)
+    })
+}
+
+/// The running task's [`crate::cputime::TaskCputime::contribution`], which is
+/// nothing when it runs without an account. `None` for a realtime or deadline
+/// task, and when no task runs on a stack of its own here.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn current_fair_contribution() -> Option<(u64, u64)> {
+    let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
     if task.is_null() {
-        return;
+        return None;
     }
-    // SAFETY: CURRENT names the synchronously running task. Its in-flight
-    // poll pins both KernelTask and the Arc stored in `wake_cell` until this
-    // function returns.
+    // SAFETY: CURRENT names the synchronously running task, which its
+    // in-flight poll pins until this function returns.
     let task = unsafe { &*task };
-    let Some(cell) = task_wake_cell(task) else {
-        return;
-    };
-    if cell.direct_eligible.load(Ordering::Acquire) {
-        cell.sync_requeue_cpu.store(target_cpu, Ordering::Release);
+    if task
+        .user_scheduling
+        .as_ref()
+        .is_some_and(|control| control.is_rt_or_dl())
+    {
+        return None;
     }
+    let contribution = task_wake_cell(task)
+        .and_then(|cell| cell.cputime.as_deref())
+        .map_or((0, 0), crate::cputime::TaskCputime::contribution);
+    Some(contribution)
+}
+
+/// Continue the running task on `target`: Linux `stop_one_cpu` with
+/// `migration_cpu_stop`, which `sched_exec` uses. The task asks to be requeued
+/// there ([`crate::take_exec_request`]) and gives up this CPU; it comes back
+/// from this call on `target`, unless the executor found its affinity or the
+/// CPU's state changed. The caller must be where the task could sleep, and must
+/// not be preemptible otherwise. Returns whether the CPU changed.
+///
+/// What a task carries between CPUs is saved by the switch-out
+/// ([`yield_current_stackful_from`]) and loaded by the switch-in
+/// ([`KernelTask::poll_to_yield`]), as for every task that an idle CPU takes
+/// from another one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[track_caller]
+pub(crate) fn migrate_current(target: u32) -> bool {
+    let source = this_cpu();
+    if target as usize == source || target as usize >= narf_lib::percpu::MAX_CPUS {
+        return false;
+    }
+    // A task that another one switched to directly is still in this CPU's
+    // queue: its first yield only takes it back to the executor, and the
+    // request is served when the executor has run it itself.
+    for _ in 0..2 {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return false;
+        }
+        // SAFETY: CURRENT names the synchronously running task. The poll in
+        // flight, which this call is part of, pins it and its wake cell on
+        // whatever CPU it goes on.
+        let Some(cell) = task_wake_cell(unsafe { &*task }) else {
+            return false;
+        };
+        cell.exec_cpu.store(target, Ordering::Release);
+        cooperative_yield();
+        // Still there: no executor requeued the task. Do not leave the request
+        // for a later, unrelated yield.
+        let served = cell.exec_cpu.swap(crate::NO_EXEC_CPU, Ordering::AcqRel) != target;
+        // An idle CPU may have been faster and taken the task itself.
+        if served || this_cpu() != source {
+            break;
+        }
+    }
+    this_cpu() != source
 }
 
 #[cfg(target_arch = "x86_64")]

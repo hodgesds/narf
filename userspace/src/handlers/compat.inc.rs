@@ -5098,6 +5098,8 @@ fn do_execve_resolved(
     };
     // `check_unsafe_exec`, and so does who shares the root and the directory.
     let fs_exec = FsExec::begin(task);
+    // `bprm_execve`: the old program is about to go, the new one not loaded.
+    sched_exec();
 
     // `bprm_creds_from_file`: the credential this exec will install, from
     // the file actually being mapped — after a `#!` line that is the
