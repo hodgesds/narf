@@ -28,6 +28,8 @@ use narf_memory::KernelCharge;
 mod callchain;
 #[path = "perf_mmap.rs"]
 mod perf_mmap;
+#[path = "perf_pmus.rs"]
+mod pmus;
 #[path = "perf_sample_rate.rs"]
 mod rate;
 #[cfg(target_arch = "x86_64")]
@@ -82,6 +84,7 @@ use narf_linux_perf_uapi::{
     PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_STALLED_CYCLES_BACKEND,
     PERF_COUNT_HW_STALLED_CYCLES_FRONTEND, PERF_TYPE_HW_CACHE,
 };
+pub use pmus::register_perf_pmus;
 use sched::{FlexibleSchedIn, SchedState, Slot, NO_TASK};
 
 static ACTIVE_PERF_EVENTS: AtomicUsize = AtomicUsize::new(0);
@@ -302,12 +305,6 @@ static PERF_LAST_SELECTED_TASK: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(u64::MAX) }; narf_lib::percpu::MAX_CPUS];
 static PERF_LAST_MULTIPLEX_NS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
-/// Linux `PERF_CPU_HRTIMER` (`1000 / HZ` ms, `perf_event_mux_interval_ms`):
-/// the rotation interval of an oversubscribed context. NARF's HZ is 1000.
-const PERF_MULTIPLEX_QUANTUM_NS: u64 = {
-    let ms = 1_000 / narf_time::timer::HZ;
-    (if ms < 1 { 1 } else { ms }) * 1_000_000
-};
 /// Retry delay of a mux timer expiry that found the registry contended.
 const PERF_MUX_RETRY_NS: u64 = 50_000;
 
@@ -421,7 +418,7 @@ fn perf_mux_hrtimer_restart(cpu: usize) {
     {
         return;
     }
-    perf_mux_start(cpu, PERF_MULTIPLEX_QUANTUM_NS);
+    perf_mux_start(cpu, pmus::mux_interval_ns(cpu));
 }
 
 /// Run a scheduling pass on `cpu` as soon as possible: the hard-IRQ
@@ -590,8 +587,9 @@ fn perf_mux_hrtimer_handler(
     // perf_rotate_context rotates only a context marked rotate_necessary, at
     // most once per interval (an early kick schedules but does not rotate).
     let last = PERF_LAST_MULTIPLEX_NS[cpu].load(Ordering::Relaxed);
-    let rotate =
-        PERF_MUX_ROTATE[cpu].swap(false, Ordering::AcqRel) && multiplex_quantum_due(last, now);
+    let interval = pmus::mux_interval_ns(cpu);
+    let rotate = PERF_MUX_ROTATE[cpu].swap(false, Ordering::AcqRel)
+        && multiplex_quantum_due(last, now, interval);
     if rotate {
         PERF_LAST_MULTIPLEX_NS[cpu].store(now, Ordering::Relaxed);
     }
@@ -606,7 +604,7 @@ fn perf_mux_hrtimer_handler(
     if sched::mux_handler_rearms(rotations, rotate_pending) {
         PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
         PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
-        perf_mux_forward(timer, cpu, PERF_MULTIPLEX_QUANTUM_NS);
+        perf_mux_forward(timer, cpu, interval);
         HrtimerRestart::Restart
     } else {
         HrtimerRestart::NoRestart
@@ -1234,8 +1232,8 @@ pub(crate) fn advance_rotation_cursor_for_test(
 }
 
 #[inline]
-fn multiplex_quantum_due(last_ns: u64, now_ns: u64) -> bool {
-    last_ns == 0 || now_ns.saturating_sub(last_ns) >= PERF_MULTIPLEX_QUANTUM_NS
+fn multiplex_quantum_due(last_ns: u64, now_ns: u64, interval: u64) -> bool {
+    last_ns == 0 || now_ns.saturating_sub(last_ns) >= interval
 }
 
 /// Translate the IRQ snapshot into Linux's perf register numbering at the
@@ -1252,7 +1250,7 @@ fn sampled_register(state: &narf_interrupts::InterruptedUserState, index: usize)
 }
 
 pub(crate) fn multiplex_quantum_due_for_test(last_ns: u64, now_ns: u64) -> bool {
-    multiplex_quantum_due(last_ns, now_ns)
+    multiplex_quantum_due(last_ns, now_ns, narf_lib::perf_pmu::MuxInterval::new().ns())
 }
 
 /// `event` samples on the counter `slot` of `cpu` from now on: what the overflow
@@ -8261,6 +8259,15 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     }
     if attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 && !has_task {
         ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    // perf_init_event: the PMU that the type names.
+    if let Err(errno) = pmus::resolve_clock(&mut attr) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
+    if !pmus::type_exists(attr.type_) {
+        ctx.set_return(errno_ret(ENOENT));
         return;
     }
     // The event, with what it keeps for each CPU, is charged to the opener's

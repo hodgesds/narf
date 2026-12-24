@@ -130,7 +130,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open(invalid group_fd) did not return EBADF"),
         }
 
-        // Test 5: unsupported type/config -> expect EOPNOTSUPP (-95)
+        // Test 5: a type that no PMU has -> expect ENOENT (-2)
         let bad_attr = PerfEventAttr {
             type_: 9999, // invalid type
             size: core::mem::size_of::<PerfEventAttr>() as u32,
@@ -141,8 +141,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             Syscall::PerfEventOpen.raw(),
             a3(&bad_attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
         ) {
-            Some(EOPNOTSUPP) => {}
-            _ => return Err("perf_event_open(unsupported type) did not return EOPNOTSUPP"),
+            Some(ENOENT) => {}
+            _ => return Err("perf_event_open(unknown type) did not return ENOENT"),
         }
 
         // aarch64 currently has only the cycle-counting backend. It must not

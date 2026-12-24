@@ -3687,7 +3687,8 @@ oversubscribed CPU no longer returns `EBUSY`. A sampling `pid == -1` event, and
 any aarch64 one, still owns its counter from open to close.
 Rotation is Linux `perf_mux_hrtimer_handler`: one pinned hard-IRQ hrtimer per
 CPU, armed when a context on it has a waiting flexible group and ticking every
-`PERF_CPU_HRTIMER` (1000/HZ = 1 ms) while one does. Each tick schedules the
+`perf_event_mux_interval_ms` of its core PMU (`PERF_CPU_HRTIMER`, 1000/HZ = 1 ms,
+unless changed) while one does. Each tick schedules the
 flexible groups of the CPU context and of the task context switched in there
 out, moves the first to the tail (`rotate_ctx`) and schedules them in again,
 independently of user-mode returns, so a task running in the kernel also
@@ -3722,6 +3723,12 @@ same way. Close releases a counter on another CPU through that CPU's mux
 timer. Sampling events carry the exact hardware `period_left` across rotation
 and migration; the first overflow after resume reports that shortened period,
 then reloads the configured full period.
+
+Other PMUs register with `narf_lib::perf_pmu` once all CPUs are up
+(`perf_pmus.rs`, `register_perf_pmus`), and `perf_event_open` finds them by
+`attr.type` as `perf_init_event` does; a type that no PMU has is `ENOENT`.
+`cpu_clock` and `task_clock` are there on every machine, each with the one
+software event of its name.
 
 On x86_64 the core PMUs come from `pmu_hybrid::topology()`: `cpu` on a
 non-hybrid part, `cpu_core` (`PERF_TYPE_RAW`) and `cpu_atom` (its dynamic

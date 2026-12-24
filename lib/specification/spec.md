@@ -697,6 +697,27 @@ write of either value is served at a time, and an average that was over an
 allowed length which a write has replaced meanwhile changes nothing. What the
 interrupt uses is atomic.
 
+### 3.17 Performance monitoring units (`perf_pmu`)
+
+```rust
+pub fn register(description: PmuDescription) -> Arc<Pmu>;
+pub fn find(type_id: u32) -> Option<Arc<Pmu>>;
+pub fn all() -> Vec<Arc<Pmu>>;
+pub static CORE_MUX_INTERVAL: MuxInterval;     // of `cpu` or `cpu_core`
+pub static ATOM_MUX_INTERVAL: MuxInterval;     // of `cpu_atom`
+```
+
+The registry of the PMUs besides the CPUs' own (`perf_pmu_register`). A PMU
+registers for good, with its name, the attributes of its `format`, `events` and
+`caps` directories, the kind of context its events live in (`task_ctx_nr`), what
+the open refuses for it, and, if several CPUs share it, the CPUs that count for
+the others. It gets the lowest type from `PERF_TYPE_MAX` on that no other PMU
+has, those that NARF hands out itself included (6 `kprobe`, 7 `uprobe`, 8
+`cpu_atom`). One that registers a second time keeps its type. `filesystem/`
+publishes the directories, `userspace/` runs the events.
+`MuxInterval` is `perf_event_mux_interval_ms`: 1 ms at first, any `i32` from 1
+on.
+
 ## 4. Invariants & safety properties
 
 - All `no_std`-clean. No hidden `alloc` dependency without a

@@ -4668,6 +4668,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_init::InitResult::Ok
             });
 
+            // The PMU drivers' device_initcall: every CPU is up, and
+            // Stage::Fs has made /sys/bus/event_source.
+            narf_init::register(narf_init::Stage::Late, "perf-pmus", || {
+                narf_userspace::perf_event::register_perf_pmus();
+                narf_init::InitResult::Ok
+            });
+
             // Stage::Late initcalls: FB console + virtio-gpu splash.
             narf_init::register(narf_init::Stage::Late, "measured-boot", || {
                 narf_scheduler::spawn(async move {

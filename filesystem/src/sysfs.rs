@@ -91,6 +91,7 @@ mod pci_bus;
 pub mod pci_dev;
 mod pci_hooks;
 mod pci_resource_lines;
+mod perf_pmus;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
@@ -105,6 +106,7 @@ pub use module_kobj::{
     remove_module_kobject,
 };
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
+pub use perf_pmus::publish_perf_pmu;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -5321,26 +5323,8 @@ pub fn populate_perf_event_sources() {
         let caps = get_or_create_child(&pmu, "caps");
         kobject_add_attr(&caps, "max_precise", || "0\n".to_string());
     }
-    // Uncore PMU: system-wide counting (cpumask present, as perf
-    // expects of uncore), memory-controller style events. Counts
-    // come from the uncore counter registry; with no IMC driver
-    // bound they read zero rather than being unadvertised.
-    let uncore = get_or_create_child(&devices, "uncore");
-    kobject_add_attr(&uncore, "type", || "8\n".to_string());
-    kobject_add_attr(&uncore, "cpumask", || "0\n".to_string());
-    let uncore_format = get_or_create_child(&uncore, "format");
-    kobject_add_attr(&uncore_format, "event", || "config:0-7\n".to_string());
-    kobject_add_attr(&uncore_format, "umask", || "config:8-15\n".to_string());
-    let uncore_events = get_or_create_child(&uncore, "events");
-    for (name, encoding) in [
-        ("cas_count_read", "event=0x04,umask=0x03\n"),
-        ("cas_count_write", "event=0x04,umask=0x0c\n"),
-        ("clockticks", "event=0x00,umask=0x00\n"),
-    ] {
-        kobject_add_attr(&uncore_events, name, move || String::from(encoding));
-    }
-    let uncore_caps = get_or_create_child(&uncore, "caps");
-    kobject_add_attr(&uncore_caps, "max_precise", || "0\n".to_string());
+    perf_pmus::add_common_attrs(&devices);
+    perf_pmus::publish_registered(&devices);
 }
 
 // ── x86 core PMUs (/sys/bus/event_source/devices/{cpu,cpu_core,cpu_atom}) ──

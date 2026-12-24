@@ -46,6 +46,7 @@ pub mod mutex;
 pub mod percpu;
 pub mod perf;
 pub mod perf_limits;
+pub mod perf_pmu;
 pub mod readiness;
 pub mod smp;
 pub mod smp_call;
