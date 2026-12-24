@@ -127,19 +127,21 @@ impl RingPsock {
         self.rx_psock().is_some_and(|p| p.rx_pending())
     }
 
-    fn set_rx(&self, psock: Option<&Arc<Psock>>) {
+    fn set_rx(&self, psock: &Arc<Psock>) {
         let mut g = self.rx.lock();
-        *g = psock.map(Arc::downgrade);
-        self.hooked.store(g.is_some(), Ordering::Release);
+        *g = Some(Arc::downgrade(psock));
+        self.hooked.store(true, Ordering::Release);
     }
 
-    /// Clear the receive hook if it is `psock`'s.
-    fn clear_rx(&self, psock: *const Psock) {
+    /// Clear the receive hook if it is `psock`'s, and say whether it was.
+    fn clear_rx(&self, psock: *const Psock) -> bool {
         let mut g = self.rx.lock();
-        if g.as_ref().is_some_and(|w| w.as_ptr() == psock) {
+        let own = g.as_ref().is_some_and(|w| w.as_ptr() == psock);
+        if own {
             *g = None;
             self.hooked.store(false, Ordering::Release);
         }
+        own
     }
 
     fn writer_psock(&self) -> Option<Arc<Psock>> {
@@ -404,10 +406,13 @@ impl SocketFile {
             return;
         };
         self.psock.on.store(false, Ordering::Release);
+        if let Some(tcb) = self.kernel_tcb_id() {
+            narf_net::tcp_bpf::unhash(tcb);
+        }
         skmsg::release(&psock);
         // The rings outlive this end: the peer still holds them.
         if let Some((rx, tx)) = self.loopback_rings() {
-            rx.psock.clear_rx(Arc::as_ptr(&psock));
+            let _ = rx.psock.clear_rx(Arc::as_ptr(&psock));
             tx.psock.clear_writer(Arc::as_ptr(&psock));
         } else if let Some(tcb) = self.kernel_tcb_id() {
             narf_net::tcp_bpf::detach(tcb, Arc::as_ptr(&psock));
@@ -502,14 +507,18 @@ impl PsockSocket for SocketFile {
         m
     }
 
-    fn psock_set_rx(&self, psock: Option<&Arc<Psock>>) -> bool {
+    fn psock_set_rx(&self, psock: &Arc<Psock>, on: bool) -> bool {
         let Some((rx, _)) = self.loopback_rings() else {
             return self
                 .kernel_tcb_id()
-                .is_some_and(|tcb| narf_net::tcp_bpf::set_rx(tcb, psock.is_some()));
+                .is_some_and(|tcb| narf_net::tcp_bpf::set_rx(tcb, Arc::as_ptr(psock), on));
         };
-        rx.psock.set_rx(psock);
-        if psock.is_none() && rx.is_closed() {
+        if on {
+            rx.psock.set_rx(psock);
+        } else if !rx.psock.clear_rx(Arc::as_ptr(psock)) {
+            return false;
+        }
+        if !on && rx.is_closed() {
             // Nothing holds back the end of the stream any more.
             rx.sync_readiness(narf_filesystem::POLL_IN);
         }
@@ -544,7 +553,7 @@ impl PsockSocket for SocketFile {
             }
         }
         if let Some((rx, tx)) = self.loopback_rings() {
-            rx.psock.clear_rx(psock);
+            let _ = rx.psock.clear_rx(psock);
             tx.psock.clear_writer(psock);
         } else if let Some(tcb) = self.kernel_tcb_id() {
             narf_net::tcp_bpf::detach(tcb, psock);

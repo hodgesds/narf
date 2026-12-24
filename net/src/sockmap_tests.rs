@@ -87,7 +87,7 @@ impl PsockSocket for FakeSock {
         }
     }
 
-    fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
+    fn psock_set_rx(&self, _psock: &Arc<Psock>, _on: bool) -> bool {
         self.hook.load(Ordering::Relaxed)
     }
 
@@ -593,6 +593,18 @@ fn offer(psock: &Arc<Psock>, data: &[u8], sent: &mut usize) {
     }
 }
 
+/// Whether `done` holds within a second in which `psock` is pumped: the one
+/// drainer of a backlog may be a work item on another CPU.
+fn pump_until(psock: &Arc<Psock>, mut done: impl FnMut() -> bool) -> bool {
+    narf_scheduler::responsive_spin_until(
+        || {
+            skmsg::pump(psock);
+            done()
+        },
+        narf_scheduler::narf_time::Deadline::after_ns(1_000_000_000),
+    )
+}
+
 fn redirect_waits() -> Result<(), &'static str> {
     let m = map();
     let data = stream(1_000_000);
@@ -617,8 +629,7 @@ fn redirect_waits() -> Result<(), &'static str> {
         return Err("a socket that cannot send took no input");
     }
     a_sock.tx_cap.store(usize::MAX, Ordering::Relaxed);
-    skmsg::pump(&a);
-    if a_sock.tx() != b"other way" {
+    if !pump_until(&a, || a_sock.tx() == b"other way") {
         return Err("two sockets that redirect to each other blocked");
     }
 
@@ -640,16 +651,37 @@ fn redirect_waits() -> Result<(), &'static str> {
         return Err("a full target counted drops");
     }
 
-    // What was judged outlives its source, as Linux's `ingress_skb` does.
+    // What a source took outlives it, as Linux judges it on arrival and has it
+    // in the target's `ingress_skb` then: the judged message that waits for
+    // room, and the ones behind it that no program saw yet.
     b_sock.tx_cap.store(0, Ordering::Relaxed);
     let mut sent = 0;
     offer(&a, &data, &mut sent);
+    if sent <= PSOCK_BACKLOG_MAX {
+        return Err("the source did not fill again");
+    }
     skmsg::release(&a);
     b_sock.tx_cap.store(usize::MAX, Ordering::Relaxed);
-    skmsg::pump(&b);
-    let got = b_sock.tx();
-    if got.len() <= PSOCK_BACKLOG_MAX || got[..] != data[..got.len()] {
-        return Err("a judged redirect went with the socket it came from");
+    let all = pump_until(&b, || b_sock.tx.lock().len() >= sent);
+    if !all || b_sock.tx()[..] != data[..sent] {
+        return Err("a redirect went with the socket it came from");
+    }
+    let done = pump_until(&a, || a.backlog_bytes() == 0 && !a.progs().has_rx());
+    if !done || a.stats().drops != 0 {
+        return Err("a released source kept or dropped something");
+    }
+
+    // Nobody reads what passes once the socket is gone, and that is counted.
+    let c_sock = FakeSock::new(2);
+    let c = psock_for(&c_sock);
+    let pass = TestProg::new(SK_PASS);
+    link(&c, &m, &rx_progs(None, &pass)).map_err(|_| "linking a pass verdict failed")?;
+    if skmsg::rx_input(&c, b"12345", 0) != Some(5) || c_sock.rx() != b"12" {
+        return Err("a pass did not reach the reader");
+    }
+    skmsg::release(&c);
+    if c.stats().drops != 3 || c.backlog_bytes() != 0 {
+        return Err("bytes left for the reader of a closed socket were not counted");
     }
     skmsg::release(&b);
     Ok(())
@@ -707,6 +739,27 @@ kernel_test_in!("net/sockmap", smoke_skmsg_link_and_unlink_programs);
 struct Closing {
     me: IrqSafeSpinLock<Option<Arc<Closing>>>,
     sent: AtomicBool,
+    drain: Arc<TheDrain>,
+}
+
+/// The drain that a [`Closing`] must outlive.
+struct TheDrain {
+    /// The task it runs in.
+    task: u64,
+    runs: AtomicBool,
+    /// It destroyed the socket.
+    destroyed: AtomicBool,
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        // The work item may be quick, and run on another CPU meanwhile.
+        if self.drain.runs.load(Ordering::Relaxed)
+            && narf_scheduler::current_task_id().raw() == self.drain.task
+        {
+            self.drain.destroyed.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl PsockSocket for Closing {
@@ -725,7 +778,7 @@ impl PsockSocket for Closing {
         SkMeta::default()
     }
 
-    fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
+    fn psock_set_rx(&self, _psock: &Arc<Psock>, _on: bool) -> bool {
         true
     }
 
@@ -737,9 +790,15 @@ impl PsockSocket for Closing {
 /// reference for its work item (`sk_psock_destroy` is one).
 fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
     let m = map();
+    let the_drain = Arc::new(TheDrain {
+        task: narf_scheduler::current_task_id().raw(),
+        runs: AtomicBool::new(false),
+        destroyed: AtomicBool::new(false),
+    });
     let closing = Arc::new(Closing {
         me: IrqSafeSpinLock::new(None),
         sent: AtomicBool::new(false),
+        drain: Arc::clone(&the_drain),
     });
     let weak: Weak<Closing> = Arc::downgrade(&closing);
     let target = Psock::new(weak.clone(), 0, false);
@@ -752,13 +811,21 @@ fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
     }
     *closing.me.lock() = Some(Arc::clone(&closing));
     drop(closing);
-    if skmsg::rx_input(&psock, b"last", 0) != Some(4) {
+    the_drain.runs.store(true, Ordering::Relaxed);
+    let taken = skmsg::rx_input(&psock, b"last", 0);
+    the_drain.runs.store(false, Ordering::Relaxed);
+    if taken != Some(4) {
         return TestResult::Fail("the redirect was refused");
     }
-    let Some(sock) = weak.upgrade() else {
+    if the_drain.destroyed.load(Ordering::Relaxed) {
         return TestResult::Fail("the drain destroyed the socket it worked for");
-    };
-    if !sock.sent.load(Ordering::Relaxed) {
+    }
+    // The work item has the socket now, or is through with it.
+    if weak
+        .upgrade()
+        .is_some_and(|sock| !sock.sent.load(Ordering::Relaxed))
+        || target.backlog_bytes() != 0
+    {
         return TestResult::Fail("the redirect was not sent");
     }
     skmsg::release(&psock);

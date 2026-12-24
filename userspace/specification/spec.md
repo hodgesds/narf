@@ -5064,7 +5064,9 @@ verdict passes is written into the ring, so `recv`, `poll` and splice see
 it as received data; a receive drains the socket's own backlog and the
 backlog of the socket writing its ring. A peer's end of stream is seen by
 `recv` and `poll` only when the psock has nothing left for the reader
-(`RingPsock::eof_held`). On a kernel-TCP connection
+(`RingPsock::eof_held`).
+On a
+kernel-TCP connection
 `narf_net::tcp_bpf` (net §3.9) judges the received stream and holds what
 the verdict passes or another socket redirects here; `do_recv` asks it
 first. A socket leaves every map when it is closed and when it reaches

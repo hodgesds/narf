@@ -2948,7 +2948,10 @@ pub fn poll_state(id: u32) -> PollState {
 
 /// In-order bytes waiting in connection `id`'s receive queue.
 pub(crate) fn queued_bytes(id: u32) -> usize {
-    lookup_tcb(id).map_or(0, |t| t.lock().recv_buf.in_order_len())
+    match lookup_tcb(id) {
+        Some(t) => t.lock().recv_buf.in_order_len(),
+        None => inq_dead(id) as usize,
+    }
 }
 
 fn poll_state_tcp(id: u32) -> PollState {
@@ -3621,6 +3624,9 @@ pub fn close_linger_wait(id: u32, linger_on: bool, linger_secs: u32) -> Result<(
 ///   FIN-WAIT-2 is bounded by `tcp_fin_timeout` (60 s) rather than waiting
 ///   for the peer's FIN forever.
 pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
+    // `sock_map_close` runs before `tcp_close`: what a sockmap verdict still
+    // has to judge is not unread data.
+    crate::tcp_bpf::unhash(id);
     release(id);
     let arc = lookup_tcb(id).ok_or(())?;
     let (unread, state, seq, ack) = {

@@ -135,6 +135,11 @@ struct Conn {
     again: AtomicBool,
     /// A reader or poller was told to wait by [`Conn::unfinished`].
     waited: AtomicBool,
+    /// The receive side is about to stop: whoever takes the stream next takes
+    /// all of it.
+    last: AtomicBool,
+    /// The connection ended: likewise, and then the psock is released.
+    ended: AtomicBool,
 }
 
 impl Conn {
@@ -165,7 +170,8 @@ impl Conn {
         }
     }
 
-    /// The psock left the connection: whoever waited for it looks at TCP now.
+    /// The psock left the connection, or judges its stream no more: whoever
+    /// waited for it looks at TCP now.
     fn gone(&self) {
         if self.waited.swap(false, Ordering::SeqCst) {
             crate::readiness::notify(u64::from(self.tcb));
@@ -200,6 +206,8 @@ pub fn attach(tcb: u32, psock: &Arc<Psock>) {
         busy: AtomicBool::new(false),
         again: AtomicBool::new(false),
         waited: AtomicBool::new(false),
+        last: AtomicBool::new(false),
+        ended: AtomicBool::new(false),
     });
     let old = CONNS.lock().insert(tcb, c);
     match old {
@@ -228,12 +236,25 @@ pub fn detach(tcb: u32, psock: *const Psock) {
 }
 
 /// `sk_psock_start_verdict` / `sk_psock_start_strp` (`on`) and their stop.
-/// False when the connection has no psock.
-pub fn set_rx(tcb: u32, on: bool) -> bool {
-    let Some(c) = conn(tcb) else {
+/// False when `psock` is not the connection's. Every byte TCP took came past
+/// the verdict before a stop in Linux: what waits in TCP for room in a psock
+/// that is released is judged first.
+pub fn set_rx(tcb: u32, psock: *const Psock, on: bool) -> bool {
+    let Some(c) = conn(tcb).filter(|c| c.psock.as_ptr() == psock) else {
         return false;
     };
-    c.rx_on.store(on, Ordering::Release);
+    if on {
+        c.last.store(false, Ordering::SeqCst);
+        c.rx_on.store(true, Ordering::Release);
+        return true;
+    }
+    if c.rx_on.load(Ordering::Acquire) {
+        c.last.store(true, Ordering::SeqCst);
+        data_ready(&c);
+        c.rx_on.store(false, Ordering::Release);
+    }
+    // What TCP receives is ordinary data for the reader from now on.
+    c.gone();
     true
 }
 
@@ -259,19 +280,20 @@ pub fn after_segment(tcb: u32) {
     }
 }
 
-/// `sock_map_unhash`: the connection ended, so its socket leaves every map.
+/// `sock_map_unhash` and `sock_map_close`: the connection ended or its socket
+/// closes, so it leaves every map, once the verdict saw all that TCP took
+/// (see [`set_rx`]).
 pub fn unhash(tcb: u32) {
     let Some(c) = conn(tcb) else {
         return;
     };
-    if let Some(p) = c.psock.upgrade() {
-        skmsg::release(&p);
-    }
-    detach(tcb, c.psock.as_ptr());
+    c.ended.store(true, Ordering::SeqCst);
+    data_ready(&c);
 }
 
 /// `sk_psock_verdict_data_ready` / `sk_psock_strp_data_ready`: judge the
-/// stream bytes TCP holds, up to what the psock's backlog has room for.
+/// stream bytes TCP holds, up to what the psock's backlog has room for, or all
+/// of them if they are the [`Conn::last`] ones.
 fn data_ready(c: &Conn) {
     c.again.store(true, Ordering::SeqCst);
     while c.again.load(Ordering::SeqCst) {
@@ -280,7 +302,16 @@ fn data_ready(c: &Conn) {
             return;
         }
         while c.again.swap(false, Ordering::SeqCst) {
-            read_sock(c);
+            let ended = c.ended.load(Ordering::SeqCst);
+            if c.rx_on.load(Ordering::Acquire) {
+                read_sock(c, ended || c.last.load(Ordering::SeqCst));
+            }
+            if ended {
+                if let Some(p) = c.psock.upgrade() {
+                    skmsg::release(&p);
+                }
+                detach(c.tcb, c.psock.as_ptr());
+            }
         }
         c.busy.store(false, Ordering::SeqCst);
     }
@@ -301,19 +332,32 @@ pub fn rx_progress(tcb: u32) {
     }
 }
 
-/// `tcp_read_skb` / `tcp_read_sock` into the psock.
-fn read_sock(c: &Conn) {
+/// `tcp_read_skb` / `tcp_read_sock` into the psock; if this is the `last`
+/// time, all that is here now, whatever room the psock has.
+fn read_sock(c: &Conn, last: bool) {
     let Some(psock) = c.psock.upgrade() else {
         return;
     };
+    let Some(_hold) = psock.rx_hold() else {
+        return;
+    };
+    // The peer may go on sending as this makes room.
+    let mut left = if last {
+        tcp::queued_bytes(c.tcb)
+    } else {
+        usize::MAX
+    };
     loop {
-        let queued = tcp::queued_bytes(c.tcb).min(CHUNK_MAX);
+        if !last && !psock.rx_on() {
+            return;
+        }
+        let queued = tcp::queued_bytes(c.tcb).min(CHUNK_MAX).min(left);
         if queued == 0 {
             return;
         }
         // Without room the rest stays in TCP, whose window closes; the psock
         // asks for more through [`rx_progress`].
-        let len = psock.rx_room(queued);
+        let len = if last { queued } else { psock.rx_room(queued) };
         if len == 0 {
             return;
         }
@@ -324,7 +368,10 @@ fn read_sock(c: &Conn) {
         }
         data.resize(len, 0);
         match tcp::recv_errno(c.tcb, &mut data) {
-            Ok(n) if n > 0 => data.truncate(n),
+            Ok(n) if n > 0 => {
+                data.truncate(n);
+                left -= n;
+            }
             _ => return,
         }
         skmsg::rx_take(&psock, data, 0);
@@ -389,14 +436,13 @@ pub fn recv(tcb: u32, buf: &mut [u8], peek: bool) -> Option<Result<usize, i32>> 
     if buf.is_empty() {
         return Some(Ok(0));
     }
-    let rx_on = c.rx_on.load(Ordering::Acquire);
     // "We may have received data on the sk_receive_queue pre-accept": run
     // the data-ready again; a full backlog may have room now, too.
     let progress = || {
         if let Some(p) = c.psock.upgrade() {
             skmsg::pump(&p);
         }
-        if rx_on {
+        if c.rx_on.load(Ordering::Acquire) {
             data_ready(&c);
         }
     };
@@ -416,7 +462,7 @@ pub fn recv(tcb: u32, buf: &mut [u8], peek: bool) -> Option<Result<usize, i32>> 
         if queued_in(&c) != 0 {
             continue;
         }
-        if !rx_on {
+        if !c.rx_on.load(Ordering::Acquire) {
             return None;
         }
         match tcp::recv_peek_errno(tcb, &mut [0u8; 1]) {

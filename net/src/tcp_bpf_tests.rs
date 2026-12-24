@@ -15,6 +15,7 @@ use crate::skmsg::{
 };
 use crate::tcp_bpf;
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::AtomicUsize;
 
 /// The socket of connection `tcb`, wired as the socket layer wires it.
 struct BpfSock {
@@ -34,8 +35,8 @@ impl PsockSocket for BpfSock {
     fn psock_meta(&self) -> SkMeta {
         SkMeta::default()
     }
-    fn psock_set_rx(&self, psock: Option<&Arc<Psock>>) -> bool {
-        tcp_bpf::set_rx(self.tcb, psock.is_some())
+    fn psock_set_rx(&self, psock: &Arc<Psock>, on: bool) -> bool {
+        tcp_bpf::set_rx(self.tcb, Arc::as_ptr(psock), on)
     }
     fn psock_rx_progress(&self) {
         tcp_bpf::rx_progress(self.tcb);
@@ -182,6 +183,11 @@ fn judged(
     link(cp, map, &PsockProgs::default())?;
     link(sp, map, &progs)?;
     check(sp.rx_on() && !cp.rx_on(), "the receive side did not start")?;
+    // An earlier psock of the socket may be released only now.
+    check(
+        !tcp_bpf::set_rx(c.server, Arc::as_ptr(cp), false),
+        "another psock stopped the receive side",
+    )?;
     let put = |data: &[u8]| {
         let r = send(c.client, data).map_err(|_| "send failed");
         settle();
@@ -439,6 +445,16 @@ kernel_test_in!("net/sockmap", smoke_sockmap_slow_redirect_over_tcp);
 /// A socket that sends nothing until `open` is set, and loses what it sends.
 struct Gate {
     open: AtomicBool,
+    sent: AtomicUsize,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: AtomicBool::new(false),
+            sent: AtomicUsize::new(0),
+        })
+    }
 }
 
 impl PsockSocket for Gate {
@@ -446,16 +462,16 @@ impl PsockSocket for Gate {
         Some(data.len())
     }
     fn psock_egress(&self, data: &[u8], _depth: u32) -> Result<usize, i32> {
-        Ok(if self.open.load(Ordering::Relaxed) {
-            data.len()
-        } else {
-            0
-        })
+        if !self.open.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        self.sent.fetch_add(data.len(), Ordering::Relaxed);
+        Ok(data.len())
     }
     fn psock_meta(&self) -> SkMeta {
         SkMeta::default()
     }
-    fn psock_set_rx(&self, _psock: Option<&Arc<Psock>>) -> bool {
+    fn psock_set_rx(&self, _psock: &Arc<Psock>, _on: bool) -> bool {
         true
     }
     fn psock_detach(&self, _psock: &Psock) {}
@@ -470,9 +486,7 @@ fn eof_after_backlog() -> Result<(), &'static str> {
     settle();
     let sock = Arc::new(BpfSock { tcb: c.server });
     let p = psock_on(&sock);
-    let gate = Arc::new(Gate {
-        open: AtomicBool::new(false),
-    });
+    let gate = Gate::new();
     let weak: Weak<Gate> = Arc::downgrade(&gate);
     let (full, filler) = (
         Psock::new(weak.clone(), 1, false),
@@ -546,3 +560,88 @@ fn smoke_sockmap_eof_after_backlog() -> TestResult {
     finish(eof_after_backlog())
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_eof_after_backlog);
+
+/// Every byte TCP took is judged before `sock_map_unhash` takes the socket out
+/// of its maps, also what waited in TCP for room in the psock; a redirect of
+/// it reaches its target although the source is gone.
+fn stream_judged_at_unhash() -> Result<(), &'static str> {
+    const LEFT: usize = 10_000;
+    reset();
+    let c = open()?;
+    settle();
+    let sock = Arc::new(BpfSock { tcb: c.server });
+    let p = psock_on(&sock);
+    let gate = Gate::new();
+    let weak: Weak<Gate> = Arc::downgrade(&gate);
+    let (full, filler) = (
+        Psock::new(weak.clone(), 1, false),
+        Psock::new(weak, 2, false),
+    );
+    let map = Arc::new(CountMap {
+        unlinked: AtomicU32::new(0),
+    });
+    let forward = PsockProgs {
+        skb_verdict: Some(Arc::new(Forward(Redirect {
+            target: full.clone(),
+            ingress: false,
+        }))),
+        ..PsockProgs::default()
+    };
+    let r = (|| {
+        link(&full, &map, &PsockProgs::default())?;
+        link(&filler, &map, &forward)?;
+        link(&p, &map, &forward)?;
+        let chunk = alloc::vec![0u8; 64 * 1024];
+        while full.backlog_bytes() < PSOCK_BACKLOG_MAX {
+            check(
+                crate::skmsg::rx_input(&filler, &chunk, 0) == Some(chunk.len()),
+                "the target did not fill",
+            )?;
+        }
+        let before = full.backlog_bytes() + filler.backlog_bytes();
+        let data = pattern(PSOCK_BACKLOG_MAX + LEFT, 0xABBA);
+        let mut sent = 0;
+        let held = run_until(BUDGET_BULK, || {
+            while sent < data.len() {
+                match send(c.client, &data[sent..]) {
+                    Ok(n) if n > 0 => sent += n,
+                    _ => break,
+                }
+            }
+            tcp_core::queued_bytes(c.server) == LEFT
+        });
+        check(
+            held && p.backlog_bytes() == PSOCK_BACKLOG_MAX,
+            "TCP did not hold what the psock had no room for",
+        )?;
+
+        // Ours, then the peer's FIN: FIN-WAIT-2, TIME-WAIT.
+        for id in [c.server, c.client] {
+            shutdown(id, Shutdown::Write).map_err(|_| "shutdown failed")?;
+            settle();
+        }
+        check(!p.is_live(), "a finished connection stayed in its map")?;
+        gate.open.store(true, Ordering::Relaxed);
+        let all = narf_scheduler::responsive_spin_until(
+            || {
+                crate::skmsg::pump(&full);
+                crate::skmsg::pump(&p);
+                gate.sent.load(Ordering::Relaxed) == before + data.len()
+            },
+            narf_scheduler::narf_time::Deadline::after_ns(1_000_000_000),
+        );
+        check(
+            all && p.stats().drops == 0,
+            "the end of the stream was not redirected",
+        )
+    })();
+    for psock in [&p, &filler, &full] {
+        crate::skmsg::release(psock);
+    }
+    r
+}
+
+fn smoke_sockmap_stream_judged_at_unhash() -> TestResult {
+    finish(stream_judged_at_unhash())
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_stream_judged_at_unhash);
