@@ -82,6 +82,7 @@ use super::pmu_events::{
     EXTRA_REG_MAX, INTEL_ARCH_EVENT_MASK, INTEL_PMC_IDX_FIXED, INTEL_PMC_IDX_FIXED_SLOTS,
     INTEL_PMC_IDX_METRIC_BASE, INTEL_TD_CFG_METRIC_CLEAR, INTEL_TD_METRIC_NUM, X86_RAW_EVENT_MASK,
 };
+use super::pmu_extra::{ExtraCounter, ExtraEvent};
 use super::pmu_hybrid::{CorePmu, CounterClass, HwEvent};
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::msr::{rdmsr, rdmsr_or_gp, wrmsr_or_gp};
@@ -859,6 +860,8 @@ pub enum CounterKind {
     /// A PERF_METRICS field (`idx` = 48 + field): no counter of its own,
     /// read through fixed counter 3 + IA32_PERF_METRICS.
     Metric,
+    /// What an event of another PMU than the core one has ([`alloc_extra`]).
+    Extra(ExtraCounter),
 }
 
 /// A live hardware counter slot.
@@ -900,8 +903,14 @@ impl PmuCounter {
                 Some(FIXED_SAMPLE_SLOT_BASE + self.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as usize)
                     .filter(|&slot| slot < SAMPLE_SLOTS)
             }
-            CounterKind::Metric => None,
+            CounterKind::Metric | CounterKind::Extra(_) => None,
         }
+    }
+
+    /// Whether a reading is the event's count itself and not a point to count
+    /// from ([`counter_delta`] then takes the count for `prev`).
+    pub fn shows_count(&self) -> bool {
+        matches!(self.kind, CounterKind::Extra(extra) if extra.shows_count())
     }
 
     /// The fixed counter number of a fixed or slots counter.
@@ -1130,6 +1139,8 @@ fn reserve_counter(
                     )
                     .is_ok()
             }
+            // Not a counter of this PMU, and never picked.
+            CounterKind::Extra(_) => return Err(PmuError::UnsupportedEvent),
         };
         if taken {
             return Ok((kind, idx));
@@ -1150,6 +1161,7 @@ fn unreserve_counter(cpu: usize, kind: CounterKind, idx: u8) {
             METRIC_ALLOC_MASK[cpu]
                 .fetch_and(!(1 << (idx - INTEL_PMC_IDX_METRIC_BASE)), Ordering::AcqRel);
         }
+        CounterKind::Extra(_) => {}
     }
 }
 
@@ -1475,6 +1487,7 @@ pub unsafe fn alloc_event(
                 update_fixed_ctrl(3, fixed_clear, bits);
             }
         }
+        CounterKind::Extra(_) => {}
     }
     write_global_ctrl(&inv);
     drop(state);
@@ -1493,6 +1506,28 @@ pub unsafe fn alloc_event(
     })
 }
 
+/// Have an event of another PMU than the core one count on the current CPU
+/// (`pmu->add` with `PERF_EF_START`). The counter is read, sampled and released
+/// like any other.
+///
+/// # Safety
+/// CPL = 0 with interrupts masked, on the CPU that will own the counter.
+pub unsafe fn alloc_extra(event: &ExtraEvent) -> Result<PmuCounter, PmuError> {
+    let extra = ExtraCounter::get(event)?;
+    Ok(PmuCounter {
+        idx: 0,
+        event: PmuEvent::Raw(0),
+        os: true,
+        usr: true,
+        vendor: PmuVendor::Intel,
+        cpu: narf_lib::percpu::current_cpu() as u16,
+        kind: CounterKind::Extra(extra),
+        width: 64,
+        fw: false,
+        er: None,
+    })
+}
+
 /// Counts between two raw reads `prev` and `now` of `counter`, modulo the
 /// counter width (Linux `x86_perf_event_update`: shift by 64 - width so a
 /// wrap past the top bit is still a small positive delta). A metric
@@ -1500,6 +1535,7 @@ pub unsafe fn alloc_event(
 pub fn counter_delta(counter: &PmuCounter, prev: u64, now: u64) -> u64 {
     match counter.kind {
         CounterKind::Metric => now.wrapping_sub(prev),
+        CounterKind::Extra(extra) => extra.delta(prev, now),
         _ => width_delta(counter.width, prev, now),
     }
 }
@@ -1627,6 +1663,9 @@ pub fn topdown_delta(
 /// `counter` must be a value returned by `alloc_counter` that has not
 /// yet been passed to `release`.  CPL = 0.
 pub unsafe fn read(counter: &PmuCounter) -> u64 {
+    if let CounterKind::Extra(extra) = counter.kind {
+        return extra.read();
+    }
     // SAFETY: caller-asserted.
     unsafe {
         match (counter.vendor, counter.kind) {
@@ -1635,6 +1674,7 @@ pub unsafe fn read(counter: &PmuCounter) -> u64 {
                 rdmsr(MSR_PERF_FIXED_CTR_BASE + u32::from(counter.idx - INTEL_PMC_IDX_FIXED))
             }
             (PmuVendor::Intel, CounterKind::Metric) => rdmsr(MSR_PERF_METRICS),
+            (PmuVendor::Intel, CounterKind::Extra(_)) => 0,
             (PmuVendor::Amd, _) => rdmsr(amd_ctr_msr(counter.idx)),
         }
     }
@@ -1653,6 +1693,10 @@ pub unsafe fn release(counter: PmuCounter) {
     let cpu = narf_lib::percpu::current_cpu();
     debug_assert_eq!(counter.cpu as usize, cpu);
     disarm_sampling(&counter);
+    if let CounterKind::Extra(extra) = counter.kind {
+        extra.put();
+        return;
+    }
     // x86_pmu_del: `__set_bit(event->hw.idx, cpuc->dirty)`. A metric field
     // has no counter of its own to zero.
     if counter.kind != CounterKind::Metric {
@@ -1682,6 +1726,7 @@ pub unsafe fn release(counter: PmuCounter) {
                         update_fixed_ctrl(3, fixed_clear_bits(), 0);
                     }
                 }
+                CounterKind::Extra(_) => {}
             }
             // Clear allocation bit.
             unreserve_counter(cpu, counter.kind, counter.idx);
@@ -1714,6 +1759,8 @@ pub const fn rdpmc_index(counter: &PmuCounter) -> u32 {
             (counter.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as u32) | INTEL_PMC_FIXED_RDPMC_BASE
         }
         CounterKind::Metric => INTEL_PMC_FIXED_RDPMC_METRICS,
+        // Events of these PMUs show user space no counter to read.
+        CounterKind::Extra(_) => 0,
     }
 }
 

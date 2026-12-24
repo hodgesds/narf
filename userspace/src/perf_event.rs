@@ -2674,6 +2674,9 @@ struct PerfEventFile {
     /// The resolved core-PMU event (`event->pmu` + `hw.config`).
     #[cfg(target_arch = "x86_64")]
     core_event: Option<CoreEvent>,
+    /// The same for an event of a registered PMU ([`pmus`]).
+    #[cfg(target_arch = "x86_64")]
+    extra_event: Option<pmus::ExtraEvent>,
     /// `hw.flags & PERF_EVENT_FLAG_USER_READ_CNT`, fixed at creation.
     user_read: bool,
     /// A slots leader with metric siblings (`PERF_X86_EVENT_TOPDOWN`): its
@@ -3006,6 +3009,16 @@ impl PerfEventFile {
     fn is_slot_event(&self) -> bool {
         !matches!(self.attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
             && (self.target_task() != u64::MAX || self.pmu_counter.is_none())
+    }
+
+    /// The type of the event's PMU if that is a registered one ([`pmus`]),
+    /// `None` for a core or a software one.
+    fn registered_pmu(&self) -> Option<u32> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(extra) = &self.extra_event {
+            return Some(extra.type_id);
+        }
+        None
     }
 
     /// The CPUs this event's PMU counts on (`hybrid_pmu->supported_cpus`).
@@ -3506,7 +3519,7 @@ impl PerfEventFile {
             }
             // SAFETY: as above.
             let now = unsafe { narf_arch::x86_64::pmu::read(&slot.counter) };
-            narf_arch::x86_64::pmu::counter_delta(&slot.counter, slot.prev, now)
+            narf_arch::x86_64::pmu::counter_delta(&slot.counter, self.slot_prev(&slot), now)
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -3547,6 +3560,9 @@ impl PerfEventFile {
     #[cfg(target_arch = "x86_64")]
     fn event_sched_in(&self, cpu: usize, leader_slot: Option<Slot<ArchCounter>>, now: u64) -> bool {
         use narf_arch::x86_64::pmu_hybrid::CounterClass;
+        if let Some(extra) = &self.extra_event {
+            return self.extra_sched_in(cpu, extra, now);
+        }
         let Some(core) = self.core_event else {
             return true;
         };
@@ -3648,7 +3664,7 @@ impl PerfEventFile {
         } else {
             // SAFETY: current-CPU live allocation.
             let now = unsafe { narf_arch::x86_64::pmu::read(&counter) };
-            narf_arch::x86_64::pmu::counter_delta(&counter, slot.prev, now)
+            narf_arch::x86_64::pmu::counter_delta(&counter, self.slot_prev(&slot), now)
         };
         rate::detach(cpu, sample_slot, self);
         self.count_accumulated.fetch_add(value, Ordering::AcqRel);
@@ -3679,7 +3695,8 @@ impl PerfEventFile {
             // SAFETY: the slot is a live counter of this CPU, kept installed by
             // the lock (interrupts masked).
             let now = unsafe { narf_arch::x86_64::pmu::read(&slot.counter) };
-            let delta = narf_arch::x86_64::pmu::counter_delta(&slot.counter, slot.prev, now);
+            let delta =
+                narf_arch::x86_64::pmu::counter_delta(&slot.counter, self.slot_prev(slot), now);
             (now, delta)
         };
         slot.prev = now;
@@ -7004,6 +7021,7 @@ fn group_sched_in(
             };
             let conflict = (exclusive || event.is_exclusive())
                 && event_group_id(&event) != leader.id
+                && event.registered_pmu() == leader.registered_pmu()
                 && event_active_on_cpu(&event, cpu);
             if in_irq {
                 irq_put(cpu, event);
@@ -8270,6 +8288,21 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let extra_event = match pmus::init_event(&attr, cpu, !has_task && !cgroup).transpose() {
+        Ok(event) => event,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
+    let cpu = extra_event.map_or(cpu, |event| event.cpu);
+    // The PMU has looked at all of the attribute that it uses.
+    #[cfg(target_arch = "x86_64")]
+    let registered_pmu = extra_event.is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let registered_pmu = false;
     // The event, with what it keeps for each CPU, is charged to the opener's
     // memory cgroup for as long as it exists. That is NARF's own: Linux takes
     // an event from `perf_event_cache` with plain GFP_KERNEL, charged to no
@@ -8301,11 +8334,13 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // captured at the sample point (constant skid). Level 3
     // (zero skid, PEBS/SPE-only) is refused EOPNOTSUPP, as Linux
     // refuses a precision above `x86_pmu_max_precise`.
-    if attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK == PERF_ATTR_FLAG_PRECISE_IP_MASK {
+    if !registered_pmu
+        && attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK == PERF_ATTR_FLAG_PRECISE_IP_MASK
+    {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
-    if attr.config3 != 0 || attr.config4 != 0 {
+    if !registered_pmu && (attr.config3 != 0 || attr.config4 != 0) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
@@ -8330,7 +8365,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
-    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0
+    if !registered_pmu
+        && attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0
         && attr.flags & PERF_ATTR_FLAG_EXCLUDE_USER != 0
     {
         ctx.set_return(errno_ret(EINVAL));
@@ -8385,13 +8421,14 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // counter keeps counting through the halt and NARF has no
     // idle sched-out for CPU contexts yet, so those PMUs refuse
     // the flag (EOPNOTSUPP) instead of silently counting idle.
-    if attr.flags & PERF_ATTR_FLAG_EXCLUDE_IDLE != 0
+    if !registered_pmu
+        && attr.flags & PERF_ATTR_FLAG_EXCLUDE_IDLE != 0
         && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
     {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
-    if !is_supported_event(&attr) {
+    if !registered_pmu && !is_supported_event(&attr) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
@@ -8480,8 +8517,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // Enforce exclusive ownership before touching the PMU. A sibling of the
     // exclusive leader belongs to the same atomic group and is the sole
     // exception.
-    // A cgroup event is in its CPU's context too.
-    if !has_task && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT) {
+    // A cgroup event is in its CPU's context too. An event of a registered PMU
+    // holds no counter from here on.
+    if !has_task
+        && !registered_pmu
+        && !matches!(attr.type_, PERF_TYPE_SOFTWARE | PERF_TYPE_TRACEPOINT)
+    {
         let requested_group = group_leader
             .as_ref()
             .and_then(|leader| leader.as_any())
@@ -8495,6 +8536,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 (event.target_task() == u64::MAX || event.is_cgroup_event())
                     && event.target_cpu == cpu
                     && event.attr.type_ != PERF_TYPE_SOFTWARE
+                    && event.registered_pmu().is_none()
                     && Some(event_group_id(event)) != requested_group
             })
             .any(|event| {
@@ -8525,6 +8567,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     #[cfg(target_arch = "x86_64")]
     let (core_event, pmu_counter) = {
         let resolved = match resolve_core_event(&attr) {
+            _ if registered_pmu => None,
             Some(Ok(event)) => Some(event),
             Some(Err(errno)) => {
                 ctx.set_return(errno_ret(errno));
@@ -8543,6 +8586,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             }
         };
         let leader_event = group_leader.as_ref().and_then(as_perf_event);
+        if let Err(errno) =
+            pmus::check_group(extra_event.as_ref(), resolved.is_some(), leader_event)
+        {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         if let Err(errno) = check_core_event_open(resolved.as_ref(), &attr, cpu, leader_event) {
             ctx.set_return(errno_ret(errno));
             return;
@@ -8906,6 +8955,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         software_clock,
         #[cfg(target_arch = "x86_64")]
         core_event,
+        #[cfg(target_arch = "x86_64")]
+        extra_event,
         user_read,
         #[cfg(target_arch = "x86_64")]
         topdown_group: AtomicBool::new(false),

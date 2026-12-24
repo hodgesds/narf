@@ -655,6 +655,16 @@ pub unsafe fn pmu::clear_dirty_counters();
 #[cfg(target_arch = "x86_64")]
 pub const x86_64::cr::CR4_PCE: u64;
 
+// Counters of other PMUs than the core one (pmu_extra.rs): `alloc_extra` has
+// one count on this CPU for what the event says, and gives a PmuCounter of the
+// kind `Extra` that is read, sampled and released like any other. A register
+// that counts by itself (`FreeCounter`: the TSC, APERF, ...) takes nothing and
+// counts from the reading at that moment. `MsrEvent` is the `msr` PMU's table
+// (msr.c); an event is present if CPUID says so and the register can be read.
+pub unsafe fn pmu::alloc_extra(event: &pmu_extra::ExtraEvent)
+    -> Result<pmu::PmuCounter, pmu::PmuError>;
+pub fn pmu_extra::probe_msr(msr: u32, mask: u64, zero: bool) -> bool;  // perf_msr_probe
+
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,
 // HwEvent. pmu_events: per-PMU tables (intel_perfmon_event_map,

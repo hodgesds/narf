@@ -13,6 +13,12 @@ use narf_lib::perf_pmu::{self, Pmu, PmuCaps, PmuContext, PmuDescription};
 
 use super::*;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "perf_pmus_x86.rs"]
+mod x86;
+#[cfg(target_arch = "x86_64")]
+pub(super) use x86::{check_group, init_event, ExtraEvent};
+
 /// The type of a registered PMU, 0 before it registers.
 struct PmuType(AtomicU32);
 
@@ -53,6 +59,8 @@ pub fn register_perf_pmus() {
             cpumask: None,
         });
     }
+    #[cfg(target_arch = "x86_64")]
+    x86::register_pmus();
 }
 
 /// `cpu_clock_event_init`, `task_clock_event_init`: an event of the PMU

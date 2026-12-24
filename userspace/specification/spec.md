@@ -3729,6 +3729,18 @@ Other PMUs register with `narf_lib::perf_pmu` once all CPUs are up
 `attr.type` as `perf_init_event` does; a type that no PMU has is `ENOENT`.
 `cpu_clock` and `task_clock` are there on every machine, each with the one
 software event of its name.
+An event of such a PMU gets its count from a counter that the CPU's scheduling
+pass gives it (`extra_sched_in`), like a counting core event. The open refuses
+what the PMU's `event_init` does, then for every PMU alike: `exclude_*` that the
+PMU cannot honour and an uncore event of a task or a cgroup (`EINVAL`), sampling
+without an interrupt (`EOPNOTSUPP`), and a group with events of two PMUs that
+compete for counters (`EINVAL`); events of a PMU in the software context join any
+group. An exclusive group excludes only others of its own PMU.
+
+On x86_64 there is `msr` (`msr.c`): `tsc`, and of `aperf`, `mperf`, `pperf`,
+`smi`, `ptsc`, `irperf` and `cpu_thermal_margin` those that the machine has. It
+does not sample and takes no `exclude_*`. The thermal margin's count is what the
+register shows at the last look, not a sum.
 
 On x86_64 the core PMUs come from `pmu_hybrid::topology()`: `cpu` on a
 non-hybrid part, `cpu_core` (`PERF_TYPE_RAW`) and `cpu_atom` (its dynamic
