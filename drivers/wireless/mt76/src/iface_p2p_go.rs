@@ -358,7 +358,7 @@ impl P2pGoIface {
             .control
             .as_ref()
             .is_some_and(|(control, _)| control.no_preauth);
-        proto >= 0x600 && proto != 0x888e && (proto != 0x88c7 || no_preauth)
+        proto != 0x888e && (proto != 0x88c7 || no_preauth)
     }
     fn receive_current(&self, epoch: u64) -> Result<bool, WirelessError> {
         if !self.host_current() || epoch == 0 {
