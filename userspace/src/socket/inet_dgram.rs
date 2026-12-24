@@ -1569,13 +1569,14 @@ impl SocketFile {
             pkt_len: 0,
         };
         let joined = super::sockopt::host_joined_v4(ns, egress, dest.0);
-        // What goes out of `lo` meets the hooks also when nobody here gets it.
-        if via_lo || (mc_loop && joined) {
+        // What goes out of `lo`, or has a TTL of 0, meets the hooks also when
+        // nobody here gets it: `__ip_local_out` comes before `ip_mc_output`.
+        if via_lo || mc_ttl == 0 || (mc_loop && joined) {
             let received = match copy_passes(ns, from, local_port, &rx, buf) {
                 Ok(received) => received,
                 Err(e) => return SocketOpResult::Err(e),
             };
-            let targets = if received && joined {
+            let targets = if received && joined && (via_lo || mc_loop) {
                 let bound = INET_DGRAM_BOUND.lock();
                 bound
                     .as_ref()

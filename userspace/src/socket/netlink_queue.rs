@@ -80,7 +80,7 @@ pub(super) fn cap_errors(replies: &mut [Vec<u8>]) {
     const CAPPED: usize = NLMSG_HDRLEN + 4 + NLMSG_HDRLEN;
     for reply in replies {
         let (kind, flags) = type_and_flags(reply);
-        if kind == NLMSG_ERROR && reply.len() > CAPPED {
+        if kind == NLMSG_ERROR && reply.len() >= CAPPED {
             reply.truncate(CAPPED);
             reply[0..4].copy_from_slice(&(CAPPED as u32).to_ne_bytes());
             reply[6..8].copy_from_slice(&(flags | NLM_F_CAPPED).to_ne_bytes());

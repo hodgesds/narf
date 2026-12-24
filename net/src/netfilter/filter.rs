@@ -412,8 +412,9 @@ impl Drop for Ruleset {
     /// With the last copy goes what no other has: an old ruleset, or what a
     /// batch made that failed.
     fn drop(&mut self) {
-        if let Some(tables) = Arc::get_mut(&mut self.tables) {
-            discard(core::mem::take(tables));
+        // Of two holders that let go at once, exactly one gets the tables.
+        if let Some(tables) = Arc::into_inner(core::mem::take(&mut self.tables)) {
+            discard(tables);
         }
     }
 }
