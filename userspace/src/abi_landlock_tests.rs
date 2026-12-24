@@ -694,6 +694,7 @@ kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_listdir);
 fn smoke_abi_landlock_truncate() -> TestResult {
     with_tree(|| {
         let before = open_with("/ll/b/f", O_RDWR);
+        let shown = open_with("/ll/a/f", O_RDWR);
         let rules = ruleset(fs::TRUNCATE, 0, 0)?;
         allow(rules, "/ll/a", fs::TRUNCATE)?;
         restrict(rules)?;
@@ -709,7 +710,17 @@ fn smoke_abi_landlock_truncate() -> TestResult {
             }
             expect(ftruncate(fd), want, "ftruncate")?;
         }
-        expect(ftruncate(before), 0, "ftruncate of a file opened before")
+        expect(ftruncate(before), 0, "ftruncate of a file opened before")?;
+        // Without its name a file still has the directory that it was in.
+        for (path, fd, want) in [("/ll/a/f", shown, 0), ("/ll/b/f", before, EACCES)] {
+            expect(unlink(path, 0), 0, "unlink")?;
+            let link = format!("/proc/self/fd/{fd}");
+            let name = c(&link);
+            let truncated = sys(Syscall::Truncate, a1(name.as_ptr() as u64, 0));
+            expect(truncated, want, "truncate of a file without a name")?;
+            expect(open(&link, O_WRONLY | O_TRUNC), want, "O_TRUNC of it")?;
+        }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_truncate);
@@ -762,6 +773,37 @@ fn smoke_abi_landlock_exec() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_exec);
+
+/// A program that is mounted over is judged by where it is, and not by what is
+/// mounted there.
+fn smoke_abi_landlock_covered_program() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_tree(|| {
+        let auth = bootstrap_mount_authority();
+        let run = |path: &str, covered_by: &str| {
+            let program = crate::handlers::resolve_file_absolute_ext(path, false);
+            crate::handlers::set_proc_exe_with_file(FAKE_TASK, path, program);
+            registry()
+                .bind_mount(&auth, covered_by, path)
+                .map_err(|_| "the fixture's mount")
+        };
+        let shown = run("/ll/a/f", "/ll/b/f")?;
+        let result = (|| {
+            let rules = ruleset(fs::READ_FILE, 0, 0)?;
+            allow(rules, "/ll/a", fs::READ_FILE)?;
+            restrict(rules)?;
+            expect(open("/proc/self/exe", O_RDONLY), 0, "an allowed program")?;
+            let hidden = run("/ll/b/f", "/ll/f")?;
+            let hidden_result = expect(open("/proc/self/exe", O_RDONLY), EACCES, "a hidden one");
+            let _ = registry().unmount(&hidden, "/ll/b/f");
+            hidden_result
+        })();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        let _ = registry().unmount(&shown, "/ll/a/f");
+        result
+    })
+}
+kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_covered_program);
 
 /// Opens of `/ll/a/f`, which is `/ll/b/m/f` as well.
 fn through_bind_mount() -> Outcome {

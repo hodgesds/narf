@@ -26,6 +26,7 @@ const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
+const O_TRUNC: u64 = 0o1000;
 const O_DIRECTORY: u64 = 0o200_000;
 const O_NOFOLLOW: u64 = 0o400_000;
 const O_CLOEXEC: u64 = 0o2_000_000;
@@ -985,7 +986,6 @@ kernel_test_in!(
 /// `may_open` checks its mode: a descriptor for reading does not turn into one
 /// for writing.
 fn smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode() -> TestResult {
-    const O_TRUNC: u64 = 0o1000;
     with_fs(|| {
         let mode = b"/pf/f\0";
         if call(
@@ -1117,6 +1117,836 @@ fn smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access() -> TestResult {
 kernel_test_in!(
     "syscall_abi/procfd",
     smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access
+);
+
+/// `execve(2)` follows a `/proc/<pid>/exe` link like every other call: with
+/// ptrace access to that process only.
+fn smoke_abi_procfd_exec_of_an_exe_link_needs_ptrace_access() -> TestResult {
+    with_fs(|| {
+        // An empty program, so that an exec which finds it says ENOEXEC.
+        let path = c"/pf/f".as_ptr() as u64;
+        let ready = call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o755)) == Some(0);
+        fork_process(OTHER);
+        crate::handlers::set_proc_exe(OTHER, "/pf/f");
+        crate::handlers::set_proc_exe(FAKE_TASK, "/pf/f");
+        let link = alloc::format!("/proc/{OTHER}/exe\0");
+        let exec = |path: u64| call(Syscall::Execve.raw(), a2(path, 0, 0));
+        let allowed = exec(link.as_ptr() as u64);
+        let _ = call(Syscall::Setfsgid.raw(), a0(957));
+        let _ = call(Syscall::Setfsuid.raw(), a0(957));
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
+        let refused = exec(link.as_ptr() as u64);
+        let own = exec(c"/proc/self/exe".as_ptr() as u64);
+        let by_name = exec(path);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        reap_process(OTHER);
+        if !ready || [allowed, own, by_name] != [Some(ENOEXEC); 3] {
+            return Err("the program was not found by its name and the links to it");
+        }
+        if refused != Some(EACCES) {
+            return Err("execve followed another user's /proc/<pid>/exe link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exec_of_an_exe_link_needs_ptrace_access
+);
+
+/// [`with_fs`] in which `/pf/f` may be executed, and the fixture task and
+/// `OTHER` run it. It is empty, so that an exec which finds it says ENOEXEC.
+fn with_running_program(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    use narf_filesystem::procfs;
+    with_fs(|| {
+        let _before = procfs::__TestTaskHooks::save();
+        procfs::install_proc_path_hooks(
+            crate::handlers::proc_exe_path,
+            crate::handlers::proc_cwd_path,
+            crate::handlers::proc_root_path,
+        );
+        if call_chmod(c"/pf/f".as_ptr() as u64, 0o755) != Some(0) {
+            return Err("fixture: chmod failed");
+        }
+        let program = crate::handlers::resolve_file_absolute_ext("/pf/f", false)
+            .ok_or("fixture: no program")?;
+        fork_process(OTHER);
+        for task in [FAKE_TASK, OTHER] {
+            crate::handlers::set_proc_exe_with_file(task, "/pf/f", Some(program.clone()));
+        }
+        let outcome = body();
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        crate::handlers::__test_forget_program(OTHER);
+        reap_process(OTHER);
+        outcome
+    })
+}
+
+/// What an `openat` of `path` says, with the file closed again: 0 or an errno.
+fn opens(path: &str, flags: u64) -> Option<i64> {
+    let path = alloc::format!("{path}\0");
+    let opened = call(
+        Syscall::Openat.raw(),
+        a3(AT_FDCWD, path.as_ptr() as u64, flags, 0),
+    )?;
+    if let Ok(fd) = u64::try_from(opened) {
+        close(fd);
+        return Some(0);
+    }
+    Some(opened)
+}
+
+/// `execveat(fd, "", AT_EMPTY_PATH)`.
+fn exec_fd(fd: u64) -> Option<i64> {
+    let empty = c"".as_ptr() as u64;
+    call(Syscall::Execveat.raw(), a4(fd, empty, 0, 0, 0x1000))
+}
+
+fn exec(path: &str) -> Option<i64> {
+    let path = alloc::format!("{path}\0");
+    call(Syscall::Execve.raw(), a2(path.as_ptr() as u64, 0, 0))
+}
+
+/// What the link `/proc/<who>/exe` reads.
+fn program_of(who: &str) -> Option<String> {
+    let link = alloc::format!("/proc/{who}/exe\0");
+    let mut buf = [0u8; 256];
+    let n = call_readlink(link.as_ptr() as u64, buf.as_mut_ptr() as u64, 255)?;
+    core::str::from_utf8(buf.get(..usize::try_from(n).ok()?)?)
+        .map(String::from)
+        .ok()
+}
+
+/// `mm->exe_file` is an open file: the `/proc/<pid>/exe` link goes on leading to
+/// the program, and reads where it is, once that is renamed, another file has
+/// its old name, and it is unlinked. It does so in any procfs.
+fn smoke_abi_procfd_exe_link_leads_to_the_running_file() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_running_program(|| {
+        let auth = bootstrap_mount_authority();
+        let proc = registry()
+            .mount(&auth, "/pf-proc", narf_filesystem::procfs::ProcFs)
+            .map_err(|_| "fixture: could not mount a second procfs")?;
+        let mut links = alloc::vec![
+            String::from("/proc/self/exe"),
+            String::from("/pf-proc/self/exe"),
+            String::from("/pf/exe"),
+        ];
+        links.push(alloc::format!("/proc/{OTHER}/exe"));
+        links.push(alloc::format!("/pf-proc/{OTHER}/exe"));
+        let outcome = (|| {
+            let before = open("/pf/f", O_RDONLY, "fixture: open failed")?;
+            let inode = st_ino(before);
+            close(before);
+            let inode = inode?;
+            // Whoever goes by the old name finds a file that nobody may execute.
+            let moved =
+                symlink("/proc/self/exe", "/pf/exe") && rename("/pf/f", "/pf/g") && create("/pf/f");
+            if !moved || exec("/pf/f") != Some(EACCES) {
+                return Err("fixture: could not replace the program");
+            }
+            for (name, removed) in [("/pf/g", false), ("/pf/g (deleted)", true)] {
+                if removed && !(unlink("/pf/g") && create("/pf/g") && create("/pf/g (deleted)")) {
+                    return Err("fixture: unlink failed");
+                }
+                for who in [String::from("self"), alloc::format!("{OTHER}")] {
+                    if program_of(&who).as_deref() != Some(name) {
+                        return Err("the link does not read where the program is now");
+                    }
+                }
+                for link in &links {
+                    if exec(link) != Some(ENOEXEC) {
+                        return Err("execve did not run the program that the link leads to");
+                    }
+                    let fd = open(link, O_RDONLY, "the program could not be opened")?;
+                    let (found, shown) = (st_ino(fd), link_of(fd));
+                    close(fd);
+                    if found? != inode {
+                        return Err("an open of the link found another file");
+                    }
+                    if shown? != name {
+                        return Err("the file opened through the link has another name");
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = registry().unmount(&proc, "/pf-proc");
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_leads_to_the_running_file
+);
+
+/// The link leads out of the root of the caller, and to the program under a file
+/// that is mounted over its name. So does that of a descriptor opened from it.
+fn smoke_abi_procfd_exe_link_does_not_go_by_the_name() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_running_program(|| {
+        let auth = bootstrap_mount_authority();
+        let link = alloc::format!("/proc/{OTHER}/exe");
+        let hidden = registry()
+            .bind_mount(&auth, "/pf/d/f", "/pf/f")
+            .map_err(|_| "fixture: could not mount a file")?;
+        let covered = [exec("/pf/f"), exec(&link), exec("/proc/self/exe")];
+        let opened = open(&link, O_RDONLY, "the program below a mount was not opened");
+        let shown = opened.and_then(link_of);
+        let inode = opened.and_then(st_ino);
+        let again = opened.and_then(|fd| {
+            let path = alloc::format!("/proc/self/fd/{fd}");
+            let again = open(&path, O_RDONLY, "the descriptor was not opened again")?;
+            let inode = st_ino(again);
+            close(again);
+            let flags = narf_filesystem::mnt_flags::READONLY;
+            let set = registry().set_flags_at("/pf", flags);
+            let written = opens(&path, O_RDONLY | O_TRUNC);
+            let _ = registry().set_flags_at("/pf", 0);
+            Ok((inode?, exec(&path), exec_fd(fd), set, written))
+        });
+        if let Ok(fd) = opened {
+            close(fd);
+        }
+        let _ = registry().unmount(&hidden, "/pf/f");
+        let ready = mkdir("/pf/d/proc");
+        let proc = registry()
+            .mount(&auth, "/pf/d/proc", narf_filesystem::procfs::ProcFs)
+            .map_err(|_| "fixture: could not mount a second procfs")?;
+        let chrooted = call(Syscall::Chroot.raw(), a0(c"/pf/d".as_ptr() as u64)) == Some(0);
+        let outside = [exec("/f"), exec(&link), exec("/proc/self/exe")];
+        crate::handlers::__test_root_dir_reset();
+        let _ = registry().unmount(&proc, "/pf/d/proc");
+        if covered != [Some(EACCES), Some(ENOEXEC), Some(ENOEXEC)] {
+            return Err("the link led to what is mounted over the program");
+        }
+        if shown? != "/pf/f" {
+            return Err("a file opened below a mount has lost its name");
+        }
+        let (again, by_link, by_fd, set, written) = again?;
+        if again != inode? || [by_link, by_fd] != [Some(ENOEXEC); 2] {
+            return Err("a descriptor of the program led to what is mounted over it");
+        }
+        if !set || written != Some(EROFS) {
+            return Err("a file on a read-only mount was opened for writing");
+        }
+        if !ready || !chrooted {
+            return Err("fixture: chroot failed");
+        }
+        if outside != [Some(EACCES), Some(ENOEXEC), Some(ENOEXEC)] {
+            return Err("the link did not lead out of the caller's root");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_does_not_go_by_the_name
+);
+
+/// The mode of the program and the flags of its mount count for the link as well,
+/// with or without a name, and so does the access to its process.
+fn smoke_abi_procfd_exe_link_asks_what_a_name_asks() -> TestResult {
+    with_running_program(|| {
+        let flags = narf_filesystem::mnt_flags::NOEXEC;
+        let link = alloc::format!("/proc/{OTHER}/exe");
+        for removed in [false, true] {
+            if removed && !unlink("/pf/f") {
+                return Err("fixture: unlink failed");
+            }
+            if [exec(&link), opens(&link, O_RDONLY)] != [Some(ENOEXEC), Some(0)] {
+                return Err("the program was not found");
+            }
+            // `deny_write_access`.
+            if [O_RDWR, O_WRONLY].map(|flags| opens(&link, flags)) != [Some(ETXTBSY); 2] {
+                return Err("a program that runs was opened for writing");
+            }
+            if !narf_filesystem::registry().set_flags_at("/pf", flags) {
+                return Err("fixture: could not set the mount flags");
+            }
+            let noexec = exec(&link);
+            let _ = narf_filesystem::registry().set_flags_at("/pf", 0);
+            let _ = call(Syscall::Setfsgid.raw(), a0(957));
+            let _ = call(Syscall::Setfsuid.raw(), a0(957));
+            crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
+            let refused = [exec(&link), opens(&link, O_RDONLY)];
+            let own = exec("/proc/self/exe");
+            crate::handlers::__test_uidgid_reset();
+            crate::handlers::__test_caps_reset();
+            if noexec != Some(EACCES) {
+                return Err("a program on a noexec mount was run through its link");
+            }
+            if refused != [Some(EACCES); 2] || own != Some(ENOEXEC) {
+                return Err("the link of another user's process was followed, or not one's own");
+            }
+        }
+        // A process that runs no program has a link to nothing.
+        crate::handlers::__test_forget_program(OTHER);
+        let path = alloc::format!("{link}\0");
+        let path = path.as_ptr() as u64;
+        let mut buf = [0u8; 256];
+        let nothing = [
+            exec(&link),
+            opens(&link, O_RDONLY),
+            call(Syscall::Faccessat.raw(), a2(AT_FDCWD, path, 0)),
+            call_stat(path, buf.as_mut_ptr() as u64),
+            call_readlink(path, buf.as_mut_ptr() as u64, 255),
+            call(
+                Syscall::Linkat.raw(),
+                a4(AT_FDCWD, path, AT_FDCWD, c"/pf/n".as_ptr() as u64, 0x400),
+            ),
+        ];
+        if nothing != [Some(ENOENT); 6] {
+            return Err("the link of a process without a program led somewhere");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_asks_what_a_name_asks
+);
+
+/// A link is one in a procfs alone, whatever the path of something else is.
+fn smoke_abi_procfd_links_are_in_a_procfs_only() -> TestResult {
+    with_running_program(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let links = [
+            String::from("/proc/self/exe"),
+            alloc::format!("/proc/{OTHER}/exe"),
+            alloc::format!("/proc/self/fd/{fd}"),
+        ];
+        let chrooted = call(Syscall::Chroot.raw(), a0(c"/pf/d".as_ptr() as u64)) == Some(0);
+        let missing = (links.each_ref()).map(|link| [exec(link), opens(link, O_RDONLY)]);
+        let seeded = mkdir("/proc")
+            && mkdir("/proc/self")
+            && mkdir("/proc/self/fd")
+            && create("/proc/self/exe")
+            && create(&links[2]);
+        // They are plain files, which nobody may execute.
+        let plain = [&links[0], &links[2]].map(|link| {
+            let fd = open(link, O_RDONLY, "a plain file was not opened")?;
+            let inode = st_ino(fd);
+            close(fd);
+            Ok((inode?, exec(link)))
+        });
+        crate::handlers::__test_root_dir_reset();
+        let running = st_ino(fd);
+        close(fd);
+        if !chrooted || !seeded {
+            return Err("fixture: could not make the files");
+        }
+        if missing != [[Some(ENOENT); 2]; 3] {
+            return Err("a link was found without a procfs");
+        }
+        let running = running?;
+        for found in plain {
+            let found: Result<_, &'static str> = found;
+            let (inode, ran) = found?;
+            if inode == running || ran != Some(EACCES) {
+                return Err("a plain file was taken for a link");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_links_are_in_a_procfs_only
+);
+
+/// What the calls that change or describe a file by its name say of `path`:
+/// truncate, chmod, chown, utimensat, setxattr, access, newfstatat, statx,
+/// statfs and inotify_add_watch.
+fn by_name(path: &str) -> [Option<i64>; 10] {
+    let path = alloc::format!("{path}\0");
+    let path = path.as_ptr() as u64;
+    let mut buf = [0u8; 256];
+    let buf = buf.as_mut_ptr() as u64;
+    // 1000 s and 2000 s.
+    let times = [1000u64, 0, 2000, 0];
+    let watcher = call(Syscall::InotifyInit1.raw(), a0(0)).unwrap_or(-1) as u64;
+    let results = [
+        call(Syscall::Truncate.raw(), a1(path, 7)),
+        call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o604)),
+        call(Syscall::Fchownat.raw(), a4(AT_FDCWD, path, 957, 958, 0)),
+        call(
+            Syscall::Utimensat.raw(),
+            a3(AT_FDCWD, path, times.as_ptr() as u64, 0),
+        ),
+        call(
+            Syscall::Setxattr.raw(),
+            a4(path, c"user.k".as_ptr() as u64, c"v".as_ptr() as u64, 1, 0),
+        ),
+        call(Syscall::Faccessat.raw(), a2(AT_FDCWD, path, 0)),
+        call(Syscall::Newfstatat.raw(), a3(AT_FDCWD, path, buf, 0)),
+        call(Syscall::Statx.raw(), a4(AT_FDCWD, path, 0, 0x7ff, buf)),
+        call(Syscall::Statfs.raw(), a1(path, buf)),
+        call(Syscall::InotifyAddWatch.raw(), a2(watcher, path, 2)).map(|wd| wd.min(0)),
+    ];
+    close(watcher);
+    results
+}
+
+/// Mode, inode, size and mtime of the open file `fd`.
+fn attributes(fd: u64) -> Result<[u64; 4], &'static str> {
+    let mut sb = [0u8; 256];
+    if call(Syscall::Fstat.raw(), a1(fd, sb.as_mut_ptr() as u64)) != Some(0) {
+        return Err("fstat failed");
+    }
+    let at = |offset: usize| u64::from_ne_bytes(sb[offset..offset + 8].try_into().unwrap());
+    Ok([u64::from(stat_mode(&sb) & 0o7777), at(8), at(48), at(88)])
+}
+
+/// `st_ino` of what `path` leads to.
+fn ino_at(path: &str) -> Result<u64, &'static str> {
+    let path = alloc::format!("{path}\0");
+    let mut sb = [0u8; 256];
+    let args = a3(AT_FDCWD, path.as_ptr() as u64, sb.as_mut_ptr() as u64, 0);
+    if call(Syscall::Newfstatat.raw(), args) != Some(0) {
+        return Err("stat failed");
+    }
+    Ok(u64::from_ne_bytes(sb[8..16].try_into().unwrap()))
+}
+
+/// The file `fd` was changed by [`by_name`]. Takes the attribute away again.
+fn is_changed(fd: u64, ino: u64) -> Result<bool, &'static str> {
+    let [mode, is, _, mtime] = attributes(fd)?;
+    let name = c"user.k".as_ptr() as u64;
+    let mut value = [0u8; 4];
+    let got = call(
+        Syscall::Fgetxattr.raw(),
+        a3(fd, name, value.as_mut_ptr() as u64, 4),
+    );
+    let removed = call(Syscall::Fremovexattr.raw(), a1(fd, name));
+    let has_value = got == Some(1) && value[0] == b'v' && removed == Some(0);
+    Ok([mode, is, mtime] == [0o604, ino, 2000] && has_value)
+}
+
+/// A link to an open file leads the calls that take a name to that file, also
+/// once its name is gone and another file has it, and for a descriptor of
+/// another process alike.
+fn smoke_abi_procfd_calls_by_name_reach_a_removed_file() -> TestResult {
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDWR, "open failed")?;
+        fork_process(OTHER);
+        let result = (|| {
+            if !unlink("/pf/f") || !create("/pf/f") {
+                return Err("fixture: could not replace the file");
+            }
+            let new = open("/pf/f", O_RDONLY, "the new file was not opened")?;
+            let untouched = attributes(new)?;
+            let ino = st_ino(fd)?;
+            for who in [String::from("self"), alloc::format!("{OTHER}")] {
+                let reset = call(Syscall::Fchmod.raw(), a1(fd, 0o755)) == Some(0)
+                    && call(Syscall::Ftruncate.raw(), a1(fd, 0)) == Some(0);
+                if !reset {
+                    return Err("fixture: could not reset the file");
+                }
+                if by_name(&alloc::format!("/proc/{who}/fd/{fd}")) != [Some(0); 10] {
+                    return Err("a call by the link of a removed file failed");
+                }
+                if !is_changed(fd, ino)? || attributes(fd)?[2] != 7 {
+                    return Err("a call by a link did not reach the removed file");
+                }
+            }
+            let same = attributes(new)? == untouched;
+            close(new);
+            if !same {
+                return Err("a call by a link reached the file that has the name now");
+            }
+            Ok(())
+        })();
+        reap_process(OTHER);
+        close(fd);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_calls_by_name_reach_a_removed_file
+);
+
+/// So does the link to a program that runs, once that is removed.
+fn smoke_abi_procfd_calls_by_name_reach_a_removed_program() -> TestResult {
+    with_running_program(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let ino = st_ino(fd)?;
+        let removed = unlink("/pf/f");
+        let done = by_name(&alloc::format!("/proc/{OTHER}/exe"));
+        let changed = is_changed(fd, ino);
+        close(fd);
+        if !removed {
+            return Err("fixture: could not remove the program");
+        }
+        // `vfs_truncate`: nobody writes to a program that runs.
+        if done[0] != Some(ETXTBSY) || done[1..] != [Some(0); 9] || !changed? {
+            return Err("a call by the exe link did not reach the removed program");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_calls_by_name_reach_a_removed_program
+);
+
+/// A mode change by the link of a file on a read-only mount is refused, whether
+/// or not the file has a name left. A pipe is a file as well.
+fn smoke_abi_procfd_calls_by_name_ask_the_mount_of_the_file() -> TestResult {
+    use narf_filesystem::{mnt_flags, registry};
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let link = alloc::format!("/proc/self/fd/{fd}");
+        let removed = unlink("/pf/f");
+        let set = registry().set_flags_at("/pf", mnt_flags::READONLY);
+        let refused = by_name(&link);
+        let _ = registry().set_flags_at("/pf", 0);
+        close(fd);
+        let mut ends = [0u32; 2];
+        let piped = call(Syscall::Pipe2.raw(), a1(ends.as_mut_ptr() as u64, 0));
+        let [read, write] = ends.map(u64::from);
+        let link = alloc::format!("/proc/self/fd/{read}\0");
+        let args = a2(AT_FDCWD, link.as_ptr() as u64, 0);
+        let pipe = call(Syscall::Faccessat.raw(), args);
+        close(read);
+        close(write);
+        if !removed || !set || piped != Some(0) {
+            return Err("fixture: could not make the files");
+        }
+        if refused[..5] != [Some(EROFS); 5] || refused[5..] != [Some(0); 5] {
+            return Err("a removed file on a read-only mount was changed by its link");
+        }
+        if pipe != Some(0) {
+            return Err("access(2) of the link to a pipe failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_calls_by_name_ask_the_mount_of_the_file
+);
+
+/// Whether a watch by `link`, of the open file `fd`, reports a write to that.
+fn is_write_reported(fd: u64, link: &str) -> Result<bool, &'static str> {
+    const IN_MODIFY: u64 = 2;
+    const O_NONBLOCK: u64 = 0o4000;
+    let link = alloc::format!("{link}\0");
+    let watcher = new_fd(
+        call(Syscall::InotifyInit1.raw(), a0(O_NONBLOCK)),
+        "inotify_init1 failed",
+    )?;
+    let args = a2(watcher, link.as_ptr() as u64, IN_MODIFY);
+    let added = call(Syscall::InotifyAddWatch.raw(), args);
+    let args = a2(fd, c"text".as_ptr() as u64, 4);
+    let written = call(Syscall::Write.raw(), args);
+    let mut event = [0u8; 64];
+    let args = a2(watcher, event.as_mut_ptr() as u64, 64);
+    let read = call(Syscall::Read.raw(), args);
+    close(watcher);
+    Ok(matches!(added, Some(wd) if wd > 0) && written == Some(4) && read == Some(16))
+}
+
+/// The flags of the mount that a file was opened on count for its link and its
+/// descriptor also when that mount went with its namespace, and something covers the
+/// file.
+fn smoke_abi_procfd_link_keeps_the_flags_of_a_mount_that_is_gone() -> TestResult {
+    use narf_filesystem::mnt_flags::READONLY;
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    // Whether the caller is in a new namespace, which has `/pf` with `flags`.
+    let unshare = |flags: u64| {
+        call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) == Some(0)
+            && crate::handlers::current_mount_namespace()
+                .is_some_and(|ns| ns.store().set_flags_at("/pf", flags))
+    };
+    let case = |flags: u64, errno: i64| -> Result<(), &'static str> {
+        let first = unshare(flags);
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let ino = st_ino(fd);
+        let covered = unshare(0) && mount_at("/pf/d/f", "/pf/f", MS_BIND) == Some(0);
+        let link = alloc::format!("/proc/self/fd/{fd}");
+        let done = by_name(&link);
+        let writes = opens(&link, O_RDWR);
+        let name = c"user.fd".as_ptr() as u64;
+        let by_fd = call(Syscall::Fsetxattr.raw(), a4(fd, name, name, 1, 0));
+        let found = ino_at(&link);
+        close(fd);
+        if !first || !covered {
+            return Err("fixture: could not cover the file");
+        }
+        if found? != ino? {
+            return Err("the link led to what is mounted over the file");
+        }
+        if done[..5] != [Some(errno); 5] || done[5..] != [Some(0); 5] || by_fd != Some(errno) {
+            return Err("a change did not go by the mount that is gone");
+        }
+        if writes != Some(errno) {
+            return Err("an open for writing did not go by the mount that is gone");
+        }
+        Ok(())
+    };
+    with_fs(|| {
+        let read_only = case(READONLY, EROFS);
+        crate::handlers::clear_current_mount_namespace_for_test();
+        let writable = case(0, 0);
+        crate::handlers::clear_current_mount_namespace_for_test();
+        read_only.and(writable)
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_keeps_the_flags_of_a_mount_that_is_gone
+);
+
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+
+fn mount_at(source: &str, target: &str, flags: u64) -> Option<i64> {
+    let source = alloc::format!("{source}\0");
+    let target = alloc::format!("{target}\0");
+    let args = a4(source.as_ptr() as u64, target.as_ptr() as u64, 0, flags, 0);
+    call(Syscall::Mount.raw(), args)
+}
+
+/// What is mounted over a file that is open is not what the link leads to. Another
+/// mount by the link goes on top of that.
+fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_fs(|| {
+        let auth = bootstrap_mount_authority();
+        let fd = open("/pf/f", O_RDWR, "open failed")?;
+        let link = alloc::format!("/proc/self/fd/{fd}");
+        let mount = registry()
+            .bind_mount(&auth, "/pf/d/f", "/pf/f")
+            .map_err(|_| "fixture: could not mount a file")?;
+        let found = (|| {
+            let again = open(&link, O_RDWR, "the covered file was not opened by its link")?;
+            let inode = st_ino(again);
+            close(again);
+            Ok([st_ino(fd)?, inode?, ino_at(&link)?])
+        })();
+        let changed = by_name(&link);
+        let watched = is_write_reported(fd, &link);
+        let reset = call(Syscall::Ftruncate.raw(), a1(fd, 7)) == Some(0);
+        let above = open("/pf/f", O_RDONLY, "the mounted file was not opened")?;
+        let above_is = attributes(above);
+        let name = c"user.k".as_ptr() as u64;
+        let [own, others] = [fd, above].map(|fd| {
+            let args = a3(fd, name, core::ptr::null::<u8>() as u64, 0);
+            call(Syscall::Fgetxattr.raw(), args)
+        });
+        let taken = call(Syscall::Fremovexattr.raw(), a1(fd, name));
+        close(above);
+        let remounted = mount_at("", &link, MS_REMOUNT | MS_BIND);
+        let on_top = mount_at("/pf/l", &link, MS_BIND);
+        let args = a1(c"/pf/f".as_ptr() as u64, 0);
+        let off_again = call(Syscall::Umount2.raw(), args);
+        let _ = registry().unmount(&mount, "/pf/f");
+        let below = attributes(fd);
+        let shown = link_of(fd);
+        close(fd);
+        let [ino, opened, described] = found?;
+        if opened != ino || described != ino {
+            return Err("the link led to what is mounted over the file");
+        }
+        let [mode, is, size, _] = below?;
+        if changed != [Some(0); 10] || !reset || [mode, is, size] != [0o604, ino, 7] {
+            return Err("a call by the link did not reach the covered file");
+        }
+        if [own, taken] != [Some(1), Some(0)] || others != Some(ENODATA) {
+            return Err("an xattr call by descriptor did not reach the covered file");
+        }
+        if remounted != Some(EINVAL) {
+            return Err("a remount by the link of a covered file changed another mount");
+        }
+        if [on_top, off_again] != [Some(0); 2] {
+            return Err("nothing could be mounted by the link of a covered file");
+        }
+        if !watched? {
+            return Err("a watch by the link of a covered file missed a write");
+        }
+        if above_is?[0] != 0o644 {
+            return Err("a call by the link changed what is mounted over the file");
+        }
+        if shown? != "/pf/f" {
+            return Err("a covered file has lost its name");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_leads_below_a_later_mount
+);
+
+/// A watch by the link of a removed file reports what is done to that file, and
+/// opening it by the link with `O_TRUNC` empties it.
+fn smoke_abi_procfd_removed_file_is_watched_and_truncated() -> TestResult {
+    const IN_MODIFY: u32 = 2;
+    const O_NONBLOCK: u64 = 0o4000;
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDWR, "open failed")?;
+        let link = alloc::format!("/proc/self/fd/{fd}");
+        let watched = alloc::format!("{link}\0");
+        let removed = unlink("/pf/f");
+        let watcher = new_fd(
+            call(Syscall::InotifyInit1.raw(), a0(O_NONBLOCK)),
+            "inotify_init1 failed",
+        )?;
+        let add = || {
+            let args = a2(watcher, watched.as_ptr() as u64, u64::from(IN_MODIFY));
+            call(Syscall::InotifyAddWatch.raw(), args)
+        };
+        let wd = [add(), add()];
+        let event = || {
+            let mut event = [0u8; 64];
+            let args = a2(watcher, event.as_mut_ptr() as u64, 64);
+            let read = call(Syscall::Read.raw(), args);
+            let word = |at: usize| u32::from_ne_bytes(event[at..at + 4].try_into().unwrap());
+            (read, word(0), word(4))
+        };
+        let written = call(Syscall::Write.raw(), a2(fd, c"text".as_ptr() as u64, 4));
+        let of_write = event();
+        let quiet = event().0;
+        let again = open(&link, O_RDWR | O_TRUNC, "the removed file was not opened");
+        let of_open = event();
+        let size = attributes(fd).map(|[_, _, size, _]| size);
+        for fd in [fd, watcher] {
+            close(fd);
+        }
+        close(again?);
+        if !removed || written != Some(4) || !matches!(wd[0], Some(wd) if wd > 0) {
+            return Err("a removed file could not be watched by its link");
+        }
+        if wd[0] != wd[1] {
+            return Err("one file has two watches in one instance");
+        }
+        let modified = (Some(16), wd[0].unwrap_or(0) as u32, IN_MODIFY);
+        if of_write != modified || quiet == Some(16) {
+            return Err("a write to a removed file was not reported once");
+        }
+        if size? != 0 {
+            return Err("O_TRUNC by the link did not empty the removed file");
+        }
+        if of_open != modified {
+            return Err("O_TRUNC of a removed file was not reported");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_removed_file_is_watched_and_truncated
+);
+
+/// A file whose path looks like that of a link, in a root without a procfs, is
+/// what every call that takes a name finds.
+fn smoke_abi_procfd_calls_by_name_know_a_link_by_its_directory() -> TestResult {
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDWR, "open failed")?;
+        let dir = open("/pf", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let untouched = attributes(fd)?;
+        let link = alloc::format!("/proc/self/fd/{fd}");
+        let through = alloc::format!("/proc/self/fd/{dir}");
+        let inside = alloc::format!("{through}/f");
+        let chrooted = call(Syscall::Chroot.raw(), a0(c"/pf/d".as_ptr() as u64)) == Some(0);
+        let missing = [by_name(&link), by_name(&inside)];
+        let seeded = mkdir("/proc")
+            && mkdir("/proc/self")
+            && mkdir("/proc/self/fd")
+            && create(&link)
+            && mkdir(&through)
+            && create(&inside);
+        let found = [&link, &inside].map(|path| {
+            let done = by_name(path);
+            let fd = open(path, O_RDONLY, "a plain file was not opened")?;
+            let is = attributes(fd);
+            let by_path = ino_at(path);
+            close(fd);
+            Ok::<_, &'static str>((done, is?, by_path?))
+        });
+        crate::handlers::__test_root_dir_reset();
+        let same = attributes(fd);
+        close(dir);
+        close(fd);
+        if !chrooted || !seeded {
+            return Err("fixture: could not make the files");
+        }
+        if missing != [[Some(ENOENT); 10]; 2] {
+            return Err("a call by name found a link without a procfs");
+        }
+        for found in found {
+            let (done, [mode, ino, size, mtime], by_path) = found?;
+            if done != [Some(0); 10] || [mode, size, mtime] != [0o604, 7, 2000] || by_path != ino {
+                return Err("a call by name did not reach a plain file");
+            }
+        }
+        if same? != untouched {
+            return Err("a call by the name of a plain file reached a descriptor's");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_calls_by_name_know_a_link_by_its_directory
+);
+
+/// A program that the kernel starts is a file as well, found by a symlink here.
+fn smoke_abi_procfd_exe_link_of_a_program_the_kernel_starts() -> TestResult {
+    with_running_program(|| {
+        let fd = open("/pf/d/f", O_WRONLY, "open failed")?;
+        let written = call(Syscall::Write.raw(), a2(fd, c"x".as_ptr() as u64, 1));
+        let inode = st_ino(fd);
+        close(fd);
+        crate::handlers::set_proc_exe_at(FAKE_TASK, "/pf/l");
+        if written != Some(1) || program_of("self").as_deref() != Some("/pf/d/f") {
+            return Err("the link does not read what the program is");
+        }
+        let program = open("/proc/self/exe", O_RDONLY, "the program was not opened")?;
+        let found = st_ino(program);
+        close(program);
+        if found? != inode? {
+            return Err("the link led to another file than the program");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_of_a_program_the_kernel_starts
+);
+
+/// `linkat(AT_SYMLINK_FOLLOW)` of the link gives the program another name.
+fn smoke_abi_procfd_exe_link_can_be_linked() -> TestResult {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    with_running_program(|| {
+        let link = |new: &core::ffi::CStr| {
+            let (old, new) = (c"/proc/self/exe".as_ptr() as u64, new.as_ptr() as u64);
+            call(
+                Syscall::Linkat.raw(),
+                a4(AT_FDCWD, old, AT_FDCWD, new, AT_SYMLINK_FOLLOW),
+            )
+        };
+        if !rename("/pf/f", "/pf/g") || !create("/pf/f") {
+            return Err("fixture: rename failed");
+        }
+        if link(c"/pf/h") != Some(0) {
+            return Err("the program could not be linked");
+        }
+        // The other file of its old name may not be executed.
+        if [exec("/pf/h"), exec("/pf/f")] != [Some(ENOEXEC), Some(EACCES)] {
+            return Err("another file than the program was linked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_exe_link_can_be_linked
 );
 
 /// `proc_pid_get_link` asks for ptrace access whatever the system call that

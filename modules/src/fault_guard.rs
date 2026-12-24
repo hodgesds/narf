@@ -51,7 +51,12 @@ pub fn run_module_code<T>(module: &Module, call: impl FnOnce() -> T) -> Result<T
     #[cfg(target_arch = "x86_64")]
     {
         let (lo, hi) = image_range(module);
-        let owner = narf_scheduler::current_task_id().raw();
+        // With the id of another task, from a CPU the timer moved this one off
+        // during the lookup, a fault in `call` would not be recognized as ours.
+        let owner = {
+            let _stay = narf_scheduler::stackful::preempt_disable();
+            narf_scheduler::current_task_id().raw()
+        };
         narf_arch::x86_64::domain_fault::run_guarded(owner, module.domain.raw(), lo, hi, call)
             .map_err(|fault| ContainedFault {
                 addr: fault.addr,

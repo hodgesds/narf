@@ -375,6 +375,17 @@ at build time (`cargo narf firmware import-firmware`, `cargo narf firmware pack-
 Trust roots — the public keys and certificates used to verify such data —
 are source. Commit them, with provenance, under normal review.
 
+## Debugging output
+
+Do not commit any debugging: kernel logs (`*.dmesg`, serial and QEMU
+logs), crash and register dumps, traces, screenshots of a failure, debug
+prints added to chase a bug, and scratch files or scripts. Keep them
+outside the repo, and quote the lines that matter in the PR or issue.
+Read the staged diff for leftovers before every commit.
+
+Diagnostics meant to ship (dynamic debug, debugfs, the crash handler) and
+fixtures that a test reads are source. Commit them under normal review.
+
 ## Commit message preference
 
 Do not include the originating user prompt in commit messages.

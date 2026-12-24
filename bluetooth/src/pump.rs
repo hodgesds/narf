@@ -17234,7 +17234,7 @@ mod tests {
         new_key.extend_from_slice(&[0x01, 0x02, 0x00, 16]);
         new_key.extend_from_slice(&[0u8; 10]);
         new_key.extend_from_slice(&want_ltk);
-        let reported = MGMT_CAPTURED.lock().iter().any(|e| *e == new_key);
+        let reported = MGMT_CAPTURED.lock().contains(&new_key);
         test_entropy::clear();
         if let Some(prev) = previous {
             narf_filesystem::bluetooth::install_mgmt_event_sink(prev);

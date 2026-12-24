@@ -26,7 +26,7 @@ use crate::cputime_user::{alloc_page, FastTimer};
 const CODE_VADDR: u64 = 0x0040_0000;
 const STACK_VADDR: u64 = 0x0041_0000;
 /// `[0]`: the stop flag the kernel sets; `[8]`: the program's count.
-const DATA_VADDR: u64 = 0x0042_0000;
+pub(crate) const DATA_VADDR: u64 = 0x0042_0000;
 const PAGE_BYTES: u64 = 4096;
 const MS: u64 = 1_000_000;
 
@@ -60,7 +60,7 @@ fn counting_loop() -> Vec<u8> {
 }
 
 /// The program's address space: code, stack and the shared data page.
-fn build_process(code: &[u8]) -> Result<(UserProcess, PhysAddr), &'static str> {
+pub(crate) fn build_process(code: &[u8]) -> Result<(UserProcess, PhysAddr), &'static str> {
     let code_phys = alloc_page()?;
     let stack_phys = alloc_page()?;
     let data_phys = alloc_page()?;
@@ -119,11 +119,11 @@ fn build_process(code: &[u8]) -> Result<(UserProcess, PhysAddr), &'static str> {
 }
 
 /// The data page's word `index`, through the kernel direct map.
-fn word(data: PhysAddr, index: usize) -> *mut u64 {
+pub(crate) fn word(data: PhysAddr, index: usize) -> *mut u64 {
     // SAFETY: `data` is the program's 4 KiB data frame; index 0 or 1.
     unsafe { data.kernel_mut_ptr::<u64>().add(index) }
 }
-fn count(data: PhysAddr) -> u64 {
+pub(crate) fn count(data: PhysAddr) -> u64 {
     // SAFETY: an aligned word of a frame this test owns; the program writes
     // it concurrently, so read it volatile.
     unsafe { core::ptr::read_volatile(word(data, 1)) }

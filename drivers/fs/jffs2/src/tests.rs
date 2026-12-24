@@ -1083,6 +1083,12 @@ fn vfs_layer() -> TestResult {
         poll_once(root.mkdir("vdir")).unwrap_or(Err(FsError::WouldBlock)),
         "mkdir"
     );
+    let day = 86_400 * 1_000_000_000;
+    check!(
+        poll_once(d.set_dir_times_async(Some(-day), Some(day))) == Some(Ok(()))
+            && (d.inode_attrs().atime_ns, d.dir_mtime_ns()) == (0, day),
+        "directory times"
+    );
     check!(
         poll_once(root.rename_to("vfs.txt", &*d, "moved", 0)) == Some(Ok(())),
         "rename_to"
