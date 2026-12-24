@@ -98,6 +98,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+use crate::rtnl::rtnl_lock;
 use crate::rx_core::{RxSkb, VLAN_HLEN, VLAN_VID_MASK};
 
 /// `enum vlan_flags` (include/uapi/linux/if_vlan.h).
@@ -470,6 +471,7 @@ fn unregister_vlan_dev(
 
 /// `vlan_newlink` + `register_vlan_dev` + `vlan_dev_init`.
 fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
+    let _rtnl = rtnl_lock();
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
     let Some(vid) = data.id else {
         link_ops::set_extack("8021q: VLAN id not specified");
@@ -851,6 +853,7 @@ fn flags_changed(old: &Vlan, new: &Vlan) {
 /// `vlan_dellink` → `unregister_vlan_dev`: the device leaves the registry
 /// and its VID the real device (`vlan_vid_del`).
 fn vlan_dellink(name: &str) -> Result<(), i32> {
+    let _rtnl = rtnl_lock();
     let v = {
         let mut g = VLANS.lock();
         let i = g.iter().position(|v| v.name == name).ok_or(ENODEV)?;
@@ -1591,6 +1594,15 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_CHANGEMTU => real_dev_mtu_event(name),
         nn::NETDEV_CHANGEADDR => real_dev_addr_event(name),
         nn::NETDEV_FEAT_CHANGE => real_dev_features_event(name),
+        // "Propagate to vlan devices".
+        nn::NETDEV_NOTIFY_PEERS | nn::NETDEV_BONDING_FAILOVER | nn::NETDEV_RESEND_IGMP => {
+            for v in on_real(info.dev.ifindex) {
+                if let Some(dev) = iface::lookup(&v.name) {
+                    nn::call_netdevice_notifiers(event, &dev);
+                    crate::netlink_route::rtnetlink_event(event, &dev);
+                }
+            }
+        }
         nn::NETDEV_UNREGISTER => {
             dev_unregistered(info.dev);
             real_dev_unregister(info.dev);
@@ -1739,6 +1751,7 @@ pub fn vlan_ioctl_handler(
     let cmd = i32::from_ne_bytes(args[0..4].try_into().unwrap());
     let u32_at = |a: &[u8; VLAN_IOCTL_ARGS_LEN]| u32::from_ne_bytes(a[28..32].try_into().unwrap());
     let vlan_qos = i16::from_ne_bytes([args[52], args[53]]);
+    let _rtnl = rtnl_lock();
     let device1 = String::from(c_str(&args[4..28]));
     let dev = match cmd {
         SET_VLAN_INGRESS_PRIORITY_CMD

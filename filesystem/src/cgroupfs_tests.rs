@@ -3441,7 +3441,8 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
     static SAW_CHILD: AtomicUsize = AtomicUsize::new(0);
     static SAW_ROOT: AtomicUsize = AtomicUsize::new(0);
 
-    fn record(path: &str) {
+    fn record(file: &crate::ModifiedFile<'_>) {
+        let path = file.path;
         HITS.fetch_add(1, Ordering::AcqRel);
         if !path.ends_with("/cgroup.events") {
             return;
@@ -3532,7 +3533,8 @@ fn smoke_cgroup_events_inotify_reaches_every_mount_point() -> TestResult {
     static SAW_ALT: AtomicUsize = AtomicUsize::new(0);
     const ALT: &str = "/t-cgroup-chroot/sys/fs/cgroup";
 
-    fn record(path: &str) {
+    fn record(file: &crate::ModifiedFile<'_>) {
+        let path = file.path;
         if path == "/t-cgroup-chroot/sys/fs/cgroup/t_evt_alt/cgroup.events" {
             SAW_ALT.fetch_add(1, Ordering::AcqRel);
         }
@@ -3593,7 +3595,8 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
     const PID: u64 = 3_300_000_722;
     const POINT: &str = "/t-cgroup-pivot/sys/fs/cgroup";
 
-    fn record(path: &str) {
+    fn record(file: &crate::ModifiedFile<'_>) {
+        let path = file.path;
         if path == "/t-cgroup-pivot/sys/fs/cgroup/t_evt_inner/cgroup.events" {
             SEEN.fetch_add(1, Ordering::AcqRel);
         }

@@ -296,6 +296,9 @@ fn snapshot_and_write(
             narf_acpi::ioapic::restore_all(&ioapic);
         }
         crate::sleep_clock::timekeeping_resume_after_reset();
+        // The HPET as the restoring kernel left it is not this kernel's.
+        #[cfg(target_arch = "x86_64")]
+        narf_interrupts::x86_64::timer_pump::resume();
     } else {
         let _ = narf_time::timekeeping_resume();
     }

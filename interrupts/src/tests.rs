@@ -749,6 +749,50 @@ fn smoke_timer_pump_drives_wheel_sleep() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("interrupts/timer", smoke_timer_pump_drives_wheel_sleep);
 
+/// `hpet_resume_counter` and `tick_resume_broadcast`: after a resume the
+/// main counter runs again from zero, comparator 0 is off unless the
+/// broadcast is in use, and a sleep through the broadcast still ends.
+#[cfg(target_arch = "x86_64")]
+fn smoke_timer_pump_resume_restarts_hpet() -> TestResult {
+    use crate::x86_64::timer_pump;
+    use narf_time::hpet;
+    const TN_INT_ENB_CNF: u64 = 1 << 2;
+
+    if let Err(result) = ensure_timer_pump_for_test() {
+        return result;
+    }
+    // A counter past 50 ms cannot be mistaken for one that just started.
+    let ticks = hpet::frequency_hz() / 20;
+    let start = narf_time::Instant::now();
+    while hpet::read_counter() < ticks {
+        if narf_time::Instant::now().cycles_since(start) > narf_time::ns_to_cycles(1_000_000_000) {
+            return TestResult::Fail("the HPET main counter does not run");
+        }
+        core::hint::spin_loop();
+    }
+    let (first, armed) = narf_lib::sync::without_interrupts(|| {
+        timer_pump::resume();
+        let first = hpet::read_counter();
+        let armed = hpet::read_timer_config(0).is_some_and(|c| c & TN_INT_ENB_CNF != 0);
+        (first, armed)
+    });
+    if first >= ticks {
+        return TestResult::Fail("the main counter was not restarted from zero");
+    }
+    if hpet::read_counter() <= first {
+        return TestResult::Fail("the main counter stands still after a resume");
+    }
+    if armed && !timer_pump::uses_hpet_fallback() {
+        return TestResult::Fail("a resume armed a broadcast no CPU needs");
+    }
+    match smoke_timer_pump_drives_wheel_sleep() {
+        TestResult::Fail(e) => TestResult::Fail(e),
+        _ => TestResult::Pass,
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("interrupts/timer", smoke_timer_pump_resume_restarts_hpet);
+
 fn smoke_vector_alloc_block_contiguous() -> TestResult {
     // alloc_block(4) returns a contiguous run of 4 vectors.
     use crate::vector::{alloc_block, free, is_allocated};

@@ -1722,6 +1722,97 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` bridge authorises self/same-uid processes and calls
   the task-identity/online-mask checked scheduler path.
 
+### 3.3.1 Core scheduling (`core_sched`, Linux `CONFIG_SCHED_CORE`)
+
+```rust
+/// sched_smt_active(): some core has more than one thread, and user tasks have
+/// a kernel stack of their own.
+pub fn core_sched_available() -> bool;
+/// 0 for none, else a number no other cookie has had.
+pub fn core_sched_cookie(id: TaskId) -> u64;
+/// A new cookie for `task`.
+pub fn core_sched_create(task: TaskId);
+/// The cookie of `from`, or none, for `task`.
+pub fn core_sched_share(from: TaskId, task: TaskId);
+/// One cookie for the group that `list` puts into `tasks`: a new one, or that of
+/// `from`. `false`: `tasks` had no room. An error of `list` changes nothing.
+pub fn core_sched_set_group<E>(
+    from: Option<TaskId>,
+    tasks: &mut Vec<u64>,
+    list: impl FnOnce(&mut Vec<u64>) -> Result<bool, E>,
+) -> Result<bool, E>;
+/// sched_core_fork(): the cookie of `parent`, or none, for its new `child`.
+pub fn core_sched_fork(parent: TaskId, child: TaskId);
+/// The cookie of `thread`, or none, for the task `leader` that it execs as.
+pub fn core_sched_exec(thread: TaskId, leader: TaskId);
+/// kvm_vcpu_exit_request(), the scheduler's part.
+pub fn stackful::guest_entry_must_wait() -> bool;
+pub fn stackful::resched_requests_served();
+pub fn stackful::settle_wakes_before_guest();
+```
+
+A user task may carry a cookie (`UserControl`, mirrored in its wake cell). A
+child inherits it, an exec keeps it, and it ends with the last task that has it.
+While one thread of a core runs a task, the others run only tasks of the same
+cookie, or idle. Tasks without a cookie have cookie 0; kernel tasks are among
+them, as Linux's kernel threads are.
+
+- **Off** until the first cookie exists: one relaxed load per dispatch, per return
+  to user mode, per direct handoff and per placement question. Turning it on
+  brings every CPU through its executor. It goes off at a dispatch at least one
+  second after the last cookie is gone, so a loop that makes and drops a cookie
+  interrupts the CPUs once a second at most (Linux leaves the last
+  `sched_core_put` to a work item).
+- **Groups.** A group-wide change lists its tasks, checks and changes them under
+  one lock, which a new task's copy of its creator's cookie takes too, after the
+  task can be found in all its groups and before it runs (`tasklist_lock` in
+  `sched_core_share_pid` and `copy_process`). No clone escapes a change. Others
+  can find the new task a little before that step, which Linux makes one: a
+  cookie that `PR_SCHED_CORE` gave it by then, or took from it, stands
+  (`CookieState::given`).
+- **The pick.** Each CPU picks with its own policy, then asks its core
+  (`core_sched::start`). A core has one seat per thread: idle, running, forced
+  idle, or evicted. The strongest of the caller's task and what the siblings run
+  or wait to run decides the cookie (`pick_next_task`, `prio_less`): class,
+  realtime priority or deadline, and among fair tasks (`SCHED_IDLE` included)
+  the virtual runtime past the CPU's floor, placed as for a dispatch
+  (`settle_for_dispatch`). The floors stay as they were while the core has a
+  forced idle thread (`cfs_rq_fi_update`), so waiting counts. Of equals, a
+  running one keeps the core and a waiting one loses to the caller: two realtime
+  tasks of one priority do not evict each other.
+- **The caller's cookie wins:** siblings running another one are evicted. They
+  are marked (`must_leave`) and interrupted, and the caller goes on at once, as
+  in Linux. **Another cookie wins:** the caller runs its best queued task of that
+  cookie (`sched_core_find`), else it is forced idle and halts.
+- **A forced idle CPU** looks again when a sibling's seat changes in its favour,
+  when it is given a task, and at a deadline of its own: when its task's virtual
+  runtime is the lower one, not before the running task had half a slice
+  (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
+  sibling, so a sibling without a tick starves nobody.
+- **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
+  woken for, only a task that its core lets it run. Fork and exec placement
+  skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
+  `fork_balance::Request::fits`). A forced idle CPU is not an
+  idle one to placement, its only task may be stolen, and it asks an idle CPU
+  that fits to come for it.
+- **Forced idle time** is charged to the tasks that ran meanwhile
+  (`__sched_core_account_forceidle`), read through `cgroup_forced_idle_for`.
+
+- **Guests.** `KVM_RUN` asks `stackful::guest_entry_must_wait` with interrupts
+  masked right before each entry and keeps them masked into the guest, whose turn
+  the next interrupt ends. An evicted task's guest is so not entered, and one that
+  runs leaves (`virt/`). A reschedule request, a wake that this CPU has not taken
+  in and a timer softirq that has not run keep the guest out as well, for their
+  interrupt is over. The task then goes through the executor, and takes in what
+  has come since (`settle_wakes_before_guest`) before it asks again.
+
+SMT siblings are known on x86_64, so elsewhere no core has two threads and the
+prctl answers `ENODEV`. The checks are the same on aarch64: every exception from
+EL0 returns through `finish_user_return`, IRQ and synchronous alike, and the first
+entry of a task and the entry after an exec call
+`settle_core_before_user_entry`. A CPU that starts later joins its core with
+`topology::register_current_cpu`.
+
 ### 3.4 Resource accounting (CPU share)
 
 ```rust
@@ -2285,6 +2376,20 @@ contract.
   parked-set lock, so exactly one of them gets the slot. A pull never takes a
   running continuation or one under a direct-handoff claim, and takes every
   victim-side lock except the leaf inbox gate without blocking.
+- **Two threads of a core do not run user code of tasks with different core
+  scheduling cookies** (§3.3.1), but for the time an interrupt takes to arrive.
+  Every start of a task asks the core: both executor rounds under the core's
+  lock, and a direct handoff by going only to a task of the cookie that the CPU
+  holds. A CPU marked `must_leave` does not enter user mode: `finish_user_return`,
+  the first entry of a task and the entry after an exec
+  (`stackful::settle_core_before_user_entry`) look at the mark with
+  interrupts masked, and the eviction sends its interrupt after setting it. The
+  mark is cleared only by the CPU's own next pick. A cookie that changes evicts
+  the task if it runs. Kernel code is not covered, as in Linux: a system call of
+  an evicted task finishes beside the new one, and the kernel tasks that a nested
+  round polls inside a system call count as work of its task. For that reason no
+  CPU ever waits for a sibling, and nothing that spins in the kernel can deadlock
+  on it.
 - A woken or enqueued task never depends on a CPU that is not rescheduling to
   reach it: the waker or enqueuer moves it to an idle CPU or IPIs an idle CPU
   to pull it (§3.3), and every move is a whole-slot `enqueue_on(...,
@@ -2403,6 +2508,10 @@ contract.
   the caller in between. The switch-out itself holds a `PreemptGuard` from the
   lookup of the current task until that task is no longer current; the timer
   leaves a CPU without a current task alone.
+  A CPU that panics (`lib/` §3.16) switches to no other task:
+  `cooperative_yield` returns `false` there, and `block_on` waits as
+  `block_on_spin` does, without the sleep pumps and timers and with interrupts
+  still masked.
   A sleeping task may be resumed by any allowed CPU (wake-time placement, a
   ready-queue steal, an idle pull of a staged wake), so the scheduler checks
   at the switch itself:

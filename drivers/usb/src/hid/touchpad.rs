@@ -68,12 +68,16 @@ use narf_input::{
     evdev::{dispatch_rel_to_node, rel, DeviceCaps, DeviceId, DeviceNode, ROUTER},
     push_global, InputEvent, PointerButtons, PointerEvent,
 };
-use narf_input_driver::hid_mt_features::{MtFeatureError, MtFeatureIo, MtFeatureValues};
+use narf_input_driver::hid_mt_features::{
+    feature_mapping, mode, set_modes, LatencyMode, MtFeatureError, MtFeatureIo, MtFeatureValues,
+    MtModeArgs, ReportMode,
+};
 use narf_input_driver::hid_multitouch::{self, MtClass, MtDevice};
 use narf_input_driver::i2c_hid_touch::{self, PtpPumpState};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid::identity::{apply_identity, resolve_usb_identity, BindTopology};
+use crate::hid::pump_gate::PumpGate;
 use crate::hid::HidError;
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci};
 
@@ -147,6 +151,49 @@ impl MtFeatureIo for XhciFeatureIo<'_> {
     }
 }
 
+/// What suspend and resume send to a pad: the Feature reports, and the
+/// `SET_IDLE` of `mt_resume`.
+#[async_trait]
+trait PadPmIo: MtFeatureIo {
+    /// `SET_IDLE(0, 0)` (Linux `hid_hw_idle(hdev, 0, 0, HID_REQ_SET_IDLE)`).
+    async fn set_idle(&self) -> Result<(), MtFeatureError>;
+}
+
+#[async_trait]
+impl PadPmIo for XhciFeatureIo<'_> {
+    async fn set_idle(&self) -> Result<(), MtFeatureError> {
+        self.xhci
+            .control_out(
+                self.slot,
+                RT_HOST_TO_DEV_CLASS_IFACE,
+                crate::hid::HID_REQ_SET_IDLE,
+                0,
+                u16::from(self.iface),
+                &[],
+            )
+            .await
+            .map_err(|_| MtFeatureError::Io)?;
+        Ok(())
+    }
+}
+
+/// Linux `mt_set_modes` for a bound touchpad.
+async fn write_pad_modes<I: MtFeatureIo + ?Sized>(
+    io: &I,
+    parsed: &ReportDescriptor,
+    latency: LatencyMode,
+    report_mode: ReportMode,
+) -> Result<(), MtFeatureError> {
+    let args = MtModeArgs {
+        input_mode: mode::TOUCHPAD,
+        class_max: None,
+        force_get_feature: false,
+        latency,
+        report_mode,
+    };
+    set_modes(parsed, io, &args).await.map(|_| ())
+}
+
 /// Probe-time MT feature get/set (issue #2801): fetch the wire
 /// values, then apply the modes (NORMAL + ALL). Non-fatal — a
 /// device that will not answer `GET_FEATURE` still gets its mode
@@ -157,9 +204,6 @@ async fn apply_mt_feature_modes(
     parsed: &ReportDescriptor,
 ) -> MtFeatureValues {
     use core::fmt::Write as _;
-    use narf_input_driver::hid_mt_features::{
-        feature_mapping, mode, set_modes, LatencyMode, MtModeArgs, ReportMode,
-    };
     let features = feature_mapping(parsed, io).await;
     let args = MtModeArgs {
         input_mode: mode::TOUCHPAD,
@@ -233,14 +277,12 @@ pub struct PtpTouchpad {
     /// `hid_mt_transport_recovery`): consecutive-error
     /// streak + fault count driving release/re-arm/unbind.
     recovery: IrqSafeSpinLock<narf_input_driver::hid_mt_transport_recovery::TransportRecovery>,
-    /// Suspend plan recorded by `suspend_touchpads` (issue
-    /// #2806), consumed by `resume_touchpads` for its
-    /// obligations; `None` while running.
-    suspend_plan: IrqSafeSpinLock<Option<narf_input_driver::hid_mt_usb_suspend::MtSuspendPlan>>,
-    /// Whether the MT mode set at probe is still applied
-    /// (issue #2806): cleared on suspend, re-applied flag
-    /// on resume (`usb_resume_action`).
-    mode_applied: IrqSafeSpinLock<bool>,
+    /// Keeps the pump away during system sleep.
+    gate: PumpGate,
+    /// The parsed report descriptor: suspend and resume find the mode
+    /// reports in it, as Linux `mt_set_modes` walks `hdev`'s feature
+    /// reports each time.
+    parsed: ReportDescriptor,
     /// evdev ROUTER device id — for unregister on detach.
     pub(crate) evdev_id: DeviceId,
     /// evdev DeviceNode — pointer events dispatched here.
@@ -468,9 +510,8 @@ pub async fn try_bind_touchpad_already_addressed(
     // be ignored on a device still in Boot Mouse protocol.
     // Failure is non-fatal (some devices STALL the request and
     // fall back to their default mode); the worst case is the
-    // device reverts to Boot Mouse semantics. USB has no
-    // suspend/resume hook for touchpads yet (issue #2806), so
-    // probe is the only `set_modes` call site on this transport.
+    // device reverts to Boot Mouse semantics. System suspend and
+    // resume write the modes again (`TouchpadSystemPm`).
     let io = XhciFeatureIo {
         xhci: xhci_dev,
         slot: slot_id,
@@ -550,8 +591,8 @@ pub async fn try_bind_touchpad_already_addressed(
         recovery: IrqSafeSpinLock::new(
             narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
         ),
-        suspend_plan: IrqSafeSpinLock::new(None),
-        mode_applied: IrqSafeSpinLock::new(true),
+        gate: PumpGate::new(),
+        parsed,
         evdev_id,
         evdev_node,
     });
@@ -598,12 +639,7 @@ pub fn unregister_touchpad_evdev(controller: u8, slot_id: u8) {
     if let Some(pos) = g.iter().position(|p| p.slot_id == slot_id) {
         let pad = g.remove(pos);
         drop(g);
-        pad.ptp_evdev.lock().release_all(&pad.evdev_node);
-        if let Some(mt) = &pad.mt {
-            mt.release_contacts();
-        }
-        *pad.last_xy.lock() = None;
-        *pad.last_button.lock() = 0;
+        pad.release_contacts();
         ROUTER.unregister_device(pad.evdev_id);
     }
 }
@@ -622,100 +658,152 @@ pub fn unregister_all_touchpads(controller: u8) {
     }
 }
 
-/// USB power hook, suspend half (issue #2806): execute the
-/// merged `hid_mt_usb_suspend` plan for every pad on
-/// `controller` — release live contacts before sleep, record
-/// the plan for resume obligations, and mark the MT mode
-/// dropped so resume re-applies it. Returns how many pads
-/// the plan allows to autosuspend. Linux `mt_suspend` runs
-/// through the HID core the same way; the xHCI port suspend
-/// itself stays with the hub supervisor.
-pub fn suspend_touchpads(controller: u8, system: bool) -> usize {
-    use narf_input_driver::hid_mt_usb_suspend::{plan_mt_suspend, MtPowerInputs, MtSuspendFlavour};
-    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(controller).lock().clone();
-    let mut allowed = 0;
-    for pad in &pads {
-        let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
-        // Translate class quirks into the suspend plan's
-        // bit numbering (the two tables number differently).
-        let class_quirks = hid_multitouch::lookup_class(MtClass::Win8).quirks;
-        let mut quirks = 0u32;
-        if class_quirks.contains(hid_multitouch::MtQuirks::DISABLE_WAKEUP) {
-            quirks |= narf_input_driver::hid_mt_usb_suspend::MT_QUIRK_DISABLE_WAKEUP;
+impl PtpTouchpad {
+    /// Lift every contact and the button (Linux `mt_release_contacts`).
+    fn release_contacts(&self) {
+        self.ptp_evdev.lock().release_all(&self.evdev_node);
+        if let Some(mt) = &self.mt {
+            mt.release_contacts();
         }
-        if class_quirks.contains(hid_multitouch::MtQuirks::KEEP_LATENCY_ON_CLOSE) {
-            quirks |= narf_input_driver::hid_mt_usb_suspend::MT_QUIRK_KEEP_LATENCY_ON_CLOSE;
-        }
-        let plan = plan_mt_suspend(MtPowerInputs {
-            quirks,
-            flavour: if system {
-                MtSuspendFlavour::System
-            } else {
-                MtSuspendFlavour::Runtime
-            },
-            wake_requested: system,
-            wake_capable: false,
-            live_contacts: u32::from(held),
-            low_latency: true,
-        });
-        if plan.release_contacts {
-            pad.ptp_evdev.lock().release_all(&pad.evdev_node);
-            if let Some(mt) = &pad.mt {
-                mt.release_contacts();
-            }
-            *pad.last_xy.lock() = None;
-            *pad.last_button.lock() = 0;
-        }
-        if plan.allow_autosuspend {
-            allowed += 1;
-        }
-        *pad.mode_applied.lock() = false;
-        *pad.suspend_plan.lock() = Some(plan);
+        *self.last_xy.lock() = None;
+        *self.last_button.lock() = 0;
     }
-    allowed
 }
 
-/// USB power hook, resume half (issue #2806): derive the
-/// resume obligations from the recorded suspend plan and
-/// the `usb_resume_action` decision — release anything
-/// still held on a reset-resume, re-apply the MT mode flag
-/// (the feature write itself rides the next probe/mode
-/// pass; the flag is what the pump consults), and clear
-/// the recorded plan. Returns pads resumed.
-pub fn resume_touchpads(controller: u8, reset_resume: bool) -> usize {
-    use narf_input_driver::hid_mt_usb_suspend::resume_obligations;
-    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(controller).lock().clone();
-    let mut resumed = 0;
-    for pad in &pads {
-        let Some(plan) = pad.suspend_plan.lock().take() else {
-            continue;
-        };
-        let obligations = resume_obligations(&plan);
-        let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
-        // Read before the match: a guard in its head would be held through the
-        // arms, which take the same lock.
-        let applied = *pad.mode_applied.lock();
-        match usb_resume_action(reset_resume, applied, held) {
-            UsbResumeAction::ReleaseAndReapplyMode => {
-                pad.ptp_evdev.lock().release_all(&pad.evdev_node);
-                if let Some(mt) = &pad.mt {
-                    mt.release_contacts();
-                }
-                *pad.last_xy.lock() = None;
-                *pad.last_button.lock() = 0;
-                *pad.mode_applied.lock() = true;
-            }
-            UsbResumeAction::ReapplyMode => {
-                *pad.mode_applied.lock() = true;
-            }
-            UsbResumeAction::None => {}
-        }
-        if obligations.resync_contacts {
-            pad.ptp_evdev.lock().release_all(&pad.evdev_node);
-        }
-        resumed += 1;
+/// Put one pad to sleep (Linux `mt_suspend`): high latency, and no reports
+/// at all unless the pad may wake the machine. A finger still down is
+/// lifted first, since its lift is not reported any more.
+async fn suspend_pad<I: PadPmIo + ?Sized>(pad: &PtpTouchpad, io: &I) -> Result<(), MtFeatureError> {
+    use narf_input_driver::hid_mt_usb_suspend::{
+        plan_mt_suspend, MtPowerInputs, MtSuspendFlavour, MT_QUIRK_DISABLE_WAKEUP,
+    };
+    let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+    // The class table and the suspend plan number their quirks differently.
+    let mut quirks = 0u32;
+    if hid_multitouch::lookup_class(MtClass::Win8)
+        .quirks
+        .contains(hid_multitouch::MtQuirks::DISABLE_WAKEUP)
+    {
+        quirks |= MT_QUIRK_DISABLE_WAKEUP;
     }
-    resumed
+    let plan = plan_mt_suspend(MtPowerInputs {
+        quirks,
+        flavour: MtSuspendFlavour::System,
+        // No touchpad is a wake source here (`hid_hw_may_wakeup`).
+        wake_requested: false,
+        wake_capable: false,
+        live_contacts: u32::from(held),
+        low_latency: true,
+    });
+    if plan.release_contacts {
+        pad.release_contacts();
+    }
+    let reports = if plan.arm_wake {
+        ReportMode::ALL
+    } else {
+        ReportMode::NONE
+    };
+    write_pad_modes(io, &pad.parsed, LatencyMode::High, reports).await
+}
+
+/// Wake one pad: Linux `mt_resume`, or `mt_reset_resume` for a pad that was
+/// reset (see [`usb_resume_action`]).
+async fn resume_pad<I: PadPmIo + ?Sized>(
+    pad: &PtpTouchpad,
+    io: &I,
+    reset_resume: bool,
+) -> Result<(), MtFeatureError> {
+    match usb_resume_action(reset_resume) {
+        UsbResumeAction::ReleaseAndReapplyMode => pad.release_contacts(),
+        // Some pads need it on resume and the others accept or stall it, so
+        // the answer is not looked at, as in Linux.
+        UsbResumeAction::IdleAndReapplyMode => {
+            let _ = io.set_idle().await;
+        }
+    }
+    write_pad_modes(io, &pad.parsed, LatencyMode::Normal, ReportMode::ALL).await
+}
+
+/// Suspend or resume every pad bound on `xhci_dev`; returns how many
+/// refused.
+async fn power_touchpads(xhci_dev: &Xhci, suspend: bool) -> usize {
+    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(xhci_dev.id()).lock().clone();
+    let mut failed = 0;
+    for pad in &pads {
+        let io = XhciFeatureIo {
+            xhci: xhci_dev,
+            slot: pad.slot_id,
+            iface: pad.interface_num,
+        };
+        // The pump stays away from before the first suspend report until
+        // after the last resume one, so nothing is delivered from a pad whose
+        // contacts were lifted for the sleep.
+        let done = if suspend {
+            pad.gate.hold(PumpGate::SLEEP);
+            suspend_pad(pad, &io).await
+        } else {
+            // A pad that lost its address over the sleep is enumerated and
+            // bound again, which writes the modes at the bind. One that is
+            // still bound here kept it.
+            let done = resume_pad(pad, &io, false).await;
+            pad.gate.release(PumpGate::SLEEP);
+            done
+        };
+        failed += usize::from(done.is_err());
+    }
+    failed
+}
+
+/// System suspend and resume of the USB touchpads: Precision Touchpads
+/// (Linux `hid-multitouch`) and RMI4 ones (`hid-rmi`). Prepare runs before
+/// the controllers halt, resume after they run again.
+struct TouchpadSystemPm;
+
+impl TouchpadSystemPm {
+    async fn run(suspend: bool) {
+        use core::fmt::Write as _;
+        for xhci in crate::xhci::controllers() {
+            let mut failed = power_touchpads(xhci.as_ref(), suspend).await;
+            failed += if suspend {
+                crate::hid::rmi_elan::suspend_touchpads(xhci.id())
+            } else {
+                crate::hid::rmi_elan::resume_touchpads(xhci.id())
+            };
+            if failed > 0 {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  usb-hid-touchpad: controller {}: {} touchpad(s) refused the {} reports",
+                    xhci.id(),
+                    failed,
+                    if suspend { "suspend" } else { "resume" },
+                );
+            }
+        }
+    }
+}
+
+impl narf_power::system_pm::AsyncSystemPm for TouchpadSystemPm {
+    // A pad that refuses a report does not stop the transition: Linux
+    // `mt_suspend` and `mt_resume` return 0 whatever the reports did.
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async {
+            Self::run(true).await;
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async {
+            Self::run(false).await;
+            Ok(())
+        })
+    }
+}
+
+/// Register the touchpads' system-PM hook. Called once from the USB crate's
+/// Stage::Subsys initcalls; registration is idempotent on the hook name.
+pub fn register_pm() {
+    narf_power::system_pm::register_async_system_pm("usb-hid-touchpad", Arc::new(TouchpadSystemPm));
 }
 
 /// Hub contexts of all live touchpad bindings (root-attached
@@ -742,6 +830,9 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
     };
     let mut total = 0usize;
     for pad in &pads {
+        let Some(_pass) = pad.gate.enter() else {
+            continue;
+        };
         let mut buf = alloc::vec![0u8; PTP_REPORT_BUF_BYTES];
         let mut reports = 0usize;
         loop {
@@ -1261,8 +1352,8 @@ pub(crate) mod tests {
             recovery: IrqSafeSpinLock::new(
                 narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
             ),
-            suspend_plan: IrqSafeSpinLock::new(None),
-            mode_applied: IrqSafeSpinLock::new(true),
+            gate: PumpGate::new(),
+            parsed,
             evdev_id,
             evdev_node,
         });
@@ -1359,32 +1450,23 @@ pub(crate) mod tests {
     );
 }
 
-/// What a USB touchpad resume must do (issue #2806): Linux
-/// `mt_resume` / `mt_reset_resume` re-apply the MT mode, and
-/// a reset-resume (device lost state) must also release held
-/// contacts first so no ghost fingers survive. A plain
-/// resume with the mode still applied does nothing.
+/// What a USB touchpad resume must do before it writes the modes again
+/// (issue #2806). Both Linux callbacks always write them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UsbResumeAction {
+    /// `mt_reset_resume`: the pad was reset and forgot its fingers, so lift
+    /// them first.
     ReleaseAndReapplyMode,
-    ReapplyMode,
-    None,
+    /// `mt_resume`: send `SET_IDLE` first, which some pads need.
+    IdleAndReapplyMode,
 }
 
-/// Decide the resume action from whether this is a
-/// reset-resume, whether the mode survived, and whether
-/// contacts are held.
-pub fn usb_resume_action(
-    reset_resume: bool,
-    mode_applied: bool,
-    held_contacts: bool,
-) -> UsbResumeAction {
-    if reset_resume && held_contacts {
+/// Decide the resume action from whether this is a reset-resume.
+pub fn usb_resume_action(reset_resume: bool) -> UsbResumeAction {
+    if reset_resume {
         UsbResumeAction::ReleaseAndReapplyMode
-    } else if reset_resume || !mode_applied {
-        UsbResumeAction::ReapplyMode
     } else {
-        UsbResumeAction::None
+        UsbResumeAction::IdleAndReapplyMode
     }
 }
 
@@ -1394,14 +1476,126 @@ mod flood2_2806_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_usb_touchpad_resume_action() -> TestResult {
-        if usb_resume_action(true, false, true) != UsbResumeAction::ReleaseAndReapplyMode
-            || usb_resume_action(true, true, false) != UsbResumeAction::ReapplyMode
-            || usb_resume_action(false, false, true) != UsbResumeAction::ReapplyMode
-            || usb_resume_action(false, true, true) != UsbResumeAction::None
+        // This used to expect a plain resume with the mode still applied to
+        // do nothing. Linux `mt_resume` always sends SET_IDLE and the modes:
+        // `mt_suspend` turned the reports off.
+        if usb_resume_action(true) != UsbResumeAction::ReleaseAndReapplyMode
+            || usb_resume_action(false) != UsbResumeAction::IdleAndReapplyMode
         {
-            return TestResult::Fail("reset-resume releases + reapplies; plain resume is a no-op");
+            return TestResult::Fail("a reset-resume releases; a plain resume sends SET_IDLE");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/touchpad", smoke_usb_touchpad_resume_action);
+
+    /// A pad that records what it is sent: `(0, [])` for SET_IDLE, else the
+    /// Feature report ID and body.
+    struct FakePad {
+        sent: IrqSafeSpinLock<Vec<(u8, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl MtFeatureIo for FakePad {
+        async fn get_feature(&self, _id: u8, buf: &mut [u8]) -> Result<usize, MtFeatureError> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+
+        async fn set_feature(&self, report_id: u8, body: &[u8]) -> Result<(), MtFeatureError> {
+            self.sent.lock().push((report_id, body.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl PadPmIo for FakePad {
+        async fn set_idle(&self) -> Result<(), MtFeatureError> {
+            self.sent.lock().push((0, Vec::new()));
+            Ok(())
+        }
+    }
+
+    fn smoke_usb_touchpad_suspend_resume_reports() -> TestResult {
+        // The shared fixture has a Device Mode report only: add one with the
+        // latency mode and the two selective-reporting switches.
+        let mut blob = narf_hid::ptp::__ptp_descriptor_blob().to_vec();
+        blob.extend_from_slice(&[
+            0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, // Configuration collection
+            0x85, 0x07, // Report ID (7)
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, // one-bit fields
+            0x09, 0x60, 0xB1, 0x02, // Latency Mode, Feature
+            0x09, 0x57, 0xB1, 0x02, // Surface Switch, Feature
+            0x09, 0x58, 0xB1, 0x02, // Button Switch, Feature
+            0x75, 0x05, 0xB1, 0x03, // padding
+            0xC0,
+        ]);
+        let parsed = match descriptor::parse(&blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let Some(profile) = ptp::detect(&parsed) else {
+            return TestResult::Fail("PTP detect rejected the blob");
+        };
+        let contacts_max = profile.contacts_max;
+        let (evdev_id, evdev_node) = ROUTER.register_device(DeviceCaps::new());
+        let pad = PtpTouchpad {
+            slot_id: 0,
+            interrupt_in_dci: 1,
+            interface_num: 0,
+            hub_port: None,
+            profile,
+            mt: None,
+            last_xy: IrqSafeSpinLock::new(Some((5, 5))),
+            last_button: IrqSafeSpinLock::new(1),
+            ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
+                contacts_max,
+                hid_multitouch::lookup_class(MtClass::Win8).quirks,
+            )),
+            recovery: IrqSafeSpinLock::new(
+                narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
+            ),
+            gate: PumpGate::new(),
+            parsed,
+            evdev_id,
+            evdev_node,
+        };
+        let io = FakePad {
+            sent: IrqSafeSpinLock::new(Vec::new()),
+        };
+        // Device Mode stays Touchpad (3); report 7 holds the latency bit, then
+        // the surface and button switches.
+        let asleep = [(3u8, alloc::vec![3u8]), (7, alloc::vec![0b001])];
+        let awake = [(3u8, alloc::vec![3u8]), (7, alloc::vec![0b110])];
+
+        let suspended = narf_scheduler::block_on_spin(suspend_pad(&pad, &io)).is_ok();
+        let slept = core::mem::take(&mut *io.sent.lock());
+        let lifted = pad.last_xy.lock().is_none() && *pad.last_button.lock() == 0;
+
+        let resumed = narf_scheduler::block_on_spin(resume_pad(&pad, &io, false)).is_ok();
+        let mut woke = core::mem::take(&mut *io.sent.lock());
+
+        *pad.last_button.lock() = 1;
+        let reset = narf_scheduler::block_on_spin(resume_pad(&pad, &io, true)).is_ok();
+        let reset_sent = core::mem::take(&mut *io.sent.lock());
+        let reset_lifted = *pad.last_button.lock() == 0;
+        ROUTER.unregister_device(evdev_id);
+
+        if !(suspended && resumed && reset) {
+            return TestResult::Fail("the mode reports must be accepted");
+        }
+        if slept != asleep || !lifted {
+            return TestResult::Fail("suspend must lift the finger and stop the reports");
+        }
+        if woke.is_empty() || woke.remove(0) != (0, Vec::new()) || woke != awake {
+            return TestResult::Fail("resume must send SET_IDLE, then the modes");
+        }
+        if reset_sent != awake || !reset_lifted {
+            return TestResult::Fail("a reset-resume must lift, then send the modes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/touchpad",
+        smoke_usb_touchpad_suspend_resume_reports
+    );
 }

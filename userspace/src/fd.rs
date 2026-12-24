@@ -259,7 +259,7 @@ impl Drop for OpenFileDescription {
             if flags & O_PATH == 0 {
                 let accmode = flags & O_ACCMODE;
                 let writable = accmode == O_WRONLY || accmode == O_RDWR;
-                crate::mqueue::notify_close(&name.path, writable, name.is_dir);
+                crate::mqueue::notify_close(&name, writable);
             }
         }
     }
@@ -1365,6 +1365,7 @@ fn fresh_table() -> FdTable {
                 names::OpenedOn::default(),
                 false,
                 false,
+                console.inode_key(),
             );
         }
     }

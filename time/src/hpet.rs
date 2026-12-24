@@ -249,6 +249,19 @@ impl Hpet {
         }
     }
 
+    /// `hpet_restart_counter`: stop the main counter, zero it and start it.
+    ///
+    /// # Safety
+    /// Caller owns the HPET window exclusively and no comparator is armed.
+    pub unsafe fn restart_counter(&self) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.disable();
+            write_u64(self.base_phys + REG_MAIN_CNT, 0);
+            self.enable();
+        }
+    }
+
     /// Disable the main counter.
     ///
     /// # Safety
@@ -1069,6 +1082,28 @@ pub unsafe fn disarm(n: u8) -> Result<(), ArmError> {
     }
     // SAFETY: caller-asserted live window; index bounded.
     unsafe { h.disarm_comparator(n) };
+    Ok(())
+}
+
+/// `hpet_resume_counter`: the sleep reset the HPET, or firmware used it.
+/// Every comparator's interrupt is off again, as after [`init`], and the
+/// main counter runs from zero; the users of the comparators arm them anew.
+///
+/// # Errors
+///
+/// `NotPresent` without an HPET.
+///
+/// # Safety
+/// The HPET window is live and the caller is the only CPU running, with
+/// interrupts off (the syscore phase of a resume).
+pub unsafe fn resume() -> Result<(), ArmError> {
+    let g = HPET.lock();
+    let h = g.as_ref().ok_or(ArmError::NotPresent)?;
+    // SAFETY: the caller's contract.
+    unsafe {
+        h.take_over();
+        h.restart_counter();
+    }
     Ok(())
 }
 

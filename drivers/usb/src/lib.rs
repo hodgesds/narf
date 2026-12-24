@@ -167,6 +167,12 @@ pub fn register_initcalls() {
         serial::port::register_pm();
         InitResult::Ok
     });
+    // Touchpads: quiet them before the controllers halt, write their
+    // modes and registers again once the controllers run.
+    narf_init::register(Stage::Subsys, "usb-hid-touchpad-pm", || {
+        hid::touchpad::register_pm();
+        InitResult::Ok
+    });
     // Install devfs hooks so /dev/ccid<N> nodes resolve for every
     // reader the CCID class driver binds.
     narf_init::register(Stage::Subsys, "usb-ccid-devfs", || {

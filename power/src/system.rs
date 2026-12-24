@@ -75,9 +75,9 @@ pub fn __swap_shutdown_hooks_for_test(
 /// `kernel_shutdown_prepare` / `kernel_restart_prepare` (`kernel/reboot.c`),
 /// whose `device_shutdown()` NARF runs as the shutdown hooks:
 ///
-/// 1. the persistent-log flush (Linux `kmsg_dump(KMSG_DUMP_SHUTDOWN)`, run
-///    there after `device_shutdown`; here first, while the log's backing
-///    device is still up);
+/// 1. the persistent-log flush, while the log's backing device is still up
+///    (the dumpers of `kmsg_dump(KMSG_DUMP_SHUTDOWN)` need no device and run
+///    after `device_shutdown`, as in Linux);
 /// 2. the device shutdown hooks (NVMe Flush + CC.SHN, ...).
 ///
 /// No filesystem sync: Linux's `reboot(2)` "doesn't sync: do that yourself
@@ -85,7 +85,7 @@ pub fn __swap_shutdown_hooks_for_test(
 /// syncs and remounts read-only first, and the kernel's own forced paths
 /// ([`crate::orderly`]) run their emergency sync before they call in here.
 pub fn before_transition() {
-    narf_console::run_persist_hook(None);
+    narf_console::run_persist_hook(narf_console::PersistFlush::Transition);
     run_shutdown_hooks();
 }
 
@@ -159,6 +159,7 @@ pub fn reboot() -> ! {
     // ...). No sync: see [`before_transition`].
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::Restart);
+    narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Shutdown);
     // `migrate_to_reboot_cpu` + `machine_restart`: the `reboot_type`
     // method chain (ACPI, keyboard controller, EFI, CF9, triple fault).
     crate::reboot::restart()
@@ -181,6 +182,7 @@ pub fn power_off() -> ! {
     begin_transition("power-off");
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::PowerOff);
+    narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Shutdown);
     crate::acpi_device_pm::AcpiPm::firmware().acpi_power_off_prepare();
     crate::reboot::migrate_to_reboot_cpu(machine_power_off)
 }
@@ -341,7 +343,7 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
         HibernationMode::Platform => {
             if let Some((slp_typ_a, slp_typ_b)) = narf_aml::evaluate_s4() {
                 begin_transition("hibernate");
-                narf_console::run_persist_hook(None);
+                narf_console::run_persist_hook(narf_console::PersistFlush::Transition);
                 let acpi = crate::acpi_device_pm::AcpiPm::firmware();
                 crate::acpi_device_pm::acpi_pm_start(crate::acpi_device_pm::ACPI_STATE_S4);
                 let _ = acpi.acpi_sleep_prepare(crate::acpi_device_pm::ACPI_STATE_S4);
@@ -375,6 +377,7 @@ pub fn reboot() -> ! {
     begin_transition("reboot");
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::Restart);
+    narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Shutdown);
     // `migrate_to_reboot_cpu` + `machine_restart`: EFI ResetSystem, then
     // PSCI (SYSTEM_RESET2 for a warm reboot). QEMU/KVM use HVC while
     // bare-metal firmware commonly uses SMC; the architecture PSCI layer
@@ -388,6 +391,7 @@ pub fn power_off() -> ! {
     begin_transition("power-off");
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::PowerOff);
+    narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Shutdown);
     crate::reboot::migrate_to_reboot_cpu(machine_power_off)
 }
 
