@@ -121,15 +121,35 @@ pub fn rtnl_lock() -> RtnlGuard {
             core::hint::spin_loop();
         }
         // Still held: the holder may be a descheduled task homed on this
-        // CPU. Yield so it runs and releases (`mutex_lock`'s sleep); with
-        // nothing to yield, keep the pumps and masked-spin work going.
-        if !narf_scheduler::cooperative_yield() {
-            if !narf_lib::context::in_irq() {
-                narf_scheduler::sleep_pumps::run();
-            }
-            narf_lib::sync::service_masked_spin();
-            core::hint::spin_loop();
+        // CPU.
+        relax();
+    }
+}
+
+/// One step of a wait for another task. Yield, so that one homed on this CPU
+/// runs (`mutex_lock`'s sleep); with nothing to yield, keep the pumps and
+/// masked-spin work going.
+fn relax() {
+    if !narf_scheduler::cooperative_yield() {
+        if !narf_lib::context::in_irq() {
+            narf_scheduler::sleep_pumps::run();
         }
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
+
+/// Repeat `step` until it has a result, for at most about `ms` milliseconds.
+/// Callable where [`rtnl_lock`] is.
+pub(crate) fn wait_for<T>(ms: u64, mut step: impl FnMut() -> Option<T>) -> Option<T> {
+    let now = narf_scheduler::narf_time::monotonic_ns;
+    let end = now().saturating_add(ms.saturating_mul(1_000_000));
+    loop {
+        let result = step();
+        if result.is_some() || now() >= end {
+            return result;
+        }
+        relax();
     }
 }
 
@@ -159,11 +179,12 @@ pub fn rtnl_contended() -> u64 {
     CONTENDED.load(Ordering::Relaxed)
 }
 
-/// The lock as another task holds it, for tests; `None` while it is taken.
+/// The lock as another task holds it, for tests; `None` when it stays taken
+/// for 200 ms.
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
 pub fn __lock_as_other_for_test() -> Option<RtnlGuard> {
-    try_acquire(CPU_OWNER - 11)
+    wait_for(200, || try_acquire(CPU_OWNER - 11))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

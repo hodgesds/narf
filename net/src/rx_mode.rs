@@ -81,12 +81,10 @@ fn run() -> bool {
     done
 }
 
-/// Pass on what is deferred now, not from the work (tests).
+/// Pass on what is deferred now, not from the work (tests). `false` when rtnl
+/// or a device stays in use for 200 ms.
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
 pub fn __run_for_test() -> bool {
-    (0..10_000).any(|_| {
-        core::hint::spin_loop();
-        run()
-    })
+    crate::rtnl::wait_for(200, || run().then_some(())).is_some()
 }
