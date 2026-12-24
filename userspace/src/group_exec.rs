@@ -181,6 +181,15 @@ pub(crate) fn condemned(task: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// `task` has given its new program to the main thread's task ([`hand_over`]) and
+/// only the task ends: in Linux the thread itself goes on.
+pub(crate) fn handed_over(task: u64) -> bool {
+    crate::task::with_task_ref(task, |t| {
+        t.group_exec.image_ready.load(Ordering::SeqCst) && t.group_exec.exec_task() == Some(task)
+    })
+    .unwrap_or(false)
+}
+
 /// Start the exit of `task`'s whole group. False if `task` should exit alone,
 /// because another thread's exec has condemned it.
 pub(crate) fn begin_group_exit(task: u64) -> bool {

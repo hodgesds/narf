@@ -499,6 +499,20 @@ fn smoke_exec_moves_ptrace_rows() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_exec_moves_ptrace_rows);
 
+/// Once an exec has given its image to the main thread's task, the end of the
+/// calling thread's task is not the exit of a thread.
+fn smoke_exec_hand_over_is_no_thread_exit() -> TestResult {
+    with_group(|| {
+        let group = of(THREAD).ok_or("no group")?;
+        check(group.begin_exec(THREAD), "an exec could not start")?;
+        check(!handed_over(THREAD), "handed over without an image")?;
+        group.image_ready.store(true, Ordering::SeqCst);
+        check(handed_over(THREAD), "the thread still exits as one")?;
+        check(!handed_over(LEADER), "the main thread goes on elsewhere")
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_hand_over_is_no_thread_exit);
+
 /// `perf_event_open` of a software event of `pid`, a thread's or a main thread's
 /// id, on any CPU.
 fn try_open_perf(pid: u64, config: u64, flags: u64) -> Option<i64> {

@@ -1037,8 +1037,9 @@ impl PerfRing {
 /// An event that has just lost its ring polls `EPOLLHUP` until it has
 /// another; wake its waiters to see that.
 fn wake_detached(cell: &Readiness) {
-    cell.set(narf_filesystem::POLL_HUP, narf_filesystem::POLL_IN);
-    cell.notify(narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR);
+    const TAKEN: u32 = narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+    cell.set(narf_filesystem::POLL_HUP, TAKEN);
+    cell.notify(TAKEN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR);
 }
 
 /// Run `body` holding the `mmap_mutex` of the perf event at `fd` of the

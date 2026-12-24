@@ -3559,7 +3559,8 @@ of an event that is on, and the close of an event's descriptor have them in the
 ring before they return. An exiting thread's events leave its CPU first, then
 what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
 events' `POLLHUP` (`perf_event_exit_task_context`). This is the first step of a
-thread's exit, before `exit_files`, so a process that is killed closes its perf
+thread's exit, before the wake of who joins it (`mm_release`) and before
+`exit_files`, so a process that is killed closes its perf
 events and every other file, with what a wait in `poll`, `select` or
 `epoll_wait` held, before it is a zombie. From that step on
 `perf_event_open` on the thread is `ESRCH` (`TASK_TOMBSTONE`): the exit marks the
@@ -3585,7 +3586,8 @@ its count, polls `POLLHUP`, leaves its group and leads none any more
 events of their own. A program that is not dumpable, like one that gives
 its user other ids, ends every event on the task as its exit would
 (`perf_event_exit_task`): each keeps its count. `FORK`
-and `EXIT` (one per exiting thread) go to every event that asked for COMM,
+and `EXIT` (one per exiting thread; the thread of an exec that goes on as the
+main thread does not exit) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
 Variable records are eight-byte aligned;
 `sample_id_all` appends the selected TID/TIME/ID/STREAM_ID/CPU/IDENTIFIER

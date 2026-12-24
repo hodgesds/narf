@@ -4885,9 +4885,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     let parent_bucket = existing_mapping_owners(parent_id);
     let has_writers = (parent_bucket.as_ref())
         .is_some_and(|parent_bucket| parent_bucket.has_writers.load(Ordering::Acquire));
-    let has_lifetimes = (parent_bucket.as_ref())
-        .is_some_and(|parent_bucket| parent_bucket.has_lifetimes.load(Ordering::Acquire));
-    let inherited: Vec<_> = match parent_bucket {
+    let inherited: Vec<MappingOwner> = match parent_bucket {
         None => Vec::new(),
         Some(parent_bucket) => parent_bucket
             .lock()
@@ -4921,6 +4919,8 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
             })
             .collect(),
     };
+    // Most of what a driver takes back is VM_DONTCOPY and not here.
+    let has_lifetimes = inherited.iter().any(|mapping| mapping.lifetime.is_some());
     let child_bucket = mapping_owners(child_id);
     child_bucket.lock().extend(inherited);
     if has_writers {

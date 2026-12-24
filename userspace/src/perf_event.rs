@@ -4809,8 +4809,16 @@ impl PerfEventFile {
             | narf_filesystem::POLL_RDNORM
             | narf_filesystem::POLL_HUP
             | narf_filesystem::POLL_ERR;
-        let level = self.poll_mask();
-        self.readiness.set(level, MASK & !level);
+        let level = loop {
+            let level = self.poll_mask();
+            self.readiness.set(level, MASK & !level);
+            // A wakeup, or an exit of the event's task, since the look may have
+            // been published before this older level: an epoll that is given
+            // the event now goes by the cell alone.
+            if self.poll_mask() == level {
+                break level;
+            }
+        };
         if wake {
             self.readiness.notify(MASK);
         }
@@ -5545,8 +5553,8 @@ pub(crate) fn on_clone(
     if perf_hook_idle(parent_tid) {
         return;
     }
-    let cpu = narf_lib::percpu::current_cpu();
     let mut registry = PERF_EVENT_REGISTRY.lock();
+    let cpu = narf_lib::percpu::current_cpu();
     let inheriting: Vec<_> = registry
         .list(EventList::Task(parent_tid))
         .filter_map(Weak::upgrade)
@@ -5607,11 +5615,8 @@ pub(crate) fn take_pending_kill(ops: &dyn FileOps) -> Option<Option<u8>> {
 /// the events on `task` follow it. Those on the old main thread ended with it
 /// and must not count the new one.
 pub(crate) fn exec_transfer(task: u64, leader: u64) {
-    // `leader`'s perf context was the old main thread's; it has a new one.
-    let _ = crate::task::with_task_ref(leader, |leader| {
-        leader.perf_exited.store(false, Ordering::SeqCst);
-    });
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
+        renew_task_ctx(leader);
         return;
     }
     let mut registry = PERF_EVENT_REGISTRY.lock();
@@ -5688,8 +5693,19 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
         }
     }
     PERF_REGISTRY_GENERATION.fetch_add(1, Ordering::Release);
+    // An event that is opened on `leader` from here on is the new program's, and
+    // not one of those above.
+    renew_task_ctx(leader);
     drop(registry);
     drop(tracked);
+}
+
+/// The perf context of `task` was the old main thread's and ended with it. Its
+/// new thread has one that events can be opened in.
+fn renew_task_ctx(task: u64) {
+    let _ = crate::task::with_task_ref(task, |task| {
+        task.perf_exited.store(false, Ordering::SeqCst);
+    });
 }
 
 /// `perf_event_exit_task`: `do_exit` runs it before `exit_mm`, `exit_files` and
@@ -5710,6 +5726,15 @@ pub(crate) fn exit_task(pid: u64, tid: u64) {
     // Pairs with the fence in `sys_perf_event_open`.
     core::sync::atomic::fence(Ordering::SeqCst);
     on_thread_exit(pid, tid);
+    // A cgroup event is not the task's: it counts the rest of the exit, until
+    // the task is switched out for good.
+    if CGROUP_PERF_EVENTS.load(Ordering::Acquire) != 0 && current_task_id() == tid {
+        let registry = PERF_EVENT_REGISTRY.lock();
+        let cpu = narf_lib::percpu::current_cpu();
+        // The task may have been switched out and in meanwhile.
+        switch_task_events(&registry, tid, false, cpu);
+        switch_task_events(&registry, tid, true, cpu);
+    }
 }
 
 pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
@@ -5726,20 +5751,36 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
     // thread took come before that record, and before its events poll HUP.
     // "Report the task dead after unscheduling the events so that we won't get
     // any samples after PERF_RECORD_EXIT."
-    {
-        let registry = PERF_EVENT_REGISTRY.lock();
-        let cpu = narf_lib::percpu::current_cpu();
-        if CPU_CTX_TASK[cpu].load(Ordering::Acquire) == tid {
-            switch_task_events(&registry, tid, false, cpu);
-        }
-    }
-    drain_irq_samples();
     let parent_pid = crate::handlers::parent_of_get(pid).unwrap_or(0);
     let exit_tid = perf_task_identity(tid).1;
-    let cpu = narf_lib::percpu::current_cpu();
-    let mut registry = PERF_EVENT_REGISTRY.lock();
+    // An exec has given the program to the main thread's task: in Linux the
+    // thread goes on, with the main thread's ids, and does not exit.
+    let goes_on = crate::group_exec::handed_over(tid);
+    let mut tries = 0;
+    let (mut registry, cpu) = loop {
+        {
+            let registry = PERF_EVENT_REGISTRY.lock();
+            let cpu = narf_lib::percpu::current_cpu();
+            if CPU_CTX_TASK[cpu].load(Ordering::Acquire) == tid {
+                switch_task_events(&registry, tid, false, cpu);
+            }
+        }
+        if perf_task_maybe_tracked(tid) {
+            // A drain elsewhere may have some of its samples in hand.
+            flush_irq_samples();
+        } else {
+            drain_irq_samples();
+        }
+        let registry = PERF_EVENT_REGISTRY.lock();
+        let cpu = narf_lib::percpu::current_cpu();
+        // Switched out and in meanwhile, the thread has its events back.
+        tries += 1;
+        if tries == 4 || CPU_CTX_TASK[cpu].load(Ordering::Acquire) != tid {
+            break (registry, cpu);
+        }
+    };
     for event in registry.visible_to(tid, cpu).filter_map(Weak::upgrade) {
-        if event.takes_sideband(tid, cpu) && event.takes_task_records() {
+        if !goes_on && event.takes_sideband(tid, cpu) && event.takes_task_records() {
             let _ = event.task_record(
                 PERF_RECORD_EXIT,
                 pid as u32,

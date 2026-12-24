@@ -2394,14 +2394,14 @@ pub fn epoll_fd_has_ready(task: u64, epfd: u32) -> bool {
 }
 
 /// Does the ready list of `task`'s epoll `epfd` hold a registration? For the
-/// stall watchdog's timer interrupt: no watched file is polled, no reference is
-/// taken and no lock of the descriptor table is waited for.
+/// stall watchdog's timer interrupt: no watched file is polled, no reference to
+/// one is taken and no lock is waited for.
 pub(crate) fn epoll_fd_has_listed(task: u64, epfd: u32) -> bool {
     fd::try_with_table(task, |table| {
         table
             .get(epfd)
             .and_then(|entry| as_epoll(&entry.ops))
-            .is_some_and(|instance| !instance.ready_list_empty())
+            .is_some_and(|instance| instance.ready_summary.listed.load(Ordering::Acquire) != 0)
     })
     .unwrap_or(false)
 }

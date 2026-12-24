@@ -702,8 +702,13 @@ fn smoke_abi_perf_poll_keeps_what_it_does_not_return() -> TestResult {
         if crate::poll::poll_scan(FAKE_TASK, &mut fds) != 0 || ops.poll_readiness() != 0 {
             return Err("poll returned one wakeup twice");
         }
-        drop(ops);
+        // The next wakeup is not taken before the ring goes.
+        sample(fd)?;
         drop(ring);
+        if ops.readiness().map(|cell| cell.mask()) != Some(POLL_HUP) {
+            return Err("an event without a ring still publishes the old one's EPOLLIN");
+        }
+        drop(ops);
         close(fd);
         Ok(())
     })
