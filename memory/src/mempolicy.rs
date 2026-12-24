@@ -1013,12 +1013,17 @@ pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameA
 }
 
 /// The page of a mapping that `mmap` fills before it is there, at interleave
-/// position `position`. A new VMA has no policy of its own, so it is the task's,
-/// whatever was mapped at the address before. `file`: a private copy of a file's
-/// page, which no memory cgroup is charged for.
-pub fn alloc_new_mapping_frame(position: u64, file: bool) -> Result<PhysFrame, FrameAllocError> {
+/// position `position`. A new VMA has no policy of its own, so it is `own`, the
+/// one a shared-memory file has for the page (`vm_ops->get_policy`), or else the
+/// task's, whatever was mapped at the address before. `file`: a private copy of
+/// a file's page, which no memory cgroup is charged for.
+pub fn alloc_new_mapping_frame(
+    own: Option<RangePolicy>,
+    position: u64,
+    file: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     let policy = policy_of(PolicyOf::File {
-        file: None,
+        file: own,
         position,
     });
     let charge = if file {

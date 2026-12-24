@@ -927,6 +927,19 @@ pub(crate) fn interleave_position(address_space_id: u64, va: u64) -> Option<u64>
     Some(inode.wrapping_add(page))
 }
 
+/// The policy that `ops` has of its own for its page `index`, and the page's
+/// interleave position, for a mapping of the file that is not there yet
+/// ([`shared_policy_at`], [`interleave_position`]).
+pub(crate) fn file_page_policy(
+    ops: &Arc<dyn FileOps>,
+    index: u64,
+) -> (Option<narf_memory::RangePolicy>, u64) {
+    let mut policy = None;
+    let _ = ops.with_shared_policy(&mut |shared| policy = shared.at(index));
+    let inode = if ops.is_shmem() { ops.ino() } else { 0 };
+    (policy, inode.wrapping_add(index))
+}
+
 /// The policy at `va` of a mapping whose policies belong to its file
 /// (`shmem_get_policy`): `Some(None)` when the file has none for the page,
 /// `None` when a policy there belongs to the mapping.

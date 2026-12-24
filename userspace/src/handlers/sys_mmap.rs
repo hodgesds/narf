@@ -106,7 +106,7 @@ fn prepare_anonymous_population(
     }
     for (index, slot) in phys.iter_mut().enumerate() {
         let position = (base >> 12).wrapping_add(index as u64);
-        let Ok(frame) = narf_memory::alloc_new_mapping_frame(position, false) else {
+        let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position, false) else {
             break;
         };
         let frame_phys = frame.start_address();
@@ -1668,7 +1668,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             private_file_ops = Some(Arc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-            let private = |position: u64| narf_memory::alloc_new_mapping_frame(position, true);
+            let private = |index: u64| {
+                let (own, position) = crate::mapped_file::file_page_policy(&ops, index);
+                narf_memory::alloc_new_mapping_frame(own, position, true)
+            };
             match load_file_mapping_pages(&ops, offset, len_bytes, pages, private) {
                 Ok(frames) => frames,
                 Err(()) => {

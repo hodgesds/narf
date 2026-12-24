@@ -354,8 +354,13 @@ pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
 pub fn request_cache_room() -> Option<ReclaimTicket>;
 /// The page a private mapping of a file keeps: the mapping's policy.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
-/// A page that `mmap` fills before the mapping is there: the task's policy.
-pub fn alloc_new_mapping_frame(position: u64, file: bool) -> Result<PhysFrame, FrameAllocError>;
+/// A page that `mmap` fills before the mapping is there: the policy `own` that
+/// the file has for it, else the task's.
+pub fn alloc_new_mapping_frame(
+    own: Option<RangePolicy>,
+    position: u64,
+    file: bool,
+) -> Result<PhysFrame, FrameAllocError>;
 /// Shared anonymous memory: the file's policy, else the task's.
 pub fn alloc_shared_anonymous_frame(
     file: Option<RangePolicy>,

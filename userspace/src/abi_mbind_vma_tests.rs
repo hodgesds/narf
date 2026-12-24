@@ -574,9 +574,19 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
             narf_memory::alloc_cache_frame(),
             narf_memory::alloc_shared_anonymous_frame(None, 0),
             narf_memory::alloc_private_file_frame(u64::MAX, 0x1000),
-            narf_memory::alloc_new_mapping_frame(0, true),
+            narf_memory::alloc_new_mapping_frame(None, 0, true),
         ];
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        // `MAP_POPULATE` of a private mapping of a tmpfs file that has a policy.
+        let own = narf_memory::RangePolicy {
+            mode: MPOL_BIND as u32,
+            nodemask: nodes[0],
+            home_node: u32::MAX,
+        };
+        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0, true).map(node_of);
+        if by_file != Ok(1) {
+            return Err("a private copy filled at mmap ignored the file's own policy");
+        }
         // Where each came from, by its address. Free counts would also move
         // with what other CPUs allocate meanwhile.
         let nodes = frames.map(|frame| frame.map(node_of));
