@@ -847,6 +847,9 @@ pub struct PumpCore {
     /// Links whose Read Encryption Key Size has not completed, in the
     /// order asked; `None` for one that has gone since.
     key_size_reads: VecDeque<Option<u16>>,
+    /// Commands that secure a link and have no Command Status yet, in the
+    /// order sent: opcode, and link as in `key_size_reads`.
+    security_commands: VecDeque<(u16, Option<u16>)>,
     /// Established SCO links (issue #814): one per peer, owned by
     /// the AF_BLUETOOTH SCO socket that connected it. A link's SCO
     /// handle dies with its ACL connection (Disconnection Complete
@@ -935,6 +938,7 @@ impl PumpCore {
             pending_acl: VecDeque::new(),
             acl_in_flight: 0,
             key_size_reads: VecDeque::new(),
+            security_commands: VecDeque::new(),
             sco_links: Vec::new(),
             pending_sco: None,
             stats: PumpStats::default(),
@@ -2679,10 +2683,7 @@ impl PumpCore {
     }
 
     fn send_command(&mut self, opcode: u16, params: &[u8]) -> Result<(), TransportError> {
-        let cmd = Command::with_params(opcode, params);
-        self.transport.send_command(&cmd)?;
-        self.stats.commands_sent += 1;
-        Ok(())
+        self.send_command_obj(&Command::with_params(opcode, params))
     }
 
     /// Send a pre-built [`Command`] (the Classic builders return
@@ -2690,6 +2691,7 @@ impl PumpCore {
     fn send_command_obj(&mut self, cmd: &Command) -> Result<(), TransportError> {
         self.transport.send_command(cmd)?;
         self.stats.commands_sent += 1;
+        self.note_security_command(cmd);
         Ok(())
     }
 
@@ -5745,6 +5747,9 @@ impl PumpCore {
                         self.on_classic_command_done(cc.opcode, status);
                         self.on_periodic_command_done(cc.opcode, status, Some(cc.return_params));
                         self.on_ext_central_command_done(cc.opcode, status);
+                        if cc.opcode == op::HCI_RESET && status == 0 {
+                            self.on_controller_reset();
+                        }
                         self.on_key_size_read(cc.opcode, status, cc.return_params);
                         self.on_ext_adv_command_done(
                             cc.opcode,
@@ -6731,6 +6736,8 @@ struct PumpSlot {
     core: Option<PumpCore>,
     socket_events: VecDeque<Vec<u8>>,
     socket_iso: VecDeque<Vec<u8>>,
+    /// The controller was reset while a step had the core.
+    reset: bool,
     stats: PumpStats,
     stop: bool,
     task_running: bool,
@@ -6779,6 +6786,7 @@ pub fn notify_controller_ready(index: usize) {
             core: Some(core),
             socket_events: VecDeque::new(),
             socket_iso: VecDeque::new(),
+            reset: false,
             stats: PumpStats::default(),
             stop: false,
             task_running: false,
@@ -6803,6 +6811,23 @@ fn find_slot_mut(pumps: &mut [PumpSlot], index: usize) -> Option<&mut PumpSlot> 
 /// [`find_slot_mut`] without the wake, for the driver task's own step.
 fn find_slot_mut_quiet(pumps: &mut [PumpSlot], index: usize) -> Option<&mut PumpSlot> {
     pumps.iter_mut().find(|s| s.index == index)
+}
+
+/// Controller `index` was reset by a command that did not go through its
+/// pump (mgmt SET_POWERED).
+pub(crate) fn note_controller_reset(index: usize) {
+    if let Some(slot) = find_slot_mut_quiet(&mut PUMPS.lock(), index) {
+        match slot.core.as_mut() {
+            Some(core) => core.on_controller_reset(),
+            None => slot.reset = true,
+        }
+    }
+}
+
+/// Whether [`note_controller_reset`] came while a step had the core.
+fn take_controller_reset(index: usize) -> bool {
+    find_slot_mut_quiet(&mut PUMPS.lock(), index)
+        .is_some_and(|slot| core::mem::take(&mut slot.reset))
 }
 
 /// Wake controller `index`'s driver task (an unpark, a resume).
@@ -8391,6 +8416,9 @@ pub fn pump_once(index: usize) -> PumpStep {
     // the port through the transport's TX-demand resume instead
     // of stalling until a remote-wakeup edge (#820).
     let parked = crate::pm::is_parked(index);
+    if take_controller_reset(index) {
+        core.on_controller_reset();
+    }
 
     for _ in 0..MAX_PACKETS_PER_STEP {
         if parked {
@@ -21167,6 +21195,122 @@ mod tests {
         })
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_inbound_link_during_connect);
+
+    /// A refused authentication or encryption command fails the link it was
+    /// sent for, and not one beside it at the same step or a later one with
+    /// the same handle.
+    fn smoke_pump_refused_command_fails_its_own_link() -> TestResult {
+        const OTHER: u16 = 0x0042;
+        let classic = run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            let peer = [0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5];
+            let later = [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5];
+            let waits = |bd: [u8; 6]| {
+                classic_pairings(0)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| p.bd_addr == bd && p.auth_pending)
+            };
+            let pair = |bd| {
+                if classic_pair(0, bd, 0x03) != Some(Ok(())) || !waits(bd) {
+                    return Err("the link is not being authenticated");
+                }
+                Ok(())
+            };
+            let answer = |status| {
+                fake.enqueue_event(cs(op::HCI_AUTHENTICATION_REQUESTED, status));
+                let _ = pump_once(0);
+            };
+            fake.enqueue_event(classic_connection_complete(OTHER, peer));
+            let _ = pump_once(0);
+            pair(SEC_PEER)?;
+            pair(peer)?;
+            answer(0x00);
+            answer(0x0C);
+            if !waits(SEC_PEER) || waits(peer) {
+                return Err("a refused authentication failed the wrong link");
+            }
+
+            pair(peer)?;
+            let [lo, hi] = OTHER.to_le_bytes();
+            fake.enqueue_event(Event {
+                code: EventCode::DisconnectionComplete as u8,
+                params: alloc::vec![0x00, lo, hi, 0x13],
+            });
+            fake.enqueue_event(classic_connection_complete(OTHER, later));
+            let _ = pump_once(0);
+            pair(later)?;
+            answer(0x0C);
+            if !waits(later) {
+                return Err("a later link was failed for the one before it");
+            }
+            answer(0x0C);
+            if waits(later) || !waits(SEC_PEER) {
+                return Err("the later link's own refusal was lost");
+            }
+
+            // A command that a reset left without an answer takes nobody
+            // else's.
+            pair(later)?;
+            let _ = with_core(0, |_| note_controller_reset(0));
+            let last = [0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5];
+            fake.enqueue_event(classic_connection_complete(OTHER + 1, last));
+            let _ = pump_once(0);
+            pair(last)?;
+            answer(0x0C);
+            if !waits(later) || waits(last) {
+                return Err("a command from before a reset was answered");
+            }
+            Ok(())
+        });
+        if !matches!(classic, TestResult::Pass) {
+            return classic;
+        }
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            let first = gatt_client_bring_up_connected(fake.clone())?;
+            let peer = [0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5];
+            fake.enqueue_event(le_connection_complete_central(OTHER, peer));
+            let _ = pump_once(0);
+            for handle in [first, OTHER] {
+                let asked = with_core(0, |core| {
+                    let conn_idx = core.connections.iter().position(|c| c.handle == handle)?;
+                    core.bonds.store(Bond {
+                        peer_addr: core.connections[conn_idx].peer_addr,
+                        ltk: [0x5C; 16],
+                        key_size: FULL_KEY_SIZE,
+                        ediv: 0,
+                        rand: [0; 8],
+                        authenticated: false,
+                        peer_irk: None,
+                        peer_identity_addr: None,
+                        peer_csrk: None,
+                    });
+                    Some(core.encrypt_from_bond(conn_idx))
+                });
+                if asked != Some(Some(true)) {
+                    return Err("encryption was not asked for");
+                }
+            }
+            fake.enqueue_event(cs(op::HCI_LE_START_ENCRYPTION, 0x00));
+            fake.enqueue_event(cs(op::HCI_LE_START_ENCRYPTION, 0x0C));
+            let _ = pump_once(0);
+            let starting = |handle| {
+                with_core(0, |core| {
+                    core.connection(handle).is_some_and(|c| c.cipher.starting)
+                }) == Some(true)
+            };
+            if !starting(first) || starting(OTHER) {
+                return Err("a refused encryption failed the wrong link");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_refused_command_fails_its_own_link
+    );
 
     /// A pairing whose key the controller will not encrypt with is over,
     /// and so is the open that waited for it.
