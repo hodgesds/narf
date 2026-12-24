@@ -137,12 +137,36 @@ kernel_test_in!(
     smoke_vt_process_handoff_waits_for_release
 );
 
+/// `change_console`: a VT in graphics mode that nobody controls is not left.
+/// The request is accepted, and has no effect until the VT is in text mode.
+fn smoke_vt_in_graphics_mode_is_not_left() -> TestResult {
+    let _hooks = Hooks::install();
+    let _ = set_kd_mode(1, KD_GRAPHICS);
+    if activate(2).is_err() || active_vt() != 1 {
+        return TestResult::Fail("a switch left a VT_AUTO VT in graphics mode");
+    }
+    let _ = set_kd_mode(1, KD_TEXT);
+    if activate(2).is_err() || active_vt() != 2 {
+        return TestResult::Fail("a VT back in text mode could not be left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt/process",
+    smoke_vt_in_graphics_mode_is_not_left
+);
+
 fn smoke_vt_dead_controllers_revert_to_auto() -> TestResult {
     let _hooks = Hooks::install();
     let _ = set_mode(1, process_mode(10, 11));
+    let _ = set_kd_mode(1, KD_GRAPHICS);
+    let _ = set_kbd_mode(1, K_OFF);
     DEAD.store(100, Ordering::Relaxed);
     if activate(2).is_err() || active_vt() != 2 || get_mode(1).mode != VT_AUTO {
         return TestResult::Fail("dead release controller blocked switch");
+    }
+    if kd_mode(1) != KD_TEXT || kbd_mode(1) != K_UNICODE {
+        return TestResult::Fail("a dead controller left its VT in graphics mode or deaf");
     }
     let _ = set_mode(3, process_mode(12, 13));
     if activate(3).is_err() || active_vt() != 3 || get_mode(3).mode != VT_AUTO {
@@ -237,6 +261,81 @@ fn smoke_vt_switch_notifies_repaint_hook() -> TestResult {
 kernel_test_in!(
     "filesystem/vt/process",
     smoke_vt_switch_notifies_repaint_hook
+);
+
+/// What a VT tty writes is drawn while the VT's text is on the screen, and goes
+/// to the screen kept for that VT while another is in the foreground or it is in
+/// graphics mode. Leaving graphics mode paints the VT again. A program that has
+/// the framebuffer loses it to a text VT that comes to the foreground.
+fn smoke_vt_output_is_drawn_only_in_the_foreground() -> TestResult {
+    static DRAWN: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+    static KEPT: IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+    fn draw(bytes: &[u8]) {
+        DRAWN.lock().extend_from_slice(bytes);
+    }
+    fn keep(vt: u32, bytes: &[u8]) {
+        KEPT.lock().push((vt, bytes.to_vec()));
+    }
+    fn prepare(_vt: u32) {}
+
+    if narf_console::fb_user_owned() {
+        return TestResult::Skip("a program has the framebuffer");
+    }
+    let _switch = SwitchHook::install();
+    crate::console_tty::__test_reset_cooked();
+    let screens = narf_console::__test_swap_vt_screen_hooks((0, 0));
+    let fb = narf_console::take_fb_hook();
+    DRAWN.lock().clear();
+    KEPT.lock().clear();
+    narf_console::set_vt_screen_hooks(prepare, keep);
+    narf_console::set_fb_hook(draw);
+    let write = |vt: u32, text: &[u8]| {
+        crate::console_tty::vt_port(vt).write_user(text);
+    };
+    write(1, b"1a");
+    write(2, b"2a");
+    let mut ok = activate(2).is_ok();
+    write(1, b"1b");
+    write(2, b"2b");
+    ok &= set_kd_mode(2, KD_GRAPHICS).is_ok();
+    write(2, b"2c");
+    let before = REPAINT_TARGETS.lock().clone();
+    ok &= set_kd_mode(2, KD_TEXT).is_ok();
+    write(2, b"2d");
+    let after = REPAINT_TARGETS.lock().clone();
+    narf_console::fb_take_for_user();
+    write(2, b"2e");
+    ok &= activate(3).is_ok();
+    write(3, b"3a");
+    let owned = narf_console::fb_release_from_user();
+    narf_console::restore_fb_hook(fb);
+    let _ = narf_console::__test_swap_vt_screen_hooks(screens);
+
+    if owned {
+        return TestResult::Fail("a text VT came up while a program kept the framebuffer");
+    }
+    if !ok || DRAWN.lock().as_slice() != b"1a2b2d3a" {
+        return TestResult::Fail("something else than the foreground VT's text was drawn");
+    }
+    let kept = [
+        (2, b"2a".to_vec()),
+        (1, b"1b".to_vec()),
+        (2, b"2c".to_vec()),
+        (2, b"2e".to_vec()),
+    ];
+    // Kernel messages of another CPU go to the shown VT's screen too.
+    KEPT.lock().retain(|(_, text)| text.len() == 2);
+    if KEPT.lock().as_slice() != kept {
+        return TestResult::Fail("output that is not drawn did not reach its VT's screen");
+    }
+    if before != [2] || after != [2, 2] {
+        return TestResult::Fail("leaving graphics mode did not paint the VT once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt/process",
+    smoke_vt_output_is_drawn_only_in_the_foreground
 );
 
 fn smoke_vt_wait_cancellation_and_ioctl() -> TestResult {

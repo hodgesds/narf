@@ -53,9 +53,10 @@ use narf_bus::{BusAddr, BusDevice};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    complete_prepared, device_async_suspend_enabled, hibernate_is_recovering, note,
-    prepare_transition, set_hibernate_recovering, stat_step, DevicePmEntry, DeviceSuspendError,
-    FanoutReport, Phase, Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY, SUSPENDED,
+    callback_failed, complete_prepared, device_async_suspend_enabled, hibernate_is_recovering,
+    note, prepare_transition, set_hibernate_recovering, stat_step, DevicePmEntry,
+    DeviceSuspendError, FanoutReport, Phase, Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY,
+    SUSPENDED,
 };
 
 /// Most helper tasks one phase starts.
@@ -307,6 +308,9 @@ impl PhaseRun {
                 } else {
                     self.error.store(true, Ordering::Release);
                 }
+            }
+            if let Err(error) = result {
+                callback_failed(entry, self.phase, self.graph.is_async[i], error);
             }
             if result.is_err() || self.record_ok {
                 self.results.lock().push((i, result));

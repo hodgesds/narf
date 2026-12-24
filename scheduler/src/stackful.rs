@@ -382,7 +382,7 @@ const STACK_DEPTH_REPORT_BYTES: usize = 24 * 1024;
 /// Hosted builds (the btrfs host harness) link without the kernel linker
 /// script, so there is no text range and nothing is reported as one.
 #[cfg(target_os = "none")]
-fn kernel_text_range() -> (u64, u64) {
+pub(crate) fn kernel_text_range() -> (u64, u64) {
     extern "C" {
         static __text_start: u8;
         static __text_end: u8;
@@ -394,7 +394,7 @@ fn kernel_text_range() -> (u64, u64) {
 }
 
 #[cfg(not(target_os = "none"))]
-fn kernel_text_range() -> (u64, u64) {
+pub(crate) fn kernel_text_range() -> (u64, u64) {
     (0, 0)
 }
 
@@ -740,7 +740,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32)> {
 /// read sections do not disable preemption. The timer simply does not switch
 /// until the section ends, which is how Linux's non-preemptible RCU treats
 /// `rcu_read_lock()`; the reschedule request stays pending and the next tick
-/// acts on it. The preempt-disable depth is already checked on entry.
+/// acts on it. The callers check the preempt-disable depth.
 #[inline]
 fn preempt_would_carry_rcu_readers() -> bool {
     narf_rcu::reader_nesting() != 0
@@ -5143,7 +5143,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     CURRENT_STACKFUL_TASK.inner[resumed_cpu].store(task_ptr, Ordering::Release);
     // SAFETY: the task is still owned by the in-flight poll_to_yield.
     unsafe {
-        stamp_slice_start(&*task_ptr, cpu);
+        stamp_slice_start(&*task_ptr, resumed_cpu);
     }
     if !from_user {
         // An EL1 preemption interrupted a poll in progress: give back any wake
@@ -7396,7 +7396,6 @@ pub mod tests {
         crate::publish_sched_snapshot(cpu, saved);
         crate::clear_need_resched(cpu);
         crate::__reset_queues_for_test();
-        let _ = crate::install_scheduler(&cap, crate::ClassScheduler);
         if switched {
             return TestResult::Fail("the tick switched a CPU that has preemption off");
         }

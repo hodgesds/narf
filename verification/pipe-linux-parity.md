@@ -95,9 +95,10 @@ hardware/features remain explicitly skipped by the normal harness.
    before notifying waiters so delayed publications cannot restore stale levels.
 7. A read/actor commits only a fully copied buffer prefix. Errors after earlier
    progress return that progress; a short packet read alone discards its tail.
-8. A completed transfer smaller than PIPE_BUF can nominate the exact selected
-   exclusive waiter for a revalidated syscall-exit handoff. Bulk transfers use
-   ordinary targeted wakes. This is a scheduling hint, not an unconditional
+8. A completed transfer of any size, and a reader or writer that passes its wake
+   on, can nominate the exact selected exclusive waiter for a revalidated
+   syscall-exit handoff (`wake_up_interruptible_sync_poll`). This is a
+   scheduling hint, not an unconditional
    sched_yield; Linux uses WF_SYNC wakeups rather than promising a handoff.
    Remaining data/space relays another exclusive waiter without manufacturing
    a poll edge.

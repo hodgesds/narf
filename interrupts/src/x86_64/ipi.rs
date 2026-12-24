@@ -364,11 +364,14 @@ pub unsafe fn poll_pending_shootdown() {
     if PENDING_SENDERS[target].is_empty() {
         return;
     }
-    // SAFETY: same contract as the IRQ-path handler; this CPU owns the target
-    // bitmap and every request was release-published before its source bit.
-    unsafe {
-        on_shootdown_irq();
-    }
+    // A caller that waits with interrupts on must not move to another CPU
+    // between claiming a request and flushing for it.
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: same contract as the IRQ-path handler; this CPU owns the
+        // target bitmap and every request was release-published before its
+        // source bit.
+        unsafe { on_shootdown_irq() };
+    });
 }
 
 /// Broadcast a TLB-shootdown IPI to every CPU except the sender,
@@ -513,9 +516,12 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMas
     // a frame whose stale translation is still cached on a target CPU. Polling
     // incoming requests is necessary because the IRQ-safe guard masks local
     // interrupts and two simultaneous senders may otherwise wait on each other.
+    // The target may equally be waiting, masked, for this CPU to run a barrier
+    // or a cross-CPU call, so those are served too.
     while COMPLETED_ACKS[source].load(Ordering::Acquire) < want {
         // SAFETY: CPL=0; consumes only this CPU's pending-source bitmap.
         unsafe { poll_pending_shootdown() };
+        narf_lib::smp::service_pending_barriers();
         core::hint::spin_loop();
     }
 }
