@@ -601,6 +601,10 @@ kernel_test_in!(
     smoke_scheduler_staged_pull_skips_direct_claimed_task
 );
 
+/// How often [`smoke_scheduler_staged_pull_respects_cache_hot_window`] tries
+/// for a pull that is over within the cache-hot window.
+const HOT_PULL_TRIES: usize = 100;
+
 /// The cache-hot window applies to staged wakes as it does to queued ones: a
 /// task that ran within the migration cost stays, and may go once it cools.
 /// A CPU that is not rescheduling gives the warm cache back to nobody, so
@@ -611,23 +615,42 @@ fn smoke_scheduler_staged_pull_respects_cache_hot_window() -> TestResult {
         return TestResult::Skip("every CPU index has been online");
     };
     let me = narf_lib::percpu::current_cpu();
-    let Some((_id, cell)) = park_probe_on(0, 1, stuck.0, None) else {
-        stuck.release();
-        return TestResult::Fail("could not park the probe on the stuck CPU");
-    };
-    if let Some(waker) = take_waker(0) {
-        waker.wake();
+    // The window is 500 us of real time, and an emulated CPU can lose its host
+    // for longer than that between the stamp and the pull. The task has cooled
+    // then, and the pull is right to take it: that says nothing, so try again.
+    let mut answer = None;
+    for _ in 0..HOT_PULL_TRIES {
+        PROBE_POLLS[0].store(0, Ordering::Release);
+        let Some((_id, cell)) = park_probe_on(0, 1, stuck.0, None) else {
+            stuck.release();
+            return TestResult::Fail("could not park the probe on the stuck CPU");
+        };
+        if let Some(waker) = take_waker(0) {
+            waker.wake();
+        }
+        // Ran "just now", whatever the time the steps above took, on a CPU
+        // that is still rescheduling.
+        let stamp = narf_time::now_cycles();
+        cell.last_run_cycles.store(stamp, Ordering::Release);
+        stuck.pass_scheduling_point();
+        let took_hot = pull(stuck.0, me);
+        let took = narf_time::now_cycles().saturating_sub(stamp);
+        if took_hot && took >= crate::tunables::migration_cost_cycles() {
+            // Let the probe finish here.
+            crate::poll_one_round();
+            continue;
+        }
+        let_cool();
+        stuck.pass_scheduling_point();
+        let took_cold = pull(stuck.0, me);
+        crate::poll_one_round();
+        answer = Some((took_hot, took_cold));
+        break;
     }
-    // Ran "just now", whatever the time the steps above took, on a CPU that
-    // is still rescheduling.
-    cell.last_run_cycles
-        .store(narf_time::now_cycles(), Ordering::Release);
-    stuck.pass_scheduling_point();
-    let took_hot = pull(stuck.0, me);
-    let_cool();
-    stuck.pass_scheduling_point();
-    let took_cold = pull(stuck.0, me);
-    crate::poll_one_round();
+    let Some((took_hot, took_cold)) = answer else {
+        stuck.release();
+        return TestResult::Fail("no pull was faster than the cache-hot window");
+    };
 
     // The same, hot, on a CPU that has passed no scheduling point for longer
     // than the not-rescheduling threshold.
