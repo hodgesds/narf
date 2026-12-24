@@ -767,7 +767,9 @@ impl DirOps for MqueueDir {
                 .names
                 .get(&(self.namespace, name.to_string()))?
                 .clone();
-            Some(registry.register_handle(queue, O_RDONLY) as Arc<dyn FileOps>)
+            // The open file says which of the two it was opened for, and the
+            // system calls ask it.
+            Some(registry.register_handle(queue, O_RDWR) as Arc<dyn FileOps>)
         })
     }
 
