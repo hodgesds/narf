@@ -2592,3 +2592,37 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_mark_clean_drains_queued_orphans
 );
+
+/// Two orphans dropped newest first and released oldest first: releasing the
+/// older one takes it off the list, and the newer one must then not put it
+/// back as the head from the `NEXT_ORPHAN` its dropped node still had.
+fn smoke_ext4_orphan_del_uses_the_current_next_orphan() -> TestResult {
+    let Some((device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let (Ok(older), Ok(newer)) = (run(root.create("older")), run(root.create("newer"))) else {
+        return TestResult::Fail("create failed");
+    };
+    let (ino_older, ino_newer) = (older.ino() as u32, newer.ino() as u32);
+    if run(root.unlink("older")).is_err() || run(root.unlink("newer")).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    match run(volume.read_inode(ino_newer)) {
+        Ok(inode) if inode.dtime == ino_older && run(volume.last_orphan()) == Ok(ino_newer) => {}
+        _ => return TestResult::Fail("the newer orphan must head the list and name the older"),
+    }
+    drop(newer);
+    drop(older);
+    if run(root.syncfs()).is_err() {
+        return TestResult::Fail("syncfs failed");
+    }
+    if run(volume.last_orphan()) != Ok(0) || sb_feature(&device, 0xE8) != 0 {
+        return TestResult::Fail("a released orphan was put back on the on-disk list");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_orphan_del_uses_the_current_next_orphan
+);

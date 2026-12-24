@@ -221,8 +221,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // small in-range value tracked in memory only — never on
         // the on-disk list — so a crash leaked it, links at zero
         // with its blocks still allocated, for e2fsck to find.
-        inode.dtime = self.last_orphan().await?;
+        let older = self.last_orphan().await?;
         self.set_last_orphan(ino).await?;
+        inode.dtime = older;
         let next = (inode.dtime != 0).then_some(inode.dtime);
         let mut orphans = self.orphans_state.lock();
         orphans.list_head = Some(ino);
@@ -234,6 +235,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         orphans.list.insert(ino, (None, next));
         orphans.slots.insert(ino, Slot::List);
         Ok(())
+    }
+
+    /// What `i_dtime` (`NEXT_ORPHAN`) of `ino` must hold: the next older
+    /// inode of the on-disk list, 0 at its end; `None` for an inode not on
+    /// the list. Linux reads it from the one in-memory inode; the copy a
+    /// dropped node left behind can be older, since deleting the next orphan
+    /// changes it.
+    pub(crate) fn next_orphan(&self, ino: u32) -> Option<u32> {
+        let orphans = self.orphans_state.lock();
+        orphans.list.get(&ino).map(|entry| entry.1.unwrap_or(0))
     }
 
     /// `ext4_orphan_del`. The caller holds `inode_update_lock` and writes
@@ -255,7 +266,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 Ok(())
             }
             Some(Slot::List) => {
-                let next = inode.dtime;
+                let next = self.next_orphan(ino).unwrap_or(0);
                 let prev = self
                     .orphans_state
                     .lock()

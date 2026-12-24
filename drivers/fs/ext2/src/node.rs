@@ -1462,14 +1462,20 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
     /// move in the cached inode only, and the inode is marked
     /// `I_DIRTY_SYNC` for `->write_inode` to persist. Later inode writes
     /// start from the cached inode (`load_inode`), so the times survive
-    /// them.
+    /// them. The fault holds no inode lock, so the times change in place:
+    /// putting a copy back would undo an inode write in between, its size,
+    /// block map or orphan link.
     fn note_mapped_store(&self) {
         let now = Ext2Volume::<B>::now_secs();
-        let Some(mut inode) = self.state.lock().inode else {
-            return;
-        };
-        inode.touch_ctime_mtime(now);
-        self.set_cached_inode(inode);
+        {
+            let mut state = self.state.lock();
+            let Some(inode) = state.inode.as_mut() else {
+                return;
+            };
+            inode.touch_ctime_mtime(now);
+            let inode = *inode;
+            state.stat = Self::stat_from_inode(&self.volume, &inode);
+        }
         self.wb.mark_dirty(I_DIRTY_SYNC);
     }
 
