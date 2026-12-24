@@ -657,10 +657,10 @@ impl BatterySupply {
     /// (`drivers/acpi/battery.c:1186-1188`): read the battery afresh
     /// and, when it is critical or at its alarm, report a wakeup event
     /// on its ACPI device (`acpi_pm_wakeup_event`). The read is AML, so
-    /// it runs in task context, never in the notify callback.
+    /// it runs in a task that can sleep, never in the notify callback.
     fn queue_wakeup_check(self: &Arc<Self>) {
         let supply = self.clone();
-        narf_scheduler::spawn(async move {
+        narf_scheduler::spawn_stackful(async move {
             if supply.reading().wakes_system() {
                 crate::acpi_supply_glue::battery_wakeup_event(&supply.bat.path);
             }
@@ -686,9 +686,11 @@ impl BatterySupply {
                     narf_filesystem::uevent::UeventAction::Change,
                 );
             }
+            // A swap, not a store: a change that found the event still queued
+            // is visible to the look below.
             supply
                 .event_queued
-                .store(false, core::sync::atomic::Ordering::Release);
+                .swap(false, core::sync::atomic::Ordering::AcqRel);
             if supply
                 .cache
                 .generation
@@ -772,7 +774,7 @@ impl BatterySlot {
     fn queue_update(self: &Arc<Self>) {
         if self.request_update() {
             let slot = self.clone();
-            narf_scheduler::spawn(async move { slot.drain_updates() });
+            narf_scheduler::spawn_stackful(async move { slot.drain_updates() });
         }
     }
 

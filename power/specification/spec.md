@@ -141,6 +141,10 @@ Its driver callbacks are synchronous and its bridge ancestors remain active
 and forbidden; an ongoing transition returns busy without a nested executor.
 System preparation and retirement refuse new control entry. Every return path
 releases the usage reference, including a driver error.
+The 100 ms idle poll of a registered device runs on any CPU. It marks the time
+in which it asks the driver (`polling`) and asks nothing during system sleep;
+system preparation closes the gate first and then waits for a look that is
+under way, so the poll never reaches a device that is being put down.
 
 `device_pm::unregister_device_pm(name) -> bool` withdraws a device from future
 PM fan-outs and drops its retained operations outside the registry lock.
@@ -248,6 +252,10 @@ The active governor is Arc-backed. Per-CPU caches clone it only when a cold
 policy generation changes; steady idle selection takes neither a global slot
 lock nor a shared Arc reference-count update. Displaced implementations are
 dropped after releasing registry locks. State tables hold at most 16 entries.
+
+Work that a notify handler defers and that evaluates AML (`_CST`, `_STA`,
+`_BIF`, `_BTP`) runs in a task with its own stack on any CPU: the interpreter
+serves one method at a time and the others sleep.
 
 `cpu_idle::discover(&Cap<Power, Grant>)` evaluates bounded strict AML `_CST`,
 matching Processor ProcID or ACPI0007 `_UID` through MADT to hardware APIC ID.
@@ -2537,7 +2545,9 @@ it is zero. A legacy `(5, 0)` fallback is used only when `_S5` cannot be
 evaluated. PM1 writes preserve every non-sleep control bit. On aarch64,
 `power_off` invokes PSCI `SYSTEM_OFF` through the architecture-selected HVC or
 SMC conduit. Both entry points halt forever if the platform call unexpectedly
-returns.
+returns. The last step, from `\_S5_` on, runs on the reboot CPU as in
+`kernel_power_off` (`migrate_to_reboot_cpu`, below); the caller's CPU does it
+itself when that CPU does not take over within 1 s.
 
 `reboot` restarts through `reboot::restart()` (Linux `kernel/reboot.c` +
 `native_machine_emergency_restart` / arm64 `machine_restart`).
@@ -2554,8 +2564,8 @@ triple fault — writing `0x1234` to `0x472` for a warm reboot; aarch64 calls EF
 `ResetSystem` when runtime services are up, then PSCI `SYSTEM_RESET2` (warm or
 soft, when supported) or `SYSTEM_RESET`. LINUX-GAP: no real-mode `bios` reset
 (the chain continues to CF9), `force` has no `machine_shutdown` to skip, no DMI
-quirks, `panic_` modes are not used by the panic path, `power_off` does not
-migrate, and `hw_protection` is not published.
+quirks, `panic_` modes are not used by the panic path, and `hw_protection` is
+not published.
 
 Before the platform call every transition runs `system::before_transition()`
 — Linux `kernel_shutdown_prepare` / `kernel_restart_prepare`: (1) the
