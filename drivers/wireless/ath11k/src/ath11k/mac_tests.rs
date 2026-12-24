@@ -5079,6 +5079,69 @@ kernel_test_in!(
     smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust
 );
 
+/// `ieee80211_rx_h_userspace_mgmt`: a station hands userspace the frames it
+/// can register for (`ieee80211_default_mgmt_stypes`) that mac80211's own
+/// action handlers do not take. Beacons and Block Ack actions stay in the
+/// kernel, and of a station without an entry only Public actions count.
+fn smoke_ath11k_mac_mgmt_rx_for_userspace() -> TestResult {
+    run(|| {
+        let bit = |stype: u16| 1u16 << (stype >> 4);
+        ensure!(
+            VifKind::Station.mgmt_rx_stypes()
+                == bit(frame::stype::ACTION)
+                    | bit(frame::stype::AUTH)
+                    | bit(frame::stype::PROBE_REQ),
+            "station RX types"
+        );
+        ensure!(
+            VifKind::Ap.mgmt_rx_stypes()
+                == VifKind::Station.mgmt_rx_stypes()
+                    | bit(frame::stype::ASSOC_REQ)
+                    | bit(frame::stype::REASSOC_REQ)
+                    | bit(frame::stype::DISASSOC)
+                    | bit(frame::stype::DEAUTH)
+                && VifKind::P2pGo.mgmt_rx_stypes() == VifKind::Ap.mgmt_rx_stypes(),
+            "AP / GO RX types"
+        );
+        let (mut m, _w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let _ = m.take_registered_mgmt_rx();
+        let action = |sa: &[u8; 6], body: &[u8]| {
+            let mut f = frame::mgmt_hdr(frame::stype::ACTION, &OWN, sa, &BSSID);
+            f.extend_from_slice(body);
+            f
+        };
+        // WNM BSS Transition Management Request from the AP, a Public
+        // Action (GAS) from another station.
+        let btm = action(&BSSID, &[10, 7, 1, 0, 0, 0, 1]);
+        let gas = action(&BSSID2, &[4, 10, 1, 0]);
+        // The same request from a station that is not our AP.
+        let foreign = action(&BSSID2, &[10, 7, 1, 0, 0, 0, 1]);
+        let delba = action(&BSSID, &[3, 2, 0, 0, 1, 0]);
+        for f in [
+            &beacon(&BSSID, SSID, 6, false),
+            &btm,
+            &delba,
+            &assoc_resp(0),
+            &foreign,
+            &gas,
+        ] {
+            m.handle_event(&mgmt_rx_event(6, 40, 2437, 0, f));
+        }
+        let got: Vec<Vec<u8>> = m
+            .take_registered_mgmt_rx()
+            .into_iter()
+            .map(|r| r.frame)
+            .collect();
+        ensure!(got == [btm, gas], "only the declined action frames");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_mgmt_rx_for_userspace
+);
+
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
     run(|| {
         // VDEV_START_RESP with a failure status.

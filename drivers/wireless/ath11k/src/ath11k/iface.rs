@@ -281,15 +281,6 @@ struct ControlPortTxStatus {
     ack_id: Option<u32>,
 }
 
-/// One `NL80211_CMD_REGISTER_FRAME` filter. Linux keys registrations by the
-/// requesting netlink port as well; NARF's delegated interface capability has
-/// one userspace wireless owner, so the filter set belongs to the netdev.
-#[derive(Clone, PartialEq, Eq)]
-struct MgmtRegistration {
-    frame_type: u16,
-    match_prefix: Vec<u8>,
-}
-
 /// What nl80211 may already know synchronously about the keys
 /// (mac80211's key table): which are installed.
 #[derive(Clone, Copy, Debug, Default)]
@@ -472,9 +463,6 @@ pub struct Ath11kNetdev<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// `cookie` → ath11k private ACK-status ID. Entries remain here until
     /// WBM reports an outcome (or an ordered TX enqueue rejects the frame).
     control_port_tx_status: IrqSafeSpinLock<alloc::collections::VecDeque<ControlPortTxStatus>>,
-    /// Userspace management frame subscriptions. WMI RX is queued under the
-    /// MAC mutex, then these filters run after the mutex is released.
-    mgmt_registrations: IrqSafeSpinLock<Vec<MgmtRegistration>>,
     keys: IrqSafeSpinLock<KeyBook>,
     /// The association's control port: EtherType, whether pre-authentication
     /// frames go to nl80211 (`over_nl80211 && !no_preauth`) in bit 16, and
@@ -695,7 +683,6 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 last_assoc: IrqSafeSpinLock::new(None),
                 ext_ops: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
                 control_port_tx_status: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
-                mgmt_registrations: IrqSafeSpinLock::new(Vec::new()),
                 keys: IrqSafeSpinLock::new(KeyBook::default()),
                 ctrl_port: AtomicU32::new(0),
                 ps: AtomicBool::new(true),
@@ -1693,14 +1680,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name, event.high, event.level_dbm);
             }
             for received in mgmt_rx {
-                if self.has_mgmt_registration(&received.frame) {
-                    narf_wireless::nl80211::notify_mgmt_rx(
-                        self.name,
-                        received.frequency_mhz,
-                        received.signal_dbm,
-                        &received.frame,
-                    );
-                }
+                // cfg80211_rx_mgmt: unicast to the socket that registered.
+                let _ = narf_wireless::nl80211::rx_mgmt(
+                    self.name,
+                    &narf_wireless::nl80211::RxMgmt {
+                        frequency_mhz: received.frequency_mhz,
+                        signal_dbm: received.signal_dbm,
+                        frame: &received.frame,
+                        link_id: None,
+                        rx_timestamp_ns: 0,
+                        ack_timestamp_ns: 0,
+                    },
+                );
             }
             for event in roc_events {
                 narf_wireless::nl80211::notify_remain_on_channel(
@@ -2082,22 +2073,6 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         if !up.is_empty() {
             self.deliver(up);
         }
-    }
-
-    /// `cfg80211_mlme_register_mgmt` matching: the registration names the
-    /// management subtype and an optional prefix immediately after the
-    /// 24-byte 802.11 management header.  WMI frames are already structurally
-    /// checked by `Mac::mgmt_rx` before they reach this point.
-    fn has_mgmt_registration(&self, frame_bytes: &[u8]) -> bool {
-        if frame_bytes.len() < frame::MGMT_HDR_LEN {
-            return false;
-        }
-        let fc = u16::from_le_bytes([frame_bytes[0], frame_bytes[1]]);
-        let kind = fc & frame::FCTL_TYPE_STYPE;
-        self.mgmt_registrations.lock().iter().any(|registration| {
-            registration.frame_type & frame::FCTL_TYPE_STYPE == kind
-                && frame_bytes[frame::MGMT_HDR_LEN..].starts_with(&registration.match_prefix)
-        })
     }
 
     fn queue_ext(&self, op: ExtOp) {
@@ -3272,6 +3247,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
     // sent the supplicant down the userspace-SME path, whose ASSOCIATE
     // the driver refuses (issue #3068).
 
+    fn supports_ap_userspace_mlme(&self) -> bool {
+        // ath11k has no device AP SME: hostapd answers Authentication and
+        // Association itself, through REGISTER_FRAME and FRAME.
+        true
+    }
+
     fn supports_external_supplicant(&self) -> bool {
         true
     }
@@ -3430,30 +3411,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         self.sme_leave(peer, reason, false).await
     }
 
-    fn register_mgmt_frame(
-        &self,
-        frame_type: u16,
-        match_prefix: &[u8],
-    ) -> Result<(), WirelessError> {
-        // cfg80211 registrations match only management type/subtype and a
-        // body prefix. Keep the finite filter list bounded exactly where it
-        // is owned, independent of a malformed generic-netlink caller.
-        if frame_type & 0x000c != 0 || match_prefix.len() > u8::MAX as usize {
-            return Err(WirelessError::InvalidArgs);
+    // nl80211 keeps the registrations per socket (`cfg80211_mlme_register_mgmt`).
+    fn mgmt_rx_stypes(&self) -> u16 {
+        use super::mac::VifKind;
+        match self.current_iftype() {
+            2 => VifKind::Station,
+            3 => VifKind::Ap,
+            8 => VifKind::P2pClient,
+            9 => VifKind::P2pGo,
+            10 => VifKind::P2pDevice,
+            _ => return 0,
         }
-        let registration = MgmtRegistration {
-            frame_type: frame_type & frame::FCTL_TYPE_STYPE,
-            match_prefix: match_prefix.to_vec(),
-        };
-        let mut registrations = self.mgmt_registrations.lock();
-        if registrations.iter().any(|r| r == &registration) {
-            return Ok(());
-        }
-        if registrations.len() == 64 {
-            return Err(WirelessError::Busy);
-        }
-        registrations.push(registration);
-        Ok(())
+        .mgmt_rx_stypes()
     }
 
     async fn mgmt_tx(&self, _cookie: u64, request: MgmtTxRequest) -> Result<bool, WirelessError> {

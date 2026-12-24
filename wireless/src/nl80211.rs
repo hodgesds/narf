@@ -61,7 +61,6 @@ const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
 const NL80211_ATTR_SUPPORTED_IFTYPES: u16 = 32;
 const NL80211_ATTR_SUPPORTED_COMMANDS: u16 = 50;
 const NL80211_ATTR_FRAME: u16 = 51;
-const NL80211_ATTR_RX_SIGNAL_DBM: u16 = 151;
 const NL80211_ATTR_WDEV: u16 = 153;
 const NL80211_ATTR_PROTOCOL_FEATURES: u16 = 173;
 const NL80211_ATTR_WIPHY_RETRY_SHORT: u16 = 61;
@@ -610,58 +609,6 @@ pub fn notify_cqm_rssi(name: &str, high: bool, level_dbm: i32) {
         net.net_ns_id,
         GenlReply {
             command: NOTIFY_CQM,
-            attrs,
-        },
-    );
-}
-
-/// Deliver one received management frame to the userspace MLME owner
-/// (`cfg80211_rx_mgmt` → `nl80211_send_mgmt`). The ath11k runtime calls this
-/// only after applying its `REGISTER_FRAME` filters and dropping the MAC
-/// mutex, so publishing cannot re-enter the firmware event path.
-pub fn notify_mgmt_rx(name: &str, frequency_mhz: u32, signal_dbm: i32, frame: &[u8]) {
-    if frame.len() < 24 {
-        return;
-    }
-    let Some(ifindex) = narf_net::netlink_route::ifindex_for_name(name) else {
-        return;
-    };
-    let Some(net) = narf_net::iface::lookup(name) else {
-        return;
-    };
-    let Some(wiphy) = wiphy_for_name(name) else {
-        return;
-    };
-    let mut attrs = Vec::new();
-    push_attr(&mut attrs, NL80211_ATTR_WIPHY, &wiphy.to_ne_bytes());
-    push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
-    push_attr(
-        &mut attrs,
-        NL80211_ATTR_WDEV,
-        &control::station::wdev_id(wiphy, ifindex).to_ne_bytes(),
-    );
-    if frequency_mhz != 0 {
-        push_attr(
-            &mut attrs,
-            NL80211_ATTR_WIPHY_FREQ,
-            &frequency_mhz.to_ne_bytes(),
-        );
-    }
-    if signal_dbm != 0 {
-        // nl80211 carries this signed dBm sample in a u32 attribute.
-        push_attr(
-            &mut attrs,
-            NL80211_ATTR_RX_SIGNAL_DBM,
-            &(signal_dbm as u32).to_ne_bytes(),
-        );
-    }
-    push_attr(&mut attrs, NL80211_ATTR_FRAME, frame);
-    narf_net::netlink_generic::publish_event(
-        NL80211_FAMILY_ID,
-        19,
-        net.net_ns_id,
-        GenlReply {
-            command: 59, // NL80211_CMD_FRAME
             attrs,
         },
     );

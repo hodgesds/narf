@@ -1763,6 +1763,13 @@ fn smoke_ath11k_int_sae_offload_advertised() -> TestResult {
         let u = up(wpa2_cfg())?;
         ensure!(u.netdev.supports_sae_offload(), "SAE offload advertised");
         ensure!(!u.netdev.supports_userspace_mlme(), "no userspace MLME");
+        // nl80211 owns the REGISTER_FRAME registrations of every type, and
+        // hostapd runs the AP's Authentication / Association.
+        ensure!(
+            u.netdev.mgmt_rx_stypes() == super::mac::VifKind::Station.mgmt_rx_stypes(),
+            "station registrations go to nl80211"
+        );
+        ensure!(u.netdev.supports_ap_userspace_mlme(), "hostapd's AP SME");
         Ok(())
     })
 }

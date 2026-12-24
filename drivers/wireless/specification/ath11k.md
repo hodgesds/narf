@@ -3215,6 +3215,15 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   driver's `Mac::sme_authenticate` / `Mac::sme_associate` implementations
   remain for a future SAE/external-auth path; they are not reachable over
   nl80211 while userspace MLME is not advertised.
+  Management frames for userspace follow `cfg80211_rx_mgmt`: `mgmt_rx_stypes`
+  is mac80211's `ieee80211_default_mgmt_stypes` set of the interface type, so
+  nl80211 owns the REGISTER_FRAME registrations and each frame is unicast to
+  the socket that registered for it. An Action frame that the station's own
+  handlers take (Block Ack, HT / VHT, channel switch) is not passed on, and of a
+  sender without a station entry only Public and Self-Protected Action frames
+  are (`ieee80211_accept_frame`, `ieee80211_rx_h_action`). In AP
+  and GO mode hostapd's REGISTER_FRAME and FRAME are accepted
+  (`supports_ap_userspace_mlme`); FRAME from a station or P2P client is not.
   EAPOL (`Mac::take_control_port_rx`) goes to the connection owner as
   CONTROL_PORT_FRAME, or up the netdev with DA = our address
   (PF_PACKET / l2_packet); requested CONTROL_PORT_FRAME TX carries its

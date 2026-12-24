@@ -963,6 +963,31 @@ impl VifKind {
         // and remains on an action-frame channel.
         matches!(self, Self::Station | Self::P2pDevice | Self::P2pClient)
     }
+
+    /// `ieee80211_default_mgmt_stypes[iftype].rx` (net/mac80211/main.c): the
+    /// management subtypes (bit `stype >> 4`) that userspace may register
+    /// for on this kind of interface.
+    pub const fn mgmt_rx_stypes(self) -> u16 {
+        const fn bit(stype: u16) -> u16 {
+            1 << (stype >> 4)
+        }
+        const ACTION: u16 = bit(frame::stype::ACTION);
+        const AUTH: u16 = bit(frame::stype::AUTH);
+        const PROBE_REQ: u16 = bit(frame::stype::PROBE_REQ);
+        const AP: u16 = bit(frame::stype::ASSOC_REQ)
+            | bit(frame::stype::REASSOC_REQ)
+            | PROBE_REQ
+            | bit(frame::stype::DISASSOC)
+            | AUTH
+            | bit(frame::stype::DEAUTH)
+            | ACTION;
+        match self {
+            Self::Station => ACTION | AUTH | PROBE_REQ,
+            Self::Ap | Self::P2pGo => AP,
+            Self::P2pClient | Self::P2pDevice => ACTION | PROBE_REQ,
+            Self::Monitor => 0,
+        }
+    }
 }
 
 /// `struct ath11k_vif` for NARF's station or AP vdev.
@@ -3280,9 +3305,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// Drain management frames received for userspace `REGISTER_FRAME`
-    /// subscriptions. The netdev filters these against its registrations and
-    /// publishes matching `NL80211_CMD_FRAME` notifications after releasing
-    /// the MAC mutex.
+    /// subscriptions. The netdev hands them to `nl80211::rx_mgmt`, which
+    /// matches the registrations, after releasing the MAC mutex.
     pub fn take_registered_mgmt_rx(&mut self) -> Vec<RegisteredMgmtRx> {
         self.pending.registered_mgmt_rx.drain(..).collect()
     }
@@ -10027,6 +10051,29 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.pending.ap_probe_responses.push_back(response);
     }
 
+    /// `cfg80211_rx_mgmt`'s input: keep a frame of a type that userspace can
+    /// register for on this interface, with WMI's physical metadata, for the
+    /// runtime to hand to nl80211 after it drops this mutex. The queue holds
+    /// one practical event slice and drops its oldest frame.
+    fn queue_registered_mgmt_rx(&mut self, stype: u16, st: &MgmtRxStatus, f: &[u8]) {
+        const MAX_REGISTERED_MGMT_RX: usize = 64;
+        let wanted = self
+            .vif
+            .as_ref()
+            .is_some_and(|vif| vif.kind.mgmt_rx_stypes() & (1 << (stype >> 4)) != 0);
+        if !wanted {
+            return;
+        }
+        if self.pending.registered_mgmt_rx.len() == MAX_REGISTERED_MGMT_RX {
+            self.pending.registered_mgmt_rx.pop_front();
+        }
+        self.pending.registered_mgmt_rx.push_back(RegisteredMgmtRx {
+            frequency_mhz: st.freq,
+            signal_dbm: st.signal,
+            frame: f.to_vec(),
+        });
+    }
+
     /// `ath11k_mgmt_rx_event` → `ieee80211_rx`: scan results, MLME
     /// responses, beacons of our BSS, deauth / disassoc.
     fn mgmt_rx(&mut self, m: &MgmtRx<'_>) {
@@ -10054,24 +10101,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         let f: &[u8] = plain.as_deref().unwrap_or(m.frame);
-        // cfg80211_rx_mgmt feeds registrations independently of mac80211's
-        // local MLME handling. Preserve the full accepted frame plus WMI's
-        // physical metadata for the runtime to publish after it drops this
-        // mutex. Cap the queue to one practical event slice; management RX is
-        // untrusted and cannot be allowed to consume arbitrary memory while a
-        // userspace daemon is briefly delayed.
-        const MAX_REGISTERED_MGMT_RX: usize = 64;
-        // Block Ack actions of the AP that wait for the next poll.
-        const MAX_BACK_RX: usize = 64;
-        if self.vif.is_some() {
-            if self.pending.registered_mgmt_rx.len() == MAX_REGISTERED_MGMT_RX {
-                self.pending.registered_mgmt_rx.pop_front();
-            }
-            self.pending.registered_mgmt_rx.push_back(RegisteredMgmtRx {
-                frequency_mhz: st.freq,
-                signal_dbm: st.signal,
-                frame: f.to_vec(),
-            });
+        // An Action frame goes to userspace only when no handler below
+        // takes it (ieee80211_rx_h_action before ieee80211_rx_h_userspace_mgmt).
+        if stype != frame::stype::ACTION {
+            self.queue_registered_mgmt_rx(stype, &st, f);
         }
         match stype {
             frame::stype::PROBE_REQ => self.queue_ap_probe_response(f, &hdr),
@@ -10214,16 +10247,36 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
             }
             frame::stype::ACTION => {
+                // ieee80211_accept_frame and the head of
+                // ieee80211_rx_h_action: a sender without a station entry
+                // has no security association that could validate a robust
+                // frame, so only its Public and Self-Protected ones count.
+                let Some(&category) = f.get(frame::MGMT_HDR_LEN) else {
+                    return;
+                };
+                let known = self.link.as_ref().is_some_and(|l| l.bss.bssid == hdr.sa)
+                    || self.ap_has_station(hdr.sa);
+                if !known
+                    && (sec::is_robust_mgmt(f)
+                        || !matches!(
+                            category,
+                            frame::WLAN_CATEGORY_PUBLIC | frame::WLAN_CATEGORY_SELF_PROTECTED
+                        ))
+                {
+                    return;
+                }
                 // ieee80211_rx_h_action, WLAN_CATEGORY_BACK: from our AP's
                 // station entry (`sta_info_get_bss(sdata, mgmt->sa)`), to
                 // us; the action code present and its fixed fields long
                 // enough, else "invalid".
                 let Some(l) = self.link.as_ref() else {
+                    self.queue_registered_mgmt_rx(stype, &st, f);
                     return;
                 };
                 if f.len() >= frame::IEEE80211_MIN_ACTION_SIZE + 3
                     && f[frame::MGMT_HDR_LEN] == sec::WLAN_CATEGORY_SA_QUERY
                 {
+                    self.queue_registered_mgmt_rx(stype, &st, f);
                     self.sa_query_rx(f);
                     return;
                 }
@@ -10231,6 +10284,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     || hdr.da != own
                     || f.len() < frame::IEEE80211_MIN_ACTION_SIZE + 1
                 {
+                    self.queue_registered_mgmt_rx(stype, &st, f);
                     return;
                 }
                 if matches!(
@@ -10269,8 +10323,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     return;
                 }
                 if f[frame::MGMT_HDR_LEN] != frame::WLAN_CATEGORY_BACK {
+                    self.queue_registered_mgmt_rx(stype, &st, f);
                     return;
                 }
+                // Block Ack actions of the AP that wait for the next poll.
+                const MAX_BACK_RX: usize = 64;
                 let need = match f[frame::MGMT_HDR_LEN + 1] {
                     frame::WLAN_ACTION_ADDBA_REQ => frame::ADDBA_REQ_LEN,
                     frame::WLAN_ACTION_ADDBA_RESP => frame::ADDBA_RESP_LEN,
