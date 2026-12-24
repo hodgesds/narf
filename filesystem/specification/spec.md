@@ -1915,6 +1915,15 @@ without it, no PSI cgroup ABI is present. The current PSI implementation
 reports Linux-shaped zero counters and does not yet implement pressure-trigger
 writes or poll notifications.
 
+`memfs::new_shmem_file()` makes the file behind a `memfd_create`: an unnamed
+tmpfs file on the kernel's own mount without a size limit (`shm_mnt`). Like
+every tmpfs file it is sparse. Its length costs nothing; a page comes with the
+first write, fault or `fallocate`, one page or a step of 16 per hold of the
+file's lock, and is user memory: the allocation leaves the kernel its reserve,
+waits for reclaim outside the lock, and is `ENOMEM` once there is none.
+`fallocate` and hole punching take any range in such steps; a `fallocate` that
+fails or is killed takes back what it added.
+
 What the memory controller charges by itself is user memory only, as in Linux
 without `__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
 tmpfs/shmem pages, charged to the memory cgroup of the task that allocates

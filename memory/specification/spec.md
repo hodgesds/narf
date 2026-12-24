@@ -251,6 +251,14 @@ pub(crate) fn cow::put_ref(phys: PhysAddr);
 pub(crate) fn cow::is_pinned(phys: PhysAddr) -> bool;
 pub(crate) fn cow::is_dma_pinned(phys: PhysAddr) -> bool;
 pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
+/// The page of a tmpfs file or a memfd: user memory above the `min` reserve,
+/// charged to the current task's memory cgroup as shmem. Not zeroed.
+pub fn frame::alloc_shmem_frame() -> Result<PhysFrame, FrameAllocError>;
+/// `cow::is_pinned`, for the owner of a file's pages.
+pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
+/// After a refused allocation of user memory, with no lock held: wait for the
+/// reclaim cycle it asked for. `false`: do not try again.
+pub fn reclaim::wait_to_retry(error: FrameAllocError, waits: u32) -> bool;
 /// Drop one owner per input and return frames whose final owner was removed.
 pub fn cow::dec_ref_batch(frames: &[PhysAddr]) -> Vec<PhysAddr>;
 /// Install scatter backing under one root lock; the callback index preserves

@@ -135,7 +135,7 @@ mode before an ACL write that reset it.
 
 | Linux-visible area | Before | Implemented result |
 | --- | --- | --- |
-| `MAP_SHARED` coherence (tmpfs FILES; `memfd_create` has its own frame-backed store and was already coherent) | each mapping got a PRIVATE frame copied in at fault time and back out on `msync`/`fsync`, so a store through the mapping was invisible to `read(2)` and a `write(2)` was invisible to an already-faulted mapping forever | tmpfs pages are physical frames and `FileOps::mmap_fault` hands the file's OWN frame to the address space, so there is one copy as on Linux (the folio `shmem_get_folio` returns is the page `filemap_map_pages` installs). `MAP_PRIVATE` keeps its copy semantics — `sys_mmap` reaches the demand path only for `MAP_SHARED` |
+| `MAP_SHARED` coherence (tmpfs files, and `memfd_create`, which is one since) | each mapping got a PRIVATE frame copied in at fault time and back out on `msync`/`fsync`, so a store through the mapping was invisible to `read(2)` and a `write(2)` was invisible to an already-faulted mapping forever | tmpfs pages are physical frames and `FileOps::mmap_fault` hands the file's OWN frame to the address space, so there is one copy as on Linux (the folio `shmem_get_folio` returns is the page `filemap_map_pages` installs). `MAP_PRIVATE` keeps its copy semantics — `sys_mmap` reaches the demand path only for `MAP_SHARED` |
 
 Verified end to end by
 `verification/data/musl-demo/tmpfs_share_smoke_x86_64.c`, which passes on

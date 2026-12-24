@@ -840,6 +840,12 @@ cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
 such a mapping.
 
+A memfd is a tmpfs file (`memfs::new_shmem_file`) with a seal word in front of
+it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
+past the end is SIGBUS. Seals are looked at and the file is changed under one
+lock, which `F_ADD_SEALS` takes too. `fallocate` follows `shmem_fallocate`:
+punching a hole under a write seal and growing under `F_SEAL_GROW` are `EPERM`.
+
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
 and registers the new external owner. A `FILE_DEMAND` fault that observes
