@@ -3456,10 +3456,11 @@ fn alloc_frame_on_strict_inner(
     ctx: AllocContext,
     charge: bool,
 ) -> Result<PhysFrame, FrameAllocError> {
-    reserve_permits(ctx, node)?;
+    let zone = strict_zone(node);
+    reserve_permits_zoned(ctx, node, zone)?;
     let charge_ctx = if charge { ctx } else { AllocContext::Kernel };
     let charged = charge_user_alloc(charge_ctx, node, PAGE_SIZE)?;
-    let r = buddy_alloc_frame_on_strict(node, preferred);
+    let r = buddy_alloc_frame_on_strict(node, preferred, zone);
     commit_user_charge(charged, &r, PAGE_SIZE);
     if r.is_err() {
         // A strict-node miss may be local fragmentation rather than global
@@ -3469,23 +3470,47 @@ fn alloc_frame_on_strict_inner(
     r
 }
 
-/// Strict per-node buddy allocation: only `node`'s zone is consulted.
+/// The zone a request for `node` alone begins with: the default one, or Dma32
+/// on a node whose memory is all below 4 GiB. A policy may name just that node,
+/// and its memory is then not the low end of anything (Linux
+/// `setup_per_zone_lowmem_reserve` counts the higher zones of the same node).
+fn strict_zone(node: usize) -> buddy::Zone {
+    let only_low = node_zone_total(node, buddy::Zone::Normal) == 0
+        && node_zone_total(node, buddy::Zone::Dma32) != 0;
+    if only_low {
+        buddy::Zone::Dma32
+    } else {
+        default_zone()
+    }
+}
+
+/// Strict per-node buddy allocation: only `node` is consulted, `first` and then
+/// the zone below it, as Linux walks one node's part of the zonelist. Dma32
+/// keeps its reserve for 32-bit devices when it is the second choice.
 fn buddy_alloc_frame_on_strict(
     node: usize,
     preferred: usize,
+    first: buddy::Zone,
 ) -> Result<PhysFrame, FrameAllocError> {
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return Err(FrameAllocError::Uninitialised);
     }
-    let zone = if ALLOC.numa_aware.load(Ordering::Acquire) {
+    let node = if ALLOC.numa_aware.load(Ordering::Acquire) {
         node.min(MAX_NUMA_NODES - 1)
     } else if node == 0 {
         0
     } else {
         return Err(FrameAllocError::Exhausted);
     };
-    let frame = alloc_order0_on(zone, default_zone()).ok_or(FrameAllocError::Exhausted)?;
-    account_numa_allocation(preferred, zone, 1);
+    let mut frame = alloc_order0_on(node, first);
+    if frame.is_none()
+        && first == buddy::Zone::Normal
+        && !crate::reclaim::dma32_leg_blocked_by_reserve(0)
+    {
+        frame = alloc_order0_on(node, buddy::Zone::Dma32);
+    }
+    let frame = frame.ok_or(FrameAllocError::Exhausted)?;
+    account_numa_allocation(preferred, node, 1);
     Ok(frame)
 }
 

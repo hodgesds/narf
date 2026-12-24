@@ -14543,6 +14543,36 @@ kernel_test_in!(
     smoke_mempolicy_interleave_falls_back_past_its_mask
 );
 
+/// A node that is alone in a binding serves it from whatever zone its memory
+/// is in: on a machine whose node 0 ends below 4 GiB that is Dma32, while the
+/// default zone is Normal.
+fn smoke_strict_allocation_uses_the_nodes_own_zone() -> TestResult {
+    use crate::buddy::Zone;
+    let mut low_only = 0;
+    for node in crate::online_nodes() {
+        if crate::frame::node_zone_total(node, Zone::Normal) != 0
+            || crate::frame::node_zone_total(node, Zone::Dma32) == 0
+            || crate::frame::default_zone() != Zone::Normal
+        {
+            continue;
+        }
+        low_only += 1;
+        let Ok(frame) = crate::alloc_frame_on_strict(node) else {
+            return TestResult::Fail("a node with only low memory served no strict request");
+        };
+        let low = frame.start_address().raw() < Zone::DMA32_LIMIT_BYTES;
+        crate::free_frame(frame);
+        if !low {
+            return TestResult::Fail("a strict request left its node");
+        }
+    }
+    if low_only == 0 {
+        return TestResult::Skip("requires a node below 4 GiB beside one above");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_strict_allocation_uses_the_nodes_own_zone);
+
 fn smoke_mempolicy_active_default_sentinel_round_trip() -> TestResult {
     let custom = crate::Mempolicy {
         mode: crate::MPOL_PREFERRED,
