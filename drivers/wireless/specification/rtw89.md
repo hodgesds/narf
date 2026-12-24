@@ -1622,7 +1622,8 @@ creates a dynamic entry), creates the shared `Reorder` window with head SSN
 and 100ms release timeout (`HT_RX_REORDER_BUF_TIMEOUT`), and queues the
 ADDBA Response (immediate policy, A-MSDU supported, request timeout). QoS DATA on a
 session TID is ordered before CCMP/replay; old or duplicate sequences are
-dropped; compressed single-TID BlockAckReq advances the window; DELBA from
+dropped, except that a frame older than the SSN passes until the session has seen
+one of its own; compressed single-TID BlockAckReq advances the window; DELBA from
 the originator drops the window and invalidates the CAM entry, or drops a
 request that still waits for its programming; a session timeout sends DELBA
 (reason 39) like `sta_rx_agg_session_timer_expired`. A BlockAckReq or a Block
@@ -1663,6 +1664,10 @@ reach one do not end the connection:
 
 A DELBA ends its session when it is read. Frames that the session has already
 put in order still go up.
+
+A unicast frame with the Retry bit and the sequence control of the peer's last
+one with its TID is a repeat and is dropped before anything looks at it
+(`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
 
 The worker runs the next step at once after one that delivered frames or left
 input it can work on, in the ring or in the queue: nothing raises a new

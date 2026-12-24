@@ -731,6 +731,7 @@ fn smoke_ar9285_rx_ba_repeats_replacement_and_refusals() -> TestResult {
     // The same token, sent again and with an ADDBA Extension element.
     let mut again = addba(5, 1, 64, 0, false);
     again[1] = 8;
+    again[22] = 0x10; // The first copy of this one was lost.
     again.extend_from_slice(&[159, 1, 1]);
     f.model.inject(&again, 0).unwrap();
     f.radio.poll().unwrap();
@@ -1029,6 +1030,17 @@ fn smoke_ar9285_rx_ba_delba_keeps_the_frames_ahead_of_it() -> TestResult {
     inject(&f, &later, 0);
     if f.radio.poll().unwrap() != vec![ethernet] {
         return TestResult::Fail("the DELBA did not end the session");
+    }
+    // The access point missed the ACK and sends a frame again. Without crypto
+    // only the sequence number tells.
+    let mut open = fixture(false, 64);
+    let (mut wire, ethernet) = raw(&open, 9, 5, 3, 0, None);
+    inject(&open, &wire, 0);
+    let first = open.radio.poll().unwrap();
+    wire[1] |= 8;
+    inject(&open, &wire, 0);
+    if first != vec![ethernet] || !open.radio.poll().unwrap().is_empty() {
+        return TestResult::Fail("a retransmitted frame was not delivered exactly once");
     }
     TestResult::Pass
 }

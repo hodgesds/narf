@@ -708,6 +708,8 @@ pub(super) struct State {
     peer_commit: Option<(u16, bool)>,
     cache: Vec<Entry>,
     peer: Option<ObservedBss>,
+    /// `last_seq_ctrl` of the peer.
+    repeats: narf_wireless::reorder::Repeats,
     plan: Option<JoinPlan>,
     security: Option<Security>,
     /// SAE exchange in progress (password element, scalars), boxed.
@@ -954,6 +956,7 @@ impl State {
             peer_commit: None,
             cache: Vec::new(),
             peer: None,
+            repeats: narf_wireless::reorder::Repeats::default(),
             plan: None,
             security: None,
             sae: None,
@@ -1948,6 +1951,9 @@ impl State {
             if let Some((tid, sequence)) = ba::qos_sequence(frame.bytes()) {
                 if let Some(session) = self.ba.get_mut(usize::from(tid)).and_then(Option::as_mut) {
                     session.last_ms = now;
+                    if session.precedes(sequence) {
+                        return Ok(Some(frame));
+                    }
                     // Old/duplicate sequence numbers are dropped (mac80211
                     // ieee80211_sta_manage_reorder_buf).
                     let released = session
@@ -2086,6 +2092,7 @@ impl State {
                             last_ms: now,
                             ssn: request.ssn,
                             token: request.token,
+                            started: false,
                         });
                         self.unexpected &= !(1 << request.tid);
                         self.mgmt_out.push_back(super::block_ack::addba_response(
@@ -2294,6 +2301,12 @@ impl State {
             }
             self.unread = self.unread.saturating_sub(1);
             if let Some(frame) = step.frame {
+                let ap = self.peer.as_ref().map(|peer| peer.bss.bssid);
+                if frame.bytes().get(10..16) == ap.as_ref().map(|ap| &ap[..])
+                    && self.repeats.repeated(frame.bytes())
+                {
+                    continue;
+                }
                 let Some(frame) = self.admit_management(frame)? else {
                     continue;
                 };
@@ -3213,6 +3226,7 @@ impl State {
         io.station_prepare_peer(bssid, &self.admission).await?;
         self.csa = None;
         self.peer = Some(candidate);
+        self.repeats = narf_wireless::reorder::Repeats::default();
         self.deadline = self.now()?.saturating_add(5000);
         self.last_peer = self.last_now;
         let auth = match self.sae.as_deref() {

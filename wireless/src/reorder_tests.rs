@@ -269,3 +269,44 @@ kernel_test_in!(
     "wireless/reorder",
     smoke_reorder_clear_retire_and_drop_discard_opaque_items_without_delivery
 );
+
+fn smoke_reorder_repeats_follow_the_retry_bit_and_sequence_control_per_tid() -> TestResult {
+    let frame = |kind: u8, flags: u8, sequence: u16, tid: u8| {
+        let mut bytes = vec![0u8; 32];
+        bytes[0] = kind;
+        bytes[1] = flags;
+        bytes[4] = 2;
+        bytes[22..24].copy_from_slice(&sequence.to_le_bytes());
+        bytes[24] = tid;
+        bytes
+    };
+    let mut repeats = Repeats::default();
+    // Kind, flags, sequence control, TID and whether the frame is a repeat.
+    for (kind, flags, sequence, tid, repeated) in [
+        (0x88, 0x0a, 0x10, 3, false), // The first copy was lost.
+        (0x88, 0x0a, 0x10, 3, true),
+        (0x88, 0x02, 0x10, 3, false), // Without Retry it is a frame of its own.
+        (0x88, 0x0a, 0x11, 3, false), // The next fragment.
+        (0x88, 0x0a, 0x11, 4, false), // Every TID counts for itself.
+        (0x88, 0x0a, 0x11, 3, true),
+        (0xd0, 0x08, 0x11, 3, false), // Without a TID: management and data share.
+        (0x08, 0x0a, 0x11, 3, true),
+        (0xc8, 0x0a, 0x11, 3, false), // Null data and control frames never are.
+        (0x84, 0x08, 0x11, 3, false),
+        (0x88, 0x0a, 0x11, 3, true),
+    ] {
+        if repeats.repeated(&frame(kind, flags, sequence, tid)) != repeated {
+            return TestResult::Fail("repeat detection differs from ieee80211_rx_h_check_dup");
+        }
+    }
+    let mut group = frame(0x08, 0x0a, 0x11, 0);
+    group[4] = 0xff;
+    if repeats.repeated(&group) || repeats.repeated(&group[..20]) {
+        return TestResult::Fail("a group or short frame counted as a repeat");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/reorder",
+    smoke_reorder_repeats_follow_the_retry_bit_and_sequence_control_per_tid
+);

@@ -233,6 +233,45 @@ impl<T> Reorder<T> {
     }
 }
 
+/// One peer's last sequence control per TID, plus one for the frames without a
+/// TID: mac80211 `ieee80211_rx_h_check_dup` and its `last_seq_ctrl`. A peer that
+/// missed the ACK sends the same frame again with the Retry bit, which only the
+/// receiver can tell. Start a fresh one for each association.
+#[derive(Debug, Default)]
+pub struct Repeats {
+    last: [Option<[u8; 2]>; 17],
+}
+impl Repeats {
+    /// True if this frame of the peer is a repeat, to be dropped before it is
+    /// put in order or looked at. The driver has checked the transmitter.
+    pub fn repeated(&mut self, frame: &[u8]) -> bool {
+        let Some(header) = frame.get(..24) else {
+            return false;
+        };
+        let data = header[0] & 0x0c == 8;
+        // Not control frames, group frames or data types without a body.
+        if !matches!(header[0] & 0x0c, 0 | 8) || header[4] & 1 != 0 || data && header[0] & 0x40 != 0
+        {
+            return false;
+        }
+        let index = if data && header[0] & 0x80 != 0 {
+            let qos = if header[1] & 3 == 3 { 30 } else { 24 };
+            let Some(control) = frame.get(qos) else {
+                return false;
+            };
+            usize::from(control & 15)
+        } else {
+            16
+        };
+        let sequence = Some([header[22], header[23]]);
+        if header[1] & 8 != 0 && self.last[index] == sequence {
+            return true;
+        }
+        self.last[index] = sequence;
+        false
+    }
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "reorder_tests.rs"]
 mod tests;

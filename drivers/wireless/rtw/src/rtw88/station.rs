@@ -204,6 +204,8 @@ pub(super) struct State {
     associated_aid: Option<u16>,
     cache: Vec<Entry>,
     peer: Option<ObservedBss>,
+    /// `last_seq_ctrl` of the peer.
+    repeats: narf_wireless::reorder::Repeats,
     plan: Option<JoinPlan>,
     security: Option<Security>,
     incoming: VecDeque<(Mpdu, bool, u64, bool)>,
@@ -412,6 +414,7 @@ impl State {
             associated_aid: None,
             cache: Vec::new(),
             peer: None,
+            repeats: narf_wireless::reorder::Repeats::default(),
             plan: None,
             security: None,
             incoming: VecDeque::new(),
@@ -1449,6 +1452,12 @@ impl State {
             self.unread = self.unread.saturating_sub(1);
             if let Some(mut frame) = step.frame {
                 if frame.phy.is_some_and(|p| !p.on_channel(self.channel)) {
+                    continue;
+                }
+                let ap = self.peer.as_ref().map(|peer| peer.bss.bssid);
+                if frame.bytes().get(10..16) == ap.as_ref().map(|ap| &ap[..])
+                    && self.repeats.repeated(frame.bytes())
+                {
                     continue;
                 }
                 let aggregate = frame.bytes().first() == Some(&0x88)
@@ -3117,6 +3126,7 @@ impl State {
         }
         station_control::prepare_peer(io, bssid, &self.admission).await?;
         self.peer = Some(candidate);
+        self.repeats = narf_wireless::reorder::Repeats::default();
         self.deadline = self.now()?.saturating_add(5000);
         self.last_peer = self.last_now;
         // mac80211 mgd_prepare_tx: rtw_coex_connect_notify(ASSOCIATE_START).

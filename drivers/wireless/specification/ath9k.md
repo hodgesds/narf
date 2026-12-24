@@ -438,6 +438,10 @@ As in `ieee80211_tx_status_ext`, a lost ACK never closes an open link.
 An acknowledged PS-Poll that brings no data within1024TU ends the wait. The TIM of
 the next beacon decides whether to poll again.
 
+A unicast frame with the Retry bit and the sequence control of the peer's last
+one with its TID is a repeat and is dropped before anything looks at it
+(`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
+
 A peer DELBA ends the session when it is read. What the reorder buffer released
 before it is still delivered; what the buffer still holds is discarded, as in
 mac80211.

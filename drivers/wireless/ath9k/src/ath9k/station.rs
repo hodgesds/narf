@@ -216,6 +216,8 @@ pub(super) struct Radio<P: Port, E: Environment, K: Engine = Packet<P>> {
     publication: Arc<IrqSafeSpinLock<()>>,
     cache: Vec<Entry>,
     peer: Option<ObservedBss>,
+    /// `last_seq_ctrl` of the peer.
+    repeats: narf_wireless::reorder::Repeats,
     plan: Option<JoinPlan>,
     security: Option<Security>,
     incoming: VecDeque<Incoming>,
@@ -279,6 +281,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             publication: Arc::new(IrqSafeSpinLock::new(())),
             cache: Vec::new(),
             peer: None,
+            repeats: narf_wireless::reorder::Repeats::default(),
             plan: None,
             security: None,
             incoming: VecDeque::new(),
@@ -1330,6 +1333,12 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
                 self.rx_active_count = self.rx_active_count.saturating_add(1);
             }
             if let Some(frame) = step.frame {
+                let ap = self.peer.as_ref().map(|peer| peer.bss.bssid);
+                if frame.bytes().get(10..16) == ap.as_ref().map(|ap| &ap[..])
+                    && self.repeats.repeated(frame.bytes())
+                {
+                    continue;
+                }
                 if self.lost(&frame) {
                     return Err(Error::PeerLost);
                 }
@@ -2215,6 +2224,7 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
             armed: true,
         };
         self.peer = Some(candidate);
+        self.repeats = narf_wireless::reorder::Repeats::default();
         self.rates = Some(rates);
         self.deadline = self.now()?.saturating_add(5000);
         self.last_peer = self.last_now;

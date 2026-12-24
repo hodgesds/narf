@@ -433,9 +433,15 @@ pub(super) fn bar(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Option<(u8, u16)
     Some(((control >> 12) as u8, le16(frame, 18)? >> 4))
 }
 
-/// QoS DATA (TID, sequence) for reorder admission.
+/// QoS DATA (TID, sequence) for reorder admission. Group and No Ack frames have
+/// no place in the order (`ieee80211_rx_reorder_ampdu`).
 pub(super) fn qos_sequence(frame: &[u8]) -> Option<(u8, u16)> {
-    if frame.len() < 26 || frame[0] != 0x88 || frame[22] & 0xf != 0 {
+    if frame.len() < 26
+        || frame[0] != 0x88
+        || frame[4] & 1 != 0
+        || frame[22] & 0xf != 0
+        || frame[24] & 0x60 == 0x20
+    {
         return None;
     }
     Some((
@@ -452,8 +458,19 @@ pub(super) struct Session<T> {
     pub(super) ssn: u16,
     /// Dialog token of the request that started it (`tid_rx_token`).
     pub(super) token: u8,
+    /// A frame of the session's own sequence range was seen.
+    pub(super) started: bool,
 }
 impl<T> Session<T> {
+    /// `ieee80211_sta_manage_reorder_buf`: until the session has started, a
+    /// frame older than its SSN was sent before it and goes up as it came.
+    pub(super) fn precedes(&mut self, sequence: u16) -> bool {
+        if !self.started {
+            let head = self.reorder.head();
+            self.started = head.is_none_or(|head| sequence.wrapping_sub(head) & 4095 <= 2048);
+        }
+        !self.started
+    }
     /// Status for a request that repeats the session's own token, which
     /// starts nothing new: the timeout cannot change
     /// (`__ieee80211_start_rx_ba_session`).

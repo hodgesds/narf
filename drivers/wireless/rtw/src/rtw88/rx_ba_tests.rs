@@ -746,6 +746,7 @@ pub(super) fn repeats_and_refusals<F: Fixture>() -> Result<(), &'static str> {
     // The same token: the answer was lost, or the request was sent again.
     let mut again = request(0, 7, 0, 64, 0);
     again[1] = 8;
+    again[22] = 0x10; // The first copy of this one was lost.
     again.extend_from_slice(&[159, 1, 1]);
     f.inject(&again, 0, 0);
     f.pump();

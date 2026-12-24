@@ -1949,6 +1949,10 @@ A-MSDU capability (`ieee80211_send_addba_resp`). A TID outside the signed mask
 retains status37 and standalone3839 reception. No delayed/multi-TID BA,
 TID8..15 session, fragmentation or firmware-deaggregated piece is admitted.
 
+A unicast frame with the Retry bit and the sequence control of the peer's last
+one with its TID is a repeat and is dropped before anything looks at it
+(`narf_wireless::reorder::Repeats`, mac80211 `ieee80211_rx_h_check_dup`).
+
 Each TID has one bounded window and at most one pending proposal. A request with
 the live session's dialog preserves its ordering and gets success, or status37 if
 its timeout differs; one with the pending proposal's dialog is met by the answer
