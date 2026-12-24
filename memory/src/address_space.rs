@@ -2440,6 +2440,9 @@ static NEXT_COW_TICKET: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 #[derive(Debug, PartialEq, Eq)]
 pub struct HugeRegion {
     pub base: VirtAddr,
+    /// Which huge page of the mapped file `base` shows (`vm_pgoff`): a part
+    /// cut off keeps its pages' places, which an interleave policy goes by.
+    pub index: u64,
     pub len: u64,
     pub perms: RegionPerms,
     pub size: crate::hugepage::HugeSize,
@@ -2467,6 +2470,7 @@ impl ForkHugeRegions {
                     }
                     HugeRegion {
                         base: region.base,
+                        index: region.index,
                         len: region.len,
                         perms: region.perms,
                         size: region.size,
@@ -3155,7 +3159,7 @@ impl MremapLimits {
 }
 
 /// Where [`AddressSpace::conform_range_to_nodes`] moves the page at an address,
-/// which has this index in its mapping if it is a hugetlb page: the node to try
+/// which has this [`HugeRegion::index`] if it is a hugetlb page: the node to try
 /// first, and the mask of nodes to fall back on.
 pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
 
@@ -13657,6 +13661,7 @@ impl AddressSpace {
                 if !head_frames.is_empty() {
                     rebuilt.push(HugeRegion {
                         base: region.base,
+                        index: region.index,
                         len: head_frames.len() as u64 * page_size,
                         perms: region.perms,
                         size: region.size,
@@ -13671,6 +13676,7 @@ impl AddressSpace {
                 }
                 rebuilt.push(HugeRegion {
                     base: VirtAddr::new(split_lo),
+                    index: region.index.wrapping_add(head as u64),
                     len: middle_frames.len() as u64 * page_size,
                     perms,
                     size: region.size,
@@ -13679,6 +13685,7 @@ impl AddressSpace {
                 if !tail_frames.is_empty() {
                     rebuilt.push(HugeRegion {
                         base: VirtAddr::new(split_hi),
+                        index: region.index.wrapping_add((head + middle) as u64),
                         len: tail_frames.len() as u64 * page_size,
                         perms: region.perms,
                         size: region.size,
@@ -15604,6 +15611,7 @@ impl AddressSpace {
                     child_perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
                     child.map_huge_region(HugeRegion {
                         base: region.base,
+                        index: region.index,
                         len: region.len,
                         perms: child_perms,
                         size: region.size,
@@ -15657,6 +15665,7 @@ impl AddressSpace {
                 child_perms.0 &= !(RegionPerms::LOCKED.0 | RegionPerms::LOCK_ONFAULT.0);
                 child.map_huge_region(HugeRegion {
                     base: region.base,
+                    index: region.index,
                     len: region.len,
                     perms: child_perms,
                     size: region.size,
@@ -16689,7 +16698,7 @@ impl AddressSpace {
                     failed += pages;
                 } else if moves {
                     let va = VirtAddr::new(rbase + index * page_size);
-                    candidates.push((va, Some(index), pages));
+                    candidates.push((va, Some(region.index.wrapping_add(index)), pages));
                 }
             }
         }

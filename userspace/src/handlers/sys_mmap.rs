@@ -955,7 +955,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             perms
         };
         let task = current_task_id();
-        let stored = resolve_policy(task, base);
+        // A new VMA has no policy of its own, whatever was mapped here before.
+        let stored = task_policy(task);
         let allowed = narf_scheduler::task_mems_allowed(task);
         let mut policy = narf_memory::Mempolicy {
             mode: stored.mode & !MPOL_MODE_FLAGS,
@@ -1035,6 +1036,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         as_ref.map_huge_region_locked_limited(
                             HugeRegion {
                                 base: VirtAddr::new(base),
+                                index: offset / page_size,
                                 len,
                                 perms,
                                 size,

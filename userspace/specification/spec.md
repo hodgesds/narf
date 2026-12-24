@@ -2795,7 +2795,8 @@ offset in the file for a file mapping (moved on by the inode number for
 tmpfs), so every mapping of a file agrees. Neither the order of the faults
 nor a fault that finds its page already there changes the pattern, and a page
 read ahead from swap takes the position of its own address. A hugetlb mapping
-takes each huge page's index in the mapping (`huge_node`). The task-owned
+takes each huge page's index in the mapped file, from the offset given to
+`mmap` on (`huge_node`), and a part cut off keeps its pages' places. The task-owned
 sequence position (`il_prev`), which survives CPU migration and is reclaimed
 with the task, is for pages without a mapping. CPU-local allocator state does
 not determine a process's placement cycle.

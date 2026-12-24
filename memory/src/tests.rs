@@ -4876,6 +4876,7 @@ fn smoke_memory_grow_region_refuses_huge_tail() -> TestResult {
     if unsafe {
         a.map_huge_region(HugeRegion {
             base: VirtAddr::new(HUGE_VA),
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
@@ -7210,6 +7211,7 @@ fn smoke_hugepage_1g_reserve_picks_aligned_chunk() -> TestResult {
     if unsafe {
         aspace.map_huge_region(HugeRegion {
             base: VirtAddr::new(USER_VA),
+            index: 0,
             len: HUGEPAGE_1G_BYTES,
             perms: RegionPerms::READ,
             size: crate::hugepage::HugeSize::G1,
@@ -7320,6 +7322,7 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     if unsafe {
         aspace.map_huge_region(HugeRegion {
             base: VirtAddr::new(USER_VA),
+            index: 0,
             len: 2 * HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: crate::hugepage::HugeSize::M2,
@@ -7368,6 +7371,7 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     if unsafe {
         aspace.map_huge_region(HugeRegion {
             base: VirtAddr::new(USER_VA),
+            index: 5,
             len: 2 * HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: crate::hugepage::HugeSize::M2,
@@ -7401,7 +7405,37 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
     if aspace.mapped_page_size(probe) != Some(HUGEPAGE_2M_BYTES) {
         return TestResult::Fail("2M mapping reported the wrong leaf size");
     }
-    if aspace.unmap_huge_region(VirtAddr::new(USER_VA)).is_err() {
+    // A policy finds each huge page by its place in the mapped file, in a part
+    // cut off too. No node takes the pages, so nothing moves.
+    if aspace
+        .mprotect_range(conflict_va, HUGEPAGE_2M_BYTES, RegionPerms::READ)
+        .is_err()
+    {
+        return TestResult::Fail("splitting the 2M mapping failed");
+    }
+    let places = core::cell::Cell::new((0u64, 0u64));
+    let place = |_: VirtAddr, index: Option<u64>| {
+        places.set((places.get().1, index.unwrap_or(0)));
+        (crate::FRAME_MAX_NUMA_NODES, 0u64)
+    };
+    // SAFETY: `aspace` owns the live root, and a node that does not exist is
+    // refused before a page is touched.
+    let stayed = unsafe {
+        aspace.conform_range_to_nodes(
+            VirtAddr::new(USER_VA),
+            2 * HUGEPAGE_2M_BYTES,
+            0,
+            crate::Conform::Move(&place),
+        )
+    };
+    if places.get() != (5, 6) || stayed != 2 * (HUGEPAGE_2M_BYTES as usize >> 12) {
+        return TestResult::Fail("a huge page lost its place in the mapped file");
+    }
+    if aspace
+        .unmap_huge_region(VirtAddr::new(USER_VA))
+        .and(aspace.unmap_huge_region(conflict_va))
+        .is_err()
+    {
         return TestResult::Fail("hardware 2M unmap failed");
     }
     if node_stats(node).free_2m != before_map.free_2m {
@@ -15858,6 +15892,7 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
     if unsafe {
         address_space.map_huge_region(HugeRegion {
             base: huge_base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCKED,
             size: HugeSize::M2,
@@ -15991,6 +16026,7 @@ fn smoke_memory_shared_hugetlb_fork_aliases_frames() -> TestResult {
     if unsafe {
         parent.map_huge_region(HugeRegion {
             base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
             size: HugeSize::M2,
@@ -16098,6 +16134,7 @@ fn smoke_memory_shared_hugetlb_fork_aliases_frames() -> TestResult {
     if unsafe {
         owner.map_huge_region(HugeRegion {
             base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
@@ -16188,6 +16225,7 @@ fn smoke_memory_huge_intersects_sees_hugetlb_mappings() -> TestResult {
     if unsafe {
         address_space.map_huge_region(HugeRegion {
             base: huge_base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,
@@ -16310,6 +16348,7 @@ fn smoke_memory_range_fully_mapped_spans_regular_and_huge() -> TestResult {
     if unsafe {
         address_space.map_huge_region(HugeRegion {
             base: huge_base,
+            index: 0,
             len: HUGEPAGE_2M_BYTES,
             perms: RegionPerms::READ | RegionPerms::WRITE,
             size: HugeSize::M2,

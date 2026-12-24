@@ -750,6 +750,7 @@ pub fn install_change_hook(f: fn(u32, bool)); // sysfs projection
 
 pub struct HugeRegion {
     pub base: VirtAddr,
+    pub index: u64, // which huge page of the mapped file `base` shows
     pub len: u64,
     pub perms: RegionPerms,
     pub size: HugeSize,
