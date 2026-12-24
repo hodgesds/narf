@@ -585,3 +585,113 @@ kernel_test_in!(
     "drivers/gpu/phoenix-boot",
     phoenix_grbm_selection_accepts_opaque_echo_and_restores
 );
+
+fn phoenix_power_gating_accepts_self_clearing_safe_mode_commands() -> TestResult {
+    use alloc::{collections::BTreeMap, vec::Vec};
+    use core::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    const BASE: u32 = 0x28000;
+    const SAFE: u64 = (BASE + RLC_SAFE_MODE * 4) as u64;
+    const CNTL: u64 = (BASE + crate::amdgpu_cp_rdna3::RLC_CNTL * 4) as u64;
+    const PG: u64 = (BASE + crate::amdgpu_cp_rdna3::RLC_PG_CNTL * 4) as u64;
+    const DELAY: u64 = (BASE + RLC_PG_DELAY_3 * 4) as u64;
+    struct Model {
+        words: BTreeMap<u64, u32>,
+        writes: Vec<(u64, u32)>,
+        delay_reads: usize,
+        pending: usize,
+        gone: bool,
+    }
+    impl RegisterIo for Model {
+        fn read(&mut self, at: u64) -> Result<u32, Error> {
+            if self.gone {
+                return Err(Error::DeviceGone);
+            }
+            let value = self.words.entry(at).or_default();
+            if at == SAFE {
+                if self.pending == 0 {
+                    *value &= !1;
+                } else {
+                    self.pending -= 1;
+                }
+            }
+            Ok(*value)
+        }
+        fn write(&mut self, at: u64, value: u32) -> Result<(), Error> {
+            self.writes.push((at, value));
+            self.words.insert(at, value);
+            if at == SAFE {
+                self.pending = self.delay_reads;
+            }
+            Ok(())
+        }
+    }
+    fn run<F: Future>(future: F) -> F::Output {
+        let mut future = core::pin::pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..16 {
+            if let Poll::Ready(result) = Future::poll(future.as_mut(), &mut cx) {
+                return result;
+            }
+        }
+        panic!("safe-mode acknowledgement did not complete");
+    }
+    let mut gpu = crate::amdgpu_phoenix_client::tests::gpu();
+    let mut mp1 = gpu.ip_blocks[0];
+    mp1.hw_id = ip::HW_ID_MP1;
+    (mp1.major, mp1.minor, mp1.revision) = (13, 0, 4);
+    gpu.ip_blocks.push(mp1);
+    let authority = Cap::bootstrap();
+    // SAFETY: constructor only resolves the inert fixture; the RLC path
+    // below never sends an SMU message or accesses the fixture's BAR.
+    let mut smu = unsafe { Smu::new(&gpu, authority) }.unwrap();
+    for delay_reads in [0, 1, 3] {
+        let mut hw = GcPower {
+            smu: &mut smu,
+            banks: Banks {
+                gc0: 0,
+                gc1: BASE,
+                sdma0: 0,
+                nbio: 0,
+                nbio_pcie: 0,
+                rsmu: 0,
+                sdma_range: 0,
+                nbio_common: 0,
+            },
+            authority,
+            io: Model {
+                words: BTreeMap::from([(CNTL, 1), (PG, 0xa4)]),
+                writes: Vec::new(),
+                delay_reads,
+                pending: 0,
+                gone: false,
+            },
+        };
+        assert_eq!(run(hw.set_power_gating(true)), Ok(()));
+        assert_eq!(
+            hw.io.writes,
+            [(SAFE, 3), (PG, 0xa5), (DELAY, 0x1388), (SAFE, 1)]
+        );
+        assert_eq!(run(hw.set_power_gating(false)), Ok(()));
+        assert_eq!(hw.io.words[&PG], 0xa4);
+        assert_eq!(&hw.io.writes[4..], [(SAFE, 3), (PG, 0xa4), (SAFE, 1)]);
+        hw.io.gone = true;
+        let before = hw.io.writes.len();
+        assert_eq!(run(hw.set_power_gating(true)), Err(()));
+        assert_eq!(hw.io.writes.len(), before);
+        hw.io.gone = false;
+        if delay_reads == 3 {
+            authority.revoke();
+            assert_eq!(run(hw.set_power_gating(true)), Err(()));
+            assert_eq!(hw.io.writes.len(), before);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-boot",
+    phoenix_power_gating_accepts_self_clearing_safe_mode_commands
+);

@@ -287,31 +287,41 @@ impl SdmaRing {
 }
 
 /// PMFW's GFXOFF messages and RLC's power gating, for `gfxoff`.
-struct GcPower<'a> {
+struct GcPower<'a, I = Mmio> {
     smu: &'a mut Smu,
     banks: Banks,
     authority: Cap<BusDeviceCap, Write>,
-    regs: MmioRegion,
+    io: I,
 }
-impl crate::amdgpu_navi22_gfxoff::Control for GcPower<'_> {
+impl<I: RegisterIo + Send> crate::amdgpu_navi22_gfxoff::Control for GcPower<'_, I> {
     async fn control(&mut self, allow: bool) -> Result<(), ()> {
         self.smu.set_gfxoff(allow).await.map_err(|_| ())
     }
 }
-impl GcPower<'_> {
+impl<I: RegisterIo + Send> GcPower<'_, I> {
     /// One Cap-invoked register read; `u32::MAX` is a vanished device.
     fn read(&mut self, at: u64) -> Result<u32, ()> {
-        let mut io = Mmio(self.regs);
+        let io = &mut self.io;
         self.authority
-            .invoke(Op(|| read(&mut io, at)))
+            .invoke(Op(|| io.read(at)))
             .map_err(|_| ())?
             .map_err(|_| ())
     }
     /// One Cap-invoked register write with readback.
     fn write(&mut self, at: u64, value: u32) -> Result<(), ()> {
-        let mut io = Mmio(self.regs);
+        let io = &mut self.io;
         self.authority
-            .invoke(Op(|| write(&mut io, at, value)))
+            .invoke(Op(|| write(io, at, value)))
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+    /// RLC_SAFE_MODE.CMD clears when RLC acknowledges the request. Its
+    /// posting read may already observe completion; equality with the
+    /// command would reject success (gfx_v11_0_set/unset_safe_mode).
+    fn command(&mut self, at: u64, value: u32) -> Result<(), ()> {
+        let io = &mut self.io;
+        self.authority
+            .invoke(Op(|| post_write(io, at, value)))
             .map_err(|_| ())?
             .map_err(|_| ())
     }
@@ -331,7 +341,7 @@ impl GcPower<'_> {
         }
     }
 }
-impl PowerGating for GcPower<'_> {
+impl<I: RegisterIo + Send> PowerGating for GcPower<'_, I> {
     async fn set_power_gating(&mut self, enable: bool) -> Result<(), ()> {
         // `gfx_v11_cntl_pg`: enter safe mode, `gfx_v11_cntl_power_gating`,
         // exit safe mode. Safe mode only applies when RLC is enabled
@@ -350,7 +360,7 @@ impl PowerGating for GcPower<'_> {
         let safe = rlc_on && (gating::PHOENIX_CG & cg) != 0;
         if safe {
             // `gfx_v11_0_set_safe_mode` (enter): CMD | (1 << MESSAGE).
-            self.write(u64::from(safe_mode), 0x1 | (1 << 1))?;
+            self.command(u64::from(safe_mode), 0x1 | (1 << 1))?;
             self.poll_safe_mode_clear(u64::from(safe_mode)).await?;
         }
         // `gfx_v11_cntl_power_gating`: RLC_PG_CNTL bit 0, only when enabling
@@ -367,7 +377,7 @@ impl PowerGating for GcPower<'_> {
             self.write(u64::from(pg_delay_3), RLC_PG_DELAY_3_DEFAULT_11_0_1)?;
         }
         if safe {
-            self.write(u64::from(safe_mode), 0x1)?;
+            self.command(u64::from(safe_mode), 0x1)?;
             self.poll_safe_mode_clear(u64::from(safe_mode)).await?;
         }
         Ok(())
@@ -463,9 +473,9 @@ fn with_grbm_selection<I: RegisterIo, T>(
     Ok(value)
 }
 
-fn write(io: &mut Mmio, at: u64, value: u32) -> Result<(), Error> {
+fn write(io: &mut impl RegisterIo, at: u64, value: u32) -> Result<(), Error> {
     io.write(at, value)?;
-    let observed = read(io, at)?;
+    let observed = io.read(at)?;
     if observed != value {
         readback_failure(at, u32::MAX, value, observed);
         return Err(Error::Readback);
@@ -1538,7 +1548,7 @@ impl PhoenixColdBoot {
             smu,
             banks,
             authority,
-            regs,
+            io: Mmio(regs),
         }
     }
 

@@ -5455,8 +5455,13 @@ failure is reported after power gating proceeds, as Linux ignores
 `set_cg_state`'s result at late init), `ungate_gfx` ungates power, then
 clocks, and Phoenix's `gate_clocks` gates clocks alone while clients keep GFX
 powered. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
-`GcPower`. No GC11 hardware has run it: it is model-tested only
-(`drivers/gpu/gc11-gating`).
+`GcPower`. Phoenix posts RLC safe-mode commands without requiring a command
+echo: CMD may already have cleared on the posting read. A bounded poll of CMD
+proves acknowledgement; stable configuration registers retain readback checks,
+and every access invokes current PCI authority. Native register models cover
+clock gating (`drivers/gpu/gc11-gating`) and Phoenix's immediate and delayed
+command acknowledgements (`drivers/gpu/phoenix-boot`). The acknowledgement fix
+still requires a laptop rerun.
 
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 
