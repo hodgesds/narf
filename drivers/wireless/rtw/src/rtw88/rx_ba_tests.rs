@@ -497,6 +497,8 @@ pub(super) fn receive_backlog<F: Fixture>() -> Result<(), &'static str> {
     f.pump();
     f.peer().lock().qos = false;
     let group = ht::group_rekey(&f)?;
+    // The group key frame is no QoS data and takes no number of TID 0.
+    f.peer().lock().data_sequence = budget as u16 + 6;
     f.peer().lock().qos = true;
     f.peer().lock().hold_data = true;
     f.inject(&group, 19, 0);

@@ -30,6 +30,7 @@ impl<B: Backend> Session<B> {
             || self.station.ht20_profile.is_none()
             || self.station.wmm.is_none()
             || self.station.tx_restart.is_some()
+            || self.station.tx_ba_asked.is_some()
             || !self.data_pending.is_empty()
             || !self.station.tx_fragments.is_empty()
             || self.data_controls_pending()

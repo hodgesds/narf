@@ -8,7 +8,7 @@ use super::{packet_core::Frame, station::Error};
 #[allow(unused_imports)]
 use crate::rtw88::platform::narf_wireless;
 use alloc::{collections::VecDeque, vec, vec::Vec};
-use narf_wireless::{reorder::Reorder, station_security::RawFrame};
+use narf_wireless::reorder::Reorder;
 
 /// `did` selects the chip's MAC-init readbacks: only `rtw8822c_mac_init`
 /// clears BIT_BA_PARSER_EN (0x426) and sets the 0x66e ACK type;
