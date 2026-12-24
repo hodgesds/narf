@@ -528,6 +528,14 @@ pub fn advance_epoch_if_pending() {
     qsbr::advance_epoch_if_pending();
 }
 
+/// Whether this CPU has to keep its tick when it goes idle, because objects it
+/// retired wait for a grace period — Linux's `rcu_needs_cpu`. One load. Ask
+/// after [`report_idle`], with interrupts masked until the halt.
+#[inline]
+pub fn needs_cpu() -> bool {
+    qsbr::needs_cpu()
+}
+
 /// Declare that the current CPU is going idle (about to halt and
 /// stop polling). Resets the per-CPU `last_quiescent` to the
 /// inactive sentinel so `sync()` doesn't block on an asleep CPU.

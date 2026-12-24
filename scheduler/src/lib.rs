@@ -9831,6 +9831,15 @@ fn report_parked_queue_idle() {
     narf_rcu::report_idle();
 }
 
+/// Whether an idle CPU may stop its tick: the governor allows it, and no object
+/// the CPU retired waits for a grace period (Linux `tick_nohz_next_event`, which
+/// asks `rcu_needs_cpu`). Each tick ends the halt, and the executor then opens
+/// the epoch such objects need, reports, and hands on what is ready.
+#[inline]
+fn may_stop_tick(governor_allows: bool) -> bool {
+    governor_allows && !narf_rcu::needs_cpu()
+}
+
 /// Scoped executor address-space handoff, mirroring Linux `active_mm` and
 /// lazy TLB (`context_switch` -> `enter_lazy_tlb` and `switch_mm_irqs_off`,
 /// `kernel/sched/core.c` and `arch/x86/mm/tlb.c`; `cpu_tlbstate.loaded_mm`).
@@ -10711,7 +10720,8 @@ pub fn run_until_empty() {
                 }
             }
             if race_free_halt {
-                narf_time::clockevent::set_idle_tick(idle_plan.stop_tick(), budget_deadline);
+                let stop_tick = may_stop_tick(idle_plan.stop_tick());
+                narf_time::clockevent::set_idle_tick(stop_tick, budget_deadline);
             }
             narf_memory::tlb_shootdown::mark_idle(cpu as u32);
             // Idle word before CPU_HALTED: a waker that sees this CPU halted
@@ -12446,7 +12456,7 @@ pub fn run_forever() -> ! {
             }
         }
         if race_free_halt {
-            narf_time::clockevent::set_idle_tick(idle_plan.stop_tick(), None);
+            narf_time::clockevent::set_idle_tick(may_stop_tick(idle_plan.stop_tick()), None);
         }
         narf_memory::tlb_shootdown::mark_idle(cpu as u32);
         // As in run_until_empty: idle word first, then CPU_HALTED and fence.

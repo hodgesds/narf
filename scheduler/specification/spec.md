@@ -81,7 +81,9 @@ armed. Both empty and parked queues use the power governor with typed deadline
 hints and per-CPU residency feedback. Governor selection finishes before the
 final wake check; no policy lock spans sleep. Supported local clockevents stop
 the periodic tick when the governor permits it and restart it before either
-normal or nested task dispatch. Unsupported clockevents retain periodic ticks. `set_idle_backstop_hook`
+normal or nested task dispatch. A CPU that holds objects waiting for an RCU
+grace period (`rcu::needs_cpu`) keeps its tick, as Linux's
+`tick_nohz_next_event` does. Unsupported clockevents retain periodic ticks. `set_idle_backstop_hook`
 retains its historical public name but supplies scheduler clockevents, not
 an idle recovery timer.
 

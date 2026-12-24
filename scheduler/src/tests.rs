@@ -293,6 +293,44 @@ kernel_test_in!(
     smoke_scheduler_user_tick_report_skips_nested_rounds
 );
 
+/// A CPU with an object that waits for a grace period keeps its tick through
+/// idle, because nothing else would come back to that object. Once it holds
+/// none, the governor's word stands.
+fn smoke_scheduler_idle_tick_stays_while_objects_wait() -> TestResult {
+    // An interrupt may retire something at any time, so mask them. A wait can
+    // run destructors that retire more, so allow a few.
+    let nothing_waits = || {
+        (0..16).any(|_| {
+            narf_rcu::sync();
+            !narf_rcu::needs_cpu()
+        })
+    };
+    let result = narf_lib::sync::without_interrupts(|| {
+        if !nothing_waits() || !crate::may_stop_tick(true) || crate::may_stop_tick(false) {
+            return Err("an idle CPU that holds nothing did not follow the governor");
+        }
+        {
+            let guard = narf_rcu::pin();
+            narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+        }
+        if crate::may_stop_tick(true) {
+            return Err("the tick would stop while an object waits for a grace period");
+        }
+        if !nothing_waits() || !crate::may_stop_tick(true) {
+            return Err("the tick would not stop after the last object was gone");
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "scheduler/rcu_idle",
+    smoke_scheduler_idle_tick_stays_while_objects_wait
+);
+
 /// An idle CPU leaves the QSBR census (`report_idle` publishes the
 /// "inactive" sentinel, past every epoch). When it wakes, it must rejoin the
 /// census before it runs anything that reads RCU-protected data — Linux's

@@ -366,15 +366,20 @@ when another task returns to its executor cooperatively, or when the tick
 interrupts user mode.
 
 LINUX-GAP: Linux checks the length in `call_rcu`, and its grace-period kthread
-checks the age. Here both wait for a report, so a CPU asks nobody while it is
-idle or does not itself reach a quiescent state.
+checks the age. Here both wait for a report, so a CPU asks nobody while it does
+not itself reach a quiescent state.
+
+**Idle CPUs (Linux `rcu_needs_cpu`).** Only the CPU that holds an entry opens
+the epoch it needs and hands it on. `needs_cpu()` tells whether any entry
+waits, and the executor keeps the tick of an idle CPU while one does. Each tick
+ends the halt, and the CPU opens an epoch, reports and looks at its entries on
+its way back to idle. A CPU without entries stops its tick as before.
 
 **CPU offline.** `migrate_callbacks(from)` (Linux
 `rcutree_migrate_callbacks`) moves what waits on an offline CPU to the calling
-CPU. `scheduler::cpu_take_offline` calls it once the CPU is parked.
-
-LINUX-GAP: the entries of an idle CPU wait for it to wake up, while Linux keeps
-the tick of a CPU with callbacks running (`rcu_needs_cpu`).
+CPU. `scheduler::cpu_take_offline` calls it once the CPU is parked. A CPU that
+was taken offline but still has power looks at what an interrupt retires on it
+afterwards when an interrupt ends its halt.
 
 A second, read-only hook exists for the scheduler:
 

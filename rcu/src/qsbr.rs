@@ -662,6 +662,14 @@ fn with_bucket<R>(f: impl FnOnce(&mut DeferBucket) -> R) -> R {
     narf_lib::sync::without_interrupts(|| this_cpu().with_bucket(f))
 }
 
+/// Whether objects on this CPU wait for a grace period — Linux's
+/// `rcu_needs_cpu`. Only this CPU opens the epoch they need and hands them on,
+/// so it has to keep its tick when it goes idle. (Ready entries are a worker's,
+/// or were run on the way to idle.)
+pub fn needs_cpu() -> bool {
+    this_cpu().due.load(Ordering::Relaxed) != u64::MAX
+}
+
 /// Entries in this CPU's own bucket.
 #[inline]
 fn pending_len() -> usize {
