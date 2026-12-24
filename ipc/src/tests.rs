@@ -353,17 +353,20 @@ fn smoke_exit_gate_revoked_cap_rejected() -> TestResult {
     // consumer's `check_live` must reject the receive — a revoked
     // object is exactly the case epoch bumping invalidates O(1).
     //
-    // Determinism precondition: single-CPU cooperative FIFO scheduler
-    // (scheduler/src/lib.rs). `yield_now` pushes the yielder to the
-    // queue tail, so producer-revoke always runs before consumer-
-    // check_live. A preemptive or multi-CPU executor would make this
-    // test racy — revisit the schedule when that lands.
-    use core::sync::atomic::{AtomicU8, Ordering};
+    // The consumer waits for the revocation itself, not for a number of
+    // yields: the default policy (EEVDF) picks by virtual deadline, so a
+    // task may be polled again before a peer whose last poll took longer,
+    // and `yield_now` promises no turn to anyone.
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use narf_capabilities::{Cap, Read};
     use narf_io::{alloc_coherent, DmaBuffer};
     use narf_lib::id::DomainId;
 
-    static OUTCOME: AtomicU8 = AtomicU8::new(0); // 0 pending, 1 properly-rejected, 2 slipped-through
+    // 0 pending, 1 properly-rejected, 2 slipped-through, 3 nothing received,
+    // 4 dead on arrival
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    static CHECKED_LIVE: AtomicBool = AtomicBool::new(false);
+    static REVOKED: AtomicBool = AtomicBool::new(false);
 
     struct Handoff {
         buf: DmaBuffer,
@@ -372,6 +375,8 @@ fn smoke_exit_gate_revoked_cap_rejected() -> TestResult {
     impl crate::Retag for Handoff {}
 
     OUTCOME.store(0, Ordering::Relaxed);
+    CHECKED_LIVE.store(false, Ordering::Relaxed);
+    REVOKED.store(false, Ordering::Relaxed);
 
     let (mut tx, mut rx) = crate::channel::<Handoff, 2>();
     narf_scheduler::__reset_queues_for_test();
@@ -382,27 +387,40 @@ fn smoke_exit_gate_revoked_cap_rejected() -> TestResult {
         };
         let cap: Cap<DmaBuffer, Read> = Cap::<DmaBuffer, Read>::bootstrap();
         let cap_clone = cap; // Cap is Copy
-        let _ = tx
+        let sent = tx
             .send(Handoff {
                 buf,
                 cap: cap_clone,
             })
             .await;
-        // Yield so the consumer picks up the send before we revoke.
-        narf_scheduler::yield_now().await;
+        if sent.is_err() {
+            return;
+        }
+        // Revoke only once the consumer holds a cap it has seen live.
+        while !CHECKED_LIVE.load(Ordering::Acquire) {
+            narf_scheduler::yield_now().await;
+        }
         cap.revoke(); // bumps the shared epoch
+        REVOKED.store(true, Ordering::Release);
     });
 
     narf_scheduler::spawn(async move {
         let Ok(Handoff { buf: _buf, cap }) = rx.recv().await else {
-            OUTCOME.store(2, Ordering::Relaxed);
+            OUTCOME.store(3, Ordering::Relaxed);
             return;
         };
-        // Yield once more to give the producer a chance to revoke
-        // before we gate. On single-CPU cooperative this models the
-        // "producer yanked authority before consumer touched buffer"
-        // window the exit-gate criterion insists we honour.
-        narf_scheduler::yield_now().await;
+        let arrived_live = cap.check_live().is_ok();
+        // Let the producer revoke before we gate: the "producer yanked
+        // authority before consumer touched buffer" window the exit-gate
+        // criterion insists we honour.
+        CHECKED_LIVE.store(true, Ordering::Release);
+        while !REVOKED.load(Ordering::Acquire) {
+            narf_scheduler::yield_now().await;
+        }
+        if !arrived_live {
+            OUTCOME.store(4, Ordering::Relaxed);
+            return;
+        }
         match cap.check_live() {
             Err(_) => OUTCOME.store(1, Ordering::Relaxed),
             Ok(()) => OUTCOME.store(2, Ordering::Relaxed),
@@ -413,6 +431,8 @@ fn smoke_exit_gate_revoked_cap_rejected() -> TestResult {
     match OUTCOME.load(Ordering::Relaxed) {
         1 => TestResult::Pass,
         2 => TestResult::Fail("revoked cap slipped past check_live"),
+        3 => TestResult::Fail("consumer received no buffer"),
+        4 => TestResult::Fail("cap was dead before the producer revoked it"),
         _ => TestResult::Fail("consumer never reached check_live"),
     }
 }
