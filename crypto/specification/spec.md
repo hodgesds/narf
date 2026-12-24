@@ -238,8 +238,9 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   pub trait HwRng: Send + Sync { /* read(buf, wait), read_sleeping, init, cleanup */ }
   pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError>;
   pub fn unregister(name: &str) -> bool;
-  pub async fn read_sleeping(buf: &mut [u8], wait: bool)                 // /dev/hwrng
-      -> Result<usize, HwRngError>;
+  pub trait Interrupt: Send { /* pending, sleep: the reader's signals */ }
+  pub async fn read_sleeping(buf: &mut [u8], wait: bool,                 // /dev/hwrng
+      interrupt: &mut dyn Interrupt) -> Result<usize, HwRngError>;
   pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // synchronous callers
   pub fn store_current(name: &str) -> Result<(), HwRngError>;            // rng_current
   pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
@@ -250,7 +251,9 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
 
   One read runs at a time (Linux `reading_mutex`), so a source needs no
   lock against itself; the core calls `HwRng::read_sleeping`, in which a
-  source that waits for its device sleeps. `unregister` returns once no
+  source that waits for its device sleeps. A signal of a `/dev/hwrng`
+  reader, or the freezer, ends its read between two chunks and while it
+  waits for its turn (Linux `rng_dev_read`). `unregister` returns once no
   read of the source is in flight and its `cleanup` has run (Linux
   `hwrng_unregister`, `cleanup_done`); it is called from process context.
 

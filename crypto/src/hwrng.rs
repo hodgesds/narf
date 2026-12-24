@@ -66,7 +66,8 @@
 //! asks (Linux `reading_mutex`), so a source needs no lock against
 //! itself. The mutex is a sleeping one, and the core reads through
 //! [`HwRng::read_sleeping`]: a source that waits for its device
-//! sleeps, and the CPU runs others meanwhile.
+//! sleeps, and the CPU runs others meanwhile. A reader's signals end its
+//! read between two reads of the source ([`Interrupt`]).
 //!
 //! # Feeder
 //!
@@ -110,7 +111,7 @@ use core::pin::{pin, Pin};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Maximum (and default) quality: full entropy, 1024 bits per 1024
@@ -137,6 +138,9 @@ pub enum HwRngError {
     Io,
     /// Nothing available without waiting (`-EAGAIN`).
     WouldBlock,
+    /// The reader's [`Interrupt`] ended the read before it got anything
+    /// (`-ERESTARTSYS`).
+    Interrupted,
 }
 
 impl HwRngError {
@@ -148,7 +152,33 @@ impl HwRngError {
             HwRngError::Invalid => 22,    // EINVAL
             HwRngError::Io => 5,          // EIO
             HwRngError::WouldBlock => 11, // EAGAIN
+            HwRngError::Interrupted => 4, // EINTR
         }
+    }
+}
+
+/// What ends a reader's [`read_sleeping`] early: its signals, which this
+/// crate knows nothing of (`signal_pending(current)`).
+pub trait Interrupt: Send {
+    /// Whether the read is to end, with what it has. Asked after every
+    /// read of the source.
+    fn pending(&mut self) -> bool;
+    /// The reader is about to sleep until another read has ended (Linux
+    /// `mutex_lock_interruptible(&reading_mutex)`): have `waker` woken
+    /// when that has to stop, and say whether it has to now.
+    fn sleep(&mut self, waker: &Waker) -> bool;
+}
+
+/// The [`Interrupt`] of a reader that nothing interrupts.
+#[derive(Copy, Clone, Debug)]
+pub struct Uninterrupted;
+
+impl Interrupt for Uninterrupted {
+    fn pending(&mut self) -> bool {
+        false
+    }
+    fn sleep(&mut self, _waker: &Waker) -> bool {
+        false
     }
 }
 
@@ -527,8 +557,30 @@ impl Core {
         Some(removed)
     }
 
-    async fn read_sleeping(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+    /// `mutex_lock_interruptible(&reading_mutex)`; `None` if `interrupt`
+    /// ended the wait.
+    async fn reading_lock(&self, interrupt: &mut dyn Interrupt) -> Option<MutexGuard<'_, ()>> {
+        let mut lock = pin!(self.reading.lock());
+        poll_fn(|cx| match lock.as_mut().poll(cx) {
+            Poll::Ready(reading) => Poll::Ready(Some(reading)),
+            Poll::Pending if interrupt.sleep(cx.waker()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+    }
+
+    async fn read_sleeping(
+        &self,
+        buf: &mut [u8],
+        wait: bool,
+        interrupt: &mut dyn Interrupt,
+    ) -> Result<usize, HwRngError> {
         const MAX_EMPTY: u32 = 3;
+        // Linux `rng_dev_read`'s `return ret ? : err`.
+        let interrupted = |done: usize| match done {
+            0 => Err(HwRngError::Interrupted),
+            done => Ok(done),
+        };
         let mut done = 0usize;
         let mut empty = 0u32;
         while done < buf.len() {
@@ -540,7 +592,9 @@ impl Core {
                 };
             };
             let end = buf.len().min(done + RNG_BUFFER_SIZE);
-            let reading = self.reading.lock().await;
+            let Some(reading) = self.reading_lock(interrupt).await else {
+                return interrupted(done);
+            };
             let r = cur.src.rng.read_sleeping(&mut buf[done..end], wait).await;
             drop(reading);
             drop(cur);
@@ -560,6 +614,9 @@ impl Core {
                     }
                 }
                 Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
+            }
+            if interrupt.pending() {
+                return interrupted(done);
             }
         }
         Ok(done)
@@ -732,14 +789,20 @@ pub fn unregister(name: &str) -> bool {
 /// bounded wait ends the read short (or `WouldBlock` when nothing at
 /// all was read) instead of hanging the caller. The caller sleeps
 /// while another read has the source and while the source waits for
-/// its device.
-pub async fn read_sleeping(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
-    CORE.read_sleeping(buf, wait).await
+/// its device. `interrupt` ends the read between two reads of the
+/// source, and the sleep for another reader: with what was read, or
+/// [`HwRngError::Interrupted`] if that was nothing.
+pub async fn read_sleeping(
+    buf: &mut [u8],
+    wait: bool,
+    interrupt: &mut dyn Interrupt,
+) -> Result<usize, HwRngError> {
+    CORE.read_sleeping(buf, wait, interrupt).await
 }
 
 /// [`read_sleeping`] for a synchronous caller in process context.
 pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
-    drive(CORE.read_sleeping(buf, wait))
+    drive(CORE.read_sleeping(buf, wait, &mut Uninterrupted))
 }
 
 // ── System sleep (Linux `hwrng_pm_notifier`) ─────────────────────────
@@ -752,9 +815,9 @@ pub async fn pm_suspend_prepare() {
 }
 
 /// After the tasks are thawed (`PM_POST_SUSPEND`,
-/// `PM_POST_HIBERNATION`), or when the sleep was given up: the feeder
-/// runs again if a source is current. Once for each
-/// [`pm_suspend_prepare`].
+/// `PM_POST_HIBERNATION`), or when the sleep was
+/// given up: the feeder runs again if a source is current. Once for
+/// each [`pm_suspend_prepare`].
 pub fn pm_post_suspend() {
     CORE.pm_post_suspend();
 }

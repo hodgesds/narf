@@ -142,7 +142,7 @@ fn smoke_hwrng_user_selection() -> TestResult {
     kt_assert_eq!(core.current_name(), "none");
     let mut buf = [0u8; 8];
     kt_assert_eq!(
-        drive(core.read_sleeping(&mut buf, false)),
+        drive(core.read_sleeping(&mut buf, false, &mut Uninterrupted)),
         Err(HwRngError::NoDevice)
     );
     // Unregistering a non-current source leaves the choice alone.
@@ -221,7 +221,10 @@ fn smoke_hwrng_read() -> TestResult {
     kt_assert!(core.register("kt-a", 1024, f.clone()).is_ok());
     // A read longer than one chunk is served in RNG_BUFFER_SIZE pieces.
     let mut buf = [0u8; RNG_BUFFER_SIZE * 2 + 5];
-    kt_assert_eq!(drive(core.read_sleeping(&mut buf, false)), Ok(buf.len()));
+    kt_assert_eq!(
+        drive(core.read_sleeping(&mut buf, false, &mut Uninterrupted)),
+        Ok(buf.len())
+    );
     kt_assert_eq!(f.reads.load(Ordering::Relaxed), 3);
     kt_assert!(buf.iter().enumerate().all(|(i, &b)| b == i as u8));
     // An empty source: non-blocking is EAGAIN at once, blocking gives
@@ -229,12 +232,12 @@ fn smoke_hwrng_read() -> TestResult {
     f.empty.store(true, Ordering::Relaxed);
     f.reads.store(0, Ordering::Relaxed);
     kt_assert_eq!(
-        drive(core.read_sleeping(&mut buf, false)),
+        drive(core.read_sleeping(&mut buf, false, &mut Uninterrupted)),
         Err(HwRngError::WouldBlock)
     );
     kt_assert_eq!(f.reads.load(Ordering::Relaxed), 1);
     kt_assert_eq!(
-        drive(core.read_sleeping(&mut buf, true)),
+        drive(core.read_sleeping(&mut buf, true, &mut Uninterrupted)),
         Err(HwRngError::WouldBlock)
     );
     kt_assert_eq!(f.reads.load(Ordering::Relaxed), 4);
@@ -401,7 +404,8 @@ fn smoke_hwrng_reads_take_turns() -> TestResult {
     kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
     let mut buf = [0u8; RNG_BUFFER_SIZE];
     {
-        let mut reader = pin!(core.read_sleeping(&mut buf, true));
+        let mut no_signals = Uninterrupted;
+        let mut reader = pin!(core.read_sleeping(&mut buf, true, &mut no_signals));
         let mut feeder = pin!(core.feed_once_into(test_sink));
         kt_assert!(poll_once(reader.as_mut()).is_pending());
         kt_assert!(poll_once(feeder.as_mut()).is_pending());
@@ -436,7 +440,10 @@ fn smoke_hwrng_unregister_waits_for_the_read() -> TestResult {
     let (task_core, task_read) = (core.clone(), read.clone());
     narf_scheduler::spawn(async move {
         let mut buf = [0u8; 16];
-        if let Ok(n) = task_core.read_sleeping(&mut buf, true).await {
+        if let Ok(n) = task_core
+            .read_sleeping(&mut buf, true, &mut Uninterrupted)
+            .await
+        {
             task_read.store(n as u32, Ordering::SeqCst);
         }
     });
@@ -458,7 +465,8 @@ fn smoke_hwrng_unregister_waits_for_the_read() -> TestResult {
     kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
     {
         let mut buf = [0u8; 16];
-        let mut reader = pin!(core.read_sleeping(&mut buf, true));
+        let mut no_signals = Uninterrupted;
+        let mut reader = pin!(core.read_sleeping(&mut buf, true, &mut no_signals));
         kt_assert!(poll_once(reader.as_mut()).is_pending());
     }
     kt_assert!(core.unregister("kt-slow"));
@@ -493,3 +501,60 @@ fn smoke_hwrng_system_sleep_stops_the_feeder() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/rng", smoke_hwrng_system_sleep_stops_the_feeder);
+
+/// A reader's signals: one is there at the `at`th look between two reads
+/// of the source, or as soon as the reader sleeps for another.
+struct Signals {
+    looks: u32,
+    at: u32,
+    in_sleep: bool,
+}
+
+impl Interrupt for Signals {
+    fn pending(&mut self) -> bool {
+        self.looks += 1;
+        self.looks == self.at
+    }
+    fn sleep(&mut self, _waker: &Waker) -> bool {
+        self.in_sleep
+    }
+}
+
+/// Linux `rng_dev_read`: a signal ends a read between two pieces, with
+/// what it has, and the wait for `reading_mutex`.
+fn smoke_hwrng_signals_end_a_read() -> TestResult {
+    let core = Core::new(false);
+    let slow = Slow::new();
+    kt_assert!(core.register("kt-slow", 1024, slow.clone()).is_ok());
+    let mut buf = [0u8; RNG_BUFFER_SIZE * 3];
+    let mut second_look = Signals {
+        looks: 0,
+        at: 2,
+        in_sleep: false,
+    };
+    kt_assert_eq!(
+        drive(core.read_sleeping(&mut buf, true, &mut second_look)),
+        Ok(RNG_BUFFER_SIZE * 2)
+    );
+    kt_assert_eq!(slow.reads.load(Ordering::SeqCst), 2);
+    {
+        let mut other_buf = [0u8; RNG_BUFFER_SIZE];
+        let mut no_signals = Uninterrupted;
+        let mut other = pin!(core.read_sleeping(&mut other_buf, true, &mut no_signals));
+        kt_assert!(poll_once(other.as_mut()).is_pending());
+        let mut in_sleep = Signals {
+            looks: 0,
+            at: 0,
+            in_sleep: true,
+        };
+        kt_assert_eq!(
+            drive(core.read_sleeping(&mut buf, true, &mut in_sleep)),
+            Err(HwRngError::Interrupted)
+        );
+        kt_assert_eq!(drive(other.as_mut()), Ok(RNG_BUFFER_SIZE));
+    }
+    kt_assert_eq!(slow.reads.load(Ordering::SeqCst), 3);
+    kt_assert!(core.unregister("kt-slow"));
+    TestResult::Pass
+}
+kernel_test_in!("crypto/rng", smoke_hwrng_signals_end_a_read);
