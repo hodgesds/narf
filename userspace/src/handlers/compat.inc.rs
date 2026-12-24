@@ -822,6 +822,21 @@ fn namespace_root_path(task: u64) -> Option<FsPath> {
     })
 }
 
+/// `current_chrooted`: the root of `task` is not the root of its mount
+/// namespace, which is what is on top there.
+#[cfg(feature = "container")]
+pub(crate) fn task_chrooted(task: u64) -> bool {
+    let Some(root) = root_pin(task) else {
+        // A root that is known by its name alone, `/` for who never had another.
+        let root = root_dir_prefix(task);
+        return root.as_deref().unwrap_or("/") != namespace_root_of(task);
+    };
+    // Where nothing is mounted at the root of the namespace, nobody has it.
+    namespace_root_path(task).is_none_or(|top| {
+        root.mount_id != top.mount_id || !Arc::ptr_eq(&root.dentry, &top.dentry)
+    })
+}
+
 /// [`normalize_abs`] of the host path `host`. No `..` leads out of the root of
 /// `task`'s mount namespace, or out of one that was it (`follow_dotdot`).
 fn normalize_host_path(task: u64, host: &str) -> alloc::string::String {

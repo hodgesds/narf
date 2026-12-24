@@ -3,14 +3,16 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — the root of a mount namespace: where
-//! `pivot_root` and `mount --move` put it, that no `..` leads out of it, and that
-//! `setns` leads to it.
+//! `pivot_root` and `mount --move` put it, that no `..` leads out of it, that
+//! `setns` leads to it, and that only who has it as root makes user namespaces.
 
 use core::ffi::CStr;
 
 use crate::abi_test_support::*;
 
 const CLONE_NEWNS: u64 = 0x0002_0000;
+#[cfg(feature = "container")]
+const CLONE_NEWUSER: u64 = 0x1000_0000;
 const MS_MOVE: u64 = 1 << 13;
 const MS_REC: u64 = 1 << 14;
 const MS_PRIVATE: u64 = 1 << 18;
@@ -304,4 +306,72 @@ fn smoke_abi_ns_root_setns_goes_to_the_root() -> TestResult {
 kernel_test_in!(
     "syscall_abi/ns-root",
     smoke_abi_ns_root_setns_goes_to_the_root
+);
+
+/// `create_user_ns`: -EPERM for a task whose root is not the root of its mount
+/// namespace (`current_chrooted`), wherever that is.
+#[cfg(feature = "container")]
+fn smoke_abi_ns_root_new_user_ns_wants_the_root() -> TestResult {
+    fn unshare_user() -> Option<i64> {
+        call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER))
+    }
+    let chrooted = with_setup(|| {
+        root_mount_points(&["/abi-ns-root"]);
+        check(
+            path_call(Syscall::Chroot, NEW) == Some(0) && unshare_user() == Some(EPERM),
+            "a task with a root below the one of the namespace made a user namespace",
+        )
+    });
+    let in_place = with_setup(|| {
+        check(
+            path_call(Syscall::Chroot, c"/") == Some(0) && unshare_user() == Some(0),
+            "a chroot to the same root kept a task from making a user namespace",
+        )
+    });
+    let pivoted = with_setup(|| {
+        pivot()?;
+        check(
+            unshare_user() == Some(0),
+            "a task that pivoted could not make a user namespace",
+        )
+    });
+    let below = with_setup(|| {
+        pivot()?;
+        check(
+            path_call(Syscall::Chroot, c"/sub") == Some(0) && unshare_user() == Some(EPERM),
+            "a task with a root below a pivoted one made a user namespace",
+        )
+    });
+    // Covered by a mount, the old root is not the root of the namespace either.
+    let covered = with_setup(|| {
+        new_root()?;
+        check(
+            path_call(Syscall::Chroot, c"/") == Some(0)
+                && path_call(Syscall::Chdir, NEW) == Some(0)
+                && mount(c".", c"/", c"", MS_MOVE) == Some(0)
+                && unshare_user() == Some(EPERM)
+                && path_call(Syscall::Chroot, c".") == Some(0)
+                && unshare_user() == Some(0),
+            "a mount moved over the root did not become the one that counts",
+        )
+    });
+    let unmounted = with_setup(|| {
+        pivot()?;
+        check(
+            call(Syscall::Umount2.raw(), a1(c"/".as_ptr() as u64, MNT_DETACH)) == Some(0)
+                && unshare_user() == Some(EPERM),
+            "a task whose root is mounted nowhere made a user namespace",
+        )
+    });
+    for result in [chrooted, in_place, pivoted, below, covered, unmounted] {
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/ns-root",
+    smoke_abi_ns_root_new_user_ns_wants_the_root
 );

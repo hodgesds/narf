@@ -3168,7 +3168,9 @@ A user namespace whose level is above 32 has no children: creating one is
 `ENOSPC`. So is one more than `user.max_user_namespaces` for the user who
 creates it, or for the owner of a namespace around, whose count it is in too; a
 namespace counts until its last reference goes. A creator whose effective uid or
-gid has no mapping in its own namespace gets `EPERM`.
+gid has no mapping in its own namespace gets `EPERM`, and so does one whose root
+is not the root of its mount namespace (`current_chrooted`): the topmost mount
+where the first process, a `pivot_root` or a mount moved over `/` put it.
 User namespace creation grants capabilities only in the new namespace. Every
 other namespace created by the same `clone(2)`, `clone3(2)`, or `unshare(2)`
 call — mount, UTS, IPC, PID, network, and cgroup — is owned by that new user
