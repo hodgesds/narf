@@ -143,13 +143,18 @@ pub(super) fn nr_migrate_write(buf: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-/// `fs/libfs.c::simple_attr_write` into `debugfs_u32_set`: the first 23
-/// bytes (`set_buf[24]`, NUL-terminated) through `kstrtoull(.., 0, ..)`,
-/// truncated to `u32` as `*(u32 *)data = val` does.
+/// [`attr_write`] into `debugfs_u32_set`: truncated to `u32` as
+/// `*(u32 *)data = val` does.
 fn attr_write_u32(buf: &[u8]) -> Result<u32, FsError> {
+    attr_write(buf).map(|v| v as u32)
+}
+
+/// `fs/libfs.c::simple_attr_write`: the first 23 bytes (`set_buf[24]`,
+/// NUL-terminated) through `kstrtoull(.., 0, ..)`.
+pub(super) fn attr_write(buf: &[u8]) -> Result<u64, FsError> {
     let buf = &buf[..buf.len().min(23)];
     let buf = buf.split(|&b| b == 0).next().unwrap_or(&[]);
-    kstrtoull0(buf).map(|v| v as u32)
+    kstrtoull0(buf)
 }
 
 /// `lib/kstrtox.c::kstrtoull(s, 0, ..)`: an optional `+`, the
@@ -209,4 +214,4 @@ pub(super) fn tunable_scaling_write(buf: &[u8]) -> Result<(), FsError> {
 }
 
 #[path = "sched_linux_tests.rs"]
-mod tests;
+pub(super) mod tests;

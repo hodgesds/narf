@@ -301,8 +301,8 @@ impl Share {
     /// In one word, for an atomic: neither part of the position reaches 1024.
     pub(crate) fn pack(self) -> u64 {
         u64::from(self.sum)
-            | u64::from(self.position.period_contrib) << 32
-            | u64::from(self.position.rest_ns) << 48
+            | (u64::from(self.position.period_contrib) << 32)
+            | (u64::from(self.position.rest_ns) << 48)
     }
 
     pub(crate) fn unpack(word: u64) -> Self {

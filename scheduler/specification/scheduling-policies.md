@@ -268,6 +268,7 @@ context-switch checks remain authoritative.
 ### 5.1 The boost policy
 `sched_policy=boost` (`boost.rs`) is EEVDF with a preference for tasks that use
 little CPU: a desktop's compositor beside a build. It is off unless selected.
+The numbers below are defaults, and most of them can be tuned (last paragraph).
 
 **What earns a boost.** The core keeps two averages per task of the share of
 time that it is on a CPU, on the PELT series (`pelt::Share`). They rise while it
@@ -281,8 +282,9 @@ long queue does not make every task look light.
 
 When the fast average reaches 1/2 the boost ends and the slow one is raised to
 match. While boosted, a task's level follows the fast average alone: one that
-earned level 1 is at level 3 after a sleep long enough. A light task that turns heavy therefore loses its boost after about 8 ms
-of running, and needs to sleep for 128 ms or more in all to earn it again.
+earned level 1 is at level 3 after a sleep long enough. A light task that turns
+heavy therefore loses its boost after about 8 ms of running, and needs to sleep
+for 128 ms or more in all to earn it again.
 A new task starts at level 0 with its parent's slow average, or 1/4 if that is
 more. Level 0 always applies to kernel tasks, every class but `Default`, nice
 above 0, `SCHED_BATCH` and `cpu.idle` groups. The averages move with a task from
@@ -291,7 +293,8 @@ stamp, where run delay is, because a direct handoff can hide a whole sleep from
 the run queue.
 
 **What a boost does.** All of it needs credit (below), and a virtual runtime of
-at most one base slice past the queue's weighted average.
+at most one base slice past the queue's weighted average (`reach`; never more
+than `DEFAULT_SLICE_CYCLES`, whatever the base slice).
 - A wakee interrupts a runner of a lower level at once.
 - The pick takes the highest level first, then the earliest virtual deadline,
   within the budget tier, class and `cpu.idle` group that EEVDF would pick from.
@@ -303,13 +306,13 @@ at most one base slice past the queue's weighted average.
   CPU to itself is boosted at every wake, and a floor that did not follow would
   put a task that joins it far behind.
 - An executor round that runs only kernel tasks, as a wait inside the kernel
-  does, takes a kernel task whenever one can run.
+  does, takes a kernel task whenever one without a period budget can run.
 
 **What limits it.** Each CPU has a credit of at most two base slices. Boosted
 runs spend their real time, and may leave a debt. Other runs refill it with
-theirs, and an idle CPU fills it. Without credit the policy is EEVDF with shorter slices, so
-boosted runs get no more than about half of a CPU that others want. Every other task
-makes progress at least as EEVDF gives it on the rest.
+theirs, and an idle CPU fills it. Without credit the policy is EEVDF with
+shorter slices, so boosted runs get no more than about half of a CPU that others
+want. Every other task makes progress at least as EEVDF gives it on the rest.
 
 **Saturation.** Two measures, for two effects:
 - **This CPU's queue** sets the slice: 8 ms shared by its runnable tasks, between
@@ -326,6 +329,36 @@ block or a yield goes through the executor while a boosted task waits and there
 is credit, because the direct path takes the head of the queue. So does the
 return to a boosted root, which charges the run and decides on the next.
 The target of a direct switch keeps the slice of its last executor dispatch.
+
+**Tuning.** `/sys/kernel/debug/sched/boost/` has a file per value
+(`boost/tunables.rs`). A new value takes effect at the next pick, charge, context
+switch or sample of the load, and stays when the policy is switched off and on.
+
+| File | Default | Range | What it sets |
+|---|---|---|---|
+| `fast_half_life_ns` | 8000000 | 1 ms to 1 s | how fast a boost is lost |
+| `slow_half_life_ns` | 128000000 | 1 ms to 1 s | how fast one is earned |
+| `light_pct` | 25 | 1 to 40 | the CPU use, in percent, to stay below for level 1; a half and a quarter of it for levels 2 and 3, and twice it ends a boost |
+| `discount_shift` | 2 | 0 to 3 | each level divides the price of a run by two to the power of this |
+| `credit_ns` | 5000000 | 0 to 100 ms | the most boosted time that a CPU can save up; 0 turns boosts off. Until it is written it is two base slices, up to 100 ms |
+| `refill_pct` | 100 | 0 to 100 | how much of the time of other runs refills the credit |
+| `saturated_refill_pct` | 25 | 0 to 100 | the same under saturation |
+| `round_ns` | 8000000 | 1 ms to 100 ms | the time to serve each runnable task of a CPU once |
+| `min_slice_ns` | 1000000 | 1 tick (0.1 ms with `hrtick`) to 100 ms | the shortest slice before a level halves it, rounded up to whole ticks without `hrtick` |
+| `saturated_load_pct` | 300 | 100 to 10000 | runnable tasks per 100 CPUs from which the system is saturated |
+| `saturated_exit_pct` | 75 | 1 to 100 | the percentage of that load below which it no longer is |
+
+A value outside its range is refused with `EINVAL`, and one that does not fit
+64 bits with `ERANGE`. The ranges keep what
+everyone's progress rests on, in any combination: other runs never refill more
+than the time they took, so boosted runs stay at about half of a contended CPU;
+the credit is at most 100 ms, so a burst of boosted runs lasts no longer than that
+and the run that uses it up; a task that runs all
+the time loses its boost, since `light_pct` ends it at 80% or below; and no slice
+is zero or longer than the base slice. `reach` is not tunable. The floor follows a
+boosted run at that distance, and tasks that wait are pulled along at their lag
+limit, twice the default slice or more. With a longer reach the average would
+follow the boosted task, and others could wait without end.
 
 ## 6. Selecting a policy
 `install_scheduler(&cap, impl)` performs a cap-gated rolling swap;

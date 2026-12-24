@@ -18,7 +18,7 @@
 //!
 //! A boosted task interrupts a runner of a lower level when it wakes, and is
 //! picked first, highest level first, as long as it is at most one base slice
-//! ahead of its fair share. Its slice halves with each level. The time it runs
+//! ahead of its fair share ([`reach`]). Its slice halves with each level. The time it runs
 //! that way is charged to its virtual runtime at 1/4, 1/16 or 1/64.
 //!
 //! All of that is paid for by a credit per CPU: the time of boosted runs, which
@@ -37,11 +37,8 @@
 //! default class are boosted, and not those with nice above 0, `SCHED_BATCH`,
 //! or in a `cpu.idle` group ([`level`]).
 //!
-//! Three choices are easy to change here:
-//!
-//! 1. What ends a boost: [`TaskBoost::judge`].
-//! 2. What a boosted run costs: [`DISCOUNT_SHIFT`] and [`CREDIT_SLICES`].
-//! 3. How short a slice may get: [`MIN_SLICE_NS`].
+//! The numbers above are defaults. [`tunables`] has them, with their ranges, and
+//! `/sys/kernel/debug/sched/boost/` changes them.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -54,21 +51,15 @@ use crate::policy::{
 };
 use crate::priority::SchedClass;
 use crate::SchedTopology;
+use tunables::{
+    CREDIT_NS, DISCOUNT_SHIFT, FAST_HALF_LIFE_NS, LIGHT_PCT, MIN_SLICE_NS, REFILL_PCT, ROUND_NS,
+    SATURATED_EXIT_PCT, SATURATED_LOAD_PCT, SATURATED_REFILL_PCT, SLOW_HALF_LIFE_NS,
+};
+
+pub(crate) mod tunables;
 
 /// The highest boost level; 0 is none.
 const MAX_LEVEL: u32 = 3;
-/// Each level divides what a boosted run costs by `1 << DISCOUNT_SHIFT`. At 0 a
-/// boost buys earlier turns and no more than the fair share.
-const DISCOUNT_SHIFT: u32 = 2;
-/// The most boosted time that a CPU can have saved up, in base slices.
-const CREDIT_SLICES: u64 = 2;
-/// How much slower other work refills the credit while the system is saturated.
-const SATURATED_REFILL: i64 = 4;
-/// The time in which a CPU means to serve every runnable task once.
-const ROUND_NS: u64 = 8_000_000;
-/// The shortest slice that a queue brings about, before a level halves it: a
-/// tick. Slices end at a tick, unless the `hrtick` feature is on.
-const MIN_SLICE_NS: u64 = narf_time::TICK_NSEC;
 /// How far under a whole number of ticks a slice is set. One that is exactly as
 /// long as a tick ends at the second tick.
 const TICK_MARGIN_NS: u64 = narf_time::TICK_NSEC / 8;
@@ -78,11 +69,8 @@ const TICK_MARGIN_NS: u64 = narf_time::TICK_NSEC / 8;
 const SAMPLE_NS: u64 = 8_000_000;
 /// The square root of a half, of 256.
 const SAMPLE_DECAY: u64 = 181;
-/// Runnable tasks per CPU, of 1024, from which the system counts as saturated,
-/// and below which it no longer does. With one limit for both, a load near it
-/// would flip the state all the time.
-const SATURATED_FROM: u64 = 3 * 1024;
-const SATURATED_TO: u64 = 2304;
+/// The half-life of [`Share`], which [`TaskBoost::advance`] scales to others.
+const SHARE_HALF_LIFE_NS: u64 = 32_000_000;
 
 /// The boost state of a task, in its wake cell. Only the CPU that owns the task
 /// writes it.
@@ -101,7 +89,7 @@ pub(crate) struct TaskBoost {
 impl TaskBoost {
     /// A new task has no boost, and has to earn one.
     pub(crate) fn new() -> Self {
-        let share = Share::of(Share::FULL / 4).pack();
+        let share = Share::of(light_limit()).pack();
         Self {
             fast: AtomicU64::new(share),
             slow: AtomicU64::new(share),
@@ -115,7 +103,7 @@ impl TaskBoost {
     /// A task that `parent` starts counts as at least as heavy, so that a build
     /// cannot earn boosts by forking.
     pub(crate) fn inherit(&self, parent: &TaskBoost) {
-        let share = Share::of(parent.slow().get().max(Share::FULL / 4)).pack();
+        let share = Share::of(parent.slow().get().max(light_limit())).pack();
         self.fast.store(share, Ordering::Relaxed);
         self.slow.store(share, Ordering::Relaxed);
     }
@@ -181,16 +169,17 @@ impl TaskBoost {
         self.advance(cycles, false);
     }
 
-    /// [`Share`] halves every 32 ms. 8 ms and 128 ms are that, with the time
-    /// four times as fast and as slow.
+    /// [`Share`] has one half-life. Another one is that, with the time as much
+    /// faster or slower.
     fn advance(&self, cycles: u64, running: bool) {
         if cycles == 0 {
             return;
         }
         let ns = narf_time::cycles_to_ns(cycles);
         let (mut fast, mut slow) = (self.fast(), self.slow());
-        fast.advance(ns.saturating_mul(4), running);
-        slow.advance(ns / 4, running);
+        let scaled = ns.saturating_mul(SHARE_HALF_LIFE_NS);
+        fast.advance(scaled / u64::from(FAST_HALF_LIFE_NS.get()), running);
+        slow.advance(scaled / u64::from(SLOW_HALF_LIFE_NS.get()), running);
         let level = Self::judge(self.level.load(Ordering::Relaxed), fast, &mut slow);
         self.fast.store(fast.pack(), Ordering::Relaxed);
         self.slow.store(slow.pack(), Ordering::Relaxed);
@@ -201,20 +190,21 @@ impl TaskBoost {
     /// average and lost on the fast one: it ends once a light task has run for
     /// about 8 ms, and takes sleeps of 128 ms or more to come back.
     fn judge(level: u8, fast: Share, slow: &mut Share) -> u8 {
-        /// Below 1/4, 1/8 or 1/16.
-        fn earned(share: u32) -> u8 {
+        let limit = light_limit();
+        // Below the limit, a half of it, or a quarter.
+        let earned = |share: u32| {
             (1..=MAX_LEVEL)
                 .rev()
-                .find(|level| share < (Share::FULL / 2) >> level)
+                .find(|level| share < limit >> (level - 1))
                 .unwrap_or(0) as u8
-        }
+        };
         if level > 0 {
             let level = earned(fast.get() / 2);
             if level == 0 && slow.get() < fast.get() {
                 *slow = Share::of(fast.get());
             }
             level
-        } else if fast.get() < Share::FULL / 2 {
+        } else if fast.get() < 2 * limit {
             earned(slow.get())
         } else {
             0
@@ -248,8 +238,14 @@ static CPUS: [CpuBoost; narf_lib::percpu::MAX_CPUS] = [const {
     }
 }; narf_lib::percpu::MAX_CPUS];
 
+/// The slow average below which a task gets level 1.
+fn light_limit() -> u32 {
+    Share::FULL * LIGHT_PCT.get() / 100
+}
+
+/// The most credit that a CPU can have, in cycles.
 fn credit_cap() -> i64 {
-    let cap = crate::tunables::base_slice_cycles().saturating_mul(CREDIT_SLICES);
+    let cap = narf_time::ns_to_cycles(u64::from(CREDIT_NS.get()));
     i64::try_from(cap).unwrap_or(i64::MAX)
 }
 
@@ -272,15 +268,16 @@ impl CpuBoost {
 }
 
 fn queue_slice_ns(base: u64, runnable: usize) -> u64 {
-    let share = ROUND_NS / (runnable as u64).max(1);
+    let share = u64::from(ROUND_NS.get()) / (runnable as u64).max(1);
+    let shortest = u64::from(MIN_SLICE_NS.get());
     if share >= base {
         return base;
     }
     let slice = if cfg!(feature = "hrtick") {
-        share.max(MIN_SLICE_NS)
+        share.max(shortest)
     } else {
         let ticks = (share + TICK_MARGIN_NS) / narf_time::TICK_NSEC;
-        (ticks * narf_time::TICK_NSEC).max(MIN_SLICE_NS) - TICK_MARGIN_NS
+        ticks.max(shortest.div_ceil(narf_time::TICK_NSEC)) * narf_time::TICK_NSEC - TICK_MARGIN_NS
     };
     slice.min(base)
 }
@@ -358,7 +355,7 @@ pub(crate) fn dispatched_slice(cpu: usize) -> Option<u64> {
 /// rest in full.
 pub(crate) fn boosted_delta(cycles: u64, weight: u32, level: u8) -> u64 {
     let discounted = cycles.min(crate::tunables::base_slice_cycles());
-    let shift = DISCOUNT_SHIFT * u32::from(level).min(MAX_LEVEL);
+    let shift = DISCOUNT_SHIFT.get() * u32::from(level).min(MAX_LEVEL);
     let favoured = weight.saturating_mul(1 << shift);
     calc_delta_fair(discounted, favoured)
         .saturating_add(calc_delta_fair(cycles - discounted, weight))
@@ -435,8 +432,15 @@ fn follow_load(load: u64, sample: u64, samples: u64) -> u64 {
     })
 }
 
+/// Whether the system is saturated at `load`, if it was `before`.
 fn is_saturated(before: bool, load: u64) -> bool {
-    load >= if before { SATURATED_TO } else { SATURATED_FROM }
+    let from = u64::from(SATURATED_LOAD_PCT.get()) * 1024 / 100;
+    let limit = if before {
+        from * u64::from(SATURATED_EXIT_PCT.get()) / 100
+    } else {
+        from
+    };
+    load >= limit
 }
 
 /// Whether `v` is at most `ahead` past the weighted average of a group.
@@ -444,9 +448,16 @@ fn within_reach(v: u64, ahead: u64, sum: u128, weight: u128) -> bool {
     u128::from(v) * weight <= sum + u128::from(ahead) * weight
 }
 
-/// How far ahead of its fair share a boosted task may run: one base slice.
+/// How far ahead of its fair share a boosted task may run: one base slice, or
+/// the executor's default slice if that is shorter.
+///
+/// It has to stay well under [`eevdf::lag_limit`]. The floor follows a boosted
+/// run at this distance and pulls along the tasks that wait at that limit. With
+/// a longer reach the average would follow the boosted task, which could then
+/// never get out of reach.
 pub(crate) fn reach(weight: u32) -> u64 {
-    calc_delta_fair(crate::tunables::base_slice_cycles(), weight)
+    let slice = crate::tunables::base_slice_cycles();
+    calc_delta_fair(slice.min(crate::stackful::DEFAULT_SLICE_CYCLES), weight)
 }
 
 fn weight_of(row: &SchedRow) -> u32 {
@@ -559,10 +570,13 @@ impl Scheduler for BoostScheduler {
         let credit = state.credit.load(Ordering::Relaxed);
         let credit = if runtime.reason == DispatchReason::Boost {
             credit.saturating_sub(cycles)
-        } else if SATURATED.load(Ordering::Relaxed) {
-            credit.saturating_add(cycles / SATURATED_REFILL)
         } else {
-            credit.saturating_add(cycles)
+            let pct = if SATURATED.load(Ordering::Relaxed) {
+                SATURATED_REFILL_PCT.get()
+            } else {
+                REFILL_PCT.get()
+            };
+            credit.saturating_add(cycles.saturating_mul(i64::from(pct)) / 100)
         };
         state
             .credit
@@ -638,9 +652,12 @@ fn boosted_wake(ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> bool {
     })
 }
 
-/// Test-only: forget the load and the credit of earlier tests.
+/// Test-only: forget the load, the credit and the tuning of earlier tests.
 #[doc(hidden)]
 pub(crate) fn __reset_for_test() {
+    for tunable in tunables::BOOST_TUNABLES {
+        tunable.__reset();
+    }
     LOAD.store(0, Ordering::Relaxed);
     SATURATED.store(false, Ordering::Relaxed);
     SAMPLED.store(0, Ordering::Relaxed);

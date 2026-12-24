@@ -132,7 +132,7 @@ fn smoke_boost_follows_queue_and_load() -> TestResult {
         (_, 0..=3) => base,
         (false, 4) => 2 * MS - TICK_MARGIN_NS,
         (false, _) => MS - TICK_MARGIN_NS,
-        (true, 4..=7) => ROUND_NS / runnable as u64,
+        (true, 4..=7) => u64::from(ROUND_NS.get()) / runnable as u64,
         (true, _) => MS,
     };
     for runnable in 0..40 {
@@ -148,10 +148,11 @@ fn smoke_boost_follows_queue_and_load() -> TestResult {
     if !(1900..=2100).contains(&two) || follow_load(0, 4 * 1024, 40) < 4 * 1024 - 8 {
         return TestResult::Fail("the load does not halve its distance every two samples");
     }
-    if is_saturated(false, SATURATED_FROM - 1)
-        || !is_saturated(false, SATURATED_FROM)
-        || !is_saturated(true, SATURATED_TO)
-        || is_saturated(true, SATURATED_TO - 1)
+    // 3 runnable tasks per CPU, and 2.25.
+    if is_saturated(false, 3 * 1024 - 1)
+        || !is_saturated(false, 3 * 1024)
+        || !is_saturated(true, 2304)
+        || is_saturated(true, 2303)
     {
         return TestResult::Fail("the limits of saturation are wrong");
     }
@@ -213,7 +214,7 @@ fn smoke_boost_pick_spends_credit() -> TestResult {
         )?;
         // Hold the state if the tick takes a sample just now.
         SAMPLED.store(narf_time::now_cycles(), Ordering::Relaxed);
-        LOAD.store(100 * SATURATED_FROM, Ordering::Relaxed);
+        LOAD.store(300 * 1024, Ordering::Relaxed);
         SATURATED.store(true, Ordering::Relaxed);
         run(1_000, DispatchReason::Policy);
         let slow = CPUS[cpu].credit.load(Ordering::Relaxed);
@@ -506,6 +507,219 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
     })
 }
 kernel_test_in!("scheduler/policy", smoke_boost_leaves_kernel_rounds_alone);
+
+/// A tunable takes the values of its range and no others.
+fn smoke_boost_tunables_have_bounds() -> TestResult {
+    with_boost(|_| {
+        for tunable in tunables::BOOST_TUNABLES {
+            let (min, max) = tunable.range();
+            let before = tunable.get();
+            check(
+                (min..=max).contains(&before),
+                "a default is outside its range",
+            )?;
+            for bad in [
+                u64::from(max) + 1,
+                u64::from(u32::MAX),
+                // Its low 32 bits are fine.
+                (1 << 32) + u64::from(before),
+                u64::MAX,
+            ] {
+                check(!tunable.set(bad), "a value over the range was accepted")?;
+            }
+            if let Some(bad) = min.checked_sub(1) {
+                check(
+                    !tunable.set(u64::from(bad)),
+                    "a value under the range was accepted",
+                )?;
+            }
+            check(tunable.get() == before, "a refused value had an effect")?;
+            for good in [min, max] {
+                check(
+                    tunable.set(u64::from(good)) && tunable.get() == good,
+                    "an end of the range was refused",
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("scheduler/policy", smoke_boost_tunables_have_bounds);
+
+/// Whatever mix of the smallest and largest values is set: slices are neither
+/// zero nor longer than the base slice, no run is free or costs more than its
+/// time, other runs refill no more than they took, and a hog loses its boost.
+fn smoke_boost_extreme_tuning_is_safe() -> TestResult {
+    with_boost(|cpu| {
+        let id = CpuId(cpu as u32);
+        let base = crate::tunables::base_slice_ns();
+        let slice = crate::tunables::base_slice_cycles();
+        let task = TaskHandle::from_id(crate::TaskId(1));
+        for mix in 0..1u32 << tunables::BOOST_TUNABLES.len() {
+            for (bit, tunable) in tunables::BOOST_TUNABLES.iter().enumerate() {
+                let (min, max) = tunable.range();
+                tunable.set(u64::from(if (mix >> bit) & 1 == 0 { min } else { max }));
+            }
+            for runnable in [0, 1, 3, 40, 10_000] {
+                let ns = queue_slice_ns(base, runnable);
+                check(ns != 0 && ns <= base, "a slice is zero or too long")?;
+            }
+            for level in 0..=3 {
+                let cost = boosted_delta(slice, 1024, level);
+                check(cost != 0 && cost <= slice, "a run has the wrong price")?;
+            }
+            for saturated in [false, true] {
+                SAMPLED.store(narf_time::now_cycles(), Ordering::Relaxed);
+                SATURATED.store(saturated, Ordering::Relaxed);
+                CPUS[cpu].credit.store(0, Ordering::Relaxed);
+                BoostScheduler.on_task_runtime(
+                    id,
+                    TaskRuntime {
+                        task,
+                        cycles: slice,
+                        reason: DispatchReason::Policy,
+                    },
+                );
+                let credit = CPUS[cpu].credit.load(Ordering::Relaxed);
+                check(
+                    credit >= 0 && credit as u64 <= slice && credit <= credit_cap(),
+                    "a run refilled more than it took",
+                )?;
+            }
+            let hog = TaskBoost::new();
+            hog.level.store(3, Ordering::Relaxed);
+            for _ in 0..10 {
+                hog.ran(cycles(1_000 * MS));
+            }
+            check(
+                hog.level.load(Ordering::Relaxed) == 0,
+                "a task that runs all the time kept its boost",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("scheduler/policy", smoke_boost_extreme_tuning_is_safe);
+
+/// Run `slots` in turn, each for its slice and never asleep. Tasks without a
+/// boost must not wait much longer than the credit lasts, and each must get a
+/// tenth of the time.
+fn check_turns<const N: usize>(cpu: usize, slots: [TaskSlot; N]) -> Result<(), &'static str> {
+    let id = CpuId(cpu as u32);
+    CPUS[cpu].fill_credit();
+    // Per task: until when it ran last, how long in all, and its longest wait.
+    let mut seen = slots
+        .each_ref()
+        .map(|slot| (slot.id, level(slot), 0u64, 0u64, 0u64));
+    let mut queue = VecDeque::from(slots);
+    let mut now = 0u64;
+    for _ in 0..4_000 {
+        let Some((task, mut slot)) = pick_next_slot(Some(&BoostScheduler), id, &mut queue) else {
+            return Err("no task was picked");
+        };
+        slot.settle_for_dispatch(cpu);
+        slot.advance_vfloor(cpu);
+        note_dispatch(cpu, &slot);
+        let run = crate::user_policy::request_slice_cycles(&slot);
+        slot.charge_dispatch(run);
+        BoostScheduler.on_task_runtime(
+            id,
+            TaskRuntime {
+                task,
+                cycles: run,
+                reason: slot.dispatch_reason,
+            },
+        );
+        slot.dispatch_reason = DispatchReason::Policy;
+        for (id, _, until, ran, longest) in &mut seen {
+            if *id == slot.id {
+                *longest = (*longest).max(now - *until);
+                *until = now + run;
+                *ran += run;
+            }
+        }
+        now += run;
+        queue.push_back(slot);
+    }
+    let bound = credit_cap() as u64 + cycles(100 * MS);
+    for (_, level, until, ran, longest) in seen {
+        if level == 0 {
+            check(
+                longest.max(now - until) <= bound,
+                "a task without a boost waited too long",
+            )?;
+            check(
+                ran >= now / 10,
+                "a task without a boost got too little time",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// With everything tuned in favour of boosted tasks, and three of them that
+/// never sleep, a task without a boost still gets its turns.
+fn smoke_boost_extreme_tuning_starves_nobody() -> TestResult {
+    with_boost(|cpu| {
+        for tunable in [
+            &CREDIT_NS,
+            &DISCOUNT_SHIFT,
+            &REFILL_PCT,
+            &SATURATED_REFILL_PCT,
+            &ROUND_NS,
+            &MIN_SLICE_NS,
+        ] {
+            tunable.set(u64::from(tunable.range().1));
+        }
+        let floor = 1_000 * BASE;
+        crate::bump_vfloor(cpu, SchedClass::Default, floor);
+        check_turns(
+            cpu,
+            [
+                boosted(3, floor),
+                boosted(3, floor),
+                boosted(3, floor),
+                boosted(0, floor),
+            ],
+        )
+    })
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_boost_extreme_tuning_starves_nobody
+);
+
+/// With the longest base slice and no discount, a boosted task must not take
+/// the floor and the tasks that wait with it: tasks of different slices then
+/// waited for seconds, on a fast counter ([`reach`]).
+fn smoke_boost_long_base_slice_starves_nobody() -> TestResult {
+    crate::tunables::set_base_slice_ns(crate::tunables::MAX_SLICE_NS);
+    let result = with_boost(|cpu| {
+        DISCOUNT_SHIFT.set(0);
+        let floor = 100_000 * BASE;
+        crate::bump_vfloor(cpu, SchedClass::Default, floor);
+        let own_slice = || {
+            let mut slot = crate::user_policy::tests::slot_with_slice(cycles(10 * MS));
+            slot.vruntime = floor;
+            slot
+        };
+        check_turns(
+            cpu,
+            [
+                boosted(3, floor),
+                own_slice(),
+                own_slice(),
+                boosted(0, floor),
+            ],
+        )
+    });
+    crate::tunables::__reset_base_slice();
+    result
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_boost_long_base_slice_starves_nobody
+);
 
 /// The policy can be chosen by name, and leaves nothing behind.
 fn smoke_boost_policy_installs_and_leaves() -> TestResult {

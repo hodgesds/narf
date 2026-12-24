@@ -52,6 +52,8 @@
 //!   are never conflated in one read.
 //! - `features`, `base_slice_ns`, `tunable_scaling`, `migration_cost_ns`,
 //!   `nr_migrate` (rw) — the Linux knobs NARF honours (`sched_linux`).
+//! - `boost/` — a directory with the values of the boost policy that can be
+//!   tuned (`sched_boost`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -68,6 +70,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 mod blk_mq;
+mod sched_boost;
 mod sched_linux;
 mod tree;
 pub use sched_linux::sched_base_slice_ns;
@@ -391,7 +394,8 @@ impl crate::FsInstance for DebugFs {
 // root is `simple_fill_super`'s inode 1 (fs/libfs.c) and whose entries take
 // `get_next_ino()` numbers when created (`debugfs_get_inode`,
 // fs/debugfs/inode.c). NARF's tree is fixed, so the numbers are assigned by
-// position in creation order: root 1, `sched/` 2, knob `i` 3 + i.
+// position in creation order: root 1, `sched/` 2, knob `i` 3 + i, and
+// `sched/boost/` and its files from `sched_boost::INO`.
 const DEBUGFS_ROOT_INO: u64 = 1;
 const DEBUGFS_SCHED_INO: u64 = 2;
 static DEBUGFS_DEV: crate::inode_id::LazyAnonDev = crate::inode_id::LazyAnonDev::new();
@@ -491,7 +495,7 @@ impl DirOps for DebugRoot {
     }
 }
 
-/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`].
+/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`], then `boost/`.
 #[derive(Debug)]
 struct SchedDir;
 
@@ -508,11 +512,18 @@ impl DirOps for SchedDir {
             .find(|k| k.name == name)
             .map(|k| Arc::new(KnobFile { knob: k }) as Arc<dyn FileOps>)
     }
+    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        (name == "boost").then(|| Arc::new(sched_boost::BoostDir) as Arc<dyn DirOps>)
+    }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        Box::new(SCHED_KNOBS.iter().map(|k| DirEntry {
+        let knobs = SCHED_KNOBS.iter().map(|k| DirEntry {
             name: k.name.into(),
             file_type: FileType::File,
-        }))
+        });
+        Box::new(knobs.chain(core::iter::once(DirEntry {
+            name: "boost".into(),
+            file_type: FileType::Dir,
+        })))
     }
 }
 

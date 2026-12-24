@@ -79,6 +79,12 @@ fair slice that `sched_getattr` and `sched_rr_get_interval` report
 (`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
 reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
 with CPUs) is 0444.
+`sched/boost/` has one 0644 file per value of the boost policy that can be tuned
+(`narf_scheduler::BOOST_TUNABLES`: `name()`, `range()`, `get()`, `set(u64) ->
+bool`). They parse as the `u32` files do, but a value outside the file's range
+fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
+exist under every policy, and only the boost policy uses them. What each does is
+in `scheduler/specification/scheduling-policies.md` §5.1.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

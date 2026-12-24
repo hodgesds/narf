@@ -140,6 +140,7 @@ pub use accounting::{
 pub use admission::{realtime_bandwidth, AdmissionError, RealtimeBandwidth, RT_CPU_LIMIT_PPM};
 pub use affinity::{Affinity, CpuId, CpuSet};
 pub use blocking::blocking_io_waker;
+pub use boost::tunables::{BoostTunable, BOOST_TUNABLES};
 pub use boost::BoostScheduler;
 pub use budget::{
     BudgetAccount, BudgetEligibility, BudgetView, ChargeOutcome, CpuBudget, ExhaustionPolicy,

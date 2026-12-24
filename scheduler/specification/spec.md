@@ -811,7 +811,9 @@ leaves the choice to `pick_next`. A run granted like this is reported as
 first base slice, and moves the CPU's virtual-time floor to one base slice
 behind it at most. Only
 `BoostScheduler` implements it: `scheduling-policies.md` §5.1 says whom it
-prefers and what limits that. `SchedRow::boost_level` and
+prefers and what limits that. `BOOST_TUNABLES` lists its values that can change at
+run time, each a `BoostTunable` with `name()`, `range()`, `get()` and
+`set(value: u64) -> bool`, which refuses what is out of range. `SchedRow::boost_level` and
 `CurrentTask::boost_level` are its input, 0 under every other policy.
 
 `on_task_runtime` receives the core's already-computed charged TSC cycles,

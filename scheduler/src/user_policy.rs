@@ -1069,6 +1069,15 @@ pub(crate) mod tests {
         ))
     }
 
+    /// [`slot`] with a slice of its own, as `sched_setattr` gives it.
+    pub(crate) fn slot_with_slice(cycles: u64) -> crate::TaskSlot {
+        let mut slot = slot();
+        if let Some(user) = slot.user_scheduling.as_mut() {
+            user.config.slice_cycles = cycles;
+        }
+        slot
+    }
+
     /// A runnable user task of the default class, on this CPU and in no queue.
     pub(crate) fn slot() -> crate::TaskSlot {
         let id = alloc_user_task_id();
