@@ -2470,11 +2470,25 @@ pub struct UserPagePin {
 
 #[derive(Debug)]
 enum UserPageOwner {
+    /// `FOLL_PIN`.
     Base,
+    /// `FOLL_GET`: see [`AddressSpace::get_user_page`].
+    Got,
     Huge(crate::hugepage::HugeFrame),
 }
 
-/// Why [`AddressSpace::pin_user_page`] and its write variant take no pin.
+/// What a page is held for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldFor {
+    /// [`AddressSpace::get_user_page`].
+    Get,
+    /// [`AddressSpace::pin_user_page`].
+    Read,
+    /// [`AddressSpace::pin_user_page_for_write`].
+    Write,
+}
+
+/// Why [`AddressSpace::pin_user_page`] and its variants take no pin.
 #[derive(Debug)]
 enum PinRefusal {
     /// No resident page of ordinary RAM that the process may read.
@@ -2535,6 +2549,7 @@ impl Drop for UserPagePin {
     fn drop(&mut self) {
         match self.owner {
             UserPageOwner::Base => crate::frame::cow::unpin_ref(self.phys),
+            UserPageOwner::Got => crate::frame::cow::put_ref(self.phys),
             UserPageOwner::Huge(frame) => crate::hugepage::free_hugepage(frame),
         }
     }
@@ -14444,10 +14459,12 @@ impl AddressSpace {
                         let selected = if page.raw() == 0 {
                             false
                         } else {
-                            // Sample before retain: pin release publishes its
-                            // owner decrement before clearing this marker, so
-                            // no unprotected mapping is missed.
-                            let pinned = crate::frame::cow::is_pinned(*page);
+                            // Sample both markers before retain: their
+                            // release publishes its owner decrement before
+                            // clearing the marker, so no unprotected mapping
+                            // is missed.
+                            let pinned = crate::frame::cow::is_dma_pinned(*page);
+                            let got = crate::frame::cow::is_got(*page);
                             if pinned {
                                 match copy_pinned_for_child(*page) {
                                     Ok(copy) => copies.push((page_index, copy)),
@@ -14458,7 +14475,11 @@ impl AddressSpace {
                                 }
                                 false
                             } else {
-                                retain.retain(*page) && writable
+                                // A page a pipe holds is shared like any
+                                // other. The pipe is an owner beside the
+                                // mapping, so more than one owner does not say
+                                // that the parent's leaf is read-only already.
+                                (retain.retain(*page) || got) && writable
                             }
                         };
                         if selected {
@@ -16805,8 +16826,22 @@ impl AddressSpace {
     /// mapping lock still excludes unmap, replacement, COW and reclaim.
     /// Lazy pages must first be faulted in by the caller's guarded user access.
     /// Device/PFN and other special mappings cannot become pipe-owned RAM.
+    ///
+    /// For a device or a guest (`FOLL_PIN`): fork copies the page for the
+    /// child, and the pin keeps showing what the process has at the address.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin> {
-        self.pin_page(vaddr, false).ok()
+        self.pin_page(vaddr, HoldFor::Read).ok()
+    }
+
+    /// [`Self::pin_user_page`] for a holder that keeps the bytes and not the
+    /// address (`FOLL_GET`), as `vmsplice` does (`iter_to_pipe`,
+    /// `fs/splice.c`). Fork shares the page and makes it read-only in the
+    /// parent. The holder is one more owner, so the next write there goes to a
+    /// copy (`wp_can_reuse_anon_folio`, `mm/memory.c`), and the holder keeps
+    /// the page as it was. LINUX-GAP: a private huge page is still copied for
+    /// the child, as for a pin.
+    pub fn get_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin> {
+        self.pin_page(vaddr, HoldFor::Get).ok()
     }
 
     /// [`Self::pin_user_page`] for a device or a guest that will write to the
@@ -16838,7 +16873,7 @@ impl AddressSpace {
                     hook(self);
                 }
             }
-            match self.pin_page(vaddr, true) {
+            match self.pin_page(vaddr, HoldFor::Write) {
                 Ok(pin) => return Some(pin),
                 Err(PinRefusal::NotWritable) => core::hint::spin_loop(),
                 Err(PinRefusal::NoPage) => return None,
@@ -16847,9 +16882,10 @@ impl AddressSpace {
         None
     }
 
-    /// The pin and, for `write`, the look at the page's writability, in one
+    /// The pin and, for a write, the look at the page's writability, in one
     /// hold of the lock that serializes every change to either.
-    fn pin_page(&self, vaddr: VirtAddr, write: bool) -> Result<UserPagePin, PinRefusal> {
+    fn pin_page(&self, vaddr: VirtAddr, hold: HoldFor) -> Result<UserPagePin, PinRefusal> {
+        let write = hold == HoldFor::Write;
         // A shared-page migration locks all transaction shards. Exclude pin
         // acquisition until its complete cross-address-space move commits.
         let _shared = lock_address_space_shared_mapping_transaction(self.identity());
@@ -16904,11 +16940,16 @@ impl AddressSpace {
             // Shared-memory/file owners also retire RAM via free_frame. Hold
             // the physical allocation itself, independent of their mapping
             // registries (which may disappear after close + munmap).
-            crate::frame::cow::pin_ref(phys);
-            return Ok(UserPagePin {
-                phys,
-                owner: UserPageOwner::Base,
-            });
+            let owner = if hold == HoldFor::Get {
+                if !crate::frame::cow::get_ref(phys) {
+                    return Err(PinRefusal::NoPage);
+                }
+                UserPageOwner::Got
+            } else {
+                crate::frame::cow::pin_ref(phys);
+                UserPageOwner::Base
+            };
+            return Ok(UserPagePin { phys, owner });
         }
         drop(regions);
         let huge = self.huge_regions.lock();

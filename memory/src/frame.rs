@@ -5410,14 +5410,15 @@ pub mod cow {
     #[repr(align(64))]
     struct FlatCowSlot {
         state: AtomicU64,
-        // Lifetime holds such as vmsplice do not write-protect the original
-        // mapping. Fork must distinguish them from existing COW mappings.
+        // Holds for a device or a guest (`FOLL_PIN`). Fork copies such a page
+        // for the child, so it must tell them from other owners.
         pins: AtomicU32,
         // Physical provenance is independent of COW/pin ownership and survives
         // reuse. Zero means unknown; registered RAM stores node + 1. This fits
         // in the existing padding, keeping the 64-byte descriptor unchanged.
         // The top bit is the frame's page-table mark (`PAGE_TABLE_BIT`, Linux
-        // `PG_table`); the node lives in the bits below it.
+        // `PG_table`); the node lives in the low byte (`NODE_MASK`); the bits
+        // between count the holds without a pin (`GET_MASK`, `FOLL_GET`).
         node_plus_one: AtomicU32,
         // Independent slab bookkeeping. Zeroed before publication, protected
         // exclusively by the owning slab size-class lock, never by COW locks.
@@ -5548,8 +5549,34 @@ pub mod cow {
     const FLAT_COUNT_MASK: u64 = 0xFFFF_FFFF;
 
     type PinMap = alloc::collections::BTreeMap<u64, u32>;
-    static SPILL_PINS: [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS] =
-        [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+    type SpillPins = [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS];
+    static SPILL_PINS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+    static SPILL_GETS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+
+    fn spill_add(table: &SpillPins, key: u64) {
+        let mut guard = table[ref_shard(key)].lock();
+        *guard
+            .get_or_insert_with(PinMap::new)
+            .entry(key)
+            .or_default() += 1;
+    }
+
+    fn spill_sub(table: &SpillPins, key: u64) {
+        let mut guard = table[ref_shard(key)].lock();
+        let map = guard.as_mut().expect("registered user-page pin");
+        let count = map.get_mut(&key).expect("registered user-page pin");
+        *count -= 1;
+        if *count == 0 {
+            map.remove(&key);
+        }
+    }
+
+    fn spill_has(table: &SpillPins, key: u64) -> bool {
+        table[ref_shard(key)]
+            .lock()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&key))
+    }
 
     #[inline]
     fn flat_entry(key: u64) -> Option<&'static FlatCowSlot> {
@@ -5579,13 +5606,19 @@ pub mod cow {
     /// topology locks, or heap allocation occur on this path.
     #[inline]
     pub(super) fn cached_node_for_phys(key: u64) -> Option<usize> {
-        (flat_entry(key)?.node_plus_one.load(Ordering::Relaxed) & !PAGE_TABLE_BIT)
+        (flat_entry(key)?.node_plus_one.load(Ordering::Relaxed) & NODE_MASK)
             .checked_sub(1)
             .map(|node| node as usize)
     }
 
     /// Page-table mark in `FlatCowSlot::node_plus_one` (Linux `PG_table`).
     const PAGE_TABLE_BIT: u32 = 1 << 31;
+    /// The node plus one in `FlatCowSlot::node_plus_one`.
+    const NODE_MASK: u32 = 0xFF;
+    const _: () = assert!(super::MAX_NUMA_NODES < NODE_MASK as usize);
+    /// One hold without a pin in `FlatCowSlot::node_plus_one`, and all of them.
+    const GET_UNIT: u32 = NODE_MASK + 1;
+    const GET_MASK: u32 = !(PAGE_TABLE_BIT | NODE_MASK);
 
     /// Mark or unmark `key` as a page-table frame in its flat slot, in O(1).
     /// `false` when the frame has no flat slot (hot-plugged RAM, or before
@@ -5617,18 +5650,15 @@ pub mod cow {
         flat_entry(key).map(|slot| slot.node_plus_one.load(Ordering::Acquire) & PAGE_TABLE_BIT != 0)
     }
 
-    /// Retain RAM independently of its mappings. The caller holds the mapping
-    /// lock so fork cannot observe the count increment before pin publication.
+    /// Retain RAM independently of its mappings (`FOLL_PIN`). The caller holds
+    /// the mapping lock so fork cannot observe the count increment before pin
+    /// publication.
     pub(crate) fn pin_ref(phys: PhysAddr) {
         inc_ref(phys);
         if let Some(pins) = flat_pins(phys.raw()) {
             pins.fetch_add(1, Ordering::Release);
         } else {
-            let mut guard = SPILL_PINS[ref_shard(phys.raw())].lock();
-            *guard
-                .get_or_insert_with(PinMap::new)
-                .entry(phys.raw())
-                .or_default() += 1;
+            spill_add(&SPILL_PINS, phys.raw());
         }
     }
 
@@ -5641,23 +5671,65 @@ pub mod cow {
             let previous = pins.fetch_sub(1, Ordering::AcqRel);
             assert_ne!(previous, 0, "unbalanced user-page pin");
         } else {
-            let mut guard = SPILL_PINS[ref_shard(phys.raw())].lock();
-            let map = guard.as_mut().expect("registered user-page pin");
-            let count = map.get_mut(&phys.raw()).expect("registered user-page pin");
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&phys.raw());
-            }
+            spill_sub(&SPILL_PINS, phys.raw());
         }
     }
 
+    /// [`pin_ref`] for a holder that only reads and does not need the page to
+    /// stay the mapping's (`FOLL_GET`, a pipe buffer): fork shares the page
+    /// like any other. `false`, and nothing held, when the count is full, as
+    /// `try_get_folio` fails.
+    pub(crate) fn get_ref(phys: PhysAddr) -> bool {
+        if let Some(slot) = flat_entry(phys.raw()) {
+            let counted =
+                slot.node_plus_one
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                        if word & GET_MASK == GET_MASK {
+                            None
+                        } else {
+                            Some(word + GET_UNIT)
+                        }
+                    });
+            if counted.is_err() {
+                return false;
+            }
+        } else {
+            spill_add(&SPILL_GETS, phys.raw());
+        }
+        inc_ref(phys);
+        true
+    }
+
+    /// Undo [`get_ref`], in the order of [`unpin_ref`].
+    pub(crate) fn put_ref(phys: PhysAddr) {
+        super::free_frame(super::PhysFrame::new(phys));
+        if let Some(slot) = flat_entry(phys.raw()) {
+            let previous = slot.node_plus_one.fetch_sub(GET_UNIT, Ordering::AcqRel);
+            assert_ne!(previous & GET_MASK, 0, "unbalanced user-page hold");
+        } else {
+            spill_sub(&SPILL_GETS, phys.raw());
+        }
+    }
+
+    /// Whether anyone holds the frame beside its mappings, with [`pin_ref`] or
+    /// [`get_ref`]. Reclaim and migration leave such a frame where it is.
     pub(crate) fn is_pinned(phys: PhysAddr) -> bool {
+        is_dma_pinned(phys) || is_got(phys)
+    }
+
+    /// Whether [`pin_ref`] holds the frame (`folio_maybe_dma_pinned`).
+    pub(crate) fn is_dma_pinned(phys: PhysAddr) -> bool {
         match flat_pins(phys.raw()) {
             Some(pins) => pins.load(Ordering::Acquire) != 0,
-            None => SPILL_PINS[ref_shard(phys.raw())]
-                .lock()
-                .as_ref()
-                .is_some_and(|map| map.contains_key(&phys.raw())),
+            None => spill_has(&SPILL_PINS, phys.raw()),
+        }
+    }
+
+    /// Whether [`get_ref`] holds the frame.
+    pub(crate) fn is_got(phys: PhysAddr) -> bool {
+        match flat_entry(phys.raw()) {
+            Some(slot) => slot.node_plus_one.load(Ordering::Acquire) & GET_MASK != 0,
+            None => spill_has(&SPILL_GETS, phys.raw()),
         }
     }
 
