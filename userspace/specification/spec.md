@@ -33,7 +33,8 @@ poll and epoll registrations (`sync_file_poll`'s one fence callback), and
 publishes no re-poll deadline. It becomes readable after every leaf has
 terminated. The watch waits for a time-based leaf with a timer at its signal
 time, and for a device leaf with its completion hint, rechecking every 1 ms
-(the only wake for a fence without a hint).
+(the only wake for a fence without a hint). It runs on any CPU, as Linux runs
+the callback wherever the fence signals.
 
 #### Shared L3 cache allocation
 

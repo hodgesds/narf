@@ -919,6 +919,43 @@ fn sync_eventfd() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/drm-sync", sync_eventfd);
 
+/// The watch of a fence behind a SYNCOBJ_EVENTFD may run on any CPU: with this
+/// one, the boot CPU, stuck in one long poll, the eventfd is signalled still.
+fn sync_eventfd_is_signalled_without_the_boot_cpu() -> TestResult {
+    let files = Files::default();
+    let table = IrqSafeSpinLock::new(SyncObjTable::new());
+    let handle = table.lock().create(0).unwrap();
+    let core = table.lock().get(handle).unwrap().core().clone();
+    let gate = fence();
+    core.replace_fence(Some(gate.clone()));
+    let eventfd = Arc::new(Plain(Some(AtomicU32::new(0))));
+    let fd = files.install_file(eventfd.clone(), true).unwrap();
+    let count = || eventfd.0.as_ref().unwrap().load(Ordering::SeqCst);
+    let mut request = [0u8; 24];
+    request[0..4].copy_from_slice(&handle.to_le_bytes());
+    request[16..20].copy_from_slice(&fd.to_le_bytes());
+    let mut registered = false;
+    let signalled = narf_scheduler::__wait_off_this_cpu_for_test(
+        || {
+            registered = ioctl_files(0xcf, &mut request, &table, &files) == Ok(0) && count() == 0;
+            gate.signal();
+        },
+        || count() == 1,
+        5_000_000_000,
+    );
+    if !registered {
+        return TestResult::Fail("the eventfd was not left waiting for the pending fence");
+    }
+    if !signalled {
+        return TestResult::Fail("the watch of the fence waited for the boot CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_eventfd_is_signalled_without_the_boot_cpu
+);
+
 /// DRM_CAP_SYNCOBJ_TIMELINE: 1 on amdgpu, 0 in the generic table.
 fn sync_timeline_cap() -> TestResult {
     let cap = crate::drm::ioctl::drm_cap::SYNCOBJ_TIMELINE;

@@ -1315,7 +1315,7 @@ pub mod dma_buf {
     // dynamic_importers(), invalidate_mappings() -> notified count
     // dma_buf_poll: poll_readiness() -> u32, arm_readiness(id, interest,
     // &Waker) -> Poll<u32>, arm_readiness_persistent(..) -> u32,
-    // disarm_readiness(id)
+    // disarm_readiness(id); the fence callback's task runs on any CPU
     pub trait DmaBufAttachOps: Send + Sync { fn invalidate_mappings(&self); }
     pub enum DmaDataDirection { Bidirectional, ToDevice, FromDevice }
     // from_sync_flags(flags) -> Option<Self>, cpu_reads(), cpu_writes()

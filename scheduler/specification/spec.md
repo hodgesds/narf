@@ -1540,6 +1540,46 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
   permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
   as an interrupt thread follows its interrupt.
+- **Kernel tasks and the boot CPU.** A Linux kthread runs anywhere unless
+  something binds it. `spawn`, `spawn_stackful` and `TaskSpec::unthrottled`
+  still bind a kernel task to CPU 0, because most were written for one CPU: no
+  two of them run at once, and what they share may count on that. A task leaves
+  CPU 0 one by one, at its spawn site, with `TaskSpec::kernel_any()`, once these
+  hold for it:
+  - Everything it shares with another task or with an interrupt handler is
+    behind a lock or an atomic, and nothing depends on two tasks taking turns:
+    no unlocked state that is only consistent between two `.await`s, no order
+    of two tasks that comes from their order in one queue.
+  - A waker is stored before the condition is looked at again. On one CPU
+    nothing runs between the two; from another CPU the wake can fall there.
+  - Two spinlocks are always taken in the same order. On one CPU the two orders
+    never meet, on two CPUs they deadlock.
+  - It keeps nothing of one CPU (`current_cpu()`, per-CPU state, registers)
+    across an `.await`, and does not have to run where an interrupt is
+    delivered or on CPU 0. Linux runs the work of ACPI GPEs on CPU 0
+    (`acpi_os_execute`), because the SMI it can cause corrupts memory elsewhere
+    on some machines.
+  - One side that clears a flag and then looks for work, and another that adds
+    work and then looks at the flag, use `SeqCst` on both sides. A release
+    store and a later acquire load may change places, on x86_64 too, which one
+    CPU never shows.
+  - Its spawner needs nothing done before the task starts: it can start before
+    the spawning function returns.
+  - It may run while the devices sleep. A suspend runs on CPU 0 without a turn
+    for its other tasks, but not for those elsewhere, so a task that uses a
+    device stops for the suspend itself (Linux: a freezable kthread or a PM
+    notifier). No poll of it takes long: a CPU has 100 ms to come between two
+    polls when it is parked.
+  - Its deepest poll fits in 64 KiB. A task without a stack of its own is polled
+    on the executor's, which is 128 KiB on the boot CPU of aarch64 and 64 KiB
+    on every other CPU.
+
+  Code that a system call runs too meets these on x86_64, where user tasks run
+  on every CPU on stacks of 64 KiB. aarch64 keeps user tasks on CPU 0, so there
+  the kernel task that moves is the first to run it elsewhere. A test uses
+  `__wait_off_this_cpu_for_test` to show that such a task needs no turn on the
+  boot CPU; kernel tests otherwise run with work stealing off, where every task
+  stays on the CPU that spawned it.
 - **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
   `select_task_rq_fair`, for a new process and a new thread alike
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
