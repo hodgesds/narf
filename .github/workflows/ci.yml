@@ -203,7 +203,7 @@ jobs:
       # where cargo-narf is already built, instead of paying a
       # separate plan job wave. Fail loudly on malformed output
       # (the musl-build silent-zero-jobs lesson): a full run must
-      # produce the 9 fixed groups; an affected run may legitimately
+      # produce every fixed group; an affected run may legitimately
       # produce [] when every affected tag is GPU-excluded, and the
       # tier summary below names that as skipped, not passed.
       - name: Enumerate kernel-test groups
@@ -1382,7 +1382,7 @@ jobs:
   # the serial --split job did. Groups come from
   # `cargo narf ci kernel-test-groups` (compute-affected job):
   # up to 12 affected tags boot tag by tag, four to a job; more run
-  # the whole fixed groups they touch, all nine on full runs. GPU fixtures stay
+  # the whole fixed groups they touch, all eleven on full runs. GPU fixtures stay
   # excluded here and run in kernel-test-gpu on the same artifact.
   kernel-test-build:
     name: kernel-test build / ${{ matrix.arch }}
@@ -1487,8 +1487,8 @@ jobs:
 
       # One group, one verdict file for the aggregate. --split
       # boots once per include entry, each capped by
-      # XTASK_QEMU_GROUP_TIMEOUT_SECS (900s, unchanged: the btrfs
-      # and wireless groups measure ~15 min guest). The empty-
+      # XTASK_QEMU_GROUP_TIMEOUT_SECS (900s, unchanged: the
+      # btrfs group measures ~15 min guest on x86_64). The empty-
       # include core group boots once with only its exclude list.
       # --kernel-tests-only: phase 2 lives in the aggregate.
       - name: kernel-test group ${{ matrix.group.label }} (${{ matrix.arch }})

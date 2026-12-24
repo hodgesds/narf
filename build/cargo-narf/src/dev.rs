@@ -9017,6 +9017,8 @@ mod kernel_test_split_tests {
             "drivers/fs/ext2",
             "drivers/gpu",
             "drivers/wireless/ath11k",
+            "drivers/wireless/iwlwifi",
+            "drivers/wireless/iwlwifi/gen2/ba",
             "drivers/nvme",
             "drivers/usb",
             "filesystem/page_cache",
@@ -9056,6 +9058,8 @@ mod kernel_test_split_tests {
         assert_eq!(label_of("drivers/fs/ext2"), "filesystem");
         assert_eq!(label_of("drivers/gpu"), "drivers-rest");
         assert_eq!(label_of("drivers/wireless/ath11k"), "drivers-wireless");
+        assert_eq!(label_of("drivers/wireless/iwlwifi/mlo"), "iwlwifi");
+        assert_eq!(label_of("drivers/wireless/iwlwifi/gen2/ba"), "iwlwifi-gen2");
         assert_eq!(label_of("memory"), "core");
         assert_eq!(label_of("some/future/subsystem"), "core");
     }
@@ -9071,7 +9075,7 @@ mod kernel_test_split_tests {
     #[test]
     fn ci_groups_full_run_is_the_fixed_partition() {
         let groups = ci_kernel_test_groups(None, Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 9);
+        assert_eq!(groups.len(), 11);
         let core = groups.iter().find(|g| g.label == "core").unwrap();
         assert_eq!(core.subsystems, "");
         assert!(core.exclude.split(',').any(|e| e == "drivers/gpu"));
@@ -9093,7 +9097,7 @@ mod kernel_test_split_tests {
         assert_eq!(groups[0].slug, "0-frame");
 
         // A few tags share a job, in order, none lost or repeated.
-        let tags = ["drivers/wireless/iwlwifi", "frame", "wireless", "abi", "io"];
+        let tags = ["drivers/wireless/rtw88", "frame", "wireless", "abi", "io"];
         let groups = ci_kernel_test_groups(Some(&tags.join(",")), Some("drivers/gpu")).unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].label, "shard-1");
@@ -9125,13 +9129,41 @@ mod kernel_test_split_tests {
         // It spans several fixed groups, so it runs as those.
         let groups = ci_kernel_test_groups(Some("drivers"), Some("drivers/gpu")).unwrap();
         let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
-        for want in ["btrfs", "drivers-rest", "drivers-wireless"] {
+        for want in [
+            "btrfs",
+            "drivers-rest",
+            "drivers-wireless",
+            "iwlwifi",
+            "iwlwifi-gen2",
+        ] {
             assert!(labels.contains(&want), "{labels:?}");
         }
         assert!(!labels.contains(&"core") && !labels.contains(&"bpf"));
         assert!(groups
             .iter()
             .all(|g| g.exclude.split(',').any(|e| e == "drivers/gpu")));
+    }
+
+    #[test]
+    fn ci_groups_replace_only_the_tags_that_span_groups() {
+        // `drivers/wireless` runs as the three groups that hold it, a tag one
+        // of them covers does not run twice, and the rest stay their own boots.
+        let groups = ci_kernel_test_groups(
+            Some("frame,drivers/wireless,drivers/wireless/rtw/x,io"),
+            Some("drivers/gpu"),
+        )
+        .unwrap();
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["iwlwifi-gen2", "iwlwifi", "drivers-wireless", "shard-1"]
+        );
+        assert_eq!(groups[3].subsystems, "frame,io");
+
+        // `drivers/fs` brings the whole filesystem group.
+        let groups = ci_kernel_test_groups(Some("filesystem/xattr,drivers/fs"), None).unwrap();
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, ["btrfs", "filesystem"]);
     }
 
     #[test]
@@ -9440,7 +9472,7 @@ fn kernel_test_timeout_secs() -> u64 {
 /// slowest group's measured time: headroom for TCG variance and host
 /// load, while a hang in any group costs at most 900 s instead of the
 /// whole phase's 2400 s — and the other groups still run and report.
-/// A healthy split run totals ≈880 s of guest time plus nine short
+/// A healthy split run totals ≈880 s of guest time plus eleven short
 /// boots, well inside the kernel-test job's 60-minute limit.
 fn kernel_test_group_timeout_secs() -> u64 {
     std::env::var("XTASK_QEMU_GROUP_TIMEOUT_SECS")
@@ -9481,6 +9513,13 @@ struct GroupSpec {
 /// ≈125 s, syscall_abi ≈70 s, bpf ≈60 s, net ≈55 s, drivers/wireless
 /// ≈35 s, filesystem + drivers/fs remainder ≈30 s, drivers-rest ≈20 s,
 /// core ≈60 s.
+///
+/// iwlwifi boots apart from the other wireless drivers, in two halves. The
+/// wireless fixtures keep the DMA buffers of a device dropped while armed, as
+/// the drivers do, and one guest did not have enough for all of them: about
+/// 3700 tests used up aarch64's 1 GiB, so that 301 iwlwifi tests skipped and
+/// 14 failed on "DMA allocation failed", and x86_64 ran out in the last part
+/// of iwlwifi. In one boot they also took 905 s on x86_64, past the cap.
 const FULL_SUITE_GROUPS: &[(&str, &[&str], &[&str])] = &[
     ("btrfs", &["drivers/fs/btrfs"], &[]),
     ("userspace", &["userspace"], &[]),
@@ -9492,7 +9531,17 @@ const FULL_SUITE_GROUPS: &[(&str, &[&str], &[&str])] = &[
         &["filesystem", "drivers/fs"],
         &["drivers/fs/btrfs"],
     ),
-    ("drivers-wireless", &["drivers/wireless"], &[]),
+    ("iwlwifi-gen2", &["drivers/wireless/iwlwifi/gen2"], &[]),
+    (
+        "iwlwifi",
+        &["drivers/wireless/iwlwifi"],
+        &["drivers/wireless/iwlwifi/gen2"],
+    ),
+    (
+        "drivers-wireless",
+        &["drivers/wireless"],
+        &["drivers/wireless/iwlwifi"],
+    ),
     (
         "drivers-rest",
         &["drivers"],
@@ -9548,10 +9597,9 @@ fn subsystem_prefix_selected(have: &str, want: &str) -> bool {
 /// Whether `group`'s filters select `subsystem`, under the guest's
 /// semantics: selected by any include entry (or by the empty include,
 /// which selects everything), and not excluded by any exclude entry.
-/// Test-only: it exists so the unit tests can prove the full-suite
-/// table partitions the registry exactly; group boots themselves are
-/// selected by the guest from the same filters.
-#[cfg(test)]
+/// The unit tests also prove with it that the full-suite table partitions
+/// the registry exactly; group boots themselves are selected by the guest
+/// from the same filters.
 fn group_selects(group: &GroupSpec, subsystem: &str) -> bool {
     (group.include.is_empty()
         || group
@@ -9626,7 +9674,7 @@ struct CiKernelTestGroup {
 /// Up to this many deduped tags an affected selection boots tag by tag.
 /// Above it the selection runs the fixed full-suite groups it touches
 /// instead: a boot costs ~25 s and a job ~2 min of setup before any test
-/// runs, and the whole nine-group suite is nine jobs, so a wide selection
+/// runs, and the whole eleven-group suite is eleven jobs, so a wide selection
 /// is cheaper as whole groups than as dozens of single-tag boots.
 const CI_KERNEL_TEST_TAG_MODE_MAX: usize = 12;
 /// Tags per job in tag mode. Each job boots once per tag (`--split`), so
@@ -9687,40 +9735,44 @@ fn ci_kernel_test_groups(
             })
             .collect();
         // A tag above a fixed group (`drivers`) holds several groups' worth of
-        // tests, more than one boot's time limit is sized for.
-        let spans_groups = kept.iter().any(|tag| {
-            FULL_SUITE_GROUPS.iter().any(|(_, include, _)| {
-                include
-                    .iter()
-                    .any(|w| *w != tag.as_str() && subsystem_prefix_selected(w, tag))
-            })
-        });
-        if kept.len() <= CI_KERNEL_TEST_TAG_MODE_MAX && !spans_groups {
-            // The btrfs postflight checks the disk image its job's last boot
-            // left behind, so btrfs tests get a job to themselves.
-            let (btrfs, rest): (Vec<String>, Vec<String>) = kept.into_iter().partition(|tag| {
-                subsystem_prefix_selected(tag, BTRFS_SUBSYSTEM)
-                    || subsystem_prefix_selected(BTRFS_SUBSYSTEM, tag)
-            });
-            btrfs
-                .chunks(1)
-                .chain(rest.chunks(CI_KERNEL_TEST_SHARD_TAGS))
-                .enumerate()
-                .map(|(idx, chunk)| GroupSpec {
-                    label: match chunk {
-                        [tag] => tag.clone(),
-                        _ => format!("shard-{}", idx + 1),
-                    },
-                    include: chunk.to_vec(),
-                    exclude: caller_exclude.clone(),
-                })
-                .collect()
+        // tests, more than one boot's time limit is sized for: the groups it
+        // touches run in its place. A wide selection runs as whole groups too.
+        let (whole, tags): (Vec<String>, Vec<String>) = if kept.len() > CI_KERNEL_TEST_TAG_MODE_MAX
+        {
+            (kept, Vec::new())
         } else {
-            full_suite_groups(&caller_exclude)
-                .into_iter()
-                .filter(|group| kept.iter().any(|tag| group_touches(group, tag)))
-                .collect()
-        }
+            kept.into_iter().partition(|tag| {
+                FULL_SUITE_GROUPS.iter().any(|(_, include, _)| {
+                    include
+                        .iter()
+                        .any(|w| *w != tag.as_str() && subsystem_prefix_selected(w, tag))
+                })
+            })
+        };
+        let mut specs: Vec<GroupSpec> = full_suite_groups(&caller_exclude)
+            .into_iter()
+            .filter(|group| whole.iter().any(|tag| group_touches(group, tag)))
+            .collect();
+        // The btrfs postflight checks the disk image its job's last boot
+        // left behind, so btrfs tests get a job to themselves.
+        let (btrfs, rest): (Vec<String>, Vec<String>) = tags
+            .into_iter()
+            .filter(|tag| !specs.iter().any(|group| group_selects(group, tag)))
+            .partition(|tag| subsystem_prefix_selected(tag, BTRFS_SUBSYSTEM));
+        let shards = btrfs
+            .chunks(1)
+            .chain(rest.chunks(CI_KERNEL_TEST_SHARD_TAGS))
+            .enumerate()
+            .map(|(idx, chunk)| GroupSpec {
+                label: match chunk {
+                    [tag] => tag.clone(),
+                    _ => format!("shard-{}", idx + 1),
+                },
+                include: chunk.to_vec(),
+                exclude: caller_exclude.clone(),
+            });
+        specs.extend(shards);
+        specs
     };
     let mut groups = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.into_iter().enumerate() {
