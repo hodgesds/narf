@@ -3065,12 +3065,15 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   fast RX descriptor's per-MSDU PHY rate is retained for STA_INFO); `Dp` keeps the peer table HTT maps
   (`ath11k_peer_map_event`) itself. NARF-stricter: truncated HTT T2H
   messages, link descriptors outside every bank, an L3 pad that runs
-  past the RX buffer, TX frames shorter than their header.
+  past the RX buffer, TX frames shorter than their header. Ring work counts
+  differ too, because they drive rescheduling:
+  `ath11k_dp_process_rxdma_err` returns the entries it processed (Linux
+  returns one more), and an entry that fails to parse on the RX,
+  REO-exception or WBM-error ring is charged against the budget.
 - DP Linux quirks kept on purpose (byte-for-byte): `TID 16` (non-QoS)
   is truncated to 0 by `FIELD_PREP` in TCL `info2`; `encrypt_type` is
   0 (WEP_40) for non-raw frames; `ath11k_hal_rx_msdu_link_desc_set`
-  ORs into the recycled SW2WBM entry's `info0`;
-  `ath11k_dp_process_rxdma_err` returns processed + 1; a continuation
+  ORs into the recycled SW2WBM entry's `info0`; a continuation
   buffer reaped when the ring ends mid-MPDU with no complete MSDU is
   stranded (removed from the IDR, not reposted) as in Linux;
   `ath11k_dp_process_rx_err`'s `drop` is not reset per entry, so after a
