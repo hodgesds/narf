@@ -3792,7 +3792,7 @@ static NORMAL_HAS_RAM: AtomicBool = AtomicBool::new(true);
 /// later adds RAM above 4 GiB does not move the default; that is
 /// conservative (a Dma32 frame serves every consumer) and matches the
 /// pre-zoning allocator, which drew from one pool.
-fn default_zone() -> buddy::Zone {
+pub(crate) fn default_zone() -> buddy::Zone {
     if buddy::early_ceiling_frame() != u64::MAX || !NORMAL_HAS_RAM.load(Ordering::Acquire) {
         buddy::Zone::Dma32
     } else {
@@ -6712,6 +6712,18 @@ pub fn zone_free(zone: buddy::Zone) -> usize {
         free += 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed);
     }
     free
+}
+
+/// Frames [`alloc_frame`] can hand out before the zone it draws from is down
+/// to its `high` watermark plus the lowmem reserve (the sum Linux's
+/// `__zone_watermark_ok` compares with); every free frame while both are
+/// unset. The refill gate in [`alloc_order0_on`] refuses at `min` plus the
+/// same reserve, so this reaches 0 first. Lock-free, a snapshot.
+pub(crate) fn frames_above_high_watermark() -> usize {
+    let zone = default_zone();
+    let floor = crate::reclaim::watermark_high_zone(zone)
+        .saturating_add(crate::reclaim::lowmem_reserve_pages());
+    zone_free(zone).saturating_sub(floor as usize)
 }
 
 /// Managed base pages in (`node`, `zone`). Lock-free ([`ZoneCounters`]).
