@@ -137,12 +137,7 @@ pub fn cpu_capacity(cpu: u32) -> u32 {
 
 /// Take new capacities into account (Linux `arch_rebuild_sched_domains`).
 pub fn rebuild_sched_domains() {
-    let topology = crate::topology::current();
-    topology.rebuild_capacity_domains();
-    if !topology.asym_capacity() {
-        // Where no frequency is measured, nothing else would.
-        crate::pelt::reset_clocks();
-    }
+    crate::topology::current().rebuild_capacity_domains();
 }
 
 /// Which level of a CPU's domains is Linux's `sd_asym_cpucapacity`: the lowest
@@ -320,13 +315,14 @@ impl SchedTopology {
 
     /// The clock of `cpu`'s load averages in 1/1024 (Linux
     /// `update_rq_clock_pelt`): the frequency that its tick has measured, if it
-    /// can, and its capacity.
-    pub(crate) fn scale_clock(&self, cpu: usize, frequency: Option<u32>) -> Option<u32> {
+    /// can, and its capacity. Every tick says it anew, also on equal CPUs, so
+    /// that a clock from the time when they were not lasts one tick at most.
+    pub(crate) fn scale_clock(&self, cpu: usize, frequency: Option<u32>) -> u32 {
+        let frequency = frequency.unwrap_or(SCHED_CAPACITY_SCALE);
         if !self.asym_capacity() {
             return frequency;
         }
-        let frequency = frequency.unwrap_or(SCHED_CAPACITY_SCALE);
-        Some(frequency * self.cpu_capacity(cpu) / SCHED_CAPACITY_SCALE)
+        frequency * self.cpu_capacity(cpu) / SCHED_CAPACITY_SCALE
     }
 
     #[inline]

@@ -163,16 +163,16 @@ kernel_test_in!(
 /// domain is the smallest one that has every capacity.
 fn smoke_sched_capacity_domains() -> TestResult {
     equal();
-    if MODEL.asym_capacity() || MODEL.scale_clock(0, None).is_some() {
+    if MODEL.asym_capacity() || MODEL.scale_clock(0, Some(512)) != 512 {
         return TestResult::Fail("a machine of equal CPUs counts as asymmetric");
     }
     big_little(false);
     if !MODEL.asym_capacity() || MODEL.capacity_span(1) != CpuMask::from_u64(0xff) {
         return TestResult::Fail("the domain of two clusters is not their node");
     }
-    if MODEL.scale_clock(0, None) != Some(LITTLE)
-        || MODEL.scale_clock(0, Some(512)) != Some(LITTLE / 2)
-        || MODEL.scale_clock(4, Some(512)) != Some(512)
+    if MODEL.scale_clock(0, None) != LITTLE
+        || MODEL.scale_clock(0, Some(512)) != LITTLE / 2
+        || MODEL.scale_clock(4, Some(512)) != 512
     {
         return TestResult::Fail("the clock of the load averages does not follow the capacity");
     }
@@ -200,6 +200,10 @@ fn smoke_sched_capacity_domains() -> TestResult {
     MODEL.rebuild_capacity_domains();
     if MODEL.asym_capacity() {
         return TestResult::Fail("equal capacities did not end the asymmetry");
+    }
+    // Nothing measures the frequency: the next tick has to end the slow clock.
+    if MODEL.scale_clock(0, None) != SCHED_CAPACITY_SCALE {
+        return TestResult::Fail("a CPU that is a whole one again keeps its slow clock");
     }
     TestResult::Pass
 }

@@ -644,13 +644,6 @@ impl Queue {
     }
 }
 
-/// Let every clock run at full speed again, until a tick finds another one.
-pub(crate) fn reset_clocks() {
-    for queue in &QUEUES {
-        queue.scale.store(CAPACITY, Ordering::Relaxed);
-    }
-}
-
 static FREQUENCY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Have the tick of every CPU call `measure` for the frequency at which it ran

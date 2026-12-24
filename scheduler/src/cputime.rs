@@ -710,7 +710,11 @@ pub(crate) fn load_tick() {
         let cpu = this_cpu();
         let scale = crate::pelt::measured_frequency(cpu);
         let scale = crate::topology::current().scale_clock(cpu, scale);
-        QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
+        QUEUES[cpu].tick(
+            narf_time::now_cycles(),
+            excluded_cycles(&CELLS[cpu]),
+            Some(scale),
+        );
     });
 }
 
