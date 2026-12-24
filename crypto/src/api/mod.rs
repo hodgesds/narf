@@ -819,7 +819,14 @@ fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
         })
         .or_else(|| {
             // A template instance named by its driver name
-            // (`cbc(des-generic)`), built on this lookup.
+            // (`hmac(md5-generic)`, `cbc(des-generic)`), built on this
+            // lookup.
+            if kind == Kind::Hash {
+                user::hmac_over_driver(driver);
+                if let Some(e) = find() {
+                    return Some(e);
+                }
+            }
             templates_sym::instantiate(driver, kind)?.ok()?;
             find()
         })

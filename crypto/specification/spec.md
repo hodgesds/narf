@@ -517,7 +517,8 @@ handles supply fresh kernel entropy for ordinary callers.
   slow, registers on the first lookup of its name rather than at
   boot); a template instance (`templates_net`, the block-cipher mode
   templates, the asymmetric templates below). `alloc_*_driver` with a
-  template driver name (`cbc(des-generic)`) instantiates it too.
+  template driver name (`hmac(md5-generic)`, `cbc(des-generic)`)
+  instantiates it too.
   Otherwise `NotFound`.
 - Asymmetric algorithms follow Linux 7.3's names and encodings
   (`api::asym`): `rsa` (DER `RSAPublicKey` / `RSAPrivateKey`, 512 to

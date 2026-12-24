@@ -209,7 +209,7 @@ pub fn unregister_unused(driver: &str) -> Option<bool> {
 /// Build `hmac(<driver>)` over the hash registered as `driver`, the
 /// template instantiation `crypto_lookup_template` performs when the
 /// argument is a driver name rather than an algorithm name.
-fn hmac_over_driver(name: &str) {
+pub(super) fn hmac_over_driver(name: &str) {
     let Some(inner) = name.strip_prefix("hmac(").and_then(|s| s.strip_suffix(')')) else {
         return;
     };
@@ -249,42 +249,32 @@ fn hmac_over_driver(name: &str) {
 /// the kind's `alloc_*_driver` / `alloc_*`.
 fn resolve<T>(
     name: &str,
-    kind: Kind,
     by_driver: fn(&str) -> Result<T, CryptoError>,
     by_name: fn(&str) -> Result<T, CryptoError>,
 ) -> Result<T, CryptoError> {
     ensure_generic();
     match by_driver(name) {
-        Err(CryptoError::NotFound) => {}
-        found => return found,
-    }
-    match by_name(name) {
-        Err(CryptoError::NotFound) if kind == Kind::Hash => {
-            hmac_over_driver(name);
-            by_driver(name)
-        }
-        other => other,
+        Err(CryptoError::NotFound) => by_name(name),
+        found => found,
     }
 }
 
 fn resolve_info(name: &str, kind: Kind) -> Result<AlgInfo, CryptoError> {
     use super::*;
     match kind {
-        Kind::Hash => resolve(name, kind, alloc_hash_driver, alloc_hash).map(|t| t.info().clone()),
+        Kind::Hash => resolve(name, alloc_hash_driver, alloc_hash).map(|t| t.info().clone()),
         Kind::Skcipher => {
-            resolve(name, kind, alloc_skcipher_driver, alloc_skcipher).map(|t| t.info().clone())
+            resolve(name, alloc_skcipher_driver, alloc_skcipher).map(|t| t.info().clone())
         }
-        Kind::Aead => resolve(name, kind, alloc_aead_driver, alloc_aead).map(|t| t.info().clone()),
-        Kind::Sig => resolve(name, kind, alloc_sig_driver, alloc_sig).map(|t| t.info().clone()),
-        Kind::Kpp => resolve(name, kind, alloc_kpp_driver, alloc_kpp).map(|t| t.info().clone()),
+        Kind::Aead => resolve(name, alloc_aead_driver, alloc_aead).map(|t| t.info().clone()),
+        Kind::Sig => resolve(name, alloc_sig_driver, alloc_sig).map(|t| t.info().clone()),
+        Kind::Kpp => resolve(name, alloc_kpp_driver, alloc_kpp).map(|t| t.info().clone()),
         Kind::Akcipher => {
-            resolve(name, kind, alloc_akcipher_driver, alloc_akcipher).map(|t| t.info().clone())
+            resolve(name, alloc_akcipher_driver, alloc_akcipher).map(|t| t.info().clone())
         }
-        Kind::Rng => resolve(name, kind, alloc_rng_driver, alloc_rng).map(|t| t.info().clone()),
-        Kind::Kem => resolve(name, kind, alloc_kem_driver, alloc_kem).map(|t| t.info().clone()),
-        Kind::Cipher => {
-            resolve(name, kind, alloc_cipher_driver, alloc_cipher).map(|t| t.info().clone())
-        }
+        Kind::Rng => resolve(name, alloc_rng_driver, alloc_rng).map(|t| t.info().clone()),
+        Kind::Kem => resolve(name, alloc_kem_driver, alloc_kem).map(|t| t.info().clone()),
+        Kind::Cipher => resolve(name, alloc_cipher_driver, alloc_cipher).map(|t| t.info().clone()),
     }
 }
 
@@ -309,38 +299,23 @@ pub fn instantiate(name: &str, kind: Option<Kind>) -> Result<AlgInfo, CryptoErro
 
 /// A hash / MAC handle on `name`, by driver or algorithm name.
 pub fn alloc_hash_user(name: &str) -> Result<HashTfm, CryptoError> {
-    resolve(
-        name,
-        Kind::Hash,
-        super::alloc_hash_driver,
-        super::alloc_hash,
-    )
+    resolve(name, super::alloc_hash_driver, super::alloc_hash)
 }
 
 /// A symmetric cipher handle on `name`, by driver or algorithm name.
 pub fn alloc_skcipher_user(name: &str) -> Result<SkcipherTfm, CryptoError> {
-    resolve(
-        name,
-        Kind::Skcipher,
-        super::alloc_skcipher_driver,
-        super::alloc_skcipher,
-    )
+    resolve(name, super::alloc_skcipher_driver, super::alloc_skcipher)
 }
 
 /// An AEAD handle on `name`, by driver or algorithm name; the tag length
 /// starts at the algorithm's maximum.
 pub fn alloc_aead_user(name: &str) -> Result<AeadTfm, CryptoError> {
-    resolve(
-        name,
-        Kind::Aead,
-        super::alloc_aead_driver,
-        super::alloc_aead,
-    )
+    resolve(name, super::alloc_aead_driver, super::alloc_aead)
 }
 
 /// A DRBG handle on `name`, by driver or algorithm name.
 pub fn alloc_rng_user(name: &str) -> Result<RngTfm, CryptoError> {
-    resolve(name, Kind::Rng, super::alloc_rng_driver, super::alloc_rng)
+    resolve(name, super::alloc_rng_driver, super::alloc_rng)
 }
 
 /// Key state and duplication of a keyed handle, for interfaces that share
