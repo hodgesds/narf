@@ -2137,8 +2137,9 @@ firmware.
 
 In LPS the host cannot tell whether the firmware kept the beacons to itself.
 The time in a sleep therefore counts for the seven beacons only once a
-beacon has ended an earlier sleep of the link; otherwise the beacon time
-starts anew with the wake (`sleep_seen`,
+beacon has ended an earlier sleep of the link (`lps::Wake::Input`; a beacon
+after a wake by the host may have come to the awake firmware); otherwise the
+beacon time starts anew with the wake (`sleep_seen`,
 `smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on`). When
 the firmware hands no beacon on, a sleeping station finds out that its
 access point is gone after 30 s without traffic.

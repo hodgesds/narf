@@ -666,9 +666,9 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
         idle: bool,
         force: bool,
         admission: &crate::rtw89::station_control::Admission,
-    ) -> Result<(bool, bool), crate::rtw89::power::Error> {
+    ) -> Result<(bool, Option<crate::rtw89::lps::Wake>), crate::rtw89::power::Error> {
         let Some((manager, firmware)) = self.sleep.as_mut() else {
-            return Ok((false, false));
+            return Ok((false, None));
         };
         firmware.clock = self.clock.load(Ordering::Acquire) * 1000;
         firmware.pending_native = self.packets.pending_receive();

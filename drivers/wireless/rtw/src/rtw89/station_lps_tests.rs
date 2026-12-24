@@ -261,13 +261,27 @@ fn smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on() -> TestRe
     if nulls() != 0 || !h.device.link_up() || h.peer.lock().uplink.last() != Some(&data) {
         return TestResult::Fail("beacons of a sleep counted as missed");
     }
+    // Data wakes the station again. A beacon that comes before the first look
+    // into the ring was received awake, so it does not prove anything.
+    let mut beacon = h.peer.lock().ap.beacon();
+    beacon.extend_from_slice(&WMM);
+    let data = frame(&h, 45011);
+    if !sleep() || narf_net::iface::send_on(h.device.name(), &data).is_err() {
+        return TestResult::Fail("LPS entry before the beacon by chance");
+    }
+    if complete(h.device.sleep_service(false, true)) {
+        return TestResult::Fail("queued data did not wake the sleeper again");
+    }
+    h.model(|io| io.packets.inject(&beacon)).unwrap();
+    h.pump();
+    if !sleep() || !stays_asleep(5000) {
+        return TestResult::Fail("a beacon received awake counted for the sleep");
+    }
     // A beacon ends the next sleep, so the firmware does hand them on. From
     // now on seven missing ones are a loss, asleep or not.
     if !sleep() {
         return TestResult::Fail("second LPS entry");
     }
-    let mut beacon = h.peer.lock().ap.beacon();
-    beacon.extend_from_slice(&WMM);
     h.model(|io| io.packets.inject(&beacon)).unwrap();
     if stays_asleep(100) {
         return TestResult::Fail("a beacon did not wake the sleeper");

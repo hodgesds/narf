@@ -171,8 +171,8 @@ pub(super) unsafe trait Io: Send {
         _: bool,
         _: bool,
         _: &Admission,
-    ) -> Result<(bool, bool), power::Error> {
-        Ok((false, false))
+    ) -> Result<(bool, Option<super::lps::Wake>), power::Error> {
+        Ok((false, None))
     }
     /// RTL8852B WoW (`rtw89_wow_suspend`) is possible on this owner.
     fn station_wow_capable(&mut self) -> bool {
@@ -584,7 +584,7 @@ enum Doze {
     Awake,
     Asleep,
     /// Awake again. The ring may hold the beacon that ended the sleep.
-    Woken,
+    Woken(super::lps::Wake),
 }
 /// Association credential, mapped from `SecurityConfig` by the interface.
 pub(super) enum Credential {
@@ -1140,20 +1140,22 @@ impl State {
     pub(super) fn sleep_entered(&mut self) {
         self.doze = Doze::Asleep;
     }
-    pub(super) fn sleep_restored(&mut self) {
+    pub(super) fn sleep_restored(&mut self, wake: super::lps::Wake) {
         self.track.restored();
-        self.doze = Doze::Woken;
+        self.doze = Doze::Woken(wake);
     }
     /// The first look into the ring after an LPS sleep. Linux leaves missed
     /// beacons to the firmware here (`CONNECTION_MONITOR`, set for RTL8852B
     /// firmware from 0.29.29.7 on). The host cannot see whether a sleeping
     /// firmware kept beacons to itself, so a sleep counts for the beacon time
-    /// only once a beacon has ended an earlier one. If beacons then stay away
-    /// the access point is asked, and the next sleep has to prove itself anew.
-    fn sleep_seen(&mut self, beacon: bool, now: u64) {
+    /// only once a beacon has ended an earlier one. A beacon after a wake by the
+    /// host proves nothing: the awake firmware may have received it. If beacons
+    /// then stay away the access point is asked, and the next sleep has to prove
+    /// itself anew.
+    fn sleep_seen(&mut self, wake: super::lps::Wake, beacon: bool, now: u64) {
         self.doze = Doze::Awake;
         if beacon {
-            self.doze_beacons = true;
+            self.doze_beacons |= wake == super::lps::Wake::Input;
         } else if let Some(monitor) = &mut self.monitor {
             if !self.doze_beacons {
                 monitor.beacons_unheard(now);
@@ -2485,8 +2487,8 @@ impl State {
             }
         }
         self.rx_idle = idle;
-        if self.doze == Doze::Woken {
-            self.sleep_seen(beacon, now);
+        if let Doze::Woken(wake) = self.doze {
+            self.sleep_seen(wake, beacon, now);
         }
         // A CRC/report descriptor is consumed input, never an RX-idle fence.
         // Inspect all peer loss that was queued at an exact M4 receipt before
