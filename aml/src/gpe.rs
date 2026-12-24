@@ -14,6 +14,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use narf_acpi::gpe_wake::GpeDispatch;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::NodeKind;
@@ -203,6 +204,32 @@ pub fn dispatch(gpe_num: u32) -> bool {
         return crate::eval::evaluate_method(path, &[]).is_ok();
     }
     false
+}
+
+/// How the SCI handler is to treat `gpe_num`: a native handler is a raw one,
+/// an `_Exx` method is for an edge source, and everything else, a GPE nobody
+/// has claimed included, is for a level source (`acpi_ev_match_gpe_method`,
+/// `acpi_setup_gpe_for_wake`). Takes one short lock and allocates nothing, so
+/// it may be called from an interrupt.
+pub fn dispatch_kind(gpe_num: u32) -> GpeDispatch {
+    let handlers = HANDLERS.lock();
+    let Some(handler) = handlers.iter().find(|h| h.gpe_num == gpe_num) else {
+        return GpeDispatch::Level;
+    };
+    if handler.native.is_some() {
+        return GpeDispatch::Raw;
+    }
+    // The path ends in `_Lxx` or `_Exx`.
+    let edge = handler
+        .aml_path
+        .as_ref()
+        .and_then(|path| path.as_bytes().iter().rev().nth(2))
+        .is_some_and(|c| c.eq_ignore_ascii_case(&b'E'));
+    if edge {
+        GpeDispatch::Edge
+    } else {
+        GpeDispatch::Level
+    }
 }
 
 /// Whether `gpe_num` has a native handler or a `_Lxx` / `_Exx` method

@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Minimal virtual-terminal (VT) state — enough for systemd-logind's seat0
-//! single-session activation.
+//! Virtual-terminal (VT) state: which VT is in the foreground, and what the
+//! VT and keyboard ioctls set on each. The ttys of the VTs, `/dev/tty1..63`,
+//! are in [`crate::console_tty`].
 //!
-//! NARF has one physical console, so the "VTs" here are logical: exactly one is
-//! *active* at a time. logind treats seat0 as VT-owning (this is hardcoded in
+//! NARF has one physical console, so exactly one VT is *active* at a time.
+//! logind treats seat0 as VT-owning (this is hardcoded in
 //! logind), so every display manager and compositor on seat0 assumes VT
 //! semantics: the DM allocates a VT with `VT_OPENQRY`, passes that `vtnr` to
 //! logind's `CreateSession`, and logind marks the session whose `VTNr` equals
@@ -78,13 +79,14 @@ struct State {
     /// The active VT — VT 1 at boot. `VT_GETSTATE.v_active` and
     /// `/sys/class/tty/tty0/active` both read this.
     active: u32,
-    /// VT numbers handed out by `VT_OPENQRY` (marked in-use so a later query
-    /// returns a different one), mirroring the kernel's "VT is allocated once
-    /// its `/dev/ttyN` has been opened".
+    /// The VTs that have a console (`vc_cons_allocated`): opened, or switched
+    /// to, at least once.
     allocated: BTreeSet<u32>,
     /// Per-VT switch modes set via `VT_SETMODE`.
     modes: BTreeMap<u32, VtMode>,
     controllers: BTreeMap<u32, u64>,
+    /// The VTs in [`KD_GRAPHICS`] (`vc->vc_mode`), set via `KDSETMODE`.
+    graphics: BTreeSet<u32>,
     /// A process-controlled active VT must acknowledge before it changes.
     pending: Option<u32>,
     /// Per-VT owner `(uid, gid)`. logind `chown`s a session's VT to the session
@@ -98,6 +100,7 @@ static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
     allocated: BTreeSet::new(),
     modes: BTreeMap::new(),
     controllers: BTreeMap::new(),
+    graphics: BTreeSet::new(),
     pending: None,
     owners: BTreeMap::new(),
 });
@@ -137,30 +140,60 @@ fn signal_controller(task: u64, signal: i16) -> bool {
     enqueue(task, signal as u32)
 }
 
+/// `reset_vc`: the process that controlled `vt` is gone, so the VT goes back
+/// to switching by itself, to text, and to a keyboard that types.
+fn reset_vc(state: &mut State, vt: u32) {
+    state.modes.remove(&vt);
+    state.controllers.remove(&vt);
+    state.graphics.remove(&vt);
+    KBD.lock().modes.remove(&vt);
+}
+
 /// Complete a switch with release already acknowledged (or VT_AUTO).
 /// Caller holds STATE, serializing acquire signals with subsequent releases.
 fn complete_switch(state: &mut State, target: u32) {
+    // What was typed until now was typed on the old VT.
+    crate::console_tty::deliver_keys(state.active);
     state.active = target;
     state.pending = None;
     let mode = state.modes.get(&target).copied().unwrap_or_default();
     if mode.mode == VT_PROCESS {
         let controller = state.controllers.get(&target).copied().unwrap_or(0);
         if !signal_controller(controller, mode.acqsig) {
-            state.modes.remove(&target);
-            state.controllers.remove(&target);
+            reset_vc(state, target);
         }
     }
 }
 
+/// Keeps the calls of [`show_active`] in the order of what they saw.
+static SHOW: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+
+/// Tell the console output paths which VT is on the screen, and whether its
+/// text is, which is also the answer. Runs under no VT lock.
+fn show_active() -> bool {
+    let _order = SHOW.lock();
+    let (vt, text) = {
+        let state = STATE.lock();
+        (state.active, !state.graphics.contains(&state.active))
+    };
+    narf_console::set_shown_vt(vt, text);
+    text
+}
+
 /// A switch completed: sysfs and waiters are notified after the VT state
 /// lock is released, and the installed framebuffer-repaint hook is told the
-/// new active VT. The previous scanout owner may have overwritten the
-/// framebuffer pixels while it held the display (a DRM master compositor
-/// takes the framebuffer on acquire and releases it on close); repainting
-/// the text console from its character grid is what stops the old owner's
-/// pixels lingering as ghost text until new output arrives. No-op when no
-/// hook is installed (serial-only boot). Runs under no VT lock.
+/// new active VT, whose screen it paints (`redraw_screen`). The previous
+/// scanout owner may have overwritten the framebuffer pixels while it held the
+/// display (a DRM master compositor takes the framebuffer on acquire and
+/// releases it on close), so the whole screen is painted, not what differs. A
+/// VT in text mode takes the display from whoever has it (`fbcon_switch`); a
+/// compositor that goes on drawing takes it back with its next frame.
+/// No-op when no hook is installed (serial-only boot). Runs under no VT lock.
 fn notify_switch(target: u32) {
+    narf_console::prepare_vt(target);
+    if show_active() {
+        narf_console::fb_release_from_user();
+    }
     crate::sysfs::notify_tty_active();
     ACTIVE_CHANGED.notify(1);
     narf_console::notify_vt_switch(target);
@@ -174,19 +207,29 @@ const DEFAULT_VT_OWNER: (u32, u32) = (0, 5);
 /// attribute both surface this; logind compares it against each session's
 /// `VTNr` to decide which session is active on seat0.
 pub fn active_vt() -> u32 {
-    STATE.lock().active
+    with_active(|active| active)
+}
+
+/// Run `f` with the active VT, which does not change before `f` returns. `f`
+/// runs under the VT state lock: it must neither wait nor re-enter that state.
+pub(crate) fn with_active<R>(f: impl FnOnce(u32) -> R) -> R {
+    let state = STATE.lock();
+    f(state.active)
 }
 
 /// `VT_ACTIVATE(n)` — make `n` the active VT. This is the switch logind
 /// performs to activate a session (`chvt`-equivalent). A VT_PROCESS controller
 /// receives relsig and must acknowledge via release_display before active VT
-/// and sysfs change. A dead controller falls back to VT_AUTO, as in Linux.
+/// and sysfs change. A dead controller falls back to VT_AUTO, as in Linux. A
+/// VT_AUTO VT in graphics mode is not left: whoever draws on it could not be
+/// told (`change_console`); the answer is success all the same.
 pub fn activate(n: u32) -> Result<(), ()> {
     if !(1..=MAX_VT).contains(&n) {
         return Err(());
     }
     {
         let mut state = STATE.lock();
+        state.allocated.insert(n);
         if state.active == n {
             return Ok(());
         }
@@ -199,8 +242,11 @@ pub fn activate(n: u32) -> Result<(), ()> {
             if signal_controller(controller, mode.relsig) {
                 return Ok(());
             }
-            state.modes.remove(&old);
-            state.controllers.remove(&old);
+            crate::console_tty::deliver_keys(old);
+            reset_vc(&mut state, old);
+        }
+        if state.graphics.contains(&old) {
+            return Ok(());
         }
         complete_switch(&mut state, n);
     }
@@ -272,18 +318,19 @@ pub fn wait_active(target: u32) -> crate::FsFuture<'static, ()> {
     })
 }
 
-/// `VT_OPENQRY` — the lowest free VT (`>= 1`, not already allocated), which the
-/// DM runs its session on. Marks it allocated. `None` when every VT is in use
-/// (Linux returns `-1` in the out param / `EBUSY`).
+/// `VT_OPENQRY`: the lowest VT whose tty nobody has open, for a display manager
+/// to run its session on. It stays free until it is opened. `None` when every
+/// VT is in use.
 pub fn openqry() -> Option<u32> {
-    let mut s = STATE.lock();
-    for n in 1..=MAX_VT {
-        if !s.allocated.contains(&n) {
-            s.allocated.insert(n);
-            return Some(n);
-        }
-    }
-    None
+    (1..=MAX_VT).find(|&n| !crate::console_tty::vt_in_use(n))
+}
+
+/// `VT_GETSTATE.v_state`: bit n is VT n in use, as far as 16 bits go. Bit 0 is
+/// `/dev/tty0`, which is always open.
+pub fn in_use_mask() -> u16 {
+    (1..16)
+        .filter(|&n| crate::console_tty::vt_in_use(n))
+        .fold(1, |mask, n| mask | 1 << n)
 }
 
 /// The switch mode for VT `vt` (default `VT_AUTO` if never set).
@@ -304,6 +351,49 @@ pub fn set_mode(vt: u32, mut mode: VtMode) -> Result<(), ()> {
     state.controllers.insert(vt, controller);
     if state.active == vt {
         state.pending = None;
+    }
+    Ok(())
+}
+
+/// `KD_TEXT`, `KD_GRAPHICS` (`include/uapi/linux/kd.h`).
+pub const KD_TEXT: u32 = 0x00;
+pub const KD_GRAPHICS: u32 = 0x01;
+/// `KD_TEXT0`, `KD_TEXT1`: "obsolete", both set `KD_TEXT`.
+const KD_TEXT0: u32 = 0x02;
+const KD_TEXT1: u32 = 0x03;
+
+/// `KDGETMODE`: `vc->vc_mode` of VT `vt`.
+pub fn kd_mode(vt: u32) -> u32 {
+    if STATE.lock().graphics.contains(&vt) {
+        KD_GRAPHICS
+    } else {
+        KD_TEXT
+    }
+}
+
+/// `vt_kdsetmode`: text or graphics, else -EINVAL (`Err`). While the VT is in
+/// graphics mode nothing draws its text; back in text mode, a VT that is in the
+/// foreground is painted anew (`do_unblank_screen`).
+pub fn set_kd_mode(vt: u32, mode: u32) -> Result<(), ()> {
+    let graphics = match mode {
+        KD_GRAPHICS => true,
+        KD_TEXT | KD_TEXT0 | KD_TEXT1 => false,
+        _ => return Err(()),
+    };
+    {
+        let mut state = STATE.lock();
+        let changed = if graphics {
+            state.graphics.insert(vt)
+        } else {
+            state.graphics.remove(&vt)
+        };
+        if !changed || state.active != vt {
+            return Ok(());
+        }
+    }
+    show_active();
+    if !graphics {
+        narf_console::notify_vt_switch(vt);
     }
     Ok(())
 }
@@ -332,10 +422,15 @@ pub fn set_owner(vt: u32, uid: u32, gid: u32) {
     s.owners.insert(vt, new);
 }
 
+/// `vc_allocate`: VT `vt` has a console from now on.
+pub(crate) fn allocate(vt: u32) {
+    STATE.lock().allocated.insert(vt);
+}
+
 /// Whether VT `vt` is allocated — Linux's `vc_cons_allocated`, which is what
 /// makes `/dev/vcsN` exist (`vcs_make_sysfs` runs from `con_install`). VT 1
-/// is the boot console and always allocated; others once a DM or getty has
-/// claimed them.
+/// is the boot console and always allocated; others once somebody has opened
+/// them or switched to them.
 pub fn is_allocated(vt: u32) -> bool {
     vt == 1 || (vt <= MAX_VT && STATE.lock().allocated.contains(&vt))
 }
@@ -357,9 +452,11 @@ pub fn __reset_for_test() {
     s.allocated.clear();
     s.modes.clear();
     s.controllers.clear();
+    s.graphics.clear();
     s.pending = None;
     s.owners.clear();
     drop(s);
+    show_active();
     *KBD.lock() = Kbd::new();
 }
 
@@ -465,6 +562,8 @@ pub fn set_kbd_mode(vt: u32, mode: u32) -> Result<(), ()> {
     if !matches!(mode, K_RAW | K_XLATE | K_MEDIUMRAW | K_UNICODE | K_OFF) {
         return Err(());
     }
+    // What was typed until now was typed in the old mode.
+    crate::console_tty::route_keys();
     KBD.lock().modes.insert(vt, mode);
     Ok(())
 }

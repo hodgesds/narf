@@ -166,6 +166,7 @@ impl AsyncSystemPmTransition {
         let mut failures = Vec::new();
         for entry in self.prepared.iter().rev() {
             if let Err(error) = entry.ops.resume_from_suspend().await {
+                crate::device_pm::pm_dev_err(&entry.name, "resume", "", error);
                 failures.push(AsyncPrepareFailure {
                     name: entry.name.clone(),
                     error,

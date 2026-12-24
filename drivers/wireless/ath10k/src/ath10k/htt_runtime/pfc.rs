@@ -292,6 +292,25 @@ impl Owner {
     pub fn complete(&mut self, ids: &[u16]) {
         self.flights.retain(|f| !ids.contains(&f.id));
     }
+    /// `mac.c::ath10k_mac_txq_unref` for the peer ids being deleted: the
+    /// frames firmware never fetched are given back to the caller, and the
+    /// published ones wait for their terminal receipt without a peer.
+    pub fn retire_peer(&mut self, ids: &[u64; 32]) -> Result<Vec<u16>, Error> {
+        let owned = |key: Key| ids[usize::from(key.peer) / 64] & (1u64 << (key.peer % 64)) != 0;
+        let mut dropped = Vec::new();
+        dropped
+            .try_reserve_exact(self.pending())
+            .map_err(|_| Error::NoMemory)?;
+        for queue in self.queues.iter_mut().filter(|q| owned(q.key)) {
+            dropped.extend(queue.pending.drain(..).map(|p| p.id));
+        }
+        for flight in &mut self.flights {
+            if flight.key.is_some_and(owned) {
+                flight.key = None;
+            }
+        }
+        Ok(dropped)
+    }
     pub fn observe(&mut self, b: &[u8]) -> Result<bool, Error> {
         if self.failed {
             return Err(Error::Failed);
@@ -496,6 +515,26 @@ impl Owner {
             }
         }
         Ok(None)
+    }
+    /// The answer to the oldest fetch request with what was sent for it so
+    /// far: Linux reports a queue it no longer has with zero counts.
+    pub fn refusal(&mut self) -> Result<Option<Work>, Error> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        let Some(fetch) = self.fetches.front_mut() else {
+            return Ok(None);
+        };
+        fetch.at = fetch.requested.len();
+        Ok(Some(Work::Response {
+            operation: fetch.operation,
+            sequence: fetch.sequence,
+            token: fetch.token,
+            body: fetch.response()?,
+        }))
+    }
+    pub fn requested(&self) -> bool {
+        !self.fetches.is_empty()
     }
     /// Called only after the physical HTC source accepted this exact body.
     pub fn published(&mut self, work: Work) -> Result<(), Error> {

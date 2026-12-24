@@ -151,6 +151,7 @@ impl SocketFile {
                 });
                 // `sk->sk_write_space(sk)`: a raised limit wakes writers.
                 self.unix_sndbuf_changed(sndbuf as usize);
+                self.bt_buffers_changed();
                 OK
             }
             SO_RCVBUF | SO_RCVBUFFORCE => {
@@ -176,6 +177,7 @@ impl SocketFile {
                 if let Some(echo) = self.icmp_echo_socket() {
                     echo.set_rcvbuf(rcvbuf as usize);
                 }
+                self.bt_buffers_changed();
                 OK
             }
             SO_OOBINLINE => {

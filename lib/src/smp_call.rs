@@ -22,12 +22,13 @@
 //! allocate, and must not call back into this module. An MSR access or a
 //! counter read is the intended use.
 //!
-//! Waiting callers service their own mailbox, so two CPUs calling each
-//! other never deadlock. A target that never takes the IPI (interrupts
-//! masked for good, or wedged) would hang Linux's caller; here a call
-//! still `PENDING` after [`PENDING_SPIN_LIMIT`] polls is withdrawn and
-//! reported as [`CallError::Timeout`]. A call the target already claimed
-//! is always waited for.
+//! Waiting callers service their own mailbox and everything else that a CPU
+//! may wait for with interrupts masked ([`crate::sync::service_masked_spin`]),
+//! so two CPUs that wait for each other never deadlock. A target that never
+//! takes the IPI (interrupts masked for good, or wedged) would hang Linux's
+//! caller; here a call still `PENDING` after [`PENDING_SPIN_LIMIT`] polls is
+//! withdrawn and reported as [`CallError::Timeout`]. A call the target already
+//! claimed is always waited for.
 
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -81,28 +82,36 @@ static SERVICED: AtomicU64 = AtomicU64::new(0);
 /// Run `func(arg)` on `cpu` and return its result. On the calling CPU the
 /// function runs inline with interrupts masked, as Linux runs a local
 /// `smp_call_function_single` target.
+///
+/// Interrupts stay masked until the result is in. Linux holds `get_cpu()` and
+/// allows no caller in interrupt context; here one mailbox serves every
+/// caller, so its owner must be neither preempted nor interrupted by another
+/// caller while it holds it.
 pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError> {
     let target = cpu as usize;
     if target >= MAX_CPUS || !crate::smp::is_online(cpu) {
         return Err(CallError::Offline);
     }
-    // The CPU is stable while interrupts are masked: run locally if it is
-    // the target.
-    if let Some(r) = crate::sync::without_interrupts(|| {
-        (crate::percpu::current_cpu() == target).then(|| func(arg))
-    }) {
-        return Ok(r);
-    }
-    if !crate::smp::barrier_poke_installed() {
-        return Err(CallError::Unavailable);
-    }
+    crate::sync::without_interrupts(|| {
+        if crate::percpu::current_cpu() == target {
+            return Ok(func(arg));
+        }
+        if !crate::smp::barrier_poke_installed() {
+            return Err(CallError::Unavailable);
+        }
+        call_remote(target, func, arg)
+    })
+}
+
+/// The cross-CPU half of [`call_on_cpu`], with interrupts masked.
+fn call_remote(target: usize, func: CallFn, arg: u64) -> Result<u64, CallError> {
     let mb = &MAILBOX[target];
     while mb
         .state
         .compare_exchange_weak(FREE, RESERVED, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        service_pending_calls();
+        crate::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     mb.func.store(func as usize, Ordering::Relaxed);
@@ -130,16 +139,18 @@ pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError> {
             _ => {}
         }
         polls = polls.saturating_add(1);
-        // The target may be calling this CPU at the same time.
-        service_pending_calls();
+        // The target may be calling this CPU, or waiting for it to run a
+        // barrier or a TLB flush, at the same time.
+        crate::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }
 
 /// Run the call waiting in this CPU's mailbox, if any. Idempotent; one
 /// load when nothing is pending. Called from
-/// [`crate::smp::service_pending_barriers`] (the barrier IPI handler and
-/// the lock spin paths) and from [`call_on_cpu`]'s waits.
+/// [`crate::smp::service_pending_barriers`]: the barrier IPI handler, the
+/// lock spin paths and every wait that calls
+/// [`crate::sync::service_masked_spin`], [`call_on_cpu`]'s own included.
 pub fn service_pending_calls() {
     // Unmasked hint first, so the lock spin paths pay one load. A
     // migration in between only skips this pass; the IPI handler, where

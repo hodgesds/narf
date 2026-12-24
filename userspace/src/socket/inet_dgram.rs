@@ -135,11 +135,11 @@ pub(super) fn snapshot_in(net_ns_id: u64) -> Vec<super::UdpSocketSnapshot> {
 }
 
 /// Deliver an ICMP error (from the net-layer `install_udp_icmp_hook` sink) to
-/// the AF_INET datagram socket that sent the offending datagram. Queues it for
-/// `recvmsg(MSG_ERRQUEUE)` when IP_RECVERR is set, and records it as the
-/// pending async error so a connected socket also observes it via SO_ERROR /
-/// its next operation. Mirrors Linux `__udp4_lib_err` → `ip_icmp_error` /
-/// `sock_queue_err_skb`.
+/// the AF_INET datagram socket that sent the offending datagram. With
+/// IP_RECVERR it is queued for `recvmsg(MSG_ERRQUEUE)`; without, only a
+/// connected socket hears of it, and only of a hard error. Either way it is
+/// the socket's pending error, seen by SO_ERROR or its next operation. Mirrors
+/// Linux `__udp4_lib_err` → `ip_icmp_error` / `sock_queue_err_skb`.
 pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     if e.errno == 0 {
         return;
@@ -156,6 +156,9 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     };
     let local = u32::from_be_bytes(e.local_ip);
     let peer = (u32::from_be_bytes(e.peer_ip), e.peer_port);
+    // `harderr`: a host or network that is unreachable now may not be later.
+    let hard = narf_net::udp_sock::icmp_err_convert(e.icmp_type, e.icmp_code)
+        .is_some_and(|(_, hard)| hard);
     // `ip_icmp_error`: `addr_offset` points at the quoted header's daddr and
     // `port` is the quoted UDP header's destination port, so `msg_name` is
     // the errored datagram's destination.
@@ -168,6 +171,7 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
         offender_ip: e.offender_ip,
         name_ip: e.peer_ip,
         name_port: e.peer_port,
+        payload: e.payload.clone(),
     };
     for s in socks {
         let Some(view) = view_of(&s) else { continue };
@@ -177,14 +181,16 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
         }
         let recverr = s.options.lock().ext.ip_recverr;
         // A connected socket only takes an error whose 4-tuple matches its
-        // peer; an unconnected socket takes it only with IP_RECVERR set.
+        // peer; without IP_RECVERR, `if (!harderr || sk->sk_state !=
+        // TCP_ESTABLISHED) goto out;`.
         match view.peer {
             Some(p) if p != peer => continue,
+            Some(_) if !recverr && !hard => continue,
             None if !recverr => continue,
             _ => {}
         }
         if recverr {
-            s.push_inet_err(ext);
+            s.push_inet_err(ext.clone());
         }
         s.set_pending_error(crate::socket::SockError::Stack(e.errno as i32));
         s.dgram_readiness.notify(narf_filesystem::POLL_ERR);

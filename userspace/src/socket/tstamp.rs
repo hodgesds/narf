@@ -24,8 +24,32 @@ use narf_net::sock_tstamp::{
 pub(crate) enum ErrQueueEntry {
     /// An ICMP or local error (`ip_icmp_error`, `ip_local_error`).
     Ext(ExtSockError),
+    /// An ICMPv6 error (`ipv6_icmp_error`).
+    Ext6(super::ExtSockError6),
     /// A timestamp report (`__skb_complete_tx_timestamp`).
     Tstamp(Box<TstampSkb>),
+}
+
+impl ErrQueueEntry {
+    /// `is_icmp_err_skb`: the errno of an entry an ICMP error made.
+    fn icmp_errno(&self) -> Option<SockError> {
+        match self {
+            Self::Ext(e) if e.origin == super::SO_EE_ORIGIN_ICMP => {
+                Some(SockError::Stack(e.errno as i32))
+            }
+            Self::Ext6(e) => Some(SockError::Stack(e.errno as i32)),
+            _ => None,
+        }
+    }
+
+    /// What the entry takes of the receive buffer (`skb->truesize`).
+    pub(super) fn charge(&self) -> usize {
+        match self {
+            Self::Ext(e) => e.payload.len(),
+            Self::Ext6(e) => e.payload.len(),
+            Self::Tstamp(skb) => skb.truesize(),
+        }
+    }
 }
 
 /// A send's timestamping control messages, held between the `sendmsg`
@@ -215,13 +239,18 @@ impl SocketFile {
     pub(crate) fn pop_err_entry(&self) -> Option<ErrQueueEntry> {
         let mut q = self.inet_err_queue.lock();
         let entry = q.pop_front()?;
-        if let ErrQueueEntry::Tstamp(skb) = &entry {
-            let charge = skb.truesize();
-            self.err_rmem.fetch_sub(
-                charge.min(self.err_rmem.load(Ordering::Relaxed)),
-                Ordering::AcqRel,
-            );
+        let next = q.front().and_then(ErrQueueEntry::icmp_errno);
+        drop(q);
+        // `sk_err` is the error at the head of the queue, and is over with the
+        // last one that is read.
+        if next.is_some() || entry.icmp_errno().is_some() {
+            *self.pending_error.lock() = next;
         }
+        let charge = entry.charge();
+        self.err_rmem.fetch_sub(
+            charge.min(self.err_rmem.load(Ordering::Relaxed)),
+            Ordering::AcqRel,
+        );
         Some(entry)
     }
 
@@ -234,33 +263,33 @@ impl SocketFile {
         let Some(entry) = self.pop_err_entry() else {
             return SocketOpResult::Err(SockError::WouldBlock);
         };
-        let result = match &entry {
+        // The bytes are what the error quotes of the datagram's payload, and
+        // `msg_name` is its destination (ICMP and LOCAL origins). For a
+        // timestamp report `serr->port` is 0 and the origin is TIMESTAMPING:
+        // no `msg_name` (`msg_namelen` stays 0).
+        let (data, peer) = match &entry {
             ErrQueueEntry::Ext(ext) => {
-                // The errored datagram's payload is not retained; `msg_name`
-                // is its destination address and port (ICMP and LOCAL
-                // origins).
-                let peer = Some(make_sockaddr_in(
-                    u32::from_be_bytes(ext.name_ip),
-                    ext.name_port,
-                ));
-                SocketOpResult::Received { n: 0, peer }
+                let peer = make_sockaddr_in(u32::from_be_bytes(ext.name_ip), ext.name_port);
+                (&ext.payload[..], Some(peer))
             }
-            ErrQueueEntry::Tstamp(skb) => {
-                // `serr->port` is 0 and the origin is TIMESTAMPING: no
-                // `msg_name` (`msg_namelen` stays 0).
-                let full_len = skb.data.len();
-                let n = full_len.min(buf.len());
-                buf[..n].copy_from_slice(&skb.data[..n]);
-                if n < full_len {
-                    SocketOpResult::ReceivedTruncated {
-                        copied: n,
-                        full_len,
-                        peer: None,
-                    }
-                } else {
-                    SocketOpResult::Received { n, peer: None }
-                }
+            ErrQueueEntry::Ext6(ext) => {
+                let scope = ext.scope_of(&ext.name_ip);
+                let peer = make_sockaddr_in6_scoped(ext.name_ip, ext.name_port, scope);
+                (&ext.payload[..], Some(peer))
             }
+            ErrQueueEntry::Tstamp(skb) => (&skb.data[..], None),
+        };
+        let full_len = data.len();
+        let n = full_len.min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        let result = if n < full_len {
+            SocketOpResult::ReceivedTruncated {
+                copied: n,
+                full_len,
+                peer,
+            }
+        } else {
+            SocketOpResult::Received { n, peer }
         };
         self.stash_err_entry(entry);
         result
