@@ -6179,7 +6179,8 @@ impl SocketFile {
                 // unread data) is EPOLLERR. `tcp_poll`: a non-empty
                 // error queue (timestamps) is EPOLLERR.
                 if (self.domain == AF_UNIX && tx.reset_pending())
-                    || (self.domain != AF_UNIX && self.has_inet_err())
+                    || (self.domain != AF_UNIX
+                        && (self.has_inet_err() || self.pending_error.lock().is_some()))
                 {
                     bits |= narf_filesystem::POLL_ERR;
                 }
@@ -14300,7 +14301,11 @@ impl SocketFile {
             _ => return Err(SockError::NotConnected),
         };
         if tx.is_closed() {
-            return Err(SockError::Pipe);
+            // `sk_stream_error`: a pending `sk_err` instead, if there is one.
+            let error = (self.domain != AF_UNIX)
+                .then(|| self.take_pending_error())
+                .flatten();
+            return Err(error.unwrap_or(SockError::Pipe));
         }
         let automatic_cred = (self.domain == AF_UNIX
             && (self.passcred() || tx.captures_credentials()))
@@ -14511,7 +14516,10 @@ impl SocketFile {
             // has for this reader, and after what it put in the ring since.
             && (!rx.is_closed() || (inet && (rx.psock.eof_held() || rx.has_data())))
         {
-            Err(SockError::WouldBlock)
+            // `tcp_recvmsg_locked`: a pending `sk_err` (a redirect out of this
+            // socket that broke) instead of waiting.
+            let error = inet.then(|| self.take_pending_error()).flatten();
+            Err(error.unwrap_or(SockError::WouldBlock))
         } else {
             Ok((n, None))
         }

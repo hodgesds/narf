@@ -430,7 +430,14 @@ impl PsockSocket for SocketFile {
         let Some((rx, _)) = self.loopback_rings() else {
             return narf_net::tcp_bpf::ingress(self.kernel_tcb_id()?, data);
         };
-        let n = rx.write(data).unwrap_or(0);
+        let Ok(n) = rx.write(data) else {
+            // sk_psock_backlog: -EAGAIN, again a jiffy later. No reader comes
+            // to an empty ring.
+            if let Some(psock) = self.psock() {
+                skmsg::retry(&psock);
+            }
+            return Some(0);
+        };
         if n > 0 {
             rx.wake_reader();
         }
@@ -544,6 +551,19 @@ impl PsockSocket for SocketFile {
             }
         } else if let Some(tcb) = self.kernel_tcb_id() {
             narf_net::tcp_bpf::rx_progress(tcb);
+        }
+    }
+
+    fn psock_error(&self, err: i32) {
+        if let Some((rx, tx)) = self.loopback_rings() {
+            self.set_pending_error(SockError::from_stack(err));
+            // sk_error_report: a poller hears of errors on the ring it sends
+            // into, a reader on the other one.
+            tx.readiness().notify(narf_filesystem::POLL_ERR);
+            rx.readiness().notify(narf_filesystem::POLL_IN);
+            rx.wake_reader();
+        } else if let Some(tcb) = self.kernel_tcb_id() {
+            narf_net::tcp_bpf::report_error(tcb, err);
         }
     }
 

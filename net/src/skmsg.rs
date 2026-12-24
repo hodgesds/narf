@@ -341,6 +341,10 @@ pub trait PsockSocket: Send + Sync {
     /// room for more of its stream, and a reader may look again. Called while
     /// the psock is drained; must not wait.
     fn psock_rx_progress(&self) {}
+    /// `sk_psock_report_error`: a redirect out of this socket failed for good
+    /// with the positive errno `err`, which the socket now has to report
+    /// (`sk_err`).
+    fn psock_error(&self, _err: i32) {}
     /// `psock` was released: forget it, so that adding the socket to a map
     /// again makes a fresh one.
     fn psock_detach(&self, psock: &Psock);
@@ -463,6 +467,9 @@ struct PsockInner {
     /// Psocks whose input is blocked by a redirect to this one. They stay
     /// alive for it: what a released one still has is this one's in Linux.
     waiters: Vec<Arc<Psock>>,
+    /// `SK_PSOCK_TX_ENABLED` is clear: a redirect out of the socket failed
+    /// for good, and nothing more is taken.
+    broken: bool,
     /// Holders of [`Psock::rx_hold`].
     holds: usize,
     /// What the programs see of the socket, for bytes judged once it is gone.
@@ -893,7 +900,7 @@ impl Psock {
     ) -> Result<(), Refused> {
         let mut g = self.inner.lock();
         // Under the lock: what comes before a release is dealt with there.
-        if !self.is_live() {
+        if g.broken || !self.is_live() {
             return Err(Refused::Closed);
         }
         let held = if ingress {
@@ -1621,7 +1628,12 @@ fn drain_lanes(psock: &Arc<Psock>, sock: &dyn PsockSocket, depth: u32, budget: &
 }
 
 /// Send out of the socket. Whether anything moved.
-fn drain_egress(psock: &Psock, sock: &dyn PsockSocket, depth: u32, budget: &mut usize) -> bool {
+fn drain_egress(
+    psock: &Arc<Psock>,
+    sock: &dyn PsockSocket,
+    depth: u32,
+    budget: &mut usize,
+) -> bool {
     let mut moved = false;
     while *budget != 0 {
         let Some(mut data) = psock.inner.lock().egress.pop_front() else {
@@ -1630,11 +1642,23 @@ fn drain_egress(psock: &Psock, sock: &dyn PsockSocket, depth: u32, budget: &mut 
         *budget -= 1;
         let n = match sock.psock_egress(&data, depth + 1) {
             Ok(n) => n.min(data.len()),
-            Err(_) => {
-                // skb_send_sock failed for good (the socket is gone or shut
-                // down): sk_psock_backlog drops it.
-                psock.drop_bytes(data.len());
-                data.len()
+            // No memory now, as Linux's -EAGAIN: again a jiffy later.
+            Err(ENOMEM) => {
+                retry(psock);
+                0
+            }
+            Err(e) => {
+                // sk_psock_backlog: "Hard errors break pipe and stop xmit."
+                let rest = {
+                    let mut g = psock.inner.lock();
+                    g.broken = true;
+                    g.egress_bytes = 0;
+                    core::mem::take(&mut g.egress)
+                };
+                let rest: usize = rest.iter().map(Vec::len).sum();
+                psock.drop_bytes(data.len() + rest);
+                sock.psock_error(e);
+                return true;
             }
         };
         moved |= n != 0;
@@ -1693,8 +1717,9 @@ fn drain_input(psock: &Arc<Psock>, depth: u32, budget: &mut usize) -> bool {
                 let mut lost = 0;
                 let mut g = psock.inner.lock();
                 g.input_bytes = g.input_bytes.saturating_sub(n);
-                // sk_psock_verdict_apply: no pass without a socket.
-                let closed = !psock.is_live();
+                // sk_psock_verdict_apply: no pass without a socket, or with
+                // SK_PSOCK_TX_ENABLED clear.
+                let closed = !psock.is_live() || (g.broken && g.rx_on);
                 for own in out.own {
                     if closed {
                         lost += own.len();

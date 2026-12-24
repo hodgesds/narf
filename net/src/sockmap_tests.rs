@@ -15,7 +15,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -27,7 +27,9 @@ use crate::skmsg::{
 use crate::strparser::{StrParser, StrpCallbacks};
 
 const EACCES: i32 = 13;
+const ENOMEM: i32 = 12;
 const EBUSY: i32 = 16;
+const EPIPE: i32 = 32;
 const EPROTO: i32 = 71;
 const EMSGSIZE: i32 = 90;
 const EOPNOTSUPP: i32 = 95;
@@ -35,12 +37,16 @@ const EOPNOTSUPP: i32 = 95;
 // ── stand-ins ──────────────────────────────────────────────────────
 
 /// A socket whose ingress and egress are byte vectors with a capacity, and
-/// whose receive path takes a psock while `hook` is set.
+/// whose receive path takes a psock while `hook` is set. A send fails with
+/// `tx_err` while that is not 0.
 struct FakeSock {
     rx: IrqSafeSpinLock<Vec<u8>>,
     tx: IrqSafeSpinLock<Vec<u8>>,
     rx_cap: usize,
     tx_cap: AtomicUsize,
+    tx_err: AtomicI32,
+    /// `sk_err`.
+    err: AtomicI32,
     hook: AtomicBool,
 }
 
@@ -51,6 +57,8 @@ impl FakeSock {
             tx: IrqSafeSpinLock::new(Vec::new()),
             rx_cap,
             tx_cap: AtomicUsize::new(usize::MAX),
+            tx_err: AtomicI32::new(0),
+            err: AtomicI32::new(0),
             hook: AtomicBool::new(true),
         })
     }
@@ -73,6 +81,10 @@ impl PsockSocket for FakeSock {
     }
 
     fn psock_egress(&self, data: &[u8], _depth: u32) -> Result<usize, i32> {
+        let err = self.tx_err.load(Ordering::Relaxed);
+        if err != 0 {
+            return Err(err);
+        }
         let mut g = self.tx.lock();
         let room = self.tx_cap.load(Ordering::Relaxed).saturating_sub(g.len());
         let n = data.len().min(room);
@@ -89,6 +101,10 @@ impl PsockSocket for FakeSock {
 
     fn psock_set_rx(&self, _psock: &Arc<Psock>, _on: bool) -> bool {
         self.hook.load(Ordering::Relaxed)
+    }
+
+    fn psock_error(&self, err: i32) {
+        self.err.store(err, Ordering::Relaxed);
     }
 
     fn psock_detach(&self, _psock: &Psock) {}
@@ -697,6 +713,66 @@ fn smoke_skmsg_redirect_waits_for_target() -> TestResult {
     }
 }
 kernel_test_in!("net/sockmap", smoke_skmsg_redirect_waits_for_target);
+
+fn broken_pipe() -> Result<(), &'static str> {
+    let m = map();
+    let (a_sock, b_sock) = (FakeSock::new(1 << 20), FakeSock::new(1 << 20));
+    let (a, b) = (psock_for(&a_sock), psock_for(&b_sock));
+    forwarder(&a_sock, &a, &b, &m)?;
+    let pass = TestProg::new(SK_PASS);
+    link(&b, &m, &rx_progs(None, &pass)).map_err(|_| "linking a pass verdict failed")?;
+
+    // No memory: the bytes wait.
+    b_sock.tx_err.store(ENOMEM, Ordering::Relaxed);
+    if skmsg::rx_input(&a, b"one", 0) != Some(3) || b.backlog_bytes() != 3 {
+        return Err("a send without memory did not keep its bytes");
+    }
+    b_sock.tx_err.store(0, Ordering::Relaxed);
+    if !pump_until(&b, || b_sock.tx() == b"one") {
+        return Err("a send without memory was not tried again");
+    }
+    if b.stats().drops != 0 || b_sock.err.load(Ordering::Relaxed) != 0 {
+        return Err("a send without memory broke the pipe");
+    }
+
+    // Any other error is the end: the socket reports it, and neither a
+    // redirect nor a pass gets in any more.
+    b_sock.tx_err.store(EPIPE, Ordering::Relaxed);
+    if skmsg::rx_input(&a, b"three", 0) != Some(5)
+        || !pump_until(&b, || b_sock.err.load(Ordering::Relaxed) == EPIPE)
+        || !pump_until(&b, || b.backlog_bytes() == 0)
+        || b.stats().drops != 5
+    {
+        return Err("a failed send was not reported and dropped");
+    }
+    b_sock.tx_err.store(0, Ordering::Relaxed);
+    if skmsg::rx_input(&a, b"seven77", 0) != Some(7)
+        || !pump_until(&a, || a.stats().drops == 7)
+        || b_sock.tx() != b"one"
+    {
+        return Err("a broken socket took another redirect");
+    }
+    if skmsg::rx_input(&b, b"own", 0) != Some(3)
+        || !pump_until(&b, || b.stats().drops == 8)
+        || !b_sock.rx().is_empty()
+    {
+        return Err("a broken socket passed bytes to its reader");
+    }
+    skmsg::release(&a);
+    skmsg::release(&b);
+    Ok(())
+}
+
+/// `sk_psock_backlog`: `-EAGAIN` keeps the message for later, any other error
+/// is reported on the socket and clears `SK_PSOCK_TX_ENABLED`, after which
+/// `sk_psock_skb_redirect` and `sk_psock_verdict_apply` drop.
+fn smoke_skmsg_failed_send_breaks_pipe() -> TestResult {
+    match broken_pipe() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/sockmap", smoke_skmsg_failed_send_breaks_pipe);
 
 /// A receive verdict on a socket whose receive path takes no psock is refused
 /// and leaves nothing behind; `sock_map_del_link` frees the program slots of

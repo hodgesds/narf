@@ -3571,6 +3571,12 @@ drainer.
   `PsockSocket::psock_rx_progress` that it may look again. Bytes are lost
   only to a target that is gone or cannot send any more, and with a psock
   whose reader did not get to them (`PsockStats::drops`).
+- A send out of a socket that fails with `ENOMEM` is tried again a jiffy
+  later (Linux's `-EAGAIN`). Any other error breaks the pipe as in
+  `sk_psock_backlog`: what waits to be sent is dropped, the socket reports
+  the error (`PsockSocket::psock_error`, `sk_psock_report_error`), and the
+  psock takes neither a redirect nor a pass from then on
+  (`SK_PSOCK_TX_ENABLED`).
 - Redirect chains are drained at most `MAX_REDIRECT_DEPTH` psocks deep in
   one call; the rest, a long backlog and a failed allocation go on in the
   psock's work item (`sk_psock_backlog`, `schedule(psock, delay)`), which

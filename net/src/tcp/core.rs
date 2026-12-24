@@ -2954,6 +2954,15 @@ pub(crate) fn queued_bytes(id: u32) -> usize {
     }
 }
 
+/// `sk->sk_err = err` for connection `id`, which reports it once.
+pub(crate) fn set_sk_err(id: u32, err: i32) {
+    if let Some(t) = lookup_tcb(id) {
+        t.lock().sk_err = err;
+    } else if let Some(ts) = TOMBSTONES.lock().as_mut().and_then(|m| m.get_mut(&id)) {
+        ts.err = err;
+    }
+}
+
 fn poll_state_tcp(id: u32) -> PollState {
     match lookup_tcb(id) {
         Some(arc) => {

@@ -269,6 +269,12 @@ pub fn set_rx(tcb: u32, psock: *const Psock, on: bool) -> bool {
     true
 }
 
+/// `sk_psock_report_error`: `err` becomes the connection's `sk_err`.
+pub fn report_error(tcb: u32, err: i32) {
+    tcp::set_sk_err(tcb, err);
+    crate::readiness::notify(u64::from(tcb));
+}
+
 /// The TCP stack processed a segment of `tcb`: `sk_data_ready` and
 /// `sk_write_space` of a socket with a psock. A segment that ended the
 /// connection (`tcp_time_wait`, `tcp_reset`) unhashed it first.

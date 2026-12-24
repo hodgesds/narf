@@ -41,6 +41,9 @@ impl PsockSocket for BpfSock {
     fn psock_rx_progress(&self) {
         tcp_bpf::rx_progress(self.tcb);
     }
+    fn psock_error(&self, err: i32) {
+        tcp_bpf::report_error(self.tcb, err);
+    }
     fn psock_detach(&self, psock: &Psock) {
         tcp_bpf::detach(self.tcb, psock);
     }
