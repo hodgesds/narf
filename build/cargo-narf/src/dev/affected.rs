@@ -323,13 +323,20 @@ fn is_build_tool_path(rel: &str) -> bool {
     ) || (rel.starts_with("configs/") && rel.ends_with(".toml"))
 }
 
-/// Workflows and templates that `ci.yml` neither calls nor reads. They run
-/// on their own triggers, so no job here can judge them; the host tests
-/// that parse `release.yml` always run.
+/// Workflows and templates that `ci.yml` neither calls nor reads, and the
+/// files that only such a workflow uses. They run on their own triggers, so
+/// no job here can judge them; the host tests that parse `release.yml`
+/// always run.
 fn is_other_workflow_path(rel: &str) -> bool {
     (rel.starts_with(".github/workflows/") && rel != ".github/workflows/ci.yml")
         || rel.starts_with(".github/ISSUE_TEMPLATE/")
+        || rel.starts_with(RUST_ON_NARF_DIR)
 }
+
+/// The disk, the scripts and the crate of `rust-on-narf.yml`. The directory
+/// lies in `narf-verification`'s, which does not read it, and the crate's
+/// manifests belong to no crate of this workspace.
+const RUST_ON_NARF_DIR: &str = "verification/data/rust-on-narf/";
 
 /// Path prefixes/basenames that force a full run: touching the build
 /// system or CI itself invalidates the whole affected computation.
@@ -5047,6 +5054,17 @@ fn third() {
             &map,
         );
         assert!(!p.full && !p.docs_only && !p.run_kernel_test && !p.run_boot_smoke);
+        assert_eq!(p.jobs(), ["fmt", "host-tests"]);
+        // Nor does a file that only such a workflow uses, a manifest included.
+        let p = facts_plan(
+            &[
+                "verification/data/rust-on-narf/run.sh",
+                "verification/data/rust-on-narf/crate/Cargo.toml",
+            ],
+            &DiffFacts::default(),
+            &map,
+        );
+        assert!(!p.full && !p.docs_only && p.changed_crates.is_empty());
         assert_eq!(p.jobs(), ["fmt", "host-tests"]);
     }
 
