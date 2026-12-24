@@ -72,8 +72,8 @@ pub struct AcpiEc {
 }
 
 /// EC transactions (`read_byte` / `write_byte` / `query`) take the
-/// shared gate in `narf_aml::oregion` (issue #913): one gate for
-/// every EC command stream in the tree, spinning with interrupts
+/// shared gate in `narf_aml::oregion` (issue #913): one mutex for
+/// every EC command stream in the tree, held and waited for with interrupts
 /// enabled. This is what the transaction methods hold instead of the
 /// caller keeping `GLOBAL_EC` locked around them. `GLOBAL_EC` is an
 /// `IrqSafeSpinLock`, so holding it across `query`/`read_byte` —
@@ -85,9 +85,9 @@ pub struct AcpiEc {
 /// **Task-context only.** No IRQ handler may enter an EC
 /// transaction: `dispatch_sci` (the SCI ISR) only records pending
 /// bits and wakes `sci_drain_task`, which runs the actual EC
-/// queries from the async executor. An IRQ-context caller spinning
-/// on the shared gate while the interrupted task held it would
-/// deadlock a single CPU — keep deferring, as `dispatch_sci` does.
+/// queries. An IRQ-context caller waiting for the gate the
+/// interrupted task holds would deadlock a single CPU — keep
+/// deferring, as `dispatch_sci` does.
 impl AcpiEc {
     pub const fn new(control_port: u16, data_port: u16) -> Self {
         Self {
@@ -1184,8 +1184,10 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
 
         // Spawn the drain task now that the SCI line is live.  All
         // AML evaluation, notify() calls, and format! happen here in
-        // task context (AllocContext::Sleepable is valid).
-        narf_scheduler::spawn(sci_drain_task());
+        // task context (AllocContext::Sleepable is valid). It has its
+        // own stack, so its waits for the EC and for AML mutexes sleep,
+        // as those of Linux's `kacpid` / `kec_query` workers do.
+        narf_scheduler::spawn_stackful(sci_drain_task());
         if let Some(b) = ec_gpe_bit {
             narf_scheduler::spawn(ec_resync_task(b as u32));
         }
