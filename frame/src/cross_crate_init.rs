@@ -509,6 +509,7 @@ fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
     match errno {
         1 => FsError::OperationNotPermitted,
         2 => FsError::NotFound,
+        12 => FsError::OutOfMemory,
         13 => FsError::PermissionDenied,
         // No variant for -ENOTEMPTY (39), a bond with slaves.
         16 | 39 => FsError::Busy,
@@ -616,7 +617,7 @@ fn install_procfs_net_hooks() {
     // `/proc/sys/net/ipv4/conf/<dev>/*` keys as it registers the interface.
     // procfs cannot enumerate interfaces itself, and the per-device keys
     // cannot be static `SysctlEntry`s, so the net stack drives this.
-    narf_net::iface::install_dev_conf_hook(narf_filesystem::procfs::sys_net::register_dev_conf);
+    narf_net::iface::install_dev_conf_hook(narf_filesystem::procfs::sys_net::dev_conf_event);
     // Interfaces registered before this point (the boot-time NICs) predate
     // the hook, so publish their keys now.
     for e in narf_net::iface::snapshot_all() {

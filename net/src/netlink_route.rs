@@ -2623,6 +2623,7 @@ fn setlink_net(
         link_ops::set_extack("The interface netns is immutable");
         return Err(EINVAL);
     }
+    crate::iface::check_room(net_ns_id)?;
     let gone = link_message(authority.net_ns_id, name, RTM_DELLINK);
     change_net_namespace(name, net_ns_id)?;
     events.extend(gone);
@@ -2805,6 +2806,32 @@ impl MutationAuthority<'_> {
     }
 }
 
+/// The most addresses, routes and rules together that a network namespace other
+/// than the initial one has. Linux has no number: it charges each to the memory
+/// cgroup of the task that adds it (`GFP_KERNEL_ACCOUNT`), which NARF does for
+/// user memory only.
+const MAX_CONFIGURED: usize = 65_536;
+
+/// Whether namespace `net_ns_id` may have one address, route or rule more
+/// (`ENOBUFS`, what `fib_create_info` and `inet_alloc_ifa` say without memory).
+#[inline(never)]
+fn check_room(net_ns_id: u64) -> Result<(), i32> {
+    const ENOBUFS: i32 = 105;
+    if net_ns_id == 0 {
+        return Ok(());
+    }
+    let devs = crate::iface::names_in(net_ns_id);
+    let held = crate::route::held_in(net_ns_id)
+        + crate::ipv6::route::held_in(net_ns_id)
+        + crate::ipv6::addrs::held_in(net_ns_id)
+        + crate::iface::loopback_addrs_in(net_ns_id)
+        + crate::ifaddr::held_by(devs.iter().map(|name| name.as_str()));
+    if held >= MAX_CONFIGURED {
+        return Err(ENOBUFS);
+    }
+    Ok(())
+}
+
 /// Apply one rtnetlink change. On failure `msg` may hold the extended-ACK
 /// text the Linux handler sets for that error (`NL_SET_ERR_MSG`); most Linux
 /// failures set none, and neither does this.
@@ -2822,6 +2849,9 @@ fn apply_mutation(
     // is until the request is done ([`setlink_net`]).
     let _rtnl = matches!(hdr.msg_type, RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR)
         .then(crate::rtnl::rtnl_lock);
+    if matches!(hdr.msg_type, RTM_NEWADDR | RTM_NEWROUTE | RTM_NEWRULE) {
+        check_room(authority.net_ns_id)?;
+    }
     match hdr.msg_type {
         RTM_NEWLINK | RTM_SETLINK => {
             if request.len() < NLMSG_HDRLEN + 16 {
@@ -3237,7 +3267,8 @@ fn apply_mutation(
                     None if prefix_len == 0 => [0; 16],
                     None => return Err(EINVAL),
                 };
-                let exists = crate::ipv6::route::list_all().iter().any(|route| {
+                let routes = crate::ipv6::route::list_all_in(authority.net_ns_id);
+                let exists = routes.iter().any(|route| {
                     route.iface == admin.iface_name()
                         && route.prefix == dst
                         && route.prefix_len == prefix_len
@@ -3325,7 +3356,8 @@ fn apply_mutation(
             let metric = given_metric.unwrap_or(0);
             // A FIB alias is (table, dst/len, tos, priority): another metric
             // is another route, not a conflict.
-            let exists = crate::route::route_list().iter().any(|route| {
+            let routes = crate::route::route_list_in(authority.net_ns_id);
+            let exists = routes.iter().any(|route| {
                 route.iface == admin.iface_name()
                     && route.dst.addr.0 == dst
                     && route.dst.prefix_len == prefix_len

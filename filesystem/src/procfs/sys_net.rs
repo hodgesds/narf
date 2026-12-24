@@ -1270,6 +1270,15 @@ impl DevKey {
     }
 }
 
+/// `grab_header`: the device of an open file may be gone (-ENOENT).
+fn device_is_there(iface: &str) -> Result<(), FsError> {
+    if narf_lib::sysctl::ipv4::has_device_conf(iface) {
+        Ok(())
+    } else {
+        Err(FsError::NotFound)
+    }
+}
+
 #[derive(Debug)]
 struct DevConfFile {
     iface: alloc::string::String,
@@ -1287,6 +1296,7 @@ impl super::ProcFile for DevConfFile {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let v = parse_u32(s.trim())?;
         // `devinet_conf_proc` is `proc_dointvec`: no 0/1 bound here either.
@@ -1315,6 +1325,7 @@ impl super::ProcFile for Dev6ConfFile {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        device_is_there(&self.iface)?;
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let v = parse_ipv6_conf(self.key, s)?;
         narf_lib::sysctl::ipv6::set_device(&self.iface, self.key, v);
@@ -1325,6 +1336,20 @@ impl super::ProcFile for Dev6ConfFile {
 fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
     let k = key.name();
     alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
+}
+
+/// The interface `iface` came (`present`) or went: `devinet_sysctl_register` and
+/// `addrconf_sysctl_register`, or their `unregister`.
+pub fn dev_conf_event(iface: &str, present: bool) {
+    if present {
+        register_dev_conf(iface);
+        return;
+    }
+    for family in ["ipv4", "ipv6"] {
+        super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
+    }
+    narf_lib::sysctl::ipv4::forget_device_conf(iface);
+    narf_lib::sysctl::ipv6::forget_device_conf(iface);
 }
 
 /// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
@@ -1428,6 +1453,37 @@ fn smoke_conf_dev_forwarding_roundtrip() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_net",
     smoke_conf_dev_forwarding_roundtrip
+);
+
+/// `unregister_net_sysctl_table`: a file that is still open when its device goes
+/// writes nothing, and the next device of the name starts at `conf.default`.
+fn smoke_conf_of_a_gone_device_is_not_written() -> TestResult {
+    const DEV: &str = "smoke-gone0";
+    register_dev_conf(DEV);
+    let open = |family| match lookup_registry(&["sys", "net", family, "conf", DEV, "forwarding"]) {
+        Some(ProcNodeSnapshot::File(f)) => Some(f),
+        _ => None,
+    };
+    let (Some(v4), Some(v6)) = (open("ipv4"), open("ipv6")) else {
+        dev_conf_event(DEV, false);
+        return TestResult::Fail("conf/<dev>/forwarding not registered");
+    };
+    dev_conf_event(DEV, false);
+    let refused = [v4, v6].map(|f| matches!(f.write(b"1\n"), Err(FsError::NotFound)));
+    let gone = open("ipv4").is_none() && open("ipv6").is_none();
+    let kept = narf_lib::sysctl::ipv4::has_device_conf(DEV);
+    dev_conf_event(DEV, false);
+    if refused != [true, true] || kept {
+        return TestResult::Fail("the conf of a device that is gone was written");
+    }
+    if !gone {
+        return TestResult::Fail("the conf files of a device outlived it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_conf_of_a_gone_device_is_not_written
 );
 
 // Write validation must match the `proc_handler` Linux gives each key: the

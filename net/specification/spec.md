@@ -1463,6 +1463,15 @@ names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
 which must have no `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device.
 
+Each network namespace has its own lists of routes, rules and IPv6 addresses
+(`per_net::PerNet`), so what one configures costs the others' packets nothing, and
+they end with it. The registry has the initial namespace's devices first. A
+namespace other than the initial one has at most 65,536 addresses, routes and
+rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`): Linux charges these to
+the memory cgroup, and NARF charges user memory only. The settings of a device
+below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
+moves to another namespace.
+
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
 of either end, and a `vxlan` device goes with the one that it sends in. The other
