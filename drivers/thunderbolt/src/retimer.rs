@@ -2614,8 +2614,9 @@ mod tests {
         }
         // Offline, enumerate, one `SET_INBOUND_SBTX` per present
         // retimer plus two attempts per absent index (the
-        // first-attempt No Response retry), the last/cable probes,
-        // the sessions closed in reverse index order, online.
+        // first-attempt No Response retry), the last/cable probes
+        // and the NVM version read of each retimer, the sessions
+        // closed in reverse index order, online.
         let expected: Vec<u32> = alloc::vec![
             OP_ROUTER_OFFLINE,
             OP_ENUMERATE_RETIMERS,
@@ -2631,8 +2632,10 @@ mod tests {
             OP_SET_INBOUND_SBTX,
             OP_QUERY_LAST_RETIMER,
             OP_QUERY_CABLE_RETIMER,
+            OP_NVM_READ,
             OP_QUERY_LAST_RETIMER,
             OP_QUERY_CABLE_RETIMER,
+            OP_NVM_READ,
             OP_UNSET_INBOUND_SBTX,
             OP_UNSET_INBOUND_SBTX,
             OP_ROUTER_OFFLINE,
@@ -2662,7 +2665,8 @@ mod tests {
         }
         // Offline, enumerate, one `SET_INBOUND_SBTX` for the
         // present retimer plus two attempts per absent index, the
-        // probes, the one opened session closed, online.
+        // probes, the NVM version read, the one opened session
+        // closed, online.
         let expected: Vec<u32> = alloc::vec![
             OP_ROUTER_OFFLINE,
             OP_ENUMERATE_RETIMERS,
@@ -2679,6 +2683,7 @@ mod tests {
             OP_SET_INBOUND_SBTX,
             OP_QUERY_LAST_RETIMER,
             OP_QUERY_CABLE_RETIMER,
+            OP_NVM_READ,
             OP_UNSET_INBOUND_SBTX,
             OP_ROUTER_OFFLINE,
         ];

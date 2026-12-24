@@ -2363,6 +2363,13 @@ mod tests {
         table: alloc::vec::Vec<((u32, u8, u16), alloc::vec::Vec<u32>)>,
         reads: usize,
     }
+    /// Reads of one pass over [`DeadLink::table`]'s router. Its
+    /// ports take six: the router header, both adapter headers, both
+    /// adapters' word 5, and word 4 of the primary lane. Its identity
+    /// takes seven: the UID, one DROM block and the NVM version, each
+    /// router operation reading its status, metadata and data. The
+    /// zeroed DROM header claims no image, so no second block follows.
+    const SCAN_READS: usize = 13;
     impl DeadLink {
         fn table() -> alloc::vec::Vec<((u32, u8, u16), alloc::vec::Vec<u32>)> {
             alloc::vec![
@@ -2470,7 +2477,7 @@ mod tests {
 
     /// The dead channel fails the first scan on its first read; the
     /// recovery revives it and the retry enumerates the host router
-    /// — one recovery, seven reads (one dead, six live).
+    /// — one recovery, one dead read and one live pass.
     fn usb4_resume_scan_recovers_dead_control_channel() -> TestResult {
         let (mut ctl, previous) = resume_scan_domain();
         let mut recovery = FakeRecovery {
@@ -2487,7 +2494,7 @@ mod tests {
             Ok(d) => d,
             Err(_) => return TestResult::Fail("resume scan did not recover the dead channel"),
         };
-        if recovery.calls != 1 || ctl.ring.reads != 7 {
+        if recovery.calls != 1 || ctl.ring.reads != 1 + SCAN_READS {
             return TestResult::Fail("recovery ran the wrong number of times");
         }
         if found.routers.len() != 1
@@ -2531,7 +2538,7 @@ mod tests {
     );
 
     /// A healthy channel is never re-initialized: no recovery call,
-    /// six reads, one router.
+    /// one pass, one router.
     fn usb4_resume_scan_leaves_healthy_channel_alone() -> TestResult {
         let mut ctl = Control::new(DeadLink::live());
         let mut recovery = FakeRecovery {
@@ -2552,7 +2559,7 @@ mod tests {
             Ok(d) => d,
             Err(_) => return TestResult::Fail("healthy resume scan failed"),
         };
-        if recovery.calls != 0 || ctl.ring.reads != 6 || found.routers.len() != 1 {
+        if recovery.calls != 0 || ctl.ring.reads != SCAN_READS || found.routers.len() != 1 {
             return TestResult::Fail("healthy channel was re-initialized or mis-scanned");
         }
         TestResult::Pass
