@@ -2334,8 +2334,10 @@ fn backpressure_conn(
     route::__reset_for_test();
     arp_cache::__reset_for_test();
     crate::ifaddr::__reset_for_test();
-    CAPTURE.lock().clear();
     iface::register(name, [0x02, 0, 0, 0, 0, 0x32], refusable_send);
+    // On a device that is down a refused segment counts as sent.
+    iface::set_link_state(name, true);
+    CAPTURE.lock().clear();
     iface::set_default_ipv4(local, local);
     iface::add_addr(name, local, 24);
     let peer = [local[0], local[1], local[2], 2];
@@ -4163,7 +4165,11 @@ fn smoke_local_drop_enters_cwr_once() -> TestResult {
     let (id, _, mss) = sack_conn("tcpcwr", local, PORT);
     let mss = mss as u32;
     iface::register("tcpcwr", [0x02, 0, 0, 0, 0, 0x31], refusable_send);
+    iface::set_link_state("tcpcwr", true);
+    CAPTURE.lock().clear();
     let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20 * mss);
+    // One segment is in flight when the queue drops the next two.
+    let _ = send(id, &pattern(mss as usize));
     CAPTURE_REFUSES.store(true, Ordering::SeqCst);
     let _ = send(id, &pattern(mss as usize));
     let first = __with_tcb(id, |t| (t.loss.ca_state, t.cong.ssthresh));
@@ -4178,6 +4184,9 @@ fn smoke_local_drop_enters_cwr_once() -> TestResult {
     }
     hold_timer(id);
     let high = __with_tcb(id, |t| t.loss.high_seq).unwrap_or(0) - 0x10000;
+    if high != mss {
+        return TestResult::Fail("CWR ends above what was in flight, dropped segments were not");
+    }
     let _ = send(id, &pattern(100));
     // Up to what was in flight when it began: still CWR.
     ack_of(id, high, Vec::new());
