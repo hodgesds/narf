@@ -3182,9 +3182,10 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
   spinlock over the parameters and slaves, never held over a transmit, an
   interface setter, a notifier or the proc and sysfs hooks. Works
-  (`mii_work`, `arp_work`, `ad_work`, `mcast_work`, one ordered workqueue
-  "bonding") only try rtnl and come back after a jiffy; a pending work holds
-  a reference on its bond, and none is queued once the bond is closed.
+  (`mii_work`, `arp_work`, `alb_work`, `ad_work`, `mcast_work`, one ordered
+  workqueue "bonding") only try rtnl and come back after a jiffy; a pending
+  work holds a reference on its bond, and none is queued once the bond is
+  closed.
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master or `rx_handler`,
@@ -3204,8 +3205,7 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   each option's names, range, modes and state. -EINVAL for a value outside
   it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,
   -EBUSY while up, -EPERM for a delay without `miimon`; netlink answers
-  -ERANGE for an attribute shorter than its type. `lp_interval` is stored and
-  reported without effect.
+  -ERANGE for an attribute shorter than its type.
 - Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
   up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
   and `peer_notif_delay` count its rounds. The up delay is ignored while no
@@ -3236,8 +3236,7 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Transmit: balance-rr gives each slave `packets_per_slave` frames in turn
   (0: at random) and IGMP to the active one; active-backup the active slave;
   balance-xor and 802.3ad hash by `xmit_hash_policy` over the slaves that
-  can transmit; broadcast every slave; balance-tlb and balance-alb the slave
-  that sent least, or by hash with `tlb_dynamic_lb` 0. A slave's `queue_id`
+  can transmit; broadcast every slave. A slave's `queue_id`
   takes the frames of that transmit queue. Offloads are the slaves'
   intersection; one the chosen slave lost since is done in software.
 - Receive (`bond_handle_frame`): a frame goes on as the bond's, with its
@@ -3263,7 +3262,21 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   discovery on all of them. `ad_actor_system`, `ad_actor_sys_prio` and
   `ad_user_port_key` are the actor's identity. A marker PDU is answered on
   the slave it came in on; other slow protocols are not touched.
-- balance-alb does not balance received traffic yet.
+- balance-tlb and balance-alb (`alb`, `bond_alb.c`): the active slave has the
+  bond's address, each other slave its own (in balance-tlb the hardware of
+  every slave takes the bond's), and a change of the active slave exchanges
+  them. Unicast IP other than neighbour discovery is balanced: 256 entries by
+  transmit hash (balance-alb: by destination address) each keep a slave, the
+  one with the largest gap between speed and load, for 10 s; with
+  `tlb_dynamic_lb` 0 the hash picks the slave. The rest goes through the
+  active slave, and a frame on another one has that one's source address.
+  Learning packets go out every `lp_interval` s.
+- balance-alb also balances what it receives: ARP replies of the bond name
+  the slave chosen for the client (one of 256 by address) and are repeated
+  when that changes, 2 s after an ARP request of the bond (which teaches all
+  stations the active slave's address), and when a slave comes or goes. The
+  active slave is promiscuous for 10 s for the address of one that failed. A
+  frame for a slave's address goes up with the bond's.
 - `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
   and `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
   and procfs show the LACP identities of both ends to a reader with

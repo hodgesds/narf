@@ -13,14 +13,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{ad, arp, monitor, xmit};
+use super::{ad, alb, arp, monitor, xmit};
 use super::{
     bond_by_id, bond_by_name, bond_of_ifindex, eth_random_addr, netdev_event, valid_ether_addr,
     BondDev, BondParams, BondState, RxMode, Slave, BOND_FOM_ACTIVE, BOND_FOM_FOLLOW, BOND_FOM_NONE,
     BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP, BOND_MODE_8023AD,
-    BOND_MODE_ACTIVEBACKUP, BOND_MODE_BROADCAST, BOND_MODE_ROUNDROBIN, BOND_PRI_RESELECT_BETTER,
-    BOND_PRI_RESELECT_FAILURE, EADDRNOTAVAIL, EBUSY, EINVAL, ENODEV, EOPNOTSUPP, EPERM,
-    NET_ADDR_RANDOM, NET_ADDR_STOLEN, SLAVES,
+    BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_ROUNDROBIN,
+    BOND_MODE_TLB, BOND_PRI_RESELECT_BETTER, BOND_PRI_RESELECT_FAILURE, EADDRNOTAVAIL, EBUSY,
+    EINVAL, ENODEV, EOPNOTSUPP, EPERM, NET_ADDR_RANDOM, NET_ADDR_STOLEN, SLAVES,
 };
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -295,6 +295,9 @@ pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
     let plan: Vec<(u32, bool, RxMode, RxMode)> = {
         let s = bond.state.lock();
         let mut want = s.rx_mode.clone();
+        // `alb_info.primary_is_promisc`: the active slave, the only one that
+        // gets this in balance-alb.
+        want.promisc |= s.alb.primary_is_promisc;
         let lacpdu = (ad::LACPDU_MCAST_ADDR, false);
         if !s.open {
             want.addrs.clear();
@@ -503,7 +506,7 @@ pub(super) fn bond_peer_notify_may_events(bond: &BondDev, force: bool) {
 pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
     let up = slaves_up(bond);
     let mut actions = ad::Actions::default();
-    let (old_active, mode, policy, primary_mode, changed) = {
+    let (old_active, mode, policy, primary_mode, came_up, changed) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let old_active = s.curr_active;
@@ -538,17 +541,28 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
         if let (Some(at), BOND_MODE_8023AD) = (came_up, s.params.mode) {
             ad::handle_link_change(s, at, true, &up, &mut actions);
         }
+        if s.params.is_lb() && old_active != 0 {
+            s.alb.primary_is_promisc = false;
+        }
         (
             old_active,
             s.params.mode,
             s.params.fail_over_mac,
             s.params.uses_primary(),
+            came_up.is_some(),
             changed,
         )
     };
     actions.run(bond);
+    let lb = matches!(mode, BOND_MODE_TLB | BOND_MODE_ALB);
+    if lb && came_up {
+        alb::handle_link_change(bond, new_active, true);
+    }
     if primary_mode {
         let _ = bond_sync_rx_mode(bond);
+    }
+    if lb {
+        alb::handle_active_change(bond, new_active, old_active);
     }
     lower_state_changed(&changed);
     if mode == BOND_MODE_ACTIVEBACKUP && new_active != 0 {
@@ -670,9 +684,10 @@ fn bond_enslave_dev(
     bond_dev: &NetIfaceSnapshot,
 ) -> Result<(), i32> {
     let name = slave.name.as_str();
-    let (first, active_backup) = {
+    let (first, active_backup, lb) = {
         let s = bond.state.lock();
-        (s.slaves.is_empty(), s.params.mode == BOND_MODE_ACTIVEBACKUP)
+        let active_backup = s.params.mode == BOND_MODE_ACTIVEBACKUP;
+        (s.slaves.is_empty(), active_backup, s.params.is_lb())
     };
     // "If this is the first slave, then we need to set the master's hardware
     // address to be the same as the slave's."
@@ -737,6 +752,12 @@ fn bond_enslave_dev(
         iface::set_link_state(name, false);
         restore_mac();
     };
+    if lb {
+        if let Err(e) = alb::init_slave(bond, name, slave.mac) {
+            close();
+            return Err(e);
+        }
+    }
     if let Err(e) = vlan_vids_add_by_dev(name, &bond.name) {
         close();
         return Err(e);
@@ -811,7 +832,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
         prio: 0,
         queue_id: 0,
         rx: RxMode::default(),
-        tx_bytes: 0,
+        tlb_load: 0,
         ad: ad::AdSlave::default(),
         arp: arp::Times::default(),
     };
@@ -901,7 +922,7 @@ pub(super) fn bond_release_one(
     let mut actions = ad::Actions::default();
     // "unregister rx_handler early so bond_handle_frame wouldn't be called
     // for this slave anymore."
-    let (mut slave, was_active, keep_mac) = {
+    let (mut slave, was_active, keep_mac, lb) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let Some(at) = s.slaves.iter().position(|sl| sl.ifindex == ifindex) else {
@@ -920,6 +941,7 @@ pub(super) fn bond_release_one(
             slave,
             s.curr_active == ifindex,
             s.params.fail_over_mac == BOND_FOM_ACTIVE && s.params.mode == BOND_MODE_ACTIVEBACKUP,
+            s.params.is_lb(),
         )
     };
     iface::netdev_rx_handler_unregister(&slave.name);
@@ -935,9 +957,15 @@ pub(super) fn bond_release_one(
     }
     if was_active {
         bond_change_active_slave(bond, 0);
-        if !all {
-            bond_select_active_slave(bond);
-        }
+    }
+    if lb {
+        // "Must be called only after the slave has been detached from the
+        // list and the curr_active_slave has been cleared [...], but before a
+        // new active slave is selected."
+        alb::deinit_slave(bond, &slave);
+    }
+    if was_active && !all {
+        bond_select_active_slave(bond);
     }
     let (empty, hashes) = {
         let s = bond.state.lock();
@@ -989,9 +1017,13 @@ pub(super) fn bond_open_stop(name: &str, up: bool) -> Result<(), i32> {
 /// `bond_open`.
 fn bond_open(bond: &Arc<BondDev>) {
     let up = slaves_up(bond);
+    let params = bond.state.lock().params.clone();
+    // `bond_alb_initialize`, for a mode that has tables.
+    let tables = alb::tables(&params);
     let (miimon, arp_interval, mode, hashes) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
+        alb::set_tables(s, tables);
         // "reset slave->backup and slave->inactive"; the ports of an 802.3ad
         // bond keep theirs.
         for sl in &mut s.slaves {
@@ -1013,6 +1045,9 @@ fn bond_open(bond: &Arc<BondDev>) {
     };
     // `dev_set_rx_mode` of `__dev_open`: the address lists go down.
     let _ = bond_sync_rx_mode(bond);
+    if params.is_lb() && (params.tlb_dynamic_lb != 0 || mode == BOND_MODE_ALB) {
+        monitor::queue_alb_work(bond, 0);
+    }
     if miimon != 0 {
         monitor::queue_mii_work(bond, 0);
     }
@@ -1037,6 +1072,9 @@ pub(super) fn bond_close(bond: &Arc<BondDev>) {
         s.send_peer_notif = 0;
     }
     monitor::bond_work_cancel_all(bond);
+    // `bond_alb_deinitialize`; the memory goes with no lock held.
+    let tables = alb::set_tables(&mut bond.state.lock(), alb::no_tables());
+    drop(tables);
     let _ = bond_sync_rx_mode(bond);
 }
 
@@ -1134,6 +1172,9 @@ fn bond_change_mtu(bond: &BondDev, new: u32, old: u32) -> Result<(), i32> {
 
 /// `bond_set_mac_address`.
 fn bond_set_mac_address(bond: &BondDev, new: [u8; 6], old: [u8; 6]) -> Result<(), i32> {
+    if bond.state.lock().params.is_lb() {
+        return alb::set_mac_address(bond, new, old);
+    }
     if keeps_own_mac(bond) {
         return Ok(());
     }

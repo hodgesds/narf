@@ -2012,3 +2012,275 @@ fn smoke_bond_arp_probe_tagged() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/bonding", smoke_bond_arp_probe_tagged);
+
+/// `n` ticks (100 ms) of the load balancing.
+fn alb_ticks(n: usize) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    for _ in 0..n {
+        bonding::__alb_monitor_for_test(BOND).ok_or("the load balancing stopped")?;
+    }
+    Ok(())
+}
+
+/// Learning packets for `mac` (ETH_P_LOOPBACK) among the captured frames.
+fn learning(tx: &Tx, mac: [u8; 6]) -> usize {
+    let tx = tx.lock();
+    tx.iter()
+        .filter(|f| f.len() == 60 && f[12..14] == [0x90, 0] && f[..6] == mac && f[6..12] == mac)
+        .count()
+}
+
+/// Send `frames` IPv4 frames of 1000 bytes to each of 16 stations. Returns
+/// how many stations each slave served; an error when one was served by both
+/// or a frame has another source than its slave's address.
+fn send_flows(frames: usize) -> Result<(usize, usize), &'static str> {
+    let mut served = (0, 0);
+    for station in 0..16u8 {
+        TX0.lock().clear();
+        TX1.lock().clear();
+        let mut f = frame([0x02, 0, 0, 0, 0xb3, station]);
+        f[14] = 0x45;
+        f[23] = 17;
+        f[30..34].copy_from_slice(&[198, 51, 100, station]);
+        f.resize(1000, 0);
+        for _ in 0..frames {
+            let sent = iface::lookup(BOND).is_some_and(|d| d.xmit(&f).is_ok());
+            if !sent {
+                return Err("a frame was not sent");
+            }
+        }
+        for (tx, name) in [(&TX0, S0), (&TX1, S1)] {
+            let source = mac_of(name);
+            if tx.lock().iter().any(|f| f[6..12] != source) {
+                return Err("a frame does not come from its slave's address");
+            }
+        }
+        let count = (TX0.lock().len(), TX1.lock().len());
+        match count {
+            (n, 0) if n == frames => served.0 += 1,
+            (0, n) if n == frames => served.1 += 1,
+            _ => return Err("one station was served by two slaves"),
+        }
+    }
+    Ok(served)
+}
+
+/// balance-tlb: a station stays on its slave, the load is spread anew every
+/// 10 s, and a failover moves the bond's address.
+fn smoke_bond_balance_tlb() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_TLB)?;
+        enslave_and_up()?;
+        // `dev->dev_addr`: the active slave has the bond's address, the other
+        // one its own.
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC0, MAC0, MAC1] {
+            return Err("wrong addresses after enslaving");
+        }
+        // Without a history nothing speaks against the first slave.
+        if send_flows(3)? != (16, 0) {
+            return Err("new stations did not go to the slave with most room");
+        }
+        alb_ticks(101)?;
+        if send_flows(3)? != (8, 8) {
+            return Err("16 equal stations were not spread evenly");
+        }
+        // Learning packets every second (`lp_interval`).
+        TX0.lock().clear();
+        TX1.lock().clear();
+        alb_ticks(20)?;
+        if learning(&TX0, MAC0) != 2 || learning(&TX1, MAC1) != 2 {
+            return Err("not one learning packet per second and slave");
+        }
+        // Broadcasts go through the active slave.
+        TX0.lock().clear();
+        TX1.lock().clear();
+        xmit_bond([0xff; 6])?;
+        if TX0.lock().len() != 1 || !TX1.lock().is_empty() {
+            return Err("a broadcast did not go through the active slave");
+        }
+        carrier(S0, false);
+        poll(1)?;
+        expect_active(S1, "no failover")?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC0, MAC1, MAC0] {
+            return Err("the slaves did not exchange their addresses");
+        }
+        if learning(&TX1, MAC0) == 0 {
+            return Err("the switch was not told where the bond's address is");
+        }
+        if send_flows(2)? != (0, 16) {
+            return Err("stations stayed on the failed slave");
+        }
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if [mac_of(S0), mac_of(S1)] != [MAC0, MAC1] {
+            return Err("released slaves did not get their addresses back");
+        }
+        teardown();
+
+        // Without dynamic balancing the transmit hash chooses, at once.
+        setup_with(
+            bonding::BOND_MODE_TLB,
+            &[(bonding::IFLA_BOND_TLB_DYNAMIC_LB, &[0])],
+        )?;
+        enslave_and_up()?;
+        let (a, b) = send_flows(3)?;
+        if a == 0 || b == 0 {
+            return Err("the transmit hash used one slave only");
+        }
+        if bonding::__works_pending_for_test(BOND) {
+            return Err("a work is pending though the test runs them");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_balance_tlb);
+
+const CLIENT1: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 1], [192, 0, 2, 11]);
+const CLIENT2: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 2], [192, 0, 2, 12]);
+const CLIENT3: ([u8; 6], [u8; 4]) = ([0x02, 0, 0, 0, 0xb4, 3], [192, 0, 2, 13]);
+
+/// The ARP replies for [`ARP_ADDR`] to `client` among the captured frames
+/// that name `mac` and come from it.
+fn replies(tx: &Tx, client: ([u8; 6], [u8; 4]), mac: [u8; 6]) -> usize {
+    let tx = tx.lock();
+    tx.iter()
+        .filter(|f| {
+            let arp = f.get(14..).and_then(crate::pkt::parse_arp);
+            f[..6] == client.0
+                && f[6..12] == mac
+                && f[12..14] == [0x08, 0x06]
+                && arp.is_some_and(|a| a.sha == mac && a.spa == ARP_ADDR && a.tpa == client.1)
+        })
+        .count()
+}
+
+/// balance-alb: the bond's ARP replies hand each client the address of a
+/// slave, and clients of a slave that fails are told another one.
+fn smoke_bond_balance_alb() -> TestResult {
+    fn clear() {
+        TX0.lock().clear();
+        TX1.lock().clear();
+    }
+    /// The stack of the bond answers `client`.
+    fn answer(client: ([u8; 6], [u8; 4])) -> Result<(), &'static str> {
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: client.0,
+            spa: client.1,
+            tha: [0; 6],
+            tpa: ARP_ADDR,
+        };
+        let mut f = [0u8; 42];
+        let _ = crate::pkt::build_arp_reply(&mut f, MAC0, ARP_ADDR, &request);
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        dev.xmit(&f).map_err(|_| "ARP reply")
+    }
+    result((|| {
+        setup(bonding::BOND_MODE_ALB)?;
+        crate::tcp_stack::init();
+        enslave_and_up()?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC0, MAC0, MAC1] {
+            return Err("the slaves do not have addresses of their own");
+        }
+        clear();
+        answer(CLIENT1)?;
+        answer(CLIENT2)?;
+        if replies(&TX0, CLIENT1, MAC0) != 1 || replies(&TX1, CLIENT2, MAC1) != 1 {
+            return Err("two clients were not given two slaves");
+        }
+        // Told again, twice, at the next tick, and not after that.
+        clear();
+        alb_ticks(50)?;
+        if replies(&TX0, CLIENT1, MAC0) != 2 || replies(&TX1, CLIENT2, MAC1) != 2 {
+            return Err("the clients were not updated once");
+        }
+
+        // What a client sends to its slave's address is the bond's.
+        let slave = iface::lookup(S1).ok_or("s1 gone")?;
+        let mut f = frame(MAC1);
+        let r = iface::run_rx_handler(&slave, &mut f, &crate::RxMeta::default(), None);
+        if r != iface::RxHandlerResult::Consumed || f[..6] != MAC0 {
+            return Err("a frame for a slave's address was not taken as the bond's");
+        }
+        // Nor does the bond touch an ARP message it receives.
+        let mut f = alloc::vec![0u8; 60];
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: MAC0,
+            spa: ARP_ADDR,
+            tha: [0; 6],
+            tpa: CLIENT3.1,
+        };
+        let _ = crate::pkt::build_arp_reply(&mut f, CLIENT3.0, CLIENT3.1, &request);
+        let before = f.clone();
+        // The bond asks for a third client: the request names the bond's
+        // address, and the answer makes it one to be told another.
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        let _ = crate::pkt::build_arp_request(&mut f, MAC0, ARP_ADDR, CLIENT3.1);
+        clear();
+        dev.xmit(&f).map_err(|_| "ARP request")?;
+        let asked = |tx: &Tx| {
+            let tx = tx.lock();
+            tx.iter().filter(|sent| sent[14..42] == f[14..42]).count()
+        };
+        if asked(&TX0) + asked(&TX1) != 1 {
+            return Err("the request does not name the bond's address");
+        }
+        let slave = iface::lookup(S0).ok_or("s0 gone")?;
+        let mut f = before.clone();
+        iface::run_rx_handler(&slave, &mut f, &crate::RxMeta::default(), None);
+        if f != before {
+            return Err("a received ARP message was changed");
+        }
+        clear();
+        alb_ticks(50)?;
+        if replies(&TX0, CLIENT3, MAC0) + replies(&TX1, CLIENT3, MAC1) != 2 {
+            return Err("the client that answered was not told its slave");
+        }
+
+        // A slave that fails: its clients are told the other's address, which
+        // also takes the frames that still come for the old one.
+        clear();
+        carrier(S1, false);
+        poll(1)?;
+        let promisc = || iface::lookup(S0).is_some_and(|d| d.promisc);
+        if !promisc() || learning(&TX0, MAC1) == 0 {
+            return Err("the active slave does not stand in for the failed one");
+        }
+        alb_ticks(30)?;
+        if replies(&TX0, CLIENT2, MAC0) == 0 {
+            return Err("the client of the failed slave was not told");
+        }
+        alb_ticks(80)?;
+        if promisc() {
+            return Err("the active slave stays promiscuous");
+        }
+        // It is back: the clients are spread again.
+        carrier(S1, true);
+        poll(1)?;
+        clear();
+        alb_ticks(30)?;
+        let on_s1 = [CLIENT1, CLIENT2, CLIENT3].map(|client| replies(&TX1, client, MAC1));
+        if on_s1.iter().all(|n| *n == 0) {
+            return Err("no client was given the slave that came back");
+        }
+
+        // A new address goes to the active slave alone.
+        iface::try_set_mac(BOND, PEER).map_err(|_| "set the bond's address")?;
+        if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [PEER, PEER, MAC1] {
+            return Err("the bond's address did not go to the active slave alone");
+        }
+        carrier(S0, false);
+        poll(1)?;
+        if [mac_of(S0), mac_of(S1)] != [MAC1, PEER] {
+            return Err("the slaves did not exchange their addresses");
+        }
+        // The other slave gives the permanent address back.
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if mac_of(S1) != MAC1 {
+            return Err("a released slave did not get its address back");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_balance_alb);

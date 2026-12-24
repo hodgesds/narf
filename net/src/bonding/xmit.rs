@@ -277,17 +277,11 @@ pub(super) fn bond_hard_start_xmit(
         }
         BOND_MODE_XOR | BOND_MODE_8023AD => hashed_slave(&bond, frame, &meta),
         BOND_MODE_TLB | BOND_MODE_ALB => {
-            let least_loaded = {
-                let s = bond.state.lock();
-                // `bond_is_nondyn_tlb`: without dynamic balancing the flows
-                // are hashed over the slaves.
-                (mode == BOND_MODE_ALB || s.params.tlb_dynamic_lb != 0)
-                    .then(|| alb::least_loaded(&s))
+            let Some((slave, changed)) = alb::choose(&bond, frame, &meta) else {
+                return tx_drop(&bond);
             };
-            match least_loaded {
-                Some(chosen) => chosen.and_then(live),
-                None => hashed_slave(&bond, frame, &meta),
-            }
+            let frame = changed.as_deref().unwrap_or(frame);
+            return bond_dev_queue_xmit(&slave, frame, meta, info);
         }
         _ => {
             let by_queue = slave_override(&bond.state.lock(), &info);
@@ -299,11 +293,7 @@ pub(super) fn bond_hard_start_xmit(
     let Some(slave) = slave else {
         return tx_drop(&bond);
     };
-    let result = bond_dev_queue_xmit(&slave, frame, meta, info);
-    if result.is_ok() && matches!(mode, BOND_MODE_TLB | BOND_MODE_ALB) {
-        alb::account(&mut bond.state.lock(), slave.ifindex, frame.len());
-    }
-    result
+    bond_dev_queue_xmit(&slave, frame, meta, info)
 }
 
 /// `bond_xmit_3ad_xor_slave_get`: the slave the frame's hash picks among the
@@ -346,15 +336,20 @@ pub(super) fn bond_handle_frame(
         let Some(sl) = s.slave(slave.ifindex) else {
             return Pass(None);
         };
-        let probe = s.open && (s.params.mode == BOND_MODE_8023AD || s.params.arp_interval != 0);
-        (s.params.mode, sl.inactive, probe)
+        let mode = s.params.mode;
+        let probes = matches!(mode, BOND_MODE_8023AD | BOND_MODE_ALB) || s.params.arp_interval != 0;
+        (mode, sl.inactive, s.open && probes)
     };
     // `bond->recv_probe`, set while the bond is up.
     if probe {
-        if mode != BOND_MODE_8023AD {
-            arp::rcv_validate(&bond, slave, frame);
-        } else if ad::bond_3ad_lacpdu_recv(&bond, slave.ifindex, frame) {
-            return Consumed;
+        match mode {
+            BOND_MODE_ALB => alb::rlb_arp_recv(&bond, frame),
+            BOND_MODE_8023AD => {
+                if ad::bond_3ad_lacpdu_recv(&bond, slave.ifindex, frame) {
+                    return Consumed;
+                }
+            }
+            _ => arp::rcv_validate(&bond, slave, frame),
         }
     }
     let multicast = frame[0] & 1 != 0;
@@ -372,6 +367,13 @@ pub(super) fn bond_handle_frame(
     if !dev.link_up {
         iface::note_rx_drop(&bond.name, 1);
         return Consumed;
+    }
+    if mode == BOND_MODE_ALB && frame[..6] == slave.mac && slave.mac != dev.mac {
+        // The clients of a balance-alb bond send to its slaves' addresses.
+        // Linux keeps `skb->pkt_type` from the slave and gives a bridge above
+        // the bond the bond's address; here the receive core looks at the
+        // address again, so every such frame gets it.
+        frame[..6].copy_from_slice(&dev.mac);
     }
     let bytes = (frame.len() - ETH_HDR_LEN) as u64;
     crate::tcp_stack::rx_handler_meta(Some(&dev), &bond.name, frame, meta, queue, false);

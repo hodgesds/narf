@@ -371,8 +371,8 @@ impl Actions {
     }
 }
 
-/// `dev_queue_xmit` on a slave's own device.
-fn send(ifindex: u32, frame: &[u8]) {
+/// `dev_queue_xmit` of a control frame on a slave's own device.
+pub(super) fn send(ifindex: u32, frame: &[u8]) {
     let Some(dev) = iface::lookup_ifindex(ifindex).filter(|d| d.link_up) else {
         return;
     };

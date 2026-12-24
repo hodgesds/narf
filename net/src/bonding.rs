@@ -14,7 +14,7 @@
 //! transmit hash), `monitor` (its works), `options` (`bond_options.c`),
 //! `netlink` (`bond_netlink.c`), `sysfs` (`bond_sysfs.c`), `proc`
 //! (`bond_procfs.c`), `ad` (`bond_3ad.c`: LACP), `arp` (`bond_main.c`: the
-//! ARP and NS monitor) and `alb` (the load accounting of `bond_alb.c`).
+//! ARP and NS monitor) and `alb` (`bond_alb.c`: balance-tlb, balance-alb).
 //!
 //! # Locking
 //!
@@ -33,11 +33,6 @@
 //! The notifier takes `rtnl_lock` only for `NETDEV_UNREGISTER`, which
 //! `iface::unregister` raises where MACsec takes it too. Carrier events come
 //! from drivers and take nothing but the state lock.
-//!
-//! # What is not here yet
-//!
-//! `balance-tlb` and `balance-alb` pick the least loaded slave per frame, and
-//! `balance-alb` does not balance received traffic.
 
 extern crate alloc;
 
@@ -83,7 +78,7 @@ pub use sysfs::{
 pub use arp::__advance_arp_clock_for_test;
 #[cfg(any(test, feature = "kernel-test"))]
 pub use monitor::{
-    __ad_work_for_test, __arp_monitor_for_test, __mii_monitor_for_test,
+    __ad_work_for_test, __alb_monitor_for_test, __arp_monitor_for_test, __mii_monitor_for_test,
     __set_manual_works_for_test, __works_pending_for_test,
 };
 
@@ -287,8 +282,9 @@ struct Slave {
     queue_id: u16,
     /// The receive filter entries the bond holds on the device.
     rx: RxMode,
-    /// Bytes sent through this slave (balance-tlb / balance-alb).
-    tx_bytes: u64,
+    /// `tlb_info.load`: bytes per second its peers got (balance-tlb,
+    /// balance-alb).
+    tlb_load: u64,
     /// The port and aggregator of an 802.3ad bond's slave (`ad_info`).
     ad: ad::AdSlave,
     /// When something was last sent and received (the ARP monitor).
@@ -318,6 +314,8 @@ struct BondState {
     rx_mode: RxMode,
     /// `ad_info`: 802.3ad.
     ad: ad::AdBond,
+    /// `alb_info`: balance-tlb and balance-alb.
+    alb: alb::Alb,
 }
 
 impl BondState {
@@ -344,6 +342,7 @@ struct BondDev {
     state: IrqSafeSpinLock<BondState>,
     mii_work: DelayedWork,
     arp_work: DelayedWork,
+    alb_work: DelayedWork,
     ad_work: DelayedWork,
     mcast_work: DelayedWork,
 }
@@ -545,9 +544,11 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
             ad: ad::AdBond::default(),
+            alb: alb::Alb::default(),
         }),
         mii_work: monitor::mii_work(),
         arp_work: monitor::arp_work(),
+        alb_work: monitor::alb_work(),
         ad_work: monitor::ad_work(),
         mcast_work: monitor::mcast_work(),
     });

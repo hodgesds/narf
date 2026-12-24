@@ -186,7 +186,7 @@ pub(super) fn ns_maddrs(p: &BondParams) -> Vec<([u8; 6], bool)> {
 
 /// `bond_verify_device_path`: the VLAN tags, outermost first, of the devices
 /// between `start` and `end` above it; `None` when `end` is not there.
-fn device_path(start: u32, end: u32, level: usize) -> Option<Vec<(u16, u16)>> {
+pub(super) fn device_path(start: u32, end: u32, level: usize) -> Option<Vec<(u16, u16)>> {
     if start == end {
         return Some(Vec::new());
     }

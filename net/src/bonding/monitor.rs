@@ -4,7 +4,8 @@
 
 //! The delayed works of `drivers/net/bonding/bond_main.c`: the MII link
 //! monitor (`bond_mii_monitor`), the timers of the ARP monitor
-//! (`bond_arp_monitor`, in `arp`) and the 802.3ad state machines
+//! (`bond_arp_monitor`, in `arp`), of the load balancing
+//! (`bond_alb_monitor`, in `alb`) and of the 802.3ad state machines
 //! (`bond_3ad_state_machine_handler`, in `ad`), and the resending of IGMP
 //! joins (`bond_resend_igmp_join_requests_delayed`).
 //!
@@ -27,7 +28,7 @@ use super::main::{
     lower_state_changed, set_slave_inactive_flags, slaves_up, update_speed_duplex,
 };
 use super::{
-    ad, arp, netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
+    ad, alb, arp, netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL,
     BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
 };
 use crate::iface;
@@ -54,6 +55,11 @@ pub(super) fn mii_work() -> DelayedWork {
 /// `INIT_DELAYED_WORK(&bond->arp_work, bond_arp_monitor)`.
 pub(super) fn arp_work() -> DelayedWork {
     DelayedWork::new(WorkFn::Sync(arp_work_fn), false)
+}
+
+/// `INIT_DELAYED_WORK(&bond->alb_work, bond_alb_monitor)`.
+pub(super) fn alb_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(alb_work_fn), false)
 }
 
 /// `INIT_DELAYED_WORK(&bond->ad_work, bond_3ad_state_machine_handler)`.
@@ -135,6 +141,11 @@ pub(super) fn queue_arp_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.arp_work, delay_jiffies);
 }
 
+/// Queue the load balancing.
+pub(super) fn queue_alb_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.alb_work, delay_jiffies);
+}
+
 /// Queue the 802.3ad state machines.
 pub(super) fn queue_ad_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.ad_work, delay_jiffies);
@@ -159,6 +170,7 @@ pub(super) fn cancel_arp_work(bond: &Arc<BondDev>) {
 pub(super) fn bond_work_cancel_all(bond: &Arc<BondDev>) {
     cancel_mii_work(bond);
     cancel_arp_work(bond);
+    cancel(bond, &bond.alb_work);
     cancel(bond, &bond.ad_work);
     cancel(bond, &bond.mcast_work);
 }
@@ -176,6 +188,14 @@ fn arp_work_fn(work: WorkRef) {
     let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, arp_work)) };
     if let Some(delay) = arp::bond_arp_monitor(&bond) {
         queue_arp_work(&bond, delay);
+    }
+}
+
+fn alb_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::alb_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, alb_work)) };
+    if let Some(delay) = alb::bond_alb_monitor(&bond) {
+        queue_alb_work(&bond, delay);
     }
 }
 
@@ -298,6 +318,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &[u32]) {
         ids.into_iter().filter_map(iface::lookup_ifindex).collect()
     };
     let mut actions = ad::Actions::default();
+    let mut lb_changes: Vec<(u32, bool)> = Vec::new();
     let (do_failover, hashes, changed) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
@@ -364,13 +385,21 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &[u32]) {
                 changed.push(sl.name.clone());
             }
             // `bond_miimon_link_change`.
-            if mode == BOND_MODE_8023AD && matches!(new, BOND_LINK_UP | BOND_LINK_DOWN) {
-                ad::handle_link_change(s, at, new == BOND_LINK_UP, up, &mut actions);
+            if matches!(new, BOND_LINK_UP | BOND_LINK_DOWN) {
+                let link_up = new == BOND_LINK_UP;
+                if s.params.is_lb() {
+                    lb_changes.push((sl.ifindex, link_up));
+                } else if mode == BOND_MODE_8023AD {
+                    ad::handle_link_change(s, at, link_up, up, &mut actions);
+                }
             }
         }
         (do_failover, s.params.can_use_xmit_hash(), changed)
     };
     actions.run(bond);
+    for (ifindex, link_up) in lb_changes {
+        alb::handle_link_change(bond, ifindex, link_up);
+    }
     if hashes {
         bond_update_slave_arr(bond);
     }
@@ -428,6 +457,14 @@ pub fn __arp_monitor_for_test(bond_name: &str) -> Option<u64> {
     arp::bond_arp_monitor(&bond)
 }
 
+/// Run one tick (100 ms) of the load balancing of `bond_name` (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __alb_monitor_for_test(bond_name: &str) -> Option<u64> {
+    let bond = super::bond_by_name(bond_name)?;
+    alb::bond_alb_monitor(&bond)
+}
+
 /// Run one tick of the 802.3ad state machines of `bond_name` (tests).
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
@@ -448,8 +485,14 @@ pub fn __set_manual_works_for_test(on: bool) {
 #[doc(hidden)]
 pub fn __works_pending_for_test(bond_name: &str) -> bool {
     super::bond_by_name(bond_name).is_some_and(|b| {
-        [&b.mii_work, &b.arp_work, &b.ad_work, &b.mcast_work]
-            .iter()
-            .any(|work| work.is_pending())
+        [
+            &b.mii_work,
+            &b.arp_work,
+            &b.alb_work,
+            &b.ad_work,
+            &b.mcast_work,
+        ]
+        .iter()
+        .any(|work| work.is_pending())
     })
 }
