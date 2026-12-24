@@ -839,7 +839,7 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
     len: u64, census: DeviceAliasCensus,
     refault: Arc<dyn DeviceFrameRefault>) -> Result<DeviceFrameRevocation, AddressSpaceError>;
 /// While a revocation lives: materialize (mmap, fork child), mprotect and
-/// with_revoked_shared_frames/replace_shared_frame never map a frame of it in
+/// with_revoked_shared_frames/migrate_shared_frame_locked never map a frame of it in
 /// a SHARED region; copy_user_bytes_nofault stops at one; a fault on one
 /// calls its refault with no lock held and waits through the installed
 /// waiter. Ok retries the access (once the revocation is dropped, the
@@ -1359,6 +1359,14 @@ impl AddressSpace {
     /// holes, lazy pages, unreadable mappings and special/device mappings.
     /// The caller faults lazy pages through guarded user access first.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
+    /// pin_user_page for a device or guest that writes to the page
+    /// (FOLL_WRITE). Resolves COW and a clean shared file page's write notify
+    /// first; the mapping permission, the COW owner count and the pin are then
+    /// taken in one region-lock hold, repeated if the page became shared in
+    /// between. None also for a read-only mapping. Every writable device view
+    /// of user memory pins through this.
+    pub unsafe fn pin_user_page_for_write(&self, vaddr: VirtAddr)
+        -> Option<UserPagePin>;
     /// Linux `access_remote_vm` / GUP-for-another-mm over the region table
     /// (never the target's leaves): copies between `buf` (`RemoteBuf::Read`
     /// or `Write`) and this AS, returning the bytes moved before the first
@@ -1372,6 +1380,13 @@ impl AddressSpace {
     /// in this AS only and repoints its leaf with a broadcast flush.
     pub unsafe fn access_remote(&self, addr: u64, buf: RemoteBuf<'_>,
         access: RemoteAccess) -> usize;
+    /// Linux `get_dump_page`: read within one page of RAM, whatever its
+    /// protection, for a core dump. Copies under the region lock. A swapped-out
+    /// page is read back (`access_remote`, forced, no stack expansion), which
+    /// may sleep; nothing else is faulted in. `false` for a hole, an absent
+    /// page, a guard marker, a hugetlb mapping, device memory and a page that
+    /// swap could not give back.
+    pub fn read_dump_page(&self, addr: u64, buf: &mut [u8]) -> bool;
     /// Non-owning per-region resident-page counts grouped by SRAT node.
     pub fn numa_regions_snapshot(&self) -> Vec<NumaRegionSnapshot>;
     /// One mincore-shaped residency byte per rounded base page; holes fail.
@@ -1862,14 +1877,6 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Replace all aliases of one externally-owned shared base page in this
-    /// address space without releasing either frame.
-    pub unsafe fn replace_shared_frame(
-        &self,
-        old: PhysAddr,
-        new: PhysAddr,
-    ) -> Result<usize, AddressSpaceError>;
-
     /// Audit or migrate resident pages in a virtual range to a node mask.
     pub unsafe fn conform_range_to_nodes(
         &self,
@@ -1899,6 +1906,23 @@ pub unsafe fn address_space::with_revoked_shared_frames(
     new: &[PhysAddr],
     aliases: fn(u64) -> usize,
     commit: impl FnOnce() -> Result<(), AddressSpaceError>,
+) -> Result<(), AddressSpaceError>;
+
+/// The same protocol for one externally owned base page and its contents
+/// (NUMA migration): every alias is revoked on every CPU, the page is copied,
+/// and the aliases are rebound to `new`. `references` is the owner's count of
+/// the aliases of `old`; one that `spaces` does not hold, or a pin, refuses
+/// `Pinned` before mutation, and 0 is `Unmapped`. An `mlock`'d alias moves.
+/// The caller holds `with_shared_mapping_transaction` from before it reads
+/// `references` until it has handed the owner's references on to `new`: no
+/// owner hook runs. It frees `old` only after success. Each of `spaces` is
+/// looked at under its own region lock, and only those that map `old` are
+/// locked together.
+pub unsafe fn address_space::migrate_shared_frame_locked(
+    spaces: &[Arc<AddressSpace>],
+    old: PhysAddr,
+    new: PhysAddr,
+    references: usize,
 ) -> Result<(), AddressSpaceError>;
 
 // --- Kernel heap (slab-style object allocator) ------------------------

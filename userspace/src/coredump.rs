@@ -16,7 +16,7 @@ use core::{
     task::{Context, Poll},
 };
 use narf_filesystem::{FileOps, FsError};
-use narf_memory::PhysAddr;
+use narf_memory::AddressSpace;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -849,8 +849,9 @@ mod filter {
     pub(super) const ELF_HEADERS: u32 = 1 << 4;
 }
 
-/// Bytes of `r` written to the core, by `/proc/<pid>/coredump_filter`: Linux
-/// `vma_dump_size`. What is left out keeps its PT_LOAD, with `p_filesz = 0`.
+/// Bytes of `space`'s mapping `r` written to the core, by
+/// `/proc/<pid>/coredump_filter`: Linux `vma_dump_size`. What is left out keeps
+/// its PT_LOAD, with `p_filesz = 0`.
 ///
 /// Nothing is dumped of `VM_IO`/`VM_PFNMAP` mappings. Here those are the device
 /// mappings a region marks with a non-write-back memory type (DRM GEM VRAM BAR
@@ -860,7 +861,7 @@ mod filter {
 /// LINUX-GAP: a region does not say whether a file mapping was written to
 /// (`vma->anon_vma`) nor whether its file still has a name. A writable private
 /// one counts as written, and shared memory as unnamed.
-fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
+fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filters: u32) -> u64 {
     use narf_memory::address_space::RegionPerms;
     let device = narf_memory::memtype::region_may_request(r.perms)
         && r.perms.memory_type() != narf_memory::MemoryType::WriteBack;
@@ -902,9 +903,7 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
         && !has(RegionPerms::SHARED)
         && has(RegionPerms::FILE_DEMAND)
         && has(RegionPerms::READ)
-        && r.phys
-            .get(0)
-            .is_some_and(|phys| starts_with_elf_magic(*phys));
+        && starts_with_elf_magic(space, r.base.as_u64());
     if headers {
         4096
     } else {
@@ -918,6 +917,7 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
 /// perf rings, private PFN mappings), in address order. Such a mapping is
 /// one region (splits refused or not merged), so overlap is enough.
 fn vma_dump_size(
+    space: &AddressSpace,
     r: &narf_memory::address_space::Region,
     filters: u32,
     dont_dump: &[(u64, u64)],
@@ -930,18 +930,13 @@ fn vma_dump_size(
     {
         return 0;
     }
-    dump_len(r, filters)
+    dump_len(space, r, filters)
 }
 
 /// `dump_vma_snapshot`'s look for `ELFMAG` at the start of a mapping.
-fn starts_with_elf_magic(page: PhysAddr) -> bool {
-    if page.raw() == 0 || !narf_memory::frame::is_system_ram(page) {
-        return false;
-    }
-    // SAFETY: a System RAM frame of the dying task's address space, which its
-    // region keeps, read through the kernel's direct map.
-    let start = unsafe { page.kernel_ptr::<[u8; 4]>().read() };
-    start == *b"\x7fELF"
+fn starts_with_elf_magic(space: &AddressSpace, start: u64) -> bool {
+    let mut magic = [0u8; 4];
+    space.read_dump_page(start, &mut magic) && magic == *b"\x7fELF"
 }
 
 /// Where `kernel.core_pattern` sends a dump (`fs/coredump.c` `core_type`).
@@ -1434,7 +1429,7 @@ fn dump_to_file(
 
     let sink = DumpSink::File(file);
     match emit_dump(
-        task, signum, state, fp, pid, &regions, &dont_dump, filters, &sink, limit,
+        task, signum, state, fp, pid, &as_ref, &regions, &dont_dump, filters, &sink, limit,
     ) {
         Ok(()) => {
             // Success is named too (#2402): on hardware the
@@ -1545,6 +1540,7 @@ fn dump_to_pipe(
         state,
         fp,
         pid,
+        &as_ref,
         &regions,
         &dont_dump,
         filters,
@@ -1591,6 +1587,7 @@ fn emit_dump(
     state: &UserState,
     fp: Option<&crate::syscall::UserFpBytes>,
     pid: u64,
+    space: &AddressSpace,
     regions: &[narf_memory::address_space::Region],
     dont_dump: &[(u64, u64)],
     filters: u32,
@@ -1750,7 +1747,7 @@ fn emit_dump(
             flags |= 1;
         }
 
-        let filesz = vma_dump_size(r, filters, dont_dump);
+        let filesz = vma_dump_size(space, r, filters, dont_dump);
         phdrs.push(Elf64_Phdr {
             p_type: 1, // PT_LOAD
             p_flags: flags,
@@ -1771,54 +1768,43 @@ fn emit_dump(
         });
     }
 
-    // Write segment data
-    for (i, r) in regions.iter().enumerate() {
-        let ph = &phdrs[i + 1];
-        if ph.p_filesz == 0 {
-            continue;
-        }
-        let mut offset = ph.p_offset;
-        let mut bytes_left = ph.p_filesz;
-        let mut page_idx = 0;
+    write_segments(task, space, regions, &phdrs[1..], sink, limit).map_err(|error| EmitFailure {
+        error,
+        metadata: false,
+    })
+}
 
-        while bytes_left > 0 {
+/// Write the contents of `regions`, each as its program header in `loads` says.
+///
+/// `regions` is a snapshot, and tasks that share the address space may go on
+/// changing it: the file write sleeps, and Linux's wait for all of them
+/// (`coredump_wait`) has no counterpart here. So each page is looked up again
+/// and copied when its turn comes. What has no page by then is a hole
+/// (`dump_user_range`), which reads as zeros.
+fn write_segments(
+    task: u64,
+    space: &AddressSpace,
+    regions: &[narf_memory::address_space::Region],
+    loads: &[Elf64_Phdr],
+    sink: &DumpSink,
+    limit: u64,
+) -> Result<(), DumpWriteError> {
+    let mut page = alloc::vec![0u8; 4096];
+    for (r, ph) in regions.iter().zip(loads) {
+        let mut done = 0;
+        while done < ph.p_filesz {
+            let offset = ph.p_offset + done;
             if offset >= limit {
                 // `__dump_emit` truncation: reaching the limit is a
                 // successful (if truncated) completion.
                 return Ok(());
             }
-            let chunk_len = core::cmp::min(bytes_left, 4096);
-            let phys = r.phys.get(page_idx).copied().unwrap_or(PhysAddr::new(0));
-
-            // Only System RAM is covered by the kernel direct map; any other
-            // frame (device memory that slipped past `dump_len`) is written
-            // as zeros instead of dereferenced.
-            if phys != PhysAddr::new(0) && narf_memory::frame::is_system_ram(phys) {
-                // SAFETY: phys is a System RAM frame, covered by the direct map.
-                let ptr = phys.kernel_ptr::<u8>();
-                // SAFETY: reading chunk_len <= 4096 from page is safe.
-                let slice = unsafe { core::slice::from_raw_parts(ptr, chunk_len as usize) };
-                if let Err(error) = write_at(task, sink, limit, offset, slice) {
-                    return Err(EmitFailure {
-                        error,
-                        metadata: false,
-                    });
-                }
-            } else {
-                let zeros = [0u8; 4096];
-                if let Err(error) =
-                    write_at(task, sink, limit, offset, &zeros[..chunk_len as usize])
-                {
-                    return Err(EmitFailure {
-                        error,
-                        metadata: false,
-                    });
-                }
+            let chunk = &mut page[..(ph.p_filesz - done).min(4096) as usize];
+            if !space.read_dump_page(r.base.as_u64() + done, chunk) {
+                chunk.fill(0);
             }
-
-            offset += chunk_len;
-            bytes_left -= chunk_len;
-            page_idx += 1;
+            write_at(task, sink, limit, offset, chunk)?;
+            done += chunk.len() as u64;
         }
     }
     Ok(())

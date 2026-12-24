@@ -5,73 +5,76 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Move the page of the shared-memory registry that `current` maps at `va` to
+/// `target`.
 fn migrate_registry_shared_page(
     current: &Arc<AddressSpace>,
     va: u64,
     target: usize,
 ) -> Result<(), narf_memory::AddressSpaceError> {
     let vtable = shmem_vtable().ok_or(narf_memory::AddressSpaceError::SharedMapping)?;
+    // Taken, and dropped again, outside the transaction, which the drop of an
+    // address space's last reference takes. One that joins the list meanwhile
+    // is a shortfall in the reference count below.
+    let mut spaces = all_address_spaces();
+    if !spaces.iter().any(|space| Arc::ptr_eq(space, current)) {
+        spaces.push(current.clone());
+    }
 
     narf_memory::with_shared_mapping_transaction(|| {
-        let old_phys = mapped_phys(current, va).ok_or(narf_memory::AddressSpaceError::Unmapped)?;
-        if !(vtable.owns_frame)(old_phys) {
+        let old = mapped_phys(current, va).ok_or(narf_memory::AddressSpaceError::Unmapped)?;
+        if !(vtable.owns_frame)(old) {
             // Device/DMA frames require their owner's quiesce/remap protocol.
             return Err(narf_memory::AddressSpaceError::SharedMapping);
         }
-        if (vtable.frame_locked)(old_phys) {
+        if (vtable.frame_locked)(old) {
             return Err(narf_memory::AddressSpaceError::LockFailed);
         }
-        let old = narf_memory::PhysAddr::new(old_phys);
-        if numa_node_for_phys(old_phys) as usize == target {
+        if numa_node_for_phys(old) as usize == target {
             return Ok(());
         }
-        let new_frame = narf_memory::alloc_frame_on_strict(target)
+        let new = narf_memory::alloc_frame_on_strict(target)
             .map_err(|_| narf_memory::AddressSpaceError::OutOfRange)?;
-        let new = new_frame.start_address();
-        // SAFETY: owner validation and copy are serialized with replacement;
-        // new is a distinct owned frame.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                old.kernel_ptr::<u8>(),
-                new.kernel_mut_ptr::<u8>(),
-                narf_memory::PAGE_SIZE as usize,
-            );
-        }
-        let mut spaces = all_address_spaces();
-        if !spaces
-            .iter()
-            .any(|candidate| Arc::ptr_eq(candidate, current))
-        {
-            spaces.push(current.clone());
-        }
-        let mut changed: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
-        for address_space in spaces {
-            // SAFETY: the transaction lock excludes new shared aliases and
-            // both frames remain live until owner commit.
-            match unsafe { address_space.replace_shared_frame(old, new) } {
-                Ok(0) => {}
-                Ok(_) => changed.push(address_space),
-                Err(error) => {
-                    for prior in changed.iter().rev() {
-                        // SAFETY: exact inverse while both frames remain live.
-                        let _ = unsafe { prior.replace_shared_frame(new, old) };
-                    }
-                    narf_memory::free_frame(new_frame);
-                    return Err(error);
-                }
-            }
-        }
-        if !(vtable.replace_frame)(old_phys, new.raw()) {
-            for prior in changed.iter().rev() {
-                // SAFETY: registry rejected commit; restore every alias.
-                let _ = unsafe { prior.replace_shared_frame(new, old) };
-            }
-            narf_memory::free_frame(new_frame);
-            return Err(narf_memory::AddressSpaceError::SharedMapping);
-        }
-        narf_memory::free_frame(narf_memory::PhysFrame::new(old));
-        Ok(())
+        move_registry_frame(vtable, &spaces, old, new)
     })
+}
+
+/// Give the registry's page `old` the fresh frame `new`, in every one of
+/// `spaces`, and free `old`. `Pinned` (`-EBUSY`) when someone else has the page
+/// too: a mapping in an address space outside `spaces`, which a fork's child
+/// is until its task exists, or a pin. `new` is freed on failure.
+///
+/// The caller holds [`narf_memory::with_shared_mapping_transaction`], under
+/// which every mapping reference changes.
+pub(crate) fn move_registry_frame(
+    vtable: &ShmemSyscallVtable,
+    spaces: &[Arc<AddressSpace>],
+    old: u64,
+    new: narf_memory::PhysFrame,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    let old_phys = narf_memory::PhysAddr::new(old);
+    let new_phys = new.start_address();
+    // SAFETY: the caller's transaction covers the reference count and the
+    // hand-over below, the registry owns `old`, `new` is this call's own fresh
+    // frame, and the snapshot's references keep the roots live.
+    let moved = unsafe {
+        narf_memory::address_space::migrate_shared_frame_locked(
+            spaces,
+            old_phys,
+            new_phys,
+            (vtable.frame_refs)(old),
+        )
+    };
+    if let Err(error) = moved {
+        narf_memory::free_frame(new);
+        return Err(error);
+    }
+    assert!(
+        (vtable.replace_frame)(old, new_phys.raw()),
+        "a referenced shared-memory page lost its registry entry"
+    );
+    narf_memory::free_frame(narf_memory::PhysFrame::new(old_phys));
+    Ok(())
 }
 
 /// `move_pages(pid, count, pages, nodes, status, flags)` — query or move

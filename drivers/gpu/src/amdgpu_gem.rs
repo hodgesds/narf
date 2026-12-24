@@ -3059,12 +3059,14 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
         // Fault the page in through a guarded user access first.
         // SAFETY: copy_in range-checks and guards the one-byte read.
         unsafe { copy_in(va as usize, 1)? };
-        // SAFETY: the kernel identity map and COW tables are live; the
-        // address space belongs to the calling task.
-        if flags & READONLY == 0 && !unsafe { space.user_page_writable_or_resolve(at) } {
-            return Err(FsError::BadAddress);
+        let pin = if flags & READONLY == 0 {
+            // SAFETY: the kernel identity map and COW tables are live; the
+            // address space belongs to the calling task.
+            unsafe { space.pin_user_page_for_write(at) }
+        } else {
+            space.pin_user_page(at)
         }
-        let pin = space.pin_user_page(at).ok_or(FsError::BadAddress)?;
+        .ok_or(FsError::BadAddress)?;
         crate::amdgpu_vm::make_pte(pin.phys().raw(), 0)?;
         pins.push(pin);
     }
