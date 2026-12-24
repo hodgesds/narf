@@ -13767,7 +13767,7 @@ aborts on terminal card loss. A zero input handle or a syncobj without a
 submitted payload is `InvalidData`; an unknown handle is `NotFound`, and a
 nonempty array at a null pointer is `BadAddress`, before any VA mutation.
 Admission is acquired afterwards, then the
-VM's prior jobs are sampled anew and physical retirement is required before
+VM's prior jobs are sampled anew and must be gone (`Submitter::gone`) before
 a destructive edit. The ioctl snapshots
 its request before parking and executes that same snapshot; disjoint MAP
 does not drain older jobs. Holding backing references alone is insufficient:
@@ -13807,8 +13807,10 @@ marks the oldest pending context on that ring guilty (`TimedOut`), with
 other unfinished work `Canceled`; explicit unregister/reset also cancels
 unfinished jobs and loss escalates them to `NoDevice`. Already observed
 physical completions retain success. Only same-generation physical
-writebacks permit retirement; error signalling and a replacement submitter
-never release old BOs, VMIDs or page tables. Late publication racing an error
+writebacks permit retirement; error signalling never releases old BOs, VMIDs
+or page tables. The submitter of a later generation is registered after the
+reset that ended the earlier one's jobs, so `Submitter::gone` holds for their
+tickets there. Late publication racing an error
 still returns its ticket so generic CS attaches resource retention.
 
 Generic paths it uses (shared with Navi48): the `FENCE` chunk
@@ -15321,12 +15323,15 @@ ticket is reserved at queue time and published with its hardware fence
 at emission, so two jobs queued before either emits never share a ticket.
 On RDNA2 and GFX11, live scheduler tickets are indexed by their full handle. Each
 ring retires the completed prefix of its hardware emission FIFO. A fence
-read rechecks deferred holds when a ticket has retired or a hold has been
-registered since the last sweep. Writeback
+read rechecks deferred holds when a ticket has retired or failed before
+emission, or a hold has been registered, since the last sweep. Writeback
 observations advance monotonically across 32-bit wrap. Publication checks
 the last writeback in case the interrupt arrived first. A failure before
-emission retains its error and blocks physical retirement for the lifetime
-of that submitter, including after bounded diagnostic histories turn over.
+emission retains its error for the lifetime of that submitter, including
+after bounded diagnostic histories turn over. Its ticket never counts as
+retired; what waits for it goes (`Submitter::gone`) once no job before it on
+its ring is left, since an address space keeps only the last ticket of each
+context.
 A wrapped ticket allocator returns `Busy` on a still-tracked handle.
 On RDNA2, ring-space and VMID waits recheck writeback on a 1 ms timer
 fallback while keeping their overall deadlines. GFX11 uses its own poll
@@ -15671,11 +15676,13 @@ requires both physical constituent fences. An independent context's fence may si
 Successive gangs on a common context keep their order on both hardware rings. VM/PTE/BO retirement uses this full
 aggregate completion, never an error signal or only the leader's fence.
 `Submitter::signalled` may wake API waiters with an error while hardware
-still owns resources; `Submitter::retired` alone answers whether a backend
-completion/reset witness permits freeing BOs or page tables. The default
+still owns resources; `Submitter::retired` answers whether a backend
+completion/reset witness permits freeing BOs or page tables, and
+`Submitter::gone` adds the jobs that never reached the hardware. Holds, VA
+edits and relocations ask `gone`. The default
 requires a successful signalled fence; Navi4 independently checks physical
 aggregate progress. Global deferred retirement during an unrelated BO's
-relocation uses `retired`, so it cannot free an errored gang or other job
+relocation uses `gone`, so it cannot free an errored gang or other job
 which that relocation did not itself wait for.
 A timeout/fault while a gang is outstanding escalates to whole-device
 recovery, rechecking under OWNER before any independent ring reset.

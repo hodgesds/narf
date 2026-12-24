@@ -1693,6 +1693,9 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         let _ = self.progress_ring(id);
         self.jobs.lock().retired(ticket)
     }
+    fn gone(&self, ticket: u64) -> bool {
+        self.retired(ticket) || self.jobs.lock().gone(ticket)
+    }
     fn error(&self, ticket: u64) -> Option<FsError> {
         if let Some(error) = self.jobs.lock().error(ticket) {
             return Some(error);
