@@ -10452,6 +10452,61 @@ fn boot_smoke_timeout_secs() -> u64 {
         .unwrap_or(300)
 }
 
+/// The kernel's line about a staged module that did not autoload, if the
+/// boot has one.
+///
+/// The autoload initcall stops at the first module it cannot load, and the
+/// boot carries on without that module and every one after it, so it still
+/// ends cleanly. A boot without `modules_load=` reports `not-present` and
+/// never matches.
+fn module_autoload_failure(transcript: &str) -> Option<&str> {
+    let line_with = |marker: &str| transcript.lines().find(|line| line.contains(marker));
+    let initcall = line_with("modules-initramfs-autoload -> error")?;
+    // The line before it names the module and the reason.
+    Some(line_with("modules: autoload ").unwrap_or(initcall).trim())
+}
+
+#[cfg(test)]
+mod module_autoload_failure_tests {
+    use super::{module_autoload_failure, workspace_root};
+
+    #[test]
+    fn a_refused_module_is_reported_with_its_reason() {
+        let boot = "  init: subsys / modules-initramfs-autoload ...\r\n  \
+            modules: autoloaded e1000 from lib/modules/a.ko in DRIVER_0\r\n  \
+            modules: autoload failed for lib/modules/b.ko: Load(Manifest(Missing))\r\n  \
+            init: subsys / modules-initramfs-autoload -> error: module autoload failed\r\n\
+            boot-smoke: clean exit\r\n";
+        assert_eq!(
+            module_autoload_failure(boot),
+            Some("modules: autoload failed for lib/modules/b.ko: Load(Manifest(Missing))")
+        );
+        // An error that names no module still fails the boot.
+        let bare = "init: subsys / modules-initramfs-autoload -> error: \
+            modules_load requires an initramfs\n";
+        assert_eq!(module_autoload_failure(bare), Some(bare.trim()));
+    }
+
+    #[test]
+    fn a_boot_that_loads_its_modules_or_stages_none_passes() {
+        for end in ["ok", "not-present"] {
+            let boot = format!("init: subsys / modules-initramfs-autoload -> {end}\n");
+            assert_eq!(module_autoload_failure(&boot), None, "{end}");
+        }
+    }
+
+    #[test]
+    fn markers_match_the_kernel_source() {
+        // A renamed initcall or message would make the check pass on
+        // every boot, so pin both to the code that prints them.
+        let source = workspace_root().unwrap().join("modules/src/lib.rs");
+        let text = std::fs::read_to_string(source).unwrap();
+        assert!(text.contains("\"modules-initramfs-autoload\""));
+        assert!(text.contains("modules: autoload failed for {}"));
+        assert!(text.contains("modules: autoload path not found"));
+    }
+}
+
 /// Validate a QEMU boot that was built with the `boot-smoke` feature.
 ///
 /// The reader is joined only after QEMU has exited (or has been killed);
@@ -10512,6 +10567,10 @@ fn wait_for_boot_smoke(
     if !clean_exit_seen {
         emit_serial_tail(&transcript);
         bail!("cargo narf {label}: QEMU exited without the kernel clean-exit marker");
+    }
+    if let Some(line) = module_autoload_failure(&transcript_text) {
+        emit_serial_tail(&transcript);
+        bail!("cargo narf {label}: a staged driver module did not load — '{line}'");
     }
     // ACPI S5 and PSCI SYSTEM_OFF both make QEMU exit naturally with status
     // zero. This deliberately differs from the test-only x86 isa-debug-exit
