@@ -1207,16 +1207,17 @@ without SMT (`power/src/hybrid_capacity.rs`). `SchedTopology::asym_capacity()`
 (Linux `sched_asym_cpucap_active`) is true once two CPUs differ. A machine of
 equal CPUs pays for one relaxed load of it at each decision and each time a CPU
 turns to something else, and its placement is the one described below,
-unchanged. Where the flag is up, the domain of a CPU (`sd_asym_cpucapacity`) is the smallest of its
-last-level cache, its node and the machine that has a CPU of every capacity.
+unchanged. Where the flag is up, the domain of a CPU (`sd_asym_cpucapacity`) is
+the smallest of its last-level cache, its node and the machine that has a CPU of
+every capacity.
 A task's size is its PELT utilisation (`task_util_est`), and the PELT clock of a
 CPU runs slower by its capacity, so that the same work is the same size on every
 CPU. What a CPU has left (`capacity_of`) is its capacity less the PELT averages
 of its realtime and deadline tasks, and of interrupt and stolen time
 (`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
 Linux `cpufreq_update_pressure`; the HWP driver reports it). A task fits when a
-fifth of that stays free (`fits_capacity`). No PMU counter is used. There are no utilisation clamps
-(Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
+fifth of that stays free (`fits_capacity`). No PMU counter is used. There are no
+utilisation clamps (Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
 `find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
 Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
 `dl_bw_capacity`), and a deadline task's runtime is used up slower on a CPU that
@@ -1470,6 +1471,9 @@ pub struct TaskSpec {
   enough beside a busy one, then to any, and among equals to the one with the
   most capacity. When no other CPU is better, the rules here go on. The policy
   is not asked, because `select_task_rq` does not say how big the task is.
+  `home` is told of a parked wakee before this (`parked_wake_push`), so a halted
+  `home` may run it once although it is too small; if the task stays busy there,
+  the misfit balance below moves it.
 
   A wake whose `home` is the waker's own CPU, and a self-wake, keep `home`.
   An idle sibling is a halted, online, `Active`/`Idle` CPU inside the task's

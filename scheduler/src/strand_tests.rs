@@ -2827,23 +2827,18 @@ impl Drop for SmallCpu {
     }
 }
 
-/// `asym_fits_cpu` in `select_idle_sibling`: a wakee whose own CPU is idle, but
-/// smaller than what the task used, runs on a bigger CPU.
-fn smoke_scheduler_wake_leaves_a_cpu_that_is_too_small() -> TestResult {
+/// One wake of a task that parked on the small CPU: the CPU that it then ran
+/// on.
+fn wake_from_small_cpu(cpus: &SmallCpu) -> Result<usize, &'static str> {
     static WOKEN: AtomicBool = AtomicBool::new(false);
-    reset_probes();
-    let cpus = match SmallCpu::choose() {
-        Ok(cpus) => cpus,
-        Err(why) => return TestResult::Skip(why),
-    };
     WOKEN.store(false, Ordering::Release);
+    cpus.shrink(1024);
+    reset_probes();
     // A new task counts as using half of its CPU.
     if !park_probe_among(0, cpus.small, cpus.spec()) {
-        return TestResult::Fail("the AP did not run and park a task enqueued onto it");
+        return Err("the AP did not run and park a task enqueued onto it");
     }
-    let Some(waker) = take_waker(0) else {
-        return TestResult::Fail("probe published no waker");
-    };
+    let waker = take_waker(0).ok_or("probe published no waker")?;
     cpus.shrink(1);
     crate::enable_work_stealing();
     // The harness has interrupts masked, where a wake places nothing. Another
@@ -2862,16 +2857,30 @@ fn smoke_scheduler_wake_leaves_a_cpu_that_is_too_small() -> TestResult {
     let ran = wait_for(1_000_000_000, || {
         WOKEN.load(Ordering::Acquire) && polls(0) == 2
     });
-    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
-    let small = cpus.small;
-    drop(cpus);
     if !ran {
-        return TestResult::Fail("a task woken on a small CPU did not run");
+        return Err("a task woken on a small CPU did not run");
     }
-    if ran_on == small {
-        return TestResult::Fail("a task woke up on an idle CPU that is too small for it");
+    Ok(PROBE_LAST_CPU[0].load(Ordering::Acquire))
+}
+
+/// `asym_fits_cpu` in `select_idle_sibling`: a wakee whose own CPU is idle, but
+/// smaller than what the task used, runs on a bigger CPU. The small CPU is told
+/// of the wake before the task is placed, and may take it first, so one of a
+/// few wakes has to get away.
+fn smoke_scheduler_wake_leaves_a_cpu_that_is_too_small() -> TestResult {
+    reset_probes();
+    let cpus = match SmallCpu::choose() {
+        Ok(cpus) => cpus,
+        Err(why) => return TestResult::Skip(why),
+    };
+    for _ in 0..5 {
+        match wake_from_small_cpu(&cpus) {
+            Err(why) => return TestResult::Fail(why),
+            Ok(cpu) if cpu != cpus.small => return TestResult::Pass,
+            Ok(_) => {}
+        }
     }
-    TestResult::Pass
+    TestResult::Fail("a task woke up on an idle CPU that is too small for it")
 }
 kernel_test_in!(
     "scheduler/capacity",
