@@ -128,8 +128,20 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         finish_sendfile(ctx, offset_ptr, initial_offset, -EINVAL);
         return;
     }
+    let copied = match output.ops.tty_write_lock() {
+        Some(lock) => {
+            match copy_fd_to_tty(ctx, &input, &output, lock, transfer_offset, count) {
+                Some(copied) => copied,
+                None => {
+                    restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
+                    return;
+                }
+            }
+        }
+        None => copy_fd_to_fd(&input, &output, transfer_offset, None, count),
+    };
     let (result, advanced) =
-        match copy_fd_to_fd(&input, &output, transfer_offset, None, count) {
+        match copied {
             Ok(total) => (total as i64, total as u64),
             Err(CopyFdError::Fs(narf_filesystem::FsError::WouldBlock)) => {
                 if output.nonblocking() {

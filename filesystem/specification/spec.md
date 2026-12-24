@@ -1790,9 +1790,16 @@ A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
 buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
 not: `FileOps::write` on the master returns the count it had room for, then
 `FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
-room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
-`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
-written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and for a console
+tty, and tells `write(2)`, `writev(2)`, `sendfile`, `splice` and `io_submit` to go
+on, waiting for room, until all of the buffer is written, and to hold the tty's
+lock (`PtyWriter`) for that long, during which `poll` does not report `POLL_OUT`.
+`FileOps::tty_redirect` is the tty that a write to `/dev/console` goes to instead
+(`TIOCCONS`), chosen once for a write. Wrappers forward both. A signal character, a
+hangup and `TCOFLUSH` drop the slave's output but for the oldest 4095 bytes. While the slave's output is
+stopped (VSTOP under IXON until VSTART, `TCOOFF` until `TCOON`), a write to the slave
+is `FsError::WouldBlock`, it has no `POLL_OUT`, and echo waits; what the master has
+not read yet stays readable. `TCOOFF` on the master does that to the master's writes.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1865,6 +1872,9 @@ and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's 
 which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
 must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
 the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
+a START or STOP character there (IXON) and Scroll Lock (`KDGKBLED` shows it) stop and
+restart the tty's output, for which a write and `POLL_OUT` wait
+(`TtyPort::output_stopped`, `TtyPort::flow_control`: `TCXONC`),
 and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
 switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
 the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of

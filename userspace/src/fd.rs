@@ -1822,8 +1822,7 @@ pub const TIOCGSID: u32 = 0x5429;
 /// `ioctl(fd, TCSBRK, int)` — drain output, optionally send a BREAK.
 /// The console has no hardware BREAK; drain is a no-op, so this succeeds.
 pub const TCSBRK: u32 = 0x5409;
-/// `ioctl(fd, TCXONC, int)` — suspend/resume output (tcflow). No flow
-/// control on the singleton console — accepted as a no-op.
+/// `ioctl(fd, TCXONC, int)` — suspend/resume output (tcflow).
 pub const TCXONC: u32 = 0x540A;
 /// `ioctl(fd, TCFLSH, int)` — flush pending input/output (tcflush).
 /// Output is unbuffered, so only the input has anything to flush.
@@ -1952,6 +1951,9 @@ impl FileOps for ConsoleFile {
         if let Some(target) = narf_filesystem::console_tty::redirect() {
             return Box::pin(async move { target.write(0, buf).await });
         }
+        if console_port().output_stopped() && !buf.is_empty() {
+            return Box::pin(async { Err(FsError::WouldBlock) });
+        }
         // The tty write path of the console's port: OPOST, then that tty's
         // device (the UART for `ttyS0`, the framebuffer console for the VT).
         // Eagerly write: the future just reports the count.
@@ -1978,18 +1980,14 @@ impl FileOps for ConsoleFile {
         }
     }
     /// `poll(2)` readiness — POLLIN only when at least one ASCII
-    /// byte is queued in the input ring, POLLOUT always (the
-    /// kernel console writer never blocks). Returning POLLIN
+    /// byte is queued in the input ring, POLLOUT unless the output is
+    /// stopped (`^S`, `TCOOFF`). Returning POLLIN
     /// unconditionally — the default — breaks interactive shells:
     /// busybox sh's read-loop does `poll(stdin, POLLIN, -1)`,
     /// reads zero bytes when the ring is empty, interprets that
     /// as EOF and exits the moment the user gets to a prompt.
     fn poll_readiness(&self) -> u32 {
-        let mut mask = narf_filesystem::POLL_OUT;
-        if console_port().poll_readable() {
-            mask |= narf_filesystem::POLL_IN;
-        }
-        mask
+        console_port().poll_mask()
     }
     /// `n_tty_poll`: queue on the console's input wait queue, then recompute.
     fn arm_readiness(
@@ -2026,6 +2024,12 @@ impl FileOps for ConsoleFile {
     fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
         narf_filesystem::console_tty::tiocsctty(console_port(), arg, readable)?;
         Ok(true)
+    }
+    fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
+        console_port().write_lock()
+    }
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        narf_filesystem::console_tty::redirect()
     }
     /// Job control: TOSTOP from the shared console termios.
     fn tty_tostop(&self) -> bool {
@@ -2125,14 +2129,7 @@ impl FileOps for ConsoleFile {
                 }
                 Ok(0)
             }
-            TCXONC => {
-                // `tty_ioctl.c` TCXONC: TCOOFF(0)/TCOON(1)/TCIOFF(2)/
-                // TCION(3); anything else is -EINVAL.
-                if arg > 3 {
-                    return Err(FsError::InvalidData);
-                }
-                Ok(0)
-            }
+            TCXONC => console_port().flow_control(arg),
             TIOCGWINSZ => {
                 let ws = console_winsize();
                 // SAFETY: `Winsize` is a `repr(C)` POD of four `u16` (8 bytes)

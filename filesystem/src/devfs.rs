@@ -1401,19 +1401,15 @@ impl FileOps for DevConsole {
         Box::pin(async move { got.ok_or(FsError::WouldBlock) })
     }
 
-    /// `poll(2)` readiness: writable always, readable only when a read would
-    /// return without blocking. The `FileOps` default (always readable) sent
-    /// plymouthd's event loop into a blocking read of `/dev/tty1` that never
-    /// returned, wedging every console writer behind it.
+    /// `poll(2)` readiness: writable unless the output is stopped, readable only
+    /// when a read would return without blocking. The `FileOps` default (always
+    /// readable) sent plymouthd's event loop into a blocking read of `/dev/tty1`
+    /// that never returned, wedging every console writer behind it.
     fn poll_readiness(&self) -> u32 {
         if self.hung_up() {
             return crate::devfs_pty::HUNG_UP_MASK;
         }
-        let mut mask = crate::POLL_OUT;
-        if self.port().poll_readable() {
-            mask |= crate::POLL_IN;
-        }
-        mask
+        self.port().poll_mask()
     }
 
     /// `n_tty_poll`: queue on the port's input wait queue, then recompute.
@@ -1475,6 +1471,14 @@ impl FileOps for DevConsole {
     fn tty_hung_up(&self) -> bool {
         self.hung_up()
     }
+    fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
+        self.port().write_lock()
+    }
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        matches!(self.kind, ConsoleNodeKind::Console)
+            .then(crate::console_tty::redirect)
+            .flatten()
+    }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         if self.hung_up() {
@@ -1488,25 +1492,16 @@ impl FileOps for DevConsole {
                 return Box::pin(async move { target.write(0, buf).await });
             }
         }
+        if self.port().output_stopped() && !buf.is_empty() {
+            return Box::pin(async { Err(FsError::WouldBlock) });
+        }
         // The tty write path, same as `sys_write` to fd 1/2: OPOST runs in
         // the node's port, and the bytes reach its device (the UART for
         // `ttyS0`, the framebuffer console for the VT) verbatim afterwards.
         // Using `write_str` (the printk path) instead would skip `c_oflag`,
         // hardcode a CR the line discipline had not asked for, and copy VT
         // output to the serial line.
-        let n = buf.len();
-        if core::str::from_utf8(buf).is_ok() {
-            self.port().write_user(buf);
-        } else {
-            // Slow path: emit bytes one-by-one as `?` substitutes
-            // for invalid UTF-8 — matches the standard library's
-            // handling and keeps the byte count truthful. Still the tty
-            // write path, so still through OPOST.
-            for &b in buf {
-                let sub = if b.is_ascii() { b } else { b'?' };
-                self.port().write_user(core::slice::from_ref(&sub));
-            }
-        }
+        let n = self.port().write_user(buf);
         Box::pin(async move { Ok(n) })
     }
 
@@ -1795,14 +1790,7 @@ impl FileOps for DevConsole {
                 }
                 Ok(0)
             }
-            TCXONC => {
-                // `tty_ioctl.c` TCXONC: TCOOFF(0)/TCOON(1)/TCIOFF(2)/
-                // TCION(3); anything else is -EINVAL.
-                if arg > 3 {
-                    return Err(FsError::InvalidData);
-                }
-                Ok(0)
-            }
+            TCXONC => self.port().flow_control(arg),
             KDGETMODE => {
                 // `vc->vc_mode`.
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`int *`) itself.

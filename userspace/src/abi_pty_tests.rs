@@ -1451,6 +1451,70 @@ kernel_test_in!(
     smoke_abi_pty_console_intr_stays_on_its_terminal
 );
 
+/// ^S and Scroll Lock stop the output of a virtual terminal when the key arrives,
+/// with nobody reading, and ^Q and Scroll Lock restart it, but not what `TCOOFF`
+/// stopped. A write waits meanwhile, and `poll` does not report `POLLOUT`.
+fn smoke_abi_pty_console_flow_control() -> TestResult {
+    use narf_input::{KeyCode, Modifiers};
+    const TCXONC: u64 = 0x540A;
+    const O_NONBLOCK: u64 = 0o4000;
+    with_consoles(|| {
+        set_task(LEADER);
+        let tty = call_open(c"/dev/tty1".as_ptr() as u64, O_RDWR | O_NONBLOCK)
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("open(/dev/tty1) failed")?;
+        let port = narf_filesystem::console_tty::vt_port(1);
+        let write = || {
+            let writable = port.poll_mask() & narf_filesystem::POLL_OUT != 0;
+            match call(Syscall::Write.raw(), a2(tty, b"x".as_ptr() as u64, 1)) {
+                Some(1) if writable => Some(true),
+                Some(EAGAIN) if !writable => Some(false),
+                _ => None,
+            }
+        };
+        let hold = || {
+            press(KeyCode::ScrollLock, Modifiers::EMPTY);
+            let _ = narf_input::push_global(narf_input::InputEvent::Key(narf_input::KeyEvent {
+                code: KeyCode::ScrollLock,
+                pressed: false,
+                modifiers: Modifiers::EMPTY,
+            }));
+            narf_filesystem::vt::kbd_lock_flags(1) & 1 != 0
+        };
+        press(KeyCode::A, Modifiers::EMPTY);
+        press(KeyCode::S, Modifiers::CTRL);
+        if write() != Some(false) {
+            return Err("^S did not stop the output of the terminal");
+        }
+        press(KeyCode::Q, Modifiers::CTRL);
+        if write() != Some(true) {
+            return Err("^Q did not restart the output of the terminal");
+        }
+        if !hold() || write() != Some(false) || hold() || write() != Some(true) {
+            return Err("Scroll Lock did not stop and restart the output");
+        }
+        if tty_ioctl(tty, TCXONC, 0) != Some(0) || write() != Some(false) {
+            return Err("TCOOFF did not stop the output");
+        }
+        press(KeyCode::Q, Modifiers::CTRL);
+        if write() != Some(false) {
+            return Err("^Q restarted what TCOOFF stopped");
+        }
+        if tty_ioctl(tty, TCXONC, 1) != Some(0) || write() != Some(true) {
+            return Err("TCOON did not restart the output");
+        }
+        // What else was typed is still there, and ^S and ^Q are not.
+        press(KeyCode::Enter, Modifiers::EMPTY);
+        let mut line = [0u8; 8];
+        let len = port.read_into(&mut line);
+        if line[..len] != *b"a\n" {
+            return Err("the line that was typed around ^S and ^Q is not what was typed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_console_flow_control);
+
 /// `VT_LOCKSWITCH` keeps the VT in the foreground there, against keys and
 /// `VT_ACTIVATE`, until `VT_UNLOCKSWITCH`. Both need CAP_SYS_TTY_CONFIG, also on
 /// the caller's own terminal.

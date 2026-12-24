@@ -89,6 +89,28 @@ impl PortKind {
     }
 }
 
+/// Typed characters that wait for the line discipline.
+struct Typed {
+    queue: VecDeque<u8>,
+    /// How many of them [`TtyPort::typed_chars`] has looked at.
+    seen: usize,
+}
+
+impl Typed {
+    const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            seen: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        let b = self.queue.pop_front()?;
+        self.seen = self.seen.saturating_sub(1);
+        Some(b)
+    }
+}
+
 /// One console tty: its termios, window size, line discipline, output
 /// column state and foreground process group.
 pub struct TtyPort {
@@ -105,8 +127,10 @@ pub struct TtyPort {
     /// (the `tty_port`'s flip buffers). For a VT, what was pressed while the VT
     /// was in the foreground. For `ttyS0`, what [`Self::take_serial_input`] took
     /// out of the byte ring, ahead of what is in there. Empty for another UART.
-    keys: IrqSafeSpinLock<VecDeque<u8>>,
+    keys: IrqSafeSpinLock<Typed>,
     output: IrqSafeSpinLock<OutputState>,
+    /// `atomic_write_lock`: see [`Self::write_lock`].
+    writer: crate::devfs_pty::WriteLock,
     /// Foreground process group (job control), 0 when unset. Shared by every
     /// front-end of this port, so a `tcsetpgrp` through `/dev/console` is
     /// visible to fd 0 when both name this port, and the SIGTTIN/SIGTTOU
@@ -141,8 +165,9 @@ impl TtyPort {
             termios: IrqSafeSpinLock::new(None),
             winsize: IrqSafeSpinLock::new(DEFAULT_WINSIZE),
             discipline: IrqSafeSpinLock::new(LineState::new()),
-            keys: IrqSafeSpinLock::new(VecDeque::new()),
+            keys: IrqSafeSpinLock::new(Typed::new()),
             output: IrqSafeSpinLock::new(OutputState::new()),
+            writer: crate::devfs_pty::WriteLock::new(),
             fg_pgrp: AtomicU64::new(0),
             opens: AtomicUsize::new(0),
             hangups: AtomicU32::new(0),
@@ -246,7 +271,15 @@ impl TtyPort {
 
     /// Replace the termios wire image (TCSETS/TCSETSW/TCSETSF).
     pub fn set_termios(&self, raw: [u8; 60]) {
-        self.termios.lock().get_or_insert_with(Termios::default).raw = raw;
+        let new = Termios { raw };
+        let old = self.termios.lock().replace(new).unwrap_or_default();
+        if old.ixon() && !new.ixon() {
+            // `n_tty_set_termios`: no ^Q would restart the output now.
+            let mut state = self.discipline.lock();
+            let was_stopped = state.stopped;
+            state.start();
+            self.settle(&mut state, was_stopped, Vec::new());
+        }
     }
 
     /// The window size, pixels included, for TIOCGWINSZ.
@@ -287,22 +320,28 @@ impl TtyPort {
         let mut processed = Vec::with_capacity(bytes.len() + 8);
         ntty::process_output(&mut out, &t, bytes, &mut |c| processed.push(c));
         drop(out);
+        self.device_out(&processed);
+    }
+
+    /// Put `bytes` on this port's device.
+    fn device_out(&self, bytes: &[u8]) {
         match self.kind {
-            PortKind::Serial => narf_console::write_uart_raw(&processed),
+            PortKind::Serial => narf_console::write_uart_raw(bytes),
             // A probed-UART tty writes its own port directly, polled:
             // `Uart8250::write_byte` spins on THRE, the same semantics
             // as the driver's own write path. It never touches the
             // console UART, so a `ttyS1` write cannot leak into `ttyS0`.
             PortKind::SerialPort(uart, _) => {
-                for &b in &processed {
+                for &b in bytes {
                     uart.write_byte(b);
                 }
             }
-            PortKind::Vt(n) => narf_console::write_vt_raw(n, &processed),
+            PortKind::Vt(n) => narf_console::write_vt_raw(n, bytes),
         }
     }
 
-    /// A userspace write to the tty.
+    /// A userspace write to the tty, for which the caller has asked
+    /// [`Self::output_stopped`].
     ///
     /// Terminal output must not enter the kernel log: log readers such as
     /// `dmesg --follow` can print to this same tty.
@@ -314,10 +353,97 @@ impl TtyPort {
         bytes.len()
     }
 
-    /// Echo one input byte back. Echo is output too, so it goes through OPOST
-    /// like everything else (Linux `process_echoes` -> `do_output_char`).
-    fn echo_byte(&self, b: u8) {
-        self.opost_out(core::slice::from_ref(&b));
+    /// `tty->flow.stopped`: `^S`, Scroll Lock or `TCOOFF` stopped the output, and a
+    /// write waits.
+    pub fn output_stopped(&self) -> bool {
+        self.discipline.lock().stopped
+    }
+
+    pub(crate) fn writer(&self) -> &crate::devfs_pty::WriteLock {
+        &self.writer
+    }
+
+    /// `tty->atomic_write_lock`, for [`crate::FileOps::tty_write_lock`]. `None` for
+    /// a polled UART: nothing would wake a write that waits there.
+    pub fn write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
+        (!self.input_unnotified()).then(|| crate::devfs_pty::PtyWriter::console(self))
+    }
+
+    /// A file is open on the tty, or init's descriptors are on it (`port->tty`).
+    fn in_use(&self) -> bool {
+        self.opens.load(Ordering::Acquire) != 0 || core::ptr::eq(self, boot_console())
+    }
+
+    /// Run the input byte `b` through the line discipline.
+    fn feed(&self, state: &mut LineState, t: &Termios, b: u8) {
+        let was_stopped = state.stopped;
+        let mut echo = Vec::new();
+        ntty::feed_byte(state, t, b, &mut |c| echo.push(c), &mut |x| {
+            self.raise_signal(t, x)
+        });
+        self.settle(state, was_stopped, echo);
+    }
+
+    /// Put out `echo` and what waited before it, unless output is stopped. Echo is
+    /// output too, so it goes through OPOST like everything else (Linux
+    /// `process_echoes` -> `do_output_char`). If output is no longer as in
+    /// `was_stopped`, Scroll Lock shows it (`con_stop`, `con_start`), and writers
+    /// and pollers go on.
+    fn settle(&self, state: &mut LineState, was_stopped: bool, echo: Vec<u8>) {
+        let echo = state.take_echo(echo);
+        if !echo.is_empty() {
+            self.opost_out(&echo);
+        }
+        if state.stopped == was_stopped {
+            return;
+        }
+        if let Some(vt) = self.vt() {
+            crate::vt::set_scroll_lock(vt, state.stopped);
+        }
+        if was_stopped {
+            narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_OUT);
+        }
+    }
+
+    /// `fn_hold`: the Scroll Lock key stops the output and restarts it, on a tty
+    /// that is open.
+    fn hold(&self) {
+        if !self.in_use() {
+            return;
+        }
+        let mut state = self.discipline.lock();
+        let was_stopped = state.stopped;
+        if was_stopped {
+            state.start();
+        } else {
+            state.stopped = true;
+        }
+        self.settle(&mut state, was_stopped, Vec::new());
+    }
+
+    /// `TCXONC` (`n_tty_ioctl_helper`): stop the output or restart it, or send the
+    /// STOP or the START character, which a VT does not show.
+    pub fn flow_control(&self, arg: usize) -> Result<u64, crate::FsError> {
+        let mut state = self.discipline.lock();
+        let was_stopped = state.stopped;
+        let flow = match arg {
+            // `uart_send_xchar` gets past TCOOFF too.
+            2 if self.kind.is_serial() => ntty::Flow::Send(crate::devfs_pty::VSTOP),
+            3 if self.kind.is_serial() => ntty::Flow::Send(crate::devfs_pty::VSTART),
+            _ => state.flow_control(arg).ok_or(crate::FsError::InvalidData)?,
+        };
+        self.settle(&mut state, was_stopped, Vec::new());
+        drop(state);
+        if let ntty::Flow::Send(index) = flow {
+            let c = Termios {
+                raw: self.termios(),
+            }
+            .cc(index);
+            if c != 0 && self.kind.is_serial() {
+                self.device_out(&[c]);
+            }
+        }
+        Ok(0)
     }
 
     /// `isig`: if `b` is a signal character under `t`, its signal goes to this
@@ -368,14 +494,14 @@ impl TtyPort {
             let mut state = self.discipline.lock();
             self.signal_foreground(0x03);
             if !t.noflsh() {
-                state.ready.clear();
-                state.line.clear();
+                state.flush();
+                state.held_echo.clear();
                 self.drop_queued_input();
             }
             return;
         }
         let bytes: &[u8] = if t.parmrk() { &[0xff, 0, 0] } else { &[0] };
-        self.keys.lock().extend(bytes);
+        self.keys.lock().queue.extend(bytes);
     }
 
     /// Pull the device's next input byte: the UART's received bytes for
@@ -391,10 +517,10 @@ impl TtyPort {
             PortKind::Serial => {
                 // Under the one lock: bytes that move over keep their place.
                 let mut taken = self.keys.lock();
-                taken.pop_front().or_else(narf_input::pop_ascii_byte)
+                taken.pop().or_else(narf_input::pop_ascii_byte)
             }
             PortKind::SerialPort(uart, _) => uart.read_byte(),
-            PortKind::Vt(_) => self.keys.lock().pop_front(),
+            PortKind::Vt(_) => self.keys.lock().pop(),
         }
     }
 
@@ -468,69 +594,95 @@ impl TtyPort {
             if full && !ends_canonical_line(&t, b) {
                 continue;
             }
-            ntty::feed_byte(state, &t, b, &mut |c| self.echo_byte(c), &mut |x| {
-                self.raise_signal(&t, x)
-            });
+            self.feed(state, &t, b);
         }
     }
 
     /// Move the bytes that the UART received for `ttyS0` to [`Self::keys`],
-    /// where [`Self::signal_chars`] can look at them.
+    /// where [`Self::typed_chars`] can look at them.
     fn take_serial_input(&self) {
         {
             let mut keys = self.keys.lock();
-            while keys.len() < VT_KEYS_MAX {
+            while keys.queue.len() < VT_KEYS_MAX {
                 let Some(b) = narf_input::pop_ascii_byte() else {
                     break;
                 };
-                keys.push_back(b);
+                keys.queue.push_back(b);
             }
         }
         // There is room for what waits in the UART, which wakes this again.
         self.refill();
     }
 
-    /// Run what was typed through the line discipline up to the last character
-    /// that sends a signal, if there is one. The rest waits for a read, as
-    /// [`Self::pump`] explains; what is before such a character is dropped by it,
-    /// unless `NOFLSH` is set. Without a foreground process group it all waits.
-    pub(crate) fn signal_chars(&self) {
+    /// What a character does when it arrives, whether or not anybody reads.
+    ///
+    /// The STOP and START characters stop and restart the output, and are taken
+    /// out (`n_tty_lookahead_flow_ctrl`), on a tty that is open. Then what was
+    /// typed goes through the line discipline up to the last character that sends a
+    /// signal, if there is one. The rest waits for a read, as [`Self::pump`]
+    /// explains; what is before such a character is dropped by it, unless `NOFLSH`
+    /// is set. Without a foreground process group no character sends a signal here.
+    pub(crate) fn typed_chars(&self) {
         let t = *self.termios.lock().get_or_insert_with(Termios::default);
-        if !t.isig() || t.extproc() || self.fg_pgrp() == 0 {
+        let signals = t.isig() && self.fg_pgrp() != 0;
+        let flow = t.ixon() && self.in_use();
+        if t.extproc() || !(flow || signals) {
             return;
         }
         if self.kind == PortKind::Serial {
             self.take_serial_input();
         }
-        let signals = |b: u8| {
-            let b = if t.istrip() { b & 0x7F } else { b };
-            crate::devfs_pty::signal_for_cc(&t, b).is_some()
-        };
+        let strip = |b: u8| if t.istrip() { b & 0x7F } else { b };
+        let is = |index: usize, b: u8| t.cc(index) != 0 && t.cc(index) == b;
+        let is_signal = |b: u8| signals && crate::devfs_pty::signal_for_cc(&t, b).is_some();
         let mut state = self.discipline.lock();
-        let vlnext = t.cc(crate::devfs_pty::VLNEXT);
-        let quotes = t.icanon() && t.iexten() && vlnext != 0;
+        let was_stopped = state.stopped;
         let mut literal = state.lnext;
         let mut end = 0;
-        for (i, &b) in self.keys.lock().iter().enumerate() {
-            if core::mem::replace(&mut literal, false) {
-                continue;
-            }
-            if signals(b) {
-                end = i + 1;
-            }
-            literal = quotes && b == vlnext;
+        {
+            let mut keys = self.keys.lock();
+            let seen = keys.seen;
+            let (mut at, mut kept) = (0, 0);
+            keys.queue.retain(|&b| {
+                let new = at >= seen;
+                at += 1;
+                let b = strip(b);
+                if core::mem::replace(&mut literal, false) {
+                    kept += 1;
+                    return true;
+                }
+                if new && flow {
+                    if is(crate::devfs_pty::VSTART, b) {
+                        state.start();
+                        return false;
+                    }
+                    if is(crate::devfs_pty::VSTOP, b) {
+                        state.stopped = true;
+                        return false;
+                    }
+                    if t.ixany() {
+                        state.start();
+                    }
+                }
+                kept += 1;
+                if is_signal(b) {
+                    end = kept;
+                }
+                literal = t.icanon() && t.iexten() && is(crate::devfs_pty::VLNEXT, b);
+                true
+            });
+            keys.seen = kept;
         }
+        self.settle(&mut state, was_stopped, Vec::new());
         for _ in 0..end {
             let Some(b) = self.next_input_byte() else {
                 break;
             };
             // `NOFLSH` lets the input pile up. As much is kept as a read finds.
-            if state.held() >= ntty::N_TTY_BUF_SIZE - 1 && !signals(b) {
+            if state.held() >= ntty::N_TTY_BUF_SIZE - 1 && !is_signal(strip(b)) {
                 continue;
             }
-            ntty::feed_byte(&mut state, &t, b, &mut |c| self.echo_byte(c), &mut |x| {
-                self.raise_signal(&t, x)
-            });
+            self.feed(&mut state, &t, b);
         }
     }
 
@@ -591,9 +743,7 @@ impl TtyPort {
     pub fn flush_input(&self) {
         self.refill();
         let mut state = self.discipline.lock();
-        state.ready.clear();
-        state.line.clear();
-        state.eof = false;
+        state.flush();
         self.drop_queued_input();
     }
 
@@ -618,11 +768,13 @@ impl TtyPort {
         self.refill();
         {
             let mut state = self.discipline.lock();
-            self.drop_queued_input();
-            *state = LineState::new();
-            *self.output.lock() = OutputState::new();
-            if self.vt().is_some() {
-                *self.termios.lock() = Some(Termios::default());
+            let (stopped, tco_stopped) = (state.stopped, state.tco_stopped);
+            self.start_afresh(&mut state);
+            // `tty->flow` outlives the line discipline. Whoever waits is woken below.
+            if stopped {
+                state.stopped = true;
+                state.tco_stopped = tco_stopped;
+                self.settle(&mut state, false, Vec::new());
             }
             // Last: a file that is opened from here on finds all of that done.
             self.hangups.fetch_add(1, Ordering::AcqRel);
@@ -643,12 +795,19 @@ impl TtyPort {
         if self.opens.load(Ordering::Acquire) != 0 {
             return;
         }
+        self.start_afresh(&mut state);
+    }
+
+    /// The state of the tty before its first open: no input, and on a VT the
+    /// termios from boot.
+    fn start_afresh(&self, state: &mut LineState) {
         self.drop_queued_input();
-        *state = LineState::new();
+        let was_stopped = core::mem::take(state).stopped;
         *self.output.lock() = OutputState::new();
         if self.vt().is_some() {
             *self.termios.lock() = Some(Termios::default());
         }
+        self.settle(state, was_stopped, Vec::new());
     }
 
     /// How often the tty was hung up, for a reader to tell that it happened
@@ -676,6 +835,19 @@ impl TtyPort {
         let mut state = self.discipline.lock();
         self.pump(&mut state, 1);
         !state.would_block()
+    }
+
+    /// `n_tty_poll`: `POLLIN` as [`Self::poll_readable`] says, `POLLOUT` unless
+    /// output is stopped or a write is under way.
+    pub fn poll_mask(&self) -> u32 {
+        let mut mask = 0;
+        if self.poll_readable() {
+            mask |= crate::POLL_IN;
+        }
+        if !self.output_stopped() && self.writer.is_free() {
+            mask |= crate::POLL_OUT;
+        }
+        mask
     }
 
     /// Whether this port's input can arrive with no wake: a probed `ttyS1+`
@@ -732,11 +904,11 @@ impl TtyPort {
         let queued = match self.kind {
             PortKind::Serial => {
                 let taken = self.keys.lock();
-                taken.len() + narf_input::pending_bytes()
+                taken.queue.len() + narf_input::pending_bytes()
             }
             PortKind::Vt(_) => {
                 self.refill();
-                self.keys.lock().len()
+                self.keys.lock().queue.len()
             }
             // A polled port reports at most one byte queued: DR set
             // means a read would return at once. This peeks at LSR
@@ -754,7 +926,7 @@ impl TtyPort {
 
     fn reset_cooked(&self) {
         *self.discipline.lock() = LineState::new();
-        self.keys.lock().clear();
+        *self.keys.lock() = Typed::new();
         *self.winsize.lock() = WinSize::default();
         *self.termios.lock() = Some(Termios::default());
         self.fg_pgrp.store(0, Ordering::Release);
@@ -762,7 +934,7 @@ impl TtyPort {
 
     fn reset_raw(&self) {
         *self.discipline.lock() = LineState::new();
-        self.keys.lock().clear();
+        *self.keys.lock() = Typed::new();
         let mut t = Termios::default();
         // Clear ISIG|ICANON|ECHO in c_lflag (wire offset 12).
         let mut lf = u32::from_ne_bytes(t.raw[12..16].try_into().unwrap());
@@ -864,8 +1036,7 @@ impl Drop for OpenTty {
 /// `vt_in_use`: a file is open on VT `n`'s tty. Init's descriptors 0, 1 and 2
 /// are not counted there: the VT they are on is always in use.
 pub(crate) fn vt_in_use(n: u32) -> bool {
-    let port = vt_port(n);
-    port.opens.load(Ordering::Acquire) != 0 || core::ptr::eq(port, boot_console())
+    vt_port(n).in_use()
 }
 
 /// How many typed characters wait for a VT's readers ahead of the line
@@ -898,8 +1069,8 @@ pub(crate) fn deliver_keys(active: u32) {
         if let Some(act) = crate::vt::press_key(active, &k, &mut typed) {
             ACT_KEYS.lock().push((active, act));
         }
-        let room = VT_KEYS_MAX.saturating_sub(keys.len());
-        keys.extend(typed.drain(..).take(room));
+        let room = VT_KEYS_MAX.saturating_sub(keys.queue.len());
+        keys.queue.extend(typed.drain(..).take(room));
     }
 }
 
@@ -912,6 +1083,8 @@ pub(crate) enum ActKey {
     Boot,
     /// `KeyboardSignal`: the signal of `KDSIGACCEPT`.
     Spawn,
+    /// `Scroll_Lock`: stop the output of the VT, or restart it.
+    Hold,
     /// `Break`.
     Break,
 }
@@ -935,25 +1108,28 @@ static ACT_KEYS: IrqSafeSpinLock<Vec<(u32, ActKey)>> = IrqSafeSpinLock::new(Vec:
 
 /// What the keyboard handler does with a key whether or not anybody reads: the
 /// key goes to the VT in the foreground, an INTR, QUIT or SUSP character signals
-/// that VT's foreground process group (`n_tty_receive_signal_char`), a switch key
+/// that VT's foreground process group (`n_tty_receive_signal_char`), a STOP or
+/// START character and Scroll Lock stop its output and restart it, a switch key
 /// switches (`set_console`, `console_callback`), and Ctrl+Alt+Del calls its hook.
-/// The signal characters of `ttyS0` act here too.
+/// The characters of `ttyS0` act here too.
 pub fn keyboard_work() {
     let (active, acts) = crate::vt::with_active(|active| {
         deliver_keys(active);
         (active, core::mem::take(&mut *ACT_KEYS.lock()))
     });
-    vt_port(active).signal_chars();
-    SERIAL.signal_chars();
+    vt_port(active).typed_chars();
+    SERIAL.typed_chars();
     for &(vt, act) in &acts {
-        if act == ActKey::Break {
-            vt_port(vt).receive_break();
+        match act {
+            ActKey::Hold => vt_port(vt).hold(),
+            ActKey::Break => vt_port(vt).receive_break(),
+            _ => {}
         }
     }
     let asked = |want: ActKey| acts.iter().any(|&(_, act)| act == want);
     let switches = acts.iter().filter_map(|&(_, act)| match act {
         ActKey::Switch(to) => Some(to),
-        ActKey::Boot | ActKey::Spawn | ActKey::Break => None,
+        ActKey::Boot | ActKey::Spawn | ActKey::Hold | ActKey::Break => None,
     });
     crate::vt::activate_by_keys(active, switches);
     if asked(ActKey::Boot) {
@@ -1799,7 +1975,7 @@ fn smoke_console_keys_switch_vts() -> narf_kernel_test::TestResult {
     let _ = crate::vt::activate(12);
     let mapped = crate::vt::set_kbent(12, KeyCode::F3 as u8, 0, 0x0206, true).is_ok();
     let last = press(KeyCode::F3, Modifiers::EMPTY);
-    let typed = [1, 2, 12].map(|n| vt_port(n).keys.lock().len());
+    let typed = [1, 2, 12].map(|n| vt_port(n).keys.lock().queue.len());
     crate::vt::__reset_for_test();
     __test_reset_cooked();
     if seen != [2, 2, 12, 1, 12, 2, 2] || twice != 1 {
@@ -1857,6 +2033,45 @@ narf_kernel_test::kernel_test_in!(
     "filesystem/console",
     smoke_console_break_key_follows_the_termios
 );
+
+/// One `write(2)` at a time on a console tty, and `poll` says so. Scroll Lock does
+/// nothing to a VT that nobody has open.
+fn smoke_console_write_lock_hides_pollout() -> narf_kernel_test::TestResult {
+    use narf_input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+    use narf_kernel_test::TestResult;
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    let port = vt_port(1);
+    let (Some(one), Some(two)) = (port.write_lock(), port.write_lock()) else {
+        return TestResult::Fail("a console tty has no write lock");
+    };
+    let writable = || port.poll_mask() & crate::POLL_OUT != 0;
+    let (first, second) = (one.try_lock(), two.try_lock());
+    let busy = !writable() && one.has_room();
+    one.unlock();
+    if !first || second || !busy || !writable() {
+        return TestResult::Fail("two writes had a console at once");
+    }
+
+    // VT 3 has no file.
+    let moved = crate::vt::activate(3).is_ok();
+    let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
+        code: KeyCode::ScrollLock,
+        pressed: true,
+        modifiers: Modifiers::EMPTY,
+    }));
+    keyboard_work();
+    let stopped = vt_port(3).output_stopped();
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    if !moved || stopped {
+        return TestResult::Fail("Scroll Lock stopped a VT that nobody has open");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/console", smoke_console_write_lock_hides_pollout);
 
 /// `tcflush(TCIFLUSH)` drops what was typed and not read, the part of a line
 /// that is being edited too, on that VT alone.

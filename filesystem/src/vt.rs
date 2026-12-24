@@ -203,7 +203,7 @@ fn show_active() -> bool {
 /// VT `old` was given the keys that were pressed before the switch, a ^C among
 /// them perhaps, which acts now.
 fn notify_switch(old: u32, target: u32) {
-    crate::console_tty::vt_port(old).signal_chars();
+    crate::console_tty::vt_port(old).typed_chars();
     narf_console::prepare_vt(target);
     if show_active() {
         narf_console::fb_release_from_user();
@@ -771,6 +771,15 @@ pub(crate) fn spawn_con() {
 /// `vt_get_shift_state`: the modifiers that are held, a bit for each `KG_*`.
 pub(crate) fn shift_state() -> u8 {
     KBD.lock().keys.shift_state()
+}
+
+/// `con_stop`, `con_start`: Scroll Lock shows whether VT `vt`'s output is stopped.
+pub(crate) fn set_scroll_lock(vt: u32, on: bool) {
+    /// `LED_SCR`.
+    const LED_SCR: u8 = 1;
+    let mut k = KBD.lock();
+    let leds = &mut k.vt(vt).leds;
+    *leds = (*leds & !LED_SCR) | u8::from(on);
 }
 
 /// `KDGKBLED`: the lock flags of VT `vt`, and in the upper half those that a

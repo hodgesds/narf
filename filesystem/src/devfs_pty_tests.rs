@@ -1701,54 +1701,83 @@ fn smoke_pty_echoctl_renders_caret_form() -> TestResult {
 }
 kernel_test_in!("filesystem/pty", smoke_pty_echoctl_renders_caret_form);
 
-/// IXON flow control actually stops output: `^S` (VSTOP) suspends what the
-/// master can read and `^Q` (VSTART) resumes it.
+/// `^S` (VSTOP) stops the slave's output under IXON and `^Q` (VSTART) restarts it:
+/// a write waits, `poll` does not report `POLLOUT`, and echo is held back. What
+/// was written before can still be read.
 ///
-/// Linux gates the transmit path on `tty->flow.stopped`
-/// (`n_tty_receive_char_flow_ctrl` sets it, `start_tty`/`stop_tty` act on
-/// it). A flag that is set but never consulted would leave `^S` and
-/// `tcflow(TCOOFF)` silently inert — accepted and discarded.
+/// Linux: `n_tty_receive_char_flow_ctrl`, `pty_write` and `pty_write_room`.
 fn smoke_pty_ixon_flow_control_stops_output() -> TestResult {
-    const IXON: u32 = 0x400;
     __reset_for_test();
     let master = open_ptmx();
     let pty = match pts_lookup(master.index()) {
         Some(p) => p,
         None => return TestResult::Fail("pts_lookup returned None"),
     };
-    {
-        let mut t = pty.termios.lock();
-        t.raw[0..4].copy_from_slice(&IXON.to_ne_bytes());
-    }
     let slave = PtySlave::new(Arc::clone(&pty));
-
-    // ^S from the terminal stops output.
-    if poll_once(master.write(0, &[0x13])).is_none() {
-        return TestResult::Fail("master write of ^S failed");
-    }
-    if poll_once(slave.write(0, b"hidden")).is_none() {
-        return TestResult::Fail("slave write failed");
-    }
+    let type_in =
+        |bytes: &[u8]| matches!(poll_once(master.write(0, bytes)), Some(Ok(n)) if n == bytes.len());
     let mut buf = [0u8; 32];
-    match poll_once(master.read(0, &mut buf)) {
-        Some(Err(FsError::WouldBlock)) => {}
-        _ => return TestResult::Fail("stopped output must not be readable"),
+    let mut reads = |want: &[u8]| match poll_once(master.read(0, &mut buf)) {
+        Some(Ok(n)) => buf[..n] == *want,
+        Some(Err(FsError::WouldBlock)) => want.is_empty(),
+        _ => false,
+    };
+    let writes = |bytes: &[u8]| matches!(poll_once(slave.write(0, bytes)), Some(Ok(_)));
+
+    if !writes(b"before") || !type_in(&[0x13]) {
+        return TestResult::Fail("^S was not taken");
     }
-    // ...and the poll mask has to agree, or an event loop spins.
-    if master.poll_readiness() & crate::POLL_IN != 0 {
-        return TestResult::Fail("stopped output must not report POLLIN");
+    if writes(b"hidden") || slave.poll_readiness() & crate::POLL_OUT != 0 {
+        return TestResult::Fail("output goes on after ^S");
+    }
+    if !type_in(b"a") || !reads(b"before") || !reads(b"") {
+        return TestResult::Fail("a stopped terminal shows echo, or not what it had already");
+    }
+    let waker = counting_waker();
+    PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    let _ = slave.arm_readiness(0x7709, crate::POLL_OUT, &waker);
+    let typed = type_in(&[0x11]);
+    slave.disarm_readiness(0x7709);
+    if !typed || PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+        return TestResult::Fail("^Q did not wake a writer");
+    }
+    if slave.poll_readiness() & crate::POLL_OUT == 0 || !writes(b"after") || !reads(b"aafter") {
+        return TestResult::Fail("output does not go on after ^Q");
     }
 
-    // ^Q resumes it, and nothing was lost.
-    if poll_once(master.write(0, &[0x11])).is_none() {
-        return TestResult::Fail("master write of ^Q failed");
+    // `TCXONC` on the slave: only TCOON restarts what TCOOFF stopped.
+    use crate::devfs_pty::TCXONC;
+    if slave.ioctl(TCXONC, 0).is_err() || !type_in(&[0x11]) || writes(b"x") {
+        return TestResult::Fail("^Q restarted what TCOOFF stopped");
     }
-    let n = match poll_once(master.read(0, &mut buf)) {
-        Some(Ok(n)) => n,
-        _ => return TestResult::Fail("resumed output was not readable"),
-    };
-    if &buf[..n] != b"hidden" {
-        return TestResult::Fail("output queued while stopped must survive the restart");
+    if slave.ioctl(TCXONC, 1).is_err() || !writes(b"x") || !reads(b"x") {
+        return TestResult::Fail("TCOON did not restart the output");
+    }
+    if slave.ioctl(TCXONC, 2).is_err()
+        || slave.ioctl(TCXONC, 3).is_err()
+        || !reads(&[0x13, 0x11])
+        || slave.ioctl(TCXONC, 4).is_ok()
+    {
+        return TestResult::Fail("TCIOFF and TCION do not send the STOP and START characters");
+    }
+    // On the master it is about what the master writes.
+    if master.ioctl(TCXONC, 0).is_err()
+        || type_in(b"b")
+        || master.poll_readiness() & crate::POLL_OUT != 0
+        || !writes(b"y")
+        || !reads(b"y")
+        || master.ioctl(TCXONC, 1).is_err()
+        || !type_in(b"b")
+        || !reads(b"b")
+    {
+        return TestResult::Fail("TCOOFF on the master does not stop the master's output");
+    }
+    if master.ioctl(TCXONC, 2).is_err()
+        || writes(b"z")
+        || master.ioctl(TCXONC, 3).is_err()
+        || !writes(b"z")
+    {
+        return TestResult::Fail("TCIOFF on the master does not stop the slave's output");
     }
     TestResult::Pass
 }
@@ -2754,21 +2783,20 @@ fn smoke_pty_clearing_ixon_restarts_stopped_output() -> TestResult {
     if !matches!(poll_once(master.write(0, &[0x13])), Some(Ok(1))) {
         return TestResult::Fail("master write of ^S didn't return 1");
     }
-    let _ = poll_once(slave.write(0, b"x"));
-    if master.poll_readiness() & crate::POLL_IN != 0 {
+    if slave.poll_readiness() & crate::POLL_OUT != 0 {
         return TestResult::Fail("^S did not stop the slave's output");
     }
     let waker = counting_waker();
     PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
-    let _ = master.arm_readiness(0x7705, crate::POLL_IN, &waker);
+    let _ = slave.arm_readiness(0x7705, crate::POLL_OUT, &waker);
     // `stty -ixon`.
     use crate::devfs_pty::Termios;
     let mut t = Termios::default();
     t.raw[0..4].copy_from_slice(&0u32.to_ne_bytes());
     pty.set_termios_locked(t.raw);
     let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
-    master.disarm_readiness(0x7705);
-    if !woke || master.poll_readiness() & crate::POLL_IN == 0 {
+    slave.disarm_readiness(0x7705);
+    if !woke || slave.poll_readiness() & crate::POLL_OUT == 0 {
         return TestResult::Fail("clearing IXON left the stopped output stopped");
     }
     TestResult::Pass
@@ -2946,6 +2974,12 @@ fn smoke_pty_write_lock_is_per_end_and_wakes() -> TestResult {
     if !to_slave.try_lock() || to_slave.try_lock() || !to_master.try_lock() {
         return TestResult::Fail("the write lock of an end is not its own");
     }
+    if (master.poll_readiness() | slave.poll_readiness()) & crate::POLL_OUT != 0
+        || !to_slave.has_room()
+        || !to_master.has_room()
+    {
+        return TestResult::Fail("poll reports POLLOUT while a write is under way");
+    }
     let waker = counting_waker();
     PTY_WAKE_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
     to_slave.arm(0x7708, &waker);
@@ -2953,7 +2987,11 @@ fn smoke_pty_write_lock_is_per_end_and_wakes() -> TestResult {
     to_master.unlock();
     let woke = PTY_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0;
     to_slave.disarm(0x7708);
-    if !woke || !to_slave.is_free() || !to_slave.try_lock() {
+    if !woke
+        || master.poll_readiness() & slave.poll_readiness() & crate::POLL_OUT == 0
+        || !to_slave.is_free()
+        || !to_slave.try_lock()
+    {
         return TestResult::Fail("releasing the write lock did not wake its waiter");
     }
     to_slave.unlock();
@@ -3121,3 +3159,130 @@ fn smoke_pty_master_vhangup_spares_the_slave() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/pty", smoke_pty_master_vhangup_spares_the_slave);
+
+/// Everything that `master` can read now.
+fn read_all(master: &crate::devfs_pty::PtyMaster) -> alloc::vec::Vec<u8> {
+    let mut all = alloc::vec::Vec::new();
+    let mut buf = alloc::vec![0u8; 8192];
+    while let Some(Ok(n)) = poll_once(master.read(0, &mut buf)) {
+        if n == 0 {
+            break;
+        }
+        all.extend_from_slice(&buf[..n]);
+    }
+    all
+}
+
+/// `isig` drops the output that the master's `n_tty` has not taken, 4095 bytes,
+/// and the echo before the character, unless `NOFLSH` is set, and tells a master in
+/// packet mode. `TCOFLUSH` and a hangup drop as much, and a hangup keeps what is
+/// stopped so. As measured on Linux 6.18.
+fn smoke_pty_signal_character_drops_waiting_output() -> TestResult {
+    use crate::devfs_pty::{TIOCPKT_FLUSHREAD, TIOCPKT_FLUSHWRITE, TIOCPKT_START, TIOCVHANGUP};
+    const NOFLSH: u32 = 0x80;
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let slave = PtySlave::new(Arc::clone(&pty));
+    let output = alloc::vec![b'x'; 19000];
+    let fill = || {
+        let mut at = 0;
+        while at < output.len() {
+            match poll_once(slave.write(0, &output[at..])) {
+                Some(Ok(n)) if n != 0 => at += n,
+                _ => return false,
+            }
+        }
+        true
+    };
+    let type_in =
+        |bytes: &[u8]| matches!(poll_once(master.write(0, bytes)), Some(Ok(n)) if n == bytes.len());
+
+    if !fill() || !type_in(b"\x03") {
+        return TestResult::Fail("the slave's output or ^C was not taken");
+    }
+    let left = read_all(&master);
+    if left.len() != 4097 || !left.ends_with(b"x^C") {
+        return TestResult::Fail("^C did not drop the output that waited");
+    }
+    if !type_in(b"abc\x03") || read_all(&master) != b"^C" {
+        return TestResult::Fail("^C did not drop the echo before it");
+    }
+    if !fill() || pty.flush_queues(1).is_err() || read_all(&master).len() != 4095 {
+        return TestResult::Fail("TCOFLUSH did not drop the output that waited, or more");
+    }
+
+    let mut raw = pty.termios.lock().raw;
+    let lflag = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    raw[12..16].copy_from_slice(&(lflag | NOFLSH).to_ne_bytes());
+    pty.set_termios_locked(raw);
+    if !fill() || !type_in(b"\x03") || read_all(&master).len() != 19002 {
+        return TestResult::Fail("^C dropped output although NOFLSH is set");
+    }
+    raw[12..16].copy_from_slice(&lflag.to_ne_bytes());
+    pty.set_termios_locked(raw);
+
+    pty.packet
+        .store(true, core::sync::atomic::Ordering::Release);
+    let mut status = [0u8; 8];
+    let mut packet = || match poll_once(master.read(0, &mut status)) {
+        Some(Ok(1)) => status[0],
+        _ => 0xff,
+    };
+    let flushed = type_in(b"\x03") && packet() == TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE;
+    pty.packet
+        .store(false, core::sync::atomic::Ordering::Release);
+    let _ = read_all(&master);
+    pty.packet
+        .store(true, core::sync::atomic::Ordering::Release);
+    let started = type_in(b"\x13\x11") && packet() == TIOCPKT_START;
+    pty.packet
+        .store(false, core::sync::atomic::Ordering::Release);
+    if !flushed || !started {
+        return TestResult::Fail("a master in packet mode was not told");
+    }
+
+    if !fill() || !type_in(b"\x13") || slave.ioctl(TIOCVHANGUP, 0) != Ok(0) {
+        return TestResult::Fail("TIOCVHANGUP failed");
+    }
+    let new = PtySlave::new(Arc::clone(&pty));
+    if read_all(&master).len() != 4095 {
+        return TestResult::Fail("a hangup did not drop the output that waited, or more");
+    }
+    if new.poll_readiness() & crate::POLL_OUT != 0
+        || !type_in(b"\x11")
+        || new.poll_readiness() & crate::POLL_OUT == 0
+    {
+        return TestResult::Fail("a hangup restarted output that ^S had stopped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_signal_character_drops_waiting_output
+);
+
+/// `TCIFLUSH` drops input, not the echo of it that waits for ^Q.
+fn smoke_pty_input_flush_keeps_the_waiting_echo() -> TestResult {
+    __reset_for_test();
+    let master = open_ptmx();
+    let Some(pty) = pts_lookup(master.index()) else {
+        return TestResult::Fail("pts_lookup returned None");
+    };
+    let _slave = PtySlave::new(Arc::clone(&pty));
+    let type_in =
+        |bytes: &[u8]| matches!(poll_once(master.write(0, bytes)), Some(Ok(n)) if n == bytes.len());
+    if !type_in(b"\x13abc") || pty.flush_queues(0).is_err() || !type_in(b"\x11") {
+        return TestResult::Fail("the master's input or TCIFLUSH was not taken");
+    }
+    if pty.input.lock().held() != 0 || read_all(&master) != b"abc" {
+        return TestResult::Fail("TCIFLUSH dropped the echo, or not the input");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pty",
+    smoke_pty_input_flush_keeps_the_waiting_echo
+);

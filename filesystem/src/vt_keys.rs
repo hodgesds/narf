@@ -475,6 +475,7 @@ impl Kbd {
             6 => return Some(ActKey::Switch(SwitchKey::Last)),
             7 if !rep => self.vt(vt).leds ^= LED_CAP,
             8 | 19 if !rep => self.vt(vt).leds ^= LED_NUM,
+            9 if !rep => return Some(ActKey::Hold),
             12 => return Some(ActKey::Boot),
             13 if !rep => self.vt(vt).leds |= LED_CAP,
             14 => self.keys.compose = true,

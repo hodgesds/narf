@@ -3111,8 +3111,15 @@ pub trait FileOps: Send + Sync {
     /// its last. `Some` also says that [`Self::write`] may take a part of the
     /// buffer and that a blocking `write(2)` waits for room for the rest
     /// (`iterate_tty_write`, `n_tty_write`). Default: `None`, for a file that
-    /// is no pty.
-    fn tty_write_lock(&self) -> Option<&devfs_pty::WriteLock> {
+    /// is no tty, or a polled one.
+    fn tty_write_lock(&self) -> Option<devfs_pty::PtyWriter<'_>> {
+        None
+    }
+
+    /// The tty that writes to this file go to while console output is redirected
+    /// with `TIOCCONS` (`redirected_tty_write`). Default: `None`, for a file that
+    /// is not `/dev/console`.
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
         None
     }
 
