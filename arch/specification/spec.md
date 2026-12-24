@@ -691,10 +691,10 @@ pub fn pmu::hold_slot(slot: usize) -> bool;    // stop a unit for the tick, then
 pub fn pmu_extra::probe_msr(msr: u32, mask: u64, zero: bool) -> bool;  // perf_msr_probe
 // AMD's branch records, version 2 (pmu_lbr.rs). `PmuCounter::branches` has a
 // sampling counter use them: they run from `arm_sampling` to `pause_sampling`,
-// with the filter of the counter that was armed last, and `limit_period` ends
-// the period earlier by their depth. `PmiClient::begin` is the interrupt's
-// chance to read them (`read_stack`, NMI-safe if `read` is); the switch to a task
-// clears them (`on_switch_in`). What the hardware filter does not tell apart
+// with the filter of the counter that was armed last. `PmiClient::begin` is the
+// interrupt's chance to read them (`read_stack`, NMI-safe if `read` is); the
+// switch to a task and the first counter that wants them clear them
+// (`on_switch_in`). What the hardware filter does not tell apart
 // comes from the branch instruction, which `read` copies; fused instructions
 // before it are stepped over by their length (insn_len.rs).
 pub fn pmu_lbr::depth() -> usize;    // 0 without them

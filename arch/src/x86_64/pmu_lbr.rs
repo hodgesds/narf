@@ -25,12 +25,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 
 use super::insn_len::Instruction;
-use super::pmu::PmuError;
+use super::pmu::{PmuError, MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR};
 use super::pmu_events::PmuModel;
 use super::pmu_extra::{cpuid_or_zero, read_msr, write_msr};
 
 const MSR_IA32_DEBUGCTLMSR: u32 = 0x0000_01d9;
 const DEBUGCTLMSR_FREEZE_LBRS_ON_PMI: u64 = 1 << 11;
+/// In the overflow status: the records stand still until it is cleared.
+const GLOBAL_STATUS_LBRS_FROZEN: u64 = 1 << 58;
 const MSR_AMD64_LBR_SELECT: u32 = 0xc000_010e;
 const MSR_AMD_DBG_EXTN_CFG: u32 = 0xc000_010f;
 const DBG_EXTN_CFG_LBRV2EN: u64 = 1 << 6;
@@ -256,6 +258,14 @@ pub(super) fn add(cpu: usize, slot: usize, filter: &BranchFilter) {
     };
     if users.load(Ordering::Relaxed) == 0 {
         clear_records();
+        // An overflow that came as the last user stopped has frozen them, and
+        // no interrupt is there to let them go on.
+        if FREEZES.load(Ordering::Relaxed) {
+            write_msr(
+                MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR,
+                GLOBAL_STATUS_LBRS_FROZEN,
+            );
+        }
     }
     KINDS[cpu].store(filter.kinds, Ordering::Relaxed);
     write_msr(MSR_AMD64_LBR_SELECT, u64::from(filter.select));

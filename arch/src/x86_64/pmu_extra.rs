@@ -289,8 +289,13 @@ impl MsrEvent {
             Self::ThermalMargin => cpuid_or_zero(6, 0).0 & 1 != 0,
             // X86_FEATURE_PTSC
             Self::Ptsc => cpuid_or_zero(0x8000_0001, 0).2 & (1 << 27) != 0,
-            // X86_FEATURE_IRPERF
-            Self::Irperf => cpuid_or_zero(0x8000_0008, 0).1 & (1 << 1) != 0,
+            // X86_FEATURE_IRPERF, which init_amd_zen1 clears for erratum 1054,
+            // "Instructions Retired Performance Counter May Be Inaccurate"
+            Self::Irperf => {
+                let model = super::pmu_events::PmuModel::current();
+                let erratum_1054 = model.family == 0x17 && model.model < 0x30;
+                cpuid_or_zero(0x8000_0008, 0).1 & (1 << 1) != 0 && !erratum_1054
+            }
             Self::Pperf | Self::Smi => {
                 super::microcode::vendor() == super::microcode::Vendor::Intel
             }

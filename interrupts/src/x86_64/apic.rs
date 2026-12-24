@@ -1479,8 +1479,11 @@ const EILVT_BASE: usize = 0x500;
 
 /// Whether an extended LVT entry that reads `old` may become `new`
 /// (`eilvt_entry_is_changeable`): not one that interrupts for something else.
+/// The delivery status is no part of what it is set to: it says that an
+/// interrupt is on its way, and NARF sets an entry again while it is in use.
 const fn eilvt_is_changeable(old: u32, new: u32) -> bool {
-    old & LVT_MASKED as u32 != 0 || new & !(LVT_MASKED as u32) == old
+    const DELIVERY_STATUS: u32 = 1 << 12;
+    old & LVT_MASKED as u32 != 0 || new & !(LVT_MASKED as u32) == old & !DELIVERY_STATUS
 }
 
 /// `setup_APIC_eilvt(offset, 0, APIC_DELIVERY_MODE_NMI, 0)`: have what this CPU
@@ -1532,13 +1535,15 @@ unsafe fn program_xapic_lvt_pc(mapped_base: usize, vector: u8, masked: bool) -> 
 }
 
 /// eilvt_entry_is_changeable: a masked entry, and one that has the value
-/// already.
+/// already, on its way or not.
 fn smoke_eilvt_entry_changes() -> narf_kernel_test::TestResult {
     const NMI: u32 = 0x400;
     let ok = eilvt_is_changeable(0x1_0000, NMI)
         && eilvt_is_changeable(0x1_00f9, NMI)
         && eilvt_is_changeable(NMI, NMI)
-        && !eilvt_is_changeable(0xf9, NMI);
+        && eilvt_is_changeable(0x1400, NMI)
+        && !eilvt_is_changeable(0xf9, NMI)
+        && !eilvt_is_changeable(0x10f9, NMI);
     if !ok {
         return narf_kernel_test::TestResult::Fail("an extended LVT entry in use was taken");
     }

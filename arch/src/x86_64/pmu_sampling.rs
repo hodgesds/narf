@@ -88,9 +88,6 @@ impl SamplePeriod {
     }
 }
 
-/// [`PeriodLimit::raw`] of a branch stack without a depth.
-const BRANCH_STACK_LIMIT: u32 = 0x100;
-
 /// The `x86_pmu.limit_period` hook of the CPU models that have one, for one
 /// event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,15 +100,12 @@ enum PeriodLimit {
     /// `bdw_limit_period` with `erratum_hsw11`: at least 128, and a multiple
     /// of 64.
     Broadwell,
-    /// `amd_pmu_limit_period` for an event with a branch stack of this depth:
-    /// so much earlier, "to get the last N taken branches".
-    BranchStack(u8),
 }
 
 impl PeriodLimit {
-    /// The hook of `model` for the event select `evtsel` without a branch stack.
-    /// `glc_limit_period` is for precise events only, which NARF's counters have
-    /// none of.
+    /// The hook of `model` for the event select `evtsel`. `glc_limit_period`
+    /// is for precise events only, and `amd_pmu_limit_period` for the branch
+    /// stacks of Zen 3's BRS, which NARF's counters have neither of.
     fn of(model: PmuModel, evtsel: u64) -> Self {
         if model.amd || model.family != 6 {
             return Self::None;
@@ -139,8 +133,7 @@ impl PeriodLimit {
             Self::Min32 if left < 32 => 32,
             Self::Min128 | Self::Broadwell if left < 128 => 128,
             Self::Broadwell => left & !0x3f,
-            Self::BranchStack(depth) if left > depth as u64 => left - depth as u64,
-            Self::None | Self::Min32 | Self::Min128 | Self::BranchStack(_) => left,
+            Self::None | Self::Min32 | Self::Min128 => left,
         }
     }
 
@@ -149,7 +142,6 @@ impl PeriodLimit {
             1 => Self::Min32,
             2 => Self::Min128,
             3 => Self::Broadwell,
-            BRANCH_STACK_LIMIT.. => Self::BranchStack((raw - BRANCH_STACK_LIMIT) as u8),
             _ => Self::None,
         }
     }
@@ -160,7 +152,6 @@ impl PeriodLimit {
             Self::Min32 => 1,
             Self::Min128 => 2,
             Self::Broadwell => 3,
-            Self::BranchStack(depth) => BRANCH_STACK_LIMIT + depth as u32,
         }
     }
 }
@@ -672,10 +663,7 @@ pub unsafe fn arm_sampling_with_reload(
     counter_off(&backend, slot);
     let sampler = &COUNTERS[cpu][slot];
     sampler.set_sample_period(state);
-    let limit = match counter.branches {
-        Some(_) => PeriodLimit::BranchStack(pmu_lbr::depth() as u8),
-        None => PeriodLimit::of(PmuModel::current(), select.encode()),
-    };
+    let limit = PeriodLimit::of(PmuModel::current(), select.encode());
     sampler.limit.store(limit.raw(), Ordering::Relaxed);
     let _ = load_next(&backend, sampler, slot);
     // A status bit left from before would interrupt as soon as the counter
@@ -1325,14 +1313,11 @@ mod tests {
             && PeriodLimit::Broadwell.apply(100) == 128
             && PeriodLimit::Broadwell.apply(200) == 192
             && PeriodLimit::None.apply(2) == 2
-            && PeriodLimit::BranchStack(16).apply(100) == 84
-            && PeriodLimit::BranchStack(16).apply(16) == 16
             && [
                 PeriodLimit::None,
                 PeriodLimit::Min32,
                 PeriodLimit::Min128,
                 PeriodLimit::Broadwell,
-                PeriodLimit::BranchStack(16),
             ]
             .into_iter()
             .all(|limit| PeriodLimit::from_raw(limit.raw()) == limit);
