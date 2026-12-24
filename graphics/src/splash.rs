@@ -150,8 +150,8 @@ pub fn render(info: &BootInfo<'_>) -> bool {
     let grid = {
         let mut g = GLOBAL_FB_CONSOLE.lock();
         let con = match g.as_mut() {
-            Some(c) => c,
-            None => return false,
+            Some(c) if c.painting() => c,
+            _ => return false,
         };
         // Move the text region below the header first: the resize
         // repaints the text region, the header paint below covers

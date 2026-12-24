@@ -1795,9 +1795,13 @@ activation sends its release signal and waits for `VT_RELDISP` acceptance
 before publishing the active VT, notifying sysfs, and signalling acquisition.
 A completed switch also notifies the installed VT-switch repaint hook
 (`narf_console::notify_vt_switch`) with the new active VT, after the VT
-state lock is released, so the framebuffer console redraws its character
-grid over the previous scanout owner's pixels; with no hook installed the
-notification is a no-op.
+state lock is released, so the framebuffer console paints that VT's own
+character grid over the previous VT's text or scanout owner's pixels; with no
+hook installed the notification is a no-op. Output of a VT in the background, or
+in `KD_GRAPHICS`, changes the VT's grid only (`narf_console::write_vt_raw`), and
+`KD_TEXT` paints the foreground VT again. A text VT that comes to the foreground
+takes the framebuffer from a program that has it
+(`narf_console::fb_release_from_user`).
 Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
 its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console

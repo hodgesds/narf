@@ -123,10 +123,19 @@ previous raw framebuffer pointers or authorize destructive GPU reset: callers
 must independently own the function, backing and reset protocol. Tests use
 local gate instances and never close or reset the actual global gates.
 
-`console::repaint_installed(vt)` redraws the installed framebuffer console's
-whole text region from its character grid (`FbConsole::repaint_all`); it is
-the VT-switch repaint hook the boot path installs, and a no-op when no
-console is installed. `repaint_all` paints every cell with the current
+`console::repaint_installed(vt)` puts the character grid of the VT in the
+foreground (`narf_console::shown_vt`) on the installed framebuffer console and
+redraws its whole text region from it (`FbConsole::repaint_all`), or paints
+nothing if that VT is in graphics mode; it is the VT-switch repaint hook the boot
+path installs, and a no-op when no console is installed. `FbConsole` keeps a grid
+and a cursor for every VT that had output or was shown. `console::write_vt(vt,
+bytes)` changes the grid of `vt` and paints nothing, and `console::prepare_vt(vt)`
+allocates the grid with no lock held; they are the hooks for
+`narf_console::set_vt_screen_hooks`. Between `console::set_painting(false)` and
+`set_painting(true)`, while a display driver has the pixels, the console goes on
+keeping every grid and touches no pixel; `repaint_installed` then paints what was
+written meanwhile. `set_reserved` fits every grid, and a newly
+installed console starts with blank ones. `repaint_all` paints every cell with the current
 palette, clears a pending scroll repaint, and leaves the cursor where it was.
 
 `FbConsole::set_reserved(header_px, footer_px)` pins a header below the

@@ -189,14 +189,17 @@ fn device_opened(index: u32) {
 }
 
 /// drm_lastclose when device `index`'s last open goes: the console takes
-/// the framebuffer back and, as drm_fb_helper restores the fbdev mode, a
-/// native display a client switched off lights again for it.
+/// the framebuffer back, with the text that was written meanwhile, and, as
+/// drm_fb_helper restores the fbdev mode, a native display a client switched
+/// off lights again for it.
 fn device_closed(index: u32) {
     let Some(count) = OPEN_COUNT.get(index as usize) else {
         return;
     };
     if count.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1 {
-        narf_console::fb_release_from_user();
+        if narf_console::fb_release_from_user() {
+            narf_console::notify_vt_switch(narf_console::shown_vt().0);
+        }
         #[cfg(feature = "amdgpu")]
         if crate::drm_registry::driver_name(index) == Some("amdgpu") {
             crate::amdgpu_native_kms::restore_displays();

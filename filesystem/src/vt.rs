@@ -165,15 +165,35 @@ fn complete_switch(state: &mut State, target: u32) {
     }
 }
 
+/// Keeps the calls of [`show_active`] in the order of what they saw.
+static SHOW: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+
+/// Tell the console output paths which VT is on the screen, and whether its
+/// text is, which is also the answer. Runs under no VT lock.
+fn show_active() -> bool {
+    let _order = SHOW.lock();
+    let (vt, text) = {
+        let state = STATE.lock();
+        (state.active, !state.graphics.contains(&state.active))
+    };
+    narf_console::set_shown_vt(vt, text);
+    text
+}
+
 /// A switch completed: sysfs and waiters are notified after the VT state
 /// lock is released, and the installed framebuffer-repaint hook is told the
-/// new active VT. The previous scanout owner may have overwritten the
-/// framebuffer pixels while it held the display (a DRM master compositor
-/// takes the framebuffer on acquire and releases it on close); repainting
-/// the text console from its character grid is what stops the old owner's
-/// pixels lingering as ghost text until new output arrives. No-op when no
-/// hook is installed (serial-only boot). Runs under no VT lock.
+/// new active VT, whose screen it paints (`redraw_screen`). The previous
+/// scanout owner may have overwritten the framebuffer pixels while it held the
+/// display (a DRM master compositor takes the framebuffer on acquire and
+/// releases it on close), so the whole screen is painted, not what differs. A
+/// VT in text mode takes the display from whoever has it (`fbcon_switch`); a
+/// compositor that goes on drawing takes it back with its next frame.
+/// No-op when no hook is installed (serial-only boot). Runs under no VT lock.
 fn notify_switch(target: u32) {
+    narf_console::prepare_vt(target);
+    if show_active() {
+        narf_console::fb_release_from_user();
+    }
     crate::sysfs::notify_tty_active();
     ACTIVE_CHANGED.notify(1);
     narf_console::notify_vt_switch(target);
@@ -351,18 +371,29 @@ pub fn kd_mode(vt: u32) -> u32 {
     }
 }
 
-/// `vt_kdsetmode`: text or graphics, else -EINVAL (`Err`).
+/// `vt_kdsetmode`: text or graphics, else -EINVAL (`Err`). While the VT is in
+/// graphics mode nothing draws its text; back in text mode, a VT that is in the
+/// foreground is painted anew (`do_unblank_screen`).
 pub fn set_kd_mode(vt: u32, mode: u32) -> Result<(), ()> {
     let graphics = match mode {
         KD_GRAPHICS => true,
         KD_TEXT | KD_TEXT0 | KD_TEXT1 => false,
         _ => return Err(()),
     };
-    let mut state = STATE.lock();
-    if graphics {
-        state.graphics.insert(vt);
-    } else {
-        state.graphics.remove(&vt);
+    {
+        let mut state = STATE.lock();
+        let changed = if graphics {
+            state.graphics.insert(vt)
+        } else {
+            state.graphics.remove(&vt)
+        };
+        if !changed || state.active != vt {
+            return Ok(());
+        }
+    }
+    show_active();
+    if !graphics {
+        narf_console::notify_vt_switch(vt);
     }
     Ok(())
 }
@@ -425,6 +456,7 @@ pub fn __reset_for_test() {
     s.pending = None;
     s.owners.clear();
     drop(s);
+    show_active();
     *KBD.lock() = Kbd::new();
 }
 
