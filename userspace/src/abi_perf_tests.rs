@@ -2732,6 +2732,7 @@ kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sample_max_stack);
 
 /// What another CPU does to an event it does while nothing there holds the
 /// event's locks, and otherwise asks to be called again.
+#[cfg(feature = "kernel-test")]
 fn smoke_abi_perf_locked_event_is_left_alone() -> TestResult {
     with_setup(|| {
         let attr = PerfEventAttr {
@@ -2755,6 +2756,7 @@ fn smoke_abi_perf_locked_event_is_left_alone() -> TestResult {
         Ok(())
     })
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_locked_event_is_left_alone
