@@ -143,13 +143,14 @@ use narf_input_driver::{
     },
     hid_rmi::{self as rmi, AttnReport, DeviceQuirks, HidIo, HidRmiTransport, PhysButtonMap},
     rmi4_core::{
-        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons,
+        self, decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons,
         f30_build_key_map, f30_control_offsets, find_function, flip_y_axis, read_f01_product_info,
         scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query,
         Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
         F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F12_MAX,
         RMI4_FALLBACK_MAX_COUNT,
     },
+    rmi4_platform::RmiDevicePlatformData,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -832,6 +833,29 @@ impl RmiProbe {
     /// error as "fall back to generic HID").
     pub fn probe(transport: &mut dyn Rmi4Transport) -> Result<Self, TransportError> {
         Self::probe_with_quirks(transport, DeviceQuirks::empty())
+    }
+
+    /// This probe in the shape the shared configuration, suspend and
+    /// resume steps in `rmi4_core` take, with the platform data Linux's
+    /// HID transport passes (`rmi_hid_pdata`).
+    fn core_probe(&self) -> rmi4_core::Rmi4DeviceProbe {
+        rmi4_core::Rmi4DeviceProbe {
+            table: self.table.clone(),
+            product: self.product,
+            f11: self.f11,
+            f12: self.f12,
+            f30: self.f30,
+            bootloader_mode: self.bootloader_mode,
+            pdt_properties: self.pdt_properties,
+            f30_gpio_count: self.f30_gpio_count,
+            f30_buttons: self.f30_buttons,
+            f30_gpio_disabled: self.f30_gpio_disabled,
+            f11_sensor: self.f11_sensor,
+            f12_sensor: self.f12_sensor,
+            interrupt_map: rmi4_core::build_interrupt_map(&self.table),
+            platform: RmiDevicePlatformData::laptop_default(),
+            optional: rmi4_core::optional_functions(&self.table),
+        }
     }
 
     /// [`Self::probe`] for a device with quirks `quirks`. A
@@ -1628,6 +1652,9 @@ pub enum RmiElanKind {
         /// reports carry the device's only button source — F$30
         /// is disabled in `probe`.
         phys_buttons: Option<PhysButtonMap>,
+        /// The F$01 NOSLEEP bit from before the last suspend (Linux
+        /// `f01->old_nosleep`); `None` while running.
+        old_nosleep: IrqSafeSpinLock<Option<bool>>,
     },
     /// Elan HID: probe-time parameters + the backend (kept for
     /// the mute-LED control path; the pump itself is pure decode
@@ -2211,6 +2238,7 @@ async fn probe_and_register(
                     probe: Box::new(probe),
                     transport: IrqSafeSpinLock::new(Box::new(transport)),
                     phys_buttons,
+                    old_nosleep: IrqSafeSpinLock::new(None),
                 },
                 pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
                 mouse_gate: IrqSafeSpinLock::new(
@@ -2327,6 +2355,85 @@ async fn probe_and_register(
     }
 }
 
+// ── Mode recovery + suspend / resume ─────────────────────────────────
+
+/// Put the device back in ATTN mode and write every function's
+/// configuration again: a device that fell out of RMI mode has lost its
+/// control registers and interrupt mask too. Linux `rmi_reset_attn_mode`:
+/// `rmi_set_mode`, then the RMI driver's `reset_handler`
+/// (`rmi_driver_reset_handler`).
+fn rmi_reset_attn_mode(
+    probe: &RmiProbe,
+    transport: &mut dyn Rmi4Transport,
+) -> Result<(), TransportError> {
+    transport.set_attn_mode()?;
+    rmi4_core::configure_functions(transport, &probe.core_probe()).map(|_| ())
+}
+
+/// Put one RMI touchpad to sleep (Linux `rmi_suspend` →
+/// `rmi_driver_suspend` → `rmi_f01_suspend`): F$01 enters sensor sleep
+/// with NOSLEEP cleared, and the old NOSLEEP bit is kept for the resume.
+/// An Elan touchpad has no suspend step (Linux `hid-elan.c`).
+fn suspend_binding(binding: &RmiElanBinding) -> Result<(), TransportError> {
+    let RmiElanKind::Rmi {
+        probe,
+        transport,
+        old_nosleep,
+        ..
+    } = &binding.kind
+    else {
+        return Ok(());
+    };
+    // No touchpad here is a wake source (`device_may_wakeup`).
+    let saved = rmi4_core::suspend_f01(&mut **transport.lock(), &probe.core_probe(), false)?;
+    *old_nosleep.lock() = Some(saved);
+    Ok(())
+}
+
+/// Wake one RMI touchpad (Linux `rmi_post_resume`): ATTN mode and every
+/// function's configuration first, then `rmi_driver_resume`, whose
+/// `rmi_f01_resume` returns F$01 to normal operation with the saved
+/// NOSLEEP bit. `rmi_f11_resume` does nothing here, as `rmi_hid_pdata`
+/// sets no rezero wait.
+fn resume_binding(binding: &RmiElanBinding) -> Result<(), TransportError> {
+    let RmiElanKind::Rmi {
+        probe,
+        transport,
+        old_nosleep,
+        ..
+    } = &binding.kind
+    else {
+        return Ok(());
+    };
+    let saved = old_nosleep.lock().take();
+    let mut transport = transport.lock();
+    rmi_reset_attn_mode(probe, &mut **transport)?;
+    match saved {
+        Some(nosleep) => rmi4_core::resume_f01(&mut **transport, &probe.core_probe(), nosleep),
+        None => Ok(()),
+    }
+}
+
+/// Suspend every touchpad bound on `controller`; returns how many
+/// refused.
+pub(crate) fn suspend_touchpads(controller: u8) -> usize {
+    let bindings: Vec<Arc<RmiElanBinding>> = RMI_ELAN_DEVICES.of(controller).lock().clone();
+    bindings
+        .iter()
+        .filter(|b| suspend_binding(b).is_err())
+        .count()
+}
+
+/// Resume every touchpad bound on `controller`; returns how many
+/// refused.
+pub(crate) fn resume_touchpads(controller: u8) -> usize {
+    let bindings: Vec<Arc<RmiElanBinding>> = RMI_ELAN_DEVICES.of(controller).lock().clone();
+    bindings
+        .iter()
+        .filter(|b| resume_binding(b).is_err())
+        .count()
+}
+
 // ── Pump + registry ──────────────────────────────────────────────────
 
 /// Dispatch one raw interrupt-IN report to the vendor pump.
@@ -2339,6 +2446,7 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             probe,
             transport,
             phys_buttons,
+            ..
         } => {
             // Physical-button report of a `HAS_PHYS_BUTTONS`
             // device (issue #2781, Linux `rmi_event`,
@@ -2354,7 +2462,7 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
                     .lock()
                     .emit_buttons(rep.buttons, &binding.evdev_node);
                 if rep.needs_reset {
-                    let _ = transport.lock().set_attn_mode();
+                    let _ = rmi_reset_attn_mode(probe, &mut **transport.lock());
                 }
                 return pushed;
             }
@@ -2381,7 +2489,7 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             match action {
                 DispatchAction::Attn => pump_rmi_report(binding, probe, transport, report),
                 DispatchAction::ScheduleAttnRestore => {
-                    let _ = transport.lock().set_attn_mode();
+                    let _ = rmi_reset_attn_mode(probe, &mut **transport.lock());
                     binding.mouse_gate.lock().restore_finished();
                     binding.pump.lock().release_all(
                         binding.x_range,
@@ -2470,8 +2578,11 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                             );
                         }
                         RecoveryAction::ResetDevice => {
-                            if let RmiElanKind::Rmi { transport, .. } = &binding.kind {
-                                let _ = transport.lock().set_attn_mode();
+                            if let RmiElanKind::Rmi {
+                                probe, transport, ..
+                            } = &binding.kind
+                            {
+                                let _ = rmi_reset_attn_mode(probe, &mut **transport.lock());
                             }
                             let _ = xhci_dev.arm_interrupt_in(
                                 binding.slot_id,
@@ -2926,6 +3037,7 @@ pub(crate) mod tests {
                 probe: Box::new(probe),
                 transport: IrqSafeSpinLock::new(Box::new(transport)),
                 phys_buttons,
+                old_nosleep: IrqSafeSpinLock::new(None),
             },
             pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
             mouse_gate: IrqSafeSpinLock::new(
@@ -3954,6 +4066,96 @@ pub(crate) mod tests {
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_usb_pump_mouse_mode_rearm_releases
     );
+
+    /// F$01 control 0 and the interrupt-enable mask, read back through the
+    /// binding's own transport.
+    fn f01_ctrl(binding: &RmiElanBinding) -> Option<[u8; 2]> {
+        let RmiElanKind::Rmi {
+            probe, transport, ..
+        } = &binding.kind
+        else {
+            return None;
+        };
+        let mut regs = [0u8; 2];
+        transport
+            .lock()
+            .read_block(probe.f01.control_addr(), &mut regs)
+            .ok()?;
+        Some(regs)
+    }
+
+    /// Overwrite the same two registers, as a device that lost its
+    /// configuration (or the test's starting state) shows them.
+    fn set_f01_ctrl(binding: &RmiElanBinding, regs: [u8; 2]) -> bool {
+        let RmiElanKind::Rmi {
+            probe, transport, ..
+        } = &binding.kind
+        else {
+            return false;
+        };
+        transport
+            .lock()
+            .write_block(probe.f01.control_addr(), &regs)
+            .is_ok()
+    }
+
+    fn rmi_binding_over_fake() -> Option<Arc<RmiElanBinding>> {
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).ok()?;
+        let probe = RmiProbe::probe(&mut transport).ok()?;
+        Some(rmi_binding_for_test(probe, transport))
+    }
+
+    fn smoke_rmi_usb_mode_recovery_reconfigures() -> TestResult {
+        // Linux `rmi_reset_attn_mode` runs the driver's reset handler after
+        // the mode set: a device that fell back to mouse reports has lost
+        // CONFIGURED and its interrupt mask, and would stay silent.
+        let Some(binding) = rmi_binding_over_fake() else {
+            return TestResult::Fail("no RMI binding over fake HID");
+        };
+        let lost = set_f01_ctrl(&binding, [0, 0]);
+        let _ = pump_report(&binding, &[rmi::RMI_MOUSE_REPORT_ID, 0x00, 0x05, 0x00]);
+        let regs = f01_ctrl(&binding);
+        ROUTER.unregister_device(binding.evdev_id);
+        // Interrupt sources: F$01 bit 0, F$12 bits 1-2, F$30 bit 3.
+        if !lost || regs != Some([rmi4_core::F01_CONFIGURED, 0x0F]) {
+            return TestResult::Fail("a mouse report must rewrite the F$01 control and IRQ mask");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_usb_mode_recovery_reconfigures
+    );
+
+    fn smoke_rmi_usb_suspend_resume() -> TestResult {
+        // Linux `rmi_f01_suspend` / `rmi_post_resume`: sensor sleep with
+        // NOSLEEP cleared, then the configuration again plus the NOSLEEP bit
+        // the suspend saved, even when the device lost its registers.
+        use rmi4_core::{F01_CONFIGURED, F01_NOSLEEP, F01_SLEEP_SENSOR_SLEEP};
+        let Some(binding) = rmi_binding_over_fake() else {
+            return TestResult::Fail("no RMI binding over fake HID");
+        };
+        let ready = set_f01_ctrl(&binding, [F01_CONFIGURED | F01_NOSLEEP, 0x0F]);
+        let suspended = suspend_binding(&binding).is_ok();
+        let asleep = f01_ctrl(&binding).map(|r| r[0]);
+        let lost = set_f01_ctrl(&binding, [0, 0]);
+        let resumed = resume_binding(&binding).is_ok();
+        let awake = f01_ctrl(&binding);
+        ROUTER.unregister_device(binding.evdev_id);
+        if !(ready && suspended && lost && resumed) {
+            return TestResult::Fail("suspend or resume failed over fake HID");
+        }
+        if asleep != Some(F01_CONFIGURED | F01_SLEEP_SENSOR_SLEEP) {
+            return TestResult::Fail("suspend must enter sensor sleep with NOSLEEP cleared");
+        }
+        if awake != Some([F01_CONFIGURED | F01_NOSLEEP, 0x0F]) {
+            return TestResult::Fail("resume must restore NOSLEEP, CONFIGURED and the IRQ mask");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_rmi_usb_suspend_resume);
 
     fn smoke_rmi_attn_pump_flips_y() -> TestResult {
         // Linux `flip_y` (issue #2789): the fixture's F$12

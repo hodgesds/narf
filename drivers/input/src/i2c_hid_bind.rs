@@ -2244,8 +2244,8 @@ async fn pump_task_inner(
         // disabled — instead of re-arming ATTN mode. Linux
         // schedules the ATTN-mode reset only when the report
         // carries something other than buttons and a zero X / Y
-        // (`needs_reset`); that reset re-sets the mode and keeps
-        // the tracked contacts, as Linux's `rmi_reset_attn_mode`
+        // (`needs_reset`); that reset re-sets the mode, configures
+        // every function again and keeps the tracked contacts, as Linux's `rmi_reset_attn_mode`
         // does, so a click never drops a finger that is still
         // down. Same precedence as the re-arm below: a report a
         // generic profile claimed already routed there.
@@ -2263,9 +2263,13 @@ async fn pump_task_inner(
                 }
                 if rep.needs_reset {
                     session.invalidate_page_cache();
-                    let _ = session
+                    if session
                         .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        let _ = session.configure_functions(probe).await;
+                    }
                 }
                 continue;
             }
@@ -2281,16 +2285,21 @@ async fn pump_task_inner(
         // and `rmi_node` are `Some` here too). The mode switch
         // invalidates the host's picture of touch state — the
         // device stopped sending ATTN — so live contacts are
-        // released, mirroring the F$01-reset recovery above
-        // minus the control-byte rewrite (no reset was
-        // detected; the F$01 control byte is still programmed).
+        // released, mirroring the F$01-reset recovery above. The
+        // functions are configured again too (Linux
+        // `rmi_reset_attn_mode` runs the reset handler after the
+        // mode set).
         if let (Some(session), Some(probe), Some(node)) = (&mut rmi_session, &rmi_probe, &rmi_node)
         {
             if payload.first() == Some(&crate::hid_rmi::RMI_MOUSE_REPORT_ID) {
                 session.invalidate_page_cache();
-                let _ = session
+                if session
                     .set_mode(crate::hid_rmi::RMI_MODE_ATTN_REPORTS)
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    let _ = session.configure_functions(probe).await;
+                }
                 // Delivery gate (issue #2824, G39): the release
                 // still forgets the slots; only the evdev
                 // dispatch is skipped while the node is closed.

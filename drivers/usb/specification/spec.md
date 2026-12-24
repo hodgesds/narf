@@ -364,6 +364,21 @@ also consult upstream Linux GPL sources.
   device is never dropped by this branch. The generic HID pump is
   wired into the supervisor's pump cycle so fallback bindings
   actually deliver reports.
+  Every return to ATTN mode (a mouse-mode report, or the pump's
+  recovery ladder) also writes each RMI function's configuration
+  again, as Linux `rmi_reset_attn_mode` does through the driver's
+  reset handler: the control registers and the interrupt mask are
+  lost with the mode.
+- USB touchpad system sleep (issue #2806): `hid::touchpad` registers
+  the `usb-hid-touchpad` async system-PM hook. Prepare, before the
+  controllers halt, writes a Precision Touchpad's modes as Linux
+  `mt_suspend` does (high latency, no reports, contacts lifted) and
+  puts F$01 of an RMI4 pad into sensor sleep (`rmi_f01_suspend`,
+  which saves NOSLEEP). Resume, once the controllers run, sends
+  `SET_IDLE(0, 0)` and the normal modes (`mt_resume`), and for RMI4
+  sets ATTN mode, configures every function and restores NOSLEEP
+  (`rmi_post_resume`). A pad that has to be enumerated again gets its
+  modes at the bind. A refused report is logged and stops nothing.
 - NIC idle-suspend (#1256): the USB NIC drivers (r8152, CDC-NCM,
   CDC-ECM) participate in hub idle-suspend through a class
   suspend-hook registry (`class_registry::register_suspend_hook`,
