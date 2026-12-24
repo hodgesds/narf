@@ -223,6 +223,15 @@ also consult upstream Linux GPL sources.
   a deadline or a controller error runs a full cycle. A cycle does not
   park while a root port or a hub port still has an attempt to make.
   System resume kicks every supervisor (Linux `hub_activate(HUB_RESUME)`).
+- Which CPU: supervisors, class pumps without completions of their own and
+  module requests run on any CPU. The slot table lock is waited for when
+  another CPU holds it; `NotReady` from it means a controller reset only.
+  Tasks that take completions off a controller for a class (the receive,
+  status and notification pumps of the USB network drivers and the module
+  datapath's pump) go through `giveback::spawn_giveback`: they run on the
+  CPU that the controller's interrupt is delivered to and follow it, as
+  Linux gives URBs back from `system_bh_wq` on that CPU. A controller that
+  is polled keeps them on the boot CPU, so frames stay in order.
 - Runtime suspend dispatch is
   `class_registry::dispatch_suspend(controller, hub_slot, port)`;
   `UsbSuspendFn` receives the same three coordinates. r8152, CDC-NCM,

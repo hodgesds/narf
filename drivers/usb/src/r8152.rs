@@ -7184,7 +7184,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
     // Initial link sample, then the RX pump owns the device.
     sample_link(&device, idx).await;
     let pump_dev = device.clone();
-    narf_scheduler::spawn(async move {
+    crate::giveback::spawn_giveback(device.controller_id(), async move {
         rx_pump(pump_dev, idx).await;
     });
     Ok(idx)

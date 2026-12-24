@@ -1438,12 +1438,12 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         mac[5]
     );
     let pump_dev = device.clone();
-    narf_scheduler::spawn(async move {
+    crate::giveback::spawn_giveback(device.controller_id(), async move {
         rx_pump(pump_dev, idx).await;
     });
     if int_dci.is_some() {
         let status_dev = device.clone();
-        narf_scheduler::spawn(async move {
+        crate::giveback::spawn_giveback(device.controller_id(), async move {
             status_task(status_dev, idx).await;
         });
     }

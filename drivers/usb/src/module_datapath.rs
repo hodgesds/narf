@@ -622,7 +622,7 @@ fn transfer(
     if (is_in && !data.is_empty()) || (!is_in && data.len() != len) {
         return Err(EINVAL);
     }
-    let (id, start_pump) = {
+    let (id, start_pump, controller) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
         if ctx.urbs.len() >= MAX_URBS {
@@ -698,11 +698,11 @@ fn transfer(
         });
         let start_pump = !ctx.pump_running;
         ctx.pump_running = true;
-        (id, start_pump)
+        (id, start_pump, ctx.device.controller_id())
     };
     // Spawn outside the IRQ-safe context lock.
     if start_pump {
-        narf_scheduler::spawn(pump(owner, token));
+        crate::giveback::spawn_giveback(controller, pump(owner, token));
     }
     Ok(id)
 }
