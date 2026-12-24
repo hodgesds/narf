@@ -759,7 +759,7 @@ pub fn report_idle() {
     process_callbacks(now_ns);
     // With no worker, what a batch left waits for this CPU, which has nothing
     // else to do now. (Nor does Linux hold an idle CPU to its batch limit.)
-    while OFFLOAD_WAKE.load(Ordering::Acquire) == 0 && OFFLOADED[census_cpu()].run_batch() != 0 {}
+    while run_inline() != 0 {}
     cell.last_quiescent.store(u64::MAX, Ordering::Release);
     cell.last_quiescent_ns.store(0, Ordering::Release);
 }
@@ -835,6 +835,12 @@ impl OffloadQueue {
         let node = ready.pop();
         self.len.store(ready.len, Ordering::Release);
         node
+    }
+
+    fn take_all(&self) -> Chain {
+        let mut ready = self.ready.lock();
+        self.len.store(0, Ordering::Release);
+        ready.take()
     }
 
     /// Whether to wake the worker: something is queued, and no wake was sent
@@ -915,7 +921,8 @@ impl OffloadQueue {
     }
 }
 
-static OFFLOADED: [OffloadQueue; MAX_CPUS] = [const { OffloadQueue::new() }; MAX_CPUS];
+/// One queue per worker, or per CPU while there is no worker.
+pub(super) static OFFLOADED: [OffloadQueue; MAX_CPUS] = [const { OffloadQueue::new() }; MAX_CPUS];
 
 /// Install the reclaim worker's wake hook. The hook must be cheap and must not
 /// run destructors itself: it is called from the drain, i.e. from whatever
@@ -924,13 +931,33 @@ static OFFLOADED: [OffloadQueue; MAX_CPUS] = [const { OffloadQueue::new() }; MAX
 pub fn set_reclaim_offload(workers: usize, wake: fn(usize)) {
     assert!((1..=MAX_CPUS).contains(&workers));
     OFFLOAD_WORKERS.store(workers, Ordering::Relaxed);
-    OFFLOAD_WAKE.store(wake as usize, Ordering::Release);
-    // What an inline batch left on a queue is the worker's from here on.
-    for (worker, queue) in OFFLOADED.iter().enumerate().take(workers) {
+    let hook = wake as usize;
+    OFFLOAD_WAKE.store(hook, Ordering::Release);
+    // Pairs with the fence in `run_inline`: a CPU whose batch still saw no hook
+    // sees it afterwards, or what it queued is seen here.
+    fence(Ordering::SeqCst);
+    for (cpu, queue) in OFFLOADED.iter().enumerate() {
         queue.kicked.store(false, Ordering::Release);
-        if queue.needs_wake() {
-            wake(worker);
+        hand_over(cpu, hook);
+    }
+}
+
+/// Give what inline batches left on `cpu`'s queue to the worker that has that
+/// CPU's entries from now on, and wake it through `hook`, a non-zero value of
+/// [`OFFLOAD_WAKE`].
+fn hand_over(cpu: usize, hook: usize) {
+    let worker = cpu % OFFLOAD_WORKERS.load(Ordering::Relaxed);
+    let queue = &OFFLOADED[worker];
+    if worker != cpu {
+        let rest = OFFLOADED[cpu].take_all();
+        if rest.is_empty() {
+            return;
         }
+        // SAFETY: they were on a queue of ready entries, and now on no other.
+        unsafe { queue.push(rest) };
+    }
+    if queue.needs_wake() {
+        wake_worker(worker, hook);
     }
 }
 
@@ -941,6 +968,7 @@ pub fn clear_reclaim_offload() {
 }
 
 /// Drain all worker queues, including queues left over after clearing the hook.
+/// An entry a worker took off a queue before this may still be in its destructor.
 /// Used by the explicit grace-period waits.
 pub fn run_offloaded_reclaim() -> usize {
     OFFLOADED.iter().map(OffloadQueue::drain).sum()
@@ -1006,17 +1034,35 @@ unsafe fn run_droppers(
 pub(super) fn offload_or_run(ready: Chain) {
     let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
     if hook == 0 {
-        let queue = &OFFLOADED[census_cpu()];
         if !ready.is_empty() {
             // SAFETY: `ready` is owned and reclaimable (caller contract).
-            unsafe { queue.push(ready) };
+            unsafe { OFFLOADED[census_cpu()].push(ready) };
         }
-        if queue.len() != 0 {
-            let _ = queue.run_batch();
-        }
+        let _ = run_inline();
     } else if !ready.is_empty() {
         offload(ready, hook);
     }
+}
+
+/// While no worker is installed, run one batch of what is queued on this CPU;
+/// returns how many ran.
+fn run_inline() -> usize {
+    let cpu = census_cpu();
+    let queue = &OFFLOADED[cpu];
+    if queue.len() == 0 {
+        return 0;
+    }
+    let ran = match OFFLOAD_WAKE.load(Ordering::Acquire) {
+        0 => queue.run_batch(),
+        _ => 0,
+    };
+    // Workers installed meanwhile may not have seen what is left.
+    fence(Ordering::SeqCst);
+    let hook = OFFLOAD_WAKE.load(Ordering::Acquire);
+    if hook != 0 {
+        hand_over(cpu, hook);
+    }
+    ran
 }
 
 /// Hand a nonempty `ready` (owned, grace period elapsed) to a worker and wake
@@ -1157,7 +1203,8 @@ static LAST_FORCED_NS: AtomicU64 = AtomicU64::new(0);
 /// Take over the entries that wait on CPU `from`, which went offline and will
 /// not report again — Linux's `rcutree_migrate_callbacks`. They wait on for
 /// their own epochs, on this CPU. (Ready entries need no move: they belong to
-/// a worker, not to a CPU.)
+/// a worker, not to a CPU. With no worker the CPU ran them all when it went
+/// idle, before it was offline.)
 pub fn migrate_callbacks(from: usize) {
     move_callbacks(from, census_cpu());
 }

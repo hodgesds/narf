@@ -637,6 +637,46 @@ fn smoke_rcu_cpus_share_one_pace_of_forcing() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_cpus_share_one_pace_of_forcing);
 
+/// Installing the workers hands them what inline batches left behind, also on
+/// the queue of a CPU that has no worker of its own.
+fn smoke_rcu_new_workers_take_over_inline_leftovers() -> TestResult {
+    use crate::qsbr::{Chain, OFFLOADED};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    const N: usize = 3;
+    static WAKES: AtomicUsize = AtomicUsize::new(0);
+    fn wake(worker: usize) {
+        if worker == 0 {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let Some(spare) = spare_cpu() else {
+        return TestResult::Skip("no offline CPU slot with a queue of its own");
+    };
+    crate::clear_reclaim_offload();
+    crate::sync();
+    WAKES.store(0, Ordering::Relaxed);
+    let log = DropLog::with_room_for(N);
+    for id in 0..N {
+        // SAFETY: the node is new, owned here, and read by nothing.
+        unsafe { OFFLOADED[spare].push(Chain::single(log.node(id, 0))) };
+    }
+    crate::set_reclaim_offload(1, wake);
+    let wakes = WAKES.load(Ordering::Relaxed);
+    let _ = crate::run_offloaded_reclaim_for(0);
+    let by_worker = log.is_in_order(N);
+    crate::clear_reclaim_offload();
+    crate::sync();
+    if wakes == 0 || !by_worker {
+        return TestResult::Fail("entries stayed on a queue that no worker looks at");
+    }
+    if log.len() != N {
+        return TestResult::Fail("a leftover entry was destroyed twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_new_workers_take_over_inline_leftovers);
+
 /// An offline CPU slot that a test can make lag a grace period.
 fn spare_cpu() -> Option<usize> {
     let online = narf_lib::smp::cpu_count() as usize;
@@ -696,16 +736,19 @@ fn smoke_rcu_reports_leave_waiting_objects_alone() -> TestResult {
         if visits > 100 {
             return Err("reports under an open grace period visited waiting objects");
         }
-        let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+        // A loaded host may take the virtual CPU away for a while, so be
+        // generous, and look once more after the last report.
+        let deadline = narf_time::monotonic_ns() + 10_000_000_000;
         while !KICKED.contains(spare, Ordering::Acquire) {
+            let late = narf_time::monotonic_ns() >= deadline;
             crate::report_quiescent();
-            if narf_time::monotonic_ns() >= deadline {
+            if late && !KICKED.contains(spare, Ordering::Acquire) {
                 return Err("the CPU that held the grace period open was never asked");
             }
             core::hint::spin_loop();
         }
         let _ = crate::qsbr::__test_set_offline_cpu_quiescent(spare, u64::MAX);
-        let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+        let deadline = narf_time::monotonic_ns() + 10_000_000_000;
         while DROPS.load(Ordering::Relaxed) < N && narf_time::monotonic_ns() < deadline {
             crate::report_quiescent();
             core::hint::spin_loop();

@@ -442,6 +442,8 @@ rcu::run_offloaded_reclaim() -> usize;
 rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
 ```
 
+- Installing the hook hands what inline batches left on any queue to the
+  workers and wakes them.
 - With a hook installed, `report_quiescent` / `report_idle` append
   expired entries to cache-line-separated intrusive worker queues and call
   `wake(worker)` once until that worker's next batch (coalesced). Install the
@@ -474,9 +476,11 @@ rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
 - The explicit grace-period waits (`sync`, `sync_until`,
   `SyncFuture`) keep their contract: they drain their own bucket and
   drain all worker queues before returning, so everything retired before
-  the wait has been dropped. LINUX-GAP: that holds for what was retired on the
-  caller's CPU. Nothing waits for the destructors of every CPU's entries, as
-  `rcu_barrier` does.
+  the wait has been dropped, except an entry that a worker is destroying at
+  that moment: its destructor has begun, and may still run when the wait
+  returns. LINUX-GAP: that holds for what was retired on the caller's CPU.
+  Nothing waits for the destructors of every CPU's entries, as `rcu_barrier`
+  does.
 
 Reclamation runs *inside the domain that owned the allocation* so
 the `Drop` impl sees the correct PKS/MTE rights.
