@@ -553,8 +553,9 @@ impl Cubic {
         let dt_ms = (t_ms as i64) - (state.k_ms as i64);
         let dt3 = dt_ms.saturating_mul(dt_ms).saturating_mul(dt_ms);
         // Time is in ms, but the CUBIC reference uses seconds. Divide
-        // the cube by 1e9 (ms^3 → s^3). Saturating to keep finite.
-        let increment_bytes = (C_NUM * dt3 / C_DEN) / 1_000_000_000;
+        // the cube by 1e9 (ms^3 → s^3). Saturating to keep finite, the
+        // product too: it no longer fits 22 minutes after the last loss.
+        let increment_bytes = dt3.saturating_mul(C_NUM) / C_DEN / 1_000_000_000;
         let target = (state.w_max as i64).saturating_add(increment_bytes);
         let target = target.clamp(state.mss as i64, u32::MAX as i64) as u32;
 
@@ -568,7 +569,10 @@ impl Cubic {
             state.cwnd
         };
 
-        state.cwnd = core::cmp::max(target, reno_target);
+        // `bictcp_update`: "The maximum rate of cwnd increase CUBIC allows is
+        // 1 packet per 2 packets ACKed, meaning cwnd grows at 1.5x per RTT."
+        let most = state.cwnd.saturating_add(bytes_acked / 2);
+        state.cwnd = core::cmp::max(target, reno_target).min(most);
     }
 }
 
@@ -1086,6 +1090,20 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_backs_off_by_717_of_1024);
+
+    /// The curve is far above the window three hours after the last loss. An
+    /// ACK opens the window by half of what it acknowledges, no more.
+    fn cubic_growth_is_bounded_by_the_ack() -> narf_kernel_test::TestResult {
+        const MS: u64 = 1_000_000;
+        let mut s = CcState::new(1000);
+        s.cwnd = 10_000;
+        Cubic.recalc_ssthresh(&mut s, 0, MS);
+        s.cwnd = s.ssthresh;
+        Cubic.on_ack(&mut s, 1000, 3 * 3_600 * 1_000 * MS);
+        narf_kernel_test::kt_assert_eq!(s.cwnd, 7_001 + 500);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_growth_is_bounded_by_the_ack);
 
     fn seq_compare_handles_wrap() -> narf_kernel_test::TestResult {
         narf_kernel_test::kt_assert!(seq_lt(0xFFFFFFF0, 0x00000010));

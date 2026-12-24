@@ -2885,7 +2885,9 @@ Congestion states are Linux's (`recovery::CaState`, reported as
 `tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and
 `tcp_fastretrans_alert` moves between them. The sender remembers every range
 the peer SACKed, at most 128, until SND.UNA passes it. The window comes down
-over a round trip (`tcp_cwnd_reduction`).
+over a round trip (`tcp_cwnd_reduction`), to 717/1024 with CUBIC and to a half
+with NewReno. Past the threshold CUBIC opens it by at most half of what is
+acknowledged (`bictcp_update`).
 
 Every outstanding segment carries Linux's marks (`retransmit::OutSeg`: SACKed,
 lost, resent, ever resent). `recovery::in_flight` is `tcp_packets_in_flight`:
