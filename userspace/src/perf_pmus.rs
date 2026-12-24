@@ -17,7 +17,7 @@ use super::*;
 #[path = "perf_pmus_x86.rs"]
 mod x86;
 #[cfg(target_arch = "x86_64")]
-pub(super) use x86::{check_group, init_event, ExtraEvent};
+pub(super) use x86::{check_group, check_period, forward_precise, init_event, ExtraEvent};
 
 /// The type of a registered PMU, 0 before it registers.
 struct PmuType(AtomicU32);

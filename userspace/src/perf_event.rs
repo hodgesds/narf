@@ -28,6 +28,8 @@ use narf_memory::KernelCharge;
 mod callchain;
 #[path = "perf_mmap.rs"]
 mod perf_mmap;
+#[path = "perf_pmu_sample.rs"]
+mod pmu_sample;
 #[path = "perf_pmus.rs"]
 mod pmus;
 #[path = "perf_sample_rate.rs"]
@@ -84,6 +86,7 @@ use narf_linux_perf_uapi::{
     PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_STALLED_CYCLES_BACKEND,
     PERF_COUNT_HW_STALLED_CYCLES_FRONTEND, PERF_TYPE_HW_CACHE,
 };
+use pmu_sample::PmuSample;
 pub use pmus::register_perf_pmus;
 use sched::{FlexibleSchedIn, SchedState, Slot, NO_TASK};
 
@@ -2432,8 +2435,9 @@ const PERF_ATTR_IMPLEMENTED: u64 = PERF_ATTR_FLAG_DISABLED
     // Accepted here and refused where `perf_event_alloc` refuses it: no NARF
     // PMU has `PERF_PMU_CAP_AUX_OUTPUT`.
     | PERF_ATTR_FLAG_AUX_OUTPUT
-    // precise_ip levels 1-2 (level 3 refused at open, above).
-    | (2 << 15);
+    // On x86 decided with the PMU ([`pmus::forward_precise`]). Software events
+    // and the arm64 PMU sample as they do and do not look at it, as on Linux.
+    | PERF_ATTR_FLAG_PRECISE_IP_MASK;
 
 const PERF_EVENT_IOC_ENABLE: u32 = 0x2400;
 const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
@@ -4114,6 +4118,10 @@ impl PerfEventFile {
         if let Some(core) = &self.core_event {
             return narf_arch::x86_64::pmu::check_sample_period(&core.hw, period).is_ok();
         }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(extra) = &self.extra_event {
+            return pmus::check_period(extra, period);
+        }
         let _ = period;
         true
     }
@@ -4455,6 +4463,8 @@ impl PerfEventFile {
         let (pid, tid) = perf_task_identity(task);
         let sample_type = self.attr.sample_type;
         let regs_intr = context.regs_intr(&self.attr);
+        let pmu = context.pmu();
+        let raw = if pmu.raw().is_empty() { raw } else { pmu.raw() };
         let callchain = if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
             let max_contexts = (self.callchain_user.as_ref()).map_or(
                 PERF_EVENT_MAX_CONTEXTS_DEFAULT,
@@ -4501,8 +4511,7 @@ impl PerfEventFile {
             push_u64(&mut record, now);
         }
         if sample_type & PERF_SAMPLE_ADDR != 0 {
-            // Counting PMUs do not report a sampled data address.
-            push_u64(&mut record, 0);
+            push_u64(&mut record, pmu.addr());
         }
         if sample_type & PERF_SAMPLE_ID != 0 {
             push_u64(&mut record, self.id);
@@ -4590,10 +4599,10 @@ impl PerfEventFile {
             push_u64(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_WEIGHT != 0 {
-            push_u64(&mut record, 0);
+            push_u64(&mut record, pmu.weight(false));
         }
         if sample_type & PERF_SAMPLE_DATA_SRC != 0 {
-            push_u64(&mut record, 0);
+            push_u64(&mut record, pmu.data_src());
         }
         if sample_type & PERF_SAMPLE_TRANSACTION != 0 {
             push_u64(&mut record, 0);
@@ -4609,30 +4618,33 @@ impl PerfEventFile {
             }
         }
         if sample_type & PERF_SAMPLE_PHYS_ADDR != 0 {
-            push_u64(&mut record, 0);
+            push_u64(&mut record, pmu.phys_addr());
         }
         // Linux record order: CGROUP after PHYS_ADDR, before the page
         // sizes (`perf_output_sample`).
         if sample_type & PERF_SAMPLE_CGROUP != 0 {
             push_u64(&mut record, cgroup_id);
         }
-        if sample_type & PERF_SAMPLE_DATA_PAGE_SIZE != 0 {
-            push_u64(&mut record, 0);
-        }
-        if sample_type & PERF_SAMPLE_CODE_PAGE_SIZE != 0 {
-            let page_size = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
+        // perf_get_page_size: 0 for no address.
+        let page_size = |address: u64| {
+            if address == 0 {
+                return 0;
+            }
+            narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
                 .or_else(|| {
                     (task == current_task_id()).then(narf_scheduler::current_address_space)?
                 })
-                .and_then(|space| {
-                    let ip = context.reported_ip(&self.attr);
-                    space.mapped_page_size(narf_memory::VirtAddr::new(ip))
-                })
-                .unwrap_or(0);
-            push_u64(&mut record, page_size);
+                .and_then(|space| space.mapped_page_size(narf_memory::VirtAddr::new(address)))
+                .unwrap_or(0)
+        };
+        if sample_type & PERF_SAMPLE_DATA_PAGE_SIZE != 0 {
+            push_u64(&mut record, page_size(pmu.addr()));
+        }
+        if sample_type & PERF_SAMPLE_CODE_PAGE_SIZE != 0 {
+            push_u64(&mut record, page_size(context.reported_ip(&self.attr)));
         }
         if sample_type & PERF_SAMPLE_WEIGHT_STRUCT != 0 {
-            push_u64(&mut record, 0);
+            push_u64(&mut record, pmu.weight(true));
         }
         if sample_type & PERF_SAMPLE_AUX != 0 {
             // AUX fragment size; no AUX trace substrate, so the
@@ -6021,7 +6033,12 @@ impl Overflows {
 
     /// Stage a sample of what was added.
     fn capture(&self, cpu: usize) {
-        if self.counters != 0 && !capture_sample(cpu, self, None) && self.spent != 0 {
+        self.capture_with(cpu, None);
+    }
+
+    /// [`Self::capture`] with what the PMU told of the sample.
+    fn capture_with(&self, cpu: usize, pmu: Option<&PmuSample>) {
+        if self.counters != 0 && !capture_sample(cpu, self, None, pmu) && self.spent != 0 {
             rate::defer_budget_end(cpu, self.spent);
         }
     }
@@ -6039,7 +6056,7 @@ fn capture_clock_sample(
     overflow.counters = 1;
     overflow.spent = u32::from(spent);
     overflow.periods[0] = period;
-    capture_sample(cpu, &overflow, Some((id, needs, perf_clock)))
+    capture_sample(cpu, &overflow, Some((id, needs, perf_clock)), None)
 }
 
 /// Claim a free slot of the staging ring of `cpu`, for this producer alone
@@ -6088,6 +6105,7 @@ fn capture_sample(
     cpu: usize,
     overflows: &Overflows,
     clock: Option<(u64, Needs, PerfClock)>,
+    pmu: Option<&PmuSample>,
 ) -> bool {
     let counters = overflows.counters;
     let needs = match clock {
@@ -6100,7 +6118,7 @@ fn capture_sample(
     };
     let claimed = claim_pending_sample(cpu).filter(|pending| {
         // SAFETY: this producer owns the slot, which it took to state 1.
-        let captured = unsafe { pending.context.capture(cpu, needs) };
+        let captured = unsafe { pending.context.capture(cpu, needs, pmu) };
         if !captured {
             pending.state.store(0, Ordering::Release);
         }
@@ -6120,9 +6138,10 @@ fn capture_sample(
     pending
         .cgroup_id
         .store(captured_cgroup_id(task), Ordering::Relaxed);
-    pending
-        .ip
-        .store(narf_interrupts::interrupted_ip(), Ordering::Relaxed);
+    let ip = pmu
+        .and_then(PmuSample::precise_ip)
+        .unwrap_or_else(narf_interrupts::interrupted_ip);
+    pending.ip.store(ip, Ordering::Relaxed);
     pending
         .time
         .store(narf_time::local_clock(), Ordering::Relaxed);
@@ -6219,6 +6238,27 @@ impl narf_arch::x86_64::pmu::PmiClient for PmiOverflows {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+impl narf_arch::x86_64::pmu_ibs::IbsClient for PmiOverflows {
+    fn sample(
+        &mut self,
+        slot: usize,
+        last_period: u64,
+        sample: &narf_arch::x86_64::pmu_ibs::IbsSample,
+    ) {
+        let mut overflows = Overflows::new();
+        overflows.add(self.cpu, slot, last_period);
+        self.staged |= overflows.counters != 0;
+        overflows.capture_with(self.cpu, Some(&PmuSample::of_ibs(sample)));
+    }
+
+    fn account(&mut self, slot: usize) {
+        // The throttle stages a record.
+        self.staged = true;
+        let _ = rate::account(self.cpu, slot, narf_time::local_clock());
+    }
+}
+
 /// `perf_event_nmi_handler`: serve this CPU's overflow interrupt, and see that
 /// such interrupts do not take more than their share of the CPU's time.
 #[cfg(target_arch = "x86_64")]
@@ -6234,14 +6274,22 @@ fn serve_pmi(nmi: bool) -> ServedPmi {
     // SAFETY: the handlers for LVT-PC call this at CPL0 on the CPU that took
     // the interrupt.
     let outcome = unsafe { narf_arch::x86_64::pmu::handle_overflow_interrupt(&mut client) };
+    // perf_ibs_nmi_handler. The units interrupt by NMI alone.
+    let sampled = if nmi {
+        let user_mode = narf_interrupts::interrupted_state().is_some_and(|state| state.user);
+        narf_arch::x86_64::pmu_ibs::handle_interrupt(user_mode, &mut client)
+    } else {
+        0
+    };
     let end = narf_time::local_clock();
     let report = narf_lib::perf_limits::sample_event_took(cpu, end.saturating_sub(start));
+    let ours = if outcome.late_nmis {
+        rate::nmi_is_ours(outcome.handled, end, &PMI_WINDOW_END[cpu])
+    } else {
+        outcome.handled != 0
+    };
     ServedPmi {
-        ours: if outcome.late_nmis {
-            rate::nmi_is_ours(outcome.handled, end, &PMI_WINDOW_END[cpu])
-        } else {
-            outcome.handled != 0
-        },
+        ours: ours || sampled != 0,
         staged: client.staged || report,
     }
 }
@@ -8284,12 +8332,24 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Err(errno) = pmus::forward_precise(&mut attr) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     if !pmus::type_exists(attr.type_) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    let extra_event = match pmus::init_event(&attr, cpu, !has_task && !cgroup).transpose() {
+    let extra_event = match pmus::init_event(
+        &attr,
+        cpu,
+        !has_task && !cgroup,
+        group_file.as_ref().and_then(as_perf_event),
+    )
+    .transpose()
+    {
         Ok(event) => event,
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
@@ -8298,6 +8358,13 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     };
     #[cfg(target_arch = "x86_64")]
     let cpu = extra_event.map_or(cpu, |event| event.cpu);
+    // "event->attr.sample_period = period": a PMU that counts by sampling alone.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(event) = &extra_event {
+        if attr.sample_period_or_freq == 0 {
+            attr.sample_period_or_freq = event.period;
+        }
+    }
     // The PMU has looked at all of the attribute that it uses.
     #[cfg(target_arch = "x86_64")]
     let registered_pmu = extra_event.is_some();
@@ -8330,16 +8397,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // frequency mode needs a feedback controller and exclude/inherit/metadata
     // bits need scheduler/process integration; ignoring them would fabricate
     // compatibility.
-    // `precise_ip` levels 1-2 are admitted: samples render the IP
-    // captured at the sample point (constant skid). Level 3
-    // (zero skid, PEBS/SPE-only) is refused EOPNOTSUPP, as Linux
-    // refuses a precision above `x86_pmu_max_precise`.
-    if !registered_pmu
-        && attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK == PERF_ATTR_FLAG_PRECISE_IP_MASK
-    {
-        ctx.set_return(errno_ret(EOPNOTSUPP));
-        return;
-    }
     if !registered_pmu && (attr.config3 != 0 || attr.config4 != 0) {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -8350,7 +8407,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         return;
     }
     if attr.sample_period_or_freq != 0
-        && (attr.sample_type == 0 || attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0)
+        && (attr.sample_type == 0 && !registered_pmu
+            || attr.sample_type & !PERF_SAMPLE_SUPPORTED != 0)
     {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
@@ -8711,6 +8769,13 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                 return;
             }
             software_clock::period(&attr)
+        } else if let Some(event) = extra_event {
+            // The PMU's own interrupt, by NMI, is set up with the counter.
+            if ensure_pmi_route().is_err() || !PMI_NMI.load(Ordering::Acquire) {
+                ctx.set_return(errno_ret(EOPNOTSUPP));
+                return;
+            }
+            event.period
         } else if let Some(core) = core_event {
             // An event with a frequency starts with the period 1 and finds its
             // own from there. x86_pmu_hw_config: "if (left >

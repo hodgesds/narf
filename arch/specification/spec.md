@@ -663,6 +663,15 @@ pub const x86_64::cr::CR4_PCE: u64;
 // (msr.c); an event is present if CPUID says so and the register can be read.
 pub unsafe fn pmu::alloc_extra(event: &pmu_extra::ExtraEvent)
     -> Result<pmu::PmuCounter, pmu::PmuError>;
+// AMD IBS (pmu_ibs.rs): the fetch and the op unit are the sampling slots after
+// the core PMU's, for every function above that takes a slot. `init` finds the
+// units, `IbsModel::resolve` is perf_ibs_init, and `handle_interrupt` serves this
+// CPU's units in the NMI. `lvt_offset` names the extended LVT entry that the
+// caller has to route. A unit's count is as of its last overflow or stop.
+pub fn pmu_ibs::init() -> Option<pmu_ibs::IbsModel>;
+pub fn pmu_ibs::lvt_offset() -> Option<u8>;
+pub fn pmu_ibs::handle_interrupt(user_mode: bool, client: &mut impl pmu_ibs::IbsClient) -> u32;
+pub fn pmu::hold_slot(slot: usize) -> bool;    // stop a unit for the tick, then start_slot
 pub fn pmu_extra::probe_msr(msr: u32, mask: u64, zero: bool) -> bool;  // perf_msr_probe
 
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu

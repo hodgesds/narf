@@ -26,7 +26,9 @@
 
 use super::*;
 use narf_interrupts::InterruptedUserState;
-use narf_linux_perf_uapi::{PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER, PERF_SAMPLE_REGS_ABI_32};
+use narf_linux_perf_uapi::{
+    PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER, PERF_RECORD_MISC_EXACT_IP, PERF_SAMPLE_REGS_ABI_32,
+};
 use narf_memory::AddressSpace;
 
 /// The addresses that a staged sample holds in itself: the kernel's and the
@@ -265,6 +267,13 @@ struct StagedContext {
     kernel_frames: u16,
     user_frames: u16,
     stack_bytes: u32,
+    /// The interrupt came in user mode, whatever [`Self::interrupted`] says
+    /// since [`Self::set_ip`].
+    chain_user: bool,
+    /// `PERF_EFLAGS_EXACT`.
+    exact: bool,
+    /// What the PMU told of the sample.
+    pmu: PmuSample,
     /// Where the chain is, if not in `chain`.
     chain_buffer: Buffer,
     stack_buffer: Buffer,
@@ -280,14 +289,24 @@ unsafe impl Sync for PendingContext {}
 
 impl PendingContext {
     /// Fill in the context that the interrupt or NMI being handled on `cpu`,
-    /// the running CPU, interrupted. `false`, and nothing is kept, when no
-    /// buffer is free for it.
+    /// the running CPU, interrupted, with what the PMU told of the sample.
+    /// `false`, and nothing is kept, when no buffer is free for it.
     ///
     /// # Safety
     /// The caller owns the slot (state 1).
-    pub(super) unsafe fn capture(&self, cpu: usize, needs: Needs) -> bool {
+    pub(super) unsafe fn capture(&self, cpu: usize, needs: Needs, pmu: Option<&PmuSample>) -> bool {
         // SAFETY: the caller's contract makes this the only reference.
-        unsafe { &mut *self.0.get() }.capture(cpu, needs, narf_scheduler::try_current_address_space)
+        let staged = unsafe { &mut *self.0.get() };
+        if !staged.capture(cpu, needs, narf_scheduler::try_current_address_space) {
+            return false;
+        }
+        if let Some(pmu) = pmu {
+            staged.pmu = *pmu;
+            if let Some(ip) = pmu.precise_ip() {
+                staged.set_ip(ip);
+            }
+        }
+        true
     }
 
     /// The staged context, taken on `cpu` at `ip`.
@@ -321,6 +340,9 @@ impl PendingContext {
             kernel_frames,
             user_frames: &rest[..usize::from(staged.user_frames)],
             user_stack,
+            chain_user: staged.chain_user,
+            exact: staged.exact,
+            pmu: Some(&staged.pmu),
         }
     }
 
@@ -361,6 +383,9 @@ impl StagedContext {
             self.has_interrupted = true;
         }
         let kernel_mode = !(self.has_interrupted && self.interrupted.user);
+        self.chain_user = !kernel_mode;
+        self.exact = false;
+        self.pmu = PmuSample::NONE;
         if kernel_mode && needs.user_regs && self.has_interrupted {
             if let Some(user) = crate::user_task::interrupted_task_user_regs(self.interrupted.sp) {
                 self.user = user;
@@ -451,6 +476,34 @@ impl StagedContext {
             self.stack_bytes = reader.read(user.sp, stack) as u32;
         }
         true
+    }
+}
+
+impl StagedContext {
+    /// `set_linear_ip` and `PERF_EFLAGS_EXACT`: the sample is of the
+    /// instruction at `ip`, and so of the mode that this is code of. The rest of
+    /// the registers, and the call chain, stay those of the interrupt: "rip
+    /// recorded by IbsOpRip will not be consistent with rsp and rbp recorded as
+    /// part of interrupt regs."
+    fn set_ip(&mut self, ip: u64) {
+        self.exact = true;
+        if !self.has_interrupted {
+            return;
+        }
+        let user = ip >> 63 == 0;
+        if self.interrupted.user && !user {
+            // perf_sample_regs_user: the task's own registers.
+            self.user = self.interrupted;
+            self.has_user = true;
+        }
+        self.interrupted.ip = ip;
+        self.interrupted.user = user;
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::segments::{KERNEL_CS, USER_CS};
+            self.interrupted.regs[8] = ip;
+            self.interrupted.regs[10] = u64::from(if user { USER_CS } else { KERNEL_CS });
+        }
     }
 }
 
@@ -563,6 +616,12 @@ pub(super) struct SampledContext<'a> {
     kernel_frames: &'a [u64],
     user_frames: &'a [u64],
     user_stack: &'a [u8],
+    /// Whether the call chain is one of user mode alone.
+    chain_user: bool,
+    /// `ip` is that of the sampled instruction, without skid.
+    exact: bool,
+    /// What the PMU told, if one took the sample.
+    pmu: Option<&'a PmuSample>,
 }
 
 /// Whose addresses, and the addresses.
@@ -578,7 +637,16 @@ impl<'a> SampledContext<'a> {
             kernel_frames: core::slice::from_ref(ip),
             user_frames: &[],
             user_stack: &[],
+            chain_user: false,
+            exact: false,
+            pmu: None,
         }
+    }
+
+    /// The PMU's part of the sample.
+    pub(super) fn pmu(&self) -> &'a PmuSample {
+        static NONE: PmuSample = PmuSample::NONE;
+        self.pmu.unwrap_or(&NONE)
     }
 
     /// Whether the sample was taken in user mode (Linux `user_mode(regs)`).
@@ -586,12 +654,18 @@ impl<'a> SampledContext<'a> {
         self.interrupted.is_some_and(|state| state.user)
     }
 
-    /// `perf_misc_flags`: which mode the sample is of.
+    /// `perf_misc_flags`: which mode the sample is of, and whether its address
+    /// is exact.
     pub(super) fn misc(&self) -> u16 {
-        if self.user_mode() {
+        let mode = if self.user_mode() {
             PERF_RECORD_MISC_USER
         } else {
             PERF_RECORD_MISC_KERNEL
+        };
+        if self.exact {
+            mode | PERF_RECORD_MISC_EXACT_IP
+        } else {
+            mode
         }
     }
 
@@ -638,7 +712,7 @@ impl<'a> SampledContext<'a> {
         };
         [
             part(
-                !self.user_mode() && included(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL),
+                !self.chain_user && included(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL),
                 PERF_CONTEXT_KERNEL,
                 self.kernel_frames,
             ),
@@ -855,10 +929,14 @@ mod tests {
             kernel_frames: &[1, 2, 3],
             user_frames: &[4, 5, 6],
             user_stack: &[],
+            chain_user: false,
+            exact: false,
+            pmu: None,
         };
         let in_user = SampledContext {
             interrupted: Some(&user),
             kernel_frames: &[],
+            chain_user: true,
             ..in_kernel
         };
         let kernel_thread = SampledContext {
@@ -1107,6 +1185,42 @@ mod tests {
         verdict
     }
     kernel_test_in!("syscall_abi/perf", smoke_perf_callchain_capture);
+
+    /// set_linear_ip: an address that the PMU knows decides the mode of the
+    /// sample, and the call chain stays that of the interrupt.
+    fn smoke_perf_exact_ip() -> TestResult {
+        const KERNEL_IP: u64 = 0xffff_ffff_8100_0000;
+        let cpu = narf_lib::percpu::current_cpu();
+        let Some(context) = empty_context() else {
+            return TestResult::Skip("no memory for the fixture");
+        };
+        let event = attr(0, 8, 0);
+        let state = user_state(BASE + 0x100, BASE + 0x200);
+        let captured = narf_interrupts::with_interrupted_state(IP, Some(&state), || {
+            // SAFETY: nothing else has a reference to the test's context.
+            let staged = unsafe { &mut *context.0.get() };
+            let captured = staged.capture(cpu, Needs::of(&event), || None);
+            staged.set_ip(KERNEL_IP);
+            captured
+        });
+        // SAFETY: captured above, with nothing to give back.
+        let sample = unsafe { context.view(cpu, KERNEL_IP) };
+        let chain: [ChainPart<'_>; 2] = [None, Some((PERF_CONTEXT_USER, &[IP]))];
+        if !captured
+            || sample.misc() != PERF_RECORD_MISC_KERNEL | PERF_RECORD_MISC_EXACT_IP
+            || sample.reported_ip(&event) != KERNEL_IP
+            || !(sample.regs_intr(&event))
+                .is_some_and(|(_, regs)| regs.ip == KERNEL_IP && !regs.user)
+            || !(sample.regs_user()).is_some_and(|(_, regs)| regs.ip == IP && regs.user)
+        {
+            return TestResult::Fail("a sample with an exact address is not of its code");
+        }
+        if sample.callchain(&event, 8) != chain {
+            return TestResult::Fail("the call chain followed the exact address");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_exact_ip);
 
     /// A sample for which no buffer is free is lost, and counted for the event
     /// that took it. The buffer of a staged one is free again once the drain is

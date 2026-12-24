@@ -182,6 +182,10 @@ pub fn trigger_sw(n: IrqNum, target_cpu: CpuId);
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn apic::program_current_lvt_pc(vector: u8, masked: bool) -> bool;
+// setup_APIC_eilvt: AMD's extended LVT entry `offset` of this CPU as an NMI, for
+// a device whose firmware assigned it. False if there is none or it is in use.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn apic::program_current_eilvt_nmi(offset: u8) -> bool;
 // Requires CPL0, completed APIC bring-up and ownership of the current CPU's
 // LVT-PC. Uses the x2APIC MSR or the permanent device-typed xAPIC mapping;
 // returns false when that mapping is absent, never using a physical pointer.

@@ -35,20 +35,21 @@ use narf_lib::percpu::{current_cpu, MAX_CPUS};
 
 use super::super::pmu_events::{PmuModel, INTEL_ARCH_EVENT_MASK, INTEL_PMC_IDX_FIXED};
 use super::super::pmu_hybrid::{CorePmu, HwEvent};
+use super::super::pmu_ibs::{self, IbsUnit};
 use super::super::probe::nested_register_access;
 use super::super::tsc;
 use super::{
     amd_ctl_msr, amd_ctr_msr, amd_perfmon_v2, apply_privilege_filter, clear_slot_overflow_status,
     current_inventory, detect, event_to_evtsel, fixed_ring_bits, intel_max_period,
     intel_overflow_ack, program_counter, rdmsr_or_gp, update_fixed_ctrl, width_delta, write_pmc,
-    wrmsr_or_gp, CounterKind, PmuCounter, PmuError, PmuVendor, CPU_PMU_STATE,
+    wrmsr_or_gp, CounterKind, PmuCounter, PmuError, PmuVendor, CORE_SAMPLE_SLOTS, CPU_PMU_STATE,
     FIXED_SAMPLE_SLOT_BASE, GLOBAL_STATUS_PERF_METRICS_OVF, INTEL_FIXED_0_ENABLE_PMI,
     INTEL_FIXED_0_KERNEL, INTEL_FIXED_0_USER, INTEL_FIXED_BITS_MASK, MAX_FIXED_COUNTERS,
     MAX_GP_COUNTERS, METRIC_ALLOC_MASK, MSR_AMD64_PERF_CNTR_GLOBAL_CTL,
     MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR,
     MSR_IA32_PERFEVTSEL_BASE, MSR_IA32_PERF_GLOBAL_CTRL, MSR_IA32_PERF_GLOBAL_OVF_CTRL,
     MSR_IA32_PERF_GLOBAL_STATUS, MSR_IA32_PMC_BASE, MSR_PERF_FIXED_CTR_BASE,
-    MSR_PERF_FIXED_CTR_CTRL, SAMPLE_SLOTS,
+    MSR_PERF_FIXED_CTR_CTRL,
 };
 
 /// `ARCH_PERFMON_EVENTSEL_ENABLE`.
@@ -425,8 +426,8 @@ impl CounterState {
     }
 }
 
-static COUNTERS: [[CounterState; SAMPLE_SLOTS]; MAX_CPUS] =
-    [const { [const { CounterState::new() }; SAMPLE_SLOTS] }; MAX_CPUS];
+static COUNTERS: [[CounterState; CORE_SAMPLE_SLOTS]; MAX_CPUS] =
+    [const { [const { CounterState::new() }; CORE_SAMPLE_SLOTS] }; MAX_CPUS];
 /// Bit N = the counter of slot N samples, stopped or not (`cpuc->events`).
 static SAMPLING_MASK: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 /// Bit N = [`stop_slot`] stopped the counter of slot N (`PERF_HES_STOPPED`).
@@ -634,6 +635,10 @@ pub unsafe fn arm_sampling_with_reload(
     counter: &PmuCounter,
     state: SamplePeriod,
 ) -> Result<(), PmuError> {
+    if let Some(unit) = counter.ibs_unit() {
+        pmu_ibs::arm(unit, state);
+        return Ok(());
+    }
     let (cpu, slot) = local_slot(counter)?;
     let backend = backend_or_detect(cpu).ok_or(PmuError::NoPmu)?;
     if counter.kind == CounterKind::Slots && METRIC_ALLOC_MASK[cpu].load(Ordering::Acquire) != 0 {
@@ -700,6 +705,10 @@ pub unsafe fn pause_sampling(counter: &PmuCounter) -> Result<(), PmuError> {
     if counter.kind == CounterKind::Metric {
         return Ok(());
     }
+    if let Some(unit) = counter.ibs_unit() {
+        pmu_ibs::stop(unit);
+        return Ok(());
+    }
     let (cpu, slot) = local_slot(counter)?;
     stop_sampling(cpu, slot);
     clear_slot_overflow_status(counter, slot);
@@ -708,6 +717,10 @@ pub unsafe fn pause_sampling(counter: &PmuCounter) -> Result<(), PmuError> {
 
 /// Forget what a counter sampled, before it is released.
 pub fn disarm_sampling(counter: &PmuCounter) {
+    if let Some(unit) = counter.ibs_unit() {
+        pmu_ibs::stop(unit);
+        return;
+    }
     let Ok((cpu, slot)) = local_slot(counter) else {
         return;
     };
@@ -736,12 +749,18 @@ pub unsafe fn sampling_count(counter: &PmuCounter) -> Result<u64, PmuError> {
 /// As for [`sampling_count`].
 pub unsafe fn sampling_state(counter: &PmuCounter) -> Result<SamplePeriod, PmuError> {
     let (cpu, slot) = local_slot(counter)?;
+    if let Some(unit) = counter.ibs_unit() {
+        return Ok(pmu_ibs::sampling_state(unit));
+    }
     let _ = slot_count(cpu, slot);
     Ok(COUNTERS[cpu][slot].sample_period())
 }
 
 /// [`sampling_count`] for the counter of `slot` on the current CPU `cpu`.
 pub fn slot_count(cpu: usize, slot: usize) -> u64 {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        return pmu_ibs::count_on(cpu, unit);
+    }
     let (Some(state), Some(backend)) = (
         COUNTERS.get(cpu).and_then(|slots| slots.get(slot)),
         backend(cpu),
@@ -756,6 +775,9 @@ pub fn slot_count(cpu: usize, slot: usize) -> u64 {
 
 /// `hwc->sample_period` of `slot` on `cpu`.
 pub fn slot_period(cpu: usize, slot: usize) -> u64 {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        return pmu_ibs::period_on(cpu, unit);
+    }
     COUNTERS
         .get(cpu)
         .and_then(|slots| slots.get(slot))
@@ -764,6 +786,9 @@ pub fn slot_period(cpu: usize, slot: usize) -> u64 {
 
 /// `hwc->last_period` of `slot` on `cpu`: the period that is running.
 pub fn slot_last_period(cpu: usize, slot: usize) -> u64 {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        return pmu_ibs::last_period_on(cpu, unit);
+    }
     COUNTERS
         .get(cpu)
         .and_then(|slots| slots.get(slot))
@@ -777,6 +802,10 @@ pub fn slot_last_period(cpu: usize, slot: usize) -> u64 {
 /// For the overflow interrupt, or with interrupts masked right after
 /// [`slot_count`].
 pub fn set_slot_period(slot: usize, period: u64) {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        pmu_ibs::set_period(unit, period);
+        return;
+    }
     let cpu = current_cpu();
     let (Some(state), Some(backend)) = (
         COUNTERS.get(cpu).and_then(|slots| slots.get(slot)),
@@ -799,6 +828,9 @@ pub fn set_slot_period(slot: usize, period: u64) {
 /// counter that [`stop_slot`] stopped goes on. Returns false when the slot
 /// does not sample. Interrupts masked.
 pub fn restart_slot(slot: usize, period: Option<u64>) -> bool {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        return pmu_ibs::restart(unit, period);
+    }
     let cpu = current_cpu();
     let (Some(state), Some(backend)) = (
         COUNTERS.get(cpu).and_then(|slots| slots.get(slot)),
@@ -843,6 +875,10 @@ fn restart(cpu: usize, backend: &Backend, state: &CounterState, slot: usize, kee
 /// counts, sampling or not: it stands still until [`start_slot`]. For the
 /// overflow interrupt, or with interrupts masked. NMI-safe.
 pub fn stop_slot(slot: usize) {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        pmu_ibs::stop(unit);
+        return;
+    }
     let cpu = current_cpu();
     let (Some(state), Some(backend)) = (
         COUNTERS.get(cpu).and_then(|slots| slots.get(slot)),
@@ -865,8 +901,20 @@ pub fn stop_slot(slot: usize) {
     counter_off(&backend, slot);
 }
 
+/// `perf_adjust_freq_unthr_events` for a unit whose count is only known, and
+/// whose period only changes, while it stands still ("stop the event and update
+/// event->count"): stop the one of `slot`. Whether it ran, and [`start_slot`] is
+/// due. The core PMU's counters go on. Interrupts masked.
+pub fn hold_slot(slot: usize) -> bool {
+    IbsUnit::of_slot(slot).is_some_and(pmu_ibs::hold)
+}
+
 /// `pmu->start(event, 0)` after [`stop_slot`], with interrupts masked.
 pub fn start_slot(slot: usize) {
+    if let Some(unit) = IbsUnit::of_slot(slot) {
+        pmu_ibs::start(unit);
+        return;
+    }
     let cpu = current_cpu();
     let (Some(state), Some(backend)) = (
         COUNTERS.get(cpu).and_then(|slots| slots.get(slot)),
@@ -1142,7 +1190,7 @@ pub fn take_loop_stuck() -> bool {
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
-    use super::super::PmuEvent;
+    use super::super::{PmuEvent, SAMPLE_SLOTS};
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 

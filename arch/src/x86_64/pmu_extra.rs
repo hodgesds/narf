@@ -17,6 +17,7 @@
 use super::cpuid::cpuid;
 use super::msr::{rdmsr_or_gp_nested, wrmsr_or_gp_nested};
 use super::pmu::PmuError;
+use super::pmu_ibs::{self, IbsEvent, IbsUnit};
 
 /// CPUID leaf `leaf`, all zeroes when the CPU has none.
 pub(super) fn cpuid_or_zero(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
@@ -103,19 +104,24 @@ const fn thermal_margin(status: u64) -> u64 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExtraEvent {
     Free(FreeCounter),
+    Ibs(IbsEvent),
 }
 
 /// What such an event has while it counts.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExtraCounter {
     Free(FreeCounter),
+    /// A unit that samples, once it is armed.
+    Ibs(IbsUnit),
 }
 
 impl ExtraCounter {
-    /// `pmu->add` on this CPU with `PERF_EF_START`: the counter runs.
+    /// `pmu->add` on this CPU: the counter runs, but for a sampling one, which
+    /// has to be armed.
     pub(super) fn get(event: &ExtraEvent) -> Result<Self, PmuError> {
         match event {
             ExtraEvent::Free(counter) => Ok(Self::Free(*counter)),
+            ExtraEvent::Ibs(event) => pmu_ibs::take(event).map(Self::Ibs),
         }
     }
 
@@ -123,18 +129,22 @@ impl ExtraCounter {
     pub(super) fn put(self) {
         match self {
             Self::Free(_) => {}
+            Self::Ibs(unit) => pmu_ibs::give_back(unit),
         }
     }
 
     pub(super) fn read(&self) -> u64 {
         match self {
             Self::Free(counter) => counter.read(),
+            // Its count is in memory, as every sampling counter's.
+            Self::Ibs(_) => 0,
         }
     }
 
     pub(super) fn delta(&self, prev: u64, now: u64) -> u64 {
         match self {
             Self::Free(counter) => counter.delta(prev, now),
+            Self::Ibs(_) => now.wrapping_sub(prev),
         }
     }
 

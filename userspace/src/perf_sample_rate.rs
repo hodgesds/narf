@@ -116,7 +116,7 @@ impl Meter {
 }
 
 /// The event that has a counter of a CPU.
-struct CounterEvent {
+pub(super) struct CounterEvent {
     /// Its id, 0 for none.
     id: AtomicU64,
     /// The id of its group's leader.
@@ -299,16 +299,30 @@ fn adjust(cpu: usize, slot: usize, frequency: u64, nsec: u64, count: u64) {
 }
 
 /// `__perf_event_overflow` up to the sample, for the counter `slot` of this
-/// CPU, `cpu`, whose period ended at `now` and which counts on in the next.
-/// Throttles its group when it had `max_samples_per_tick` overflows in this
-/// tick, moves the period of an event with a frequency, and stops an event
-/// whose `PERF_EVENT_IOC_REFRESH` budget this overflow used up.
+/// CPU, `cpu`, whose period ended at `now` and which counts on in the next:
+/// [`account`], and an event whose `PERF_EVENT_IOC_REFRESH` budget this overflow
+/// used up stops.
 ///
 /// Returns whether the budget ended, for the sample, which even an overflow
 /// that throttles has; `None` when no event has the counter. For the overflow
 /// handler, with the counters standing still where the PMU can do that.
 /// NMI-safe.
 pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
+    let event = account(cpu, slot, now)?;
+    let spent = take_from_budget(&event.limit);
+    if spent {
+        event.spent.store(true, Ordering::Relaxed);
+        counter::stop_slot(slot);
+    }
+    Some(spent)
+}
+
+/// `__perf_event_account_interrupt` for the counter `slot` of this CPU, `cpu`,
+/// at `now`: throttles its group when it had `max_samples_per_tick` overflows in
+/// this tick, and moves the period of an event with a frequency. By itself for
+/// an overflow that has no sample. Returns what is kept for the counter's event,
+/// `None` when it has none. Where [`overflow`] is.
+pub(super) fn account(cpu: usize, slot: usize, now: u64) -> Option<&'static CounterEvent> {
     let Some((rate, event)) = cpu_rate(cpu).and_then(|rate| Some((rate, rate.counters.get(slot)?)))
     else {
         counter::stop_slot(slot);
@@ -329,12 +343,7 @@ pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
             adjust(cpu, slot, frequency, delta, count);
         }
     }
-    let spent = take_from_budget(&event.limit);
-    if spent {
-        event.spent.store(true, Ordering::Relaxed);
-        counter::stop_slot(slot);
-    }
-    Some(spent)
+    Some(event)
 }
 
 /// `perf_event_task_tick` on this CPU, `cpu`, at `now`, with interrupts masked:
@@ -365,10 +374,16 @@ pub(super) fn tick(cpu: usize, now: u64) {
             if frequency == 0 || event.id.load(Ordering::Acquire) == 0 {
                 continue;
             }
+            #[cfg(target_arch = "x86_64")]
+            let held = counter::hold_slot(slot);
             let count = counter::slot_count(cpu, slot);
             let delta = count.wrapping_sub(event.count_stamp.swap(count, Ordering::Relaxed)) as i64;
             if delta > 0 {
                 adjust(cpu, slot, frequency, TICK_NSEC, delta as u64);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if held {
+                counter::start_slot(slot);
             }
         }
         counter::enable_all(control);

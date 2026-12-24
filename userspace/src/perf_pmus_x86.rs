@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for portions of this file:
+// - arch/x86/events/amd/ibs.c (GPL-2.0-only)
 // - arch/x86/events/msr.c (GPL-2.0)
 // - kernel/events/core.c (GPL-2.0)
 //   Derived work from Linux v7.3
@@ -16,14 +17,16 @@ use alloc::string::String;
 use alloc::vec;
 
 use narf_arch::x86_64::pmu_extra::{self, MsrEvent};
+use narf_arch::x86_64::pmu_ibs::{self, IbsModel, IbsRequest, IbsUnit};
 use narf_lib::perf_pmu::{self, Pmu, PmuAttr, PmuCaps, PmuContext, PmuDescription};
-use narf_linux_perf_uapi::PERF_ATTR_FLAG_EXCLUDE_HOST;
+use narf_linux_perf_uapi::{PERF_ATTR_FLAG_EXCLUDE_HOST, PERF_COUNT_HW_CPU_CYCLES};
 
 use super::super::*;
 
 /// The `event_init` of a registered PMU.
 #[derive(Clone, Copy, Debug)]
 enum Driver {
+    Ibs(IbsUnit, IbsModel),
     Msr,
 }
 
@@ -37,7 +40,16 @@ pub(crate) struct ExtraEvent {
     pub(crate) context: PmuContext,
     /// `event->cpu`, which the PMU may have changed.
     pub(crate) cpu: i32,
+    /// `hwc->sample_period`, 0 for an event that only counts.
+    pub(crate) period: u64,
     pub(crate) hw: pmu_extra::ExtraEvent,
+}
+
+/// What `event_init` finds.
+struct Resolved {
+    hw: pmu_extra::ExtraEvent,
+    cpu: i32,
+    period: u64,
 }
 
 /// `perf_pmu_register`, and the driver that answers for the PMU.
@@ -56,7 +68,106 @@ fn register(driver: Driver, description: PmuDescription) {
 /// The drivers' `device_initcall`s, in the order of
 /// `arch/x86/events/Makefile`.
 pub(super) fn register_pmus() {
+    register_ibs();
     register_msr();
+}
+
+/// `perf_event_ibs_init`.
+fn register_ibs() {
+    let Some(model) = pmu_ibs::init() else {
+        return;
+    };
+    let zen4 = model.caps & pmu_ibs::IBS_CAPS_ZEN4 != 0;
+    let mut fetch = vec![
+        PmuAttr::format("rand_en", "config:57"),
+        PmuAttr::format("swfilt", "config2:0"),
+    ];
+    let mut op = vec![PmuAttr::format("swfilt", "config2:0")];
+    if zen4 {
+        fetch.extend([
+            PmuAttr::format("l3missonly", "config:59"),
+            PmuAttr::cap("zen4_ibs_extensions", "1"),
+        ]);
+        op.extend([
+            PmuAttr::format("l3missonly", "config:16"),
+            PmuAttr::cap("zen4_ibs_extensions", "1"),
+        ]);
+    }
+    if model.caps & pmu_ibs::IBS_CAPS_FETCHLAT != 0 {
+        fetch.extend([
+            PmuAttr::cap("fetchlat", "1"),
+            PmuAttr::format("fetchlat", "config1:0-10"),
+        ]);
+    }
+    if model.caps & pmu_ibs::IBS_CAPS_OPCNT != 0 {
+        op.push(PmuAttr::format("cnt_ctl", "config:19"));
+    }
+    if model.caps & pmu_ibs::IBS_CAPS_OPLDLAT != 0 {
+        op.extend([
+            PmuAttr::cap("ldlat", "1"),
+            PmuAttr::format("ldlat", "config1:0-11"),
+        ]);
+    }
+    if model.caps & pmu_ibs::IBS_CAPS_OPDTLBPGSIZE != 0 {
+        op.push(PmuAttr::cap("dtlb_pgsize", "1"));
+    }
+    if model.caps & pmu_ibs::IBS_CAPS_STRMST_RMTSOCKET != 0 {
+        op.extend([
+            PmuAttr::cap("strmst", "1"),
+            PmuAttr::format("strmst", "config1:12"),
+            PmuAttr::cap("rmtsocket", "1"),
+        ]);
+    }
+    for (name, unit, attrs) in [
+        ("ibs_fetch", IbsUnit::Fetch, fetch),
+        ("ibs_op", IbsUnit::Op, op),
+    ] {
+        register(
+            Driver::Ibs(unit, model),
+            PmuDescription {
+                name: String::from(name),
+                context: PmuContext::Hardware,
+                caps: PmuCaps::default(),
+                attrs,
+                groups: &["format", "caps"],
+                cpumask: None,
+            },
+        );
+    }
+}
+
+/// `forward_event_to_ibs`, and `x86_pmu_hw_config` where there is nothing to
+/// forward to: what becomes of `precise_ip` of a core PMU's event. Cycles and
+/// micro-ops, by whichever of their names, are events of `ibs_op`; anything else
+/// is `ENOENT`, and on a CPU without IBS `EOPNOTSUPP`, as NARF has no PEBS.
+pub(crate) fn forward_precise(attr: &mut PerfEventAttr) -> Result<(), i64> {
+    let precise = (attr.flags & PERF_ATTR_FLAG_PRECISE_IP_MASK) >> 15;
+    let topology = narf_arch::x86_64::pmu_hybrid::topology();
+    if precise == 0 || topology.route(attr.type_, 0).is_none() {
+        return Ok(());
+    }
+    if narf_arch::x86_64::pmu::detect().is_none() {
+        // That there is no core PMU is what the open answers.
+        return Ok(());
+    }
+    let op = (DRIVERS.lock().iter())
+        .find(|(_, driver)| matches!(driver, Driver::Ibs(IbsUnit::Op, _)))
+        .map(|(pmu, _)| pmu.type_id());
+    let Some(op) = op.filter(|_| precise <= 2) else {
+        return Err(EOPNOTSUPP);
+    };
+    attr.config = precise_config(attr.type_, attr.config).ok_or(ENOENT)?;
+    attr.type_ = op;
+    Ok(())
+}
+
+/// `core_pmu_ibs_config`: the config of `ibs_op` for a core PMU's event.
+fn precise_config(type_: u32, config: u64) -> Option<u64> {
+    match (type_, config) {
+        (PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES) | (PERF_TYPE_RAW, 0x0076) => Some(0),
+        (PERF_TYPE_RAW, 0x00c1) => Some(pmu_ibs::IBS_OP_CNT_CTL),
+        _ => None,
+    }
 }
 
 /// `msr_init`.
@@ -111,37 +222,112 @@ const ANY_EXCLUDE: u64 = PERF_ATTR_FLAG_EXCLUDE_USER
 /// `perf_try_init_event` and what `perf_event_alloc` and the open check once
 /// the PMU is known, for an event of a registered PMU: `None` if the type is
 /// not one of theirs. `cpu` is the event's, `cpu_context` whether it is for all
-/// that the CPU does and not for a task or a cgroup.
-pub(crate) fn init_event(
+/// that the CPU does and not for a task or a cgroup, and `leader` that of the
+/// group it joins.
+pub(in crate::perf_event) fn init_event(
     attr: &PerfEventAttr,
     cpu: i32,
     cpu_context: bool,
+    leader: Option<&PerfEventFile>,
 ) -> Option<Result<ExtraEvent, i64>> {
     let (pmu, driver) = (DRIVERS.lock().iter())
         .find(|(pmu, _)| pmu.type_id() == attr.type_)
         .cloned()?;
-    Some(event_init(driver, attr, cpu).and_then(|(hw, cpu)| {
+    let resolved = event_init(driver, pmu.type_id(), attr, cpu, leader);
+    Some(resolved.and_then(|resolved| {
         check_pmu(pmu.context(), pmu.caps(), attr, cpu_context)?;
         Ok(ExtraEvent {
             type_id: pmu.type_id(),
             context: pmu.context(),
-            cpu,
-            hw,
+            cpu: resolved.cpu,
+            period: resolved.period,
+            hw: resolved.hw,
         })
     }))
 }
 
-/// `pmu->event_init`: what the event counts, and `event->cpu`.
+/// `pmu->event_init` of the PMU `type_id`.
 fn event_init(
     driver: Driver,
+    type_id: u32,
     attr: &PerfEventAttr,
     cpu: i32,
-) -> Result<(pmu_extra::ExtraEvent, i32), i64> {
-    match driver {
-        Driver::Msr => {
-            msr_event_init(attr).map(|event| (pmu_extra::ExtraEvent::Free(event.counter()), cpu))
+    leader: Option<&PerfEventFile>,
+) -> Result<Resolved, i64> {
+    let (hw, period) = match driver {
+        Driver::Ibs(unit, model) => {
+            // validate_group: "Grouping of IBS events is not possible since IBS
+            // can have only one event active at any point in time."
+            let alone = leader.is_none_or(|leader| !group_has_pmu(leader, type_id));
+            // perf_allow_kernel
+            let unprivileged = narf_filesystem::procfs::sys_kernel::perf_event_paranoid() > 1
+                && !crate::handlers::capable(CAP_PERFMON)
+                && !crate::handlers::capable(CAP_SYS_ADMIN);
+            let (event, period) = ibs_event_init(unit, model, attr, alone, unprivileged)?;
+            (pmu_extra::ExtraEvent::Ibs(event), period)
         }
+        Driver::Msr => (
+            pmu_extra::ExtraEvent::Free(msr_event_init(attr)?.counter()),
+            0,
+        ),
+    };
+    Ok(Resolved { hw, cpu, period })
+}
+
+/// Whether the group of `leader` has an event of the PMU `type_id`.
+fn group_has_pmu(leader: &PerfEventFile, type_id: u32) -> bool {
+    let of_pmu = |event: &PerfEventFile| event.registered_pmu() == Some(type_id);
+    of_pmu(leader)
+        || (leader.member_files().iter())
+            .filter_map(as_perf_event)
+            .any(of_pmu)
+}
+
+/// `perf_ibs_init`: the event and its period. `alone`: its group has no other of
+/// its unit.
+fn ibs_event_init(
+    unit: IbsUnit,
+    model: IbsModel,
+    attr: &PerfEventAttr,
+    alone: bool,
+    unprivileged: bool,
+) -> Result<(pmu_ibs::IbsEvent, u64), i64> {
+    let flag = |flag: u64| attr.flags & flag != 0;
+    let sampled = |field: u64| attr.sample_type & field != 0;
+    if !model.takes_config(unit, attr.config) {
+        return Err(EINVAL);
     }
+    if sampled(PERF_SAMPLE_BRANCH_STACK) {
+        return Err(EOPNOTSUPP);
+    }
+    if flag(PERF_ATTR_FLAG_EXCLUDE_HOST)
+        || flag(PERF_ATTR_FLAG_EXCLUDE_GUEST)
+        || flag(PERF_ATTR_FLAG_EXCLUDE_IDLE)
+        || !alone
+    {
+        return Err(EINVAL);
+    }
+    let request = IbsRequest {
+        config: attr.config,
+        config1: attr.bp_addr_or_config1,
+        config2: attr.bp_len_or_config2,
+        period: attr.sample_period_or_freq,
+        freq: flag(PERF_ATTR_FLAG_FREQ),
+        exclude_user: flag(PERF_ATTR_FLAG_EXCLUDE_USER),
+        exclude_kernel: flag(PERF_ATTR_FLAG_EXCLUDE_KERNEL),
+        exclude_hv: flag(PERF_ATTR_FLAG_EXCLUDE_HV),
+        raw: sampled(PERF_SAMPLE_RAW),
+        addr: sampled(PERF_SAMPLE_ADDR),
+        memory: sampled(
+            PERF_SAMPLE_DATA_SRC
+                | PERF_SAMPLE_WEIGHT
+                | PERF_SAMPLE_WEIGHT_STRUCT
+                | PERF_SAMPLE_ADDR
+                | PERF_SAMPLE_PHYS_ADDR,
+        ),
+        unprivileged,
+    };
+    model.resolve(unit, &request).map_err(|_| EINVAL)
 }
 
 /// `msr_event_init`.
@@ -211,6 +397,11 @@ impl PerfEventFile {
         let Ok(counter) = (unsafe { narf_arch::x86_64::pmu::alloc_extra(&extra.hw) }) else {
             return false;
         };
+        if self.sample_period.load(Ordering::Acquire) != 0 && !self.start_sampling(cpu, &counter) {
+            // SAFETY: the same allocation, which nothing else knows of.
+            unsafe { narf_arch::x86_64::pmu::release(counter) };
+            return false;
+        }
         // SAFETY: a counter of this CPU that was allocated just now.
         let prev = unsafe { narf_arch::x86_64::pmu::read(&counter) };
         state.install(
@@ -224,6 +415,32 @@ impl PerfEventFile {
         );
         self.userpage_after_switch(&state, now);
         true
+    }
+
+    /// Have the sampling `counter` of `cpu`, the current CPU, interrupt. Its
+    /// interrupt entry is set each time, as it is lost with the CPU's state in a
+    /// suspend or while the CPU is off (`perf_ibs_resume`,
+    /// `x86_pmu_amd_ibs_starting_cpu`).
+    fn start_sampling(&self, cpu: usize, counter: &ArchCounter) -> bool {
+        // SAFETY: CPL0 with interrupts masked, on an AMD CPU whose firmware
+        // gave the units this entry; APIC bring-up came before any task ran.
+        let interrupts = pmu_ibs::lvt_offset().is_some_and(|offset| unsafe {
+            narf_interrupts::x86_64::apic::program_current_eilvt_nmi(offset)
+        });
+        if !interrupts || ensure_pmi_route().is_err() || !PMI_NMI.load(Ordering::Acquire) {
+            return false;
+        }
+        let slot = x86_sample_slot(counter);
+        publish_active_sample(cpu, slot, self);
+        // SAFETY: a counter of this CPU that was allocated just now, whose
+        // interrupt is routed.
+        let armed = unsafe {
+            narf_arch::x86_64::pmu::arm_sampling_with_reload(counter, self.period_state())
+        };
+        if armed.is_err() {
+            clear_active_sample(cpu, slot, self);
+        }
+        armed.is_ok()
     }
 
     /// `hw.prev_count` of `slot`: where the part of the count begins that is
@@ -260,6 +477,14 @@ pub(in crate::perf_event) fn check_group(
         return Err(EINVAL);
     }
     Ok(())
+}
+
+/// `pmu->check_period` of an event of a registered PMU without a frequency.
+pub(crate) fn check_period(event: &ExtraEvent, period: u64) -> bool {
+    match event.hw {
+        pmu_extra::ExtraEvent::Ibs(event) => pmu_ibs::check_period(event.unit, period),
+        pmu_extra::ExtraEvent::Free(_) => true,
+    }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -299,6 +524,68 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/perf_pmus", smoke_perf_msr_event_init);
+
+    /// perf_ibs_init: what of an attribute the units refuse, and with what.
+    fn smoke_perf_ibs_event_init() -> TestResult {
+        const MODEL: IbsModel = IbsModel {
+            caps: pmu_ibs::IBS_CAPS_AVAIL | pmu_ibs::IBS_CAPS_OPCNT,
+            family: 0x19,
+            model: 0x75,
+        };
+        let init = |attr: &PerfEventAttr, alone| {
+            ibs_event_init(IbsUnit::Op, MODEL, attr, alone, false).map(|(_, period)| period)
+        };
+        let plain = PerfEventAttr {
+            sample_period_or_freq: 100_000,
+            ..attr(0)
+        };
+        if init(&plain, true) != Ok(100_000) || init(&plain, false) != Err(EINVAL) {
+            return TestResult::Fail("an ibs_op event, alone or with another");
+        }
+        for flag in [
+            PERF_ATTR_FLAG_EXCLUDE_HOST,
+            PERF_ATTR_FLAG_EXCLUDE_GUEST,
+            PERF_ATTR_FLAG_EXCLUDE_IDLE,
+            PERF_ATTR_FLAG_EXCLUDE_KERNEL,
+        ] {
+            let excluding = PerfEventAttr {
+                flags: flag,
+                ..plain
+            };
+            if init(&excluding, true) != Err(EINVAL) {
+                return TestResult::Fail("exclude_* of an ibs_op event");
+            }
+        }
+        let branches = PerfEventAttr {
+            sample_type: PERF_SAMPLE_BRANCH_STACK,
+            ..plain
+        };
+        let unknown = PerfEventAttr {
+            config: 1 << 40,
+            ..branches
+        };
+        if init(&branches, true) != Err(EOPNOTSUPP) || init(&unknown, true) != Err(EINVAL) {
+            return TestResult::Fail("a branch stack, or config bits, of an ibs_op event");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/perf_pmus", smoke_perf_ibs_event_init);
+
+    /// core_pmu_ibs_config.
+    fn smoke_perf_precise_events() -> TestResult {
+        let ok = precise_config(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES) == Some(0)
+            && precise_config(PERF_TYPE_RAW, 0x76) == Some(0)
+            && precise_config(PERF_TYPE_RAW, 0xc1) == Some(pmu_ibs::IBS_OP_CNT_CTL)
+            && precise_config(PERF_TYPE_HARDWARE, 1).is_none()
+            && precise_config(PERF_TYPE_HARDWARE, 4 << 32).is_none()
+            && precise_config(PERF_TYPE_RAW, 0xc0).is_none()
+            && precise_config(PERF_TYPE_HW_CACHE, 0).is_none();
+        if !ok {
+            return TestResult::Fail("which precise events are IBS events");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/perf_pmus", smoke_perf_precise_events);
 
     /// The checks of the perf core: an uncore event is for a CPU, no exclude_*
     /// without the PMU's support, no sampling without an interrupt.

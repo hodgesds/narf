@@ -72,7 +72,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 mod sampling;
 pub use sampling::{
     arm_sampling, arm_sampling_with_reload, check_sample_period, disable_all, disarm_sampling,
-    enable_all, handle_overflow_interrupt, in_interrupt, pause_sampling, restart_slot,
+    enable_all, handle_overflow_interrupt, hold_slot, in_interrupt, pause_sampling, restart_slot,
     sampling_count, sampling_state, set_slot_period, slot_count, slot_last_period, slot_period,
     start_slot, stop_slot, take_loop_stuck, PmiClient, PmiOutcome, SamplePeriod,
 };
@@ -84,6 +84,7 @@ use super::pmu_events::{
 };
 use super::pmu_extra::{ExtraCounter, ExtraEvent};
 use super::pmu_hybrid::{CorePmu, CounterClass, HwEvent};
+use super::pmu_ibs::IbsUnit;
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::msr::{rdmsr, rdmsr_or_gp, wrmsr_or_gp};
 
@@ -500,8 +501,12 @@ pub const MAX_GP_COUNTERS: u8 = 8;
 pub const MAX_FIXED_COUNTERS: u8 = 16;
 /// [`PmuCounter::sample_slot`] of fixed counter 0.
 pub const FIXED_SAMPLE_SLOT_BASE: usize = MAX_GP_COUNTERS as usize;
-/// Sampling slots per CPU: the GP counters, then the fixed counters.
-pub const SAMPLE_SLOTS: usize = FIXED_SAMPLE_SLOT_BASE + MAX_FIXED_COUNTERS as usize;
+/// The core PMU's sampling slots per CPU: the GP counters, then the fixed
+/// counters.
+pub const CORE_SAMPLE_SLOTS: usize = FIXED_SAMPLE_SLOT_BASE + MAX_FIXED_COUNTERS as usize;
+/// Sampling slots per CPU: the core PMU's, then the fetch and the op unit of
+/// IBS.
+pub const SAMPLE_SLOTS: usize = CORE_SAMPLE_SLOTS + 2;
 /// `ARCH_PERFMON_EVENTS_COUNT`: `intel_pmu_init` refuses a PMU whose
 /// CPUID.0AH:EAX[31:24] event-mask length is shorter.
 const ARCH_PERFMON_EVENTS_COUNT: u32 = 7;
@@ -901,9 +906,18 @@ impl PmuCounter {
             }
             CounterKind::Fixed | CounterKind::Slots => {
                 Some(FIXED_SAMPLE_SLOT_BASE + self.idx.wrapping_sub(INTEL_PMC_IDX_FIXED) as usize)
-                    .filter(|&slot| slot < SAMPLE_SLOTS)
+                    .filter(|&slot| slot < CORE_SAMPLE_SLOTS)
             }
+            CounterKind::Extra(ExtraCounter::Ibs(unit)) => Some(unit.slot()),
             CounterKind::Metric | CounterKind::Extra(_) => None,
+        }
+    }
+
+    /// The IBS unit that this is, if it is one.
+    fn ibs_unit(&self) -> Option<IbsUnit> {
+        match self.kind {
+            CounterKind::Extra(ExtraCounter::Ibs(unit)) => Some(unit),
+            _ => None,
         }
     }
 

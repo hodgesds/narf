@@ -3737,7 +3737,25 @@ without an interrupt (`EOPNOTSUPP`), and a group with events of two PMUs that
 compete for counters (`EINVAL`); events of a PMU in the software context join any
 group. An exclusive group excludes only others of its own PMU.
 
-On x86_64 there is `msr` (`msr.c`): `tsc`, and of `aperf`, `mperf`, `pperf`,
+`ibs_fetch` and `ibs_op` (`amd/ibs.c`) exist on an AMD CPU whose CPUID has IBS and
+whose firmware gave it an interrupt, with the formats and caps of its
+capabilities. Each CPU has one unit of each kind and each unit one event at a
+time, so events wait for turns on it like others for counters, and a group can
+have one of each. They always sample: without a period the event's own MaxCnt is
+one. The unit's NMI goes through the same steps as a counter's overflow, so that
+frequency, throttle and `PERF_EVENT_IOC_REFRESH` apply. What the unit says of the
+sampled instruction goes with the staged sample (`perf_pmu_sample.rs`): its exact
+address, which decides the mode of the sample and carries
+`PERF_RECORD_MISC_EXACT_IP`, while the call chain stays that of the interrupt; its
+memory access for `ADDR`, `PHYS_ADDR`, `DATA_SRC`, `WEIGHT` and `WEIGHT_STRUCT`; and
+the registers of `struct perf_ibs_data` for `RAW`, the physical address blanked for
+an opener that may not see the kernel. Of a sample by another PMU these say what
+`perf_prepare_sample` gives them, `PERF_MEM_NA` for the data source. An op unit
+that knows the linear but not the physical address leaves `PHYS_ADDR` 0.
+A sample that `swfilt`, `ldlat` or `fetchlat` leaves out counts towards the throttle
+and not as a sample.
+
+On x86_64 there is also `msr` (`msr.c`): `tsc`, and of `aperf`, `mperf`, `pperf`,
 `smi`, `ptsc`, `irperf` and `cpu_thermal_margin` those that the machine has. It
 does not sample and takes no `exclude_*`. The thermal margin's count is what the
 register shows at the last look, not a sum.
@@ -3753,7 +3771,10 @@ family), and reports resolution failures as `ENOENT`, `EINVAL` or
 (`x86_pmu_event_init`); a group mixing hardware events of two PMUs is
 `EINVAL`; an event the counter layer cannot place even on an idle PMU of its
 type is `EINVAL` (`validate_event`, checked on a CPU of that PMU; a busy PMU
-is not an error); `precise_ip` is `EOPNOTSUPP` (no PEBS). A topdown metric
+is not an error). `precise_ip` of a core event is `EOPNOTSUPP` without IBS (NARF
+has no PEBS); with it, cycles and micro-ops at the levels 1 and 2 become events of
+`ibs_op`, others `ENOENT` (`forward_event_to_ibs`). Software events and the arm64
+PMU take any level and sample as ever. A topdown metric
 event must not sample and needs a non-sampling `slots` group leader
 (`EINVAL`, `intel_pmu_hw_config`). A topdown group reads TOPDOWN.SLOTS and
 PERF_METRICS once per fold and adds each event's value relative to the saved
