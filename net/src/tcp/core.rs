@@ -49,7 +49,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
 use crate::iface;
 use crate::pkt::{
@@ -4756,13 +4756,15 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
 }
 
 /// `tcp_rack_reo_timeout`: the reordering window is over.
-fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let lost = recovery::rack_reo_timeout(&mut arc.lock());
+fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<'_, Tcb>) {
+    let lost = recovery::rack_reo_timeout(&mut t);
+    drop(t);
     if lost {
         retransmit_lost(arc);
     }
     let mut t = arc.lock();
-    if t.loss.timer != XmitTimer::Rto {
+    // An ACK may have armed it meanwhile.
+    if t.loss.timer != XmitTimer::Rto && t.retx_deadline_cycles == 0 {
         recovery::rearm_rto(&mut t);
     }
 }
@@ -4770,8 +4772,9 @@ fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// `tcp_send_loss_probe`: two round trips without an ACK. New data, if the
 /// peer's window takes it, else the last segment again, to get an ACK that
 /// shows what is missing before the timeout does.
-fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let probe = recovery::loss_probe(&mut arc.lock());
+fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<'_, Tcb>) {
+    let probe = recovery::loss_probe(&mut t);
+    drop(t);
     match probe {
         LossProbe::None => {}
         LossProbe::NewData => {
@@ -4780,8 +4783,8 @@ fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             if !t.xmit_owner {
                 t.loss.tlp_new_data = false;
             }
-            if t.loss.timer == XmitTimer::LossProbe {
-                // Nothing was sent.
+            if t.loss.timer == XmitTimer::LossProbe && t.retx_deadline_cycles == 0 {
+                // Nothing was sent, and no ACK armed the timer meanwhile.
                 recovery::rearm_rto(&mut t);
             }
         }
@@ -4802,27 +4805,31 @@ fn write_err(t: &Tcb) -> i32 {
     }
 }
 
-/// Run whatever is due on this connection. `tcp_write_timer_handler` comes
-/// first: one timer that stands for the retransmission timeout, the tail
-/// loss probe or the reordering window (`icsk_pending`).
-pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let due = {
-        let mut t = arc.lock();
-        let due = t.retx_deadline_cycles != 0
-            && narf_scheduler::narf_time::now_cycles() >= t.retx_deadline_cycles;
-        if due {
-            // Taken: a second caller finds nothing due. The handler arms the
-            // timer again.
-            t.retx_deadline_cycles = 0;
-        }
-        due.then_some(t.loss.timer)
-    };
-    match due {
-        Some(XmitTimer::Rto) => fire_retransmit(arc),
-        Some(XmitTimer::LossProbe) => send_loss_probe(arc),
-        Some(XmitTimer::Reo) => rack_reo_timeout(arc),
-        None => {}
+/// `tcp_write_timer_handler`: one timer that stands for the retransmission
+/// timeout, the tail loss probe or the reordering window (`icsk_pending`).
+///
+/// The handler decides in the lock hold that takes the deadline. A second
+/// caller finds nothing due, and an ACK that arms the timer again comes either
+/// before, and it is not due any more, or after the decision.
+fn write_timer(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let mut t = arc.lock();
+    let deadline = t.retx_deadline_cycles;
+    if deadline == 0 || narf_scheduler::narf_time::now_cycles() < deadline {
+        return;
     }
+    // The handler arms the timer again.
+    t.retx_deadline_cycles = 0;
+    let timer = t.loss.timer;
+    match timer {
+        XmitTimer::Rto => fire_retransmit(arc, t),
+        XmitTimer::LossProbe => send_loss_probe(arc, t),
+        XmitTimer::Reo => rack_reo_timeout(arc, t),
+    }
+}
+
+/// Run whatever is due on this connection.
+pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    write_timer(arc);
     // A connection still waiting on its device after the probe interval
     // tries again by itself.
     tick_tx_wait(arc);
@@ -4893,32 +4900,25 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 /// `tcp_retransmit_timer`: resend the oldest segment and back off, or give
 /// the connection up. The decisions are in `tcp::recovery`.
-fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (action, una, syn, stale) = {
-        let mut t = arc.lock();
-        let action = recovery::retransmit_timer(&mut t);
-        let syn = t
-            .retx_queue
-            .front()
-            .is_some_and(|head| head.flags & FLAG_SYN != 0);
-        (action, t.snd_una, syn, t.loss.route_stale)
-    };
-    match action {
+fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>, mut t: IrqSafeSpinLockGuard<'_, Tcb>) {
+    match recovery::retransmit_timer(&mut t) {
         RtoAction::Idle => return,
         RtoAction::GiveUp => {
-            let err = {
-                let t = arc.lock();
-                // A listener's half-open child is dropped without a word.
-                match t.state == TcpState::SynReceived && t.parent_listener.is_some() {
-                    true => 0,
-                    false => write_err(&t),
-                }
+            // A listener's half-open child is dropped without a word.
+            let err = match t.state == TcpState::SynReceived && t.parent_listener.is_some() {
+                true => 0,
+                false => write_err(&t),
             };
+            drop(t);
             abort_tcb(arc, err, DropCause::RetransmitGiveUp);
             return;
         }
         RtoAction::Retransmit => {}
     }
+    let (una, stale) = (t.snd_una, t.loss.route_stale);
+    let head = t.retx_queue.front();
+    let syn = head.is_some_and(|head| head.flags & FLAG_SYN != 0);
+    drop(t);
     if stale {
         dst_reset(arc);
     }
