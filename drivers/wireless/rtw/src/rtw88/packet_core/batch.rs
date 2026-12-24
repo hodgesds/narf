@@ -186,21 +186,18 @@ impl Core {
             if port.now_us().saturating_sub(p.started) >= 1_000_000 {
                 return Err(Error::Timeout);
             }
-            if p.report == Some(false) {
-                return Err(Error::Packet);
-            }
         }
         self.tx_device[ring] = device;
         let p = self.batch_pending.front().ok_or(Error::State)?;
-        if !p.consumed || p.report != Some(true) {
+        let Some(radio_acknowledged) = p.report.filter(|_| p.consumed) else {
             return Ok(None);
-        }
+        };
         let memory = self.batch_buffers.get(p.slot).ok_or(Error::State)?;
         let bytes = port.memory(|| copy_from(memory, format::TX_DESC, p.length))?;
         let receipt = Receipt {
             id: p.id,
             bytes,
-            radio_acknowledged: true,
+            radio_acknowledged,
         };
         self.batch_pending.pop_front();
         Ok(Some(receipt))

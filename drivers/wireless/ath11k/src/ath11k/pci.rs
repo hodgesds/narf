@@ -1287,7 +1287,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             chip.display_name,
             error
         );
-        return Err(narf_bus::ProbeError::Other(
+        return Err(narf_bus::ProbeError::NotDriven(
             "ath11k family runtime is not implemented",
         ));
     }

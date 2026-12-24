@@ -361,15 +361,15 @@ impl<T: PacketTransport> Runtime<T> {
                     });
                 } else {
                     // The packet inside a well-formed BDC header is its
-                    // sender's, never a statement about the card: Linux
-                    // hands every type and length to `eth_type_trans`. This
-                    // shell carries Ethernet II, so an 802.3 length frame
-                    // (bridge spanning tree, LLC) and any other size are
-                    // dropped, and so is the firmware event type, which may
-                    // not escape on the Ethernet path.
-                    if !(14..=1514).contains(&body.len())
-                        || u16::from_be_bytes([body[12], body[13]]) < 0x600
-                        || body[12..14] == [0x88, 0x6c]
+                    // sender's, never a statement about the card. As Linux
+                    // `brcmf_netif_rx`, every type and length goes up: an
+                    // 802.3 length frame (bridge spanning tree, LLC), a
+                    // full-size packet with its VLAN tag, and the firmware
+                    // event type, which means an event on its own channel
+                    // only (`brcmf_rx_frame` with `handle_event` false).
+                    if body.len() < 14
+                        || length > vif_demux::RX_FRAME_MAX
+                        || vif_demux::is_iapp(body)
                     {
                         return Ok(());
                     }
@@ -671,10 +671,7 @@ impl<T: PacketTransport> Runtime<T> {
         if self.failed {
             return Err(Error::Failed);
         }
-        if !(14..=1514).contains(&ethernet.len())
-            || priority > 7
-            || u16::from_be_bytes([ethernet[12], ethernet[13]]) < 0x600
-        {
+        if !(14..=vif_demux::TX_FRAME_MAX).contains(&ethernet.len()) || priority > 7 {
             return Err(Error::Malformed);
         }
         // Reserve two credits for control traffic, as Linux SDPCM does.

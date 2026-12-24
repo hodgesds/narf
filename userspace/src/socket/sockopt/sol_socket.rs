@@ -437,6 +437,8 @@ impl SocketFile {
                 // LINUX-GAP: sk_get_meminfo — only the buffer sizes are
                 // modelled; the allocation counters read 0.
                 let mut m = [0u8; SK_MEMINFO_VARS * 4];
+                // SK_MEMINFO_OPTMEM.
+                m[24..28].copy_from_slice(&(self.optmem_with(&o) as u32).to_ne_bytes());
                 m[4..8].copy_from_slice(&o.rcvbuf.to_ne_bytes());
                 m[12..16].copy_from_slice(&o.sndbuf.to_ne_bytes());
                 put_bytes(buf, &m)

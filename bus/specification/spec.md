@@ -1639,6 +1639,12 @@ After mint + `Driver::probe(env)`:
 - `Err(other)`: driver bound but failed init. Device is left
   in `FailedBind` state; tracing event emitted; no further
   match attempts (would-be infinite-loop on broken devices).
+  `failed_pci_devices()` counts the devices left this way; the
+  boot header shows the count.
+- `Err(NotDriven(reason))`: the device is known and works, and
+  stays unbound on purpose, because no driver exists yet or
+  firmware keeps it. Attempts end as for `other`, but
+  `failed_pci_devices()` does not count it.
 
 ### 9.4 Hot-plug retroactive matching
 

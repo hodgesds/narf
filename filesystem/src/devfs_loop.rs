@@ -33,6 +33,13 @@
 //! the backing file (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`),
 //! and flush forwards to the backing file's `fsync`.
 //!
+//! Any number of loop devices may be stacked on one another, directly or
+//! through filesystems. Linux serves each device in a worker of its own;
+//! here a request goes down through them on the stack of its submitter
+//! until that runs low, and from there on that of a task of its own
+//! ([`on_another_stack`]). A request that goes round, through a filesystem on
+//! a device and a file there that backs the device, ends with an error.
+//!
 //! Deliberate divergences, all failing closed rather than faking a
 //! result:
 //!
@@ -48,21 +55,19 @@
 //! - `lo_device` in `loop_info64` reports 0: `FileOps` does not
 //!   expose the backing file's `st_dev`. `lo_inode`, `lo_rdevice`
 //!   and `lo_file_name` are reported truthfully.
-//! - At most [`MAX_LOOP_NESTING`] loop devices may be stacked on one
-//!   another. Linux has no limit: each of its devices serves requests
-//!   in a worker of its own, while here one request goes down through
-//!   all of them on one kernel stack.
 //! - Under a restrictive `narf.disks=` policy the registry's policy
 //!   guard refuses loop writes like any other untrusted disk's;
 //!   the default `all` policy passes them.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::task::Poll;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -139,8 +144,11 @@ const PREALLOCATED: u32 = 8;
 const MAX_LOOP_DEVICES: u32 = 256;
 /// Default logical block size of a loop device.
 const DEFAULT_BLOCK_SIZE: u32 = 512;
-/// Loop devices that may be stacked on one another, the lowest included.
-const MAX_LOOP_NESTING: usize = 8;
+/// The stack that a request needs below a loop device, down to the disk or to
+/// the next loop device that its backing file is on.
+const STACK_BELOW: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 2;
+/// The least that it makes do with when there is no memory for another stack.
+const LEAST_STACK: usize = STACK_BELOW / 2;
 
 // ── device table ────────────────────────────────────────────────────
 
@@ -209,21 +217,25 @@ impl LoopState {
         self.backing.is_none() || self.flags & LO_FLAGS_READ_ONLY != 0
     }
 
+    /// The bytes of `file` that the device shows (`lo_calculate_size`): from
+    /// `offset` to the size limit or end of file.
+    fn span(&self, file: &dyn FileOps) -> u64 {
+        let available = file.stat().size.saturating_sub(self.offset);
+        if self.size_limit == 0 {
+            available
+        } else {
+            available.min(self.size_limit)
+        }
+    }
+
     /// Recompute `capacity_bytes` from the backing file's current
-    /// size (Linux `loop_set_size`): the span from `offset` to the
-    /// size limit or end of file, rounded down to a whole block.
+    /// size (Linux `loop_set_size`), rounded down to a whole block.
     fn refresh_capacity(&mut self) {
         let Some(backing) = &self.backing else {
             self.capacity_bytes = 0;
             return;
         };
-        let file_size = backing.file.stat().size;
-        let available = file_size.saturating_sub(self.offset);
-        let span = if self.size_limit == 0 {
-            available
-        } else {
-            available.min(self.size_limit)
-        };
+        let span = self.span(&*backing.file);
         let block = u64::from(self.block_size.max(1));
         self.capacity_bytes = span / block * block;
     }
@@ -401,7 +413,6 @@ fn validate_block_size(block_size: u32) -> Result<(), FsError> {
 fn validate_backing(file: &dyn FileOps) -> Result<(), FsError> {
     match file.stat().mode.file_type {
         FileType::File | FileType::Block => Ok(()),
-        FileType::Dir => Err(FsError::IsADirectory),
         _ => Err(FsError::InvalidData),
     }
 }
@@ -437,43 +448,16 @@ fn below(number: u32) -> Result<Option<u32>, FsError> {
     }
 }
 
-/// How many loop devices are stacked on `number`.
-fn stacked_on(number: u32) -> usize {
-    let uppers: Vec<u32> = DEVICES.lock().iter().map(|d| d.number).collect();
-    let height = |upper: u32| {
-        let mut at = upper;
-        for steps in 0..MAX_LOOP_NESTING {
-            if at == number {
-                return steps;
-            }
-            match below(at) {
-                Ok(Some(next)) => at = next,
-                _ => break,
-            }
-        }
-        0
-    };
-    uppers.into_iter().map(height).max().unwrap_or(0)
-}
-
 /// The walk of `loop_validate_file`: `device` may stand on the loop device
 /// `lower` only if that is bound and does not itself stand on `device`, or
 /// their I/O would go round without end. The caller holds [`STACKING`].
 fn validate_stack(device: &LoopDevice, lower: Option<u32>) -> Result<(), FsError> {
-    if lower.is_none() {
-        return Ok(());
-    }
-    let mut depth = 1 + stacked_on(device.number);
     let mut next = lower;
     while let Some(number) = next {
         if number == device.number {
             return Err(FsError::BadFd);
         }
-        depth += 1;
         next = below(number)?;
-    }
-    if depth > MAX_LOOP_NESTING {
-        return Err(FsError::InvalidData);
     }
     Ok(())
 }
@@ -568,6 +552,21 @@ fn bind(
 /// The caller has already checked the open count where Linux
 /// requires it.
 fn clear(device: &Arc<LoopDevice>) -> Result<(), FsError> {
+    let stacked = {
+        let state = device.state.lock();
+        state.backing.as_ref().is_some_and(|b| b.lower.is_some())
+    };
+    if stack_low(stacked) {
+        let device = device.clone();
+        // Without memory for a stack the device stays bound.
+        return on_another_stack(move || clear_here(&device)).unwrap_or(Err(FsError::OutOfMemory));
+    }
+    clear_here(device)
+}
+
+/// [`clear`] on this stack. With the backing file goes the last use of a loop
+/// device below, which autoclear then unbinds in turn.
+fn clear_here(device: &Arc<LoopDevice>) -> Result<(), FsError> {
     let backing = {
         let mut state = device.state.lock();
         let backing = state.backing.take().ok_or(FsError::NoDeviceAddress)?;
@@ -586,9 +585,9 @@ fn clear(device: &Arc<LoopDevice>) -> Result<(), FsError> {
 }
 
 /// `LOOP_CHANGE_FD`: swap the backing file of a bound device for
-/// another of at least the same usable size (Linux requires the
-/// new file to cover the old capacity). Only a read-only device
-/// takes another file.
+/// another that gives the device the same size in sectors, and read its
+/// partitions again if it shows them. Only a read-only device takes another
+/// file.
 fn change_backing(device: &Arc<LoopDevice>, file: Arc<dyn FileOps>) -> Result<(), FsError> {
     {
         let state = device.state.lock();
@@ -600,8 +599,8 @@ fn change_backing(device: &Arc<LoopDevice>, file: Arc<dyn FileOps>) -> Result<()
         }
     }
     validate_backing(&*file)?;
-    let backing = Backing::new(file, [0; 64]);
-    let old = {
+    let mut backing = Backing::new(file, [0; 64]);
+    let (old, partscan) = {
         let _stacking = STACKING.lock();
         validate_stack(device, backing.lower)?;
         let mut state = device.state.lock();
@@ -612,21 +611,210 @@ fn change_backing(device: &Arc<LoopDevice>, file: Arc<dyn FileOps>) -> Result<()
         if !state.read_only() {
             return Err(FsError::InvalidData);
         }
-        let needed = state.offset.saturating_add(state.capacity_bytes);
-        if backing.file.stat().size < needed {
-            return Err(FsError::InvalidData);
+        let sectors = |file: &dyn FileOps| state.span(file) >> 9;
+        if let Some(old) = &state.backing {
+            if sectors(&*old.file) != sectors(&*backing.file) {
+                return Err(FsError::InvalidData);
+            }
+            backing.file_name = old.file_name;
         }
         let old = state.backing.replace(backing);
-        state.refresh_capacity();
-        old
+        (old, state.flags & LO_FLAGS_PARTSCAN != 0)
     };
     if let Some(old) = old {
         let _ = crate::wait_sync(old.file.fsync(false));
+    }
+    if partscan {
+        scan_partitions(device);
+        crate::sysfs::refresh_block_devices();
     }
     Ok(())
 }
 
 // ── block device face ───────────────────────────────────────────────
+
+/// What is left of the current stack; `None` for a task without one of its own.
+fn stack_left() -> Option<usize> {
+    let marker = 0u8;
+    let here = core::ptr::from_ref(&marker) as usize;
+    let (bottom, top) = narf_scheduler::stackful::current_stack_range()?;
+    (bottom..top).contains(&here).then(|| here - bottom)
+}
+
+/// Whether too little of the current stack is left for the rest of a request's
+/// way down. A task without a stack of its own cannot tell, and hands on what
+/// goes to a further loop device (`stacked`). Where no task runs there is
+/// nobody to hand it to, nor anyone yet who stacks loop devices.
+fn stack_low(stacked: bool) -> bool {
+    match stack_left() {
+        Some(left) => left < STACK_BELOW,
+        None => {
+            stacked
+                && narf_scheduler::stackful::current_stack_range().is_none()
+                && narf_scheduler::current_task_id() != narf_scheduler::TaskId::NONE
+        }
+    }
+}
+
+/// Whose request a task of [`on_another_stack`] works on.
+#[derive(Clone, Copy)]
+struct HandedOver {
+    /// How often it was handed over so far.
+    times: u32,
+    /// The process that its I/O is charged to (`loop_cmd::blkcg_css`).
+    #[cfg(feature = "cgroup-io")]
+    process: Option<u64>,
+}
+
+/// Every task that works on a request that was handed over.
+static HANDED_OVER: IrqSafeSpinLock<BTreeMap<narf_scheduler::TaskId, HandedOver>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+impl HandedOver {
+    /// What the running task works on.
+    fn current() -> Self {
+        let task = narf_scheduler::current_task_id();
+        let known = HANDED_OVER.lock().get(&task).copied();
+        known.unwrap_or_else(|| Self {
+            times: 0,
+            #[cfg(feature = "cgroup-io")]
+            process: narf_scheduler::current_cgroup_pid(),
+        })
+    }
+
+    /// Run `work`, for this request, in the running task.
+    fn run<T>(self, work: impl FnOnce() -> T) -> T {
+        let task = narf_scheduler::current_task_id();
+        let before = HANDED_OVER.lock().insert(task, self);
+        let result = work();
+        let mut tasks = HANDED_OVER.lock();
+        match before {
+            Some(before) => tasks.insert(task, before),
+            None => tasks.remove(&task),
+        };
+        result
+    }
+}
+
+/// The process whose request the running kernel task carries on
+/// (`kthread_associate_blkcg`).
+#[cfg(feature = "cgroup-io")]
+pub(crate) fn submitting_process() -> Option<u64> {
+    let task = narf_scheduler::current_task_id();
+    HANDED_OVER.lock().get(&task).and_then(|job| job.process)
+}
+
+/// There was no stack to go on with.
+#[derive(Debug)]
+struct NoStack;
+
+impl From<NoStack> for BlockIoError {
+    fn from(_: NoStack) -> Self {
+        Self::DriverError
+    }
+}
+
+/// Run `work` in a task of its own and wait for it (`loop_queue_work`).
+/// Without memory for one, it runs here if that is no more than was always
+/// asked of a stack. No request is handed over more often than there are loop
+/// devices: one that is goes round, from a device to a filesystem on it and to
+/// a file there that backs the device.
+fn on_another_stack<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, NoStack> {
+    type Answer<T> = (Option<T>, Option<core::task::Waker>);
+    let mut request = HandedOver::current();
+    if request.times >= MAX_LOOP_DEVICES {
+        return Err(NoStack);
+    }
+    request.times += 1;
+    let answer: Arc<IrqSafeSpinLock<Answer<T>>> = Arc::new(IrqSafeSpinLock::new((None, None)));
+    let worker = answer.clone();
+    let task = async move {
+        let result = request.run(work);
+        let waiter = {
+            let mut answer = worker.lock();
+            answer.0 = Some(result);
+            answer.1.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    };
+    let spawned = narf_scheduler::try_spawn_stackful_with_spec(
+        task,
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        },
+    );
+    if let Err(task) = spawned {
+        if stack_left().is_none_or(|left| left < LEAST_STACK) {
+            return Err(NoStack);
+        }
+        crate::wait_sync(task);
+    }
+    // A task without a stack of its own keeps its CPU while it waits: a worker
+    // queued there runs once another CPU takes it.
+    Ok(crate::wait_sync(core::future::poll_fn(move |cx| {
+        let mut answer = answer.lock();
+        match answer.0.take() {
+            Some(result) => Poll::Ready(result),
+            None => {
+                answer.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })))
+}
+
+/// An empty buffer with room for `len` bytes.
+fn room_for(len: usize) -> Result<Vec<u8>, BlockIoError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| BlockIoError::DriverError)?;
+    Ok(buf)
+}
+
+/// Fill `out` from `offset` of a backing file.
+fn read_backing(file: &dyn FileOps, offset: u64, out: &mut [u8]) -> Result<(), BlockIoError> {
+    let mut done = 0;
+    while done < out.len() {
+        match crate::wait_sync(file.read(offset + done as u64, &mut out[done..])) {
+            Ok(0) => {
+                // The backing file shrank after binding: the
+                // span past its end reads as zeroes, as a
+                // sparse region of the file would.
+                out[done..].fill(0);
+                break;
+            }
+            Ok(n) => done = out.len().min(done + n),
+            Err(_) => return Err(BlockIoError::DriverError),
+        }
+    }
+    Ok(())
+}
+
+/// Write `data` at `offset` of a backing file.
+fn write_backing(file: &dyn FileOps, offset: u64, data: &[u8]) -> Result<(), BlockIoError> {
+    let mut done = 0;
+    while done < data.len() {
+        match crate::wait_sync(file.write(offset + done as u64, &data[done..])) {
+            Ok(0) | Err(_) => return Err(BlockIoError::DriverError),
+            Ok(n) => done = data.len().min(done + n),
+        }
+    }
+    Ok(())
+}
+
+/// Where a request goes: the backing file and an offset in it.
+struct Target {
+    file: Arc<dyn FileOps>,
+    offset: u64,
+    /// The backing file is itself a loop device or a partition of one.
+    stacked: bool,
+}
 
 impl LoopDevice {
     /// Snapshot the backing file and geometry for one transfer, so
@@ -636,7 +824,7 @@ impl LoopDevice {
         lba: u64,
         count: u16,
         write: bool,
-    ) -> Result<(Arc<dyn FileOps>, u64, usize), BlockIoError> {
+    ) -> Result<(Target, usize), BlockIoError> {
         let state = self.state.lock();
         let backing = state.backing.as_ref().ok_or(BlockIoError::DeviceRemoved)?;
         if write && state.read_only() {
@@ -651,7 +839,12 @@ impl LoopDevice {
         {
             return Err(BlockIoError::OutOfRange);
         }
-        Ok((backing.file.clone(), state.offset + start, len as usize))
+        let target = Target {
+            file: backing.file.clone(),
+            offset: state.offset + start,
+            stacked: backing.lower.is_some(),
+        };
+        Ok((target, len as usize))
     }
 }
 
@@ -670,50 +863,46 @@ impl BlockDeviceSync for LoopDevice {
     }
 
     fn read(&self, lba: u64, count: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-        let (file, offset, len) = self.transfer_target(lba, count, false)?;
+        let (target, len) = self.transfer_target(lba, count, false)?;
         let out = out.get_mut(..len).ok_or(BlockIoError::BufferTooSmall)?;
-        let mut done = 0;
-        while done < len {
-            match crate::wait_sync(file.read(offset + done as u64, &mut out[done..])) {
-                Ok(0) => {
-                    // The backing file shrank after binding: the
-                    // span past its end reads as zeroes, as a
-                    // sparse region of the file would.
-                    out[done..].fill(0);
-                    break;
-                }
-                Ok(n) => done += n.min(len - done),
-                Err(_) => return Err(BlockIoError::DriverError),
-            }
+        if stack_low(target.stacked) {
+            let mut data = room_for(len)?;
+            let data = on_another_stack(move || {
+                data.resize(len, 0);
+                read_backing(&*target.file, target.offset, &mut data).map(|()| data)
+            })??;
+            out.copy_from_slice(&data);
+            return Ok(());
         }
-        Ok(())
+        read_backing(&*target.file, target.offset, out)
     }
 
     fn write(&self, lba: u64, count: u16, data: &[u8]) -> Result<(), BlockIoError> {
-        let (file, offset, len) = self.transfer_target(lba, count, true)?;
+        let (target, len) = self.transfer_target(lba, count, true)?;
         let data = data.get(..len).ok_or(BlockIoError::BufferTooSmall)?;
-        let mut done = 0;
-        while done < len {
-            match crate::wait_sync(file.write(offset + done as u64, &data[done..])) {
-                Ok(0) => return Err(BlockIoError::DriverError),
-                Ok(n) => done += n.min(len - done),
-                Err(_) => return Err(BlockIoError::DriverError),
-            }
+        if stack_low(target.stacked) {
+            let mut copy = room_for(len)?;
+            copy.extend_from_slice(data);
+            return on_another_stack(move || write_backing(&*target.file, target.offset, &copy))?;
         }
-        Ok(())
+        write_backing(&*target.file, target.offset, data)
     }
 
     fn flush(&self) -> Result<(), BlockIoError> {
-        let file = {
+        let backing = {
             let state = self.state.lock();
-            state.backing.as_ref().map(|b| b.file.clone())
+            let backing = state.backing.as_ref();
+            backing.map(|b| (b.file.clone(), b.lower.is_some()))
         };
-        match file {
-            Some(file) => {
-                crate::wait_sync(file.fsync(false)).map_err(|_| BlockIoError::DriverError)
-            }
-            None => Ok(()),
+        let Some((file, stacked)) = backing else {
+            return Ok(());
+        };
+        let flush =
+            move || crate::wait_sync(file.fsync(false)).map_err(|_| BlockIoError::DriverError);
+        if stack_low(stacked) {
+            return on_another_stack(flush)?;
         }
+        flush()
     }
 
     fn has_real_flush(&self) -> bool {
@@ -737,7 +926,7 @@ impl BlockDeviceSync for LoopDevice {
     }
 
     fn trim(&self, lba: u64, count: u64) -> Result<(), BlockIoError> {
-        let (file, offset, len) = {
+        let (target, len) = {
             let state = self.state.lock();
             let backing = state.backing.as_ref().ok_or(BlockIoError::DeviceRemoved)?;
             if state.read_only() {
@@ -752,10 +941,24 @@ impl BlockDeviceSync for LoopDevice {
             {
                 return Err(BlockIoError::OutOfRange);
             }
-            (backing.file.clone(), state.offset + start, len)
+            let target = Target {
+                file: backing.file.clone(),
+                offset: state.offset + start,
+                stacked: backing.lower.is_some(),
+            };
+            (target, len)
         };
-        crate::wait_sync(file.fallocate(FALLOC_PUNCH_HOLE_KEEP_SIZE, offset, len))
-            .map_err(|_| BlockIoError::DriverError)
+        let stacked = target.stacked;
+        let punch = move || {
+            let punched = target
+                .file
+                .fallocate(FALLOC_PUNCH_HOLE_KEEP_SIZE, target.offset, len);
+            crate::wait_sync(punched).map_err(|_| BlockIoError::DriverError)
+        };
+        if stack_low(stacked) {
+            return on_another_stack(punch)?;
+        }
+        punch()
     }
 }
 

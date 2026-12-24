@@ -5814,7 +5814,7 @@ fn smoke_intel_adl_admission_refuses_bind() -> TestResult {
         let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
         match intel_adl_admission::probe(mk(intel_adl_admission::ADMISSION_VENDOR, did, class), cap)
         {
-            Err(ProbeError::Other(reason)) => {
+            Err(ProbeError::NotDriven(reason)) => {
                 let Some(admission) = intel_adl_admission::admission_for(did) else {
                     return TestResult::Fail("adl admission entry vanished");
                 };

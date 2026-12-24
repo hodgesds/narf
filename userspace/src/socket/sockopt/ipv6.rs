@@ -321,8 +321,14 @@ impl SocketFile {
         let matches =
             |m: &Ip6McMembership| (ifindex == 0 || m.ifindex == ifindex) && m.group == group;
         if join {
-            if self.options.lock().ext.ipv6_mc_list.iter().any(matches) {
-                return SocketOpResult::Err(SockError::AddrInUse);
+            {
+                let o = self.options.lock();
+                if o.ext.ipv6_mc_list.iter().any(matches) {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                if !self.optmem_has_room(&o, optmem::IPV6_MC_SOCKLIST) {
+                    return SocketOpResult::Err(SockError::NoMemory);
+                }
             }
             // `ip6_mc_find_dev`.
             let dev = if ifindex == 0 {

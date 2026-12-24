@@ -217,22 +217,10 @@ fn frame_in_flight() -> Result<(), &'static str> {
     // The fixtures allow one live interface at a time.
     drop(h);
 
-    use narf_wireless::eapol::{KI_KEY_ACK, KI_KEY_TYPE_PAIRWISE, KI_VERSION_HMAC_SHA1_AES};
     let h = Harness::new(true);
     joined(&h)?;
     h.peer.lock().hold_data = true;
-    let mut m1 = KeyFrame::empty(16);
-    m1.key_information = KI_KEY_TYPE_PAIRWISE | KI_KEY_ACK | KI_VERSION_HMAC_SHA1_AES;
-    m1.key_length = 16;
-    m1.replay_counter = 3;
-    m1.key_nonce = [0xbb; 32];
-    let mut rekey = OWN.to_vec();
-    rekey.extend_from_slice(&AP);
-    rekey.extend_from_slice(&[0x88, 0x8e]);
-    rekey.extend_from_slice(&m1.into_eapol());
-    let wire = h.peer.lock().downlink(&rekey)?;
-    h.model(|io| io.packets.inject(&wire))
-        .map_err(|_| "rekey message 1 descriptor")?;
+    start_rekey(&h)?;
     h.pump();
     if !held(&h) {
         return Err("rekey message 2 was not held in flight");
@@ -249,12 +237,83 @@ fn frame_in_flight() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// Message 1 of a pairwise rekey.
+fn start_rekey(h: &Harness) -> Result<(), &'static str> {
+    use narf_wireless::eapol::{KI_KEY_ACK, KI_KEY_TYPE_PAIRWISE, KI_VERSION_HMAC_SHA1_AES};
+    let mut m1 = KeyFrame::empty(16);
+    m1.key_information = KI_KEY_TYPE_PAIRWISE | KI_KEY_ACK | KI_VERSION_HMAC_SHA1_AES;
+    m1.key_length = 16;
+    m1.replay_counter = 3;
+    m1.key_nonce = [0xbb; 32];
+    let mut rekey = OWN.to_vec();
+    rekey.extend_from_slice(&AP);
+    rekey.extend_from_slice(&[0x88, 0x8e]);
+    rekey.extend_from_slice(&m1.into_eapol());
+    let wire = h.peer.lock().downlink(&rekey)?;
+    h.model(|io| io.packets.inject(&wire))
+        .map_err(|_| "rekey message 1 descriptor")
+}
+/// `rtw89_pci_tx_status` reports a frame without an ACK. mac80211 does nothing
+/// about a key reply then: the access point has it, or repeats its message.
+fn unacknowledged() -> Result<(), &'static str> {
+    let h = Harness::new(true);
+    joined(&h)?;
+    h.model(|io| io.packets.controls.nack.store(true, Ordering::Release));
+    start_rekey(&h)?;
+    h.pump();
+    if h.model(|io| io.packets.controls.nack.load(Ordering::Acquire)) || h.device.closed() {
+        return Err("a key reply without an ACK was not sent or ended the connection");
+    }
+    let expected = traffic(&h, 3)?;
+    h.pump();
+    if h.received() != expected || h.device.closed() {
+        return Err("no data after a key reply without an ACK");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_unacknowledged_key_reply_keeps_the_connection() -> TestResult {
+    unacknowledged().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/receive",
+    smoke_rtw8852b_receive_unacknowledged_key_reply_keeps_the_connection
+);
 fn smoke_rtw8852b_receive_frame_in_flight_keeps_the_connection() -> TestResult {
     frame_in_flight().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!(
     "drivers/wireless/rtw89/receive",
     smoke_rtw8852b_receive_frame_in_flight_keeps_the_connection
+);
+
+/// Traffic that never lets the ring run empty does not hold back a key reply's
+/// commit: after 256 more frames all that came before its receipt is read.
+fn reply_on_a_busy_ring() -> Result<(), &'static str> {
+    let h = Harness::new(true);
+    joined(&h)?;
+    start_rekey(&h)?;
+    // More than a step reads.
+    traffic(&h, 8)?;
+    for _ in 0..2 {
+        traffic(&h, RX_POLL_BUDGET)?;
+        h.device.drain();
+    }
+    let _ = h.received();
+    for _ in 0..12 {
+        traffic(&h, RX_POLL_BUDGET)?;
+        h.device.drain();
+    }
+    if h.received().is_empty() || h.device.closed() {
+        return Err("a busy ring held the receive path behind a key reply");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_busy_ring_commits_the_key_reply() -> TestResult {
+    reply_on_a_busy_ring().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/receive",
+    smoke_rtw8852b_receive_busy_ring_commits_the_key_reply
 );
 
 /// The reorder buffer can release a whole window at once, onto frames that are
@@ -397,12 +456,30 @@ fn session_start_and_end() -> Result<(), &'static str> {
     if h.received() != expected {
         return Err("a DELBA took frames that its session had put in order");
     }
-    let (wire, _) = ordered_amsdu(&h, 1, 3)?;
-    h.model(|io| io.packets.inject_rate(&wire, 0x87))
-        .map_err(|_| "A-MSDU descriptor")?;
-    h.pump();
-    if !h.received().is_empty() || h.device.closed() {
-        return Err("a Block Ack A-MSDU was accepted without a session");
+    // Without the session such an A-MSDU still goes up. The access point gets
+    // one DELBA, reason 38, for it and for all that follow.
+    let answers = |h: &Harness| -> usize {
+        let delba = [3, 2, 0, 0, 38, 0];
+        let peer = h.peer.lock();
+        let actions = peer.actions.iter();
+        actions.filter(|a| a.get(24..) == Some(&delba[..])).count()
+    };
+    if answers(&h) != 0 {
+        return Err("a DELBA was sent for a session that the access point ended");
+    }
+    let mut expected = Vec::new();
+    for n in 1..3u16 {
+        let (wire, frames) = ordered_amsdu(&h, n, 2 * n + 1)?;
+        h.model(|io| io.packets.inject_rate(&wire, 0x87))
+            .map_err(|_| "A-MSDU descriptor")?;
+        expected.extend(frames);
+    }
+    for _ in 0..3 {
+        h.pump();
+    }
+    complete(h.device.apply_edca());
+    if h.received() != expected || answers(&h) != 1 || h.device.closed() {
+        return Err("Block Ack policy data without a session was lost or not answered");
     }
     Ok(())
 }
@@ -412,4 +489,183 @@ fn smoke_rtw8852b_receive_session_start_and_end() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/rtw89/block_ack",
     smoke_rtw8852b_receive_session_start_and_end
+);
+
+/// `addba_request` with the caller's dialog token and session timeout.
+fn addba_token(token: u8, ssn: u16, timeout: u16) -> Vec<u8> {
+    let mut frame = addba_request(0, 64, ssn);
+    frame[26] = token;
+    frame[29..31].copy_from_slice(&timeout.to_le_bytes());
+    frame
+}
+/// A repeated request leaves the session and the frames it holds alone, another
+/// token replaces it, and a DELBA also ends one that is not programmed yet.
+fn session_repeats() -> Result<(), &'static str> {
+    const RATES: [u8; 12] = [0x82, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+    let h = Harness::build(false, true, false, Some(&RATES), true);
+    joined(&h)?;
+    // rtw89_fw_h2c_ba_cam: MAC category, class 0xc, function 0, two words.
+    let cams = || -> usize {
+        h.model(|io| {
+            let packets = io.control.packets();
+            let cam = |p: &&Vec<u8>| p.len() == 16 && p[..2] == [0x31, 0];
+            packets.iter().filter(cam).count()
+        })
+    };
+    // The answer's token and status, and how many BA CAM commands it took.
+    let ask = |frame: &[u8]| -> Result<(Vec<u8>, usize), &'static str> {
+        let (before, actions) = (cams(), h.peer.lock().actions.len());
+        h.model(|io| io.packets.inject(frame))
+            .map_err(|_| "ADDBA descriptor")?;
+        h.pump();
+        complete(h.device.apply_edca());
+        h.pump();
+        let answers = h.peer.lock().actions[actions..].to_vec();
+        let [answer] = answers.as_slice() else {
+            return Err("an ADDBA request got no answer, or more than one");
+        };
+        let answer = answer.get(26..29).ok_or("short ADDBA response")?.to_vec();
+        Ok((answer, cams() - before))
+    };
+    if ask(&addba_token(1, 0, 0))? != (vec![1, 0, 0], 1) {
+        return Err("the first request did not start a session");
+    }
+    let (wire, held) = downlink_seq(&h, 1, 1)?;
+    h.model(|io| io.packets.inject_rate(&wire, 0x87))
+        .map_err(|_| "held MPDU descriptor")?;
+    h.pump();
+    if ask(&addba_token(1, 0, 0))? != (vec![1, 0, 0], 0)
+        || ask(&addba_token(1, 0, 500))? != (vec![1, 37, 0], 0)
+        || !h.received().is_empty()
+    {
+        return Err("a repeated request changed the session or got another answer");
+    }
+    let (wire, first) = downlink_seq(&h, 0, 0)?;
+    h.model(|io| io.packets.inject_rate(&wire, 0x87))
+        .map_err(|_| "missing MPDU descriptor")?;
+    h.pump();
+    if h.received() != vec![first, held] {
+        return Err("a repeated request lost the frames that the session held");
+    }
+    // Stop and start: the TID keeps one BA CAM entry.
+    if ask(&addba_token(2, 100, 0))? != (vec![2, 0, 0], 2) {
+        return Err("a request with a new token did not replace the session");
+    }
+    let (before, actions) = (cams(), h.peer.lock().actions.len());
+    let delba = ba_action(&[3, 2, 0x00, 0x08, 1, 0]);
+    for frame in [&delba, &addba_token(3, 0, 0), &delba] {
+        h.model(|io| io.packets.inject(frame))
+            .map_err(|_| "Block Ack descriptor")?;
+    }
+    h.pump();
+    complete(h.device.apply_edca());
+    h.pump();
+    // Only the old session's entry is cleared; nothing is started or answered.
+    if cams() != before + 1 || h.peer.lock().actions.len() != actions || h.device.closed() {
+        return Err("a DELBA did not end a session that waited for its programming");
+    }
+    // A BlockAckReq without a session gets one DELBA, reason 38.
+    let mut bar = vec![0x84, 0, 0, 0];
+    bar.extend_from_slice(&OWN);
+    bar.extend_from_slice(&AP);
+    bar.extend_from_slice(&[4, 0x30, 0, 0]);
+    for _ in 0..2 {
+        h.model(|io| io.packets.inject(&bar))
+            .map_err(|_| "BAR descriptor")?;
+        h.pump();
+        h.pump();
+    }
+    let answers = h.peer.lock().actions[actions..].to_vec();
+    if answers.len() != 1 || answers[0].get(24..) != Some(&[3, 2, 0, 0x30, 38, 0][..]) {
+        return Err("a BlockAckReq without a session was not refused once");
+    }
+    // A fragmented frame ends the session and is lost; the next one passes.
+    if ask(&addba_token(4, 0, 0))? != (vec![4, 0, 0], 1) {
+        return Err("no session after the refusals");
+    }
+    let actions = h.peer.lock().actions.len();
+    for sequence in 0..2 {
+        let (wire, whole) = downlink_seq(&h, sequence, 7)?;
+        let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+        first[1] |= 4;
+        last[22] |= 1;
+        last.extend_from_slice(&wire[46..]);
+        for part in [&first, &last] {
+            h.model(|io| io.packets.inject(part))
+                .map_err(|_| "fragment descriptor")?;
+        }
+        h.pump();
+        complete(h.device.apply_edca());
+        let expected = if sequence == 0 {
+            Vec::new()
+        } else {
+            vec![whole]
+        };
+        if h.received() != expected || h.device.closed() {
+            return Err("fragments and the session did not behave as in mac80211");
+        }
+    }
+    h.pump();
+    let answers = h.peer.lock().actions[actions..].to_vec();
+    if answers.len() != 1 || answers[0].get(24..) != Some(&[3, 2, 0, 0, 38, 0][..]) {
+        return Err("a fragment did not end its session with one DELBA");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_session_repeats_and_refusals() -> TestResult {
+    session_repeats().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/block_ack",
+    smoke_rtw8852b_receive_session_repeats_and_refusals
+);
+
+/// The DELBA of an ended session that is still to be sent does not go out ahead
+/// of the answer that starts the next one: the access point would end that.
+fn unsent_delba() -> Result<(), &'static str> {
+    const RATES: [u8; 12] = [0x82, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+    let h = Harness::build(false, true, false, Some(&RATES), true);
+    joined(&h)?;
+    let ask = |token: u8| -> Result<(), &'static str> {
+        h.model(|io| io.packets.inject(&addba_token(token, 0, 0)))
+            .map_err(|_| "ADDBA descriptor")?;
+        h.pump();
+        complete(h.device.apply_edca());
+        h.pump();
+        Ok(())
+    };
+    ask(1)?;
+    // Until this frame is done, no answer can go out.
+    h.peer.lock().hold_data = true;
+    uplink(&h, 1400)?;
+    let actions = h.peer.lock().actions.len();
+    let (wire, _) = downlink_seq(&h, 0, 7)?;
+    let mut last = wire[..26].to_vec();
+    last[22] |= 1;
+    last.extend_from_slice(&wire[46..]);
+    h.model(|io| io.packets.inject(&last))
+        .map_err(|_| "fragment descriptor")?;
+    h.pump();
+    ask(2)?;
+    if h.peer.lock().actions.len() != actions {
+        return Err("an answer went out while a frame was in flight");
+    }
+    h.peer.lock().hold_data = false;
+    h.model(|io| io.packets.complete())
+        .map_err(|_| "uplink completion")?;
+    for _ in 0..3 {
+        h.pump();
+    }
+    let answers = h.peer.lock().actions[actions..].to_vec();
+    if answers.len() != 1 || answers[0].get(24..29) != Some(&[3, 1, 2, 0, 0][..]) {
+        return Err("a new session was not answered alone");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_session_replaces_an_unsent_delba() -> TestResult {
+    unsent_delba().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/block_ack",
+    smoke_rtw8852b_receive_session_replaces_an_unsent_delba
 );

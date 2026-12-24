@@ -12,14 +12,13 @@
 //!
 //! NARF has no inode that every open of a file shares, so the counts are in a
 //! table, by [`InodeKey`]. Each superblock has one, so that a filesystem that is
-//! busy does not hold up another. Only a file that is counted is in it.
+//! busy does not hold up another, and mounts that show the same inodes share it
+//! ([`FsInstance::inode_identity`](crate::FsInstance::inode_identity)). Only a file
+//! that is counted is in it.
 //!
 //! [`WriteCount`] is one such use, until it is dropped. An open file description
 //! holds one, and what shares the description shares the count: a `fork` or an
 //! exit of a process with others changes no table.
-//!
-//! LINUX-GAP: a file of an overlay has another key once it was copied up, so who
-//! opened it before is not counted with who opens it after.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;

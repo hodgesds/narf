@@ -48,6 +48,7 @@ mod inet_raw;
 mod ktls;
 mod netlink_port;
 mod netlink_queue;
+mod optmem;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
 mod rtnl_net;
@@ -56,7 +57,7 @@ mod send_room;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
-pub(crate) use ktls::render_tls_stat;
+pub(crate) use ktls::{render_tls_stat, TlsPass, TlsRecv};
 pub(crate) mod packet;
 pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
@@ -1289,6 +1290,8 @@ pub struct SocketFile {
     /// SO_BROADCAST) push down into the kernel TCP/UDP stack when
     /// the socket actually wires up; the rest are passive storage.
     options: IrqSafeSpinLock<SockOptions>,
+    /// What calls being served take of `sk_omem_alloc` (`socket/optmem.rs`).
+    optmem_in_calls: core::sync::atomic::AtomicUsize,
     /// O_NONBLOCK — flipped by sys_fcntl(F_SETFL). recv/send/accept/
     /// connect short-circuit to WouldBlock instead of yielding.
     nonblock: AtomicBool,
@@ -1526,6 +1529,8 @@ pub struct SocketFile {
     /// `NETLINK_S_CONGESTED`: messages were lost, and what was queued before
     /// them has not all been read.
     netlink_congested: AtomicBool,
+    /// The dump that this socket reads (`nlk->cb`).
+    netlink_dump: IrqSafeSpinLock<Option<netlink_queue::RunningDump>>,
     /// Sockets whose unicast to this one waits for room (`nlk->wait`).
     netlink_send_waiters: IrqSafeSpinLock<send_room::SendWaiters>,
     /// Membership in the KERNEL uevent multicast group (group 1) for a
@@ -2626,6 +2631,7 @@ impl SocketFile {
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
+            optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
             pending_error: IrqSafeSpinLock::new(None),
             inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
             inet_err_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -2704,6 +2710,7 @@ impl SocketFile {
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
             netlink_congested: AtomicBool::new(false),
+            netlink_dump: IrqSafeSpinLock::new(None),
             netlink_send_waiters: IrqSafeSpinLock::new(send_room::SendWaiters::default()),
             netlink_uevent_subscribed: AtomicBool::new(false),
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
@@ -3380,6 +3387,7 @@ impl SocketFile {
         if flags & MSG_PEEK == 0 {
             self.netlink_uncharge(packet.payload.len());
         }
+        self.fill_from_netlink_dump();
         let n = buf.len().min(packet.payload.len());
         buf[..n].copy_from_slice(&packet.payload[..n]);
         // Report the ORIGINATING group, not a hardcoded 0. Linux's
@@ -3438,6 +3446,7 @@ impl SocketFile {
         if !peek {
             self.netlink_uncharge(len);
         }
+        self.fill_from_netlink_dump();
         self.netlink_user_recv_creds
             .lock()
             .remove(&crate::handlers::current_task_id());
@@ -3835,6 +3844,14 @@ impl SocketFile {
     /// can report it. Used by connect/send failure paths.
     pub fn set_pending_error(&self, e: SockError) {
         *self.pending_error.lock() = Some(e);
+    }
+
+    /// `do_recvmmsg`: a call that received something ended with `errno`, which
+    /// is for the next receive or `SO_ERROR` (`sk_err`).
+    pub(crate) fn keep_recvmmsg_error(&self, errno: i64) {
+        if errno != errno::EAGAIN {
+            self.set_pending_error(SockError::Stack(errno as i32));
+        }
     }
 
     /// Queue an extended error for `MSG_ERRQUEUE` (IP_RECVERR) and wake pollers
@@ -6672,6 +6689,13 @@ impl SocketFile {
                 }
                 SocketOp::Recv { buf, flags }
             }
+            SocketOp::Recv { buf, flags } if self.is_unix() && self.kind != SOCK_STREAM => {
+                // Likewise, for an error that `recvmmsg` left.
+                if let Some(error) = self.take_pending_error() {
+                    return SocketOpResult::Err(error);
+                }
+                SocketOp::Recv { buf, flags }
+            }
             other => other,
         };
         // An ESP-in-TCP socket's data path (`socket/ulp.rs`).
@@ -8867,12 +8891,13 @@ impl SocketFile {
                     crate::handlers::xdp_prog_fd_resolver,
                 );
                 let admin = self.netlink_admin.lock().clone();
-                for request in netlink_queue::requests(buf, false) {
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
                     // Replies and the multicasts of the mutations that
                     // succeeded, link messages built from the devices
                     // themselves.
-                    let (mut msgs, notifications) =
-                        match narf_net::netlink_route::build_replies_and_notifications_in(
+                    let (mut msgs, notifications) = match answer {
+                        Some(answer) => (answer, Vec::new()),
+                        None => narf_net::netlink_route::build_replies_and_notifications_in(
                             self.net_ns_id(),
                             request,
                             admin.as_ref(),
@@ -8883,12 +8908,11 @@ impl SocketFile {
                                 net_admin: self.netlink_net_admin(),
                                 nets: Some(&**self),
                             },
-                        ) {
-                            Ok(out) => out,
-                            Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                        };
+                        )
+                        .unwrap_or_default(),
+                    };
                     Self::stamp_netlink_reply_portid(&mut msgs, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(msgs) {
+                    if let Err(error) = self.queue_netlink_replies(request, msgs) {
                         return SocketOpResult::Err(error);
                     }
                     for (group, message) in notifications {
@@ -8992,30 +9016,31 @@ impl SocketFile {
                 narf_net::netlink_generic::install_unicast_sink(Self::unicast_netlink_generic);
                 let admin = self.netlink_admin.lock().clone();
                 let endpoint = Arc::new(GenericReplyEndpoint::capture(self, dest_portid));
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = match narf_net::netlink_generic::build_replies_with_endpoint(
-                        request,
-                        narf_net::netlink_generic::ReplyOptions {
-                            ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
-                            cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
-                        },
-                        narf_net::netlink_generic::RequestContext {
-                            net_ns_id: self.net_ns_id(),
-                            admin: admin.as_ref(),
-                            init_net_admin: self.netlink_init_net_admin(),
-                            net_admin: self.netlink_net_admin(),
-                            // Derived per op by the generic-netlink layer.
-                            capable: false,
-                            portid: dest_portid,
-                            ack_cookie: None,
-                        },
-                        endpoint.clone(),
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies = match answer {
+                        Some(answer) => answer,
+                        None => narf_net::netlink_generic::build_replies_with_endpoint(
+                            request,
+                            narf_net::netlink_generic::ReplyOptions {
+                                ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
+                                cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                            },
+                            narf_net::netlink_generic::RequestContext {
+                                net_ns_id: self.net_ns_id(),
+                                admin: admin.as_ref(),
+                                init_net_admin: self.netlink_init_net_admin(),
+                                net_admin: self.netlink_net_admin(),
+                                // Derived per op by the generic-netlink layer.
+                                capable: false,
+                                portid: dest_portid,
+                                ack_cookie: None,
+                            },
+                            endpoint.clone(),
+                        )
+                        .unwrap_or_default(),
                     };
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9117,17 +9142,17 @@ impl SocketFile {
                         |_| None
                     },
                 };
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = match narf_net::netlink_diag::build_replies_in_with(
-                        self.net_ns_id(),
-                        request,
-                        &user,
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies = answer.unwrap_or_else(|| {
+                        narf_net::netlink_diag::build_replies_in_with(
+                            self.net_ns_id(),
+                            request,
+                            &user,
+                        )
+                        .unwrap_or_default()
+                    });
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9182,17 +9207,18 @@ impl SocketFile {
                 }
                 let dest_portid = self.ensure_netlink_portid();
                 let admin = self.netfilter_admin.lock().clone();
-                for request in netlink_queue::requests(buf, true) {
-                    let mut replies = match narf_net::netlink_netfilter::build_replies_authorized(
-                        self.net_ns_id(),
-                        request,
-                        admin.as_ref(),
-                    ) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, true) {
+                    let mut replies = answer.unwrap_or_else(|| {
+                        narf_net::netlink_netfilter::build_replies_authorized(
+                            self.net_ns_id(),
+                            request,
+                            admin.as_ref(),
+                        )
+                        // A batch with a malformed message.
+                        .unwrap_or_default()
+                    });
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9246,13 +9272,12 @@ impl SocketFile {
                     return result;
                 }
                 let dest_portid = self.ensure_netlink_portid();
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = match narf_net::netlink_audit::build_replies(request) {
-                        Ok(replies) => replies,
-                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
+                // `audit_receive` looks at every message itself.
+                for (request, _) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies =
+                        narf_net::netlink_audit::build_replies(request).unwrap_or_default();
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9315,10 +9340,11 @@ impl SocketFile {
                 };
                 // Registry work (self-tests on a template instantiation
                 // included) runs before the state lock is taken.
-                for request in netlink_queue::requests(buf, false) {
-                    let mut replies = narf_net::netlink_crypto::build_replies(request, ctx);
+                for (request, answer) in netlink_queue::requests(buf, dest_portid, false) {
+                    let mut replies = answer
+                        .unwrap_or_else(|| narf_net::netlink_crypto::build_replies(request, ctx));
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
-                    if let Err(error) = self.queue_netlink_replies(replies) {
+                    if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
                     }
                 }
@@ -9816,6 +9842,9 @@ impl SocketFile {
             if o.ext.filter_locked {
                 return SocketOpResult::Err(SockError::PermDenied);
             }
+            if !self.optmem_has_room(&o, optmem::filter_size(program.insns().len())) {
+                return SocketOpResult::Err(SockError::NoMemory);
+            }
             o.classic_filter = Some(Arc::new(program));
             o.bpf_filter = None;
             return SocketOpResult::Ok(0);
@@ -9836,8 +9865,12 @@ impl SocketFile {
                 Ok(prog) => prog,
                 Err(e) => return SocketOpResult::Err(SockError::Stack(e)),
             };
-            // `__sk_attach_prog`: the new filter replaces the old one.
+            // `__sk_attach_prog`: the new filter replaces the old one, once
+            // there is option memory for both (`sk_filter_charge`).
             let mut o = self.options.lock();
+            if !self.optmem_has_room(&o, optmem::filter_size(prog.len())) {
+                return SocketOpResult::Err(SockError::NoMemory);
+            }
             o.bpf_filter = Some(prog);
             o.classic_filter = None;
             return SocketOpResult::Ok(0);
@@ -16248,15 +16281,6 @@ fn autobind_name() -> Vec<u8> {
             return name;
         }
     }
-}
-
-/// May a send carry `len` bytes of control messages (`____sys_sendmsg`)? Up
-/// to `sizeof(ctl)` bytes stay on the stack there; more come from
-/// `sock_kmalloc`, which keeps a socket below `net.core.optmem_max`.
-pub(crate) fn sock_control_fits(len: usize) -> bool {
-    /// `unsigned char ctl[sizeof(struct cmsghdr) + 20]`.
-    const STACK_CONTROL: usize = 36;
-    len <= STACK_CONTROL || len < narf_filesystem::procfs::sys_net::optmem_max()
 }
 
 // ── ZC fast-path: registered buffer pool ────────────────────────
