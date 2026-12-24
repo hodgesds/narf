@@ -1887,7 +1887,7 @@ fn smoke_net_e1000_arp_round_trip() -> TestResult {
     // e1000, drain RX hunting for an ARP reply from QEMU's
     // gateway. Validates the new packet stack against the live
     // network driver.
-    use narf_drivers_net::e1000;
+    use narf_drivers_net_e1000::e1000;
     use narf_net::pkt::*;
     if !e1000::is_probed() {
         return TestResult::Skip("e1000 not probed");
@@ -2449,7 +2449,7 @@ kernel_test!(smoke_numa_mempolicy_bind_steers_alloc);
 // migrated to `audio/src/tests.rs` (subsystem `audio`).
 
 fn smoke_drivers_net_nic_model_ids() -> TestResult {
-    use narf_drivers_net::{NicCaps, NicModel};
+    use narf_drivers_net_core::{NicCaps, NicModel};
 
     // PCI vendor-id sanity.
     let e1000 = NicModel::IntelE1000.primary_pci_id();
