@@ -1873,7 +1873,12 @@ fn live_aps() -> CpuMask {
 /// Spawn probe `slot` preferring `cpu` and wait until it has run once and is
 /// parked there.
 fn park_probe_on_real_cpu(slot: usize, cpu: usize) -> bool {
-    crate::spawn_with_spec(Probe { slot, parks: 1 }, any_cpu_preferring(cpu));
+    park_probe_among(slot, cpu, any_cpu_preferring(cpu))
+}
+
+/// [`park_probe_on_real_cpu`] with an affinity of its own.
+fn park_probe_among(slot: usize, cpu: usize, spec: TaskSpec) -> bool {
+    crate::spawn_with_spec(Probe { slot, parks: 1 }, spec);
     wait_for(1_000_000_000, || {
         polls(slot) == 1
             && PROBE_WAKER[slot]
@@ -2776,6 +2781,149 @@ fn smoke_scheduler_wake_on_moves_wakee() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/wake_on", smoke_scheduler_wake_on_moves_wakee);
+
+/// Three real APs or more, of which `small` is made the only small CPU of the
+/// machine until this goes.
+struct SmallCpu {
+    small: usize,
+    aps: CpuMask,
+}
+
+impl SmallCpu {
+    fn choose() -> Result<Self, &'static str> {
+        let aps = live_aps();
+        let small = aps.first().filter(|_| aps.count() >= 3);
+        let small = small.ok_or("needs three APs that really came up")?;
+        if crate::topology::current().asym_capacity() {
+            return Err("the CPUs are of unequal capacity as they are");
+        }
+        // Let what earlier tests did on that CPU decay: a new task starts with
+        // a share of what is left of it.
+        narf_time::busy_wait_cycles(narf_time::ns_to_cycles(100_000_000));
+        Ok(Self { small, aps })
+    }
+
+    /// The APs, but starting on the small one.
+    fn spec(&self) -> TaskSpec {
+        TaskSpec {
+            affinity: Affinity {
+                allowed: CpuSet::from_mask(self.aps),
+                preferred: Some(CpuId(self.small as u32)),
+            },
+            ..TaskSpec::kernel_any()
+        }
+    }
+
+    fn shrink(&self, capacity: u64) {
+        crate::cpu_capacity::set_cpu_capacity(self.small as u32, capacity, 1024);
+        crate::cpu_capacity::rebuild_sched_domains();
+    }
+}
+
+impl Drop for SmallCpu {
+    fn drop(&mut self) {
+        self.shrink(1024);
+        reset_probes();
+    }
+}
+
+/// `asym_fits_cpu` in `select_idle_sibling`: a wakee whose own CPU is idle, but
+/// smaller than what the task used, runs on a bigger CPU.
+fn smoke_scheduler_wake_leaves_a_cpu_that_is_too_small() -> TestResult {
+    static WOKEN: AtomicBool = AtomicBool::new(false);
+    reset_probes();
+    let cpus = match SmallCpu::choose() {
+        Ok(cpus) => cpus,
+        Err(why) => return TestResult::Skip(why),
+    };
+    WOKEN.store(false, Ordering::Release);
+    // A new task counts as using half of its CPU.
+    if !park_probe_among(0, cpus.small, cpus.spec()) {
+        return TestResult::Fail("the AP did not run and park a task enqueued onto it");
+    }
+    let Some(waker) = take_waker(0) else {
+        return TestResult::Fail("probe published no waker");
+    };
+    cpus.shrink(1);
+    crate::enable_work_stealing();
+    // The harness has interrupts masked, where a wake places nothing. Another
+    // AP wakes the task.
+    let waking = cpus.aps.without(cpus.small).first().unwrap_or(0);
+    crate::spawn_with_spec(
+        async move {
+            waker.wake();
+            WOKEN.store(true, Ordering::Release);
+        },
+        TaskSpec {
+            affinity: Affinity::pinned(CpuId(waking as u32)),
+            ..TaskSpec::kernel_any()
+        },
+    );
+    let ran = wait_for(1_000_000_000, || {
+        WOKEN.load(Ordering::Acquire) && polls(0) == 2
+    });
+    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    let small = cpus.small;
+    drop(cpus);
+    if !ran {
+        return TestResult::Fail("a task woken on a small CPU did not run");
+    }
+    if ran_on == small {
+        return TestResult::Fail("a task woke up on an idle CPU that is too small for it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_wake_leaves_a_cpu_that_is_too_small
+);
+
+/// `check_misfit_status` and `active_load_balance_cpu_stop`: a task that runs
+/// on and on, alone on a small CPU, is moved to a bigger one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_scheduler_misfit_task_leaves_a_small_cpu() -> TestResult {
+    static STARTED_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
+    static WENT_TO: AtomicUsize = AtomicUsize::new(NO_CPU);
+    reset_probes();
+    let cpus = match SmallCpu::choose() {
+        Ok(cpus) => cpus,
+        Err(why) => return TestResult::Skip(why),
+    };
+    STARTED_ON.store(NO_CPU, Ordering::Release);
+    WENT_TO.store(NO_CPU, Ordering::Release);
+    cpus.shrink(400);
+    crate::enable_work_stealing();
+    let id = crate::spawn_stackful_with_spec(
+        async {
+            let first = narf_lib::percpu::current_cpu();
+            STARTED_ON.store(first, Ordering::Release);
+            let _ = wait_for(2_000_000_000, || narf_lib::percpu::current_cpu() != first);
+            WENT_TO.store(narf_lib::percpu::current_cpu(), Ordering::Release);
+        },
+        cpus.spec(),
+        crate::StackfulOptions::default(),
+    );
+    let done = wait_for(3_000_000_000, || WENT_TO.load(Ordering::Acquire) != NO_CPU);
+    // Let it finish before the next test resets the queues.
+    let _ = wait_for(1_000_000_000, || crate::task_affinity(id).is_none());
+    let small = cpus.small;
+    drop(cpus);
+    if !done {
+        return TestResult::Fail("the busy task never came to an end");
+    }
+    if STARTED_ON.load(Ordering::Acquire) != small {
+        return TestResult::Skip("the task did not start on the small CPU");
+    }
+    if WENT_TO.load(Ordering::Acquire) == small {
+        return TestResult::Fail("a task that needs a bigger CPU stayed on a small one");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_misfit_task_leaves_a_small_cpu
+);
 
 /// Runs `ticks` times; each run takes one timer tick's balance decision and
 /// then comes back to the executor still runnable, as a preempted task does.

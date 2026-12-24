@@ -1820,11 +1820,10 @@ pub(crate) fn request_current_sync_requeue(target_cpu: u32) {
     }
 }
 
-/// The running task's [`crate::cputime::TaskCputime::contribution`], which is
-/// nothing when it runs without an account. `None` for a realtime or deadline
-/// task, and when no task runs on a stack of its own here.
+/// Read the running task. `None` for a realtime or deadline task, and when no
+/// task runs on a stack of its own here.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn current_fair_contribution() -> Option<(u64, u64)> {
+fn read_current_fair<R>(read: impl FnOnce(&KernelTask) -> R) -> Option<R> {
     let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
     if task.is_null() {
         return None;
@@ -1839,10 +1838,37 @@ pub(crate) fn current_fair_contribution() -> Option<(u64, u64)> {
     {
         return None;
     }
-    let contribution = task_wake_cell(task)
-        .and_then(|cell| cell.cputime.as_deref())
-        .map_or((0, 0), crate::cputime::TaskCputime::contribution);
-    Some(contribution)
+    Some(read(task))
+}
+
+/// The running task's [`crate::cputime::TaskCputime::contribution`], which is
+/// nothing when it runs without an account. `None` as for
+/// [`read_current_fair`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn current_fair_contribution() -> Option<(u64, u64)> {
+    read_current_fair(|task| {
+        task_wake_cell(task)
+            .and_then(|cell| cell.cputime.as_deref())
+            .map_or((0, 0), crate::cputime::TaskCputime::contribution)
+    })
+}
+
+/// Linux `task_util_est` of the running task. `None` as for
+/// [`read_current_fair`], when it runs without an account, and for a user task
+/// while those are kept on one CPU: then it has nowhere else to go, however
+/// much it needs.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn current_fair_util() -> Option<u64> {
+    read_current_fair(|task| {
+        if task.user_scheduling.is_some() && !crate::user_task_smp_enabled() {
+            return None;
+        }
+        let cell = task_wake_cell(task)?;
+        cell.cputime
+            .as_deref()
+            .map(crate::cputime::TaskCputime::util_est)
+    })
+    .flatten()
 }
 
 /// Continue the running task on `target`: Linux `stop_one_cpu` with

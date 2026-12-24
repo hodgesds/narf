@@ -54,6 +54,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::topology::{ActivePush, CpuView, SchedTopology};
 
+#[cfg(feature = "kernel-test")]
+mod tests;
+
 /// Linux `SCHED_CAPACITY_SCALE`: the capacity of the machine's best CPU, and
 /// of every CPU of a machine whose CPUs are equal.
 pub const SCHED_CAPACITY_SCALE: u32 = 1024;
