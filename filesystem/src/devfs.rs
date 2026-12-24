@@ -33,11 +33,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::devfs_vt::{
-    vt_keyboard_ioctl, KDFONTOP, KDGKBDIACR, KDGKBDIACRUC, KDGKBENT, KDGKBMETA, KDGKBSENT,
-    KDGKBTYPE, KDSKBDIACR, KDSKBDIACRUC, KDSKBENT, KDSKBMETA, KDSKBSENT,
-};
-
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
 };
@@ -1829,14 +1824,12 @@ impl FileOps for DevConsole {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 crate::vt::set_kbd_mode(this_vt, arg as u32)
-                    .map(|()| 0)
-                    .map_err(|()| crate::FsError::InvalidData)
+                    .map_err(|()| crate::FsError::InvalidData)?;
+                // `tty_ldisc_flush`.
+                self.port().flush_input();
+                Ok(0)
             }
             KDSIGACCEPT => crate::console_tty::kdsigaccept(self.port(), arg),
-            KDGKBTYPE | KDGKBMETA | KDSKBMETA | KDGKBENT | KDSKBENT | KDGKBSENT | KDSKBSENT
-            | KDGKBDIACR | KDGKBDIACRUC | KDSKBDIACR | KDSKBDIACRUC | KDFONTOP => {
-                vt_keyboard_ioctl(self.port(), this_vt, cmd, arg)
-            }
             KDSETMODE => {
                 if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
@@ -1927,7 +1920,7 @@ impl FileOps for DevConsole {
                     .map(|()| 0)
                     .map_err(|()| crate::FsError::InvalidData)
             }
-            _ => Err(crate::FsError::Unsupported),
+            _ => crate::console_tty::keyboard_ioctl(self.port(), cmd, arg),
         }
     }
 }

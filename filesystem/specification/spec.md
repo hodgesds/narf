@@ -1852,19 +1852,32 @@ Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground
 before a VT tty is read or polled, and before the foreground VT or its keyboard
-mode changes; in mode `K_OFF` they are dropped. `console_tty::keyboard_work`,
+mode changes. What a key does is in the key maps, function strings and accents
+(`vt::set_kbent`, `set_func`, `set_accents`: `KDSKBENT`, `KDSKBSENT`,
+`KDSKBDIACR[UC]`), which every VT shares and which are those of Linux's
+`defkeymap.map` at boot: Shift, Ctrl, Alt and AltGr choose the map, and the entry
+types a character in the VT's mode (`K_UNICODE`: UTF-8, `K_XLATE`: one byte), a
+string or a cursor sequence, combines with the next character, or asks for one of
+the switches below. In `K_RAW` and `K_MEDIUMRAW` a key types its code, pressed and
+released, and in `K_OFF` nothing. Caps, Num and Scroll Lock, the locked modifiers
+and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's own
+(`KDGKBLED`, `KDSKBLED`). `console_tty::keyboard_work`,
 which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
 must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
 the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
-and in the modes `K_XLATE` and `K_UNICODE` Alt+Fn, Ctrl+Alt+Fn, Alt+Left and
-Alt+Right switch to a VT that was opened before (`set_console`), and Ctrl+Alt+Del
-calls the hook of `install_ctrl_alt_del_hook`. While `VT_LOCKSWITCH` holds, no key
+and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
+switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
+the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
+`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
 and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);
 `console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
 `tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
 its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
+`VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
+the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
+for the state of the console.
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
@@ -1894,8 +1907,8 @@ it lives with the syscall layer's tables, reached through the hooks of
 `console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
 is-it-the-caller's, detach, session id). Other objects retain the default
 `None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
-`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
-`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+`VT_WAITACTIVE`, `VT_SETACTIVATE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBLED`, `KDSETLED`, `KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
 need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
 `CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
 `KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need

@@ -4916,7 +4916,7 @@ one handler serves several i386 entry points, from `TrapContext::ia32_abi()`
 (`time32`: `clock_gettime32`'s `struct old_timespec32`). `uname` reports
 machine "i686" to a task whose personality domain is PER_LINUX32, on either
 ABI. `compat_sys_ioctl` passes the inode-flags pair (renumbered) and the
-layout-compatible generic and tty commands, and answers ENOTTY (after EBADF)
+layout-compatible generic, tty and VT commands, and answers ENOTTY (after EBADF)
 for every other command until its `compat_ioctl` conversion exists. i386
 mmap keeps every result below `TASK_SIZE_32` (ENOMEM for a fixed range past
 it; a mapping a 64-bit address space hands back above it is undone).

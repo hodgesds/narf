@@ -347,6 +347,9 @@ const L_ECHOKE: u32 = 0x0000_0800;
 const L_IEXTEN: u32 = 0x0000_8000;
 const L_EXTPROC: u32 = 0x0001_0000;
 // c_iflag bits (`termbits-common.h` + `termbits.h`).
+const I_IGNBRK: u32 = 0x0000_0001;
+const I_BRKINT: u32 = 0x0000_0002;
+const I_PARMRK: u32 = 0x0000_0008;
 const I_ISTRIP: u32 = 0x0000_0020;
 const I_INLCR: u32 = 0x0000_0040;
 const I_IGNCR: u32 = 0x0000_0080;
@@ -432,6 +435,18 @@ impl Termios {
     }
 
     // ── c_iflag ───────────────────────────────────────────────────────
+    /// IGNBRK: ignore a break.
+    pub fn ignbrk(&self) -> bool {
+        self.iflag() & I_IGNBRK != 0
+    }
+    /// BRKINT: a break sends SIGINT.
+    pub fn brkint(&self) -> bool {
+        self.iflag() & I_BRKINT != 0
+    }
+    /// PARMRK: a break is `\377 \0 \0`, not a NUL.
+    pub fn parmrk(&self) -> bool {
+        self.iflag() & I_PARMRK != 0
+    }
     /// ISTRIP: clear the 8th bit of every input byte.
     pub fn istrip(&self) -> bool {
         self.iflag() & I_ISTRIP != 0

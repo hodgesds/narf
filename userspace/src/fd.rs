@@ -1844,9 +1844,8 @@ pub const KDGKBMODE: u32 = 0x4B44;
 /// Validated and stored per VT (`narf_filesystem::vt`).
 pub const KDSKBMODE: u32 = 0x4B45;
 /// `ioctl(fd, KDSIGACCEPT, int)` — nominate the signal delivered on the
-/// magic "keyboard request" (kbrequest) SysRq. systemd-PID-1 arms this
-/// on `/dev/console` during early init; accepted and ignored (NARF has
-/// no VT kbrequest source to route through it).
+/// magic "keyboard request" (kbrequest), the `KeyboardSignal` of a key map.
+/// systemd-PID-1 arms this on `/dev/console` during early init.
 pub const KDSIGACCEPT: u32 = 0x4B4E;
 /// `ioctl(fd, KDGETMODE, &int)` — query the VT graphics/text mode. agetty
 /// on a Linux VT probes this.
@@ -2242,8 +2241,9 @@ impl FileOps for ConsoleFile {
                     return Err(FsError::OperationNotPermitted);
                 }
                 narf_filesystem::vt::set_kbd_mode(console_port().ioctl_vt(), arg as u32)
-                    .map(|()| 0)
-                    .map_err(|()| FsError::InvalidData)
+                    .map_err(|()| FsError::InvalidData)?;
+                console_port().flush_input();
+                Ok(0)
             }
             KDGKBMODE => {
                 // `vt_do_kdgkbmode` for the console's VT. This used to report
@@ -2405,7 +2405,7 @@ impl FileOps for ConsoleFile {
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
-            _ => Err(FsError::Unsupported),
+            _ => narf_filesystem::console_tty::keyboard_ioctl(console_port(), cmd, arg),
         }
     }
 }

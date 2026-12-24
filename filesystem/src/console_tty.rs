@@ -12,7 +12,8 @@
 //! read the keyboard. Neither sees the other's input or output; only the
 //! kernel log (printk) goes to every registered console. Every VT is a tty of
 //! its own too ([`vt_port`]), with all of the above to itself; what they share
-//! is the keyboard, whose keys go to the VT in the foreground (`route_keys`).
+//! is the keyboard, whose keys go to the VT in the foreground (`route_keys`) and
+//! type there what the key map says ([`crate::vt`]).
 //! Each of these ttys is a [`TtyPort`].
 //!
 //! Probed UARTs beyond the console UART get data ttys on the same
@@ -334,12 +335,18 @@ impl TtyPort {
             Some(_) => 0x1A,
             None => return false,
         };
+        self.signal_foreground(b);
+        true
+    }
+
+    /// `__isig`: the signal that the hooks know as the character `b`.
+    fn signal_foreground(&self, b: u8) {
         let pgrp = self.fg_pgrp();
         if pgrp == 0 {
             if LAST_READ.load(Ordering::Acquire) == self.tty_id() {
                 signal_hook_consumes(b);
             }
-            return true;
+            return;
         }
         let raw = SIGNAL_PGRP_HOOK.load(Ordering::Acquire);
         if raw != 0 {
@@ -348,7 +355,27 @@ impl TtyPort {
             let hook: fn(u64, u8) -> bool = unsafe { core::mem::transmute(raw) };
             hook(pgrp, b);
         }
-        true
+    }
+
+    /// `n_tty_receive_break`: the Break key is ignored with `IGNBRK`, sends SIGINT
+    /// with `BRKINT`, and is a NUL otherwise, marked with `PARMRK`.
+    fn receive_break(&self) {
+        let t = *self.termios.lock().get_or_insert_with(Termios::default);
+        if t.ignbrk() {
+            return;
+        }
+        if t.brkint() {
+            let mut state = self.discipline.lock();
+            self.signal_foreground(0x03);
+            if !t.noflsh() {
+                state.ready.clear();
+                state.line.clear();
+                self.drop_queued_input();
+            }
+            return;
+        }
+        let bytes: &[u8] = if t.parmrk() { &[0xff, 0, 0] } else { &[0] };
+        self.keys.lock().extend(bytes);
     }
 
     /// Pull the device's next input byte: the UART's received bytes for
@@ -861,26 +888,18 @@ pub(crate) fn deliver_keys(active: u32) {
     if narf_input::pending_keys() == 0 {
         return;
     }
-    // `kbd_keycode`: the keyboard is off, its keys type nothing here.
-    let mode = crate::vt::kbd_mode(active);
-    let off = mode == crate::vt::K_OFF;
-    let translates = matches!(mode, crate::vt::K_XLATE | crate::vt::K_UNICODE);
     let mut keys = vt_port(active).keys.lock();
+    let mut typed = Vec::new();
     // What is queued now: a key that comes later wakes the readers again.
     for _ in 0..narf_input::pending_keys() {
         let Some(k) = narf_input::pop_key() else {
             break;
         };
-        if let Some(act) = act_key(&k).filter(|_| translates) {
-            ACT_KEYS.lock().push(act);
-            continue;
+        if let Some(act) = crate::vt::press_key(active, &k, &mut typed) {
+            ACT_KEYS.lock().push((active, act));
         }
-        if off || !k.pressed || keys.len() >= VT_KEYS_MAX {
-            continue;
-        }
-        if let Some(b) = narf_input::key_to_ascii(k.code, k.modifiers) {
-            keys.push_back(b);
-        }
+        let room = VT_KEYS_MAX.saturating_sub(keys.len());
+        keys.extend(typed.drain(..).take(room));
     }
 }
 
@@ -891,6 +910,10 @@ pub(crate) enum ActKey {
     Switch(SwitchKey),
     /// `Boot`: Ctrl+Alt+Del.
     Boot,
+    /// `KeyboardSignal`: the signal of `KDSIGACCEPT`.
+    Spawn,
+    /// `Break`.
+    Break,
 }
 
 /// Where a key asks to switch to.
@@ -902,38 +925,13 @@ pub(crate) enum SwitchKey {
     Previous,
     /// `Incr_Console`.
     Next,
+    /// `Last_Console`.
+    Last,
 }
 
-/// Such keys, until [`keyboard_work`] acts on them.
-static ACT_KEYS: IrqSafeSpinLock<Vec<ActKey>> = IrqSafeSpinLock::new(Vec::new());
-
-/// What `defkeymap.map` has on a key: Alt+Fn and Ctrl+Alt+Fn for VT n, Alt+Left
-/// and Alt+Right for the VTs beside this one, and Ctrl+Alt+Del.
-fn act_key(k: &narf_input::KeyEvent) -> Option<ActKey> {
-    use narf_input::{KeyCode, Modifiers};
-    let held = |modifier| k.modifiers.contains(modifier);
-    if !k.pressed || !held(Modifiers::ALT) || held(Modifiers::SHIFT) {
-        return None;
-    }
-    match k.code {
-        KeyCode::Left if !held(Modifiers::CTRL) => {
-            return Some(ActKey::Switch(SwitchKey::Previous));
-        }
-        KeyCode::Right if !held(Modifiers::CTRL) => return Some(ActKey::Switch(SwitchKey::Next)),
-        KeyCode::Delete | KeyCode::KpDot if held(Modifiers::CTRL) => return Some(ActKey::Boot),
-        _ => {}
-    }
-    let code = k.code as u32;
-    let first = KeyCode::F1 as u32;
-    // F11 and F12 are not next to the others.
-    let n = match k.code {
-        KeyCode::F11 => 11,
-        KeyCode::F12 => 12,
-        _ if (first..first + 10).contains(&code) => code - first + 1,
-        _ => return None,
-    };
-    Some(ActKey::Switch(SwitchKey::To(n)))
-}
+/// Such keys and the VT that each was pressed on, until [`keyboard_work`] acts on
+/// them.
+static ACT_KEYS: IrqSafeSpinLock<Vec<(u32, ActKey)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// What the keyboard handler does with a key whether or not anybody reads: the
 /// key goes to the VT in the foreground, an INTR, QUIT or SUSP character signals
@@ -947,13 +945,22 @@ pub fn keyboard_work() {
     });
     vt_port(active).signal_chars();
     SERIAL.signal_chars();
-    let switches = acts.iter().filter_map(|act| match *act {
+    for &(vt, act) in &acts {
+        if act == ActKey::Break {
+            vt_port(vt).receive_break();
+        }
+    }
+    let asked = |want: ActKey| acts.iter().any(|&(_, act)| act == want);
+    let switches = acts.iter().filter_map(|&(_, act)| match act {
         ActKey::Switch(to) => Some(to),
-        ActKey::Boot => None,
+        ActKey::Boot | ActKey::Spawn | ActKey::Break => None,
     });
     crate::vt::activate_by_keys(active, switches);
-    if acts.contains(&ActKey::Boot) {
+    if asked(ActKey::Boot) {
         ctrl_alt_del();
+    }
+    if asked(ActKey::Spawn) {
+        crate::vt::spawn_con();
     }
 }
 
@@ -1382,7 +1389,7 @@ pub fn tiocsctty(port: &TtyPort, arg: usize, readable: bool) -> Result<(), crate
 
 /// `current->signal->tty == tty`. Without session tables (early boot) the
 /// terminal is the caller's own.
-fn is_callers_ctty(port: &TtyPort) -> bool {
+pub(crate) fn is_callers_ctty(port: &TtyPort) -> bool {
     let raw = CTTY_OWNS_HOOK.load(Ordering::Acquire);
     if raw == 0 {
         return true;
@@ -1401,8 +1408,17 @@ pub fn vt_perm(port: &TtyPort) -> bool {
     is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
 }
 
-/// `KDSIGACCEPT`: the caller asks for signal `arg` at a kbrequest. NARF has no
-/// keyboard source to send it from, so this only answers.
+/// The ioctls about the keyboard and the font of a VT that `vt_k_ioctl` has
+/// beside the modes. A UART has none.
+pub fn keyboard_ioctl(port: &TtyPort, cmd: u32, arg: usize) -> Result<u64, crate::FsError> {
+    match port.vt() {
+        Some(vt) => crate::devfs_vt::vt_keyboard_ioctl(port, vt, cmd, arg),
+        None => Err(crate::FsError::Unsupported),
+    }
+}
+
+/// `KDSIGACCEPT`: the caller asks for signal `arg` when a `KeyboardSignal` key is
+/// pressed.
 pub fn kdsigaccept(port: &TtyPort, arg: usize) -> Result<u64, crate::FsError> {
     const CAP_KILL: u32 = 5;
     const SIGKILL: usize = 9;
@@ -1412,6 +1428,7 @@ pub fn kdsigaccept(port: &TtyPort, arg: usize) -> Result<u64, crate::FsError> {
     if !(1..=64).contains(&arg) || arg == SIGKILL {
         return Err(crate::FsError::InvalidData);
     }
+    crate::vt::accept_spawn(arg as i16);
     Ok(0)
 }
 
@@ -1777,18 +1794,69 @@ fn smoke_console_keys_switch_vts() -> narf_kernel_test::TestResult {
     let _ = crate::vt::set_kbd_mode(2, crate::vt::K_UNICODE);
     push(KeyCode::Right, Modifiers::ALT);
     let twice = press(KeyCode::Right, Modifiers::ALT);
+    // `Last_Console` on F3: from 12 back to 2, which is not VT 1.
+    let _ = crate::vt::activate(2);
+    let _ = crate::vt::activate(12);
+    let mapped = crate::vt::set_kbent(12, KeyCode::F3 as u8, 0, 0x0206, true).is_ok();
+    let last = press(KeyCode::F3, Modifiers::EMPTY);
     let typed = [1, 2, 12].map(|n| vt_port(n).keys.lock().len());
     crate::vt::__reset_for_test();
     __test_reset_cooked();
     if seen != [2, 2, 12, 1, 12, 2, 2] || twice != 1 {
         return TestResult::Fail("a key did not switch to its VT");
     }
-    if off != 2 || typed != [0; 3] {
+    if !mapped || last != 2 {
+        return TestResult::Fail("Last_Console did not go back to the VT before");
+    }
+    // F1 alone types `ESC [ [ A`.
+    if off != 2 || typed != [0, 4, 0] {
         return TestResult::Fail("a switch key worked with K_OFF, or typed something");
     }
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/console", smoke_console_keys_switch_vts);
+
+/// The Break key does what `IGNBRK`, `BRKINT` and `PARMRK` say.
+fn smoke_console_break_key_follows_the_termios() -> narf_kernel_test::TestResult {
+    use narf_input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+    use narf_kernel_test::TestResult;
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+    crate::vt::__reset_for_test();
+    __test_reset_raw();
+    let port = vt_port(1);
+    // No such group: the signal goes nowhere.
+    port.set_fg_pgrp(0x7fff_0001);
+    let mut ok = crate::vt::set_kbent(1, KeyCode::F4 as u8, 0, 0x0205, true).is_ok();
+    // IGNBRK, BRKINT, PARMRK, none.
+    let cases: [(u32, &[u8]); 4] = [(1, b"a"), (2, b""), (8, b"a\xff\0\0"), (0, b"a\0")];
+    for (iflag, want) in cases {
+        let mut raw = port.termios();
+        raw[..4].copy_from_slice(&iflag.to_ne_bytes());
+        port.set_termios(raw);
+        for code in [KeyCode::A, KeyCode::F4] {
+            let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
+                code,
+                pressed: true,
+                modifiers: Modifiers::EMPTY,
+            }));
+        }
+        keyboard_work();
+        let mut buf = [0u8; 8];
+        let len = port.read_into(&mut buf);
+        ok &= &buf[..len] == want;
+    }
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    if !ok {
+        return TestResult::Fail("the Break key did not do what the termios says");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/console",
+    smoke_console_break_key_follows_the_termios
+);
 
 /// `tcflush(TCIFLUSH)` drops what was typed and not read, the part of a line
 /// that is being edited too, on that VT alone.
