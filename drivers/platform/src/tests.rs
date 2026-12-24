@@ -355,6 +355,7 @@ fn fx_zone98() -> alloc::vec::Vec<u8> {
 /// the zone to FAN9.
 /// Plus Device(FAN9) { _HID="PNP0C0B", FANL=0xFF, FONS=0, _FIF,
 /// _ON, _OFF, _FSL } with observable actuation state.
+#[cfg(feature = "kernel-test")]
 fn fx_zone99_fan9() -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut zone = Vec::new();
@@ -495,6 +496,7 @@ fn smoke_acpi_thermal_discovery() -> TestResult {
 }
 kernel_test_in!("drivers/platform/thermal", smoke_acpi_thermal_discovery);
 
+#[cfg(feature = "kernel-test")]
 fn smoke_thermal_loop_end_to_end() -> TestResult {
     use narf_power::thermal::ThermalState;
 
@@ -605,6 +607,7 @@ fn smoke_thermal_loop_end_to_end() -> TestResult {
     }
     TestResult::Pass
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!("drivers/platform/thermal", smoke_thermal_loop_end_to_end);
 
 // ── Vendor fan controls ──────────────────────────────────────────

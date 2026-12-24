@@ -1325,7 +1325,7 @@ mod drain_resync_tests {
 
 #[cfg(feature = "kernel-test")]
 mod global_lock_tests {
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
     use narf_aml::oregion::{ec_global_lock, set_ec_global_lock, try_acquire_ec_txn_gate};
     use narf_aml::sync::{acquire_global_lock, release_global_lock};
     use narf_kernel_test::{kernel_test_in, TestResult};
