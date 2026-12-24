@@ -71,12 +71,12 @@
 //!
 //! `bond_tick` (MII carrier polling, ARP probes, LACP periodic
 //! transmission, updelay/downdelay gating) and `bond_peer_notify`
-//! have no caller yet; failover follows carrier events.
-//! Balance-alb rewrites ARP replies to the least-loaded slave's
-//! MAC. Per-bond sysfs `bonding/*` show/store lives here
+//! have no caller yet; failover follows carrier events. Per-bond sysfs `bonding/*` show/store lives here
 //! (`bonding_sysfs_show`/`store`); frame wires it into sysfs.
 
 extern crate alloc;
+
+mod hash;
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -153,7 +153,9 @@ pub const BOND_XMIT_POLICY_LAYER34: u8 = 1;
 pub const BOND_XMIT_POLICY_LAYER23: u8 = 2;
 pub const BOND_XMIT_POLICY_ENCAP23: u8 = 3;
 pub const BOND_XMIT_POLICY_ENCAP34: u8 = 4;
+pub const BOND_XMIT_POLICY_VLAN_SRCMAC: u8 = 5;
 
+const EPERM: i32 = 1;
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const EEXIST: i32 = 17;
@@ -410,7 +412,7 @@ fn bond_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
             }
         }
         if let Some(policy) = data.xmit_hash_policy {
-            if policy > BOND_XMIT_POLICY_ENCAP34 {
+            if policy > BOND_XMIT_POLICY_VLAN_SRCMAC {
                 link_ops::set_extack("bonding: Invalid xmit hash policy");
                 return Err(EINVAL);
             }
@@ -834,8 +836,10 @@ fn refresh(bond_name: &str) {
         return;
     };
     let usable = usable_slaves(&bond);
-    // `bond_set_carrier`: carrier while usable slaves exceed min_links.
-    let carrier = usable.len() as u32 > bond.min_links;
+    // `bond_set_carrier`: carrier while a slave is up. `min_links` counts
+    // the ports of an 802.3ad aggregator only (`bond_3ad_set_carrier`).
+    let carrier = !usable.is_empty()
+        && (bond.mode != BOND_MODE_8023AD || usable.len() as u32 >= bond.min_links);
     let speed = usable.iter().filter_map(|s| s.speed_mbps).max();
     let duplex = usable.iter().find_map(|s| s.duplex);
     if iface::lookup(bond_name).is_some_and(|d| d.carrier != carrier || d.speed_mbps != speed) {
@@ -886,66 +890,6 @@ fn refresh(bond_name: &str) {
         offloads.max_tso_bytes = 0;
     }
     iface::set_offloads(bond_name, offloads);
-}
-
-/// `bond_xmit_hash`: the slave index for `frame` under `policy`
-/// (`xmit_hash_policy`). Layer2 hashes the MAC addresses (Linux XORs
-/// the last bytes); layer2+3 / layer3+4 fold the IP addresses (and
-/// ports) in. Encap policies hash as their inner equivalents here —
-/// there is no tunnel-metadata path to unwrap.
-fn xmit_hash(frame: &[u8], policy: u8) -> u32 {
-    if frame.len() < 14 {
-        return 0;
-    }
-    let mut hash = u32::from(frame[5]) ^ u32::from(frame[11]);
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let ip = &frame[14..];
-    let layer3 = matches!(
-        policy,
-        BOND_XMIT_POLICY_LAYER23
-            | BOND_XMIT_POLICY_LAYER34
-            | BOND_XMIT_POLICY_ENCAP23
-            | BOND_XMIT_POLICY_ENCAP34
-    );
-    if layer3 {
-        match ethertype {
-            0x0800 if ip.len() >= 20 => {
-                let src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
-                let dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
-                hash ^= src ^ dst;
-                if matches!(policy, BOND_XMIT_POLICY_LAYER34 | BOND_XMIT_POLICY_ENCAP34) {
-                    let ihl = usize::from(ip[0] & 0x0f) * 4;
-                    if matches!(ip[9], 6 | 17) && ip.len() >= ihl + 4 {
-                        let sport = u32::from(u16::from_be_bytes([ip[ihl], ip[ihl + 1]]));
-                        let dport = u32::from(u16::from_be_bytes([ip[ihl + 2], ip[ihl + 3]]));
-                        hash ^= (sport << 16) | dport;
-                    }
-                }
-            }
-            0x86dd if ip.len() >= 40 => {
-                for at in [8usize, 24] {
-                    for i in 0..4 {
-                        hash ^= u32::from_be_bytes([
-                            ip[at + i * 4],
-                            ip[at + i * 4 + 1],
-                            ip[at + i * 4 + 2],
-                            ip[at + i * 4 + 3],
-                        ]);
-                    }
-                }
-                if matches!(policy, BOND_XMIT_POLICY_LAYER34 | BOND_XMIT_POLICY_ENCAP34)
-                    && matches!(ip[6], 6 | 17)
-                    && ip.len() >= 44
-                {
-                    let sport = u32::from(u16::from_be_bytes([ip[40], ip[41]]));
-                    let dport = u32::from(u16::from_be_bytes([ip[42], ip[43]]));
-                    hash ^= (sport << 16) | dport;
-                }
-            }
-            _ => {}
-        }
-    }
-    hash
 }
 
 /// Software fallback for an offload the chosen slave lacks (the
@@ -1078,7 +1022,8 @@ fn bond_hard_start_xmit(
         BOND_MODE_XOR | BOND_MODE_8023AD => {
             // 802.3ad distributes by the same xmit hash over the
             // aggregator's usable slaves (`bond_3ad_xmit_xor`).
-            let at = xmit_hash(frame, bond.xmit_hash_policy) as usize % usable.len();
+            let hash = hash::bond_xmit_hash(frame, meta.vlan_tag, bond.xmit_hash_policy);
+            let at = hash as usize % usable.len();
             xmit_on_slave(&usable[at], frame, meta, info)
         }
         BOND_MODE_TLB | BOND_MODE_ALB => {
@@ -1163,25 +1108,6 @@ fn bond_handle_frame(
                 b.lacp_partner = Some(actor);
             }
             return Consumed;
-        }
-    }
-    // Balance-alb receive balancing: an ARP reply/request for the
-    // bond address is rewritten so the peer caches the
-    // least-loaded slave's MAC (`bond_alb_monitor` ARP rewriting).
-    if bond.mode == BOND_MODE_ALB
-        && frame.len() >= crate::pkt::ETH_HDR_LEN + 28
-        && frame[12..14] == [0x08, 0x06]
-    {
-        let usable = usable_slaves(&bond);
-        if let Some(best) = usable.iter().min_by_key(|s| {
-            bond.slave_tx_bytes
-                .iter()
-                .find(|(i, _)| *i == s.ifindex)
-                .map_or(0, |(_, b)| *b)
-        }) {
-            let eth = crate::pkt::ETH_HDR_LEN;
-            frame[6..12].copy_from_slice(&best.mac);
-            frame[eth + 8..eth + 14].copy_from_slice(&best.mac);
         }
     }
     let multicast = frame.first().is_some_and(|b| b & 1 != 0);
@@ -1422,40 +1348,53 @@ pub fn proc_dev_show(name: &str) -> String {
     out
 }
 
-/// `bond_masters_show` (`bond_sysfs.c`): every bond name followed
-/// by a space, then a newline — `/sys/class/net/bonding_masters`.
-pub fn masters_show() -> String {
-    use core::fmt::Write;
+/// `bonding_show_bonds` (`bond_sysfs.c`): the bonds of network namespace
+/// `net_ns_id` (`bond_net->dev_list`), separated by spaces, on one line;
+/// nothing at all when there is none — `/sys/class/net/bonding_masters`.
+pub fn masters_show(net_ns_id: u64) -> String {
+    let names: Vec<String> = BONDS.lock().iter().map(|b| b.name.clone()).collect();
     let mut out = String::new();
-    for bond in BONDS.lock().iter() {
-        let _ = write!(out, "{} ", bond.name);
+    for name in names {
+        if iface::lookup(&name).is_some_and(|d| d.net_ns_id == net_ns_id) {
+            out.push_str(&name);
+            out.push(' ');
+        }
     }
-    out.push('\n');
+    if out.pop().is_some() {
+        // "eat the leftover space"
+        out.push('\n');
+    }
     out
 }
 
-/// `bonding_masters_store`: `+name` creates a bond with default
-/// options (`bond_create`), `-name` destroys it (`bond_destroy`);
-/// anything else is -EINVAL. The name is the rest of the write,
-/// trimmed of trailing whitespace/newline as sysfs stores receive it.
-pub fn masters_store(buf: &[u8]) -> Result<(), i32> {
-    let text = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
-    let text = text.trim_end();
-    let (verb, name) = text.split_at(1.min(text.len()));
-    if name.is_empty() || !dev_valid_name(name) {
-        return Err(EINVAL);
-    }
-    match verb {
-        "+" => {
-            let req = LinkReq {
-                ifname: Some(name),
-                ..LinkReq::default()
-            };
-            bond_newlink(&req, None).map(|_| ())
+/// `bonding_store_bonds`: the first word, `+name`, creates a bond with
+/// default options in namespace `net_ns_id` (`bond_create`), `-name`
+/// destroys one of that namespace; anything else is -EPERM.
+pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
+    let text = core::str::from_utf8(buf).map_err(|_| EPERM)?;
+    let command = text.split_ascii_whitespace().next().ok_or(EPERM)?;
+    // `sscanf(buffer, "%16s", command)`.
+    let command = command.get(..16).unwrap_or(command);
+    if let Some(name) = command.strip_prefix('+') {
+        if !dev_valid_name(name) {
+            return Err(EPERM);
         }
-        "-" => bond_dellink(name),
-        _ => Err(EINVAL),
+        let req = LinkReq {
+            ifname: Some(name),
+            net_ns_id,
+            ..LinkReq::default()
+        };
+        return bond_newlink(&req, None).map(|_| ());
     }
+    let name = command.strip_prefix('-').ok_or(EPERM)?;
+    if !dev_valid_name(name) {
+        return Err(EPERM);
+    }
+    // `bond_get_by_name(bn, ifname)`: no bond of another namespace.
+    if !is_bond_master(name) || iface::lookup(name).is_none_or(|d| d.net_ns_id != net_ns_id) {
+        return Err(ENODEV);
+    }
+    bond_dellink(name)
 }
 
 /// Every bond, for tests.

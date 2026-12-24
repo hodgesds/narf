@@ -432,38 +432,115 @@ fn smoke_bond_rtnetlink_master() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_rtnetlink_master);
 
-/// #4074: `/sys/class/net/bonding_masters` — show lists bonds,
-/// `+name` creates with defaults, `-name` destroys, other verbs
-/// and bad names are -EINVAL, duplicate create is -EEXIST.
+/// #4074: `/sys/class/net/bonding_masters` as `bond_sysfs.c` has it:
+/// names separated by spaces on one line, nothing without a bond, `+name` /
+/// `-name`, -EPERM for anything else (this test used to expect a bare
+/// newline and -EINVAL), -EEXIST and -ENODEV; each network namespace has
+/// its own list.
 fn smoke_bond_masters_sysfs() -> TestResult {
-    (|| -> Result<(), &'static str> {
+    const OTHER_NS: u64 = 0xb0d1;
+    result((|| {
         bonding::__reset_for_test();
         iface::unregister("bondm0");
-        if bonding::masters_show() != "\n" {
-            return Err("empty masters_show is not a bare newline");
+        iface::unregister("bondm1");
+        if !bonding::masters_show(0).is_empty() {
+            return Err("masters_show without a bond is not empty");
         }
-        bonding::masters_store(b"+bondm0\n").map_err(|_| "masters +create")?;
-        if !bonding::is_bond_master("bondm0") || bonding::masters_show() != "bondm0 \n" {
-            return Err("created bond not listed in masters_show");
+        bonding::masters_store(0, b"+bondm0\n").map_err(|_| "masters +create")?;
+        bonding::masters_store(0, b"+bondm1 ignored\n").map_err(|_| "masters second +create")?;
+        if !bonding::is_bond_master("bondm0") || bonding::masters_show(0) != "bondm0 bondm1\n" {
+            return Err("created bonds not listed in masters_show");
         }
-        if bonding::masters_store(b"+bondm0") != Err(17) {
+        if bonding::masters_store(0, b"+bondm0") != Err(17) {
             return Err("duplicate masters create not -EEXIST");
         }
-        if bonding::masters_store(b"bondm0") != Err(22)
-            || bonding::masters_store(b"+") != Err(22)
-            || bonding::masters_store(b"+bad/name") != Err(22)
-        {
-            return Err("malformed masters store not -EINVAL");
+        for bad in [&b"bondm0"[..], b"+", b"-", b"", b"+bad/name"] {
+            if bonding::masters_store(0, bad) != Err(1) {
+                return Err("malformed masters store not -EPERM");
+            }
         }
-        bonding::masters_store(b"-bondm0\n").map_err(|_| "masters -destroy")?;
-        if bonding::is_bond_master("bondm0") || bonding::masters_show() != "\n" {
+        if !bonding::masters_show(OTHER_NS).is_empty()
+            || bonding::masters_store(OTHER_NS, b"-bondm0") != Err(19)
+            || !bonding::is_bond_master("bondm0")
+        {
+            return Err("another namespace lists or deletes the bond");
+        }
+        bonding::masters_store(0, b"-bondm0\n").map_err(|_| "masters -destroy")?;
+        if bonding::is_bond_master("bondm0") || bonding::masters_show(0) != "bondm1\n" {
             return Err("destroyed bond still listed");
         }
-        if bonding::masters_store(b"-bondm0") != Err(19) {
+        if bonding::masters_store(0, b"-bondm0") != Err(19) {
             return Err("destroy of absent bond not -ENODEV");
         }
         Ok(())
-    })()
-    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })())
 }
 kernel_test_in!("net/bonding", smoke_bond_masters_sysfs);
+
+/// A tag the receive core split off the bytes stays with the frame: tagged
+/// VID 100 on a slave reaches `bondt0.100`, and never counts as untagged
+/// traffic of the bond's own stack; an 802.1ad tag keeps its protocol.
+fn smoke_bond_tagged_frame_reaches_vlan() -> TestResult {
+    static SEEN: IrqSafeSpinLock<Vec<(Option<u16>, [u8; 2])>> = IrqSafeSpinLock::new(Vec::new());
+    fn spy(
+        _dev: &iface::NetIfaceSnapshot,
+        frame: &mut [u8],
+        meta: &crate::RxMeta,
+        _queue: Option<u16>,
+    ) -> iface::RxHandlerResult {
+        SEEN.lock().push((meta.vlan_tag, [frame[12], frame[13]]));
+        iface::RxHandlerResult::Consumed
+    }
+    const VLAN: &str = "bondt0.100";
+    let r = (|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        crate::tcp_stack::init();
+        // ip link add link bondt0 name bondt0.100 type vlan id 100
+        let mut data = Vec::new();
+        attr(&mut data, 1, &100u16.to_ne_bytes());
+        let ops = rtnl_link_ops_get("vlan").ok_or("vlan kind not registered")?;
+        let vreq = LinkReq {
+            ifname: Some(VLAN),
+            link: iface::ifindex_of(BOND),
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&vreq, Some(&data)).map_err(|_| "vlan newlink")?;
+        if !iface::set_link_state(VLAN, true) {
+            return Err("vlan up");
+        }
+        let rx = |name: &str| iface::lookup(name).map_or(0, |d| d.stats.rx_packets);
+        let before = rx(VLAN);
+        let mac = iface::lookup(BOND).ok_or("bond gone")?.mac;
+        let mut f = crate::vlan_reinsert(&frame(mac), 100);
+        crate::tcp_stack::rx_handler(S0, &mut f);
+        if rx(VLAN) != before + 1 {
+            return Err("a tagged frame did not reach the VLAN device on the bond");
+        }
+        // What an rx_handler is given for each kind of tag.
+        iface::netdev_rx_handler_unregister(S1);
+        iface::netdev_rx_handler_register(S1, spy).map_err(|_| "spy register")?;
+        SEEN.lock().clear();
+        let mut q = crate::vlan_reinsert(&frame(mac), 7);
+        crate::tcp_stack::rx_handler(S1, &mut q);
+        let mut ad = crate::vlan_reinsert(&frame(mac), 8);
+        ad[12..14].copy_from_slice(&[0x88, 0xa8]);
+        crate::tcp_stack::rx_handler(S1, &mut ad);
+        let mut plain = frame(mac);
+        crate::tcp_stack::rx_handler(S1, &mut plain);
+        iface::netdev_rx_handler_unregister(S1);
+        let want = alloc::vec![
+            (Some(7), [0x08, 0x00]),
+            (None, [0x88, 0xa8]),
+            (None, [0x08, 0x00])
+        ];
+        if *SEEN.lock() != want {
+            return Err("the rx_handler did not get the tag with its protocol");
+        }
+        Ok(())
+    })();
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_tagged_frame_reaches_vlan);
