@@ -77,7 +77,10 @@ fn zlib_decompress(src: &[u8], dst: &mut [u8]) -> Result<(), ()> {
     {
         return Err(());
     }
-    let mut inflater = Box::<DecompressorOxide>::default();
+    // SAFETY: `DecompressorOxide` (miniz_oxide 0.8.9) holds integers, arrays
+    // of them, also inside `HuffmanTable`, and the `State` enum, whose `Start`
+    // variant is 0, so zero bytes are the value `Default::default()` makes.
+    let mut inflater = unsafe { narf_lib::zeroed::zeroed_box::<DecompressorOxide>() };
     let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let (status, _, _) = decompress(&mut inflater, &src[2..], dst, 0, flags);
     match status {

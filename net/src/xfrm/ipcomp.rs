@@ -146,7 +146,10 @@ impl Compressor for Deflate {
     fn decompress(&self, src: &[u8], dst_max: usize) -> Result<Vec<u8>, CompError> {
         use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
         use miniz_oxide::inflate::TINFLStatus;
-        let mut d = Box::<DecompressorOxide>::default();
+        // SAFETY: `DecompressorOxide` (miniz_oxide 0.8.9) holds integers, arrays
+        // of them, also inside `HuffmanTable`, and the `State` enum, whose `Start`
+        // variant is 0, so zero bytes are the value `Default::default()` makes.
+        let mut d = unsafe { narf_lib::zeroed::zeroed_box::<DecompressorOxide>() };
         // All of the input at once and a flat output buffer: one call
         // either ends the stream, runs out of room or fails. One spare
         // byte lets a stream of exactly `dst_max` bytes reach its end
