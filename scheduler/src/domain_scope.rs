@@ -122,8 +122,9 @@ impl BuiltinDomainScope {
     /// FRAME-keyed memory (stack, globals, shared heap) except
     /// through enumerated crossings. A false record faults inside
     /// the scope; that is the enforcement working, and without
-    /// built-in fault containment it panics. Do not construct a
-    /// `Close` gate from a flag alone.
+    /// built-in fault containment it panics, or triple faults while
+    /// the trap tables and stacks are FRAME memory. Do not construct
+    /// a `Close` gate from a flag alone.
     pub unsafe fn enter_gated(
         domain: DomainId,
         gate: FrameCloseGate,

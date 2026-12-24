@@ -253,7 +253,8 @@ EAGAIN (11), ENOTTY (25) and EFAULT
 See [sound §3.1](../../drivers/sound/specification/spec.md#31-linux-alsa-pcm-and-control-abi)
 for implemented requests and compatibility limits.
 
-Seccomp supports strict mode and classic-BPF filter chains, including TSYNC,
+Seccomp, through `seccomp(2)` (317 on x86_64, 277 on arm64) and `prctl(2)`,
+supports strict mode and classic-BPF filter chains, including TSYNC,
 `RET_ERRNO`, `RET_TRAP`, `RET_TRACE`, and `RET_USER_NOTIF`. A user-notify
 action without an attached listener returns `ENOSYS`; installing the filter
 with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns one listener fd for that filter
@@ -1151,6 +1152,8 @@ so a closed descriptor returns `EBADF` even for an unknown command; an unknown
 command on a live non-`O_PATH` descriptor returns `EINVAL`. An `O_PATH`
 description accepts only Linux's path-safe command whitelist; other commands
 return `EBADF`. `F_GETFL` reads status from the shared open-file description.
+An `ioctl(2)` whose argument names a descriptor returns `EBADF` when that one is
+not open, unless Linux gives another errno for the request.
 Ordinary single-fd resolution uses a lazily initialized RCU directory of
 direct-indexed descriptor slots, including for tables shared by `CLONE_FILES`.
 Each task has a separate, cache-line-isolated ownership binding to its table;
@@ -1574,6 +1577,9 @@ anonymous-pipe and named-FIFO read ends commit each successfully copied page
 buffer. User-to-pipe vmsplice retains resident user pages, including their
 in-page offsets, rather than copying payload into owned buffers. Imported
 buffers are nonmergeable and do not inherit O_DIRECT packet mode. References
+are `FOLL_GET` ones (`AddressSpace::get_user_page`): after a fork the pipe keeps
+a base page of a private mapping as it was, and the source's next write there
+goes to a copy; a write to a shared mapping goes into the page. They
 survive source unmap and descriptor closure and use the backing owner's
 matching release operation; special/device mappings cannot be pinned as RAM.
 Kernel reads of pinned user memory use guarded assembly copies, never Rust
@@ -1918,7 +1924,8 @@ keeps the thread stopped but not in a trap the tracer can use, until the group
 stop changes, which traps it again. A child that a thread of `PTRACE_SEIZE`
 creates while its tracer asked for the event (`PTRACE_O_TRACEFORK`, `VFORK`,
 `CLONE`) is seized too and traps with `PTRACE_EVENT_STOP` before it runs; with
-`PTRACE_ATTACH` it gets SIGSTOP instead. A signal that the tracer resumes a
+`PTRACE_ATTACH` it gets SIGSTOP instead. A new task takes whatever is pending for
+it before its first instruction in user mode (`interrupt_first_entry`). A signal that the tracer resumes a
 thread with which is blocked by then, or while SIGKILL is pending, goes back to
 the pending set it came from, with its siginfo. When the tracer exits, or
 detaches, the thread leaves its trap, takes part in a stop of its process, and is
@@ -2261,8 +2268,9 @@ A relative value on CLOCK_REALTIME puts a timer or a timerfd on CLOCK_MONOTONIC,
 so that setting the clock does not move it; on an alarm clock it stays on that
 clock. TFD_TIMER_CANCEL_ON_SET puts an absolute timerfd on CLOCK_REALTIME or its
 alarm clock on a list that each step of the clock walks
-(`io_mux::timerfd_clock_was_set`): its waiters wake, and the next read,
-`timerfd_settime` or TFD_IOC_SET_TICKS is `ECANCELED`, once.
+(`io_mux::timerfd_clock_was_set`): its waiters wake with `EPOLLIN` (never
+`EPOLLERR`, as in `timerfd_poll`), and the next read, `timerfd_settime` or
+TFD_IOC_SET_TICKS is `ECANCELED`, once.
 `clock_nanosleep` takes the same clocks (`posix_timer::sleep_clock_of`), except
 the calling thread's own CPU-time clock, which stands still while it sleeps:
 CLOCK_THREAD_CPUTIME_ID is `EOPNOTSUPP` and the same clock by id `EINVAL`.
@@ -2983,10 +2991,11 @@ new event's records to the ring of the event `group_fd` names, as
 `PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
 `EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
 event's group; `group_fd` must still be a perf event (`EBADF`).
-NARF has no perf cgroup, so it answers as Linux built without
-`CONFIG_CGROUP_PERF`: `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is
-`EINVAL` among the attr checks, and otherwise `EINVAL` where
-`perf_cgroup_connect` runs; `PERF_SAMPLE_CGROUP` is `EINVAL`. A member must
+`PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is `EINVAL` among the attr
+checks. Otherwise `perf_cgroup_connect` takes `pid` as the descriptor of a
+cgroup directory (`EBADF` if it is none), and `PERF_SAMPLE_CGROUP` samples the
+id of the task's cgroup. A kernel built without the `cgroup` feature answers
+as Linux without `CONFIG_CGROUP_PERF`: both are `EINVAL`. A member must
 inherit as its leader does (`EINVAL`).
 
 Errors come in Linux's order. First what `perf_copy_attr` and the syscall
@@ -3240,8 +3249,8 @@ nothing, and pausing it, or an event with no ring, is `EINVAL`.
 `PERF_EVENT_IOC_SET_OUTPUT` is Linux `perf_event_set_output`: an argument of
 -1 sends the event's records back to its own ring, anything else that is not
 a perf event's descriptor is `EBADF`, and `EINVAL` refuses the event itself,
-another CPU, another task when the target is per-task (`cpu == -1`),
-opposite `write_backward`, a source with an active mapping of its own (for
+another CPU, another task when the target is per-task (`cpu == -1`), a
+different record clock (`use_clockid`), opposite `write_backward`, a source with an active mapping of its own (for
 -1 too), and a target with no ring or whose ring has no mapping left. A target
 that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping

@@ -18,13 +18,15 @@
 //! - `ext4_ext_map_blocks` — allocate for a hole; convert an unwritten
 //!   extent when written (`ext4_ext_handle_unwritten_extents` ->
 //!   `ext4_split_convert_extents`), which splits it into up to three.
-//! - `ext4_ext_try_to_merge` / `ext4_can_extents_be_merged` — a new block
-//!   physically and logically adjacent to the previous extent extends it
-//!   (initialized extents only, up to `EXT_INIT_MAX_LEN`).
+//! - `ext4_ext_try_to_merge` / `ext4_can_extents_be_merged` — a block that
+//!   is new or just became written joins the extents next to it that map
+//!   the same run of blocks in the same state (up to `EXT_INIT_MAX_LEN`).
 //! - `ext4_ext_grow_indepth` — a full in-inode root moves into a new leaf
 //!   block and becomes a one-entry index.
 //! - `ext4_ext_split` / `ext4_ext_create_new_leaf` — a full leaf below the
 //!   root gets a sibling, indexed from the parent.
+//! - `EXT4_GET_BLOCKS_METADATA_NOFAIL` — a change to blocks a file already
+//!   has takes its tree blocks from the reserve (`s_resv_clusters`).
 //! - `ext4_ext_remove_space` — truncate-to-zero frees every extent and
 //!   every index/leaf block, and leaves an empty depth-0 root.
 //! - `ext4_ext_correct_indexes` — an index key follows its child's first
@@ -49,7 +51,7 @@ use super::super::extent::{
 use super::super::inode::Inode;
 use super::free_list::FreeList;
 use super::sb_state::ErrorSite;
-use super::{metadata_csum, Ext2Volume};
+use super::{metadata_csum, Ext2Volume, Reserve};
 
 /// `EXT_INIT_MAX_LEN`.
 const EXT_INIT_MAX_LEN: u16 = 32768;
@@ -142,6 +144,36 @@ fn decode_indexes(node: &[u8], hdr: &ExtentHeader) -> Result<Vec<ExtentIndex>, F
     (0..n)
         .map(|i| ExtentIndex::parse(&node[12 + i * 12..24 + i * 12]).ok_or_else(corrupt))
         .collect()
+}
+
+/// `ext4_ext_try_to_merge`: join entry `i` with the ones after it, then with
+/// the one before it, where both map one run of blocks in one state
+/// (`ext4_can_extents_be_merged`).
+fn merge_at(entries: &mut Vec<ExtentLeaf>, i: usize) {
+    let join = |entries: &mut Vec<ExtentLeaf>, i: usize| {
+        let (Some(&a), Some(&b)) = (entries.get(i), entries.get(i + 1)) else {
+            return false;
+        };
+        let max = if a.is_uninitialized {
+            EXT_UNWRITTEN_MAX_LEN
+        } else {
+            EXT_INIT_MAX_LEN
+        };
+        let len = u32::from(a.len) + u32::from(b.len);
+        let joins = a.is_uninitialized == b.is_uninitialized
+            && u64::from(a.logical) + u64::from(a.len) == u64::from(b.logical)
+            && a.physical + u64::from(a.len) == b.physical
+            && len <= u32::from(max);
+        if joins {
+            entries[i].len = len as u16;
+            entries.remove(i + 1);
+        }
+        joins
+    };
+    while join(entries, i) {}
+    if let Some(before) = i.checked_sub(1) {
+        join(entries, before);
+    }
 }
 
 /// One past the last logical block an extent can map.
@@ -294,9 +326,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Allocate a block at or after `goal` in `goal`'s group, falling back
     /// to the first free block anywhere (`ext4_ext_find_goal` + allocator).
-    pub(super) async fn alloc_block_near(&self, goal: u64) -> Result<u64, FsError> {
+    async fn alloc_block_near(&self, goal: u64, reserve: Reserve) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
-        self.alloc_block_locked(Some(goal)).await
+        self.alloc_block_locked(Some(goal), reserve).await
     }
 
     /// File data: zeros for a new or unwritten block, straight to the
@@ -552,6 +584,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let spb = (self.block_size() / 512) as u32;
         let fresh_count = u32::from(fresh.is_some());
         let fresh_blocks: Vec<u64> = fresh.into_iter().collect();
+        // `EXT4_GET_BLOCKS_METADATA_NOFAIL`: a change to blocks the file
+        // already has must not fail for want of a tree block.
+        let reserve = match fresh {
+            Some(_) => Reserve::Keep,
+            None => Reserve::Use,
+        };
         let mut saved = *inode;
         let leaf_i = path.len() - 1;
         let leaf_max = node_max(&path[leaf_i].bytes);
@@ -597,7 +635,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             } else {
                 path[1].block.saturating_sub(1)
             };
-            let grown = match self.alloc_block_near(goal).await {
+            let grown = match self.alloc_block_near(goal, reserve).await {
                 Ok(block) => block,
                 Err(error) => {
                     self.discard_blocks(&fresh_blocks).await;
@@ -665,14 +703,27 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let bs = self.block_size();
         let block_max = self.extent_block_max();
 
-        // `ext4_ext_split`: the entries past the leaf's capacity move to a
-        // new leaf; every full index level between it and `at` gets a new
-        // node holding the new child and the entries right of the path.
-        let (keep, moved) = entries.split_at(usize::from(leaf_max));
+        // `ext4_ext_split`: entries move to a new leaf; every full index
+        // level between it and `at` gets a new node holding the new child
+        // and the entries right of the path. A file growing at its end
+        // leaves the old leaf full. Anywhere else the leaf is halved, so
+        // that the next change near by finds room in either.
+        let old_end = ExtentHeader::parse(&path[leaf_i].bytes)
+            .ok_or(FsError::Corrupted)
+            .and_then(|hdr| decode_leaves(&path[leaf_i].bytes, &hdr))?
+            .last()
+            .map_or(0, |e| u64::from(e.logical) + u64::from(e.len));
+        let full = usize::from(leaf_max);
+        let keep = if u64::from(entries[full].logical) >= old_end {
+            full
+        } else {
+            entries.len() / 2
+        };
+        let (keep, moved) = entries.split_at(keep);
         let border = moved[0].logical;
         let mut blocks = Vec::with_capacity(leaf_i - at);
         for _ in at..leaf_i {
-            match self.alloc_block_near(moved[0].physical).await {
+            match self.alloc_block_near(moved[0].physical, reserve).await {
                 Ok(block) => blocks.push(block),
                 Err(error) => {
                     self.discard_blocks(&blocks).await;
@@ -735,6 +786,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if at == 0 {
                 self.write_inode(inode_no, inode).await?;
             }
+            self.note_extents_move(inode_no);
             for node in &mut path[at + 1..=leaf_i] {
                 self.write_path_node(inode_no, inode, node).await?;
             }
@@ -795,7 +847,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     physical: phys + 1,
                 });
             }
+            let written = i + usize::from(logical > e.logical);
             entries.splice(i..=i, repl);
+            merge_at(&mut entries, written);
             // Its old contents are "unwritten": what a partial write does
             // not cover must read back as zeros.
             self.zero_block(phys).await?;
@@ -807,33 +861,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let goal = prev.map_or(0, |p| {
             entries[p].physical + (logical - entries[p].logical) as u64
         });
-        let block = self.alloc_block_near(goal).await?;
+        let block = self.alloc_block_near(goal, Reserve::Keep).await?;
         if let Err(error) = self.zero_block(block).await {
             self.discard_blocks(&[block]).await;
             return Err(error);
         }
-        let merges = prev.is_some_and(|p| {
-            let e = &entries[p];
-            !e.is_uninitialized
-                && e.logical + e.len as u32 == logical
-                && e.physical + e.len as u64 == block
-                && e.len < EXT_INIT_MAX_LEN
-        });
-        match prev {
-            Some(p) if merges => entries[p].len += 1,
-            _ => {
-                let at = prev.map_or(0, |p| p + 1);
-                entries.insert(
-                    at,
-                    ExtentLeaf {
-                        logical,
-                        len: 1,
-                        is_uninitialized: false,
-                        physical: block,
-                    },
-                );
-            }
-        }
+        let at = prev.map_or(0, |p| p + 1);
+        entries.insert(
+            at,
+            ExtentLeaf {
+                logical,
+                len: 1,
+                is_uninitialized: false,
+                physical: block,
+            },
+        );
+        merge_at(&mut entries, at);
         self.store_leaf(inode_no, inode, path, entries, Some(block))
             .await?;
         Ok(block)
@@ -881,29 +924,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let goal = prev.map_or(0, |p| {
             entries[p].physical + (logical - entries[p].logical) as u64
         });
-        let block = self.alloc_block_near(goal).await?;
-        let merges = prev.is_some_and(|p| {
-            let e = &entries[p];
-            e.is_uninitialized
-                && e.logical + e.len as u32 == logical
-                && e.physical + e.len as u64 == block
-                && e.len < EXT_UNWRITTEN_MAX_LEN
-        });
-        match prev {
-            Some(p) if merges => entries[p].len += 1,
-            _ => {
-                let at = prev.map_or(0, |p| p + 1);
-                entries.insert(
-                    at,
-                    ExtentLeaf {
-                        logical,
-                        len: 1,
-                        is_uninitialized: true,
-                        physical: block,
-                    },
-                );
-            }
-        }
+        let block = self.alloc_block_near(goal, Reserve::Keep).await?;
+        let at = prev.map_or(0, |p| p + 1);
+        entries.insert(
+            at,
+            ExtentLeaf {
+                logical,
+                len: 1,
+                is_uninitialized: true,
+                physical: block,
+            },
+        );
+        merge_at(&mut entries, at);
         self.store_leaf(inode_no, inode, path, entries, Some(block))
             .await?;
         Ok(true)
@@ -1146,6 +1178,41 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             Ok(())
         })
+    }
+
+    /// The last extent that starts below logical `stop`: its first block and
+    /// the block after its last, which can lie past `stop`. `None` when there
+    /// is none. A leaf that holds no extent there although its key is below
+    /// `stop` counts as one block at that key, so a caller going backwards
+    /// passes it, and removes it if it is empty.
+    pub(super) async fn extent_before(
+        &self,
+        inode_no: u32,
+        inode: &Inode,
+        stop: u64,
+    ) -> Result<Option<(u64, u64)>, FsError> {
+        let Some(at) = stop.checked_sub(1) else {
+            return Ok(None);
+        };
+        // Nothing is mapped at or past 2^32.
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let path = self.extent_path(inode_no, inode, at).await?;
+        let leaf = &path.last().ok_or_else(corrupt)?.bytes;
+        let hdr = ExtentHeader::parse(leaf).ok_or_else(corrupt)?;
+        let entries = decode_leaves(leaf, &hdr)?;
+        if let Some(e) = entries.iter().rfind(|e| e.logical <= at) {
+            let head = u64::from(e.logical);
+            return Ok(Some((head, head + u64::from(e.len))));
+        }
+        let Some(above) = path.len().checked_sub(2).map(|k| &path[k].bytes) else {
+            return Ok(None);
+        };
+        let hdr = ExtentHeader::parse(above).ok_or_else(corrupt)?;
+        let slot = path[path.len() - 1].slot_in_parent;
+        let key = decode_indexes(above, &hdr)?.get(slot).map(|i| i.logical);
+        Ok(key
+            .filter(|&key| key <= at)
+            .map(|key| (u64::from(key), u64::from(key) + 1)))
     }
 
     /// `ext4_ext_remove_space(inode, first, end - 1)`: free every block

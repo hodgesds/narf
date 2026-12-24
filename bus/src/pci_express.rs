@@ -1186,9 +1186,15 @@ mod tests {
     kernel_test_in!("bus/pci_express", smoke_aspm_policy_names);
 
     fn smoke_ltr_word_saturates_at_defined_scale() -> TestResult {
-        // 0 = no tolerance; VMD quirk word 0x1003 = 3145728 ns
-        // round-trips through the merged pci_link codec.
-        if ltr_word(0) != 0 || ltr_word(500) != 500 || ltr_word(3_145_728) != 0x1003 {
+        // 0 = no tolerance; 3145728 ns, the VMD quirk word 0x1003
+        // (3 at scale 4), encodes exactly at the smallest scale that
+        // holds it: 96 at scale 3 (32768 ns units).
+        let quirk_ns = crate::pci_link::LtrLatency::decode(0x1003).nanos();
+        if ltr_word(0) != 0
+            || ltr_word(500) != 500
+            || quirk_ns != 3_145_728
+            || ltr_word(quirk_ns) != (3 << 10) | 96
+        {
             return TestResult::Fail("LTR word encode drift");
         }
         // Rounding up never understates the requested tolerance.

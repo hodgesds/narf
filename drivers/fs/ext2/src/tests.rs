@@ -10826,9 +10826,10 @@ fn smoke_ext4_extent_grow_enospc_frees_the_data_block() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsError;
     let mut image = clean_ext4_extent_image(b"x");
-    // Four free blocks (60..=63): three take the root to its four extents,
-    // the fourth is the data block of the write that cannot grow the tree.
-    for bit in 11..59usize {
+    // Five free blocks (59..=63): three take the root to its four extents,
+    // the fourth is the data block of the write that cannot grow the tree,
+    // and an ordinary allocation leaves the fifth (2% of 64 blocks).
+    for bit in 11..58usize {
         image[3 * 1024 + bit / 8] |= 1 << (bit % 8);
     }
     set_free_counts(&mut image, 64, 32);
@@ -10887,6 +10888,233 @@ fn smoke_ext4_extent_grow_enospc_frees_the_data_block() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_extent_grow_enospc_frees_the_data_block
+);
+
+/// The extent fixture grown to 2048 blocks of 1 KiB, of which an ordinary
+/// allocation leaves 2% (40) free.
+fn roomy_ext4_extent_image() -> Vec<u8> {
+    const TOTAL: u32 = 2048;
+    let mut image = clean_ext4_extent_image(b"x");
+    image.resize(TOTAL as usize * 1024, 0);
+    put_u32(&mut image, 1024 + 4, TOTAL);
+    put_u32(&mut image, 1024 + 32, 8192); // s_blocks_per_group
+                                          // The bits past the end of the volume.
+    for bit in TOTAL as usize - 1..8192 {
+        image[3 * 1024 + bit / 8] |= 1 << (bit % 8);
+    }
+    set_free_counts(&mut image, TOTAL, 32);
+    image
+}
+
+/// Writing into space `fallocate` gave a file does not fail for want of
+/// space. On a volume that is full for everyone else the writes split the
+/// unwritten extent with tree blocks from the reserve (`s_resv_clusters`),
+/// and a full leaf splits in half, so the tree stays small in any order.
+fn smoke_ext4_write_into_fallocated_space_on_a_full_volume() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    const BS: u64 = 1024;
+    const N: u64 = 800;
+    let device = RamBlockDevice::from_image(512, roomy_ext4_extent_image());
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if !matches!(poll_once(file.fallocate(0, 0, N * BS)), Some(Ok(()))) {
+        return TestResult::Fail("fallocate failed");
+    }
+    let Some(Ok(filler)) = poll_once(volume.root().create("filler")) else {
+        return TestResult::Fail("create failed");
+    };
+    let mut at = 0;
+    loop {
+        match poll_once(filler.write(at, &[7; 1024])) {
+            Some(Ok(1024)) => at += BS,
+            Some(Err(FsError::NoSpace)) => break,
+            _ => return TestResult::Fail("filling the volume failed"),
+        }
+    }
+    match poll_once(volume.statfs()) {
+        Some(Ok(fs)) if fs.blocks_available == 0 && fs.blocks_free == 40 => {}
+        _ => return TestResult::Fail("an ordinary writer must leave the reserve"),
+    }
+    // Every other block, all over the file.
+    for i in 0..N / 2 {
+        let block = (i * 37 % (N / 2)) * 2 + 1;
+        let data = [block as u8 | 1; 1024];
+        if !matches!(poll_once(file.write(block * BS, &data)), Some(Ok(1024))) {
+            return TestResult::Fail("a write into fallocated space failed");
+        }
+    }
+    // 801 extents at 84 a leaf, every leaf at least half full.
+    let tree = file.stat().blocks / 2 - N;
+    if !(11..=21).contains(&tree) {
+        return TestResult::Fail("the extent tree is larger than its extents need");
+    }
+    if poll_once(filler.write(at, b"x")) != Some(Err(FsError::NoSpace)) {
+        return TestResult::Fail("an ordinary write took the reserve");
+    }
+    if !matches!(poll_once(volume.root().syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
+    }
+    drop((file, filler, volume));
+    let (_volume, file) = match mount_ext4_data(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let mut got = [0u8; 1024];
+    // Block 0 is the fixture's own.
+    for block in 1..N {
+        let want = if block % 2 == 1 { block as u8 | 1 } else { 0 };
+        if !matches!(poll_once(file.read(block * BS, &mut got)), Some(Ok(1024)))
+            || got.iter().any(|&b| b != want)
+        {
+            return TestResult::Fail("the file reads back wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_write_into_fallocated_space_on_a_full_volume
+);
+
+/// A page read in while a write splits the leaf that maps it does not take
+/// the extents that moved for holes.
+fn smoke_ext4_page_read_during_a_leaf_split() -> TestResult {
+    use crate::volume::Ext2Volume;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+    const PAGE: u64 = 4096;
+    let device = GatedCountingBlock::new(roomy_ext4_extent_image());
+    let mount = || match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => match poll_once(volume.root().lookup_async("data")) {
+            Some(Ok(file)) => Some((volume, file)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((volume, file)) = mount() else {
+        return TestResult::Fail("mount failed");
+    };
+    if !matches!(poll_once(file.fallocate(0, 0, 50 * PAGE)), Some(Ok(()))) {
+        return TestResult::Fail("fallocate failed");
+    }
+    // About 82 extents, in a leaf that holds 84. A page adds two more.
+    for block in (1..82u64).step_by(2) {
+        if !matches!(
+            poll_once(file.write(block * 1024, &[5; 1024])),
+            Some(Ok(1024))
+        ) {
+            return TestResult::Fail("write failed");
+        }
+    }
+    if !matches!(poll_once(volume.root().syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
+    }
+    drop((file, volume));
+    let Some((volume, file)) = mount() else {
+        return TestResult::Fail("remount failed");
+    };
+    // The leaf is in the cache for the read below.
+    if !matches!(poll_once(file.read(0, &mut [0])), Some(Ok(1))) {
+        return TestResult::Fail("read failed");
+    }
+    // Blocks 60..64: hole, data, hole, data. The first read waits.
+    let mut got = [0u8; 4096];
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    device.held.store(true, Ordering::Release);
+    {
+        let mut read = file.read(15 * PAGE, &mut got);
+        if read.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("the read did not wait for the device");
+        }
+        // It goes on only when it is polled again.
+        device.held.store(false, Ordering::Release);
+        let blocks = file.stat().blocks;
+        for page in [30, 32, 34] {
+            if !matches!(
+                poll_once(file.write(page * PAGE, &[6; 4096])),
+                Some(Ok(4096))
+            ) {
+                return TestResult::Fail("write failed");
+            }
+        }
+        if file.stat().blocks == blocks {
+            return TestResult::Fail("the writes were to split the leaf");
+        }
+        if !matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(4096))) {
+            return TestResult::Fail("the read did not finish");
+        }
+    }
+    if got[1024..2048] != [5; 1024] || got[3072..] != [5; 1024] {
+        return TestResult::Fail("the page has zeros in place of data");
+    }
+    drop((file, volume));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_page_read_during_a_leaf_split);
+
+/// A block that becomes written joins the written extents next to it
+/// (`ext4_ext_try_to_merge`): fallocated space written once, forwards,
+/// backwards or odd blocks first, ends as one extent in the inode.
+fn smoke_ext4_written_blocks_merge_into_one_extent() -> TestResult {
+    use crate::extent::{ExtentHeader, ExtentLeaf};
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    const N: u64 = 100;
+    type Order = fn(u64) -> u64;
+    let orders: [(&str, Order); 3] = [
+        ("written forwards, the extents do not merge", |i| i),
+        ("written backwards, the extents do not merge", |i| N - 1 - i),
+        ("written with gaps, the extents do not merge", |i| {
+            // 1, 0, 3, 2, ...
+            i ^ 1
+        }),
+    ];
+    for (what, order) in orders {
+        let device = RamBlockDevice::from_image(512, roomy_ext4_extent_image());
+        let (volume, _data) = match mount_ext4_data(device) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let Some(Ok(file)) = poll_once(volume.root().create("f")) else {
+            return TestResult::Fail("create failed");
+        };
+        if !matches!(poll_once(file.fallocate(0, 0, N * 1024)), Some(Ok(()))) {
+            return TestResult::Fail("fallocate failed");
+        }
+        for i in 0..N {
+            if !matches!(
+                poll_once(file.write(order(i) * 1024, &[3; 1024])),
+                Some(Ok(1024))
+            ) {
+                return TestResult::Fail("write failed");
+            }
+        }
+        if !matches!(poll_once(file.fsync(false)), Some(Ok(()))) {
+            return TestResult::Fail("fsync failed");
+        }
+        let inode = match poll_once(volume.read_inode(file.ino() as u32)) {
+            Some(Ok(inode)) => inode,
+            _ => return TestResult::Fail("could not read the inode"),
+        };
+        let root: Vec<u8> = inode.block.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let one = ExtentHeader::parse(&root).is_some_and(|h| h.is_leaf() && h.entries == 1)
+            && ExtentLeaf::parse(&root[12..24])
+                .is_some_and(|e| u64::from(e.len) == N && !e.is_uninitialized);
+        if !one {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_written_blocks_merge_into_one_extent
 );
 
 /// The namespace keeps Linux's no-journal-safe shapes and link limits.

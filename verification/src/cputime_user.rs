@@ -48,6 +48,8 @@ struct Run {
     switches: u64,
     pid: u64,
     tid: u64,
+    /// What its parent's wait would report, if it has a parent.
+    wait_status: Option<i32>,
 }
 
 impl Run {
@@ -155,8 +157,13 @@ fn build_process(code: &[u8]) -> Result<UserProcess, &'static str> {
         .map_err(|_| "map stack")?;
     // SAFETY: the inactive root owns every mapped frame above.
     unsafe { address_space.materialize() }.map_err(|_| "materialize")?;
+    // Pid 1 is init, which signals with a default action do not kill.
+    let pid = match narf_userspace::alloc_pid() {
+        init if init.raw() == 1 => narf_userspace::alloc_pid(),
+        pid => pid,
+    };
     Ok(UserProcess {
-        pid: narf_userspace::alloc_pid(),
+        pid,
         address_space: Arc::new(address_space),
         entry: narf_userspace::EntryPoint(VirtAddr::new(CODE_VADDR)),
         stack_top: VirtAddr::new(STACK_VADDR + PAGE_BYTES),
@@ -213,6 +220,17 @@ impl Drop for FastTimer {
 /// the exited process stays a zombie for that parent to reap; the caller then
 /// releases `Run::tid`. Without one it is an orphan and released at exit.
 fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run, &'static str> {
+    run_program_with(code, fast_timer, parent, |_| {})
+}
+
+/// [`run_program`], with `before_spawn` called with the task's id when the task
+/// exists and cannot run yet.
+fn run_program_with(
+    code: &[u8],
+    fast_timer: bool,
+    parent: Option<u64>,
+    before_spawn: impl FnOnce(u64),
+) -> Result<Run, &'static str> {
     // SAFETY: privileged harness context; the root stays live throughout.
     #[cfg(target_arch = "x86_64")]
     let original_root = unsafe { narf_arch::x86_64::cr::read_cr3() };
@@ -252,6 +270,7 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
     let cputime =
         narf_scheduler::user_task_cputime(id).ok_or("user task has no CPU-time accumulator")?;
 
+    before_spawn(id.raw());
     let before = per_cpu();
     let switches = narf_scheduler::nr_context_switches();
     let t0 = narf_time::monotonic_ns();
@@ -288,6 +307,8 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
     let task = cputime.sample();
     narf_scheduler::__test_clear_published_address_space(id);
     narf_scheduler::__reset_queues_for_test();
+    let wait_status =
+        parent.and_then(|parent| narf_userspace::handlers::__test_pending_exit_status(parent, pid));
     if let Some(parent) = parent {
         narf_userspace::handlers::__test_clear_pending_exits(parent);
     } else {
@@ -310,6 +331,7 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
         switches,
         pid,
         tid: id.raw(),
+        wait_status,
     })
 }
 
@@ -444,6 +466,36 @@ fn smoke_cputime_user_loop_is_user_time() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("verification/cputime", smoke_cputime_user_loop_is_user_time);
+
+/// A signal that is pending when a task starts is taken before the task's first
+/// instruction (Linux `ret_from_fork`). This program does nothing but exit, as
+/// the child of a vfork may, so it never returns from a system call to take it.
+fn smoke_new_task_takes_a_pending_signal_first() -> TestResult {
+    const SIGTERM: u32 = 15;
+    const PARENT_TID: u64 = 0x5450_4152_0011;
+    const PARENT_PID: u64 = 0x5450_4152_0012;
+    let parent = narf_userspace::task::Task::new_registered(PARENT_TID, PARENT_PID);
+    let run = run_program_with(&user_loop(1), false, Some(PARENT_TID), |task| {
+        narf_userspace::handlers::raise_signal_pending(task, SIGTERM);
+    });
+    if let Ok(run) = &run {
+        narf_userspace::task::release_task(run.tid);
+    }
+    narf_userspace::task::release_task(PARENT_TID);
+    drop(parent);
+    match run.map(|run| run.wait_status) {
+        // Killed by SIGTERM.
+        Ok(Some(15)) => TestResult::Pass,
+        Ok(Some(0)) => TestResult::Fail("a new task ran before it took its pending signal"),
+        Ok(Some(_)) => TestResult::Fail("a pending SIGTERM left another wait status"),
+        Ok(None) => TestResult::Fail("the exited task left its parent no wait status"),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "verification/cputime",
+    smoke_new_task_takes_a_pending_signal_first
+);
 
 fn smoke_cputime_syscall_loop_is_system_time() -> TestResult {
     let run = match run_program(&syscall_loop(SYSCALL_LOOP_ITERATIONS), false, None) {

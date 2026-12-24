@@ -685,10 +685,8 @@ pub fn __test_reset_task_id_lookup() {
     TASK_LOOKUP.store(0, Ordering::Release);
 }
 
-// Only caller is the resctrl kernel test, and `mod resctrl` is
-// `#[cfg(target_arch = "x86_64")]`; without the arch gate this helper
-// is dead code on aarch64 `kernel-test` builds.
-#[cfg(all(any(test, feature = "kernel-test"), target_arch = "x86_64"))]
+/// Kernel tests: run `f` with `lookup` naming the current task, then put the
+/// lookup that was there back.
 pub(crate) fn with_test_task_id<R>(lookup: fn() -> u64, f: impl FnOnce() -> R) -> R {
     let previous = TASK_LOOKUP.swap(lookup as usize, Ordering::AcqRel);
     let result = f();
@@ -18079,6 +18077,17 @@ pub fn __test_stage_pending_exit_with_signal(
                 ptraced: false,
             });
     }
+}
+
+/// The wait status that `parent` would reap the exited process `child` with.
+#[doc(hidden)]
+pub fn __test_pending_exit_status(parent: u64, child: u64) -> Option<i32> {
+    let g = PENDING_EXITS[pending_exit_shard(parent)].map.lock();
+    let exits = g.as_ref()?.get(&parent)?;
+    exits
+        .iter()
+        .find(|exit| exit.child_pid == child)
+        .map(|exit| exit.status)
 }
 
 /// Drop every staged pending-exit for `parent`. Teardown counterpart to

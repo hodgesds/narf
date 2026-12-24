@@ -4898,6 +4898,14 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     // Simulate signal delivery for the child: we set the current task to the child,
     // and invoke default_signal_delivery.
     LOOKUP_TASK.store(child_task_raw, Ordering::Relaxed);
+    // The stop takes the thread's segment registers from this CPU, as for a
+    // thread that came from user mode. Until one has, the CPU still holds the
+    // kernel data selector that boot loaded, and PTRACE_SETREGS refuses a
+    // selector that is not a user one. A new image starts with null ones.
+    narf_scheduler::stackful::set_current_user_segments(
+        [0; narf_arch::x86_64::segments::GDT_ENTRY_TLS_ENTRIES],
+        narf_arch::x86_64::segments::UserSelectors::default(),
+    );
     let mut child_ctx = SignalCtx {
         args: SyscallArgs::default(),
         ret: None,

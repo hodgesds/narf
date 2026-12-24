@@ -669,8 +669,10 @@ impl runtime::Bus for PcieBackplane {
         }
         self.qualified().map_err(|_| runtime::Error::Access)?;
         let bdf = self.iommu_bdf()?;
-        if !narf_io::iommu::device_dma_blocked(bdf) {
-            // First generation: create/attach the default domain.
+        if narf_io::iommu::restore_device_dma(bdf) == Err(narf_io::IoError::NotMapped) {
+            // First generation: create/attach the default domain. A
+            // function nobody attached yet reads as blocked too, so
+            // `device_dma_blocked` cannot tell the two apart.
             narf_bus::dma::configure(&self.device).map_err(|_| runtime::Error::Access)?;
         }
         narf_io::iommu::restore_device_dma(bdf).map_err(|_| runtime::Error::Access)

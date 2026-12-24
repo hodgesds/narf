@@ -596,43 +596,90 @@ mod tests {
     /// The clocks of the kernel, 10% slow: CLOCK_MONOTONIC and the jiffies
     /// lose 10 ms in 100 ms of the counter, and `local_clock` none. A
     /// `Deadline` and a timer expiry given in ns are ns of CLOCK_MONOTONIC.
+    ///
+    /// The NTP second timer ([`crate::ntp::tick_second`]) sets the rate from
+    /// the NTP state once a second, on whichever CPU it is queued. A try that
+    /// it landed in measured two rates and says nothing: the next one is over
+    /// long before the timer is due again.
     fn smoke_steer_kernel_time_follows_the_rate() -> TestResult {
+        for _ in 0..5 {
+            crate::ntp::__test_reset();
+            let verdict = kernel_time_at_a_tenth_slower();
+            crate::ntp::__test_reset();
+            if let Some(result) = verdict {
+                return result;
+            }
+        }
+        TestResult::Fail("no 100 ms without a re-anchor or a stalled CPU")
+    }
+
+    /// One try of [`smoke_steer_kernel_time_follows_the_rate`]: `None` if the
+    /// timekeeper was re-anchored behind its back, or the CPU stood still
+    /// between two clocks.
+    fn kernel_time_at_a_tenth_slower() -> Option<TestResult> {
         const MS: u64 = 1_000_000;
-        crate::ntp::__test_reset();
-        set_rate(-(100_000_000 << 32));
+        const SLOWER: i64 = -(100_000_000 << 32);
+        set_rate(SLOWER);
+        let ours = params();
+        if rate() != SLOWER {
+            return None;
+        }
         let sample = || {
             narf_lib::sync::without_interrupts(|| {
                 let raw = crate::local_clock();
-                (raw, monotonic_ns(), crate::timer::jiffies())
+                let clocks = (raw, monotonic_ns(), crate::timer::jiffies());
+                // A CPU that lost its host in between read them at different
+                // times.
+                (crate::local_clock() - raw < MS / 10).then_some(clocks)
             })
         };
-        let start = sample();
+        let start = sample()?;
         while crate::local_clock() < start.0 + 100 * MS {
             core::hint::spin_loop();
         }
-        let end = sample();
-        let span = crate::cycles_to_ns(crate::Deadline::after_ns(90 * MS).remaining_cycles());
-        let expiry = monotonic_ns() + 90 * MS;
-        let ahead = crate::hrtimer::ns_to_deadline_cycles(expiry) - crate::now_cycles();
-        let ahead = crate::cycles_to_ns(ahead);
-        crate::ntp::__test_reset();
+        let end = sample()?;
+        // Where 90 ms from now is on the counter, with the counter read on
+        // either side of that now: a CPU that loses its host in between
+        // widens the range the answer may be in, and does not move it.
+        let around = |event: &dyn Fn() -> u64| {
+            let before = crate::now_cycles();
+            let event = event();
+            (before, event, crate::now_cycles())
+        };
+        let deadline = around(&|| crate::Deadline::after_ns(90 * MS).as_instant().as_cycles());
+        let expiry = around(&|| crate::hrtimer::ns_to_deadline_cycles(monotonic_ns() + 90 * MS));
+        if params() != ours {
+            return None;
+        }
+        // 100 ms of the counter, give or take the rounding of a cycle and a
+        // nanosecond.
+        let is_100_ms = |(before, event, after): (u64, u64, u64)| {
+            crate::cycles_to_ns(event.saturating_sub(before)) >= 100 * MS - 1_000
+                && crate::cycles_to_ns(event.saturating_sub(after)) <= 100 * MS + 1_000
+        };
 
         let raw = end.0 - start.0;
         let lost = raw.saturating_sub(end.1 - start.1);
         // A timer interrupt between two reads, or a slow virtual counter.
         if lost.abs_diff(raw / 10) > 2 * MS {
-            return TestResult::Fail("CLOCK_MONOTONIC does not run at the steered rate");
+            return Some(TestResult::Fail(
+                "CLOCK_MONOTONIC does not run at the steered rate",
+            ));
         }
         if (end.2 - start.2).abs_diff((end.1 - start.1) / MS) > 1 {
-            return TestResult::Fail("jiffies do not count CLOCK_MONOTONIC");
+            return Some(TestResult::Fail("jiffies do not count CLOCK_MONOTONIC"));
         }
-        if !(98 * MS..=100 * MS + 1).contains(&span) {
-            return TestResult::Fail("a Deadline is not in CLOCK_MONOTONIC time");
+        if !is_100_ms(deadline) {
+            return Some(TestResult::Fail(
+                "a Deadline is not in CLOCK_MONOTONIC time",
+            ));
         }
-        if !(98 * MS..=100 * MS + 1).contains(&ahead) {
-            return TestResult::Fail("an hrtimer's event is not in CLOCK_MONOTONIC time");
+        if !is_100_ms(expiry) {
+            return Some(TestResult::Fail(
+                "an hrtimer's event is not in CLOCK_MONOTONIC time",
+            ));
         }
-        TestResult::Pass
+        Some(TestResult::Pass)
     }
     kernel_test_in!("time/steer", smoke_steer_kernel_time_follows_the_rate);
 }

@@ -567,10 +567,15 @@ pub fn double_frees_refused() -> u64 {
     DOUBLE_FREES_REFUSED.load(Ordering::Relaxed)
 }
 
+/// Bytes in a [`ReportBuf`]. A failed allocation reports from the end of the
+/// kernel's deepest call path (`build/frame-worst-path.txt`), so this counts
+/// in full towards it.
+const REPORT_BYTES: usize = 1472;
+
 /// Fixed-size text sink: the failure report below runs when memory is
 /// exhausted, so it must not allocate.
 struct ReportBuf {
-    bytes: [u8; 1536],
+    bytes: [u8; REPORT_BYTES],
     len: usize,
 }
 
@@ -672,7 +677,7 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         return;
     }
     let mut buf = ReportBuf {
-        bytes: [0; 1536],
+        bytes: [0; REPORT_BYTES],
         len: 0,
     };
     let _ = fmt::Write::write_fmt(
@@ -722,7 +727,7 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
         return;
     }
     let mut buf = ReportBuf {
-        bytes: [0; 1536],
+        bytes: [0; REPORT_BYTES],
         len: 0,
     };
     let held = match refusal {
@@ -4360,6 +4365,7 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]) {
 /// [`free_unique_frame_batch`]. Address-space teardown uses this for private
 /// regions that have never acquired the `COW` provenance bit, so consulting
 /// and sorting through the COW registry cannot change the ownership verdict.
+/// Returns how many frames reached a cache or a zone.
 ///
 /// # Safety
 /// Every non-zero, non-reserved input frame must be exclusively owned by the
@@ -4372,13 +4378,14 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]) {
 // the attribute touched.
 #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
 #[cfg_attr(feature = "frame-alloc-audit", track_caller)]
-pub(crate) unsafe fn free_unique_phys_batch(phys_list: &[PhysAddr]) {
+pub(crate) unsafe fn free_unique_phys_batch(phys_list: &[PhysAddr]) -> usize {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_free_caller(core::panic::Location::caller());
-    if current_alloc().is_some() {
-        // SAFETY: forwarded from this function's caller contract.
-        unsafe { buddy_free_unique_phys_batch(phys_list) };
+    if current_alloc().is_none() {
+        return 0;
     }
+    // SAFETY: forwarded from this function's caller contract.
+    unsafe { buddy_free_unique_phys_batch(phys_list) }
 }
 
 /// Buddy-backed implementation of `free_frame`.
@@ -4637,10 +4644,12 @@ fn buddy_free_frame_batch(frames: &[PhysFrame]) -> usize {
 /// wrapper). Shares the allocation-free window machinery so an address-space
 /// teardown can hand its backing list straight in without first collecting a
 /// region-sized `Vec<PhysFrame>` — that intermediate allocation is exactly
-/// what failed under memory pressure.
-pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) {
+/// what failed under memory pressure. Returns what
+/// [`buddy_free_frame_batch`] does.
+pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) -> usize {
     let mut valid = [PhysAddr::new(0); FREE_BATCH_WINDOW];
     let mut valid_len = 0usize;
+    let mut freed = 0usize;
     for &phys in phys_list {
         if phys.raw() < LOW_RESERVED_BYTES {
             continue;
@@ -4648,23 +4657,26 @@ pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) {
         valid[valid_len] = phys;
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
-            free_final_owner_window(&valid[..valid_len]);
+            freed += free_final_owner_window(&valid[..valid_len]);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
-        free_final_owner_window(&valid[..valid_len]);
+        freed += free_final_owner_window(&valid[..valid_len]);
     }
+    freed
 }
 
-/// Batch unique physical frames without consulting the COW registry.
+/// Batch unique physical frames without consulting the COW registry. Returns
+/// what [`buddy_free_frame_batch`] does.
 ///
 /// # Safety
 /// Forwarded from [`free_unique_phys_batch`].
 #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
-unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) {
+unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) -> usize {
     let mut valid = [PhysAddr::new(0); FREE_BATCH_WINDOW];
     let mut valid_len = 0usize;
+    let mut freed = 0usize;
     for &phys in phys_list {
         if phys.raw() < LOW_RESERVED_BYTES {
             continue;
@@ -4672,13 +4684,14 @@ unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) {
         valid[valid_len] = phys;
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
-            free_released_window(&valid);
+            freed += free_released_window(&valid);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
-        free_released_window(&valid[..valid_len]);
+        freed += free_released_window(&valid[..valid_len]);
     }
+    freed
 }
 
 /// Optionally overwrite a frame's bytes as it returns to the buddy
@@ -5397,14 +5410,15 @@ pub mod cow {
     #[repr(align(64))]
     struct FlatCowSlot {
         state: AtomicU64,
-        // Lifetime holds such as vmsplice do not write-protect the original
-        // mapping. Fork must distinguish them from existing COW mappings.
+        // Holds for a device or a guest (`FOLL_PIN`). Fork copies such a page
+        // for the child, so it must tell them from other owners.
         pins: AtomicU32,
         // Physical provenance is independent of COW/pin ownership and survives
         // reuse. Zero means unknown; registered RAM stores node + 1. This fits
         // in the existing padding, keeping the 64-byte descriptor unchanged.
         // The top bit is the frame's page-table mark (`PAGE_TABLE_BIT`, Linux
-        // `PG_table`); the node lives in the bits below it.
+        // `PG_table`); the node lives in the low byte (`NODE_MASK`); the bits
+        // between count the holds without a pin (`GET_MASK`, `FOLL_GET`).
         node_plus_one: AtomicU32,
         // Independent slab bookkeeping. Zeroed before publication, protected
         // exclusively by the owning slab size-class lock, never by COW locks.
@@ -5535,8 +5549,34 @@ pub mod cow {
     const FLAT_COUNT_MASK: u64 = 0xFFFF_FFFF;
 
     type PinMap = alloc::collections::BTreeMap<u64, u32>;
-    static SPILL_PINS: [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS] =
-        [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+    type SpillPins = [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS];
+    static SPILL_PINS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+    static SPILL_GETS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+
+    fn spill_add(table: &SpillPins, key: u64) {
+        let mut guard = table[ref_shard(key)].lock();
+        *guard
+            .get_or_insert_with(PinMap::new)
+            .entry(key)
+            .or_default() += 1;
+    }
+
+    fn spill_sub(table: &SpillPins, key: u64) {
+        let mut guard = table[ref_shard(key)].lock();
+        let map = guard.as_mut().expect("registered user-page pin");
+        let count = map.get_mut(&key).expect("registered user-page pin");
+        *count -= 1;
+        if *count == 0 {
+            map.remove(&key);
+        }
+    }
+
+    fn spill_has(table: &SpillPins, key: u64) -> bool {
+        table[ref_shard(key)]
+            .lock()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&key))
+    }
 
     #[inline]
     fn flat_entry(key: u64) -> Option<&'static FlatCowSlot> {
@@ -5566,13 +5606,19 @@ pub mod cow {
     /// topology locks, or heap allocation occur on this path.
     #[inline]
     pub(super) fn cached_node_for_phys(key: u64) -> Option<usize> {
-        (flat_entry(key)?.node_plus_one.load(Ordering::Relaxed) & !PAGE_TABLE_BIT)
+        (flat_entry(key)?.node_plus_one.load(Ordering::Relaxed) & NODE_MASK)
             .checked_sub(1)
             .map(|node| node as usize)
     }
 
     /// Page-table mark in `FlatCowSlot::node_plus_one` (Linux `PG_table`).
     const PAGE_TABLE_BIT: u32 = 1 << 31;
+    /// The node plus one in `FlatCowSlot::node_plus_one`.
+    const NODE_MASK: u32 = 0xFF;
+    const _: () = assert!(super::MAX_NUMA_NODES < NODE_MASK as usize);
+    /// One hold without a pin in `FlatCowSlot::node_plus_one`, and all of them.
+    const GET_UNIT: u32 = NODE_MASK + 1;
+    const GET_MASK: u32 = !(PAGE_TABLE_BIT | NODE_MASK);
 
     /// Mark or unmark `key` as a page-table frame in its flat slot, in O(1).
     /// `false` when the frame has no flat slot (hot-plugged RAM, or before
@@ -5604,18 +5650,15 @@ pub mod cow {
         flat_entry(key).map(|slot| slot.node_plus_one.load(Ordering::Acquire) & PAGE_TABLE_BIT != 0)
     }
 
-    /// Retain RAM independently of its mappings. The caller holds the mapping
-    /// lock so fork cannot observe the count increment before pin publication.
+    /// Retain RAM independently of its mappings (`FOLL_PIN`). The caller holds
+    /// the mapping lock so fork cannot observe the count increment before pin
+    /// publication.
     pub(crate) fn pin_ref(phys: PhysAddr) {
         inc_ref(phys);
         if let Some(pins) = flat_pins(phys.raw()) {
             pins.fetch_add(1, Ordering::Release);
         } else {
-            let mut guard = SPILL_PINS[ref_shard(phys.raw())].lock();
-            *guard
-                .get_or_insert_with(PinMap::new)
-                .entry(phys.raw())
-                .or_default() += 1;
+            spill_add(&SPILL_PINS, phys.raw());
         }
     }
 
@@ -5628,23 +5671,65 @@ pub mod cow {
             let previous = pins.fetch_sub(1, Ordering::AcqRel);
             assert_ne!(previous, 0, "unbalanced user-page pin");
         } else {
-            let mut guard = SPILL_PINS[ref_shard(phys.raw())].lock();
-            let map = guard.as_mut().expect("registered user-page pin");
-            let count = map.get_mut(&phys.raw()).expect("registered user-page pin");
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&phys.raw());
-            }
+            spill_sub(&SPILL_PINS, phys.raw());
         }
     }
 
+    /// [`pin_ref`] for a holder that only reads and does not need the page to
+    /// stay the mapping's (`FOLL_GET`, a pipe buffer): fork shares the page
+    /// like any other. `false`, and nothing held, when the count is full, as
+    /// `try_get_folio` fails.
+    pub(crate) fn get_ref(phys: PhysAddr) -> bool {
+        if let Some(slot) = flat_entry(phys.raw()) {
+            let counted =
+                slot.node_plus_one
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                        if word & GET_MASK == GET_MASK {
+                            None
+                        } else {
+                            Some(word + GET_UNIT)
+                        }
+                    });
+            if counted.is_err() {
+                return false;
+            }
+        } else {
+            spill_add(&SPILL_GETS, phys.raw());
+        }
+        inc_ref(phys);
+        true
+    }
+
+    /// Undo [`get_ref`], in the order of [`unpin_ref`].
+    pub(crate) fn put_ref(phys: PhysAddr) {
+        super::free_frame(super::PhysFrame::new(phys));
+        if let Some(slot) = flat_entry(phys.raw()) {
+            let previous = slot.node_plus_one.fetch_sub(GET_UNIT, Ordering::AcqRel);
+            assert_ne!(previous & GET_MASK, 0, "unbalanced user-page hold");
+        } else {
+            spill_sub(&SPILL_GETS, phys.raw());
+        }
+    }
+
+    /// Whether anyone holds the frame beside its mappings, with [`pin_ref`] or
+    /// [`get_ref`]. Reclaim and migration leave such a frame where it is.
     pub(crate) fn is_pinned(phys: PhysAddr) -> bool {
+        is_dma_pinned(phys) || is_got(phys)
+    }
+
+    /// Whether [`pin_ref`] holds the frame (`folio_maybe_dma_pinned`).
+    pub(crate) fn is_dma_pinned(phys: PhysAddr) -> bool {
         match flat_pins(phys.raw()) {
             Some(pins) => pins.load(Ordering::Acquire) != 0,
-            None => SPILL_PINS[ref_shard(phys.raw())]
-                .lock()
-                .as_ref()
-                .is_some_and(|map| map.contains_key(&phys.raw())),
+            None => spill_has(&SPILL_PINS, phys.raw()),
+        }
+    }
+
+    /// Whether [`get_ref`] holds the frame.
+    pub(crate) fn is_got(phys: PhysAddr) -> bool {
+        match flat_entry(phys.raw()) {
+            Some(slot) => slot.node_plus_one.load(Ordering::Acquire) & GET_MASK != 0,
+            None => spill_has(&SPILL_GETS, phys.raw()),
         }
     }
 
@@ -7900,14 +7985,18 @@ narf_kernel_test::kernel_test_in!(
     smoke_order0_frame_cache_batch_free_is_bounded
 );
 
-/// A teardown larger than one `FREE_BATCH_WINDOW` must free every frame with
-/// no allocation proportional to the batch size (the region-sized `Vec` that
-/// used to sit on this path panicked the kernel under memory pressure). This
-/// exercises the multi-window `free_phys_batch` entry across the window
-/// boundary and asserts free-page accounting is fully restored and the frames
-/// are reusable — a leak or a stranded window would fail both.
+/// Allocate one window of frames and a bit and give them back through `free`.
+/// It must return every frame, and leave the node as many free pages as it
+/// found.
+///
+/// The node's count also moves with whatever else allocates: the other CPUs
+/// are live while kernel tests run, as in
+/// [`smoke_order0_frame_cache_batch_free_is_bounded`]. So a changed count is
+/// measured again; a frame that `free` loses changes it every time.
 #[cfg(feature = "kernel-test")]
-fn smoke_free_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestResult {
+fn windowed_free_restores_accounting(
+    free: impl Fn(&[PhysAddr]) -> usize,
+) -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
     if !ALLOC.initialised.load(Ordering::Acquire) {
@@ -7920,37 +8009,57 @@ fn smoke_free_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestR
     };
 
     const FRAMES: usize = FREE_BATCH_WINDOW + 8;
-    let free_before = node_free(node);
-    let mut phys = Vec::with_capacity(FRAMES);
-    for _ in 0..FRAMES {
-        match alloc_pages_on(node, 0) {
-            Ok(frame) => {
-                if ALLOC.numa_aware.load(Ordering::Acquire)
-                    && phys_to_node(frame.start_address().raw()) != node
-                {
-                    phys.push(frame.start_address());
-                    free_phys_batch(&phys);
-                    return TestResult::Skip("allocation fell back to another NUMA node");
-                }
-                phys.push(frame.start_address());
-            }
-            Err(_) => {
-                free_phys_batch(&phys);
+    // The list comes out of the pool this measures: it may take a fresh slab
+    // page, so allocate it before the first count.
+    let mut phys: Vec<PhysAddr> = Vec::with_capacity(FRAMES);
+    for _ in 0..16 {
+        phys.clear();
+        let free_before = node_free(node);
+        for _ in 0..FRAMES {
+            let Ok(frame) = alloc_pages_on(node, 0) else {
+                free(&phys);
                 return TestResult::Skip("not enough order-0 frames for windowed free smoke");
+            };
+            let address = frame.start_address();
+            if ALLOC.numa_aware.load(Ordering::Acquire) && phys_to_node(address.raw()) != node {
+                phys.push(address);
+                free(&phys);
+                return TestResult::Skip("allocation fell back to another NUMA node");
             }
+            if cow::count(address) != 0 {
+                free(&phys);
+                free_pages(frame, 0);
+                return TestResult::Fail("fresh unique frame had COW ownership");
+            }
+            phys.push(address);
+        }
+        if free(&phys) != FRAMES {
+            return TestResult::Fail("windowed batch free did not return every frame");
+        }
+        if node_free(node) == free_before {
+            // A stranded window would leak frames; confirm the pool handed
+            // them back.
+            return match alloc_pages_on(node, 0) {
+                Ok(frame) => {
+                    free_pages(frame, 0);
+                    TestResult::Pass
+                }
+                Err(_) => TestResult::Fail("frames not reusable after windowed free"),
+            };
         }
     }
+    TestResult::Fail("windowed batch free changed free-page accounting")
+}
 
-    free_phys_batch(&phys);
-    if node_free(node) != free_before {
-        return TestResult::Fail("windowed free_phys_batch changed free-page accounting");
-    }
-    // A stranded window would leak frames; confirm the pool handed them back.
-    match alloc_pages_on(node, 0) {
-        Ok(frame) => free_pages(frame, 0),
-        Err(_) => return TestResult::Fail("frames not reusable after windowed free"),
-    }
-    TestResult::Pass
+/// A teardown larger than one `FREE_BATCH_WINDOW` must free every frame with
+/// no allocation proportional to the batch size (the region-sized `Vec` that
+/// used to sit on this path panicked the kernel under memory pressure). This
+/// exercises the multi-window path of `free_phys_batch` across the window
+/// boundary and asserts free-page accounting is fully restored and the frames
+/// are reusable — a leak or a stranded window would fail both.
+#[cfg(feature = "kernel-test")]
+fn smoke_free_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestResult {
+    windowed_free_restores_accounting(buddy_free_phys_batch)
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!(
@@ -7963,57 +8072,11 @@ narf_kernel_test::kernel_test_in!(
 /// behavior. Cross a window boundary so a dropped tail cannot hide.
 #[cfg(feature = "kernel-test")]
 fn smoke_free_unique_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-
-    if !ALLOC.initialised.load(Ordering::Acquire) {
-        return TestResult::Skip("allocator not initialised");
-    }
-    let node = if ALLOC.numa_aware.load(Ordering::Acquire) {
-        current_cpu_node().min(MAX_NUMA_NODES - 1)
-    } else {
-        0
-    };
-
-    const FRAMES: usize = FREE_BATCH_WINDOW + 8;
-    let free_before = node_free(node);
-    let mut phys = Vec::with_capacity(FRAMES);
-    for _ in 0..FRAMES {
-        match alloc_pages_on(node, 0) {
-            Ok(frame) => {
-                let address = frame.start_address();
-                if ALLOC.numa_aware.load(Ordering::Acquire) && phys_to_node(address.raw()) != node {
-                    phys.push(address);
-                    // SAFETY: every collected frame is a fresh, unique
-                    // allocation with no COW or page-table owner.
-                    unsafe { free_unique_phys_batch(&phys) };
-                    return TestResult::Skip("allocation fell back to another NUMA node");
-                }
-                if cow::count(address) != 0 {
-                    free_phys_batch(&phys);
-                    free_pages(frame, 0);
-                    return TestResult::Fail("fresh unique frame had COW ownership");
-                }
-                phys.push(address);
-            }
-            Err(_) => {
-                // SAFETY: every collected frame is a fresh, unique allocation.
-                unsafe { free_unique_phys_batch(&phys) };
-                return TestResult::Skip("not enough order-0 frames for unique free smoke");
-            }
-        }
-    }
-
-    // SAFETY: no frame was aliased, registered in a page table, or retained
-    // in the COW registry after allocation above.
-    unsafe { free_unique_phys_batch(&phys) };
-    if node_free(node) != free_before {
-        return TestResult::Fail("windowed unique free changed free-page accounting");
-    }
-    match alloc_pages_on(node, 0) {
-        Ok(frame) => free_pages(frame, 0),
-        Err(_) => return TestResult::Fail("frames not reusable after windowed unique free"),
-    }
-    TestResult::Pass
+    windowed_free_restores_accounting(|phys| {
+        // SAFETY: every frame is a fresh, unique allocation of the helper's,
+        // with no alias, COW reference or page-table owner.
+        unsafe { free_unique_phys_batch(phys) }
+    })
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!(

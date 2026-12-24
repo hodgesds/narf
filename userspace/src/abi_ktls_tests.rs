@@ -987,11 +987,13 @@ fn smoke_ktls_async_engine_sockets() -> TestResult {
             }
         }
         let mut buf = vec![0u8; 4096];
-        for m in msgs {
-            let n = recv(&s, &mut buf, 0).ok_or("recv failed")?;
-            if buf[..n as usize] != *m {
-                return Err("async records did not arrive in order");
-            }
+        // One recv takes every data record at hand, as in
+        // `multiple_send_single_recv`.
+        let sent = msgs.concat();
+        if recv(&s, &mut buf[..sent.len()], MSG_WAITALL) != Some(sent.len() as i64)
+            || buf[..sent.len()] != sent[..]
+        {
+            return Err("async records did not arrive in order");
         }
         // The wire: what the software record layer builds.
         let (_l2, c2, s2) = tcp_pair(47441)?;

@@ -98,6 +98,9 @@ const LAPIC_LVTT: u64 = 0x320;
 const LAPIC_TMICT: u64 = 0x380;
 const LAPIC_TMCCT: u64 = 0x390;
 const LAPIC_TDCR: u64 = 0x3E0;
+/// The first of the eight Interrupt Request Registers, one bit per vector
+/// (SDM Vol 3 §10.8.4). They are read as the timer registers are.
+const LAPIC_IRR: u64 = 0x200;
 
 /// Programmable one-shot range in divide-by-16 ticks: Linux
 /// `lapic_init_clockevent` (`min_delta_ticks = 0xF`,
@@ -1056,6 +1059,30 @@ pub fn send_fixed_ipi_cpu(cpu: usize, vector: u8) {
     }
     send_fixed_ipi_icr(cpu, vector);
 }
+
+/// Send `vector` to this CPU and wait until it is pending here, so that the
+/// next instruction with interrupts enabled is preceded by it. An ICR write
+/// alone does not promise that: the IPI may arrive some instructions later.
+///
+/// Call it with interrupts disabled, or the interrupt is taken in here. Returns
+/// false if it did not show up as pending.
+pub fn raise_on_self(vector: u8) -> bool {
+    send_fixed_ipi_icr(narf_lib::percpu::current_cpu(), vector);
+    let register = LAPIC_IRR + u64::from(vector / 32) * 0x10;
+    for _ in 0..SELF_IPI_SPINS {
+        // SAFETY: this CPU's LAPIC is enabled, as for the send above, and the
+        // IRR is one of its readable registers in both modes.
+        if unsafe { timer_read(register) } & (1 << (vector % 32)) != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// How often [`raise_on_self`] looks. The IPI is local and takes well under a
+/// microsecond.
+const SELF_IPI_SPINS: u32 = 10_000;
 
 /// Global singleton for registration with the clockevent registry.
 pub static LAPIC_CLOCKEVENT: LapicClockEvent = LapicClockEvent;

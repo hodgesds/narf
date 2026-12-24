@@ -257,8 +257,10 @@ field) and adds a coarser whole-kernel `kernel_abi=` hash carried
 in every module's manifest.
 
 `kernel_abi` is a 32-bit hash **derived from the export table**:
-`symbols::compute_abi_hash` folds every registered `(name, crc)` pair,
-order-independently. The manifest parser refuses to load a module whose
+`kabi::table_hash` folds every `(name, crc)` pair of the `kernel_abi!`
+table, order-independently. `cargo narf` stamps a module with the same
+hash, so exports from outside the table (the frame's two stack-protector
+symbols, a `narf_export!`) are not part of it. The manifest parser refuses to load a module whose
 `kernel_abi` doesn't match. This catches the "wrong kernel" case
 without needing per-symbol CRC bookkeeping for the common case.
 

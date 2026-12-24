@@ -2597,7 +2597,8 @@ mod perf_x86_layout {
     ];
 
     /// Alder Lake: `cpu_core` (type 4, CPUs 0-3) and `cpu_atom` (CPUs
-    /// 4-11) with `cpus` and no `cpumask`; intel_arch_formats_attr plus
+    /// 4-11) with `cpus`, x86_pmu_attr_group's `rdpmc` and no `cpumask`;
+    /// intel_arch_formats_attr plus
     /// adl_hybrid_extra_attr; the generic events and each PMU's share of
     /// adl_hybrid_events_attrs / adl_hybrid_mem_attrs; caps/pmu_name.
     fn perf_x86_hybrid_alder_lake_layout() -> TestResult {
@@ -2610,8 +2611,8 @@ mod perf_x86_layout {
             || read(&devices, &["cpu_atom"], "type").as_deref() != Some(atom_type.as_str())
             || read(&devices, &["cpu_core"], "cpus").as_deref() != Some("0-3\n")
             || read(&devices, &["cpu_atom"], "cpus").as_deref() != Some("4-11\n")
-            || names(&devices, &["cpu_core"]) != ["cpus", "type"]
-            || names(&devices, &["cpu_atom"]) != ["cpus", "type"]
+            || names(&devices, &["cpu_core"]) != ["cpus", "rdpmc", "type"]
+            || names(&devices, &["cpu_atom"]) != ["cpus", "rdpmc", "type"]
         {
             return TestResult::Fail("hybrid PMU type/cpus wrong, or a cpumask is present");
         }
@@ -2716,7 +2717,8 @@ mod perf_x86_layout {
     }
     kernel_test_in!("filesystem/sysfs/perf", perf_x86_hybrid_rtm_and_live_cpus);
 
-    /// Non-hybrid: one `cpu` with neither `cpus` nor `cpumask`, the generic
+    /// Non-hybrid: one `cpu` with `rdpmc` (x86_pmu_attr_group) and neither
+    /// `cpus` nor `cpumask`, the generic
     /// events, format by AnyThread deprecation, pmu_name from the
     /// intel_pmu_init model switch or its version fallback.
     fn perf_x86_non_hybrid_layout() -> TestResult {
@@ -2729,7 +2731,7 @@ mod perf_x86_layout {
         };
         let devices = layout(skylake, plain);
         if children(&devices) != ["cpu"]
-            || names(&devices, &["cpu"]) != ["type"]
+            || names(&devices, &["cpu"]) != ["rdpmc", "type"]
             || read(&devices, &["cpu"], "type").as_deref() != Some("4\n")
             || read(&devices, &["cpu", "format"], "any").as_deref() != Some("config:21\n")
             || read(&devices, &["cpu", "format"], "pc").as_deref() != Some("config:19\n")
@@ -2822,7 +2824,7 @@ mod perf_x86_layout {
         };
         let devices = layout(amd, plain);
         if children(&devices) != ["cpu"]
-            || names(&devices, &["cpu"]) != ["type"]
+            || names(&devices, &["cpu"]) != ["rdpmc", "type"]
             || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7\n")
         {
             return TestResult::Fail("non-Intel cpu PMU layout changed");

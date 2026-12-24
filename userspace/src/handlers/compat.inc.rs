@@ -4670,7 +4670,8 @@ fn do_execve_resolved(
                 (result, mount)
             }) {
                 Some((Some(Ok((o, parent))), mount)) => (o, parent, mount),
-                None => return Err(-ENOENT),
+                // Nothing to look the name up in: ENOTDIR below a file.
+                None => return Err(-path_lookup_errno(ep, None)),
                 Some((
                     Some(Err(
                         narf_filesystem::FsError::NotFound | narf_filesystem::FsError::InvalidPath,
@@ -9028,6 +9029,16 @@ pub(crate) fn __test_signal_hint_clear(task: u64) {
 #[inline]
 fn signal_return_needs_work(uctx: &crate::user_task::UserTaskCtx) -> bool {
     uctx.sigpending.load(Ordering::Acquire) || uctx.signal_delivery_notified.load(Ordering::Acquire)
+}
+
+/// Whether `task` has a signal, stop or trap to take (`recalc_sigpending`). The
+/// hint that [`signal_return_needs_work`] tests starts out set, so for a task
+/// that has not been in user mode it says nothing.
+pub(crate) fn has_work_before_user_mode(task: u64, uctx: &crate::user_task::UserTaskCtx) -> bool {
+    uctx.signal_delivery_notified.load(Ordering::Acquire)
+        || signal_pending_private(task) & !signal_mask_of(task) != 0
+        || crate::jobctl::pending(task)
+        || crate::group_exec::condemned(task)
 }
 
 #[cfg(feature = "kernel-test")]
@@ -14616,9 +14627,11 @@ pub(crate) fn get_futex_key_flags(
         return Err(EINVAL);
     }
     // `access_ok(uaddr, size)`. A null address is not special-cased here;
-    // it passes range validation, as in Linux, and the futex access
-    // below faults on it — which is exactly how Linux rejects it and
-    // why no separate `uaddr == 0` arm should ever be written again.
+    // it passes range validation, as in Linux. A shared op faults on it
+    // below, where it looks up the page. A private op gets a key for it, and
+    // faults only if it goes on to read the word: a private wake or plain
+    // requeue does not, and finds nobody. So no separate `uaddr == 0` arm
+    // should ever be written again.
     if validate_user_range(uaddr, span as usize).is_err() {
         return Err(EFAULT);
     }

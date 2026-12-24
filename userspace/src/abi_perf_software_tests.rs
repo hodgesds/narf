@@ -307,6 +307,9 @@ fn smoke_perf_software_clock_irq_queue_reports_loss() -> TestResult {
             .mmap_backing(0, 2 * 4096)
             .map_err(|_| "software loss mmap failed")?;
         let frames = ring.frames.clone();
+        // What earlier tests left in this CPU's ring. A drain does nothing
+        // while no event is open, so it comes after the open.
+        crate::perf_event::drain_irq_samples();
         let _ = call(
             Syscall::Ioctl.raw(),
             a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
@@ -321,7 +324,13 @@ fn smoke_perf_software_clock_irq_queue_reports_loss() -> TestResult {
             || read_word(frames[1], 16) != 6
             || read_word(frames[0], 1024) != 24 + 64 * 16
         {
-            return Err("software timer ring overflow lost attribution or record count");
+            let msg = alloc::format!(
+                "software timer ring overflow lost attribution or record count \
+                 (first record {header:#x}, {} lost, {} bytes)",
+                read_word(frames[1], 16),
+                read_word(frames[0], 1024)
+            );
+            return Err(alloc::boxed::Box::leak(msg.into_boxed_str()));
         }
         let _ = call(
             Syscall::Ioctl.raw(),
@@ -523,6 +532,9 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
             sample_period_or_freq: 1_000_000_000,
             sample_type: PERF_SAMPLE_IP,
             flags: PERF_ATTR_FLAG_DISABLED,
+            // Wake at each sample. With zero, readers are woken only when
+            // half the data area is in (`rb->watermark`).
+            wakeup_events_or_watermark: 1,
             ..PerfEventAttr::default()
         };
         let fd = match call(
@@ -715,14 +727,17 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
         }
         irq.fire(fd, false);
         crate::perf_event::drain_irq_samples();
-        if read_word(frames[0], 1024) != 280
-            || read_word(frames[1], 216) >> 48 != 64
+        // `get_perf_callchain` stores PERF_CONTEXT_KERNEL ahead of the kernel
+        // frames, and counts it in the chain's length.
+        if read_word(frames[0], 1024) != 288
+            || read_word(frames[1], 216) >> 48 != 72
             || read_word(frames[1], 232) != 1_000_000_000 / 99
-            || read_word(frames[1], 240) != 1 // kernel IP retained
-            || read_word(frames[1], 248) != 0x1234_5678
-            || read_word(frames[1], 256) != 0 // ABI_NONE, no register words
-            || read_word(frames[1], 264) != 0 // empty stack
-            || read_word(frames[1], 272) != 0
+            || read_word(frames[1], 240) != 2
+            || read_word(frames[1], 248) != -128i64 as u64 // PERF_CONTEXT_KERNEL
+            || read_word(frames[1], 256) != 0x1234_5678 // kernel IP retained
+            || read_word(frames[1], 264) != 0 // ABI_NONE, no register words
+            || read_word(frames[1], 272) != 0 // empty stack
+            || read_word(frames[1], 280) != 0
         // weight
         {
             return Err("DWARF dropped or malformed a kernel-context sample");

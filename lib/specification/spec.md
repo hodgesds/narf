@@ -252,6 +252,19 @@ by taking two snapshots and applying wrapping `delta_since`. A bank is a cache
 line per CPU (64 KiB at `MAX_CPUS` = 1024), so a bank owned by an object rather
 than a static comes from `new_boxed`.
 
+### 3.6.2 Zeroed heap values (`zeroed`)
+
+```rust
+/// Safety: all zero bytes must be a valid `T`.
+pub unsafe fn zeroed_box<T>() -> Box<T>;
+```
+
+Linux's `kzalloc` for a type: the value is zeroed where it will live.
+`Box::default()` may build it on the stack first and copy it over, and whether
+that copy is elided changes with inlining, so a type of several KiB whose
+initial value is all zeroes comes from `zeroed_box`. Panics on a zero-sized
+type.
+
 ### 3.7 Durable readiness
 
 ```rust

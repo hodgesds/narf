@@ -1763,7 +1763,8 @@ kernel_test_in!(
 ///   * `prlimit64` (340) and `getrandom` (355) pass through; `rseq` (386)
 ///     is -ENOSYS, which glibc takes as "no rseq";
 ///   * `sched_getaffinity` (242) takes a length that is a multiple of
-///     `sizeof(compat_ulong_t)` = 4 (`compat_sys_sched_getaffinity`);
+///     `sizeof(compat_ulong_t)` = 4 (`compat_sys_sched_getaffinity`) and
+///     covers `nr_cpu_ids`;
 ///   * `getresuid32` (209) passes through, and the 16-bit `getuid` (24)
 ///     returns the uid through `high2lowuid`;
 ///   * `arch_prctl` (384) refuses the 64-bit FS/GS operations with EINVAL
@@ -1800,9 +1801,16 @@ fn smoke_compat32_table_limits_affinity_and_arch_prctl() -> TestResult {
         if call32(242, [0, 8, base + 0x400, 0, 0, 0]) != native_len8 {
             return Err("i386 sched_getaffinity(len 8) must match the native call");
         }
-        let want4 = if native_len8 == 8 { 4 } else { native_len8 };
+        // Four bytes are too few for more than 32 possible CPUs:
+        // `(len * BITS_PER_BYTE) < nr_cpu_ids` is EINVAL. A test that ran
+        // earlier may have marked such a CPU online, which counts for good.
+        let want4 = match native_len8 {
+            8 if narf_lib::smp::cpu_id_bound() > 32 => EINVAL,
+            8 => 4,
+            other => other,
+        };
         if call32(242, [0, 4, base + 0x400, 0, 0, 0]) != want4 {
-            return Err("i386 sched_getaffinity must accept a 4-byte compat_ulong mask");
+            return Err("i386 sched_getaffinity got a 4-byte compat_ulong mask wrong");
         }
         if call32(242, [0, 6, base + 0x400, 0, 0, 0]) != EINVAL {
             return Err("i386 sched_getaffinity length not a multiple of 4 must be EINVAL");

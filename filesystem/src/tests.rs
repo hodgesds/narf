@@ -4888,10 +4888,15 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         // FUSE_MKNOD / MKDIR / SYMLINK / LINK return an entry.
         6 | 8 | 9 | 13 => {
             let is_dir = opcode == 9;
+            let mut attr = if is_dir { dir_attr } else { file_attr };
+            if opcode == 8 {
+                // The node is of the type that was asked for.
+                attr.mode = pod_from_bytes::<FuseMknodIn>(body)?.mode;
+            }
             let entry = FuseEntryOut {
                 nodeid: if is_dir { 3 } else { 4 },
                 generation: 1,
-                attr: if is_dir { dir_attr } else { file_attr },
+                attr,
                 ..Default::default()
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&entry)))

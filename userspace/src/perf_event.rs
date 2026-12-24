@@ -2949,18 +2949,37 @@ impl PerfEventFile {
         self.tracks_task(task)
     }
 
+    /// A cgroup event's cpu-clock or task-clock: the time its cgroup's tasks
+    /// ran on its CPU while it was enabled (`perf_swevent` cpu-clock and
+    /// task-clock under `perf_cgroup_match`). Its raw count is the running
+    /// time its task contexts gave it.
+    fn is_cgroup_clock(&self) -> bool {
+        self.is_cgroup_event()
+            && self.attr.type_ == PERF_TYPE_SOFTWARE
+            && matches!(
+                self.attr.config,
+                PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK
+            )
+    }
+
+    /// What the event counted from `count_base` to the raw count `raw`.
+    ///
+    /// The running time of a cgroup clock can end below the base a reset took:
+    /// a switch-out reads the clock before it gets the event's scheduling
+    /// lock, and a reset in between reads it later. Nothing was counted since
+    /// the reset then, and the difference must not wrap.
+    fn since_base(&self, raw: u64) -> u64 {
+        let base = self.count_base.load(Ordering::Acquire);
+        if self.is_cgroup_clock() {
+            raw.saturating_sub(base)
+        } else {
+            raw.wrapping_sub(base)
+        }
+    }
+
     fn raw_count(&self) -> u64 {
         if self.attr.type_ == PERF_TYPE_SOFTWARE {
-            // A cgroup event's clock is the time its cgroup's tasks ran on
-            // its CPU while it was enabled (`perf_swevent` cpu-clock and
-            // task-clock under `perf_cgroup_match`): the running time its
-            // task contexts gave it.
-            if self.is_cgroup_event()
-                && matches!(
-                    self.attr.config,
-                    PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK
-                )
-            {
+            if self.is_cgroup_clock() {
                 return self.sched.lock().times.read(narf_time::local_clock()).1;
             }
             return match self.attr.config {
@@ -3572,9 +3591,8 @@ impl PerfEventFile {
                 }
             }
             let raw = self.raw_count();
-            let base = self.count_base.load(Ordering::Acquire);
             self.count_accumulated
-                .fetch_add(raw.wrapping_sub(base), Ordering::AcqRel);
+                .fetch_add(self.since_base(raw), Ordering::AcqRel);
             let now = narf_time::local_clock();
             let cpu = narf_lib::percpu::current_cpu();
             let remote = {
@@ -3727,13 +3745,24 @@ impl PerfEventFile {
                 }
             }
         }
-        self.count_accumulated.store(0, Ordering::Release);
         self.sample_period_left.store(
             self.sample_period.load(Ordering::Acquire),
             Ordering::Release,
         );
-        if self.enabled.load(Ordering::Acquire) {
-            self.count_base.store(self.raw_count(), Ordering::Release);
+        if self.is_cgroup_clock() {
+            // Both halves of the count change under the lock `snapshot` reads
+            // them with.
+            let state = self.sched.lock();
+            self.count_accumulated.store(0, Ordering::Release);
+            if self.enabled.load(Ordering::Acquire) {
+                let (_, running) = state.times.read(narf_time::local_clock());
+                self.count_base.store(running, Ordering::Release);
+            }
+        } else {
+            self.count_accumulated.store(0, Ordering::Release);
+            if self.enabled.load(Ordering::Acquire) {
+                self.count_base.store(self.raw_count(), Ordering::Release);
+            }
         }
         self.publish_mmap_state();
     }
@@ -3744,15 +3773,24 @@ impl PerfEventFile {
     /// [`Self::sync_counts`]). Takes only IRQ-safe locks and never calls
     /// another CPU, so it is safe under the registry lock.
     fn snapshot(&self) -> (u64, u64, u64) {
+        if self.is_cgroup_clock() {
+            // The count is the running time since `count_base`: take it and
+            // the times from one reading of the clock, and the base under the
+            // same lock, so that no reset comes in between.
+            let state = self.sched.lock();
+            let (time_enabled, time_running) = state.times.read(narf_time::local_clock());
+            let mut value = self.count_accumulated.load(Ordering::Acquire);
+            if self.enabled.load(Ordering::Acquire) {
+                value = value.wrapping_add(self.since_base(time_running));
+            }
+            return (value, time_enabled, time_running);
+        }
         let mut value = self.count_accumulated.load(Ordering::Acquire);
         let now = narf_time::local_clock();
         if self.is_slot_event() {
             value = value.wrapping_add(self.live_local_delta());
         } else if self.enabled.load(Ordering::Acquire) {
-            value = value.wrapping_add(
-                self.raw_count()
-                    .wrapping_sub(self.count_base.load(Ordering::Acquire)),
-            );
+            value = value.wrapping_add(self.since_base(self.raw_count()));
         }
         let (time_enabled, time_running) = self.sched.lock().times.read(now);
         (value, time_enabled, time_running)
@@ -6061,6 +6099,30 @@ pub(crate) fn expire_software_clock_for_test(fd_num: u32) -> bool {
     .unwrap_or(false)
 }
 
+/// The task context that holds the cgroup event at `fd_num` leaves the event's
+/// CPU, in a switch that read the clock at `now`.
+#[cfg(all(feature = "kernel-test", feature = "cgroup"))]
+pub(crate) fn cgroup_ctx_out_at_for_test(fd_num: u32, now: u64) -> bool {
+    fd::with_table(current_task_id(), |table| {
+        let Some(event) = table
+            .get(fd_num)
+            .and_then(|entry| entry.ops.as_any())
+            .and_then(|any| any.downcast_ref::<PerfEventFile>())
+            .filter(|event| event.is_cgroup_event())
+        else {
+            return false;
+        };
+        let cpu = event.target_cpu as usize;
+        let task = event.sched.lock().ctx_task[cpu];
+        if task == NO_TASK {
+            return false;
+        }
+        event.task_ctx_out(cpu, task, now);
+        true
+    })
+    .unwrap_or(false)
+}
+
 fn event_group_id(event: &PerfEventFile) -> u64 {
     event
         ._group_leader
@@ -6073,12 +6135,6 @@ fn event_group_id(event: &PerfEventFile) -> u64 {
 fn as_perf_event(file: &Arc<dyn FileOps>) -> Option<&PerfEventFile> {
     file.as_any()
         .and_then(|any| any.downcast_ref::<PerfEventFile>())
-}
-
-/// `cmd` is `PERF_EVENT_IOC_SET_OUTPUT` on a perf event's descriptor, whose
-/// `EBADF` the ioctl layer passes on as such.
-pub(crate) fn is_set_output(file: &Arc<dyn FileOps>, cmd: u32) -> bool {
-    cmd == PERF_EVENT_IOC_SET_OUTPUT && as_perf_event(file).is_some()
 }
 
 fn event_active_on_cpu(event: &PerfEventFile, cpu: usize) -> bool {

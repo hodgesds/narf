@@ -1517,13 +1517,16 @@ pub fn pop_absolute() -> Option<AbsoluteEvent> {
     }
 }
 
-/// Pop a Touch (multi-touch slot transition) event.
+/// Pop a Touch (multi-touch slot transition) event, past the ends of
+/// frames ([`InputEvent::TouchFrameEnd`]) that share its ring: `None`
+/// means that no contact is queued.
 pub fn pop_touch() -> Option<TouchEvent> {
-    let ev = TOUCH_RING.lock().as_ref().and_then(|r| r.pop())?;
-    if let InputEvent::Touch(t) = ev {
-        Some(t)
-    } else {
-        None
+    let ring = TOUCH_RING.lock();
+    let ring = ring.as_ref()?;
+    loop {
+        if let InputEvent::Touch(t) = ring.pop()? {
+            return Some(t);
+        }
     }
 }
 

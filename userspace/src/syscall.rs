@@ -3622,6 +3622,7 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::Madvise, 233),
     (Syscall::Wait4, 260),
     (Syscall::Prlimit64, 261),
+    (Syscall::Seccomp, 277),
     (Syscall::GetRandom, 278),
     (Syscall::MemfdCreate, 279),
     (Syscall::CopyFileRange, 285),

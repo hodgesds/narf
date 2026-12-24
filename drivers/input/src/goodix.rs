@@ -359,16 +359,8 @@ pub fn parse_config(chip: &ChipData, raw: &[u8]) -> PanelConfig {
     let mut stored = raw.to_vec();
     stored.resize(chip.config_len, 0);
     calc_config_checksum(chip, &mut stored);
-    // Cross-validate through the merged GT9xx config codec
-    // (#2810): a block whose geometry/touch-count the codec
-    // rejects falls back to defaults rather than advertising
-    // a bogus panel. Checksum was just recalculated into
-    // `stored`, so validate the stored copy.
-    if chip.config_len >= crate::goodix_gt9xx_config::GT9XX_CONFIG_LEN
-        && crate::goodix_gt9xx_config::decode_gt9xx_config(&stored).is_err()
-    {
-        return PanelConfig::defaults(chip);
-    }
+    // No checksum check and no fallback here: Linux trusts the block it reads,
+    // and probe falls back on `PanelConfig::is_valid`.
     PanelConfig {
         trigger_type: raw[TRIGGER_LOC] & 0x03,
         // Clamped to the family maximum: Linux trusts the config
@@ -1467,6 +1459,14 @@ pub mod tests {
         // Stored copy carries the recalculated checksum + fresh byte.
         if check_config(&GT911_DATA, &cfg.raw).is_err() {
             return TestResult::Fail("stored config checksum not recalculated");
+        }
+        // The fields sit at the same offsets on the chips with a longer
+        // block, whose checksum is further back.
+        for chip in [&GT1X_DATA, &GT967_DATA, &GT9X_DATA] {
+            let cfg = parse_config(chip, &config_fixture(chip.config_len));
+            if cfg.max_touch_num != 5 || cfg.x_resolution != 1024 || cfg.y_resolution != 768 {
+                return TestResult::Fail("long config fields mis-parsed");
+            }
         }
         let zero = parse_config(&GT911_DATA, &alloc::vec![0u8; 186]);
         if zero.is_valid() {

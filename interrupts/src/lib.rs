@@ -224,6 +224,28 @@ fn resched_ipi() {
     rcu_expedite_ipi();
 }
 
+/// Interrupt this CPU as soon as it has interrupts enabled: the reschedule IPI,
+/// sent to itself and pending on return. A task that is about to enter user mode
+/// with interrupts disabled is back in the kernel before its first instruction
+/// there, on the interrupt's ordinary way out to user mode.
+///
+/// Call it with interrupts disabled. Returns whether the interrupt is pending.
+#[cfg(target_arch = "x86_64")]
+pub fn interrupt_self() -> bool {
+    x86_64::apic::raise_on_self(VECTOR_RESCHED)
+}
+
+/// Interrupt this CPU as soon as it has interrupts enabled: the reschedule SGI,
+/// sent to itself and pending on return. A task that is about to enter user mode
+/// with interrupts disabled is back in the kernel before its first instruction
+/// there, on the interrupt's ordinary way out to user mode.
+///
+/// Call it with interrupts disabled. Returns whether the interrupt is pending.
+#[cfg(target_arch = "aarch64")]
+pub fn interrupt_self() -> bool {
+    aarch64::sgi::raise_resched_on_self()
+}
+
 /// The expedite kick (`sync_rcu_exp_select_cpus`' IPIs): the reschedule
 /// vector to every CPU in `mask`.
 #[cfg(target_arch = "x86_64")]

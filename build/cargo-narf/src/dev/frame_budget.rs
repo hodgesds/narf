@@ -73,9 +73,14 @@
 //!   instantiations recurse), and `build/frame-worst-path.txt`
 //!   records the per-arch worst-path ceiling. An unlisted recursive
 //!   group, a listed group that no longer recurses, or a worst path
-//!   off its ceiling in either direction fails the build: growth is
-//!   a regression to justify, shrinkage lowers the ceiling in the
-//!   same change, so neither list can quietly grow. The ceiling is
+//!   over its ceiling fails the build, as does one more than
+//!   [`CEILING_SLACK`] under it: growth is a regression to justify,
+//!   shrinkage lowers the ceiling in the same change, so neither
+//!   list can quietly grow. Ordinary changes to a function on the
+//!   path move it by 16 or 32 bytes, and two of them that each pass
+//!   alone can miss an exact number once both are merged. A path
+//!   that little under gets a note, and growth back up to the
+//!   ceiling is not flagged. The ceiling is
 //!   an interim budget until the path fits the 64 KiB task stack;
 //!   the verdict line keeps saying so until it does.
 //! * **alloca ban.** A dynamic stack allocation has no static frame
@@ -91,6 +96,10 @@ use std::path::Path;
 
 /// Largest frame a kernel function may have without an allowlist entry.
 pub const BUDGET: u64 = 8 * 1024;
+
+/// How far under its ceiling the worst path may be before the ceiling has to
+/// be lowered.
+const CEILING_SLACK: u64 = 256;
 
 fn u16_at(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
@@ -586,6 +595,30 @@ fn applicable<'a>(
         .collect()
 }
 
+/// Hold the worst path against its ceiling: `Err` fails the build, a note does
+/// not.
+fn judge_worst_path(path: u64, ceiling: u64, arch: &str) -> Result<Option<String>, String> {
+    if path > ceiling {
+        return Err(format!(
+            "worst direct-call path {path} bytes exceeds the {arch} ceiling \
+             {ceiling} (frame-worst-path.txt): shrink the path, do not raise \
+             the ceiling without review"
+        ));
+    }
+    match ceiling - path {
+        0 => Ok(None),
+        under @ 1..=CEILING_SLACK => Ok(Some(format!(
+            "worst direct-call path {path} bytes is {under} under the {arch} \
+             ceiling {ceiling}; no change needed up to {CEILING_SLACK}"
+        ))),
+        _ => Err(format!(
+            "worst direct-call path {path} bytes is under the {arch} ceiling \
+             {ceiling}: lower frame-worst-path.txt to {path} (the ceiling only \
+             shrinks)"
+        )),
+    }
+}
+
 /// Parse the worst-path ceiling file:
 /// `<arch> [<variant>] <bytes> # <reason>` per line, one entry per
 /// arch and feature variant (`default` when no variant is named).
@@ -595,8 +628,8 @@ fn applicable<'a>(
 /// ceiling; a variant with no entry of its own falls back to the
 /// arch's default ceiling. Unlike the allowlists this list
 /// does record a size — the ceiling is the ratchet itself — and it
-/// may only shrink: a path under the ceiling fails until the
-/// ceiling is lowered to match, a path over it fails as a
+/// may only shrink: a path more than [`CEILING_SLACK`] under the ceiling
+/// fails until the ceiling is lowered to match, a path over it fails as a
 /// regression.
 fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<(String, Option<String>), u64>> {
     let mut ceilings = BTreeMap::new();
@@ -745,9 +778,9 @@ fn recursion_problems(
 /// With `enforce`, fails on an unlisted function over the budget, a
 /// listed function that now fits, an unlisted self-recursive group,
 /// a listed group that no longer recurses, and a worst path off its
-/// ceiling in either direction (remove entries / lower the ceiling;
-/// the lists only shrink). Without it the same findings print as a
-/// report. Either way an `alloca` symbol fails. Both arches enforce
+/// ceiling (over it, or more than [`CEILING_SLACK`] under it). Remove
+/// entries or lower the ceiling; the lists only shrink. Without it the
+/// same findings print as a report. Either way an `alloca` symbol fails. Both arches enforce
 /// since the #4035 census; `enforce` remains for report-only runs.
 pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> Result<()> {
     let image = read_image(elf)?;
@@ -909,23 +942,14 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
                 "  worst direct-call path {path_bytes} bytes has no {arch} \
                  ceiling in frame-worst-path.txt"
             )),
-            Some(ceiling) if path_bytes > *ceiling => {
-                ceiling_mismatch = true;
-                problems.push(format!(
-                    "  worst direct-call path {path_bytes} bytes exceeds the {arch} \
-                     ceiling {ceiling} (frame-worst-path.txt): shrink the path, \
-                     do not raise the ceiling without review"
-                ));
-            }
-            Some(ceiling) if path_bytes < *ceiling => {
-                ceiling_mismatch = true;
-                problems.push(format!(
-                    "  worst direct-call path {path_bytes} bytes is under the {arch} \
-                     ceiling {ceiling}: lower frame-worst-path.txt to {path_bytes} \
-                     (the ceiling only shrinks)"
-                ));
-            }
-            _ => {}
+            Some(ceiling) => match judge_worst_path(path_bytes, *ceiling, arch) {
+                Ok(None) => {}
+                Ok(Some(note)) => println!("cargo narf: frame budget: {note}"),
+                Err(problem) => {
+                    ceiling_mismatch = true;
+                    problems.push(format!("  {problem}"));
+                }
+            },
         }
     }
     if report {
@@ -970,8 +994,9 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        applicable, parse_allowlist, parse_stack_sizes, parse_worst_path_ceilings,
-        recursion_problems, worst_path, ArchScope, VariantScope,
+        applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
+        parse_worst_path_ceilings, recursion_problems, worst_path, ArchScope, VariantScope,
+        CEILING_SLACK,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1081,6 +1106,18 @@ mod tests {
         let absent = parse_allowlist("c::other_arch # bounded\n", "f.txt").unwrap();
         let absent = applicable(&absent, 62, None);
         assert_eq!(recursion_problems(&recursive, &absent, &present).len(), 1);
+    }
+
+    #[test]
+    fn only_a_worst_path_well_under_its_ceiling_has_to_lower_it() {
+        let judge = |path| judge_worst_path(path, 79008, "aarch64");
+        assert_eq!(judge(79008), Ok(None));
+        assert!(judge(79009).unwrap_err().contains("exceeds"));
+        let note = judge(78992).unwrap().expect("a note");
+        assert!(note.contains("16 under"), "{note}");
+        assert!(judge(79008 - CEILING_SLACK).unwrap().is_some());
+        let problem = judge(79008 - CEILING_SLACK - 1).unwrap_err();
+        assert!(problem.contains("lower frame-worst-path.txt"), "{problem}");
     }
 
     #[test]

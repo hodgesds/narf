@@ -602,7 +602,7 @@ handlers in `build/cargo-narf/src/main.rs`:
 | `XTASK_QEMU_SILENCE_SECS` | kernel-test phase: fail after this long with no serial output, however busy QEMU is (`0` disables) | `0` |
 | `XTASK_BOOT_SMOKE_TIMEOUT_SECS` | `boot-smoke` timeout | `300` |
 | `XTASK_RI_PROMPT_TIMEOUT_SECS` | `run-interactive` prompt wait | `120` |
-| `XTASK_RI_ECHO_TIMEOUT_SECS` | `run-interactive` per-command wait | `120` |
+| `XTASK_RI_ECHO_TIMEOUT_SECS` | `run-interactive` and `musl-demo` per-command wait; a `musl-demo` program that has ended without its success line fails after 20 s | `120` |
 
 Fast local iteration on a KVM host: keep the defaults (KVM is picked
 automatically). On a machine without KVM (TCG), set `NARF_QEMU_SMP=2` to

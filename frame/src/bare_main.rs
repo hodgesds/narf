@@ -6419,6 +6419,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
+        // The application processors started their ticks before the TSC was
+        // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
+        // took over 6000 timer interrupts a second for the whole suite.
+        // `run_async_demo` gives them HZ; this boot never reaches it.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);
+            let _ = writeln!(
+                console::Writer,
+                "  clockevent: {} AP tick(s) set to 1000 Hz",
+                retuned
+            );
+        }
         // Snapshot the composed initcall registry before any smoke
         // can add registrations of its own (configurable-drivers
         // census fixture, frame/src/census.rs).

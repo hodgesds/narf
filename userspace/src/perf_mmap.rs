@@ -694,9 +694,9 @@ impl PerfEventFile {
                 return Err(FsError::InvalidData);
             }
             // "Mixing clocks in the same buffer is trouble you don't need."
-            // Every NARF event has the default perf clock: `use_clockid` is
-            // refused at open.
-            //
+            if output.clock != self.clock {
+                return Err(FsError::InvalidData);
+            }
             // "Either writing ring buffer from beginning or from end. Mixing
             // is not allowed."
             if output.write_backward() != self.write_backward() {

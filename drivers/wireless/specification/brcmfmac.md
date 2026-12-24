@@ -980,7 +980,9 @@ from a misbehaving or dead device (`dma-iommu.c::iommu_dma_free` →
   the function is IOMMU-blocked.
 - `runtime::Bus::block_dma` / `restore_dma` (defaults: `Untranslated` /
   no-op) wrap the driver-neutral `narf_io::iommu::block_device_dma` /
-  `restore_device_dma`. `block_dma` is deliberately not gated on the
+  `restore_device_dma`. A function that was never attached is blocked too,
+  so `restore_dma` creates its default domain when it has none.
+  `block_dma` is deliberately not gated on the
   firmware/BAR proof, so a dead or revoked generation can still be blocked.
 - `Runtime::quiesce` (confirmed stop): D3 ack, drain, IRQ release, verified
   BME clear and flush reads, then `block_iommu`; only then `reclaimable`.

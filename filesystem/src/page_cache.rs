@@ -1684,8 +1684,10 @@ impl PageCache {
     }
 
     /// `folio_end_writeback` for the folio [`Self::writeback_get`] returned
-    /// at `key`; with `redirty`, `folio_redirty_for_writepage` first. A
-    /// folio truncated away meanwhile has left its tags and waiters behind
+    /// at `key`; with `redirty`, `folio_redirty_for_writepage` first. That
+    /// gives back the to-write tag too (`folio_start_writeback_keepwrite`):
+    /// a sync that tagged the folio must still come to it. A folio
+    /// truncated away meanwhile has left its tags and waiters behind
     /// already and only the accounting remains.
     fn writeback_end(&self, key: PageKey, folio: &Arc<CacheFolio>, redirty: bool) {
         let pages = folio.page_count();
@@ -1710,6 +1712,9 @@ impl PageCache {
                     inner.writeback.remove(&key);
                     if redirtied {
                         inner.dirty.insert(key);
+                    }
+                    if redirty {
+                        inner.towrite.insert(key);
                     }
                     waiters
                 }

@@ -784,7 +784,7 @@ fn main() {
                     // musl-gcc IS present but the source failed to compile —
                     // that's a real bug, not a missing-toolchain fallback.
                     // Hard-fail the build with the compiler's stderr so it
-                    // surfaces here, not as an "exec failed" + 900s timeout in
+                    // surfaces here, not as an "exec failed" in
                     // the musl-demo run. (A placeholder is only legitimate when
                     // musl-gcc is absent — the `None` arm below.)
                     Ok(o) => panic!(

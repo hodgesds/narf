@@ -749,19 +749,24 @@ fn smoke_rtw88_vht80_station_profile_descriptor_rx_and_readback() -> TestResult 
         return TestResult::Fail("descriptor BW/SGI/rate not at VHT80");
     }
     // RX admission of the advertised VHT set up to the Linux
-    // 11454-byte VHT RX bound (#2947 rtw88 D5).
-    let rx = |rate: u8, length: u32, vht: u32| {
+    // 11454-byte VHT RX bound (#2947 rtw88 D5). The receive buffer is
+    // RTK_PCI_RX_BUF_SIZE, that bound plus the 24-byte descriptor, so the
+    // 32 bytes of PHY status in front of an MPDU come off its length.
+    let admit = |rate: u8, length: u32, vht: u32, status: u32| {
         let mut d = [0u8; packet_format::RX_DESC];
-        d[..4].copy_from_slice(&(length | 4 << 16 | 1 << 26).to_le_bytes());
+        d[..4].copy_from_slice(&(length | status).to_le_bytes());
         d[12] = rate;
         packet_format::receive_rates(&d, 0xff, vht).is_ok()
     };
+    let rx = |rate: u8, length: u32, vht: u32| admit(rate, length, vht, 4 << 16 | 1 << 26);
     if !rx(0x35, 100, 0x3ff)
         || rx(0x36, 100, 0x3ff)
         || rx(0x2c, 100, 0)
         || !rx(0x2c, 3895, 0x3ff)
-        || !rx(0x2c, 11454, 0x3ff)
-        || rx(0x2c, 11455, 0x3ff)
+        || !rx(0x2c, 11454 - 32, 0x3ff)
+        || rx(0x2c, 11455 - 32, 0x3ff)
+        || !admit(0x2c, 11454, 0x3ff, 0)
+        || admit(0x2c, 11455, 0x3ff, 0)
         || rx(0x0c, 3890, 0)
         || rx(0x1c, 100, 0xfffff)
     {

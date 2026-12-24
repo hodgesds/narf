@@ -873,7 +873,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 | (1 << 2) // TIME
                 | (1 << 3) // ADDR (not available for cycles/dummy)
                 | (1 << 4) // READ
-                | (1 << 5) // CALLCHAIN (exact leaf IP)
+                | (1 << 5) // CALLCHAIN (context marker and leaf IP)
                 | (1 << 6) // ID
                 | (1 << 7) // CPU
                 | (1 << 8) // PERIOD
@@ -977,8 +977,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         }
         // The sample lost while paused is reported first: a 56-byte
         // PERF_RECORD_LOST (with its sample_id_all trailer), then the
-        // 104-byte sample.
-        if data_head != 56 + 104 {
+        // 112-byte sample.
+        if data_head != 56 + 112 {
             return Err("perf LOST and sample records have the wrong wire size");
         }
         // SAFETY: both records start at the beginning of data page 0.
@@ -996,8 +996,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         {
             return Err("a sample lost to a paused ring was not reported as Linux does");
         }
+        // The callchain is PERF_CONTEXT_KERNEL and the address; CODE_PAGE_SIZE
+        // follows it.
         if u32::from_ne_bytes(record[0..4].try_into().unwrap()) != 9
-            || u16::from_ne_bytes(record[6..8].try_into().unwrap()) != 104
+            || u16::from_ne_bytes(record[6..8].try_into().unwrap()) != 112
             || u64::from_ne_bytes(record[8..16].try_into().unwrap()) != 0x1234_5678
             || u64::from_ne_bytes(record[32..40].try_into().unwrap()) != 0 // ADDR
             || u64::from_ne_bytes(record[40..48].try_into().unwrap()) == 0 // ID
@@ -1006,9 +1008,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             || u64::from_ne_bytes(record[56..64].try_into().unwrap()) != 0 // PERIOD
             || u64::from_ne_bytes(record[64..72].try_into().unwrap()) != 0 // READ value
             || u64::from_ne_bytes(record[72..80].try_into().unwrap()) != 1 // READ lost
-            || u64::from_ne_bytes(record[80..88].try_into().unwrap()) != 1 // CALLCHAIN nr
-            || u64::from_ne_bytes(record[88..96].try_into().unwrap()) != 0x1234_5678
-            || u64::from_ne_bytes(record[96..104].try_into().unwrap()) != 0
+            || u64::from_ne_bytes(record[80..88].try_into().unwrap()) != 2 // CALLCHAIN nr
+            || u64::from_ne_bytes(record[88..96].try_into().unwrap()) != -128i64 as u64
+            || u64::from_ne_bytes(record[96..104].try_into().unwrap()) != 0x1234_5678
+            || u64::from_ne_bytes(record[104..112].try_into().unwrap()) != 0
         {
             return Err("PERF_RECORD_SAMPLE wire layout is invalid");
         }
@@ -1040,7 +1043,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             return Err("redirecting perf output failed");
         }
         crate::perf_event::sample_from_irq_for_test(sample_parent, 0x8765_4321);
-        // Both the target event and redirected event commit a 104-byte sample
+        // Both the target event and redirected event commit a 112-byte sample
         // to the target ring; the redirected event has no mmap of its own.
         // SAFETY: sample_ops owns the mapped metadata frame.
         let redirected_head = unsafe {
@@ -1048,7 +1051,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 narf_memory::PhysAddr::new(sample_frames[0] + 1024).kernel_ptr::<u64>(),
             )
         };
-        if redirected_head != data_head + 208 {
+        if redirected_head != data_head + 224 {
             return Err("PERF_EVENT_IOC_SET_OUTPUT did not share the target ring");
         }
         if call(
@@ -1098,7 +1101,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 narf_memory::PhysAddr::new(sample_frames[0] + 1024).kernel_ptr::<u64>(),
             )
         };
-        if recovered_head != full_head + 160 {
+        if recovered_head != full_head + 168 {
             return Err("PERF_RECORD_LOST and following sample have wrong combined size");
         }
         let ring_byte = |absolute: u64| {
@@ -1540,8 +1543,14 @@ fn smoke_abi_perf_event_open_error_order() -> TestResult {
             sample_type: PERF_SAMPLE_CGROUP,
             ..attr
         };
-        if open(&cgroup_sample, 0, -1, -1, 0) != Some(EINVAL) {
-            return Err("PERF_SAMPLE_CGROUP without a perf cgroup was not EINVAL");
+        // "#ifndef CONFIG_CGROUP_PERF": with perf cgroups it is a sample field
+        // like any other.
+        match open(&cgroup_sample, 0, -1, -1, 0) {
+            Some(fd) if cfg!(feature = "cgroup") && fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            Some(EINVAL) if !cfg!(feature = "cgroup") => {}
+            _ => return Err("PERF_SAMPLE_CGROUP did not follow whether there are perf cgroups"),
         }
         let thread_only = PerfEventAttr {
             flags: PERF_ATTR_FLAG_INHERIT_THREAD,

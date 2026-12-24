@@ -4248,12 +4248,8 @@ fn smoke_vmd_irq_remap_msix_and_demux() -> TestResult {
     fake_msix_cap(&cfg2, 2);
     let child2 = fake_pcie(SEG, 1, 0x8086, 0x10d3, 0x020000, cfg2.phys);
 
-    // Domain: MEMBAR1 must contain both table BARs for
-    // map_bar_control's aperture gate. The windows are heap RAM, so
-    // register one window per table via two domains is impossible —
-    // use a single window spanning from table1's page; the tables
-    // are separate allocations, so instead register MEMBAR1 over
-    // table1 and MEMBAR2 over table2 (containment is per-window).
+    // Domain: MEMBAR1 covers table1 and MEMBAR2 table2, as the bridge's
+    // windows cover its children's BARs.
     let bridge = fake_pcie(0, 28, 0x8086, 0x9A0B, 0x010400, 0);
     if register_domain(VmdDomainInfo {
         segment: SEG,
@@ -4298,6 +4294,21 @@ fn smoke_vmd_irq_remap_msix_and_demux() -> TestResult {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("enable_msix on the second fake child failed"),
     };
+    // The tables are RAM, which map_bar_control refuses to map as a BAR;
+    // smoke_vmd_domain_membar_assignment covers mapping a child's BAR.
+    for (table, window) in [(&mut t1, &table1), (&mut t2, &table2)] {
+        crate::msix::__set_table_region(
+            table,
+            crate::bar::MmioRegion {
+                phys: narf_memory::PhysAddr::new(window.phys),
+                virt: window.ptr as u64,
+                len: window.len as u64,
+                kind: crate::bar::BarKind::Mmio64 {
+                    prefetchable: false,
+                },
+            },
+        );
+    }
 
     // Child driver vectors + counting handlers.
     let mut dvs = [0u8; 3];

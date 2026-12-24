@@ -109,6 +109,10 @@ macro_rules! register_kernel_abi_export {
 /// cargo-narf's symvers table carries the same values.
 pub const STACK_CHK_GUARD_CRC: u32 = crc_for_signature("__stack_chk_guard");
 pub const STACK_CHK_FAIL_CRC: u32 = crc_for_signature("__stack_chk_fail()");
+/// The names of that pair. They are compiler runtime, not part of the
+/// `kernel_abi!` table, so the ABI hash leaves them out (as cargo-narf's
+/// does) and their own CRCs guard them.
+pub const RUNTIME_EXPORTS: [&str; 2] = ["__stack_chk_guard", "__stack_chk_fail"];
 
 pub const fn crc_for_signature(sig: &str) -> u32 {
     let b = sig.as_bytes();
@@ -169,6 +173,25 @@ macro_rules! kernel_abi {
                 );
                 }
             )*
+        }
+
+        /// The ABI hash of this table alone, as cargo-narf stamps it.
+        pub fn table_hash() -> u32 {
+            const SIGNATURES: &[(&str, &str)] = &[$(
+                (
+                    stringify!($name),
+                    concat!(
+                        stringify!($name),
+                        "(",
+                        $(stringify!($aty), ",",)*
+                        ")",
+                        $("->", stringify!($ret),)?
+                    ),
+                ),
+            )*];
+            SIGNATURES.iter().fold(0, |acc: u32, (name, sig)| {
+                acc.wrapping_add(crate::symbols::export_hash(name, crc_for_signature(sig)))
+            })
         }
     };
 }
@@ -6678,6 +6701,27 @@ fn smoke_kabi_abi_hash_follows_the_table() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_abi_hash_follows_the_table);
 
+/// A reset restores the boot surface, and the stack-protector pair the frame
+/// registers is part of it: every `.ko` with a protected function needs it.
+fn smoke_kabi_reset_keeps_runtime_exports() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let mf = crate::manifest::Manifest::default();
+    for (name, crc) in RUNTIME_EXPORTS
+        .into_iter()
+        .zip([STACK_CHK_GUARD_CRC, STACK_CHK_FAIL_CRC])
+    {
+        if crate::symbols::resolve(name, Some(crc), &mf).is_err() {
+            return TestResult::Fail("reset dropped a stack-protector export");
+        }
+    }
+    // cargo-narf stamps the table's own hash into a `.ko` at build time.
+    if crate::symbols::compute_abi_hash() != table_hash() {
+        return TestResult::Fail("the kernel's ABI hash is not the export table's");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_reset_keeps_runtime_exports);
+
 /// `narf_printk` must reject rather than dereference bad input — a module
 /// passing a null pointer is a bug to report, not a kernel fault.
 fn smoke_kabi_printk_rejects_bad_input() -> TestResult {
@@ -6700,19 +6744,17 @@ fn smoke_kabi_printk_rejects_bad_input() -> TestResult {
 kernel_test_in!("modules/kabi", smoke_kabi_printk_rejects_bad_input);
 
 /// The heap pair must round-trip, including the layouts it documents as
-/// rejected.
+/// rejected. A module calls it from its domain's scope, so this does too: from
+/// FRAME it is refused (`smoke_kabi_kmalloc_refuses_without_fallback`).
 fn smoke_kabi_kmalloc_round_trip() -> TestResult {
-    // SAFETY: valid layout.
-    let p = unsafe { narf_kmalloc(64, 8) };
-    if p.is_null() {
-        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
-    }
-    // SAFETY: `p` names 64 writable bytes just allocated.
-    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
-    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
-    let readback = unsafe { *p };
-    // SAFETY: as above; freed exactly once.
-    unsafe { narf_kfree(p, 64, 8) };
+    let scope = crate::domain::enter(narf_lib::id::DomainId::SCRATCH);
+    let result = kmalloc_round_trip_in_scope();
+    crate::domain::exit(scope);
+    result
+}
+
+fn kmalloc_round_trip_in_scope() -> TestResult {
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
 
     // Zero size and a non-power-of-two alignment are both invalid layouts.
     // SAFETY: no allocation is performed for either.
@@ -6721,12 +6763,27 @@ fn smoke_kabi_kmalloc_round_trip() -> TestResult {
     let bad_align = unsafe { narf_kmalloc(64, 3) };
     // SAFETY: null is documented as a no-op.
     unsafe { narf_kfree(core::ptr::null_mut(), 64, 8) };
-
-    if readback != 0xA5 {
-        return TestResult::Fail("kmalloc'd memory did not hold what was written");
-    }
     if !zero.is_null() || !bad_align.is_null() {
         return TestResult::Fail("narf_kmalloc accepted an invalid layout");
+    }
+
+    let unprotected = refusal_count(AllocRefusal::NoProtectionBackend);
+    // SAFETY: valid layout.
+    let p = unsafe { narf_kmalloc(64, 8) };
+    if p.is_null() {
+        if refusal_count(AllocRefusal::NoProtectionBackend) != unprotected {
+            return TestResult::Skip("no domain protection backend on this CPU");
+        }
+        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
+    }
+    // SAFETY: `p` names 64 writable bytes just allocated.
+    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
+    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
+    let readback = unsafe { *p };
+    // SAFETY: as above; freed exactly once.
+    unsafe { narf_kfree(p, 64, 8) };
+    if readback != 0xA5 {
+        return TestResult::Fail("kmalloc'd memory did not hold what was written");
     }
     TestResult::Pass
 }
@@ -7067,8 +7124,9 @@ fn smoke_kabi_bar_len_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_bar_len_validates_arguments);
 
-/// Device-bound additions need their manifest cap to resolve; the
-/// device-independent services need none.
+/// Device-bound additions need their manifest cap to resolve, and so do
+/// entropy and the firmware's tables; the ambient services
+/// ([`AMBIENT_EXPORTS`]) need none.
 fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
     use narf_capabilities::CapKind;
     register_all();
@@ -7080,18 +7138,15 @@ fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
         ("narf_pcie_aspm", CapKind::BusDevice),
         ("narf_dma_alloc_mapped", CapKind::DmaBuffer),
         ("narf_firmware_signed", CapKind::Firmware),
+        ("narf_random_bytes", CapKind::Rng),
+        ("narf_smbios_read", CapKind::Firmware),
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(k)) if k == kind => {}
-            _ => return TestResult::Fail("a device export resolved without its cap"),
+            _ => return TestResult::Fail("a gated export resolved without its cap"),
         }
     }
-    for name in [
-        "narf_udelay",
-        "narf_random_bytes",
-        "narf_smbios_read",
-        "narf_module_param",
-    ] {
+    for name in ["narf_udelay", "narf_module_param"] {
         if crate::symbols::resolve(name, None, &denied).is_err() {
             return TestResult::Fail("a runtime service export required a cap");
         }

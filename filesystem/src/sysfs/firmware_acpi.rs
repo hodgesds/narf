@@ -483,6 +483,10 @@ fn smoke_sysfs_acpi_dynamic_tables() -> narf_kernel_test::TestResult {
         (0x2000, fake_table(b"SSDT", 40, |t| t[39] = 1)),
     ]);
     super::__reset_for_test();
+    // The boot has already published the machine's tables, and an install
+    // after that goes straight to their `dynamic/`. Start where a boot does,
+    // with nothing published, so OEMB is kept for the publication below.
+    *SOURCE.lock() = None;
     PENDING.lock().clear();
     table_installed(mem(b"OEMB", 9));
     publish_with(&[0x1000, 0x2000], None, read, alloc::vec![mem(b"SSDT", 1)]);

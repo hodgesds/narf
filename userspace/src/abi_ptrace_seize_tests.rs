@@ -120,6 +120,23 @@ fn siginfo(pid: u64) -> Result<[u8; 128], &'static str> {
 /// [`with_groups`] with an empty ptrace registry, which it leaves empty.
 fn with_tracee(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     with_groups(|| {
+        // A trap shows the CPU's segment state as the tracee's. Until an exec
+        // has run on it, that is the kernel's, which a tracer may not write
+        // back.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::segments::{UserSelectors, GDT_ENTRY_TLS_ENTRIES};
+            narf_scheduler::stackful::set_current_user_segments(
+                [0; GDT_ENTRY_TLS_ENTRIES],
+                UserSelectors::default(),
+            );
+            // SAFETY: CPL0 test context with the kernel GS live, and no user
+            // thread on this CPU.
+            unsafe {
+                narf_scheduler::set_user_fs_base(0);
+                narf_arch::x86_64::user_mode::set_user_gs_base(0);
+            }
+        }
         crate::ptrace::ptrace_init();
         crate::handlers::__test_parent_of_set(GROUP_PID, FAKE_TASK);
         set_task(FAKE_TASK);

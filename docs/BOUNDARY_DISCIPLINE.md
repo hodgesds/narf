@@ -113,9 +113,13 @@ built-in drivers except boundary types on the NVMe pilot:
    key 0 today, `memory/src/kstack.rs`);
 3. `FRAME_TCB` tagging + direct-map alias audit
    (`FRAME_CONFINEMENT.md` slice 1 landed gated; tagging not done);
-4. trap entry saves rights and switches to FRAME before Rust —
-   else an IRQ in a closed scope runs frame code with FRAME
-   denied (also the blocker for IRQ-context scoping);
+4. traps survive a closed scope: trap entry saves rights and
+   switches to FRAME before Rust (x86_64 `trap_entry.S` does), and
+   on PKS the IDT, GDT, TSS and trap stacks are on a key the scope
+   leaves open. The CPU uses those before the first instruction of
+   the entry stub, with the interrupted rights, and today they are
+   FRAME memory: an IRQ, NMI or fault in a closed scope triple
+   faults (also the blocker for IRQ-context scoping);
 5. built-in fault containment — module trampoline + quarantine
    exist on x86_64 (`modules::fault_guard`); built-in has neither,
    and aarch64 has no trampoline at all;
@@ -131,9 +135,14 @@ change nothing except log the refusal — by design.
 
 Deliberate-fault fixture:
 `smoke_frame_close_deliberate_fault` (nvme/boundary) proves on
-live PKS that a FRAME-static load under `enter_domain_only`
-raises #PF and that recovery restores PKRS from a register
-without touching the FRAME stack; skips where PKS is inactive.
+live PKS that the FRAME-closed PKRS value goes live and is
+restored from a register in a scope that touches no memory, and
+that a load a scope denies (another domain's page, FRAME open)
+raises #PF on its protection key and recovers the same way; skips
+where PKS is inactive. It cannot fault with FRAME closed: the CPU
+reads the IDT, GDT and TSS and pushes the trap frame with the
+rights in force, so the #PF is undeliverable and the CPU triple
+faults (prerequisite 4).
 `smoke_nvme_boundary_pilot_classification` pins the pilot
 classification and the gate refusal mask.
 

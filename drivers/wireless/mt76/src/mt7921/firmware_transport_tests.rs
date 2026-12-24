@@ -3585,6 +3585,15 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
     if join::peer_eapol(&padded, own, ap, 6, false) != Some(&pdu[..]) {
         return TestResult::Fail("EAPOL link padding entered the MIC/length extent");
     }
+    // An EAP packet (type 0) passes too, for WPS enrollment (#2986). The
+    // RSNA supplicant ignores it, as wpa_supplicant does.
+    let mut eap = valid.clone();
+    eap[57] = 0;
+    let mut eap_pdu = pdu.clone();
+    eap_pdu[1] = 0;
+    if join::peer_eapol(&eap, own, ap, 6, false) != Some(&eap_pdu[..]) {
+        return TestResult::Fail("native authenticator EAP packet rejected");
+    }
     for (offset, value) in [
         (3, 0),
         (7, 2),
@@ -3597,7 +3606,9 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
         (40, 4),
         (46, 1),
         (54, 8),
-        (57, 0),
+        (57, 1),
+        (57, 2),
+        (57, 4),
         (58, 0xff),
     ] {
         let mut bad = valid.clone();

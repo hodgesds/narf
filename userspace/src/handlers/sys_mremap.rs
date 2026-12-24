@@ -1091,7 +1091,10 @@ mod tests {
 
     fn smoke_mremap_ordinary_shared_resize_and_move() -> TestResult {
         const BASE: u64 = AddressSpace::MMAP_CURSOR_BASE + 0x20_0000;
-        const FIXED: u64 = AddressSpace::MMAP_CURSOR_BASE + 0x80_0000;
+        // Above every randomized mmap floor. MAYMOVE below lands at the floor,
+        // and a source that overlaps the FIXED target is EINVAL.
+        const FIXED: u64 =
+            AddressSpace::MMAP_CURSOR_BASE + (2 << narf_memory::kaslr::USER_MMAP_RANDOM_BITS);
         let aspace = AddressSpace::empty();
         let shared = |base: u64, pages: u64| Region {
             base: VirtAddr::new(base),

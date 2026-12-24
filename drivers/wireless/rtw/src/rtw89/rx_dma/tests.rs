@@ -429,6 +429,10 @@ fn smoke_rtw89_rx_publication_failure_cancel_and_stale_indices_are_terminal() ->
     if cancelled < 3 {
         return TestResult::Fail("RX configuration cancellation did not reach real awaits");
     }
+    // An all-ones word is a vanished device and ends the owner. A producer
+    // index past the ring or a host half that is not ours is no work: Linux
+    // `rtw89_pci_rxbd_recalc` never fails, and the next poll reads the word
+    // again. No case may publish a frame, repost or release a buffer.
     for index in [0xffff_ffffu32, 0x40000, 0x10001] {
         let mut f = Fixture::new();
         if f.prepare() != Some(Ok(())) {
@@ -440,8 +444,16 @@ fn smoke_rtw89_rx_publication_failure_cancel_and_stale_indices_are_terminal() ->
             .iter()
             .map(|b| b.dma_addr().raw())
             .collect();
-        if f.rx.poll(&mut f.model, 1).is_ok()
-            || f.rx.state() != State::Terminal
+        let writes = f.model.writes.len();
+        let gone = index == u32::MAX;
+        let polled = f.rx.poll(&mut f.model, 1);
+        let refused = if gone {
+            polled.is_err() && f.rx.state() == State::Terminal
+        } else {
+            polled.is_ok_and(|events| events.is_empty()) && f.rx.state() == State::Polling
+        };
+        if !refused
+            || f.model.writes.len() != writes
             || f.rx.rings.as_ref().unwrap()[0]
                 .buffers
                 .iter()
@@ -450,6 +462,19 @@ fn smoke_rtw89_rx_publication_failure_cancel_and_stale_indices_are_terminal() ->
                 != addresses
         {
             return TestResult::Fail("bad hardware index published RX or released uncertain DMA");
+        }
+        if gone {
+            continue;
+        }
+        f.model.bytes[0x1050..0x1054].copy_from_slice(&[0; 4]);
+        let payload = [0x5a; 40];
+        if !f.model.inject(&f.rx, 0, 0, &packet(0, &payload))
+            || !f
+                .rx
+                .poll(&mut f.model, 1)
+                .is_ok_and(|events| matches!(events.as_slice(), [Event::Wifi(..)]))
+        {
+            return TestResult::Fail("RX did not resume after a bad hardware index");
         }
     }
     TestResult::Pass

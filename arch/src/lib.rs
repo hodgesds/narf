@@ -218,7 +218,8 @@ pub trait DomainPrimitive {
     /// # Safety
     /// Same as `save`, plus the caller must not touch FRAME-keyed
     /// memory (including its stack) until the matching
-    /// `exit_domain`, and must gate on
+    /// `exit_domain`, must keep interrupts masked for as long while
+    /// the trap tables and stacks are FRAME memory, and must gate on
     /// `narf_lib::boundary::FrameCloseGate` first.
     unsafe fn enter_domain_only(_domain: u8) -> Option<Self::SavedState> {
         None

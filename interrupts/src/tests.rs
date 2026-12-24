@@ -66,6 +66,35 @@ fn smoke_irq_dispatch_fire_count() -> TestResult {
 }
 kernel_test_in!("interrupts", smoke_irq_dispatch_fire_count);
 
+/// An interrupt that a CPU sends itself with interrupts disabled is pending
+/// when the send returns, and is not taken before they are enabled.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_interrupt_self_is_pending_on_return() -> TestResult {
+    let (pending, taken) = narf_lib::sync::without_interrupts(|| {
+        // Of this CPU alone: another one can get the same interrupt meanwhile.
+        let cpu = narf_lib::percpu::current_cpu();
+        #[cfg(target_arch = "x86_64")]
+        let count = || crate::fire_count_on_cpu(crate::VECTOR_RESCHED, cpu);
+        #[cfg(target_arch = "aarch64")]
+        let count = || {
+            use crate::aarch64::sgi::{rx_count, SGI_RESCHED};
+            rx_count(cpu as u32, SGI_RESCHED)
+        };
+        let before = count();
+        let pending = crate::interrupt_self();
+        (pending, count() != before)
+    });
+    if !pending {
+        return TestResult::Fail("an interrupt sent to this CPU is not pending");
+    }
+    if taken {
+        return TestResult::Fail("the interrupt was taken with interrupts disabled");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("interrupts", smoke_interrupt_self_is_pending_on_return);
+
 fn smoke_vector_alloc_unique() -> TestResult {
     use crate::vector::{alloc, free, is_allocated};
     let v0 = match alloc() {

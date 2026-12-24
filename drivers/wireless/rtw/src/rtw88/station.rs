@@ -1523,8 +1523,11 @@ impl State {
                     .map(|f| (f, epoch)),
             );
         }
-        for _ in 0..64 {
-            if self.received.len() >= 64 {
+        // A frame of a live BA session takes two turns, one into the reorder
+        // window and one out of it, so a full receive step needs twice its
+        // budget here.
+        for _ in 0..2 * RX_POLL_BUDGET {
+            if self.received.len() >= RX_POLL_BUDGET {
                 break;
             }
             if self.pending.is_some()
@@ -2007,7 +2010,11 @@ impl State {
                 return Err(Error::Timeout);
             }
         }
-        if idle && self.established && self.security.as_ref().is_none_or(Security::port_open) {
+        // Without `idle` the receive loop used its whole budget. Those frames
+        // go up now, as `rtw_pci_rx_napi` hands up each frame it polled and
+        // leaves the rest to the next poll. Waiting for an idle ring would
+        // hold them back for as long as traffic keeps the ring busy.
+        if self.established && self.security.as_ref().is_none_or(Security::port_open) {
             io.station_publication()?
                 .invoke(|| {
                     self.admission.check()?;
