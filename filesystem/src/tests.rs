@@ -5583,6 +5583,10 @@ fn smoke_fs_fuse_mutations() -> TestResult {
             || file.get_xattr("user.foo").await != Ok(b"bar".to_vec())
             || file.list_xattr().await != Ok(b"user.foo\0".to_vec())
             || file.remove_xattr("user.foo").await.is_err()
+            || root.set_xattr("user.foo", b"bar", 0).await.is_err()
+            || root.get_xattr("user.foo").await != Ok(b"bar".to_vec())
+            || root.list_xattr().await != Ok(b"user.foo\0".to_vec())
+            || root.remove_xattr("user.foo").await.is_err()
             || file.access(6, false).await != Err(crate::FsError::Unsupported)
             || file
                 .set_lock(

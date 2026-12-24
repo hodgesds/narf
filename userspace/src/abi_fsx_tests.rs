@@ -3173,9 +3173,8 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx_lremovexattr_neg);
 // ── f*xattr variants (fd-keyed) ───────────────────────────────────────
 //
 // arg0 is an fd, not a path. xattr_fd_key resolves it through fd_path_of,
-// which returns Some(anon_inode:[Type]) for any open fd and None for an
-// unknown fd → EBADF. The fd-keyed store is separate from the path-keyed
-// one (a documented NARF limitation), so set/get round-trip on the SAME fd.
+// which returns a path or anon_inode:[Type] for any open fd and None for an
+// unknown fd → EBADF. A file without a path has its attributes itself.
 
 fn smoke_abi_fsx_fsetxattr_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {

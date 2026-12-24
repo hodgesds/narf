@@ -9943,16 +9943,16 @@ fn cap_ndata(version: u32) -> Option<usize> {
 
 // ── setxattr / getxattr / listxattr ──────────────────────────────────
 //
-// Extended attributes, stored in a side table keyed by (resolved path,
-// attribute name). NARF's in-memory FSes have no on-disk xattr store,
-// so this gives a faithful round-trip without touching the inodes.
+// Extended attributes of what has no store of its own, in a side table keyed
+// by (resolved path, attribute name).
 //
 // The table is a fallback store, not a second authority: an entry is
-// created only when `setxattr` finds no real store (`Unsupported`, or no
-// xattr target at all), and the read paths consult it when the real
-// store is absent OR answers `NotFound` / `NoData` — the path may have
-// gained a store since the entry was written (overlay copy-up onto a
-// store-backed upper), and the entry is still the attribute's value.
+// created only when `setxattr` finds no real store (`Unsupported`), on one of
+// the filesystems that [`xattr_side_table_serves`] names. On any other, a
+// `setxattr` that finds no store is -EOPNOTSUPP, as in Linux. The read paths
+// consult it when the real store is absent OR answers `NotFound` / `NoData` —
+// the path may have gained a store since the entry was written (overlay copy-up
+// onto a store-backed upper), and the entry is still the attribute's value.
 // That fallback is only sound while the write paths keep the two stores
 // coherent, so `xattr_set_core` / `xattr_remove_core` clear the side
 // entry whenever the real store accepts a set/remove, and a remove the
@@ -9961,13 +9961,8 @@ fn cap_ndata(version: u32) -> Option<usize> {
 // fallback.
 //
 // LINUX-GAP: entries are keyed by path, not inode, and nothing purges
-// them on unlink/rename. Unlinking a side-tabled file and recreating a
-// different file at the same path inherits the old entries (for
-// `security.capability`, the old grant), and a rename leaves entries
-// behind at the old path. That predates the `NotFound` fallback — it
-// already applied to every store-less filesystem — and fixing it wants
-// an inode-keyed store or purge hooks in the unlink/rename paths, which
-// is its own change.
+// them when what is at the path goes. The files of sysfs and devtmpfs come
+// and go with the devices.
 
 /// `(path, name) -> value` extended-attribute store.
 #[allow(clippy::type_complexity)]
@@ -9979,6 +9974,20 @@ static XATTR_TABLE: narf_lib::sync::IrqSafeSpinLock<
         >,
     >,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Whether the side table keeps `name` for what is at `path`, which has no
+/// store of its own: on sysfs and devtmpfs, which take attributes in Linux
+/// (`kernfs_xattr_handlers`, `shmem_xattr_handlers`), and only those that need
+/// a capability to be set. No others can be on the device nodes there, and
+/// sysfs has no `user.*` (`KERNFS_ROOT_SUPPORT_USER_XATTR`).
+fn xattr_side_table_serves(path: &str, name: &str) -> bool {
+    (name.starts_with("trusted.") || name.starts_with("security."))
+        && path.starts_with('/')
+        && current_resolve_absolute(path, |fs, _root, _rel| {
+            matches!(fs.fs_type(), "sysfs" | "devtmpfs")
+        })
+        .unwrap_or(false)
+}
 
 /// The side-table value for `(path, name)`, if one was ever stored.
 fn xattr_side_get(path: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
@@ -10049,13 +10058,16 @@ pub fn __test_xattr_side_seed(path: &str, name: &str, value: &[u8]) {
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
 
-/// Resolve the fd argument of an `f*xattr` syscall to a side-table key.
-/// NARF has no fd→pathname cache yet, so `fd_path_of` returns a stable
-/// per-fd `anon_inode:[Type]` placeholder: `f*xattr` calls round-trip
-/// against each other on the same fd, but do NOT share storage with the
-/// path-keyed `*xattr` family (a documented limitation).
+/// Resolve the fd argument of an `f*xattr` syscall to the path of its file, from
+/// the initial root as any other that a lookup takes, whatever the caller's root
+/// is. One that no path leads to has a name like `anon_inode:[Type]` here, which
+/// other files may have too: it is reached as an object ([`xattr_at_path`]).
 fn xattr_fd_key(fd: u32) -> Option<alloc::string::String> {
-    fd_path_string_of(current_task_id(), fd)
+    let task = current_task_id();
+    match crate::mqueue::fd_name(task, fd) {
+        Some(name) if !name.deleted => Some(alloc::string::String::from(&*name.path)),
+        _ => fd_path_string_of(task, fd),
+    }
 }
 
 /// `AT_*` bits the xattr `*at` syscalls accept.
@@ -10085,8 +10097,9 @@ const XATTR_AT_FDCWD: i64 = -100;
 /// list/remove bodies lack that guard (see `cwd_ok` below).
 ///
 /// Returns the resolved absolute path (or the `f*xattr` fd key). With it comes
-/// the descriptor's own inode when its filesystem does not admit the caller:
-/// no walk leads there, and the core has to check and act on that inode.
+/// the descriptor's own inode when it has no name, or when its filesystem does
+/// not admit the caller: no walk leads there, and the core has to check and act
+/// on that inode.
 fn xattr_at_path(
     dfd: i64,
     path_ptr: u64,
@@ -10145,17 +10158,16 @@ fn xattr_at_path(
         if status.is_some_and(|flags| flags & crate::fd::O_PATH != 0) {
             return Err(XE_BADF);
         }
-        let held = (ops.filter(|ops| !ops.admits_caller())).map(|ops| match ops.as_dir() {
-            Some(dir) => XattrTarget::Dir(dir),
-            None => XattrTarget::File(ops),
-        });
-        // Same side-table key the `f*xattr` family uses, so an AT_EMPTY_PATH
-        // call and an `f*xattr` call on the same descriptor address the same
-        // attributes. (Both are separate from the path-keyed family — see
-        // `xattr_fd_key`.)
-        return xattr_fd_key(dfd as u32)
-            .map(|key| (CheckedPath::unwalked(key), held))
-            .ok_or(XE_BADF);
+        // The same key for an AT_EMPTY_PATH call and an `f*xattr` call.
+        let key = xattr_fd_key(dfd as u32).ok_or(XE_BADF)?;
+        let nameless = !key.starts_with('/');
+        let held = ops
+            .filter(|ops| nameless || !ops.admits_caller())
+            .map(|ops| match ops.as_dir() {
+                Some(dir) => XattrTarget::Dir(dir),
+                None => XattrTarget::File(ops),
+            });
+        return Ok((CheckedPath::unwalked(key), held));
     }
     // A RELATIVE name has to be joined onto the cwd or the directory of `dfd`
     // before anything can resolve it.
@@ -11005,8 +11017,8 @@ fn xattr_set_core(
             if flags & XATTR_REPLACE != 0 && xattr_side_contains(&path, &name) => {}
         // `Unsupported` is ambiguous and the two readings need different
         // answers. For an ORDINARY xattr it means "this filesystem has no
-        // xattr store", and falling through to the generic table below is
-        // right. For an ACL name it is `posix_acl_fix_xattr_common`'s
+        // xattr store", and what follows the match decides. For an ACL name it
+        // is `posix_acl_fix_xattr_common`'s
         // `a_version != POSIX_ACL_XATTR_VERSION` -> -EOPNOTSUPP, and
         // falling through would STORE the rejected bytes raw — worse than
         // any errno, because a later read would hand back an ACL the
@@ -11022,6 +11034,12 @@ fn xattr_set_core(
             }
         }
         None => {}
+    }
+    // `xattr_resolve_name`: a filesystem without attributes has no handler for
+    // any name.
+    if !xattr_side_contains(&path, &name) && !xattr_side_table_serves(&path, &name) {
+        ctx.set_return(SyscallReturn::ok(XE_OPNOTSUPP as u64));
+        return;
     }
     let key = (path.into_path(), name);
     let mut g = XATTR_TABLE.lock();
@@ -11117,6 +11135,20 @@ fn xattr_copy_value(ctx: &mut dyn TrapContext, ptr: u64, size: usize, value: &[u
     }
 }
 
+/// `simple_xattr_list`, and the `list` of the disk filesystems' trusted
+/// handlers: only a caller with CAP_SYS_ADMIN sees `trusted.*` in a list.
+fn hide_trusted_names(names: &mut alloc::vec::Vec<u8>) {
+    if capable(CAP_SYS_ADMIN) {
+        return;
+    }
+    *names = names
+        .split_inclusive(|byte| *byte == 0)
+        .filter(|name| !name.starts_with(b"trusted."))
+        .flatten()
+        .copied()
+        .collect();
+}
+
 /// `listxattr` / `llistxattr` / `flistxattr` core (list at arg1, size at arg2).
 fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
@@ -11153,6 +11185,7 @@ fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn T
                     names.push(0);
                 }
             }
+            hide_trusted_names(&mut names);
             return xattr_copy_value(ctx, a.arg1, size, &names);
         }
         Some(Err(error)) => {
@@ -11175,6 +11208,7 @@ fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn T
             }
         }
     }
+    hide_trusted_names(&mut names);
     if size == 0 {
         ctx.set_return(SyscallReturn::ok(names.len() as u64));
         return;

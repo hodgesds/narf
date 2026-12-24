@@ -206,6 +206,26 @@ impl FileOps for PsiFile {
         Box::pin(async { Ok(()) })
     }
 
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        let set = self.cg.set_xattr(self.ino, name, value, flags);
+        Box::pin(async move { set })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        let value = self.cg.xattr(self.ino, name);
+        Box::pin(async move { value })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        let names = self.cg.xattr_names(self.ino);
+        Box::pin(async move { Ok(names) })
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        let removed = self.cg.remove_xattr(self.ino, name);
+        Box::pin(async move { removed })
+    }
+
     fn stat(&self) -> Stat {
         let perms = self.cg.file_modes.lock().get(&self.ino).copied();
         match perms {
