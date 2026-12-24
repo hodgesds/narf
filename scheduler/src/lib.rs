@@ -5072,8 +5072,10 @@ impl TaskSpec {
     /// execution and reach into shared state without locks. Until
     /// each is audited for SMP safety, the default keeps them on
     /// CPU0 even when work-stealing is enabled and APs are alive.
-    /// Tasks that have been verified SMP-safe can opt into
-    /// migration with `Affinity::any()` via spawn_with_spec.
+    /// Linux binds no kthread by default. A task that meets the
+    /// conditions in `scheduler/specification/spec.md` §3.3 ("Kernel
+    /// tasks and the boot CPU") is spawned with
+    /// [`kernel_any`](Self::kernel_any) instead.
     pub const fn unthrottled() -> Self {
         Self {
             affinity: Affinity::pinned(crate::affinity::CpuId::BOOT),
