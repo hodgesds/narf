@@ -16,6 +16,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1512,3 +1513,57 @@ fn smoke_bond_rx_mode_does_not_wait_for_rtnl() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_rx_mode_does_not_wait_for_rtnl);
+
+/// How many references device `ifindex` has on `addr`.
+fn addr_refs(ifindex: u32, addr: [u8; 6]) -> u32 {
+    let addrs = iface::dev_hw_addrs(0, ifindex);
+    let entry = addrs.iter().find(|a| a.addr == addr);
+    entry.map_or(0, |a| a.refcount)
+}
+
+/// A slave's driver during whose first change to an MTU of 1400 the bond
+/// joins [`JOINED`].
+#[derive(Debug)]
+struct JoinsBond(AtomicBool);
+const JOINED: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x7a];
+impl iface::DeviceControl for JoinsBond {
+    fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
+        if config.mtu == 1400 && !self.0.swap(true, Ordering::Relaxed) {
+            let bond = iface::ifindex_of(BOND).ok_or(19)?;
+            iface::dev_hw_addr_add(0, bond, JOINED, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// An address that the bond joins while its MTU is being changed (a router
+/// advertisement comes in meanwhile) is not refused; the slave gets it after.
+fn smoke_bond_joins_a_group_during_an_mtu_change() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let driver = alloc::sync::Arc::new(JoinsBond(AtomicBool::new(false)));
+        iface::set_device_control(S0, driver.clone());
+        enslave_and_up()?;
+        let bond = iface::ifindex_of(BOND).ok_or("bond gone")?;
+        let slave = iface::ifindex_of(S0).ok_or("s0 gone")?;
+        iface::try_set_mtu(BOND, 1400).map_err(|_| "the MTU or the group was refused")?;
+        if !driver.0.load(Ordering::Relaxed) {
+            return Err("the slave's MTU was not changed");
+        }
+        if [BOND, S0, S1].map(|n| iface::lookup(n).map(|d| d.mtu)) != [Some(1400); 3] {
+            return Err("the MTU is not on the bond and its slaves");
+        }
+        if addr_refs(bond, JOINED) != 1 {
+            return Err("the bond lost the group");
+        }
+        if !crate::rx_mode::__run_for_test() || addr_refs(slave, JOINED) != 1 {
+            return Err("the slave did not get the group");
+        }
+        iface::dev_hw_addr_del(0, bond, JOINED, false).map_err(|_| "leave")?;
+        if addr_refs(slave, JOINED) != 0 {
+            return Err("the slave kept the group");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_joins_a_group_during_an_mtu_change);

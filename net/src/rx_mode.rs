@@ -15,7 +15,8 @@
 //! So `DeviceControl::configure` of such a device never waits. It tries rtnl;
 //! while another owner has it, the registry keeps the new mode, the device is
 //! put on the list here ([`defer`]), and a work passes the mode on once rtnl
-//! is free. A change of the MTU or the address does not come this way: its
+//! is free. The same happens to a mode that changes while the device is being
+//! configured. A change of the MTU or the address does not come this way: its
 //! callers take rtnl before the transaction starts
 //! ([`crate::iface::DeviceControl::configures_under_rtnl`]).
 

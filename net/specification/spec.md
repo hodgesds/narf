@@ -1077,8 +1077,11 @@ Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
-reentrant/concurrent changes return EBUSY. Metadata commits only after the
-driver accepts. Re-registration clears the old hook. Drivers without a hook
+reentrant/concurrent changes return EBUSY, but a receive mode of a device that
+is configured under rtnl (`configures_under_rtnl`) goes into the registry and
+the device is told later (`rx_mode::defer`). Metadata commits only after the
+driver accepts; a receive-mode change is then applied to what the registry has
+by that time, and a new address gives a new ownership epoch. Re-registration clears the old hook. Drivers without a hook
 retain registry-only behavior. `try_set_mtu`/`try_set_mac` preserve driver
 errnos; bool wrappers remain available. `AdminError::DeviceError(errno)` carries
 hardware failures through administrative handles to rtnetlink and ioctl
@@ -3229,8 +3232,9 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   never freed: a new bond takes the one of a bond that is gone.
 - `DeviceControl::configure` of a bond or MACsec device does not wait for
   `rtnl_lock`: a receive mode comes from the receive path or with a lock
-  held. It tries rtnl; while another owner has it the registry keeps the
-  mode and a work passes it on (`rx_mode::defer`). MTU and address setters
+  held. It tries rtnl; while another owner has it, or the device is being
+  configured, the registry keeps the mode and a work passes it on
+  (`rx_mode::defer`). MTU and address setters
   take rtnl before the transaction (`configures_under_rtnl`), and a
   transaction commits only the fields it changed. `packet_mc_add` and
   `packet_mc_drop` hold rtnl, not the socket's lock, while the device is
