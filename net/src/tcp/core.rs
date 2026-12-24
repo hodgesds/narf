@@ -218,6 +218,8 @@ pub struct Tcb {
     timer: TcpTimerHandle,
     pub id: u32,
     pub net_ns_id: u64,
+    /// [`remove_tcb`] ran: the connection is in no table any more.
+    pub removed: bool,
     /// Address family discriminator. IPv4 addresses remain in the compact
     /// fields below; IPv6 TCBs use `local_addr6` / `remote_addr6`.
     pub is_ipv6: bool,
@@ -1128,6 +1130,7 @@ impl Tcb {
             timer: TcpTimerHandle::new(),
             id,
             net_ns_id: 0,
+            removed: false,
             is_ipv6: false,
             local_addr,
             local_port,
@@ -2013,7 +2016,11 @@ pub fn remove_tcb(id: u32) {
     if let Some(arc) = lookup_tcb(id) {
         // `sk_stop_timer` + no re-arm: the connection is gone. A handler
         // already running finishes with its own reference.
-        let timer = arc.lock().timer;
+        let timer = {
+            let mut t = arc.lock();
+            t.removed = true;
+            t.timer
+        };
         timer.shutdown();
     }
     let mut g = TCB_TABLE[tcb_shard(id)].lock();
@@ -4795,15 +4802,19 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 /// `__sk_dst_reset`: the route has not worked for a while, look it up again.
 /// Another path may have come up since the connection was made.
 fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (ns, is_ipv6, remote, remote6, oif, mark) = {
+    let (ns, is_ipv6, remote, remote6, oif, dif, mark) = {
         let mut t = arc.lock();
         t.loss.route_stale = false;
+        // Of equal routes the one on the present device is kept: a passive
+        // open answers on the device its SYN came in on.
+        let dif = t.egress.as_ref().map_or(0, |egress| egress.dev.ifindex);
         (
             t.net_ns_id,
             t.is_ipv6,
             t.remote_addr,
             t.remote_addr6,
             t.oif,
+            dif,
             t.mark,
         )
     };
@@ -4821,7 +4832,7 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         return;
     }
     let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
-        ipv4_tcp_route_marked(ns, remote, oif, 0, mark)
+        ipv4_tcp_route_marked(ns, remote, oif, dif, mark)
     else {
         return;
     };
@@ -4878,7 +4889,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             let mut t = arc.lock();
             let iss = t.iss;
             recovery::note_retransmit(&mut t, iss, iss.wrapping_add(1), false);
-            super::mib::inc(t.net_ns_id, super::mib::Mib::SynRetrans);
+            super::mib::count(&t, super::mib::Mib::SynRetrans, 1);
             t.state == TcpState::SynReceived
         };
         send_syn(arc, ack_too);
@@ -5036,7 +5047,11 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if probes >= cnt {
         // Exhausted — drop the connection with `tcp_write_err`'s errno
         // (Linux `tcp_keepalive_timer`).
-        let err = write_err(&arc.lock());
+        let err = {
+            let t = arc.lock();
+            super::mib::count(&t, super::mib::Mib::AbortOnTimeout, 1);
+            write_err(&t)
+        };
         abort_tcb(arc, err, DropCause::KeepaliveDead);
         return;
     }
@@ -5048,6 +5063,7 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (seq, window, opt_bytes, ack) = {
         let mut t = arc.lock();
         t.keepalive_probes_sent = t.keepalive_probes_sent.saturating_add(1);
+        super::mib::count(&t, super::mib::Mib::KeepAlive, 1);
         t.tcp_timer_reduce();
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
@@ -7387,13 +7403,13 @@ pub(crate) fn may_update_send_window(
 /// the congestion window allows. The next ACK goes on where it stops.
 fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     for _ in 0..MAX_OUTSTANDING {
-        let (next, counter, ns) = {
+        let (next, counter) = {
             let t = arc.lock();
             let counter = match t.loss.ca_state {
                 CaState::Loss => super::mib::Mib::SlowStartRetrans,
                 _ => super::mib::Mib::FastRetrans,
             };
-            (recovery::next_resend(&t), counter, t.net_ns_id)
+            (recovery::next_resend(&t), counter)
         };
         let Some(seq) = next else {
             return;
@@ -7401,7 +7417,7 @@ fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         if !resend_segment(arc, seq, false) {
             return;
         }
-        super::mib::inc(ns, counter);
+        super::mib::count(&arc.lock(), counter, 1);
     }
 }
 

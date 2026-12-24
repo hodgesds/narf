@@ -184,7 +184,7 @@ impl LossState {
 }
 
 fn stat(t: &Tcb, counter: Mib) {
-    mib::inc(t.net_ns_id, counter);
+    mib::count(t, counter, 1);
 }
 
 /// `tcp_skb_pcount`: how many segments of `mss` bytes `len` bytes make.
@@ -719,7 +719,7 @@ pub(crate) fn check_dsack(
     let segs = dsack_seen(t, first, flags);
     match segs {
         0 => stat(t, Mib::DsackIgnoredDubious),
-        n => mib::add(t.net_ns_id, Mib::DsackRecvSegs, n),
+        n => mib::count(t, Mib::DsackRecvSegs, n),
     }
     Some((first, segs))
 }
@@ -800,7 +800,7 @@ fn mark_lost(t: &mut Tcb, i: usize) -> bool {
     t.loss.lost = t.loss.lost.wrapping_add(segs);
     if again {
         // "Account for retransmits that are lost again".
-        mib::add(t.net_ns_id, Mib::LostRetransmit, segs);
+        mib::count(t, Mib::LostRetransmit, segs);
     }
     again
 }
@@ -1858,7 +1858,7 @@ pub(crate) fn retransmit_refused(t: &mut Tcb, start: u32, end: u32, probe: bool)
         }
     }
     let segs = segs_of(end.wrapping_sub(start), send_mss(t));
-    mib::add(t.net_ns_id, Mib::RetransFail, segs);
+    mib::count(t, Mib::RetransFail, segs);
 }
 
 /// `tp->prr_out`: bytes sent during a window reduction.

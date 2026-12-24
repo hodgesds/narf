@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::core::Tcb;
+
 /// A counter; the names are `snmp4_net_list`'s (`net/ipv4/proc.c`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -75,10 +77,12 @@ pub enum Mib {
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
     SynRetrans,
+    /// `TCPKeepAlive`: keepalive probes sent.
+    KeepAlive,
 }
 
 /// Number of counters.
-pub const COUNT: usize = Mib::SynRetrans as usize + 1;
+pub const COUNT: usize = Mib::KeepAlive as usize + 1;
 
 /// Their names in `/proc/net/netstat`, in the order of [`Mib`].
 const NAMES: [&str; COUNT] = [
@@ -111,18 +115,22 @@ const NAMES: [&str; COUNT] = [
     "TCPDSACKRecvSegs",
     "TCPRetransFail",
     "TCPSynRetrans",
+    "TCPKeepAlive",
 ];
 
 static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
-/// `__NET_INC_STATS(net, counter)`.
-pub(crate) fn inc(net_ns_id: u64, counter: Mib) {
-    add(net_ns_id, counter, 1);
+/// `__NET_ADD_STATS(sock_net(sk), counter, n)`. A timer may still run for a
+/// connection that was removed, and its namespace with it: nothing is counted
+/// then, or the namespace's counters would come back and stay.
+pub(crate) fn count(t: &Tcb, counter: Mib, n: u32) {
+    if !t.removed {
+        add(t.net_ns_id, counter, n);
+    }
 }
 
-/// `__NET_ADD_STATS(net, counter, n)`.
-pub(crate) fn add(net_ns_id: u64, counter: Mib, n: u32) {
+fn add(net_ns_id: u64, counter: Mib, n: u32) {
     let mut table = TABLE.lock();
     let set = table
         .entry(net_ns_id)
@@ -168,10 +176,10 @@ mod tests {
                 .find(|(n, _)| *n == name)
                 .map(|(_, value)| *value)
         };
-        inc(NS, Mib::Timeouts);
-        inc(NS, Mib::AbortOnTimeout);
-        inc(NS, Mib::AbortOnTimeout);
-        inc(NS, Mib::SpuriousRtos);
+        add(NS, Mib::Timeouts, 1);
+        add(NS, Mib::AbortOnTimeout, 1);
+        add(NS, Mib::AbortOnTimeout, 1);
+        add(NS, Mib::SpuriousRtos, 3);
         let seen = [
             named("TCPTimeouts"),
             named("TCPAbortOnTimeout"),
@@ -180,7 +188,7 @@ mod tests {
         ];
         let other = get(NS - 1, Mib::Timeouts);
         remove_namespace(NS);
-        narf_kernel_test::kt_assert_eq!(seen, [Some(1), Some(2), Some(1), Some(0)]);
+        narf_kernel_test::kt_assert_eq!(seen, [Some(1), Some(2), Some(3), Some(0)]);
         narf_kernel_test::kt_assert_eq!(other, 0);
         narf_kernel_test::kt_assert_eq!(get(NS, Mib::Timeouts), 0);
         narf_kernel_test::TestResult::Pass

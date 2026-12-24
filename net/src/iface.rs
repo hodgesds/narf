@@ -1263,7 +1263,10 @@ pub(crate) fn registry_locks() -> u64 {
 /// queueing to a softirq; NARF delivers inline, so without a guard a
 /// request/reply exchange recurses until the kernel stack is gone. One level
 /// in flight is enough for the deliver-and-reply pattern; anything deeper is
-/// a loop, and dropping is what Linux's backlog overflow does too.
+/// a loop, and dropping is what Linux's backlog overflow does too. As there,
+/// the sender is not told (`loopback_xmit` returns `NETDEV_TX_OK` whatever
+/// `netif_rx` said): an error is a drop by the local queue to TCP, which
+/// answers it with a smaller window.
 ///
 /// The guard is PER-CPU. Recursion is a property of one call stack, so a
 /// single global flag would make two CPUs transmitting on lo at the same
@@ -1280,23 +1283,23 @@ fn lo_send_fn(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         let mut buf = frame.to_vec();
         record_rx_frame("lo", &buf);
         crate::tcp_stack::rx_handler("lo", &mut buf);
-    })
+    });
+    Ok(())
 }
 
 /// Run one loopback delivery under the per-CPU reentrancy guard described on
-/// [`lo_send_fn`]; a nested delivery on the same CPU is dropped (`Err`).
-fn loopback_guarded(deliver: impl FnOnce()) -> Result<(), ()> {
+/// [`lo_send_fn`]; a nested delivery on the same CPU is dropped.
+pub(crate) fn loopback_guarded(deliver: impl FnOnce()) {
     use core::sync::atomic::AtomicBool;
     const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
     static IN_LOOPBACK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
     let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
     if IN_LOOPBACK[cpu].swap(true, Ordering::AcqRel) {
-        return Err(());
+        return;
     }
     deliver();
     IN_LOOPBACK[cpu].store(false, Ordering::Release);
-    Ok(())
 }
 
 /// Register the loopback interface in the routing/dispatch registry.
@@ -2752,7 +2755,8 @@ fn namespace_loopback_send(net_ns_id: u64, frame: &[u8], _meta: crate::TxMeta) -
             lo.entry.stats.rx_bytes = lo.entry.stats.rx_bytes.saturating_add(buf.len() as u64);
         }
         crate::tcp_stack::rx_handler_native_resolved(&dev, &mut buf, None);
-    })
+    });
+    Ok(())
 }
 
 /// Pick the egress iface for a destination IPv4 address by consulting

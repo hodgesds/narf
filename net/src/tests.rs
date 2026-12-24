@@ -8784,19 +8784,28 @@ kernel_test_in!("net", smoke_net_loopback_dst_survives_fib_reset);
 /// index once" rule in `lo_send_fn` exists to prevent, since a task that
 /// migrates mid-delivery would otherwise clear a different CPU's flag and
 /// strand the one it set. Consecutive sends on the same CPU are what catch
-/// it: the second only succeeds if the first released.
+/// it: the second only runs if the first released. A nested one does not run,
+/// and its sender is not told (`loopback_xmit`).
 fn smoke_net_loopback_guard_is_released_between_sends() -> TestResult {
+    let mut outer = 0;
+    let mut nested = 0;
+    for _ in 0..4 {
+        crate::iface::loopback_guarded(|| {
+            outer += 1;
+            crate::iface::loopback_guarded(|| nested += 1);
+        });
+    }
+    if outer != 4 {
+        return TestResult::Fail("the reentrancy guard was not released");
+    }
+    if nested != 0 {
+        return TestResult::Fail("a delivery ran inside another one on the same CPU");
+    }
     ensure_test_loopback();
     // A minimal well-formed-enough Ethernet frame. rx_handler is free to
-    // ignore it — the subject here is the guard, not parsing.
-    let frame = [0u8; 64];
-    for i in 0..4 {
-        if crate::iface::send_on("lo", &frame).is_err() {
-            return TestResult::Fail(
-                "a loopback send was refused — the reentrancy guard was not released",
-            );
-        }
-        let _ = i;
+    // ignore it.
+    if crate::iface::send_on("lo", &[0u8; 64]).is_err() {
+        return TestResult::Fail("a loopback send reported an error");
     }
     TestResult::Pass
 }
