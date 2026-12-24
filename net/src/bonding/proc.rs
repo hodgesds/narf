@@ -20,6 +20,10 @@ use super::{
 };
 use crate::iface::LinkDuplex;
 
+/// The kernel release (`UTS_RELEASE`) `uname(2)` reports, see userspace's
+/// `sys_uname`.
+const UTS_RELEASE: &str = "7.0.0-narf";
+
 type ProcHooks = (fn(&str), fn(&str));
 static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
 
@@ -64,7 +68,7 @@ fn mode_name(mode: u8) -> &'static str {
 }
 
 /// `bond_slave_link_status`.
-fn link_status(link: u8) -> &'static str {
+pub(super) fn link_status(link: u8) -> &'static str {
     match link {
         BOND_LINK_UP => "up",
         BOND_LINK_FAIL => "going down",
@@ -83,7 +87,7 @@ pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
         return out;
     };
     let carrier = bond.dev().is_some_and(|d| d.carrier);
-    let _ = writeln!(out, "Ethernet Channel Bonding Driver: v5.4.0\n");
+    let _ = writeln!(out, "Ethernet Channel Bonding Driver: {UTS_RELEASE}\n");
     let s = bond.state.lock();
     let ad = s.params.mode == BOND_MODE_8023AD;
     let _ = show_master(&mut out, &s, carrier);

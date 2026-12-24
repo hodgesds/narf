@@ -3677,3 +3677,81 @@ fn smoke_sysfs_rtc_device() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_rtc_device);
+
+/// `bonding_slave/` comes when a device becomes a bond's slave and goes when
+/// it leaves, and `flags` has IFF_SLAVE meanwhile.
+fn smoke_sysfs_bonding_slave_dir() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::sysfs::{BondingAttrHooks, NetIfaceInfo};
+
+    static FLAGS: AtomicU32 = AtomicU32::new(0);
+
+    fn device() -> Vec<NetIfaceInfo> {
+        alloc::vec![NetIfaceInfo {
+            name: "slave0".to_string(),
+            mtu: 1500,
+            ifindex: 5,
+            ..NetIfaceInfo::default()
+        }]
+    }
+
+    let installed = crate::sysfs::bonding_attr_hooks();
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(device);
+    crate::sysfs::install_bonding_attrs(BondingAttrHooks {
+        is_bond: |_| false,
+        attrs: &[],
+        show: |_, _| None,
+        store: |_, _, _| Ok(()),
+        flags: |_| FLAGS.load(Ordering::Relaxed),
+        slave_attrs: &["state"],
+        slave_show: |slave, attr| Some(alloc::format!("{slave} {attr}\n")),
+    });
+    FLAGS.store(0, Ordering::Relaxed);
+    crate::sysfs::sync_net_iface("slave0", false);
+
+    let result = (|| {
+        let dev = crate::sysfs::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|v| v.get_child("net"))
+            .and_then(|n| n.get_child("slave0"))
+            .ok_or("the device has no directory")?;
+        if dev.get_child("bonding_slave").is_some() {
+            return Err("bonding_slave under a device that is no slave");
+        }
+        FLAGS.store(0x800, Ordering::Relaxed);
+        crate::sysfs::sync_bonding_slave("slave0");
+        let dir = dev.get_child("bonding_slave").ok_or("no bonding_slave")?;
+        if dir.attr_show("state").as_deref() != Some("slave0 state\n") {
+            return Err("bonding_slave/state does not read");
+        }
+        if dev.attr_show("flags").as_deref() != Some("0x1802\n") {
+            return Err("flags without IFF_SLAVE");
+        }
+        // Published again, it is still there.
+        crate::sysfs::sync_net_iface("slave0", false);
+        if dev.get_child("bonding_slave").is_none() {
+            return Err("bonding_slave lost when the device was published again");
+        }
+        FLAGS.store(0, Ordering::Relaxed);
+        crate::sysfs::sync_bonding_slave("slave0");
+        if dev.get_child("bonding_slave").is_some() {
+            return Err("bonding_slave stays after the release");
+        }
+        Ok(())
+    })();
+    if let Some(hooks) = installed {
+        crate::sysfs::install_bonding_attrs(hooks);
+    }
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_bonding_slave_dir);

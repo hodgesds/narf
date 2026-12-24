@@ -553,7 +553,14 @@ fn install_procfs_net_hooks() {
         store: |bond, attr, buf| {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
+        flags: |name| {
+            narf_net::iface::ifindex_of(name)
+                .map_or(0, |ifindex| narf_net::bonding::dev_flags(name, ifindex))
+        },
+        slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
+        slave_show: narf_net::bonding::bonding_slave_sysfs_show,
     });
+    narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
         set_iff: |name, flags, caller| {

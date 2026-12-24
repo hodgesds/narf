@@ -10,11 +10,15 @@
 use alloc::string::String;
 use core::fmt::Write;
 
+use narf_lib::sync::IrqSafeSpinLock;
+
 use super::options::{bond_opt_set, opt_by_name, opt_val_name, Input, Opt};
+use super::proc::link_status;
 use super::{
-    ad, bond_by_name, bond_destroy, bond_newlink, bonds_in, dev_valid_name, netdev_event,
-    BOND_MODE_8023AD, EINVAL, ENODEV, EPERM,
+    ad, bond_by_name, bond_destroy, bond_newlink, bond_of_ifindex, bonds_in, dev_valid_name,
+    netdev_event, BOND_MODE_8023AD, EINVAL, ENODEV, EPERM,
 };
+use crate::iface;
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::LinkReq;
 use crate::rtnl::rtnl_lock;
@@ -61,6 +65,35 @@ pub const BOND_SYSFS_ATTRS: &[(&str, bool)] = &[
     ("ad_user_port_key", true),
     ("arp_missed_max", true),
 ];
+
+/// `slave_attrs` (bond_sysfs_slave.c): the files under a slave's
+/// `bonding_slave/`, all read-only.
+pub const BOND_SLAVE_SYSFS_ATTRS: &[&str] = &[
+    "state",
+    "mii_status",
+    "link_failure_count",
+    "perm_hwaddr",
+    "queue_id",
+    "ad_aggregator_id",
+    "ad_actor_oper_port_state",
+    "ad_partner_oper_port_state",
+];
+
+static SLAVE_HOOK: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
+
+/// Install what adds `bonding_slave/` to a device that became a slave and
+/// takes it from one that no longer is.
+pub fn install_slave_sysfs_hook(sync: fn(&str)) {
+    *SLAVE_HOOK.lock() = Some(sync);
+}
+
+/// `bond_sysfs_slave_add` / `bond_sysfs_slave_del`, by [`super::dev_flags`].
+pub(super) fn slave_sync(name: &str) {
+    let hook = *SLAVE_HOOK.lock();
+    if let Some(sync) = hook {
+        sync(name);
+    }
+}
 
 /// Items separated by spaces, on one line; nothing for no item ("eat the
 /// leftover space").
@@ -224,4 +257,30 @@ pub fn bonding_sysfs_store(bond_name: &str, attr: &str, buf: &[u8]) -> Result<()
     bond_opt_set(&bond, opt, Input::Str(text))?;
     netdev_event(&bond.name, nn::NETDEV_CHANGEINFODATA);
     Ok(())
+}
+
+/// The `show` functions of `slave_attrs`; `None` for an unknown file or a
+/// device that is no slave.
+pub fn bonding_slave_sysfs_show(slave: &str, attr: &str) -> Option<String> {
+    let ifindex = iface::ifindex_of(slave)?;
+    let bond = bond_of_ifindex(ifindex)?;
+    let s = bond.state.lock();
+    let sl = s.slave(ifindex)?;
+    // The LACP state is there with an aggregator, in 802.3ad.
+    let aggregator = ad::aggregator_id(&s.slaves, sl);
+    let with_aggregator = |value: u16| match aggregator {
+        Some(_) if s.params.mode == BOND_MODE_8023AD => alloc::format!("{value}\n"),
+        _ => String::from("N/A\n"),
+    };
+    Some(match attr {
+        "state" => String::from(if sl.backup { "backup\n" } else { "active\n" }),
+        "mii_status" => alloc::format!("{}\n", link_status(sl.link)),
+        "link_failure_count" => alloc::format!("{}\n", sl.link_failure_count),
+        "perm_hwaddr" => mac_line(&sl.perm_hwaddr),
+        "queue_id" => alloc::format!("{}\n", sl.queue_id),
+        "ad_aggregator_id" => with_aggregator(aggregator.unwrap_or(0)),
+        "ad_actor_oper_port_state" => with_aggregator(sl.ad.port.actor.state.into()),
+        "ad_partner_oper_port_state" => with_aggregator(sl.ad.port.partner.state.into()),
+        _ => return None,
+    })
 }

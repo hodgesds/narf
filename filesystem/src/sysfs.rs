@@ -2812,6 +2812,12 @@ pub struct BondingAttrHooks {
     pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// `IFF_MASTER` and `IFF_SLAVE` of a device's `dev->flags`.
+    pub flags: fn(&str) -> u32,
+    /// The files of a slave's `bonding_slave` (`slave_attrs`), read by slave
+    /// and file.
+    pub slave_attrs: &'static [&'static str],
+    pub slave_show: fn(&str, &str) -> Option<String>,
 }
 
 static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
@@ -2824,7 +2830,7 @@ pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
 
 /// The hooks, copied out: a store may create and delete interfaces, and that
 /// comes back here to publish them.
-fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
+pub(crate) fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
     *BONDING_ATTR_HOOKS.lock()
 }
 
@@ -2850,6 +2856,39 @@ fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
             let hooks = bonding_attr_hooks().ok_or(crate::FsError::NoDevice)?;
             (hooks.store)(&bond_name, attr, buf)
         });
+    }
+}
+
+/// `bond_kobj_init`, `bond_sysfs_slave_add` and their undoing: the
+/// `bonding_slave` directory of a device that is a bond's slave.
+fn publish_bonding_slave(kobj: &Arc<Kobject>, name: &str) {
+    const IFF_SLAVE: u32 = 0x800;
+    let Some(hooks) = bonding_attr_hooks() else {
+        return;
+    };
+    if (hooks.flags)(name) & IFF_SLAVE == 0 {
+        kobj.remove_child("bonding_slave");
+        return;
+    }
+    let dir = get_or_create_child(kobj, "bonding_slave");
+    for &attr in hooks.slave_attrs {
+        let slave = String::from(name);
+        kobject_add_attr(&dir, attr, move || {
+            bonding_attr_hooks()
+                .and_then(|hooks| (hooks.slave_show)(&slave, attr))
+                .unwrap_or_default()
+        });
+    }
+}
+
+/// Device `name` became a bond's slave or stopped being one.
+pub fn sync_bonding_slave(name: &str) {
+    let _publication = NET_PUBLICATION.lock();
+    let Some(devices) = get_root().get_child("devices") else {
+        return;
+    };
+    for (_, kobj) in find_net_kobjects(&devices, name) {
+        publish_bonding_slave(&kobj, name);
     }
 }
 
@@ -3025,6 +3064,7 @@ fn publish_net_iface_entry(
     };
     class_net.add_symlink(name_owned.clone(), class_target);
     publish_bonding_attrs(&kobj, &name_owned);
+    publish_bonding_slave(&kobj, &name_owned);
 
     if info.is_wireless {
         let class_ieee80211 = {
@@ -3260,6 +3300,7 @@ fn publish_net_iface_entry(
         if snap.as_ref().is_some_and(|i| i.allmulti) {
             flags |= 0x200;
         }
+        flags |= bonding_attr_hooks().map_or(0, |hooks| (hooks.flags)(&live));
         format!("{:#x}\n", flags)
     });
     // A net interface is not a char/block device (no MAJOR/MINOR), but

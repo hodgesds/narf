@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::{ad, alb, arp, monitor, xmit};
+use super::{ad, alb, arp, monitor, sysfs, xmit};
 use super::{
     bond_by_id, bond_by_name, bond_of_ifindex, eth_random_addr, netdev_event, valid_ether_addr,
     BondDev, BondParams, BondState, RxMode, Slave, BOND_FOM_ACTIVE, BOND_FOM_FOLLOW, BOND_FOM_NONE,
@@ -800,6 +800,7 @@ fn bond_enslave_dev(
     if primary_mode {
         bond_select_active_slave(bond);
     }
+    sysfs::slave_sync(name);
     netdev_event(name, nn::NETDEV_CHANGELOWERSTATE);
     Ok(())
 }
@@ -946,6 +947,7 @@ pub(super) fn bond_release_one(
     };
     iface::netdev_rx_handler_unregister(&slave.name);
     SLAVES.lock().remove(&ifindex);
+    sysfs::slave_sync(&slave.name);
     // The last LACPDU, while the device is still open.
     actions.run(bond);
     // `bond_upper_dev_unlink`.

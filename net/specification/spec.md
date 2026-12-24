@@ -3285,8 +3285,10 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   slave has `IFLA_INFO_SLAVE_KIND` "bond" and `bond_fill_slave_info`'s state,
   link, failure count, address, options and LACP states. The flags have
   `IFF_MASTER` for a bond and `IFF_SLAVE` for its slaves.
-- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
-  and `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
+- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`),
+  `/sys/class/net/<slave>/bonding_slave/*` (`BOND_SLAVE_SYSFS_ATTRS`, there
+  while the device is a slave: `install_slave_sysfs_hook`) and
+  `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
   and procfs show the LACP identities of both ends to a reader with
   `CAP_NET_ADMIN` only.
 

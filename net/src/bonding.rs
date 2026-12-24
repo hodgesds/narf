@@ -71,7 +71,8 @@ pub use main::{enslave, release_slave};
 pub use netlink::*;
 pub use proc::{install_proc_hooks, proc_dev_show};
 pub use sysfs::{
-    bonding_sysfs_show, bonding_sysfs_store, masters_show, masters_store, BOND_SYSFS_ATTRS,
+    bonding_slave_sysfs_show, bonding_sysfs_show, bonding_sysfs_store, install_slave_sysfs_hook,
+    masters_show, masters_store, BOND_SLAVE_SYSFS_ATTRS, BOND_SYSFS_ATTRS,
 };
 
 #[cfg(any(test, feature = "kernel-test"))]

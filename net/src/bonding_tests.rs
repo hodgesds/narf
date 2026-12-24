@@ -299,7 +299,9 @@ fn smoke_bond_proc_dev_show() -> TestResult {
         enslave_and_up()?;
         let text = bonding::proc_dev_show(BOND, true);
         for want in [
-            "Ethernet Channel Bonding Driver: v5.4.0",
+            // `bond_info_show_header` prints UTS_RELEASE, not a version of
+            // the driver's own, which this test used to expect.
+            "Ethernet Channel Bonding Driver: 7.0.0-narf\n",
             "Bonding Mode: fault-tolerance (active-backup)",
             "MII Status: up",
             "MII Polling Interval (ms): 100",
@@ -1096,6 +1098,32 @@ fn smoke_bond_sysfs_files() -> TestResult {
             if show("slaves") != "bondts0 bondts1\n" || show("mii_status") != "up\n" {
                 return Err("slaves or mii_status is wrong");
             }
+            // `bonding_slave/` of the second slave.
+            let slave = |attr: &str| bonding::bonding_slave_sysfs_show(S1, attr);
+            for &attr in bonding::BOND_SLAVE_SYSFS_ATTRS {
+                if slave(attr).is_none() {
+                    return Err(attr);
+                }
+            }
+            let role = if mode == bonding::BOND_MODE_ACTIVEBACKUP {
+                "backup\n"
+            } else {
+                "active\n"
+            };
+            if (mode != bonding::BOND_MODE_8023AD && slave("state").as_deref() != Some(role))
+                || slave("mii_status").as_deref() != Some("up\n")
+                || slave("perm_hwaddr").as_deref() != Some("02:00:00:00:b0:02\n")
+            {
+                return Err("bonding_slave has a wrong value");
+            }
+            let no_aggregator = slave("ad_aggregator_id").as_deref() == Some("N/A\n");
+            if no_aggregator == (mode == bonding::BOND_MODE_8023AD) {
+                return Err("ad_aggregator_id does not follow the mode");
+            }
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release")?;
+        if bonding::bonding_slave_sysfs_show(S1, "state").is_some() {
+            return Err("a released device still has slave files");
         }
         Ok(())
     })())
