@@ -1498,7 +1498,8 @@ pub struct TaskSpec {
   `SCHED_IDLE` tasks, else the idle CPU with the lowest exit latency, else the
   one with the lowest load.
   A CPU counts its running task, its dispatchable queued tasks and the staged
-  ones; a throttled task does not count. The load and utilisation are the
+  ones; a throttled task does not count, and a direct handoff's target, which
+  keeps its place in the queue, counts once. The load and utilisation are the
   CPU's PELT averages. A contended queue is conservatively busy. No global lock
   is taken and nothing is allocated. Linux breaks a tie between idle CPUs at
   random; here the caller's rotation does (per parent for user forks), which

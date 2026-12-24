@@ -5714,19 +5714,23 @@ fn balance_run_queue(
         None => nr = 1,
         Some(ready) => {
             if let Some(queue) = ready.as_ref() {
-                if class_fifo_uniform(cpu) {
-                    // Neither a policy nor a budget to look for.
-                    nr = queue.len();
-                } else {
-                    for slot in queue.iter().take(BALANCE_QUEUE_SCAN) {
-                        if slot.awake.executor_runnable() && !user_policy::throttled_hint(slot, now)
-                        {
-                            nr += 1;
-                            idle += usize::from(slot_is_sched_idle(slot));
-                        }
+                // Then there is neither a policy nor a budget to look for.
+                let uniform = class_fifo_uniform(cpu);
+                for slot in queue.iter().take(BALANCE_QUEUE_SCAN) {
+                    // A task that another one switched to directly keeps its
+                    // place here while it runs, and after it has blocked.
+                    if !slot.awake.executor_runnable() {
+                        continue;
                     }
-                    nr += queue.len().saturating_sub(BALANCE_QUEUE_SCAN);
+                    if !uniform {
+                        if user_policy::throttled_hint(slot, now) {
+                            continue;
+                        }
+                        idle += usize::from(slot_is_sched_idle(slot));
+                    }
+                    nr += 1;
                 }
+                nr += queue.len().saturating_sub(BALANCE_QUEUE_SCAN);
             }
         }
     }

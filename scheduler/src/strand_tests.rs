@@ -875,6 +875,43 @@ kernel_test_in!(
     smoke_scheduler_moves_reach_every_running_cpu
 );
 
+/// Placement counts a CPU's running task once: one that another task switched
+/// to directly keeps its place in the ready queue while it runs, and after it
+/// has blocked, when it counts no more.
+fn smoke_scheduler_placement_counts_a_direct_target_once() -> TestResult {
+    reset_probes();
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let Some(cell) = ready_probe_on(0, stuck.0, None) else {
+        stuck.release();
+        return TestResult::Fail("could not queue the probe on the stuck CPU");
+    };
+    let count = || {
+        let now = narf_time::now_cycles();
+        crate::balance_run_queue(stuck.0, me, None, now).nr_running
+    };
+    let queued = count();
+    cell.direct_claimed.store(true, Ordering::SeqCst);
+    let running = count();
+    cell.flag.store(false, Ordering::SeqCst);
+    cell.direct_claimed.store(false, Ordering::SeqCst);
+    let blocked = count();
+    stuck.release();
+    if queued != 2 {
+        return TestResult::Fail("the running and the queued task were not both counted");
+    }
+    if running != 1 || blocked != 1 {
+        return TestResult::Fail("a direct target was counted in the queue as well");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_placement_counts_a_direct_target_once
+);
+
 /// Mesa's CPU discovery changes the running worker's hard affinity. At poll
 /// return that off-queue slot must enter the destination's virtual-time domain,
 /// in either skew direction; a same-CPU yield must retain its existing debt.
