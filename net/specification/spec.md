@@ -2798,7 +2798,12 @@ EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
 
 Traffic that is not new TCP data goes through the queue's qdisc
-(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
+(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the
+`sch_fifo` kinds bypass an empty queue when their limit admits one frame,
+`psched_mtu` bytes for `bfifo`, and `pfifo_head_drop` drops the head of
+`sch->q`, never a requeued frame. The counters charge
+`qdisc_pkt_len_segs_init`'s length and segments, so a TSO frame counts as
+the packets it becomes, TCP's own offers to the driver included): with the
 queue stopped it waits there and leaves at the wake, ahead of the waiting
 connections. With the queue running it uses the interface's ordinary send
 hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
