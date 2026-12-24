@@ -263,6 +263,19 @@ pub mod ipv4 {
     /// Default 3.
     pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
 
+    /// `net.ipv4.tcp_recovery`: bits of RACK loss detection. 2 keeps its
+    /// reordering window at a quarter of the round trip, 4 leaves the count
+    /// of SACKed segments out of it. Default 1.
+    pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
+    /// it counts as lost, until a connection finds more. Default 3.
+    pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_max_reordering`: the most a connection may find.
+    /// Default 300.
+    pub static TCP_MAX_REORDERING: AtomicU32 = AtomicU32::new(300);
+
     /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
     /// spurious (RFC 5682). Default 2.
     pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
@@ -496,6 +509,9 @@ pub mod ipv4 {
         TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
         TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
         TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+        TCP_RECOVERY.store(1, Ordering::Relaxed);
+        TCP_REORDERING.store(3, Ordering::Relaxed);
+        TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
         TCP_FRTO.store(2, Ordering::Relaxed);
         TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
         TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);

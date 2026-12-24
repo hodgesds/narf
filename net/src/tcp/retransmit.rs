@@ -225,19 +225,35 @@ impl RttEstimator {
 /// byte), `sent_at_cycles` is the cycles count at the last transmission
 /// (`tcp_skb_timestamp_us`: RTT measurement, RACK and the RTO's start), and
 /// `retransmitted` flags whether Karn's algorithm forbids using this
-/// segment for an RTT sample (`TCPCB_EVER_RETRANS`).
+/// segment for an RTT sample (`TCPCB_EVER_RETRANS`). `lost` and `resent` are
+/// Linux's marks: lost and not resent is what recovery still has to send.
 #[derive(Copy, Clone, Debug)]
 pub struct OutSeg {
     pub seq: u32,
     pub len: u32,
     pub sent_at_cycles: u64,
     pub retransmitted: bool,
+    /// `TCPCB_LOST`: found lost by RACK, duplicate ACKs or a timeout.
+    pub lost: bool,
+    /// `TCPCB_SACKED_RETRANS`: resent by recovery, and that copy is not
+    /// known to be lost. A tail loss probe does not set it.
+    pub resent: bool,
+    /// `TCPCB_SACKED_ACKED`: the peer has it; it is neither lost nor resent.
+    pub sacked: bool,
     /// Flag bits at original send (used to rebuild the segment on
     /// retransmit — FIN/SYN need their bit reasserted).
     pub flags: u8,
+    /// `tx.delivered`: `tp->delivered` when the segment was sent.
+    pub delivered: u32,
 }
 
 impl OutSeg {
+    /// Recovery has yet to resend it (`tcp_xmit_retransmit_queue`).
+    #[inline]
+    pub fn needs_resend(&self) -> bool {
+        self.lost && !self.resent
+    }
+
     /// End of the sequence-space range this segment covers
     /// (exclusive). The retransmit queue uses this to find
     /// segments that are now fully acked.

@@ -1119,9 +1119,9 @@ kernel_test_in!(
     smoke_simultaneous_open_takes_only_the_exact_reset
 );
 
-/// After a retransmission timeout went back to SND.UNA, a pure ACK is still
-/// numbered with the highest sequence number sent (`tcp_acceptable_seq`): the
-/// peer may hold everything up to there and refuse an ACK from before it.
+/// After a retransmission timeout SND.NXT stays where it is, and so a pure ACK
+/// is numbered with the highest sequence number sent (`tcp_acceptable_seq`):
+/// the peer may hold everything up to there and refuse an ACK from before it.
 fn smoke_ack_after_rto_is_in_the_peers_window() -> TestResult {
     const IFACE: &str = "tcp-rob-ackseq";
     const PORT: u16 = 40_125;
@@ -1134,8 +1134,8 @@ fn smoke_ack_after_rto_is_in_the_peers_window() -> TestResult {
     }
     let _ = __with_tcb_mut(id, |t| t.retx_deadline_cycles = 1);
     tick(id);
-    if __with_tcb(id, |t| (t.snd_nxt < t.snd_high, t.snd_high)) != Some((true, 0x10000 + 4_000)) {
-        return TestResult::Fail("setup: the timeout did not go back");
+    if __with_tcb(id, |t| (t.loss.ca_state, t.snd_nxt)) != Some((CaState::Loss, 0x10000 + 4_000)) {
+        return TestResult::Fail("setup: want Loss with SND.NXT unchanged");
     }
     // Data past a gap is acknowledged at once: the numbers of those ACKs.
     let ack_seq = |seq, ack, window| -> Vec<u32> {
@@ -2116,7 +2116,7 @@ static CAPTURE_REFUSES: ::core::sync::atomic::AtomicBool =
     ::core::sync::atomic::AtomicBool::new(false);
 
 /// A connection to resume from inside the ordinary transmit hook: a sender
-/// running between an RTO's rewind and the end of `fire_retransmit`.
+/// running before the end of `fire_retransmit`.
 static PLAIN_REENTER: ::core::sync::atomic::AtomicU32 = ::core::sync::atomic::AtomicU32::new(0);
 
 fn refusable_send(frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
@@ -2494,12 +2494,13 @@ fn smoke_tx_wait_probe_recovers_a_lost_wake() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_tx_wait_probe_recovers_a_lost_wake);
 
-/// The review's interleaving. After an RTO the sender is in go-back-N and
-/// `H` is the highest byte ever sent. It marks a segment `[s, e)` with
-/// `s < H < e`, the device refuses it, and before the sender takes its lock
-/// again the peer's ACK for `H` is processed: the retransmit queue empties
-/// and its timer stops. `[H, e)` is then marked sent, was never
-/// transmitted, and nothing covers it. Un-sending must hand it back.
+/// The device refuses a segment `[H, H + mss)`, and before the sender takes
+/// its lock again an ACK for `H + 100` is processed: `snd_nxt` covers the
+/// segment while it is offered, so the ACK is in range, whatever the peer
+/// means by it. It empties the retransmit queue and stops its timer. The rest
+/// of the segment was marked sent, was never transmitted, and nothing covers
+/// it: un-sending must hand it back, from `H + 100` on. A timeout went before,
+/// whose `high_seq` is `H`.
 fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
     let local = [10, 100, 0, 1];
     let (nic, id, peer) = backpressure_conn("txbp6", local, 7_927);
@@ -2518,21 +2519,18 @@ fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
         return TestResult::Fail("the first two and a half segments were not sent");
     }
     let high = iss.wrapping_add(first as u32);
-    // RTO: rewind to snd_una and resend the head; snd_nxt = iss + mss < H.
+    // A timeout resends the head and leaves SND.NXT alone.
     let _ = __with_tcb_mut(id, |t| t.retx_deadline_cycles = 1);
     tick_retransmit(&arc);
-    if __with_tcb(id, |t| (t.snd_nxt, t.snd_high)) != Some((iss.wrapping_add(mss as u32), high)) {
-        return TestResult::Fail("the RTO did not leave the sender in go-back-N below H");
+    if __with_tcb(id, |t| (t.loss.ca_state, t.snd_nxt)) != Some((CaState::Loss, high)) {
+        return TestResult::Fail("want Loss with SND.NXT unchanged");
     }
-    // The RTO collapsed cwnd to one segment, all of it in flight. Recovery
+    // The timeout collapsed cwnd to one segment, all of it in flight. Recovery
     // reopens it as ACKs arrive; start from that point, with room to send.
     let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 1 << 20);
-    // The device will refuse the segment that straddles H, and the peer's
-    // ACK for H arrives during that refusal.
-    nic.refuse_seq.store(
-        iss.wrapping_add(2 * mss as u32),
-        ::core::sync::atomic::Ordering::SeqCst,
-    );
+    let acked = high.wrapping_add(100);
+    nic.refuse_seq
+        .store(high, ::core::sync::atomic::Ordering::SeqCst);
     *nic.on_refuse.lock() = Some((
         peer,
         local,
@@ -2542,7 +2540,7 @@ fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
             sport: 80,
             dport: 7_927,
             seq: 0x20000,
-            ack: high,
+            ack: acked,
             flags: FLAG_ACK,
             window: 65535,
             options: Vec::new(),
@@ -2553,23 +2551,25 @@ fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
         return TestResult::Fail("the send buffer did not take the rest");
     }
     if nic.refuse_seq.load(::core::sync::atomic::Ordering::SeqCst) != 0 {
-        return TestResult::Fail("the straddling segment was never offered");
+        return TestResult::Fail("the first new segment was never offered");
     }
-    let Some((snd_una, snd_nxt, snd_high, unsent)) = __with_tcb(id, |t| {
-        (t.snd_una, t.snd_nxt, t.snd_high, t.send_buf.unsent_len())
+    let Some((snd_una, snd_nxt, unsent, marked)) = __with_tcb(id, |t| {
+        (
+            t.snd_una,
+            t.snd_nxt,
+            t.send_buf.unsent_len(),
+            t.send_buf.inflight_bytes(),
+        )
     }) else {
         return TestResult::Fail("connection vanished");
     };
-    if snd_una != high {
-        return TestResult::Fail("the ACK for H was not processed during the refusal");
+    if snd_una != acked {
+        return TestResult::Fail("the ACK was not processed during the refusal");
     }
-    if snd_nxt != high || unsent != 3 * mss {
-        return TestResult::Fail("bytes past H stayed marked sent though the device refused them");
+    if snd_nxt != acked || unsent != 3 * mss - 100 || marked != 0 {
+        return TestResult::Fail("bytes stayed marked sent though the device refused them");
     }
-    if snd_high != high {
-        return TestResult::Fail("snd_high still covers bytes that were never transmitted");
-    }
-    // The wake sends them, in order from H, with a timer behind them.
+    // The wake sends them, in order, with a timer behind them.
     nic.complete(FAKE_RING_LEN as usize);
     nic.queue.run_wakeups();
     nic.complete(FAKE_RING_LEN as usize);
@@ -2584,7 +2584,12 @@ fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
             covered[at + i] = true;
         }
     }
-    if covered.iter().any(|sent| !sent) {
+    // All but the bytes the ACK took away.
+    let missing = covered
+        .iter()
+        .enumerate()
+        .any(|(i, sent)| !sent && !(first..first + 100).contains(&i));
+    if missing {
         return TestResult::Fail("part of the stream was never transmitted");
     }
     if __with_tcb(id, |t| {
@@ -3119,7 +3124,11 @@ fn smoke_tx_ack_before_record_leaves_no_stale_retransmit_timer() -> TestResult {
             len: 300,
             sent_at_cycles: 1,
             retransmitted: false,
+            lost: false,
+            resent: false,
+            sacked: false,
             flags: FLAG_ACK,
+            delivered: 1,
         });
     });
     for _ in 0..20 {
@@ -3148,10 +3157,9 @@ kernel_test_in!(
     smoke_tx_ack_before_record_leaves_no_stale_retransmit_timer
 );
 
-/// `fire_retransmit` releases the lock between rewinding to `snd_una` and
-/// advancing past the head it resent. A sender that runs in between has
-/// already advanced; advancing again left the send-buffer offset ahead of
-/// `snd_nxt`, a range marked sent that nothing ever transmits.
+/// `fire_retransmit` sends without the lock, and a sender can run meanwhile.
+/// Once the timer moved `snd_nxt` itself, which left the send-buffer offset
+/// ahead of it: a range marked sent that nothing ever transmits.
 fn smoke_tx_rto_does_not_advance_over_a_sender_that_ran_meanwhile() -> TestResult {
     let (_nic, id, _) = backpressure_conn("txbp13", [10, 107, 0, 1], 7_934);
     let Some(arc) = lookup_tcb(id) else {
@@ -3559,7 +3567,7 @@ fn smoke_rack_timer_and_tlp_probe_retransmit() -> TestResult {
     let probe = __with_tcb(id, |t| {
         (
             t.total_retrans,
-            t.loss.tlp_high_seq == Some(t.snd_high),
+            t.loss.tlp_high_seq == Some(t.snd_nxt),
             t.loss.timer,
             t.cong.in_recovery,
         )
@@ -3567,11 +3575,15 @@ fn smoke_rack_timer_and_tlp_probe_retransmit() -> TestResult {
     if probe != Some((1, true, XmitTimer::Rto, false)) || data_sent().len() != 1 {
         return TestResult::Fail("TLP probe did not retransmit the tail once");
     }
-    // RACK: a later segment was ACKed long ago (ack_time 0), the head
-    // was sent before it, min_rtt is 10 ms so reo_wnd has elapsed.
+    // RACK: a segment sent 5 ms ago has arrived at once. The head has been
+    // out for 10 ms, which is longer than that and a quarter of the least
+    // round trip (10 ms); the others were sent later than that segment.
     let _ = __with_tcb_mut(id, |t| {
         t.loss.timer = XmitTimer::Reo;
-        t.rack.on_ack(u64::MAX / 2, t.snd_high, 0);
+        age(t, 1, 5);
+        let sent = t.retx_queue.front().map_or(0, |r| r.sent_at_cycles);
+        t.rack.advance(sent, t.snd_nxt, 0);
+        age(t, 1, 10);
     });
     force_rto(id);
     let rack = __with_tcb(id, |t| (t.total_retrans, t.cong.in_recovery, t.loss.timer));
@@ -3703,7 +3715,7 @@ fn smoke_loss_probe_prefers_new_data() -> TestResult {
     if probe.len() != 1 || probe.last().map(|(seq, len)| seq + *len as u32) != end {
         return TestResult::Fail("the probe went past what had been sent");
     }
-    if __with_tcb(id, |t| (t.loss.tlp_retrans, Some(t.snd_high))) != Some((true, end)) {
+    if __with_tcb(id, |t| (t.loss.tlp_retrans, Some(t.snd_nxt))) != Some((true, end)) {
         return TestResult::Fail("the probe was not recorded as a retransmission");
     }
     TestResult::Pass
@@ -3721,7 +3733,7 @@ fn smoke_repairing_loss_probe_reduces_cwnd() -> TestResult {
         let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20 * mss as u32);
         let _ = send(id, &pattern(2 * mss));
         force_rto(id);
-        let high = __with_tcb(id, |t| t.snd_high).unwrap_or(0);
+        let high = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0);
         (id, peer, mss as u32, high)
     };
     let ack = |peer, ack, options| {
@@ -3765,6 +3777,15 @@ fn seconds_ago(secs: u64) -> u64 {
     narf_scheduler::narf_time::now_cycles().wrapping_sub(narf_scheduler::narf_time::ns_to_cycles(
         secs * 1_000_000_000,
     ))
+}
+
+/// The first `records` outstanding segments were sent `ms` ago.
+fn age(t: &mut tcp_core::Tcb, records: usize, ms: u64) {
+    let gone = narf_scheduler::narf_time::ns_to_cycles(ms * 1_000_000);
+    let then = narf_scheduler::narf_time::now_cycles().wrapping_sub(gone);
+    for r in t.retx_queue.iter_mut().take(records) {
+        r.sent_at_cycles = then;
+    }
 }
 
 /// Let the retransmission timer of `id` fire now.
@@ -3902,13 +3923,14 @@ fn smoke_orphan_gives_up_sooner() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_orphan_gives_up_sooner);
 
-/// A connection with five full segments in flight and SACK; `(id, MSS)`.
-/// Sequence numbers start at 0x10000.
+/// A connection with five full segments in flight, sent together a round trip
+/// of 10 ms ago, and SACK; `(id, MSS)`. Sequence numbers start at 0x10000.
 fn five_in_flight(name: &'static str, local: [u8; 4], port: u16) -> (u32, u32) {
     let (id, _, mss) = sack_conn(name, local, port);
     let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 5 * mss as u32);
     let _ = send(id, &pattern(5 * mss));
     let _ = drain();
+    let _ = __with_tcb_mut(id, |t| age(t, 5, 10));
     hold_timer(id);
     (id, mss as u32)
 }
@@ -3979,7 +4001,7 @@ fn smoke_rto_does_not_resend_sacked_data() -> TestResult {
 kernel_test_in!("net/tcp/robust", smoke_rto_does_not_resend_sacked_data);
 
 /// Resending skips a SACKed range in the middle too.
-fn smoke_go_back_n_skips_sacked_ranges() -> TestResult {
+fn smoke_rto_resends_around_sacked_ranges() -> TestResult {
     const PORT: u16 = 40_221;
     let local = [10, 89, 0, 1];
     let (id, mss) = five_in_flight("gbnsack", local, PORT);
@@ -4003,7 +4025,7 @@ fn smoke_go_back_n_skips_sacked_ranges() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!("net/tcp/robust", smoke_go_back_n_skips_sacked_ranges);
+kernel_test_in!("net/tcp/robust", smoke_rto_resends_around_sacked_ranges);
 
 /// F-RTO (`tcp_process_loss`): after a timeout the first ACK that advances
 /// is answered with new data, and an ACK of data that was never resent then
@@ -4055,7 +4077,9 @@ fn smoke_frto_undoes_a_spurious_timeout() -> TestResult {
 kernel_test_in!("net/tcp/robust", smoke_frto_undoes_a_spurious_timeout);
 
 /// F-RTO step 3.a: a SACK of the new data instead means the flight is gone.
-/// It is resent, and the new data is not.
+/// It is resent, and the new data is not. Both new segments are SACKed: one
+/// left out would count as lost too, once a retransmission sent after it is
+/// acknowledged.
 fn smoke_frto_confirms_a_genuine_timeout() -> TestResult {
     const PORT: u16 = 40_223;
     let local = [10, 91, 0, 1];
@@ -4065,7 +4089,7 @@ fn smoke_frto_confirms_a_genuine_timeout() -> TestResult {
     force_rto(id);
     ack_of(id, mss, Vec::new());
     let _ = drain();
-    ack_of(id, mss, sack_option(0x10000 + 5 * mss, 0x10000 + 6 * mss));
+    ack_of(id, mss, sack_option(0x10000 + 5 * mss, 0x10000 + 7 * mss));
     if __with_tcb(id, |t| (t.loss.ca_state, t.loss.frto)) != Some((CaState::Loss, false)) {
         return TestResult::Fail("a SACK of new data did not confirm the loss");
     }
@@ -4160,7 +4184,7 @@ fn smoke_local_drop_enters_cwr_once() -> TestResult {
     if __with_tcb(id, |t| t.loss.ca_state) != Some(CaState::Cwr) {
         return TestResult::Fail("CWR ended at high_seq, not above it");
     }
-    let end = __with_tcb(id, |t| t.snd_high).unwrap_or(0) - 0x10000;
+    let end = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0) - 0x10000;
     ack_of(id, end, Vec::new());
     match __with_tcb(id, |t| (t.loss.ca_state, t.cong.cwnd)) {
         Some((CaState::Open, cwnd)) if (10 * mss..12 * mss).contains(&cwnd) => TestResult::Pass,

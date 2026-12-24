@@ -2863,7 +2863,8 @@ brought forward to it. After `tcp_retries1` (3) the route is looked up again
 and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
 up). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
-that back off; a SYN-ACK gets `tcp_synack_retries` (5). A handshake that
+that back off, and no more time than the latter take from the first SYN on; a
+SYN-ACK gets `tcp_synack_retries` (5). A handshake that
 resent its SYN starts with an unreduced `ssthresh`, and with a timeout of 3 s
 if no round trip could be measured.
 
@@ -2882,17 +2883,38 @@ probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
 Congestion states are Linux's (`recovery::CaState`, reported as
 `tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and
 `tcp_fastretrans_alert` moves between them. The sender remembers every range
-the peer SACKed, at most 128, until SND.UNA passes it; SACKed data takes no
-room in the congestion window. RACK resends every segment it finds lost, not
-the oldest only, as far as the window allows; with SACK the window comes down
+the peer SACKed, at most 128, until SND.UNA passes it. The window comes down
 over a round trip (`tcp_cwnd_reduction`).
+
+Every outstanding segment carries Linux's marks (`retransmit::OutSeg`: SACKed,
+lost, resent, ever resent). `recovery::in_flight` is `tcp_packets_in_flight`:
+what is sent, less what is SACKed or lost, and what was resent. Losses are
+found in three ways, and `tcp_xmit_retransmit_queue` then resends what is
+lost, oldest first, as far as the congestion window allows, ahead of new data.
+`SND.NXT` never goes back.
+
+- With SACK, RACK (`tcp_rack_detect_loss`): a segment is lost when one sent
+  after it arrived and it has been out for the round trip of the last
+  delivered segment and a reordering window. Each segment is judged by its own
+  age, resent ones too. The window is a quarter of the least round trip, one
+  step more after a D-SACK, and nothing in recovery or with `tcp_reordering`
+  (3) segments SACKed unless the connection has seen reordering. The timer runs
+  until the last segment that is only late is overdue. `tcp_recovery` bit 2
+  keeps the window fixed, bit 4 leaves the SACK count out.
+- Without SACK, as many duplicate ACKs as `tcp_reordering`, and then every ACK
+  that does not end the recovery, condemn the oldest segment
+  (`tcp_newreno_mark_lost`). Each duplicate ACK takes one segment out of
+  flight.
+- A timeout condemns everything not SACKed, except what RACK would call recent
+  (`tcp_timeout_mark_lost`). If the oldest segment was SACKed the receiver has
+  dropped what it held, and all of it counts as lost.
 
 A segment the local queue or device drops puts the connection in CWR
 (`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
-The segment itself counts as in flight and is repaired as any lost one.
+A new segment counts as in flight and is repaired as any lost one; a
+retransmission stays to be resent.
 
-After a timeout the sender resends from SND.UNA (go-back-N) and passes over
-what was SACKed. With `tcp_frto` it first tests whether the timeout was
+With `tcp_frto` the sender first tests after a timeout whether it was
 spurious (`tcp_process_loss`): the first ACK that advances is answered with
 new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every

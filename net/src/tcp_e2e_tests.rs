@@ -384,6 +384,24 @@ fn live_ids() -> Vec<u32> {
         .collect()
 }
 
+/// The clock jumps to the retransmission deadline of `t`: every time stamp
+/// giving up, RTT samples and RACK are counted from is that much older then.
+/// The deadline alone was forced once, and a connection that gives up after a
+/// time (`tcp_retries2`, 924.6 s) never did.
+fn age_clocks(t: &mut tcp_core::Tcb) {
+    let now = narf_scheduler::narf_time::now_cycles();
+    let skipped = t.retx_deadline_cycles.saturating_sub(now);
+    let older = |stamp: &mut u64| *stamp = stamp.wrapping_sub(skipped);
+    if let Some(stamp) = t.loss.retrans_stamp.as_mut() {
+        older(stamp);
+    }
+    older(&mut t.last_progress_cycles);
+    older(&mut t.rack.sent_at_cycles);
+    for r in t.retx_queue.iter_mut() {
+        older(&mut r.sent_at_cycles);
+    }
+}
+
 /// Jump to the next timer event. Delayed ACKs are the earliest timers a
 /// healthy connection has pending (40 ms vs a ≥200 ms RTO), so fire those
 /// first; only if none is pending, fire the retransmit / persist timers.
@@ -428,6 +446,7 @@ fn advance_clock() -> bool {
             t.last_oow_ack_cycles = 0;
             let mut due = false;
             if t.retx_deadline_cycles != 0 && !t.retx_queue.is_empty() {
+                age_clocks(t);
                 t.retx_deadline_cycles = 1;
                 due = true;
             }
@@ -1334,12 +1353,11 @@ fn smoke_tcp_e2e_tail_loss_probe() -> TestResult {
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_probe);
 
-// An RTO rewinds the sender's `snd_nxt` to `snd_una` (go-back-N), but the
-// receiver already holds the whole burst and cumulatively ACKs past the
-// rewound `snd_nxt`. That ACK is in range — bounded by the highest sequence
-// ever sent (`snd_high`, Linux's never-rewound `tp->snd_nxt`) — so it ends
-// recovery at once, without resending the rest of the burst.
-fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
+// After an RTO the head alone is resent, but the receiver already holds the
+// whole burst and acknowledges all of it. That ACK is in range: an RTO does
+// not move SND.NXT. So it ends recovery at once, without resending the rest of
+// the burst.
+fn tcp_e2e_rto_ack_of_the_whole_burst() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
@@ -1359,17 +1377,17 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
         Ok(data.len()),
         "server holds the burst",
     )?;
-    let high = __with_tcb(c.client, |t| t.snd_high).ok_or("client gone")?;
+    let high = __with_tcb(c.client, |t| t.snd_nxt).ok_or("client gone")?;
     // The timer stands for a tail loss probe, which would resend the last
     // segment first. This test is about the RTO.
     __with_tcb_mut(c.client, |t| t.loss.timer = XmitTimer::Rto).ok_or("client gone")?;
     set_fault(Fault::None);
     clear_log();
-    // The RTO fires, rewinds, resends the head; the server's ACK covers all.
+    // The RTO fires and resends the head; the server's ACK covers all.
     settle();
     sender_quiescent(c.client)?;
     if __with_tcb(c.client, |t| t.snd_una).ok_or("client gone")? != high {
-        return Err("the cumulative ACK past the rewound snd_nxt was not taken");
+        return Err("the cumulative ACK of the whole burst was not taken");
     }
     if FORCED_RTOS.load(Ordering::Relaxed) == 0 {
         return Err("no RTO fired — the ACK loss was not injected");
@@ -1379,7 +1397,7 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
         .filter(|s| s.dir() == Dir::ToServer && s.payload_len > 0)
         .count();
     if resent != 1 {
-        narf_console::klog!("tcp_e2e rto-rewind: {} data segments resent", resent);
+        narf_console::klog!("tcp_e2e rto-ack: {} data segments resent", resent);
         return Err("recovery resent more than the head segment");
     }
     if total_retrans(c.client)? != 1 {
@@ -1388,10 +1406,10 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn smoke_tcp_e2e_rto_ack_past_rewound_snd_nxt() -> TestResult {
-    finish(tcp_e2e_rto_ack_past_rewound_snd_nxt())
+fn smoke_tcp_e2e_rto_ack_of_the_whole_burst() -> TestResult {
+    finish(tcp_e2e_rto_ack_of_the_whole_burst())
 }
-kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_rto_ack_past_rewound_snd_nxt);
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_rto_ack_of_the_whole_burst);
 
 // ── 10. Reordering ──────────────────────────────────────────────────────────
 //

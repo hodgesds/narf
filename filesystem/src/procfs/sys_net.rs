@@ -48,6 +48,7 @@
 //! | `tcp_retries1`, `tcp_retries2` | `net::tcp::recovery` retransmit timer  |
 //! | `tcp_early_retrans`            | ditto, tail loss probes                |
 //! | `tcp_frto`                     | ditto, spurious timeouts               |
+//! | `tcp_recovery`, `tcp_reordering`, `tcp_max_reordering` | ditto, RACK    |
 //! | `tcp_orphan_retries`           | ditto                                  |
 //! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
 //! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
@@ -133,9 +134,9 @@ static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
 // Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
 pub use narf_lib::sysctl::ipv4::{
-    TCP_EARLY_RETRANS, TCP_FRTO, TCP_MTU_PROBING, TCP_ORPHAN_RETRIES, TCP_RETRIES1, TCP_RETRIES2,
-    TCP_RTO_MAX_MS, TCP_RTO_MIN_US, TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES,
-    TCP_THIN_LINEAR_TIMEOUTS,
+    TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING, TCP_ORPHAN_RETRIES,
+    TCP_RECOVERY, TCP_REORDERING, TCP_RETRIES1, TCP_RETRIES2, TCP_RTO_MAX_MS, TCP_RTO_MIN_US,
+    TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES, TCP_THIN_LINEAR_TIMEOUTS,
 };
 // Consulted by the TCP option layer in `narf-net`, so these live in
 // `narf_lib::sysctl` for the same reason the ICMP and forwarding knobs do.
@@ -590,6 +591,28 @@ pub fn register_all() {
         read: || read_atomic(&TCP_EARLY_RETRANS),
         // `extra2 = SYSCTL_FOUR`.
         write: Some(|s| write_u8_minmax(&TCP_EARLY_RETRANS, s, 0, 4)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_recovery",
+        read: || read_atomic(&TCP_RECOVERY),
+        write: Some(|s| write_u8_minmax(&TCP_RECOVERY, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_reordering",
+        read: || read_atomic(&TCP_REORDERING),
+        // `extra2 = &sysctl_tcp_max_reordering`.
+        write: Some(|s| {
+            let max = TCP_MAX_REORDERING.load(Ordering::Relaxed);
+            write_u8_minmax(&TCP_REORDERING, s, 1, max)
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_max_reordering",
+        read: || read_atomic(&TCP_MAX_REORDERING),
+        write: Some(|s| write_u8_minmax(&TCP_MAX_REORDERING, s, 1, i32::MAX as u32)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {

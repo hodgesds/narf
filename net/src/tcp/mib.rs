@@ -51,10 +51,34 @@ pub enum Mib {
     SackRecoveryFail,
     /// `TCPAbortOnTimeout`: connections that timed out.
     AbortOnTimeout,
+    /// `TCPSACKReneging`: receivers that dropped data they had SACKed.
+    SackReneging,
+    /// `TCPSACKReorder`: reordering that SACKs showed.
+    SackReorder,
+    /// `TCPRenoReorder`: reordering that duplicate ACKs showed.
+    RenoReorder,
+    /// `TCPTSReorder`: reordering that an echoed timestamp showed.
+    TsReorder,
+    /// `TCPFastRetrans`: segments resent outside Loss.
+    FastRetrans,
+    /// `TCPSlowStartRetrans`: segments resent in Loss after the first.
+    SlowStartRetrans,
+    /// `TCPDSACKRecv`: D-SACKs for data below the cumulative ACK.
+    DsackRecv,
+    /// `TCPDSACKOfoRecv`: D-SACKs for data above it.
+    DsackOfoRecv,
+    /// `TCPDSACKIgnoredDubious`: D-SACKs for more than was resent.
+    DsackIgnoredDubious,
+    /// `TCPDSACKRecvSegs`: segments D-SACKs reported.
+    DsackRecvSegs,
+    /// `TCPRetransFail`: retransmissions the device refused.
+    RetransFail,
+    /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
+    SynRetrans,
 }
 
 /// Number of counters.
-pub const COUNT: usize = Mib::AbortOnTimeout as usize + 1;
+pub const COUNT: usize = Mib::SynRetrans as usize + 1;
 
 /// Their names in `/proc/net/netstat`, in the order of [`Mib`].
 const NAMES: [&str; COUNT] = [
@@ -75,6 +99,18 @@ const NAMES: [&str; COUNT] = [
     "TCPRenoRecoveryFail",
     "TCPSackRecoveryFail",
     "TCPAbortOnTimeout",
+    "TCPSACKReneging",
+    "TCPSACKReorder",
+    "TCPRenoReorder",
+    "TCPTSReorder",
+    "TCPFastRetrans",
+    "TCPSlowStartRetrans",
+    "TCPDSACKRecv",
+    "TCPDSACKOfoRecv",
+    "TCPDSACKIgnoredDubious",
+    "TCPDSACKRecvSegs",
+    "TCPRetransFail",
+    "TCPSynRetrans",
 ];
 
 static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
@@ -82,11 +118,16 @@ static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
 
 /// `__NET_INC_STATS(net, counter)`.
 pub(crate) fn inc(net_ns_id: u64, counter: Mib) {
+    add(net_ns_id, counter, 1);
+}
+
+/// `__NET_ADD_STATS(net, counter, n)`.
+pub(crate) fn add(net_ns_id: u64, counter: Mib, n: u32) {
     let mut table = TABLE.lock();
     let set = table
         .entry(net_ns_id)
         .or_insert_with(|| Box::new([0; COUNT]));
-    set[counter as usize] = set[counter as usize].wrapping_add(1);
+    set[counter as usize] = set[counter as usize].wrapping_add(u64::from(n));
 }
 
 /// One counter of namespace `net_ns_id`.

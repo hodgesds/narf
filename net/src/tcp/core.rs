@@ -71,7 +71,7 @@ use super::options::{
     DEFAULT_WSCALE, MIN_MSS,
 };
 use super::recovery::{
-    self, AckFlags, CaState, LossProbe, LossState, Rexmit, RtoAction, XmitTimer,
+    self, AckFlags, CaState, Delivered, LossProbe, LossState, Rexmit, RtoAction, XmitTimer,
 };
 use super::retransmit::{OutSeg, RttEstimator};
 
@@ -291,7 +291,7 @@ pub struct Tcb {
     /// on an egress whose driver implements `txq::TxBackpressure`.
     pub tx_bind: Option<TxBinding>,
     /// `pump_send` is running for this connection on a backpressure-aware
-    /// egress. A refused segment is un-sent by rewinding `snd_nxt`, which is
+    /// egress. A refused segment is un-sent by taking `snd_nxt` back, which is
     /// only sound with one pumper; a second caller sets `xmit_again` and
     /// the owner goes round once more (Linux: the socket lock, with
     /// `TCP_TSQ_DEFERRED` for a wake that finds it held).
@@ -300,9 +300,6 @@ pub struct Tcb {
     /// When `pump_send` stopped for the device (queue stopped or TSQ limit);
     /// 0 when it is not waiting. Drives the lost-wake probe.
     pub tx_wait_since_cycles: u64,
-    /// Counts RTO rewinds of `snd_nxt` to `snd_una` (go-back-N). A refused
-    /// segment is only un-sent if none happened since it was marked.
-    pub rewind_epoch: u32,
     /// Refusals since the connection last got a segment into its device.
     pub tx_refused_in_row: u32,
     /// When the current wait for the device began (cycles); 0 when not
@@ -322,12 +319,8 @@ pub struct Tcb {
     /// ([`super::recovery`]).
     pub loss: LossState,
     /// Segments retransmitted over the connection's lifetime (Linux
-    /// `tp->total_retrans`, `tcpi_total_retrans`): RTO, fast retransmit and
-    /// the go-back-N resends after an RTO.
+    /// `tp->total_retrans`, `tcpi_total_retrans`), tail loss probes too.
     pub total_retrans: u32,
-    /// Highest sequence number sent so far (Linux `tp->snd_nxt` before an RTO
-    /// rewinds ours); data sent below it is a retransmission.
-    pub snd_high: u32,
 
     // ── Congestion control ──
     /// Per-socket cc state (cwnd, ssthresh, CUBIC curve params).
@@ -1168,7 +1161,6 @@ impl Tcb {
             xmit_owner: false,
             xmit_again: false,
             tx_wait_since_cycles: 0,
-            rewind_epoch: 0,
             tx_refused_in_row: 0,
             tx_wait_start_cycles: 0,
             rtt: recovery::init_rtt(),
@@ -1177,12 +1169,13 @@ impl Tcb {
             rto_count: 0,
             loss: LossState::new(iss),
             total_retrans: 0,
-            snd_high: iss,
             cong: CcState::default(),
             cc: default_cc(),
             flightsize: 0,
             scoreboard: SenderScoreboard::new(),
-            rack: super::rack::Rack::new(),
+            rack: super::rack::Rack::with_reordering(
+                narf_lib::sysctl::ipv4::TCP_REORDERING.load(Ordering::Relaxed),
+            ),
             sack_book: SackBook::new(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
@@ -2299,7 +2292,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         },
         snd_cwnd: t.cong.cwnd / mss,
         advmss: t.opts.our_mss as u32,
-        reordering: 3,
+        reordering: t.rack.reordering,
         rcv_space: t.recv_buf.limit.min(u32::MAX as usize) as u32,
         total_retrans: t.total_retrans,
         notsent_bytes: t.send_buf.len().min(u32::MAX as usize) as u32,
@@ -4301,6 +4294,9 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
     } else {
         FLAG_SYN
     };
+    // Recorded before it is sent: over a loopback the answer is processed
+    // before the transmission returns.
+    record_syn(&mut arc.lock(), flags);
     let frame = build_tcb_frame(
         &iface,
         &arc.lock(),
@@ -4315,14 +4311,23 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
         0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
-    // Track SYN in the retransmit queue so a missed SYN-ACK
-    // re-triggers retransmit.
-    let mut t = arc.lock();
+}
+
+/// Track our SYN or SYN-ACK in the retransmit queue (`tcp_connect`). Sent
+/// again, by the timer or as the SYN-ACK of a simultaneous open
+/// (`tcp_send_synack`), it has its record.
+fn record_syn(t: &mut Tcb, flags: u8) {
     let iss = t.iss;
-    let old_high = t.snd_high;
-    t.snd_nxt = iss.wrapping_add(1);
-    note_sent(&mut t);
-    queue_retransmit(&mut t, iss, 1, flags, old_high);
+    let end = iss.wrapping_add(1);
+    if let Some(syn) = t.retx_queue.front_mut() {
+        syn.sent_at_cycles = narf_scheduler::narf_time::now_cycles();
+        return;
+    }
+    if flags & FLAG_ACK == 0 {
+        recovery::syn_sent(t);
+    }
+    t.snd_nxt = end;
+    queue_retransmit(t, iss, 1, flags);
 }
 
 fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
@@ -4376,16 +4381,13 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
 }
 
 /// `tcp_acceptable_seq`: the sequence number of a segment without data. That
-/// is the highest one sent (Linux's `tp->snd_nxt`; ours an RTO rewinds, and
-/// the peer refuses an ACK numbered below what it holds), unless the peer has
-/// shrunk its window to end before it, by more than the window scale rounds
-/// off: then the end of the window.
+/// is SND.NXT, unless the peer has shrunk its window to end before it, by more
+/// than the window scale rounds off: then the end of the window.
 fn acceptable_seq(t: &Tcb) -> u32 {
     let wnd_end = t.snd_una.wrapping_add(t.snd_wnd);
-    if seq_leq(t.snd_high, wnd_end)
-        || t.snd_high.wrapping_sub(wnd_end) < (1u32 << t.opts.peer_wscale)
+    if seq_leq(t.snd_nxt, wnd_end) || t.snd_nxt.wrapping_sub(wnd_end) < (1u32 << t.opts.peer_wscale)
     {
-        t.snd_high
+        t.snd_nxt
     } else {
         wnd_end
     }
@@ -4430,16 +4432,14 @@ fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
     }
 }
 
-/// Build & send one data segment carrying `payload` from sequence
+/// Build & send one segment of new data carrying `payload` from sequence
 /// number `seq`. Honours options (timestamps when negotiated) and
-/// updates the retransmit queue; `old_high` is `snd_high` from before the
-/// segment was marked sent.
+/// updates the retransmit queue.
 fn send_data(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     seq: u32,
     payload: &[u8],
     extra_flags: u8,
-    old_high: u32,
     tso_mss: Option<u16>,
     more: bool,
 ) {
@@ -4492,7 +4492,7 @@ fn send_data(
     if extra_flags & FLAG_FIN != 0 {
         seq_len = seq_len.saturating_add(1);
     }
-    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
+    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags);
 }
 
 /// Payload bytes per segment: Linux `tcp_current_mss`. The MSS the peer
@@ -4595,59 +4595,57 @@ pub(crate) fn tsval_now() -> u32 {
 
 // ── Retransmit queue ────────────────────────────────────────────────
 
-/// Record a segment the device was given (`tcp_event_new_data_sent`, or
-/// `tcp_retransmit_skb` for what lies below `old_high`, the highest sequence
-/// number sent before it was marked).
-fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u32) {
+/// Record a segment of new data the device was given
+/// (`tcp_event_new_data_sent`).
+fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     // The record is made after the frame was handed to the device, without
     // the connection lock. An ACK that got in first has already released
     // everything it covers; a record added now would never be released,
     // and with nothing left to acknowledge its timer would fire with
     // nothing to resend.
     let end = seq.wrapping_add(seq_len);
-    if seq_leq(end, t.snd_una) {
+    if seq_len == 0 || seq_leq(end, t.snd_una) {
         return;
     }
-    // Resent bytes have their record already.
-    let seq = if seq_lt(seq, old_high) {
-        let upto = if seq_lt(old_high, end) { old_high } else { end };
-        recovery::note_retransmit(t, seq, upto, false);
-        if seq_leq(seq, t.snd_una) {
-            recovery::head_resent(t);
-        }
-        upto
-    } else {
-        seq
+    let seq = match seq_lt(seq, t.snd_una) {
+        true => t.snd_una,
+        false => seq,
     };
     let seq_len = end.wrapping_sub(seq);
-    if seq_len == 0 {
-        return;
-    }
-    let seg = OutSeg {
-        seq,
-        len: seq_len,
-        sent_at_cycles: narf_scheduler::narf_time::now_cycles(),
-        retransmitted: false,
-        flags,
-    };
+    let now = narf_scheduler::narf_time::now_cycles();
     t.flightsize = t.flightsize.saturating_add(seq_len);
+    recovery::count_prr_out(t, seq_len);
     // Bounded queue, to keep per-TCB memory predictable. At the cap, fold
     // the segment into the newest record when contiguous: the coverage (and
-    // so the flightsize and what an RTO resends) is preserved, only the RTT
-    // sample gets coarser. Retransmission always restarts at `snd_una`
-    // (`retransmit_head`), so a record spanning several segments is safe.
+    // so the flightsize and what loss recovery resends) is preserved, only
+    // the round trips and the loss detection get coarser. The record is as
+    // old as its newest part, or RACK would find that lost before its time.
     // Silently dropping the oldest record instead leaked its bytes from
     // `flightsize` and lost the only timer coverage for them.
     if t.retx_queue.len() >= MAX_OUTSTANDING {
         if let Some(back) = t.retx_queue.back_mut() {
-            if back.end_seq() == seq && back.flags & FLAG_SYN == 0 {
+            let plain = !back.sacked && !back.lost && !back.retransmitted;
+            if back.end_seq() == seq && back.flags & FLAG_SYN == 0 && plain {
                 back.len = back.len.saturating_add(seq_len);
                 back.flags |= flags;
+                back.sent_at_cycles = now;
                 recovery::new_data_sent(t, false);
                 return;
             }
         }
     }
+    let seg = OutSeg {
+        seq,
+        len: seq_len,
+        sent_at_cycles: now,
+        retransmitted: false,
+        lost: false,
+        resent: false,
+        // An ACK that got in first may have SACKed it.
+        sacked: t.scoreboard.covers(seq, end),
+        flags,
+        delivered: t.loss.delivered,
+    };
     // In sequence order, as `tcp_rtx_queue`: two CPUs that send at once may
     // get here in either order.
     let mut at = t.retx_queue.len();
@@ -4656,36 +4654,32 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u3
     }
     let first = t.retx_queue.is_empty();
     t.retx_queue.insert(at, seg);
-    recovery::count_prr_out(t, seq_len);
     recovery::new_data_sent(t, first);
 }
 
 /// What to resend from the head of the unacknowledged range: up to one MSS
 /// of data starting at `snd_una`, plus the FIN when it directly follows
 /// that data and is already on the wire. Returns `(seq, payload, FIN flag)`.
-///
-/// Always keyed to `snd_una`, never to a retransmit record's own `seq`: a
-/// record may span several segments. Pairing a record's `seq` with bytes
-/// read from the buffer head put the wrong data under that sequence number —
-/// the receiver would store corrupted bytes — or sent a segment larger than
-/// the MSS.
 fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
     retransmit_at(t, t.snd_una)
 }
 
 /// [`retransmit_head`] at an arbitrary unacknowledged sequence number.
 ///
-/// Only what was sent before: bytes past `snd_high` that Nagle or the window
+/// Only what was sent before: bytes past `snd_nxt` that Nagle or the window
 /// holds back are no part of a retransmission. Sent along, they were
 /// acknowledged past SND.NXT and the ACK was refused. And only what the
 /// peer's window takes (`__tcp_retransmit_skb`: "If receiver has shrunk his
 /// window, and skb is out of new window, do not retransmit it"), except that
 /// the head goes into a closed window as its probe.
+///
+/// The bytes are looked up by `seq`, never taken from the buffer's head for a
+/// record that starts elsewhere: that put wrong data under a sequence number.
 fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     let off = seq.wrapping_sub(t.send_buf.unacked_head_seq) as usize;
     let (a, b) = t.send_buf.full_slices();
-    let sent = match seq_lt(seq, t.snd_high) {
-        true => t.snd_high.wrapping_sub(seq) as usize,
+    let sent = match seq_lt(seq, t.snd_nxt) {
+        true => t.snd_nxt.wrapping_sub(seq) as usize,
         false => 0,
     };
     let room = match recovery::receiver_room(t, seq) as usize {
@@ -4694,7 +4688,7 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     };
     let n = (a.len() + b.len())
         .saturating_sub(off)
-        .min(send_mss(t) as usize)
+        .min(recovery::resend_len(t, seq, send_mss(t)) as usize)
         .min(sent)
         .min(room)
         // Up to the next range the peer already has.
@@ -4716,71 +4710,9 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     (seq, payload, fin)
 }
 
-/// A retransmit-queue segment's transmit time in monotonic ns, derived
-/// from its cycle stamp so RACK (RFC 8985, time-based) and the RTT
-/// estimator share the one timestamp the queue already keeps.
-fn seg_xmit_ns(sent_at_cycles: u64, now_cycles: u64, now_ns: u64) -> u64 {
-    now_ns.saturating_sub(narf_scheduler::narf_time::cycles_to_ns(
-        now_cycles.wrapping_sub(sent_at_cycles),
-    ))
-}
-
-/// Arm the RACK timer (`tcp_rack_mark_lost`) when a missing segment was
-/// sent before the most recently ACKed/SACKed segment but the
-/// reordering window has not yet elapsed. Called after every ACK/SACK
-/// that advances RACK state. Whether it was armed.
-fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) -> bool {
-    let waiting = t.retx_queue.iter().any(|f| {
-        seg_xmit_ns(f.sent_at_cycles, now_cycles, now_ns) < t.rack.xmit_time_ns
-            && !t.scoreboard.covers(f.seq, f.end_seq())
-    });
-    if !waiting || t.rtt.min_rtt_ns == 0 {
-        return false;
-    }
-    let Some(deadline_ns) = t.rack.loss_deadline_ns(t.rtt.min_rtt_ns) else {
-        return false;
-    };
-    // `is_lost` needs strictly past the deadline.
-    let wait_ns = deadline_ns.saturating_add(1).saturating_sub(now_ns);
-    recovery::arm_reo_timer(t, wait_ns);
-    true
-}
-
-/// The first segment RACK finds lost (RFC 8985 §6.2 step 2, Linux
-/// `tcp_rack_detect_loss`): not SACKed, sent before a segment that was
-/// delivered, and the reordering window is over.
-fn next_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> Option<OutSeg> {
-    if t.rtt.min_rtt_ns == 0 {
-        return None;
-    }
-    t.retx_queue
-        .iter()
-        .find(|f| {
-            t.rack.is_lost(
-                seg_xmit_ns(f.sent_at_cycles, now_cycles, now_ns),
-                now_ns,
-                t.rtt.min_rtt_ns,
-            ) && !t.scoreboard.covers(f.seq, f.end_seq())
-        })
-        .copied()
-}
-
 /// `tcp_rack_reo_timeout`: the reordering window is over.
 fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let lost = {
-        let mut t = arc.lock();
-        let now = narf_scheduler::narf_time::now_cycles();
-        let lost = t.loss.ca_state != CaState::Loss
-            && next_lost(&t, now, narf_scheduler::narf_time::monotonic_ns()).is_some();
-        if lost && t.loss.ca_state != CaState::Recovery {
-            recovery::enter_recovery(&mut t);
-            if !t.cc.has_cong_control() && t.opts.sack_active {
-                let mss = t.cong.mss;
-                recovery::cwnd_reduction(&mut t, mss, true, false);
-            }
-        }
-        lost
-    };
+    let lost = recovery::rack_reo_timeout(&mut arc.lock());
     if lost {
         retransmit_lost(arc);
     }
@@ -4803,19 +4735,14 @@ fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             if !t.xmit_owner {
                 t.loss.tlp_new_data = false;
             }
-            if t.loss.tlp_high_seq.is_none() {
-                // The device did not take it.
+            if t.loss.timer == XmitTimer::LossProbe {
+                // Nothing was sent.
                 recovery::rearm_rto(&mut t);
             }
         }
         LossProbe::Tail(seq) => {
             let sent = resend_segment(arc, seq, true);
-            let mut t = arc.lock();
-            if sent {
-                recovery::loss_probe_sent(&mut t, true);
-            } else {
-                recovery::rearm_rto(&mut t);
-            }
+            recovery::loss_probe_sent(&mut arc.lock(), sent);
         }
     }
 }
@@ -4835,10 +4762,15 @@ fn write_err(t: &Tcb) -> i32 {
 /// loss probe or the reordering window (`icsk_pending`).
 pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let due = {
-        let t = arc.lock();
-        (t.retx_deadline_cycles != 0
-            && narf_scheduler::narf_time::now_cycles() >= t.retx_deadline_cycles)
-            .then_some(t.loss.timer)
+        let mut t = arc.lock();
+        let due = t.retx_deadline_cycles != 0
+            && narf_scheduler::narf_time::now_cycles() >= t.retx_deadline_cycles;
+        if due {
+            // Taken: a second caller finds nothing due. The handler arms the
+            // timer again.
+            t.retx_deadline_cycles = 0;
+        }
+        due.then_some(t.loss.timer)
     };
     match due {
         Some(XmitTimer::Rto) => fire_retransmit(arc),
@@ -4944,7 +4876,9 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if syn {
         let ack_too = {
             let mut t = arc.lock();
-            t.total_retrans = t.total_retrans.saturating_add(1);
+            let iss = t.iss;
+            recovery::note_retransmit(&mut t, iss, iss.wrapping_add(1), false);
+            super::mib::inc(t.net_ns_id, super::mib::Mib::SynRetrans);
             t.state == TcpState::SynReceived
         };
         send_syn(arc, ack_too);
@@ -4952,7 +4886,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         return;
     }
     // Data, a FIN, or both: resend the head of the unacknowledged range.
-    let (seq, payload, fin, ack, window, opt_bytes) = {
+    let (seq, end, payload, fin, ack, window, opt_bytes) = {
         let mut t = arc.lock();
         let (seq, payload, fin) = retransmit_head(&t);
         if payload.is_empty() && fin == 0 {
@@ -4965,54 +4899,45 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             .wrapping_add(payload.len() as u32)
             .wrapping_add(u32::from(fin != 0));
         recovery::note_retransmit(&mut t, seq, end, false);
-        t.total_retrans = t.total_retrans.saturating_add(1);
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
-        (seq, payload, fin, t.rcv_nxt, window, opts)
+        (seq, end, payload, fin, t.rcv_nxt, window, opts)
     };
     let iface = iface_for_tcb(&arc.lock());
     // Without a route nothing is sent, and the timer backs off as if it had
     // been (`tcp_retransmit_skb` returns a negative error).
-    let refused = iface.is_some_and(|iface| {
-        let frame = build_tcb_frame(
-            &iface,
-            &arc.lock(),
-            iface.mac,
-            seq,
-            ack,
-            FLAG_ACK | FLAG_PSH | fin,
-            window,
-            opt_bytes,
-            &payload,
-            iface.offloads.tx_checksum,
-            0,
-        );
-        emit_tcb_frame_on(
-            arc,
-            &iface,
-            frame,
-            offload_meta(&iface, None, false),
-            None,
-            false,
-        )
-        .is_err()
-            && iface.tx_backpressure().is_some()
-    });
+    let (sent, refused) = match iface {
+        None => (false, false),
+        Some(iface) => {
+            let frame = build_tcb_frame(
+                &iface,
+                &arc.lock(),
+                iface.mac,
+                seq,
+                ack,
+                FLAG_ACK | FLAG_PSH | fin,
+                window,
+                opt_bytes,
+                &payload,
+                iface.offloads.tx_checksum,
+                0,
+            );
+            let sent = emit_tcb_frame_on(
+                arc,
+                &iface,
+                frame,
+                offload_meta(&iface, None, false),
+                None,
+                false,
+            )
+            .is_ok();
+            (sent, !sent && iface.tx_backpressure().is_some())
+        }
+    };
     let mut t = arc.lock();
-    // The buffer was rewound to snd_una: advance past what we resent so
-    // pump_send continues after it rather than double-sending. The lock
-    // was released since the rewind, though. If a sender or an ACK moved
-    // `snd_nxt` meanwhile, it also kept the send-buffer offset in step;
-    // marking and setting `snd_nxt` here regardless left the two apart
-    // (a range marked sent and never transmitted) or `snd_nxt` below
-    // `snd_una`. What was resent is then just a duplicate.
-    if t.snd_nxt == seq {
-        t.send_buf.mark_sent(payload.len());
-        t.snd_nxt = seq
-            .wrapping_add(payload.len() as u32)
-            .wrapping_add((fin != 0) as u32);
-        note_sent(&mut t);
+    if !sent {
+        recovery::retransmit_refused(&mut t, seq, end, false);
     }
     recovery::rto_sent(&mut t, una, refused);
 }
@@ -5163,18 +5088,6 @@ fn tick_time_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 // ── Sender pipeline ─────────────────────────────────────────────────
 
-/// Drain the send buffer to the wire, honouring cwnd / receiver
-/// window / MSS. Called on each `tcp_send` and after each ACK.
-/// Raise `snd_high` to `snd_nxt` after sequence space was sent. Every path
-/// that advances `snd_nxt` calls it, so `snd_high` is always the highest
-/// sequence number sent: the bound on an acceptable ACK and the mark below
-/// which a send is a retransmission.
-fn note_sent(t: &mut Tcb) {
-    if seq_gt(t.snd_nxt, t.snd_high) {
-        t.snd_high = t.snd_nxt;
-    }
-}
-
 /// What may be sent now: the lesser window, or for a tail loss probe one
 /// segment that only the peer's window bounds (`tcp_write_xmit`: "Force out
 /// a loss probe pkt.").
@@ -5201,6 +5114,9 @@ fn check_probe_timer(t: &mut Tcb) {
     }
 }
 
+/// Drain the send buffer to the wire, honouring cwnd / receiver
+/// window / MSS. Called on each `tcp_send` and after each ACK. It sends new
+/// data only; [`retransmit_lost`] resends.
 pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (id, writable_before) = {
         let t = arc.lock();
@@ -5225,11 +5141,8 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         return;
     }
     loop {
-        let (chunks, seq, fin_flag, tso_arg, old_high, probe) = {
+        let (chunks, seq, fin_flag, tso_arg, probe) = {
             let mut t = arc.lock();
-            // What a timeout left to resend comes before new data.
-            let resend = recovery::resend_run(&mut t);
-            let old_high = t.snd_high;
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
             let usable = usable_window(&t, probe, mss);
@@ -5266,8 +5179,8 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // Nagle/cork: hold partial segments while data outstanding.
             let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
             let small = unsent < mss;
-            // Neither a retransmission nor a probe waits for more data.
-            let hold = resend == 0 && !probe && !t.loss.nagle_off;
+            // A probe does not wait for more data (`TCP_NAGLE_OFF`).
+            let hold = !probe && !t.loss.nagle_off;
             if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && hold {
                 break;
             }
@@ -5275,23 +5188,17 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // Maybe just FIN to send.
                 if t.fin_sent && t.snd_nxt == t.fin_seq {
                     let seq = t.fin_seq;
-                    let flags = FLAG_FIN;
-                    if seq_lt(seq, t.snd_high) {
-                        t.total_retrans = t.total_retrans.saturating_add(1);
-                    }
                     t.snd_nxt = t.snd_nxt.wrapping_add(1);
-                    note_sent(&mut t);
-                    (Vec::<Vec<u8>>::new(), seq, flags, None, old_high, probe)
+                    if probe {
+                        recovery::loss_probe_starts(&mut t, false);
+                    }
+                    (Vec::<Vec<u8>>::new(), seq, FLAG_FIN, None, probe)
                 } else {
                     break;
                 }
             } else {
                 let mut chunks: Vec<Vec<u8>> = Vec::new();
                 let mut remaining = unsent.min(usable);
-                if resend != 0 {
-                    // New data goes in segments of its own.
-                    remaining = remaining.min(resend);
-                }
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
                     let take = remaining.min(seg_cap);
@@ -5306,18 +5213,6 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     remaining = remaining.saturating_sub(chunk.len() as u32);
                     chunks.push(chunk);
                 }
-                // Data below `snd_high` is the go-back-N resend after an RTO
-                // rewound `snd_nxt`: counted per segment, as
-                // `__tcp_retransmit_skb` adds `tcp_skb_pcount`.
-                let mut chunk_seq = starting_seq;
-                let mut resent = 0u32;
-                for c in &chunks {
-                    if seq_lt(chunk_seq, t.snd_high) {
-                        resent = resent.saturating_add(c.len().div_ceil(mss as usize) as u32);
-                    }
-                    chunk_seq = chunk_seq.wrapping_add(c.len() as u32);
-                }
-                t.total_retrans = t.total_retrans.saturating_add(resent);
                 let total: u32 = chunks.iter().map(|c| c.len() as u32).sum();
                 t.snd_nxt = t.snd_nxt.wrapping_add(total);
                 let drained = t.send_buf.unsent_len() == 0;
@@ -5325,13 +5220,14 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 if attach_fin {
                     t.snd_nxt = t.snd_nxt.wrapping_add(1);
                 }
-                note_sent(&mut t);
+                if probe {
+                    recovery::loss_probe_starts(&mut t, false);
+                }
                 (
                     chunks,
                     starting_seq,
                     if attach_fin { FLAG_FIN } else { 0 },
                     tso_arg,
-                    old_high,
                     probe,
                 )
             }
@@ -5339,9 +5235,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         if chunks.is_empty() {
             if fin_flag != 0 {
                 // Pure FIN segment.
-                send_data(arc, seq, &[], FLAG_FIN, old_high, None, false);
+                send_data(arc, seq, &[], FLAG_FIN, None, false);
                 if probe {
-                    recovery::loss_probe_sent(&mut arc.lock(), false);
+                    recovery::loss_probe_sent(&mut arc.lock(), true);
                 }
                 break;
             }
@@ -5360,11 +5256,11 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // for a TSO-capable egress, so a single-MSS chunk or a non-TSO
             // egress sends normally.
             let seg_tso = tso_arg.filter(|&m| c.len() > m as usize);
-            send_data(arc, cur_seq, c, extra, old_high, seg_tso, !last);
+            send_data(arc, cur_seq, c, extra, seg_tso, !last);
             cur_seq = cur_seq.wrapping_add(c.len() as u32);
         }
         if probe {
-            recovery::loss_probe_sent(&mut arc.lock(), false);
+            recovery::loss_probe_sent(&mut arc.lock(), true);
         }
         if fin_flag != 0 {
             break;
@@ -5384,12 +5280,6 @@ struct Marked {
     payload: Vec<u8>,
     fin: bool,
     tso: Option<u16>,
-    /// `snd_high` before this segment raised it.
-    prev_high: u32,
-    /// Added to `total_retrans` for this segment.
-    resent: u32,
-    /// `rewind_epoch` when the segment was marked.
-    epoch: u32,
     /// It is a tail loss probe.
     probe: bool,
 }
@@ -5440,7 +5330,6 @@ fn pump_send_queued_once(
     loop {
         let marked = {
             let mut t = arc.lock();
-            let resend = recovery::resend_run(&mut t);
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
             let usable = usable_window(&t, probe, mss);
@@ -5462,8 +5351,8 @@ fn pump_send_queued_once(
             }
             let unsent = t.send_buf.unsent_len() as u32;
             let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
-            // Neither a retransmission nor a probe waits for more data.
-            let hold = resend == 0 && !probe && !t.loss.nagle_off;
+            // A probe does not wait for more data (`TCP_NAGLE_OFF`).
+            let hold = !probe && !t.loss.nagle_off;
             if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && hold {
                 return;
             }
@@ -5471,11 +5360,7 @@ fn pump_send_queued_once(
             if fin_only && !(t.fin_sent && t.snd_nxt == t.fin_seq) {
                 return;
             }
-            let mut take = unsent.min(usable).min(seg_cap);
-            if resend != 0 {
-                // New data goes in segments of its own.
-                take = take.min(resend);
-            }
+            let take = unsent.min(usable).min(seg_cap);
             if !fin_only {
                 let throttled = t.tx_bind.as_ref().is_some_and(|bind| {
                     let limit = crate::txq::tsq_limit(
@@ -5539,29 +5424,20 @@ fn pump_send_queued_once(
                 (seq, payload)
             };
             let len = payload.len() as u32;
-            let prev_high = t.snd_high;
-            // Below `snd_high` this is the go-back-N resend after an RTO.
-            let resent = if seq_lt(seq, t.snd_high) {
-                len.div_ceil(mss).max(1)
-            } else {
-                0
-            };
-            t.total_retrans = t.total_retrans.saturating_add(resent);
             t.snd_nxt = t.snd_nxt.wrapping_add(len);
             let fin =
                 fin_only || (t.send_buf.unsent_len() == 0 && t.fin_sent && t.snd_nxt == t.fin_seq);
             if fin {
                 t.snd_nxt = t.snd_nxt.wrapping_add(1);
             }
-            note_sent(&mut t);
+            if probe {
+                recovery::loss_probe_starts(&mut t, false);
+            }
             Marked {
                 seq,
                 payload,
                 fin,
                 tso: (tso_max > 0 && len > mss).then_some(mss as u16),
-                prev_high,
-                resent,
-                epoch: t.rewind_epoch,
                 probe,
             }
         };
@@ -5574,6 +5450,9 @@ fn pump_send_queued_once(
         if sent == Err(TxRefusal::Busy) {
             let mut t = arc.lock();
             unsend(&mut t, &marked);
+            if marked.probe {
+                recovery::loss_probe_sent(&mut t, false);
+            }
             refusals += 1;
             t.tx_refused_in_row = t.tx_refused_in_row.saturating_add(1);
             if t.tx_refused_in_row % TX_REFUSALS_REPORT == 0 {
@@ -5603,7 +5482,7 @@ fn pump_send_queued_once(
             continue;
         }
         if marked.probe {
-            recovery::loss_probe_sent(&mut arc.lock(), false);
+            recovery::loss_probe_sent(&mut arc.lock(), true);
         }
         if sent == Err(TxRefusal::Dropped) {
             // A queue index the driver no longer has is dropped every time:
@@ -5678,23 +5557,18 @@ fn binding_current(driver: &dyn crate::txq::TxBackpressure, bind: &TxBinding) ->
         .is_some_and(|queue| Arc::ptr_eq(&queue, bind.account.queue()))
 }
 
-/// Undo `pump_send_queued_once`'s mark for a segment the device refused.
+/// Undo `pump_send_queued_once`'s mark for a segment the device refused: it
+/// was never sent, so it is unsent again, and `snd_nxt` goes back over it.
+/// There is one sender at a time, so nothing was sent after it.
 ///
-/// Not after an RTO rewound `snd_nxt` since the mark: go-back-N resends from
-/// `snd_una` and covers the segment. Otherwise everything of the segment the
-/// peer has not acknowledged becomes unsent again. That is the whole segment
-/// unless an ACK arrived while it was being offered: during go-back-N the
-/// segment's head was transmitted before the RTO, so the peer can
-/// acknowledge into its middle. The acknowledged part is gone from the send
-/// buffer; the rest — marked sent, never transmitted, and with the
-/// retransmit queue just emptied by that ACK covered by no timer — starts at
-/// `snd_una`. Leaving it marked hung the upload, or the close when the
-/// segment carried the FIN.
+/// A peer can acknowledge up to `snd_nxt` while the segment is being offered,
+/// bytes it cannot have received included. What it acknowledged is gone from
+/// the send buffer; the rest starts at `snd_una`.
 fn unsend(t: &mut Tcb, marked: &Marked) {
     let len = marked.payload.len() as u32;
     let data_end = marked.seq.wrapping_add(len);
     let end = data_end.wrapping_add(u32::from(marked.fin));
-    if t.rewind_epoch != marked.epoch || t.snd_nxt != end {
+    if t.snd_nxt != end {
         return;
     }
     let start = if seq_lt(marked.seq, t.snd_una) {
@@ -5710,14 +5584,10 @@ fn unsend(t: &mut Tcb, marked: &Marked) {
         t.send_buf
             .unmark_sent(data_end.wrapping_sub(start) as usize);
     }
-    if t.snd_high == end && seq_lt(marked.prev_high, end) {
-        t.snd_high = if seq_lt(marked.prev_high, start) {
-            start
-        } else {
-            marked.prev_high
-        };
+    // A timeout or a loss during the offer took the bytes for sent.
+    if seq_lt(start, t.loss.high_seq) {
+        t.loss.high_seq = start;
     }
-    t.total_retrans = t.total_retrans.saturating_sub(marked.resent);
 }
 
 /// The connection's transmit-queue binding, made from the first frame it
@@ -5763,7 +5633,7 @@ fn send_data_queued(
     extra_flags: u8,
 ) -> Result<(), TxRefusal> {
     let payload = marked.payload.as_slice();
-    let (seq, tso_mss, old_high) = (marked.seq, marked.tso, marked.prev_high);
+    let (seq, tso_mss) = (marked.seq, marked.tso);
     if !payload.is_empty() {
         rxtx_note_tx();
     }
@@ -5824,13 +5694,13 @@ fn send_data_queued(
     if extra_flags & FLAG_FIN != 0 {
         seq_len = seq_len.saturating_add(1);
     }
-    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
+    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags);
     result
 }
 
 /// The wake pass resumes a connection: its queue has room again or its own
-/// bytes completed (`tcp_tsq_handler`). A connection that has gone is
-/// skipped.
+/// bytes completed (`tcp_tsq_handler`). What is lost goes first
+/// (`tcp_tsq_write`). A connection that has gone is skipped.
 pub(crate) fn tx_resume(id: u32) {
     let Some(arc) = lookup_tcb(id) else {
         return;
@@ -5838,6 +5708,7 @@ pub(crate) fn tx_resume(id: u32) {
     if let Some(bind) = arc.lock().tx_bind.as_ref() {
         bind.account.resumed();
     }
+    retransmit_lost(&arc);
     pump_send(&arc);
 }
 
@@ -5870,6 +5741,7 @@ fn tick_tx_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         due
     };
     if due {
+        retransmit_lost(arc);
         pump_send(arc);
     }
 }
@@ -6560,8 +6432,7 @@ fn ack_check(t: &mut Tcb, ack: u32) -> AckCheck {
             false => AckCheck::Old,
         };
     }
-    // `snd_high` is Linux's `tp->snd_nxt`; see `handle_ack`.
-    match ack != t.snd_una && seq_gt(ack, t.snd_high) {
+    match ack != t.snd_una && seq_gt(ack, t.snd_nxt) {
         true => AckCheck::Refuse,
         false => AckCheck::Current,
     }
@@ -7277,18 +7148,10 @@ fn handle_ack(
     let dup_candidate = payload_len == 0
         && hdr.flags & (FLAG_SYN | FLAG_FIN) == 0
         && (hdr.window as u32) << t.opts.peer_wscale == t.snd_wnd;
-    // Highest sequence number ever sent (Linux's `tp->snd_nxt`, which an RTO
-    // never rewinds). An RTO rewinds our `snd_nxt` to `snd_una` (go-back-N),
-    // but the peer may already hold the later segments and cumulatively ACK
-    // past the rewound `snd_nxt`; bounding the acceptable ACK by `snd_nxt`
-    // discarded that ACK, and the connection retransmitted the same segment
-    // until it gave up. `note_sent` keeps `snd_high` at that mark, so this
-    // no longer walks the retransmit queue on every ACK.
-    let snd_max = t.snd_high;
     // Linux validates the ACK before its `tcp_may_update_window` decision.
     // Preserve that ordering: an out-of-range ACK must not gain authority
     // over SND.WND simply because it carries a fresh segment sequence.
-    let ack_in_range = seq_geq(ack, t.snd_una) && seq_leq(ack, snd_max);
+    let ack_in_range = seq_geq(ack, t.snd_una) && seq_leq(ack, t.snd_nxt);
     // `tcp_ack`: any acceptable ACK — the bare one answering a keepalive
     // probe included — clears `icsk_probes_out` and stamps `rcv_tstamp`, the
     // idle clock `tcp_keepalive_timer` measures. Counting only ACKs that
@@ -7329,72 +7192,37 @@ fn handle_ack(
             .filter(|&tsecr| t.opts.timestamps_active && tsecr != 0),
         ..AckFlags::default()
     };
-    // Segments this ACK/SACK newly acknowledges, for RACK advance
-    // (RFC 8985 §6.2 step 1): (transmit time ns, end sequence).
-    let mut rack_acked: Vec<(u64, u32)> = Vec::new();
-    // "it's ambiguous whether the retransmission or the original was
-    // sacked" (`tcp_rack_advance`): a resent segment counts only if the
-    // answer is not quicker than any round trip and echoes no older time.
-    let min_rtt_ns = t.rtt.min_rtt_ns;
-    let tsecr_rtt_ns = recovery::tsecr_rtt_ns(&t, flags.tsecr);
-    let rack_seg = |f: &OutSeg| {
-        let since = narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(f.sent_at_cycles));
-        // The timestamp clock ticks in milliseconds.
-        let original = tsecr_rtt_ns.is_some_and(|rtt| rtt > since.saturating_add(2_000_000));
-        (!f.retransmitted || (since >= min_rtt_ns && !original))
-            .then(|| (now_ns.saturating_sub(since), f.end_seq()))
-    };
+    let mss = send_mss(&t);
+    let (prior_delivered, prior_lost) = (t.loss.delivered, t.loss.lost);
+    let prior_fack = recovery::highest_sack_seq(&t);
     // `tcp_sacktag_write_queue`, before the cumulative part: what was
     // already SACKed is not delivered again when SND.UNA passes it.
-    let mut delivered = 0u32;
-    let mut sack_rtt_ns = None;
+    let mut delivered = Delivered::default();
     let blocks: Vec<SackBlock> = match t.opts.sack_active {
         true => parsed.sack_iter().collect(),
         false => Vec::new(),
     };
     let dsack = recovery::check_dsack(&mut t, &blocks, ack, &mut flags);
-    if let Some((block, segs)) = dsack {
-        recovery::note_dsack(&mut t, block, segs);
+    if let Some((block, segs)) = dsack.filter(|&(_, segs)| segs != 0) {
+        recovery::note_dsack(&mut t, block, segs, prior_una);
+        delivered.bytes = block.len();
     }
-    if ack_in_range {
+    // An ACK older than SND.UNA is good for its SACK blocks
+    // (`tcp_ack`'s `old_ack`).
+    let old_ack = seq_lt(ack, prior_una);
+    if ack_in_range || old_ack {
         // `tcp_is_sackblock_valid`: past SND.UNA and no further than what
         // was sent.
-        let high = t.snd_high;
+        let (una, high) = (if old_ack { prior_una } else { ack }, t.snd_nxt);
         let fresh: Vec<SackBlock> = blocks[usize::from(dsack.is_some())..]
             .iter()
             .copied()
-            .filter(|b| seq_lt(ack, b.left) && seq_lt(b.left, b.right) && seq_leq(b.right, high))
+            .filter(|b| seq_lt(una, b.left) && seq_lt(b.left, b.right) && seq_leq(b.right, high))
             .collect();
-        for b in &fresh {
-            recovery::fragment(&mut t, b.left);
-            recovery::fragment(&mut t, b.right);
-        }
-        let high_seq = t.loss.high_seq;
-        for f in t.retx_queue.iter() {
-            let covered = fresh
-                .iter()
-                .any(|b| seq_leq(b.left, f.seq) && seq_leq(f.end_seq(), b.right));
-            if !covered || t.scoreboard.covers(f.seq, f.end_seq()) {
-                continue;
-            }
-            // SACKed segments advance RACK exactly as cumulatively ACKed
-            // ones do (RFC 8985 §6.2: "ACKed or SACKed").
-            rack_acked.extend(rack_seg(f));
-            delivered = delivered.saturating_add(f.len);
-            flags.data_sacked = true;
-            if !f.retransmitted {
-                flags.orig_acked |= seq_leq(f.end_seq(), high_seq);
-                sack_rtt_ns.get_or_insert(narf_scheduler::narf_time::cycles_to_ns(
-                    now.wrapping_sub(f.sent_at_cycles),
-                ));
-            }
-        }
-        t.scoreboard.update_from(&fresh);
+        recovery::sacktag(&mut t, &fresh, now, &mut flags, &mut delivered);
     }
     // Cumulative ACK math.
     let mut acked_tstamps = Vec::new();
-    let mut rtt_ns = None;
-    let mut retrans_acked = false;
     if flags.advanced {
         t.snd_una = ack;
         t.bytes_acked = t
@@ -7408,49 +7236,12 @@ fn handle_ack(
         if t.tstamp.is_some() {
             acked_tstamps = super::tstamp::ack_tstamps(&mut t, prior_una, ack);
         }
-        if seq_lt(t.snd_nxt, ack) {
-            // The ACK covers data sent before an RTO rewind: resume after it.
-            t.snd_nxt = ack;
-        }
         // Release ack'd bytes from send buffer + cong control.
         t.send_buf.ack(ack);
         t.cong.cycles_per_ms = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
-        // `tcp_clean_rtx_queue`: release the records, or their acknowledged
-        // part.
-        let mut released = 0u32;
-        let tcb: &mut Tcb = &mut t;
-        let scoreboard = &tcb.scoreboard;
-        let high_seq = tcb.loss.high_seq;
-        tcb.retx_queue.retain_mut(|f| {
-            if !seq_leq(f.end_seq(), ack) {
-                if seq_lt(f.seq, ack) {
-                    let cut = ack.wrapping_sub(f.seq);
-                    f.seq = ack;
-                    f.len -= cut;
-                    released = released.saturating_add(cut);
-                    delivered = delivered.saturating_add(cut);
-                }
-                return true;
-            }
-            released = released.saturating_add(f.len);
-            let sacked = scoreboard.covers(f.seq, f.end_seq());
-            if !sacked {
-                rack_acked.extend(rack_seg(f));
-                delivered = delivered.saturating_add(f.len);
-            }
-            if f.retransmitted {
-                retrans_acked = true;
-            } else if !sacked {
-                flags.orig_acked |= seq_leq(f.end_seq(), high_seq);
-                rtt_ns.get_or_insert(narf_scheduler::narf_time::cycles_to_ns(
-                    now.wrapping_sub(f.sent_at_cycles),
-                ));
-            }
-            false
-        });
+        let released =
+            recovery::clean_rtx_queue(&mut t, now, prior_fack, &mut flags, &mut delivered);
         t.flightsize = t.flightsize.saturating_sub(released);
-        t.scoreboard.prune_below(ack);
-        t.cong.clear_dup_acks();
         t.rto_count = 0;
         t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;
@@ -7462,60 +7253,54 @@ fn handle_ack(
         .retx_queue
         .front()
         .map(|head| narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(head.sent_at_cycles)));
-    let sample_rtt_ns = rtt_ns
-        .filter(|_| !retrans_acked)
+    let sack_rtt_ns = delivered.sack_rtt_ns;
+    let sample_rtt_ns = delivered
+        .rtt_ns
+        .filter(|_| !delivered.retrans_acked)
         .or(sack_rtt_ns)
-        .or(tsecr_rtt_ns.filter(|_| flags.advanced))
+        .or_else(|| recovery::tsecr_rtt_ns(&t, flags.tsecr).filter(|_| flags.advanced))
         .filter(|&rtt| rtt > 0);
     if let Some(rtt) = sample_rtt_ns.filter(|_| ack_in_range) {
-        let high = t.snd_high;
+        let high = t.snd_nxt;
         t.rtt.sample_acked(rtt, ack, high);
     }
-    // Duplicate ACK — fast retransmit machinery.
     flags.dupack = dup_candidate
         && ack_in_range
         && ack == prior_una
         && !flags.dsack
         && !t.retx_queue.is_empty();
-    if flags.dupack {
-        flags.dupthresh = t.cong.on_dup_ack();
-    }
-    // RACK (RFC 8985 §6.2): advance on the newly ACKed/SACKed
-    // segments; one sent earlier is lost if the reordering window has
-    // elapsed.
-    for (xmit_ns, end_seq) in &rack_acked {
-        t.rack.on_ack(*xmit_ns, *end_seq, now_ns);
-    }
-    flags.rack_lost = !rack_acked.is_empty() && next_lost(&t, now, now_ns).is_some();
+    // "Do not re-arm RTO if the sack RTT is measured from data sent after
+    // when the head was last (re)transmitted. Otherwise the timeout may
+    // continue to extend in loss recovery."
+    flags.set_timer = flags.advanced
+        || sack_rtt_ns.is_some_and(|rtt| head_since.is_some_and(|since| rtt > since));
     let mut rexmit = Rexmit::None;
     if ack_in_range {
+        recovery::update_reo_wnd(&mut t, &delivered);
         recovery::process_tlp_ack(&mut t, ack, &flags);
     }
-    // `tcp_ack_is_dubious`. An old ACK matters for its D-SACK only.
+    // `tcp_ack_is_dubious`, or an old ACK with SACK blocks.
     let dubious =
         !flags.not_dup || flags.data_sacked || flags.dsack || t.loss.ca_state != CaState::Open;
-    if dubious && (ack_in_range || flags.dsack) {
-        rexmit = recovery::fastretrans_alert(&mut t, &flags);
+    if (ack_in_range && dubious) || (old_ack && !blocks.is_empty()) {
+        rexmit = recovery::fastretrans_alert(&mut t, &mut flags, prior_una);
     }
-    // "If needed, reset TLP/RTO timer when RACK doesn't set." The other
-    // case: a segment sent after the head's last transmission was SACKed.
-    let set_timer = flags.advanced
-        || sack_rtt_ns.is_some_and(|rtt| head_since.is_some_and(|since| rtt > since));
-    let reo = rexmit == Rexmit::None
-        && !rack_acked.is_empty()
-        && t.loss.ca_state != CaState::Loss
-        && arm_rack_timer(&mut t, now, now_ns);
-    if set_timer && !reo {
+    // "If needed, reset TLP/RTO timer when RACK doesn't set."
+    if flags.set_timer && ack_in_range {
         recovery::set_xmit_timer(&mut t);
     }
     // `tcp_cong_control`.
-    if !t.cc.has_cong_control() && recovery::in_cwnd_reduction(&t) {
-        // Without SACK the window of fast recovery stands for what the
-        // duplicate ACKs say has left the network.
-        if t.opts.sack_active || t.loss.ca_state == CaState::Cwr {
-            let lost = rexmit == Rexmit::Lost;
-            recovery::cwnd_reduction(&mut t, delivered, lost, flags.advanced);
-        }
+    if ack_in_range && !t.cc.has_cong_control() && recovery::in_cwnd_reduction(&t) {
+        // `tcp_newly_delivered`; without SACK the duplicate ACKs count.
+        let bytes = match t.opts.sack_active {
+            true => delivered.bytes,
+            false => {
+                let segs = t.loss.delivered.wrapping_sub(prior_delivered);
+                segs.saturating_mul(mss)
+            }
+        };
+        let lost = t.loss.lost != prior_lost;
+        recovery::cwnd_reduction(&mut t, bytes, lost, flags.advanced);
     } else if flags.advanced {
         let sample = AckSample {
             acked_bytes: ack.wrapping_sub(prior_una),
@@ -7559,18 +7344,20 @@ fn handle_ack(
             pump_send(arc);
         }
         Rexmit::New => {
-            let high = {
-                let mut t = arc.lock();
-                t.loss.nagle_off = true;
-                t.snd_high
-            };
+            arc.lock().loss.nagle_off = true;
             pump_send(arc);
-            let mut t = arc.lock();
-            t.loss.nagle_off = false;
-            if t.snd_high == high {
-                recovery::frto_failed(&mut t);
-                drop(t);
-                pump_send(arc);
+            let failed = {
+                let mut t = arc.lock();
+                t.loss.nagle_off = false;
+                // Nothing went out: "fall back to the conventional recovery".
+                let failed = !seq_gt(t.snd_nxt, t.loss.high_seq);
+                if failed {
+                    t.loss.frto = false;
+                }
+                failed
+            };
+            if failed {
+                retransmit_lost(arc);
             }
         }
     }
@@ -7596,51 +7383,32 @@ pub(crate) fn may_update_send_window(
         || (snd_wl1 == ack_seq && (new_wnd > snd_wnd || new_wnd == 0))
 }
 
-/// `tcp_xmit_retransmit_queue`: resend what is lost, as far as the window
-/// allows and one segment in any case. After a timeout the go-back-N sender
-/// does it.
+/// `tcp_xmit_retransmit_queue`: resend what is lost, oldest first, as far as
+/// the congestion window allows. The next ACK goes on where it stops.
 fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let mut budget = {
-        let t = arc.lock();
-        if t.loss.ca_state == CaState::Loss {
-            0
-        } else {
-            let room = t.cong.cwnd.saturating_sub(recovery::in_flight(&t));
-            (room / send_mss(&t)).max(1)
-        }
-    };
-    let mut first = true;
-    while budget > 0 {
-        let seq = {
+    for _ in 0..MAX_OUTSTANDING {
+        let (next, counter, ns) = {
             let t = arc.lock();
-            let now = narf_scheduler::narf_time::now_cycles();
-            match next_lost(&t, now, narf_scheduler::narf_time::monotonic_ns()) {
-                // `tcp_mark_skb_lost`: a retransmission that is lost too.
-                Some(seg) => Some((seg.seq, seg.retransmitted)),
-                // Three duplicate ACKs, or a partial one, condemn the head
-                // before its reordering window is over.
-                None => (first && !t.retx_queue.is_empty() && !t.scoreboard.is_sacked(t.snd_una))
-                    .then_some((t.snd_una, false)),
-            }
+            let counter = match t.loss.ca_state {
+                CaState::Loss => super::mib::Mib::SlowStartRetrans,
+                _ => super::mib::Mib::FastRetrans,
+            };
+            (recovery::next_resend(&t), counter, t.net_ns_id)
         };
-        let Some((seq, lost_again)) = seq else {
-            break;
+        let Some(seq) = next else {
+            return;
         };
-        if lost_again {
-            super::mib::inc(arc.lock().net_ns_id, super::mib::Mib::LostRetransmit);
-        }
         if !resend_segment(arc, seq, false) {
-            break;
+            return;
         }
-        first = false;
-        budget -= 1;
+        super::mib::inc(ns, counter);
     }
 }
 
-/// Resend one MSS at `seq` (fast retransmit, RACK loss, or a tail loss
-/// `probe`). Whether the device took it.
+/// Resend one MSS at `seq`: a lost segment, or the last one as a tail loss
+/// `probe`. Whether the device took it.
 fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, probe: bool) -> bool {
-    let (seq, payload, fin, window, ack, opt_bytes) = {
+    let (seq, end, payload, fin, window, ack, opt_bytes) = {
         let mut t = arc.lock();
         let (seq, payload, fin) = retransmit_at(&t, seq);
         if payload.is_empty() && fin == 0 {
@@ -7652,41 +7420,45 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, probe: bool) -> boo
             .wrapping_add(payload.len() as u32)
             .wrapping_add(u32::from(fin != 0));
         recovery::note_retransmit(&mut t, seq, end, probe);
-        t.total_retrans = t.total_retrans.saturating_add(1);
-        if !probe && seq == t.snd_una {
+        if probe {
+            recovery::loss_probe_starts(&mut t, true);
+        } else if seq == t.snd_una {
             recovery::head_resent(&mut t);
         }
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
-        (seq, payload, fin, window, t.rcv_nxt, opts)
+        (seq, end, payload, fin, window, t.rcv_nxt, opts)
     };
-    let iface = match iface_for_tcb(&arc.lock()) {
-        Some(i) => i,
-        None => return false,
-    };
-    let frame = build_tcb_frame(
-        &iface,
-        &arc.lock(),
-        iface.mac,
-        seq,
-        ack,
-        FLAG_ACK | FLAG_PSH | fin,
-        window,
-        opt_bytes,
-        &payload,
-        iface.offloads.tx_checksum,
-        0,
-    );
-    emit_tcb_frame_on(
-        arc,
-        &iface,
-        frame,
-        offload_meta(&iface, None, false),
-        None,
-        false,
-    )
-    .is_ok()
+    let iface = iface_for_tcb(&arc.lock());
+    let sent = iface.is_some_and(|iface| {
+        let frame = build_tcb_frame(
+            &iface,
+            &arc.lock(),
+            iface.mac,
+            seq,
+            ack,
+            FLAG_ACK | FLAG_PSH | fin,
+            window,
+            opt_bytes,
+            &payload,
+            iface.offloads.tx_checksum,
+            0,
+        );
+        emit_tcb_frame_on(
+            arc,
+            &iface,
+            frame,
+            offload_meta(&iface, None, false),
+            None,
+            false,
+        )
+        .is_ok()
+    });
+    if !sent {
+        recovery::retransmit_refused(&mut arc.lock(), seq, end, probe);
+    }
+    sent
 }
 
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`

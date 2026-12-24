@@ -495,7 +495,6 @@ fn tune_tcb(id: u32, iss: u32, irs: u32, mss: u16, rcvbuf: usize) {
         t.iss = iss;
         t.snd_una = iss;
         t.snd_nxt = iss;
-        t.snd_high = iss;
         t.send_buf.unacked_head_seq = iss;
         t.irs = irs;
         t.rcv_nxt = irs;
