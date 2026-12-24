@@ -1552,6 +1552,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             crate::mapped_file::truncate_file_mappings,
         );
         if shared_file_fallback {
+            // Every one is a FILE_DEMAND region, with pages or without.
+            narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
+            narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             shared_cache_generation = ops.mmap_cache_generation();
             shared_file_ops = Some(Arc::clone(&ops));
         }
@@ -1563,8 +1566,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 frames
             } else {
                 lazy_shared_file = true;
-                narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
-                narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
                 // The truncate hook is installed beside the fault
                 // hooks at every site that installs them. It used to
                 // be installed only on the `supports_mmap_fault`
@@ -1688,11 +1689,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 } else {
                     RegionPerms::EXTERNAL_REFS
                 }
-                | if lazy_shared_file {
-                    RegionPerms::FILE_DEMAND
-                } else {
-                    RegionPerms(0)
-                }
+                // Also when every page is there already: one that a truncate
+                // or reclaim takes out, or that `mremap` adds, comes from the
+                // file, or is SIGBUS past its end.
+                | RegionPerms::FILE_DEMAND
         } else if private_file_ops.is_some() {
             // An eagerly read private mapping too: a page a truncate zaps
             // faults back through the file (SIGBUS past EOF), not as zero.

@@ -317,17 +317,26 @@ kernel_test_in!("memory", smoke_memory_pagemap_entries);
 fn smoke_memory_status_counters_follow_the_mappings() -> TestResult {
     const BASE: u64 = 0x0000_0080_0200_0000;
     const SHMEM: u64 = BASE + 0x10_0000;
-    with_space(|space| {
+    // A shared object's pages are its own: the mapping comes with them.
+    let mut object = alloc::vec::Vec::new();
+    while object.len() < 2 {
+        let Ok(frame) = crate::alloc_frame() else {
+            crate::frame::free_phys_batch(&object);
+            return TestResult::Skip("frame drained");
+        };
+        object.push(frame.start_address());
+    }
+    let result = with_space(|space| {
         space.map_region(lazy(BASE, 8, RW)).map_err(|_| "map")?;
         space
-            .map_region(lazy(
-                SHMEM,
-                2,
-                RW | RegionPerms::SHARED | RegionPerms::SHMEM,
-            ))
+            .map_region(Region {
+                base: VirtAddr::new(SHMEM),
+                len: 2 * PAGE,
+                perms: RW | RegionPerms::SHARED | RegionPerms::SHMEM,
+                phys: object.clone().into(),
+            })
             .map_err(|_| "map shmem")?;
         fault_in(space, BASE, 4)?;
-        fault_in(space, SHMEM, 2)?;
         let full = space.memory_stats();
         if full.mapped_bytes != 10 * PAGE
             || full.peak_mapped_bytes != 10 * PAGE
@@ -361,7 +370,9 @@ fn smoke_memory_status_counters_follow_the_mappings() -> TestResult {
             return Err("clear_refs 5 resets the peak RSS and nothing else");
         }
         Ok(())
-    })
+    });
+    crate::frame::free_phys_batch(&object);
+    result
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_status_counters_follow_the_mappings);
