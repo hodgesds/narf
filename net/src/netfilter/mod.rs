@@ -37,6 +37,8 @@ pub mod filter;
 pub mod namespace;
 pub mod nat;
 pub mod rules;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests;
 
 pub use namespace::{
     NetfilterAdminCap, NetfilterAdminHandle, NetfilterAuthorityError, NetfilterRights,
@@ -66,6 +68,25 @@ impl HookPoint {
             HookPoint::Forward => "forward",
             HookPoint::LocalOut => "output",
             HookPoint::PostRouting => "postrouting",
+        }
+    }
+
+    /// The hook an in-kernel chain called `name` runs at.
+    pub fn from_chain_name(name: &str) -> Option<Self> {
+        (0..Self::NUM as u32)
+            .filter_map(Self::from_hooknum)
+            .find(|hook| hook.chain_name() == name)
+    }
+
+    /// The hook of an `enum nf_inet_hooks` number.
+    pub fn from_hooknum(num: u32) -> Option<Self> {
+        match num {
+            0 => Some(HookPoint::PreRouting),
+            1 => Some(HookPoint::LocalIn),
+            2 => Some(HookPoint::Forward),
+            3 => Some(HookPoint::LocalOut),
+            4 => Some(HookPoint::PostRouting),
+            _ => None,
         }
     }
 }
@@ -423,8 +444,30 @@ pub struct Tuple {
 impl Tuple {
     /// "Invert" the tuple — what the *reply* tuple should look like
     /// for a normal bidirectional flow. Used by conntrack to find a
-    /// matching reply.
+    /// matching reply. The ICMP "ports" are the message and the identifier
+    /// ([`parse_tuple_ipv4`]): the answer carries the same identifier
+    /// (`nf_conntrack_invert_icmp_tuple`).
     pub fn invert(&self) -> Tuple {
+        if self.proto == L4Proto::Icmp.as_u8() {
+            let kind = match self.src_port >> 8 {
+                0 => 8,
+                8 => 0,
+                13 => 14,
+                14 => 13,
+                15 => 16,
+                16 => 15,
+                17 => 18,
+                18 => 17,
+                other => other,
+            };
+            return Tuple {
+                src_ip: self.dst_ip,
+                dst_ip: self.src_ip,
+                src_port: (kind << 8) | (self.src_port & 0xff),
+                dst_port: self.dst_port,
+                proto: self.proto,
+            };
+        }
         Tuple {
             src_ip: self.dst_ip,
             dst_ip: self.src_ip,
