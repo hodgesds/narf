@@ -1182,7 +1182,9 @@ actors on TX and RX. The unsupported no-preauth endpoint option is refused.
 The common Session additionally holds at most4 EAPOL records per pending
 peer (32 total) under the original native/BSS/peer/copy/source proof and a
 counted lease until actual SCB verification; excess peer-controlled frames
-are dropped rather than failing the session. Its distinct preverification
+are dropped rather than failing the session. Entries the shell has yet to
+take are bounded too: data is dropped from 32, EAPOL from 40, and only an
+association or loss event beyond 48 fails the session. Its distinct preverification
 purpose cannot transmit or grant DATA/key/port authority. NEW_STATION is
 queued first; release moves the same original proof without recapture.
 Loss/reassociation/source retirement and STOP discard stale holds. The

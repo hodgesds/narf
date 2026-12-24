@@ -2719,9 +2719,21 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=44", "-eq 72"] {
+        // The x86_64 set is the 14 standalone builds plus the 14 config
+        // and composition modules. The aarch64 set is the standalone list
+        // alone, so take its count from there: a crate added to the list
+        // without its count would only fail in publish, which a dry run
+        // skips.
+        let x86_64 = 28;
+        let aarch64 =
+            release_yml_list_items(release_yml_step(&text, "Build .ko modules (aarch64)")).len();
+        for check in [
+            format!("x86_64) want={x86_64} ;;"),
+            format!("aarch64) want={aarch64} ;;"),
+            format!("-eq {} ]]", x86_64 + aarch64),
+        ] {
             assert!(
-                stage.contains(check),
+                stage.contains(&check),
                 "staging step must check {check}: {stage}"
             );
         }

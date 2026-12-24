@@ -105,7 +105,8 @@ impl Hardware {
         let queues = self.receive_queue_target;
         let mut additional = Vec::new();
         for queue in 1..queues {
-            let mut rx = ReceiveQueue::for_queue(self.format, queue)?;
+            // Every RX queue has the fallback queue's RBD count.
+            let mut rx = ReceiveQueue::for_queue(self.format, queue, self.rx_depth())?;
             rx.prepare_configuration()?;
             additional.push(rx);
         }

@@ -21,12 +21,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::overlay_access::{LayerAccess, OverlayMounter};
+use crate::overlay_access::{LayerAccess, OverlayMounter, XATTR_NAME_CAPS};
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
     DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStatx, InodeKey, Stat, FS_PRIVILEGED_FL,
+    FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -483,7 +483,8 @@ impl UpperDir {
     }
 
     /// The file `name`, which a lookup just found to be `lower` in a lower
-    /// layer. `None` when names changed since the lookup read `seen`.
+    /// layer, with its metadata in the upper file `metacopy` if there is one.
+    /// `None` when names changed since the lookup read `seen`.
     ///
     /// Every lookup returns the same [`OverlayFile`] while any of them is
     /// held, so all of them see the copy that a write, or a rename, through
@@ -492,6 +493,7 @@ impl UpperDir {
         self: &Arc<Self>,
         name: &str,
         lower: Arc<dyn FileOps>,
+        metacopy: Option<Arc<dyn FileOps>>,
         seen: u64,
     ) -> Option<Arc<OverlayFile>> {
         let mut files = self.files.lock();
@@ -504,7 +506,8 @@ impl UpperDir {
         if known.is_some() {
             return known;
         }
-        let file = Arc::new(OverlayFile::new(Arc::clone(self), name.to_string(), lower));
+        let place = (Arc::clone(self), name.to_string());
+        let file = Arc::new(OverlayFile::new(place, lower, metacopy));
         files.insert(name.to_string(), Arc::downgrade(&file));
         Some(file)
     }
@@ -1057,9 +1060,13 @@ struct ChildLayers {
 
 /// Where a name that is not a directory was found.
 enum FoundFile {
-    /// In the upper layer, or in a lower one that an upper file refers to.
     Upper(Arc<dyn FileOps>),
     Lower(Arc<dyn FileOps>),
+    /// The metadata in the upper layer and the data in a lower one.
+    Metacopy {
+        upper: Arc<dyn FileOps>,
+        lower: Arc<dyn FileOps>,
+    },
 }
 
 /// What a name in a merged directory is, for a rename.
@@ -1294,6 +1301,10 @@ impl OverlayDir {
     fn find_file_sync(&self, name: &str) -> Result<Option<FoundFile>, FsError> {
         if let Some(upper) = self.upper_dir() {
             if let Some(file) = probe_file(upper.as_ref(), name)? {
+                // Only the asynchronous form can read the xattr of a metacopy.
+                if self.mount.opts.metacopy && file.stat().mode.file_type == FileType::File {
+                    return Err(FsError::Unsupported);
+                }
                 return Ok((!is_linux_whiteout(file.as_ref())).then_some(FoundFile::Upper(file)));
             }
             if probe_dir(upper.as_ref(), name)?.is_some() || probe_whiteout(upper.as_ref(), name)? {
@@ -1314,14 +1325,16 @@ impl OverlayDir {
                     return Ok(None);
                 }
                 // metacopy (#4118): the upper file is metadata only; data
-                // lives in the lower of the same name. Serve the lower file
-                // so reads see the real bytes, not the empty metacopy stub.
-                if self.mount.opts.metacopy {
-                    let xattr = overlay_metacopy_xattr_name(self.mount.opts.userxattr);
-                    if file.get_xattr(xattr).await.is_ok() {
-                        if let Some(lower) = self.lower_file_async(name).await? {
-                            return Ok(Some(FoundFile::Upper(lower)));
-                        }
+                // lives in the lower of the same name.
+                if self.mount.opts.metacopy && file.stat().mode.file_type == FileType::File {
+                    let mark = overlay_metacopy_xattr_name(self.mount.opts.userxattr);
+                    if optional_xattr(file.as_ref(), mark).await?.is_some() {
+                        let lower = self.lower_file_async(name).await?;
+                        let lower = lower
+                            .filter(|lower| lower.stat().mode.file_type == FileType::File)
+                            // "metacopy with no lower data found - abort lookup"
+                            .ok_or(FsError::Io(crate::BlockError::IOError))?;
+                        return Ok(Some(FoundFile::Metacopy { upper: file, lower }));
                     }
                 }
                 return Ok(Some(FoundFile::Upper(file)));
@@ -1351,7 +1364,11 @@ impl OverlayDir {
                 _ => Ok(file),
             },
             Ok(Some(FoundFile::Lower(lower))) => {
-                let file = self.upper.file(name, lower, seen)?;
+                let file = self.upper.file(name, lower, None, seen)?;
+                return Some(Ok(file as Arc<dyn FileOps>));
+            }
+            Ok(Some(FoundFile::Metacopy { upper, lower })) => {
+                let file = self.upper.file(name, lower, Some(upper), seen)?;
                 return Some(Ok(file as Arc<dyn FileOps>));
             }
             Ok(None) => Err(FsError::NotFound),
@@ -1386,18 +1403,19 @@ impl OverlayDir {
     }
 
     /// Whether the upper file `name` holds metadata alone. LINUX-GAP: moving
-    /// one needs a redirect on the file, which NARF does not write.
-    async fn is_metacopy(&self, name: &str) -> bool {
+    /// one needs a redirect on the file, which NARF does not write, so it gets
+    /// its data first.
+    async fn is_metacopy(&self, name: &str) -> Result<bool, FsError> {
         if !self.mount.opts.metacopy {
-            return false;
+            return Ok(false);
         }
         let Some(upper) = self.upper_dir() else {
-            return false;
+            return Ok(false);
         };
-        let xattr = overlay_metacopy_xattr_name(self.mount.opts.userxattr);
-        match upper.lookup_async(name).await {
-            Ok(file) => file.get_xattr(xattr).await.is_ok(),
-            Err(_) => false,
+        let mark = overlay_metacopy_xattr_name(self.mount.opts.userxattr);
+        match probe_file_async(upper.as_ref(), name).await? {
+            Some(file) => Ok(optional_xattr(file.as_ref(), mark).await?.is_some()),
+            None => Ok(false),
         }
     }
 
@@ -1606,8 +1624,8 @@ impl OverlayDir {
         let source = self.entry(old_name).await?.ok_or(FsError::NotFound)?;
         let target = destination.entry(new_name).await?;
         if !self.can_move(&source)
-            || self.is_metacopy(old_name).await
-            || (exchange && destination.is_metacopy(new_name).await)
+            || self.is_metacopy(old_name).await?
+            || (exchange && destination.is_metacopy(new_name).await?)
         {
             return Err(FsError::CrossDevice);
         }
@@ -1843,11 +1861,12 @@ impl OverlayDir {
         if self.lookup_dir_async(old_name).await.is_ok() {
             return Err(FsError::InvalidPath);
         }
-        if self.is_metacopy(old_name).await {
+        let source = self.lookup_async(old_name).await?;
+        let copied = self.copy_up_file(source.as_ref()).await;
+        if self.is_metacopy(old_name).await? {
             return Err(FsError::CrossDevice);
         }
-        let source = self.lookup_async(old_name).await?;
-        self.copy_up_file(source.as_ref()).await?;
+        copied?;
 
         let at = destination.new_name(new_name).await?;
         let source = self.entry(old_name).await?.ok_or(FsError::NotFound)?;
@@ -2458,14 +2477,17 @@ impl DirOps for OverlayDir {
     }
 }
 
-/// A file that is in a lower layer only, or was when it was looked up. One is
-/// shared by every holder of the name ([`UpperDir::file`]).
+/// A file whose data is in a lower layer only, or was when it was looked up.
+/// One is shared by every holder of the name ([`UpperDir::file`]).
 struct OverlayFile {
     mount: Arc<OverlayMount>,
     /// The directory and name a copy-up puts it at; `None` once that name was
     /// removed, moved or replaced.
     place: IrqSafeSpinLock<Option<(Arc<UpperDir>, String)>>,
     lower: Arc<dyn FileOps>,
+    /// The upper file that has the metadata, and gets the data when the file
+    /// is copied up (`metacopy=on`).
+    metacopy: Option<Arc<dyn FileOps>>,
     upper_file: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
     /// Held while the file is copied up, and while its name is taken away.
     /// `layout` is never waited for under it.
@@ -2490,11 +2512,16 @@ impl Drop for OverlayFile {
 }
 
 impl OverlayFile {
-    fn new(dir: Arc<UpperDir>, name: String, lower: Arc<dyn FileOps>) -> Self {
+    fn new(
+        place: (Arc<UpperDir>, String),
+        lower: Arc<dyn FileOps>,
+        metacopy: Option<Arc<dyn FileOps>>,
+    ) -> Self {
         Self {
-            mount: Arc::clone(&dir.mount),
-            place: IrqSafeSpinLock::new(Some((dir, name))),
+            mount: Arc::clone(&place.0.mount),
+            place: IrqSafeSpinLock::new(Some(place)),
             lower,
+            metacopy,
             upper_file: IrqSafeSpinLock::new(None),
             copying: Mutex::new(()),
         }
@@ -2504,8 +2531,24 @@ impl OverlayFile {
         self.upper_file.lock().clone()
     }
 
+    /// The file that has the data (`ovl_path_realdata`).
     fn active(&self) -> Arc<dyn FileOps> {
         self.copied_up().unwrap_or_else(|| Arc::clone(&self.lower))
+    }
+
+    /// The file that has the metadata (`ovl_path_real`).
+    fn inode(&self) -> Arc<dyn FileOps> {
+        match &self.metacopy {
+            Some(upper) => Arc::clone(upper),
+            None => self.active(),
+        }
+    }
+
+    /// The upper file of a metacopy that has yet to get its data. Its size and
+    /// blocks are those of the data.
+    fn stub(&self) -> Option<&Arc<dyn FileOps>> {
+        let stub = self.metacopy.as_ref()?;
+        self.copied_up().is_none().then_some(stub)
     }
 
     /// The file that takes an ioctl: only a special file, whose driver does.
@@ -2591,11 +2634,18 @@ impl OverlayFile {
             if let Some(file) = self.copied_up() {
                 return Ok(file);
             }
+            if let Some(upper) = &self.metacopy {
+                self.fill_metacopy(upper).await?;
+                *self.upper_file.lock() = Some(Arc::clone(upper));
+                self.mount.copied();
+                return Ok(Arc::clone(upper));
+            }
             // Before anything is made. The owners are read once: a layer may
             // answer otherwise later.
             let owners = copied_owners(self.lower.owners())?;
             self.mount.access.give(owners)?;
             if self.lower.stat().mode.file_type == FileType::File {
+                self.lower_has_data().await?;
                 self.mount.access.read(self.lower.as_ref()).await?;
             }
             let place = self.place.lock().clone();
@@ -2616,6 +2666,65 @@ impl OverlayFile {
             self.mount.copied();
             return copied;
         }
+    }
+
+    /// Refuse to copy a lower file that is metadata alone itself. LINUX-GAP:
+    /// its data is in a layer further down, which lookup does not go to. Reads
+    /// show what the file has, and a copy would make that final.
+    async fn lower_has_data(&self) -> Result<(), FsError> {
+        let opts = &self.mount.opts;
+        let mark = overlay_metacopy_xattr_name(opts.userxattr);
+        if opts.metacopy && optional_xattr(self.lower.as_ref(), mark).await?.is_some() {
+            return Err(FsError::OperationNotSupported);
+        }
+        Ok(())
+    }
+
+    /// Give `upper`, which has the metadata alone, the data as well
+    /// (`ovl_copy_up_meta_inode_data`). The mark goes last: until then the
+    /// lower file has the data, whatever `upper` holds.
+    async fn fill_metacopy(&self, upper: &Arc<dyn FileOps>) -> Result<(), FsError> {
+        let opts = &self.mount.opts;
+        let mark = overlay_metacopy_xattr_name(opts.userxattr);
+        if optional_xattr(upper.as_ref(), mark).await?.is_none() {
+            // It has its data by now.
+            return Ok(());
+        }
+        // LINUX-GAP: lookup takes the lower file of the same name for the
+        // data, also where a redirect says that it is somewhere else.
+        if let Some(redirect) = opts.redirect_xattr {
+            if optional_xattr(upper.as_ref(), redirect).await?.is_some() {
+                return Err(FsError::OperationNotSupported);
+            }
+        }
+        self.lower_has_data().await?;
+        let upper = self.adopt(Arc::clone(upper))?;
+        self.mount.access.read(self.lower.as_ref()).await?;
+
+        // Writing may change what the file has already, also when it fails.
+        let perms = upper.stat_async().await?.mode.perms;
+        let mtime_ns = exact_mtime_ns(upper.as_ref());
+        let caps = optional_xattr(upper.as_ref(), XATTR_NAME_CAPS).await?;
+        let size = self.lower.stat().size;
+        let lower = self.lower.as_ref();
+        let mut copied = Self::copy_regular_data(lower, upper.as_ref(), size).await;
+        if copied.is_ok() && upper.stat_async().await?.size != size {
+            copied = upper.truncate(size).await;
+        }
+        if upper.stat_async().await?.mode.perms != perms {
+            upper.set_perms(perms).await?;
+        }
+        if let Some(caps) = caps {
+            upper.set_xattr(XATTR_NAME_CAPS, &caps, 0).await?;
+        }
+        set_exact_mtime(upper.as_ref(), mtime_ns).await?;
+        copied?;
+        match upper.fsync(false).await {
+            // A FUSE server may have none.
+            Ok(()) | Err(FsError::Unsupported) => {}
+            Err(error) => return Err(error),
+        }
+        upper.remove_xattr(mark).await
     }
 
     /// Take a file that is in the upper layer already for the copy.
@@ -2719,27 +2828,58 @@ impl OverlayFile {
         }
         upper.set_owners(owners.0, owners.1).await?;
         upper.set_perms(stat.mode.perms).await?;
-        // `ovl_set_timestamps` copies the lower inode's mtime exactly.
-        // Prefer the filesystem's own nanoseconds: `mtime_cycles` is a
-        // calibrated ns→cycles projection, and the mult/shift pair is
-        // not an exact inverse, so a round trip through it could move
-        // the copied mtime by a few nanoseconds.
-        let attrs = self.lower.inode_attrs();
-        let mtime_ns = if attrs.tracked && attrs.mtime_ns != 0 {
-            Some(attrs.mtime_ns)
-        } else if stat.mtime_cycles != 0 {
-            Some(narf_time::cycles_to_ns(stat.mtime_cycles))
-        } else {
-            None
-        };
-        if mtime_ns.is_some() {
-            match upper.set_times_async(None, mtime_ns).await {
-                // ext4 cannot store one yet, and `utimensat` lets that pass too.
-                Ok(()) | Err(FsError::Unsupported) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        set_exact_mtime(upper, exact_mtime_ns(self.lower.as_ref())).await?;
         self.copy_xattrs(upper, owners).await
+    }
+}
+
+/// The xattr `name` of `file`, which may have none. Any other error is not
+/// taken for that (`ovl_check_metacopy_xattr`).
+async fn optional_xattr(file: &dyn FileOps, name: &str) -> Result<Option<Vec<u8>>, FsError> {
+    match file.get_xattr(name).await {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            FsError::NoData
+            | FsError::NotFound
+            | FsError::Unsupported
+            | FsError::OperationNotSupported,
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The metadata `inode` of a file whose data is somewhere else.
+fn with_data_of(inode: Stat, data: Stat) -> Stat {
+    Stat {
+        size: data.size,
+        blocks: data.blocks,
+        ..inode
+    }
+}
+
+/// The mtime of `file`, if it keeps one.
+///
+/// `ovl_set_timestamps` copies the lower inode's mtime exactly. Prefer the
+/// filesystem's own nanoseconds: `mtime_cycles` is a calibrated ns→cycles
+/// projection, and the mult/shift pair is not an exact inverse, so a round
+/// trip through it could move the copied mtime by a few nanoseconds.
+fn exact_mtime_ns(file: &dyn FileOps) -> Option<u64> {
+    let attrs = file.inode_attrs();
+    if attrs.tracked && attrs.mtime_ns != 0 {
+        return Some(attrs.mtime_ns);
+    }
+    let cycles = file.stat().mtime_cycles;
+    (cycles != 0).then(|| narf_time::cycles_to_ns(cycles))
+}
+
+async fn set_exact_mtime(file: &dyn FileOps, mtime_ns: Option<u64>) -> Result<(), FsError> {
+    if mtime_ns.is_none() {
+        return Ok(());
+    }
+    match file.set_times_async(None, mtime_ns).await {
+        // ext4 cannot store one yet, and `utimensat` lets that pass too.
+        Ok(()) | Err(FsError::Unsupported) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -2754,7 +2894,7 @@ impl FileOps for OverlayFile {
 
     /// `ovl_copyflags` from the real inode.
     fn inode_flags(&self) -> u32 {
-        self.active().inode_flags()
+        self.inode().inode_flags()
     }
 
     /// `ovl_file_operations` sets no `.poll`, so an overlaid regular file is
@@ -2773,30 +2913,62 @@ impl FileOps for OverlayFile {
     }
 
     fn stat(&self) -> Stat {
-        self.active().stat()
+        match self.stub() {
+            Some(stub) => with_data_of(stub.stat(), self.lower.stat()),
+            None => self.active().stat(),
+        }
     }
 
     fn ino(&self) -> u64 {
-        self.active().ino()
+        self.inode().ino()
     }
 
     // LINUX-GAP: `ovl_get_inode` keeps the lower inode's identity across the
     // copy-up of a file, through the origin the upper file records. NARF
     // records none, so a file looked up after its copy-up is another inode.
     fn inode_key(&self) -> InodeKey {
-        lower_key(self.lower.inode_key(), self.lower.inode_attrs().dev)
+        match &self.metacopy {
+            Some(upper) => upper.inode_key(),
+            None => lower_key(self.lower.inode_key(), self.lower.inode_attrs().dev),
+        }
+    }
+
+    /// The upper file of a metacopy, which stays the inode when it gets its
+    /// data. LINUX-GAP: a lower file's are not passed on.
+    fn inode_attrs(&self) -> InodeAttrs {
+        match &self.metacopy {
+            Some(upper) => upper.inode_attrs(),
+            None => InodeAttrs::default(),
+        }
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
-        Box::pin(async move { self.active().stat_async().await })
+        Box::pin(async move {
+            let Some(stub) = self.stub() else {
+                return self.active().stat_async().await;
+            };
+            let data = self.lower.stat_async().await?;
+            Ok(with_data_of(stub.stat_async().await?, data))
+        })
     }
 
     fn statx_async<'a>(&'a self, flags: u32, mask: u32) -> FsFuture<'a, FsStatx> {
-        Box::pin(async move { self.active().statx_async(flags, mask).await })
+        Box::pin(async move {
+            let Some(stub) = self.stub() else {
+                return self.active().statx_async(flags, mask).await;
+            };
+            let data = self.lower.stat_async().await?;
+            let statx = stub.statx_async(flags, mask).await?;
+            Ok(FsStatx {
+                size: data.size,
+                blocks: data.blocks,
+                ..statx
+            })
+        })
     }
 
     fn owners(&self) -> (u32, u32) {
-        self.active().owners()
+        self.inode().owners()
     }
 
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
@@ -2838,11 +3010,30 @@ impl FileOps for OverlayFile {
     }
 
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
-        Box::pin(async move { self.active().get_xattr(name).await })
+        Box::pin(async move {
+            // The overlay's own, as in `list_xattr`.
+            if self.stub().is_some() && name.starts_with(self.mount.private_xattrs()) {
+                return Err(FsError::NoData);
+            }
+            self.inode().get_xattr(name).await
+        })
     }
 
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
-        Box::pin(async move { self.active().list_xattr().await })
+        Box::pin(async move {
+            let names = self.inode().list_xattr().await?;
+            if self.stub().is_none() {
+                return Ok(names);
+            }
+            // The mark, which a copy of the file must not get (`ovl_listxattr`).
+            let private = self.mount.private_xattrs().as_bytes();
+            Ok(names
+                .split_inclusive(|byte| *byte == 0)
+                .filter(|name| !name.starts_with(private))
+                .flatten()
+                .copied()
+                .collect())
+        })
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -2850,11 +3041,11 @@ impl FileOps for OverlayFile {
     }
 
     fn access_acl_present(&self) -> Option<bool> {
-        self.active().access_acl_present()
+        self.inode().access_acl_present()
     }
 
     fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.active().access(mask, real_ids).await })
+        Box::pin(async move { self.inode().access(mask, real_ids).await })
     }
 
     fn get_lock<'a>(&'a self, owner: u64, lock: FileLock) -> FsFuture<'a, FileLock> {

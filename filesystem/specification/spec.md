@@ -4601,9 +4601,19 @@ overlay what its upper says). An overlay on an upper that does not returns
 LINUX-GAP: an upper filesystem without xattrs is found out by the first rename
 that needs one, not at mount: lookup keeps following the lower layers'
 redirects there, where Linux falls back to `redirect_dir=nofollow`. A directory
-copied up keeps its owner and mode; its xattrs and times are not copied. With
-`metacopy=on`, renaming or linking a file whose upper part is metadata alone is
-`CrossDevice`, as NARF writes no redirect on files.
+copied up keeps its owner and mode; its xattrs and times are not copied.
+
+**Metadata-only upper files** (`metacopy=on`). Such a file shows its upper
+part's owners, mode, times and xattrs with the data, size and blocks of the
+lower file of the same name. Whatever changes it, a shared mapping that may
+write, a rename and a link included, first copies the data to the upper part
+and then removes the `trusted.overlay.metacopy` mark, so the lower file never
+changes. LINUX-GAP: NARF neither follows nor writes a redirect on a file. One
+that has a redirect, or whose lower part is metadata alone too, refuses the
+copy with `OperationNotSupported`, and a rename or link with `CrossDevice`.
+Without a lower file of its name the lookup is an I/O error, as in Linux. A
+file that is metadata alone in a lower layer only refuses a copy-up too.
+Changing the metadata copies the data as well, where Linux leaves it.
 
 NARF backing filesystems encode a whiteout as a hidden zero-length
 `.wh.<name>` file and opacity as `.wh..wh..opq`; these are internal storage

@@ -272,6 +272,15 @@ fn smoke_rfh_rx_ring_depth_is_linux_num_rbds() -> TestResult {
         if q.advertised != (depth - 1) & !7 {
             return TestResult::Fail("RX publication must cover the full ring prefix");
         }
+        drop(q);
+        // Additional queues advertise the same prefix in RFH_QUEUE_CONFIG.
+        let Ok(mut q) = ReceiveQueue::for_queue(format, 1, depth) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
+        q.prepare_configuration().unwrap();
+        if q.advertised != (depth - 1) & !7 {
+            return TestResult::Fail("RFH configuration must cover the full ring prefix");
+        }
     }
     TestResult::Pass
 }

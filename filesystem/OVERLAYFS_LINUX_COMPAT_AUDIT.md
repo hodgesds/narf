@@ -116,9 +116,12 @@ These are explicit gaps, not silently accepted features.
 - **Advanced features:** `nfs_export=on`, `verity`, `xino=on`, `uuid=on`,
   data-only lower layers and fd-valued layers are not implemented, and their
   mount options are rejected. `index=on` is accepted without an inode index.
-  With `metacopy=on` a metadata-only upper file is read through the lower file
-  of the same name: its own metadata, a redirect on it, and copy-up of it are
-  not handled, and NARF never creates one.
+  With `metacopy=on` a metadata-only upper file has its own metadata and the
+  data of the lower file of the same name, and the first change of the file,
+  of its metadata too, copies that data to it. A redirect on it, or a lower
+  file that is metadata alone, is not followed: reads show what the lower file
+  has, and a copy is refused with EOPNOTSUPP. NARF never creates such a file.
+  With `metacopy=off` one is served as it is, where Linux refuses it.
 - **Directory metadata copy-up:** owner and mode are copied when a missing
   upper parent is created. Its xattrs and times are not, though `DirOps` can
   read and set a directory's xattrs.

@@ -13783,6 +13783,9 @@ pub(crate) fn irq_signal_notify(
         crate::io_mux::wake_signalfds(target);
         signal_wake_up(target, wants_signal(target, signum));
         narf_scheduler::kick_task(target);
+        if signum == 9 {
+            crate::jobctl::killed(target);
+        }
     } else {
         group_signalfd_notify(target);
         complete_group_signal(target, signum);

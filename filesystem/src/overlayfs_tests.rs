@@ -22,6 +22,7 @@ use crate::overlayfs::{OverlayOpts, OverlayRequest, WHITEOUT_PREFIX};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, MemFs, OverlayFs};
 
 const REDIRECT: &str = "trusted.overlay.redirect";
+const METACOPY: &str = "trusted.overlay.metacopy";
 const RENAME_EXCHANGE: u32 = 2;
 
 /// Every operation on memfs layers completes at the first poll.
@@ -523,6 +524,161 @@ fn smoke_overlay_shared_writable_mapping_is_of_the_copy() -> TestResult {
 kernel_test_in!(
     "filesystem",
     smoke_overlay_shared_writable_mapping_is_of_the_copy
+);
+
+/// An upper file with metadata alone, as Linux makes with `metacopy=on`: it has
+/// the size of the lower one, which holds its own name, and no data.
+fn seed_metacopy(upper: &Arc<dyn DirOps>, name: &str, perms: u16) -> Arc<dyn FileOps> {
+    let file = now(upper.create(name)).expect("seed metacopy");
+    now(file.truncate(name.len() as u64)).expect("seed metacopy size");
+    now(file.set_perms(perms)).expect("seed metacopy mode");
+    now(file.set_xattr(METACOPY, b"", 0)).expect("seed metacopy mark");
+    file
+}
+
+/// An upper file with metadata alone shows that metadata with the lower data,
+/// and gets the data before anything changes it: the lower file never does.
+fn smoke_overlay_metacopy_changes_stay_in_the_upper_layer() -> TestResult {
+    let (lower, upper) = (layer("ovm-lower"), layer("ovm-upper"));
+    seed(&lower, &["data", "mode", "mapped", "name"]);
+    let stubs = ["data", "mode", "mapped", "name"].map(|name| seed_metacopy(&upper, name, 0o600));
+    let root = overlay(&upper, core::slice::from_ref(&lower), "metacopy=on");
+    let below = |name: &str| now(lower.lookup_async(name)).expect("lower file");
+    let lower_perms = below("mode").stat().mode.perms;
+
+    let (Ok(data), Some(again)) = (now(root.lookup_async("data")), root.lookup("data")) else {
+        return TestResult::Fail("a metadata-only file is missing");
+    };
+    let stat = data.stat();
+    check!(
+        stat.mode.perms == 0o600 && stat.size == 4 && data.ino() == stubs[0].ino(),
+        "a metadata-only file does not have its own metadata and the lower size"
+    );
+    check!(
+        contents(&root, "data").as_deref() == Ok("data")
+            && now(data.list_xattr()).is_ok_and(|names| names.is_empty())
+            && now(data.get_xattr(METACOPY)).is_err(),
+        "a metadata-only file does not read as the lower data"
+    );
+    // What a lock on the file goes by.
+    let inode = |file: &Arc<dyn FileOps>| (file.inode_attrs().dev, file.ino());
+    let before = inode(&data);
+
+    check!(
+        now(data.write(0, b"DA")).is_ok(),
+        "writing to a metadata-only file failed"
+    );
+    let mut bytes = [0u8; 4];
+    check!(
+        contents(&root, "data").as_deref() == Ok("DAta")
+            && now(again.read(0, &mut bytes)) == Ok(4)
+            && &bytes == b"DAta",
+        "a write to a metadata-only file does not show"
+    );
+    check!(
+        contents(&lower, "data").as_deref() == Ok("data")
+            && contents(&upper, "data").as_deref() == Ok("DAta"),
+        "a write to a metadata-only file is not in the upper layer alone"
+    );
+    check!(
+        now(root.lookup_async("data")).is_ok_and(|file| inode(&file) == before)
+            && inode(&data) == before,
+        "the file is another one once it has its data"
+    );
+    check!(
+        stubs[0].stat().mode.perms == 0o600 && now(stubs[0].get_xattr(METACOPY)).is_err(),
+        "the file with its data lost its mode, or is still marked"
+    );
+
+    let Ok(mode) = now(root.lookup_async("mode")) else {
+        return TestResult::Fail("a metadata-only file is missing");
+    };
+    check!(
+        now(mode.set_perms(0o640)).is_ok()
+            && mode.stat().mode.perms == 0o640
+            && stubs[1].stat().mode.perms == 0o640
+            && below("mode").stat().mode.perms == lower_perms
+            && contents(&root, "mode").as_deref() == Ok("mode"),
+        "a new mode is not the upper file's alone"
+    );
+
+    let Ok(mapped) = now(root.lookup_async("mapped")) else {
+        return TestResult::Fail("a metadata-only file is missing");
+    };
+    check!(
+        mapped
+            .prepare_shared_writable_mmap()
+            .is_some_and(|prepared| now(prepared).is_ok())
+            && mapped.mmap_pinned_file(Arc::clone(&mapped)).ino() == stubs[2].ino()
+            && contents(&upper, "mapped").as_deref() == Ok("mapped"),
+        "a shared mapping that may write is not of the upper file"
+    );
+
+    check!(
+        now(root.rename("name", "moved")).is_ok()
+            && contents(&root, "moved").as_deref() == Ok("name")
+            && contents(&upper, "moved").as_deref() == Ok("name")
+            && now(root.lookup_async("name")).is_err()
+            && contents(&lower, "name").as_deref() == Ok("name"),
+        "a renamed metadata-only file did not take its data along"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_overlay_metacopy_changes_stay_in_the_upper_layer
+);
+
+/// Where the data of an upper file with metadata alone may be somewhere else,
+/// nothing is copied to it, and nothing is written below it.
+fn smoke_overlay_metacopy_of_unknown_data_is_refused() -> TestResult {
+    let (lower, upper) = (layer("ovn-lower"), layer("ovn-upper"));
+    seed(&lower, &["redirected", "nested", "below"]);
+    let redirected = seed_metacopy(&upper, "redirected", 0o600);
+    now(redirected.set_xattr(REDIRECT, b"/elsewhere", 0)).expect("seed redirect");
+    seed_metacopy(&upper, "nested", 0o600);
+    for name in ["nested", "below"] {
+        let file = now(lower.lookup_async(name)).expect("lower file");
+        now(file.set_xattr(METACOPY, b"", 0)).expect("seed lower mark");
+    }
+    seed_metacopy(&upper, "alone", 0o600);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "metacopy=on");
+
+    for name in ["redirected", "nested"] {
+        let Ok(file) = now(root.lookup_async(name)) else {
+            return TestResult::Fail("a metadata-only file is missing");
+        };
+        check!(
+            now(file.write(0, b"X")) == Err(FsError::OperationNotSupported)
+                && now(file.set_perms(0o777)) == Err(FsError::OperationNotSupported),
+            "a file whose data is unknown was changed"
+        );
+        check!(
+            now(root.rename(name, "moved")) == Err(FsError::CrossDevice)
+                && now(root.link(name, "linked")) == Err(FsError::CrossDevice),
+            "a file whose data is unknown was moved"
+        );
+        check!(
+            contents(&lower, name).as_deref() == Ok(name)
+                && contents(&upper, name) == Ok("\0".repeat(name.len())),
+            "a refused change reached a layer"
+        );
+    }
+    check!(
+        now(root.lookup_async("below"))
+            .is_ok_and(|file| now(file.write(0, b"X")) == Err(FsError::OperationNotSupported))
+            && now(upper.lookup_async("below")).is_err(),
+        "a lower file without its data was copied up"
+    );
+    check!(
+        matches!(now(root.lookup_async("alone")), Err(FsError::Io(_))),
+        "a metadata-only file without a lower one was found"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_overlay_metacopy_of_unknown_data_is_refused
 );
 
 /// A deleted lower file stays writable through a handle, and stays deleted.

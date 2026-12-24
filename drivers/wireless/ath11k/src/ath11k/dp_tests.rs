@@ -4440,6 +4440,10 @@ fn smoke_ath11k_dp_service_multi_pdev() -> TestResult {
         n == 1,
         "one entry consumed; Linux's quota-- phantom +1 is not reproduced"
     );
+    check!(
+        dp.process_rxdma_err_for(&mut hal, &io, 1, 0, 64) == 0,
+        "empty pdev 1 RXDMA err ring is no work"
+    );
     check!(dp.stats.rxdma_error[3] == 1, "rxdma_error[DECRYPT]");
     check!(ids(&dp, 1).len() == 15, "pdev 1 buffer freed and reposted");
     check!(ids(&dp, 0).len() == 15, "pdev 0 refill untouched");

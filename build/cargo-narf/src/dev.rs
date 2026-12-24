@@ -6449,6 +6449,85 @@ fn kernel_symvers_from_source(root: &Path) -> Result<Vec<(String, u32)>> {
     Ok(symvers)
 }
 
+/// The checked-in kernel ABI lock: one `name crc` line per export,
+/// sorted by name. It replaces the single whole-table golden hash the
+/// host tests used to pin. One opaque number moved with every export,
+/// so two PRs that each added an export each set it to a value that
+/// was only right without the other, both passed CI on their own base,
+/// and main went red after the second merge (four golden fixes between
+/// Dec 14 and Dec 16, and more after). With one line per export, PRs that add
+/// different exports touch different lines and merge cleanly into a
+/// lock that matches the merged table; two PRs that touch the same
+/// spot conflict in git before anything merges.
+#[cfg(test)]
+const KABI_LOCK_PATH: &str = "modules/kabi.lock";
+
+/// Render the lock file for `symvers`, sorted by export name.
+#[cfg(test)]
+fn render_kabi_lock(symvers: &[(String, u32)]) -> String {
+    let mut rows: Vec<&(String, u32)> = symvers.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from(
+        "# Kernel ABI lock: one `export crc` line per entry in the\n\
+         # kernel_abi! table (modules/src/kabi.rs), sorted by name.\n\
+         # A PR that adds, removes or changes an export updates its own\n\
+         # line here. Regenerate with:\n\
+         #   NARF_BLESS_KABI=1 cargo test -p cargo-narf kernel_abi_matches_lock\n",
+    );
+    for (name, crc) in rows {
+        out.push_str(&format!("{name} {crc:08x}\n"));
+    }
+    out
+}
+
+/// The whole-table `kernel_abi` hash folded from per-export CRCs, the
+/// same fold `KABI_HASH_MAIN` runs (a wrapping sum, so order-free).
+#[cfg(test)]
+fn kernel_abi_hash_from_symvers(symvers: &[(String, u32)]) -> u32 {
+    fn fnv(bytes: &[u8]) -> u32 {
+        let mut hash = 0x811c_9dc5u32;
+        for byte in bytes {
+            hash ^= *byte as u32;
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+    symvers.iter().fold(0u32, |abi, (name, crc)| {
+        let mut bytes = Vec::from(name.as_bytes());
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        abi.wrapping_add(fnv(&bytes))
+    })
+}
+
+/// Name the exports that differ between the lock and the live table,
+/// so a failing check says which line to fix rather than one hash.
+#[cfg(test)]
+fn kabi_lock_drift(lock: &[(String, u32)], live: &[(String, u32)]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let lock: BTreeMap<&str, u32> = lock.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+    let live: BTreeMap<&str, u32> = live.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+    let mut drift = Vec::new();
+    for (name, crc) in &live {
+        match lock.get(name) {
+            None => drift.push(format!(
+                "+ {name} {crc:08x} (in kernel_abi!, missing from the lock)"
+            )),
+            Some(old) if old != crc => drift.push(format!(
+                "~ {name} {old:08x} -> {crc:08x} (signature changed)"
+            )),
+            Some(_) => {}
+        }
+    }
+    for (name, crc) in &lock {
+        if !live.contains_key(name) {
+            drift.push(format!(
+                "- {name} {crc:08x} (in the lock, gone from kernel_abi!)"
+            ));
+        }
+    }
+    drift
+}
+
 /// Parse `name crc` lines (`crc` is hex, as printed by the symvers
 /// helper). Blank lines and `#` comments are skipped. A malformed
 /// line, or a name listed twice with different CRCs, is an error — a
@@ -6810,29 +6889,103 @@ mod narf_versions_tests {
     }
 
     #[test]
-    fn kernel_abi_hash_matches_golden() {
-        // Golden value recomputed for this tree: main's table
-        // (incl. the LED trigger-attribute, uvcvideo, fs/input/
-        // snd, usb4, usb-netif, GPU, VMD child-bus, ACPI
-        // fixed-event, fs-geometry, LED multicolor and DT/clock/
-        // PWM/serial leaf-framework exports, the narf_led_fw_*
-        // firmware-LED exports, the kabi_crypto exports
-        // (narf_crypto_register_alg and friends) and
-        // narf_led_activity, the kabi_dmaengine exports
-        // (narf_dmaengine_register_memcpy, narf_dmaengine_unregister))
-        // plus the virtio transport exports
-        // (narf_virtio_register_driver, narf_virtio_mmio_bound_count)
-        // and the monitor-TX export (narf_netif_monitor_enable_tx),
-        // plus the uvcvideo control relay and frame-interval exports
-        // (narf_usb_video_ctrl_request, narf_usb_video_ctrl_done,
-        // narf_usb_video_interval).
-        // The hash folds the whole `kernel_abi!`
-        // table, so any export add/remove/signature change moves it —
-        // update this in the same PR as the KABI change.
-        assert_eq!(
-            kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x08e6_3d73
+    fn kernel_abi_matches_lock() {
+        // The kernel ABI is pinned per export in `modules/kabi.lock`, not
+        // as one whole-table hash, so parallel PRs that add different
+        // exports merge into a lock that still matches (see
+        // KABI_LOCK_PATH). Any export add/remove/signature change needs
+        // its line updated in the same PR; NARF_BLESS_KABI=1 rewrites it.
+        let root = workspace_root();
+        let live = kernel_symvers_from_source(&root).unwrap();
+        let rendered = render_kabi_lock(&live);
+        let path = root.join(KABI_LOCK_PATH);
+        if std::env::var_os("NARF_BLESS_KABI").is_some() {
+            std::fs::write(&path, &rendered).unwrap();
+            return;
+        }
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let lock = parse_symvers_text(&text).unwrap();
+        let drift = kabi_lock_drift(&lock, &live);
+        assert!(
+            drift.is_empty(),
+            "{KABI_LOCK_PATH} does not match the kernel_abi! table:\n{}\n\
+             Update those lines, or run \
+             `NARF_BLESS_KABI=1 cargo test -p cargo-narf kernel_abi_matches_lock`.",
+            drift.join("\n")
         );
+        assert_eq!(
+            text, rendered,
+            "{KABI_LOCK_PATH} has the right exports but is not in canonical \
+             form (sorted, lower-case hex, header); rerun with NARF_BLESS_KABI=1"
+        );
+    }
+
+    #[test]
+    fn kernel_abi_hash_matches_lock() {
+        // The whole-table hash the kernel publishes is the order-free
+        // fold of the per-export CRCs, so the lock fixes it too. This
+        // keeps the hash helper honest without a golden number of its
+        // own that parallel PRs would fight over. The stack-protector
+        // pair is in the symvers table (and so the lock) but outside the
+        // kernel_abi! block the hash folds, so it is left out here.
+        let root = workspace_root();
+        let text = std::fs::read_to_string(root.join(KABI_LOCK_PATH)).unwrap();
+        let lock: Vec<(String, u32)> = parse_symvers_text(&text)
+            .unwrap()
+            .into_iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "__stack_chk_guard" | "__stack_chk_fail"))
+            .collect();
+        assert_eq!(
+            kernel_abi_hash_from_source(&root).unwrap(),
+            kernel_abi_hash_from_symvers(&lock)
+        );
+    }
+
+    #[test]
+    fn kabi_lock_merges_parallel_additions() {
+        // The case that broke main four times: two branches each add one
+        // export to the same base. Each branch's lock is right for its
+        // own table, and git's line merge of the two (rows in sorted
+        // order, far apart) is exactly the lock for the merged table.
+        let base = vec![
+            ("narf_a".to_string(), 1u32),
+            ("narf_m".to_string(), 2),
+            ("narf_z".to_string(), 3),
+        ];
+        let mut left = base.clone();
+        left.push(("narf_c".to_string(), 4));
+        let mut right = base.clone();
+        right.push(("narf_x".to_string(), 5));
+        let mut merged = left.clone();
+        merged.push(("narf_x".to_string(), 5));
+        // Each side differs from the base by one inserted line.
+        let base_lines: Vec<String> = render_kabi_lock(&base).lines().map(String::from).collect();
+        let left_lines: Vec<String> = render_kabi_lock(&left).lines().map(String::from).collect();
+        let right_lines: Vec<String> = render_kabi_lock(&right).lines().map(String::from).collect();
+        let merged_text = render_kabi_lock(&merged);
+        let union: std::collections::BTreeSet<&String> =
+            left_lines.iter().chain(right_lines.iter()).collect();
+        assert_eq!(left_lines.len(), base_lines.len() + 1);
+        assert_eq!(right_lines.len(), base_lines.len() + 1);
+        assert_eq!(union.len(), merged_text.lines().count());
+        assert!(kabi_lock_drift(&parse_symvers_text(&merged_text).unwrap(), &merged).is_empty());
+        // And the old single golden really did differ per side.
+        assert_ne!(
+            kernel_abi_hash_from_symvers(&left),
+            kernel_abi_hash_from_symvers(&merged)
+        );
+    }
+
+    #[test]
+    fn kabi_lock_drift_names_each_change() {
+        let lock = vec![("narf_a".to_string(), 1u32), ("narf_b".to_string(), 2)];
+        let live = vec![("narf_b".to_string(), 9u32), ("narf_c".to_string(), 3)];
+        let drift = kabi_lock_drift(&lock, &live);
+        assert_eq!(drift.len(), 3);
+        assert!(drift.iter().any(|d| d.starts_with("~ narf_b")));
+        assert!(drift.iter().any(|d| d.starts_with("+ narf_c")));
+        assert!(drift.iter().any(|d| d.starts_with("- narf_a")));
     }
 
     #[test]
@@ -10299,6 +10452,61 @@ fn boot_smoke_timeout_secs() -> u64 {
         .unwrap_or(300)
 }
 
+/// The kernel's line about a staged module that did not autoload, if the
+/// boot has one.
+///
+/// The autoload initcall stops at the first module it cannot load, and the
+/// boot carries on without that module and every one after it, so it still
+/// ends cleanly. A boot without `modules_load=` reports `not-present` and
+/// never matches.
+fn module_autoload_failure(transcript: &str) -> Option<&str> {
+    let line_with = |marker: &str| transcript.lines().find(|line| line.contains(marker));
+    let initcall = line_with("modules-initramfs-autoload -> error")?;
+    // The line before it names the module and the reason.
+    Some(line_with("modules: autoload ").unwrap_or(initcall).trim())
+}
+
+#[cfg(test)]
+mod module_autoload_failure_tests {
+    use super::{module_autoload_failure, workspace_root};
+
+    #[test]
+    fn a_refused_module_is_reported_with_its_reason() {
+        let boot = "  init: subsys / modules-initramfs-autoload ...\r\n  \
+            modules: autoloaded e1000 from lib/modules/a.ko in DRIVER_0\r\n  \
+            modules: autoload failed for lib/modules/b.ko: Load(Manifest(Missing))\r\n  \
+            init: subsys / modules-initramfs-autoload -> error: module autoload failed\r\n\
+            boot-smoke: clean exit\r\n";
+        assert_eq!(
+            module_autoload_failure(boot),
+            Some("modules: autoload failed for lib/modules/b.ko: Load(Manifest(Missing))")
+        );
+        // An error that names no module still fails the boot.
+        let bare = "init: subsys / modules-initramfs-autoload -> error: \
+            modules_load requires an initramfs\n";
+        assert_eq!(module_autoload_failure(bare), Some(bare.trim()));
+    }
+
+    #[test]
+    fn a_boot_that_loads_its_modules_or_stages_none_passes() {
+        for end in ["ok", "not-present"] {
+            let boot = format!("init: subsys / modules-initramfs-autoload -> {end}\n");
+            assert_eq!(module_autoload_failure(&boot), None, "{end}");
+        }
+    }
+
+    #[test]
+    fn markers_match_the_kernel_source() {
+        // A renamed initcall or message would make the check pass on
+        // every boot, so pin both to the code that prints them.
+        let source = workspace_root().unwrap().join("modules/src/lib.rs");
+        let text = std::fs::read_to_string(source).unwrap();
+        assert!(text.contains("\"modules-initramfs-autoload\""));
+        assert!(text.contains("modules: autoload failed for {}"));
+        assert!(text.contains("modules: autoload path not found"));
+    }
+}
+
 /// Validate a QEMU boot that was built with the `boot-smoke` feature.
 ///
 /// The reader is joined only after QEMU has exited (or has been killed);
@@ -10359,6 +10567,10 @@ fn wait_for_boot_smoke(
     if !clean_exit_seen {
         emit_serial_tail(&transcript);
         bail!("cargo narf {label}: QEMU exited without the kernel clean-exit marker");
+    }
+    if let Some(line) = module_autoload_failure(&transcript_text) {
+        emit_serial_tail(&transcript);
+        bail!("cargo narf {label}: a staged driver module did not load — '{line}'");
     }
     // ACPI S5 and PSCI SYSTEM_OFF both make QEMU exit naturally with status
     // zero. This deliberately differs from the test-only x86 isa-debug-exit

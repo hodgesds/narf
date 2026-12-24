@@ -156,13 +156,20 @@ pub struct ReceiveQueue {
 
 impl ReceiveQueue {
     pub fn new(format: rx_rfh::CompletionFormat) -> Result<Self, &'static str> {
-        Self::for_queue(format, 0)
+        Self::for_queue(format, 0, format.rx_depth())
     }
-    fn for_queue(format: rx_rfh::CompletionFormat, id: u8) -> Result<Self, &'static str> {
+    fn for_queue(
+        format: rx_rfh::CompletionFormat,
+        id: u8,
+        depth: usize,
+    ) -> Result<Self, &'static str> {
         if id >= 16 {
             return Err("RFH queue outside native sender mask");
         }
-        let depth = format.rx_depth();
+        // The write index advances in eights, so eight slots never publish.
+        if !depth.is_power_of_two() || !(16..=format.rx_depth()).contains(&depth) {
+            return Err("RFH ring depth outside native geometry");
+        }
         let mut queue = Self {
             id,
             depth,
@@ -2757,6 +2764,13 @@ impl Drop for Hardware {
         use super::regs::*;
         if let Some(interrupts) = &mut self.interrupts {
             interrupts.mask();
+        }
+        #[cfg(any(test, feature = "kernel-test"))]
+        if model::is_model(self) && !self.armed {
+            // SAFETY: this is the only drop, and a fixture's addresses were
+            // never given to a device. It has no PCI function to quiesce.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.resources) };
+            return;
         }
         // Disable host interrupts first, then wait for the device's DMA
         // engine to acknowledge stop before releasing any allocation.
