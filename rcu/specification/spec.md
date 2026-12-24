@@ -77,6 +77,7 @@ impl<T> Atomic<T> {
 pub fn pin() -> ReadGuard<'static>;        // QSBR / epoch variant
 pub fn defer_drop<T>(owned: Owned<T>, g: &ReadGuard);
 pub fn sync() -> impl Future<Output = ()>; // wait one grace period
+pub async fn barrier();                    // wait for every pending destructor
 pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> u64;
 ```
 
@@ -128,7 +129,8 @@ Global default per call site is chosen by the consumer; NARF picks:
   a deferred-drop list is looked up with interrupts masked, and a
   grace-period wait reports its CPU with them masked. The list has a lock
   of its own, which another CPU takes only to take over the entries of an
-  offline one (§3.7), or by an NMI handler, which only tries it (§3.7).
+  offline one or for a barrier (§3.7). An NMI handler that retires an object
+  only tries that lock (§3.7).
 - `sync()` samples the global epoch, then awaits until every CPU has
   passed a quiescent boundary beyond that epoch. Written as:
 
@@ -518,9 +520,17 @@ rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
   drain all worker queues before returning, so everything retired before
   the wait has been dropped, except an entry that a worker is destroying at
   that moment: its destructor has begun, and may still run when the wait
-  returns. LINUX-GAP: that holds for what was retired on the caller's CPU.
-  Nothing waits for the destructors of every CPU's entries, as `rcu_barrier`
-  does.
+  returns. That holds for what was retired on the caller's CPU.
+- `barrier().await` (Linux `rcu_barrier`) waits for all of it: when it returns,
+  the destructor of every object retired before the call has run to its end, on
+  whichever CPU the object was retired. An entry is in a bucket, on a queue or
+  in hand, and moves on under a lock, so the barrier looks at the buckets and
+  then at the queues. It waits a grace period and destroys what is left in the
+  buckets from before it. Then it empties each queue and waits for the entries
+  in hand: each counts in one of two groups of its queue until its destructor
+  has returned, and the barrier switches the groups, so that newer entries do
+  not keep it waiting. Barriers run one at a time. A destructor must not wait
+  for one. Linux's barrier starts no grace period of its own; this one does.
 
 Reclamation runs *inside the domain that owned the allocation* so
 the `Drop` impl sees the correct PKS/MTE rights.
@@ -532,8 +542,11 @@ the `Drop` impl sees the correct PKS/MTE rights.
   designed exception.)
 - `Shared<'g, T>` never outlives its guard — lifetime-tagged.
 - A quiescent report never visits an entry that must still wait, and no
-  report or worker run executes more than one batch of destructors, except
-  when a CPU with no worker goes idle.
+  report executes more than one batch of destructors, except when a CPU with no
+  worker goes idle. A worker reports between two turns of bounded length.
+- An entry is in one bucket, staged beside it, on one queue or in one hand, and
+  moves between them only under a lock or by one atomic exchange. Retiring waits
+  for no lock.
 - An object queued for `defer_drop` is not actually dropped until
   every reader whose guard existed at the queue-time has either
   reported quiescence (QSBR / epoch) or released its reservation

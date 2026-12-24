@@ -236,7 +236,8 @@ fn smoke_rcu_ready_destructors_offload_to_worker() -> TestResult {
     // proved the grace period elapsed.
     let ready = crate::alloc_node(Box::new(Canary));
     // SAFETY: the node is live, new, and handed over here.
-    crate::qsbr::offload_or_run(unsafe { crate::qsbr::Chain::single(ready.cast()) });
+    let ready = unsafe { crate::qsbr::Chain::single(ready.cast()) };
+    crate::qsbr::see_to(crate::qsbr::hand_on(ready));
     let inline_drops = DROPS.load(Ordering::Relaxed);
     let wakes = WAKES.load(Ordering::Relaxed);
     let ran = crate::run_offloaded_reclaim();
@@ -1068,6 +1069,94 @@ fn smoke_rcu_offline_cpu_entries_move() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("rcu", smoke_rcu_offline_cpu_entries_move);
+
+/// `barrier` waits for what every CPU retired, not only this one, and for a
+/// destructor that is still running when nothing is left on any list.
+fn smoke_rcu_barrier_waits_for_every_destructor() -> TestResult {
+    use alloc::boxed::Box;
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::task::{Context, Waker};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    type Barrier = Pin<Box<dyn Future<Output = ()> + Send>>;
+    const N: usize = 40;
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    static EARLY: AtomicBool = AtomicBool::new(false);
+    static UNDER_WAY: IrqSafeSpinLock<Option<Barrier>> = IrqSafeSpinLock::new(None);
+    struct Canary;
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    /// Begins a barrier in its destructor and gives it time to end too early.
+    struct Slow;
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let mut barrier: Barrier = Box::pin(crate::barrier());
+            let early = ends_within(&mut barrier, 20_000_000);
+            EARLY.store(early, Ordering::Relaxed);
+            *UNDER_WAY.lock() = (!early).then_some(barrier);
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn ends_within(barrier: &mut Barrier, ns: u64) -> bool {
+        let deadline = narf_time::monotonic_ns() + ns;
+        let mut cx = Context::from_waker(Waker::noop());
+        while barrier.as_mut().poll(&mut cx).is_pending() {
+            if narf_time::monotonic_ns() >= deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        true
+    }
+    fn wake(_worker: usize) {}
+
+    let Some(spare) = spare_cpu() else {
+        return TestResult::Skip("no offline CPU slot to stand in for another CPU");
+    };
+    crate::clear_reclaim_offload();
+    crate::sync();
+    DROPS.store(0, Ordering::Relaxed);
+    for _ in 0..N {
+        crate::retire_box(Box::new(Canary));
+    }
+    // As if another CPU had retired them.
+    crate::qsbr::move_callbacks(narf_lib::percpu::current_cpu(), spare);
+    crate::sync();
+    let after_sync = DROPS.load(Ordering::Relaxed);
+    let mut barrier: Barrier = Box::pin(crate::barrier());
+    let ended = ends_within(&mut barrier, 10_000_000_000);
+    drop(barrier);
+    let after_barrier = DROPS.load(Ordering::Relaxed);
+    if after_sync != 0 || !ended || after_barrier != N {
+        crate::qsbr::migrate_callbacks(spare);
+        crate::sync();
+        return TestResult::Fail("a barrier did not wait for another CPU's objects");
+    }
+
+    // A worker takes the last entry off its queue, and is slow to destroy it.
+    crate::set_reclaim_offload(1, wake);
+    let slow = crate::alloc_node(Slow).cast();
+    // SAFETY: the node is new, handed over here, and read by nothing.
+    unsafe { crate::qsbr::OFFLOADED[0].push(crate::qsbr::Chain::single(slow)) };
+    let _ = crate::run_offloaded_reclaim_for(0);
+    crate::clear_reclaim_offload();
+    let under_way = UNDER_WAY.lock().take();
+    let ended = under_way.is_some_and(|mut it| ends_within(&mut it, 10_000_000_000));
+    crate::sync();
+    if EARLY.load(Ordering::Relaxed) {
+        return TestResult::Fail("a barrier ended while a destructor was running");
+    }
+    if !ended || DROPS.load(Ordering::Relaxed) != N + 1 {
+        return TestResult::Fail("a barrier did not end after the last destructor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_barrier_waits_for_every_destructor);
 
 /// Retiring far more objects than the old fixed bucket held must reclaim
 /// EVERY one of them.

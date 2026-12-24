@@ -532,7 +532,7 @@ pub fn advance_epoch_if_pending() {
 }
 
 /// Whether this CPU has to keep its tick when it goes idle, because objects it
-/// retired wait for a grace period — Linux's `rcu_needs_cpu`. One load. Ask
+/// retired wait for a grace period (Linux's `rcu_needs_cpu`). One load. Ask
 /// after [`report_idle`], with interrupts masked until the halt.
 #[inline]
 pub fn needs_cpu() -> bool {
@@ -610,7 +610,8 @@ impl Drop for IrqEntry {
 /// what that means for a caller that cannot block indefinitely or that
 /// runs with interrupts masked. `sync_until` takes a deadline and
 /// reports whether the grace period actually elapsed; `sync_async`
-/// yields to the executor instead of spinning.
+/// yields to the executor instead of spinning. To wait for the destructors of
+/// what every CPU retired, use [`barrier`].
 pub fn sync() {
     qsbr::sync_blocking();
 }
@@ -640,7 +641,9 @@ pub fn sync_expedited_until(deadline_ns: u64) -> bool {
     qsbr::sync_expedited_until(deadline_ns)
 }
 
-pub use qsbr::{expedited_gp_count, set_expedite_kick, take_expedite_request, ExpediteKick};
+pub use qsbr::{
+    barrier, expedited_gp_count, set_expedite_kick, take_expedite_request, ExpediteKick,
+};
 
 /// Grace periods that waited past [`qsbr::STALL_WARN_NS`] on `cpu` —
 /// spec §3.3's `stuck_quiescent_cpu`.
