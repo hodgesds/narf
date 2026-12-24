@@ -2905,6 +2905,10 @@ fn open_impl_reserved(
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
+                if noatime_refuses_open(task, flags, dirops.dir_owners()) {
+                    ctx.set_return(errno_ret(EPERM));
+                    return;
+                }
                 let dir = crate::landlock::Found::Dir(&*dirops);
                 match crate::landlock::file_open(task, path, dir, landlock_open) {
                     Ok(denied) => reservation.deny_landlock(denied),
@@ -3355,7 +3359,7 @@ fn open_impl_reserved(
             );
             if !special {
                 let active = mount_active_at(task, path);
-                ctx.set_return(errno_ret(read_only_mount_errno(&ops, active, flags)));
+                ctx.set_return(errno_ret(read_only_mount_errno(task, &ops, active, flags)));
                 return;
             }
         }
@@ -3402,7 +3406,9 @@ fn open_impl_reserved(
 
     // `do_open` asks for nothing of a file that this open has made, so one that
     // starts out immutable (`efivarfs`) can be filled.
-    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created) {
+    if inode_flags_refuse_open(&*ops, flags, want_w, may_write && !created)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         ctx.set_return(errno_ret(EPERM)); // -EPERM
         return;
     }
@@ -3721,6 +3727,8 @@ fn mode_permits_open(
 ///                 return -EPERM;
 /// }
 /// ```
+///
+/// [`noatime_refuses_open`] is the last of them.
 fn inode_flags_refuse_open(
     ops: &dyn narf_filesystem::FileOps,
     flags: u64,
@@ -3733,6 +3741,11 @@ fn inode_flags_refuse_open(
     (may_write && iflags & narf_filesystem::FS_IMMUTABLE_FL != 0)
         || (iflags & narf_filesystem::FS_APPEND_FL != 0
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
+}
+
+/// "O_NOATIME can only be set by the owner or superuser."
+fn noatime_refuses_open(task: u64, flags: u64, (uid, gid): (u32, u32)) -> bool {
+    flags & u64::from(crate::fd::O_NOATIME) != 0 && !inode_owner_or_capable(task, uid, gid)
 }
 
 /// `handle_truncate` for an `O_TRUNC` open of the file `ops` on the superblock
@@ -3781,6 +3794,7 @@ fn truncate_on_open(
 /// the mount comes before all of these (`do_open`).
 #[inline(never)]
 fn read_only_mount_errno(
+    task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
     flags: u64,
@@ -3790,7 +3804,9 @@ fn read_only_mount_errno(
     if flags & O_TRUNC != 0 || (active.as_ref()).is_some_and(|sb| sb.sb_flags() & read_only != 0) {
         return EROFS;
     }
-    if inode_flags_refuse_open(&**ops, flags, true, true) {
+    if inode_flags_refuse_open(&**ops, flags, true, true)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         return EPERM;
     }
     crate::fd::get_write_access(ops, active.as_deref()).map_or_else(|errno| errno, |_| EROFS)
@@ -3839,7 +3855,7 @@ fn may_reopen(
         // The mount that it was opened on, which the path need not lead to.
         if mnt & narf_filesystem::mnt_flags::READONLY != 0 {
             let active = source.mount_reference();
-            return Err(read_only_mount_errno(file, active, flags));
+            return Err(read_only_mount_errno(task, file, active, flags));
         }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();
@@ -3866,7 +3882,9 @@ fn may_reopen(
                 .map_err(|errno| -errno)?;
         }
     }
-    if inode_flags_refuse_open(ops, flags, want_w, may_write) {
+    if inode_flags_refuse_open(ops, flags, want_w, may_write)
+        || noatime_refuses_open(task, flags, ops.owners())
+    {
         return Err(EPERM);
     }
     Ok(())
@@ -4215,6 +4233,7 @@ fn fanotify_read_to_user(
         return Ok(0);
     }
     let events = crate::mqueue::fanotify_drain(gid, cap);
+    let file_flags = crate::mqueue::fanotify_file_flags(gid);
     let mut resolved = alloc::vec::Vec::with_capacity(events.len());
     let mut fd_count = 0usize;
     for event in events {
@@ -4273,7 +4292,7 @@ fn fanotify_read_to_user(
                     ops,
                     offset: 0,
                     flags: 0,
-                    status_flags: crate::fd::O_RDONLY,
+                    status_flags: crate::fd::O_RDONLY | file_flags & crate::fd::O_NOATIME,
                 };
                 (fd, entry, denied)
             })
@@ -4362,7 +4381,9 @@ fn fanotify_landlock(
 /// Resolve `abs` and install a fresh read fd for open_by_handle_at. The path
 /// is looked up in the caller's mount namespace, where `name_to_handle_at`
 /// found it and where the descriptor's name is read. `Err` is a positive errno.
-fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
+///
+/// LINUX-GAP: of the flags that the caller gives, only `O_NOATIME` counts.
+fn fanotify_open_object(task: u64, abs: &str, flags: u64) -> Result<u32, i64> {
     // Without symlinks, as the descriptor is to have it for a name.
     let abs = resolve_vfs_symlink_path(abs, true).ok_or(ESTALE)?;
     let abs = abs.as_str();
@@ -4371,8 +4392,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
     })
     .flatten()
     .ok_or(ESTALE)?;
-    // `do_open_by_handle_at` opens through `path_openat`, with its
-    // `security_file_open`.
+    // `do_open_by_handle_at` opens through `path_openat`, with its `may_open`
+    // and `security_file_open`.
+    if noatime_refuses_open(task, flags, ops.owners()) {
+        return Err(EPERM);
+    }
     let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
     let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
     reservation.deny_landlock(landlock_denied);
@@ -4381,7 +4405,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         ops,
         offset: 0,
         flags: 0,
-        status_flags: crate::fd::O_RDONLY,
+        status_flags: crate::fd::O_RDONLY | flags as u32 & crate::fd::O_NOATIME,
     };
     let fd = reservation.install(entry).ok_or(EMFILE)?;
     crate::mqueue::notify_open(abs, is_dir);
@@ -6072,9 +6096,12 @@ fn unix_inode_key(
 /// if (!S_ISSOCK(inode->i_mode)) err = -ECONNREFUSED;
 /// ```
 ///
-/// That nothing is there is for the caller to find out. Errors are positive
-/// errnos.
-pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
+/// That nothing is there is for the caller to find out, and so is whether the
+/// socket is of its type, and with that whether its inode was accessed. Errors
+/// are positive errnos.
+pub(crate) fn unix_find_path(
+    path: &str,
+) -> Result<(Option<UnixNodeKey>, Option<UnixInode>), i64> {
     let task = current_task_id();
     // Kept until the end: what follows is looked up where this walk ended.
     let walked = walk_path(task, path, WalkStart::default())
@@ -6100,7 +6127,13 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
             return Err(ECONNREFUSED);
         }
         if key.is_some() {
-            return Ok(key);
+            // Not again within a tick, whatever the mount.
+            let inode = node.atime_needs_update(false).then(|| UnixInode {
+                mnt_flags: current_mount_flags_at(&walked),
+                active: mount_active_at(task, &walked),
+                node,
+            });
+            return Ok((key, inode));
         }
     } else if let Some(dir) = resolve_dir_absolute(&walked) {
         dir_inode_permission(&*dir, true, || {
@@ -6117,7 +6150,24 @@ pub(crate) fn unix_find_path(path: &str) -> Result<Option<UnixNodeKey>, i64> {
     // one by now, nobody has checked it.
     match unix_node_key(&walked) {
         Some((_, _, _, name)) if name.is_empty() => Err(ECONNREFUSED),
-        key => Ok(key),
+        key => Ok((key, None)),
+    }
+}
+
+/// The inode of a socket that [`unix_find_path`] found, on its mount.
+pub(crate) struct UnixInode {
+    node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    mnt_flags: u64,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+}
+
+impl UnixInode {
+    /// `unix_find_bsd`: `if (sk->sk_type == type) touch_atime(&path);`
+    pub(crate) fn accessed(&self) {
+        narf_filesystem::atime::touch_atime(&*self.node, self.mnt_flags, || {
+            let active = self.active.as_ref();
+            active.is_some_and(|sb| sb.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+        });
     }
 }
 
@@ -6861,6 +6911,9 @@ fn readlink_impl(
             return;
         }
     };
+    if file.stat().mode.file_type == narf_filesystem::FileType::Symlink {
+        accessed_at(&*file, &path);
+    }
     readlink_node(ctx, &file, buf_ptr, buf_len);
 }
 
@@ -7196,6 +7249,10 @@ fn read_pipe_user(
     loop {
         match crate::pipe::read_endpoint(pipe, count, true, slept, &mut copy) {
             Ok(n) => {
+                // An anonymous pipe has no access time to show.
+                if n != 0 && matches!(pipe, crate::pipe::Endpoint::Named(_)) {
+                    endpoint.description.accessed(&*endpoint.ops);
+                }
                 ctx.set_return(SyscallReturn::ok(n as u64));
                 return;
             }
@@ -7911,6 +7968,12 @@ fn copy_fd_to_fd(
     if total != 0 {
         crate::mqueue::notify_modify_description(&output.description, &*output.ops);
     }
+
+    // `filemap_splice_read`; `pipe_read` where it gave something.
+    if total != 0 || !input.ops.is_stream() {
+        input.description.accessed(&*input.ops);
+    }
+
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
     // not return until the bytes moved are on stable storage. Streams
@@ -13957,7 +14020,9 @@ fn transfer_iovecs_at(
         }
     }
 
-    if is_write && total != 0 {
+    if !is_write {
+        endpoint.description.accessed(&*endpoint.ops);
+    } else if total != 0 {
         crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
     }
     Ok(total)

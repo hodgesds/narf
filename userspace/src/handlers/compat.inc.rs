@@ -190,6 +190,21 @@ pub(crate) fn mount_reference_at(
     }
 }
 
+/// `touch_atime` of the file `ops`, found at the host-absolute `path` in the
+/// calling task's mount namespace: a link that was read, or a program that
+/// `open_exec` opened.
+pub(crate) fn accessed_at(ops: &dyn narf_filesystem::FileOps, path: &str) {
+    // Which mount it is does not matter to a filesystem that keeps none, as
+    // procfs with its links.
+    if ops.atime_needs_update(false) {
+        let writable = || {
+            mount_active_at(current_task_id(), path)
+                .is_some_and(|active| active.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+        };
+        narf_filesystem::atime::touch_atime(ops, current_mount_flags_at(path), writable);
+    }
+}
+
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
 ///
@@ -5027,6 +5042,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
+        accessed_at(&*ops, ep);
         Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
     };
 
@@ -6072,6 +6088,8 @@ fn read_file_image(
     // mount it was opened through.
     let opened = crate::fd::open_without_descriptor(&ops, run);
     crate::fd::names::bind_again(&opened, description);
+    // As a file of its own, it does not have the descriptor's `O_NOATIME`.
+    opened.accessed(&*ops);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
         mount_id: name.as_ref().and_then(|name| name.mount_id),
@@ -6919,8 +6937,8 @@ pub(crate) unsafe fn copy_raw_to_user(dst_uptr: u64, src: *const u8, len: usize)
 // MS_NOSUID is enforced too: `bprm_fill_uid` consults it (`mnt_may_suid`)
 // before honouring a set-user-ID / set-group-ID bit. The atime policy
 // (MS_NOATIME / MS_NODIRATIME / MS_RELATIME / MS_STRICTATIME) is recorded on
-// the mount and reported through mountinfo and statmount; NARF's filesystems
-// do not maintain atime from reads, so it has nothing to relax.
+// the mount, reported through mountinfo and statmount, and applied when a file
+// is read (`narf_filesystem::atime`).
 const MS_RDONLY: u64 = 1 << 0;
 const MS_NOSUID: u64 = 1 << 1;
 const MS_NODEV: u64 = 1 << 2;
@@ -7456,7 +7474,7 @@ pub(crate) fn current_mount_arc(
     narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
     narf_filesystem::FsError,
 > {
-    current_mount_arc_with_flags(authority, path, fs, 0)
+    current_mount_arc_with_flags(authority, path, fs, narf_filesystem::mnt_flags::RELATIME)
 }
 
 /// [`current_mount_arc`] carrying the mount's `MNT_*` flags.

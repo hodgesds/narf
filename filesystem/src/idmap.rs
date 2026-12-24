@@ -685,6 +685,16 @@ impl DirOps for IdmappedDir {
         self.inner.dir_fileattr_set(attr)
     }
 
+    // "Atime updates will likely cause i_uid and i_gid to be written back
+    // improprely if their true value is unknown to the vfs."
+    fn dir_atime_needs_update(&self, relatime: bool) -> bool {
+        !crate::has_unmapped_id(self.dir_owners()) && self.inner.dir_atime_needs_update(relatime)
+    }
+
+    fn update_dir_atime(&self) {
+        self.inner.update_dir_atime()
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         self.inner.inode_attrs()
     }
@@ -947,6 +957,16 @@ impl FileOps for IdmappedFile {
 
     fn fileattr_set<'a>(&'a self, attr: crate::FileAttr) -> FsFuture<'a, ()> {
         self.inner.fileattr_set(attr)
+    }
+
+    // "Atime updates will likely cause i_uid and i_gid to be written back
+    // improprely if their true value is unknown to the vfs."
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        !crate::has_unmapped_id(self.owners()) && self.inner.atime_needs_update(relatime)
+    }
+
+    fn update_atime(&self) {
+        self.inner.update_atime()
     }
 
     fn inode_attrs(&self) -> InodeAttrs {

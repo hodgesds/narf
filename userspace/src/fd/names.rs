@@ -199,6 +199,13 @@ impl FileName {
         !self.deleted && !self.covered
     }
 
+    /// [`Self::mount_flags`] for every read of the file: without those of the
+    /// superblock, and with nothing looked up. `relatime` is the default of a
+    /// mount.
+    pub(super) fn own_mount_flags(&self) -> u64 {
+        (self.view.as_ref()).map_or(narf_filesystem::mnt_flags::RELATIME, MountView::own_flags)
+    }
+
     /// The `MNT_*` flags of the mount that the file was opened on, in whichever
     /// namespace that is, also once it is mounted nowhere. 0 for a file on none.
     pub(crate) fn mount_flags(&self) -> u64 {

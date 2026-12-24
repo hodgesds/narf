@@ -750,7 +750,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EPERM));
             return;
         }
-        const O_NOATIME: u32 = 0o1000000;
+        use crate::fd::O_NOATIME;
         if requested & O_NOATIME != 0 && old & O_NOATIME == 0 {
             let (uid, gid) = ops.owners();
             if !inode_owner_or_capable(task, uid, gid) {

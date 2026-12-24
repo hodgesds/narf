@@ -178,6 +178,7 @@ mod abi_aio_tests;
 mod abi_alarm_clock_tests;
 mod abi_alt_proto_tests;
 mod abi_async_tests;
+mod abi_atime_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
 #[cfg(feature = "cgroup")]
