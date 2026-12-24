@@ -3886,20 +3886,19 @@ impl PerfEventFile {
         Ok(())
     }
 
+    /// `_perf_event_period` of a clock event. Its period is in ns even when it
+    /// was opened with a frequency: `perf_swevent_init_hrtimer` left a fixed
+    /// period in its place ("event->attr.freq = 0"). The period its samples
+    /// report (`hwc->last_period`) stays the one it was opened with.
     fn set_clock_period(&self, value: u64) -> Result<(), FsError> {
-        if value == 0 {
+        if value == 0 || value & (1 << 63) != 0 {
             return Err(FsError::InvalidData);
         }
-        if self.enabled.load(Ordering::Acquire) {
-            return Err(FsError::Unsupported);
+        if let Some(clock) = &self.software_clock {
+            clock.set_period(value);
         }
-        let mut attr = self.attr;
-        attr.sample_period_or_freq = value;
-        let period = software_clock::period(&attr);
-        self.software_clock.as_ref().unwrap().set_period(period);
-        self.sample_period.store(period, Ordering::Release);
-        self.sample_period_left.store(period, Ordering::Release);
-        self.last_sample_period.store(period, Ordering::Release);
+        self.sample_period.store(value, Ordering::Release);
+        self.sample_period_left.store(value, Ordering::Release);
         Ok(())
     }
 
@@ -6357,6 +6356,17 @@ pub(crate) fn event_refresh_state_for_test(fd_num: u32) -> Option<(bool, u32, bo
             })
     })
     .flatten()
+}
+
+/// What is left of the interval of the clock event `fd_num` on this CPU, in ns.
+/// `None` while the clock does not run here.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn software_clock_left_for_test(fd_num: u32) -> Option<u64> {
+    let file = fd::with_table(current_task_id(), |table| {
+        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+    })??;
+    let clock = as_perf_event(&file)?.software_clock.as_ref()?;
+    clock.left_for_test(narf_lib::percpu::current_cpu())
 }
 
 #[cfg(feature = "kernel-test")]

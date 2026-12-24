@@ -3243,18 +3243,22 @@ same scheduled time. Hardware `exclude_kernel` and
 `exclude_user` selectors program x86 USR/OS or aarch64 PMCCFILTR/PMEVTYPER
 P/U exclusions on allocation and preserve them across overflow rearming.
 Software CPU/task-clock sampling uses pinned hard hrtimers independently of
-PMU overflow support. Frequency requests convert once to nanoseconds
-(`1_000_000_000 / Hz`, with Linux's 10 microsecond minimum timer interval).
+PMU overflow support. Frequency requests convert once, at open, to a period in
+nanoseconds (`1_000_000_000 / Hz`, `perf_swevent_init_hrtimer`). The timer goes
+on by that period or 10 microseconds, whichever is longer, while
+`PERF_SAMPLE_PERIOD` reports the period of the open as it was given. A start
+runs the timer for what was left of the interval at the last stop, or 10
+microseconds when the timer was late then (`perf_swevent_start_hrtimer`).
 Task timers stop off-CPU and retain each task's remaining interval across
 migration; inherited descendants have independent intervals. Per-CPU timers
 remain attached to the requested CPU. Timer callbacks capture the interrupted
 IP, privilege, CPU, registers and bounded resident user stack into the existing
 deferred sample queue; callbacks without an interrupted context never invent
-one. Privilege exclusions filter samples, while clock counts retain the
+one. Privilege exclusions and `exclude_idle` filter samples, while clock counts retain the
 scheduled-time semantics above. Disable and final close cancel timers before
-their stable storage is freed. `PERF_EVENT_IOC_PERIOD` updates a disabled
-software sampler (interpreting the value as Hz for frequency-mode events);
-updating a live sampler returns an error.
+their stable storage is freed. `PERF_EVENT_IOC_PERIOD` on a clock takes
+nanoseconds, also when the event was opened with a frequency, and works on a
+running one: its timer starts a whole interval of the new period at once.
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's
 observable error state, for which `read(2)` returns EOF. Only a group leader
