@@ -1734,12 +1734,20 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
         old.withdraw_clients();
     }
     let card = crate::amdgpu_phoenix_client::drm_card();
+    let ended = card.and_then(crate::amdgpu_cs::submitter);
     if let Some(card) = card {
         crate::amdgpu_gfx11_submit::Navi31Submitter::withdraw_for_reset(card);
         crate::amdgpu_vm::unregister_table_heap(card);
     }
     let result = reset_phoenix(display).await;
-    if let Some(card) = card.filter(|&card| crate::amdgpu_cs::resetting(card)) {
+    let replaced = |card| {
+        crate::amdgpu_cs::submitter(card).is_some_and(|new| {
+            !ended
+                .as_ref()
+                .is_some_and(|old| alloc::sync::Arc::ptr_eq(&new, old))
+        })
+    };
+    if let Some(card) = card.filter(|&card| !replaced(card)) {
         crate::amdgpu_info_phoenix::withdraw(card);
         crate::amdgpu_gfx11_submit::Navi31Submitter::unregister(card);
         crate::amdgpu_gem::unregister_vram_heap(card);
