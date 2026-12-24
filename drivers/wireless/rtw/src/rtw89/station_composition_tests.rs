@@ -3531,7 +3531,9 @@ fn smoke_rtw8852b_associated_csa_retunes_with_peer_and_unblocks_on_target_beacon
     {
         return TestResult::Fail("count1 quiet CSA not accepted before the switch work");
     }
-    h.model(|io| io.switch_ms = 900);
+    // Longer than seven beacons rounded up to a whole second (at most 1717 ms),
+    // so a monitor that counts from the start of the switch is overdue now.
+    h.model(|io| io.switch_ms = 1800);
     complete(h.device.apply_edca());
     if h.model(|io| io.switches.clone()) != vec![1]
         || !matches!(switch(), Some((1, Some(s))) if s.switched)
@@ -3540,9 +3542,9 @@ fn smoke_rtw8852b_associated_csa_retunes_with_peer_and_unblocks_on_target_beacon
     {
         return TestResult::Fail("CSA did not retune the associated owner keeping the peer");
     }
-    // Seven beacons of 100 TU are missed 717 ms after the switch, not after
-    // its start. Until a beacon comes nothing may be sent, so a poll that
-    // starts early is lost after another 500 ms.
+    // Seven beacons of 100 TU are missed 717 ms after the end of the switch at
+    // the earliest. Until a beacon comes nothing may be sent, so a poll that
+    // starts in the first step is lost 500 ms later.
     h.pump();
     h.env.clock.fetch_add(600, Ordering::AcqRel);
     h.pump();

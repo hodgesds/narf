@@ -1062,8 +1062,8 @@ fn smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end() -> Test
         station.switch_for_test(1, due);
     }
     let downlink = udp_ipv4(
-        AP,
         OWN,
+        AP,
         h.plan.server_ip,
         h.plan.lease_ip,
         4711,
