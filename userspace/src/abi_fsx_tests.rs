@@ -4743,6 +4743,57 @@ kernel_test_in!(
     smoke_abi_fsx_fuse_device_passes_whole_messages
 );
 
+/// `fuse_reverse_inval_entry`: a server that names a file as the directory of an
+/// entry gets ENOTDIR.
+fn smoke_abi_fsx_fuse_entry_of_a_file_is_enotdir() -> TestResult {
+    use narf_filesystem::fuse::{
+        pod_as_bytes, FuseNotifyInvalEntryOut, FuseOutHeader, FUSE_NOTIFY_INVAL_ENTRY, FUSE_ROOT_ID,
+    };
+    use narf_filesystem::fuse_conn::{DevFuse, FuseFs};
+    use narf_filesystem::FsInstance;
+
+    with_setup(|| {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let fs = FuseFs::new("fuse-entry", alloc::sync::Arc::clone(&conn));
+        let entry = crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let fd = crate::fd::install(FAKE_TASK, entry).ok_or("could not install /dev/fuse")?;
+        // Node 2.
+        let file = fuse_lookup(&conn, &*fs.root(), "file", 0o644).ok_or("no file to use")?;
+        for (parent, expected, why) in [
+            (2, ENOTDIR, "an entry of a file is not ENOTDIR"),
+            (FUSE_ROOT_ID, ENOENT, "an unknown entry is not ENOENT"),
+        ] {
+            let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
+                parent,
+                namelen: 4,
+                flags: 0,
+            });
+            body.extend_from_slice(b"name\0");
+            let len = core::mem::size_of::<FuseOutHeader>() + body.len();
+            let mut message = pod_as_bytes(&FuseOutHeader {
+                len: len as u32,
+                error: FUSE_NOTIFY_INVAL_ENTRY,
+                unique: 0,
+            });
+            message.extend_from_slice(&body);
+            let args = a2(u64::from(fd), message.as_ptr() as u64, len as u64);
+            if call(Syscall::Write.raw(), args) != Some(expected) {
+                return Err(why);
+            }
+        }
+        drop(file);
+        conn.disconnect();
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_entry_of_a_file_is_enotdir);
+
 // ── umount2 ───────────────────────────────────────────────────────────
 //
 // Linux umount2(2): arg0 = NUL-terminated target, arg1 = MNT_* flags. The

@@ -4134,20 +4134,43 @@ filesystem uid/gid and visible process id through a boot-installed
 request-context provider. Kernel-only callers retain the zero-valued
 fallback when no userspace provider is installed.
 
-Daemon `INVAL_INODE`, `INVAL_ENTRY`, and `DELETE` notifications are
-wire-validated and accepted. They require no cache mutation while the
-FUSE bridge remains uncached; adding inode, dentry, or page caching must
-attach the corresponding invalidation before enabling that cache.
-`STORE` retains daemon-provided ranges per connection and `RETRIEVE`
-answers with a one-way `FUSE_NOTIFY_REPLY` carrying the matching bytes.
-Both are bounded by the data of one request by Linux's default (32 pages) per
-connection: older ranges go when a new one needs the room, and `RETRIEVE` is
-`ENOMEM` while that much waits to be read. A `STORE` too large to keep removes
-the older range at its offset. A connection that has ended keeps no range and
-answers `RETRIEVE` with `ENODEV`; a write to a `/dev/fuse` that was never mounted is
-`EPERM`.
-`RESEND`, `INC_EPOCH`, and `PRUNE` are wire-validated; epoch changes are
-tracked and prune drops the requested number of retained ranges.
+A node that an open file, a directory in use or the root refers to has one
+inode per connection (`FuseInode`, Linux's `struct fuse_inode`), which goes
+with the last of them. The inode has the file's size, as the daemon said it
+last or a write extended it, and a page cache (`FileMapping`, charged and
+reclaimed like any other). A daemon's notification about any other node is
+`ENOENT`.
+
+- `STORE` puts data into the page cache and extends the file (`fuse_notify_store`).
+  A page that is not there gets there only whole, or from its start to the end of
+  the file. A read takes what is there and asks the daemon for the rest. The daemon's
+  answers to reads are not kept.
+- `RETRIEVE` answers with a one-way `FUSE_NOTIFY_REPLY` that carries what the page
+  cache has from the offset on, within the file, `max_write` and `max_pages`. It is
+  `ENOMEM` while the data of one request by Linux's default (32 pages) waits to be
+  read, and `ENODEV` once the connection has ended.
+- Pages go with `INVAL_INODE` over their range, with a write, copy or fallocate that
+  touches them, with a truncation, whenever the daemon reports another size, and with
+  an open whose reply lacks `FOPEN_KEEP_CACHE`. With `FUSE_AUTO_INVAL_DATA` another
+  `mtime` drops them too; with `FUSE_EXPLICIT_INVAL_DATA` another size drops only the
+  page with the end and those after it. An open with `FOPEN_DIRECT_IO` or a passthrough
+  backing does not use them.
+- An attribute reply that was asked for before a later change of the size does not
+  count (`fuse_inode::attr_version`); the reply to a `SETATTR` always does.
+- A node id that comes back with another generation or type gets a new inode, and a
+  daemon sees the `FORGET` of a file only once the inode it was the last user of is
+  gone. A `LOOKUP` answered with node 0 is `ENOENT`.
+- `INVAL_INODE` also puts the attributes out of date that `default_permissions` goes by.
+- `INVAL_ENTRY` and `DELETE` check the message and the parent (`ENOTDIR` if it is no
+  directory). No directory entry is kept, so there is none to drop, and the answer is
+  `ENOENT`, as in Linux for a name that is not in the dentry cache. A dentry cache must
+  attach the invalidation here before it is enabled.
+- `PRUNE` checks its list of nodes; an unused node is never kept. `INC_EPOCH` counts,
+  and `RESEND` is only checked.
+
+A read or write of a `/dev/fuse` on which nothing was mounted yet is `EPERM`, and a
+read is `ENODEV` once the connection has ended; `poll` reports `POLLERR` for both.
+`max_pages` is at most 256 (`fuse_max_pages_limit`).
 
 When the daemon negotiates `DO_READDIRPLUS`, directory enumeration uses
 `READDIRPLUS`, validates each combined entry/dirent record, and emits an

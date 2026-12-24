@@ -1112,6 +1112,10 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// What the request names as a directory is something else: the parent in a
+    /// FUSE server's notification. A path walk says [`FsError::InvalidPath`].
+    /// Maps to `ENOTDIR`.
+    NotADirectory,
 }
 
 impl FsError {
