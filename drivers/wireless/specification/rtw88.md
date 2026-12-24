@@ -1326,13 +1326,26 @@ refuses it without a report. An ACK for any reported frame, a beacon or a probe
 response keeps the link. A data frame without a report counts for nothing. Two
 Null frames without an ACK, or 500 ms without a report, close the link as
 `Error::ConnectionLost`, event reason 4. Missed beacons also raise the CQM
-beacon-loss event. No poll starts while an announced channel switch waits or its
-retune runs (`ieee80211_is_csa_in_progress`); the switch restarts the monitor.
-During the retune replies and received frames wait in the station
-(`smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end`). After a switch that stops TX until the first beacon
-only that beacon ends a poll, as Linux drops frames of the stopped queues. No LPS
-window opens during a poll. The firmware beacon filter
-(`FW_FEATURE_BCN_FILTER`) is not used, so the host monitors the beacons.
+beacon-loss event. No poll starts while an announced channel switch waits or
+its retune runs (`ieee80211_is_csa_in_progress`); the switch restarts the
+monitor. During the retune replies and received frames wait in the station
+(`smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end`). After
+a switch that stops TX until the first beacon only that beacon ends a poll, as
+Linux drops frames of the stopped queues. No LPS window opens during a poll. A
+missing report ends the link only when the receive ring has been read
+(`status_may_be_unread`).
+
+This is what mac80211 does for rtw88 firmware without the beacon filter. For
+firmware with `FW_FEATURE_BCN_FILTER` Linux sets
+`IEEE80211_VIF_BEACON_FILTER`: the firmware counts the missed beacons, and its
+report ends the link through `ieee80211_connection_loss` without a Null frame.
+NARF does not use that filter, so the host watches the beacons for every
+firmware and always asks first. One difference is wanted: `rtw_pci_tx_isr`
+reports every frame without `REQ_TX_STATUS` as acknowledged as soon as DMA is
+done, so in Linux any uplink data ends a poll and moves the 30 s. Here only a
+CCX report counts. The station asks more often, and finds sooner that the
+access point is gone.
+
 Temporary WPA2 rekey closure preserves established carrier while blocking
 ordinary data. New frames and returned RX are suppressed after terminal close.
 Hardware carrier publication changes only the carrier metadata, preserving

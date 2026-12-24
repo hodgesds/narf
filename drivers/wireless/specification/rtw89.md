@@ -2118,18 +2118,30 @@ without an ACK, or 500 ms without a report, close it as
 raise the CQM beacon-loss event. Aggregates in flight are drained before the
 Null frame.
 
-No poll starts while an announced channel switch waits; the switch restarts
-the monitor. After a quiet switch (`block_tx`) only a beacon ends a poll, as
-Linux drops frames of the stopped queues. LPS is not entered, and is left,
-while the monitor has work (`sleep_idle`). The time in an LPS sleep counts for
-the seven beacons only once a beacon has ended an earlier sleep of the link:
-otherwise the firmware may have kept them to itself, and the beacon time starts
-anew with the wake (`sleep_seen`,
-`smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on`). A sleeping
-station whose access point is gone then finds out after 30 s without traffic. Resume from WoWLAN restarts the
-monitor. The firmware beacon filter (`RTW89_FW_FEATURE_BEACON_FILTER`) is
-not used, so the host monitors the beacons. The deadline for the
-association and for a WPA2 rekey stays 5 s and does not depend on beacons.
+No poll starts while an announced channel switch waits. The switch restarts
+the monitor with the time of its end. After a quiet switch (`block_tx`) only
+a beacon ends a poll, as Linux drops frames of the stopped queues. LPS is
+not entered, and is left, while the monitor has work (`sleep_idle`). Resume
+from WoWLAN restarts the monitor. A missing report ends the link only when
+the receive ring has been read (`status_may_be_unread`). The deadline for
+the association and for a WPA2 rekey stays 5 s and does not depend on
+beacons.
+
+This is what mac80211 does for rtw89 firmware without the beacon filter. For
+firmware with `RTW89_FW_FEATURE_BEACON_FILTER` Linux also sets
+`CONNECTION_MONITOR`: the beacon and 30 s timers of mac80211 do not run, the
+firmware counts the missed beacons (`rtw89_fw_h2c_set_bcn_fltr_cfg`), and
+its report starts the same Null poll through `ieee80211_beacon_loss`. NARF
+does not use that filter, so the host watches the beacons for every
+firmware.
+
+In LPS the host cannot tell whether the firmware kept the beacons to itself.
+The time in a sleep therefore counts for the seven beacons only once a
+beacon has ended an earlier sleep of the link; otherwise the beacon time
+starts anew with the wake (`sleep_seen`,
+`smoke_rtw8852b_lps_counts_only_beacons_that_the_firmware_hands_on`). When
+the firmware hands no beacon on, a sleeping station finds out that its
+access point is gone after 30 s without traffic.
 Smokes: `smoke_rtw8852b_missed_beacons_poll_the_access_point`,
 `smoke_rtw89_b_connection_poll_null_frame_descriptor`.
 

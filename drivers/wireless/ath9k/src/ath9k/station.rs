@@ -2628,8 +2628,9 @@ impl<P: Port, E: Environment> Radio<P, E, Dispatch<P>> {
     /// is queued here directly (its outcome is fixed: RX is known stopped),
     /// so the owner's in-place reset restarts RX without first running the
     /// packet path against a WoW-sleeping chip or the beacon monitor
-    /// expiring. The connection monitor restarts, as mac80211's does on a WoW
-    /// resume. A failure closes the generation.
+    /// expiring. The connection monitor starts anew: mac80211's timers count
+    /// jiffies, which stand still while the system sleeps, so the time in
+    /// suspend never counts there. A failure closes the generation.
     pub(super) fn wow_resume(&mut self) -> Result<(), Error> {
         let result = (|| {
             if !self.wow_sleep || self.terminal() {
