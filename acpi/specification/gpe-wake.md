@@ -41,8 +41,8 @@ host cleanup may clear a successor's recorded event.
 `armed(number)` and `any_armed(bits)` are atomic-only hard-IRQ queries. They
 grant no authority and do not execute AML. `enable_gpe` uses the same enable
 register serialization; a runtime enable requested while a lease exists
-survives release. IRQ-safe GPE status read/clear functions retain their
-existing behavior and reject unsupported GAS geometry.
+survives release. The IRQ-safe GPE status read rejects unsupported GAS
+geometry.
 
 The `kernel-test` feature supplies scoped RAM/W1C register fixtures. These
 install no SCI, firmware route or Power grant and are absent from production.
@@ -69,13 +69,26 @@ the enable bit, and while masked no run-time path (`enable_gpe`,
 `acpi_enable_gpe`, `acpi_disable_gpe`, lease claim / release,
 `enable_all_runtime_gpes`) writes it, so a claim reads back disabled;
 unmasking sets it again when the GPE has a run-time enable. A second mask or
-unmask is `Stale` (`AE_BAD_PARAMETER`). The SCI handler leaves a masked GPE
-whose enable bit is off latched (`masked_and_disabled_irq`, atomics and one
-port read). `drop_runtime_reference(number)` drops an `acpi_enable_gpe`
+unmask is `Stale` (`AE_BAD_PARAMETER`). `drop_runtime_reference(number)` drops an `acpi_enable_gpe`
 reference, else `enable_gpe`'s run-time enable, as ACPICA's single
 `runtime_count`. `acpi_clear_gpe` W1C-clears the status bit. `gpe_status`
 returns the `ACPI_EVENT_FLAG_*` of `acpi_hw_get_gpe_status` except
 `HAS_HANDLER`, `None` outside every valid block.
+
+A GPE is off while it is served (`acpi_ev_gpe_dispatch`, `acpi_ev_finish_gpe`).
+`begin_dispatch_irq(block, number, kind)`, from the SCI handler, turns a
+latched GPE off and says whether it was on, that is, whether it can have raised
+the SCI; `finish_dispatch(number, claimed)`, after the method and its notify
+handlers, turns it on again if it still has a runtime enable, a reference or a
+lease. `GpeDispatch` is the kind, from `narf_aml::gpe::dispatch_kind`: `Edge`
+(`_Exx`) has its status cleared before the method, `Level` (`_Lxx`, a notify
+list) after it, and `Raw` (a native handler, the EC's) is cleared at once and
+never turned off. A GPE nothing serves stays off, unless a reference or a lease
+wants it. While a GPE is served, unmasking it and releasing a lease leave its
+enable bit alone. A masked GPE whose enable bit is off keeps its status latched.
+LINUX-GAP: `acpi_update_all_gpes` is missing. Linux turns on every GPE that has
+a method and cannot wake; NARF keeps the enables the firmware left, and serves a
+latched GPE that is off when some other event raises the SCI.
 
 `narf_acpi::events` holds the `/sys/firmware/acpi/interrupts` counters
 (`u32` atomics: per GPE below `num_gpes`, per fixed event, `gpe_all`, SCIs

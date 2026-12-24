@@ -1905,7 +1905,10 @@ bands (millidegrees C), `ThermalEvent` publication on the
 `power.thermal` bus topic, and the active-cooling governor — the
 installed `CoolingPolicy` (default `StepPolicy`: Normal → 0,
 Warm → 128, Critical → 255) drives every registered `CoolingDevice`
-inline on a band crossing.
+inline on a band crossing, after the registry lock is released: an ACPI fan
+evaluates AML, which may sleep. `record_temp` and `set_cooling_level` are
+therefore for task context. `unregister_cooling_device` waits for a drive in
+progress.
 
 ```rust
 pub fn init();   // create registry + install StepPolicy; safe to call
@@ -1921,6 +1924,8 @@ pub fn unregister_cooling_device(cap: &Cap<Thermal, Grant>,
     // registry (a hot-removed hwmon fan); Ok(false) if absent.
 pub fn record_temp(zone: u32, milli_c: i32)
     -> Result<ThermalState, ThermalError>;
+pub fn set_zone_warn(zone: u32, warn_milli: i32) -> Result<(), ThermalError>;
+    // Linux thermal_zone_set_trip_temp: firmware moved the trip.
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError>;
 pub fn reset_cooling_devices() -> Result<(), ThermalError>;
     // (#1223): called on resume before re-asserting the level;
@@ -1971,6 +1976,8 @@ The bridge between the layers is the only registration/sampling path:
 pub fn register_with_generic_registry(cap: &Cap<Thermal, Grant>) -> usize;
 pub fn sample_all() -> usize;  // evaluate _TMP, record_temp per bridged zone,
                                // then drive the processors' passive level
+pub async fn monitor();        // the zones' work, in a stackful task
+pub fn queue_check_all();      // after a resume (acpi_thermal_complete)
 pub fn processor_passive_level() -> u8;   // last level driven to processors
 
 impl ThermalZone {
@@ -1981,6 +1988,8 @@ impl ThermalZone {
     // (Linux acpi_thermal_init_trip): _TC1, _TC2 and _TFP | _TSP
     // evaluate, _PSV is a temperature, _PSL lists devices.
     pub fn processor_passive_trip_milli_c(&self) -> Option<i32>;
+    // _TZP, and _TFP | _TSP for a zone with a passive trip, in ms.
+    pub fn polling_delays(&self) -> Delays;
 }
 
 // power::thermal — the level the installed policy asks for in a state.
@@ -1991,16 +2000,28 @@ pub fn policy_level(zone: u32, state: ThermalState, milli_c: i32) -> Option<u8>;
 power's `thermal-registry` initcall at **Stage::PostCore**, before
 the Stage::Subsys producers register into it (#907):
 `drivers/platform`'s `acpi-thermal` initcall calls the bridge and
-spawns the single 5 s poll task over `sample_all()`; its `acpi-fan`
+spawns the single `monitor()` task; its `acpi-fan`
 initcall registers `AcpiFan` cooling devices. Both producers log
 registration failures; the fan log prints "no PNP0C0B fans
 discovered" only when discovery genuinely found none.
+
+**When a zone is read** (Linux `monitor_thermal_zone`, `acpi_thermal_notify`):
+once after registration, after a resume, and on `Notify (zone, 0x80)`; 0x81 and
+0x82 also read the passive and active trip points and `_PSL` again. It is
+polled only at the rates the firmware gives: every `_TFP` / `_TSP` while at or
+above the passive trip, else every `_TZP`, a delay above 1 s rounded to a whole
+second. Without them there is no timer. A zone whose passive delay is above its
+polling delay is refused, as in Linux. A `_TMP` that fails is tried again after
+250 ms and then after delays that grow by half; past 120 s the zone is given up
+until the next notification or resume. `_TMP`, the trip points and the fans run
+in the monitor's own-stack task with interrupts on and neither the bridge's nor
+the registry's lock held.
 
 Processors are passively cooled by the zones bound to them, and by no
 other (Linux `acpi_thermal_should_bind_cdev`: a cooling device is bound to
 a trip only when the trip's device list names it). The bridge marks a
 zone as cooling processors when `processor_passive_trip_milli_c()` is
-`Some`; `sample_all()` takes, for each such zone, the level the installed
+`Some`; each pass of the monitor takes, for each such zone, the level the installed
 policy asks for in the zone's state, and drives
 `cpufreq::processor_passive_cooling` (§3.2) with the highest of them when
 it changes. A zone with `_PSV` but no `_PSL` — firmware placeholder zones
@@ -2092,7 +2113,7 @@ that change the frequency or governor wait through
 add/remove, governor switches, `timer` / `polling_interval`, governor
 registration, suspend pass) → device mutex (passive parent before child)
 → leaf spinlocks. A QoS or OPP change only queues a re-evaluation on
-`devfreq_wq` (the thermal registry calls cooling devices under a spinlock);
+`devfreq_wq`;
 the next update, that work, or `flush_pending_update` (which the
 `min_freq` / `max_freq` stores call before returning) applies it.
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
