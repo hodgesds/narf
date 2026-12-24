@@ -344,6 +344,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// Writes of inodes, counted per bucket of inode numbers
     /// ([`Self::note_inode_write`]).
     inode_writes: [core::sync::atomic::AtomicU64; 64],
+    /// Extents moved from one tree block to another, counted per
+    /// `inode_no % 64` ([`Self::note_extents_move`]).
+    extent_moves: [core::sync::atomic::AtomicU64; 64],
     /// Unlinked inodes whose last node has dropped and which are not yet
     /// released (Linux's deferred `iput_final`), each with the cached
     /// inode its node dropped with: a write after unlink defers its inode
@@ -428,6 +431,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// An error was recorded during this mount (`EXT4_ERROR_FS` then
     /// survives the clean unmount).
     pub(crate) errors_seen: core::sync::atomic::AtomicBool,
+    /// Free blocks by the group descriptors' counts
+    /// (`s_freeclusters_counter`), changed under `allocation_lock`.
+    free_blocks: core::sync::atomic::AtomicU64,
     /// The superblock says "not clean" because this mount wrote it so.
     dirty_marked: core::sync::atomic::AtomicBool,
     /// The journal, when the filesystem has one and it was loaded
@@ -490,6 +496,16 @@ impl core::ops::Deref for BlockView {
 enum BitmapKind {
     Block,
     Inode,
+}
+
+/// Whether an allocation may take the last blocks
+/// ([`Ext2Volume::reserved_blocks`]).
+#[derive(Copy, Clone)]
+enum Reserve {
+    /// It leaves them: new data, and the metadata that maps it.
+    Keep,
+    /// `EXT4_MB_USE_RESERVED`: it may use them.
+    Use,
 }
 
 /// Free-function indirect-pointer read used by the pre-construction
@@ -1029,6 +1045,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
         let bdi = BackingDevInfo::register(&alloc::format!("ext2-{dev}"));
         page_cache.attach_bdi(&bdi);
+        let free_blocks = group_descs
+            .iter()
+            .map(|gd| u64::from(gd.free_blocks_count))
+            .sum();
         let volume = Arc::new_cyclic(|self_weak| Ext2Volume {
             device,
             superblock,
@@ -1043,6 +1063,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             ordered: IrqSafeSpinLock::new(Vec::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_writes: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
+            extent_moves: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
             orphans: IrqSafeSpinLock::new(Vec::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
             large_file: core::sync::atomic::AtomicBool::new(
@@ -1065,6 +1086,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             refusal,
             mount_state,
             errors_seen: core::sync::atomic::AtomicBool::new(false),
+            free_blocks: core::sync::atomic::AtomicU64::new(free_blocks),
             dirty_marked: core::sync::atomic::AtomicBool::new(false),
             jbd: jbd_state.map(|(journal, inode)| jbd::Jbd::new(journal, inode, block_size)),
             dev,
@@ -1861,6 +1883,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
+    /// How often extents of inode `inode_no` moved between tree blocks.
+    pub(crate) fn extent_moves(&self, inode_no: u32) -> u64 {
+        self.extent_moves[inode_no as usize % 64].load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Extents of `inode_no` are in their new tree block, which the inode
+    /// leads to, and are about to leave the old one. A page is read in
+    /// without a lock (Linux has `i_data_sem`): one that began from the
+    /// inode as it was before would find a hole in the old block, and goes
+    /// again when the count has changed.
+    pub(super) fn note_extents_move(&self, inode_no: u32) {
+        self.extent_moves[inode_no as usize % 64]
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The live node of `inode_no`, if any (no I/O).
     pub(crate) fn icache_get(&self, inode_no: u32) -> Option<Arc<super::node::Ext2Node<B>>> {
         self.icache.lock().get(&inode_no).and_then(Weak::upgrade)
@@ -2566,6 +2603,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let flags = u16::from_le_bytes([desc[F], desc[F + 1]]) & !clear_flags;
             desc[F..F + 2].copy_from_slice(&flags.to_le_bytes());
         }
+        let mut blocks_change = 0;
         for (lo_off, hi_off, delta) in
             [(12usize, 44usize, blocks), (14, 46, inodes), (16, 48, dirs)]
         {
@@ -2595,6 +2633,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 self.note_counter_drift("update_group_desc");
             }
             let updated = raw.clamp(0, max) as u64;
+            if lo_off == 12 {
+                blocks_change = updated as i64 - current;
+            }
             desc[lo_off..lo_off + 2].copy_from_slice(&(updated as u16).to_le_bytes());
             if has_hi {
                 desc[hi_off..hi_off + 2].copy_from_slice(&((updated >> 16) as u16).to_le_bytes());
@@ -2650,7 +2691,36 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         {
             return Err(FsError::InvalidData);
         }
-        self.write_byte_range(offset, &desc).await
+        self.write_byte_range(offset, &desc).await?;
+        self.free_blocks
+            .fetch_add(blocks_change as u64, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Blocks an ordinary allocation leaves free (`s_resv_clusters`,
+    /// `ext4_calculate_resv_clusters`): 2% of an extent-mapped filesystem,
+    /// at most 4096. They are for the tree blocks that a change to blocks a
+    /// file already has may need ([`Reserve`]).
+    fn reserved_blocks(&self) -> u64 {
+        if self.superblock.uses_extents() {
+            (self.superblock.total_blocks() / 50).min(4096)
+        } else {
+            0
+        }
+    }
+
+    /// `ext4_has_free_clusters` for one block. Blocks freed in a transaction
+    /// that has not committed are counted free, but cannot be had yet.
+    ///
+    /// LINUX-GAP: `s_r_blocks_count` is not kept from unprivileged writers.
+    fn has_free_block(&self, reserve: Reserve) -> bool {
+        let reserved = self.reserved_blocks();
+        if reserved == 0 || matches!(reserve, Reserve::Use) {
+            // The bitmaps tell.
+            return true;
+        }
+        let free = self.free_blocks.load(core::sync::atomic::Ordering::Relaxed);
+        free.saturating_sub(self.held_blocks()) > reserved
     }
 
     /// Turn on RO_COMPAT_LARGE_FILE in the on-disk superblock (byte 100 of
@@ -2880,9 +2950,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// group wrapping around; groups still lazily initialized only in a
     /// second pass, so initialized space is used first. The caller holds
     /// `allocation_lock`.
-    async fn alloc_block_locked(&self, goal: Option<u64>) -> Result<u64, FsError> {
+    async fn alloc_block_locked(
+        &self,
+        goal: Option<u64>,
+        reserve: Reserve,
+    ) -> Result<u64, FsError> {
         if self.is_read_only() {
             return Err(FsError::ReadOnly);
+        }
+        if !self.has_free_block(reserve) {
+            return Err(FsError::NoSpace);
         }
         let groups = self.group_descs.len();
         let first = u64::from(self.superblock.first_data_block);
@@ -2961,7 +3038,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// goal). Returns the absolute block number.
     pub async fn alloc_block(&self) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
-        self.alloc_block_locked(None).await
+        self.alloc_block_locked(None, Reserve::Keep).await
     }
 
     /// Free block `block_no` (absolute 1-based).

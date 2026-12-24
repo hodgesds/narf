@@ -173,6 +173,10 @@ impl Transactions {
 struct Held {
     running: BTreeMap<u64, u64>,
     committing: BTreeMap<u64, u64>,
+    /// How many blocks the ranges of each hold. The second counts only
+    /// while `committing` is not empty.
+    running_blocks: u64,
+    committing_blocks: u64,
 }
 
 /// Whether `block` is in one of `ranges` (disjoint, start → end).
@@ -500,6 +504,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
+    /// How many blocks counted as free the allocator cannot use yet.
+    pub(super) fn held_blocks(&self) -> u64 {
+        self.jbd.as_ref().map_or(0, |jbd| {
+            let held = jbd.held.lock();
+            let committing = if held.committing.is_empty() {
+                0
+            } else {
+                held.committing_blocks
+            };
+            held.running_blocks + committing
+        })
+    }
+
     /// Blocks `start..start + len` were freed in the running transaction:
     /// the allocator leaves them alone until it commits.
     pub(crate) fn hold_blocks(&self, start: u64, len: u64) {
@@ -515,7 +532,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // range's tail and let the allocator reuse a block the
             // committed state still references.
             let mut guard = jbd.held.lock();
-            let held = &mut guard.running;
+            let Held {
+                running: held,
+                running_blocks: count,
+                ..
+            } = &mut *guard;
             let (mut lo, mut hi) = (start, start + len);
             // Only ranges neighbouring the new one can overlap or touch
             // it (the map is disjoint and sorted), so merge those and
@@ -531,10 +552,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     break;
                 }
                 held.remove(&s);
+                *count -= e - s;
                 lo = lo.min(s);
                 hi = hi.max(e);
             }
             held.insert(lo, hi);
+            *count += hi - lo;
         }
     }
 
@@ -714,11 +737,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 // here on waits for the next commit.
                 let mut held = jbd.held.lock();
                 held.committing = core::mem::take(&mut held.running);
+                held.committing_blocks = core::mem::take(&mut held.running_blocks);
                 Some(tid)
             }
         };
         let Some(tid) = tid else {
-            jbd.held.lock().running.clear();
+            let mut held = jbd.held.lock();
+            held.running.clear();
+            held.running_blocks = 0;
+            drop(held);
             return Ok(None);
         };
         debug_assert_eq!(tid, journal.transaction_sequence);
