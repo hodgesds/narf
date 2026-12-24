@@ -416,6 +416,13 @@ falls back to the `io_submit`/`io_getevents` syscall path. The input/output
 `aio_context_t` word must be zero on entry, is nonzero on success, and the
 context page is removed by `io_destroy(2)` or address-space teardown.
 
+A context's completion ring has the slots Linux's `ioctx_alloc` and
+`aio_setup_ring` give it for the same `nr_events` (`-EINVAL` past the largest
+ring), beside the `fs.aio-max-nr` reservation. A completion keeps its slot until
+it is reaped. `io_submit(2)` takes requests while a slot is free and returns how
+many it took; with none free it is `-EAGAIN`, and the refused request does
+nothing.
+
 An iocb names its file as the positional system calls do (`fget`): an `O_PATH`
 descriptor is not open, PREAD/PREADV need a descriptor opened for reading and
 PWRITE/PWRITEV one opened for writing, and the transfer is the body `pread64`,
@@ -1230,6 +1237,14 @@ in the registration (Linux `epitem::ep`) and takes no reference on the epoll
 file. The pointer is read and cleared under a per-registration lock;
 `EPOLL_CTL_DEL`, reaping a dead interest and destruction of the instance clear
 it first, so a waker copy that a provider still holds reaches nothing.
+Epolls that watch epolls form a graph without circles in which one chain has at
+most `EP_MAX_NESTS` (4) registrations of an epoll with an epoll, counted above
+and below the new one (`ELOOP`), and in which at most 500, 100, 50 and 10 chains
+of 2, 3, 4 and 5 epolls lead from one watched file to an epoll that nothing
+watches (`EINVAL`, Linux `reverse_path_check`); any number may watch a file
+directly. The check and the registration are one step under one lock, whichever
+descriptor tables the epolls come from, so a wakeup always ends and visits a
+bounded number of nested epolls. An event wakes the epolls above once.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
@@ -1656,7 +1671,13 @@ replaceable durable waker, so repeated polls are deduplicated, a completion
 that precedes waker registration is observed on the registration recheck, and
 scheduler migration is transparent. Infinite waits have no polling deadline;
 timed waits return `EAGAIN`, signals return `EINTR`, and removal returns
-`EIDRM`, with the first terminal transition winning. `SEM_UNDO` adjustments are
+`EIDRM`, with the first terminal transition winning. A wait ends before a signal
+handler runs, for `semop`, `msgsnd` and `msgrcv` alike: the task leaves the
+queue, and an operation that was completed first returns its result instead of
+`EINTR`. The exception is a handler that runs after a wake without a handler,
+before the task has executed the one instruction that enters its call again: the
+wait goes on when the handler returns. A task waits on at most one set.
+`SEM_UNDO` adjustments are
 accumulated per process, atomically committed with the operation, shared by
 `CLONE_SYSVSEM`, cleared by `SETVAL`/`SETALL`, and reversed when the final
 sharing process exits. Exit applies every adjustment for one semaphore set

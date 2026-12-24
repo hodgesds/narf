@@ -826,3 +826,78 @@ fn smoke_abi_aio_checks_the_offset() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_aio_checks_the_offset);
+
+/// `get_reqs_available()`: a completion keeps its slot in the ring until it is
+/// reaped. A context whose ring is full takes no request, and takes one again
+/// for each completion reaped.
+fn smoke_abi_aio_full_ring_is_eagain() -> TestResult {
+    with_setup(|| {
+        let ctx = io_setup(1)?;
+        let iocb = make_iocb(7, IOCB_CMD_NOOP, 0, 0, 0, 0);
+        let list = [iocb.as_ptr() as u64; 64];
+        let submit = |nr: u64| call(Syscall::IoSubmit.raw(), a2(ctx, nr, list.as_ptr() as u64));
+
+        // `ioctx_alloc()` sizes the ring for four requests on each CPU,
+        // doubles that, and fills the page.
+        let most = i64::from(narf_lib::smp::cpu_count().max(1)) * 8 + 130;
+        let mut queued = 0;
+        loop {
+            match submit(64) {
+                Some(taken) if (1..=64).contains(&taken) => queued += taken,
+                Some(errno) if errno == EAGAIN => break,
+                _ => return Err("io_submit to a full ring must be -EAGAIN"),
+            }
+            if queued > most {
+                return Err("io_submit took more requests than the ring has slots");
+            }
+        }
+        if queued == 0 {
+            return Err("an empty ring must take a request");
+        }
+
+        let mut event = [0u8; IO_EVENT_SIZE];
+        let reaped = call(
+            Syscall::IoGetevents.raw(),
+            a3(ctx, 1, 1, event.as_mut_ptr() as u64),
+        );
+        if reaped != Some(1) || decode_event(&event).0 != 7 {
+            return Err("a completion should be reaped from the full ring");
+        }
+        if submit(2) != Some(1) || submit(1) != Some(EAGAIN) {
+            return Err("one reaped completion must make room for one request");
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_aio_full_ring_is_eagain);
+
+/// A context always has room for the events it was set up for, and one larger
+/// than the largest ring is -EINVAL, not a matter of `aio-max-nr`.
+fn smoke_abi_aio_ring_holds_nr_events() -> TestResult {
+    with_setup(|| {
+        const NR: usize = 600;
+        let ctx = io_setup(NR as u32)?;
+        let iocb = make_iocb(7, IOCB_CMD_NOOP, 0, 0, 0, 0);
+        let list = alloc::vec![iocb.as_ptr() as u64; NR];
+        if call(
+            Syscall::IoSubmit.raw(),
+            a2(ctx, NR as u64, list.as_ptr() as u64),
+        ) != Some(NR as i64)
+        {
+            return Err("io_submit must take nr_events requests at once");
+        }
+        let _ = call(Syscall::IoDestroy.raw(), a0(ctx));
+
+        let mut word = 0u64;
+        let word_ptr = &mut word as *mut u64 as u64;
+        if call(Syscall::IoSetup.raw(), a1(u64::from(u32::MAX), word_ptr)) != Some(EINVAL) {
+            return Err("io_setup past the largest ring must be -EINVAL");
+        }
+        if call(Syscall::IoSubmit.raw(), a2(ctx, u64::MAX, 0)) != Some(EINVAL) {
+            return Err("a negative request count must be -EINVAL");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_aio_ring_holds_nr_events);
