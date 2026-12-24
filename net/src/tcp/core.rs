@@ -2650,7 +2650,7 @@ pub fn connect_in(net_ns_id: u64, remote_addr: [u8; 4], remote_port: u16) -> Res
     connect_errno_in(net_ns_id, remote_addr, remote_port).map_err(|_| ())
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct ConnectOptions {
     /// `TCP_SYNCNT`; 0 takes `net.ipv4.tcp_syn_retries`.
     pub syn_retries: u8,
@@ -2667,19 +2667,6 @@ pub struct ConnectOptions {
     pub priority: u32,
     /// `sk->sk_mark` (SO_MARK) of the connecting socket.
     pub mark: u32,
-}
-
-impl Default for ConnectOptions {
-    fn default() -> Self {
-        Self {
-            syn_retries: 0,
-            local_addr: None,
-            local_port: 0,
-            oif: 0,
-            priority: 0,
-            mark: 0,
-        }
-    }
 }
 
 /// Active open. On failure returns the errno Linux's `connect(2)` reports
@@ -5885,9 +5872,7 @@ fn send_data_queued(
     t.tx_wait_since_cycles = 0;
     t.tx_wait_start_cycles = 0;
     t.tx_refused_in_row = 0;
-    if result.is_err() {
-        return result;
-    }
+    result?;
     let mut seq_len = payload.len() as u32;
     if extra_flags & FLAG_FIN != 0 {
         seq_len = seq_len.saturating_add(1);
