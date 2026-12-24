@@ -1941,6 +1941,23 @@ enum SocketState {
     },
 }
 
+/// Whether an AF_INET6 datagram socket sends from `(local_ip, local_port)` to
+/// `(peer_ip, peer_port)`: `__udp6_lib_err`'s socket lookup for an ICMPv6
+/// error that arrived on `in_ifindex`. Installed into `narf_net::ipv6_stack`
+/// at boot.
+pub fn udp6_socket_sends(
+    net_ns_id: u64,
+    local_ip: [u8; 16],
+    local_port: u16,
+    peer_ip: [u8; 16],
+    peer_port: u16,
+    in_ifindex: u32,
+) -> bool {
+    inet6_dgram::sends(
+        net_ns_id, local_ip, local_port, peer_ip, peer_port, in_ifindex,
+    )
+}
+
 /// Deliver a UDP datagram that arrived from the wire to a bound AF_INET or
 /// AF_INET6 datagram socket. Address slices are exactly 4 or 16 bytes.
 ///

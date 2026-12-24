@@ -450,7 +450,8 @@ fn smoke_v6_ra_default_route_installed() -> TestResult {
     let router: [u8; 16] = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
 
     let ra_body = build_ra_body(0, 1800);
-    let _info = ndp::on_ra(IFACE, router, &ra_body, 0);
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let _info = ndp::on_ra(IFACE, router, &ra_body, now);
 
     // The default route ::/0 must exist via `router`.
     let dst_global: [u8; 16] = [
@@ -1325,7 +1326,8 @@ fn smoke_v6_proc_ipv6_route_reflects_default_route() -> TestResult {
 
     let router: [u8; 16] = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
     let ra_body = build_ra_body(0, 1800);
-    ndp::on_ra(IFACE, router, &ra_body, 0);
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    ndp::on_ra(IFACE, router, &ra_body, now);
 
     let snap = crate::ipv6::route::snapshot();
 

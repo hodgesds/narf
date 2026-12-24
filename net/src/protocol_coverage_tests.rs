@@ -1645,6 +1645,18 @@ kernel_test_in!(
     smoke_cov_nd_options_reject_zero_and_overlong_length
 );
 
+/// Enter `target` as a neighbour whose address is being asked for.
+fn asked_for(iface: &str, target: [u8; 16]) {
+    crate::ipv6::ndp::neigh_upsert(crate::ipv6::ndp::Neigh {
+        iface: alloc::string::String::from(iface),
+        ip: target,
+        mac: None,
+        state: crate::ipv6::ndp::NeighState::Incomplete,
+        is_router: false,
+        deadline_ns: 0,
+    });
+}
+
 // RFC 4861 §6.1.2 / §7.1: NDP messages with a non-zero ICMP code, a
 // multicast target, or (RA) a non-link-local source are invalid.
 fn smoke_cov_ndp_rejects_invalid_messages() -> TestResult {
@@ -1657,6 +1669,8 @@ fn smoke_cov_ndp_rejects_invalid_messages() -> TestResult {
     let mac = [0x02, 0, 0, 0, 0x7C, 0x31];
     let mut tlla = vec![2u8, 1];
     tlla.extend_from_slice(&mac);
+    // An advertisement updates a neighbour we asked for.
+    asked_for(IFACE, target);
 
     let mut na = neighbor_advertisement(NA_FLAG_SOLICITED, target, &tlla);
     na[1] = 1; // code != 0
@@ -1683,7 +1697,7 @@ fn smoke_cov_ndp_rejects_invalid_messages() -> TestResult {
     let mut redirect = vec![137u8, 1, 0, 0, 0, 0, 0, 0];
     redirect.extend_from_slice(&v6(0x33));
     redirect.extend_from_slice(&v6(0x34));
-    let r_redir = on_redirect(IFACE, &redirect);
+    let r_redir = on_redirect(IFACE, ll, &redirect);
     // Control: the valid NA does update the cache.
     let good = neighbor_advertisement(NA_FLAG_SOLICITED, target, &tlla);
     let r_good = on_na(IFACE, &good);
@@ -1752,6 +1766,7 @@ fn smoke_cov_icmpv6_bad_checksum_discarded() -> TestResult {
         pkt.extend_from_slice(&body);
         pkt
     };
+    asked_for(IFACE, target);
     let _ = crate::ipv6_stack::rx_frame(IFACE, &build(true));
     let after_bad = crate::ipv6::ndp::neigh_lookup(IFACE, &target);
     let _ = crate::ipv6_stack::rx_frame(IFACE, &build(false));

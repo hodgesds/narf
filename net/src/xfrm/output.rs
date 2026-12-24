@@ -905,7 +905,7 @@ fn xmit(
         // unresolved neighbour on Linux's full arp_queue.
         let mut src = [0u8; 16];
         src.copy_from_slice(&pkt[8..24]);
-        let _ = crate::ipv6_stack::send_ns_in(ns, &name, src, nexthop);
+        crate::ipv6_stack::start_neighbor_resolution(ns, &name, src, nexthop);
         n.inc(Mib::OutError);
         return false;
     };
