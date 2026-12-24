@@ -26,6 +26,8 @@ narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-console      = { path = "../../console" }
 narf-time         = { path = "../../time" }
 narf-scheduler    = { path = "../../scheduler" }
+narf-clk          = { path = "../../clk" }
+narf-regulator    = { path = "../../regulator" }
 
 [features]
 kernel-test = ["narf-bus/kernel-test"]
