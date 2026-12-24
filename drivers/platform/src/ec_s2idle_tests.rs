@@ -69,13 +69,14 @@ impl Sci for Model {
         }
         false
     }
-    fn run_events(&self) {
+    fn run_events(&self) -> bool {
         for event in self.queued.take() {
             self.handled.borrow_mut().push(event);
             if event == Event::LidOpened {
                 pm_system_wakeup();
             }
         }
+        pm_wakeup_pending()
     }
     fn rearm(&self) {
         self.rearmed.set(self.rearmed.get() + 1);
@@ -85,6 +86,26 @@ impl Sci for Model {
             self.fire();
         }
     }
+}
+
+/// A wakeup event that `pm_wakeup_pending` tells of only once, to the look for
+/// events, as it does of one behind an armed `/sys/power/wakeup_count`.
+struct ToldOnce;
+
+impl Sci for ToldOnce {
+    fn armed(&self) -> bool {
+        true
+    }
+    fn fixed_event(&self) -> bool {
+        false
+    }
+    fn dispatch_gpe(&self) -> bool {
+        false
+    }
+    fn run_events(&self) -> bool {
+        true
+    }
+    fn rearm(&self) {}
 }
 
 /// [`wake_up`] for a model, from a clean wakeup state: whether it wakes.
@@ -150,6 +171,9 @@ fn smoke_s2idle_other_wakeups_need_no_ec() -> TestResult {
     pm_wakeup_clear();
     if !key_wakes {
         return TestResult::Fail("an interrupt that is not the SCI did not wake the machine");
+    }
+    if !wake_up(&ToldOnce) {
+        return TestResult::Fail("an event that the first look consumed was lost");
     }
     if [&button, &gpe, &key]
         .iter()

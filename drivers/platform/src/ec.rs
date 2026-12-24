@@ -219,6 +219,13 @@ mod debugfs;
 #[path = "ec_s2idle.rs"]
 mod s2idle;
 
+/// Run every ACPI event that has come by now, in the caller's place of the
+/// tasks that wait for them. The suspend path's, after the devices resumed.
+pub(crate) fn serve_events() {
+    #[cfg(target_arch = "x86_64")]
+    s2idle::serve_events();
+}
+
 /// Scopes owning real EC regions under one controller, never unrelated AML
 /// initializers or another controller's regions. The controller's own _REG
 /// is also admitted (ACPICA's orphan _REG handling).
@@ -502,8 +509,10 @@ fn notify(event: PlatformEvent) {
     // drained PWRBTN/SLPBTN bit to the acpi/events registry, the
     // same funnel the builtin subscribers below observe. Task
     // context (SCI drain), so module handlers run through their
-    // call gate, never from IRQ.
+    // call gate, never from IRQ. A module is not told of a suspend, so
+    // it does not hear of a press that only wakes the system.
     match event {
+        _ if narf_aml::buttons::suspended() => {}
         PlatformEvent::PowerButton => {
             narf_acpi::events::dispatch_fixed_event(narf_acpi::events::ACPI_EVENT_POWER_BUTTON)
         }

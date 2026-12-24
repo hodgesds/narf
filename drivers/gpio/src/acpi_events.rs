@@ -30,7 +30,9 @@
 //! an atomic pending mask and wakes one drain task, and the drain task
 //! ([`run_pending`]) evaluates the AML method from task context and then
 //! rearms level pins (the controller masks a level pin until
-//! `rearm_irq`, the `IRQF_ONESHOT` equivalent). Wake-capable events arm
+//! `rearm_irq`, the `IRQF_ONESHOT` equivalent). While a system sleep has
+//! the ACPI work, the suspend path runs the methods in the task's place
+//! ([`narf_power::acpi_work`]). Wake-capable events arm
 //! the controller's shared interrupt vector, which is the line Linux's
 //! per-pin `enable_irq_wake` ends up arming on the parent.
 //!
@@ -56,6 +58,7 @@ use core::task::{Poll, Waker};
 use narf_aml::resource::ResourceItem;
 use narf_aml::Value;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::acpi_work;
 
 use crate::{registry, GpioController, GpioIrqConfig, GpioIrqHandler, GpioPull};
 
@@ -391,14 +394,17 @@ async fn drain_task() {
     loop {
         poll_fn(|cx| {
             *DRAIN_WAKER.lock() = Some(cx.waker().clone());
-            if PENDING.load(Ordering::Acquire) != 0 {
+            // The end of the hold runs what is pending then.
+            if PENDING.load(Ordering::Acquire) != 0 && !acpi_work::held() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-        run_pending();
+        if let Some(_guard) = acpi_work::enter() {
+            run_pending();
+        }
     }
 }
 
@@ -428,6 +434,7 @@ pub fn install_all() -> usize {
         }
     }
     if total > 0 && !DRAIN_SPAWNED.swap(true, Ordering::AcqRel) {
+        acpi_work::register_source(|| run_pending() != 0);
         narf_scheduler::spawn(drain_task());
     }
     total

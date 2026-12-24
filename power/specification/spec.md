@@ -766,10 +766,13 @@ pub enum SuspendOutcome { WokeUp(Cause), Aborted(Reason) }
 
 Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 
-1. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
-   suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
-2. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
-   (`freeze_kernel_threads`).
+1. Freeze user tasks (`freeze_processes`), then the kernel's freezable work
+   (`freeze_kernel_threads`), as `suspend_freeze_processes` does. One that does
+   not freeze aborts the suspend: `SuspendError::Aborted`, with the failure at
+   `SuspendStep::Freeze`. Hibernation freezes in the same order.
+2. Prepare the `AsyncSystemPm` devices, and wait for the AML evaluations that
+   other tasks began meanwhile (`freezer::wait_for_aml`). A USB bus goes down
+   here, so writeback to a disk on it has to be finished.
 3. Suspend every device (`device_pm`, reverse registration order).
 4. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
@@ -1215,13 +1218,19 @@ LINUX-GAP: the devices' phases are one pass, so that level also runs their
 late and noirq suspend. LINUX-GAP: the other CPUs are stopped for the loop,
 where Linux keeps them online and idle.
 
-From the noirq phase on, a driver line armed with
-`narf_interrupts::wake::enable_irq_wake` runs no handler: it ends the sleep
-(`pm_system_wakeup`) and stays off until the devices resume. The SCI is such a
-line too. The loop masks every other vector (`wake_irq_allowlist()`; the SCI's
-is the vector its handler was installed on, recorded in `narf_acpi`, not a
-FADT-derived value) and halts through `narf_arch::idle_halt_then_disable`. A
-wakeup event at another CPU interrupts the parked one (`s2idle_wake`).
+From the devices' noirq suspend to their noirq resume no device interrupt runs a
+handler (`narf_interrupts::wake::suspend_device_irqs`), and what arrives is
+delivered at `resume_device_irqs`, before any device's `resume_early`: the
+drivers wait for their interrupts in their resume, and a device that raises none
+before its last is served, such as the i8042, would stay silent otherwise. A line
+armed with `narf_interrupts::wake::enable_irq_wake`, the SCI among them, ends the
+sleep (`pm_system_wakeup`). The loop halts through
+`narf_arch::idle_halt_then_disable`, with the CPU's timers off
+(`timer_pump::tick_suspend`) as the clock stands still. A wakeup event at another
+CPU interrupts the parked one (`s2idle_wake`). S3 suspends the device interrupts
+in its syscore phase, but for the SCI, and masks right before the sleep what is
+not in `wake_irq_allowlist()` (the SCI's vector there is the one its handler was
+installed on, recorded in `narf_acpi`, not a FADT-derived value).
 
 `s2idle_loop` asks the platform's `wake` before each halt, with interrupts
 enabled and the clocks running; only the halt itself stands outside
@@ -1230,7 +1239,9 @@ was about, and answers whether to wake up. The ACPI operations are the EC
 driver's (`drivers/` §3, `ec_s2idle.rs`). What they need of deferred work goes
 through `acpi_work`: `acpi_os_execute` queues work for a task of its own,
 except while the suspend path holds the work and runs it itself (`hold`,
-`run_queued`, `release`). The battery's check after a notification is such
+`run_queued`, `release`). An interrupt handler cannot allocate, so one with ACPI
+work of its own (the GPIO events of `_AEI`) marks it pending for its task and
+registers how to run it (`register_source`). The battery's check after a notification is such
 work, so a battery at its critical level or at its alarm ends the sleep. A
 suspend whose loop would start while a task that was stopped is inside an AML
 method aborts: the loop could not get that task's mutexes.
@@ -1261,8 +1272,7 @@ sleeps. Suspend-to-idle has no step for `processors` and `core`. As in Linux's
 `request_sleep`, with a warning and `-EAGAIN`, which `suspend_stats` records.
 
 Platform scope: the s2idle park is x86_64-only today. No aarch64 wake source
-exists yet: the allowlist is empty there, so the park would mask every SPI
-(INTID 32..=255) and nothing could end it. `s2idle_supported()` therefore
+exists yet, so nothing could end the park there. `s2idle_supported()` therefore
 returns `false` on aarch64 until a wake line is armed there (#868); the
 `/sys/power/state` surface below inherits the gate, so `freeze` is neither
 listed nor accepted there. The park machinery itself is arch-neutral and

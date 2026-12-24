@@ -10,10 +10,15 @@
 //! the work ([`hold`]) and runs it itself ([`run_queued`]); a task that comes
 //! for it finds [`enter`] refused and leaves the work where it is queued.
 //!
+//! An interrupt handler cannot allocate, so it cannot call [`acpi_os_execute`].
+//! One whose events are ACPI work marks them pending for a task of its own and
+//! registers how to run them ([`register_source`]).
+//!
 //! Linux ref: 7.4-rc5 `drivers/acpi/osl.c`, `drivers/acpi/sleep.c`.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -21,6 +26,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 type Work = Box<dyn FnOnce() + Send>;
 
 static QUEUE: IrqSafeSpinLock<VecDeque<Work>> = IrqSafeSpinLock::new(VecDeque::new());
+/// What [`register_source`] registered.
+static SOURCES: IrqSafeSpinLock<Vec<fn() -> bool>> = IrqSafeSpinLock::new(Vec::new());
 /// The suspend path runs the work.
 static HELD: AtomicBool = AtomicBool::new(false);
 /// Tasks inside the work.
@@ -50,12 +57,25 @@ pub fn hold() {
 }
 
 /// Give the work back to the tasks, with what is still queued. The caller wakes
-/// the tasks that wait for work of their own.
+/// the tasks that wait for work of their own, but for those of a source.
 pub fn release() {
     HELD.store(false, Ordering::SeqCst);
-    if !QUEUE.lock().is_empty() {
+    if !QUEUE.lock().is_empty() || !SOURCES.lock().is_empty() {
         spawn_worker();
     }
+}
+
+/// `run` runs the events that an interrupt handler left pending, and says
+/// whether there were any. A task that runs them as well holds a [`WorkGuard`]
+/// for that.
+pub fn register_source(run: fn() -> bool) {
+    SOURCES.lock().push(run);
+}
+
+/// Run every source once; whether one had an event.
+fn run_sources() -> bool {
+    let sources = SOURCES.lock().clone();
+    sources.iter().fold(false, |ran, run| run() || ran)
 }
 
 /// Whether the suspend path runs the work.
@@ -86,9 +106,17 @@ fn spawn_worker() {
     });
 }
 
-/// Run what [`acpi_os_execute`] queued, all of it: also what the work itself
-/// queues.
+/// Run what [`acpi_os_execute`] queued and what the sources have, all of it:
+/// also what the work itself queues. An event that a source gets meanwhile is
+/// left, as one that never ends would keep the caller here.
 pub fn run_queued() {
+    run_queue();
+    if run_sources() {
+        run_queue();
+    }
+}
+
+fn run_queue() {
     loop {
         let next = QUEUE.lock().pop_front();
         match next {
@@ -103,13 +131,22 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// Work queued while the suspend path holds it runs there, and no task can
-    /// take any until it is released.
+    /// Work queued while the suspend path holds it runs there, and so do the
+    /// events of a source; no task can take any until it is released.
     fn smoke_acpi_work_runs_in_the_suspend_path() -> TestResult {
         static RUNS: AtomicU32 = AtomicU32::new(0);
+        /// The source's pending events.
+        static EVENTS: AtomicU32 = AtomicU32::new(0);
+        fn source() -> bool {
+            let events = EVENTS.swap(0, Ordering::SeqCst);
+            RUNS.fetch_add(events, Ordering::SeqCst);
+            events != 0
+        }
         RUNS.store(0, Ordering::SeqCst);
         run_queued();
+        let sources = core::mem::replace(&mut *SOURCES.lock(), alloc::vec![source as fn() -> bool]);
         hold();
+        EVENTS.store(1, Ordering::SeqCst);
         acpi_os_execute(|| {
             RUNS.fetch_add(1, Ordering::SeqCst);
             acpi_os_execute(|| {
@@ -121,12 +158,13 @@ mod tests {
         let before = RUNS.load(Ordering::SeqCst);
         run_queued();
         let after = RUNS.load(Ordering::SeqCst);
+        *SOURCES.lock() = sources;
         release();
         let admitted = enter().is_some();
         if !refused || running {
             return TestResult::Fail("a task got ACPI work that the suspend path holds");
         }
-        if before != 0 || after != 2 {
+        if before != 0 || after != 3 {
             return TestResult::Fail("the suspend path did not run all the queued work");
         }
         if !admitted {

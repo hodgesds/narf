@@ -18,6 +18,7 @@ narf-lib          = { path = "../../lib" }
 narf-memory       = { path = "../../memory" }
 narf-arch         = { path = "../../arch" }
 narf-aml          = { path = "../../aml" }
+narf-power        = { path = "../../power" }
 narf-acpi         = { path = "../../acpi" }
 narf-init         = { path = "../../init" }
 narf-console      = { path = "../../console" }

@@ -32,8 +32,8 @@ pub trait Backend {
     /// rather than guess, the `lid.rs` rule).
     fn read_lid_closed(&self, lid_path: &str) -> Option<bool>;
     /// Whether the buttons are suspended (`button->suspended`): a press then
-    /// only wakes the system. LINUX-GAP: a loadable module is not told of a
-    /// suspend, so it reports the press.
+    /// only wakes the system. A loadable module is not told of a suspend; the
+    /// kernel keeps such a press from it.
     fn suspended(&self) -> bool {
         false
     }

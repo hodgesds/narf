@@ -39,6 +39,10 @@ use narf_power::pm_debug::debug_log;
 /// up after 2.5 seconds.
 const WORK_TIMEOUT_MS: u64 = 5000;
 
+/// How often [`run_events`] looks for more. An event that comes again at once,
+/// for ever, must not keep the suspend from going on.
+const MAX_PASSES: u32 = 64;
+
 /// `ec_no_wakeup`: the EC does not wake the machine.
 static NO_WAKEUP: AtomicBool = AtomicBool::new(false);
 
@@ -166,16 +170,22 @@ fn set_ec_wake_mask(on: bool) {
 
 /// `acpi_os_wait_events_complete` and `acpi_ec_flush_work`, in a caller that
 /// holds the ACPI work: run all that is pending, or up to the first wakeup.
-fn run_events(until_wakeup: bool) {
-    loop {
+/// Returns whether there is one, then, as [`pm_wakeup_pending`] may tell of an
+/// event only once.
+fn run_events(until_wakeup: bool) -> bool {
+    for _ in 0..MAX_PASSES {
         if events_pending() {
             drain_events();
         }
         acpi_work::run_queued();
-        if !events_pending() || until_wakeup && pm_wakeup_pending() {
-            return;
+        if until_wakeup && pm_wakeup_pending() {
+            return true;
+        }
+        if !events_pending() {
+            break;
         }
     }
+    false
 }
 
 /// `acpi_s2idle_prepare`.
@@ -196,8 +206,26 @@ fn prepare() {
     // at it when the machine is about to sleep ends the sleep, in `wake`.
     acpi_work::hold();
     let _ = narf_aml::sync::wait_for_tasks(WORK_TIMEOUT_MS, || !acpi_work::task_running());
+    // An EC that the storm guard gave up on brings no event until it has
+    // answered a query. Its periodic look is a task, so ask it once here.
+    if EC_STALLED_PASSES.load(Ordering::Acquire) > EC_STORM_THRESHOLD {
+        EC_STALLED_PASSES.store(EC_STORM_THRESHOLD, Ordering::Release);
+        queue_ec_gpe(EC_GPE.load(Ordering::Acquire));
+    }
     run_events(false);
     set_acpi_s2idle_wakeup(true);
+}
+
+/// Run every ACPI event that has come by now, here and not in its task: the
+/// suspend path keeps those from running until the last device has resumed.
+pub(super) fn serve_events() {
+    acpi_work::hold();
+    let _ = narf_aml::sync::wait_for_tasks(WORK_TIMEOUT_MS, || !acpi_work::task_running());
+    // The SCI may not have been delivered yet.
+    narf_lib::sync::without_interrupts(|| record_pm1_irq() | record_gpes_irq());
+    run_events(false);
+    acpi_work::release();
+    wake_drain_task();
 }
 
 /// What [`wake_up`] needs of the SCI.
@@ -208,8 +236,8 @@ trait Sci {
     fn fixed_event(&self) -> bool;
     /// [`dispatch_gpe`].
     fn dispatch_gpe(&self) -> bool;
-    /// [`run_events`], up to the first wakeup.
-    fn run_events(&self);
+    /// [`run_events`], up to the first wakeup, and whether there was one.
+    fn run_events(&self) -> bool;
     /// `pm_wakeup_clear(sci)` and `rearm_wake_irq(sci)`.
     fn rearm(&self);
 }
@@ -227,8 +255,8 @@ impl Sci for AcpiSci {
     fn dispatch_gpe(&self) -> bool {
         dispatch_gpe()
     }
-    fn run_events(&self) {
-        run_events(true);
+    fn run_events(&self) -> bool {
+        run_events(true)
     }
     fn rearm(&self) {
         narf_interrupts::wake::pm_wakeup_clear(Some(self.0));
@@ -249,8 +277,8 @@ fn wake() -> bool {
 fn wake_up(sci: &impl Sci) -> bool {
     // What came before the SCI turned into a wake interrupt, or was seen while
     // the platform's own methods used the EC.
-    sci.run_events();
-    while pm_wakeup_pending() {
+    let mut pending = sci.run_events();
+    while pending {
         // One that fired is off until it is rearmed.
         if sci.armed() {
             debug_log("PM: Wakeup unrelated to ACPI SCI\n");
@@ -264,15 +292,15 @@ fn wake_up(sci: &impl Sci) -> bool {
             debug_log("PM: ACPI non-EC GPE wakeup\n");
             return true;
         }
-        sci.run_events();
         // The SCI brings nothing new before it is rearmed, so this comes from
         // the events just handled, or from another device.
-        if pm_wakeup_pending() {
+        if sci.run_events() {
             debug_log("PM: Wakeup after ACPI Notify sync\n");
             return true;
         }
         debug_log("PM: Rearming ACPI SCI for wakeup\n");
         sci.rearm();
+        pending = pm_wakeup_pending();
     }
     false
 }

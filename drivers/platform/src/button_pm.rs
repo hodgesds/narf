@@ -11,7 +11,10 @@
 //! wakeup event: it ends suspend-to-idle, and any suspend that has not
 //! finished if userspace asked for that. While the buttons are suspended a
 //! press is nothing more than that. Without this rule the press that wakes the
-//! machine would also shut it down.
+//! machine would also shut it down. They stay suspended until every device has
+//! resumed: no task that handles a press runs before that, so what came by then
+//! is handled first. LINUX-GAP: Linux's buttons resume with the other devices,
+//! as its workers serve the events meanwhile.
 //!
 //! The wake GPE of a button that has one is armed for the sleep, as
 //! `acpi_general_pm_domain` does for the platform device (`acpi_dev_suspend`).
@@ -144,15 +147,29 @@ impl DevicePmOps for ButtonPm {
 
     fn resume(&self) -> Result<(), DevicePmError> {
         set_wake_gpes(false);
-        narf_aml::buttons::set_suspended(false);
+        Ok(())
+    }
+
+    fn complete(&self) {
+        // Nothing to undo in a transition that ended before this one's suspend.
+        if !narf_aml::buttons::suspended() {
+            return;
+        }
+        end_suspend(crate::ec::serve_events);
         // A lid may have moved without a notification.
         crate::lid::resume();
         narf_aml::buttons::refresh_lid_state();
         #[cfg(not(feature = "acpi-input-module-only"))]
         narf_drivers_platform_acpi_input::builtin::resume_lids();
         narf_power::button::report_wakeup();
-        Ok(())
     }
+}
+
+/// `button->suspended = false`, once `serve` has run the events that came while
+/// it was set.
+fn end_suspend(serve: impl FnOnce()) {
+    serve();
+    narf_aml::buttons::set_suspended(false);
 }
 
 #[cfg(feature = "kernel-test")]
@@ -198,7 +215,9 @@ mod tests {
         let _ = wakeup::wakeup_store(wakeup, b"disabled");
         let disabled = wakes(0x80);
         wakeup::set_acpi_s2idle_wakeup(false);
-        set_suspended(false);
+        // A second press, whose event nobody ran before the devices resumed.
+        end_suspend(|| button_notify(Button::Power, PATH, 0x80));
+        let awake = !suspended();
         let reported = power_press_count() != presses;
         *DEVICES.lock() = saved;
         wakeup::__test_swap_class_hook(hook);
@@ -209,7 +228,10 @@ mod tests {
             return TestResult::Fail("a button that may not wake the system did");
         }
         if reported {
-            return TestResult::Fail("the press that woke the system was reported as one");
+            return TestResult::Fail("a press during the sleep or the resume was reported");
+        }
+        if !awake {
+            return TestResult::Fail("the buttons did not resume");
         }
         TestResult::Pass
     }
