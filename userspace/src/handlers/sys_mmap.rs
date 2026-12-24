@@ -40,8 +40,8 @@ fn try_raw_region_backing(
 /// `anon_inodefs` file (perf events, eventfd, io_uring, bpf maps) and a
 /// `memfd_secret` file are on such a superblock. A file opened by path is on
 /// the superblock its description holds ([`narf_filesystem::SuperActive`])
-/// and the mount it was opened through (`FileName::mount_id`); a mount no
-/// longer in the namespace is looked up by the file's path instead.
+/// and the mount it was opened through (`FileName::mount_id`), in whichever
+/// namespace that is, also once that is gone.
 pub(crate) fn path_noexec(
     ops: &dyn narf_filesystem::FileOps,
     description: Option<&fd::OpenFileDescription>,
@@ -61,18 +61,8 @@ pub(crate) fn path_noexec(
     if !narf_filesystem::any_restricted_mounts() {
         return false;
     }
-    let Some(name) = description.name() else {
-        return false;
-    };
-    let mount_flags = name
-        .mount_id
-        .and_then(|id| match current_mount_namespace() {
-            Some(ns) => ns.mount_by_id(id),
-            None => narf_filesystem::registry().mount_by_id(id),
-        })
-        .map(|link| link.flags)
-        .or_else(|| name.path.starts_with('/').then(|| current_mount_flags_at(&name.path)));
-    mount_flags.is_some_and(|flags| flags & narf_filesystem::mnt_flags::NOEXEC != 0)
+    let flags = description.name().map_or(0, |name| name.mount_flags());
+    flags & narf_filesystem::mnt_flags::NOEXEC != 0
 }
 
 /// The lowest address a user `MAP_FIXED` (or `MREMAP_FIXED`) may name in
@@ -816,6 +806,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     //
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
+    let description = file.as_ref().and_then(|_| {
+        fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten()
+    });
+    // Held until the mapping has it.
+    let writer = (description.as_ref()).and_then(|description| description.write_count());
     let provenance = file.as_ref().map(|(ops, _)| {
         Arc::new(crate::mapped_file::MappingProvenance {
             device: ops.inode_attrs().dev,
@@ -831,9 +826,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 })
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
-            _mount: fd::with_table(current_task_id(), |table| table.description(fd as u32))
-                .flatten()
-                .and_then(|description| description.mount_reference()),
+            _mount: (description.as_ref()).and_then(|description| description.mount_reference()),
+            writer: writer.as_ref().map(Arc::downgrade),
         })
     });
     // Filesystem identity callbacks run before every VMA/owner transaction.

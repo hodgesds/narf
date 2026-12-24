@@ -431,6 +431,8 @@ fn receive_core(
     let stack = entry != Entry::Hooks;
     // `skb->dev` once a VLAN device took the frame over.
     let mut steered: Option<Box<NetIfaceSnapshot>> = None;
+    // `deliver_exact`: stays set over another round.
+    let mut exact = false;
     loop {
         // `another_round`: `__this_cpu_inc(softnet_data.processed)`.
         crate::rps::note_processed();
@@ -464,13 +466,7 @@ fn receive_core(
                     match run_rx_handler(here, &mut skb) {
                         Handled::Pass => {}
                         Handled::Consumed => return,
-                        Handled::Exact => {
-                            let orig = orig.unwrap_or(here);
-                            if !crate::raw_sock::deliver_ptype_base(here, orig, &skb, true) {
-                                crate::iface::record_rx_nohandler(&here.name);
-                            }
-                            return;
-                        }
+                        Handled::Exact => exact = true,
                     }
                 }
             }
@@ -486,6 +482,15 @@ fn receive_core(
         }
     }
     let here = steered.as_deref().or(orig);
+    if exact {
+        // "deliver only exact match when indicated"
+        if let Some(here) = here {
+            if !crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb, true) {
+                crate::iface::record_rx_nohandler(&here.name);
+            }
+        }
+        return;
+    }
     if let Some(here) = here {
         crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb, false);
         // The kernel's own `ptype_base` handlers of the 802 layer (MRP,

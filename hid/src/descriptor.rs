@@ -73,13 +73,21 @@ pub enum DescriptorError {
     PushTooDeep,
     /// Reserved short-item type (`bType == 3`).
     ReservedItemType,
-    /// `Report Size` × `Report Count` overflowed when added to a
-    /// running bit offset (corrupt descriptor).
-    BitOffsetOverflow,
+    /// `Report Size` above [`MAX_REPORT_SIZE_BITS`], `Report Count`
+    /// above [`MAX_USAGES`], or a report whose body is longer than
+    /// [`MAX_REPORT_BYTES`].
+    ReportTooLarge,
 }
 
 const MAX_NESTED_COLLECTIONS: usize = 16;
 const MAX_PUSH_DEPTH: usize = 8;
+/// The largest `Report Size`, in bits, that `hid_parser_global` takes.
+const MAX_REPORT_SIZE_BITS: u32 = 256;
+/// `HID_MAX_USAGES`: the largest `Report Count`.
+const MAX_USAGES: u32 = 12288;
+/// Longest report body [`parse`] takes: `HID_MAX_BUFFER_SIZE`, less a byte
+/// for the report id.
+pub const MAX_REPORT_BYTES: u32 = 16384 - 1;
 
 /// HID 1.11 §6.2.2.6 — `Collection` item types.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -260,18 +268,15 @@ impl ReportDescriptor {
             .any(|f| f.kind == kind && f.report_id != 0)
     }
 
-    /// Whether every field stays in the bounds that Linux's
-    /// `hid_open_report` refuses a descriptor for: elements of at most 256
-    /// bits, at most `HID_MAX_USAGES` of them, and reports of at most
-    /// `max_report` bytes without their id. A driver checks this before it
-    /// allocates by the sizes of an untrusted descriptor.
+    /// Whether every report is at most `max_report` bytes long without its
+    /// id. [`parse`] holds all of them to [`MAX_REPORT_BYTES`]; this is for a
+    /// transport that takes less (`hid_ll_driver.max_buffer_size`).
     pub fn within_limits(&self, max_report: u32) -> bool {
-        const MAX_USAGES: u32 = 12288;
         let max_bits = max_report.saturating_mul(8);
         self.fields.iter().all(|f| {
-            f.report_size <= 256
-                && f.report_count <= MAX_USAGES
-                && f.bit_offset.saturating_add(f.report_size * f.report_count) <= max_bits
+            f.bit_offset
+                .saturating_add(f.report_size.saturating_mul(f.report_count))
+                <= max_bits
         })
     }
 
@@ -358,6 +363,10 @@ impl LocalState {
 }
 
 /// Walk a HID Report Descriptor, returning the parsed structure.
+///
+/// The sizes in it are the device's word. A descriptor over the limits of
+/// Linux's `hid_open_report` is refused, so that a caller may allocate by
+/// [`ReportDescriptor::report_body_bits`] and [`Field::report_count`].
 pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
     let mut fields: Vec<Field> = Vec::new();
     let mut top_level_apps: Vec<(u16, u16)> = Vec::new();
@@ -515,12 +524,22 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                 }
                 0x5 => global.unit_exp = decode_unit_exponent(raw_s),
                 0x6 => global.unit = raw_u,
-                0x7 => global.report_size = raw_u,
+                0x7 => {
+                    if raw_u > MAX_REPORT_SIZE_BITS {
+                        return Err(DescriptorError::ReportTooLarge);
+                    }
+                    global.report_size = raw_u;
+                }
                 0x8 => {
                     global.report_id = raw_u as u8;
                     has_report_ids = true;
                 }
-                0x9 => global.report_count = raw_u,
+                0x9 => {
+                    if raw_u > MAX_USAGES {
+                        return Err(DescriptorError::ReportTooLarge);
+                    }
+                    global.report_count = raw_u;
+                }
                 0xA => {
                     if globals_stack.len() >= MAX_PUSH_DEPTH {
                         return Err(DescriptorError::PushTooDeep);
@@ -645,10 +664,11 @@ fn emit_field(
     let bits = global
         .report_size
         .checked_mul(global.report_count)
-        .ok_or(DescriptorError::BitOffsetOverflow)?;
+        .ok_or(DescriptorError::ReportTooLarge)?;
     let new_cur = cur
         .checked_add(bits)
-        .ok_or(DescriptorError::BitOffsetOverflow)?;
+        .filter(|&end| end <= MAX_REPORT_BYTES * 8)
+        .ok_or(DescriptorError::ReportTooLarge)?;
     if let Some(slot) = bucket.iter_mut().find(|(rid, _)| *rid == id) {
         slot.1 = new_cur;
     }

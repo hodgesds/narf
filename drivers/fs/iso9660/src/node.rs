@@ -27,11 +27,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::{BlockDevice, BlockError};
-use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::{
+    dir_ordinal, entries_from_ordinal, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture,
+    Mode, ReaddirEntry, Stat,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::dir::{read_directory_record, DirectoryRecord};
-use super::volume::{read_extent, Iso9660Volume};
+use super::volume::Iso9660Volume;
 use super::SECTOR_SIZE;
 
 /// Per-node state. ISO 9660 files/directories are immutable — a
@@ -53,7 +56,7 @@ pub struct Iso9660Node<B: BlockDevice> {
     /// `st_mtim` (and `st_atim`/`st_ctim`, which Linux sets to the same
     /// value) in wall-clock nanoseconds, from the §9.1.5 recording date of
     /// the record Linux reads this inode from.
-    mtime_ns: u64,
+    mtime_ns: narf_filesystem::WallNs,
     /// The volume's shared `MAP_SHARED` identity anchor for this
     /// file's inode number, minted on first use (see
     /// `Iso9660Volume::mmap_anchor`). Every node of the same file
@@ -136,7 +139,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
         self.mtime_ns = crate::dir::recording_time_ns(date);
         // The exact value travels in `InodeAttrs::mtime_ns`; `Stat` keeps
         // the (lossy) cycles form for callers that only read `Stat`.
-        self.state.lock().stat.mtime_cycles = narf_time::ns_to_cycles(self.mtime_ns);
+        self.state.lock().stat.mtime_cycles = narf_filesystem::wall_ns_to_cycles(self.mtime_ns);
         self
     }
 
@@ -148,6 +151,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
             atime_ns: self.mtime_ns,
             ctime_ns: self.mtime_ns,
             mtime_ns: self.mtime_ns,
+            has_times: true,
             ..Default::default()
         }
     }
@@ -168,6 +172,70 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
             u64::from(record.extent_lba_le()) + u64::from(record.extended_attribute_record_length);
         volume.read_sector(dot, &mut sector).await?;
         Ok(node.with_date(&dot_record_date(&sector)?))
+    }
+
+    /// The first record of this directory that `wanted` accepts, and where it
+    /// sits (`isofs_find_entry`: a name that no intact record before the
+    /// damage has is not there).
+    async fn find_record(
+        &self,
+        wanted: impl Fn(&str, &DirectoryRecord) -> bool + Send + Sync,
+    ) -> Result<(DirectoryRecord, (u64, u64)), FsError> {
+        let mut found = None;
+        let _ = scan_directory(&self.volume, &self.state, &mut |name, record, pos| {
+            if wanted(&name, &record) {
+                found = Some((record, pos));
+            }
+            found.is_none()
+        })
+        .await;
+        found.ok_or(FsError::NotFound)
+    }
+
+    /// Up to `max` entries from the `cursor`-th on, and the error that the
+    /// scan stopped at, if it did before that.
+    ///
+    /// "." and ".." are left out per the convention used elsewhere in NARF
+    /// (memfs / FAT both omit them from `enumerate_async`); they're surfaced
+    /// via `..`/`.` at the path-resolution layer instead.
+    async fn list(
+        &self,
+        cursor: usize,
+        max: usize,
+    ) -> (Vec<(String, FileType)>, Result<(), FsError>) {
+        let mut entries = Vec::new();
+        let mut skip = cursor;
+        let mut out_of_memory = false;
+        let scanned = scan_directory(&self.volume, &self.state, &mut |name, record, _| {
+            if name == "." || name == ".." {
+                return true;
+            }
+            if skip != 0 {
+                skip -= 1;
+                return true;
+            }
+            if entries.len() >= max {
+                return false;
+            }
+            out_of_memory = entries.try_reserve(1).is_err();
+            if out_of_memory {
+                return false;
+            }
+            entries.push((
+                name,
+                if record.is_directory() {
+                    FileType::Dir
+                } else {
+                    FileType::File
+                },
+            ));
+            entries.len() < max
+        })
+        .await;
+        if out_of_memory {
+            return (Vec::new(), Err(FsError::OutOfMemory));
+        }
+        (entries, scanned)
     }
 }
 
@@ -309,7 +377,7 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
     /// The directory's "." record date. Without it every ISO 9660 directory
     /// stat'd as the epoch.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.mtime_ns
     }
 
@@ -335,14 +403,11 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let entries = scan_directory(&self.volume, &self.state).await?;
-            for (found_name, record, pos) in entries {
-                if names_match(&found_name, name) {
-                    let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
-                    return Ok(Arc::new(node) as Arc<dyn FileOps>);
-                }
-            }
-            Err(FsError::NotFound)
+            let (record, pos) = self
+                .find_record(|found, _| names_match(found, name))
+                .await?;
+            let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
+            Ok(Arc::new(node) as Arc<dyn FileOps>)
         })
     }
 
@@ -352,14 +417,11 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            let entries = scan_directory(&self.volume, &self.state).await?;
-            for (found_name, record, pos) in entries {
-                if names_match(&found_name, name) && record.is_directory() {
-                    let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
-                    return Ok(Arc::new(node) as Arc<dyn DirOps>);
-                }
-            }
-            Err(FsError::NotFound)
+            let (record, pos) = self
+                .find_record(|found, record| names_match(found, name) && record.is_directory())
+                .await?;
+            let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
+            Ok(Arc::new(node) as Arc<dyn DirOps>)
         })
     }
 
@@ -379,31 +441,23 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
-            let entries = scan_directory(&self.volume, &self.state).await?;
-            let mut out = Vec::new();
-            // Skip "." and ".." per the convention used elsewhere
-            // in NARF (memfs / FAT both omit them from
-            // `enumerate_async`); they're surfaced via `..`/`.` at
-            // the path-resolution layer instead.
-            let user_visible: Vec<_> = entries
-                .into_iter()
-                .filter(|(name, _, _)| name != "." && name != "..")
-                .collect();
-            for (i, (name, record, _)) in user_visible.into_iter().enumerate() {
-                if i < cursor {
-                    continue;
-                }
-                if out.len() >= max {
-                    break;
-                }
-                let ft = if record.is_directory() {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                };
-                out.push((name, ft));
+            let (entries, scanned) = self.list(cursor, max).await;
+            scanned.map(|()| entries)
+        })
+    }
+
+    /// `isofs_readdir`: the entries before a damaged record, whose error the
+    /// call at its position returns.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        Box::pin(async move {
+            let Some(ordinal) = dir_ordinal(pos) else {
+                return Ok(Vec::new());
+            };
+            let (entries, scanned) = self.list(ordinal, max).await;
+            if entries.is_empty() {
+                scanned?;
             }
-            Ok(out)
+            Ok(entries_from_ordinal(ordinal, entries))
         })
     }
 
@@ -439,12 +493,16 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
 // ── Directory scan ─────────────────────────────────────────────────
 
-/// Read a directory's entire extent into RAM and walk its records,
-/// returning `(name, record_header, (block, offset))` triples — the last
-/// being where the record sits (logical block, byte offset in it). ECMA-119 §9.1.1
-/// guarantees a record never crosses a logical-sector boundary, so
-/// a `length == 0` byte means "skip to the next sector". We honour
-/// that by aligning the cursor up to the next 2KiB boundary.
+/// Walk a directory's records and hand each to `visit` as
+/// `(name, record_header, (block, offset))`, the last being where the
+/// record sits (logical block, byte offset in it), until that returns
+/// `false`. A `length == 0` byte means "skip to the next sector"
+/// (ECMA-119 §9.1.1). The standard keeps a record within its sector;
+/// one that crosses into the next is taken too, as on Linux.
+///
+/// Sectors are read as the walk comes to them, so whatever comes before
+/// damage is visited. As in Linux `do_isofs_readdir`, a sector that
+/// cannot be read ends the directory and a malformed record is `EIO`.
 ///
 /// The PVD field (§8.4.18) gives us the root extent; nested
 /// directory records carry the same `(extent_lba, data_length)`
@@ -452,61 +510,70 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 async fn scan_directory<B: BlockDevice + 'static>(
     volume: &Arc<Iso9660Volume<B>>,
     state: &IrqSafeSpinLock<Iso9660NodeState>,
-) -> Result<Vec<(String, DirectoryRecord, (u64, u64))>, FsError> {
+    visit: &mut (dyn FnMut(String, DirectoryRecord, (u64, u64)) -> bool + Send),
+) -> Result<(), FsError> {
+    const HEADER: usize = core::mem::size_of::<DirectoryRecord>();
     let (extent_lba, data_length) = {
         let g = state.lock();
-        (g.extent_lba, g.data_length)
+        (u64::from(g.extent_lba), u64::from(g.data_length))
     };
-    if data_length == 0 {
-        return Ok(Vec::new());
-    }
-    let n_sectors = (data_length as usize).div_ceil(SECTOR_SIZE) as u32;
-    let body = read_extent(volume, extent_lba as u64, n_sectors).await?;
-
-    let mut out = Vec::new();
-    let mut offset: usize = 0;
-    let limit = core::cmp::min(body.len(), data_length as usize);
-    while offset < limit {
-        // Need at least a header byte to inspect.
-        if offset + 1 > body.len() {
-            break;
+    let mut sector = alloc::vec![0u8; SECTOR_SIZE];
+    let mut loaded = None;
+    let mut record = [0u8; u8::MAX as usize];
+    let mut offset = 0u64;
+    while offset < data_length {
+        let block = extent_lba + offset / SECTOR_SIZE as u64;
+        let within = (offset % SECTOR_SIZE as u64) as usize;
+        if !load_sector(volume, block, &mut sector, &mut loaded).await {
+            return Ok(());
         }
-        let length_byte = body[offset];
-        if length_byte == 0 {
-            // §9.1.1 — zero length marks "no more records in this
-            // sector". Round up to the next sector boundary and
-            // continue.
-            let next = (offset + SECTOR_SIZE) & !(SECTOR_SIZE - 1);
-            if next <= offset {
-                break;
-            }
-            offset = next;
+        let length = usize::from(sector[within]);
+        if length == 0 {
+            offset += (SECTOR_SIZE - within) as u64;
             continue;
         }
-        if (length_byte as usize) < core::mem::size_of::<DirectoryRecord>() {
-            // Malformed: header is shorter than the fixed prefix.
+        let head = length.min(SECTOR_SIZE - within);
+        record[..head].copy_from_slice(&sector[within..within + head]);
+        if head < length {
+            if !load_sector(volume, block + 1, &mut sector, &mut loaded).await {
+                return Ok(());
+            }
+            record[head..length].copy_from_slice(&sector[..length - head]);
+        }
+        if length < HEADER {
             return Err(FsError::Io(BlockError::IOError));
         }
-        if offset + length_byte as usize > body.len() {
+        let header = read_directory_record(&record, 0);
+        let id_end = HEADER + usize::from(header.file_identifier_length);
+        if length < id_end {
             return Err(FsError::Io(BlockError::IOError));
         }
-        let record = read_directory_record(&body, offset);
-        let id_off = offset + core::mem::size_of::<DirectoryRecord>();
-        let id_len = record.file_identifier_length as usize;
-        if id_off + id_len > body.len() {
-            return Err(FsError::Io(BlockError::IOError));
+        let name = decode_file_identifier(&record[HEADER..id_end]);
+        if !visit(name, header, (block, within as u64)) {
+            return Ok(());
         }
-        let id = &body[id_off..id_off + id_len];
-        let name = decode_file_identifier(id);
-        let pos = (
-            u64::from(extent_lba) + (offset / SECTOR_SIZE) as u64,
-            (offset % SECTOR_SIZE) as u64,
-        );
-        out.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-        out.push((name, record, pos));
-        offset += length_byte as usize;
+        offset += length as u64;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// `isofs_bread`: make `sector` hold sector `lba`, unless `loaded` says that it
+/// does. `false` when it cannot be read, as past the end of the device.
+async fn load_sector<B: BlockDevice + 'static>(
+    volume: &Iso9660Volume<B>,
+    lba: u64,
+    sector: &mut [u8],
+    loaded: &mut Option<u64>,
+) -> bool {
+    if *loaded == Some(lba) {
+        return true;
+    }
+    *loaded = None;
+    if lba >= volume.device.capacity_blocks() || volume.read_sector(lba, sector).await.is_err() {
+        return false;
+    }
+    *loaded = Some(lba);
+    true
 }
 
 /// Decode an ISO 9660 file identifier (ECMA-119 §7.6 / §9.1.11) to

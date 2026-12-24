@@ -93,7 +93,7 @@ impl DirectoryRecord {
     /// as Linux reports it for `st_atim`/`st_ctim`/`st_mtim`
     /// (`fs/isofs/inode.c::isofs_read_inode` → `iso_date`). See
     /// [`recording_time_ns`].
-    pub fn recording_time_ns(&self) -> u64 {
+    pub fn recording_time_ns(&self) -> i128 {
         recording_time_ns(&self.recording_date_time)
     }
 }
@@ -143,10 +143,9 @@ pub fn iso_date_seconds(date: &[u8; 7]) -> i64 {
     seconds
 }
 
-/// [`iso_date_seconds`] as wall-clock nanoseconds. A date before the epoch
-/// clamps to 0, since `narf_filesystem::InodeAttrs` is unsigned.
-pub fn recording_time_ns(date: &[u8; 7]) -> u64 {
-    u64::try_from(iso_date_seconds(date)).map_or(0, |s| s * 1_000_000_000)
+/// [`iso_date_seconds`] as wall-clock nanoseconds.
+pub fn recording_time_ns(date: &[u8; 7]) -> i128 {
+    i128::from(iso_date_seconds(date)) * 1_000_000_000
 }
 
 impl fmt::Debug for DirectoryRecord {

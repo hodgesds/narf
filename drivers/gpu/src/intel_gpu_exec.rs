@@ -470,6 +470,10 @@ impl ExecRequest {
             .try_reserve_exact(self.objects.iter().filter(|entry| entry.capture).count())
             .map_err(|_| FsError::OutOfMemory)?;
         for entry in &self.objects {
+            // A purged object has no pages to bind (i915_vma_pin: EFAULT).
+            if entry.object.is_purged() {
+                return Err(FsError::BadAddress);
+            }
             // Compatibility owns a separate private VM and uses one WB host
             // PAT for every leaf. Shared Xe handles retain explicit native
             // cache placement and optional VM ownership; passing a handle

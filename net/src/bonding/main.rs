@@ -13,6 +13,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_scheduler::narf_time::timer::msecs_to_jiffies;
+
 use super::{ad, alb, arp, monitor, sysfs, xmit};
 use super::{
     bond_by_id, bond_by_name, bond_of_ifindex, eth_random_addr, netdev_event, valid_ether_addr,
@@ -25,7 +27,8 @@ use super::{
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops;
-use crate::rtnl::rtnl_lock;
+use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
+use crate::rx_mode;
 
 /// `bond_slave_is_up`: `netif_running && netif_carrier_ok`. A device that
 /// never reported carrier counts as having it.
@@ -290,7 +293,29 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
 /// bond is up (`bond_hw_addr_flush` in `bond_close`). A slave that is not the
 /// active one may listen for the ARP monitor's solicitations
 /// (`bond_slave_ns_maddrs_add`).
+///
+/// A driver that waits may run a poll pass on top of this one, with the same
+/// rtnl owner. A mode changed there is left to the call below it.
 pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
+    {
+        let mut s = bond.state.lock();
+        if s.rx_syncing {
+            s.rx_changed = true;
+            return Ok(());
+        }
+        s.rx_syncing = true;
+    }
+    loop {
+        let result = bond_sync_rx_mode_once(bond);
+        let mut s = bond.state.lock();
+        if !core::mem::take(&mut s.rx_changed) {
+            s.rx_syncing = false;
+            return result;
+        }
+    }
+}
+
+fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
     // `(slave, gets the bond's mode, held now, wanted)`.
     let plan: Vec<(u32, bool, RxMode, RxMode)> = {
         let s = bond.state.lock();
@@ -633,6 +658,7 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
     }
     // `netdev_is_rx_handler_busy`: another master, MACsec or MACVLAN.
     if iface::netdev_rx_handler(slave_name).is_some()
+        || crate::macvlan::is_macvlan_port(slave.ifindex)
         || crate::netdev_adj::netdev_master_upper_dev_get(slave.ifindex).is_some()
     {
         link_ops::set_extack("Device is in use and cannot be enslaved");
@@ -758,12 +784,15 @@ fn bond_enslave_dev(
             return Err(e);
         }
     }
-    if let Err(e) = vlan_vids_add_by_dev(name, &bond.name) {
-        close();
-        return Err(e);
-    }
+    let vids = match vlan_vids_add_by_dev(name, &bond.name) {
+        Ok(vids) => vids,
+        Err(e) => {
+            close();
+            return Err(e);
+        }
+    };
     let detach = || {
-        vlan_vids_del_by_dev(name, &bond.name);
+        vlan_vids_del(name, &vids);
         close();
     };
     if let Err(e) = iface::netdev_rx_handler_register(name, xmit::bond_handle_frame) {
@@ -782,7 +811,7 @@ fn bond_enslave_dev(
         detach();
         return Err(e);
     }
-    add_slave(bond, slave);
+    add_slave(bond, slave, vids);
     // From here on the slave is one like the others: a failure releases it.
     if let Err(e) = bond_sync_rx_mode(bond) {
         let _ = bond_release_one(bond, slave.ifindex, None, None, false, false);
@@ -806,8 +835,8 @@ fn bond_enslave_dev(
 }
 
 /// Put the opened device on the bond's list with its initial link state and
-/// role.
-fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
+/// role. `vids` are the VLAN ids registered on it for the bond.
+fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot, vids: Vec<(u16, u16)>) {
     let dev = iface::lookup_ifindex(slave.ifindex);
     let up = dev.as_ref().is_some_and(slave_dev_is_up);
     let bond_mac = bond.dev().map(|d| d.mac).unwrap_or_default();
@@ -833,6 +862,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
         prio: 0,
         queue_id: 0,
         rx: RxMode::default(),
+        vids,
         tlb_load: 0,
         ad: ad::AdSlave::default(),
         arp: arp::Times::default(),
@@ -872,25 +902,71 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot) {
     s.slaves.push(new);
 }
 
+/// `NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_HW_VLAN_STAG_FILTER`.
+pub(super) const BOND_VLAN_FILTER: u64 = (1 << 9) | (1 << 47);
+
 /// `vlan_vids_add_by_dev(dev, by_dev)`: the VLAN ids of the bond go into the
-/// new slave's filter; the first failure takes them out again.
-fn vlan_vids_add_by_dev(name: &str, by: &str) -> Result<(), i32> {
-    let vids = iface::vlan_vids(by);
+/// new slave's filter, those of a protocol the bond filters
+/// (`vlan_hw_filter_capable`). Returns them; the first failure takes them out
+/// again.
+fn vlan_vids_add_by_dev(name: &str, by: &str) -> Result<Vec<(u16, u16)>, i32> {
+    let active = iface::active_features(by).unwrap_or(0);
+    let mut vids = iface::vlan_vids(by);
+    vids.retain(|(proto, _)| iface::vlan_filter_active(active, *proto));
     for (i, (proto, vid)) in vids.iter().enumerate() {
         if let Err(e) = iface::vlan_vid_add(name, *proto, *vid) {
-            for (proto, vid) in vids[..i].iter().rev() {
-                let _ = iface::vlan_vid_del(name, *proto, *vid);
-            }
+            vlan_vids_del(name, &vids[..i]);
             return Err(e);
+        }
+    }
+    Ok(vids)
+}
+
+/// `vlan_vids_del_by_dev`: what the slave was given for the bond, no other
+/// reference on the same id.
+fn vlan_vids_del(name: &str, vids: &[(u16, u16)]) {
+    for (proto, vid) in vids.iter().rev() {
+        let _ = iface::vlan_vid_del(name, *proto, *vid);
+    }
+}
+
+/// `bond_vlan_rx_add_vid`: a VLAN id registered on the bond goes to every
+/// slave; the first that refuses it takes it from the others again.
+fn bond_vlan_rx_add_vid(bond: &BondDev, proto: u16, vid: u16) -> Result<(), i32> {
+    let _rtnl = rtnl_lock();
+    for name in slave_names(bond) {
+        match iface::vlan_vid_add(&name, proto, vid) {
+            Ok(()) => {
+                let mut s = bond.state.lock();
+                if let Some(sl) = s.slaves.iter_mut().find(|sl| sl.name == name) {
+                    sl.vids.push((proto, vid));
+                }
+            }
+            // The device left the registry and is about to be released.
+            Err(_) if iface::lookup(&name).is_none() => {}
+            Err(e) => {
+                bond_vlan_rx_kill_vid(bond, proto, vid);
+                return Err(e);
+            }
         }
     }
     Ok(())
 }
 
-/// `vlan_vids_del_by_dev`.
-fn vlan_vids_del_by_dev(name: &str, by: &str) {
-    for (proto, vid) in iface::vlan_vids(by) {
-        let _ = iface::vlan_vid_del(name, proto, vid);
+/// `bond_vlan_rx_kill_vid`: the slaves that were given the id lose it.
+fn bond_vlan_rx_kill_vid(bond: &BondDev, proto: u16, vid: u16) {
+    let _rtnl = rtnl_lock();
+    let names: Vec<String> = {
+        let mut s = bond.state.lock();
+        let held = s.slaves.iter_mut().filter_map(|sl| {
+            let at = sl.vids.iter().position(|have| *have == (proto, vid))?;
+            sl.vids.remove(at);
+            Some(sl.name.clone())
+        });
+        held.collect()
+    };
+    for name in names {
+        let _ = iface::vlan_vid_del(&name, proto, vid);
     }
 }
 
@@ -983,7 +1059,7 @@ pub(super) fn bond_release_one(
         netdev_event(&bond.name, nn::NETDEV_RELEASE);
     }
     bond_compute_features(bond);
-    vlan_vids_del_by_dev(&slave.name, &bond.name);
+    vlan_vids_del(&slave.name, &slave.vids);
     let _ = push_rx_mode(ifindex, &mut slave.rx, &RxMode::default());
     // "close slave before restoring its mac address"
     if iface::lookup_ifindex(ifindex).is_some_and(|d| d.link_up) {
@@ -1088,15 +1164,29 @@ pub(super) struct BondControl {
 }
 
 impl iface::DeviceControl for BondControl {
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+
+    fn configures_under_rtnl(&self) -> bool {
+        true
+    }
+
+    /// Nothing waits here: a receive mode comes from the receive path too,
+    /// which an rtnl holder may be waiting for (`crate::rx_mode`).
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let bond = bond_by_id(self.id).ok_or(ENODEV)?;
-        let _rtnl = rtnl_lock();
-        let dev = bond.dev().ok_or(ENODEV)?;
-        if config.mtu != dev.mtu {
-            bond_change_mtu(&bond, config.mtu, dev.mtu)?;
-        }
-        if config.mac != dev.mac {
-            bond_set_mac_address(&bond, config.mac, dev.mac)?;
+        // The MTU and the address change with rtnl held since before `config`
+        // was made. Without it only the receive mode is new, and the address
+        // in `config` may be an old one by now.
+        if rtnl_is_held() {
+            let dev = bond.dev().ok_or(ENODEV)?;
+            if config.mtu != dev.mtu {
+                bond_change_mtu(&bond, config.mtu, dev.mtu)?;
+            }
+            if config.mac != dev.mac {
+                bond_set_mac_address(&bond, config.mac, dev.mac)?;
+            }
         }
         let mode = RxMode {
             promisc: config.promiscuous,
@@ -1107,15 +1197,15 @@ impl iface::DeviceControl for BondControl {
                 .map(|a| (a.addr, a.unicast))
                 .collect(),
         };
-        let changed = {
-            let mut s = bond.state.lock();
-            let changed = s.rx_mode != mode;
-            s.rx_mode = mode;
-            changed
+        bond.state.lock().rx_mode = mode;
+        let Some(_rtnl) = rtnl_trylock() else {
+            rx_mode::defer(bond.ifindex, 1);
+            return Ok(());
         };
-        if changed {
-            // `ndo_change_rx_flags` and `ndo_set_rx_mode` return nothing.
-            let _ = bond_sync_rx_mode(&bond);
+        // `ndo_change_rx_flags` and `ndo_set_rx_mode` return nothing. A slave
+        // in the middle of another change is told later.
+        if bond_sync_rx_mode(&bond) == Err(EBUSY) {
+            rx_mode::defer(bond.ifindex, msecs_to_jiffies(100));
         }
         Ok(())
     }
@@ -1130,6 +1220,22 @@ impl iface::DeviceControl for BondControl {
             return requested;
         }
         bond.dev().map_or(requested, |d| d.mac)
+    }
+}
+
+/// The VLAN filter operations of `bond_netdev_ops`; the core calls them for
+/// the first and the last user of an id.
+impl crate::nic::NicControl for BondControl {
+    fn vlan_rx_add_vid(&self, proto: u16, vid: u16) -> crate::nic::Result<()> {
+        let bond = bond_by_id(self.id).ok_or(ENODEV)?;
+        bond_vlan_rx_add_vid(&bond, proto, vid)
+    }
+    fn vlan_rx_kill_vid(&self, proto: u16, vid: u16) -> crate::nic::Result<()> {
+        if let Some(bond) = bond_by_id(self.id) {
+            bond_vlan_rx_kill_vid(&bond, proto, vid);
+            alb::clear_vlan(&bond, vid);
+        }
+        Ok(())
     }
 }
 

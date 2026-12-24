@@ -574,6 +574,11 @@ mod wave3_exfat_entryset_tests {
     }
 }
 
+// 1980-01-01T00:00:00Z and 2107-12-31T23:59:59Z in Unix seconds:
+// `EXFAT_MIN_TIMESTAMP_SECS` and `EXFAT_MAX_TIMESTAMP_SECS`.
+pub(crate) const MIN_SEC: u64 = 315_532_800;
+pub(crate) const MAX_SEC: u64 = 4_354_819_199;
+
 /// Encode wall-clock nanoseconds since the epoch as an exFAT
 /// timestamp (§7.4.8) plus its 10 ms increment, in UTC (the caller
 /// stamps the UTC-offset byte `EXFAT_TZ_VALID | 0`). Values before
@@ -582,9 +587,6 @@ mod wave3_exfat_entryset_tests {
 /// `exfat_set_entry_time` clamps to the timestamp range.
 pub fn unix_ns_to_exfat(ns: u64) -> (u32, u8) {
     const NS: u64 = 1_000_000_000;
-    // 1980-01-01T00:00:00Z and 2107-12-31T23:59:59Z in Unix seconds.
-    const MIN_SEC: u64 = 315_532_800;
-    const MAX_SEC: u64 = 4_354_819_199;
     let sec = (ns / NS).clamp(MIN_SEC, MAX_SEC);
     let centis = if sec == MAX_SEC && ns / NS > MAX_SEC {
         0

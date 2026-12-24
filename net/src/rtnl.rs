@@ -49,7 +49,12 @@ static CONTENDED: AtomicU64 = AtomicU64::new(0);
 const CPU_OWNER: u64 = 1 << 63;
 
 /// The identity [`rtnl_lock`] records: the polling task, else the CPU.
+///
+/// A kernel task the timer moves during the lookup would get the id of whatever
+/// runs on the CPU it left. That task could then enter as the owner, and this
+/// one would wait for itself when it nests.
 fn current_owner() -> u64 {
+    let _stay = narf_scheduler::stackful::preempt_disable();
     let task = narf_scheduler::current_task_id().raw();
     if task != 0 {
         task
@@ -152,6 +157,13 @@ pub fn assert_rtnl() {
 /// Acquisitions that had to wait for another owner (diagnostics).
 pub fn rtnl_contended() -> u64 {
     CONTENDED.load(Ordering::Relaxed)
+}
+
+/// The lock as another task holds it, for tests; `None` while it is taken.
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __lock_as_other_for_test() -> Option<RtnlGuard> {
+    try_acquire(CPU_OWNER - 11)
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

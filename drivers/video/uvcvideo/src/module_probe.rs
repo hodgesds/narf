@@ -716,7 +716,7 @@ impl Device {
                     f.format_index == accepted.format_index && f.pixel_fmt == PixelFmt::StreamBased
                 });
                 state.reassembler = FrameReassembler::with_config(ReassemblyConfig {
-                    max_frame_size: accepted.max_video_frame_size,
+                    max_frame_size: negotiate::negotiated_frame_limit(&state.formats, &accepted),
                     stream_based,
                     framing_info: accepted.framing_info,
                 });

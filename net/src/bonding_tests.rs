@@ -121,6 +121,19 @@ fn newlink_as(name: &str, data: &[u8]) -> Result<(), i32> {
     (ops.newlink)(&req(name), Some(data)).map(|_| ())
 }
 
+/// `ip link add link bondt0 name <name> type vlan id <vid>`.
+fn add_vlan(name: &str, vid: u16) -> Result<(), i32> {
+    let mut data = Vec::new();
+    attr(&mut data, 1, &vid.to_ne_bytes());
+    let ops = rtnl_link_ops_get("vlan").ok_or(-1)?;
+    let req = LinkReq {
+        ifname: Some(name),
+        link: iface::ifindex_of(BOND),
+        ..LinkReq::default()
+    };
+    (ops.newlink)(&req, Some(&data)).map(|_| ())
+}
+
 fn teardown() {
     bonding::__reset_for_test();
     bonding::__set_manual_works_for_test(false);
@@ -664,16 +677,7 @@ fn smoke_bond_tagged_frame_reaches_vlan() -> TestResult {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
         enslave_and_up()?;
         crate::tcp_stack::init();
-        // ip link add link bondt0 name bondt0.100 type vlan id 100
-        let mut data = Vec::new();
-        attr(&mut data, 1, &100u16.to_ne_bytes());
-        let ops = rtnl_link_ops_get("vlan").ok_or("vlan kind not registered")?;
-        let vreq = LinkReq {
-            ifname: Some(VLAN),
-            link: iface::ifindex_of(BOND),
-            ..LinkReq::default()
-        };
-        (ops.newlink)(&vreq, Some(&data)).map_err(|_| "vlan newlink")?;
+        add_vlan(VLAN, 100).map_err(|_| "vlan newlink")?;
         if !iface::set_link_state(VLAN, true) {
             return Err("vlan up");
         }
@@ -711,6 +715,37 @@ fn smoke_bond_tagged_frame_reaches_vlan() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/bonding", smoke_bond_tagged_frame_reaches_vlan);
+
+/// `check_vlan_id` comes before the exact delivery of a backup slave's frame:
+/// a socket bound to the slave sees a VLAN id that no device takes as
+/// PACKET_OTHERHOST, an untagged and a priority-tagged frame as PACKET_HOST.
+fn smoke_bond_backup_slave_socket_packet_type() -> TestResult {
+    use crate::raw_sock::{PacketSock, PACKET_HOST, PACKET_OTHERHOST, SOCK_RAW};
+    let sock = PacketSock::create(0, SOCK_RAW, 0, 212_992);
+    let r = (|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        crate::tcp_stack::init();
+        let index = iface::ifindex_of(S1).ok_or("s1 gone")?;
+        sock.bind(None, index as i32, 0x0800u16.to_be())
+            .map_err(|_| "bind")?;
+        let plain = frame(mac_of(S1));
+        for (mut f, want) in [
+            (plain.clone(), PACKET_HOST),
+            (crate::vlan_reinsert(&plain, 200), PACKET_OTHERHOST),
+            (crate::vlan_reinsert(&plain, 0), PACKET_HOST),
+        ] {
+            crate::tcp_stack::rx_handler(S1, &mut f);
+            if sock.recv(false).map(|r| r.pkttype) != Ok(want) {
+                return Err("wrong packet type on a backup slave");
+            }
+        }
+        Ok(())
+    })();
+    sock.release();
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_backup_slave_socket_packet_type);
 
 /// The up and down delays count rounds of the monitor
 /// (`bond_miimon_inspect`), rounded down to its interval.
@@ -946,6 +981,7 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("resend_igmp", "256", EINVAL),
             ("resend_igmp", "0", Ok(())),
             ("lp_interval", "0", EINVAL),
+            ("lp_interval", "2147483648", EINVAL),
             ("lp_interval", "2147483647", Ok(())),
             ("all_slaves_active", "2", EINVAL),
             ("all_slaves_active", "0", Ok(())),
@@ -1236,6 +1272,26 @@ fn smoke_bond_delete_with_works_pending() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_delete_with_works_pending);
 
+/// The workqueue of a deleted bond serves the next one.
+fn smoke_bond_workqueues_are_used_again() -> TestResult {
+    result((|| {
+        const ROUNDS: usize = 8;
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        bonding::__reset_for_test();
+        let before = bonding::__free_workqueues_for_test();
+        for _ in 0..ROUNDS {
+            newlink(&bond_data(bonding::BOND_MODE_ACTIVEBACKUP)).map_err(|_| "newlink")?;
+            bonding::__reset_for_test();
+        }
+        // A work of an earlier test may give one back meanwhile.
+        if before == 0 || bonding::__free_workqueues_for_test() >= before + ROUNDS {
+            return Err("every bond made a workqueue of its own");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_workqueues_are_used_again);
+
 /// A bond stays in its network namespace and goes with it.
 fn smoke_bond_namespace() -> TestResult {
     const OTHER_NS: u64 = 0xb0d2;
@@ -1249,9 +1305,22 @@ fn smoke_bond_namespace() -> TestResult {
         if iface::dev_change_net_namespace("bondn0", 0) != Err(22) {
             return Err("moving a bond to another namespace not -EINVAL");
         }
-        bonding::net_exit(OTHER_NS);
+        crate::netlink_route::link_ops::remove_namespace(OTHER_NS);
         if bonding::is_bond_master("bondn0") || iface::lookup("bondn0").is_some() {
             return Err("the bond outlived its namespace");
+        }
+        // `ip link add bondn0 netns other type bond`: made there, as it could
+        // not move.
+        let ops = rtnl_link_ops_get("bond").ok_or("ops")?;
+        let elsewhere = LinkReq {
+            target_ns: Some(OTHER_NS),
+            ..req("bondn0")
+        };
+        (ops.newlink)(&elsewhere, None).map_err(|_| "newlink for another namespace")?;
+        let ns = iface::lookup("bondn0").map(|d| d.net_ns_id);
+        crate::netlink_route::link_ops::remove_namespace(OTHER_NS);
+        if ns != Some(OTHER_NS) {
+            return Err("the bond was not made in the namespace it is for");
         }
         Ok(())
     })())
@@ -2313,6 +2382,69 @@ fn smoke_bond_balance_alb() -> TestResult {
 }
 kernel_test_in!("net/bonding", smoke_bond_balance_alb);
 
+/// `bond_alb_clear_vlan`: the clients of a VLAN that is deleted are not told
+/// of another slave when theirs fails; those of one that stays are.
+fn smoke_bond_alb_forgets_a_vlan() -> TestResult {
+    const VLAN: &str = "bondt0.105";
+    /// How many tagged updates the client got after its slave failed.
+    fn told(delete: bool) -> Result<usize, &'static str> {
+        setup(bonding::BOND_MODE_ALB)?;
+        crate::tcp_stack::init();
+        // The tag stays beside the frame, as with slaves that insert it.
+        for name in [S0, S1] {
+            let offloads = crate::OffloadCapabilities {
+                vlan_insert: true,
+                ..crate::OffloadCapabilities::default()
+            };
+            iface::set_offloads(name, offloads);
+        }
+        enslave_and_up()?;
+        add_vlan(VLAN, 105).map_err(|_| "vlan newlink")?;
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: CLIENT1.0,
+            spa: CLIENT1.1,
+            tha: [0; 6],
+            tpa: ARP_ADDR,
+        };
+        let mut f = [0u8; 42];
+        let _ = crate::pkt::build_arp_reply(&mut f, MAC0, ARP_ADDR, &request);
+        let meta = crate::TxMeta {
+            vlan_tag: Some(105),
+            ..crate::TxMeta::default()
+        };
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        dev.xmit_meta(&f, meta).map_err(|_| "ARP reply")?;
+        alb_ticks(50)?;
+        if delete {
+            let ops = rtnl_link_ops_get("vlan").ok_or("vlan ops")?;
+            (ops.dellink.ok_or("vlan dellink")?)(VLAN).map_err(|_| "vlan dellink")?;
+        }
+        TX0.lock().clear();
+        TX1.lock().clear();
+        carrier(S0, false);
+        poll(1)?;
+        alb_ticks(30)?;
+        let tx = TX1.lock();
+        let tagged = |f: &&Vec<u8>| f[..6] == CLIENT1.0 && f[12..16] == [0x81, 0, 0, 105];
+        Ok(tx.iter().filter(tagged).count())
+    }
+    let r = (|| {
+        iface::unregister(VLAN);
+        if told(false)? == 0 {
+            return Err("the client in a VLAN was not told its new slave");
+        }
+        iface::unregister(VLAN);
+        if told(true)? != 0 {
+            return Err("a client in a deleted VLAN is still told");
+        }
+        Ok(())
+    })();
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_alb_forgets_a_vlan);
+
 /// The payload of the first attribute `kind` in `raw`.
 fn find_attr(raw: &[u8], kind: u16) -> Option<Vec<u8>> {
     let mut off = 0;
@@ -2619,3 +2751,258 @@ fn smoke_bond_xstats() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_xstats);
+
+/// `rtnetlink_event`: a failover is an `RTM_NEWLINK` with its `IFLA_EVENT` for
+/// the bond and for the VLAN device on it; enslaving and releasing
+/// (`NETDEV_JOIN`, `NETDEV_RELEASE`) send none of their own.
+fn smoke_bond_link_messages() -> TestResult {
+    use crate::netdev_notifier as nn;
+    use crate::netlink_route::{self, IFLA_EVENT, RTM_NEWLINK};
+    const VLAN: &str = "bondt0.101";
+    // The device and the event of each message; 0 for none.
+    static SEEN: IrqSafeSpinLock<Vec<(&'static str, u8)>> = IrqSafeSpinLock::new(Vec::new());
+    fn sink(_net_ns_id: u64, _group_mask: u32, message: &[u8]) {
+        let kind = u16::from_ne_bytes([message[4], message[5]]);
+        let about = |name: &str| {
+            message
+                .windows(name.len() + 1)
+                .any(|w| w[..name.len()] == *name.as_bytes() && w[name.len()] == 0)
+        };
+        let Some(name) = [VLAN, BOND].into_iter().find(|name| about(name)) else {
+            return;
+        };
+        let mut tail = Vec::new();
+        attr(&mut tail, IFLA_EVENT, &0u32.to_ne_bytes());
+        let (head, value) = message.split_at(message.len() - 4);
+        let mut event = 0;
+        if head.ends_with(&tail[..4]) {
+            event = value.iter().copied().max().unwrap_or(0);
+        }
+        if kind == RTM_NEWLINK {
+            SEEN.lock().push((name, event));
+        }
+    }
+    let prior = netlink_route::install_event_sink(sink);
+    let r = (|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        add_vlan(VLAN, 101).map_err(|_| "vlan newlink")?;
+        SEEN.lock().clear();
+        carrier(S0, false);
+        poll(1)?;
+        for name in [BOND, VLAN] {
+            // IFLA_EVENT_BONDING_FAILOVER.
+            if !SEEN.lock().contains(&(name, 3)) {
+                return Err("no RTM_NEWLINK for a failover");
+            }
+        }
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        SEEN.lock().clear();
+        for (event, want) in [
+            (nn::NETDEV_JOIN, 0),
+            (nn::NETDEV_RELEASE, 0),
+            (nn::NETDEV_UP, 0),
+            (nn::NETDEV_CHANGEADDR, 1),
+        ] {
+            netlink_route::rtnetlink_event(event, &dev);
+            if SEEN.lock().len() != want {
+                return Err("wrong events are RTM_NEWLINK messages");
+            }
+        }
+        Ok(())
+    })();
+    match prior {
+        Some(prior) => {
+            netlink_route::install_event_sink(prior);
+        }
+        None => netlink_route::clear_event_sink(),
+    }
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_link_messages);
+
+/// `netdev_is_rx_handler_busy`: a device with a macvlan on it cannot be
+/// enslaved, and a slave takes no macvlan.
+fn smoke_bond_macvlan_port_is_busy() -> TestResult {
+    const MACVLAN: &str = "bondtmv0";
+    fn add_macvlan() -> Result<(), i32> {
+        let ops = rtnl_link_ops_get("macvlan").ok_or(-1)?;
+        let req = LinkReq {
+            ifname: Some(MACVLAN),
+            link: iface::ifindex_of(S0),
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map(|_| ())
+    }
+    fn del_macvlan() {
+        if let Some(dellink) = rtnl_link_ops_get("macvlan").and_then(|ops| ops.dellink) {
+            let _ = dellink(MACVLAN);
+        }
+    }
+    del_macvlan();
+    let r = (|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        add_macvlan().map_err(|_| "macvlan newlink")?;
+        if bonding::enslave(BOND, S0) != Err(16) {
+            return Err("enslaving a device with a macvlan not -EBUSY");
+        }
+        del_macvlan();
+        bonding::enslave(BOND, S0).map_err(|_| "enslave s0")?;
+        if add_macvlan() != Err(16) {
+            return Err("a macvlan on a slave not -EBUSY");
+        }
+        Ok(())
+    })();
+    del_macvlan();
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_macvlan_port_is_busy);
+
+/// `capable(CAP_NET_ADMIN)`: the actor's settings, the keys and the partner
+/// of an 802.3ad bond read empty for others; the rest does not.
+fn smoke_bond_sysfs_ad_needs_net_admin() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_8023AD)?;
+        for (attr, admin, other) in [
+            ("ad_actor_sys_prio", "65535\n", ""),
+            ("ad_actor_system", "00:00:00:00:00:00\n", ""),
+            ("ad_user_port_key", "0\n", ""),
+            ("ad_actor_key", "0\n", ""),
+            ("ad_partner_key", "0\n", ""),
+            ("ad_aggregator", "0\n", "0\n"),
+            ("ad_num_ports", "0\n", "0\n"),
+        ] {
+            let read = |net_admin| bonding::bonding_sysfs_show(BOND, attr, net_admin);
+            if read(true).as_deref() != Some(admin) || read(false).as_deref() != Some(other) {
+                return Err(attr);
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_sysfs_ad_needs_net_admin);
+
+/// `bond_vlan_rx_add_vid` / `bond_vlan_rx_kill_vid`: a VLAN made on the bond
+/// after the slaves joined reaches their filters, and a slave gives back what
+/// it was given and nothing else.
+fn smoke_bond_vlan_ids_follow_to_slaves() -> TestResult {
+    const VLAN: &str = "bondt0.102";
+    const VID: (u16, u16) = (0x8100, 102);
+    const VID0: (u16, u16) = (0x8100, 0);
+    let vids = |name: &str| iface::vlan_vids(name);
+    let r = (|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        // Somebody else's reference on the same id.
+        iface::vlan_vid_add(S0, VID.0, VID.1).map_err(|_| "vid of s0")?;
+        enslave_and_up()?;
+        // A bond that is up holds id 0, as any device that filters.
+        if vids(S1) != [VID0] {
+            return Err("id 0 of the bond is not on the slave");
+        }
+        add_vlan(VLAN, VID.1).map_err(|_| "vlan newlink")?;
+        if vids(S1) != [VID0, VID] {
+            return Err("a new VLAN's id did not reach the slave");
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if !vids(S1).is_empty() {
+            return Err("a released slave kept an id of the bond");
+        }
+        bonding::enslave(BOND, S1).map_err(|_| "enslave s1 again")?;
+        if vids(S1) != [VID0, VID] {
+            return Err("a new slave did not get the bond's ids");
+        }
+        let ops = rtnl_link_ops_get("vlan").ok_or("vlan ops")?;
+        (ops.dellink.ok_or("vlan dellink")?)(VLAN).map_err(|_| "vlan dellink")?;
+        if vids(S1) != [VID0] || vids(S0) != [VID, VID0] {
+            return Err("deleting the VLAN took the wrong ids from the slaves");
+        }
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        if vids(S0) != [VID] {
+            return Err("the release took a reference the bond did not have");
+        }
+        Ok(())
+    })();
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_vlan_ids_follow_to_slaves);
+
+/// A device that filters VLAN ids and takes none.
+#[derive(Debug)]
+struct NoVlan;
+impl iface::DeviceControl for NoVlan {
+    fn configure(&self, _: &iface::DeviceConfig) -> Result<(), i32> {
+        Ok(())
+    }
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+}
+impl crate::nic::NicControl for NoVlan {}
+
+/// An id that one slave refuses is taken back from the others, and the VLAN
+/// device is not made.
+fn smoke_bond_vlan_id_refused_by_a_slave() -> TestResult {
+    const VLAN: &str = "bondt0.103";
+    const CTAG_FILTER: u64 = 1 << 9;
+    result((|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        iface::set_device_control(S1, alloc::sync::Arc::new(NoVlan));
+        iface::set_hw_features(S1, CTAG_FILTER, CTAG_FILTER);
+        bonding::enslave(BOND, S0).map_err(|_| "enslave s0")?;
+        bonding::enslave(BOND, S1).map_err(|_| "enslave s1")?;
+        if add_vlan(VLAN, 103) != Err(95) || iface::lookup(VLAN).is_some() {
+            return Err("a VLAN that a slave refuses was made");
+        }
+        for name in [BOND, S0, S1] {
+            if !iface::vlan_vids(name).is_empty() {
+                return Err("an id is left after the refusal");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_vlan_id_refused_by_a_slave);
+
+/// A receive mode set while somebody else holds rtnl does not wait for it, as
+/// it may come from a poll pass that the holder waits for: the bond keeps it
+/// and the slave gets it once rtnl is free.
+fn smoke_bond_rx_mode_does_not_wait_for_rtnl() -> TestResult {
+    const GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x78];
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        let index = iface::ifindex_of(BOND).ok_or("bond gone")?;
+        let slave = iface::ifindex_of(S0).ok_or("s0 gone")?;
+        let has_group = |ifindex: u32| {
+            let addrs = iface::dev_hw_addrs(0, ifindex);
+            addrs.iter().any(|a| a.addr == GROUP)
+        };
+        let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
+        let promisc = iface::dev_set_promiscuity(0, index, 1);
+        let group = iface::dev_hw_addr_add(0, index, GROUP, false);
+        let early = has_group(slave);
+        drop(other);
+        if promisc.is_err() || group.is_err() {
+            return Err("the receive mode was refused while rtnl was taken");
+        }
+        if early {
+            return Err("a slave was changed without rtnl");
+        }
+        if iface::dev_promisc_counts(0, index) != Some((1, 0)) || !has_group(index) {
+            return Err("the bond did not keep its receive mode");
+        }
+        if !crate::rx_mode::__run_for_test() {
+            return Err("the deferred receive mode was not passed on");
+        }
+        if iface::dev_promisc_counts(0, slave) != Some((1, 0)) || !has_group(slave) {
+            return Err("the slave did not get the receive mode");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_rx_mode_does_not_wait_for_rtnl);

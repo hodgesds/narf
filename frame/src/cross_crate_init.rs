@@ -529,9 +529,9 @@ fn install_procfs_net_hooks() {
 
     // /proc/net/bonding/<dev> (#4074): net owns the bond state,
     // filesystem owns the proc registry.
-    fn bond_proc_add(name: &str) {
+    fn bond_proc_add(name: &str, net_ns_id: u64) {
         let path = alloc::format!("net/bonding/{name}");
-        narf_filesystem::procfs::net::register_named_table(&path, name, |name| {
+        narf_filesystem::procfs::net::register_named_table(&path, name, net_ns_id, |name| {
             narf_net::bonding::proc_dev_show(name, caller_net_admin())
         });
     }
@@ -588,6 +588,7 @@ fn install_procfs_net_hooks() {
     narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
         open: narf_drivers_virtio::vhost_model::vhost_open,
         close: narf_drivers_virtio::vhost_model::vhost_close,
+        owned: narf_drivers_virtio::vhost_model::vhost_owned,
         ioctl: narf_drivers_virtio::vhost_model::vhost_ioctl_bytes,
     });
     // Builtin virtio leaf drivers claim bound mmio devices.

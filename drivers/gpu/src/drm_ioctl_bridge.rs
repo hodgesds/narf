@@ -8044,7 +8044,7 @@ type PlaneRects = ((i32, i32, u32, u32), (u32, u32, u32, u32));
 /// scaling or positioning a plane cannot do with EINVAL, and a framebuffer
 /// smaller than its viewport with ENOSPC (drm_crtc_check_viewport).
 /// `Ok` on cards without native planes.
-fn check_native_plane(
+pub(crate) fn check_native_plane(
     card: &crate::drm::card::Card,
     fb_id: u32,
     mode: Option<crate::Mode>,
@@ -8055,6 +8055,16 @@ fn check_native_plane(
         return Ok(());
     };
     let fb = card.framebuffer(fb_id).map_err(|_| FsError::NotFound)?;
+    // ADDFB2 creates independent objects, including small cursor buffers.
+    // The inherited Phoenix pipe's geometry is a scanout requirement:
+    // reject it here before SETCRTC/atomic preparation can pin the BO.
+    #[cfg(feature = "amdgpu")]
+    if crate::amdgpu_native_kms::linear_gem_card(card)
+        && crate::amdgpu_phoenix_kms::registered()
+        && !crate::amdgpu_phoenix_kms::framebuffer_admitted(fb.pitch, fb.width, fb.height)
+    {
+        return Err(invalid_at(line!()));
+    }
     if !formats.contains(&(fb.format as u32)) {
         return Err(invalid_at(line!()));
     }
@@ -8858,6 +8868,16 @@ fn handle_page_flip_decoded(
                 |at: u32, len: u32, max: u32| at.checked_add(len).is_some_and(|end| end <= max);
             within(p.src.0, p.src.2, fb.width) && within(p.src.1, p.src.3, fb.height)
         }));
+        // A committed viewport fitting inside the new BO does not prove
+        // Phoenix's exact inherited extent/pitch. Check that even when
+        // flip_fits or the synthesized placement would skip the usual
+        // native-plane validation below, before pins or CRTC state change.
+        #[cfg(feature = "amdgpu")]
+        if crate::amdgpu_native_kms::linear_gem_card(&card)
+            && crate::amdgpu_phoenix_kms::registered()
+        {
+            check_native_plane(&card, req.fb_id, mode, (x, y), None)?;
+        }
         match fits {
             Some(true) => {}
             Some(false) => return Err(FsError::NoSpace),
@@ -10278,6 +10298,10 @@ fn present_intel_frame(card_index: u32, frame: &IntelFrame) -> Result<(), FsErro
     }
     const GPU_FENCE_TIMEOUT_MS: u64 = 15_000;
     let object = &frame.object;
+    // A purged object has a size and no pages: EFAULT, as pinning one is.
+    if object.is_purged() {
+        return Err(FsError::BadAddress);
+    }
     for fence in object.dma_buf.resv.fences(DmaResvUsage::Write) {
         if !fence.is_signalled() && !fence.wait(GPU_FENCE_TIMEOUT_MS) {
             return Err(FsError::Busy);
@@ -10315,7 +10339,8 @@ fn present_intel_frame(card_index: u32, frame: &IntelFrame) -> Result<(), FsErro
 
 /// Copy up to `len` bytes of line `row` (at `row * pitch`) of an object of
 /// `size` bytes in 4 KiB `pages` to `dst`, crossing page boundaries; bytes
-/// past the object's end are not read. Returns the bytes copied.
+/// past the object's end or the last of `pages` are not read. Returns the
+/// bytes copied.
 ///
 /// # Safety
 /// `pages` are live frames of the object, retained for the call, and `dst`
@@ -10335,14 +10360,16 @@ pub(crate) unsafe fn copy_object_row(
     while done < len {
         let at = start + done as u64;
         let n = (4096 - (at % 4096) as usize).min(len - done);
-        let src =
-            narf_memory::PhysAddr::new(pages[(at / 4096) as usize] + at % 4096).kernel_ptr::<u8>();
+        let Some(page) = pages.get((at / 4096) as usize) else {
+            break;
+        };
+        let src = narf_memory::PhysAddr::new(page + at % 4096).kernel_ptr::<u8>();
         // SAFETY: `src..src + n` lies in one of the object's pages; `dst`
         // has `len` bytes (caller contract).
         unsafe { core::ptr::copy_nonoverlapping(src, dst.add(done), n) };
         done += n;
     }
-    len
+    done
 }
 #[cfg(not(feature = "intel"))]
 fn present_intel_frame(_card_index: u32, frame: &IntelFrame) -> Result<(), FsError> {

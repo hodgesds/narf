@@ -1206,6 +1206,7 @@ fn delegated_admin_can_set_mtu_but_unprivileged_socket_gets_eperm() -> narf_kern
             cap_ack: true,
             strict_check: false,
             net_admin: false,
+            nets: None,
         },
     )
     .unwrap();
@@ -1989,3 +1990,254 @@ fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
     }
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", carrier_change_multicasts_newlink);
+
+/// A sender that may use the namespaces `Fd(1)` and `Pid(1)` name and not that
+/// of `Fd(2)`.
+#[derive(Debug)]
+struct NamedNets;
+
+const NET_BY_FD: u64 = 0x6e73_6664;
+const NET_BY_PID: u64 = 0x6e73_7069;
+
+impl link_ops::LinkNets for NamedNets {
+    fn link_net(&self, which: link_ops::NetNsRef) -> Result<link_ops::LinkNet, i32> {
+        let (net_ns_id, net_admin) = match which {
+            link_ops::NetNsRef::Fd(1) => (NET_BY_FD, true),
+            link_ops::NetNsRef::Pid(1) => (NET_BY_PID, true),
+            link_ops::NetNsRef::Fd(2) => (NET_BY_PID, false),
+            link_ops::NetNsRef::Fd(_) => return Err(9),
+            link_ops::NetNsRef::Pid(_) => return Err(ESRCH),
+        };
+        Ok(link_ops::LinkNet {
+            net_ns_id,
+            net_admin,
+            hold: alloc::sync::Arc::new(()),
+        })
+    }
+}
+
+/// An `ifinfomsg` for `ifindex` followed by `attrs`.
+fn ifinfo_with(ifindex: u32, flags: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut body = vec![0u8; 4];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    body.extend_from_slice(&flags.to_ne_bytes());
+    body.extend_from_slice(&flags.to_ne_bytes());
+    for (kind, payload) in attrs {
+        push_rtattr(&mut body, *kind, payload);
+    }
+    body
+}
+
+/// The errno (0 or negative) that answers one link request.
+fn link_request(msg_type: u16, flags: u16, body: &[u8]) -> i32 {
+    let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 7, 0, body);
+    let options = ReplyOptions {
+        net_admin: true,
+        nets: Some(&NamedNets),
+        ..ReplyOptions::default()
+    };
+    build_replies_with_options(&request, None, options)
+        .unwrap_or_default()
+        .first()
+        .and_then(|r| r.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4))
+        .map_or(i32::MIN, |e| i32::from_ne_bytes(e.try_into().unwrap()))
+}
+
+/// `rtnl_link_get_net_capable`: a new device and its veth peer go to the
+/// namespaces that `IFLA_NET_NS_FD` and `IFLA_NET_NS_PID` name, with the
+/// attributes `VETH_INFO_PEER` has for the peer; `RTM_SETLINK` moves a device.
+/// Every device of a link kind goes with its namespace.
+fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
+    const NET_NS_PID: u16 = 19;
+    const NET_NS_FD: u16 = 28;
+    const LINK_NETNSID: u16 = 37;
+    const DEV: &str = "nsveth0";
+    const PEER: &str = "nsveth1";
+    const MOVED: &str = "nsdummy0";
+    const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6e, 0x73];
+    const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    let (one, two, three) = (1u32.to_ne_bytes(), 2u32.to_ne_bytes(), 3u32.to_ne_bytes());
+    let kind = |kind: &[u8], data: Option<&[u8]>| {
+        let mut info = Vec::new();
+        push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, kind);
+        if let Some(data) = data {
+            push_rtattr(&mut info, link_ops::IFLA_INFO_DATA, data);
+        }
+        info
+    };
+    let ns_of = |name: &str| crate::iface::lookup(name).map(|dev| dev.net_ns_id);
+    let result = (|| {
+        crate::create_network_namespace(NET_BY_FD);
+        crate::create_network_namespace(NET_BY_PID);
+        let peer = ifinfo_with(
+            0,
+            IFF_UP,
+            &[
+                (IFLA_IFNAME, b"nsveth1\0"),
+                (IFLA_ADDRESS, &PEER_MAC),
+                (IFLA_MTU, &1400u32.to_ne_bytes()),
+                (NET_NS_PID, &one),
+            ],
+        );
+        let mut data = Vec::new();
+        push_rtattr(&mut data, 1, &peer); // VETH_INFO_PEER
+        let info = kind(b"veth\0", Some(&data));
+        let name: (u16, &[u8]) = (IFLA_IFNAME, b"nsveth0\0");
+        let new = |attrs: &[(u16, &[u8])]| {
+            let mut all = vec![name, (IFLA_LINKINFO, info.as_slice())];
+            all.extend_from_slice(attrs);
+            link_request(RTM_NEWLINK, CREATE, &ifinfo_with(0, 0, &all))
+        };
+        if new(&[(NET_NS_FD, &two)]) != -EPERM {
+            return Err("a namespace the sender does not administer not -EPERM");
+        }
+        if new(&[(NET_NS_FD, &three)]) != -9 || new(&[(NET_NS_PID, &two)]) != -ESRCH {
+            return Err("an unknown namespace not refused");
+        }
+        if new(&[(NET_NS_FD, &one), (NET_NS_PID, &one)]) != -EINVAL
+            || new(&[(LINK_NETNSID, &one)]) != -EINVAL
+        {
+            return Err("two namespaces, or an id that names none, not -EINVAL");
+        }
+        if ns_of(DEV).is_some() || ns_of(PEER).is_some() {
+            return Err("a refused request made a device");
+        }
+        if new(&[(NET_NS_FD, &one)]) != 0 {
+            return Err("a veth pair in two other namespaces refused");
+        }
+        let peer = crate::iface::lookup(PEER).ok_or("no peer")?;
+        if ns_of(DEV) != Some(NET_BY_FD) || peer.net_ns_id != NET_BY_PID {
+            return Err("an end of the pair is not in the namespace named for it");
+        }
+        if peer.mac != PEER_MAC || peer.mtu != 1400 || !peer.link_up {
+            return Err("the peer's address, MTU or IFF_UP not applied");
+        }
+        if crate::iface::lookup(DEV).is_none_or(|dev| dev.mtu == 1400 || dev.link_up) {
+            return Err("the peer's attributes applied to the device");
+        }
+
+        // A device that exists moves.
+        let info = kind(b"dummy\0", None);
+        let body = ifinfo_with(
+            0,
+            0,
+            &[(IFLA_IFNAME, b"nsdummy0\0"), (IFLA_LINKINFO, &info)],
+        );
+        if link_request(RTM_NEWLINK, CREATE, &body) != 0 {
+            return Err("dummy refused");
+        }
+        let index = crate::iface::ifindex_of(MOVED).ok_or("no dummy")?;
+        let mv = |fd: &[u8]| {
+            link_request(
+                RTM_SETLINK,
+                0,
+                &ifinfo_with(index, IFF_UP, &[(NET_NS_FD, fd)]),
+            )
+        };
+        if mv(&two) != -EPERM || ns_of(MOVED) != Some(0) {
+            return Err("a move to a namespace of another not refused");
+        }
+        if mv(&one) != 0
+            || !crate::iface::lookup_in(NET_BY_FD, MOVED).is_some_and(|dev| dev.link_up)
+        {
+            return Err("RTM_SETLINK did not move the device and bring it up there");
+        }
+        if mv(&one) != -ENODEV {
+            return Err("a device of another namespace found");
+        }
+        let lo = ifinfo_with(1, 0, &[(NET_NS_FD, &one)]);
+        if link_request(RTM_SETLINK, 0, &lo) != -EINVAL {
+            return Err("lo moved to another namespace");
+        }
+        let del = ifinfo_with(index, 0, &[(NET_NS_FD, &one)]);
+        if link_request(RTM_DELLINK, 0, &del) != -EOPNOTSUPP {
+            return Err("RTM_DELLINK took a namespace file");
+        }
+
+        crate::release_network_namespace(NET_BY_FD);
+        if [DEV, PEER, MOVED]
+            .into_iter()
+            .any(|dev| ns_of(dev).is_some())
+        {
+            return Err("a device of a link kind outlived its namespace");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NET_BY_FD);
+    crate::release_network_namespace(NET_BY_PID);
+    if let Some(del) = link_ops::rtnl_link_ops_get("dummy").and_then(|ops| ops.dellink) {
+        let _ = del(MOVED);
+    }
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", link_requests_name_a_network_namespace);
+
+/// `default_device_exit_net`: a device of no link kind returns to the initial
+/// namespace when the one it was moved to ends, closed and without the address
+/// it had there. `vxlan_exit_rtnl`: a VXLAN device goes with the namespace that
+/// it sends in, wherever it is.
+fn devices_at_the_end_of_a_network_namespace() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    const NET_NS_FD: u16 = 28;
+    const TARGET_NETNSID: u16 = 46;
+    const CARD: &str = "nsphys0";
+    const TUNNEL: &str = "nsvxlan0";
+    const ADDR: [u8; 4] = [10, 77, 3, 9];
+    let one = 1u32.to_ne_bytes();
+    crate::iface::register(CARD, [0x02, 0, 0, 0, 0x6e, 0x70], discard);
+    let result = (|| {
+        crate::create_network_namespace(NET_BY_FD);
+        let index = crate::iface::ifindex_of(CARD).ok_or("no card")?;
+        let del = ifinfo_with(index, 0, &[(TARGET_NETNSID, &one)]);
+        if link_request(RTM_DELLINK, 0, &del) != -EINVAL {
+            return Err("RTM_DELLINK with an id that names no namespace not -EINVAL");
+        }
+        let mv = ifinfo_with(index, IFF_UP, &[(NET_NS_FD, &one)]);
+        if link_request(RTM_SETLINK, 0, &mv) != 0 {
+            return Err("the card did not move");
+        }
+        crate::iface::add_addr(CARD, ADDR, 24);
+        if !crate::iface::is_local_addr_in(NET_BY_FD, ADDR) {
+            return Err("the card has no address in its namespace");
+        }
+
+        let vxlan = link_ops::rtnl_link_ops_get("vxlan").ok_or("vxlan kind")?;
+        let mut data = Vec::new();
+        push_rtattr(&mut data, 1, &77u32.to_ne_bytes()); // IFLA_VXLAN_ID
+        let req = link_ops::LinkReq {
+            ifname: Some(TUNNEL),
+            net_ns_id: NET_BY_FD,
+            ..link_ops::LinkReq::default()
+        };
+        (vxlan.newlink)(&req, Some(&data)).map_err(|_| "vxlan newlink")?;
+        crate::iface::dev_change_net_namespace(TUNNEL, 0).map_err(|_| "vxlan move")?;
+
+        crate::release_network_namespace(NET_BY_FD);
+        let card = crate::iface::lookup_in(0, CARD).ok_or("the card did not come back")?;
+        if card.link_up || card.ipv4 != [0; 4] || crate::iface::is_local_addr_in(0, ADDR) {
+            return Err("the card came back with its configuration");
+        }
+        if crate::iface::lookup(TUNNEL).is_some() || (vxlan.owns)(TUNNEL) {
+            return Err("a vxlan device outlived the namespace it sends in");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NET_BY_FD);
+    crate::iface::unregister(CARD);
+    if let Some(del) = link_ops::rtnl_link_ops_get("vxlan").and_then(|ops| ops.dellink) {
+        let _ = del(TUNNEL);
+    }
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    devices_at_the_end_of_a_network_namespace
+);

@@ -76,11 +76,7 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
 
     let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
     let path = match resolve_setattr_at(task, args.arg0 as i64, &raw, follow_final) {
-        Ok(SetattrTarget::Path(path)) => path,
-        Ok(SetattrTarget::Own(fd)) => {
-            fchown_fd(ctx, fd, requested_uid, requested_gid, true);
-            return;
-        }
+        Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;

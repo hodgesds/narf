@@ -116,6 +116,14 @@ pub struct DeviceConfig {
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+    /// Whether [`Self::configure`] changes other devices, which needs
+    /// `rtnl_lock`. The MTU and address setters then take it before the
+    /// transaction starts. A receive mode is configured without it, from the
+    /// receive path or with a lock held, so `configure` must not wait for it
+    /// (see [`crate::rx_mode`]).
+    fn configures_under_rtnl(&self) -> bool {
+        false
+    }
     /// The address the device has after a successful [`Self::configure`]:
     /// the requested one, except where `ndo_set_mac_address` reports success
     /// and leaves `dev_addr` alone (`bond_set_mac_address` with
@@ -607,7 +615,7 @@ pub const ETH_P_8021AD: u16 = 0x88a8;
 
 /// Linux `vlan_hw_filter_capable`: the device filters `proto` in hardware
 /// now (`NETIF_F_HW_VLAN_CTAG_FILTER` bit 9 / `STAG_FILTER` bit 47 active).
-fn vlan_filter_active(active: u64, proto: u16) -> bool {
+pub(crate) fn vlan_filter_active(active: u64, proto: u16) -> bool {
     match proto {
         ETH_P_8021Q => active & (1 << 9) != 0,
         ETH_P_8021AD => active & (1 << 47) != 0,
@@ -1090,6 +1098,22 @@ pub type DevConfFn = fn(&str);
 /// Install the procfs registration hook. Idempotent.
 pub fn install_dev_conf_hook(register: DevConfFn) {
     DEV_CONF_HOOK.store(register as usize, Ordering::Release);
+}
+
+/// `fn(name)`: whether device `name` belongs to a registered wiphy.
+pub type WirelessDevFn = fn(&str) -> bool;
+static WIRELESS_DEV_HOOK: IrqSafeSpinLock<Option<WirelessDevFn>> = IrqSafeSpinLock::new(None);
+
+/// Install the wireless layer's answer to [`is_wireless`]. Idempotent.
+pub fn install_wireless_dev_hook(hook: WirelessDevFn) {
+    *WIRELESS_DEV_HOOK.lock() = Some(hook);
+}
+
+/// `dev->ieee80211_ptr`: a wiphy owns device `name`.
+pub(crate) fn is_wireless(name: &str) -> bool {
+    let hook = *WIRELESS_DEV_HOOK.lock();
+    hook.is_some_and(|owns| owns(name))
+        || lookup(name).is_some_and(|dev| dev.link_layer == LinkLayer::Ieee80211Radiotap)
 }
 
 /// Sysfs publication event for post-boot interface lifecycle transitions.
@@ -1723,7 +1747,7 @@ fn register_inner(
 /// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
 /// [`unregister`], which is on the kernel's deepest call path.
 #[inline(never)]
-fn forget_configuration(name: &str) {
+pub(crate) fn forget_configuration(name: &str) {
     if let Some(bridge) = crate::bridge::bridge_of_port(name) {
         let _ = crate::bridge::remove_port(&bridge, name);
     }
@@ -4177,6 +4201,24 @@ pub fn device_control(name: &str) -> Option<Arc<dyn DeviceControl>> {
         .map(|c| c.ops.clone())
 }
 
+/// The lock an MTU or address change of `name` is made under
+/// ([`DeviceControl::configures_under_rtnl`]).
+fn setter_rtnl(name: &str) -> Option<crate::rtnl::RtnlGuard> {
+    device_control(name)
+        .filter(|ops| ops.configures_under_rtnl())
+        .map(|_| crate::rtnl::rtnl_lock())
+}
+
+/// `__dev_set_rx_mode` of device `ifindex` with the mode it has:
+/// [`DeviceControl::configure`] passes on what it could not before.
+pub(crate) fn netif_rx_mode_sync(ifindex: u32) -> Result<(), i32> {
+    configure_device(|e| e.ifindex == ifindex, |_| Ok(()))
+}
+
+/// Change a device through its [`DeviceControl`], if it has one: `change`
+/// works on a copy of the entry, the driver is given the result, and what
+/// `change` changed is committed. The rest of the entry may have changed
+/// meanwhile and stays.
 fn configure_device(
     select: impl Fn(&NetIfaceEntry) -> bool,
     change: impl FnOnce(&mut NetIfaceEntry) -> Result<(), i32>,
@@ -4229,7 +4271,12 @@ fn configure_device(
     {
         return Err(ENODEV);
     }
+    let (mac, mtu, tx_queue_len) = (proposed.mac, proposed.mtu, proposed.tx_queue_len);
+    let addr_assign_type = proposed.addr_assign_type;
+    let (promiscuity, allmulti) = (proposed.promiscuity, proposed.allmulti);
+    let hw_addrs = proposed.hw_addrs.clone();
     change(&mut proposed)?;
+    let new_mac = proposed.mac != mac;
     if let Some(c) = &control {
         c.ops.configure(&DeviceConfig {
             mac: proposed.mac,
@@ -4253,12 +4300,27 @@ fn configure_device(
     if !same_owner || entry.ifindex != proposed.ifindex {
         return Err(ENODEV);
     }
-    entry.mac = proposed.mac;
-    entry.mtu = proposed.mtu;
-    entry.addr_assign_type = proposed.addr_assign_type;
-    entry.promiscuity = proposed.promiscuity;
-    entry.allmulti = proposed.allmulti;
-    entry.hw_addrs = proposed.hw_addrs;
+    if new_mac {
+        entry.mac = proposed.mac;
+    }
+    if proposed.mtu != mtu {
+        entry.mtu = proposed.mtu;
+    }
+    if proposed.addr_assign_type != addr_assign_type {
+        entry.addr_assign_type = proposed.addr_assign_type;
+    }
+    if proposed.promiscuity != promiscuity {
+        entry.promiscuity = proposed.promiscuity;
+    }
+    if proposed.allmulti != allmulti {
+        entry.allmulti = proposed.allmulti;
+    }
+    if proposed.tx_queue_len != tx_queue_len {
+        entry.tx_queue_len = proposed.tx_queue_len;
+    }
+    if proposed.hw_addrs != hw_addrs {
+        entry.hw_addrs = proposed.hw_addrs;
+    }
     Ok(())
 }
 
@@ -4726,6 +4788,7 @@ pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
 /// notifies again (with the refused MTU as the old one) and is returned.
 pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
     use crate::netdev_notifier as nn;
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if dev.mtu == mtu {
         return Ok(());
@@ -4799,6 +4862,7 @@ pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Resu
 /// `DeviceControl`, else the registry) only for a different address;
 /// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
 pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if !checked {
         netif_pre_changeaddr(&dev, mac)?;
@@ -5983,5 +6047,43 @@ mod device_control_tests {
     kernel_test_in!(
         "net/iface",
         smoke_iface_device_control_commit_reject_and_reentrancy
+    );
+
+    /// A device whose address changes while it is being configured.
+    #[derive(Debug)]
+    struct MovingAddress(String);
+    impl DeviceControl for MovingAddress {
+        fn configure(&self, _: &DeviceConfig) -> Result<(), i32> {
+            with_features(&self.0, |e| e.mac = [2, 0, 0, 0, 0, 0x33])
+        }
+    }
+
+    /// A transaction commits what it changed: an address that something else
+    /// set meanwhile stays, and so does a queue length it set itself.
+    fn smoke_iface_device_control_commits_its_own_change() -> TestResult {
+        let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+        set_device_control(&name, Arc::new(MovingAddress(name.clone())));
+        let index = ifindex_of(&name).unwrap_or(0);
+        let set = dev_set_promiscuity(0, index, 1);
+        let len = change_tx_queue_len(&name, 77);
+        let dev = lookup(&name);
+        unregister(&name);
+        if set.is_err() || len.is_err() {
+            return TestResult::Fail("the device refused a change");
+        }
+        let Some(dev) = dev else {
+            return TestResult::Fail("the device is gone");
+        };
+        if !dev.promisc || dev.tx_queue_len != 77 {
+            return TestResult::Fail("a change was not committed");
+        }
+        if dev.mac != [2, 0, 0, 0, 0, 0x33] {
+            return TestResult::Fail("a transaction put an old address back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/iface",
+        smoke_iface_device_control_commits_its_own_change
     );
 }

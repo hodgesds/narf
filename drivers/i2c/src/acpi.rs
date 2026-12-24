@@ -21,7 +21,9 @@
 //!
 //! The `_CRS` of every device is evaluated once, the first time an
 //! adapter with a companion registers, with no lock held; `_STA` is the
-//! value the namespace scan recorded.
+//! value the namespace scan recorded. A selected device owner that runs
+//! `_INI` later can pass its refreshed resources to [`register_device`];
+//! a zero address in the early snapshot must not permanently hide it.
 //!
 //! LINUX-GAP: no `_DEP` (`honor_deps`) wait; a 10-bit address gets no
 //! client (the core addresses 7-bit targets only); a `PRP0001` device is
@@ -39,7 +41,7 @@ use narf_aml::serial_bus::{self, enumerated_by_parent, SerialBusKind};
 pub use narf_aml::serial_bus::{irq_from_resources, resolve_resource_source};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::client::AcpiBoardInfo;
+use crate::client::{AcpiBoardInfo, I2cClient};
 use crate::registry::I2cAdapter;
 
 /// One ACPI device `i2c_acpi_do_lookup` accepts.
@@ -176,6 +178,42 @@ pub fn register_devices(adapter: &Arc<I2cAdapter>) {
         return;
     }
     register_devices_from(adapter, &devices());
+}
+
+/// Retry enumeration of one selected device after its owner ran `_INI`.
+///
+/// `items` must be that device's freshly evaluated `_CRS`. Reuse the
+/// scanned ACPI object's stable name, the normal address/IRQ checks and
+/// the registered adapter whose companion the resource names. Existing
+/// clients are returned unchanged; unrelated devices are not evaluated.
+/// Linux runs `_INI` before I2C enumeration (ACPICA nsinit.c); NARF's
+/// selected-device initialization can happen later in i2c-hid binding.
+pub fn register_device(handle: &str, items: &[ResourceItem]) -> Option<Arc<I2cClient>> {
+    if let Some(client) = crate::client::find_acpi_client(handle) {
+        return Some(client);
+    }
+    let scanned = narf_aml::acpi_scan::acpi_bus_scan();
+    let index = narf_aml::acpi_scan::find(&scanned, handle)?;
+    let mut dev = scanned[index].clone();
+    dev.status = narf_aml::device_status(handle).ok()?;
+    register_device_from(&dev, items, resolve_resource_source)
+}
+
+fn register_device_from(
+    dev: &AcpiDevice,
+    items: &[ResourceItem],
+    resolve: impl Fn(&str, &str) -> Option<String>,
+) -> Option<Arc<I2cClient>> {
+    let handle = dev.handle.as_deref()?;
+    if let Some(client) = crate::client::find_acpi_client(handle) {
+        return Some(client);
+    }
+    let found = lookup(dev, items, resolve)?;
+    let adapter = crate::registry::adapters()
+        .into_iter()
+        .find(|a| a.bus().acpi_companion().as_deref() == Some(found.adapter.as_str()))?;
+    register_devices_from(&adapter, core::slice::from_ref(&found));
+    crate::client::find_acpi_client(handle)
 }
 
 #[cfg(feature = "kernel-test")]

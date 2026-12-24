@@ -323,6 +323,17 @@ The registry gains what the card needs:
     ioctl on an existing open fails with `ENODEV`.
   - `has_render_node(N)` is `is_present(N) && render_node()`.
 
+`/dev/dri/card<N>` and `renderD<128+N>` (`drm_devfs_bridge::DriDir`): a path
+walk finds the device inode (mode, owners, ACL, number) and changes nothing
+on the device. Only `open(2)`, after its permission check, makes a DRM file
+(`drm_open`): it counts for the last close, and the first primary open of a
+device without a master becomes master (`drm_master_open`). An `O_PATH`
+descriptor is not an open. An unplugged device is ENODEV, an `O_EXCL` open
+EBUSY.
+`DRM_IOCTL_SET_MASTER` and `DROP_MASTER` first check the caller
+(`drm_master_check_perm`): the process that opened a file which has held
+master, or CAP_SYS_ADMIN, else EACCES.
+
 DRM debugfs (`drm_debugfs`, Linux 7.4 `drm_debugfs.c`): `init()` (a
 `Stage::Late` initcall) creates `/sys/kernel/debug/dri` and a refresh hook
 that keeps it in step with the registry. Every present card gets
@@ -2982,9 +2993,11 @@ Both primary and render node construction acquire a per-card client lease
 before namespaces or master side effects, including before backend readiness
 and on GT-only cards without a mode-state `Card`. The lease outlives namespace
 destruction and the last `Arc` of its file. Request acceptance atomically
-requires zero clients and closes the same gate. New devfs lookups temporarily
-return no file while that gate is closed; directory enumeration may still list
-the nodes. Other vendors and invalid indices create no Intel gate.
+requires zero clients and closes the same gate. `open(2)` of either node waits
+while the start of a card, a change or the recovery after one holds that gate,
+as Linux's waits for `filelist_mutex`, and is refused with EBUSY once the GT
+owner has ended in a failure (`owner_failed`); the nodes stay listed and
+`stat` still works. Other vendors and invalid indices create no Intel gate.
 
 The worker first takes a runtime-PM reference outside the GT mutex. Under
 that mutex it requires the exact old epoch/partition and an idle `GuCGt`,
@@ -5455,8 +5468,17 @@ failure is reported after power gating proceeds, as Linux ignores
 `set_cg_state`'s result at late init), `ungate_gfx` ungates power, then
 clocks, and Phoenix's `gate_clocks` gates clocks alone while clients keep GFX
 powered. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
-`GcPower`. No GC11 hardware has run it: it is model-tested only
-(`drivers/gpu/gc11-gating`).
+`GcPower`. Phoenix posts RLC safe-mode commands without requiring a command
+echo: CMD may already have cleared on the posting read. A bounded poll of CMD
+proves acknowledgement; stable configuration registers retain readback checks,
+and every access invokes current PCI authority. As in
+`amdgpu_gfx_rlc_enter_safe_mode`, Phoenix power gating enters safe mode only
+while RLC runs and `PHOENIX_CG` under `amdgpu.cg_mask` keeps GFX CGCG, MGCG
+or 3D CGCG; with `amdgpu.cg_mask=0` it programs `RLC_PG_CNTL` without
+touching `RLC_SAFE_MODE`. Native register models cover clock gating
+(`drivers/gpu/gc11-gating`) and Phoenix's immediate and delayed command
+acknowledgements and the `cg_mask` safe-mode decision
+(`drivers/gpu/phoenix-boot`). Both fixes still require a laptop rerun.
 
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 
@@ -15517,7 +15539,7 @@ BACO feature, now allowed at boot). NARF evaluates no AML, so neither PX
 with MACO circuitry, else BACO. The PCI function is registered as probe
 leaves it, with a 5000 ms autosuspend, `allow` and `put_autosuspend`.
 References: every DRM ioctl on the card and render node
-(amdgpu_drm_ioctl), an open queues a resume (devfs lookup is synchronous),
+(amdgpu_drm_ioctl), an open queues a resume (it is synchronous),
 each lit CRTC (amdgpu_dm's commit tail, from `publish_outputs`), hwmon
 power-cap and performance-level writes (amdgpu_pm_get_access), the S3
 transition, and permanently a kernel console that draws into this GPU's
@@ -16740,6 +16762,11 @@ extent/pitch, native atomic commits and hardware frame-count vblank sampling.
 No overlays, hardware cursor, scaling, new modes, gamma, HDR, VRR or color
 controls are advertised. Userspace must preserve explicit modifier negotiation
 (`DRM_CAP_ADDFB2_MODIFIERS` and the primary's LINEAR-only `IN_FORMATS` blob).
+ADDFB2 validates the framebuffer's own format, layout and backing size, without
+requiring the inherited display's extent or pitch. Small cursor framebuffers
+may be created even though this card has no hardware cursor plane. Atomic and
+legacy primary-plane admission still require the exact inherited extent/pitch
+before acquiring a scanout pin or changing hardware.
 The CachyOS native wrapper enables KWin modifier support; disabling it makes
 KWin ignore the blob and request implicit layouts that this owner cannot scan.
 ADDFB2 failures log the command layout, BO size/tiling and validation error

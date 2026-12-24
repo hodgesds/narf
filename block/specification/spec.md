@@ -312,7 +312,8 @@ root-selection code after an encrypted adapter has been opened.
 
 The partition scanner (`partition::scan_and_register_partitions(parent,
 name)`) registers `{name}p{n}` for each MBR or GPT entry, in place of the
-partitions the disk had. The GPT entry array
+partitions the disk had. It reads no disk whose logical block size is not a
+power of two between 512 and 4096. The GPT entry array
 is read through `partition::read_gpt_entry_array(dev, &header)` in
 `GPT_ENTRY_READ_CHUNK_BYTES` (4 KiB) requests, retried one LBA at a time if a
 device refuses a chunk, so a standard 128-entry (16 KiB) table never needs a

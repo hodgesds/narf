@@ -2486,14 +2486,16 @@ fn resolve_link(
 /// `IFLA_MAP` / `IFLA_PROTINFO` are -EOPNOTSUPP, an unknown kind is
 /// "Unknown device type" -EOPNOTSUPP; the kind's `newlink` creates the
 /// device (CAP_NET_ADMIN only: a delegated handle names an existing
-/// interface), then `rtnl_configure_link` applies the header's flags and
-/// `IFLA_MASTER` enslaves it.
+/// interface), which moves to `target` when the request names a namespace,
+/// then `rtnl_configure_link` applies the header's flags and `IFLA_MASTER`
+/// enslaves it.
 fn rtnl_newlink_create(
     request: &[u8],
     ops: Option<&'static link_ops::RtnlLinkOps>,
     req: &link_ops::LinkReq<'_>,
     data: Option<&[u8]>,
     authority: &MutationAuthority<'_>,
+    target: Option<&link_ops::LinkNet>,
     msg: &mut Option<&'static str>,
 ) -> Result<alloc::string::String, i32> {
     // IFLA_PROTINFO (12), IFLA_MAP (14).
@@ -2527,19 +2529,21 @@ fn rtnl_newlink_create(
     } else {
         flags & change & IFF_UP != 0
     };
-    if (flags != 0 || change != 0) && up {
-        let configured = crate::stack::kernel_admin(&name)
-            .ok_or(ENODEV)
-            .and_then(|admin| admin.set_link(true).map_err(admin_errno));
-        if let Err(e) = configured {
-            if let Some(dellink) = ops.dellink {
-                let _ = dellink(&name);
-            }
-            return Err(e);
+    let configured = target
+        .map_or(Ok(()), |net| {
+            crate::iface::dev_change_net_namespace(&name, net.net_ns_id)
+        })
+        .and_then(|()| if up { configure_link_up(&name) } else { Ok(()) });
+    if let Err(e) = configured {
+        if let Some(dellink) = ops.dellink {
+            let _ = dellink(&name);
         }
+        return Err(e);
     }
     if let Some(master) = master {
-        if let Err(e) = do_set_master(authority.net_ns_id, &name, master) {
+        // One of the namespace that the device is in now.
+        let net_ns_id = target.map_or(authority.net_ns_id, |net| net.net_ns_id);
+        if let Err(e) = do_set_master(net_ns_id, &name, master) {
             *msg = link_ops::take_extack();
             if let Some(dellink) = ops.dellink {
                 let _ = dellink(&name);
@@ -2554,6 +2558,7 @@ fn rtnl_newlink_create(
 /// (`ndo_del_slave`); then the new one takes it (`ndo_add_slave`). Index 0 is
 /// `nomaster`. -EINVAL for a master that does not exist, -EOPNOTSUPP for a
 /// device that takes no slaves, both after the old master let go.
+#[inline(never)]
 fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
     let dev = crate::iface::lookup(name).ok_or(ENODEV)?;
@@ -2583,16 +2588,81 @@ fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
     }
 }
 
+/// `rtnl_configure_link` for a new device whose request has `IFF_UP`.
+pub(crate) fn configure_link_up(name: &str) -> Result<(), i32> {
+    crate::stack::kernel_admin(name)
+        .ok_or(ENODEV)
+        .and_then(|admin| admin.set_link(true).map_err(admin_errno))
+}
+
+/// `do_setlink` with a namespace for device `name` →
+/// `__dev_change_net_namespace`: it leaves its master, loses its addresses,
+/// routes and neighbours, and is a removed device to the namespace it was in
+/// and a new one to `net_ns_id`.
+#[inline(never)]
+fn setlink_net(
+    name: &str,
+    net_ns_id: u64,
+    authority: &MutationAuthority<'_>,
+    events: &mut Vec<(u32, Vec<u8>)>,
+) -> Result<(), i32> {
+    if !authority.net_admin {
+        return Err(EPERM);
+    }
+    let _rtnl = crate::rtnl::rtnl_lock();
+    if crate::iface::lookup_in(authority.net_ns_id, name).is_none() {
+        return Err(ENODEV);
+    }
+    // `dev->netns_immutable` (`br_dev_setup`, `bond_setup`, and cfg80211,
+    // whose devices move with their wiphy only).
+    if crate::bonding::is_bond_master(name)
+        || crate::bridge::is_bridge_master(name)
+        || crate::iface::is_wireless(name)
+    {
+        link_ops::set_extack("The interface netns is immutable");
+        return Err(EINVAL);
+    }
+    let gone = link_message(authority.net_ns_id, name, RTM_DELLINK);
+    change_net_namespace(name, net_ns_id)?;
+    events.extend(gone);
+    rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
+    Ok(())
+}
+
+/// Device `name`, closed and without its master, addresses, routes and
+/// neighbours, in namespace `net_ns_id` (`__dev_change_net_namespace`).
+fn change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
+    if let Some(bond) = crate::bonding::bond_of_slave(name) {
+        crate::bonding::release_slave(&bond, name)?;
+    }
+    crate::iface::forget_configuration(name);
+    crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
+    crate::iface::dev_change_net_namespace(name, net_ns_id)
+}
+
+/// Run `f`, whose failure may have an extended-ACK text for `msg`.
+fn with_extack<R>(
+    msg: &mut Option<&'static str>,
+    f: impl FnOnce() -> Result<R, i32>,
+) -> Result<R, i32> {
+    let _ = link_ops::take_extack();
+    f().inspect_err(|_| *msg = link_ops::take_extack())
+}
+
 /// `rtnl_dellink`: the device by index, else by `IFLA_IFNAME`; its kind's
 /// `dellink` (`rtnl_delete_link`: -EOPNOTSUPP for a device of no kind).
 fn rtnl_dellink(
     request: &[u8],
     authority: &MutationAuthority<'_>,
+    msg: &mut Option<&'static str>,
     events: &mut Vec<(u32, Vec<u8>)>,
 ) -> Result<(), i32> {
     if request.len() < NLMSG_HDRLEN + 16 {
         return Err(EINVAL);
     }
+    with_extack(msg, || {
+        link_ops::refuse_net_attrs(&request[NLMSG_HDRLEN + 16..])
+    })?;
     let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
     let requested_name = find_attr(request, 16, IFLA_IFNAME)
         .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
@@ -2678,6 +2748,7 @@ struct MutationAuthority<'a> {
     delegated: Option<&'a crate::AdminHandle>,
     net_admin: bool,
     net_ns_id: u64,
+    nets: Option<&'a dyn link_ops::LinkNets>,
 }
 
 impl MutationAuthority<'_> {
@@ -2746,6 +2817,10 @@ fn apply_mutation(
     if !authority.any() {
         return Err(EPERM);
     }
+    // `rtnetlink_rcv_msg`: the device that this request looks up stays where it
+    // is until the request is done ([`setlink_net`]).
+    let _rtnl = matches!(hdr.msg_type, RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR)
+        .then(crate::rtnl::rtnl_lock);
     match hdr.msg_type {
         RTM_NEWLINK | RTM_SETLINK => {
             if request.len() < NLMSG_HDRLEN + 16 {
@@ -2759,7 +2834,7 @@ fn apply_mutation(
             };
             let info_data = info.data;
             let ops = info.kind.and_then(link_ops::rtnl_link_ops_get);
-            let req = link_ops::LinkReq {
+            let mut req = link_ops::LinkReq {
                 ifname: find_attr(request, 16, IFLA_IFNAME).and_then(|raw| {
                     core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
                 }),
@@ -2769,6 +2844,8 @@ fn apply_mutation(
                 address: find_attr(request, 16, IFLA_ADDRESS)
                     .and_then(|raw| <[u8; 6]>::try_from(raw).ok()),
                 net_ns_id: authority.net_ns_id,
+                nets: authority.nets,
+                target_ns: None,
                 address_raw: find_attr(request, 16, IFLA_ADDRESS),
                 mtu: find_attr(request, 16, IFLA_MTU)
                     .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
@@ -2785,20 +2862,45 @@ fn apply_mutation(
                     *msg = link_ops::take_extack();
                 })?;
             }
-            let Some(iface_name) =
-                resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?
+            // The other namespace the request names for the device.
+            let target = with_extack(msg, || {
+                let attrs = &request[NLMSG_HDRLEN + 16..];
+                let net = link_ops::requested_net(authority.nets, attrs)?;
+                if hdr.msg_type == RTM_NEWLINK {
+                    link_ops::check_link_netnsid(attrs)?;
+                }
+                Ok(net.filter(|net| net.net_ns_id != authority.net_ns_id))
+            })?;
+            let target_ns = target.as_ref().map(|net| net.net_ns_id);
+            req.target_ns = target_ns;
+            // `__rtnl_newlink`: "When creating, lookup for existing device in
+            // target net namespace".
+            const CREATE_ONLY: u16 = NLM_F_CREATE | NLM_F_EXCL;
+            let device_ns = target_ns
+                .filter(|_| hdr.msg_type == RTM_NEWLINK && hdr.flags & CREATE_ONLY == CREATE_ONLY)
+                .unwrap_or(authority.net_ns_id);
+            let Some(iface_name) = resolve_link(request, hdr.msg_type, hdr.flags, device_ns)?
             else {
-                let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
+                let target = target.as_ref();
+                let name =
+                    rtnl_newlink_create(request, ops, &req, info_data, authority, target, msg)?;
                 // `register_netdevice`'s RTM_NEWLINK for the new device.
-                events.extend(link_message(authority.net_ns_id, &name, RTM_NEWLINK));
+                match target_ns {
+                    Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
+                    None => events.extend(link_message(authority.net_ns_id, &name, RTM_NEWLINK)),
+                }
                 return Ok(());
             };
+            if target_ns.is_some() && iface_name == "lo" {
+                *msg = Some("The interface netns is immutable");
+                return Err(EINVAL);
+            }
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
                 change_own_loopback_link(request, net_ns_id)?;
                 events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
                 return Ok(());
             }
-            let admin = authority.for_iface(&iface_name)?;
+            let mut admin = authority.for_iface(&iface_name)?;
             // `rtnl_changelink`: IFLA_INFO_DATA goes to the device's own kind.
             if let Some(data) = info_data {
                 let changelink = ops
@@ -2820,6 +2922,14 @@ fn apply_mutation(
                     *msg = link_ops::take_extack();
                 })?;
             }
+            // The move comes first; the rest changes the device where it is.
+            if let Some(net_ns_id) = target_ns {
+                with_extack(msg, || {
+                    setlink_net(&iface_name, net_ns_id, authority, events)
+                })?;
+                admin = crate::stack::kernel_admin(&iface_name).ok_or(ENODEV)?;
+            }
+            let device_ns = target_ns.unwrap_or(authority.net_ns_id);
             // `IFLA_MASTER`: before the flags, so one request can enslave a
             // down slave and bring it up.
             if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
@@ -2827,11 +2937,8 @@ fn apply_mutation(
                     return Err(EPERM);
                 }
                 let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
-                let _ = link_ops::take_extack();
-                do_set_master(authority.net_ns_id, &iface_name, u32::from_ne_bytes(master))
-                    .inspect_err(|_| {
-                        *msg = link_ops::take_extack();
-                    })?;
+                let master = u32::from_ne_bytes(master);
+                with_extack(msg, || do_set_master(device_ns, &iface_name, master))?;
             }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
@@ -2863,7 +2970,10 @@ fn apply_mutation(
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
             // The device's ifinfo after the change.
-            events.extend(link_message(authority.net_ns_id, &iface_name, RTM_NEWLINK));
+            match target_ns {
+                Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &iface_name, RTM_NEWLINK),
+                None => events.extend(link_message(device_ns, &iface_name, RTM_NEWLINK)),
+            }
             Ok(())
         }
         RTM_NEWADDR | RTM_DELADDR => {
@@ -3351,7 +3461,7 @@ fn apply_mutation(
             Ok(())
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
-        RTM_DELLINK => rtnl_dellink(request, authority, events),
+        RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
         _ => Err(EOPNOTSUPP),
     }
 }
@@ -3392,19 +3502,22 @@ pub fn build_replies_authorized(
 }
 
 #[derive(Copy, Clone, Debug, Default)]
-pub struct ReplyOptions {
+pub struct ReplyOptions<'a> {
     pub ext_ack: bool,
     pub cap_ack: bool,
     pub strict_check: bool,
     /// The sender is `netlink_net_capable(CAP_NET_ADMIN)` in the socket's
     /// network namespace: it may change any of that namespace's devices.
     pub net_admin: bool,
+    /// Resolves the network namespaces that a link request names; without it
+    /// such a request is -EINVAL.
+    pub nets: Option<&'a dyn link_ops::LinkNets>,
 }
 
 pub fn build_replies_with_options(
     datagram: &[u8],
     admin: Option<&crate::AdminHandle>,
-    options: ReplyOptions,
+    options: ReplyOptions<'_>,
 ) -> Result<Vec<Vec<u8>>, ()> {
     build_replies_with_options_in(0, datagram, admin, options)
 }
@@ -3413,7 +3526,7 @@ pub fn build_replies_with_options_in(
     net_ns_id: u64,
     datagram: &[u8],
     admin: Option<&crate::AdminHandle>,
-    options: ReplyOptions,
+    options: ReplyOptions<'_>,
 ) -> Result<Vec<Vec<u8>>, ()> {
     build_replies_and_notifications_in(net_ns_id, datagram, admin, options).map(|(r, _)| r)
 }
@@ -3435,7 +3548,7 @@ pub fn build_replies_and_notifications_in(
     net_ns_id: u64,
     datagram: &[u8],
     admin: Option<&crate::AdminHandle>,
-    options: ReplyOptions,
+    options: ReplyOptions<'_>,
 ) -> Result<RepliesAndNotifications, ()> {
     let admin = admin.filter(|admin| admin.net_ns_id() == Ok(net_ns_id));
     let mut offset = 0usize;
@@ -3491,6 +3604,7 @@ pub fn build_replies_and_notifications_in(
                 delegated: admin,
                 net_admin: options.net_admin,
                 net_ns_id,
+                nets: options.nets,
             };
             let mut msg = None;
             let mut events = Vec::new();
@@ -3506,6 +3620,8 @@ pub fn build_replies_and_notifications_in(
                     }
                 }
                 Err(errno) => {
+                    // A device that moved before a later change failed.
+                    notifications.extend(events);
                     if let Some(text) = msg {
                         ext_ack_msgs.push((replies.len(), text));
                     }
@@ -3618,21 +3734,41 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
     }
 }
 
-/// Linux `rtmsg_ifinfo_event` as `rtnetlink_event` uses it: an
-/// `RTM_NEWLINK` that says with `IFLA_EVENT` what happened, unless `event` is
-/// 0 (`IFLA_EVENT_NONE`).
-pub(crate) fn rtmsg_ifinfo_event(net_ns_id: u64, name: &str, event: u32) {
+/// Linux `rtnetlink_event`: the `RTM_NEWLINK` for `event` on `dev`, a call to
+/// which goes with one of the notifier chain. Events outside its list send
+/// nothing; `IFLA_EVENT` says which one it was where it has a number of its
+/// own (`rtnl_get_event`).
+pub(crate) fn rtnetlink_event(event: u32, dev: &crate::iface::NetIfaceSnapshot) {
+    use crate::netdev_notifier as nn;
+    let ifla_event: u32 = match event {
+        nn::NETDEV_REBOOT => 1,
+        nn::NETDEV_FEAT_CHANGE => 2,
+        nn::NETDEV_BONDING_FAILOVER => 3,
+        nn::NETDEV_NOTIFY_PEERS => 4,
+        nn::NETDEV_RESEND_IGMP => 5,
+        nn::NETDEV_CHANGEINFODATA => 6,
+        nn::NETDEV_CHANGEMTU
+        | nn::NETDEV_CHANGEADDR
+        | nn::NETDEV_CHANGENAME
+        | nn::NETDEV_POST_TYPE_CHANGE
+        | nn::NETDEV_CHANGEUPPER
+        | nn::NETDEV_CHANGELOWERSTATE
+        | nn::NETDEV_CHANGE_TX_QUEUE_LEN => 0,
+        _ => return,
+    };
     let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
         return;
     };
-    if let Some((group_mask, mut message)) = link_message(net_ns_id, name, RTM_NEWLINK) {
-        if event != 0 {
-            push_rtattr(&mut message, IFLA_EVENT, &event.to_ne_bytes());
-            let len = message.len() as u32;
-            message[0..4].copy_from_slice(&len.to_ne_bytes());
-        }
-        sink(net_ns_id, group_mask, &message);
+    let Some((group_mask, mut message)) = link_message(dev.net_ns_id, &dev.name, RTM_NEWLINK)
+    else {
+        return;
+    };
+    if ifla_event != 0 {
+        push_rtattr(&mut message, IFLA_EVENT, &ifla_event.to_ne_bytes());
+        let len = message.len() as u32;
+        message[0..4].copy_from_slice(&len.to_ne_bytes());
     }
+    sink(dev.net_ns_id, group_mask, &message);
 }
 
 fn cap_acknowledgement(message: &mut Vec<u8>) {

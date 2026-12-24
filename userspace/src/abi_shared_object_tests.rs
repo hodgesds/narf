@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! A shared mapping that `mremap` made longer than its object.
+//! A shared mapping's pages that its object has nothing for: past the end,
+//! where `mremap` made it longer, or where a device has no memory.
 
 use alloc::sync::Arc;
 
+use narf_filesystem::{FileOps, FsError, FsFuture, MmapBacking, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr};
 
@@ -97,4 +99,87 @@ fn smoke_abi_shared_object_grown_shm_mapping_ends_with_the_segment() -> TestResu
 kernel_test_in!(
     "syscall_abi/shared_object",
     smoke_abi_shared_object_grown_shm_mapping_ends_with_the_segment
+);
+
+/// A device with one page of memory for two of its file.
+struct HalfDevice(u64);
+impl FileOps for HalfDevice {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Ok(0) })
+    }
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { Ok(buf.len()) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode::FILE_RW,
+            mtime_cycles: 0,
+        }
+    }
+    fn mmap_backing(&self, _offset: u64, _len: usize) -> Result<MmapBacking, FsError> {
+        Ok(MmapBacking {
+            frames: alloc::vec![self.0, 0],
+            lifetime: None,
+            memory_type: narf_memory::MemoryType::WriteBack,
+        })
+    }
+}
+
+/// `mmap` of a device takes a page the device has nothing for: an access there
+/// is SIGBUS and no page, as `vm_fault_cpu` answers for a purged buffer.
+fn smoke_abi_shared_object_device_page_without_memory_is_bus() -> TestResult {
+    let Ok(frame) = narf_memory::alloc_frame() else {
+        return TestResult::Skip("device frame allocation failed");
+    };
+    let phys = frame.start_address().raw();
+    let result = with_space(|space| {
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: Arc::new(HalfDevice(phys)),
+                offset: 0,
+                flags: 0,
+                status_flags: 2,
+            },
+        )
+        .ok_or("fd install failed")? as u64;
+        let verdict = (|| -> Result<(), &'static str> {
+            let base = call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: 0,
+                    arg1: 2 * PAGE,
+                    arg2: 3,
+                    arg3: 1,
+                    arg4: fd,
+                    arg5: 0,
+                },
+            )
+            .filter(|base| *base > 0)
+            .ok_or("the device was not mapped")? as u64;
+            let ends = if fault(space, base).is_err() || frame_at(space, base) != Some(phys) {
+                Err("the device's page is not there")
+            } else if fault(space, base + PAGE) != Err(AddressSpaceError::Bus)
+                || frame_at(space, base + PAGE).is_some()
+            {
+                Err("a page came into being that the device does not have")
+            } else {
+                Ok(())
+            };
+            if unmap(base, 2) != Some(0) {
+                return Err("munmap of the device failed");
+            }
+            ends
+        })();
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        verdict
+    });
+    narf_memory::free_frame(frame);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_device_page_without_memory_is_bus
 );

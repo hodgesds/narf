@@ -628,9 +628,11 @@ fn bind_one(path: &str) -> bool {
 
     // i2c_acpi_register_devices made the device's client when its adapter
     // registered (named after the ACPI device, bound to it); i2c-hid binds
-    // to that client. No client: the adapter is not registered, or Linux
-    // would not have enumerated the device either.
-    let Some(client) = narf_drivers_i2c::client::find_acpi_client(path) else {
+    // to that client. Firmware such as SYNA8018 fills a zero SlaveAddress
+    // in _INI, after the adapter's cached enumeration. Retry only this
+    // selected device with the resources read after _INI; keep the core's
+    // adapter matching, address validation and duplicate-client checks.
+    let Some(client) = narf_drivers_i2c::acpi::register_device(path, &items) else {
         let _ = writeln!(
             narf_console::Writer,
             "  i2c-hid-bind: {}: no I2C client enumerated from ACPI, skipping",

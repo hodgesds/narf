@@ -42,12 +42,15 @@ mod alt;
 pub(crate) mod can;
 mod inet6_dgram;
 mod inet_dgram;
+mod inet_listen;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+mod netlink_port;
 mod netlink_queue;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
+mod rtnl_net;
 mod scm;
 mod send_room;
 mod sockmap;
@@ -115,6 +118,9 @@ pub const NETLINK_GET_STRICT_CHK: u32 = 12;
 /// `socket(AF_NETLINK, SOCK_RAW, 0)` and send RTM_GETLINK/RTM_GETADDR dump
 /// requests; we answer them from `narf_net::netlink_route::build_dump`.
 pub const NETLINK_ROUTE: u32 = 0;
+/// `NETLINK_USERSOCK` — reserved for protocols between user programs; there is
+/// no kernel side.
+pub const NETLINK_USERSOCK: u32 = 2;
 /// `NETLINK_SOCK_DIAG` — Linux socket-table diagnostics used by `ss`.
 /// IPv4 TCP and UDP dumps are sourced from the kernel stack snapshots.
 pub const NETLINK_SOCK_DIAG: u32 = 4;
@@ -1125,6 +1131,9 @@ pub enum SockError {
     NoProtoOpt,
     /// `ETOOMANYREFS` — SCM_RIGHTS inflight cap (`unix_attach_fds`).
     TooManyRefs,
+    /// `ETIMEDOUT` — a listener of this host has no room for the connection.
+    /// A blocking connect waits for that first.
+    AcceptQueueFull,
     /// An errno produced by the kernel TCP stack (`narf_net::tcp::core`'s
     /// `*_errno` calls), which already chose Linux's errno for the condition
     /// (e.g. ECONNRESET, ETIMEDOUT, EHOSTUNREACH). Positive value.
@@ -1177,6 +1186,7 @@ impl SockError {
             Self::Busy => errno::EBUSY as i32,
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
             Self::TooManyRefs => errno::ETOOMANYREFS as i32,
+            Self::AcceptQueueFull => errno::ETIMEDOUT as i32,
             Self::Stack(e) => e,
         }
     }
@@ -1462,6 +1472,8 @@ pub struct SocketFile {
     /// mirrors groups 1..=32; SOL_NETLINK can address higher group numbers.
     netlink_memberships: IrqSafeSpinLock<BTreeSet<u32>>,
     netlink_peer_portid: AtomicU32,
+    /// `sk->sk_state == NETLINK_CONNECTED`: only the peer may send to it.
+    netlink_connected: AtomicBool,
     netlink_peer_groups: AtomicU32,
     netlink_pktinfo: AtomicBool,
     netlink_broadcast_error: AtomicBool,
@@ -1498,6 +1510,10 @@ pub struct SocketFile {
     /// `file_ns_capable(file, &init_user_ns, ...)` half of Linux
     /// `netlink_capable`, which generic netlink's `GENL_ADMIN_PERM` ops use.
     opener_init_net_admin: AtomicBool,
+    /// The opener's credential, for `file_ns_capable` over the network
+    /// namespaces that a request names.
+    #[cfg(feature = "container")]
+    opener_cred: IrqSafeSpinLock<crate::handlers::CapCred>,
     netfilter_admin: IrqSafeSpinLock<Option<narf_net::netfilter::NetfilterAdminHandle>>,
     /// Userspace-to-userspace unicast datagrams, independent of each
     /// protocol's kernel reply queue so sender port IDs remain attributable.
@@ -1573,7 +1589,6 @@ struct IcmpEchoState {
     bound: bool,
 }
 
-static NEXT_NETLINK_PORTID: AtomicU32 = AtomicU32::new(1);
 static NETLINK_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
 /// Open `AF_BLUETOOTH` sockets, tracked weakly so the mgmt/HCI event sink can
 /// fan asynchronous events (INDEX_ADDED, …) out to subscribed channels.
@@ -2299,15 +2314,7 @@ impl SocketFile {
         if !matches!(self.domain, AF_INET | AF_INET6) || self.kind != SOCK_STREAM {
             return;
         }
-        if self.domain == AF_INET {
-            let mut binds = INET_TCP_BINDS.lock();
-            if let Some(bind) = binds
-                .iter_mut()
-                .find(|b| core::ptr::eq(b.owner.as_ptr(), self))
-            {
-                bind.oif = self.options.lock().bindtodevice_index;
-            }
-        }
+        self.update_bind_terms();
         if let SocketState::InetListener {
             listen_id: Some(id),
             ..
@@ -2675,6 +2682,7 @@ impl SocketFile {
             netlink_groups: AtomicU32::new(0),
             netlink_memberships: IrqSafeSpinLock::new(BTreeSet::new()),
             netlink_peer_portid: AtomicU32::new(0),
+            netlink_connected: AtomicBool::new(false),
             netlink_peer_groups: AtomicU32::new(0),
             netlink_pktinfo: AtomicBool::new(false),
             netlink_broadcast_error: AtomicBool::new(false),
@@ -2689,6 +2697,8 @@ impl SocketFile {
             netlink_controls: IrqSafeSpinLock::new(Vec::new()),
             opener_net_admin: AtomicBool::new(false),
             opener_init_net_admin: AtomicBool::new(false),
+            #[cfg(feature = "container")]
+            opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
             netfilter_admin: IrqSafeSpinLock::new(None),
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
@@ -2835,6 +2845,10 @@ impl SocketFile {
             crate::handlers::task_capable(task, crate::handlers::CAP_NET_ADMIN),
             Ordering::Release,
         );
+        #[cfg(feature = "container")]
+        {
+            *self.opener_cred.lock() = crate::handlers::CapCred::of(task);
+        }
     }
 
     /// `ioctl(fd, SIOCETHTOOL, &ifreq)` — Linux `dev_ioctl` + `dev_ethtool`.
@@ -3074,37 +3088,12 @@ impl SocketFile {
         self.netlink_admin.lock().is_some()
     }
 
-    fn broadcast_netlink_route(group: u32, message: &[u8]) {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| {
-            let Some(socket) = weak.upgrade() else {
-                return false;
-            };
-            if socket.protocol != NETLINK_ROUTE
-                || socket.netlink_groups.load(Ordering::Acquire) & group == 0
-            {
-                return true;
-            }
-            socket.queue_netlink_message(group.trailing_zeros() + 1, message);
-            true
-        });
-        drop(sockets);
-        narf_net::readiness::notify(0);
-    }
-
     /// Kernel-originated `NETLINK_ROUTE` multicast (`rtnl_notify` →
     /// `netlink_broadcast`): queue `message` on every route socket of
-    /// `net_ns_id` that is a member of the group `group_mask` names. Unlike
-    /// a request's notifications, no sender's namespace scopes the event, so
-    /// the device's namespace does (`sock_net(sk) == net` in
-    /// `do_one_broadcast`).
+    /// `net_ns_id`, the device's namespace, that is a member of the group
+    /// `group_mask` names (`sock_net(sk) == net` in `do_one_broadcast`).
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
-        for socket in targets {
+        for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
                 || socket.net_ns_id() != net_ns_id
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
@@ -3164,36 +3153,14 @@ impl SocketFile {
         }
     }
 
-    fn ensure_netlink_portid(&self) -> u32 {
-        let current = self.netlink_portid.load(Ordering::Acquire);
-        if current != 0 {
-            return current;
-        }
-        let allocated = loop {
-            let candidate = NEXT_NETLINK_PORTID.fetch_add(1, Ordering::Relaxed).max(1);
-            if !self.netlink_port_in_use(candidate) {
-                break candidate;
-            }
-        };
-        match self.netlink_portid.compare_exchange(
-            0,
-            allocated,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => allocated,
-            Err(existing) => existing,
-        }
-    }
-
-    fn netlink_port_in_use(&self, portid: u32) -> bool {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| weak.strong_count() != 0);
-        sockets.iter().filter_map(Weak::upgrade).any(|socket| {
-            !core::ptr::eq(Arc::as_ptr(&socket), self)
-                && socket.protocol == self.protocol
-                && socket.netlink_portid.load(Ordering::Acquire) == portid
-        })
+    /// Whether the calling task may name another socket or a group as the
+    /// destination of what it sends: Linux `netlink_allowed(sock,
+    /// NL_CFG_F_NONROOT_SEND)`, asked by `netlink_sendmsg` for an address and
+    /// by `netlink_connect`. Of all families only NETLINK_USERSOCK registers
+    /// with that flag; every other one needs CAP_NET_ADMIN over the socket's
+    /// network namespace. Requests to the kernel need nothing here.
+    fn netlink_send_allowed(&self) -> bool {
+        self.protocol == NETLINK_USERSOCK || self.task_net_admin(crate::handlers::current_task_id())
     }
 
     /// Whether the calling task may change this socket's multicast groups:
@@ -3227,22 +3194,16 @@ impl SocketFile {
         if current != 0 && requested != current {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
-        let portid = if current != 0 {
-            current
-        } else if requested == 0 {
-            loop {
-                let candidate = NEXT_NETLINK_PORTID.fetch_add(1, Ordering::Relaxed).max(1);
-                if !self.netlink_port_in_use(candidate) {
-                    break candidate;
-                }
-            }
+        if requested == 0 {
+            self.ensure_netlink_portid();
         } else {
-            if self.netlink_port_in_use(requested) {
-                return SocketOpResult::Err(SockError::AddrInUse);
+            match self.claim_netlink_portid(requested) {
+                Some(portid) if portid == requested => {}
+                // Another thread gave the socket a port id just now.
+                Some(_) => return SocketOpResult::Err(SockError::Busy),
+                None => return SocketOpResult::Err(SockError::AddrInUse),
             }
-            requested
-        };
-        self.netlink_portid.store(portid, Ordering::Release);
+        }
         self.netlink_groups.store(groups, Ordering::Release);
         // Joining group 1 on NETLINK_KOBJECT_UEVENT is what subscribes this
         // socket to the KERNEL uevent multicast (Linux: `netlink_bind` →
@@ -3281,6 +3242,10 @@ impl SocketFile {
                 self.netlink_peer_groups.load(Ordering::Acquire),
             )
         });
+        // The peer of a connected socket was checked by `connect_netlink`.
+        if explicit.is_some() && destination != (0, 0) && !self.netlink_send_allowed() {
+            return Some(SocketOpResult::Err(SockError::PermDenied));
+        }
         // Debug-feature only: udev's manager hands each device to a specific
         // worker by netlink UNICAST to that worker's autobound portid
         // (`device_monitor_send(monitor, &worker->address, dev)`). Log EVERY
@@ -3338,23 +3303,19 @@ impl SocketFile {
         // Linux does NOT refuse this. `netlink_sendmsg` gates multicast on
         // `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)` and fails with
         // EPERM, not EOPNOTSUPP — and udevd runs with CAP_NET_ADMIN, so it is
-        // allowed. Matching Linux's permission model properly is task #12's
-        // follow-up; refusing every sender was both the wrong errno and the
-        // wrong answer for the one sender that matters.
-        if destination.1 != 0 {
-            return Some(self.broadcast_netlink_user(buf, destination.1, sender_cred));
+        // allowed (`netlink_send_allowed` above).
+        //
+        // The group is not the whole destination: the message then goes to the
+        // port id too, which is the kernel's if it is 0, and what comes of
+        // that is the answer of the call.
+        if destination.0 == 0 {
+            self.broadcast_netlink_user(buf, destination, sender_cred);
+            return None;
         }
         let sender = self.ensure_netlink_portid();
         let last_wake = send_room::SendRoom::last_wake();
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| weak.strong_count() != 0);
-        let target = sockets.iter().filter_map(Weak::upgrade).find(|socket| {
-            socket.protocol == self.protocol
-                && socket.netlink_portid.load(Ordering::Acquire) == destination.0
-        });
-        // Not held any more when `target` goes, which may close it.
-        drop(sockets);
-        let Some(target) = target else {
+        let Some(target) = self.netlink_peer(destination.0) else {
+            self.broadcast_netlink_user(buf, destination, sender_cred);
             return Some(SocketOpResult::Err(SockError::ConnectionRefused));
         };
         // `netlink_attachskb`: wait, or -EAGAIN, while the receiver's
@@ -3369,6 +3330,8 @@ impl SocketFile {
                 return Some(SocketOpResult::Err(SockError::WouldBlock));
             }
         }
+        // Not before there is room: a send that waits comes here once.
+        self.broadcast_netlink_user(buf, destination, sender_cred);
         target
             .netlink_user_inbox
             .lock()
@@ -3406,43 +3369,40 @@ impl SocketFile {
         if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), Some(cred)) {
             result
         } else {
+            // What is left is for the kernel; a group has it already.
+            let addr = Some(Self::netlink_sockaddr(0, 0));
             self.dispatch_op(SocketOp::Send { buf, flags, addr })
         }
     }
 
     /// `sockaddr_nl.nl_groups` multicast send — Linux `netlink_broadcast`.
+    /// Nothing without a group in `destination` (port id, group mask).
     ///
-    /// `group_mask` is the raw `nl_groups` bitmask the sender supplied. Linux
+    /// The mask is the raw `nl_groups` bitmask the sender supplied. Linux
     /// derives the group NUMBER with `ffs()` (the index of the lowest set
     /// bit, 1-based) and reports it back to receivers re-encoded as a mask
     /// via `netlink_group_mask()`, so that round-trip is preserved here.
     ///
     /// Delivery is best-effort: Linux's `netlink_sendmsg` ignores
-    /// `netlink_broadcast`'s return value, so a broadcast with no subscribers
-    /// still succeeds. Returning an error for an empty listener set would
-    /// make udevd fail whenever nothing happened to be listening yet.
-    fn broadcast_netlink_user(
-        &self,
-        buf: &[u8],
-        group_mask: u32,
-        sender_cred: Ucred,
-    ) -> SocketOpResult {
+    /// `netlink_broadcast`'s return value.
+    fn broadcast_netlink_user(&self, buf: &[u8], destination: (u32, u32), sender_cred: Ucred) {
+        let (portid, group_mask) = destination;
+        if group_mask == 0 {
+            return;
+        }
         // Linux `ffs(addr->nl_groups)`.
         let group = group_mask.trailing_zeros() + 1;
         let sender = self.ensure_netlink_portid();
-        let targets: Vec<Arc<SocketFile>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
         let mut delivered = 0usize;
-        for target in targets {
-            if target.protocol != self.protocol {
+        for target in netlink_port::netlink_sockets() {
+            if target.protocol != self.protocol || target.net_ns_id() != self.net_ns_id() {
                 continue;
             }
-            // Never loop a broadcast back to its sender (Linux skips
-            // `sk == ssk` in `do_one_broadcast`).
-            if target.netlink_portid.load(Ordering::Acquire) == sender {
+            // Never loop a broadcast back to its sender, and leave the socket
+            // that gets the message by its port id to that (`exclude_sk` and
+            // `portid` in `do_one_broadcast`).
+            let target_portid = target.netlink_portid.load(Ordering::Acquire);
+            if target_portid == sender || (portid != 0 && target_portid == portid) {
                 continue;
             }
             if !target.netlink_memberships.lock().contains(&group) {
@@ -3484,7 +3444,6 @@ impl SocketFile {
             // (see the per-target durable wake above).
             narf_net::readiness::notify(0);
         }
-        SocketOpResult::Ok(buf.len() as u64)
     }
 
     fn recv_netlink_user(&self, buf: &mut [u8], flags: u32) -> Option<SocketOpResult> {
@@ -3629,6 +3588,7 @@ impl SocketFile {
         // `netlink_connect`: AF_UNSPEC resets the default destination to the
         // kernel and succeeds.
         if addr.family == AF_UNSPEC {
+            self.netlink_connected.store(false, Ordering::Release);
             self.netlink_peer_portid.store(0, Ordering::Release);
             self.netlink_peer_groups.store(0, Ordering::Release);
             return SocketOpResult::Ok(0);
@@ -3637,9 +3597,13 @@ impl SocketFile {
             Some(v) => v,
             None => return SocketOpResult::Err(SockError::InvalidArg),
         };
+        if (portid, groups) != (0, 0) && !self.netlink_send_allowed() {
+            return SocketOpResult::Err(SockError::PermDenied);
+        }
         self.ensure_netlink_portid();
         self.netlink_peer_portid.store(portid, Ordering::Release);
         self.netlink_peer_groups.store(groups, Ordering::Release);
+        self.netlink_connected.store(true, Ordering::Release);
         SocketOpResult::Ok(0)
     }
 
@@ -4452,18 +4416,8 @@ impl SocketFile {
             }
             // Only unpublish the entry if it is THIS socket: a merely-bound
             // (never listening) socket must not evict another's listener.
-            Reg::Inet(a, p) => self.remove_inet_listener(a, p),
-            Reg::Inet6(a, p) => {
-                if let Some(map) = INET6_LISTENERS.lock().as_mut() {
-                    let key = (self.net_ns_id(), a, p);
-                    if map
-                        .get(&key)
-                        .is_some_and(|l| core::ptr::eq(Arc::as_ptr(l), self))
-                    {
-                        map.remove(&key);
-                    }
-                }
-            }
+            Reg::Inet(a, p) => self.leave_listeners(&INET_LISTENERS, a, p),
+            Reg::Inet6(a, p) => self.leave_listeners(&INET6_LISTENERS, a, p),
             Reg::UnixDgram(p) => {
                 if let Some(map) = UNIX_DGRAM_BOUND.lock().as_mut() {
                     remove_if_self(map, &p, self);
@@ -9016,6 +8970,7 @@ impl SocketFile {
                                 cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
                                 strict_check: self.netlink_strict_check.load(Ordering::Acquire),
                                 net_admin: self.netlink_net_admin(),
+                                nets: Some(&**self),
                             },
                         ) {
                             Ok(out) => out,
@@ -9026,7 +8981,7 @@ impl SocketFile {
                         return SocketOpResult::Err(error);
                     }
                     for (group, message) in notifications {
-                        Self::broadcast_netlink_route(group, &message);
+                        Self::broadcast_netlink_route_kernel(self.net_ns_id(), group, &message);
                     }
                 }
                 narf_net::readiness::notify(0);
@@ -9098,15 +9053,11 @@ impl SocketFile {
     /// group). `false` when no such socket exists or its queue is full
     /// (`netlink_unicast` → -ECONNREFUSED / the dropped skb).
     fn unicast_netlink_generic(net_ns_id: u64, portid: u32, message: &[u8]) -> bool {
-        let target = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).find(|socket| {
-                socket.protocol == NETLINK_GENERIC
-                    && socket.net_ns_id() == net_ns_id
-                    && socket.netlink_portid.load(Ordering::Acquire) == portid
-            })
-        };
+        let target = netlink_port::netlink_sockets().into_iter().find(|socket| {
+            socket.protocol == NETLINK_GENERIC
+                && socket.net_ns_id() == net_ns_id
+                && socket.netlink_portid.load(Ordering::Acquire) == portid
+        });
         let Some(socket) = target else {
             return false;
         };
@@ -10006,6 +9957,8 @@ impl SocketFile {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
                 Ok(v) => {
                     opts.reuseaddr = v != 0;
+                    drop(opts);
+                    self.update_bind_terms();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -12244,6 +12197,11 @@ impl SocketFile {
                         listen_id,
                         listening,
                     } => {
+                        if !*listening {
+                            if let Err(e) = self.inet_tcp_start_listening(*addr, *port) {
+                                return SocketOpResult::Err(e);
+                            }
+                        }
                         *b = backlog;
                         *listening = true;
                         // Leaving TCP_CLOSE: drop the bound/stopped
@@ -12289,15 +12247,6 @@ impl SocketFile {
                                     crate::handlers::current_task_id(),
                                 );
                             }
-                        }
-                        let key = (self.net_ns_id(), addr, port);
-                        let mut listeners = INET_LISTENERS.lock();
-                        let group = listeners
-                            .get_or_insert_with(BTreeMap::new)
-                            .entry(key)
-                            .or_default();
-                        if !group.iter().any(|listener| Arc::ptr_eq(listener, self)) {
-                            group.push(self.clone());
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -12450,19 +12399,8 @@ impl SocketFile {
                             dev
                         };
                         let listeners = INET_LISTENERS.lock();
-                        listeners.as_ref().and_then(|map| {
-                            [ip, 0].into_iter().find_map(|addr| {
-                                map.get(&(ns, addr, port))?
-                                    .iter()
-                                    .filter_map(|listener| {
-                                        let bound = listener.options.lock().bindtodevice_index;
-                                        (bound == 0 || bound == local_dev)
-                                            .then_some((bound != 0, listener))
-                                    })
-                                    .max_by_key(|(specific, _)| *specific)
-                                    .map(|(_, listener)| listener.clone())
-                            })
-                        })
+                        let map = listeners.as_ref();
+                        inet_listen::listener_for(map, ns, [ip, 0], port, local_dev)
                     } else {
                         None
                     }
@@ -12605,9 +12543,20 @@ impl SocketFile {
                             }
                         )
                     {
-                        let SocketState::InetListener { pending, .. } = &mut *lst else {
+                        let SocketState::InetListener {
+                            pending, backlog, ..
+                        } = &mut *lst
+                        else {
                             unreachable!()
                         };
+                        // `tcp_conn_request` drops the SYN.
+                        if inet_listen::accept_queue_is_full(pending, *backlog) {
+                            drop(lst);
+                            if claimed {
+                                self.inet_tcp_release_port();
+                            }
+                            return SocketOpResult::Err(SockError::AcceptQueueFull);
+                        }
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -12951,7 +12900,7 @@ impl SocketFile {
                 }
                 pending.clear();
                 *listening = false;
-                self.remove_inet_listener(*addr, *port);
+                self.leave_listeners(&INET_LISTENERS, *addr, *port);
             }
             SocketState::Inet6Listener {
                 addr,
@@ -12967,12 +12916,7 @@ impl SocketFile {
                 }
                 pending.clear();
                 *listening = false;
-                let key = (self.net_ns_id(), *addr, *port);
-                if let Some(map) = INET6_LISTENERS.lock().as_mut() {
-                    if map.get(&key).is_some_and(|l| Arc::ptr_eq(l, self)) {
-                        map.remove(&key);
-                    }
-                }
+                self.leave_listeners(&INET6_LISTENERS, *addr, *port);
             }
             _ => {}
         }
@@ -12988,20 +12932,6 @@ impl SocketFile {
             let bits = self.unconnected_poll_bits();
             self.set_listener_readiness_mask(bits);
             self.listener_readiness.notify(bits);
-        }
-    }
-
-    fn remove_inet_listener(&self, addr: u32, port: u16) {
-        let mut listeners = INET_LISTENERS.lock();
-        let Some(map) = listeners.as_mut() else {
-            return;
-        };
-        let key = (self.net_ns_id(), addr, port);
-        if let Some(group) = map.get_mut(&key) {
-            group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
-            if group.is_empty() {
-                map.remove(&key);
-            }
         }
     }
 
@@ -13025,18 +12955,12 @@ impl SocketFile {
     }
 
     /// Reserve `(ip, port)` for this TCP socket — `inet_csk_get_port`.
-    /// Port 0 picks an ephemeral port. Two bindings conflict when they share
-    /// a port, their devices overlap, and their addresses are equal or either is INADDR_ANY, unless
-    /// both set SO_REUSEPORT, or both set SO_REUSEADDR and the existing one
-    /// is not listening (`inet_bind_conflict`).
+    /// Port 0 picks an ephemeral port. EADDRINUSE for a port that
+    /// [`Self::inet_tcp_bind_conflict`] refuses.
     fn inet_tcp_claim_port(self: &Arc<Self>, ip: u32, port: u16) -> Result<u16, SockError> {
         let ns = self.net_ns_id();
         let listeners = INET_LISTENERS.lock();
         let mut binds = INET_TCP_BINDS.lock();
-        let (oif, reuseaddr, reuseport) = {
-            let o = self.options.lock();
-            (o.bindtodevice_index, o.reuseaddr, o.reuseport)
-        };
         // A socket whose last reference is gone but whose `Drop` has not
         // reached `inet_tcp_release_port` yet: its ephemeral port goes back
         // to the pool here, or pruning the record would leak the number.
@@ -13047,23 +12971,9 @@ impl SocketFile {
             }
             live
         });
-        let me = Arc::as_ptr(self);
+        let relax = port != 0;
         let conflicts = |binds: &Vec<InetTcpBind>, port: u16| {
-            binds.iter().any(|b| {
-                if b.ns != ns || b.port != port || !(b.ip == ip || b.ip == 0 || ip == 0) {
-                    return false;
-                }
-                if Weak::as_ptr(&b.owner) == me || (b.oif != 0 && oif != 0 && b.oif != oif) {
-                    return false;
-                }
-                let listening = listeners.as_ref().is_some_and(|m| {
-                    m.get(&(b.ns, b.ip, b.port)).is_some_and(|group| {
-                        group.iter().any(|l| Arc::as_ptr(l) == b.owner.as_ptr())
-                    })
-                });
-                let shared = (reuseport && b.reuseport) || (reuseaddr && b.reuseaddr && !listening);
-                !shared
-            })
+            self.inet_tcp_bind_conflict(listeners.as_ref(), binds, ip, port, relax)
         };
         let (port, ephemeral) = if port == 0 {
             let mut rejected = Vec::new();
@@ -13094,12 +13004,10 @@ impl SocketFile {
         };
         binds.push(InetTcpBind {
             owner: Arc::downgrade(self),
-            oif,
+            terms: self.bind_terms(),
             ns,
             ip,
             port,
-            reuseaddr,
-            reuseport,
             ephemeral,
         });
         Ok(port)
@@ -13907,6 +13815,11 @@ impl SocketFile {
                     listening,
                 } = &mut *state
                 {
+                    if !*listening {
+                        if let Err(e) = self.inet6_start_listening(*addr, *port) {
+                            return SocketOpResult::Err(e);
+                        }
+                    }
                     *b = backlog;
                     *listening = true;
                     // Leaving TCP_CLOSE: drop the bound/stopped terminal
@@ -13937,11 +13850,6 @@ impl SocketFile {
                             crate::handlers::set_tcb_owner(id, crate::handlers::current_task_id());
                         }
                     }
-                    let key = (self.net_ns_id(), *addr, *port);
-                    drop(state);
-                    let mut listeners = INET6_LISTENERS.lock();
-                    let map = listeners.get_or_insert_with(BTreeMap::new);
-                    map.insert(key, self.clone());
                     SocketOpResult::Ok(0)
                 } else {
                     // `__inet_listen_sk`: not CLOSE/LISTEN → EINVAL.
@@ -14068,16 +13976,8 @@ impl SocketFile {
                             inet6_dgram::local_arrival_ifindex(net_ns_id, &ip, 0)
                         };
                         let listeners = INET6_LISTENERS.lock();
-                        listeners.as_ref().and_then(|m| {
-                            [ip, unspecified].into_iter().find_map(|addr| {
-                                m.get(&(net_ns_id, addr, port))
-                                    .filter(|listener| {
-                                        let bound = listener.options.lock().bindtodevice_index;
-                                        bound == 0 || bound == local_dev
-                                    })
-                                    .cloned()
-                            })
-                        })
+                        let (map, addrs) = (listeners.as_ref(), [ip, unspecified]);
+                        inet_listen::listener_for(map, net_ns_id, addrs, port, local_dev)
                     } else {
                         None
                     }
@@ -14178,9 +14078,20 @@ impl SocketFile {
                             }
                         )
                     {
-                        let SocketState::Inet6Listener { pending, .. } = &mut *lst else {
+                        let SocketState::Inet6Listener {
+                            pending, backlog, ..
+                        } = &mut *lst
+                        else {
                             unreachable!()
                         };
+                        // `tcp_conn_request` drops the SYN.
+                        if inet_listen::accept_queue_is_full(pending, *backlog) {
+                            drop(lst);
+                            if claimed {
+                                self.inet6_release_port();
+                            }
+                            return SocketOpResult::Err(SockError::AcceptQueueFull);
+                        }
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -14288,12 +14199,9 @@ impl SocketFile {
     }
 
     /// AF_INET6 stream port reservation. Port 0 draws an ephemeral port;
-    /// otherwise a port already held by another AF_INET6 stream socket on the
-    /// same (or the unspecified) address is EADDRINUSE unless both set
-    /// SO_REUSEPORT (a simplified `inet_bind_conflict`).
+    /// EADDRINUSE for a port that [`Self::inet6_bind_conflict`] refuses.
     fn inet6_claim_port(self: &Arc<Self>, ip: [u8; 16], port: u16) -> Result<u16, SockError> {
-        let reuseport = self.options.lock().reuseport;
-        let net_ns_id = self.net_ns_id();
+        let listeners = INET6_LISTENERS.lock();
         let mut binds = INET6_TCP_BINDS.lock();
         // As in `inet_tcp_claim_port`: a dead owner's ephemeral port is
         // returned, not dropped with its record.
@@ -14304,16 +14212,9 @@ impl SocketFile {
             }
             live
         });
-        let me = Arc::as_ptr(self);
+        let relax = port != 0;
         let conflicts = |binds: &Vec<Inet6TcpBind>, port: u16| {
-            let unspecified = [0u8; 16];
-            binds.iter().any(|b| {
-                b.port == port
-                    && b.ns == net_ns_id
-                    && Weak::as_ptr(&b.owner) != me
-                    && (b.ip == ip || b.ip == unspecified || ip == unspecified)
-                    && !(reuseport && b.reuseport)
-            })
+            self.inet6_bind_conflict(listeners.as_ref(), binds, ip, port, relax)
         };
         let (port, ephemeral) = if port == 0 {
             use crate::ephemeral_port::{alloc, free, SocketProto};
@@ -14341,10 +14242,10 @@ impl SocketFile {
         };
         binds.push(Inet6TcpBind {
             owner: Arc::downgrade(self),
-            ns: net_ns_id,
+            terms: self.bind_terms(),
+            ns: self.net_ns_id(),
             ip,
             port,
-            reuseport,
             ephemeral,
         });
         Ok(port)
@@ -16029,9 +15930,9 @@ impl RingBuf {
 /// network namespaces can both bind the same (addr, port); the host
 /// default netns is id 0. Loopback delivery looks up with the sender's
 /// own ns id, so in-process datagrams never cross a netns boundary.
-type Inet4Map = BTreeMap<(u64, u32, u16), Vec<Arc<SocketFile>>>;
+type Inet4Map = inet_listen::ListenerMap<u32>;
 /// Registry map keyed by AF_INET6 (ipv6, port).
-type Inet6Map = BTreeMap<(u64, [u8; 16], u16), Arc<SocketFile>>;
+type Inet6Map = inet_listen::ListenerMap<[u8; 16]>;
 
 /// The stream and seqpacket sockets bound to a pathname, listening or not.
 static LISTENERS: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<SocketFile>>>> =
@@ -16280,12 +16181,10 @@ const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 /// `unregister` simply stops conflicting.
 struct InetTcpBind {
     owner: Weak<SocketFile>,
-    oif: u32,
+    terms: inet_listen::BindTerms,
     ns: u64,
     ip: u32,
     port: u16,
-    reuseaddr: bool,
-    reuseport: bool,
     ephemeral: bool,
 }
 static INET_TCP_BINDS: IrqSafeSpinLock<Vec<InetTcpBind>> = IrqSafeSpinLock::new(Vec::new());
@@ -16310,10 +16209,10 @@ static INET6_CONNECT_PRE_ENQUEUE_HOOK: IrqSafeSpinLock<Option<fn(&SocketFile)>> 
 /// One AF_INET6 stream port reservation — see `InetTcpBind`.
 struct Inet6TcpBind {
     owner: Weak<SocketFile>,
+    terms: inet_listen::BindTerms,
     ns: u64,
     ip: [u8; 16],
     port: u16,
-    reuseport: bool,
     ephemeral: bool,
 }
 static INET6_TCP_BINDS: IrqSafeSpinLock<Vec<Inet6TcpBind>> = IrqSafeSpinLock::new(Vec::new());
@@ -19395,7 +19294,7 @@ fn smoke_netlink_pktinfo_tracks_received_multicast_group() -> TestResult {
     ) {
         return TestResult::Fail("failed to configure netlink pktinfo smoke");
     }
-    SocketFile::broadcast_netlink_route(1 << (group - 1), b"route-event");
+    SocketFile::broadcast_netlink_route_kernel(0, 1 << (group - 1), b"route-event");
     let mut buf = [0u8; 32];
     let peer = match sock.dispatch_op(SocketOp::Recv {
         buf: &mut buf,

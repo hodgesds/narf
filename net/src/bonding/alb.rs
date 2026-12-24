@@ -587,6 +587,25 @@ fn rlb_free(client: &mut RlbClient) {
     client.vlan_tci = 0;
 }
 
+/// `bond_alb_clear_vlan`: the clients in VLAN `vid`, which the bond leaves,
+/// are forgotten (`rlb_clear_vlan`) and not told anything there any more.
+pub(super) fn clear_vlan(bond: &BondDev, vid: u16) {
+    let mut guard = bond.state.lock();
+    let alb = &mut guard.alb;
+    if !alb.rlb_enabled {
+        return;
+    }
+    let Alb { rx, used, .. } = alb;
+    used.retain(|index| {
+        let client = &mut rx[usize::from(*index)];
+        let gone = client.vlan_tci & 0x0fff == vid;
+        if gone {
+            rlb_free(client);
+        }
+        !gone
+    });
+}
+
 /// `rlb_clear_slave`: the clients of a slave that goes, or lost its link, get
 /// another one, and the switch learns that slave's address on the active one.
 fn rlb_clear_slave(bond: &BondDev, ifindex: u32) {

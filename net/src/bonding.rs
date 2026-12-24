@@ -33,6 +33,16 @@
 //! The notifier takes `rtnl_lock` only for `NETDEV_UNREGISTER`, which
 //! `iface::unregister` raises where MACsec takes it too. Carrier events come
 //! from drivers and take nothing but the state lock.
+//!
+//! The bond's `DeviceControl::configure` never waits for rtnl. A receive mode
+//! is set from the receive path, for which an rtnl holder that closes a slave
+//! waits, and by code that holds locks a notifier takes. It tries rtnl, and
+//! when another owner has it, [`crate::rx_mode`] passes the mode on later.
+//! The MTU and the address are set with rtnl taken before the transaction
+//! starts (`DeviceControl::configures_under_rtnl`).
+//!
+//! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does, but NARF's IPv4
+//! stack sends no IGMP reports, so no frame follows from it.
 
 extern crate alloc;
 
@@ -56,7 +66,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::workqueue::DelayedWork;
+use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -81,8 +91,8 @@ pub use sysfs::{
 pub use arp::__advance_arp_clock_for_test;
 #[cfg(any(test, feature = "kernel-test"))]
 pub use monitor::{
-    __ad_work_for_test, __alb_monitor_for_test, __arp_monitor_for_test, __mii_monitor_for_test,
-    __set_manual_works_for_test, __works_pending_for_test,
+    __ad_work_for_test, __alb_monitor_for_test, __arp_monitor_for_test, __free_workqueues_for_test,
+    __mii_monitor_for_test, __set_manual_works_for_test, __works_pending_for_test,
 };
 
 /// `enum bond_mode` (include/uapi/linux/if_bonding.h).
@@ -285,6 +295,8 @@ struct Slave {
     queue_id: u16,
     /// The receive filter entries the bond holds on the device.
     rx: RxMode,
+    /// The VLAN ids, `(protocol, id)`, the bond holds on the device.
+    vids: Vec<(u16, u16)>,
     /// `tlb_info.load`: bytes per second its peers got (balance-tlb,
     /// balance-alb).
     tlb_load: u64,
@@ -315,6 +327,9 @@ struct BondState {
     send_peer_notif: u32,
     /// The bond device's own receive mode.
     rx_mode: RxMode,
+    /// `bond_sync_rx_mode` runs; it was called again meanwhile.
+    rx_syncing: bool,
+    rx_changed: bool,
     /// `ad_info`: 802.3ad.
     ad: ad::AdBond,
     /// `alb_info`: balance-tlb and balance-alb.
@@ -343,6 +358,8 @@ struct BondDev {
     name: String,
     ifindex: u32,
     state: IrqSafeSpinLock<BondState>,
+    /// `bond->wq`, ordered: one work of this bond at a time.
+    wq: &'static Workqueue,
     mii_work: DelayedWork,
     arp_work: DelayedWork,
     alb_work: DelayedWork,
@@ -354,6 +371,12 @@ impl BondDev {
     /// The bond's own device; `None` once it left the registry.
     fn dev(&self) -> Option<NetIfaceSnapshot> {
         iface::lookup_ifindex(self.ifindex)
+    }
+}
+
+impl Drop for BondDev {
+    fn drop(&mut self) {
+        monitor::free_workqueue(self.wq);
     }
 }
 
@@ -475,22 +498,14 @@ fn dev_valid_name(name: &str) -> bool {
             .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
 }
 
-/// `call_netdevice_notifiers(event, dev)` and what `rtnetlink_event` makes of
-/// it: an `RTM_NEWLINK` for the device, with `IFLA_EVENT` where the event has
-/// a number of its own (`rtnl_get_event`).
+/// `call_netdevice_notifiers(event, dev)`, with the `RTM_NEWLINK` that
+/// `rtnetlink_event` makes of it.
 fn netdev_event(name: &str, event: u32) {
     let Some(dev) = iface::lookup(name) else {
         return;
     };
     nn::call_netdevice_notifiers(event, &dev);
-    let ifla_event = match event {
-        nn::NETDEV_BONDING_FAILOVER => 3,
-        nn::NETDEV_NOTIFY_PEERS => 4,
-        nn::NETDEV_RESEND_IGMP => 5,
-        nn::NETDEV_CHANGEINFODATA => 6,
-        _ => 0,
-    };
-    crate::netlink_route::rtmsg_ifinfo_event(dev.net_ns_id, name, ifla_event);
+    crate::netlink_route::rtnetlink_event(event, &dev);
 }
 
 /// `bond_newlink` / `bond_create`: `register_netdevice`, `bond_init`, then
@@ -498,6 +513,9 @@ fn netdev_event(name: &str, event: u32) {
 /// device again.
 fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let _rtnl = rtnl_lock();
+    // Linux creates every device in the namespace it is meant for; a bond
+    // cannot move there afterwards.
+    let net_ns_id = req.target_ns.unwrap_or(req.net_ns_id);
     let pattern = match req.ifname {
         Some(name) => {
             if !dev_valid_name(name) {
@@ -510,7 +528,6 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
         return Err(EEXIST);
     }
-    monitor::ensure_workqueue();
     ensure_notifier();
     // `bond_init`: "Ensure valid dev_addr", a random one until the first
     // slave's replaces it.
@@ -535,7 +552,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     // Before the bond exists: from then on it does not change its namespace
     // (`netns_immutable`, see `netns_immutable`).
-    let mut set_up = iface::dev_change_net_namespace(&name, req.net_ns_id);
+    let mut set_up = iface::dev_change_net_namespace(&name, net_ns_id);
     if let (Ok(()), Some(mtu)) = (set_up, req.mtu) {
         set_up = iface::try_set_mtu(&name, mtu);
     }
@@ -561,9 +578,12 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             igmp_retrans: 0,
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
+            rx_syncing: false,
+            rx_changed: false,
             ad: ad::AdBond::default(),
             alb: alb::Alb::default(),
         }),
+        wq: monitor::alloc_workqueue(),
         mii_work: monitor::mii_work(),
         arp_work: monitor::arp_work(),
         alb_work: monitor::alb_work(),
@@ -576,10 +596,13 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         NR_BONDS.store(g.len(), Ordering::Release);
     }
     let _ = iface::set_device_control(&name, Arc::new(main::BondControl { id }));
+    // `bond_setup`: `NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_HW_VLAN_STAG_FILTER`,
+    // by which the VLAN ids registered on the bond come to it.
+    iface::set_hw_features(&name, main::BOND_VLAN_FILTER, main::BOND_VLAN_FILTER);
     iface::set_ndo_open_stop(&name, main::bond_open_stop);
     // `netif_carrier_off(bond_dev)`.
     iface::set_link_metadata(&name, false, None, None);
-    proc::proc_add_dev(&name);
+    proc::proc_add_dev(&name, net_ns_id);
     if let Some(raw) = data {
         if let Err(e) = netlink::bond_changelink(&name, Some(raw)) {
             bond_destroy(&bond);
@@ -591,9 +614,13 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
 
 /// `bond_dellink` / `unregister_netdevice`: the device is closed, `bond_uninit`
 /// releases every slave, then it goes. Works still pending hold the bond, find
-/// it closed and end.
+/// it closed and end. Nothing happens to a bond that is already gone.
 fn bond_destroy(bond: &Arc<BondDev>) {
     let _rtnl = rtnl_lock();
+    if bond_by_id(bond.id).is_none() {
+        // Deleted while this waited; the name may be another device's now.
+        return;
+    }
     let up = bond.dev().is_some_and(|d| d.link_up);
     if up {
         iface::set_link_state(&bond.name, false);
@@ -619,14 +646,6 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
     let mut g = BONDS.lock();
     g.retain(|b| b.id != bond.id);
     NR_BONDS.store(g.len(), Ordering::Release);
-}
-
-/// `bond_net_exit_rtnl`: a namespace that goes takes its bonds with it (their
-/// slaves are released and move to the initial namespace).
-pub(crate) fn net_exit(net_ns_id: u64) {
-    for bond in bonds_in(net_ns_id) {
-        bond_destroy(&bond);
-    }
 }
 
 /// The bonds of one namespace (`bond_net->dev_list`), oldest first.
@@ -668,6 +687,7 @@ pub static BOND_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {
+    let _rtnl = rtnl_lock();
     let bond = bond_by_name(name).ok_or(ENODEV)?;
     bond_destroy(&bond);
     Ok(())
@@ -705,8 +725,10 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 // The registry dropped the device by another way than
                 // `bond_destroy`.
                 let _rtnl = rtnl_lock();
-                bond_uninit(&bond, Some(dev));
-                proc::proc_rem_dev(&bond.name);
+                if bond_by_id(bond.id).is_some() {
+                    bond_uninit(&bond, Some(dev));
+                    proc::proc_rem_dev(&bond.name);
+                }
             }
             if let Some(bond) = bond_of_ifindex(dev.ifindex) {
                 let _rtnl = rtnl_lock();
