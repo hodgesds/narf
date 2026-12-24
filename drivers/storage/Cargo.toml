@@ -50,6 +50,8 @@ default = ["ahci", "ata_piix", "megaraid", "mpt3sas", "pvscsi", "rtsx", "sdhci",
 # Declared so frame's `narf-drivers-storage/kernel-test` dep resolves; the
 # source-level consumers are the drivers with tests of their own.
 kernel-test = [
+    # vmd_domain_tests backs a bridge's BARs with RAM.
+    "narf-bus/test-ram-bars",
     "narf-drivers-storage-mtd/kernel-test",
     "narf-drivers-storage-ata-piix?/kernel-test",
     "narf-drivers-storage-pvscsi?/kernel-test",

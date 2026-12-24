@@ -563,6 +563,12 @@ The `kernel-test` graph additionally exports the scoped
 fixture. Both restore their prior test ownership and are absent from the
 production feature graph; neither establishes an actual platform wake route.
 
+The `test-ram-bars` feature exports `bar::__test_ram_bars`, whose guard lets a
+fixture's RAM stand in for the BARs `map_bar` otherwise refuses to map over
+System RAM. It is not part of `kernel-test`: only
+`narf-drivers-storage/kernel-test` enables it, so `map_bar` has no such path
+outside the kernel-test image.
+
 ### 3.5 Hot-plug
 
 ```rust

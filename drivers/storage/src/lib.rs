@@ -72,6 +72,10 @@ mod scsi_tests;
     feature = "vmd"
 ))]
 mod tests;
+// Its RAM-backed bridge needs the bus crate's `test-ram-bars` fixture, which
+// `kernel-test` enables.
+#[cfg(all(feature = "kernel-test", feature = "vmd", target_arch = "x86_64"))]
+mod vmd_domain_tests;
 
 /// Initcall names this facade registers for the drivers selected
 /// by this build's per-driver features — the composition census's
