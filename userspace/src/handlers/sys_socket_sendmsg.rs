@@ -148,11 +148,11 @@ pub(super) fn sendmsg_on_socket(
         total_len += len;
     }
 
-    // Linux rejects an unrepresentable control length as ENOBUFS before
-    // attempting the control copy. NARF also bounds the allocation at its
-    // documented per-syscall copy ceiling, with the same resource errno.
-    if ctrl_len_u64 > i32::MAX as u64 || ctrl_len_u64 > MAX_USER_COPY as u64 {
-        return SendMsgResult::Error(105); // ENOBUFS
+    // `____sys_sendmsg`: ENOBUFS, before the control copy, for a length past
+    // INT_MAX and for one `sock_kmalloc` refuses. That is any length of
+    // `net.core.optmem_max` or more that does not fit the on-stack buffer.
+    if ctrl_len_u64 > i32::MAX as u64 || !crate::socket::sock_control_fits(ctrl_len_u64 as usize) {
+        return SendMsgResult::Error(ENOBUFS);
     }
     // AF_ALG reads its own `SOL_ALG` records (`af_alg_cmsg_send`) and skips
     // every other level, SCM_RIGHTS included: hand it the raw buffer and
@@ -161,7 +161,9 @@ pub(super) fn sendmsg_on_socket(
         if ctrl_ptr == 0 {
             return SendMsgResult::Error(EFAULT);
         }
-        let mut control = alloc::vec![0u8; ctrl_len_u64 as usize];
+        let Ok(mut control) = try_zeroed_staging(ctrl_len_u64 as usize) else {
+            return SendMsgResult::Error(ENOBUFS);
+        };
         // SAFETY: copy_from_user range-validates the control buffer.
         if unsafe { copy_from_user(&mut control, ctrl_ptr) }.is_err() {
             return SendMsgResult::Error(EFAULT);

@@ -2915,6 +2915,47 @@ kernel_test_in!(
     smoke_abi_socket_sendmsg_exact_validation
 );
 
+/// `____sys_sendmsg` copies the control messages into a `sock_kmalloc`
+/// buffer: a length of `net.core.optmem_max` or more is ENOBUFS, and one
+/// below it is taken.
+fn smoke_abi_socket_sendmsg_control_is_bounded_by_optmem_max() -> TestResult {
+    with_setup(|| {
+        let (tx, rx) = socketpair_fds()?;
+        let optmem = narf_filesystem::procfs::sys_net::optmem_max();
+        // One record of a level AF_UNIX skips, as long as the buffer.
+        let mut control = alloc::vec![0u8; optmem];
+        control[8..12].copy_from_slice(&9999i32.to_ne_bytes());
+        let payload = b"m";
+        let mut iov = [0u8; 16];
+        iov[..8].copy_from_slice(&(payload.as_ptr() as u64).to_ne_bytes());
+        iov[8..].copy_from_slice(&1u64.to_ne_bytes());
+        for (len, want) in [
+            (optmem as u64, ENOBUFS),
+            (i32::MAX as u64 + 1, ENOBUFS),
+            (optmem as u64 - 16, 1),
+        ] {
+            control[..8].copy_from_slice(&len.to_ne_bytes());
+            let mut msg = [0u8; 56];
+            msg[16..24].copy_from_slice(&(iov.as_ptr() as u64).to_ne_bytes());
+            msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+            msg[32..40].copy_from_slice(&(control.as_ptr() as u64).to_ne_bytes());
+            msg[40..48].copy_from_slice(&len.to_ne_bytes());
+            let r = call(Syscall::SocketSendMsg.raw(), a2(tx, msg.as_ptr() as u64, 0));
+            if r != Some(want) {
+                return Err("sendmsg did not bound its control messages by optmem_max");
+            }
+        }
+        for fd in [tx, rx] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_sendmsg_control_is_bounded_by_optmem_max
+);
+
 /// Exercise both inline scratch and heap fallbacks while preserving scatter
 /// order, all descriptor imports before I/O, and SCM_RIGHTS identity/flags.
 fn smoke_abi_socket_message_scratch_boundaries() -> TestResult {
@@ -3213,6 +3254,66 @@ fn smoke_abi_socket_sock_send_zc_neg() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/socket", smoke_abi_socket_sock_send_zc_neg);
+
+/// Registered buffers follow io_uring's rules: at most 1 GiB each, inside
+/// the user half (EFAULT), at most `IORING_MAX_REG_BUFFERS` for a task
+/// (EINVAL), and gone with the task. A send of a whole 1 GiB buffer that is
+/// not mapped is an errno.
+fn smoke_abi_socket_registered_buffer_limits() -> TestResult {
+    use crate::socket::{
+        register_user_buffer, registered_buffer_slice, release_registered_buffers,
+        MAX_REGISTERED_BUFS,
+    };
+    // Unmapped user address, as in the guarded-copy cases.
+    const UNMAPPED_USER: u64 = 0x0000_0080_0000_0000;
+    const SZ_1G: u64 = 1 << 30;
+    // An owner no real task has.
+    const OWNER: u64 = u64::MAX - 0x5e4d;
+    with_setup(|| {
+        let reg = Syscall::SockRegisterBuf.raw();
+        if call(reg, a1(UNMAPPED_USER, SZ_1G + 1)) != Some(EFAULT)
+            || call(reg, a1(BAD_USER_PTR - 8, 4096)) != Some(EFAULT)
+        {
+            return Err("a buffer past 1 GiB or the user half was registered");
+        }
+        let id = call(reg, a1(UNMAPPED_USER, SZ_1G))
+            .filter(|id| *id > 0)
+            .ok_or("a 1 GiB buffer was not registered")? as u64;
+        let (fd0, fd1) = socketpair_fds()?;
+        let sent = call(Syscall::SockSendZc.raw(), a3(fd0, id, 0, SZ_1G));
+        for fd in [fd0, fd1] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        release_registered_buffers(crate::handlers::current_task_id());
+        // The staging copy may fail first when memory is short.
+        if !matches!(sent, Some(EFAULT) | Some(ENOMEM)) {
+            return Err("sock_send_zc of an unmapped 1 GiB buffer must be EFAULT");
+        }
+
+        let mut last = 0;
+        for _ in 0..MAX_REGISTERED_BUFS {
+            last = register_user_buffer(OWNER, UNMAPPED_USER, 4096)
+                .map_err(|_| "a buffer below the limit was refused")?;
+        }
+        let over = register_user_buffer(OWNER, UNMAPPED_USER, 4096);
+        let held = registered_buffer_slice(OWNER, last, 8, 16);
+        release_registered_buffers(OWNER);
+        if over != Err(-EINVAL) {
+            return Err("a task registered more than IORING_MAX_REG_BUFFERS buffers");
+        }
+        if held != Some((UNMAPPED_USER + 8, 16)) {
+            return Err("a buffer at the limit could not be used");
+        }
+        if registered_buffer_slice(OWNER, last, 8, 16).is_some() {
+            return Err("a released buffer could still be used");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_registered_buffer_limits
+);
 
 /// A zero-copy send on a stream socket whose peer has CLOSED is -EPIPE, matching
 /// unix_stream_sendmsg (net/unix/af_unix.c: a dead peer sets `err = -EPIPE`).
@@ -5107,6 +5208,47 @@ fn smoke_abi_socket_so_peercred() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/socket", smoke_abi_socket_so_peercred);
+
+/// `sk_getsockopt(SO_PEERCRED)`: `if (len > sizeof(peercred)) len =
+/// sizeof(peercred);`, so the longest `optlen` there is reads the 12-byte
+/// ucred, and a short one the part that fits.
+fn smoke_abi_socket_so_peercred_takes_any_optlen() -> TestResult {
+    with_setup(|| {
+        let (fd0, fd1) = socketpair_fds()?;
+        let pid = call(Syscall::GetPid.raw(), a0(0)).ok_or("getpid")? as u32;
+        for (optlen, want) in [(i32::MAX, 12u32), (12, 12), (4, 4), (0, 0)] {
+            let mut cred = [0xAAu8; 16];
+            let mut clen = optlen.to_ne_bytes();
+            let r = call(
+                Syscall::SocketGetSockOpt.raw(),
+                a4(
+                    fd0,
+                    SOL_SOCKET,
+                    SO_PEERCRED,
+                    cred.as_mut_ptr() as u64,
+                    clen.as_mut_ptr() as u64,
+                ),
+            );
+            if r != Some(0) || u32::from_ne_bytes(clen) != want {
+                return Err("SO_PEERCRED did not report min(optlen, 12) bytes");
+            }
+            if cred[want as usize..].iter().any(|&b| b != 0xAA) {
+                return Err("SO_PEERCRED wrote past the length it reported");
+            }
+            if want >= 4 && cred[..4] != pid.to_ne_bytes() {
+                return Err("SO_PEERCRED did not report the peer's pid");
+            }
+        }
+        for fd in [fd0, fd1] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_so_peercred_takes_any_optlen
+);
 
 /// SO_PASSCRED round-trips through set/getsockopt.
 fn smoke_abi_socket_so_passcred_roundtrip() -> TestResult {

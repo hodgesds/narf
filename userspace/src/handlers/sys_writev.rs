@@ -6,29 +6,31 @@
 use super::*;
 
 /// Stage one byte range of an already imported vector. No user pointer is
-/// retained by TCP; guarded copies still catch an unmap after import.
-fn gather_tcp_iovecs(
+/// retained by the socket; guarded copies still catch an unmap after import.
+/// `len` is at most [`MAX_USER_COPY`].
+fn gather_iovecs(
     iovecs: &[ImportedRwIovec],
     mut offset: usize,
     len: usize,
 ) -> Result<alloc::vec::Vec<u8>, u64> {
-    let mut payload = alloc::vec::Vec::with_capacity(len);
+    let mut payload = try_zeroed_staging(len).map_err(|errno| errno as u64)?;
+    let mut filled = 0;
     for iov in iovecs {
         if offset >= iov.len {
             offset -= iov.len;
             continue;
         }
-        let n = (iov.len - offset).min(len - payload.len());
-        if n != 0 {
-            // SAFETY: iovec import validated the source range; the guarded
-            // copy reports a racing unmap before these bytes are queued.
-            payload.extend_from_slice(&unsafe { copy_from_user_vec(iov.base + offset as u64, n) }?);
-        }
+        let n = (iov.len - offset).min(len - filled);
+        // SAFETY: iovec import validated the source range; the guarded
+        // copy reports a racing unmap before these bytes are queued.
+        unsafe { copy_from_user(&mut payload[filled..filled + n], iov.base + offset as u64) }?;
+        filled += n;
         offset = 0;
-        if payload.len() == len {
+        if filled == len {
             break;
         }
     }
+    payload.truncate(filled);
     Ok(payload)
 }
 
@@ -66,18 +68,15 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     // generic filesystem chunk.  Preserve AF_PACKET's frame atomicity and
     // protocol errnos (ENXIO, ENETDOWN, EMSGSIZE, ...).
     if let Some(packet) = crate::socket::packet::packet_socket_of(endpoint.ops.as_ref()) {
-        let mut payload = alloc::vec::Vec::with_capacity(count);
-        for iov in &iovecs {
-            // SAFETY: import_rw_iovecs validated each complete source range;
-            // the guarded copy catches a racing unmap before transmission.
-            match unsafe { copy_from_user_vec(iov.base, iov.len) } {
-                Ok(bytes) => payload.extend_from_slice(&bytes),
-                Err(errno) => {
-                    ctx.set_return(errno_ret(errno as i64));
-                    return;
-                }
+        // Clamped as `sendmsg` clamps it: `packet_snd` refuses a frame above
+        // the device's MTU, far below this bound, with -EMSGSIZE.
+        let payload = match gather_iovecs(&iovecs, 0, count.min(MAX_USER_COPY)) {
+            Ok(payload) => payload,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno as i64));
+                return;
             }
-        }
+        };
         match packet.packet_write(&payload) {
             Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
             Err(errno) => ctx.set_return(errno_ret(errno)),
@@ -94,7 +93,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
             let nonblock = endpoint.nonblocking() || sock.is_nonblock();
             let result = if nonblock {
-                match gather_tcp_iovecs(&iovecs, 0, count.min(1 << 20)) {
+                match gather_iovecs(&iovecs, 0, count.min(1 << 20)) {
                     Ok(payload) => match narf_net::tcp_stack::send_errno(tcb, &payload) {
                         Ok(n) => SendAll::Done(n),
                         Err(errno) if errno == EAGAIN as i32 => SendAll::WouldBlock,
@@ -105,7 +104,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             } else {
                 handler_sys_socket_recv::tcp_send_all_with(
                     ctx, &sock, tcb, count, resumed,
-                    |done, want| gather_tcp_iovecs(&iovecs, done, want),
+                    |done, want| gather_iovecs(&iovecs, done, want),
                 )
             };
             match result {

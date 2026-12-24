@@ -546,11 +546,17 @@ fn alloc_batch(
     local: usize,
     reserved: bool,
 ) -> Result<Vec<HugeFrame>, HugeAllocError> {
-    let mut plans = Vec::with_capacity(policies.len());
+    let mut plans = Vec::new();
+    plans
+        .try_reserve_exact(policies.len())
+        .map_err(|_| HugeAllocError::Empty)?;
     for &policy in policies {
         plans.push(plan_policy(policy, local)?);
     }
-    let mut frames: Vec<HugeFrame> = Vec::with_capacity(plans.len());
+    let mut frames: Vec<HugeFrame> = Vec::new();
+    frames
+        .try_reserve_exact(plans.len())
+        .map_err(|_| HugeAllocError::Empty)?;
 
     let mut pool = POOL.lock();
     {
@@ -725,8 +731,9 @@ pub(crate) fn alloc_hugepage_on(size: HugeSize, node: usize) -> Result<HugeFrame
 /// cgroup (`hugetlb_cgroup_charge_cgroup` + `hugetlb_cgroup_charge_cgroup_rsvd`
 /// with `hugetlb_cgroup_commit_charge`). `true` when charged, or when there is
 /// no controller or no attributable task; `false` when a `hugetlb.<size>.max`
-/// or `.rsvd.max` on the chain refused them, in which case nothing is charged
-/// and the caller returns the frames with [`free_hugepage`].
+/// or `.rsvd.max` on the chain refused them, or when the heap cannot hold the
+/// list of them, in which case nothing is charged and the caller returns the
+/// frames with [`free_hugepage`].
 ///
 /// LINUX-GAP: NARF populates a `MAP_HUGETLB` mapping in its `mmap`, so the
 /// fault charge Linux takes at the first touch (refused with `SIGBUS`) is
@@ -739,10 +746,15 @@ pub fn charge_hugetlb_cgroup(frames: &[HugeFrame]) -> bool {
         let Some(first) = frames.first() else {
             return true;
         };
-        let pages: Vec<(u64, usize)> = frames
-            .iter()
-            .map(|f| (f.phys, f.node().min(MAX_NUMA_NODES - 1)))
-            .collect();
+        let mut pages: Vec<(u64, usize)> = Vec::new();
+        if pages.try_reserve_exact(frames.len()).is_err() {
+            return false;
+        }
+        pages.extend(
+            frames
+                .iter()
+                .map(|f| (f.phys, f.node().min(MAX_NUMA_NODES - 1))),
+        );
         crate::cgroup_charge::hugetlb_charge_current(first.size_bytes(), &pages)
     }
     #[cfg(not(feature = "cgroup"))]

@@ -6779,7 +6779,11 @@ fn readlink_node(
     // Linux procfs magic links such as /proc/self and /proc/<pid>/ns/mnt.
     // readlink(2) is defined by the caller's buffer length, so read directly
     // into a buffer of that size and let FileOps return the actual byte count.
-    let mut staging = alloc::vec![0u8; buf_len];
+    // A target is a path and never longer than PATH_MAX (`do_proc_readlink`
+    // builds one in a page, `readlink_copy` copies no more than its length),
+    // so a larger buffer needs no larger staging.
+    const PATH_MAX: usize = 4096;
+    let mut staging = alloc::vec![0u8; buf_len.min(PATH_MAX)];
     let n = match poll_blocking(file.read(0, &mut staging)) {
         Some(Ok(n)) => n,
         // The node resolved and IS a symlink, so a failure to read its target
@@ -18560,6 +18564,7 @@ fn release_task_tables(tid: u64) {
     // (`robust_list::exit`); this is for a task that ended without one.
     crate::robust_list::forget(tid);
     crate::futex_pi::forget_task(tid);
+    crate::socket::release_registered_buffers(tid);
 
     // Linux kernel-AIO contexts: drop any io_setup'd contexts the task
     // never io_destroy'd, so a forgetful process doesn't leak them.

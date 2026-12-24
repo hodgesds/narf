@@ -1360,7 +1360,10 @@ fn map_lookup_elem(attr_uptr: u64, size: usize) -> i64 {
     // caller's buffer is `cpus * round_up(value_size, 8)` bytes. Linux requires
     // exactly the same and the man page says so; getting it wrong here would
     // read past a userspace buffer.
-    let mut out = alloc::vec![0u8; a.map.syscall_value_bytes()];
+    let mut out = match try_zeroed_staging(a.map.syscall_value_bytes()) {
+        Ok(out) => out,
+        Err(errno) => return -errno,
+    };
     if let Err(e) = a.map.lookup(&a.key, &mut out) {
         return -(i64::from(e.errno()));
     }
@@ -1557,7 +1560,10 @@ fn map_lookup_and_delete_elem(attr_uptr: u64, size: usize) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
-    let mut out = alloc::vec![0u8; a.map.syscall_value_bytes()];
+    let mut out = match try_zeroed_staging(a.map.syscall_value_bytes()) {
+        Ok(out) => out,
+        Err(errno) => return -errno,
+    };
     let write = match a.map.begin_sys_write() {
         Ok(w) => w,
         Err(e) => return -(i64::from(e.errno())),
@@ -1719,7 +1725,10 @@ fn map_batch_read(attr_uptr: u64, size: usize, and_delete: bool) -> i64 {
     };
 
     let mut key_buf = alloc::vec![0u8; key_size];
-    let mut val_buf = alloc::vec![0u8; value_bytes];
+    let mut val_buf = match try_zeroed_staging(value_bytes) {
+        Ok(buf) => buf,
+        Err(errno) => return -errno,
+    };
     let mut filled: u32 = 0;
     let mut result: i64 = 0;
 

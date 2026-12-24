@@ -1361,6 +1361,71 @@ fn smoke_abi_packet_raw_send_and_write() -> TestResult {
 }
 kernel_test_in!("syscall_abi/packet", smoke_abi_packet_raw_send_and_write);
 
+/// `sock_read_iter` / `sock_write_iter` take any length up to MAX_RW_COUNT:
+/// a read gets the head frame however much room it offers, and a write is
+/// judged by the device's MTU or by what it can read from its buffer.
+fn smoke_abi_packet_read_and_write_of_any_length() -> TestResult {
+    const HUGE: u64 = 0x7000_0000;
+    // Unmapped user address, as in the guarded-copy cases.
+    const UNMAPPED_USER: u64 = 0x0000_0080_0000_0000;
+    with_setup(|| {
+        let ifindex = nic(true)?;
+        let fd = open_packet(SOCK_RAW, ETH_P_TEST)?;
+        bind_ll(fd, ETH_P_TEST, ifindex)?;
+        let frame = eth(NIC_MAC, PEER_MAC, ETH_P_TEST, b"any-length-read");
+        // On the heap: a kernel stack may lie too near the end of the address
+        // space for a range of HUGE bytes.
+        let mut buf = alloc::vec![0u8; 256];
+        inject(&frame);
+        expect(
+            sys(Syscall::Read, a2(fd, buf.as_mut_ptr() as u64, HUGE)) == Some(frame.len() as i64)
+                && buf[..frame.len()] == frame[..],
+            "read(2) with a large count returns the frame",
+        )?;
+        // readv(2): the frame fits the first segment, the second is large.
+        let mut buf = alloc::vec![0u8; 256];
+        let base = (buf.as_mut_ptr() as u64).to_ne_bytes();
+        let mut iov = [0u8; 32];
+        iov[0..8].copy_from_slice(&base);
+        iov[8..16].copy_from_slice(&256u64.to_ne_bytes());
+        iov[16..24].copy_from_slice(&base);
+        iov[24..32].copy_from_slice(&HUGE.to_ne_bytes());
+        inject(&frame);
+        expect(
+            sys(Syscall::Readv, a2(fd, iov.as_ptr() as u64, 2)) == Some(frame.len() as i64)
+                && buf[..frame.len()] == frame[..],
+            "readv(2) with a large vector returns the frame",
+        )?;
+        // A short read still cuts the frame.
+        let mut short = [0u8; 20];
+        inject(&frame);
+        expect(
+            sys(Syscall::Read, a2(fd, short.as_mut_ptr() as u64, 20)) == Some(20)
+                && short[..] == frame[..20],
+            "a short read(2) gets the head of the frame",
+        )?;
+        iov[0..8].copy_from_slice(&UNMAPPED_USER.to_ne_bytes());
+        iov[8..16].copy_from_slice(&HUGE.to_ne_bytes());
+        // The staging copy may fail first when memory is short.
+        let refused = |r: Option<i64>| matches!(r, Some(EFAULT) | Some(ENOMEM));
+        expect(
+            refused(sys(Syscall::Writev, a2(fd, iov.as_ptr() as u64, 1))),
+            "writev(2) of a large unreadable vector is EFAULT",
+        )?;
+        expect(
+            refused(sys(Syscall::Write, a2(fd, UNMAPPED_USER, HUGE))),
+            "write(2) of a large unreadable buffer is EFAULT",
+        )?;
+        close(fd);
+        nic_down();
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/packet",
+    smoke_abi_packet_read_and_write_of_any_length
+);
+
 /// `dev_queue_xmit_nit` taps every frame the kernel stack transmits: a
 /// gratuitous ARP sent by the IPv4 stack on the device reaches an ETH_P_ALL
 /// listener as PACKET_OUTGOING; PACKET_IGNORE_OUTGOING suppresses it, and a

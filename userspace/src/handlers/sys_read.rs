@@ -60,15 +60,6 @@ pub(super) enum TransactionalReadError {
     BadFd,
 }
 
-/// Allocate an initialized syscall staging buffer without invoking the
-/// kernel's infallible allocation-error path under memory pressure.
-fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, ()> {
-    let mut staging = alloc::vec::Vec::new();
-    staging.try_reserve_exact(len).map_err(|_| ())?;
-    staging.resize(len, 0);
-    Ok(staging)
-}
-
 /// Read(2)-path readahead (#743): after a successful regular-file
 /// read, let the open file description's on-demand read-ahead state
 /// (Linux `file_ra_state`, [`crate::fd::readahead`]) decide what to
@@ -304,17 +295,13 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     // pending ENETDOWN. FileOps::read has no errno-preserving error carrier,
     // so run packet_recvmsg directly, as sock_read_iter does in Linux.
     if let Some(packet) = crate::socket::packet::packet_socket_of(endpoint.ops.as_ref()) {
-        let Ok(mut staging) = try_zeroed_staging(count) else {
-            ctx.set_return(errno_ret(ENOMEM));
-            return;
-        };
-        match packet.packet_read(&mut staging) {
-            Ok(n) => {
+        match packet.packet_read(count) {
+            Ok(frame) => {
                 // SAFETY: the complete destination range was validated above.
-                if unsafe { copy_to_user(user_ptr, &staging[..n]) }.is_err() {
+                if unsafe { copy_to_user(user_ptr, &frame) }.is_err() {
                     ctx.set_return(errno_ret(EFAULT));
                 } else {
-                    ctx.set_return(SyscallReturn::ok(n as u64));
+                    ctx.set_return(SyscallReturn::ok(frame.len() as u64));
                 }
             }
             Err(e) if e == EAGAIN => {
@@ -522,11 +509,11 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         }
         let mut staging = match try_zeroed_staging(want) {
             Ok(staging) => staging,
-            Err(()) if total == 0 => {
-                ctx.set_return(errno_ret(ENOMEM));
+            Err(errno) if total == 0 => {
+                ctx.set_return(errno_ret(errno));
                 return;
             }
-            Err(()) => break,
+            Err(_) => break,
         };
         // Poll the read future ONCE (Pending → WouldBlock) instead of
         // spin-pumping it in `poll_blocking` when either

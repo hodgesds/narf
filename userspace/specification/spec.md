@@ -1513,6 +1513,21 @@ reused. Independent `O_APPEND` opens share an inode/FileOps append lock held
 across EOF selection and write, while their ordinary positions remain
 independent.
 
+In the calls below, the length a program passes does not size a staging buffer
+by itself. It is first cut to what the call can transfer: `PATH_MAX` for
+`readlink`, the 12-byte `struct ucred` for `getsockopt(SO_PEERCRED)` and 256 KiB
+for every other option, the queued frame for a read from an `AF_PACKET` socket,
+the pages the pool reserved for `mmap(MAP_HUGETLB)`. `getrandom` stages 64 KiB
+at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
+`bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
+use a buffer whose allocation can fail with `ENOMEM`.
+
+The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
+registered buffers. A buffer has a non-null base in the user half and 1 byte to
+1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
+`EINVAL`, and they are dropped when it exits. A send copies at most 16 MiB of a
+registered buffer, as `send(2)` does.
+
 The native send-family preserves Linux validation and errno ordering.
 Fallible socket queue growth reports `ENOMEM` without publishing a partial
 stream write, ancillary record, or datagram.
@@ -1520,8 +1535,9 @@ stream write, ancillary record, or datagram.
 `sendmsg(2)` and `sendmmsg(2)` reject the kernel-only compat-control flag
 before distinguishing `EBADF` from `ENOTSOCK`, then import the complete native
 message header, address, iovec array, ancillary data, and payload without
-discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE` and an
-unrepresentable ancillary length returns `ENOBUFS`. `sendmmsg` resolves its
+discarding user-copy failures. More than 1024 vectors returns `EMSGSIZE`. An
+ancillary length above `INT_MAX`, or one above 36 bytes that is not below
+`net.core.optmem_max`, returns `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
@@ -2705,8 +2721,8 @@ competing with a live page claim parks its own-stack continuation, without
 holding mm locks, until that claim is published or cancelled. SIGKILL ends
 the wait without cancelling the owner's I/O; a caller without a parkable
 task fails explicitly instead of spinning the executor.
-Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
-the caller's `bufsiz`; they never treat `st_size` as the target length.
+Linux `readlink(2)` and `readlinkat(2)` stage at most `min(bufsiz, PATH_MAX)`
+bytes; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
 Every system call that takes a path needs search permission on every directory
@@ -4569,7 +4585,9 @@ recvmmsg (337, `old_timespec32`) and recvmmsg_time64 (417) convert `struct
 compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
 `compat_cmsghdr` control messages (`compat32::socket`):
 
-- Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`.
+- Going in, the conversion follows `cmsghdr_from_user_compat_to_kern`: the
+  record lengths are read first, and native records that would reach
+  `net.core.optmem_max` are `ENOMEM`. `msg_controllen` alone allocates nothing.
 - Coming out, it follows `put_cmsg_compat`, narrowing the old SCM_TIMESTAMP*
   payloads, and `scm_detach_fds_compat`. A cut SCM_RIGHTS record sets
   MSG_CTRUNC, and the fds that did not fit are closed again.
