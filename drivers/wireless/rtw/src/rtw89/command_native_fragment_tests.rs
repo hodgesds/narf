@@ -536,3 +536,45 @@ kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_rtw89_b_packet_ppdu_status_feeds_antdiv_observation
 );
+/// Traffic during a long wait for a firmware answer neither ends the owner nor
+/// takes the room of the messages and releases that the station waits for.
+fn receive_backlog() -> Result<(), &'static str> {
+    use crate::rtw89::command_native::station::{EVENT_BACKLOG, FRAME_BACKLOG};
+    let (mut f, _, _, _) = setup();
+    let native = &mut f.0.native;
+    for _ in 0..FRAME_BACKLOG + 40 {
+        native
+            .retain_event(rx_packet::Event::PhyStatus(rx_packet::PhyStatus {
+                mac_id: 0,
+                rssi: 120,
+                cfo: None,
+                evm: 0,
+                class: rx_packet::PpduClass::Ofdm,
+            }))
+            .map_err(|_| "received traffic ended the native owner")?;
+    }
+    if native.station_runtime.backlog.len() != FRAME_BACKLOG {
+        return Err("received traffic backlog is not bounded");
+    }
+    let message = || {
+        rx_packet::C2h::parse(vec![5, 2, 0, 0, 8, 0, 0, 0])
+            .map(rx_packet::Event::Firmware)
+            .map_err(|_| "firmware message fixture")
+    };
+    while native.station_runtime.backlog.len() < EVENT_BACKLOG {
+        native
+            .retain_event(message()?)
+            .map_err(|_| "received traffic took the room of a firmware message")?;
+    }
+    if native.retain_event(message()?).is_ok() {
+        return Err("firmware message backlog is not bounded");
+    }
+    Ok(())
+}
+fn smoke_rtw89_b_command_wait_receive_backlog_keeps_the_owner() -> TestResult {
+    receive_backlog().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89",
+    smoke_rtw89_b_command_wait_receive_backlog_keeps_the_owner
+);
