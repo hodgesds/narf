@@ -3476,6 +3476,45 @@ struct MemDir {
     xattrs: Xattrs,
 }
 
+impl Drop for MemDir {
+    /// `shrink_dcache_for_umount`: a directory goes with what is in it.
+    #[inline(never)]
+    fn drop(&mut self) {
+        drop_names(self.take_names());
+    }
+}
+
+/// Drop `names` and all that is below them, in a loop, as a tree can be as deep as
+/// there is memory. The names left to do are kept for each level that has any, a
+/// level at a time.
+///
+/// Out of line like the drop of a directory, which comes back here once, with no
+/// names: the stack-frame gate takes no function that calls itself.
+#[inline(never)]
+fn drop_names(mut names: BTreeMap<String, DirSlot>) {
+    let mut levels = alloc::collections::LinkedList::new();
+    loop {
+        let Some((_, slot)) = names.pop_last() else {
+            match levels.pop_back() {
+                Some(above) => names = above,
+                None => return,
+            }
+            continue;
+        };
+        let Entry::Dir(dir) = slot.entry else {
+            continue;
+        };
+        // Whoever else has it open keeps it, and what is in it.
+        let Some(dir) = Arc::into_inner(dir) else {
+            continue;
+        };
+        let below = core::mem::replace(&mut names, dir.take_names());
+        if !below.is_empty() {
+            levels.push_back(below);
+        }
+    }
+}
+
 impl fmt::Debug for MemDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemDir")
@@ -3485,6 +3524,13 @@ impl fmt::Debug for MemDir {
 }
 
 impl MemDir {
+    /// Everything in the directory, for its drop. The offsets go once the lock,
+    /// which keeps interrupts off, is free: there are as many as names.
+    fn take_names(&self) -> BTreeMap<String, DirSlot> {
+        let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
+        entries.by_name
+    }
+
     /// Re-read whether this directory now holds the ACL of kind `ty`, so
     /// the lock-free probes stay in step with the attribute map.
     fn refresh_acl_flags(&self, ty: AclType) {
