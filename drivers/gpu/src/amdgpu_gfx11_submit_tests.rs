@@ -1843,6 +1843,46 @@ kernel_test_in!(
     phoenix_answers_are_stored_without_the_placement_gate
 );
 
+/// A submission is made again only if no job of it was queued. One whose
+/// answer cannot be stored fails with EFAULT, as in Linux, also if a reset
+/// begins just then.
+fn phoenix_reset_does_not_repeat_a_queued_submission() -> TestResult {
+    use crate::drm_ioctl_bridge::kernel_test_buffers::BeforeWrite;
+    use core::task::{Context, Poll, Waker};
+    const CARD: u32 = 0x9d31_083a;
+    const VA: u64 = 0xffff_8001_0009_0000;
+    fn hang() -> Result<(), FsError> {
+        if let Some(engine) = current().filter(|engine| engine.card == CARD) {
+            engine.jobs.lock().finish(FsError::Canceled);
+        }
+        Err(FsError::BadAddress)
+    }
+    let (_engine, _backend) = phoenix_engine(CARD, 54);
+    let client = Client::new(CARD, VA);
+    let mut request = CsRequest::new(client.id, VA);
+    let open = client.open();
+    let hook = BeforeWrite::new(hang);
+    let mut cs = Box::pin(crate::amdgpu_cs::dispatch_async(
+        CARD,
+        amd(uapi::DRM_AMDGPU_CS),
+        request.arg(),
+        &open,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        cs.as_mut().poll(&mut cx),
+        Poll::Ready(Err(FsError::BadAddress))
+    );
+    drop(hook);
+    assert_eq!(client.vm.last_jobs().len(), 1);
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/phoenix-client",
+    phoenix_reset_does_not_repeat_a_queued_submission
+);
+
 /// A submission that waits under the placement gate for another driver's
 /// fence lets go of the gate when a GPU reset needs it.
 fn phoenix_reset_ends_waits_under_the_placement_gate() -> TestResult {

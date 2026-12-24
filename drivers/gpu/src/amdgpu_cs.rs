@@ -1222,7 +1222,8 @@ async fn admit_submission<'a>(
 /// context jobs while a reset has unregistered or replaced the submitter.
 ///
 /// A CS that meets a reset which keeps VRAM waits for its end and goes to the
-/// new submitter, so only a context that lost a job sees an error.
+/// new submitter, so only a context that lost a job sees an error. A CS whose
+/// job was queued is never made again, whatever its answer.
 pub async fn dispatch_async(
     card: u32,
     cmd: u32,
@@ -1232,9 +1233,10 @@ pub async fn dispatch_async(
     let cs = drm_uapi::ioc_nr(cmd) == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_CS;
     loop {
         let engine = submitter(card);
-        let result = dispatch_on(card, engine.as_ref(), cmd, arg, open).await;
+        let mut queued = false;
+        let result = dispatch_on(card, engine.as_ref(), cmd, arg, open, &mut queued).await;
         let reset = engine.is_none_or(|engine| engine.resetting());
-        if !cs || !reset || result.is_ok() {
+        if !cs || queued || !reset || result.is_ok() {
             return result;
         }
         drop(lock_serving(card).await?);
@@ -1245,12 +1247,14 @@ pub async fn dispatch_async(
 }
 
 /// [`dispatch_async`] on `engine`, the submitter registered when it began.
+/// Sets `queued` once `engine` has a job for the request.
 async fn dispatch_on(
     card: u32,
     engine: Option<&Arc<dyn Submitter>>,
     cmd: u32,
     arg: usize,
     open: &CsOpen<'_>,
+    queued: &mut bool,
 ) -> Result<u64, FsError> {
     let nr = drm_uapi::ioc_nr(cmd);
     if nr == drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_CS {
@@ -1496,6 +1500,7 @@ async fn dispatch_on(
     let timeline = health.timeline(leader, gang);
     let receipt = vm.entity_receipt(timeline, &health, engine)?;
     let seq = engine.submit(vm, &submission, &health, &deps).await?;
+    *queued = true;
     note_issued(card, seq);
     // What this space drops from now on waits for this job.
     receipt.record(seq);

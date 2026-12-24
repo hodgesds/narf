@@ -16780,7 +16780,8 @@ reset too: `amdgpu_ctx::vram_losses()` (`vram_lost_counter`) does not move, so
 `QUERY_STATE2` reports RESET without VRAMLOST and later jobs run. `recover()`
 holds the card's placement admission throughout. A CS, a GEM_VA or a commit
 made during the reset waits for its end (`Submitter::resetting`,
-`amdgpu_cs::lock_serving`) and goes to the new queues. SIGKILL ends every such
+`amdgpu_cs::lock_serving`) and goes to the new queues. A CS whose job was
+queued is not made again, even if its answer could not be stored. SIGKILL ends every such
 wait with `Interrupted`, also one for the gate alone (`lock_placement_live`).
 LINUX-GAP: jobs still queued in software when the ring hangs are canceled with
 those on the ring. Linux runs them after the reset.
