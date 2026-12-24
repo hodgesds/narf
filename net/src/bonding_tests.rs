@@ -1355,3 +1355,87 @@ fn smoke_bond_sysfs_ad_needs_net_admin() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_sysfs_ad_needs_net_admin);
+
+/// `bond_vlan_rx_add_vid` / `bond_vlan_rx_kill_vid`: a VLAN made on the bond
+/// after the slaves joined reaches their filters, and a slave gives back what
+/// it was given and nothing else.
+fn smoke_bond_vlan_ids_follow_to_slaves() -> TestResult {
+    const VLAN: &str = "bondt0.102";
+    const VID: (u16, u16) = (0x8100, 102);
+    const VID0: (u16, u16) = (0x8100, 0);
+    let vids = |name: &str| iface::vlan_vids(name);
+    let r = (|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        // Somebody else's reference on the same id.
+        iface::vlan_vid_add(S0, VID.0, VID.1).map_err(|_| "vid of s0")?;
+        enslave_and_up()?;
+        // A bond that is up holds id 0, as any device that filters.
+        if vids(S1) != [VID0] {
+            return Err("id 0 of the bond is not on the slave");
+        }
+        add_vlan(VLAN, VID.1).map_err(|_| "vlan newlink")?;
+        if vids(S1) != [VID0, VID] {
+            return Err("a new VLAN's id did not reach the slave");
+        }
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if !vids(S1).is_empty() {
+            return Err("a released slave kept an id of the bond");
+        }
+        bonding::enslave(BOND, S1).map_err(|_| "enslave s1 again")?;
+        if vids(S1) != [VID0, VID] {
+            return Err("a new slave did not get the bond's ids");
+        }
+        let ops = rtnl_link_ops_get("vlan").ok_or("vlan ops")?;
+        (ops.dellink.ok_or("vlan dellink")?)(VLAN).map_err(|_| "vlan dellink")?;
+        if vids(S1) != [VID0] || vids(S0) != [VID, VID0] {
+            return Err("deleting the VLAN took the wrong ids from the slaves");
+        }
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        if vids(S0) != [VID] {
+            return Err("the release took a reference the bond did not have");
+        }
+        Ok(())
+    })();
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_vlan_ids_follow_to_slaves);
+
+/// A device that filters VLAN ids and takes none.
+#[derive(Debug)]
+struct NoVlan;
+impl iface::DeviceControl for NoVlan {
+    fn configure(&self, _: &iface::DeviceConfig) -> Result<(), i32> {
+        Ok(())
+    }
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+}
+impl crate::nic::NicControl for NoVlan {}
+
+/// An id that one slave refuses is taken back from the others, and the VLAN
+/// device is not made.
+fn smoke_bond_vlan_id_refused_by_a_slave() -> TestResult {
+    const VLAN: &str = "bondt0.103";
+    const CTAG_FILTER: u64 = 1 << 9;
+    result((|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        iface::set_device_control(S1, alloc::sync::Arc::new(NoVlan));
+        iface::set_hw_features(S1, CTAG_FILTER, CTAG_FILTER);
+        bonding::enslave(BOND, S0).map_err(|_| "enslave s0")?;
+        bonding::enslave(BOND, S1).map_err(|_| "enslave s1")?;
+        if add_vlan(VLAN, 103) != Err(95) || iface::lookup(VLAN).is_some() {
+            return Err("a VLAN that a slave refuses was made");
+        }
+        for name in [BOND, S0, S1] {
+            if !iface::vlan_vids(name).is_empty() {
+                return Err("an id is left after the refusal");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_vlan_id_refused_by_a_slave);

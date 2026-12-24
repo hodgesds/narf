@@ -607,7 +607,7 @@ pub const ETH_P_8021AD: u16 = 0x88a8;
 
 /// Linux `vlan_hw_filter_capable`: the device filters `proto` in hardware
 /// now (`NETIF_F_HW_VLAN_CTAG_FILTER` bit 9 / `STAG_FILTER` bit 47 active).
-fn vlan_filter_active(active: u64, proto: u16) -> bool {
+pub(crate) fn vlan_filter_active(active: u64, proto: u16) -> bool {
     match proto {
         ETH_P_8021Q => active & (1 << 9) != 0,
         ETH_P_8021AD => active & (1 << 47) != 0,

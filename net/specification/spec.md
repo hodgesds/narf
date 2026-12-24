@@ -3200,6 +3200,11 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Release (`release_slave`; `nomaster`; `-<slave>`; the slave's
   unregistration): the slave is closed and gets its own address and MTU
   back; a bond without slaves takes a random address again.
+- VLAN ids: the bond filters both protocols
+  (`NETIF_F_HW_VLAN_CTAG_FILTER`, `_STAG_FILTER`), so an id registered on it
+  goes to every slave (`bond_vlan_rx_add_vid`), or to none when one refuses
+  it. A slave remembers which ids it holds for the bond and gives back
+  those. VLAN devices are made and deleted under `rtnl_lock`.
 - `IFLA_MASTER` (`do_set_master`, also on creation): a device leaves its
   current master before it joins the new one; -EINVAL for no such device,
   -EOPNOTSUPP for one that takes no slaves.

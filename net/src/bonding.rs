@@ -279,6 +279,8 @@ struct Slave {
     queue_id: u16,
     /// The receive filter entries the bond holds on the device.
     rx: RxMode,
+    /// The VLAN ids, `(protocol, id)`, the bond holds on the device.
+    vids: Vec<(u16, u16)>,
     /// Bytes sent through this slave (balance-tlb / balance-alb).
     tx_bytes: u64,
 }
@@ -527,6 +529,9 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         NR_BONDS.store(g.len(), Ordering::Release);
     }
     let _ = iface::set_device_control(&name, Arc::new(main::BondControl { id }));
+    // `bond_setup`: `NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_HW_VLAN_STAG_FILTER`,
+    // by which the VLAN ids registered on the bond come to it.
+    iface::set_hw_features(&name, main::BOND_VLAN_FILTER, main::BOND_VLAN_FILTER);
     iface::set_ndo_open_stop(&name, main::bond_open_stop);
     // `netif_carrier_off(bond_dev)`.
     iface::set_link_metadata(&name, false, None, None);
