@@ -158,9 +158,11 @@ pub fn register_initcalls() {
         );
         InitResult::Ok
     });
-    // The USB buses sleep after every class driver has prepared, and wake
-    // before the first one resumes. So this registers before the classes.
-    narf_init::register(Stage::Subsys, "usb-bus-pm", || {
+    // The USB buses sleep after every driver of a USB device has prepared, and
+    // wake before the first one resumes. So this registers before all of them,
+    // also those of other crates, whose own Subsys initcalls run before the
+    // ones here.
+    narf_init::register(Stage::PostCore, "usb-bus-pm", || {
         system_sleep::register();
         InitResult::Ok
     });

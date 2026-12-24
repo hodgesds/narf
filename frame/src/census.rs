@@ -573,6 +573,8 @@ pub fn capture() {
 // DELTA (2026-12-24, ACPI GPEs, USB touchpads, pstore): Subsys gains
 // `acpi-gpes` (after `acpi-input`) and `usb-hid-touchpad-pm` (after
 // `usb-serial-pm`), Device gains `pstore` (after `psmouse-extensions`).
+// DELTA (2026-12-24, sleep order): `usb-bus-pm` moves from Subsys to
+// PostCore (before `cpu-idle`), PostCore drops `syscore-ops`.
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -601,9 +603,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "dmi-scan",
     ], // core: 4
     &[
+        "usb-bus-pm",
         "cpu-idle",
         "sleep-state-gates",
-        "syscore-ops",
         "thermal-registry",
     ], // postcore: 4
     &["mce"], // arch: 1
@@ -681,7 +683,6 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "rtsx",
         "usbfs-devfs",
         "usb-serial-devfs",
-        "usb-bus-pm",
         "usb-serial-pm",
         "usb-hid-touchpad-pm",
         "usb-ccid-devfs",
@@ -828,7 +829,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 210
+    ], // subsys: 209
     &[
         "modules-sysfs",
         "dynamic-debug-control",

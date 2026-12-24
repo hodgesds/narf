@@ -225,9 +225,10 @@ also consult upstream Linux GPL sources.
   System resume kicks every supervisor (Linux `hub_activate(HUB_RESUME)`).
 - System sleep, suspend-to-idle and S3 (Linux `usb_suspend`,
   `xhci_bus_suspend`, `xhci_suspend` and their resumes):
-  - The `usb-bus` system-PM hook (`system_sleep`) registers before the
-    class drivers' hooks, so it prepares after them and resumes before
-    them. For each xHCI controller it stops new work first and waits up to
+  - The `usb-bus` system-PM hook (`system_sleep`) registers in the PostCore
+    stage, before the hook of any driver of a USB device, also one in another
+    crate. So it prepares after them and resumes before them. For each xHCI
+    controller it stops new work first and waits up to
     10 s for the work in progress; a controller that stays busy refuses the
     suspend. The supervisor's cycles are such work (Linux freezes
     `hub_wq`), and so are control transfers, endpoint configuration and

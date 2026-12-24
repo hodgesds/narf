@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The order in which hub ports suspend for a wakeup. No hardware is used.
+//! The order in which hub ports suspend for a wakeup, and the place of the bus
+//! among the drivers. No hardware is used.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -31,4 +32,23 @@ fn smoke_usb_wake_ports_suspend_from_the_device_up() -> TestResult {
 kernel_test_in!(
     "drivers/usb/system-sleep",
     smoke_usb_wake_ports_suspend_from_the_device_up
+);
+
+/// The hooks prepare in reverse order of registration. The drivers of USB
+/// devices register theirs from Subsys on, so the bus must have done it by then:
+/// a driver that prepared after it could not reach its device any more.
+fn smoke_usb_bus_sleeps_after_its_drivers() -> TestResult {
+    use narf_init::{registered_names, Stage};
+    let earlier = [Stage::Early, Stage::Core, Stage::PostCore, Stage::Arch];
+    if !earlier
+        .into_iter()
+        .any(|stage| registered_names(stage).contains(&"usb-bus-pm"))
+    {
+        return TestResult::Fail("the USB bus registers among or after its drivers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/system-sleep",
+    smoke_usb_bus_sleeps_after_its_drivers
 );
