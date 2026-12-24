@@ -249,6 +249,31 @@ fn smoke_abi_dropped_task_flushes_later() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_dropped_task_flushes_later);
 
+/// That kernel task may run on any CPU, like the worker that has `delayed_fput`:
+/// with this one, the boot CPU, stuck in one long poll, the files are closed
+/// all the same.
+fn smoke_abi_dropped_task_flushes_without_the_boot_cpu() -> TestResult {
+    with_files(|files| {
+        files.open(0, fd::O_RDWR, Ok(()))?;
+        let flush = Event::Flush(owner(FAKE_TASK));
+        narf_scheduler::__reset_queues_for_test();
+        let closed = narf_scheduler::__wait_off_this_cpu_for_test(
+            || fd::detach_dropped(FAKE_TASK),
+            || files.log.lock().len() == 2,
+            5_000_000_000,
+        );
+        check(closed, "a dropped task's files waited for the boot CPU")?;
+        files.told(
+            &[flush, Event::Release],
+            "a dropped task's files were not flushed and then released",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_dropped_task_flushes_without_the_boot_cpu
+);
+
 /// `mqueue_flush_file`: "if (task_tgid(current) == info->notify_owner)
 /// remove_notification(info)". The notification belongs to the process, and any
 /// of its threads ends it with any close of the queue, or by the exit of the

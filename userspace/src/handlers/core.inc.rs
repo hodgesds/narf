@@ -3555,6 +3555,7 @@ fn open_impl_reserved(
         return;
     }
 
+    let is_dir = ops.as_dir().is_some();
     let new_fd = match reservation.install(crate::fd::FdEntry {
         ops,
         offset: 0,
@@ -3577,7 +3578,7 @@ fn open_impl_reserved(
         if created {
             crate::mqueue::notify_create(path, false);
         }
-        crate::mqueue::notify_open(path);
+        crate::mqueue::notify_open(path, is_dir);
         crate::mqueue::register_fd_path(task, new_fd, path, fd_mount_id);
     }
     ctx.set_return(SyscallReturn::ok(new_fd as u64));
@@ -4332,6 +4333,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
     let landlock_denied = fanotify_landlock(task, abs, &*ops)?;
     let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
     reservation.deny_landlock(landlock_denied);
+    let is_dir = ops.as_dir().is_some();
     let entry = fd::FdEntry {
         ops,
         offset: 0,
@@ -4339,7 +4341,7 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         status_flags: crate::fd::O_RDONLY,
     };
     let fd = reservation.install(entry).ok_or(EMFILE)?;
-    crate::mqueue::notify_open(abs);
+    crate::mqueue::notify_open(abs, is_dir);
     crate::mqueue::register_fd_path(task, fd, abs, current_mount_id_at(abs));
     Ok(fd)
 }
@@ -7871,6 +7873,9 @@ fn copy_fd_to_fd(
         }
     }
 
+    if total != 0 {
+        crate::mqueue::notify_modify_description(&output.description, &*output.ops);
+    }
     // `generic_write_sync` for the sink: a description opened `O_SYNC`/
     // `O_DSYNC`, or a file on an `MS_SYNC` mount (`IS_SYNC(inode)`), does
     // not return until the bytes moved are on stable storage. Streams
@@ -16464,6 +16469,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
     }
+    // `copy_process` calls `sched_core_fork` under tasklist_lock, once the child
+    // can be found in all its groups.
+    narf_scheduler::core_sched_fork(narf_scheduler::TaskId(parent_pid), child_tid);
     pending_child.spawn();
     ctx.set_return(SyscallReturn::ok(ret_val));
     const CLONE: u32 = Syscall::Clone.raw();
@@ -16733,6 +16741,8 @@ impl StopContShard {
     }
 }
 
+/// A wait looks at the ptrace registry and at the stop of a child with its
+/// shard locked, so no shard is locked with either of those held.
 static PENDING_STOPCONT: [StopContShard; JOB_CONTROL_SHARDS] =
     [const { StopContShard::new() }; JOB_CONTROL_SHARDS];
 
@@ -19383,6 +19393,8 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     };
     sched_exec_adopt(task, leader);
     let ids = [task, leader].map(narf_scheduler::TaskId);
+    // The thread keeps its core scheduling cookie across the exec.
+    narf_scheduler::core_sched_exec(ids[0], ids[1]);
     if ids
         .iter()
         .any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some())

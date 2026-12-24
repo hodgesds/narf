@@ -555,6 +555,10 @@ pub enum PairingError {
     /// pump maps this to Pairing Failed 0x08 (Unspecified Reason),
     /// as Linux's `smp_cmd_public_key` does.
     InvalidPublicKey,
+    /// The pairing can only be Just Works, and this side needs a key
+    /// protected against a middleman. The pump maps this to Pairing
+    /// Failed 0x03 (Authentication Requirements).
+    AuthRequirements,
     /// The entropy source gave no randomness for a key or a nonce,
     /// so nothing derived from it leaves this side. The pump maps
     /// this to Pairing Failed 0x08.
@@ -745,6 +749,8 @@ pub struct Initiator<C: SmpCrypto> {
     /// proves nothing about the peer, so a pairing this side did not
     /// ask for needs a yes from its user.
     pub confirm_just_works: bool,
+    /// A Just Works key is of no use (see [`Self::require_mitm`]).
+    mitm_required: bool,
     /// Passkey for Passkey Entry (typed in, or generated for
     /// display). `None` until supplied or generated.
     passkey: Option<u32>,
@@ -856,6 +862,7 @@ impl<C: SmpCrypto> Initiator<C> {
             },
             numeric_comparison: None,
             confirm_just_works: false,
+            mitm_required: false,
             passkey: None,
             peer_oob: None,
             r_own: [0; 16],
@@ -872,6 +879,15 @@ impl<C: SmpCrypto> Initiator<C> {
             peer_identity_addr: None,
             peer_csrk: None,
         }
+    }
+
+    /// Ask for a key protected against a middleman, whatever this side's
+    /// IO capability is, and end the pairing with
+    /// [`PairingError::AuthRequirements`] when it can only be Just Works
+    /// (Linux `smp_cmd_pairing_rsp`). Set before [`Self::start`].
+    pub fn require_mitm(&mut self) {
+        self.mitm_required = true;
+        self.features.auth_req |= AUTH_MITM;
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -1116,6 +1132,9 @@ impl<C: SmpCrypto> Initiator<C> {
             IoCapability::from_u8(self.features.io_capability).ok_or(PairingError::Protocol)?;
         let peer_io = IoCapability::from_u8(peer.io_capability).ok_or(PairingError::Protocol)?;
         self.method = pick_pairing_method(local_io, peer_io, mitm, sc, oob);
+        if self.mitm_required && self.method == PairingMethod::JustWorks {
+            return Err(PairingError::AuthRequirements);
+        }
 
         if self.method == PairingMethod::OutOfBand {
             // §2.3.5.6.4 rule 3: when the peer has no OOB data
@@ -1561,6 +1580,9 @@ pub struct Responder<C: SmpCrypto> {
     /// proves nothing about the peer, so a pairing this side did not
     /// ask for needs a yes from its user.
     pub confirm_just_works: bool,
+    /// A Just Works key is of no use: end the pairing with
+    /// [`PairingError::AuthRequirements`] when it can be nothing else.
+    pub mitm_required: bool,
     /// The initiator's DHKey Check when it arrived while the user was
     /// still being asked. The initiator does not wait for our user, so
     /// this is checked once they accept.
@@ -1669,6 +1691,7 @@ impl<C: SmpCrypto> Responder<C> {
             },
             numeric_comparison: None,
             confirm_just_works: false,
+            mitm_required: false,
             held_dhkey_check: None,
             passkey: None,
             peer_oob: None,
@@ -1883,6 +1906,9 @@ impl<C: SmpCrypto> Responder<C> {
         // signature is (initiator, responder, ...) so we pass peer
         // first since the peer started this exchange.
         self.method = pick_pairing_method(peer_io, local_io, mitm, sc, oob);
+        if self.mitm_required && self.method == PairingMethod::JustWorks {
+            return Err(PairingError::AuthRequirements);
+        }
 
         if self.method == PairingMethod::OutOfBand {
             // §2.3.5.6.4 rule 3: when the peer has no OOB data
