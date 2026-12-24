@@ -1922,6 +1922,15 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
         // Entry loop: internal exits re-enter; exits for the
         // VMM sync state out and return.
         for _ in 0..MAX_INTERNAL_EXITS {
+            // Linux `kvm_vcpu_exit_request`. Interrupts stay
+            // masked into the guest, where the next one ends its
+            // turn: nothing that the host asks for is missed. No
+            // event is taken from the queue for an entry that
+            // does not happen.
+            let quiet = HostInterruptsOff::new();
+            if (vcpu.host_wants_cpu)() {
+                break;
+            }
             inject_pending(vmcb, guest, vcpu);
             // Internal re-entry modifications since the last
             // exit (dispatch WRMSR EFER/PAT, interrupt-window
@@ -1946,6 +1955,7 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
             // guest's turn whatever the guest does with its own
             // interrupt flag.
             unsafe { guest.run_once(core::ptr::from_ref(vmcb)) };
+            drop(quiet);
             // CPUID exits consult the VMM's installed
             // SET_CPUID2 table first (filtered at install),
             // falling back to the arch policy filter for
@@ -2026,6 +2036,36 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
         self.pv.on_exit(vcpu, memslots, phys);
         sync_out(vcpu, vmcb, guest, self.xsave);
         Ok(Exit::Intr)
+    }
+}
+
+/// Host interrupts masked from the last look at what the host
+/// wants ([`Vcpu::host_wants_cpu`]) until the guest runs, and as
+/// they were before once this is dropped.
+#[derive(Debug)]
+pub(crate) struct HostInterruptsOff {
+    were_on: bool,
+}
+
+impl HostInterruptsOff {
+    pub(crate) fn new() -> Self {
+        // The hosted tests run in user mode, where CLI faults.
+        let were_on = !cfg!(test) && narf_arch::interrupts_enabled();
+        if were_on {
+            // SAFETY: CPL 0; undone when this is dropped, a few
+            // hundred instructions and one guest entry later.
+            unsafe { narf_arch::disable_interrupts() };
+        }
+        Self { were_on }
+    }
+}
+
+impl Drop for HostInterruptsOff {
+    fn drop(&mut self) {
+        if self.were_on {
+            // SAFETY: CPL 0, and they were on when this was made.
+            unsafe { narf_arch::enable_interrupts() };
+        }
     }
 }
 

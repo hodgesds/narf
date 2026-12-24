@@ -217,6 +217,12 @@ between trios. The single-touch axes follow the oldest live contact
 (`f.st`, Linux `input_mt_report_pointer_emulation`); trackstick and bare-PS/2
 packets carry no touchpad frame and leave the slot table untouched.
 
+RMI4 register reads over HID (`HidRmiTransport`, `HidRmiSession`) wait for
+their answer among all input reports. A report of another kind that arrives
+meanwhile is kept, the newest `RMI_ASIDE_MAX` (16) of them, and `take_aside`
+hands it to the pump ahead of the next one, as Linux routes every report when
+it comes.
+
 RMI4 / Elan pump tracking ids (issue #2849, Linux
 `drivers/input/input-mt.c` + `drivers/hid/hid-elan.c`,
 v7.4-rc5): the shared `Rmi4PumpState` (I2C-HID RMI F$11/F$12

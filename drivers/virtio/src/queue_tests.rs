@@ -307,8 +307,8 @@ fn complete(buf: &DmaBuffer, slot: u16, id: u32, len: u32) -> bool {
     true
 }
 
-/// The entropy buffer stays with the queue while the device has the request,
-/// however long that takes, and the request serves whoever reads next.
+/// The entropy buffer stays with the queue: the device always has a request for
+/// it or its bytes wait there, and a late answer serves whoever reads next.
 fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
     let Some((ring, queue)) = make_queue() else {
         return TestResult::Skip("alloc_coherent failed");
@@ -318,16 +318,17 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
     };
     let entropy = buf.dma_addr().raw();
     let mut rng = EntropyQueue::new(queue, buf);
-    let mut kicks = 0;
-    let mut out = [0u8; 8];
-    // The first poll makes the request, the others wait for it.
+    let kicks = core::cell::Cell::new(0);
+    let kick = || kicks.set(kicks.get() + 1);
+    let mut out = [0u8; 48];
+    // The first look makes the request, the others wait for it.
     for _ in 0..4 {
-        if !matches!(rng.poll(&mut out, || kicks += 1), Ok(None)) {
-            return TestResult::Fail("a read did not wait for the device");
+        if !matches!(rng.ready(kick), Ok(false)) || !matches!(rng.read(&mut out, kick), Ok(0)) {
+            return TestResult::Fail("bytes the device never wrote");
         }
     }
     let request = read_desc(&ring, 0);
-    if kicks != 1 || request.addr != entropy || request.len != 8 {
+    if kicks.get() != 1 || request.addr != entropy || request.len != 64 {
         return TestResult::Fail("a waiting read posted another request");
     }
 
@@ -335,29 +336,41 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
     // SAFETY: the entropy buffer is a page that `rng` owns.
     unsafe {
         narf_memory::PhysAddr::new(entropy)
-            .kernel_mut_ptr::<[u8; 8]>()
-            .write_volatile([0xa5; 8]);
+            .kernel_mut_ptr::<[u8; 64]>()
+            .write_volatile([0xa5; 64]);
     }
     if !complete(&ring, 0, 0, 9999) {
         return TestResult::Fail("layout");
     }
-    let mut next = [0u8; 16];
-    if !matches!(rng.poll(&mut next, || kicks += 1), Ok(Some(8)))
-        || next[..8] != [0xa5; 8]
-        || next[8..] != [0; 8]
-        || kicks != 1
+    if !matches!(rng.ready(kick), Ok(true))
+        || !matches!(rng.read(&mut out, kick), Ok(48))
+        || out != [0xa5; 48]
+        || kicks.get() != 1
     {
         return TestResult::Fail("the late answer did not serve the next read");
     }
-
-    // Its descriptor is free again, and so is the buffer.
-    if !matches!(rng.poll(&mut out, || kicks += 1), Ok(None))
-        || kicks != 2
-        || read_desc(&ring, 0).addr != entropy
-        || !complete(&ring, 1, 0, 3)
-        || !matches!(rng.poll(&mut out, || kicks += 1), Ok(Some(3)))
+    // The rest waits for the next reader. Reading the last of it asks for more.
+    out = [0; 48];
+    if !matches!(rng.read(&mut out, kick), Ok(16))
+        || out[..16] != [0xa5; 16]
+        || out[16..] != [0; 32]
+        || kicks.get() != 2
+        || !matches!(rng.ready(kick), Ok(false))
     {
-        return TestResult::Fail("a second request");
+        return TestResult::Fail("the rest of the answer");
+    }
+
+    // An empty answer is no data, and the device is asked again.
+    if !complete(&ring, 1, 0, 0) || !matches!(rng.ready(kick), Ok(false)) || kicks.get() != 3 {
+        return TestResult::Fail("an empty answer ended the wait");
+    }
+    if read_desc(&ring, 0).addr != entropy
+        || !complete(&ring, 2, 0, 3)
+        || !matches!(rng.read(&mut out, kick), Ok(3))
+        || out[..3] != [0; 3]
+        || kicks.get() != 4
+    {
+        return TestResult::Fail("a short answer");
     }
     TestResult::Pass
 }

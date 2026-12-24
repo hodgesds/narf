@@ -562,6 +562,9 @@ impl PreparedPidClone {
 // Tasks not present in TASK_PID_NS are implicitly in the root
 // namespace (outer == inner). unshare/setns change only the namespace for
 // future children; clone/fork installs that namespace on the new task.
+//
+// Neither table's lock is taken with the other's held, and a namespace is let
+// go of, which may retire it, only once both are free.
 
 static TASK_PID_NS: IrqSafeSpinLock<Option<BTreeMap<u64, Arc<PidNamespace>>>> =
     IrqSafeSpinLock::new(None);
@@ -715,24 +718,32 @@ pub fn prepare_clone(
 /// existing entry. Used by `unshare(CLONE_NEWPID)`, `setns`, and the
 /// fork-inheritance path.
 pub fn set_ns(task: u64, ns: Arc<PidNamespace>) {
-    let mut g = TASK_PID_NS.lock();
-    ns_table_init(&mut g);
-    if let Some(m) = g.as_mut() {
-        m.insert(task, ns);
-    }
+    let old = {
+        let mut g = TASK_PID_NS.lock();
+        ns_table_init(&mut g);
+        g.as_mut().and_then(|m| m.insert(task, ns))
+    };
+    drop(old);
+}
+
+fn set_ns_for_children(task: u64, ns: Arc<PidNamespace>) {
+    let old = {
+        let mut g = TASK_PID_NS_FOR_CHILDREN.lock();
+        ns_table_init(&mut g);
+        g.as_mut().and_then(|m| m.insert(task, ns))
+    };
+    drop(old);
 }
 
 /// Remove `task`'s namespace entry — falls back to the root
 /// namespace. Called by the exit observer.
 pub fn clear_ns(task: u64) {
-    let mut g = TASK_PID_NS.lock();
-    if let Some(m) = g.as_mut() {
-        m.remove(&task);
-    }
-    let mut g_child = TASK_PID_NS_FOR_CHILDREN.lock();
-    if let Some(m) = g_child.as_mut() {
-        m.remove(&task);
-    }
+    let active = TASK_PID_NS.lock().as_mut().and_then(|m| m.remove(&task));
+    let for_children = TASK_PID_NS_FOR_CHILDREN
+        .lock()
+        .as_mut()
+        .and_then(|m| m.remove(&task));
+    drop((active, for_children));
 }
 
 /// Inherit the parent's PID namespace into the child. If the parent called
@@ -783,11 +794,7 @@ pub fn unshare_pid_ns_for_children(task: u64) -> Result<Arc<PidNamespace>, u64> 
         return Err(ENOSPC as u64); // ENOSPC, create_pid_namespace(MAX_PID_NS_LEVEL)
     }
     let ns = PidNamespace::new_child(parent, Some(crate::namespaces::current_user_ns(task)));
-    let mut g = TASK_PID_NS_FOR_CHILDREN.lock();
-    ns_table_init(&mut g);
-    if let Some(m) = g.as_mut() {
-        m.insert(task, ns.clone());
-    }
+    set_ns_for_children(task, ns.clone());
     Ok(ns)
 }
 
@@ -805,11 +812,7 @@ pub fn unshare_pid_ns(task: u64, outer_pid: u64) -> Arc<PidNamespace> {
 /// children. Linux never moves the calling task into another PID namespace.
 pub fn attach_to_ns(task: u64, outer_pid: u64, ns: Arc<PidNamespace>) -> u64 {
     let _ = outer_pid;
-    let mut g = TASK_PID_NS_FOR_CHILDREN.lock();
-    ns_table_init(&mut g);
-    if let Some(m) = g.as_mut() {
-        m.insert(task, ns);
-    }
+    set_ns_for_children(task, ns);
     self_inner_pid(task, crate::handlers::task_to_pid_raw(task).unwrap_or(task))
 }
 
@@ -881,8 +884,9 @@ pub fn resolve_inner_pid(task: u64, inner_pid: u64) -> Option<u64> {
 /// Test/reset hook — wipe all namespace state.
 #[doc(hidden)]
 pub fn __test_reset() {
-    *TASK_PID_NS.lock() = Some(BTreeMap::new());
-    *TASK_PID_NS_FOR_CHILDREN.lock() = Some(BTreeMap::new());
+    let active = TASK_PID_NS.lock().replace(BTreeMap::new());
+    let for_children = TASK_PID_NS_FOR_CHILDREN.lock().replace(BTreeMap::new());
+    drop((active, for_children));
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1018,5 +1022,37 @@ mod tests {
     kernel_test_in!(
         "userspace/process",
         smoke_pid_namespace_depth_and_setns_direction
+    );
+}
+
+#[cfg(feature = "kernel-test")]
+mod lock_order_tests {
+    use super::*;
+    use crate::lock_order_test::{order_of, Order};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A task that exits and one that joins a namespace use both tables. They
+    /// take one lock after the other, never one with the other held.
+    fn smoke_pid_namespace_tables_are_locked_one_at_a_time() -> TestResult {
+        const TASK: u64 = 0xF3_00;
+        const OTHER: u64 = 0xF3_01;
+        let ns = PidNamespace::new();
+        let (_, joins) = order_of(&TASK_PID_NS_FOR_CHILDREN, &TASK_PID_NS, || {
+            attach_to_ns(TASK, OTHER, ns.clone())
+        });
+        let joined = ns_for_children(TASK).is_some_and(|got| got.id() == ns.id());
+        set_ns(TASK, ns);
+        let ((), exits) = order_of(&TASK_PID_NS, &TASK_PID_NS_FOR_CHILDREN, || clear_ns(TASK));
+        if !joined || ns_of(TASK).is_some() || ns_for_children(TASK).is_some() {
+            return TestResult::Fail("the tables do not say what was done");
+        }
+        if joins != Order::Apart || exits != Order::Apart {
+            return TestResult::Fail("one table was locked with the other one locked");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/process",
+        smoke_pid_namespace_tables_are_locked_one_at_a_time
     );
 }

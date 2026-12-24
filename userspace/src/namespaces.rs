@@ -2035,6 +2035,8 @@ pub fn user_ns_of(task: u64) -> Option<Arc<UserNamespace>> {
 /// ucounts = inc_user_namespaces(parent_ns, owner);
 /// if (!ucounts)                                    goto fail;
 /// ret = -EPERM;
+/// if (current_chrooted())                          goto fail_dec;
+/// ret = -EPERM;
 /// if (!kuid_has_mapping(parent_ns, owner) ||
 ///     !kgid_has_mapping(parent_ns, group))         goto fail_dec;
 /// ```
@@ -2050,6 +2052,11 @@ pub(crate) fn new_child_user_ns(task: u64) -> Result<Arc<UserNamespace>, i64> {
     let held = owner
         .hold(crate::ucounts::Held::UserNamespaces)
         .ok_or(crate::errno::ENOSPC)?;
+    // The new namespace gives capabilities over the root directory, so that has
+    // to be the one which shows all of the mount namespace.
+    if crate::handlers::task_chrooted(task) {
+        return Err(crate::errno::EPERM);
+    }
     if parent.translate_uid_from_host(ids.euid).is_none()
         || parent.translate_gid_from_host(ids.egid).is_none()
     {

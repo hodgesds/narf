@@ -20,7 +20,10 @@ use crate::PreemptGuard;
 /// Make it before the lock is taken, [`Self::add`] what the provider selects,
 /// and drop it after the lock is released: the drop wakes them, so none is
 /// lost on any path. The caller is not preempted in between, because a waiter
-/// that was selected waits for this one wake.
+/// that was selected waits for this one wake. A user task is not preempted in
+/// its system call to begin with; any other task holds a [`PreemptGuard`] from
+/// the first waiter on. The lock covers the time from the selection to there,
+/// and an operation that wakes nobody pays for nothing.
 ///
 /// A caller that has interrupts masked to begin with gains nothing by waiting.
 /// Its waiters are woken as they are added.
@@ -29,29 +32,38 @@ use crate::PreemptGuard;
 pub struct SyncWakes {
     /// One operation selects two waiters at most: a reader and a writer.
     waiters: [Option<(u64, Waker)>; 2],
-    /// Held while wakes are collected; `None` when they are not.
-    collect: Option<PreemptGuard>,
+    /// Whether interrupts were on before the lock: the wakes are put off.
+    after_lock: bool,
+    /// Held from the first waiter that is put off, by a task that the timer
+    /// could switch out.
+    stay: Option<PreemptGuard>,
 }
 
 impl SyncWakes {
     pub fn new() -> Self {
         Self {
             waiters: [None, None],
-            collect: narf_arch::interrupts_enabled().then(crate::preempt_disable),
+            after_lock: narf_arch::interrupts_enabled(),
+            stay: None,
         }
     }
 
     /// Wake `waker`, that of the task `task`, when this is dropped. Allocates
-    /// nothing for a task's waker, and may run under the provider's lock.
+    /// nothing for a task's waker, and runs under the lock that the waiter was
+    /// selected under.
     pub fn add(&mut self, task: u64, waker: &Waker) {
-        let collect = self.collect.is_some();
+        let after_lock = self.after_lock;
         let free = self
             .waiters
             .iter_mut()
-            .find(|waiter| collect && waiter.is_none());
-        match free {
-            Some(waiter) => *waiter = Some((task, waker.clone())),
-            None => crate::wake_urgent_task(waker, task),
+            .find(|waiter| after_lock && waiter.is_none());
+        let Some(free) = free else {
+            crate::wake_urgent_task(waker, task);
+            return;
+        };
+        *free = Some((task, waker.clone()));
+        if self.stay.is_none() && crate::stackful::current_preemptible_in_kernel() {
+            self.stay = Some(crate::preempt_disable());
         }
     }
 }
@@ -117,12 +129,26 @@ mod tests {
         };
         let depth = crate::preempt_count();
         let mut wakes = SyncWakes::new();
-        narf_lib::sync::without_interrupts(|| {
+        let idle_depth = crate::preempt_count();
+        // One guard for both waiters, and none for a task that the timer does
+        // not switch out anyway.
+        let (guards, wanted) = narf_lib::sync::without_interrupts(|| {
+            let before = crate::preempt_count();
             wakes.add(1, &waker);
             wakes.add(2, &waker);
+            (
+                crate::preempt_count() - before,
+                u32::from(crate::stackful::current_preemptible_in_kernel()),
+            )
         });
         let held = seen();
         drop(wakes);
+        if idle_depth != depth {
+            return TestResult::Fail("preemption went off before there was a waiter");
+        }
+        if guards != wanted {
+            return TestResult::Fail("a collected waiter did not keep its waker on the CPU");
+        }
         if held != (0, 0) {
             return TestResult::Fail("a waiter was woken under the lock");
         }
