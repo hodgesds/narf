@@ -53,8 +53,6 @@ static CORE_PIPE_LIMIT: AtomicU32 = AtomicU32::new(0);
 
 static PID_MAX: AtomicU32 = AtomicU32::new(32768);
 static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(2);
-static PANIC_SECS: AtomicI32 = AtomicI32::new(0);
-static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
 // `kernel.sched_rt_runtime_us` / `kernel.sched_rt_period_us` live in
 // the scheduler (`narf_scheduler::tunables`), which enforces them on
 // the RT pool and DL admission; procfs only presents them. Storing a
@@ -527,24 +525,24 @@ fn read_seccomp_actions_logged() -> String {
     String::from("kill_process kill_thread trap errno user_notif trace log\n")
 }
 
+/// `kernel.panic` (`panic_timeout`): the panic path reads it.
 fn read_panic() -> String {
-    format!("{}\n", PANIC_SECS.load(Ordering::Relaxed))
+    format!("{}\n", narf_console::panic_timeout())
 }
 fn write_panic(v: &str) -> Result<(), FsError> {
-    let n: i32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    PANIC_SECS.store(n, Ordering::Relaxed);
+    let n = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    narf_console::set_panic_timeout(n as i32);
     Ok(())
 }
 
+/// `kernel.panic_on_oops`. Every fatal exception panics here, whatever it says
+/// (`narf_console::fatal_exception`).
 fn read_panic_on_oops() -> String {
-    format!("{}\n", PANIC_ON_OOPS.load(Ordering::Relaxed))
+    format!("{}\n", narf_console::panic_on_oops())
 }
 fn write_panic_on_oops(v: &str) -> Result<(), FsError> {
-    let n: u32 = v.parse().map_err(|_| FsError::InvalidData)?;
-    if n > 1 {
-        return Err(FsError::InvalidData);
-    }
-    PANIC_ON_OOPS.store(n, Ordering::Relaxed);
+    let n = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    narf_console::set_panic_on_oops(n as i32);
     Ok(())
 }
 
@@ -1634,28 +1632,46 @@ kernel_test_in!(
     smoke_kernel_threads_max_is_ram_derived_and_writable
 );
 
-fn smoke_kernel_panic_default() -> TestResult {
+/// `kernel.panic` and `kernel.panic_on_oops` are `proc_dointvec` files over the
+/// values the panic path reads: any int, and nothing else.
+fn smoke_kernel_panic_sysctls() -> TestResult {
     register_all();
-    PANIC_SECS.store(0, Ordering::Relaxed);
-    match read_sys("kernel/panic") {
-        Some(s) if s == "0\n" => TestResult::Pass,
-        _ => TestResult::Fail("kernel/panic mismatch"),
+    let saved = (narf_console::panic_timeout(), narf_console::panic_on_oops());
+    let write = |path: &str, v: &[u8]| lookup_sys(path).is_some_and(|f| f.write(v).is_ok());
+    let r = (|| {
+        narf_console::set_panic_timeout(0);
+        narf_console::set_panic_on_oops(0);
+        if read_sys("kernel/panic").as_deref() != Some("0\n")
+            || read_sys("kernel/panic_on_oops").as_deref() != Some("0\n")
+        {
+            return Err("defaults are not 0");
+        }
+        if !write("kernel/panic", b"30\n")
+            || narf_console::panic_timeout() != 30
+            || !write("kernel/panic", b"-1")
+            || narf_console::panic_timeout() != -1
+        {
+            return Err("a kernel.panic write did not reach the panic path");
+        }
+        if write("kernel/panic", b"4294967296") || write("kernel/panic", b"soon") {
+            return Err("kernel.panic took a value that is no int");
+        }
+        if !write("kernel/panic_on_oops", b"1") || narf_console::panic_on_oops() != 1 {
+            return Err("a kernel.panic_on_oops write did not stick");
+        }
+        if read_sys("kernel/panic").as_deref() != Some("-1\n") {
+            return Err("kernel.panic does not read back");
+        }
+        Ok(())
+    })();
+    narf_console::set_panic_timeout(saved.0);
+    narf_console::set_panic_on_oops(saved.1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
     }
 }
-kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_panic_default);
-
-fn smoke_kernel_panic_on_oops_default() -> TestResult {
-    register_all();
-    PANIC_ON_OOPS.store(0, Ordering::Relaxed);
-    match read_sys("kernel/panic_on_oops") {
-        Some(s) if s == "0\n" => TestResult::Pass,
-        _ => TestResult::Fail("kernel/panic_on_oops mismatch"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_kernel",
-    smoke_kernel_panic_on_oops_default
-);
+kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_panic_sysctls);
 
 fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();

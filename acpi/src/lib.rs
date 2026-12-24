@@ -2732,9 +2732,14 @@ pub fn power_button_pressed() -> bool {
 /// drained anything that needs to land first (file syncs, etc.).
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn reboot_via_fadt() -> bool {
-    let pm = match fadt_pm() {
-        Some(p) => p,
-        None => return false,
+    // A panic restarts through here too, and a CPU it stopped may hold the
+    // lock: it is never held for long otherwise.
+    let pm = (0..1_000).find_map(|_| {
+        core::hint::spin_loop();
+        FADT_PM.try_lock().map(|pm| *pm)
+    });
+    let Some(Some(pm)) = pm else {
+        return false;
     };
     if pm.reset_reg_addr == 0 {
         return false;

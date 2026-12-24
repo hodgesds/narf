@@ -4758,6 +4758,10 @@ pub fn parse_dointvec_minmax(v: &str, min: i64, max: i64) -> Result<i64, FsError
 the caller's pid namespace and perform the capability check. Before the hooks
 are installed it reads `0` and refuses writes.
 
+`kernel.panic` and `kernel.panic_on_oops` (0644, `proc_dointvec`) are
+`narf_console::panic_timeout` and `panic_on_oops`, which the panic path reads
+(`console/` §3.2).
+
 ### 3.14 Kernel symbols: `/proc/kallsyms` and `kernel.kptr_restrict`
 
 `/proc/kallsyms` (0444) renders the image's symbol table
