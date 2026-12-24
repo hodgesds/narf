@@ -4523,9 +4523,12 @@ lands or a full transmit queue drains, waking parked waiters.
 and `SOL_RFCOMM`/`RFCOMM_LM` set and read the level a link must have for the
 socket's channels: LOW (the default) to FIPS on L2CAP, SDP to HIGH on RFCOMM,
 anything else EINVAL. Listeners, connects and accepted sockets carry it. A
-connected L2CAP socket reads its link's level and key length; asking it for
-more than it opened with is EOPNOTSUPP unless the link gives that level
-already, as the link is not authenticated again under an open channel.
+connected L2CAP socket reads its channel's level, which is what it asked for
+last or what the link got since, and the link's key length. Asking it for
+more with `BT_SECURITY` has the link secured again, and what the socket sends
+waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
+`L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
+is EINVAL, though the level is kept.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time

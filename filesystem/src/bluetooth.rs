@@ -238,12 +238,14 @@ pub struct BtListener {
     pub backlog: u32,
 }
 
-/// What a socket may want to know of the link under its channel.
+/// What a socket may want to know of its channel and the link under it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BtLinkState {
     /// The link's transmit queue has room: a send would not wait.
     pub tx_ready: bool,
     /// `BT_SECURITY_*` level the link has (Linux `hcon->sec_level`).
+    /// Asked for a socket's channel, that channel's (`chan->sec_level`):
+    /// what the socket asked for last, or what the link has got since.
     pub sec_level: u8,
     /// Encryption key length in bytes, 0 while the link is not
     /// encrypted (Linux `hcon->enc_key_size`).
@@ -522,16 +524,55 @@ pub fn bt_unregister_psm(dev: u16, listener: BtListener) {
 /// Give a listener registered by [`bt_register_psm`] another security
 /// level or backlog. Channels already open keep what they have.
 pub type BtUpdateListenerHandler = fn(dev: u16, listener: BtListener);
-/// The state of the link `handle`, or `None` when it is gone.
-pub type BtLinkStateHandler = fn(dev: u16, handle: u16) -> Option<BtLinkState>;
+/// The state of channel `cid` of the link `handle`, or `None` when it is
+/// gone.
+pub type BtLinkStateHandler = fn(dev: u16, handle: u16, cid: u16) -> Option<BtLinkState>;
+/// A connected L2CAP socket's `BT_SECURITY_*` level is `level` from here
+/// on. With `ask`, a link that has less is secured again now.
+pub type BtSecureChannelHandler = fn(dev: u16, handle: u16, cid: u16, level: u8, ask: bool);
+/// Whether what a socket sends on a channel (RFCOMM: DLC `dlci`) waits for
+/// the security of its link.
+pub type BtSendsWaitHandler = fn(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool;
 
 static BT_UPDATE_LISTENER: AtomicUsize = AtomicUsize::new(0);
 static BT_LINK_STATE: AtomicUsize = AtomicUsize::new(0);
+static BT_SECURE_CHANNEL: AtomicUsize = AtomicUsize::new(0);
+static BT_SENDS_WAIT: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the link-security handlers (narf_bluetooth::pump).
-pub fn install_bt_link_handlers(update: BtUpdateListenerHandler, state: BtLinkStateHandler) {
+pub fn install_bt_link_handlers(
+    update: BtUpdateListenerHandler,
+    state: BtLinkStateHandler,
+    secure: BtSecureChannelHandler,
+    sends_wait: BtSendsWaitHandler,
+) {
     BT_UPDATE_LISTENER.store(update as usize, Ordering::Release);
     BT_LINK_STATE.store(state as usize, Ordering::Release);
+    BT_SECURE_CHANNEL.store(secure as usize, Ordering::Release);
+    BT_SENDS_WAIT.store(sends_wait as usize, Ordering::Release);
+}
+
+/// See [`BtSecureChannelHandler`]. No-op when no stack is installed.
+pub fn bt_secure_channel(dev: u16, handle: u16, cid: u16, level: u8, ask: bool) {
+    let h = BT_SECURE_CHANNEL.load(Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: only ever stored as `BtSecureChannelHandler as usize`.
+    let f: BtSecureChannelHandler =
+        unsafe { core::mem::transmute::<usize, BtSecureChannelHandler>(h) };
+    f(dev, handle, cid, level, ask)
+}
+
+/// See [`BtSendsWaitHandler`]. False when no stack is installed.
+pub fn bt_sends_wait(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
+    let h = BT_SENDS_WAIT.load(Ordering::Acquire);
+    if h == 0 {
+        return false;
+    }
+    // SAFETY: only ever stored as `BtSendsWaitHandler as usize`.
+    let f: BtSendsWaitHandler = unsafe { core::mem::transmute::<usize, BtSendsWaitHandler>(h) };
+    f(dev, handle, cid, dlci)
 }
 
 /// See [`BtUpdateListenerHandler`]. No-op when no stack is installed.
@@ -546,16 +587,16 @@ pub fn bt_update_listener(dev: u16, listener: BtListener) {
     f(dev, listener)
 }
 
-/// The state of the link `handle` on controller `dev`. `None` when the
-/// link is gone or no stack is installed.
-pub fn bt_link_state(dev: u16, handle: u16) -> Option<BtLinkState> {
+/// The state of channel `cid` of the link `handle` on controller `dev`.
+/// `None` when it is gone or no stack is installed.
+pub fn bt_link_state(dev: u16, handle: u16, cid: u16) -> Option<BtLinkState> {
     let h = BT_LINK_STATE.load(Ordering::Acquire);
     if h == 0 {
         return None;
     }
     // SAFETY: only ever stored as `BtLinkStateHandler as usize`.
     let f: BtLinkStateHandler = unsafe { core::mem::transmute::<usize, BtLinkStateHandler>(h) };
-    f(dev, handle)
+    f(dev, handle, cid)
 }
 
 /// Claim the oldest unclaimed channel opened by a peer to `psm` on
@@ -1120,7 +1161,7 @@ pub fn bt_iso_available() -> bool {
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 42] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 44] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
@@ -1148,6 +1189,8 @@ static PROVIDER_SLOTS: [&AtomicUsize; 42] = [
     &BT_CANCEL_CONNECT,
     &BT_UPDATE_LISTENER,
     &BT_LINK_STATE,
+    &BT_SECURE_CHANNEL,
+    &BT_SENDS_WAIT,
     &BT_SCO_CONNECT,
     &BT_SCO_CONNECT_STATUS,
     &BT_SEND_SCO,
@@ -1171,7 +1214,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 42] = [
 /// counts).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ProviderSnapshot([usize; 42]);
+pub struct ProviderSnapshot([usize; 44]);
 
 /// Snapshot every provider slot (tests).
 #[doc(hidden)]

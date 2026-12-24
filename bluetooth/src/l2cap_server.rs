@@ -303,6 +303,9 @@ pub struct LeCocChannel {
     /// Pending top-up grant owed to the peer (set when the grant
     /// falls to the threshold; taken by the pump).
     top_up_due: u16,
+    /// More security that the socket asked for since it connected and
+    /// that the link does not have yet. Sends wait for it.
+    pub raise: Option<SecurityRaise>,
 }
 
 impl LeCocChannel {
@@ -327,6 +330,7 @@ impl LeCocChannel {
             reassembly: Vec::new(),
             reassembly_expected: None,
             top_up_due: 0,
+            raise: None,
         }
     }
 
@@ -495,6 +499,17 @@ pub struct BrEdrChannel {
     pub held: Option<HeldOpen>,
     /// Level the link had to have for this channel, or for a DLC on it.
     pub sec_level: u8,
+    /// See [`LeCocChannel::raise`].
+    pub raise: Option<SecurityRaise>,
+}
+
+/// A security level a connected channel waits for (Linux
+/// `BT_SK_SUSPEND`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SecurityRaise {
+    pub sec_level: u8,
+    /// The link was already asked for that level once.
+    pub asked: bool,
 }
 
 /// A peer's Connection Request answered "pending" (§4.3 result 0x0001).
@@ -525,6 +540,7 @@ impl BrEdrChannel {
             peer_mtu: crate::l2cap::BREDR_DEFAULT_MTU,
             held: None,
             sec_level: BT_SECURITY_LOW,
+            raise: None,
         }
     }
 
@@ -554,6 +570,41 @@ impl Channel {
         match self {
             Channel::Le(ch) => ch.peer_cid,
             Channel::BrEdr(ch) => ch.peer_cid,
+        }
+    }
+
+    /// The level the link has to have for this channel.
+    pub fn sec_level(&self) -> u8 {
+        match self {
+            Channel::Le(ch) => ch.sec_level,
+            Channel::BrEdr(ch) => ch.sec_level,
+        }
+    }
+
+    pub fn set_sec_level(&mut self, level: u8) {
+        match self {
+            Channel::Le(ch) => ch.sec_level = level,
+            Channel::BrEdr(ch) => ch.sec_level = level,
+        }
+    }
+
+    /// Whether the peer's open is still waiting for the link's security.
+    pub fn is_held(&self) -> bool {
+        matches!(self, Channel::BrEdr(ch) if ch.held.is_some())
+    }
+
+    /// The raise this channel waits for.
+    pub fn raise(&self) -> Option<SecurityRaise> {
+        match self {
+            Channel::Le(ch) => ch.raise,
+            Channel::BrEdr(ch) => ch.raise,
+        }
+    }
+
+    pub fn set_raise(&mut self, raise: Option<SecurityRaise>) {
+        match self {
+            Channel::Le(ch) => ch.raise = raise,
+            Channel::BrEdr(ch) => ch.raise = raise,
         }
     }
 }

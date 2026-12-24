@@ -134,6 +134,7 @@ const EV_DEVICE_FOUND: u16 = 0x0012;
 const EV_DISCOVERING: u16 = 0x0013;
 const EV_DEVICE_UNPAIRED: u16 = 0x0016;
 const EV_PASSKEY_NOTIFY: u16 = 0x0017;
+const EV_NEW_IRK: u16 = 0x0018;
 const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
 const EV_ADVERTISING_ADDED: u16 = 0x0023;
@@ -309,6 +310,11 @@ pub(crate) fn bondable(index: u16) -> bool {
 /// The pump refuses inbound BR/EDR connections on one that is not.
 pub(crate) fn connectable(index: u16) -> bool {
     current_settings(index) & SETTING_CONNECTABLE != 0
+}
+
+/// Whether controller `index` does Secure Simple Pairing (mgmt SET_SSP).
+pub(crate) fn simple_pairing(index: u16) -> bool {
+    current_settings(index) & SETTING_SSP != 0
 }
 
 /// IO capability per controller, set by SET_IO_CAPABILITY
@@ -1614,6 +1620,12 @@ fn pin_code_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
         }
         let mut pin = [0u8; 16];
         pin.copy_from_slice(&params[8..24]);
+        // Only a 16-digit PIN gives the key that was asked for: refuse any
+        // other to the peer too.
+        if len != 16 && crate::pump::classic_pin_must_be_full(index as usize, bd) {
+            let _ = crate::pump::classic_pin_reply(index as usize, bd, None);
+            return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+        }
         Some((len, pin))
     } else {
         None
@@ -3660,14 +3672,14 @@ pub fn new_link_key(index: usize, key: &crate::classic_security::LinkKey, store_
 /// back. bluetoothd writes the key to disk when `store_hint` is set. A
 /// key for a resolvable or non-resolvable private address is not worth
 /// keeping, as the peer will not come back under it; a peer that pairs
-/// from a resolvable one is reported under the identity address it named.
+/// from one is reported under the identity address it named.
 /// Any other address is the identity already, whatever the peer names
 /// (Linux `smp_cmd_ident_addr_info`).
 pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
-    let resolvable = bond.peer_addr[0] == 1 && bond.peer_addr[6] & 0xc0 == 0x40;
+    let private = bond.peer_addr[0] == 1 && bond.peer_addr[6] & 0xc0 != 0xc0;
     let peer = bond
         .peer_identity_addr
-        .filter(|_| resolvable)
+        .filter(|_| private)
         .unwrap_or(bond.peer_addr);
     let mut addr = [0u8; 6];
     addr.copy_from_slice(&peer[1..7]);
@@ -3694,6 +3706,32 @@ pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
         index as u16,
         &data,
     ));
+}
+
+/// NEW_IRK event (0x0018, Linux `mgmt_new_irk`): the identity a peer
+/// handed out in a pairing. `store_hint (1)` + the private address it
+/// paired from (6, zero when that was no resolvable one) + the 23-byte
+/// entry LOAD_IRKS takes back. Every pairing reported here bonded, so the
+/// key is to be kept.
+pub(crate) fn new_irk(index: usize, bond: &crate::bond_store::Bond) {
+    let (Some(identity), Some(irk)) = (bond.peer_identity_addr, bond.peer_irk) else {
+        return;
+    };
+    let mut data = Vec::with_capacity(30);
+    data.push(1);
+    if bond.peer_addr[0] == 1 && bond.peer_addr[6] & 0xc0 == 0x40 {
+        data.extend_from_slice(&bond.peer_addr[1..7]);
+    } else {
+        data.extend_from_slice(&[0; 6]);
+    }
+    data.extend_from_slice(&identity[1..7]);
+    data.push(if identity[0] == 0 {
+        ADDR_LE_PUBLIC
+    } else {
+        ADDR_LE_RANDOM
+    });
+    data.extend_from_slice(&irk);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_NEW_IRK, index as u16, &data));
 }
 
 /// USER_CONFIRM_REQUEST event (0x000f): `addr (6) + type (1) +
@@ -4179,6 +4217,7 @@ const EVENTS: &[u16] = &[
     EV_DISCOVERING,
     EV_DEVICE_UNPAIRED,
     EV_PASSKEY_NOTIFY,
+    EV_NEW_IRK,
     EV_DEVICE_ADDED,
     EV_DEVICE_REMOVED,
     EV_ADVERTISING_ADDED,
@@ -7602,24 +7641,31 @@ mod tests {
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_keys);
 
     /// NEW_LONG_TERM_KEY names the identity address a peer gave only when
-    /// the peer paired from a resolvable private address. An address that
-    /// is an identity itself is not exchanged for another.
+    /// the peer paired from a private address. An address that is an
+    /// identity itself is not exchanged for another.
     fn smoke_mgmt_new_long_term_key_address() -> TestResult {
         let named = [0x00, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5];
         // Address types: 0 public, 1 random. The two top bits of a random
-        // one tell static (11) from resolvable (01).
+        // one tell static (11), resolvable (01) and other private (00)
+        // ones apart.
         let resolvable = [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0x45];
+        let private = [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0x05];
         let fixed = [0x01, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
         let public = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0x45];
-        for (peer_addr, want) in [(resolvable, named), (fixed, fixed), (public, public)] {
-            let bond = crate::bond_store::Bond {
+        for (peer_addr, want) in [
+            (resolvable, named),
+            (private, named),
+            (fixed, fixed),
+            (public, public),
+        ] {
+            let mut bond = crate::bond_store::Bond {
                 peer_addr,
                 ltk: [0x5C; 16],
                 key_size: crate::bond_store::FULL_KEY_SIZE,
                 ediv: 0,
                 rand: [0; 8],
                 authenticated: false,
-                peer_irk: None,
+                peer_irk: Some([0x7A; 16]),
                 peer_identity_addr: Some(named),
                 peer_csrk: None,
             };
@@ -7637,6 +7683,30 @@ mod tests {
             let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
             new_long_term_key(0, &bond);
             let reported = captured(EV_NEW_LONG_TERM_KEY, 0, &body);
+            // NEW_IRK: store_hint, the private address if there is one,
+            // then address, type and key as LOAD_IRKS takes them. A peer
+            // that has an identity cannot name another.
+            CAPTURED.lock().clear();
+            new_irk(0, &bond);
+            let mut irk = alloc::vec![1u8];
+            irk.extend_from_slice(if peer_addr == resolvable {
+                &resolvable[1..]
+            } else {
+                &[0; 6]
+            });
+            irk.extend_from_slice(&named[1..]);
+            irk.push(ADDR_LE_PUBLIC);
+            irk.extend_from_slice(&[0x7A; 16]);
+            let identity = captured(EV_NEW_IRK, 0, &irk);
+            let valid = bond.identity_valid();
+            // There is no address type 2 in SMP.
+            bond.peer_identity_addr = Some([0x02, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5]);
+            if !identity || valid != (want == named) || bond.identity_valid() {
+                if let Some(prev) = previous {
+                    narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+                }
+                return TestResult::Fail("a peer's identity was not reported as it named it");
+            }
             if let Some(prev) = previous {
                 narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
             }
