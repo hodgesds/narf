@@ -28,7 +28,8 @@ fn smoke_iwl_gen2_owned_rfh_uses_tagged_pages_and_low12_completions() -> TestRes
     }
     let mut mmio = Mmio::default();
     queue.publish(&mut mmio).unwrap();
-    if mmio.0.last() != Some(&(0x1c80, 504)) {
+    // Qu has 2048 slots; 2047 buffers are posted, published in eights.
+    if mmio.0.last() != Some(&(0x1c80, 2040)) {
         return TestResult::Fail("Gen2 RFH publication used PRPH or Bz shared doorbell");
     }
     write_dma(&queue.buffers[0], 0, &[4, 0, 0, 0, 4, 0, 0, 0x80]);
@@ -112,8 +113,9 @@ fn smoke_iwl_gen2_owned_boot_keeps_context_sections_without_iml() -> TestResult 
         || boot._info.is_some()
         || boot.iml_len != 0
         || boot._sections.len() != 3
+        // Control flags: long TFD, 4K buffers, RB_CB_SIZE log2(2048) = 11.
         || boot.context.as_slice()[..16]
-            != [0x51, 3, 0, 0, 0xc0, 1, 0, 0, 0x90, 9, 0, 0, 0, 0, 0, 0]
+            != [0x51, 3, 0, 0, 0xc0, 1, 0, 0, 0xb0, 9, 0, 0, 0, 0, 0, 0]
     {
         return TestResult::Fail("Gen2 boot borrowed IML/scratch or wrong owned context");
     }
