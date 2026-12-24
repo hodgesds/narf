@@ -2177,6 +2177,21 @@ fn take_wait_error(task: u64, kind: WaitKind, ipc_ns: u64, id: u64) -> Option<i6
     errno
 }
 
+/// The operation and queue of `task`'s message wait record, if it has one.
+fn msg_wait_key(task: u64) -> Option<(WaitKind, u64, u64)> {
+    let handle = msg_wait_handle(task)?;
+    let _q = handle.queue.lock();
+    let slot = handle.slot.slot().lock();
+    match &*slot {
+        MsgWaitSlot::Occupied(node)
+            if node.task == task && Arc::ptr_eq(&node.queue, &handle.queue) =>
+        {
+            Some((node.wait.kind, node.wait.ipc_ns, node.wait.id))
+        }
+        MsgWaitSlot::Free | MsgWaitSlot::Occupied(_) => None,
+    }
+}
+
 /// Retire an interrupted message wait in the same transaction that observes
 /// its terminal RMID status.  Linux tests a deleted queue before a pending
 /// signal after wakeup; whichever state mutation acquires this lock first is
@@ -2908,15 +2923,34 @@ fn unlink_sem_wait(object: IpcObjectKey, task: u64) -> Option<SemWait> {
     Some(wait)
 }
 
-fn unlink_sem_wait_any(task: u64) -> Option<SemWait> {
-    let object = SEM_WAIT_SHARDS.iter().find_map(|shard| {
+/// The set that a wait record of `task` names, whichever shard has it.
+fn find_sem_wait_object(task: u64) -> Option<IpcObjectKey> {
+    SEM_WAIT_SHARDS.iter().find_map(|shard| {
         let state = shard.0.lock();
         let state = state.as_ref()?;
         let index = sem_wait_index(&state.waits, task).ok()?;
         let wait = &state.waits[index];
         Some((wait.ipc_ns, wait.id))
-    })?;
-    unlink_sem_wait(object, task)
+    })
+}
+
+/// [`find_sem_wait_object`] for the running thread, whose context names it.
+fn current_sem_wait_object(task: u64) -> Option<IpcObjectKey> {
+    let Some(user_task) = crate::user_task::current_user_task() else {
+        return find_sem_wait_object(task);
+    };
+    // SAFETY: current_user_task returns this live task's context.
+    let user = unsafe { &*user_task };
+    user.sem_wait_record.load(Ordering::Acquire).then(|| {
+        (
+            user.sem_wait_ipc_ns.load(Ordering::Relaxed),
+            user.sem_wait_id.load(Ordering::Relaxed),
+        )
+    })
+}
+
+fn unlink_sem_wait_any(task: u64) -> Option<SemWait> {
+    unlink_sem_wait(find_sem_wait_object(task)?, task)
 }
 
 #[inline]
@@ -2999,6 +3033,36 @@ fn take_sem_wait_result(task: u64, ipc_ns: u64, id: u64) -> Option<i64> {
     drop(wait);
     clear_current_sem_wait_record(task);
     Some(result)
+}
+
+/// The running thread is about to enter a signal handler from a parked call:
+/// end the semaphore or message wait it is in, if any. Neither call is run
+/// again after a handler, so its record leaves the queue now, as Linux unlinks
+/// it before the call returns.
+///
+/// `Some` is what the call returns when its operation ended before the signal
+/// got here: that outcome stands (`do_semtimedop` reads `queue.status` before
+/// it tests for a signal). `None` leaves the call to return `-EINTR`.
+#[inline(never)]
+pub(crate) fn settle_interrupted_wait(task: u64) -> Option<SyscallReturn> {
+    let result = if let Some(object) = current_sem_wait_object(task) {
+        let winner = finish_pending_sem_wait(object, task, EINTR);
+        take_sem_wait_result(task, object.0, object.1).unwrap_or(winner)
+    } else {
+        let (kind, ipc_ns, id) = msg_wait_key(task)?;
+        finish_interrupted_msg_wait(task, kind, ipc_ns, id)?
+    };
+    if let Some(user_task) = crate::user_task::current_user_task() {
+        // SAFETY: current_user_task returns this live task's context.
+        let user = unsafe { &*user_task };
+        user.sem_wait_pending.store(false, Ordering::Release);
+        user.msg_wait_pending.store(false, Ordering::Release);
+    }
+    match result {
+        EINTR => None,
+        0 => Some(SyscallReturn::ok(0)),
+        errno => Some(err(errno)),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3430,6 +3494,14 @@ fn semop_common(ctx: &mut dyn TrapContext, timed: bool) {
     } else {
         None
     };
+    // A thread waits in one semaphore call at a time. If it left one for this
+    // call without running it again (its tracer moved it), that wait is over.
+    if may_have_wait && staged.is_none() {
+        if let Some(left) = current_sem_wait_object(task) {
+            drop(unlink_sem_wait(left, task));
+            finish_semtimedop_wait(true);
+        }
+    }
     if let Some((_, _, _, Some(observed))) = staged {
         let result = take_sem_wait_result(task, ipc_ns, semid).unwrap_or(observed);
         set_sem_wait_return(ctx, timed, result);

@@ -2825,6 +2825,229 @@ fn smoke_abi_ipc_retained_semop_and_shared_undo() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_ipc_retained_semop_and_shared_undo);
 
+/// A parked call that a signal finds at its system call instruction again.
+struct ParkedCall {
+    args: SyscallArgs,
+    ret: Option<SyscallReturn>,
+    rip: u64,
+    /// Whether the handler's frame was built for a call to complete as -EINTR.
+    interrupted: Option<bool>,
+}
+
+impl ParkedCall {
+    const RIP: u64 = 0x40_1000;
+
+    /// Run a handler for SIGUSR1 in `FAKE_TASK`, which is parked in `syscall`.
+    fn take_signal(syscall: Syscall) -> Result<Self, &'static str> {
+        const SIGUSR1: u32 = 10;
+        if call(Syscall::Sigaction.raw(), a1(u64::from(SIGUSR1), 0x400000)) != Some(0) {
+            return Err("setup: cannot install a handler");
+        }
+        crate::handlers::set_signal_mask_for_task(FAKE_TASK, 0);
+        crate::handlers::raise_signal_pending(FAKE_TASK, SIGUSR1);
+        let mut ctx = Self {
+            args: SyscallArgs::default(),
+            ret: None,
+            rip: Self::RIP,
+            interrupted: None,
+        };
+        if !crate::handlers::default_signal_delivery_restart_pending(&mut ctx, syscall.raw()) {
+            return Err("setup: the signal was not delivered");
+        }
+        Ok(ctx)
+    }
+
+    /// The call returns -EINTR after the handler.
+    fn is_interrupted(&self) -> bool {
+        self.interrupted == Some(true) && self.ret.is_none() && self.rip == Self::RIP
+    }
+}
+
+impl TrapContext for ParkedCall {
+    fn args(&self) -> &SyscallArgs {
+        &self.args
+    }
+    fn set_return(&mut self, ret: SyscallReturn) {
+        self.ret = Some(ret);
+    }
+    fn user_rsp(&self) -> u64 {
+        0
+    }
+    fn rip(&self) -> u64 {
+        self.rip
+    }
+    fn set_rip(&mut self, rip: u64) {
+        self.rip = rip;
+    }
+    fn redirect_to_kernel(&mut self, _rip: u64, _rsp: u64) -> bool {
+        false
+    }
+    fn returning_to_user(&self) -> bool {
+        true
+    }
+    fn deliver_signal(&mut self, params: &crate::SigDeliveryParams) -> bool {
+        self.interrupted = Some(params.prerewound_syscall);
+        true
+    }
+}
+
+/// One `struct sembuf` that takes 1 from semaphore 0.
+fn decrement_one(flags: i16) -> [u8; 6] {
+    let mut sop = [0u8; 6];
+    sop[2..4].copy_from_slice(&(-1i16).to_le_bytes());
+    sop[4..6].copy_from_slice(&flags.to_le_bytes());
+    sop
+}
+
+/// Two sets whose waits the kernel keeps in the same shard, ids first, and
+/// every set made on the way there.
+fn semsets_in_one_shard() -> Result<(u64, u64, alloc::vec::Vec<u64>), &'static str> {
+    let mut made = alloc::vec::Vec::new();
+    loop {
+        let id = make_semset(1)?;
+        let twin = made
+            .iter()
+            .copied()
+            .find(|old: &u64| (old ^ id) & 0xff == 0);
+        made.push(id);
+        if let Some(twin) = twin {
+            return Ok((twin, id, made));
+        }
+        if made.len() > 256 {
+            return Err("setup: 257 semaphore sets share no shard");
+        }
+    }
+}
+
+/// Block on `first` and leave the call by `leave`, then block on `second`:
+/// the thread is counted as a waiter of the second set alone, and each set can
+/// be removed.
+fn check_left_sem_wait(leave: fn() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let (first, second, made) = semsets_in_one_shard()?;
+    let take = decrement_one(0);
+    let block = |id: u64| {
+        let blocked = call_raw(Syscall::Semop.raw(), a2(id, take.as_ptr() as u64, 1));
+        blocked.value == 0xDEAD
+    };
+    let waiters = |id: u64| call(Syscall::Semctl.raw(), a3(id, 0, GETNCNT, 0));
+
+    if !block(first) || waiters(first) != Some(1) {
+        return Err("semop on an empty semaphore should block");
+    }
+    leave()?;
+    if !block(second) {
+        return Err("semop on another set should block");
+    }
+    if waiters(first) != Some(0) || waiters(second) != Some(1) {
+        return Err("a thread must wait on the set of its latest semop alone");
+    }
+    for id in made {
+        if call(Syscall::Semctl.raw(), a3(id, 0, IPC_RMID, 0)) != Some(0) {
+            return Err("IPC_RMID failed");
+        }
+    }
+    if call(Syscall::Semop.raw(), a2(second, BAD_PTR, 1)) != Some(EIDRM) {
+        return Err("the waiter of a removed set must get -EIDRM");
+    }
+    Ok(())
+}
+
+/// `semop(2)` that a handler interrupts is over: -EINTR, whatever SA_RESTART
+/// says, and the thread no longer waits on the set.
+fn smoke_abi_ipc_sem_wait_ends_at_a_handler() -> TestResult {
+    with_setup(|| {
+        check_left_sem_wait(|| {
+            if ParkedCall::take_signal(Syscall::Semop)?.is_interrupted() {
+                Ok(())
+            } else {
+                Err("a handler must end a blocked semop with -EINTR")
+            }
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/sysvipc_correctness",
+    smoke_abi_ipc_sem_wait_ends_at_a_handler
+);
+
+/// A blocked semop that is never run again, as when a tracer moves the thread,
+/// does not outlive the thread's next one.
+fn smoke_abi_ipc_sem_wait_gives_way_to_the_next() -> TestResult {
+    with_setup(|| check_left_sem_wait(|| Ok(())))
+}
+kernel_test_in!(
+    "syscall_abi/sysvipc_correctness",
+    smoke_abi_ipc_sem_wait_gives_way_to_the_next
+);
+
+/// `do_semtimedop` reads the status of its queue entry before it tests for a
+/// signal: an operation done before the handler runs is reported as done.
+fn smoke_abi_ipc_sem_completion_beats_a_handler() -> TestResult {
+    with_setup(|| {
+        let id = make_semset(1)?;
+        let take = decrement_one(0);
+        if call_raw(Syscall::Semop.raw(), a2(id, take.as_ptr() as u64, 1)).value != 0xDEAD {
+            return Err("semop on an empty semaphore should block");
+        }
+        if call(Syscall::Semctl.raw(), a3(id, 0, SETVAL, 1)) != Some(0) {
+            return Err("SETVAL failed");
+        }
+        let ctx = ParkedCall::take_signal(Syscall::Semop)?;
+        if ctx.interrupted != Some(false)
+            || ctx.ret != Some(SyscallReturn::ok(0))
+            || ctx.rip <= ParkedCall::RIP
+        {
+            return Err("a semop that took the semaphore must return 0, not -EINTR");
+        }
+        let again = decrement_one(IPC_NOWAIT as i16);
+        if call(Syscall::Semop.raw(), a2(id, again.as_ptr() as u64, 1)) != Some(EAGAIN) {
+            return Err("the result of the interrupted semop was used twice");
+        }
+        let _ = call(Syscall::Semctl.raw(), a3(id, 0, IPC_RMID, 0));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/sysvipc_correctness",
+    smoke_abi_ipc_sem_completion_beats_a_handler
+);
+
+/// The message of a blocked `msgsnd(2)` that a handler interrupted is not
+/// sent, and the next msgsnd sends its own.
+fn smoke_abi_ipc_msgsnd_after_a_handler_sends_its_message() -> TestResult {
+    with_setup(|| {
+        let id = make_msgq()?;
+        crate::sysvipc::__test_stage_msg_send(id, 1, b"old", 0);
+        if !ParkedCall::take_signal(Syscall::Msgsnd)?.is_interrupted() {
+            return Err("a handler must end a blocked msgsnd with -EINTR");
+        }
+        let mut message = [0u8; 11];
+        message[..8].copy_from_slice(&2i64.to_ne_bytes());
+        message[8..].copy_from_slice(b"new");
+        if call(Syscall::Msgsnd.raw(), a3(id, message.as_ptr() as u64, 3, 0)) != Some(0) {
+            return Err("msgsnd failed after an interrupted one");
+        }
+        let mut received = [0u8; 11];
+        let args = SyscallArgs {
+            arg0: id,
+            arg1: received.as_mut_ptr() as u64,
+            arg2: 3,
+            arg3: 0,
+            arg4: IPC_NOWAIT,
+            arg5: 0,
+        };
+        if call(Syscall::Msgrcv.raw(), args) != Some(3) || received != message {
+            return Err("msgsnd sent the message of the call that was interrupted");
+        }
+        let _ = call(Syscall::Msgctl.raw(), a2(id, IPC_RMID, 0));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/sysvipc_correctness",
+    smoke_abi_ipc_msgsnd_after_a_handler_sends_its_message
+);
+
 fn smoke_abi_ipc_wait_restart_classification() -> TestResult {
     with_setup(|| {
         for syscall in [

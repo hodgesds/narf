@@ -10,12 +10,13 @@
 //!   (GPL-2.0-or-later, kernel.org).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeTicketSpinLock, IrqSafeTicketSpinLockGuard};
 
 use crate::errno::{to_ret, *};
@@ -158,6 +159,8 @@ struct EpollRegistration {
     ready_prev: core::sync::atomic::AtomicPtr<EpollRegistration>,
     ready_next: core::sync::atomic::AtomicPtr<EpollRegistration>,
     file: Weak<dyn FileOps>,
+    /// `is_file_epoll(epi->ffd.file)`.
+    nests: bool,
     offset: u64,
     state: IrqSafeSpinLock<EpollItemState>,
     /// The instance this registration belongs to; see [`EpollBackref`]. Every
@@ -211,6 +214,7 @@ impl EpollRegistration {
             ready_prev: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             ready_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             file: Arc::downgrade(file),
+            nests: as_epoll(file).is_some(),
             offset,
             state: IrqSafeSpinLock::new(EpollItemState {
                 events,
@@ -220,6 +224,12 @@ impl EpollRegistration {
             }),
             instance: IrqSafeSpinLock::new(EpollBackref(Some(core::ptr::NonNull::from(instance)))),
         })
+    }
+
+    /// The watched file in [`WATCHES`]. The registration's weak reference
+    /// keeps the address from being used again.
+    fn file_key(&self) -> usize {
+        Weak::as_ptr(&self.file).cast::<()>() as usize
     }
 
     /// `collect_ready_pass`'s delivery decision for a registration that is
@@ -337,6 +347,10 @@ pub struct EpollInstance {
     /// parent is rare, and a stale `true` only reinstates the (correct) cell
     /// fire — it never drops a wake.
     has_nested_parent: core::sync::atomic::AtomicBool,
+    /// An epoll watches, or once watched, this one: [`WATCHES`] has every
+    /// file in `inner.interest`, which changes only with [`NESTING`] held.
+    /// Set under the `inner` lock, and never cleared.
+    tracked: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -1108,11 +1122,10 @@ impl EpollInstance {
         self.wake_one_waiter();
         // Chain the wake UP to a parent epoll / poll(2) that watches THIS
         // instance as a nested fd: fire our own cell so its persistent per-fd
-        // waker (armed via `arm_readiness_persistent`) runs. `set` covers a
-        // rising edge (the first ready child) and `notify` covers a same-level
-        // event (a further child while we are already readable) — the same
-        // set+notify the AF_UNIX listener uses, and what Linux `ep_poll_safewake`
-        // does by walking the nested wait-queue. Skipped unless we are actually
+        // waker (armed via `arm_readiness_persistent`) runs. One call covers a
+        // rising edge (the first ready child) and a same-level event (a
+        // further child while we are already readable) with one wake, as Linux
+        // `ep_poll_safewake` walks the nested wait-queue once. Skipped unless we are actually
         // nested (`has_nested_parent`) so the direct-wait hot path pays only an
         // atomic load, not two cell-lock acquisitions per event. Fired OUTSIDE
         // `self.inner` (the cell has its own lock; `wake_by_ref` under it is
@@ -1121,8 +1134,8 @@ impl EpollInstance {
             .has_nested_parent
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            self.self_readiness.set(narf_filesystem::POLL_IN, 0);
-            self.self_readiness.notify(narf_filesystem::POLL_IN);
+            self.self_readiness
+                .set_event(narf_filesystem::POLL_IN, 0, narf_filesystem::POLL_IN);
         }
     }
 
@@ -1198,13 +1211,15 @@ impl EpollInstance {
             has_parked_waiters: AtomicBool::new(false),
             self_readiness: narf_lib::readiness::Readiness::new(0),
             has_nested_parent: core::sync::atomic::AtomicBool::new(false),
+            tracked: AtomicBool::new(false),
         })
     }
 
-    /// `EPOLL_CTL_ADD` logic. `epfd_file` is this epoll's OWN open file (the
-    /// per-fd waker holds a `Weak` to it), needed to arm the persistent
-    /// `eppoll_entry` waker.
-    fn ctl_add(
+    /// `EPOLL_CTL_ADD` logic (`ep_loop_check`, `ep_insert`). `epfd_file` is
+    /// this epoll's OWN open file (the per-fd waker holds a `Weak` to it),
+    /// needed to arm the persistent `eppoll_entry` waker. The error is a
+    /// positive errno.
+    fn insert(
         &self,
         fd: i32,
         file: &Arc<dyn FileOps>,
@@ -1212,40 +1227,151 @@ impl EpollInstance {
         events: u32,
         data: u64,
         epfd_file: &Arc<dyn FileOps>,
-    ) -> bool {
+    ) -> Result<(), i64> {
         // The per-fd wake keeps a plain pointer to this instance, which is
         // sound only for the instance that lives behind the epoll file.
         debug_assert!(as_epoll(epfd_file).is_some_and(|instance| core::ptr::eq(instance, self)));
         let sub_id = next_sub_id();
         let registration = EpollRegistration::new(fd, sub_id, file, offset, events, data, self);
-        let mut reaped = None;
-        {
-            let mut g = self.inner.lock();
-            if let Some(existing) = g.interest.get(&fd) {
-                if existing.registration.file.upgrade().is_some() {
-                    return false; // EEXIST
-                }
-                // Linux removes an epoll interest when the watched open file's
-                // last descriptor closes. Lazily reap the equivalent dead Weak
-                // entry so a subsequently reused fd number can be added. Its
-                // cell (if any) died with the file, so its waiter is already gone.
-                reaped = g.interest.remove(&fd);
+        with_nesting(self, registration.nests, |held| {
+            if held {
+                Some(self.link_nested(&registration, file))
+            } else {
+                self.link(&registration, false)
             }
-            g.interest.insert(
-                fd,
-                EpollItem {
-                    registration: Arc::clone(&registration),
-                },
-            );
-        }
-        if let Some(old) = reaped {
-            self.retire_registration(&old.registration);
-        }
+        })?;
         // Arm the persistent per-fd waker OUTSIDE the instance lock (arming a
         // socket takes its state lock; the cell has its own lock) and seed the
         // ready-list if the fd is already ready (Linux ep_insert's initial poll).
         self.arm_item_persistent(&registration, file, sub_id, events);
-        true
+        Ok(())
+    }
+
+    /// Enter `registration` into the interest set. `held` says whether the
+    /// caller has [`NESTING`]; `None` if this change needs it and it has not.
+    fn link(&self, registration: &Arc<EpollRegistration>, held: bool) -> Option<Result<(), i64>> {
+        let fd = registration.fd;
+        let reaped = {
+            let mut g = self.inner.lock();
+            if !held && self.tracked.load(Ordering::Acquire) {
+                return None;
+            }
+            if g.interest
+                .get(&fd)
+                .is_some_and(|existing| existing.registration.file.strong_count() != 0)
+            {
+                return Some(Err(EEXIST));
+            }
+            // Linux removes an epoll interest when the watched open file's
+            // last descriptor closes. Lazily reap the equivalent dead Weak
+            // entry so a subsequently reused fd number can be added. Its
+            // cell (if any) died with the file, so its waiter is already gone.
+            g.interest.insert(
+                fd,
+                EpollItem {
+                    registration: Arc::clone(registration),
+                },
+            )
+        };
+        if let Some(old) = reaped {
+            self.forget_watch(&old.registration);
+            self.retire_registration(&old.registration);
+        }
+        Some(Ok(()))
+    }
+
+    /// [`Self::link`] with [`NESTING`] held, for a registration that can make a
+    /// wakeup pass through more than one epoll. `do_epoll_ctl`'s order: ELOOP
+    /// for the nesting, EEXIST, then EINVAL for the number of wakeup paths.
+    fn link_nested(
+        &self,
+        registration: &Arc<EpollRegistration>,
+        file: &Arc<dyn FileOps>,
+    ) -> Result<(), i64> {
+        let mut files = BTreeSet::from([registration.file_key()]);
+        if registration.nests && nests_too_deep(self, file, &mut files) {
+            return Err(ELOOP);
+        }
+        let taken = self
+            .inner
+            .lock()
+            .interest
+            .get(&registration.fd)
+            .is_some_and(|existing| existing.registration.file.strong_count() != 0);
+        if taken {
+            return Err(EEXIST);
+        }
+        if let Some(target) = as_epoll(file) {
+            target.track(&mut files);
+        }
+        // Linux counts the paths with the new one in place.
+        let watch = self.watch_key(registration);
+        WATCHES.lock().insert(watch);
+        let refused = files.iter().enumerate().any(|(done, &file)| {
+            resched_after(done);
+            too_many_paths(file)
+        });
+        let linked = if refused {
+            Err(EINVAL)
+        } else {
+            self.link(registration, true).unwrap_or(Err(EEXIST))
+        };
+        if linked.is_err() {
+            WATCHES.lock().remove(&watch);
+        }
+        linked
+    }
+
+    /// This epoll as a watched file, and as a watcher, in [`WATCHES`].
+    fn key(&self) -> usize {
+        core::ptr::from_ref(self) as usize
+    }
+
+    fn watch_key(&self, registration: &EpollRegistration) -> Watch {
+        (registration.file_key(), self.key(), registration.fd)
+    }
+
+    /// Put every file this epoll watches into [`WATCHES`], and into `files`
+    /// those that were not there, because another epoll is about to watch this
+    /// one. The caller holds [`NESTING`].
+    fn track(&self, files: &mut BTreeSet<usize>) {
+        let watched: Vec<Watch> = {
+            let g = self.inner.lock();
+            if self.tracked.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            g.interest
+                .values()
+                .map(|item| self.watch_key(&item.registration))
+                .collect()
+        };
+        // From here on the set changes only with NESTING held.
+        for (done, watch) in watched.into_iter().enumerate() {
+            resched_after(done);
+            files.insert(watch.0);
+            WATCHES.lock().insert(watch);
+        }
+    }
+
+    /// `registration` has left the interest set.
+    fn forget_watch(&self, registration: &EpollRegistration) {
+        if registration.nests || self.tracked.load(Ordering::Acquire) {
+            WATCHES.lock().remove(&self.watch_key(registration));
+        }
+    }
+
+    /// The files this epoll watches; for one that is an epoll, a reference.
+    fn watched_files(&self) -> Vec<(usize, Option<Weak<dyn FileOps>>)> {
+        self.inner
+            .lock()
+            .interest
+            .values()
+            .map(|item| {
+                let registration = &item.registration;
+                let nested = registration.nests.then(|| registration.file.clone());
+                (registration.file_key(), nested)
+            })
+            .collect()
     }
 
     /// Retire one exact registration. Pairing the active-state transition with
@@ -1354,29 +1480,41 @@ impl EpollInstance {
                 .has_nested_parent
                 .load(core::sync::atomic::Ordering::Acquire)
         {
-            self.self_readiness.set(narf_filesystem::POLL_IN, 0);
-            if seeded {
-                self.self_readiness.notify(narf_filesystem::POLL_IN);
-            }
+            let event = if seeded { narf_filesystem::POLL_IN } else { 0 };
+            self.self_readiness
+                .set_event(narf_filesystem::POLL_IN, 0, event);
         }
     }
 
     /// `EPOLL_CTL_DEL` logic. Disarms the persistent per-fd waker so no stale
     /// entry lingers in the fd's Readiness cell after removal.
     fn ctl_del(&self, fd: i32, file: &Arc<dyn FileOps>) -> bool {
-        let removed = {
-            let mut g = self.inner.lock();
-            let matches = g
-                .interest
-                .get(&fd)
-                .and_then(|item| item.registration.file.upgrade())
-                .is_some_and(|watched| Arc::ptr_eq(&watched, file));
-            if matches {
-                g.interest.remove(&fd)
-            } else {
-                None
+        let removed = with_nesting(self, as_epoll(file).is_some(), |held| {
+            let removed = {
+                let mut g = self.inner.lock();
+                if !held && self.tracked.load(Ordering::Acquire) {
+                    return None;
+                }
+                let matches = g
+                    .interest
+                    .get(&fd)
+                    .and_then(|item| item.registration.file.upgrade())
+                    .is_some_and(|watched| Arc::ptr_eq(&watched, file));
+                if matches {
+                    g.interest.remove(&fd)
+                } else {
+                    None
+                }
+            };
+            // Without the lock the registration was in no watch, and by now its
+            // file and descriptor may be in one of a later registration.
+            if held {
+                if let Some(item) = &removed {
+                    self.forget_watch(&item.registration);
+                }
             }
-        };
+            Some(removed)
+        });
         let Some(item) = removed else {
             return false;
         };
@@ -1425,7 +1563,7 @@ impl EpollInstance {
             // Linux re-evaluates the fd against its new mask on every MOD and
             // re-adds it to the ready list if currently ready — so a MOD acts as
             // a fresh edge for EPOLLET (and re-arms EPOLLONESHOT). Reset the
-            // rising-mask edge state, exactly as `ctl_add` initializes it, so the
+            // rising-mask edge state, exactly as `insert` initializes it, so the
             // next scan treats current readiness as a rising edge.
             state.last_mask = 0;
             registration.sub_id.store(new_sub_id, Ordering::Release);
@@ -1646,8 +1784,11 @@ impl EpollInstance {
                 .has_nested_parent
                 .load(core::sync::atomic::Ordering::Acquire)
             {
-                self.self_readiness.set(narf_filesystem::POLL_IN, 0);
-                self.self_readiness.notify(narf_filesystem::POLL_IN);
+                self.self_readiness.set_event(
+                    narf_filesystem::POLL_IN,
+                    0,
+                    narf_filesystem::POLL_IN,
+                );
             }
         } else if self
             .has_nested_parent
@@ -1941,7 +2082,7 @@ impl FileOps for EpollInstance {
     /// (Linux ep_eventpoll_poll likewise reflects the ready list, so an
     /// already-consumed EPOLLET edge does NOT count as readable).
     fn poll_readiness(&self) -> u32 {
-        // Cross-table cycle backstop — see `POLL_NEST_DEPTH`.
+        // Backstop — see `POLL_NEST_DEPTH`.
         let Some(_nest) = NestGuard::enter() else {
             return 0;
         };
@@ -2095,7 +2236,7 @@ impl FileOps for EpollInstance {
     /// timerfd parks forever (the ~10 ms backstop re-checks the park
     /// condition but never re-runs the readiness scan).
     fn poll_deadline(&self) -> Option<u64> {
-        // Cross-table cycle backstop — see `POLL_NEST_DEPTH`.
+        // Backstop — see `POLL_NEST_DEPTH`.
         let _nest = NestGuard::enter()?;
         self.park_recheck().nearest_poll_deadline()
     }
@@ -2150,6 +2291,7 @@ impl Drop for EpollInstance {
     fn drop(&mut self) {
         let items = core::mem::take(&mut self.inner.lock().interest);
         for item in items.values() {
+            self.forget_watch(&item.registration);
             item.registration.detach_instance();
             let _state = item.registration.state.lock();
             item.registration.active.store(false, Ordering::Release);
@@ -2299,25 +2441,182 @@ pub(crate) fn abort_task_wait(node: &Arc<EpollWaitNode>) {
 
 // ── Nested-epoll bounds ──────────────────────────────────────────────
 
-/// Maximum epoll-inside-epoll nesting depth, matching Linux's cap
-/// (`fs/eventpoll.c` ep_loop_check rejects paths 5 deep with ELOOP).
-/// libwayland/libinput legitimately nest 2-3 levels; 5 leaves headroom.
-const EP_MAX_NESTS: u32 = 5;
+/// `EP_MAX_NESTS`: the most registrations of an epoll with an epoll that one
+/// chain has. libwayland/libinput legitimately nest 2-3 levels.
+const EP_MAX_NESTS: u32 = 4;
+
+/// `epnested_mutex`: held while a registration that nests epolls is checked and
+/// entered, so that two of them cannot close a circle or pass a limit together.
+static NESTING: Mutex<()> = Mutex::new(());
+
+/// The file, the epoll that watches it, and under which descriptor.
+type Watch = (usize, usize, i32);
+
+/// Who watches a file, for the files where a wakeup can go on from there: the
+/// registrations of an epoll, and those with an epoll that is `tracked`. Linux
+/// has them on `struct file::f_ep`. Files and epolls are addresses, for
+/// comparison only. A registration leaves before the epoll it is with is freed.
+static WATCHES: IrqSafeSpinLock<BTreeSet<Watch>> = IrqSafeSpinLock::new(BTreeSet::new());
+
+fn lock_nesting() -> MutexGuard<'static, ()> {
+    loop {
+        if let Some(guard) = crate::handlers::poll_blocking(NESTING.lock()) {
+            return guard;
+        }
+    }
+}
+
+/// A scheduling point in a walk over the files that an epoll watches, after
+/// every 256 `done`. The caller holds no lock but [`NESTING`], which sleeps.
+fn resched_after(done: usize) {
+    if done != 0 && done % 256 == 0 {
+        crate::handlers::cond_resched();
+    }
+}
+
+/// Run `change`, which changes the interest set of `epoll`, with [`NESTING`]
+/// held if the change is of an epoll (`nests`) or another epoll may watch
+/// `epoll`. It is told which, and is run once more if it answers `None`, for an
+/// `epoll` that became watched meanwhile.
+fn with_nesting<R>(
+    epoll: &EpollInstance,
+    nests: bool,
+    mut change: impl FnMut(bool) -> Option<R>,
+) -> R {
+    let mut held = (nests || epoll.tracked.load(Ordering::Acquire)).then(lock_nesting);
+    loop {
+        if let Some(done) = change(held.is_some()) {
+            return done;
+        }
+        if held.is_none() {
+            held = Some(lock_nesting());
+        }
+    }
+}
+
+/// The watcher of `file` that comes after `after`, or the first one.
+fn next_watcher(file: usize, after: Option<(usize, i32)>) -> Option<(usize, i32)> {
+    use core::ops::Bound::{Excluded, Included};
+    let from = match after {
+        Some((epoll, fd)) => Excluded((file, epoll, fd)),
+        None => Included((file, 0, i32::MIN)),
+    };
+    let to = Included((file, usize::MAX, i32::MAX));
+    let watches = WATCHES.lock();
+    let next = watches.range((from, to)).next();
+    next.map(|&(_, epoll, fd)| (epoll, fd))
+}
+
+/// `ep_loop_check`: whether `epoll` watching `target` would close a circle or
+/// make a chain longer than [`EP_MAX_NESTS`]. Puts every file below `target`
+/// into `files`. The caller holds [`NESTING`].
+fn nests_too_deep(
+    epoll: &EpollInstance,
+    target: &Arc<dyn FileOps>,
+    files: &mut BTreeSet<usize>,
+) -> bool {
+    // `ep_get_upwards_depth_proc`: the longest chain that ends at `epoll`.
+    let mut above = 0;
+    let mut level = BTreeSet::from([epoll.key()]);
+    loop {
+        let mut next = BTreeSet::new();
+        for &watched in &level {
+            let mut watcher = next_watcher(watched, None);
+            while let Some(at) = watcher {
+                next.insert(at.0);
+                watcher = next_watcher(watched, Some(at));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        above += 1;
+        if above >= EP_MAX_NESTS {
+            return true;
+        }
+        level = next;
+    }
+    // `ep_loop_check_proc`: the longest one that starts at `target`.
+    let mut room = EP_MAX_NESTS - 1 - above;
+    let mut level = alloc::vec![Arc::clone(target)];
+    loop {
+        let mut seen = BTreeSet::new();
+        let mut next: Vec<Arc<dyn FileOps>> = Vec::new();
+        for file in &level {
+            let Some(nested) = as_epoll(file) else {
+                continue;
+            };
+            if core::ptr::eq(nested, epoll) {
+                return true;
+            }
+            for (key, child) in nested.watched_files() {
+                files.insert(key);
+                if let Some(child) = child {
+                    if seen.insert(key) {
+                        next.extend(child.upgrade());
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        if room == 0 {
+            return true;
+        }
+        room -= 1;
+        level = next;
+    }
+}
+
+/// `path_limits`: how many chains of epolls may lead from one file to an epoll
+/// that nothing watches, by the number of epolls between. As many may watch a
+/// file directly as like to.
+const PATH_LIMITS: [usize; EP_MAX_NESTS as usize + 1] = [usize::MAX, 500, 100, 50, 10];
+
+/// `reverse_path_check`, for one file: whether an event of it would run up more
+/// chains than [`PATH_LIMITS`] allows. The caller holds [`NESTING`].
+fn too_many_paths(file: usize) -> bool {
+    // Each chain that goes on ends further up, so no more can go on than may
+    // end there in all.
+    let most: usize = PATH_LIMITS[1..].iter().sum();
+    let mut level = BTreeMap::from([(file, 1usize)]);
+    for limit in PATH_LIMITS {
+        let mut next: BTreeMap<usize, usize> = BTreeMap::new();
+        let (mut ends, mut goes_on) = (0usize, 0usize);
+        for (&watched, &paths) in &level {
+            let mut watcher = next_watcher(watched, None);
+            while let Some(at) = watcher {
+                if next_watcher(at.0, None).is_some() {
+                    goes_on = goes_on.saturating_add(paths);
+                    *next.entry(at.0).or_insert(0) += paths;
+                } else {
+                    ends = ends.saturating_add(paths);
+                }
+                if ends > limit || goes_on > most {
+                    return true;
+                }
+                watcher = next_watcher(watched, Some(at));
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        level = next;
+    }
+    true
+}
 
 /// Per-CPU recursion depth for the poll-time child walks
-/// (`poll_readiness` / `poll_deadline`). `epoll_ctl` already refuses to
-/// build a same-table cycle (see `epoll_reaches`), but a cycle stitched
-/// together through two DIFFERENT fd tables (fork-shared or
-/// SCM_RIGHTS-passed epoll fds whose interest fds only resolve in the
-/// peer's table) is invisible to that check — without this backstop it
-/// would recurse until the kernel stack overflows. Safe as a per-CPU
-/// counter: the walk is synchronous (no await/park inside) and no IRQ
-/// path calls `poll_readiness`.
+/// (`poll_readiness` / `poll_deadline`). [`nests_too_deep`] lets no deeper
+/// chain come to be; this keeps the walks off the end of the kernel stack
+/// whatever happens. Safe as a per-CPU counter: the walk is synchronous (no
+/// await/park inside) and no IRQ path calls `poll_readiness`.
 static POLL_NEST_DEPTH: [core::sync::atomic::AtomicU32; narf_lib::percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; narf_lib::percpu::MAX_CPUS];
 
 /// Scope guard for one level of `POLL_NEST_DEPTH`. `enter` refuses
-/// (returns `None`) beyond `EP_MAX_NESTS` levels.
+/// (returns `None`) beyond the epolls of a chain of `EP_MAX_NESTS`.
 struct NestGuard {
     cpu: usize,
 }
@@ -2326,7 +2625,7 @@ impl NestGuard {
     fn enter() -> Option<Self> {
         let cpu = narf_lib::percpu::current_cpu();
         let d = &POLL_NEST_DEPTH[cpu];
-        if d.load(Ordering::Relaxed) >= EP_MAX_NESTS {
+        if d.load(Ordering::Relaxed) > EP_MAX_NESTS {
             return None;
         }
         d.fetch_add(1, Ordering::Relaxed);
@@ -2338,38 +2637,6 @@ impl Drop for NestGuard {
     fn drop(&mut self) {
         POLL_NEST_DEPTH[self.cpu].fetch_sub(1, Ordering::Relaxed);
     }
-}
-
-/// DFS from `from`'s interest set looking for `needle` (a cycle back to
-/// the containing epoll) or nesting deeper than [`EP_MAX_NESTS`].
-/// Mirrors Linux `fs/eventpoll.c`:ep_loop_check_proc. Child fds are
-/// resolved through the CALLER's fd table (interest records store fd
-/// numbers, not file refs — LINUX-GAP: an epoll passed via SCM_RIGHTS
-/// re-resolves against the receiver's table); non-epoll children are
-/// leaves. Snapshots each interest set so no epoll lock is held across
-/// the recursive step.
-fn epoll_reaches(
-    _task: u64,
-    from: &EpollInstance,
-    needle: *const EpollInstance,
-    depth: u32,
-) -> bool {
-    if depth >= EP_MAX_NESTS {
-        return true;
-    }
-    let items: Vec<EpollItem> = from.inner.lock().interest.values().cloned().collect();
-    for item in items {
-        let Some(ops) = item.registration.file.upgrade() else {
-            continue;
-        };
-        let Some(child) = as_epoll(&ops) else {
-            continue;
-        };
-        if core::ptr::eq(child, needle) || epoll_reaches(_task, child, needle, depth + 1) {
-            return true;
-        }
-    }
-    false
 }
 
 // ── sys_epoll_create / wait / ctl handlers ───────────────────────────
@@ -2546,21 +2813,9 @@ pub fn sys_epoll_ctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(to_ret(EINVAL));
                 return;
             }
-            // Nested-epoll hardening, mirroring Linux ep_loop_check:
-            // refuse an ADD that would make this epoll reachable from
-            // itself (a cycle turns the recursive readiness poll into
-            // unbounded kernel recursion) or nest epolls deeper than
-            // EP_MAX_NESTS.
-            if let Some(target) = as_epoll(&target_ops) {
-                if core::ptr::eq(target, instance) || epoll_reaches(task, target, instance, 1) {
-                    ctx.set_return(to_ret(ELOOP));
-                    return;
-                }
-            }
-            if instance.ctl_add(tfd, &target_ops, target_offset, events, data, &ops) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(to_ret(EEXIST));
+            match instance.insert(tfd, &target_ops, target_offset, events, data, &ops) {
+                Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+                Err(errno) => ctx.set_return(to_ret(errno)),
             }
         }
         EPOLL_CTL_MOD => {
@@ -3249,6 +3504,22 @@ mod tests {
     use core::sync::atomic::AtomicU32;
     use narf_filesystem::{POLL_IN, POLL_OUT};
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    impl EpollInstance {
+        /// [`EpollInstance::insert`], for tests that do not look at the errno.
+        fn ctl_add(
+            &self,
+            fd: i32,
+            file: &Arc<dyn FileOps>,
+            offset: u64,
+            events: u32,
+            data: u64,
+            epfd_file: &Arc<dyn FileOps>,
+        ) -> bool {
+            self.insert(fd, file, offset, events, data, epfd_file)
+                .is_ok()
+        }
+    }
 
     /// A `FileOps` whose readiness mask is settable, to drive an epoll interest
     /// fd to any exact readiness state.
@@ -4068,6 +4339,140 @@ mod tests {
     kernel_test_in!(
         "userspace/epoll",
         smoke_nested_epoll_forwards_fallback_deadline
+    );
+
+    fn watch(epoll: &Arc<EpollInstance>, fd: i32, file: &Arc<dyn FileOps>) -> Result<(), i64> {
+        let epoll_ops = epoll.clone() as Arc<dyn FileOps>;
+        epoll.insert(fd, file, 0, EPOLLIN, 0, &epoll_ops)
+    }
+
+    fn ops(epoll: &Arc<EpollInstance>) -> Arc<dyn FileOps> {
+        epoll.clone()
+    }
+
+    /// `ep_loop_check` counts the whole chain that a new registration makes,
+    /// the part above the watching epoll too, and allows `EP_MAX_NESTS`.
+    fn smoke_epoll_nesting_depth_counts_both_ways() -> TestResult {
+        // Three registrations: a watches b, b watches c, c watches d.
+        let chain: [_; 4] = core::array::from_fn(|_| EpollInstance::new());
+        for pair in chain.windows(2) {
+            if watch(&pair[0], FD, &ops(&pair[1])).is_err() {
+                return TestResult::Fail("a chain of four epolls was refused");
+            }
+        }
+        let pair: [_; 2] = core::array::from_fn(|_| EpollInstance::new());
+        if watch(&pair[0], FD, &ops(&pair[1])).is_err() {
+            return TestResult::Fail("a chain of two epolls was refused");
+        }
+        // Either way round this joins six epolls: five registrations.
+        if watch(&chain[3], FD, &ops(&pair[0])) != Err(ELOOP)
+            || watch(&pair[1], FD, &ops(&chain[0])) != Err(ELOOP)
+        {
+            return TestResult::Fail("five registrations deep must be ELOOP");
+        }
+        // Four is as deep as it may be.
+        if watch(&chain[3], FD, &ops(&pair[1])).is_err() {
+            return TestResult::Fail("four registrations deep must be allowed");
+        }
+        if watch(&chain[3], FD, &ops(&chain[0])) != Err(ELOOP) {
+            return TestResult::Fail("a circle of epolls must be ELOOP");
+        }
+        if watch(&chain[3], FD, &ops(&pair[1])) != Err(EEXIST) {
+            return TestResult::Fail("a second registration must be EEXIST");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_nesting_depth_counts_both_ways
+    );
+
+    /// `reverse_path_check`: 100 epolls may watch a file through a chain of two
+    /// others, and any number directly.
+    fn smoke_epoll_wakeup_paths_are_limited() -> TestResult {
+        let file = MaskFile::new(0) as Arc<dyn FileOps>;
+        let below = EpollInstance::new();
+        let between = EpollInstance::new();
+        if watch(&below, FD, &file).is_err() || watch(&between, FD, &ops(&below)).is_err() {
+            return TestResult::Fail("a chain of a file and two epolls was refused");
+        }
+        let mut above: Vec<_> = (0..101).map(|_| EpollInstance::new()).collect();
+        for (index, epoll) in above.iter().enumerate() {
+            if watch(epoll, FD, &file).is_err() {
+                return TestResult::Fail("any number of epolls may watch a file");
+            }
+            let expected = if index < 100 { Ok(()) } else { Err(EINVAL) };
+            if watch(epoll, FD + 1, &ops(&between)) != expected {
+                return TestResult::Fail("100 epolls may watch a file through two others");
+            }
+        }
+        // One that goes away makes room, and so does one that stops watching.
+        let refused = above.pop();
+        above.remove(0);
+        let Some(refused) = refused else {
+            return TestResult::Fail("no epoll was refused");
+        };
+        if watch(&refused, FD + 1, &ops(&between)).is_err() {
+            return TestResult::Fail("a closed epoll must not count");
+        }
+        if !above[0].ctl_del(FD + 1, &ops(&between))
+            || watch(&above[0], FD + 1, &ops(&between)).is_err()
+        {
+            return TestResult::Fail("a removed registration must not count");
+        }
+        let key = between.key();
+        drop(above);
+        drop(refused);
+        if next_watcher(key, None).is_some() {
+            return TestResult::Fail("closed epolls are still counted as watchers");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_wakeup_paths_are_limited);
+
+    /// The limit holds whichever registration comes last: here the one of the
+    /// file, at the bottom of epolls that are nested already. An event of the
+    /// file reaches every epoll once the number of paths is allowed.
+    fn smoke_epoll_wakeup_paths_are_limited_from_below() -> TestResult {
+        let file = RaceFile::new(0, false, false);
+        let file_ops = file.clone() as Arc<dyn FileOps>;
+        let bottom = EpollInstance::new();
+        let middle: Vec<_> = (0..10).map(|_| EpollInstance::new()).collect();
+        let top: Vec<_> = (0..11).map(|_| EpollInstance::new()).collect();
+        for (index, epoll) in middle.iter().enumerate() {
+            if watch(epoll, FD, &ops(&bottom)).is_err() {
+                return TestResult::Fail("nesting two epolls failed");
+            }
+            for watcher in &top {
+                if watch(watcher, FD + index as i32, &ops(epoll)).is_err() {
+                    return TestResult::Fail("nesting three epolls failed");
+                }
+            }
+        }
+        // 110 paths of two epolls between; 100 are allowed.
+        if watch(&bottom, FD, &file_ops) != Err(EINVAL) || bottom.ctl_del(FD, &file_ops) {
+            return TestResult::Fail("a file with too many wakeup paths must be EINVAL");
+        }
+        for (index, epoll) in middle.iter().enumerate() {
+            if !top[10].ctl_del(FD + index as i32, &ops(epoll)) {
+                return TestResult::Fail("removing a nested epoll failed");
+            }
+        }
+        if watch(&bottom, FD, &file_ops).is_err() {
+            return TestResult::Fail("100 wakeup paths must be allowed");
+        }
+        file.mask.store(POLL_IN, Ordering::Release);
+        file.readiness.set(POLL_IN, 0);
+        if top[..10].iter().any(|epoll| epoll.poll_readiness() == 0)
+            || top[10].poll_readiness() != 0
+        {
+            return TestResult::Fail("an event must reach the epolls that watch, and no other");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_wakeup_paths_are_limited_from_below
     );
 
     /// Linux queues shared-epoll sleepers as exclusive, auto-removing waiters:

@@ -17255,6 +17255,19 @@ fn dispatch_signal(
     }
 }
 
+/// Whether system call `raw` waits in a System V semaphore or message queue.
+fn parks_in_sysvipc(raw: u32) -> bool {
+    matches!(
+        crate::syscall::Syscall::from_raw(crate::syscall::syscall_number(raw)),
+        Some(
+            crate::syscall::Syscall::Semop
+                | crate::syscall::Syscall::Semtimedop
+                | crate::syscall::Syscall::Msgsnd
+                | crate::syscall::Syscall::Msgrcv
+        )
+    )
+}
+
 /// `handle_signal`: build the frame of `action`'s handler for `signum` with
 /// `info`. False if it could not be written.
 fn deliver_to_handler(
@@ -17263,9 +17276,24 @@ fn deliver_to_handler(
     signum: u32,
     action: SigAction,
     info: SigDeliveryParams,
-    syscall_no: u32,
-    prerewound: bool,
+    mut syscall_no: u32,
+    mut prerewound: bool,
 ) -> bool {
+    // An operation that ended before the signal got here is not interrupted:
+    // its call returns, and the handler runs after it.
+    if prerewound && parks_in_sysvipc(syscall_no) {
+        if let Some(ret) = crate::sysvipc::settle_interrupted_wait(task) {
+            #[cfg(not(target_arch = "aarch64"))]
+            const SYSCALL_INSN_LEN: u64 = 2;
+            #[cfg(target_arch = "aarch64")]
+            const SYSCALL_INSN_LEN: u64 = 4;
+            ctx.set_rip(ctx.rip().wrapping_add(SYSCALL_INSN_LEN));
+            ctx.set_return(ret);
+            abort_restart_pending_park_state(task);
+            syscall_no = SYSCALL_NUM_NONE;
+            prerewound = false;
+        }
+    }
     // The siginfo it was sent with, or the one its tracer gave it.
     let mut params = build_delivery_params(
         task, action, signum, syscall_no, info.si_code, info.si_addr, info.si_value, info.si_pid,
@@ -21510,9 +21538,28 @@ mod aio {
     const IOCB_SIZE: usize = 64;
     const IO_EVENT_SIZE: usize = 32;
 
-    // Cap a single io_submit batch so a bogus `nr` can't drive an
-    // unbounded loop / allocation.
-    const AIO_RING_MAX: i64 = 65536;
+    // The most requests one io_submit takes; a longer list is cut short.
+    const AIO_BATCH_MAX: usize = 65536;
+
+    // `sizeof(struct aio_ring)`, and the page it is laid out in.
+    const AIO_RING_HEADER: u64 = 32;
+    const AIO_RING_PAGE: u64 = 4096;
+
+    /// `ctx->nr_events` for an `io_setup` of `nr_events`: the events the
+    /// completion ring has slots for. `None` for a ring past Linux's limit.
+    ///
+    /// Linux ref: `ioctx_alloc()`, which allows for batching on every CPU and
+    /// doubles, and `aio_setup_ring()`, which fills the last page.
+    fn ring_events(nr_events: u32) -> Option<usize> {
+        let per_cpu = narf_lib::smp::cpu_count().max(1).saturating_mul(4);
+        let events = u64::from(nr_events.max(per_cpu)) * 2;
+        if events > 0x1000_0000 / IO_EVENT_SIZE as u64 {
+            return None;
+        }
+        let bytes = AIO_RING_HEADER + (events + 2) * IO_EVENT_SIZE as u64;
+        let pages = bytes.div_ceil(AIO_RING_PAGE);
+        Some(((pages * AIO_RING_PAGE - AIO_RING_HEADER) / IO_EVENT_SIZE as u64) as usize)
+    }
 
     /// A decoded `struct iocb` (Linux <uapi/linux/aio_abi.h>, 64 bytes).
     /// Field order + offsets are load-bearing; see `decode_iocb`.
@@ -21574,14 +21621,15 @@ mod aio {
         res: i64,  // bytes transferred, or -errno
     }
 
-    /// One AIO context: a bounded completion queue. `nr_events` is the
-    /// caller's sizing hint (Linux uses it to size the mmap ring; we only
-    /// keep it for bookkeeping / validation).
+    /// One AIO context: a bounded completion queue.
     struct AioContext {
         /// Events this context reserved against the system-wide `aio_nr`.
         /// Charged at `io_setup` and refunded when the context goes away,
         /// through `io_destroy` or the exit sweep.
         nr_events: u32,
+        /// Slots of the completion ring ([`ring_events`]). One stays free, as
+        /// in Linux's `reqs_available`.
+        ring_events: usize,
         completions: VecDeque<Completion>,
         /// One mapped page returned as the opaque context handle to a real
         /// user process. libaio probes `ctx + 16` before deciding whether it
@@ -21589,6 +21637,20 @@ mod aio {
         /// not carry Linux's ring magic, so libaio safely uses the syscall
         /// path that this synchronous backend implements instead.
         libaio_guard_page: Option<u64>,
+    }
+
+    impl AioContext {
+        /// `get_reqs_available()`: how many of `wanted` requests can be taken
+        /// now. A completion keeps its slot until it is reaped. The queue has
+        /// room for that many more when this returns.
+        fn reserve(&mut self, wanted: usize) -> usize {
+            let free = (self.ring_events - 1).saturating_sub(self.completions.len());
+            let taken = wanted.min(free);
+            if self.completions.try_reserve(taken).is_err() {
+                return 0;
+            }
+            taken
+        }
     }
 
     /// Linux's global `aio_nr`: the sum of every live context's `nr_events`,
@@ -21744,6 +21806,12 @@ mod aio {
             return;
         }
 
+        // `ioctx_alloc()` tests the ring's size before `aio_max_nr`.
+        let Some(ring_events) = ring_events(nr_events) else {
+            ctx.set_return(SyscallReturn::ok(EINVAL as u64));
+            return;
+        };
+
         // `fs.aio-max-nr` bounds the sum of every live context's reservation.
         if !aio_charge(nr_events) {
             ctx.set_return(SyscallReturn::ok(EAGAIN as u64));
@@ -21765,6 +21833,7 @@ mod aio {
                 id,
                 AioContext {
                     nr_events,
+                    ring_events,
                     completions: VecDeque::new(),
                     libaio_guard_page,
                 },
@@ -21944,16 +22013,20 @@ mod aio {
         let iocbpp = args.arg2;
         let tid = current_task_id();
 
-        // Unknown context → -EINVAL.
-        let known = with_task_ctxs(tid, |m| m.contains_key(&ctx_id));
-        if !known {
+        // A negative count or an unknown context → -EINVAL. A list longer
+        // than the ring is cut to it (`if (nr > ctx->nr_events)`).
+        let taken = usize::try_from(nr).ok().and_then(|nr| {
+            with_task_ctxs(tid, |m| {
+                m.get_mut(&ctx_id).map(|c| {
+                    let nr = nr.min(c.ring_events).min(AIO_BATCH_MAX);
+                    (nr, c.reserve(nr))
+                })
+            })
+        });
+        let Some((nr, room)) = taken else {
             ctx.set_return(SyscallReturn::ok(EINVAL as u64));
             return;
-        }
-        if !(0..=AIO_RING_MAX).contains(&nr) {
-            ctx.set_return(SyscallReturn::ok(EINVAL as u64));
-            return;
-        }
+        };
         if nr == 0 {
             ctx.set_return(SyscallReturn::ok(0));
             return;
@@ -21961,7 +22034,7 @@ mod aio {
 
         // The user pointer array is `nr` little-endian u64 pointers.
         // SAFETY: copy_from_user_vec validates + brackets the array read.
-        let ptr_bytes = match unsafe { super::copy_from_user_vec(iocbpp, (nr as usize) * 8) } {
+        let ptr_bytes = match unsafe { super::copy_from_user_vec(iocbpp, nr * 8) } {
             Ok(b) => b,
             Err(_) => {
                 ctx.set_return(SyscallReturn::ok(EFAULT as u64));
@@ -21971,7 +22044,11 @@ mod aio {
 
         let mut submitted: i64 = 0;
         let mut pending: Vec<Completion> = Vec::new();
-        for i in 0..(nr as usize) {
+        let room = match pending.try_reserve_exact(room) {
+            Ok(()) => room,
+            Err(_) => 0,
+        };
+        for i in 0..nr {
             let uptr = u64::from_le_bytes(ptr_bytes[i * 8..i * 8 + 8].try_into().unwrap());
 
             // Read the 64-byte iocb body.
@@ -21988,6 +22065,16 @@ mod aio {
             }
             let iocb = decode_iocb(&iocb_bytes);
 
+            // `aio_get_req()`: a request needs a free slot in the ring
+            // before it does anything.
+            if pending.len() == room {
+                if submitted == 0 {
+                    ctx.set_return(SyscallReturn::ok(EAGAIN as u64));
+                    return;
+                }
+                break;
+            }
+
             // Execute synchronously; a bad fd is NOT a syscall error — it
             // surfaces as io_event.res = -EBADF.
             let res = execute_iocb(tid, &iocb);
@@ -22000,7 +22087,8 @@ mod aio {
             submitted += 1;
         }
 
-        // Stage all completions on the context queue.
+        // Stage all completions on the context queue, which `reserve` made
+        // room in.
         with_task_ctxs(tid, |m| {
             if let Some(c) = m.get_mut(&ctx_id) {
                 for comp in pending {
