@@ -24,6 +24,8 @@ use narf_wireless::{
 use zeroize::Zeroizing;
 // One whole mandatory A-MSDU must fit after a bounded ordinary-frame batch.
 const RECEIVE_OUTPUTS: usize = 64 + narf_wireless::amsdu::MAX_SUBFRAMES;
+/// Refused ADDBA requests that wait for their answer's turn.
+const DECLINES: usize = 8;
 /// Per-step RX drain cap: Linux `NAPI_POLL_WEIGHT` (64). One `packet_poll()`
 /// consumes at most one frame, so one `progress()` / `lps_collect()` step
 /// drains at most this many frames. Linux errors on any NAPI weight above 64
@@ -191,7 +193,8 @@ pub(super) struct State {
     data_drain: Option<(u64, Option<u8>)>,
     qos_sequence: [u16; 8],
     local_ht: Option<association::phy::LocalPhy>,
-    decline: Option<Vec<u8>>,
+    /// ADDBA requests refused, at most `DECLINES`; the peer repeats the rest.
+    decline: VecDeque<Vec<u8>>,
     wmm_requested: bool,
     wmm: Option<narf_wireless::wmm::Parameters>,
     data_profile: super::packet_format::DataProfile,
@@ -396,7 +399,7 @@ impl State {
             data_drain: None,
             qos_sequence: [1; 8],
             local_ht: None,
-            decline: None,
+            decline: VecDeque::new(),
             wmm_requested: false,
             wmm: None,
             data_profile: super::packet_format::DataProfile::LEGACY,
@@ -1084,7 +1087,7 @@ impl State {
         self.received.clear();
         self.peer_commit = None;
         self.associated_aid = None;
-        self.decline = None;
+        self.decline.clear();
         self.wmm = None;
         self.wmm_requested = false;
         // The base profile of the band the station is tuned to.
@@ -1490,8 +1493,15 @@ impl State {
                         if self.rx_ba.active(tid) && self.incoming.len() < 64 {
                             let epoch = self.admission.receive_generation();
                             self.incoming.push_back((frame, true, epoch, true));
+                        } else {
+                            self.rx_ba.without_session(tid, self.own, ap);
                         }
                         continue;
+                    }
+                    if let Some((tid, _)) = super::rx_ba::data(frame.bytes(), self.own, ap) {
+                        if frame.bytes()[24] & 0x60 == 0x60 {
+                            self.rx_ba.without_session(tid, self.own, ap);
+                        }
                     }
                     frame = match self.rx_ba.stage_pending(
                         frame,
@@ -1846,14 +1856,9 @@ impl State {
                             self.own,
                             self.peer.as_ref().ok_or(Error::State)?.bss.bssid,
                         ) {
-                            if self
-                                .decline
-                                .as_ref()
-                                .is_some_and(|pending| pending != &bytes)
-                            {
-                                return Err(Error::State);
+                            if self.decline.len() < DECLINES && !self.decline.contains(&bytes) {
+                                self.decline.push_back(bytes);
                             }
-                            self.decline = Some(bytes);
                             continue;
                         }
                     }
@@ -1965,7 +1970,7 @@ impl State {
                                 if !self.established {
                                     self.received.clear();
                                     self.incoming.clear();
-                                    self.decline = None;
+                                    self.decline.clear();
                                 }
                                 self.tx_ba.stop(
                                     self.own,
@@ -2015,7 +2020,7 @@ impl State {
                 .map(|bytes| bytes.to_vec())
             {
                 self.transmit(io, reply, Kind::Security)?;
-            } else if let Some(reply) = self.decline.take() {
+            } else if let Some(reply) = self.decline.pop_front() {
                 self.transmit(io, reply, Kind::Decline)?;
             } else if let Some(reply) = self.rx_ba.next() {
                 self.transmit(io, reply, Kind::Ba)?;

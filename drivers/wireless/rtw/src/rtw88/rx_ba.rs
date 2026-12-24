@@ -40,6 +40,12 @@ pub(super) async fn readback(
 /// in `expire` (audit #2947 P2).
 const REORDER_TIMEOUT_NS: u64 = 100_000_000;
 
+/// Retry, PwrMgt and MoreData change nothing about a control frame. A peer that
+/// missed the ACK sends the same frame again with Retry set.
+pub(super) const RESENT: u8 = 0x38;
+/// `IEEE80211_MAX_AMPDU_BUF_HT`, also for a VHT peer.
+pub(super) const MAX_BUF: u16 = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {
     tid: u8,
@@ -50,7 +56,8 @@ pub(super) struct Request {
 }
 fn action(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
     b.len() >= 26
-        && b[..2] == [0xd0, 0]
+        && b[0] == 0xd0
+        && b[1] & !RESENT == 0
         && b[4..10] == own
         && b[10..16] == ap
         && b[16..22] == ap
@@ -58,7 +65,8 @@ fn action(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
         && b[24] == 3
 }
 pub(super) fn request(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Request> {
-    if b.len() != 33 || !action(b, own, ap) || b[25] != 0 {
+    // Elements, such as ADDBA Extension, may follow the fixed fields.
+    if b.len() < 33 || !action(b, own, ap) || b[25] != 0 {
         return None;
     }
     let p = u16::from_le_bytes([b[27], b[28]]);
@@ -68,23 +76,22 @@ pub(super) fn request(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Request> {
     // The A-MSDU bit is not an admission condition (Linux mac80211
     // agg-rx.c __ieee80211_start_rx_ba_session): an AP requesting BA
     // without A-MSDU still gets a session, and the response carries
-    // our A-MSDU capability (audit #2947 rtw88 D3). Only the delayed
-    // policy is refused (no IEEE80211_HT_CAP_DELAY_BA). An oversize
-    // window is clamped to the HT maximum 64
-    // (IEEE80211_MAX_AMPDU_BUF_HT), not declined (P1).
-    if p & 2 == 0 || tid >= 8 || seq & 15 != 0 {
+    // our A-MSDU capability (audit #2947 rtw88 D3). The delayed policy
+    // (no IEEE80211_HT_CAP_DELAY_BA), more than the HT maximum of 64 frames
+    // and TIDs 8..15 are refused (`super::ht::decline`).
+    if p & 2 == 0 || tid >= 8 || w > MAX_BUF {
         return None;
     }
     Some(Request {
         tid,
         dialog: b[26],
-        window: if w == 0 { 64 } else { w.min(64) as u8 },
+        window: if w == 0 { 64 } else { w as u8 },
         timeout: u16::from_le_bytes([b[29], b[30]]),
         ssn: seq >> 4,
     })
 }
 pub(super) fn delba(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<u8> {
-    if b.len() != 30 || !action(b, own, ap) || b[25] != 2 {
+    if b.len() < 30 || !action(b, own, ap) || b[25] != 2 {
         return None;
     }
     let p = u16::from_le_bytes([b[26], b[27]]);
@@ -92,7 +99,7 @@ pub(super) fn delba(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<u8> {
     (p & 0x7ff == 0 && p & 0x800 != 0 && p >> 12 < 8).then_some((p >> 12) as u8)
 }
 pub(super) fn bar(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<(u8, u16)> {
-    if b.len() != 20 || b[..2] != [0x84, 0] || b[4..10] != own || b[10..16] != ap {
+    if b.len() != 20 || b[0] != 0x84 || b[1] & !RESENT != 0 || b[4..10] != own || b[10..16] != ap {
         return None;
     }
     let p = u16::from_le_bytes([b[16], b[17]]);
@@ -134,6 +141,8 @@ struct Control {
 pub(super) struct Table {
     sessions: [Option<Session>; 8],
     controls: VecDeque<Control>,
+    /// TIDs whose peer was told that it has no session (`unexpected_agg`).
+    unexpected: u8,
 }
 fn header(own: [u8; 6], ap: [u8; 6]) -> Vec<u8> {
     let mut b = vec![0xd0, 0, 0, 0];
@@ -151,7 +160,43 @@ impl Table {
         Self {
             sessions: core::array::from_fn(|_| None),
             controls: VecDeque::new(),
+            unexpected: 0,
         }
+    }
+    /// The answer to a request for this TID that is still to be delivered.
+    fn proposal(&self, tid: u8) -> Option<&Control> {
+        self.controls.iter().find(|c| {
+            c.bytes.len() == 33
+                && (c.bytes[29] >> 2) & 15 == tid
+                && (!c.sent || c.activate.is_some())
+        })
+    }
+    fn push_delba(&mut self, own: [u8; 6], ap: [u8; 6], tid: u8, reason: u16) {
+        let mut bytes = header(own, ap);
+        bytes.push(2);
+        bytes.extend_from_slice(&(u16::from(tid) << 12).to_le_bytes());
+        bytes.extend_from_slice(&reason.to_le_bytes());
+        self.controls.push_back(Control {
+            bytes,
+            activate: None,
+            sent: false,
+            delivered: false,
+        });
+    }
+    /// A BlockAckReq or a Block Ack policy frame for a TID without a session:
+    /// one DELBA until a session starts (`ieee80211_rx_h_ctrl`,
+    /// `ieee80211_rx_reorder_ampdu`). Without room the peer's next one asks.
+    pub(super) fn without_session(&mut self, tid: u8, own: [u8; 6], ap: [u8; 6]) {
+        if tid >= 8
+            || self.active(tid)
+            || self.negotiating(tid)
+            || self.unexpected & (1 << tid) != 0
+            || self.controls.len() >= 8
+        {
+            return;
+        }
+        self.unexpected |= 1 << tid;
+        self.push_delba(own, ap, tid, 38); // WLAN_REASON_QSTA_REQUIRE_SETUP
     }
     pub(super) fn active(&self, tid: u8) -> bool {
         self.sessions
@@ -166,6 +211,7 @@ impl Table {
     pub(super) fn clear(&mut self) {
         self.sessions = core::array::from_fn(|_| None);
         self.controls.clear();
+        self.unexpected = 0;
     }
     pub(super) fn retire(&mut self, tid: u8) {
         if let Some(s) = self.sessions.get_mut(usize::from(tid)) {
@@ -195,18 +241,25 @@ impl Table {
         now: u64,
         epoch: u64,
     ) -> Result<bool, Error> {
+        // The peer repeats a request that gets no answer.
         if self.controls.len() >= 8 {
-            return Ok(false);
+            return Ok(true);
         }
-        if self.negotiating(r.tid) {
-            return Ok(false);
+        // The answer that is on its way also answers a repeated request.
+        if self
+            .proposal(r.tid)
+            .is_some_and(|c| c.bytes[26] == r.dialog && c.bytes[31..33] == r.timeout.to_le_bytes())
+        {
+            return Ok(true);
         }
         r.window = r.window.min(maximum);
+        // __ieee80211_start_rx_ba_session: the live session's own token changes
+        // nothing, and its timeout cannot change. Another token replaces it.
         let prior = self.sessions[usize::from(r.tid)].as_ref();
-        if prior.is_some_and(|s| s.request.dialog == r.dialog && s.request != r) {
+        let duplicate = prior.is_some_and(|s| s.request.dialog == r.dialog);
+        if duplicate && prior.is_some_and(|s| s.request.timeout != r.timeout) {
             return Ok(false);
         }
-        let duplicate = prior.is_some_and(|s| s.request == r);
         let mut reorder =
             Reorder::new(u16::from(r.window), REORDER_TIMEOUT_NS).map_err(|_| Error::State)?;
         let mut prefix = VecDeque::new();
@@ -337,6 +390,7 @@ impl Table {
                 s.last = now;
                 let tid = usize::from(s.request.tid);
                 self.sessions[tid] = Some(s);
+                self.unexpected &= !(1 << tid);
             }
         }
         Ok(out)
@@ -391,20 +445,12 @@ impl Table {
                 && now.saturating_sub(s.last).saturating_mul(1000)
                     >= u64::from(s.request.timeout) * 1024
             {
-                self.retire(tid as u8);
+                // Full of answers that the peer asked for: end it next time.
                 if self.controls.len() >= 8 {
-                    return Err(Error::State);
+                    continue;
                 }
-                let mut bytes = header(own, ap);
-                bytes.push(2);
-                bytes.extend_from_slice(&((tid as u16) << 12).to_le_bytes());
-                bytes.extend_from_slice(&39u16.to_le_bytes());
-                self.controls.push_back(Control {
-                    bytes,
-                    activate: None,
-                    sent: false,
-                    delivered: false,
-                });
+                self.retire(tid as u8);
+                self.push_delba(own, ap, tid as u8, 39); // WLAN_REASON_QSTA_TIMEOUT
             } else {
                 out.extend(s.reorder.expire(clock(now)).map_err(|_| Error::State)?);
             }
@@ -445,19 +491,26 @@ fn smoke_rtw88_rx_ba_literal_request_bar_delba_bounds() -> narf_kernel_test::Tes
     if request(&req, own, ap).is_none_or(|r| r.window != 64) {
         return TestResult::Fail("ADDBA default zero window");
     }
-    // No A-MSDU bit (capab 0x02: immediate only) is admitted (D3), and
-    // an oversize window clamps to 64 instead of declining (P1).
+    // No A-MSDU bit (capab 0x02: immediate only) is admitted (D3).
     req[27] = 2;
     if request(&req, own, ap).is_none_or(|r| r.window != 64) {
         return TestResult::Fail("ADDBA without A-MSDU declined");
     }
     req[27] = 3;
+    // More than an HT peer may ask for is refused, not clamped.
     req[28] = 17;
-    if request(&req, own, ap).is_none_or(|r| r.window != 64) {
-        return TestResult::Fail("oversize ADDBA window not clamped");
+    if request(&req, own, ap).is_some() {
+        return TestResult::Fail("oversize ADDBA window admitted");
     }
     req[28] = 0;
-    for (at, value) in [(1, 4), (10, 4), (22, 1), (25, 1), (27, 1), (31, 1)] {
+    // A retransmission, and an ADDBA Extension element after the fixed fields.
+    let mut again = req.clone();
+    again[1] = 8;
+    again.extend_from_slice(&[159, 1, 1]);
+    if request(&again, own, ap) != request(&req, own, ap) {
+        return TestResult::Fail("retransmitted or extended ADDBA request refused");
+    }
+    for (at, value) in [(1, 4), (10, 4), (22, 1), (25, 1), (27, 1)] {
         let mut bad = req.clone();
         bad[at] = value;
         if request(&bad, own, ap).is_some() {

@@ -1939,18 +1939,23 @@ post-table facts are included in R's request identity. Automatic SIFS BA generat
 remain physical/firmware acceptance work.
 
 Only the current bound, established HT/WMM peer can request a recipient
-agreement. An exact33-byte immediate-policy request carries the actual SSN,
-dialog, TID0..7, timeout and window; zero window means64, and the signed maximum
-may narrow it. The request's A-MSDU bit is not an admission condition, as in
+agreement. An immediate-policy request carries the actual SSN, dialog, TID0..7,
+timeout and window, and elements may follow; zero window means64, and the signed
+maximum may narrow it. Retry, PwrMgt and MoreData in a control frame are ignored.
+The delayed policy and a window over64 get status38, other refusals status37,
+each request its own answer (up to eight wait). The request's A-MSDU bit is not an admission condition, as in
 mac80211 `__ieee80211_start_rx_ba_session`; the response always carries our own
 A-MSDU capability (`ieee80211_send_addba_resp`). A TID outside the signed mask
 retains status37 and standalone3839 reception. No delayed/multi-TID BA,
 TID8..15 session, fragmentation or firmware-deaggregated piece is admitted.
 
-Each TID has one bounded window and at most one pending proposal. Same-dialog
-identical retries preserve existing ordering; changed parameters cannot reset
-the active window using the same dialog. A different proposal retires old
-buffered ownership before success. The actual success response uses retained
+Each TID has one bounded window and at most one pending proposal. A request with
+the live session's dialog preserves its ordering and gets success, or status37 if
+its timeout differs; one with the pending proposal's dialog is met by the answer
+on its way. A different dialog retires old buffered ownership before success, as
+in `__ieee80211_start_rx_ba_session`. A BlockAckReq or a Block Ack policy frame
+for a TID without a session gets one DELBA, reason 38, until a session starts
+(`unexpected_agg`). The actual success response uses retained
 management DMA and an immutable-body/native-index/matching-CCX receipt.
 Only an additional genuine RX-idle observation can activate its host window.
 After real native publication, a bounded opaque prefix (at most that window)

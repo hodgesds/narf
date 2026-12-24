@@ -315,6 +315,11 @@ pub(super) fn original_amsdu<F: Fixture>() -> Result<(), &'static str> {
     if f.received() != expected {
         return Err("BlockAck aggregate lost without a live recipient agreement");
     }
+    // The access point still aggregates: it hears once that it has no session.
+    let refusal = [3, 2, 0, 0x70, 38, 0];
+    if f.peer().lock().ba_controls.last().map(|b| &b[24..]) != Some(&refusal[..]) {
+        return Err("BlockAck aggregate without an agreement got no DELBA");
+    }
     let standalone = ht::aggregate_sequence(&f, &expected, 5, 7, 4)?;
     f.inject(&standalone, 19, 0);
     f.pump();
@@ -701,6 +706,66 @@ pub(super) fn delba_before_submit<F: Fixture>() -> Result<(), &'static str> {
         return Err("DELBA left an unsent positive control queued or released DMA");
     }
     agreement(&f, 1, 23, 0, 64, 0)?;
+    Ok(())
+}
+/// A repeated request leaves the session and what it holds alone. Every refused
+/// request gets its status, and a TID without a session one DELBA.
+pub(super) fn repeats_and_refusals<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(true)?;
+    agreement(&f, 0, 7, 0, 64, 0)?;
+    f.peer().lock().data_sequence = 0;
+    let (first, a) = raw(&f, 61)?;
+    let (second, b) = raw(&f, 62)?;
+    f.inject(&b, 19, 0);
+    f.pump();
+    // The same token: the answer was lost, or the request was sent again.
+    let mut again = request(0, 7, 0, 64, 0);
+    again[1] = 8;
+    again.extend_from_slice(&[159, 1, 1]);
+    f.inject(&again, 0, 0);
+    f.pump();
+    if f.peer().lock().ba_controls.len() != 2 || !f.received().is_empty() {
+        return Err("a repeated request got no answer or moved the window");
+    }
+    f.inject(&a, 19, 0);
+    f.pump();
+    if f.received() != vec![first, second] {
+        return Err("a repeated request lost a held frame");
+    }
+    // Four refusals in one step: another timeout, delayed policy, a buffer over
+    // 64 and an unsupported TID. None ends the connection.
+    let mut delayed = request(1, 9, 0, 64, 0);
+    delayed[27] &= !2;
+    let refused = [
+        request(0, 7, 0, 64, 100),
+        delayed,
+        request(2, 10, 0, 65, 0),
+        request(9, 11, 0, 64, 0),
+    ];
+    for bytes in &refused {
+        f.inject(bytes, 0, 0);
+    }
+    for _ in 0..4 {
+        f.pump();
+    }
+    let answers: Vec<(u8, u8)> = {
+        let p = f.peer().lock();
+        p.declines.iter().map(|b| (b[26], b[27])).collect()
+    };
+    if answers != [(7, 37), (9, 38), (10, 38), (11, 37)] || !f.device().link_up() {
+        return Err("refused requests did not each get the status of mac80211");
+    }
+    for _ in 0..2 {
+        f.inject(&bar(3, 5), 0, 0);
+        f.pump();
+    }
+    let answers = {
+        let p = f.peer().lock();
+        (p.ba_controls.len(), p.ba_controls.last().cloned())
+    };
+    if answers.0 != 3 || answers.1.is_none_or(|b| b[24..] != [3, 2, 0, 0x30, 38, 0]) {
+        return Err("a BlockAckReq without a session was not refused once");
+    }
     Ok(())
 }
 pub(super) fn assets_and_fallback<F: Fixture>() -> Result<(), &'static str> {
