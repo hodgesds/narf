@@ -75,11 +75,11 @@ fn smoke_ath10k_coexistence_affected_scan_reports_and_strict_public_action() -> 
         request[10..16].copy_from_slice(&ap.bssid);
         let mut foreign = request.clone();
         foreign[10] ^= 2;
-        clean.action(&foreign, own).unwrap();
+        clean.action(&foreign, own);
         if clean.trigger {
             return TestResult::Fail("foreign source triggered native width");
         }
-        clean.action(&request, own).unwrap();
+        clean.action(&request, own);
         if !clean.trigger {
             return TestResult::Fail("exact AP Public Action lost width trigger");
         }
@@ -104,6 +104,21 @@ fn smoke_ath10k_coexistence_affected_scan_reports_and_strict_public_action() -> 
             .is_ok()
         {
             return TestResult::Fail("truncated OBSS inventory proved absence");
+        }
+        let mut crowded = State::new(&ap, secondary, &available).unwrap().unwrap();
+        if crowded
+            .preflight(&ScanReport {
+                bss: alloc::vec![bss(primary, Some(2))],
+                received: 65,
+                ignored: 0,
+                truncated: true,
+            })
+            .is_err()
+            || crowded.allow_wide
+            || crowded.blocked()
+            || !crowded.report_pending
+        {
+            return TestResult::Fail("truncated OBSS inventory did not select 20 MHz");
         }
     }
     TestResult::Pass
@@ -184,4 +199,74 @@ fn smoke_ath10k_coexistence_native_peer_restart_and_response_types_six_dialects(
 kernel_test_in!(
     "drivers/wireless/ath10k/coexistence",
     smoke_ath10k_coexistence_native_peer_restart_and_response_types_six_dialects
+);
+
+/// Beacons and Public Actions are unauthenticated. An element that does not
+/// parse counts as absent and a report that does not parse as not sent.
+fn smoke_ath10k_coexistence_unparsable_elements_count_as_absent() -> TestResult {
+    let available: Vec<u16> = (2412..=2472).step_by(5).collect();
+    let own = [4; 6];
+    let ap = bss(2412, Some(2));
+    let fresh = || State::new(&ap, 2432, &available).unwrap().unwrap();
+    // hostap: HT Capabilities of another length are none, a legacy network.
+    let mut state = fresh();
+    let mut short = bss(2417, None);
+    short.bssid = [6; 6];
+    short.information_elements.extend_from_slice(&[45, 2, 2, 0]);
+    state.observe(&short);
+    if !state.trigger || state.intolerant || !state.report_pending {
+        return TestResult::Fail("short HT Capabilities were not read as a legacy network");
+    }
+    for elements in [&[72, 0][..], &[72, 1, 32], &[72, 1, 2, 72, 1, 2]] {
+        let mut state = fresh();
+        let mut other = bss(2417, Some(2));
+        other.bssid = [6; 6];
+        other.information_elements.extend_from_slice(elements);
+        state.observe(&other);
+        if state.trigger || state.report_pending {
+            return TestResult::Fail("unparsable coexistence element was acted on");
+        }
+    }
+    // The AP's address on another channel does not move the AP.
+    let mut state = fresh();
+    let mut elsewhere = bss(2417, Some(2));
+    elsewhere
+        .information_elements
+        .extend_from_slice(&[61, 22, 2, 0]);
+    elsewhere.information_elements.extend_from_slice(&[0; 20]);
+    state.observe(&elsewhere);
+    if state.trigger {
+        return TestResult::Fail("beacon on another channel changed the AP's width");
+    }
+    let mut action = alloc::vec![0xd0, 0, 0, 0];
+    action.extend_from_slice(&own);
+    action.extend_from_slice(&ap.bssid);
+    action.extend_from_slice(&ap.bssid);
+    action.extend_from_slice(&[0, 0, 4, 0]);
+    for elements in [
+        &[0u8; 0][..],
+        &[72, 0],
+        &[72, 1, 37],
+        &[72, 1, 5, 72, 1, 5],
+        &[72, 1, 5, 73, 1, 0],
+        &[72, 1, 5, 73, 2, 0, 14],
+        &[72, 1, 5, 73, 9],
+    ] {
+        let mut frame = action.clone();
+        frame.extend_from_slice(elements);
+        state.action(&frame, own);
+        if state.trigger || state.force_scan || state.report_pending {
+            return TestResult::Fail("unparsable coexistence report was acted on");
+        }
+    }
+    action.extend_from_slice(&[72, 1, 5]);
+    state.action(&action, own);
+    if !state.trigger || !state.force_scan || !state.report_pending {
+        return TestResult::Fail("ordinary coexistence report was ignored");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/coexistence",
+    smoke_ath10k_coexistence_unparsable_elements_count_as_absent
 );

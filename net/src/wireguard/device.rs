@@ -1036,6 +1036,11 @@ fn find_by_port(net_ns_id: u64, port: u16) -> Option<Arc<WgDevice>> {
         .cloned()
 }
 
+/// Whether a running device of `net_ns_id` sends its packets from UDP `port`.
+pub(crate) fn owns_udp_port(net_ns_id: u64, port: u16) -> bool {
+    find_by_port(net_ns_id, port).is_some()
+}
+
 /// The UDP encapsulation hook for IPv4 (Linux `encap_rcv`): `datagram` is
 /// the UDP header onward. Returns whether a `wireguard` device's socket
 /// took it.

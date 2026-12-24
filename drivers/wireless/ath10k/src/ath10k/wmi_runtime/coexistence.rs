@@ -39,15 +39,11 @@ fn element(mut ies: &[u8], id: u8) -> Result<Option<&[u8]>, Error> {
     }
     Ok(found)
 }
-fn ht_cap(ies: &[u8]) -> Result<Option<u16>, Error> {
-    element(ies, 45)?
-        .map(|b| {
-            if b.len() != 26 {
-                return Err(Error::Malformed);
-            }
-            Ok(u16::from_le_bytes([b[0], b[1]]))
-        })
-        .transpose()
+/// An element of an unauthenticated frame: one that is repeated, cut short or
+/// not `N` octets long counts as absent, as hostap `sme_proc_obss_scan` takes
+/// HT Capabilities of another length.
+fn heard<const N: usize>(ies: &[u8], id: u8) -> Option<[u8; N]> {
+    element(ies, id).ok().flatten()?.try_into().ok()
 }
 impl State {
     pub(super) fn blocked(&self) -> bool {
@@ -103,11 +99,14 @@ impl State {
             narrowed: false,
         }))
     }
-    fn observe(&mut self, bss: &ScanBss) -> Result<(), Error> {
+    /// Take the width facts of one beacon. It is unauthenticated, usually of
+    /// another network, and can only ever ask for the narrower channel.
+    fn observe(&mut self, bss: &ScanBss) {
         if !self.channels.contains(&bss.frequency) {
-            return Ok(());
+            return;
         }
-        let cap = ht_cap(&bss.information_elements)?;
+        let ies = &bss.information_elements;
+        let cap = heard::<26>(ies, 45).map(|b| u16::from_le_bytes([b[0], b[1]]));
         if cap.is_none_or(|cap| cap == 0 || cap & 0x4000 != 0) {
             let channel = ((bss.frequency - 2407) / 5) as u8;
             self.report_channels |= 1 << (channel - 1);
@@ -115,28 +114,21 @@ impl State {
             self.trigger = true;
             self.report_pending = true;
         }
-        if let Some(coex) = element(&bss.information_elements, 72)? {
-            if coex.len() != 1 || coex[0] & !31 != 0 {
-                return Err(Error::Malformed);
-            }
-            if coex[0] & 6 != 0 {
-                self.trigger = true;
-                self.intolerant = true;
-                self.report_pending = true;
-            }
+        if heard::<1>(ies, 72).is_some_and(|[coex]| coex & !31 == 0 && coex & 6 != 0) {
+            self.trigger = true;
+            self.intolerant = true;
+            self.report_pending = true;
         }
-        if bss.bssid == self.bssid {
-            if let Some(op) = element(&bss.information_elements, 61)? {
-                if op.len() != 22 || u16::from(op[0]) * 5 + 2407 != self.primary {
-                    return Err(Error::Malformed);
-                }
+        // Only the AP's own channel says what the AP operates on (mac80211
+        // `ieee80211_rx_mgmt_beacon` ignores a beacon heard elsewhere).
+        if bss.bssid == self.bssid && bss.frequency == self.primary {
+            if let Some(op) = heard::<22>(ies, 61) {
                 let direction = if self.secondary > self.primary { 1 } else { 3 };
-                if op[1] & 7 != (4 | direction) {
+                if u16::from(op[0]) * 5 + 2407 == self.primary && op[1] & 7 != (4 | direction) {
                     self.trigger = true;
                 }
             }
         }
-        Ok(())
     }
     fn report(&mut self, report: &ScanReport) -> Result<(), Error> {
         if report.truncated {
@@ -148,14 +140,37 @@ impl State {
         // A latched20MHz request remains ours even if a later scan no longer
         // sees the original intolerant BSS; this owner never widens again.
         for bss in &report.bss {
-            self.observe(bss)?;
+            self.observe(bss);
         }
+        self.reported();
+        Ok(())
+    }
+    /// The scan before a join decides its width. One that heard more networks
+    /// than its report holds cannot show that no other network overlaps, so
+    /// that join takes 20 MHz.
+    fn preflight(&mut self, report: &ScanReport) -> Result<(), Error> {
+        if report.truncated {
+            for bss in &report.bss {
+                self.observe(bss);
+            }
+            self.trigger = true;
+            self.reported();
+        } else {
+            self.report(report)?;
+        }
+        self.allow_wide = !self.trigger;
+        Ok(())
+    }
+    /// A scan ended: report its observations and time the next one.
+    fn reported(&mut self) {
         self.report_pending = true;
         self.deadline = crate::ath10k::platform::time::Deadline::after_ms(self.interval);
         self.force_scan = false;
-        Ok(())
     }
-    fn action(&mut self, frame: &[u8], own: [u8; 6]) -> Result<(), Error> {
+    /// The AP's 20/40 BSS Coexistence Management frame. It is a Public
+    /// Action, unprotected even with PMF: one that does not parse is ignored
+    /// (hostap `hostapd_2040_coex_action`).
+    fn action(&mut self, frame: &[u8], own: [u8; 6]) {
         if frame.len() < 26
             || frame[..2] != [0xd0, 0]
             || frame[22] & 15 != 0
@@ -164,30 +179,29 @@ impl State {
             || frame[16..22] != self.bssid
             || frame[24..26] != [4, 0]
         {
-            return Ok(());
+            return;
         }
-        let coex = element(&frame[26..], 72)?.ok_or(Error::Malformed)?;
-        if coex.len() != 1 || coex[0] & !31 != 0 {
-            return Err(Error::Malformed);
+        let ies = &frame[26..];
+        let Some([coex]) = heard::<1>(ies, 72).filter(|[coex]| coex & !31 == 0) else {
+            return;
+        };
+        let Ok(channels) = element(ies, 73) else {
+            return;
+        };
+        if channels.is_some_and(|c| {
+            !(2..=14).contains(&c.len())
+                || c[0] != 0
+                || c[1..].iter().any(|channel| !(1..=13).contains(channel))
+        }) {
+            return;
         }
-        if let Some(channels) = element(&frame[26..], 73)? {
-            if !(2..=14).contains(&channels.len()) || channels[0] != 0 {
-                return Err(Error::Unsupported);
-            }
-            for c in &channels[1..] {
-                if !(1..=13).contains(c) {
-                    return Err(Error::Malformed);
-                }
-            }
-        }
-        self.force_scan |= coex[0] & 1 != 0;
-        self.report_pending |= coex[0] & 1 != 0;
-        if coex[0] & 6 != 0 {
+        self.force_scan |= coex & 1 != 0;
+        self.report_pending |= coex & 1 != 0;
+        if coex & 6 != 0 {
             self.trigger = true;
             self.intolerant = true;
             self.report_pending = true;
         }
-        Ok(())
     }
     fn frame(&self, own: [u8; 6]) -> Vec<u8> {
         let mut f = alloc::vec![0xd0, 0, 0, 0];
@@ -253,20 +267,26 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             return Ok(());
         };
         associated_scan::receive_permission(domain, &state.channels)?;
+        let known = cached.copy_owned()?;
         let report = self
             .scan_run(&state.channels, (&[], &[]), &[], &[], || {
                 validate()?;
                 associated_scan::receive_permission(domain, &state.channels)
             })
             .await?;
-        state.report(&report)?;
-        state.allow_wide = !state.trigger;
+        state.preflight(&report)?;
         if !report
             .bss
             .iter()
             .any(|b| b.bssid == bssid && b.frequency == frequency)
         {
-            return Err(Error::Unsupported);
+            if !report.truncated {
+                return Err(Error::Unsupported);
+            }
+            // The AP is one of the networks that found no room in the report.
+            // Join it from what the scan before this one heard of it.
+            self.scan_cache.truncate(SCAN_CACHE - 1);
+            self.scan_cache.push(known);
         }
         self.station.coexistence = Some(Box::new(state));
         Ok(())
@@ -299,10 +319,10 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         }
         let blocked = state.blocked();
         if let Some(bss) = beacon(&m, &state.channels)? {
-            state.observe(&bss)?;
+            state.observe(&bss);
         }
         if wire::channel_to_frequency(m.channel) == Some(state.primary) {
-            state.action(&m.frame, own.ok_or(Error::Failed)?)?;
+            state.action(&m.frame, own.ok_or(Error::Failed)?);
         }
         if !blocked && state.blocked() {
             self.coexistence_epoch
@@ -389,7 +409,15 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             let report = self.finish_associated_scan(|| Ok(domain.clone())).await?;
             let state = self.station.coexistence.as_mut().ok_or(Error::Failed)?;
             state.scan_owned = false;
-            state.report(&report)?;
+            if report.truncated {
+                // The inventory holds a bounded number of networks and how
+                // many are on the air is not ours to choose. Each beacon of
+                // this scan also passed `observe_coexistence`, so what they
+                // said is kept without it.
+                state.reported();
+            } else {
+                state.report(&report)?;
+            }
         }
         let state = self.station.coexistence.as_ref().ok_or(Error::Failed)?;
         let report = state.report_pending;
@@ -453,14 +481,12 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             .iter()
             .find(|b| b.bssid == bssid && b.frequency == old.frequency)
             .ok_or(Error::Failed)?;
-        let dtim = if let Some(tim) = element(&cached.information_elements, 5)? {
-            if tim.len() < 4 || tim[1] == 0 || tim[0] >= tim[1] {
-                return Err(Error::Malformed);
-            }
-            tim[1]
-        } else {
-            1
-        };
+        // A TIM that is repeated or does not parse names no DTIM period.
+        let dtim = element(&cached.information_elements, 5)
+            .ok()
+            .flatten()
+            .filter(|tim| tim.len() >= 4 && tim[0] < tim[1])
+            .map_or(1, |tim| tim[1]);
         let vdev = self.station.peer.as_ref().ok_or(Error::Failed)?.vdev;
         let restart =
             self.wire

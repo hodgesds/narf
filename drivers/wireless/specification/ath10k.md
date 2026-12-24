@@ -242,8 +242,10 @@ acceptance remain separate.
   an unqualified40-MHz local advertisement. A response changing an already-programmed width, center, occupied
   pair or HT40 protection mode fails; no unproved VDEV restart or header rewrite
   relabels that owner. Apart from the separately owned one-way 2.4-GHz
-  coexistence restart below, AP HT capability/operation changes after association close
-  it. Native RX accepts 20-MHz PPDUs within a selected40 profile, admits40 only
+  coexistence restart below, a beacon that moves the AP's primary channel, or the
+  secondary channel or width that the station uses, closes it (`matches_beacon`).
+  As in mac80211 `ieee80211_config_bw`, changed capabilities, HT protection modes
+  and elements that do not parse do not. Native RX accepts 20-MHz PPDUs within a selected40 profile, admits40 only
   there, and rejects an unadvertised GI, GF and unsupported MCS before replay/PN commitment.
   `SCAN_CHAN_LIST` programs the two qualified constituents with ALLOW_HT and
   HT40_PLUS only on its lower channel row. `VDEV_START` separately carries the
@@ -302,7 +304,8 @@ acceptance remain separate.
   row, absent AP OBSS parameters or unsupported operating-class country
   triplets selects a genuine local 20 request before native START/PEER_ASSOC.
   A complete report tracks non-HT and 40MHz-intolerant BSSs; a truncated scan
-  cannot prove a clear band. The actual refreshed AP facts are bound again
+  cannot prove a clear band, so that join takes 20MHz, from the earlier scan's
+  facts if the AP itself found no room in the report. The actual refreshed AP facts are bound again
   before deciding whether this prepared native owner is 20 or 40MHz.
   After association, the retained worker schedules passive OBSS scans at the
   AP's BSS Width Trigger Scan Interval, clamped to 10 seconds as hostap does.
@@ -314,6 +317,16 @@ acceptance remain separate.
   Own AP width requests, its later 20MHz operation, and affected non-HT or
   intolerant observations make the width trigger sticky for this owner.
   A current source and exact AP/channel binding precede every observation.
+  Beacons and this Public Action are unauthenticated: an element that is
+  repeated, cut short or of another length counts as absent (hostap
+  `sme_proc_obss_scan`), a report that does not parse is ignored, and an
+  inventory of more networks than a scan report holds keeps what each beacon
+  said when it was heard. A TIM that does not parse gives the restart below a
+  DTIM period of 1. None of them ends the association. Smokes:
+  `smoke_ath10k_obss_preflight_joins_at_20_among_more_networks_than_a_report_holds`,
+  `smoke_ath10k_obss_restart_without_a_usable_tim_keeps_the_link`,
+  `smoke_ath10k_coexistence_unparsable_elements_count_as_absent`,
+  `smoke_ath10k_beacon_and_public_action_content_leaves_the_link_up`.
   A selected 40 owner may narrow exactly once. DATA stops before native waits;
   outstanding original HTT IDs drain to their real terminal receipts, with no
   key reply in flight. The driver submits PEER_PHYMODE=11NG_HT20 and
@@ -530,8 +543,10 @@ acceptance remain separate.
   (bit12) beside ALLOW_HT, and the station inventory lists all four segment
   rows (HT40_PLUS on the lower channel of each pair) as
   `ath10k_update_channel_list` does. The association response must keep VHT
-  and the 80 MHz geometry, and a later beacon changing the bound VHT
-  Capabilities/Operation closes the link like an HT change. RX admits
+  and the 80 MHz geometry. While the station uses 80 MHz, a later beacon
+  without VHT Operation, with a VHT width of 20/40 or with another first
+  segment closes the link like an HT change; at 160 or 80+80 MHz any change of
+  the width or of either segment does. RX admits
   `HTT_RX_VHT` (0x0c) PPDUs only when VHT is bound, decoding VHT-SIG-A1/A2 as
   `htt_rx.c::ath10k_htt_rx_h_rates`: an SU group id (0/63), only the selected spatial
   streams (with the separately bounded STBC direction), LDPC only with our RX LDPC,
@@ -773,7 +788,8 @@ acceptance remain separate.
   deadline plus event bound. Failure, cancellation and even successful teardown
   leave this owner closed. `StationDisconnected { bssid, frequency,
   synchronous_delete }` reports firmware peer/vdev retirement only; all CE/HTT/
-  WMI/firmware DMA stays retained until a future whole-device reset/drain proof.
+  WMI/firmware DMA stays retained until a whole-device reset/drain proof, which
+  the registered Device's worker requests (automatic recovery below).
   Teardown sends no over-air deauthentication and makes no PM, DMA reclamation
   or rejoin claim. The registered Device closes host carrier and security
   before awaiting this firmware transaction. All six native WMI dialects are covered;
@@ -788,7 +804,11 @@ acceptance remain separate.
   No peer, keys, PN or cached BSS cross generations. The rebound interface
   replays the retained network block (automatic credential replay below).
   `RecoveryError::Busy` means no retained session is available (including boot
-  in progress); Exhausted enforces three attempts per kernel boot. Transport
+  in progress); Exhausted is a spent `restart::Budget`: three fresh boots
+  since a station was last published, or three retired generations in one
+  kernel boot whose DMA stays pinned. A published station refills the first
+  and nothing refills the second, so a radio that keeps coming back is never
+  given up for the link losses of a long uptime. Transport
   failures propagate without reopening the old generation.
   Radio quarantine precedes its mutex wait and survives cancellation: all native
   PCI radio APIs reject that session. Host carrier/registrations close first;
@@ -813,8 +833,8 @@ acceptance remain separate.
   or cold SoC reset and reprograms the CE rings before it re-enables bus
   mastering. Any halt, BME, ordering or flush failure keeps every mapping
   pinned. A non-retired terminal Drop uses the same proof after firmware
-  DONE. No RF-quiescence proof is claimed. The attempt limit bounds pinned
-  generations. It is also the restart step of automatic recovery (below). It is
+  DONE. No RF-quiescence proof is claimed. The budget's second
+  limit bounds pinned generations. It is also the restart step of automatic recovery (below). It is
   not stable-netdev reconnection. Physical reset,
   ROM/firmware restart and repeated RF association still need hardware acceptance.
 - Automatic recovery (`restart.rs`, `pci::firmware_crashed`). Linux
@@ -833,8 +853,19 @@ acceptance remain separate.
   counted, never spawned again. The supervisor calls `pci::recover()`.
   `Busy` (the crashed stage has not yet stored its owner) backs off 50 ms,
   up to 100 times, then gives up as `Outcome::Abandoned`. `Exhausted` is
-  `Outcome::Wedged`, the `ATH10K_STATE_WEDGED` analogue for the three
-  attempts per boot. A failed retirement is `Outcome::Failed` and keeps
+  `Outcome::Wedged`, the `ATH10K_STATE_WEDGED` analogue for a
+  spent budget: Linux wedges a device only when it fails again before the
+  restart it is in has reached `ATH10K_STATE_ON`, here a published station.
+  Smokes: `smoke_ath10k_recovery_budget_counts_from_the_last_published_station`,
+  `smoke_ath10k_recovery_budget_bounds_pinned_generations_for_the_boot`.
+  A closed station asks for the same recovery without counting a crash: a
+  lost link, a stopped scan, a completed disconnect and a join that failed
+  before it had a peer. The supervisor first waits 50 ms, so that a disconnect
+  that has closed the host side takes the radio and its frames go out.
+  Smokes: `smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop`,
+  `smoke_ath10k_completed_disconnect_asks_for_recovery`,
+  `smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired`.
+  A failed retirement is `Outcome::Failed` and keeps
   the old DMA pinned. Success is `Outcome::Scheduled { attempt }`. The
   outcome is published through `pci::last_automatic_recovery`, and
   RESTARTING is cleared so a successor's crash can recover again. The
@@ -1107,7 +1138,9 @@ acceptance remain separate.
   without installing fixture policy in the global database.
   Carrier starts closed and opens only after actual authorization. Disconnect,
   cancelled control operations, peer loss, malformed state and native progress
-  failure close carrier permanently; another join requires a future reset owner.
+  failure close carrier for the rest of the generation. The worker then hands
+  the generation to automatic recovery (`cleanup_worker_step`), and another
+  join uses the fresh one.
 - **Associated scans:** the Device has a retained scan receipt owner for
   passive or directed/wildcard active scans on an authorized station vdev.
   Firmware's normal WMI scan scheduler handles home/off-channel PS and dwell,
@@ -1138,7 +1171,9 @@ acceptance remain separate.
   closes host traffic and returns Busy while this worker owns retirement;
   retry succeeds after the native teardown receipt. Physical-generation
   retirement prevents an old cleanup continuation from addressing a successor.
-  DMA stays retained and the failed owner requires full reset; this is no
+  DMA stays retained and the failed owner requires full reset, which the
+  worker requests once this cleanup has ended, also when the link was lost
+  during the scan; this is no
   receive-generation or recovery proof. Managed remain-on-channel/Public Action
   control uses the separate bounded owner below; native P2P roles remain separate.
   Scan setup/restore/STOP use cooperative retained WMI publication: HTC credits
@@ -1738,7 +1773,7 @@ the inactive STA inventory with its actual original VDEV NSS and explicit
 DCF queue programming. A subsequent non-WMM station selects fresh defaults
 for its real band/rates; old AP EDCA cannot silently leak into it. The
 production-used cleanup step keeps the physical worker alive after proven
-AP cleanup, and closes ordinary terminal station/scan paths as before.
+AP cleanup, and hands every other closed station/scan owner to recovery.
 Only proven cleanup permits a fresh control
 generation on the same current physical device; missing receipts retain DMA
 for existing PCI reset/quarantine. No abandoned endpoint or old copied
@@ -2590,8 +2625,8 @@ variants, concurrent terminal HTT completion and dropped/failed ownership.
 from the associated BSS whose WMM Parameter element carries a different
 Parameter Set Count than the programmed set queues that set
 (`wmm::beacon`, mac80211 `ieee80211_sta_wmm_params`). An absent or
-unparsable element changes nothing; a new set with BE ACM is refused and
-closes the station, as the association response would. The Device worker's
+unparsable element changes nothing, and neither does a new set with BE ACM,
+which this owner cannot serve: the programmed set stays. The Device worker's
 await point (`flush_station_management`, beside the protected-management
 flush) re-sends the per-dialect `WMI_PDEV_SET_WMM_PARAMS` command
 (`ath10k_conf_tx` for every AC), then updates the peer's parameters and ACM
@@ -2606,8 +2641,9 @@ Device worker's await point then runs `set_station_protection` (Linux
 `ath10k_recalc_rtscts_prot` + `ath10k_mac_set_cts_prot`: RTS/CTS enable,
 `use_cts_prot`, RTS threshold), keeping the configured threshold (HT40 keeps
 its forced RTS). It waits for an open, reply-free data path instead of
-failing the owner. Linux `ath10k_bss_info_changed` handles no HT Operation
-protection change; a changed HT Operation still closes the station
+failing the owner. Repeated ERP elements change nothing. Linux
+`ath10k_bss_info_changed` handles no HT Operation protection change, and
+neither does this owner; a changed channel or width closes the station
 (`matches_beacon`). Smoke:
 `smoke_ath10k_beacon_erp_protection_reprograms_cts_all_six_dialects`.
 

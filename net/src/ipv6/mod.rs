@@ -17,11 +17,15 @@
 //! - `dhcpv6` — DHCPv6 client state machine (RFC 8415).
 //! - `icmp6_sock` — Echo (Ping6) + raw type-filtered receive.
 //! - `mld`    — MLDv2 report builder (skeleton).
+//! - `exception` — per-destination path MTUs and redirects, bounded.
+//! - `timer`  — what retransmits, expires and collects the state above.
 
 pub mod addrs;
 pub mod dhcpv6;
+pub(crate) mod exception;
 pub mod icmp6_sock;
 pub mod mld;
 pub mod ndp;
 pub mod route;
 pub mod slaac;
+pub(crate) mod timer;

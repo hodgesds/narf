@@ -353,6 +353,36 @@ kernel_test_in!(
     smoke_brcmf_monitor_native_bad_shape_channel_or_type_preserves_dma_owner
 );
 
+/// A capture without a complete MAC header, down to a bare radiotap header,
+/// is dropped and the capture goes on.
+fn short_captures() -> Result<(), &'static str> {
+    let b = Bound::new(7, 4, Profile::default())?;
+    b.configure()?;
+    b.up()?;
+    // The shortest header this owner accepts: CHANNEL alone, 2437 MHz.
+    let bare = vec![0, 0, 12, 0, 8, 0, 0, 0, 0x85, 0x09, 0xc0, 0];
+    for packet in [bare, raw(false)[..13].to_vec(), raw(false)[..23].to_vec()] {
+        b.inject(packet, 2);
+        b.device.monitor_drain();
+        if b.socket.recv(false).is_ok() || !b.bus.dma_enabled() || !b.empty_eth() {
+            return Err("monitor delivered a short capture or took it for a device fault");
+        }
+    }
+    b.inject(raw(false), 2);
+    b.device.monitor_drain();
+    if b.socket.recv(false).ok().map(|r| r.data) != Some(raw(false)) {
+        return Err("monitor lost the ordinary capture behind short ones");
+    }
+    Ok(())
+}
+fn smoke_brcmf_monitor_native_drops_captures_without_a_mac_header() -> TestResult {
+    short_captures().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/monitor",
+    smoke_brcmf_monitor_native_drops_captures_without_a_mac_header
+);
+
 fn arming_and_cancel() -> Result<(), &'static str> {
     {
         let mut profile = Profile::default();

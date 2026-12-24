@@ -17,7 +17,7 @@
 //! [`super::pci::firmware_crashed`]. That gate spawns one supervisor which
 //! drives the existing `pci::recover()` fresh-generation path (retire with
 //! the DMA-stop proof, chip reset, ROM/firmware/BDF, HTC/WMI/HTT, interface
-//! registration). The bounded per-boot attempt budget is the WEDGED state.
+//! registration). A spent [`Budget`] is the WEDGED state.
 //! Keys, PN and peer state are not carried over (the fresh firmware has
 //! none, and no `ieee80211_reconfig` reprogramming exists). Instead the
 //! rebound interface replays the network block the last completed
@@ -63,6 +63,50 @@ impl Gate {
     }
     pub fn crashes(&self) -> u32 {
         self.crashes.load(Ordering::Acquire)
+    }
+}
+
+/// Fresh-boot budget of `pci::recover`.
+///
+/// Linux has no budget for a whole boot: `ath10k_core_restart` marks the
+/// device WEDGED only when it fails again before the restart it is in has
+/// reached `ATH10K_STATE_ON`. A generation is ON here once its station is
+/// published, so the attempts count from there and a radio that keeps coming
+/// back is never given up. What adds up over a boot is the memory of a
+/// retired generation that could not prove its DMA stopped, so those
+/// generations have a limit of their own that nothing refills.
+#[derive(Debug)]
+pub(super) struct Budget {
+    /// Fresh boots scheduled since a station was last published.
+    attempts: u8,
+    /// Retired generations whose DMA stays pinned for good.
+    pinned: u8,
+}
+impl Budget {
+    pub const LIMIT: u8 = 3;
+    pub const fn new() -> Self {
+        Self {
+            attempts: 0,
+            pinned: 0,
+        }
+    }
+    /// Take one attempt and return its number, or `None` when WEDGED.
+    pub fn begin(&mut self) -> Option<u8> {
+        if self.attempts >= Self::LIMIT || self.pinned >= Self::LIMIT {
+            return None;
+        }
+        self.attempts += 1;
+        Some(self.attempts)
+    }
+    /// A generation was retired; `reclaimable` is its DMA-stop proof.
+    pub fn retired(&mut self, reclaimable: bool) {
+        if !reclaimable {
+            self.pinned = self.pinned.saturating_add(1);
+        }
+    }
+    /// A fresh generation published its station.
+    pub fn published(&mut self) {
+        self.attempts = 0;
     }
 }
 
@@ -137,7 +181,7 @@ impl<T> Requests<T> {
 pub enum Outcome {
     /// A fresh generation was scheduled (not yet ready).
     Scheduled { attempt: u8 },
-    /// The per-boot attempt budget is spent (`ATH10K_STATE_WEDGED`).
+    /// The [`Budget`] is spent (`ATH10K_STATE_WEDGED`).
     Wedged,
     /// Retirement of the crashed generation failed; it stays pinned.
     Failed(super::bmi::BmiError),

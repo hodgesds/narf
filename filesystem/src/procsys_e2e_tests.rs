@@ -336,8 +336,7 @@ kernel_test_in!(
 // Write "10000 20000" → ephemeral_port_range() == (10000, 20000).
 //
 // Procfs half only. `ephemeral_port_range()` has no caller outside these
-// tests: `tcp::core::fresh_local_port` is a bare incrementing counter and
-// `udp_sock` allocates from its own UDP_EPHEMERAL_MIN/MAX constants, so
+// tests: `tcp::core` and `udp_sock` use the default range as constants, so
 // neither honours this range.
 // Linux ref: net/ipv4/inet_connection_sock.c inet_get_local_port_range()
 // ═══════════════════════════════════════════════════════════════════════════

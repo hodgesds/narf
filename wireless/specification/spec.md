@@ -2751,7 +2751,10 @@ entry points below, `RawFrame::unmodified()` must reject
 hardware-decrypted/decapsulated packets and frames outside the adapter's
 admitted peer/channel/PHY profile before nonce or key state can advance. The
 security owner additionally checks native addresses, DS direction, fragments,
-EAPOL envelope and negotiated crypto. It grants no radio or carrier authority.
+EAPOL envelope and negotiated crypto. A frame that fails any of this, a
+protected one too short for its CCMP header included, is `Rx::Ignored` and
+changes nothing: only an authenticated handshake message that cannot be
+accepted, or a failed nonce source, ends the session. It grants no radio or carrier authority.
 
 Device key offload (Interface addition; first user ath10k, Linux
 `rawmode=1 cryptmode=0`) is an additive pre-handshake opt-in,
