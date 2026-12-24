@@ -2259,6 +2259,36 @@ pub(crate) fn copy_ethtool_request(
     Ok(request)
 }
 
+/// Linux v6.12 net/ipv4/devinet.c, `inet_abc_len`: the initial prefix
+/// before ifconfig supplies an explicit mask. Multicast has no such prefix.
+fn ifreq_default_prefix(addr: [u8; 4]) -> Result<u8, FsError> {
+    match addr {
+        [0, ..] | [255, 255, 255, 255] => Ok(0),
+        [1..=127, ..] => Ok(8),
+        [128..=191, ..] => Ok(16),
+        [192..=223, ..] => Ok(24),
+        [224..=239, ..] => Err(FsError::InvalidPath),
+        _ => Ok(32),
+    }
+}
+
+/// The first binding supplies the transmit address. A boot-time address
+/// (in particular the initial lo) can exist only in the device snapshot.
+fn ifreq_prefix(dev: &narf_net::iface::NetIfaceSnapshot) -> Result<u8, FsError> {
+    if dev.ipv4 == [0; 4] {
+        return Err(FsError::NoData);
+    }
+    if dev.net_ns_id != 0 && dev.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+        return narf_net::iface::namespace_loopback(dev.net_ns_id)
+            .and_then(|lo| lo.ipv4.first().map(|&(_, prefix)| prefix))
+            .ok_or(FsError::NoData);
+    }
+    match narf_net::ifaddr::iface_primary_addr(&dev.name) {
+        Some(binding) if binding.addr.0 == dev.ipv4 => Ok(binding.prefix_len),
+        _ => ifreq_default_prefix(dev.ipv4),
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -4999,25 +5029,36 @@ impl FileOps for SocketFile {
         const SIOCGIFFLAGS: u32 = 0x8913;
         const SIOCSIFFLAGS: u32 = 0x8914;
         const SIOCGIFADDR: u32 = 0x8915;
+        const SIOCSIFADDR: u32 = 0x8916;
         const SIOCGIFNETMASK: u32 = 0x891b;
+        const SIOCSIFNETMASK: u32 = 0x891c;
         const SIOCGIFMTU: u32 = 0x8921;
         const SIOCSIFMTU: u32 = 0x8922;
         const SIOCSIFHWADDR: u32 = 0x8924;
         const SIOCGIFHWADDR: u32 = 0x8927;
         const SIOCGIFINDEX: u32 = 0x8933;
+        const SIOCGIFTXQLEN: u32 = 0x8942;
         if matches!(
             cmd,
             SIOCGIFNAME
                 | SIOCGIFFLAGS
                 | SIOCSIFFLAGS
                 | SIOCGIFADDR
+                | SIOCSIFADDR
                 | SIOCGIFNETMASK
+                | SIOCSIFNETMASK
                 | SIOCGIFMTU
                 | SIOCSIFMTU
                 | SIOCSIFHWADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
+                | SIOCGIFTXQLEN
         ) {
+            // AF_INET6 SIOCSIFADDR takes a different, shorter in6_ifreq.
+            let set_ipv4 = matches!(cmd, SIOCSIFADDR | SIOCSIFNETMASK);
+            if set_ipv4 && self.domain == AF_INET6 {
+                return Err(FsError::Unsupported);
+            }
             let mut ifreq = [0u8; 40];
             // SAFETY: Linux's 64-bit `struct ifreq` is 40 bytes. The common
             // name field is input and the selected union member is output.
@@ -5058,7 +5099,13 @@ impl FileOps for SocketFile {
             // namespace. Linux checks the capability before it looks the
             // device up, so a refused caller gets -EPERM even for a name
             // that does not exist.
-            let delegated = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR) {
+            let rtnl = matches!(
+                cmd,
+                SIOCGIFADDR | SIOCSIFADDR | SIOCGIFNETMASK | SIOCSIFNETMASK
+            )
+            .then(narf_net::rtnl::rtnl_lock);
+            let delegated = if set_ipv4 || matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR)
+            {
                 let delegated = self.netlink_admin.lock().clone().filter(|admin| {
                     admin.iface_name() == name && admin.net_ns_id().ok() == Some(self.net_ns_id())
                 });
@@ -5069,6 +5116,9 @@ impl FileOps for SocketFile {
             } else {
                 None
             };
+            if set_ipv4 && ifreq[16..18] != AF_INET.to_ne_bytes() {
+                return Err(FsError::InvalidPath);
+            }
             let iface =
                 narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NotFound)?;
             match cmd {
@@ -5099,20 +5149,69 @@ impl FileOps for SocketFile {
                     }
                     ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
                 }
+                SIOCSIFADDR | SIOCSIFNETMASK => {
+                    // Linux devinet_ioctl: sin_addr is in network byte order.
+                    // Validate the entire replacement before changing the FIB.
+                    let value = ifreq[20..24].try_into().unwrap();
+                    let (addr, prefix) = if cmd == SIOCSIFADDR {
+                        if value == iface.ipv4 {
+                            return Ok(0);
+                        }
+                        (value, ifreq_default_prefix(value)?)
+                    } else {
+                        let current = ifreq_prefix(&iface)?;
+                        let mask = u32::from_be_bytes(value);
+                        let prefix = mask.leading_ones() as u8;
+                        if narf_net::ifaddr::prefix_to_mask(prefix) != mask {
+                            return Err(FsError::InvalidPath);
+                        }
+                        if prefix == current {
+                            return Ok(0);
+                        }
+                        (iface.ipv4, prefix)
+                    };
+                    if self.net_ns_id() != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+                        use narf_net::iface::LoopbackChange;
+                        let change = if addr == [0; 4] {
+                            LoopbackChange::DelIpv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            LoopbackChange::SetPrimaryIpv4(addr, prefix)
+                        };
+                        narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
+                            .ok_or(FsError::NoDevice)?;
+                    } else {
+                        let admin = delegated
+                            .or_else(|| narf_net::kernel_admin(&name))
+                            .ok_or(FsError::NotFound)?;
+                        admin
+                            .authorize_interface(&name, self.net_ns_id())
+                            .map_err(map_admin_ioctl_error)?;
+                        if addr == [0; 4] {
+                            admin.del_ipv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            admin.set_primary_ipv4(addr, prefix)
+                        }
+                        .map_err(map_admin_ioctl_error)?;
+                    }
+                    return Ok(0);
+                }
                 SIOCGIFADDR | SIOCGIFNETMASK => {
+                    let prefix = ifreq_prefix(&iface)?;
                     ifreq[16..40].fill(0);
                     ifreq[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
                     let addr = if cmd == SIOCGIFADDR {
                         iface.ipv4
-                    } else if name == "lo" {
-                        [255, 0, 0, 0]
                     } else {
-                        [255, 255, 255, 0]
+                        narf_net::ifaddr::prefix_to_mask(prefix).to_be_bytes()
                     };
                     ifreq[20..24].copy_from_slice(&addr);
                 }
                 SIOCGIFMTU => {
                     ifreq[16..20].copy_from_slice(&(iface.mtu as i32).to_ne_bytes());
+                }
+                SIOCGIFTXQLEN => {
+                    // BusyBox ip reads ifr_qlen separately from its link dump.
+                    ifreq[16..20].copy_from_slice(&iface.tx_queue_len.to_ne_bytes());
                 }
                 SIOCGIFHWADDR => {
                     const ARPHRD_ETHER: u16 = 1;
@@ -5191,6 +5290,7 @@ impl FileOps for SocketFile {
                 }
                 _ => unreachable!(),
             }
+            drop(rtnl);
             // SAFETY: the same validated fixed-size ifreq is copied back.
             if unsafe { crate::handlers::copy_to_user(arg as u64, &ifreq) }.is_err() {
                 return Err(FsError::InvalidData);
