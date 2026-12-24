@@ -694,6 +694,7 @@ kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_listdir);
 fn smoke_abi_landlock_truncate() -> TestResult {
     with_tree(|| {
         let before = open_with("/ll/b/f", O_RDWR);
+        let shown = open_with("/ll/a/f", O_RDWR);
         let rules = ruleset(fs::TRUNCATE, 0, 0)?;
         allow(rules, "/ll/a", fs::TRUNCATE)?;
         restrict(rules)?;
@@ -709,7 +710,17 @@ fn smoke_abi_landlock_truncate() -> TestResult {
             }
             expect(ftruncate(fd), want, "ftruncate")?;
         }
-        expect(ftruncate(before), 0, "ftruncate of a file opened before")
+        expect(ftruncate(before), 0, "ftruncate of a file opened before")?;
+        // Without its name a file still has the directory that it was in.
+        for (path, fd, want) in [("/ll/a/f", shown, 0), ("/ll/b/f", before, EACCES)] {
+            expect(unlink(path, 0), 0, "unlink")?;
+            let link = format!("/proc/self/fd/{fd}");
+            let name = c(&link);
+            let truncated = sys(Syscall::Truncate, a1(name.as_ptr() as u64, 0));
+            expect(truncated, want, "truncate of a file without a name")?;
+            expect(open(&link, O_WRONLY | O_TRUNC), want, "O_TRUNC of it")?;
+        }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_truncate);

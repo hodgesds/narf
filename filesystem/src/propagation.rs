@@ -996,10 +996,10 @@ impl Survey {
 /// `lock_mnt_tree` of a tree on its way to a namespace of another user
 /// namespace. Its root is not locked in place: what it is to cover can be seen
 /// there already.
-fn lock_tree(tree: &mut [Mount]) {
-    for (index, mount) in tree.iter_mut().enumerate() {
-        let flags = mount.flags.get_mut();
-        *flags = mnt_flags::locked(*flags, index != 0);
+fn lock_tree(tree: &[Mount]) {
+    for (index, mount) in tree.iter().enumerate() {
+        let flags = mnt_flags::locked(mount.flags(), index != 0);
+        mount.flags.store(flags, Ordering::Release);
     }
 }
 
@@ -1377,7 +1377,7 @@ impl VfsRegistry {
                 parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
-                flags: AtomicU64::new(flags),
+                flags: Arc::new(AtomicU64::new(flags)),
                 propagation: node.propagation,
                 devname: node.devname,
                 module_pins,
