@@ -42,6 +42,10 @@ next wait at once. The AMD SFH and Intel ISH report pumps sleep 5 ms between
 two passes, as `amd_sfh_work_buffer` queues itself again with a delay. These
 pumps run on any CPU.
 
+The PS/2 mouse recovery task runs on the boot CPU, where IRQ 12 is routed: a
+re-probe replaces the decoder state and the evdev node that the interrupt
+handler uses without a lock.
+
 that the bits are finger count — and the keys are advertised under the same
 gate; the middle button (`BTN_MIDDLE`, packet byte 0 bit 2 via
 `psmouse_report_standard_buttons` on v2/v3/v4 non-buttonpad packets) is

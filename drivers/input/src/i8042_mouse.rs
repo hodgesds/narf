@@ -1882,7 +1882,10 @@ pub unsafe fn init() -> Result<(), InitError> {
     // runs the port I/O in task context. Spawned once; a failed
     // re-probe leaves the worker polling for the next request.
     if !RECOVERY_TASK_STARTED.swap(true, Ordering::AcqRel) {
-        narf_scheduler::spawn(recovery_task());
+        // On the boot CPU, where IRQ 12 is routed: a re-probe replaces the
+        // decoder state and the evdev node that `on_irq12` uses without a
+        // lock, so the two must not run at the same time.
+        narf_scheduler::spawn_on_boot_cpu(recovery_task());
     }
 
     Ok(())
