@@ -2125,9 +2125,13 @@ async fn class_cascade(
             .await
             {
                 if av_functions(&cfg_blob).audio {
-                    if let Err(e) =
-                        crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob)
-                            .await
+                    if let Err(e) = crate::uac::try_bind_audio_already_addressed(
+                        xhci_dev,
+                        slot_id,
+                        (dev_vid, dev_pid),
+                        &cfg_blob,
+                    )
+                    .await
                     {
                         use core::fmt::Write;
                         let _ = writeln!(
@@ -2143,8 +2147,13 @@ async fn class_cascade(
         }
         // USB Audio Class — class 0x01, subclass 0x01 (AC).
         if !leave_video_to_module {
-            if let Ok(_idx) =
-                crate::uac::try_bind_audio_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+            if let Ok(_idx) = crate::uac::try_bind_audio_already_addressed(
+                xhci_dev,
+                slot_id,
+                (dev_vid, dev_pid),
+                &cfg_blob,
+            )
+            .await
             {
                 return AttachOutcome::AudioClass;
             }

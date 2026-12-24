@@ -736,7 +736,7 @@ impl<R: Fullmac + 'static> Device<R> {
             }
             if !self.up.load(Ordering::Acquire)
                 || state.station.external_port() == Some(false)
-                || !receive_admitted(&bytes, self.mac)
+                || !receive_admitted(&bytes)
             {
                 continue;
             }
@@ -1923,13 +1923,12 @@ fn wireless_error(error: Error) -> WirelessError {
 /// (`interface_vif_ap.rs`) shells carry their per-bsscfg role owners.
 const VIF_ROLES: bool = true;
 struct Registered<R: Fullmac>(Arc<Device<R>>);
-fn receive_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
-    (14..=1514).contains(&bytes.len())
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
-        && bytes[12..14] != [0x88, 0x8e]
-        && (bytes[0] & 1 != 0 || bytes[..6] == local)
-        && bytes[6] & 1 == 0
-        && bytes[6..12] != [0; 6]
+/// What the stack gets of a received packet: any type, length and source, as
+/// from Linux `brcmf_netif_rx`, so 802.3 length frames too. A unicast packet
+/// for another address goes up as well: the stack knows it by
+/// `PACKET_OTHERHOST`. Not EAPOL, which belongs to the port's owner.
+fn receive_admitted(bytes: &[u8]) -> bool {
+    bytes.len() >= 14 && bytes[12..14] != [0x88, 0x8e]
 }
 /// EAPOL from the associated AP to this station (host-supplicant mode).
 fn eapol_admitted(bytes: &[u8], local: [u8; 6], peer: [u8; 6]) -> bool {
@@ -1938,9 +1937,9 @@ fn eapol_admitted(bytes: &[u8], local: [u8; 6], peer: [u8; 6]) -> bool {
         && bytes[..6] == local
         && bytes[6..12] == peer
 }
+/// Linux `brcmf_netdev_start_xmit` takes any type; also an 802.3 length.
 fn transmit_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
-    (14..=1514).contains(&bytes.len())
-        && u16::from_be_bytes([bytes[12], bytes[13]]) >= 0x600
+    (14..=crate::brcmfmac::vif_demux::TX_FRAME_MAX).contains(&bytes.len())
         && bytes[6..12] == local
         && bytes[12..14] != [0x88, 0x8e]
 }
@@ -2114,35 +2113,53 @@ mod tests {
     fn smoke_cyw_interface_ethernet_address_and_control_port() -> TestResult {
         let local = [2, 1, 2, 3, 4, 5];
         let mut bytes = vec![2, 1, 2, 3, 4, 5, 2, 6, 7, 8, 9, 10, 8, 0];
-        if !receive_admitted(&bytes, local) || transmit_admitted(&bytes, local) {
+        if !receive_admitted(&bytes) || transmit_admitted(&bytes, local) {
             return TestResult::Fail("valid RX or foreign-source TX admission");
         }
         bytes[..6].copy_from_slice(&[4, 1, 2, 3, 5, 5]);
-        if receive_admitted(&bytes, local) {
-            return TestResult::Fail("foreign unicast accepted from wrong multicast byte");
+        if !receive_admitted(&bytes) {
+            return TestResult::Fail("a packet for another address was kept from the stack");
         }
         bytes[..6].copy_from_slice(&[1, 1, 2, 3, 4, 5]);
-        if !receive_admitted(&bytes, local) {
+        if !receive_admitted(&bytes) {
             return TestResult::Fail("multicast destination rejected");
         }
         bytes[6..12].copy_from_slice(&local);
         if !transmit_admitted(&bytes, local) {
             return TestResult::Fail("own-source multicast TX rejected");
         }
-        bytes[12..14].copy_from_slice(&[0x05, 0xff]);
-        if transmit_admitted(&bytes, local) || receive_admitted(&bytes, local) {
-            return TestResult::Fail("802.3 length escaped Ethernet-II admission");
+        let mut zero = bytes.clone();
+        zero[..6].fill(0);
+        if !transmit_admitted(&zero, local) {
+            return TestResult::Fail("a packet was refused for its destination");
         }
-        bytes[12..14].copy_from_slice(&[0x06, 0]);
-        if !transmit_admitted(&bytes, local) || !receive_admitted(&bytes, local) {
-            return TestResult::Fail("Ethernet-II minimum type rejected");
+        // 802.3 lengths, the lowest Ethernet-II type and a VLAN tag.
+        for kind in [[0, 0], [0x05, 0xff], [0x06, 0], [0x81, 0]] {
+            bytes[12..14].copy_from_slice(&kind);
+            if !transmit_admitted(&bytes, local) || !receive_admitted(&bytes) {
+                return TestResult::Fail("a packet was refused for its type field");
+            }
+        }
+        // A full MTU behind one VLAN tag, and past the longest frame.
+        let longest = crate::brcmfmac::vif_demux::TX_FRAME_MAX;
+        for (length, sent) in [(1518, true), (longest, true), (longest + 1, false)] {
+            let mut long = bytes.clone();
+            long.resize(length, 0);
+            if transmit_admitted(&long, local) != sent || !receive_admitted(&long) {
+                return TestResult::Fail("VLAN-tagged full-size packet refused, or TX unbounded");
+            }
+        }
+        let mut nobody = bytes.clone();
+        nobody[6..12].fill(0);
+        if !receive_admitted(&nobody) || transmit_admitted(&nobody, local) {
+            return TestResult::Fail("a received packet was refused for its source");
         }
         bytes[12..14].copy_from_slice(&[0x88, 0x8e]);
-        if transmit_admitted(&bytes, local) || receive_admitted(&bytes, local) {
+        if transmit_admitted(&bytes, local) || receive_admitted(&bytes) {
             return TestResult::Fail("firmware-owned EAPOL escaped controlled port");
         }
         for end in 0..14 {
-            if transmit_admitted(&bytes[..end], local) || receive_admitted(&bytes[..end], local) {
+            if transmit_admitted(&bytes[..end], local) || receive_admitted(&bytes[..end]) {
                 return TestResult::Fail("truncated Ethernet admitted");
             }
         }

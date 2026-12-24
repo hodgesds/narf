@@ -6,9 +6,10 @@
 //! its own on the persistent filesystem.
 //!
 //! [`prepare`] runs before the freeze, while the filesystem is live:
-//! - it creates the file, or grows it, to the image's size: `fallocate`, or
-//!   zeros where the filesystem cannot preallocate (ext2's block-mapped
-//!   files);
+//! - it creates the file for root alone (0600), or closes an existing one
+//!   to everyone else: the image is a copy of memory;
+//! - it grows the file to the image's size: `fallocate`, or zeros where the
+//!   filesystem cannot preallocate (ext2's block-mapped files);
 //! - it maps every 4 KiB block to a device block with `bmap` (FIBMAP), as
 //!   Linux's swap-file setup maps a swap file;
 //! - it finds the device under the file: the mount's source, or else the
@@ -27,9 +28,10 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_filesystem::{FileOps, FsError};
+use narf_filesystem::{DirOps, FileOps, FsError};
 
 use crate::suspend_service::{BlockStore, ImageStore, ServiceError};
 
@@ -302,6 +304,26 @@ async fn write_through(file: &dyn FileOps, offset: u64, data: &[u8]) -> Result<(
     Ok(())
 }
 
+/// The file `leaf` in `dir`, made if it is not there: root's, and nobody
+/// else may open it. It will hold everything that was in memory. An error
+/// when the filesystem cannot keep the others out.
+async fn private_file(dir: &dyn DirOps, leaf: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    let file = match dir.lookup_async(leaf).await {
+        Ok(file) => file,
+        Err(FsError::NotFound) => dir.create_with_attrs(leaf, 0o600, 0, 0).await?,
+        Err(e) => return Err(e),
+    };
+    // A file that was there, or a filesystem that applies the attributes
+    // after the create and does not say whether it could.
+    if file.owners() != (0, 0) {
+        file.set_owners(0, 0).await?;
+    }
+    if file.stat().mode.perms & 0o077 != 0 {
+        file.set_perms(0o600).await?;
+    }
+    Ok(file)
+}
+
 /// Grow `file` to `len` bytes of allocated blocks.
 async fn allocate(file: &dyn FileOps, len: u64) -> Result<(), FsError> {
     let size = file.stat().size;
@@ -339,11 +361,7 @@ pub async fn prepare(path: &str, image_len: u64) -> Result<ImageFile, ImageFileE
     let (dir, leaf) = ns
         .resolve_parent_absolute(path, |_, dir, leaf| (dir, String::from(leaf)))
         .ok_or(ImageFileError::NoMount)?;
-    let file = match dir.lookup_async(&leaf).await {
-        Ok(file) => file,
-        Err(FsError::NotFound) => dir.create(&leaf).await?,
-        Err(e) => return Err(e.into()),
-    };
+    let file = private_file(&*dir, &leaf).await?;
     let blocks = 1 + image_len.div_ceil(BLOCK);
     allocate(&*file, blocks * BLOCK).await?;
     file.fsync(false).await?;

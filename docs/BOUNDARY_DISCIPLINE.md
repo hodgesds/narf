@@ -149,9 +149,11 @@ classification and the gate refusal mask.
 ## Calls owed (unchanged from #4165, leans recorded there)
 
 Uniform per-domain pages vs MTE object tagging (lean uniform);
-memory-footprint budget after slice-0 numbers; no-MTE aarch64
-refuse vs exception (lean refuse); spec narrowing interim vs
-slice 6. New from this audit: KABI crossing design (gate-page
+memory-footprint budget after slice-0 numbers; spec narrowing
+interim vs slice 6. The no-MTE aarch64 call (lean refuse) is
+settled the other way, with x86_64 without PKS: modules load and
+get unprotected memory of their own there, because refusing it
+isolated nothing (`modules/DESIGN.md` §2). New from this audit: KABI crossing design (gate-page
 trampolines vs shared ABI window vs message passing) is on the
 critical path for slice 4 for modules, and trap-entry rights
 switch is on it for built-ins — sequence those before per-driver

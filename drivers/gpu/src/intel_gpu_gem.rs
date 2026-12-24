@@ -165,6 +165,9 @@ pub struct GemObject {
     /// Purgeable state (Linux `bo->madv_purgeable` / i915 `obj->mm.madv`):
     /// 0 WILLNEED, 1 DONTNEED, 2 PURGED. See [`GemObject::madvise_purgeable`].
     purgeable: AtomicU8,
+    /// Made by DRM_XE_GEM_CREATE: `mmap` and a dma-buf export ask the
+    /// purgeable state first, which i915's do not.
+    xe: AtomicBool,
     /// `bo->pxp_key_instance`: the PXP key iteration a HWDRM object was
     /// created against (xe_pxp_key_assign); 0 for an unprotected object.
     pxp_key: core::sync::atomic::AtomicU32,
@@ -313,6 +316,7 @@ impl GemObject {
             system_ccs: Mutex::new(false),
             vm_binds: core::sync::atomic::AtomicU32::new(0),
             purgeable: AtomicU8::new(0),
+            xe: AtomicBool::new(false),
             pxp_key: core::sync::atomic::AtomicU32::new(0),
             size,
             offset,
@@ -499,6 +503,30 @@ impl GemObject {
         self.purgeable.load(Ordering::Acquire) == 2
     }
 
+    /// What Xe answers to a new use of an object that has lost its pages
+    /// (EINVAL) or may lose them at any time (EBUSY).
+    pub(crate) fn check_purgeable(&self) -> Result<(), FsError> {
+        match self.purgeable.load(Ordering::Acquire) {
+            0 => Ok(()),
+            1 => Err(FsError::Busy),
+            _ => Err(FsError::InvalidData),
+        }
+    }
+
+    /// Created by DRM_XE_GEM_CREATE.
+    pub(crate) fn mark_xe(&self) {
+        self.xe.store(true, Ordering::Release);
+    }
+
+    /// `xe_gem_object_mmap` and `xe_gem_prime_export` refuse a purgeable
+    /// object; i915's let it pass, and an access finds the pages gone.
+    fn check_share(&self) -> Result<(), FsError> {
+        if self.xe.load(Ordering::Acquire) {
+            self.check_purgeable()?;
+        }
+        Ok(())
+    }
+
     /// Shrinker purge of one DONTNEED object: free its system frames
     /// and release its system-memory charge, returning the bytes
     /// reclaimed (0 when ineligible). Eligible is deliberately narrow
@@ -509,7 +537,8 @@ impl GemObject {
     /// fences. The caller additionally requires the handle table to
     /// be the sole owner, so no job, VMA or mapping can hold the
     /// frames being freed; a later bind or submit of the purged
-    /// object sees no pages, never freed frames.
+    /// object sees no pages, never freed frames. CPU access of it is
+    /// refused by [`Self::range`]; a CPU mapping of it has no pages.
     fn shrink_purgeable(&self) -> u64 {
         if self.purgeable.load(Ordering::Acquire) != 1
             || self.vm_bound()
@@ -1115,7 +1144,22 @@ impl GemObject {
             && crate::intel_gpu_gtt::publish_system_phys(self.pins.iter().map(|pin| pin.phys()))
     }
 
+    /// Whether the CPU or a copy may use `len` bytes from `offset`: EINVAL
+    /// outside the object, EFAULT once it was purged, whose size outlives its
+    /// pages (`i915_gem_object_get_pages`). Whoever holds the object keeps
+    /// the shrinker off it, so the answer stays true for as long.
     pub fn range(&self, offset: u64, len: usize) -> Result<(), FsError> {
+        self.bounds(offset, len)?;
+        if len != 0 && self.is_purged() {
+            return Err(FsError::BadAddress);
+        }
+        Ok(())
+    }
+
+    /// Whether `len` bytes from `offset` are inside an object the CPU may
+    /// see. This is all an i915 `mmap` asks: the first access looks for the
+    /// pages.
+    fn bounds(&self, offset: u64, len: usize) -> Result<(), FsError> {
         if self.is_userptr() || matches!(self.ccs.load(Ordering::Acquire), 1..=3) {
             return Err(FsError::InvalidData);
         }
@@ -1141,7 +1185,7 @@ impl GemObject {
 
     /// CPU physical frames, including BAR addresses for LMEM. GPU `pages()`
     /// deliberately uses device-local addresses instead and cannot supply
-    /// the CPU alias census.
+    /// the CPU alias census. All zero for a purged object, which has none.
     fn cpu_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
         if self.is_gpu_only() || self.private_staging {
             return Err(FsError::Unsupported);
@@ -1153,13 +1197,17 @@ impl GemObject {
         if len == 0 || offset % PAGE != 0 {
             return Err(FsError::InvalidData);
         }
-        self.range(offset, len)?;
+        self.bounds(offset, len)?;
         let pages =
             (offset / PAGE) as usize..(offset / PAGE) as usize + len.div_ceil(PAGE as usize);
         let mut frames = Vec::new();
         frames
             .try_reserve_exact(pages.len())
             .map_err(|_| FsError::OutOfMemory)?;
+        if self.is_purged() {
+            frames.resize(pages.len(), 0);
+            return Ok(frames);
+        }
         let backing = self.backing.lock();
         if let Some(vram) = &backing.vram {
             // LMEM BAR frames, write-combining as Linux's VRAM mmap.
@@ -1223,7 +1271,9 @@ impl GemObject {
                 *byte = unsafe { core::ptr::read_volatile(base.add((at % PAGE) as usize)) };
                 continue;
             }
-            let base = frames[(at / PAGE) as usize]
+            let base = frames
+                .get((at / PAGE) as usize)
+                .ok_or(FsError::BadAddress)?
                 .start_address()
                 .kernel_ptr::<u8>();
             // SAFETY: range checked; raw volatile access also tolerates concurrent
@@ -1343,7 +1393,9 @@ impl GemObject {
                 unsafe { core::ptr::write_volatile(base.add((at % PAGE) as usize), *byte) };
                 continue;
             }
-            let base = frames[(at / PAGE) as usize]
+            let base = frames
+                .get((at / PAGE) as usize)
+                .ok_or(FsError::BadAddress)?
                 .start_address()
                 .kernel_mut_ptr::<u8>();
             // SAFETY: same owned, range-checked pages as read().
@@ -2303,6 +2355,7 @@ impl GemState {
         if object.vm_owner.is_some() || object.is_userptr() {
             return Err(FsError::InvalidData);
         }
+        object.check_share()?;
         Ok(object)
     }
 
@@ -2482,7 +2535,8 @@ impl GemState {
             .import()
             .map(|import| import.exporter_object().clone());
         let object = exporter.unwrap_or(object);
-        object.range(within, len)?;
+        object.bounds(within, len)?;
+        object.check_share()?;
         Ok((object, within))
     }
 
@@ -2743,6 +2797,84 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gem",
         smoke_purgeable_shrinker_reclaims_dontneed
+    );
+
+    /// A purged object keeps its handle and size and has no pages: CPU
+    /// reads and writes of it are EFAULT, a range outside it stays EINVAL and
+    /// an empty one is fine. `mmap` maps it without a page, which makes an
+    /// access SIGBUS. DONTNEED alone changes none of them.
+    fn smoke_purged_object_refuses_cpu_access() -> TestResult {
+        let gem = GemState::new();
+        let handle = gem.create(2 * PAGE, |_, _| Ok(())).unwrap();
+        let offset = gem.mmap_offset(handle).unwrap();
+        let mut bytes = [0u8; 4];
+        {
+            let object = gem.object(handle).unwrap();
+            assert!(object.madvise_purgeable(true));
+            assert_eq!(object.write(PAGE, &[7; 4]), Ok(()));
+            assert_eq!(object.read(PAGE, &mut bytes), Ok(()));
+            assert_eq!(bytes, [7; 4]);
+        }
+        {
+            let mut handles = gem.handles.lock();
+            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), 2 * PAGE);
+        }
+        let object = gem.object(handle).unwrap();
+        assert_eq!(object.size(), 2 * PAGE);
+        let fault = Err(FsError::BadAddress);
+        for at in [0, PAGE, 2 * PAGE - 4] {
+            assert_eq!(object.read(at, &mut bytes), fault);
+            assert_eq!(object.write(at, &bytes), fault);
+        }
+        assert_eq!(object.read(2 * PAGE, &mut bytes), Err(FsError::InvalidData));
+        assert_eq!(object.range(0, 0), Ok(()));
+        assert!(matches!(
+            gem.mmap_backing(offset + PAGE, 2 * PAGE as usize),
+            Err(FsError::InvalidData)
+        ));
+        let mapping = gem.mmap_backing(offset, 2 * PAGE as usize).unwrap();
+        assert_eq!(mapping.frames, [0, 0]);
+        // The mapping holds the object, as a VMA does, after its handle.
+        let weak = Arc::downgrade(&object);
+        drop(object);
+        gem.close(handle).unwrap();
+        assert!(weak.upgrade().is_some());
+        drop(mapping);
+        assert!(weak.upgrade().is_none());
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gem",
+        smoke_purged_object_refuses_cpu_access
+    );
+
+    /// An object of Xe's GEM_CREATE is neither mapped nor exported while it
+    /// is DONTNEED (EBUSY) or once it was purged (EINVAL), and is both after
+    /// WILLNEED. A range outside it is EINVAL first.
+    fn smoke_purgeable_xe_object_is_not_mapped_or_exported() -> TestResult {
+        let gem = GemState::new();
+        let handle = gem.create(PAGE, |_, _| Ok(())).unwrap();
+        gem.object(handle).unwrap().mark_xe();
+        let offset = gem.mmap_offset(handle).unwrap();
+        let map = |len| gem.mapping_object(offset, len).map(|_| ());
+        let export = || gem.export_object(handle).map(|_| ());
+        let page = PAGE as usize;
+        assert!(gem.object(handle).unwrap().madvise_purgeable(true));
+        assert_eq!(map(page), Err(FsError::Busy));
+        assert_eq!(map(2 * page), Err(FsError::InvalidData));
+        assert_eq!(export(), Err(FsError::Busy));
+        assert!(gem.object(handle).unwrap().madvise_purgeable(false));
+        assert_eq!((map(page), export()), (Ok(()), Ok(())));
+        assert!(gem.object(handle).unwrap().madvise_purgeable(true));
+        assert_eq!(gem.fixture_shrink_purgeable(), PAGE);
+        assert_eq!(map(page), Err(FsError::InvalidData));
+        assert_eq!(export(), Err(FsError::InvalidData));
+        gem.close(handle).unwrap();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gem",
+        smoke_purgeable_xe_object_is_not_mapped_or_exported
     );
 }
 

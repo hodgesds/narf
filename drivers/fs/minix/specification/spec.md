@@ -84,8 +84,11 @@ Magic numbers:
 A mount uses only a superblock `Superblock::is_valid` accepts, the checks of
 Linux `minix_fill_super` and `minix_check_superblock`: a block size of 1024,
 2048 or 4096, zones of one block, and bitmaps that cover the inodes and
-zones. Any other is `InvalidData` (`EINVAL`). A directory larger than the
-data zones is `Corrupted` (`EUCLEAN`).
+zones, and for V1 an `s_max_size` that the zone pointers can map. Any other,
+or no known magic, is `InvalidData` (`EINVAL`). A directory larger than the
+data zones is `Corrupted` (`EUCLEAN`). `s_max_size` is the largest file
+(`s_maxbytes`): a write at or past it, and a truncate that grows past it, is
+`FileTooLarge` (`EFBIG`), and a write that crosses it is cut short there.
 
 ## 4. Inode layout
 

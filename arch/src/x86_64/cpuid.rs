@@ -10,6 +10,8 @@
 //! and optional features degrade to fallbacks — this module provides
 //! the raw queries; policy lives in `frame/`.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 /// Raw CPUID leaf read: returns (eax, ebx, ecx, edx).
 ///
 /// # Safety
@@ -47,6 +49,55 @@ pub unsafe fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     // zeros rather than faulting.
     let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };
     (r.eax, r.ebx, r.ecx, r.edx)
+}
+
+/// Bits in a linear address of this CPU: 57 where it has five-level
+/// paging, else 48 (Linux `max_host_virt_addr_bits`). WRMSR judges the
+/// addresses it is given by this, whatever `CR4.LA57` says.
+pub fn linear_address_bits() -> u32 {
+    /// 0 until it was read once. All CPUs have the same.
+    static BITS: AtomicU32 = AtomicU32::new(0);
+    match BITS.load(Ordering::Relaxed) {
+        0 => {
+            let bits = read_linear_address_bits();
+            BITS.store(bits, Ordering::Relaxed);
+            bits
+        }
+        bits => bits,
+    }
+}
+
+fn read_linear_address_bits() -> u32 {
+    // SAFETY: leaf 0 is always defined.
+    let max_basic = unsafe { cpuid(0, 0).0 };
+    if max_basic < 7 {
+        return 48;
+    }
+    // SAFETY: leaf 7 is enumerated.
+    let (_, _, ecx, _) = unsafe { cpuid(7, 0) };
+    if ecx & (1 << 16) != 0 {
+        57
+    } else {
+        48
+    }
+}
+
+/// `address` with the bits above `bits` copies of its highest one (Linux
+/// `__canonical_address`). An address is canonical if this is itself.
+pub const fn sign_extend_address(address: u64, bits: u32) -> u64 {
+    let unused = 64 - bits;
+    (((address << unused) as i64) >> unused) as u64
+}
+
+/// [`sign_extend_address`] for this CPU's linear addresses.
+pub fn canonical_address(address: u64) -> u64 {
+    sign_extend_address(address, linear_address_bits())
+}
+
+/// Whether this CPU takes `address` in an MSR that holds a linear one
+/// (Linux `is_noncanonical_msr_address`, the other way round).
+pub fn is_canonical(address: u64) -> bool {
+    canonical_address(address) == address
 }
 
 /// CPU-feature flags we care about during Stage 1–2 bring-up. Each

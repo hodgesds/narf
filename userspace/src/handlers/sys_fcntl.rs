@@ -678,7 +678,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
 
     // Linux's hot F_GETFL path is `fdget_raw(fd)` followed by a load of
     // `file::f_flags`. Keep the same shape here: resolve the descriptor once,
-    // read its shared-description flags, and inspect socket/mqueue state
+    // read its shared-description flags, and inspect socket state
     // through the borrowed FileOps object. The old generic path first called
     // `current_socket` and `mqueue::fd_nonblock`, then called `with_table`
     // again. Besides three table lookups, `current_socket` cloned the shared
@@ -692,10 +692,10 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                 .as_any()
                 .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
                 .map(|socket| socket.is_nonblock());
-            (flags, socket_nonblock, file.ops.mq_queue_id())
+            (flags, socket_nonblock)
         });
 
-        let Some((mut flags, socket_nonblock, mqueue_id)) = snapshot else {
+        let Some((mut flags, socket_nonblock)) = snapshot else {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
@@ -704,17 +704,6 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                 flags |= crate::socket::O_NONBLOCK as u64;
             } else {
                 flags &= !(crate::socket::O_NONBLOCK as u64);
-            }
-        }
-        // Do not nest the mqueuefs lock under the fd-table lock. Other mqueue
-        // operations may reach the same objects in the opposite direction.
-        if let Some(nonblock) = mqueue_id
-            .and_then(|id| narf_filesystem::mqueuefs::is_nonblock(id).ok())
-        {
-            if nonblock {
-                flags |= crate::fd::O_NONBLOCK as u64;
-            } else {
-                flags &= !(crate::fd::O_NONBLOCK as u64);
             }
         }
         ctx.set_return(SyscallReturn::ok(flags));

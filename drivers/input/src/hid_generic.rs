@@ -136,8 +136,6 @@ const RADIO_BUTTON: u32 = full(GENERIC_DESKTOP, 0xc6);
 const MAX_FIELD_USAGES: usize = 12288;
 /// Of all fields together, to bound what a descriptor can ask for.
 const MAX_USAGES: usize = 1 << 15;
-/// `HID_MAX_BUFFER_SIZE`, without the id.
-const MAX_REPORT: u32 = 16384 - 1;
 
 /// Device Mode for a touch pad that reports its contacts.
 const MODE_TOUCHPAD: u8 = 3;
@@ -754,11 +752,10 @@ impl HidGeneric {
 fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     let info = hid.info();
     let parsed = narf_hid::parse(&info.report_descriptor).ok()?;
-    if !parsed.within_limits(MAX_REPORT)
-        || !parsed
-            .top_level_apps
-            .iter()
-            .any(|&(page, id)| is_input_application(full(page, id)))
+    if !parsed
+        .top_level_apps
+        .iter()
+        .any(|&(page, id)| is_input_application(full(page, id)))
     {
         return None;
     }

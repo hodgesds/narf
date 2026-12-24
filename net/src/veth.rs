@@ -11,11 +11,11 @@
 //! Deleting either end deletes both (`veth_dellink`). The peer is
 //! named by the `VETH_INFO_PEER` nested attribute in
 //! `IFLA_INFO_DATA` (an `ifinfomsg` followed by link attributes);
-//! without it both ends take `veth%d` names.
+//! without it both ends take `veth%d` names. Of the peer's attributes
+//! its name, address, MTU and network namespace count, and of its
+//! `ifinfomsg` the index and `IFF_UP`.
 //!
-//! Not here: `VETH_INFO_PEER`'s full peer attribute set (only
-//! `IFLA_IFNAME` is honoured; peer MTU/address/netns are the
-//! remainder), XDP/gro offload flags, and per-peer queue counts.
+//! Not here: XDP/gro offload flags, and per-peer queue counts.
 //! Carrier follows the peer's administrative state at transmit
 //! time: a frame for a down peer is dropped, as `veth_xmit` drops
 //! when the peer is not up.
@@ -30,6 +30,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK, RTM_NEWLINK};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -38,8 +39,13 @@ const EADDRNOTAVAIL: i32 = 99;
 
 /// `VETH_INFO_PEER` (include/uapi/linux/veth.h).
 const VETH_INFO_PEER: u16 = 1;
-/// `IFLA_IFNAME` inside the peer's attribute set.
+/// `sizeof(struct ifinfomsg)`.
+const IFINFOMSG_LEN: usize = 16;
+/// The peer's attributes that count, besides its namespace.
+const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+const IFF_UP: u32 = 1;
 
 #[derive(Clone, Debug)]
 struct VethEnd {
@@ -76,7 +82,7 @@ fn valid_ether_addr(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0)
 }
 
-fn dev_valid_name(name: &str) -> bool {
+pub(crate) fn dev_valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 16
         && name != "."
@@ -98,64 +104,79 @@ fn random_mac(id: u64) -> [u8; 6] {
     mac
 }
 
-/// Parse `IFLA_INFO_DATA` for the peer name: a `VETH_INFO_PEER`
-/// nested attribute holding an `ifinfomsg` (16 bytes) followed by
-/// link attributes, of which `IFLA_IFNAME` names the peer.
-/// `Ok(None)` = no peer attribute (default `veth%d` peer).
-fn parse_peer_name(data: Option<&[u8]>) -> Result<Option<String>, i32> {
-    let Some(data) = data else {
+/// What `VETH_INFO_PEER` asks of the peer.
+#[derive(Debug)]
+struct PeerReq<'a> {
+    name: Option<String>,
+    address: Option<[u8; 6]>,
+    mtu: Option<u32>,
+    ifindex: u32,
+    up: bool,
+    /// Its link attributes, for the namespace they name.
+    attrs: &'a [u8],
+}
+
+/// Parse `IFLA_INFO_DATA`'s `VETH_INFO_PEER`, an `ifinfomsg` followed by link
+/// attributes, and check them as `veth_validate(peer_tb)` does. `Ok(None)`
+/// without one: the peer is a default `veth%d`.
+fn parse_peer(data: Option<&[u8]>) -> Result<Option<PeerReq<'_>>, i32> {
+    let Some(peer) = data.and_then(|data| link_ops::find(data, VETH_INFO_PEER)) else {
         return Ok(None);
     };
-    let mut off = 0;
-    while off + 4 <= data.len() {
-        let len = u16::from_ne_bytes([data[off], data[off + 1]]) as usize;
-        let kind = u16::from_ne_bytes([data[off + 2], data[off + 3]]) & 0x3fff;
-        if len < 4 || off + len > data.len() {
-            return Err(EINVAL);
-        }
-        if kind == VETH_INFO_PEER {
-            // ifinfomsg (16 bytes) then nested link attributes.
-            let peer = &data[off + 4..off + len];
-            if peer.len() < 16 {
+    if peer.len() < IFINFOMSG_LEN {
+        return Err(EINVAL);
+    }
+    let (header, attrs) = peer.split_at(IFINFOMSG_LEN);
+    let word = |at: usize| {
+        u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    let (ifindex, flags) = (word(4), word(8));
+    // `rtnl_dev_combine_flags`: an `ifi_change` of 0 is ~0.
+    let change = if word(12) == 0 { u32::MAX } else { word(12) };
+    if ifindex > i32::MAX as u32 {
+        return Err(EINVAL);
+    }
+    let name = match link_ops::find(attrs, IFLA_IFNAME) {
+        Some(raw) => {
+            let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
+            let name = core::str::from_utf8(raw).map_err(|_| EINVAL)?;
+            if !dev_valid_name(name) {
                 return Err(EINVAL);
             }
-            let mut poff = 16;
-            while poff + 4 <= peer.len() {
-                let plen = u16::from_ne_bytes([peer[poff], peer[poff + 1]]) as usize;
-                let pkind = u16::from_ne_bytes([peer[poff + 2], peer[poff + 3]]) & 0x3fff;
-                if plen < 4 || poff + plen > peer.len() {
-                    return Err(EINVAL);
-                }
-                if pkind == IFLA_IFNAME {
-                    let raw = &peer[poff + 4..poff + plen];
-                    let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
-                    let name = core::str::from_utf8(raw).map_err(|_| EINVAL)?;
-                    if !dev_valid_name(name) {
-                        return Err(EINVAL);
-                    }
-                    return Ok(Some(String::from(name)));
-                }
-                poff += (plen + 3) & !3;
-            }
-            return Ok(None);
+            Some(String::from(name))
         }
-        off += (len + 3) & !3;
+        None => None,
+    };
+    let address = link_ops::find(attrs, IFLA_ADDRESS);
+    check_address(address)?;
+    Ok(Some(PeerReq {
+        name,
+        address: address.and_then(|raw| raw.try_into().ok()),
+        mtu: link_ops::find_u32(attrs, IFLA_MTU),
+        ifindex,
+        up: flags & change & IFF_UP != 0,
+        attrs,
+    }))
+}
+
+fn check_address(address: Option<&[u8]>) -> Result<(), i32> {
+    let Some(addr) = address else {
+        return Ok(());
+    };
+    if !valid_ether_addr(addr) {
+        link_ops::set_extack("veth: Invalid link address");
+        return Err(if addr.len() == 6 {
+            EADDRNOTAVAIL
+        } else {
+            EINVAL
+        });
     }
-    Ok(None)
+    Ok(())
 }
 
 fn veth_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
-    if let Some(addr) = req.address_raw {
-        if addr.len() != 6 {
-            link_ops::set_extack("veth: Invalid link address");
-            return Err(EINVAL);
-        }
-        if !valid_ether_addr(addr) {
-            link_ops::set_extack("veth: Invalid link address");
-            return Err(EADDRNOTAVAIL);
-        }
-    }
-    parse_peer_name(data)?;
+    check_address(req.address_raw)?;
+    parse_peer(data)?;
     Ok(())
 }
 
@@ -165,14 +186,16 @@ fn register_end(
     id: u64,
     ifindex: u32,
     mtu: Option<u32>,
+    net_ns_id: u64,
 ) -> Result<String, i32> {
     let name = iface::try_register_with_context(pattern, mac, id, veth_xmit_ctx, ifindex)?;
     iface::set_send_info(&name, id, veth_hard_start_xmit);
-    if let Some(mtu) = mtu {
-        if let Err(e) = iface::try_set_mtu(&name, mtu) {
-            iface::unregister(&name);
-            return Err(e);
-        }
+    let configured = mtu
+        .map_or(Ok(()), |mtu| iface::try_set_mtu(&name, mtu))
+        .and_then(|()| iface::dev_change_net_namespace(&name, net_ns_id));
+    if let Err(e) = configured {
+        iface::unregister(&name);
+        return Err(e);
     }
     iface::set_driver_info(&name, "veth", None, String::new());
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
@@ -181,9 +204,29 @@ fn register_end(
     Ok(name)
 }
 
-/// `veth_newlink`: create both ends or neither.
+/// `veth_newlink`: create both ends or neither. The peer is in the namespace
+/// its own attributes name, else in that of the request; one without
+/// attributes is where the device goes.
 fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
-    let peer_pattern = parse_peer_name(data)?.unwrap_or_else(|| String::from("veth%d"));
+    let peer = parse_peer(data)?;
+    let named_net = match &peer {
+        Some(peer) => link_ops::requested_net(req.nets, peer.attrs)?,
+        None => None,
+    };
+    let peer_ns = match (&named_net, &peer) {
+        (Some(net), _) => net.net_ns_id,
+        (None, Some(_)) => req.net_ns_id,
+        (None, None) => req.target_ns.unwrap_or(req.net_ns_id),
+    };
+    let peer = peer.unwrap_or(PeerReq {
+        name: None,
+        address: None,
+        mtu: req.mtu,
+        ifindex: 0,
+        up: false,
+        attrs: &[],
+    });
+    let peer_pattern = peer.name.unwrap_or_else(|| String::from("veth%d"));
     let pattern = match req.ifname {
         Some(name) => {
             if !dev_valid_name(name) {
@@ -204,21 +247,17 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let id_a = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let id_b = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac_a = req.address.unwrap_or_else(|| random_mac(id_a));
-    let name_a = register_end(&pattern, mac_a, id_a, req.ifindex, req.mtu)?;
-    let name_b = match register_end(&peer_pattern, random_mac(id_b), id_b, 0, req.mtu) {
+    let mac_b = peer.address.unwrap_or_else(|| random_mac(id_b));
+    // "if (ifmp && (dev->ifindex != 0)) peer->ifindex = ifmp->ifi_index;"
+    let index_b = if req.ifindex != 0 { peer.ifindex } else { 0 };
+    let name_b = register_end(&peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
+    let name_a = match register_end(&pattern, mac_a, id_a, req.ifindex, req.mtu, req.net_ns_id) {
         Ok(name) => name,
         Err(e) => {
-            iface::unregister(&name_a);
-            return Err(e);
-        }
-    };
-    if req.net_ns_id != 0 {
-        if let Err(e) = iface::dev_change_net_namespace(&name_a, req.net_ns_id) {
-            iface::unregister(&name_a);
             iface::unregister(&name_b);
             return Err(e);
         }
-    }
+    };
     {
         let mut g = ENDS.lock();
         g.push(VethEnd {
@@ -228,11 +267,19 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         });
         g.push(VethEnd {
             id: id_b,
-            name: name_b,
+            name: name_b.clone(),
             peer: name_a.clone(),
         });
         NR_ENDS.store(g.len(), Ordering::Release);
     }
+    if peer.up {
+        if let Err(e) = crate::netlink_route::configure_link_up(&name_b) {
+            let _ = veth_dellink(&name_a);
+            return Err(e);
+        }
+    }
+    // The request's own notification is about the device.
+    rtmsg_ifinfo(peer_ns, &name_b, RTM_NEWLINK);
     Ok(name_a)
 }
 
@@ -279,6 +326,9 @@ fn veth_dellink(name: &str) -> Result<(), i32> {
         NR_ENDS.store(g.len(), Ordering::Release);
         peer
     };
+    if let Some(dev) = iface::lookup(&peer) {
+        rtmsg_ifinfo(dev.net_ns_id, &peer, RTM_DELLINK);
+    }
     iface::unregister(name);
     iface::unregister(&peer);
     Ok(())

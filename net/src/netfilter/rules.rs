@@ -11,7 +11,7 @@
 //! 5-tuple + iface + conntrack-state predicate matrix that covers
 //! the common filter/NAT use cases.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -157,6 +157,8 @@ pub struct Rule {
     pub handle: u64,
     /// Counter expression accounting (packets / bytes matched).
     pub counter: Arc<RuleCounter>,
+    /// `NFTA_RULE_USERDATA`: kept for user space, which has its comments here.
+    pub userdata: Vec<u8>,
 }
 
 impl Rule {
@@ -167,6 +169,7 @@ impl Rule {
             exprs: Vec::new(),
             handle: 0,
             counter: Arc::default(),
+            userdata: Vec::new(),
         }
     }
 
@@ -191,6 +194,17 @@ impl Rule {
                 )
             })
     }
+
+    /// The handles of the chains the rule jumps to and of the sets it looks
+    /// into.
+    pub fn references(&self) -> impl Iterator<Item = u64> + '_ {
+        use crate::nft_expr::Expr;
+        self.exprs.iter().filter_map(|expr| match expr {
+            Expr::Jump { chain, .. } => Some(*chain),
+            Expr::Lookup { set, .. } => Some(*set),
+            _ => None,
+        })
+    }
 }
 
 /// Where a base chain runs (`nf_hook_ops`): the chains of a hook run in
@@ -206,119 +220,101 @@ pub struct BaseHook {
 /// has no hook and runs only when a rule jumps to it.
 #[derive(Clone, Debug)]
 pub struct Chain {
-    pub name: String,
+    pub name: Arc<str>,
+    pub handle: u64,
     pub base: Option<BaseHook>,
     pub policy: Verdict,
-    pub rules: Vec<Rule>,
-}
-
-impl Chain {
-    pub fn new(name: String, base: Option<BaseHook>) -> Self {
-        Self {
-            name,
-            base,
-            policy: Verdict::Accept,
-            rules: Vec::new(),
-        }
-    }
-
-    /// Append a rule.
-    pub fn append(&mut self, r: Rule) {
-        self.rules.push(r);
-    }
-
-    /// Walk rules, return the first matching verdict or the policy.
-    pub fn eval(
-        &self,
-        t: &Tuple,
-        iface_in: &str,
-        iface_out: &str,
-        ct_state: Option<CtState>,
-    ) -> Verdict {
-        self.eval_packet(
-            t,
-            iface_in,
-            iface_out,
-            ct_state,
-            &crate::nft_expr::Packet::default(),
-            &|_, _| false,
-        )
-    }
-
-    /// [`Self::eval`] with the full nft packet facts (iif/oif/len/
-    /// mark) and set membership for expression rules (#4097).
-    /// Expression rules evaluate through `nft_expr`; a rule whose
-    /// expressions reach no terminal verdict continues, exactly as
-    /// Linux `nft_do_chain`.
-    pub fn eval_packet(
-        &self,
-        t: &Tuple,
-        iface_in: &str,
-        iface_out: &str,
-        ct_state: Option<CtState>,
-        packet: &crate::nft_expr::Packet,
-        in_set: &dyn Fn(u32, u64) -> bool,
-    ) -> Verdict {
-        for r in &self.rules {
-            if r.handle == 0 {
-                if r.m.matches(t, iface_in, iface_out, ct_state) {
-                    return r.verdict;
-                }
-                continue;
-            }
-            match crate::nft_expr::eval_rule_with_sets(&r.exprs, packet, in_set) {
-                Some(crate::nft_expr::Verdict::Accept) => return Verdict::Accept,
-                Some(crate::nft_expr::Verdict::Drop) => return Verdict::Drop,
-                Some(crate::nft_expr::Verdict::Continue) | None => {}
-            }
-        }
-        self.policy
-    }
+    pub rules: Vec<Arc<Rule>>,
+    /// `NFTA_CHAIN_USERDATA`.
+    pub userdata: Vec<u8>,
 }
 
 /// One nft set: named element collection (`NFT_MSG_NEWSET`).
 #[derive(Clone, Debug)]
 pub struct NftSet {
-    pub name: String,
-    /// Filter-wide set id referenced by lookup expressions.
-    pub id: u32,
+    pub name: Arc<str>,
+    /// What lookup expressions refer to it by.
+    pub handle: u64,
     /// `NFTA_SET_KEY_TYPE` (nft data type of elements).
     pub key_type: u32,
     /// `NFTA_SET_KEY_LEN`.
     pub key_len: u32,
     /// `NFTA_SET_FLAGS`.
     pub flags: u32,
-    pub elements: BTreeSet<u64>,
+    /// `NFTA_SET_DESC_SIZE`: the most elements it takes, 0 for any number.
+    pub size: u32,
+    pub elements: BTreeSet<u128>,
+    /// `NFTA_SET_USERDATA`.
+    pub userdata: Vec<u8>,
 }
 
-/// A table — collection of chains, in the spirit of nftables tables.
+/// A table — collection of chains and sets, in the spirit of nftables
+/// tables. A changed copy of a table shares with the original every chain,
+/// rule and set that was not changed.
 #[derive(Clone, Debug)]
 pub struct Table {
     pub name: String,
-    pub chains: Vec<Chain>,
-    pub sets: Vec<NftSet>,
+    pub handle: u64,
+    /// `NFTA_TABLE_USERDATA`.
+    pub userdata: Vec<u8>,
+    /// `hgenerator`: the last handle given to a chain, rule or set here.
+    last_handle: u64,
+    /// By handle, which is the order they were made in.
+    pub chains: BTreeMap<u64, Arc<Chain>>,
+    pub sets: BTreeMap<u64, Arc<NftSet>>,
+    pub(super) chain_names: BTreeMap<Arc<str>, u64>,
+    pub(super) set_names: BTreeMap<Arc<str>, u64>,
+    /// How many expressions refer to a chain or set, by its handle.
+    pub(super) uses: BTreeMap<u64, usize>,
 }
 
 impl Table {
-    pub fn new(name: String) -> Self {
+    pub fn new(name: String, handle: u64) -> Self {
         Self {
             name,
-            chains: Vec::new(),
-            sets: Vec::new(),
+            handle,
+            userdata: Vec::new(),
+            last_handle: 0,
+            chains: BTreeMap::new(),
+            sets: BTreeMap::new(),
+            chain_names: BTreeMap::new(),
+            set_names: BTreeMap::new(),
+            uses: BTreeMap::new(),
         }
     }
 
-    /// Get-or-create a chain for in-kernel rules: one named after a hook is
-    /// that hook's base chain.
-    pub fn chain(&mut self, name: &str) -> &mut Chain {
-        let idx = self.chains.iter().position(|c| c.name == name);
-        match idx {
-            Some(i) => &mut self.chains[i],
-            None => {
-                let base =
-                    HookPoint::from_chain_name(name).map(|hook| BaseHook { hook, priority: 0 });
-                self.chains.push(Chain::new(name.into(), base));
-                self.chains.last_mut().unwrap()
+    /// `nf_tables_alloc_handle`.
+    pub(super) fn new_handle(&mut self) -> u64 {
+        self.last_handle += 1;
+        self.last_handle
+    }
+
+    pub fn chain(&self, name: &str) -> Option<&Arc<Chain>> {
+        self.chains.get(self.chain_names.get(name)?)
+    }
+
+    pub fn set(&self, name: &str) -> Option<&Arc<NftSet>> {
+        self.sets.get(self.set_names.get(name)?)
+    }
+
+    /// How many expressions refer to the chain or set with this handle.
+    pub fn uses(&self, handle: u64) -> usize {
+        self.uses.get(&handle).copied().unwrap_or(0)
+    }
+
+    pub(super) fn hold(&mut self, rule: &Rule) {
+        for handle in rule.references() {
+            *self.uses.entry(handle).or_default() += 1;
+        }
+    }
+
+    pub(super) fn release(&mut self, rule: &Rule) {
+        for handle in rule.references() {
+            if let Some(uses) = self.uses.get_mut(&handle) {
+                *uses -= 1;
+                if *uses == 0 {
+                    self.uses.remove(&handle);
+                }
             }
         }
     }

@@ -715,14 +715,14 @@ fn smoke_uvc_frame_based_bound_caps_legacy_machine() -> TestResult {
     if r.push(&[2u8, BFH_EOH, 1, 2, 3, 4, 5]) != PushResult::Appended {
         return TestResult::Fail("bounded: 5 bytes must Append");
     }
-    if r.push(&[2u8, BFH_EOH, 6, 7, 8, 9, 10]) != PushResult::FrameComplete {
+    if r.push(&[2u8, BFH_EOH, 6, 7, 8]) != PushResult::FrameComplete {
         return TestResult::Fail("bounded: 8th byte must complete without EOF");
     }
     if r.take_frame() != [1, 2, 3, 4, 5, 6, 7, 8] {
         return TestResult::Fail("bounded: length-completed frame bytes wrong");
     }
-    if r.bytes_dropped_overflow != 2 {
-        return TestResult::Fail("bounded: 2 excess bytes must be counted");
+    if r.bytes_dropped_overflow != 0 {
+        return TestResult::Fail("bounded: no byte was in excess");
     }
 
     // Legacy `new()`: no bound, no length completion.
@@ -740,6 +740,65 @@ fn smoke_uvc_frame_based_bound_caps_legacy_machine() -> TestResult {
 kernel_test_in!(
     "drivers/video/uvc",
     smoke_uvc_frame_based_bound_caps_legacy_machine
+);
+
+/// A frame that has more than its limit is dropped, and what is left of it is
+/// not another frame. Neither is an EOF on its own.
+fn smoke_uvc_reassembler_drops_overlong_frame() -> TestResult {
+    use crate::uvc::payload::{
+        FrameReassembler, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH, BFH_FID,
+    };
+    // (packet, what became of it) on frames of 4 bytes.
+    let mut r = FrameReassembler::with_config(ReassemblyConfig::bounded(4));
+    let packets: [(&[u8], PushResult); 13] = [
+        (&[2, BFH_EOH, 1, 2], PushResult::Appended),
+        // Complete at the last byte, and the EOF that comes on its own ends
+        // nothing.
+        (&[2, BFH_EOH, 3, 4], PushResult::FrameComplete),
+        (&[2, BFH_EOH | BFH_EOF], PushResult::Appended),
+        // One byte too many: dropped, with all that is left of it.
+        (&[2, BFH_EOH | BFH_FID, 1, 2, 3], PushResult::FidReset),
+        (&[2, BFH_EOH | BFH_FID, 4, 5], PushResult::Errored),
+        (&[2, BFH_EOH | BFH_FID, 6], PushResult::Appended),
+        (&[2, BFH_EOH | BFH_FID | BFH_EOF, 7], PushResult::Appended),
+        // The next one, by its FID or after that EOF.
+        (
+            &[2, BFH_EOH | BFH_FID | BFH_EOF, 1, 2, 3],
+            PushResult::FrameComplete,
+        ),
+        (&[2, BFH_EOH, 1, 2, 3, 4, 5], PushResult::Errored),
+        (
+            &[2, BFH_EOH | BFH_FID, 1, 2, 3, 4],
+            PushResult::FrameComplete,
+        ),
+        // Longer than its limit, and that seen only in the next packet.
+        (&[2, BFH_EOH | BFH_FID, 5], PushResult::Appended),
+        (&[2, BFH_EOH | BFH_FID | BFH_EOF], PushResult::Appended),
+        (&[2, BFH_EOH | BFH_EOF], PushResult::FidReset),
+    ];
+    for (packet, outcome) in packets {
+        if r.push(packet) != outcome {
+            return TestResult::Fail("wrong outcome for a packet");
+        }
+        if outcome == PushResult::FrameComplete && !matches!(r.take_frame().len(), 3 | 4) {
+            return TestResult::Fail("wrong length of a frame");
+        }
+        if !matches!(outcome, PushResult::Appended | PushResult::FidReset) && !r.buffer.is_empty() {
+            return TestResult::Fail("bytes left of a frame that is over");
+        }
+    }
+    if (r.frames_completed, r.frames_dropped) != (3, 2) {
+        return TestResult::Fail("wrong number of frames");
+    }
+    // 5; 6 and 7; 5; 5.
+    if r.bytes_dropped_overflow != 5 {
+        return TestResult::Fail("wrong number of bytes left out");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_reassembler_drops_overlong_frame
 );
 
 // ── Smoke 9g: Stream-based format descriptor (#1334) ────────────────
@@ -849,6 +908,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
             frame_index: 1,
             width: 640,
             height: 480,
+            max_frame_bytes: 0,
             frame_intervals: alloc::vec![333_333],
             continuous_min: None,
             continuous_max: None,
@@ -961,6 +1021,7 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
                 frame_index: 1,
                 width: 1280,
                 height: 720,
+                max_frame_bytes: 0,
                 frame_intervals: vec![333_333],
                 continuous_min: None,
                 continuous_max: None,
@@ -971,6 +1032,7 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
                 frame_index: 2,
                 width: 640,
                 height: 480,
+                max_frame_bytes: 0,
                 frame_intervals: vec![333_333, 666_666],
                 continuous_min: None,
                 continuous_max: None,

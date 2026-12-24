@@ -16,7 +16,10 @@ use narf_wireless::{ap_control::ApEmissionAuthority, ControlPortTxRequest};
 impl Session {
     pub(crate) fn data_capture(&self, bytes: &[u8]) -> Result<Capture, Error> {
         self.current()?;
-        if !self.active() || self.busy || !(14..=1514).contains(&bytes.len()) {
+        if !self.active()
+            || self.busy
+            || !(14..=super::vif_demux::TX_FRAME_MAX).contains(&bytes.len())
+        {
             return Err(Error::Busy);
         }
         let target: [u8; 6] = bytes[..6].try_into().unwrap();

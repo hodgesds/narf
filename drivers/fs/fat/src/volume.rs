@@ -54,6 +54,9 @@ use super::FatVersion;
 /// fixed bound matching the default readahead window's 128 KiB.
 const FAT_IO_BYTES: usize = 128 * 1024;
 
+/// The largest logical sector (`fat_read_bpb`).
+const MAX_SECTOR_BYTES: usize = 4096;
+
 /// Cap → DmaBuffer pair owned by a FatVolume. The cap is minted
 /// once at `mount()` via `narf_io::register_with_cap` and is the
 /// load-bearing identifier in every `BlockRequest::buffer`. Drop
@@ -68,16 +71,54 @@ struct VolumeIo {
     /// NOT allocate a new object-table slot — see
     /// `capabilities::Cap::derive` for the contract).
     cap: Cap<DmaBuffer, Write>,
-    /// Device logical block size and usable whole-sector space in the DMA
+    /// The volume's logical sector (`sb->s_blocksize`, set by
+    /// [`Self::set_sector`]) and usable whole-sector space in the DMA
     /// buffer. Some devices accept only one sector per request; the first
     /// refusal of a larger one lowers this to one sector.
     lbs: usize,
     max_io_bytes: usize,
+    /// Device blocks in one sector: a volume's sector can be larger than the
+    /// device's block, never smaller. Sector numbers are the volume's
+    /// everywhere above the request itself.
+    blocks_per_sector: u32,
 }
 
 impl VolumeIo {
     fn buffer(&self) -> Option<Arc<DmaBuffer>> {
         resolve_cap(&self.cap)
+    }
+
+    /// `sb_set_blocksize`: use sectors of `bytes`, a multiple of the current
+    /// size and no more than [`MAX_SECTOR_BYTES`].
+    fn set_sector(&mut self, bytes: usize) {
+        self.blocks_per_sector *= (bytes / self.lbs) as u32;
+        self.lbs = bytes;
+        self.max_io_bytes = self.max_io_bytes / bytes * bytes;
+    }
+
+    /// The request for `sectors` sectors from sector `lba` on, in the
+    /// device's blocks.
+    fn request(&self, op: BlockOp, lba: u64, sectors: usize) -> Result<BlockRequest, FsError> {
+        let ratio = self.blocks_per_sector;
+        let (Some(lba), Some(blocks)) = (
+            lba.checked_mul(u64::from(ratio)),
+            u32::try_from(sectors)
+                .ok()
+                .and_then(|sectors| sectors.checked_mul(ratio)),
+        ) else {
+            return Err(FsError::Io(BlockError::IOError));
+        };
+        Ok(BlockRequest {
+            op,
+            lba,
+            blocks,
+            buffer: self
+                .cap
+                .derive::<Read>()
+                .map_err(|_| FsError::Io(BlockError::PermissionDenied))?,
+            qos: QosHint::Latency,
+            user_tag: 0,
+        })
     }
 }
 
@@ -348,8 +389,8 @@ impl EntryLocator {
 
 impl<B: BlockDevice + 'static> FatVolume<B> {
     /// Mount a FAT volume by reading sector 0 (the BPB), validating
-    /// the 0xAA55 signature, detecting FAT12/16/32 by cluster
-    /// count, and (for FAT32) loading the FSInfo sector.
+    /// its geometry, detecting FAT12/16/32 by cluster count, and (for
+    /// FAT32) loading the FSInfo sector.
     pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
         // A kernel-internal mount (the root-mount walker) has no mounting
         // task: `init_fs.umask` is 0022 and init's ids are 0, which is the
@@ -372,25 +413,20 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         // One buffer of `FAT_IO_BYTES`, or one sector when that much
         // contiguous DMA memory is not to be had.
         let buffer = alloc_coherent(FAT_IO_BYTES.max(lbs), domain)
-            .or_else(|_| alloc_coherent(lbs, domain))
+            .or_else(|_| alloc_coherent(MAX_SECTOR_BYTES.max(lbs), domain))
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
         let max_io_bytes = buffer.len() / lbs * lbs;
         let cap = register_with_cap(buffer);
-        let io = VolumeIo {
+        let mut io = VolumeIo {
             cap,
             lbs,
             max_io_bytes,
+            blocks_per_sector: 1,
         };
 
         // BPB — sector 0.
         let mut bpb_bytes = vec![0u8; lbs];
         Self::read_sector_into(&*device, &io, 0, &mut bpb_bytes).await?;
-
-        if u16::from_le_bytes([bpb_bytes[510], bpb_bytes[511]]) != 0xAA55 {
-            unregister(io.cap);
-            core::mem::forget(io); // unregister already ran; skip Drop
-            return Err(FsError::Unsupported);
-        }
 
         // SAFETY: Bpb is `#[repr(C, packed)]` and the first
         // `size_of::<Bpb>()` bytes of any FAT BPB exactly mirror
@@ -418,15 +454,18 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         if !bpb.is_valid(fat32_ext.as_ref()) {
             return Err(FsError::InvalidData);
         }
-        // Sectors are read by their number on the device. Linux refuses a
-        // logical sector smaller than the device's with `-EIO`; it can use a
-        // larger one, NARF cannot.
+        // `fat_fill_super`: a logical sector smaller than the device's is
+        // `-EIO`; a larger one becomes the block size, and the whole boot
+        // sector must be readable with it.
         let bytes_per_sec = usize::from(bpb.bytes_per_sec);
         if bytes_per_sec < lbs {
             return Err(FsError::Io(BlockError::IOError));
         }
-        if bytes_per_sec > lbs {
-            return Err(FsError::Unsupported);
+        let lbs = bytes_per_sec;
+        if lbs > io.lbs {
+            io.set_sector(lbs);
+            let mut boot = vec![0u8; lbs];
+            Self::read_sector_into(&*device, &io, 0, &mut boot).await?;
         }
 
         let version = bpb.detect_version(fat32_ext.as_ref());
@@ -706,7 +745,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     }
 
     /// Issue a one-sector read into `dst`. `dst` must be exactly
-    /// the device's logical block size; shorter slices return
+    /// the volume's logical sector size; shorter slices return
     /// `Io(InvalidRange)`. Internally serialises on the volume's
     /// scratch buffer + cap.
     ///
@@ -946,17 +985,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         lba: u64,
         sectors: usize,
     ) -> Result<(), FsError> {
-        let req = BlockRequest {
-            op: BlockOp::Read,
-            lba,
-            blocks: sectors as u32,
-            buffer: io
-                .cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
+        let req = io.request(BlockOp::Read, lba, sectors)?;
         self.device.submit(req).await.result.map_err(FsError::Io)
     }
 
@@ -996,20 +1025,10 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         // ops, so no concurrent user; `src` fits (checked above).
         let dst = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), src.len()) };
         dst.copy_from_slice(src);
-        let cap = io.cap;
         // No FUA: data and metadata writes are ordinary cached writes, as
         // Linux's are. Durability is `sync`'s device flush (fsync, syncfs,
         // sync(2)).
-        let req = BlockRequest {
-            op: BlockOp::Write { fua: false },
-            lba,
-            blocks: (src.len() / io.lbs) as u32,
-            buffer: cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
+        let req = io.request(BlockOp::Write { fua: false }, lba, src.len() / io.lbs)?;
         let completion = self.device.submit(req).await;
         completion.result.map_err(FsError::Io)?;
         narf_block::stats::account_write(src.len() as u64);
@@ -1031,17 +1050,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         if dst.len() != io.lbs {
             return Err(FsError::Io(narf_block::BlockError::InvalidRange));
         }
-        let req = BlockRequest {
-            op: BlockOp::Read,
-            lba,
-            blocks: 1,
-            buffer: io
-                .cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
+        let req = io.request(BlockOp::Read, lba, 1)?;
         let completion = device.submit(req).await;
         completion.result.map_err(FsError::Io)?;
         let buf = io

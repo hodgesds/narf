@@ -542,15 +542,12 @@ impl Session {
         }
     }
     fn native_data(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        if !self.active() || !(14..=1514).contains(&bytes.len()) {
+        if !self.active() || bytes.len() < 14 {
             return Ok(());
         }
-        if bytes[6] & 1 != 0
-            || bytes[6..12] == [0; 6]
-            || bytes[0] & 1 == 0 && bytes[..6] != self.plan.own
-        {
-            return Ok(());
-        }
+        // Linux passes what a station sends to anybody: the stack tells a
+        // packet for another address (`PACKET_OTHERHOST`) itself, and a bridge
+        // forwards it.
         let mac: [u8; 6] = bytes[6..12].try_into().unwrap();
         let Some(peer) = self
             .peers
@@ -634,7 +631,7 @@ impl Session {
                 },
                 capture,
             )?;
-        } else if protocol >= 0x600 && peer.data_current(self.plan.config.privacy) {
+        } else if peer.data_current(self.plan.config.privacy) {
             let mut capture = capture;
             if let Some(source) = &peer.authorization {
                 capture.sources.push(source.clone());
