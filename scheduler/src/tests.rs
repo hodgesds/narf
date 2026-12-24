@@ -2483,9 +2483,19 @@ fn lazy_root_rounds_fixture(same_process: bool) -> TestResult {
         affinity: Affinity::pinned(CpuId(cpu as u32)),
         ..TaskSpec::unthrottled()
     };
-    let turns = |observer: Option<Arc<(AtomicU64, AtomicU64)>>| {
+    // The tasks hand a turn to each other, and a poll out of turn does not
+    // count. The policy need not alternate two runnable tasks: EEVDF gives the
+    // one with the shorter polls more of them.
+    let turn = Arc::new(AtomicU64::new(0));
+    let turns = |mine: u64, observer: Option<Arc<(AtomicU64, AtomicU64)>>| {
+        let turn = Arc::clone(&turn);
         let mut polls = 0u64;
         core::future::poll_fn(move |cx| {
+            if turn.load(Ordering::Acquire) % 2 != mine {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            turn.fetch_add(1, Ordering::AcqRel);
             polls += 1;
             if let Some(window) = observer.as_ref() {
                 let loads = crate::root_load_count(narf_lib::percpu::current_cpu());
@@ -2504,13 +2514,13 @@ fn lazy_root_rounds_fixture(same_process: bool) -> TestResult {
     };
     spawn_user(
         crate::alloc_task_id(),
-        turns(Some(Arc::clone(&window))),
+        turns(0, Some(Arc::clone(&window))),
         spec,
         Arc::clone(&first),
     );
     spawn_user(
         crate::alloc_task_id(),
-        turns(None),
+        turns(1, None),
         spec,
         Arc::clone(&second),
     );
