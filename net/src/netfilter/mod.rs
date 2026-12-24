@@ -40,6 +40,12 @@ pub mod rules;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
+/// `enum nf_ip_hook_priorities` (`include/uapi/linux/netfilter_ipv4.h`).
+pub const NF_IP_PRI_CONNTRACK_DEFRAG: i32 = -400;
+pub const NF_IP_PRI_CONNTRACK: i32 = -200;
+pub const NF_IP_PRI_NAT_DST: i32 = -100;
+pub const NF_IP_PRI_NAT_SRC: i32 = 100;
+
 pub use namespace::{
     NetfilterAdminCap, NetfilterAdminHandle, NetfilterAuthorityError, NetfilterRights,
 };
@@ -209,6 +215,9 @@ pub struct PktCtx<'a> {
     /// [`PktCtx::packet`]; a hook that rewrites it (NAT) calls
     /// [`PktCtx::packet_mut`], which clones a borrowed packet once.
     packet: PktBuf<'a>,
+    /// The netfilter state of a namespace other than the initial one, once
+    /// it was looked up.
+    netfilter: Option<Option<alloc::sync::Arc<namespace::NetfilterNamespace>>>,
     /// Optional conntrack entry id assigned by the conntrack hook.
     /// Downstream hooks (NAT) read this to find the mapping.
     pub conntrack_id: Option<u64>,
@@ -234,6 +243,7 @@ impl<'a> PktCtx<'a> {
             iface_in,
             iface_out,
             packet: PktBuf::Mut(packet),
+            netfilter: None,
             conntrack_id: None,
             mark: 0,
         }
@@ -257,6 +267,7 @@ impl<'a> PktCtx<'a> {
             iface_in,
             iface_out,
             packet: PktBuf::Ref(packet),
+            netfilter: None,
             conntrack_id: None,
             mark: 0,
         }
@@ -281,6 +292,15 @@ impl<'a> PktCtx<'a> {
     #[inline]
     pub fn packet_mut(&mut self) -> &mut [u8] {
         self.packet.to_mut()
+    }
+
+    /// The state of the packet's namespace, if it has any yet. Looked up once
+    /// for all the filter's parts of a hook point.
+    fn netfilter(&mut self) -> Option<alloc::sync::Arc<namespace::NetfilterNamespace>> {
+        let id = self.net_ns_id;
+        self.netfilter
+            .get_or_insert_with(|| namespace::lookup(id))
+            .clone()
     }
 }
 
