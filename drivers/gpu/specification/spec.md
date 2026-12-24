@@ -16606,8 +16606,12 @@ pointer write. Overflow-clear follows the Linux 0→1→0 command sequence while
 readback verifies stable fields, including when command bits self-clear. Each
 enabled ring receives the sequence at enable and on overflow recovery.
 Phoenix and Strix Point use only ring0, following Linux's APU gate, and do not
-program the ring1 client redirect table. HDP posting
-read failures propagate instead of being ignored. Published ring storage stays
+program the ring1 client redirect table. Every ring0 overflow is recovered as
+`ih_v6_0_get_wptr` does, however often it repeats: `drain()` resumes behind the
+write pointer, sets `Batch::lost` and prints a rate limited line. Ring1
+overflow, an invalid pointer or a lost enable bit fail the ring, and
+`Rings::disable()` also accepts a failed ring, so that a reset can follow. HDP
+posting read failures propagate instead of being ignored. Published ring storage stays
 quarantined on error, revocation or cancellation, and real generated IV/fence
 proofs remain required before graphics admission.
 
