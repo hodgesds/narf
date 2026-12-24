@@ -2080,7 +2080,6 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_inotify_rm_watch_neg);
 const IN_MODIFY: u64 = 0x0000_0002;
 const IN_MOVED_FROM: u64 = 0x0000_0040;
 const IN_MOVED_TO: u64 = 0x0000_0080;
-const IN_MOVE_SELF: u64 = 0x0000_0800;
 const IN_CREATE: u64 = 0x0000_0100;
 const IN_DELETE: u64 = 0x0000_0200;
 const O_CREAT: u64 = 0o100;
@@ -2357,6 +2356,7 @@ kernel_test_in!(
 /// way, the directory's with IN_MOVED_FROM and the file's with IN_MOVE_SELF.
 #[cfg(feature = "kernel-test")]
 fn smoke_abi_fsnotify_object_and_parent_watch_index() -> TestResult {
+    const IN_MOVE_SELF: u64 = 0x0000_0800;
     with_memfs("/inoidx", "inoidx", &[("f", b"....")], || {
         let mask = IN_MODIFY | IN_MOVED_FROM | IN_MOVE_SELF;
         let (ifd, dir_wd) = watch(b"/inoidx\0", mask)?;
