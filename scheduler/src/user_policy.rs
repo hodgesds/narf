@@ -632,7 +632,9 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             desired.config.priority(),
             slot.spec.cgroup.weight,
         );
-        if old_weight != new_weight {
+        let old_class = slot.spec.class;
+        let new_class = desired.config.class();
+        if old_weight != new_weight || old_class != new_class {
             // `fold_direct_runtime` borrows the whole slot, which conflicts
             // with the live `user` borrow; fold through the disjoint fields
             // instead, charging at the old weight exactly as it would.
@@ -640,19 +642,25 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             slot.vruntime = slot
                 .vruntime
                 .wrapping_add(crate::eevdf::calc_delta_fair(direct, old_weight));
-            slot.vruntime = crate::eevdf::reweight_vruntime(
-                slot.vruntime,
-                crate::vfloor(cpu),
-                old_weight,
-                new_weight,
-            );
+            let floor = crate::vfloor(cpu, old_class);
+            slot.vruntime = if old_class == new_class {
+                crate::eevdf::reweight_vruntime(slot.vruntime, floor, old_weight, new_weight)
+            } else {
+                crate::eevdf::rebase_vruntime(
+                    slot.vruntime,
+                    floor,
+                    crate::vfloor(cpu, new_class),
+                    old_weight,
+                    new_weight,
+                )
+            };
         }
         if let Some(order) = desired.order {
             user.control.order.store(order, Ordering::Release);
         }
         user.config = desired.config;
         user.authority = desired.authority;
-        slot.spec.class = user.config.class();
+        slot.spec.class = new_class;
         slot.spec.priority = user.config.priority();
         slot.spec.budget_cap = if user.config.policy.needs_authority() {
             user.authority
@@ -1290,7 +1298,7 @@ mod tests {
         };
         set_user_scheduling(batch.id, request, None).unwrap();
         refresh(&mut batch, cpu);
-        let floor = crate::vfloor(cpu);
+        let floor = crate::vfloor(cpu, crate::SchedClass::Default);
         normal.vruntime = floor + 4 * crate::EEVDF_BASE_SLICE;
         batch.vruntime = floor;
         let batch_id = batch.id;
@@ -1338,7 +1346,7 @@ mod tests {
         )
         .unwrap();
         refresh(&mut a, cpu);
-        let floor = crate::vfloor(cpu);
+        let floor = crate::vfloor(cpu, crate::SchedClass::Default);
         a.vruntime = floor.saturating_sub(crate::EEVDF_BASE_SLICE);
         set_user_scheduling(
             a.id,

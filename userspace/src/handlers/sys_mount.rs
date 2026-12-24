@@ -55,12 +55,14 @@ fn mount_target_exists(target: &str) -> bool {
 ///
 /// Both halves open with `if (!path_mounted(path)) return -EINVAL;` — a
 /// remount names a mount, and "mount point not mounted or bad option" is
-/// util-linux's text for exactly that -EINVAL. `do_reconfigure_mnt` only
-/// replaces the attachment's flags. `do_remount` reconfigures the SUPERBLOCK
-/// first — `fs_context_for_reconfigure(dentry, sb_flags, MS_RMT_MASK)`, then
-/// `parse_monolithic_mount_data(fc, data)` (the generic `ro`/`rw`/`sync`
-/// keys, then the filesystem's own), then `reconfigure_super` — and sets the
-/// mount's flags only once that succeeded.
+/// util-linux's text for exactly that -EINVAL — and `if
+/// (!can_change_locked_flags(mnt, mnt_flags)) return -EPERM;`. runc and crun
+/// answer that one by asking again with the flags `statfs` reports.
+/// `do_reconfigure_mnt` only replaces the attachment's flags. `do_remount`
+/// reconfigures the SUPERBLOCK first — `fs_context_for_reconfigure(dentry,
+/// sb_flags, MS_RMT_MASK)`, then `parse_monolithic_mount_data(fc, data)` (the
+/// generic `ro`/`rw`/`sync` keys, then the filesystem's own), then
+/// `reconfigure_super` — and sets the mount's flags only once that succeeded.
 ///
 /// This used to write the flags before looking at `data`, so a remount the
 /// filesystem refused still changed the mount, and any `data` at all went
@@ -82,6 +84,9 @@ fn remount(target: &str, flags: u64, mnt_flags: u64, data: &str) -> Result<(), i
     if flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0 {
         mnt_flags = (mnt_flags & !mnt::ATIME_MASK) | (current & mnt::ATIME_MASK);
     }
+    if !mnt::may_change(current, mnt_flags) {
+        return Err(EPERM);
+    }
     if flags & MS_BIND == 0 {
         let fs = current_fs_arc_at(target).ok_or(EINVAL)?;
         // `fs_context_for_reconfigure(..., sb_flags, MS_RMT_MASK)`: the
@@ -99,13 +104,15 @@ fn remount(target: &str, flags: u64, mnt_flags: u64, data: &str) -> Result<(), i
         let (set, clear, fs_options) = crate::mount_api::split_monolithic_options(data);
         sb_flags = (sb_flags | set) & !clear;
         sb_mask |= set | clear;
+        // LINUX-GAP: a parameter the filesystem does not know is -EINVAL there
+        // before the caller's authority over the superblock is asked about.
         crate::mount_api::reconfigure_super(&fs, sb_flags, sb_mask, &fs_options)?;
     }
     // `set_mount_attributes`.
-    if current_set_mount_flags(target, mnt_flags) {
-        Ok(())
-    } else {
-        Err(EINVAL)
+    match current_change_mount_flags(target, false, &|_| mnt_flags) {
+        Ok(()) => Ok(()),
+        Err(narf_filesystem::FsError::OperationNotPermitted) => Err(EPERM),
+        Err(_) => Err(EINVAL),
     }
 }
 
@@ -607,7 +614,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         // and every mount below it, grafted at the target — a self-bind
         // (`mount --rbind /x /x`) included, which stacks a copy of `/x` and of
         // each submount, exactly as mountinfo shows on Linux. An unbindable
-        // source is -EINVAL, and an unbindable mount below it is left out.
+        // source is -EINVAL, and an unbindable mount below it is left out. A
+        // bind that is not recursive is -EINVAL as well where something is
+        // locked in place on the source (`has_locked_children`).
         let recursive = flags & MS_REC != 0;
         // systemd protects procfs control files (ProtectHostname=,
         // ProtectKernelTunables=) by bind-mounting a file over itself before a
@@ -642,7 +651,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         // binds as a FileMount, and overmounting is explicitly supported
         // (see `VfsRegistry::mount`'s doc), so a self-bind succeeds and never
         // reaches this arm at all.
-        let bound = current_bind_mount(&auth, source_base, target.as_str(), recursive, mnt_flags);
+        let bound = current_bind_mount(&auth, source_base, target.as_str(), recursive);
         return match bound {
             Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
             Err(e) => {
@@ -699,13 +708,20 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         source.as_str()
     };
     ctx.set_return(match fs_type.init(&request) {
-        Ok(fs) => {
-            fs.set_user_ns(ns_owner_for(current_task_id()));
-            match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
-                Ok(_) => SyscallReturn::ok(0),
-                Err(error) => mount_attach_errno(error),
+        // `do_new_mount_fc`: `mount_too_revealing`.
+        Ok(fs) => match unrevealing_mount_flags(&*fs, mnt_flags) {
+            None => errno_ret(EPERM),
+            Some(mnt_flags) => {
+                narf_filesystem::super_owner::record(&fs, new_superblock_owner(&fs_type));
+                match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
+                    Ok(_) => SyscallReturn::ok(0),
+                    Err(error) => {
+                        narf_filesystem::super_owner::release_unused();
+                        mount_attach_errno(error)
+                    }
+                }
             }
-        }
+        },
         Err(error) => mount_attach_errno(error),
     });
 }

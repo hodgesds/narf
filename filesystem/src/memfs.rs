@@ -4327,12 +4327,24 @@ impl MemFs {
     /// contents)` pair becomes a regular file at the FS's root with
     /// `contents` bytes. Names must not contain `/`.
     pub fn with_seeds(name: &'static str, seeds: &[(&str, &[u8])]) -> Self {
+        Self::seeded(name, seeds, DEFAULT_PERMS)
+    }
+
+    /// [`MemFs::with_seeds`] for files that are to be executed: programs,
+    /// scripts and interpreters, mode 0755.
+    pub fn with_programs(name: &'static str, programs: &[(&str, &[u8])]) -> Self {
+        Self::seeded(name, programs, 0o755)
+    }
+
+    fn seeded(name: &'static str, seeds: &[(&str, &[u8])], perms: u16) -> Self {
         let fs = Self::new(name);
         {
             let mut g = fs.root.entries.lock();
             for (n, c) in seeds {
-                let f =
-                    Arc::new(MemFile::new(&fs.superblock, c).expect("unlimited MemFs seed inode"));
+                let f = Arc::new(
+                    MemFile::new_with_attrs(&fs.superblock, c, perms, 0, 0)
+                        .expect("unlimited MemFs seed inode"),
+                );
                 g.insert((*n).to_string(), Entry::File(f))
                     .expect("a seeded MemFs root has free readdir offsets");
             }
@@ -4403,8 +4415,6 @@ pub struct TmpFs {
     /// policy flags (`inode32`/`inode64`, `noswap`, the quota hard limits)
     /// that are not recoverable from the live superblock counters.
     options: TmpFsOptions,
-    /// [`FsInstance::user_ns`].
-    user_ns: IrqSafeSpinLock<Option<Arc<dyn crate::NsOwner>>>,
 }
 
 impl fmt::Debug for TmpFs {
@@ -4444,7 +4454,6 @@ impl TmpFs {
             inner,
             total_pages,
             options: parsed,
-            user_ns: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -4543,15 +4552,6 @@ impl TmpFs {
 }
 
 impl FsInstance for TmpFs {
-    fn user_ns(&self) -> Option<Arc<dyn crate::NsOwner>> {
-        self.user_ns.lock().clone()
-    }
-
-    fn set_user_ns(&self, owner: Option<Arc<dyn crate::NsOwner>>) {
-        let old = core::mem::replace(&mut *self.user_ns.lock(), owner);
-        drop(old);
-    }
-
     fn root(&self) -> Arc<dyn DirOps> {
         self.inner.root()
     }

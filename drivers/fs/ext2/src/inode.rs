@@ -33,6 +33,9 @@ pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFREG: u16 = 0x8000;
 pub const S_IFLNK: u16 = 0xA000;
 pub const S_IFSOCK: u16 = 0xC000;
+pub const S_IFIFO: u16 = 0x1000;
+pub const S_IFCHR: u16 = 0x2000;
+pub const S_IFBLK: u16 = 0x6000;
 
 /// `i_flags` bit: directory uses HTREE indexing. Matches
 /// `EXT4_INDEX_FL` from `include/uapi/linux/ext4_fs.h`.
@@ -279,6 +282,40 @@ impl Inode {
 
     pub fn is_symlink(&self) -> bool {
         (self.mode & S_IFMT) == S_IFLNK
+    }
+
+    pub fn is_fifo(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFIFO
+    }
+
+    pub fn is_char_device(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFCHR
+    }
+
+    pub fn is_block_device(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFBLK
+    }
+
+    /// `true` for the inodes Linux gives `ext4_special_inode_operations`: a
+    /// device node, FIFO or socket. They own no data blocks, and a device
+    /// node's `i_block` is its device number ([`Self::rdev`]), so none may
+    /// be read, mapped or freed through `i_block` (`ext4_can_truncate`).
+    pub fn is_special(&self) -> bool {
+        matches!(self.mode & S_IFMT, S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK)
+    }
+
+    /// The device number of a device node, in Linux's `new_encode_dev`
+    /// layout; 0 for any other inode. `__ext4_iget`: `i_block[0]` holds one
+    /// that fits 8 + 8 bits (`old_encode_dev`, the same layout), or is 0
+    /// and `i_block[1]` holds the number.
+    pub fn rdev(&self) -> u32 {
+        if !self.is_char_device() && !self.is_block_device() {
+            0
+        } else if self.block[0] != 0 {
+            self.block[0] & 0xFFFF
+        } else {
+            self.block[1]
+        }
     }
 
     /// `true` when the directory uses HTREE indexing (`EXT4_INDEX_FL`).

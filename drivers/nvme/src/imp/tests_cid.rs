@@ -643,6 +643,68 @@ fn smoke_nvme_stray_drop_is_counted() -> TestResult {
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_stray_drop_is_counted);
 
+/// A passthrough command whose buffer was sized with a block size goes out
+/// only while the namespace is known to have that size: not after a Format
+/// NVM until a scan has succeeded, nor while a timed-out one may still be
+/// running.
+fn smoke_nvme_passthrough_checks_block_size() -> TestResult {
+    use super::admin::{AdminSqe, OPC_FORMAT_NVM};
+    use super::ns::{NamespaceInfo, NsIds};
+    use super::NvmeError;
+    let Some(mut fake) = fake_cid_controller() else {
+        return TestResult::Fail("fake CID controller setup failed");
+    };
+    let ctrl = &mut fake.ctrl;
+    ctrl.namespaces.push(NamespaceInfo {
+        nsid: 1,
+        lba_bytes: 512,
+        nsze: 1024,
+        usable: true,
+        ids: NsIds::default(),
+    });
+    let mut read = AdminSqe::new(IoOpcode::Read as u8);
+    read.nsid = 1;
+    let mut data = [0u8; 512];
+    // SAFETY: `cq_io` is a live 4 KiB coherent page; slot 0.
+    unsafe { stage_cqe(fake.cq_io, 0, 0, 1, 0) };
+    if ctrl.io_passthrough(&read, &mut data, Some(512)).is_err() {
+        return TestResult::Fail("a buffer of the right block size was refused");
+    }
+    if ctrl.io_passthrough(&read, &mut data, Some(4096)) != Err(NvmeError::BadTransfer) {
+        return TestResult::Fail("a buffer of another block size was taken");
+    }
+    // SAFETY: `cq_admin` is a live 4 KiB coherent page; slot 0.
+    unsafe { stage_cqe(fake.cq_admin, 0, 0, 0, 0) };
+    let mut format = AdminSqe::new(OPC_FORMAT_NVM);
+    format.nsid = 1;
+    if ctrl.admin_passthrough(&format, &mut []).is_err() {
+        return TestResult::Fail("admin passthrough failed against a staged completion");
+    }
+    if ctrl.io_passthrough(&read, &mut data, Some(512)) != Err(NvmeError::BadTransfer) {
+        return TestResult::Fail("the block size was trusted after a Format");
+    }
+    // What a successful scan leaves.
+    ctrl.geometry_unknown = false;
+    // SAFETY: slot 1 of the same page as above.
+    unsafe { stage_cqe(fake.cq_io, 1, 1, 1, 0) };
+    if ctrl.io_passthrough(&read, &mut data, Some(512)).is_err() {
+        return TestResult::Fail("the block size was not trusted after a scan");
+    }
+    // What a Format that timed out leaves, whatever a scan says.
+    ctrl.format_outstanding = true;
+    if ctrl.io_passthrough(&read, &mut data, Some(512)) != Err(NvmeError::BadTransfer) {
+        return TestResult::Fail("the block size was trusted under a running Format");
+    }
+    // The caller vouches for its own buffer.
+    // SAFETY: slot 2 of the same page as above.
+    unsafe { stage_cqe(fake.cq_io, 2, 2, 1, 0) };
+    if ctrl.io_passthrough(&read, &mut data, None).is_err() {
+        return TestResult::Fail("a buffer that was not sized here was refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_passthrough_checks_block_size);
+
 fn smoke_nvme_timeout_is_counted() -> TestResult {
     // A command whose completion never arrives is reported where the
     // timeout is declared (opcode, CID, queue, CQ head, CSTS, vector,
@@ -1020,6 +1082,18 @@ fn smoke_nvme_aer_drain_drops_orphan_admin_completion() -> TestResult {
     // Nothing fresh left: a second drain is a no-op.
     if ctrl.drain_aer_events().drained != 0 || super::stray_cqe_drops() != strays0 + 1 {
         return TestResult::Fail("an empty admin CQ drained or dropped something");
+    }
+    if drain.ns_changed {
+        return TestResult::Fail("an orphan completion asked for a namespace scan");
+    }
+    // After a Format that timed out, the orphan may be its completion.
+    ctrl.format_outstanding = true;
+    // SAFETY: `cq_admin` is a live 4 KiB coherent page; slot 2.
+    unsafe {
+        stage_cqe(fake.cq_admin, 2, 7, 0, IO_STRAY_SENTINEL);
+    }
+    if !ctrl.drain_aer_events().ns_changed {
+        return TestResult::Fail("a late Format completion asked for no namespace scan");
     }
     TestResult::Pass
 }

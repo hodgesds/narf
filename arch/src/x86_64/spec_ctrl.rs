@@ -82,9 +82,24 @@ pub const MSR_IA32_PRED_CMD: u32 = 0x49;
 pub const MSR_IA32_FLUSH_CMD: u32 = 0x10B;
 pub const MSR_IA32_ARCH_CAPABILITIES: u32 = 0x10A;
 
+/// `IA32_ARCH_CAPABILITIES.RDCL_NO`: not susceptible to Meltdown or L1TF.
+pub(crate) const ARCH_CAP_RDCL_NO: u64 = 1 << 0;
+/// `IBRS_ALL`: enhanced IBRS, which need not be written again after a
+/// switch to a more privileged mode.
+pub(crate) const ARCH_CAP_IBRS_ALL: u64 = 1 << 1;
+/// `SKIP_L1DFL_VMENTRY`: a hypervisor need not flush the L1D on VM entry.
+pub(crate) const ARCH_CAP_SKIP_VMENTRY_L1DFLUSH: u64 = 1 << 3;
 /// `IA32_ARCH_CAPABILITIES.SSB_NO`: not susceptible to Speculative Store
 /// Bypass.
 pub const ARCH_CAP_SSB_NO: u64 = 1 << 4;
+/// `MDS_NO`: not susceptible to Microarchitectural Data Sampling.
+pub(crate) const ARCH_CAP_MDS_NO: u64 = 1 << 5;
+/// `TAA_NO`: not susceptible to TSX Asynchronous Abort.
+pub(crate) const ARCH_CAP_TAA_NO: u64 = 1 << 8;
+/// `RFDS_NO`: not susceptible to Register File Data Sampling.
+pub(crate) const ARCH_CAP_RFDS_NO: u64 = 1 << 27;
+/// `RFDS_CLEAR`: `VERW` clears the register file's stale data.
+pub(crate) const ARCH_CAP_RFDS_CLEAR: u64 = 1 << 28;
 
 pub const SPEC_CTRL_IBRS: u64 = 1 << 0;
 pub const SPEC_CTRL_STIBP: u64 = 1 << 1;
@@ -394,8 +409,9 @@ pub unsafe fn ibpb() {
     let _ = wrmsr_or_gp(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
 }
 
-/// L1 data-cache flush. Used pre-VMENTER on hyperthreaded hosts
-/// to mitigate L1TF.
+/// L1 data-cache flush, on behalf of a guest that writes
+/// `IA32_FLUSH_CMD` itself. The host's own flush before a guest
+/// entry is `guest_spec::GuestEntry::flush_l1d`.
 ///
 /// # Safety
 /// CPL = 0.
@@ -570,7 +586,7 @@ pub fn parse_ssb_cmdline<'a>(tokens: impl Iterator<Item = &'a str>) -> SsbCmdlin
 /// Intel family 6 models Linux lists as `NO_SPECULATION`: in-order Atoms
 /// with none of the speculation flaws. Families 4 and 5, which the same
 /// list names, cannot run long mode.
-fn no_speculation(vendor: Vendor, family: u16, model: u16) -> bool {
+pub(crate) fn no_speculation(vendor: Vendor, family: u16, model: u16) -> bool {
     // Bonnell, Bonnell-MID, Saltwell-MID, Saltwell-tablet, Saltwell.
     vendor == Vendor::Intel && family == 6 && matches!(model, 0x1C | 0x26 | 0x27 | 0x35 | 0x36)
 }
@@ -619,21 +635,27 @@ pub fn spectre_v2_bug_present() -> bool {
     spectre_v2_bug(id.vendor, id.family, id.model)
 }
 
-/// [`ssb_bug`] for the CPU executing this.
-fn probe_ssb_bug() -> bool {
-    let id = super::ident::read();
-    // SAFETY: leaf 0 and the extended maximum are always defined.
+/// `IA32_ARCH_CAPABILITIES` of the CPU executing this, 0 where it has none.
+pub(crate) fn arch_capabilities() -> u64 {
+    // SAFETY: leaf 0 is always defined.
     let max_basic = unsafe { cpuid(0, 0).0 };
-    // SAFETY: as above.
-    let max_ext = unsafe { cpuid(0x8000_0000, 0).0 };
     // CPUID.7:EDX[29] enumerates IA32_ARCH_CAPABILITIES. A VMM may advertise
     // the MSR and fault its read; that is no evidence of immunity.
     // SAFETY: leaf 7 is queried only when enumerated.
-    let arch_caps = if max_basic >= 7 && unsafe { cpuid(7, 0).3 } & (1 << 29) != 0 {
+    let enumerated = max_basic >= 7 && unsafe { cpuid(7, 0).3 } & (1 << 29) != 0;
+    if enumerated {
         rdmsr_or_gp(MSR_IA32_ARCH_CAPABILITIES).unwrap_or(0)
     } else {
         0
-    };
+    }
+}
+
+/// [`ssb_bug`] for the CPU executing this.
+fn probe_ssb_bug() -> bool {
+    let id = super::ident::read();
+    // SAFETY: the extended maximum leaf is always defined.
+    let max_ext = unsafe { cpuid(0x8000_0000, 0).0 };
+    let arch_caps = arch_capabilities();
     // CPUID.8000_0008:EBX[26] is AMD's SSB_NO.
     let amd = matches!(id.vendor, Vendor::Amd | Vendor::Hygon);
     // SAFETY: the leaf is queried only when enumerated.
@@ -652,6 +674,11 @@ pub enum Bug {
     SpectreV2User,
     /// `X86_BUG_SPEC_STORE_BYPASS`.
     SpecStoreBypass,
+    /// `X86_BUG_MDS`, and `X86_BUG_TAA` and `X86_BUG_RFDS`, which the same
+    /// buffer clear mitigates.
+    Mds,
+    /// `X86_BUG_L1TF`, at guest entry.
+    L1tf,
 }
 
 /// Linux `should_mitigate_vuln`: whether a mitigation left on `auto`
@@ -663,6 +690,15 @@ pub fn should_mitigate_vuln(bug: Bug, mitigations: Mitigations) -> bool {
         Bug::SpectreV2 => vector(AttackVector::UserKernel) || vector(AttackVector::GuestHost),
         Bug::SpectreV2User => vector(AttackVector::UserUser) || vector(AttackVector::GuestGuest),
         Bug::SpecStoreBypass => vector(AttackVector::UserUser),
+        // Stale buffers hold any other context's data, so each of the
+        // vectors needs them cleared.
+        Bug::Mds => {
+            vector(AttackVector::UserKernel)
+                || vector(AttackVector::GuestHost)
+                || vector(AttackVector::UserUser)
+                || vector(AttackVector::GuestGuest)
+        }
+        Bug::L1tf => vector(AttackVector::GuestHost) || vector(AttackVector::GuestGuest),
     }
 }
 

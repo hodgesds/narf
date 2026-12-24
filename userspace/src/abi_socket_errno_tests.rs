@@ -565,6 +565,408 @@ kernel_test_in!(
     smoke_abi_socket_bluetooth_monitor
 );
 
+const HCI_DEV_NONE: u16 = 0xffff;
+const HCI_CHANNEL_RAW: u16 = 0;
+const HCI_CHANNEL_USER: u16 = 1;
+const HCI_CHANNEL_MONITOR: u16 = 2;
+const HCI_CHANNEL_CONTROL: u16 = 3;
+const HCI_CHANNEL_LOGGING: u16 = 4;
+
+fn sockaddr_hci(dev: u16, channel: u16) -> [u8; 6] {
+    let mut addr = [0u8; 6];
+    addr[0..2].copy_from_slice(&(AF_BLUETOOTH as u16).to_le_bytes());
+    addr[2..4].copy_from_slice(&dev.to_le_bytes());
+    addr[4..6].copy_from_slice(&channel.to_le_bytes());
+    addr
+}
+
+/// Leave the test task with exactly the capabilities `caps`.
+fn hold_only(caps: &[u32]) {
+    let set = caps.iter().fold(0u64, |set, cap| set | (1u64 << *cap));
+    crate::handlers::__test_set_caps(FAKE_TASK, set, set);
+}
+
+/// Open an HCI socket and bind it: the descriptor, and what bind returned.
+fn hci_bound(dev: u16, channel: u16) -> Result<(u64, Option<i64>), &'static str> {
+    let fd = open(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)?;
+    let bound = bind(fd, &sockaddr_hci(dev, channel));
+    Ok((fd, bound))
+}
+
+/// `hci_sock_bind` / `hci_sock_ioctl`: USER, LOGGING and HCIDEVUP/HCIDEVDOWN
+/// need CAP_NET_ADMIN, MONITOR needs CAP_NET_RAW, each after the address
+/// checks. RAW, the restricted CONTROL channel, the read-only ioctls and the
+/// L2CAP/RFCOMM/SCO sockets are open to any user.
+fn smoke_abi_socket_bluetooth_hci_channel_caps() -> TestResult {
+    use crate::handlers::{CAP_NET_ADMIN, CAP_NET_RAW};
+    const HCIDEVUP: u64 = 0x4004_48c9;
+    const HCIDEVDOWN: u64 = 0x4004_48ca;
+    const HCIGETDEVLIST: u64 = 0x8004_48d2;
+    with_setup(|| {
+        let cases: [(&[u32], [i64; 5]); 3] = [
+            // RAW, USER, MONITOR, CONTROL, LOGGING
+            (&[], [0, EPERM, EPERM, 0, EPERM]),
+            (&[CAP_NET_RAW], [0, EPERM, 0, 0, EPERM]),
+            (&[CAP_NET_ADMIN], [0, 0, EPERM, 0, 0]),
+        ];
+        let channels = [
+            (0, HCI_CHANNEL_RAW),
+            (0, HCI_CHANNEL_USER),
+            (HCI_DEV_NONE, HCI_CHANNEL_MONITOR),
+            (HCI_DEV_NONE, HCI_CHANNEL_CONTROL),
+            (HCI_DEV_NONE, HCI_CHANNEL_LOGGING),
+        ];
+        for (caps, want) in cases {
+            hold_only(caps);
+            for ((dev, channel), want) in channels.into_iter().zip(want) {
+                let (fd, bound) = hci_bound(dev, channel)?;
+                close(fd);
+                if bound != Some(want) {
+                    return Err("an HCI channel was not bound by the right capability");
+                }
+            }
+        }
+
+        hold_only(&[CAP_NET_RAW]);
+        for (dev, channel) in [
+            (HCI_DEV_NONE, HCI_CHANNEL_USER),
+            (0, HCI_CHANNEL_MONITOR),
+            (0, HCI_CHANNEL_LOGGING),
+        ] {
+            let (fd, bound) = hci_bound(dev, channel)?;
+            close(fd);
+            if bound != Some(EINVAL) {
+                return Err("a wrong device is EINVAL before the capability check");
+            }
+        }
+        let fd = open(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)?;
+        for cmd in [HCIDEVUP, HCIDEVDOWN] {
+            if sys(Syscall::Ioctl, a2(fd, cmd, 0)) != Some(EPERM) {
+                return Err("HCIDEVUP/HCIDEVDOWN without CAP_NET_ADMIN must be EPERM");
+            }
+        }
+
+        hold_only(&[]);
+        let mut list = [0u8; 4 + 4 * 8];
+        list[0..2].copy_from_slice(&4u16.to_le_bytes());
+        let listed = sys(
+            Syscall::Ioctl,
+            a2(fd, HCIGETDEVLIST, list.as_mut_ptr() as u64),
+        );
+        close(fd);
+        if listed != Some(0) {
+            return Err("HCIGETDEVLIST must need no capability");
+        }
+        // L2CAP, RFCOMM, SCO.
+        for (kind, proto) in [(SOCK_SEQPACKET, 0), (SOCK_STREAM, 3), (SOCK_SEQPACKET, 2)] {
+            close(open(AF_BLUETOOTH, kind, proto)?);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_hci_channel_caps
+);
+
+/// `hci_sock_sendmsg` on the raw channel: a command of the security filter
+/// goes out for any user; every other command, and data, needs CAP_NET_RAW.
+fn smoke_abi_socket_bluetooth_hci_raw_send_caps() -> TestResult {
+    with_setup(|| {
+        // Read BD_ADDR; Reset, a vendor command, ACL data.
+        let query = [0x01u8, 0x09, 0x10, 0x00];
+        let restricted = [
+            [0x01u8, 0x03, 0x0c, 0x00],
+            [0x01, 0x01, 0xfc, 0x00],
+            [0x02, 0x00, 0x00, 0x00],
+        ];
+        hold_only(&[]);
+        let (fd, bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
+        if bound != Some(0) {
+            return Err("bind to the raw HCI channel failed");
+        }
+        if send(fd, &query, 0) != Some(4) {
+            return Err("a query command must need no capability");
+        }
+        if restricted.iter().any(|p| send(fd, p, 0) != Some(EPERM)) {
+            return Err("a restricted packet without CAP_NET_RAW must be EPERM");
+        }
+        let write = |p: &[u8]| sys(Syscall::Write, a2(fd, p.as_ptr() as u64, p.len() as u64));
+        if write(&query) != Some(4) || write(&restricted[0]) != Some(EPERM) {
+            return Err("write must answer for a packet as send does");
+        }
+        if send(fd, &query[..3], 0) != Some(EINVAL) {
+            return Err("a packet shorter than 4 bytes must be EINVAL");
+        }
+        hold_only(&[crate::handlers::CAP_NET_RAW]);
+        if restricted.iter().any(|p| send(fd, p, 0) != Some(4)) {
+            return Err("CAP_NET_RAW must be enough to send any packet");
+        }
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_hci_raw_send_caps
+);
+
+/// What the fake controller 0 has queued for its sockets.
+static HCI_PACKETS: narf_lib::sync::IrqSafeSpinLock<
+    alloc::collections::VecDeque<alloc::vec::Vec<u8>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::VecDeque::new());
+
+fn fake_hci_send(_dev: u16, _packet: &[u8]) -> bool {
+    true
+}
+
+fn fake_hci_drain(dev: u16) -> Option<alloc::vec::Vec<u8>> {
+    if dev == 0 {
+        HCI_PACKETS.lock().pop_front()
+    } else {
+        None
+    }
+}
+
+/// `hci_send_to_sock`: every user socket of a controller, and every raw one
+/// whose filter takes it, gets its own copy of a packet, whichever socket is
+/// read or polled first. A raw socket with no filter gets nothing.
+fn smoke_abi_socket_bluetooth_hci_raw_fan_out() -> TestResult {
+    use crate::handlers::{CAP_NET_ADMIN, CAP_NET_RAW};
+    const HCI_FILTER: u64 = 2;
+    const POLLIN: u16 = 0x1;
+    // Command Complete, Command Status.
+    let complete = [0x04u8, 0x0e, 0x01, 0x00];
+    let status = [0x04u8, 0x0f, 0x01, 0x00];
+    let filter = |events: u64| {
+        let mut filter = [0u8; 16];
+        filter[0..4].copy_from_slice(&(1u32 << 4).to_le_bytes());
+        filter[4..12].copy_from_slice(&events.to_le_bytes());
+        filter
+    };
+    let next = |fd: u64| {
+        let mut packet = [0u8; 4];
+        match recv(fd, &mut packet, 0) {
+            Some(4) => Ok(packet),
+            other => Err(other),
+        }
+    };
+    let readable = |fd: u64| {
+        let mut pfd = [0u8; 8];
+        pfd[0..4].copy_from_slice(&(fd as i32).to_ne_bytes());
+        pfd[4..6].copy_from_slice(&POLLIN.to_ne_bytes());
+        let _ = sys(Syscall::Poll, a2(pfd.as_mut_ptr() as u64, 1, 0));
+        u16::from_ne_bytes([pfd[6], pfd[7]]) & POLLIN != 0
+    };
+
+    let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
+    narf_filesystem::bluetooth::install_hci_handlers(fake_hci_send, fake_hci_drain);
+    let result = with_setup(|| {
+        hold_only(&[CAP_NET_ADMIN, CAP_NET_RAW]);
+        let (unset, unset_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
+        let (all, all_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
+        let (some, some_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
+        let (user, user_bound) = hci_bound(0, HCI_CHANNEL_USER)?;
+        let (other, other_bound) = hci_bound(1, HCI_CHANNEL_USER)?;
+        if [unset_bound, all_bound, some_bound, user_bound, other_bound] != [Some(0); 5] {
+            return Err("bind to a raw or user HCI channel failed");
+        }
+        if setsockopt(all, 0, HCI_FILTER, &filter(u64::MAX)) != Some(0)
+            || setsockopt(some, 0, HCI_FILTER, &filter(1 << 0x0f)) != Some(0)
+        {
+            return Err("HCI_FILTER setsockopt was rejected");
+        }
+        let mut stored = [0u8; 16];
+        if getsockopt(some, 0, HCI_FILTER, &mut stored) != (Some(0), 16)
+            || stored != filter(1 << 0x0f)
+        {
+            return Err("HCI_FILTER getsockopt must give back the filter");
+        }
+        if getsockopt(user, 0, HCI_FILTER, &mut stored).0 != Some(EBADFD) {
+            return Err("HCI_FILTER getsockopt off the raw channel must be EBADFD");
+        }
+
+        HCI_PACKETS
+            .lock()
+            .extend([complete.to_vec(), status.to_vec()]);
+        if next(unset) != Err(Some(EAGAIN)) {
+            return Err("a raw socket that set no filter received a packet");
+        }
+        for fd in [all, user] {
+            if next(fd) != Ok(complete) || next(fd) != Ok(status) {
+                return Err("a socket did not get every packet in order");
+            }
+        }
+        if next(some) != Ok(status) {
+            return Err("a raw socket must get the packet its filter takes");
+        }
+        if [unset, all, some, user, other]
+            .iter()
+            .any(|fd| readable(*fd) || next(*fd) != Err(Some(EAGAIN)))
+        {
+            return Err("a socket got a packet twice, or one it should not have");
+        }
+
+        HCI_PACKETS.lock().push_back(complete.to_vec());
+        if readable(some) || !readable(all) || !readable(user) {
+            return Err("poll must report the sockets that the packet is for");
+        }
+        if next(all) != Ok(complete) || next(user) != Ok(complete) {
+            return Err("a packet that poll reported was not received");
+        }
+
+        // Five polls move 300 packets off the controller.
+        HCI_PACKETS
+            .lock()
+            .extend((0..300).map(|_| complete.to_vec()));
+        for _ in 0..5 {
+            let _ = readable(unset);
+        }
+        let mut kept = 0;
+        while next(all).is_ok() {
+            kept += 1;
+        }
+        if kept != 256 {
+            return Err("an HCI socket must keep at most 256 unread packets");
+        }
+        for fd in [unset, all, some, user, other] {
+            close(fd);
+        }
+        Ok(())
+    });
+    HCI_PACKETS.lock().clear();
+    narf_filesystem::bluetooth::__test_restore_providers(saved);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_hci_raw_fan_out
+);
+
+/// The replies that wait unread on a mgmt socket are bounded; a socket that is
+/// read again goes on working.
+fn smoke_abi_socket_bluetooth_mgmt_reply_limit() -> TestResult {
+    with_setup(|| {
+        let (fd, bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        if bound != Some(0) {
+            return Err("bind to the mgmt control channel must succeed");
+        }
+        // READ_VERSION: one reply each.
+        let command = [0x01u8, 0x00, 0xff, 0xff, 0x00, 0x00];
+        for _ in 0..300 {
+            if send(fd, &command, 0) != Some(6) {
+                return Err("mgmt READ_VERSION send failed");
+            }
+        }
+        let mut reply = [0u8; 64];
+        let mut kept = 0;
+        while recv(fd, &mut reply, 0).is_some_and(|n| n > 0) {
+            kept += 1;
+        }
+        if kept != 256 {
+            return Err("a mgmt socket must keep at most 256 unread replies");
+        }
+        if send(fd, &command, 0) != Some(6) || matches!(recv(fd, &mut reply, 0), None | Some(..=0))
+        {
+            return Err("a mgmt socket that was read must get replies again");
+        }
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_mgmt_reply_limit
+);
+
+/// A mgmt socket is trusted when it was bound with CAP_NET_ADMIN, and stays so
+/// (`HCI_SOCK_TRUSTED`). An untrusted one is refused the commands that change
+/// something and does not see the events that carry keys or name devices.
+fn smoke_abi_socket_bluetooth_mgmt_trust() -> TestResult {
+    with_setup(|| {
+        hold_only(&[crate::handlers::CAP_NET_ADMIN]);
+        let (trusted, trusted_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        hold_only(&[]);
+        let (other, other_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        if trusted_bound != Some(0) || other_bound != Some(0) {
+            return Err("bind to the mgmt control channel must succeed");
+        }
+
+        // SET_POWERED for no controller, without its parameter.
+        let command = [0x05u8, 0x00, 0xfe, 0xff, 0x00, 0x00];
+        let status = |fd: u64| {
+            let mut reply = [0u8; 16];
+            // CMD_STATUS: header, SET_POWERED, status.
+            if send(fd, &command, 0) == Some(6)
+                && recv(fd, &mut reply, 0) == Some(9)
+                && reply[0..2] == [0x02, 0x00]
+                && reply[6..8] == [0x05, 0x00]
+            {
+                Some(reply[8])
+            } else {
+                None
+            }
+        };
+        if status(other) != Some(0x14) {
+            return Err("SET_POWERED on an untrusted socket must be PERMISSION_DENIED");
+        }
+        if status(trusted) != Some(0x0d) {
+            return Err("SET_POWERED on a trusted socket must reach its parameter check");
+        }
+
+        // NEW_LINK_KEY, then INDEX_ADDED.
+        let key = [0x09u8, 0x00, 0xfe, 0xff, 0x01, 0x00, 0x00];
+        let added = [0x04u8, 0x00, 0xfe, 0xff, 0x00, 0x00];
+        narf_filesystem::bluetooth::publish_mgmt_event(&key);
+        narf_filesystem::bluetooth::publish_mgmt_event(&added);
+        let mut event = [0u8; 16];
+        if recv(other, &mut event, 0) != Some(6) || event[..6] != added {
+            return Err("an untrusted socket must get INDEX_ADDED and no key");
+        }
+        if recv(other, &mut event, 0) != Some(EAGAIN) {
+            return Err("an untrusted socket got more than INDEX_ADDED");
+        }
+        if recv(trusted, &mut event, 0) != Some(7) || event[..7] != key {
+            return Err("a trusted socket must get NEW_LINK_KEY");
+        }
+        if recv(trusted, &mut event, 0) != Some(6) || event[..6] != added {
+            return Err("a trusted socket must get INDEX_ADDED");
+        }
+        close(trusted);
+        close(other);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_mgmt_trust
+);
+
+/// `bt_sock_create`: outside the initial network namespace the family is
+/// EAFNOSUPPORT, before the protocol is looked at.
+#[cfg(feature = "container")]
+fn smoke_abi_socket_bluetooth_needs_initial_netns() -> TestResult {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    with_setup(|| {
+        close(open(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)?);
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != Some(0) {
+            return Err("unshare(CLONE_NEWNET) failed");
+        }
+        // HCI, L2CAP, a protocol past BT_MAX_PROTO.
+        for (kind, proto) in [(SOCK_RAW, BTPROTO_HCI), (SOCK_SEQPACKET, 0), (SOCK_RAW, 99)] {
+            if sys(Syscall::SocketOpen, a2(AF_BLUETOOTH, kind, proto)) != Some(EAFNOSUPPORT) {
+                return Err("AF_BLUETOOTH in a new network namespace must be EAFNOSUPPORT");
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_needs_initial_netns
+);
+
 /// L2CAP/RFCOMM/SCO protocol-family surface: per-protocol socket-type rules
 /// (ESOCKTNOSUPPORT), sockaddr bind, and a hardware-gated connect that fails.
 fn smoke_abi_socket_bluetooth_conn_family() -> TestResult {

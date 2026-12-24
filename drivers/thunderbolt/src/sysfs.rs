@@ -315,7 +315,8 @@ pub fn retimer_attrs(
 
 use alloc::sync::Arc;
 use narf_filesystem::sysfs::{
-    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr, Kobject,
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
+    kobject_remove_attr, Kobject,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -336,6 +337,17 @@ fn devices_dir() -> Arc<Kobject> {
 
 fn const_attr(node: &Kobject, name: &'static str, value: String) {
     kobject_add_attr(node, name, move || value.clone());
+}
+
+/// Remove a published directory. An open file or directory keeps its
+/// node, so the attributes that act on the route are removed first: they
+/// must not reach the device that is at the route next.
+fn withdraw(devices: &Kobject, name: &str) {
+    if let Some(node) = devices.get_child(name) {
+        kobject_remove_attr(&node, "authorized");
+        kobject_remove_attr(&node, "key");
+    }
+    devices.remove_child(name);
 }
 
 /// Publish (or refresh) domain `domain`'s sysfs directories from
@@ -502,7 +514,7 @@ pub fn publish_domain(domain: &Domain) {
     let mut published = PUBLISHED.lock();
     if let Some((_, old)) = published.iter_mut().find(|(d, _)| *d == id) {
         for stale in old.iter().filter(|n| !names.contains(n)) {
-            devices.remove_child(stale);
+            withdraw(&devices, stale);
         }
         *old = names;
     } else {
@@ -517,7 +529,7 @@ pub fn unpublish_domain(id: u32) {
     if let Some(pos) = published.iter().position(|(d, _)| *d == id) {
         let (_, names) = published.remove(pos);
         for name in &names {
-            devices.remove_child(name);
+            withdraw(&devices, name);
         }
     }
 }

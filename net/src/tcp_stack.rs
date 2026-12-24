@@ -492,11 +492,11 @@ fn rx_handler_with(
     // queue sees only that queue's frames (`xsk_rcv_check`).
     let (verdict, len) = if native {
         (
-            crate::bypass::classifier::classify_after_xdp_on(bypass_iface, frame, queue),
+            crate::bypass::classifier::classify_after_xdp_on(net_ns_id, bypass_iface, frame, queue),
             frame.len(),
         )
     } else {
-        crate::bypass::classifier::classify_on(bypass_iface, frame, queue)
+        crate::bypass::classifier::classify_on(net_ns_id, bypass_iface, frame, queue)
     };
     match verdict {
         crate::bypass::classifier::Verdict::Consumed => return,
@@ -704,7 +704,8 @@ fn dispatch_l3_proto(
             // gated on the ingress interface's forwarding sysctl
             // (default off: silent drop, as a non-forwarding host).
             // Multicast (ff00::/8: NDP/RA/MLD) and loopback (::1)
-            // always pass to local delivery. NOTE: this calls
+            // always pass to local delivery, where `rx_frame` drops a
+            // `::1` that did not arrive on `lo`. NOTE: this calls
             // `rx_frame`, not `rx_frame_l2` — the `L2Dst` threading
             // lives on open draft #2038 and does not exist on main
             // yet; switching the arm once #2038 lands is a one-line
@@ -911,8 +912,12 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     {
         let decided = ctx.packet();
         if let Some((ip, _)) = parse_ipv4(decided) {
-            // `ip_route_input_slow` → `fib_validate_source`, for local
+            // `ip_route_input_slow` → `martian_source` /
+            // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
+            if crate::ip_local::is_loopback_martian(iface_in, ip.src_ip, ip.dst_ip) {
+                return;
+            }
             if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {
                 RP_FILTER_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return;

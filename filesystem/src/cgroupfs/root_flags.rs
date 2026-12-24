@@ -35,7 +35,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{caller_pid, cgroup_namespace_of, initial_cgroup_namespace, Cgroup};
+use super::{caller_pid, cgroup_namespace_of, initial_cgroup_namespace, Cgroup, CgroupNamespace};
 use crate::FsError;
 
 /// `CGRP_ROOT_NS_DELEGATE`.
@@ -148,50 +148,40 @@ fn is_descendant(cg: &Arc<Cgroup>, ancestor: &Arc<Cgroup>) -> bool {
     false
 }
 
-/// `cgroup_file_write`'s delegation check: with `nsdelegate`, a writer
-/// inside a cgroup namespace may write only the delegatable files of its
-/// namespace root.
-///
-/// LINUX-GAP: Linux judges by the namespace the file was opened in
-/// (`ctx->ns`); NARF has no per-open cgroup context and uses the writer's
-/// namespace at the time of the write.
-pub(super) fn check_file_write(cg: &Arc<Cgroup>, file: &str) -> Result<(), FsError> {
-    check_file_write_by(caller_pid(), cg, file)
-}
-
-fn check_file_write_by(writer: Option<u64>, cg: &Arc<Cgroup>, file: &str) -> Result<(), FsError> {
+/// `cgroup_file_write`'s delegation check: with `nsdelegate`, a file opened
+/// inside the cgroup namespace `ns` is writable only if it is not one of the
+/// namespace root's, or is a delegatable one. `None` is the kernel itself.
+pub(super) fn check_file_write(
+    ns: Option<&Arc<CgroupNamespace>>,
+    cg: &Arc<Cgroup>,
+    file: &str,
+) -> Result<(), FsError> {
     if flags() & NS_DELEGATE == 0 || DELEGATABLE.contains(&file) {
         return Ok(());
     }
-    let Some(pid) = writer else {
+    let Some(ns) = ns else {
         return Ok(());
     };
-    let ns = cgroup_namespace_of(pid);
-    if !Arc::ptr_eq(&ns, &initial_cgroup_namespace()) && Arc::ptr_eq(&ns.root, cg) {
+    if !Arc::ptr_eq(ns, &initial_cgroup_namespace()) && Arc::ptr_eq(&ns.root, cg) {
         return Err(FsError::OperationNotPermitted);
     }
     Ok(())
 }
 
 /// `cgroup_procs_write_permission`'s delegation check: with `nsdelegate`,
-/// the writer must see both the source and the destination cgroup from its
-/// cgroup namespace, else `ENOENT`.
-pub(super) fn check_migration(src: &Arc<Cgroup>, dst: &Arc<Cgroup>) -> Result<(), FsError> {
-    check_migration_by(caller_pid(), src, dst)
-}
-
-fn check_migration_by(
-    writer: Option<u64>,
+/// both the source and the destination cgroup must be visible in the cgroup
+/// namespace `ns`, else `ENOENT`. `None` is the kernel itself.
+pub(super) fn check_migration(
+    ns: Option<&Arc<CgroupNamespace>>,
     src: &Arc<Cgroup>,
     dst: &Arc<Cgroup>,
 ) -> Result<(), FsError> {
     if flags() & NS_DELEGATE == 0 {
         return Ok(());
     }
-    let Some(pid) = writer else {
+    let Some(ns) = ns else {
         return Ok(());
     };
-    let ns = cgroup_namespace_of(pid);
     if !is_descendant(src, &ns.root) || !is_descendant(dst, &ns.root) {
         return Err(FsError::NotFound);
     }
@@ -242,44 +232,44 @@ fn smoke_cgroup2_nsdelegate_boundary() -> narf_kernel_test::TestResult {
     let host = super::root();
     let nsroot = Cgroup::new_child(String::from("t_nsdelegate"), host.clone());
     let inner = Cgroup::new_child(String::from("t_nsdelegate_inner"), nsroot.clone());
-    let (inside, outside) = (3_300_000_090u64, 3_300_000_091u64);
-    super::install_cgroup_namespace(inside, super::CgroupNamespace::new(nsroot.clone()));
+    let (inside, outside) = (
+        CgroupNamespace::new(nsroot.clone()),
+        initial_cgroup_namespace(),
+    );
     let saved = __set_flags_for_test(NS_DELEGATE);
     let r = (|| {
-        let w = Some(inside);
-        if check_file_write_by(w, &nsroot, "cgroup.max.depth")
-            != Err(FsError::OperationNotPermitted)
-            || check_file_write_by(w, &nsroot, "memory.max") != Err(FsError::OperationNotPermitted)
+        let (w, outside) = (Some(&inside), Some(&outside));
+        if check_file_write(w, &nsroot, "cgroup.max.depth") != Err(FsError::OperationNotPermitted)
+            || check_file_write(w, &nsroot, "memory.max") != Err(FsError::OperationNotPermitted)
         {
             return Err("a non-delegatable file of the namespace root was writable inside it");
         }
-        if check_file_write_by(w, &nsroot, "cgroup.procs").is_err()
-            || check_file_write_by(w, &nsroot, "cgroup.subtree_control").is_err()
-            || check_file_write_by(w, &inner, "cgroup.max.depth").is_err()
-            || check_file_write_by(Some(outside), &nsroot, "cgroup.max.depth").is_err()
+        if check_file_write(w, &nsroot, "cgroup.procs").is_err()
+            || check_file_write(w, &nsroot, "cgroup.subtree_control").is_err()
+            || check_file_write(w, &inner, "cgroup.max.depth").is_err()
+            || check_file_write(outside, &nsroot, "cgroup.max.depth").is_err()
         {
             return Err("a delegatable, descendant or outside write was refused");
         }
-        if check_migration_by(w, &inner, &host) != Err(FsError::NotFound)
-            || check_migration_by(w, &host, &inner) != Err(FsError::NotFound)
+        if check_migration(w, &inner, &host) != Err(FsError::NotFound)
+            || check_migration(w, &host, &inner) != Err(FsError::NotFound)
         {
             return Err("a migration across the namespace edge was not ENOENT");
         }
-        if check_migration_by(w, &inner, &nsroot).is_err()
-            || check_migration_by(Some(outside), &inner, &host).is_err()
+        if check_migration(w, &inner, &nsroot).is_err()
+            || check_migration(outside, &inner, &host).is_err()
         {
             return Err("a migration inside the namespace, or from outside it, was refused");
         }
         __set_flags_for_test(0);
-        if check_file_write_by(w, &nsroot, "cgroup.max.depth").is_err()
-            || check_migration_by(w, &inner, &host).is_err()
+        if check_file_write(w, &nsroot, "cgroup.max.depth").is_err()
+            || check_migration(w, &inner, &host).is_err()
         {
             return Err("delegation boundaries applied without nsdelegate");
         }
         Ok(())
     })();
     __set_flags_for_test(saved);
-    super::TASK_NS_ROOT.lock().remove(&inside);
     match r {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),

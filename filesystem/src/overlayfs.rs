@@ -3020,6 +3020,20 @@ impl FileOps for OverlayFile {
         }))
     }
 
+    fn prepare_shared_mmap<'a>(&'a self, offset: u64, len: usize) -> Option<FsFuture<'a, ()>> {
+        let file = self.active();
+        let waits = file.prepare_shared_mmap(offset, len).is_some();
+        waits.then(|| -> FsFuture<'a, ()> {
+            Box::pin(async move {
+                let next = file.prepare_shared_mmap(offset, len);
+                match next {
+                    Some(prepared) => prepared.await,
+                    None => Ok(()),
+                }
+            })
+        })
+    }
+
     /// Pin whichever layer is active at publication. A later copy-up (a
     /// write through this same overlay file) flips `active()` for the
     /// read/write path only; it must not retarget faults in a mapping that

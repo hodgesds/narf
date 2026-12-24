@@ -16,6 +16,7 @@
 //! module answers which `(devid, physical)` locations cover a logical byte and
 //! how far that mapping stays contiguous.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
@@ -83,7 +84,8 @@ pub struct ChunkMapEntry {
     pub stripes: Vec<ChunkStripe>,
 }
 
-/// The logical→physical translation table, ordered for lookup.
+/// The logical→physical translation table: disjoint chunks sorted by logical
+/// start, so a translation is a binary search (Linux keeps an rb-tree).
 #[derive(Clone, Debug, Default)]
 pub struct ChunkMap {
     entries: Vec<ChunkMapEntry>,
@@ -116,15 +118,25 @@ impl ChunkMap {
 
     /// Register a freshly-allocated SINGLE chunk mapping.
     pub fn add_entry(&mut self, logical_start: u64, length: u64, devid: u64, physical: u64) {
-        self.entries.push(ChunkMapEntry {
-            logical_start,
-            length,
-            chunk_type: 0,
-            stripe_len: length,
-            profile: ChunkProfile::Single,
-            sub_stripes: 1,
-            stripes: alloc::vec![ChunkStripe { devid, physical }],
-        });
+        let at = self.insert_at(logical_start);
+        self.entries.insert(
+            at,
+            ChunkMapEntry {
+                logical_start,
+                length,
+                chunk_type: 0,
+                stripe_len: length,
+                profile: ChunkProfile::Single,
+                sub_stripes: 1,
+                stripes: alloc::vec![ChunkStripe { devid, physical }],
+            },
+        );
+    }
+
+    /// Where a chunk starting at `logical_start` sorts in `entries`.
+    fn insert_at(&self, logical_start: u64) -> usize {
+        self.entries
+            .partition_point(|e| e.logical_start < logical_start)
     }
 
     /// Register a freshly-allocated on-disk chunk item. Keeping this path on the
@@ -386,11 +398,12 @@ impl ChunkMap {
     }
 
     fn entry(&self, logical: u64) -> Result<&ChunkMapEntry, FsError> {
+        // The last chunk starting at or before `logical`.
         self.entries
-            .iter()
-            .find(|e| {
-                logical >= e.logical_start && logical < e.logical_start.saturating_add(e.length)
-            })
+            .partition_point(|e| e.logical_start <= logical)
+            .checked_sub(1)
+            .map(|i| &self.entries[i])
+            .filter(|e| logical < e.logical_start.saturating_add(e.length))
             .ok_or(FsError::NotFound)
     }
 
@@ -506,17 +519,22 @@ impl ChunkMap {
         // chunk(s): re-inserting the identical item is the normal mount
         // path, not an overlap. A same-range item that disagrees, or any
         // other overlapping range, is still corruption.
-        if self.entries.iter().any(|existing| existing == &entry) {
-            return Ok(());
+        // The map is sorted and disjoint, so only the neighbours of the
+        // insertion point can equal or overlap the new chunk.
+        let at = self.insert_at(logical_start);
+        if let Some(next) = self.entries.get(at) {
+            if next == &entry {
+                return Ok(());
+            }
+            if next.logical_start < end {
+                return Err(FsError::InvalidData);
+            }
         }
-        if self.entries.iter().any(|existing| {
-            logical_start < existing.logical_start.saturating_add(existing.length)
-                && existing.logical_start < end
-        }) {
+        if at > 0 && ranges_overlap(&self.entries[at - 1], &entry) {
             return Err(FsError::InvalidData);
         }
 
-        self.entries.push(entry);
+        self.entries.insert(at, entry);
         Ok(())
     }
 
@@ -526,37 +544,62 @@ impl ChunkMap {
     /// walking the chunk tree.
     pub fn seed_from_sys_array(sys: &[u8]) -> Result<Self, FsError> {
         let mut map = ChunkMap::new();
-        let mut pos = 0usize;
-        while pos < sys.len() {
-            // Each record is a disk_key followed by a variable-length chunk.
-            let key = BtrfsKey::decode(sys, pos)?;
-            if key.item_type != CHUNK_ITEM_KEY {
-                return Err(FsError::InvalidData);
-            }
-            let chunk_off = pos + DISK_KEY_SIZE;
-            if chunk_off + CHUNK_HEADER_SIZE > sys.len() {
-                return Err(FsError::InvalidData);
-            }
-            let num_stripes = le16(sys, chunk_off + 44)?;
-            let chunk_len = CHUNK_HEADER_SIZE
-                + STRIPE_SIZE
-                    .checked_mul(num_stripes as usize)
-                    .ok_or(FsError::InvalidData)?;
-            let chunk_end = chunk_off
-                .checked_add(chunk_len)
-                .ok_or(FsError::InvalidData)?;
-            if chunk_end > sys.len() {
-                return Err(FsError::InvalidData);
-            }
-            // key.offset is the logical start of the chunk.
-            map.insert_chunk_item(key.offset, &sys[chunk_off..chunk_end])?;
-            pos = chunk_end;
-        }
+        for_each_sys_chunk(sys, |logical, chunk| map.insert_chunk_item(logical, chunk))?;
         if map.is_empty() {
             return Err(FsError::InvalidData);
         }
         Ok(map)
     }
+}
+
+/// Call `visit` with the logical start and item body of every chunk in a
+/// superblock's `sys_chunk_array`.
+fn for_each_sys_chunk(
+    sys: &[u8],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    let mut pos = 0usize;
+    while pos < sys.len() {
+        // Each record is a disk_key followed by a variable-length chunk.
+        let key = BtrfsKey::decode(sys, pos)?;
+        if key.item_type != CHUNK_ITEM_KEY {
+            return Err(FsError::InvalidData);
+        }
+        let chunk_off = pos + DISK_KEY_SIZE;
+        if chunk_off + CHUNK_HEADER_SIZE > sys.len() {
+            return Err(FsError::InvalidData);
+        }
+        let num_stripes = le16(sys, chunk_off + 44)?;
+        let chunk_len = CHUNK_HEADER_SIZE
+            + STRIPE_SIZE
+                .checked_mul(num_stripes as usize)
+                .ok_or(FsError::InvalidData)?;
+        let chunk_end = chunk_off
+            .checked_add(chunk_len)
+            .ok_or(FsError::InvalidData)?;
+        if chunk_end > sys.len() {
+            return Err(FsError::InvalidData);
+        }
+        // key.offset is the logical start of the chunk.
+        visit(key.offset, &sys[chunk_off..chunk_end])?;
+        pos = chunk_end;
+    }
+    Ok(())
+}
+
+/// The devices, devid to device UUID (`btrfs_stripe.dev_uuid`), that hold a
+/// stripe of a chunk in a superblock's `sys_chunk_array`.
+pub(crate) fn sys_array_devices(sys: &[u8]) -> Result<BTreeMap<u64, [u8; 16]>, FsError> {
+    let mut devices = BTreeMap::new();
+    for_each_sys_chunk(sys, |_, chunk| {
+        for stripe in chunk[CHUNK_HEADER_SIZE..].chunks_exact(STRIPE_SIZE) {
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&stripe[16..]);
+            devices.insert(le64(stripe, 0)?, uuid);
+        }
+        Ok(())
+    })?;
+    Ok(devices)
 }
 
 /// Whether two chunks claim any of the same logical range (#3611).
@@ -787,5 +830,39 @@ mod insert_tests {
         // Adjacent chunk is fine.
         map.insert_chunk_item(16 << 20, &overlapping).unwrap();
         assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn lookup_is_independent_of_insertion_order() {
+        const M: u64 = 1 << 20;
+        let mut map = ChunkMap::new();
+        // Chunks at 40, 8, 24 and 16 MiB, 8 MiB each; 32..40 is unmapped.
+        for (start, physical) in [(40, 400), (8, 80), (24, 240)] {
+            map.insert_chunk_item(start * M, &chunk_item(8 * M, physical * M))
+                .unwrap();
+        }
+        map.add_entry(16 * M, 8 * M, 1, 160 * M);
+        for (logical, physical) in [
+            (8 * M, 80 * M),
+            (16 * M - 1, 88 * M - 1),
+            (16 * M, 160 * M),
+            (24 * M + 5, 240 * M + 5),
+            (48 * M - 1, 408 * M - 1),
+        ] {
+            assert_eq!(map.map_logical(logical), Ok(physical));
+        }
+        for hole in [0, 8 * M - 1, 32 * M, 40 * M - 1, 48 * M, u64::MAX] {
+            assert_eq!(map.map_logical(hole), Err(FsError::NotFound));
+        }
+        // Overlap with either neighbour, or swallowing one, is refused.
+        for (start, len) in [(30, 4), (36, 8), (32, 32), (0, 64)] {
+            assert_eq!(
+                map.insert_chunk_item(start * M, &chunk_item(len * M, 900 * M)),
+                Err(FsError::InvalidData)
+            );
+        }
+        map.insert_chunk_item(32 * M, &chunk_item(8 * M, 320 * M))
+            .unwrap();
+        assert_eq!(map.logical_end(), 48 * M);
     }
 }

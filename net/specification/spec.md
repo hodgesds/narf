@@ -724,9 +724,11 @@ under the registry lock and invokes it after releasing the lock, matching the
 re-entry rules of `register`.
 
 Removing an interface also discards its IPv4 address, mask, gateway and DNS
-binding, along with its UDP socket state and pending ARP work. Re-registering
-the same name starts without the removed device's binding; another
-interface's configuration is unaffected.
+binding, along with its UDP socket state and pending ARP work. Its IPv4 and
+IPv6 addresses, the routes out of it, its IPv6 neighbours, routers and packets
+waiting for one, and its bridge port (`br_device_event`) go too. Re-registering
+the same name starts without any of these; another interface's configuration is
+unaffected.
 
 `retire_for_rebind(name)` handles a driver recovery that Linux performs
 without unregistering the `net_device` (mac80211 `ieee80211_restart_hw`). It
@@ -908,7 +910,10 @@ re-inserted (`vlan_reinsert`), so `install_rx_handler` fixtures keep seeing
 wire bytes; the bytes-only entries are unchanged. The stack honours the
 metadata as Linux does: the bypass claims see `queue` (a socket bound to
 another queue of the interface does not take the frame, `xsk_rcv_check`;
-`classifier::classify_on` / `classify_after_xdp_on`); AF_PACKET hooks
+`classifier::classify_on` / `classify_after_xdp_on`, which also take the
+device's network namespace: `XdpSocket::bind_in(net_ns_id, name, queue)` finds
+the device there, and the socket's flow claim matches, and its software transmit
+(`iface::send_on_in`) uses, a device in that namespace only); AF_PACKET hooks
 (`raw_sock::netif_receive_meta`) see the hardware tag as `skb->vlan_tci`
 without re-parsing the frame, `SKF_AD_QUEUE` reads `queue + 1`
 (`skb->queue_mapping`), `SKF_AD_RXHASH` reads `rx_hash`, and
@@ -1812,6 +1817,12 @@ is the source. `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
+Received packets with a loopback address are martians unless they arrived on
+the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
+after PRE_ROUTING, before the delivery-or-forward decision
+(`ip_route_input_slow` with `route_localnet` = 0, which has no switch here),
+and IPv6 input drops a `::1` source or destination, and a v4-mapped source on
+any device (`ip6_rcv_core`). Packet taps still see them.
 `iface::is_local_addr_in(ns, ip)` reports whether `ip` is one of the
 namespace's addresses (or in 127.0.0.0/8); `iface::is_broadcast_in(ns, ip)`
 reports the limited broadcast or a local subnet's `prefix | ~mask` for
@@ -1874,6 +1885,11 @@ an established child that finds the accept queue full — including via
 pruned by `accept`/`listen_has_pending`, and removing a listener
 (close, shutdown, disconnect) resets and reaps every not-yet-accepted
 child while accepted connections are untouched.
+A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
+IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
+initial sequence number plus one is answered with a reset, one outside the
+64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
+check is ignored, and none of these changes the child.
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.
@@ -2006,7 +2022,11 @@ first send, and expose Linux `SOL_NETLINK` membership and feature-option
 round trips. Group membership is not limited to the legacy 32-bit
 `sockaddr_nl.nl_groups` mask; `NETLINK_ADD_MEMBERSHIP`,
 `NETLINK_DROP_MEMBERSHIP`, and `NETLINK_LIST_MEMBERSHIPS` retain and report
-the full group-number bitmap. Explicit port IDs are unique within each netlink protocol.
+the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
+CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
+families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
+route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
+(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol.
 When `NETLINK_PKTINFO` is enabled, `recvmsg` emits a `SOL_NETLINK` /
 `NETLINK_PKTINFO` control message whose `nl_pktinfo.group` identifies the
 multicast group of the datagram actually dequeued (zero for unicast replies).
@@ -3114,6 +3134,25 @@ nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
 registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
+
+### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
+
+`tun_set_iff(name, flags, &TunCaller) -> (id, name)` runs under `rtnl_lock` in
+the network namespace the tun file was opened in. A device of that namespace is
+attached to: -EBUSY with `IFF_TUN_EXCL`, -EINVAL for another kind or another
+`IFF_MULTI_QUEUE`, -EPERM when it was given to a user or group the caller is not
+(`tun_not_capable`; CAP_NET_ADMIN over the namespace passes, and a device given
+to nobody has no limit), -EBUSY when a single-queue device has its file, -E2BIG
+past 256 files. Otherwise the device is created, which needs CAP_NET_ADMIN
+(-EPERM) and a name `dev_valid_name` takes (-EINVAL); interface names are unique
+across namespaces, so one in use elsewhere is -EEXIST. `tun_detach(id)` ends an
+attachment: with the last one the queued packets go, and the device too unless
+`tun_set_persist` kept it; a kept device has no carrier until a file attaches
+again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`
+gets an `RTM_NEWLINK` for a device created and an `RTM_DELLINK` for one removed.
+
+`iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
+with -ENFILE.
 
 ### CAN devices and PF_CAN (`can`, Linux `net/can`, `drivers/net/can`)
 

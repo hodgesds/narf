@@ -4218,6 +4218,22 @@ fn encode_cpio_newc(entries: &[(&str, &[u8])]) -> Vec<u8> {
     encode_cpio_newc_with_modes(&entries)
 }
 
+/// [`encode_cpio_newc`] for the initramfs of a bootable image, which has the
+/// programs too: at the top, in `bin`, and the ELF interpreter in `lib`. Those
+/// are executable.
+fn encode_boot_initramfs(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let is_program =
+        |name: &str| !name.contains('/') || name.starts_with("bin/") || name.starts_with("lib/ld-");
+    let entries = entries
+        .iter()
+        .map(|(name, data)| {
+            let mode = if is_program(name) { 0o100755 } else { 0o100644 };
+            (*name, *data, mode)
+        })
+        .collect::<Vec<_>>();
+    encode_cpio_newc_with_modes(&entries)
+}
+
 /// Parse `XTASK_STAGE_BIN=/host/path[:guest/path]` for `run-interactive`.
 ///
 /// The boot-init fixture mounts baked filesystems over a handful of rootfs
@@ -4285,6 +4301,20 @@ mod cpio_tests {
     fn explicitly_executable_entries_keep_their_mode() {
         let archive = encode_cpio_newc_with_modes(&[("bin/tool", b"elf", 0o100755)]);
         assert_eq!(first_mode(&archive), 0o100755);
+    }
+
+    #[test]
+    fn boot_initramfs_programs_are_executable() {
+        for (name, mode) in [
+            ("init", 0o100755),
+            ("bin/cat", 0o100755),
+            ("lib/ld-musl-x86_64.so.1", 0o100755),
+            ("lib/modules/narf_test_module.ko", 0o100644),
+            ("lib/firmware/blob", 0o100644),
+        ] {
+            let archive = encode_boot_initramfs(&[(name, b"data")]);
+            assert_eq!(first_mode(&archive), mode, "{name}");
+        }
     }
 
     #[test]
@@ -17766,7 +17796,7 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
     for (path, bytes) in &fw_initramfs {
         cpio_entries.push((path.as_str(), bytes.as_slice()));
     }
-    let cpio = encode_cpio_newc(&cpio_entries);
+    let cpio = encode_boot_initramfs(&cpio_entries);
     let cpio_path = boot_dir.join("initramfs.cpio");
     std::fs::write(&cpio_path, &cpio)
         .with_context(|| format!("writing initramfs CPIO to {}", cpio_path.display()))?;

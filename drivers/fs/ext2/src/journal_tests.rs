@@ -2208,6 +2208,67 @@ kernel_test_in!(
     smoke_ext4_orphan_drain_commits_between_transactions
 );
 
+/// A release that fails is its own inode's trouble (`ext4_evict_inode`
+/// returns nothing): the sync that ran it still commits everything else, the
+/// inode stays on the on-disk orphan record, and the unmount marks the
+/// filesystem as having errors rather than leaving the log to replay. An
+/// unlink that releases its file at once records the failure as well.
+fn smoke_ext4_failed_release_does_not_stop_a_sync() -> TestResult {
+    use crate::superblock::incompat;
+    for open in [true, false] {
+        let Some((device, volume)) = journaled_rw_volume() else {
+            return TestResult::Fail("mount failed");
+        };
+        let root = volume.root();
+        let Ok(victim) = run(root.create("victim")) else {
+            return TestResult::Fail("create failed");
+        };
+        let ino = victim.ino() as u32;
+        if run(victim.write(0, b"victim")).is_err() || run(victim.fsync(false)).is_err() {
+            return TestResult::Fail("write failed");
+        }
+        // Its second block lies past the end of the filesystem.
+        {
+            let _guard = run(volume.lock_inode_updates_writeback());
+            let Ok(mut inode) = run(volume.read_inode(ino)) else {
+                return TestResult::Fail("inode read failed");
+            };
+            inode.block[1] = 0x00FF_0000;
+            if run(volume.write_inode(ino, &inode)).is_err() {
+                return TestResult::Fail("inode write failed");
+            }
+        }
+        let victim = open.then_some(victim);
+        if run(root.unlink("victim")) != Ok(()) {
+            return TestResult::Fail("the unlink itself worked and must say so");
+        }
+        if run(root.create("other")).is_err() {
+            return TestResult::Fail("create failed");
+        }
+        drop(victim);
+        if run(root.syncfs()) != Ok(()) || volume.has_running_blocks() || volume.orphans_queued() {
+            return TestResult::Fail("a failed release stopped a sync from committing");
+        }
+        if !matches!(run(volume.read_inode(ino)), Ok(inode) if inode.links_count == 0) {
+            return TestResult::Fail("an inode without a name must be left with no links");
+        }
+        if open && run(volume.last_orphan()) != Ok(ino) {
+            return TestResult::Fail("an inode not released must stay on the orphan record");
+        }
+        if run(volume.mark_clean()).is_err() || sb_feature(&device, 0x60) & incompat::RECOVER != 0 {
+            return TestResult::Fail("the unmount must finish after a failed release");
+        }
+        if sb_state(&device.snapshot()) & 0x2 == 0 {
+            return TestResult::Fail("a failed release must be recorded as an error");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_failed_release_does_not_stop_a_sync
+);
+
 /// #3587's named missing fixture: a linked truncate far past the
 /// journal transaction limit. With the limit shrunk to 8 blocks
 /// the planner frees one block per chunk and commits between
@@ -2659,4 +2720,38 @@ fn smoke_ext4_mark_clean_drains_queued_orphans() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_mark_clean_drains_queued_orphans
+);
+
+/// Two orphans dropped newest first and released oldest first: releasing the
+/// older one takes it off the list, and the newer one must then not put it
+/// back as the head from the `NEXT_ORPHAN` its dropped node still had.
+fn smoke_ext4_orphan_del_uses_the_current_next_orphan() -> TestResult {
+    let Some((device, volume)) = journaled_rw_volume() else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let (Ok(older), Ok(newer)) = (run(root.create("older")), run(root.create("newer"))) else {
+        return TestResult::Fail("create failed");
+    };
+    let (ino_older, ino_newer) = (older.ino() as u32, newer.ino() as u32);
+    if run(root.unlink("older")).is_err() || run(root.unlink("newer")).is_err() {
+        return TestResult::Fail("unlink failed");
+    }
+    match run(volume.read_inode(ino_newer)) {
+        Ok(inode) if inode.dtime == ino_older && run(volume.last_orphan()) == Ok(ino_newer) => {}
+        _ => return TestResult::Fail("the newer orphan must head the list and name the older"),
+    }
+    drop(newer);
+    drop(older);
+    if run(root.syncfs()).is_err() {
+        return TestResult::Fail("syncfs failed");
+    }
+    if run(volume.last_orphan()) != Ok(0) || sb_feature(&device, 0xE8) != 0 {
+        return TestResult::Fail("a released orphan was put back on the on-disk list");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_orphan_del_uses_the_current_next_orphan
 );

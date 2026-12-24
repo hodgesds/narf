@@ -213,6 +213,53 @@ fn smoke_nvme_admin_passthrough_identify() -> TestResult {
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_admin_passthrough_identify);
 
+/// The controller's Commands Supported and Effects log decides which I/O
+/// commands need no privilege: QEMU lists Read and Write as supported, and
+/// no vendor command.
+fn smoke_nvme_effects_log() -> TestResult {
+    use super::chardev::{EFFECTS_CSUPP, EFFECTS_LBCC};
+    use super::Controller;
+    use narf_bus::x86_64::ECAM_DEFAULT_BASE;
+    use narf_bus::{bootstrap_registry_authority, claim_device_cap, devices, BusKind};
+    // SAFETY: ECAM is identity-mapped; bus::init is idempotent.
+    let _ = unsafe { narf_bus::init(ECAM_DEFAULT_BASE) };
+    let devs = devices();
+    let nvme_dev = devs.iter().find(|d| {
+        matches!(d.kind, BusKind::Pcie { .. }) && d.id.vendor == 0x1B36 && d.id.device == 0x0010
+    });
+    let Some(dev) = nvme_dev.copied() else {
+        return TestResult::Skip("no QEMU NVMe controller in this flavour");
+    };
+    let authority = bootstrap_registry_authority();
+    let (_handle, dev_cap) = match claim_device_cap(&authority, dev.addr) {
+        Ok(ok) => ok,
+        Err(_) => return TestResult::Fail("claim_device_cap failed for NVMe"),
+    };
+    let mut ctrl = Controller::from_device(dev);
+    // As after a log that never came: bring-up forgets it.
+    ctrl.io_effects = Some(alloc::vec::Vec::new());
+    if ctrl.bring_up(&dev_cap).is_err() {
+        return TestResult::Fail("Controller::bring_up failed");
+    }
+    if ctrl
+        .identify
+        .is_none_or(|i| i.lpa & super::LPA_CMD_EFFECTS_LOG == 0)
+    {
+        return TestResult::Skip("this QEMU has no command effects log");
+    }
+    if ctrl.io_command_effects(0x02) != EFFECTS_CSUPP {
+        return TestResult::Fail("Read must be supported and change nothing");
+    }
+    if ctrl.io_command_effects(0x01) != EFFECTS_CSUPP | EFFECTS_LBCC {
+        return TestResult::Fail("Write must be supported and change blocks");
+    }
+    if ctrl.io_command_effects(0xc0) & EFFECTS_CSUPP != 0 {
+        return TestResult::Fail("a vendor command must not be listed as supported");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_effects_log);
+
 fn smoke_nvme_io_round_trip() -> TestResult {
     // End-to-end NVMe I/O: bring up, create one I/O queue pair,
     // write a 512-byte pattern at LBA 0, read it back, compare.
@@ -1099,6 +1146,24 @@ fn smoke_nvme_rescan_no_change_qemu() -> TestResult {
     }
     if ctrl.namespaces().len() != before {
         return TestResult::Fail("rescan changed the namespace set without reporting it");
+    }
+    // A recorded block size that is out of date is a change, and reaches the
+    // gate-free data path's snapshot too.
+    let Some(ns) = ctrl.namespaces.first_mut() else {
+        return TestResult::Skip("the QEMU controller has no namespace");
+    };
+    let lba_bytes = ns.lba_bytes;
+    ns.lba_bytes = lba_bytes * 2;
+    ctrl.io_path_dirty = false;
+    ctrl.geometry_unknown = true;
+    if !matches!(ctrl.rescan_namespaces(), Ok(true)) {
+        return TestResult::Fail("rescan did not report a changed block size");
+    }
+    if ctrl.namespaces()[0].lba_bytes != lba_bytes {
+        return TestResult::Fail("rescan did not correct the block size");
+    }
+    if !ctrl.io_path_dirty || ctrl.geometry_unknown {
+        return TestResult::Fail("rescan must refresh the data path and settle the geometry");
     }
     TestResult::Pass
 }

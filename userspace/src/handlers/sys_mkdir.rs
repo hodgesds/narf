@@ -230,6 +230,8 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, start: WalkS
         // copy first.
         Some(Err(narf_filesystem::FsError::Overflow)) => ctx.set_return(errno_ret(EOVERFLOW)),
         Some(Err(narf_filesystem::FsError::NotFound)) => ctx.set_return(errno_ret(ENOENT)),
+        // `cgroup_mkdir` in a cgroup that was removed.
+        Some(Err(narf_filesystem::FsError::NoDevice)) => ctx.set_return(errno_ret(ENODEV)),
         Some(Err(narf_filesystem::FsError::Io(_))) => ctx.set_return(errno_ret(EIO)),
         // `ext4_mkdir`: the parent is at `EXT4_DIR_LINK_MAX` without
         // `dir_nlink` (EMLINK); a damaged parent (EFSCORRUPTED / EFSBADCRC).

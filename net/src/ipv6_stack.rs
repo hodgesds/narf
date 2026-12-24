@@ -596,6 +596,17 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     PMTU.lock().retain(|(ns, _), _| *ns != net_ns_id);
 }
 
+/// Drop the packets that wait for a neighbour on an interface that is
+/// unregistered.
+pub(crate) fn remove_interface(iface_name: &str) {
+    PENDING_UDP6
+        .lock()
+        .retain(|packet| packet.iface != iface_name);
+    PENDING_ICMP6
+        .lock()
+        .retain(|packet| packet.iface != iface_name);
+}
+
 #[doc(hidden)]
 pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16]) -> bool {
     queue_udp6(PendingUdp6 {
@@ -1890,6 +1901,10 @@ fn rx_frame_l2_at_csum(
         Err(_) => return false,
     };
     if frame_after_eth.len() < IPV6_HDR_LEN + ip.payload_length as usize {
+        return false;
+    }
+    // `ip6_rcv_core`, before anything looks at the payload.
+    if crate::ip_local::is_loopback_martian6(iface, &ip.src_ip, &ip.dst_ip) {
         return false;
     }
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];

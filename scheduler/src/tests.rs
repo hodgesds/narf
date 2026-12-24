@@ -5089,7 +5089,7 @@ fn smoke_scheduler_policy_wants_tick_reflects_policy() -> TestResult {
     // Restore the default so later smokes see the expected policy.
     let _ = install_scheduler(&cap, ClassScheduler);
     if !crate::policy_wants_tick() {
-        return TestResult::Fail("default ClassScheduler should want the tick hook");
+        return TestResult::Fail("ClassScheduler should want the tick hook");
     }
     TestResult::Pass
 }
@@ -5374,6 +5374,11 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     if decide(0, 0, 10 * BASE, &[1]) != WakePreemption::After(BASE) {
         return TestResult::Fail("runner and peer used different sleeper-credit bounds");
     }
+    // A runner that ran alone took the floor along. A waking peer that is ahead
+    // of it does not preempt it for having run that long.
+    if decide(0, 50 * BASE, 50 * BASE, &[70 * BASE]) != WakePreemption::After(70 * BASE + 1) {
+        return TestResult::Fail("time run alone was counted twice against the runner");
+    }
     if decide(u64::MAX - BASE, 0, 0, &[u64::MAX, u64::MAX]) != WakePreemption::After(BASE + 1) {
         return TestResult::Fail("large runtimes overflowed eligibility accounting");
     }
@@ -5410,7 +5415,9 @@ kernel_test_in!("scheduler", smoke_eevdf_wakeup_preempt_rule);
 /// two-entity simulation of the pick rule lands on the weight ratio for
 /// nice 0 vs 19 (~68x) and nice -20 vs 19 (~5917x).
 fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
-    use crate::eevdf::{calc_delta_fair, d_eff, eligible, reweight_vruntime, weight, FairWake};
+    use crate::eevdf::{
+        calc_delta_fair, d_eff, eligible, rebase_vruntime, reweight_vruntime, weight, FairWake,
+    };
     use crate::policy::{
         CpuSchedContext, CurrentTask, QuantumUnit, RunQueue, Scheduler, WakePreemption,
     };
@@ -5445,6 +5452,19 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
         || reweight_vruntime(floor + BASE, floor, w(0), w(0)) != floor + BASE
     {
         return TestResult::Fail("reweight did not preserve lag");
+    }
+    // A move to another class keeps the lag too, against that class's floor
+    // and within one base slice: neither the runtime of a long realtime run nor
+    // a frozen one means anything there.
+    let rebase = |v: u64| rebase_vruntime(v, floor, 7 * BASE, w(0), w(0));
+    if rebase(floor - BASE / 2) != 7 * BASE - BASE / 2
+        || rebase(floor + BASE / 2) != 7 * BASE + BASE / 2
+        || rebase(0) != 6 * BASE
+        || rebase(floor + 5_000 * BASE) != 8 * BASE
+        || rebase_vruntime(floor - BASE, floor, 1_000 * BASE, w(0), w(19))
+            != 1_000 * BASE - BASE * 1024 / 15
+    {
+        return TestResult::Fail("a class change did not carry a bounded lag over");
     }
     // Share simulation: two entities, each dispatch runs one request
     // slice of real time, picked by the production rule — earliest
@@ -5530,7 +5550,7 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
     let cpu = narf_lib::percpu::current_cpu();
     let low = crate::spawn(async {});
     let high = crate::spawn(async {});
-    let floor = crate::vfloor(cpu);
+    let floor = crate::vfloor(cpu, SchedClass::Default);
     let mut valid = true;
     {
         let mut ready = crate::READY[cpu].lock();
@@ -5925,6 +5945,173 @@ kernel_test_in!(
     smoke_scheduler_eevdf_buddy_respects_class_and_eligibility
 );
 
+/// A task that wakes is placed one base slice behind the CPU's floor, in its
+/// slot and not only in the pick's view of it: once it has used that credit, a
+/// peer at the floor runs next, however long the task slept. One that stayed
+/// runnable keeps the lag it is owed.
+fn smoke_scheduler_wake_places_long_sleeper_near_floor() -> TestResult {
+    use core::sync::atomic::Ordering;
+
+    const FLOOR: u64 = 10_000 * crate::EEVDF_BASE_SLICE;
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let spec = || crate::TaskSpec {
+        affinity: crate::Affinity::pinned(cpu_id),
+        ..crate::TaskSpec::unthrottled()
+    };
+    let vruntime_of = |task: crate::TaskId| {
+        crate::READY[cpu]
+            .lock()
+            .as_ref()
+            .and_then(|queue| queue.iter().find(|slot| slot.id == task))
+            .map(|slot| slot.vruntime)
+    };
+    // Admit a task, use a little CPU, and put it back with its wake bit as
+    // given: parked when clear, requeued when set.
+    let settle = |runnable: bool| {
+        crate::__reset_queues_for_test();
+        let task = crate::spawn_with_spec(core::future::pending::<()>(), spec());
+        let mut slot = crate::READY[cpu].lock().as_mut()?.pop_front()?;
+        slot.vruntime = 1;
+        slot.awake.flag.store(runnable, Ordering::SeqCst);
+        let cell = slot.awake.clone();
+        crate::bump_vfloor(cpu, slot.spec.class, FLOOR);
+        // What a higher class used is no part of this.
+        crate::bump_vfloor(cpu, crate::SchedClass::Realtime, 2 * FLOOR);
+        crate::enqueue_on(cpu, slot, crate::policy::TaskEnqueueReason::Requeued);
+        Some((task, cell))
+    };
+
+    let Some((runnable, _)) = settle(true) else {
+        return TestResult::Fail("spawned task missing");
+    };
+    let kept = vruntime_of(runnable) == Some(1);
+
+    let Some((sleeper, cell)) = settle(false) else {
+        return TestResult::Fail("spawned task missing");
+    };
+    let slept = vruntime_of(sleeper).is_none();
+    crate::make_waker(cell).wake_by_ref();
+    crate::drain_wake_list(cpu);
+    let placed = vruntime_of(sleeper) == Some(FLOOR - crate::EEVDF_BASE_SLICE);
+
+    // The task now runs for two base slices beside a peer that was here all
+    // along. It is past the peer, so the peer is next.
+    let peer = crate::spawn_with_spec(core::future::pending::<()>(), spec());
+    let next = {
+        let mut ready = crate::READY[cpu].lock();
+        ready.as_mut().and_then(|queue| {
+            for slot in queue.iter_mut().filter(|slot| slot.id == sleeper) {
+                slot.charge_vruntime(2 * crate::EEVDF_BASE_SLICE);
+            }
+            crate::policy::pick_next_slot(Some(&crate::EevdfScheduler), cpu_id, queue)
+                .map(|(handle, _)| handle.task_id())
+        })
+    };
+    crate::__reset_queues_for_test();
+
+    if !kept {
+        TestResult::Fail("a task that stayed runnable lost the lag it was owed")
+    } else if !slept || !placed {
+        TestResult::Fail("a waking task was not placed one base slice behind the floor")
+    } else if next != Some(peer) {
+        TestResult::Fail("a long sleeper kept winning the pick after using its credit")
+    } else {
+        TestResult::Pass
+    }
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_scheduler_wake_places_long_sleeper_near_floor
+);
+
+/// Of two tasks that wait for their turn, the pick takes the one that has
+/// waited longer, also when both lag the floor by more than a sleeper may. With
+/// a sleeper's bound on both, they tie, and one can wait for seconds.
+fn smoke_eevdf_pick_orders_waiting_tasks_by_lag() -> TestResult {
+    use crate::policy::{RunQueue, Scheduler};
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let floor = 1_000 * crate::EEVDF_BASE_SLICE;
+    crate::__reset_queues_for_test();
+    let spawn = || {
+        crate::spawn_with_spec(
+            core::future::pending::<()>(),
+            crate::TaskSpec {
+                affinity: crate::Affinity::pinned(cpu_id),
+                ..crate::TaskSpec::unthrottled()
+            },
+        )
+    };
+    // The one that waited less is first in the queue, which breaks a tie.
+    let less = spawn();
+    let longer = spawn();
+    let picked = {
+        let mut ready = crate::READY[cpu].lock();
+        ready.as_mut().and_then(|queue| {
+            for slot in queue.iter_mut() {
+                let lag = if slot.id == longer { 6 } else { 3 };
+                slot.vruntime = floor - lag * crate::EEVDF_BASE_SLICE;
+                crate::bump_vfloor(cpu, slot.spec.class, floor);
+            }
+            crate::EevdfScheduler.pick_next(cpu_id, &RunQueue::projected(queue))
+        })
+    };
+    crate::__reset_queues_for_test();
+    if picked.is_some_and(|handle| handle.task_id() == longer) && less != longer {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("the pick did not take the task that had waited longest")
+    }
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_eevdf_pick_orders_waiting_tasks_by_lag
+);
+
+/// A task that stayed runnable but could not run, as under `cpu.idle` or an
+/// exhausted `cpu.max`, does not come back owed all of that time: its dispatch
+/// bounds the lag, so a peer that woke in between gets its turns.
+fn smoke_scheduler_dispatch_bounds_lag() -> TestResult {
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let floor = 1_000_000 * crate::EEVDF_BASE_SLICE;
+    crate::__reset_queues_for_test();
+    let task = crate::spawn_with_spec(
+        core::future::pending::<()>(),
+        crate::TaskSpec {
+            affinity: crate::Affinity::pinned(cpu_id),
+            ..crate::TaskSpec::unthrottled()
+        },
+    );
+    let slot = crate::READY[cpu]
+        .lock()
+        .as_mut()
+        .and_then(|queue| queue.pop_front());
+    let Some(mut slot) = slot else {
+        return TestResult::Fail("spawned task missing");
+    };
+    let limit = crate::eevdf::lag_limit(0, slot.sched_weight());
+    crate::bump_vfloor(cpu, slot.spec.class, floor);
+    slot.vruntime = 0;
+    slot.settle_for_dispatch(cpu);
+    let bounded = slot.vruntime == floor - limit;
+    slot.vruntime = floor - limit / 2;
+    slot.settle_for_dispatch(cpu);
+    let kept = slot.vruntime == floor - limit / 2;
+    let same = slot.id == task;
+    drop(slot);
+    crate::__reset_queues_for_test();
+    if !same || !bounded {
+        TestResult::Fail("a task held back while runnable was owed all of that time")
+    } else if !kept {
+        TestResult::Fail("a dispatch took ordinary lag from a task")
+    } else {
+        TestResult::Pass
+    }
+}
+kernel_test_in!("scheduler/policy", smoke_scheduler_dispatch_bounds_lag);
+
 /// SCHED_IDLE under EEVDF: a same-class wake is observed (preempts past
 /// the protected slice, deferred inside it), and a long-starved idle
 /// task gets a tiny-share bypass pick over fair work once per bypass
@@ -5964,7 +6151,8 @@ fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
     // Starved idle (raw lag = one interval) bypasses fair work once.
     let _fair = crate::spawn_with_spec(async {}, spec(SchedClass::Default));
     let idle = crate::spawn_with_spec(async {}, spec(SchedClass::Idle));
-    crate::bump_vfloor(cpu, interval);
+    // Fair service is what the idle class waits out.
+    crate::bump_vfloor(cpu, SchedClass::Default, interval);
     {
         let mut ready = crate::READY[cpu].lock();
         let picked = ready.as_mut().and_then(|queue| {
@@ -6534,6 +6722,9 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
     // owns a real initialized KernelTask continuation.
     cell.direct_eligible.store(true, Ordering::Release);
     let location = cell.parked_location.load(Ordering::Acquire);
+    // It sleeps while others use far more than one base slice.
+    let floor = 10_000 * crate::EEVDF_BASE_SLICE;
+    crate::bump_vfloor(cpu, crate::SchedClass::Default, floor);
     crate::wake_preempt_task(crate::make_waker(cell.clone()), task.raw());
     let hint = crate::take_urgent_wake_cell(cpu);
     let exact = hint
@@ -6545,9 +6736,16 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
         .as_ref()
         .and_then(|hint| crate::claim_direct_handoff_target(cpu, hint));
     let claimed = claim.as_ref().is_some_and(|target| target.id == task.raw());
+    // The direct run is a dispatch, so the sleep ends here, near the floor. The
+    // target then blocks, which starts the next one.
+    let placed = claim
+        .as_ref()
+        .is_some_and(|target| target.sched.vruntime == floor - crate::EEVDF_BASE_SLICE)
+        && !cell.slept.load(Ordering::Relaxed);
     if let Some(target) = claim {
         crate::release_direct_handoff_target(&target.cell, false);
     }
+    let blocked = cell.slept.load(Ordering::Relaxed);
     // The original activation may still be pending. A second wake must not
     // create another owner, whether the direct path was used or declined.
     crate::wake_preempt_task(crate::make_waker(cell), task.raw());
@@ -6563,6 +6761,8 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
         TestResult::Fail("local futex wake lost its indexed parked owner")
     } else if !claimed {
         TestResult::Fail("local futex wake could not claim its indexed owner")
+    } else if !placed || !blocked {
+        TestResult::Fail("a direct target was not placed after its sleep")
     } else if !unique {
         TestResult::Fail("local futex wake duplicated activation")
     } else {

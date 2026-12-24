@@ -179,6 +179,8 @@ mod abi_bpf_btf_tests;
 mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
+#[cfg(feature = "cgroup")]
+mod abi_cgroup_permission_tests;
 mod abi_close_tests;
 mod abi_coherence_9p_tests;
 mod abi_coherence_btrfs_tests;
@@ -226,6 +228,7 @@ mod abi_misc_tests;
 // The owners of namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_mount_owner_tests;
+mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
@@ -278,6 +281,7 @@ mod abi_timens_tests;
 mod abi_timer_signal_tests;
 mod abi_truncate_unmap_tests;
 mod abi_tstamp_tests;
+mod abi_tun_tests;
 mod abi_uaccess_tests;
 mod abi_udev_protocol_tests;
 mod abi_udp_gso_tests;

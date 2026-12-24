@@ -38,6 +38,8 @@ mod group_commit;
 mod grow_tall;
 mod hung_wait;
 mod inode_lock;
+mod item_limits;
+mod member_selection;
 mod metadata_times;
 mod mirror_repair;
 mod ordered_data;
@@ -49,6 +51,7 @@ mod sg_io;
 mod snapshot_gen;
 mod snapshots;
 mod space;
+mod subvolumes;
 mod tree_log;
 mod two_handles;
 mod verified_copies;
@@ -3317,6 +3320,10 @@ fn smoke_btrfs_alternate_checksum_mounts() -> TestResult {
         };
         const LOG_MARK: u64 = 0x0000_2233_4455_6677;
         inode[136..144].copy_from_slice(&LOG_MARK.to_le_bytes());
+        // The fixture's inodes have generation 0, which in a log says that
+        // the inode exists and nothing more (`LOG_INODE_EXISTS`): replay
+        // keeps the tree's times then.
+        inode[0..8].copy_from_slice(&vol2.superblock().generation.to_le_bytes());
         if !matches!(
             poll_once(crate::write::write_log(&vol2, &[(key, inode)])),
             Some(Ok(()))
@@ -4052,6 +4059,11 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     drop(still_open);
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
+    }
+    // The victim's last handle went after its unlink, so its number is free
+    // once the delayed iputs have evicted it.
+    if poll_once(vol.run_delayed_iputs()).is_none() {
+        return TestResult::Fail("the delayed iputs did not finish");
     }
     let recycled = match poll_once(root.create("gen-recycled.dat")) {
         Some(Ok(f)) => f,
@@ -7549,16 +7561,20 @@ fn smoke_btrfs_cow_node_split() -> TestResult {
     // Internal-node key-ptrs re-tile past the fanout into ordered level-1 nodes.
     let ptrs: Vec<(BtrfsKey, u64, u64)> = (0..130u64).map(|i| (mk(i), 0x1000 + i, 7)).collect();
     let header = alloc::vec![0u8; NS];
-    let nodes = regroup_internal(&header, &ptrs, NS, 1);
-    if nodes.len() < 2 {
-        return TestResult::Fail("internal node never split");
-    }
-    let total: usize = nodes
-        .iter()
-        .map(|nd| btree::nritems(nd).unwrap_or(0) as usize)
-        .sum();
-    if total != 130 || nodes.iter().any(|nd| btree::level(nd).unwrap_or(0) != 1) {
-        return TestResult::Fail("internal re-tiling lost pointers or level");
+    // An insert past the end keeps the first node full; one in the middle
+    // splits evenly, so neither half splits again at the next insert.
+    for (append, fills) in [(true, [121usize, 9]), (false, [65, 65])] {
+        let nodes = regroup_internal(&header, &ptrs, NS, 1, append);
+        if nodes.iter().any(|nd| btree::level(nd).unwrap_or(0) != 1) {
+            return TestResult::Fail("internal re-tiling lost the level");
+        }
+        let counts: Vec<usize> = nodes
+            .iter()
+            .map(|nd| btree::nritems(nd).unwrap_or(0) as usize)
+            .collect();
+        if counts != fills {
+            return TestResult::Fail("internal re-tiling: wrong fill");
+        }
     }
     TestResult::Pass
 }
@@ -8476,7 +8492,14 @@ fn smoke_btrfs_mount_subvol_option() -> TestResult {
         Ok(Some(crate::volume::Subvol::Name(ref n))) if n == "container/outer/inner" => {}
         _ => return TestResult::Fail("multi-level subvol path did not parse"),
     }
-    for bad in ["subvol=a//b", "subvol=a/./b", "subvol=a/../b"] {
+    // The top level, as `show_options` spells it and as `subvolid=0` means it.
+    for top in ["subvol=/", "subvolid=0", "subvolid=5"] {
+        match crate::parse_mount_subvol(top) {
+            Ok(Some(crate::volume::Subvol::Id(format::FS_TREE_OBJECTID))) => {}
+            _ => return TestResult::Fail("top-level selector did not parse"),
+        }
+    }
+    for bad in ["subvol=", "subvol=a//b", "subvol=a/./b", "subvol=a/../b"] {
         if crate::parse_mount_subvol(bad).is_ok() {
             return TestResult::Fail("ambiguous subvol path should be rejected");
         }
@@ -8808,7 +8831,7 @@ fn smoke_btrfs_subvolume_create_ioctl() -> TestResult {
     }
     if !matches!(
         poll_once(root.ioctl_async(crate::node::BTRFS_IOC_SUBVOL_CREATE_V2, 0, &fresh_args, 0,)),
-        Some(Err(FsError::InvalidData))
+        Some(Err(FsError::AlreadyExists))
     ) {
         return TestResult::Fail("SUBVOL_CREATE_V2 accepted a duplicate name");
     }
@@ -9061,7 +9084,7 @@ fn smoke_btrfs_snapshot_create_and_isolate() -> TestResult {
         }
         if !matches!(
             poll_once(root.snapshot_async(root.clone(), "snap", false)),
-            Some(Err(FsError::InvalidData))
+            Some(Err(FsError::AlreadyExists))
         ) {
             return TestResult::Fail("duplicate snapshot name was accepted");
         }
@@ -10148,6 +10171,7 @@ fn smoke_btrfs_rdev_decode() -> TestResult {
     let mk = |rdev: u64| {
         let inode = crate::inode::InodeItem {
             size: 0,
+            nbytes: 0,
             mode: 0,
             uid: 0,
             gid: 0,
@@ -12226,6 +12250,8 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rw_gate_tree_refusals);
 /// writable, one transaction — never two independent writers.
 fn smoke_btrfs_rw_gate_one_core_per_fsid() -> TestResult {
     use narf_filesystem::FsInstance;
+    // Another copy of the fixture still being unmounted would be refused.
+    let _ = narf_filesystem::__test_flush_deactivations();
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let source = dev.clone() as Arc<dyn narf_block::BlockDeviceSync>;
     let mount = |subvol: &str| {

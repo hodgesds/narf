@@ -50,6 +50,10 @@
 
 use core::arch::{asm, naked_asm};
 
+use super::guest_spec::{
+    clear_guest_registers, fill_return_stack, GuestEntry, VcpuTag, ENTER_CLEAR_BUFFERS,
+    ENTER_FILL_RSB, ENTER_LAUNCH, VERW_SELECTOR,
+};
 use super::vmx::{
     self, field, pin, proc_primary, proc_secondary, BasicExitReason, ControlCaps, CrFixedBits,
     EnableInputs, EnablePlan, EnableRefusal, EptViolationQualification, ExitReason,
@@ -1503,11 +1507,12 @@ pub struct RunOutcome {
 // Entry/exit asm. One naked routine enters the guest; a second
 // naked stub is the VMCS host RIP. Frame contract between them:
 // HOST_RSP points at a stack frame laid out by the entry routine
-// as [regs_ptr, saved_rflags, r15, r14, r13, r12, rbp, rbx,
-// return_address]. The exit stub stores guest GPRs through
-// regs_ptr, restores host callee-saved registers and RFLAGS
-// (including IF as the caller left it), and returns 0 to the
-// entry routine's caller. A failed VMLAUNCH/VMRESUME falls
+// as [regs_ptr, saved_rflags, enter_flags, r15, r14, r13, r12,
+// rbp, rbx, return_address]. The exit stub stores guest GPRs
+// through regs_ptr, clears them, fills the return stack if
+// enter_flags ask for it, restores host callee-saved registers
+// and RFLAGS (including IF as the caller left it), and returns 0
+// to the entry routine's caller. A failed VMLAUNCH/VMRESUME falls
 // through in the entry routine with the same frame intact and
 // returns 1. Guest RSP/RIP/RFLAGS are VMCS fields, loaded by
 // hardware on entry and saved by hardware on exit.
@@ -1543,9 +1548,18 @@ unsafe extern "C" fn vmx_exit_stub() -> ! {
         // free now that guest rcx is stored.
         "mov rcx, [rsp]",
         "mov [rax + 0], rcx",
+        clear_guest_registers!(),
+        // Before the first RET. The fence keeps a mispredicted
+        // skip from running on.
+        "test byte ptr [rsp + 16], {fill_rsb}",
+        "jz 2f",
+        fill_return_stack!("rcx"),
+        "2:",
+        "lfence",
         "xor eax, eax",
         "add rsp, 8",
         "popfq",
+        "add rsp, 8",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -1553,27 +1567,31 @@ unsafe extern "C" fn vmx_exit_stub() -> ! {
         "pop rbp",
         "pop rbx",
         "ret",
+        fill_rsb = const ENTER_FILL_RSB,
     )
 }
 
-/// Enter the guest. Returns 0 on VM exit (guest GPRs stored to
-/// `regs`), 1 on VMLAUNCH/VMRESUME failure (CF/ZF; the caller
-/// reads the VM-instruction-error field).
+/// Enter the guest. `flags` is `ENTER_LAUNCH` for a VMCS that is
+/// not launched, plus `GuestEntry::asm_flags`. Returns 0 on VM
+/// exit (guest GPRs stored to `regs`), 1 on VMLAUNCH/VMRESUME
+/// failure (CF/ZF; the caller reads the VM-instruction-error
+/// field).
 ///
 /// # Safety
 /// CPL=0, in VMX operation, the target VMCS is current and fully
 /// programmed except host RSP/RIP (written here), `regs` is a
 /// valid `GuestRegs`, and the caller is pinned to this CPU.
 #[unsafe(naked)]
-pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> u64 {
+pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, flags: u64) -> u64 {
     naked_asm!(
-        // SysV: regs in rdi, launch in rsi.
+        // SysV: regs in rdi, flags in rsi.
         "push rbx",
         "push rbp",
         "push r12",
         "push r13",
         "push r14",
         "push r15",
+        "push rsi",
         "pushfq",
         "push rdi",
         "cli",
@@ -1585,9 +1603,11 @@ pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> 
         "mov rax, 0x6C16",
         "lea rdx, [rip + {stub}]",
         "vmwrite rax, rdx",
-        // Select launch vs resume before rsi is overwritten with
-        // the guest value; MOV does not disturb flags.
-        "test rsi, rsi",
+        // Before rsi is overwritten with the guest value: ZF is
+        // clear if the buffers are to be cleared, CF is set for
+        // a launch. BT leaves ZF alone, and MOV both.
+        "test sil, {clear_buffers}",
+        "bt esi, {launch_bit}",
         "mov rax, [rdi + 0]",
         "mov rbx, [rdi + 8]",
         "mov rcx, [rdi + 16]",
@@ -1603,7 +1623,13 @@ pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> 
         "mov r15, [rdi + 112]",
         "mov rsi, [rdi + 32]",
         "mov rdi, [rdi + 40]",
-        "jz 2f",
+        // Clear the CPU's buffers after the last access to host
+        // data. VERW changes ZF alone, so CF still holds the
+        // launch choice.
+        "jz 4f",
+        "verw word ptr [rip + {verw_selector}]",
+        "4:",
+        "jnc 2f",
         "vmlaunch",
         "jmp 3f",
         "2:",
@@ -1614,6 +1640,7 @@ pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> 
         "mov rax, 1",
         "add rsp, 8",
         "popfq",
+        "add rsp, 8",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -1622,6 +1649,9 @@ pub(crate) unsafe extern "C" fn vmx_enter(regs: *mut GuestRegs, launch: u64) -> 
         "pop rbx",
         "ret",
         stub = sym vmx_exit_stub,
+        verw_selector = sym VERW_SELECTOR,
+        clear_buffers = const ENTER_CLEAR_BUFFERS,
+        launch_bit = const ENTER_LAUNCH.trailing_zeros(),
     )
 }
 
@@ -1639,6 +1669,7 @@ pub struct Vcpu {
     interrupt_window: bool,
     nmi_window: bool,
     pending_injection: Option<(u32, u32)>,
+    tag: VcpuTag,
 }
 
 impl Vcpu {
@@ -1732,6 +1763,7 @@ impl Vcpu {
             interrupt_window: false,
             nmi_window: false,
             pending_injection: None,
+            tag: VcpuTag::allocate(),
         })
     }
 
@@ -1779,7 +1811,8 @@ impl Vcpu {
     ///
     /// # Safety
     /// Same pinning/ownership contract as [`Self::new`]; VMX
-    /// operation still enabled on this CPU.
+    /// operation still enabled on this CPU; host interrupts
+    /// masked, as [`run_payload`] does.
     pub unsafe fn run_once(&mut self) -> Result<Exit, VmxError> {
         if matches!(self.state, VcpuState::Shutdown | VcpuState::Failed) {
             return Err(VmxError::InvalidConfig("vCPU is in a terminal state"));
@@ -1802,11 +1835,22 @@ impl Vcpu {
             vmwrite(field::VM_ENTRY_INTERRUPTION_INFORMATION, info as u64);
             vmwrite(field::VM_ENTRY_EXCEPTION_ERROR_CODE, code as u64);
         }
-        let launch = u64::from(self.state == VcpuState::Created);
+        let launch = if self.state == VcpuState::Created {
+            ENTER_LAUNCH
+        } else {
+            0
+        };
+        // SAFETY: CPL=0 on the pinned CPU; this path swaps no MSRs.
+        let entry = unsafe { GuestEntry::begin(self.tag) };
+        // SAFETY: on the CPU `begin` ran on.
+        unsafe { entry.flush_l1d() };
         // SAFETY: VMCS current and programmed; regs valid; the
         // asm writes host RSP/RIP and restores host state on both
         // the exit and entry-failure paths.
-        let status = unsafe { vmx_enter(&mut self.regs, launch) };
+        let status = unsafe { vmx_enter(&mut self.regs, launch | entry.asm_flags()) };
+        // SAFETY: on the CPU `begin` ran on; interrupts are masked
+        // per this function's contract.
+        unsafe { entry.finish() };
         if status != 0 {
             // Fail-valid (ZF) leaves an instruction-error number;
             // fail-invalid (CF) does not. VMREAD is still legal:

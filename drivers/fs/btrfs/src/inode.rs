@@ -10,6 +10,7 @@ use crate::format::{le32, le64};
 
 // Field offsets within `struct btrfs_inode_item` (160 bytes total).
 const OFF_SIZE: usize = 16;
+const OFF_NBYTES: usize = 24;
 const OFF_NLINK: usize = 40;
 const OFF_UID: usize = 44;
 const OFF_GID: usize = 48;
@@ -39,6 +40,9 @@ const S_IFIFO: u32 = 0o010000;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct InodeItem {
     pub size: u64,
+    /// Bytes of the file its extents hold (Linux `inode_get_bytes`): holes
+    /// not counted, preallocation counted, compression ignored.
+    pub nbytes: u64,
     /// Full Linux mode word (`S_IF*` type bits | permission bits).
     pub mode: u32,
     pub uid: u32,
@@ -86,6 +90,7 @@ impl InodeItem {
         let (otime_sec, otime_nsec) = timespec(body, OFF_OTIME)?;
         Ok(InodeItem {
             size: le64(body, OFF_SIZE)?,
+            nbytes: le64(body, OFF_NBYTES)?,
             mode: le32(body, OFF_MODE)?,
             uid: le32(body, OFF_UID)?,
             gid: le32(body, OFF_GID)?,

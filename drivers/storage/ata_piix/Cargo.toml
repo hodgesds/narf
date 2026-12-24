@@ -1,0 +1,36 @@
+# ata_piix — Intel PIIX/ICH IDE controllers (Linux ata_piix). Built in only, as
+# the SCSI disk layer its CD-ROM drives need has no module ABI yet.
+[package]
+name         = "narf-drivers-storage-ata-piix"
+description  = "Intel PIIX and ICH IDE controllers."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+[lib]
+name = "narf_drivers_storage_ata_piix"
+path = "src/lib.rs"
+[features]
+kernel-test = []
+[dependencies]
+narf-drivers-storage-core = { path = "../core" }
+narf-drivers      = { path = "../.." }
+narf-acpi         = { path = "../../../acpi" }
+narf-arch         = { path = "../../../arch" }
+narf-block        = { path = "../../../block" }
+narf-bus          = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-console      = { path = "../../../console" }
+narf-filesystem   = { path = "../../../filesystem" }
+narf-interrupts   = { path = "../../../interrupts" }
+narf-io           = { path = "../../../io" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-lib          = { path = "../../../lib" }
+narf-memory       = { path = "../../../memory" }
+narf-firmware-smbios = { path = "../../../firmware/smbios" }
+narf-power        = { path = "../../../power" }
+narf-scheduler    = { path = "../../../scheduler" }
+narf-time         = { path = "../../../time" }
+[lints]
+workspace = true

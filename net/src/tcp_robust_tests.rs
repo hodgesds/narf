@@ -623,6 +623,150 @@ kernel_test_in!(
     smoke_bound_listeners_reply_and_accept_on_their_device
 );
 
+/// `(sequence, acknowledgement)` of a captured IPv4 TCP frame.
+fn frame_seq_ack(f: &[u8]) -> (u32, u32) {
+    let word = |at: usize| u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
+    (word(TCP_OFF + 4), word(TCP_OFF + 8))
+}
+
+/// `tcp_check_req`: a half-open child completes only on the acknowledgement
+/// of our initial sequence number plus one. Any other number is reset with
+/// `<SEQ=SEG.ACK><CTL=RST>`, a segment outside the advertised window gets an
+/// ACK, a RST failing either check is ignored, and after all of them the
+/// real peer still completes the handshake, timestamps included.
+fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
+    const IFACE: &str = "tcp-rob-ack";
+    const PORT: u16 = 7_798;
+    let local = [10, 0, 119, 1];
+    let peer = reset(IFACE, local);
+    let Ok(listener) = listen(local, PORT, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    let _ = drain();
+    inject(Seg {
+        options: ts_option(1_000, 0),
+        ..syn(local, PORT, peer, 45_100, 100)
+    });
+    let frames = drain();
+    let tcp = tcp_frames(&frames);
+    let [reply] = tcp.as_slice() else {
+        return TestResult::Fail("setup: expected one SYN-ACK");
+    };
+    let iss = frame_seq_ack(reply).0;
+
+    for off in [0, 2, 3, 0x4000_0000, 0x8000_0000, 0xffff_ffff] {
+        let ack = iss.wrapping_add(off);
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack,
+            options: ts_option(0x4000_0000, 0),
+            payload: b"early",
+            ..syn(local, PORT, peer, 45_100, 101)
+        });
+        if core::listen_has_pending(listener) {
+            return TestResult::Fail("a wrong acknowledgement completed the handshake");
+        }
+        let frames = drain();
+        let tcp = tcp_frames(&frames);
+        let [rst] = tcp.as_slice() else {
+            return TestResult::Fail("a wrong acknowledgement was not answered with one segment");
+        };
+        if frame_flags(rst) != FLAG_RST || frame_seq_ack(rst).0 != ack {
+            return TestResult::Fail("a wrong acknowledgement was not answered with its reset");
+        }
+    }
+
+    // The exact number, but far outside the window: an ACK, no connection.
+    inject(Seg {
+        flags: FLAG_ACK,
+        ack: iss.wrapping_add(1),
+        ..syn(local, PORT, peer, 45_100, 101 + 0x10_0000)
+    });
+    let frames = drain();
+    let tcp = tcp_frames(&frames);
+    let [ack] = tcp.as_slice() else {
+        return TestResult::Fail("an out-of-window segment was not answered with one segment");
+    };
+    if frame_flags(ack) != FLAG_ACK || frame_seq_ack(ack) != (iss.wrapping_add(1), 101) {
+        return TestResult::Fail("an out-of-window segment was not answered with our ACK");
+    }
+
+    // Resets that fail either check.
+    inject(Seg {
+        flags: FLAG_RST | FLAG_ACK,
+        ack: iss,
+        ..syn(local, PORT, peer, 45_100, 101)
+    });
+    inject(Seg {
+        flags: FLAG_RST,
+        ..syn(local, PORT, peer, 45_100, 101 + 0x10_0000)
+    });
+    if !tcp_frames(&drain()).is_empty() {
+        return TestResult::Fail("a refused reset was answered");
+    }
+    // The peer's retransmitted SYN.
+    inject(Seg {
+        options: ts_option(1_000, 0),
+        ..syn(local, PORT, peer, 45_100, 100)
+    });
+    let _ = drain();
+    if core::listen_has_pending(listener) || __with_tcb(listener, |t| t.syn_queue_len) != Some(1) {
+        return TestResult::Fail("a refused reset or a repeated SYN disturbed the half-open child");
+    }
+
+    inject(Seg {
+        flags: FLAG_ACK,
+        ack: iss.wrapping_add(1),
+        options: ts_option(1_001, 0),
+        payload: b"hi",
+        ..syn(local, PORT, peer, 45_100, 101)
+    });
+    let Ok(Some(child)) = core::accept(listener) else {
+        return TestResult::Fail("the exact acknowledgement did not complete the handshake");
+    };
+    let mut buf = [0u8; 8];
+    if recv_errno(child, &mut buf) != Ok(2) || buf[..2] != *b"hi" {
+        return TestResult::Fail("data on the handshake's last ACK was not delivered");
+    }
+    core::remove_tcb(child);
+    core::remove_tcb(listener);
+    let _ = drain();
+    iface::unregister(IFACE);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_half_open_child_takes_only_the_exact_ack
+);
+
+/// A peer that refuses our SYN-ACK resets it at exactly the sequence number
+/// we acknowledged: the half-open child goes and its queue slot is free.
+fn smoke_half_open_child_reset_by_its_peer() -> TestResult {
+    const IFACE: &str = "tcp-rob-ackrst";
+    const PORT: u16 = 7_799;
+    let local = [10, 0, 120, 1];
+    let peer = reset(IFACE, local);
+    let Ok(listener) = listen(local, PORT, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    inject(syn(local, PORT, peer, 45_101, 100));
+    if __with_tcb(listener, |t| t.syn_queue_len) != Some(1) {
+        return TestResult::Fail("setup: the SYN left no half-open child");
+    }
+    inject(Seg {
+        flags: FLAG_RST,
+        ..syn(local, PORT, peer, 45_101, 101)
+    });
+    if __with_tcb(listener, |t| t.syn_queue_len) != Some(0) {
+        return TestResult::Fail("the peer's reset did not end the half-open child");
+    }
+    core::remove_tcb(listener);
+    let _ = drain();
+    iface::unregister(IFACE);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_half_open_child_reset_by_its_peer);
+
 /// `unres_qlen_bytes`: a neighbour holds at most `UNRES_QLEN_BYTES` of queued
 /// transmits; past it the oldest are dropped (never called), and the rest
 /// run in order when the neighbour resolves.

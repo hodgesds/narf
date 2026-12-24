@@ -30,6 +30,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use alloc::string::String;
 
+use crate::btree;
 use crate::chunk::{ChunkMap, ChunkProfile};
 use crate::format::{self, BtrfsKey, Superblock};
 use crate::inode::InodeItem;
@@ -716,8 +717,8 @@ pub(crate) struct ReaderEpochs {
     /// Running readers per the epoch they started in.
     active: BTreeMap<u64, u32>,
     /// Ranges a commit released while older readers ran: `(last epoch that
-    /// can reference it, start, len)`.
-    retired: alloc::vec::Vec<(u64, u64, u64)>,
+    /// can reference it, start, len)`, oldest epoch first.
+    retired: alloc::collections::VecDeque<(u64, u64, u64)>,
 }
 
 impl ReaderEpochs {
@@ -727,13 +728,20 @@ impl ReaderEpochs {
     }
 
     fn exit(&mut self, epoch: u64) {
-        if let Some(count) = self.active.get_mut(&epoch) {
-            *count -= 1;
-            if *count == 0 {
-                self.active.remove(&epoch);
-            }
+        let Some(count) = self.active.get_mut(&epoch) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
         }
-        self.prune();
+        // Only the oldest epoch withholds anything: a younger one going
+        // leaves every range where it was.
+        let oldest = self.active.keys().next() == Some(&epoch);
+        self.active.remove(&epoch);
+        if oldest {
+            self.prune();
+        }
     }
 
     /// A commit made these ranges unreachable from every tree a reader
@@ -760,9 +768,17 @@ impl ReaderEpochs {
     }
 
     fn prune(&mut self) {
-        match self.active.keys().next().copied() {
-            Some(oldest) => self.retired.retain(|&(epoch, _, _)| epoch >= oldest),
-            None => self.retired.clear(),
+        let Some(oldest) = self.active.keys().next().copied() else {
+            self.retired.clear();
+            return;
+        };
+        // `current` only grows, so `retired` is ordered by epoch.
+        while self
+            .retired
+            .front()
+            .is_some_and(|&(epoch, _, _)| epoch < oldest)
+        {
+            self.retired.pop_front();
         }
     }
 }
@@ -1460,9 +1476,23 @@ impl<B: BlockDevice> VolCore<B> {
         }
     }
 
-    /// Whether `devid` is one of this instance's assembled members.
-    pub fn has_member(&self, devid: u64) -> bool {
-        self.devices.lock().contains_key(&devid)
+    /// The member devices, in devid order.
+    pub(crate) fn member_devices(&self) -> Vec<Arc<B>> {
+        self.devices
+            .lock()
+            .values()
+            .map(|member| member.device.clone())
+            .collect()
+    }
+
+    /// Whether member `devid` of this instance carries the device UUID
+    /// `uuid`.
+    pub(crate) fn has_device(&self, devid: u64, uuid: &[u8; 16]) -> bool {
+        const UUID: core::ops::Range<usize> = format::DEV_ITEM_UUID..format::DEV_ITEM_UUID + 16;
+        self.devices
+            .lock()
+            .get(&devid)
+            .is_some_and(|member| member.dev_item.lock()[UUID] == *uuid)
     }
 
     /// Mounts currently rooted at subvolume `id`, across every view.
@@ -1750,9 +1780,13 @@ pub struct VolCore<B: BlockDevice> {
     /// tests drive every operation of their volume themselves (a fault
     /// injected or a crash armed included), unless a test turns it on.
     reaper_on: core::sync::atomic::AtomicBool,
-    /// Held by a cross-directory rename around its directory locks (Linux
-    /// `s_vfs_rename_mutex` in `lock_rename`).
+    /// Held by every rename, and by a link into another directory, around
+    /// their inode locks: whoever locks two directories neither of which is in
+    /// the other (Linux `s_vfs_rename_mutex` in `lock_rename`).
     rename_lock: Mutex<()>,
+    /// Held across a read-modify-write of a RAID5/6 full stripe: the peers'
+    /// data read, the data slice and the parity written ([`BtrfsVolume::write_raid56`]).
+    raid56_lock: Mutex<()>,
     /// Generation of the newest superblock this core has written to the
     /// device (Linux `fs_info->last_trans_committed`, counted at the
     /// superblock write rather than at the commit, because a commit's
@@ -1851,6 +1885,9 @@ pub struct VolCore<B: BlockDevice> {
     /// invariant is load-bearing.
     #[cfg(feature = "kernel-test")]
     crash_before_super: core::sync::atomic::AtomicBool,
+    /// Test-only: that crash happened; nothing more reaches the superblock.
+    #[cfg(feature = "kernel-test")]
+    crashed: core::sync::atomic::AtomicBool,
     /// Extents freed by the in-flight transaction, withheld from allocation
     /// until a superblock that no longer references them is durable.
     ///
@@ -2188,14 +2225,25 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if self.core_read_only() {
             return Ok(());
         }
+        // Thawed on every way out, the wait below killed or this future
+        // dropped included: a filesystem left frozen is still writable
+        // (`core_read_only` is false) and refuses every write.
+        struct Thaw<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for Thaw<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, core::sync::atomic::Ordering::Release);
+            }
+        }
         self.frozen.store(true, Ordering::Release);
+        let _thaw = Thaw(&self.frozen);
         // Wait out any operation admitted before the freeze; none can start
         // after it.
         let _ops = self.begin_admin().await?;
-        let result = loop {
-            if let Err(err) = self.sync_to_disk().await {
-                break Err(err);
-            }
+        // From here on dropped before `_ops`: an operation that waited must
+        // not find the filesystem frozen once the transaction opens again.
+        let _thaw_first = _thaw;
+        loop {
+            self.sync_to_disk().await?;
             // Close the window an operation admitted just before the freeze
             // could still use: flip only with no batch open and nothing
             // staged, under the lock every new batch must take.
@@ -2209,10 +2257,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             *batch = None;
             self.read_only.store(true, Ordering::Release);
-            break Ok(());
-        };
-        self.frozen.store(false, Ordering::Release);
-        result
+            return Ok(());
+        }
     }
 
     /// Run the gate's deferred sharing walk if this core was mounted
@@ -2233,6 +2279,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
         self.sharing_checked.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Test accessor: the RAID5/6 full stripe holding `logical`.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn __test_raid56_set(
+        &self,
+        logical: u64,
+    ) -> Result<crate::chunk::Raid56Set, FsError> {
+        self.state.lock().chunk_map.raid56_set(logical)
     }
 
     /// Test accessor: whether the gate's sharing walk has run for this core.
@@ -2378,6 +2433,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if self.core_read_only() || self.degraded {
             return;
         }
+        // A machine that crashed records no error.
+        #[cfg(feature = "kernel-test")]
+        if self.crashed.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         // Read the on-disk image directly, never the staged one: a staged
         // image may name the very transaction whose write-out just failed,
         // and publishing it here would commit roots the device may not
@@ -2386,7 +2446,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let (devid, source) = self.state.lock().superblock_source;
         let mut raw = alloc::vec![0u8; format::SUPERBLOCK_SIZE];
         if self
-            .read_physical_on(devid, source, &mut raw)
+            .read_physical_unkillable(devid, source, &mut raw)
             .await
             .is_err()
         {
@@ -2465,15 +2525,6 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .lock()
             .iter()
             .map(|(&devid, member)| (devid, member.capacity))
-            .collect()
-    }
-
-    /// The member devices, in devid order.
-    pub(crate) fn member_devices(&self) -> Vec<Arc<B>> {
-        self.devices
-            .lock()
-            .values()
-            .map(|member| member.device.clone())
             .collect()
     }
 
@@ -3060,6 +3111,18 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         Err(last)
     }
 
+    /// Read `len` bytes at `logical` from the first copy only, for a caller
+    /// that checks them and has its own fallback to the other copies.
+    pub(crate) async fn read_logical_first_copy(
+        &self,
+        logical: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        let mut buf = crate::databuf::zeroed(len)?;
+        self.read_logical_copy(logical, &mut buf, 0).await?;
+        Ok(buf)
+    }
+
     /// Read a logical range from the first physical copy whose bytes match the
     /// supplied on-disk data checksum. Unlike [`Self::read_logical`], checksum
     /// failure is part of copy selection, so a readable-but-corrupt primary DUP
@@ -3303,9 +3366,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .unwrap_or(false)
     }
 
-    /// [`Self::read_physical_on`] that a fatal signal does not end: a
-    /// repair's reads are part of the repair, which runs to its end.
-    async fn read_physical_unkillable(
+    /// [`Self::read_physical_on`] that a fatal signal does not end, for a
+    /// read that is part of a write: a repair runs to its end, and so does
+    /// the read-modify-write of a RAID5/6 stripe — a commit's write-out runs
+    /// with the transaction open, so [`Self::read_physical_on`] would take
+    /// it for a plain reader's, and a killed task would abort the
+    /// filesystem.
+    pub(crate) async fn read_physical_unkillable(
         &self,
         devid: u64,
         offset: u64,
@@ -3782,6 +3849,361 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         .await
     }
 
+    /// Read what `device` says it is: its preferred superblock copy, chosen as
+    /// a mount chooses it. `InvalidData` when it carries none, `Unsupported`
+    /// when it carries one this driver cannot mount.
+    async fn scan_member(
+        device: Arc<B>,
+        domain: DomainId,
+        verify_checksums: bool,
+    ) -> Result<ScannedMember<B>, FsError> {
+        let logical = device.logical_block_size() as usize;
+        if !(512..=4096).contains(&logical) || !logical.is_power_of_two() {
+            return Err(FsError::Unsupported);
+        }
+        let capacity = device
+            .capacity_blocks()
+            .checked_mul(logical as u64)
+            .ok_or(FsError::InvalidData)?;
+        if capacity < format::SUPERBLOCK_OFFSET + format::SUPERBLOCK_SIZE as u64 {
+            return Err(FsError::InvalidData);
+        }
+        let member = VolumeDevice::new(
+            device,
+            capacity,
+            [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE],
+            domain,
+        );
+        let mut best: Option<(u64, Superblock, [u8; format::SUPERBLOCK_DEV_ITEM_SIZE], u64)> = None;
+        let mut saw_unsupported = false;
+        for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
+            if offset + format::SUPERBLOCK_SIZE as u64 > capacity {
+                continue;
+            }
+            let mut candidate = vec![0u8; format::SUPERBLOCK_SIZE];
+            if member.read(offset, &mut candidate, false).await.is_err() {
+                continue;
+            }
+            if format::le64(&candidate, format::SUPERBLOCK_BYTENR_OFFSET) != Ok(offset) {
+                continue;
+            }
+            let candidate_csum = match Superblock::checksum_type(&candidate) {
+                Ok(kind) if crate::checksum::is_supported(kind) => kind,
+                Ok(_) => {
+                    saw_unsupported = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if verify_checksums
+                && !matches!(
+                    crate::checksum::verify(
+                        candidate_csum,
+                        &candidate[format::CSUM_SIZE..format::SUPERBLOCK_SIZE],
+                        &candidate[..format::CSUM_SIZE],
+                    ),
+                    Ok(true)
+                )
+            {
+                continue;
+            }
+            let decoded = match Superblock::decode(&candidate) {
+                Ok(sb) if sb.device_total_bytes <= capacity => sb,
+                Ok(_) => continue,
+                Err(FsError::Unsupported) => {
+                    saw_unsupported = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(_, current, _, _)| superblock_preferred(&decoded, current))
+            {
+                let start = format::SUPERBLOCK_DEV_ITEM_OFFSET;
+                let mut dev_item = [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE];
+                dev_item
+                    .copy_from_slice(&candidate[start..start + format::SUPERBLOCK_DEV_ITEM_SIZE]);
+                let flags = format::le64(&candidate, crate::rw_gate::OFF_SUPER_FLAGS)?;
+                best = Some((offset, decoded, dev_item, flags));
+            }
+        }
+        match best {
+            Some((offset, superblock, dev_item, flags)) => {
+                *member.dev_item.lock() = dev_item;
+                Ok((member, offset, superblock, flags))
+            }
+            None if saw_unsupported => Err(FsError::Unsupported),
+            None => Err(FsError::InvalidData),
+        }
+    }
+
+    /// The superblock a mount of `device` would go by.
+    pub(crate) async fn device_superblock(
+        device: Arc<B>,
+        domain: DomainId,
+    ) -> Result<Superblock, FsError> {
+        let (_, _, superblock, _) = boxed!(Self::scan_member(device, domain, true)).await?;
+        Ok(superblock)
+    }
+
+    /// Choose the members among the scanned devices, one per devid. The first
+    /// device is the one the mount named.
+    ///
+    /// A device is a member when the filesystem lists it: its devid and device
+    /// UUID are in the chunk tree (Linux `btrfs_find_device` in
+    /// `device_list_add` and `read_one_dev` matches both; a device the chunk
+    /// tree does not list is dropped by `btrfs_free_extra_devids`). The named
+    /// device's own chunk tree is asked first. A member it lists at a newer
+    /// generation, because the named device missed a commit, is asked next,
+    /// and so on: so no device has a say in what the filesystem is before a
+    /// member vouched for it. Every other device with the filesystem's UUID
+    /// is left alone, whatever its generation.
+    ///
+    /// Of two devices with one devid and device UUID, the one at the commit
+    /// of the member asked last is taken, then the named one, then the newer
+    /// one, then the first. The named device therefore keeps its devid
+    /// against any duplicate while its own chunk tree is the newest known.
+    /// Once a member it lists proves to be at a newer commit, a duplicate at
+    /// that commit takes the devid: the named device was replaced and has
+    /// come back.
+    async fn select_members(
+        mut scanned: Vec<ScannedMember<B>>,
+        verify_checksums: bool,
+    ) -> Result<BTreeMap<u64, ScannedMember<B>>, FsError> {
+        let source = scanned
+            .first()
+            .map(|(_, _, sb, _)| sb.clone())
+            .ok_or(FsError::InvalidData)?;
+        scanned.retain(|(_, _, sb, _)| {
+            if sb.fsid != source.fsid {
+                return false;
+            }
+            let same_geometry = sb.sectorsize == source.sectorsize
+                && sb.nodesize == source.nodesize
+                && sb.csum_type == source.csum_type;
+            if !same_geometry {
+                report_left_out(sb);
+            }
+            same_geometry
+        });
+        if scanned.len() == 1 {
+            return Ok(scanned
+                .into_iter()
+                .map(|member| (member.2.devid, member))
+                .collect());
+        }
+        let mut authority = 0usize;
+        let picked = loop {
+            let (listed, complete) =
+                boxed!(Self::listed_devices(&scanned, authority, verify_checksums)).await?;
+            let asked = &scanned[authority].2;
+            let rank = |index: usize| {
+                let sb = &scanned[index].2;
+                (
+                    index == authority,
+                    same_common_superblock(asked, sb),
+                    index == 0,
+                    sb.generation,
+                )
+            };
+            let mut picked: BTreeMap<u64, usize> = BTreeMap::new();
+            for (index, (_, _, sb, _)) in scanned.iter().enumerate() {
+                let member = index == authority
+                    || match listed.get(&sb.devid) {
+                        Some(uuid) => *uuid == sb.dev_uuid,
+                        // Not every member could be learned: the named
+                        // device and those of the very commit are taken.
+                        None => !complete && (index == 0 || same_common_superblock(asked, sb)),
+                    };
+                if member
+                    && picked
+                        .get(&sb.devid)
+                        .is_none_or(|&current| rank(index) > rank(current))
+                {
+                    picked.insert(sb.devid, index);
+                }
+            }
+            let newest = picked
+                .values()
+                .copied()
+                .max_by_key(|&index| scanned[index].2.generation)
+                .unwrap_or(authority);
+            if scanned[newest].2.generation <= scanned[authority].2.generation {
+                break picked;
+            }
+            authority = newest;
+        };
+        let mut members = BTreeMap::new();
+        for (index, member) in scanned.into_iter().enumerate() {
+            let devid = member.2.devid;
+            if picked.get(&devid) == Some(&index) {
+                members.insert(devid, member);
+            } else {
+                report_left_out(&member.2);
+            }
+        }
+        Ok(members)
+    }
+
+    /// The devices, devid to device UUID, that make up the filesystem as of
+    /// the superblock of `scanned[authority]`, and whether that is all of
+    /// them: from the chunk tree, or, where it cannot be read before the
+    /// volume is assembled (a RAID5/6 system chunk with a member missing),
+    /// only those that hold a stripe of a system chunk.
+    async fn listed_devices(
+        scanned: &[ScannedMember<B>],
+        authority: usize,
+        verify_checksums: bool,
+    ) -> Result<(BTreeMap<u64, [u8; 16]>, bool), FsError> {
+        let system = crate::chunk::sys_array_devices(&scanned[authority].2.sys_chunk_array)?;
+        let listed = boxed!(Self::chunk_tree_devices(
+            scanned,
+            authority,
+            &system,
+            verify_checksums
+        ))
+        .await;
+        Ok(match listed {
+            Ok(devices) => (devices, true),
+            Err(_) => (system, false),
+        })
+    }
+
+    /// Every `DEV_ITEM` of the chunk tree that the superblock of
+    /// `scanned[authority]` names. `system` are the devices its system chunks
+    /// are on.
+    async fn chunk_tree_devices(
+        scanned: &[ScannedMember<B>],
+        authority: usize,
+        system: &BTreeMap<u64, [u8; 16]>,
+        verify_checksums: bool,
+    ) -> Result<BTreeMap<u64, [u8; 16]>, FsError> {
+        /// Room for the items of a thousand devices in half-full 4 KiB nodes.
+        const MAX_NODES: usize = 64;
+        const LAST: BtrfsKey =
+            BtrfsKey::new(format::DEV_ITEMS_OBJECTID, format::DEV_ITEM_KEY, u64::MAX);
+        let superblock = &scanned[authority].2;
+        let chunk_map = ChunkMap::seed_from_sys_array(&superblock.sys_chunk_array)?;
+        let root = Self::read_system_node(
+            scanned,
+            authority,
+            system,
+            &chunk_map,
+            superblock.chunk_root,
+            superblock.chunk_root_generation,
+            verify_checksums,
+        )
+        .await?;
+        // DEV_ITEM keys sort before every CHUNK_ITEM: they fill the left edge
+        // of the tree, read here one level at a time.
+        let mut nodes = vec![root];
+        let mut visited = 1usize;
+        while btree::level(nodes.first().ok_or(FsError::InvalidData)?)? > 0 {
+            let mut children = Vec::new();
+            for node in &nodes {
+                for slot in 0..btree::nritems(node)? as usize {
+                    if btree::internal_key(node, slot)? > LAST {
+                        break;
+                    }
+                    visited += 1;
+                    if visited > MAX_NODES {
+                        return Err(FsError::InvalidData);
+                    }
+                    let child = Self::read_system_node(
+                        scanned,
+                        authority,
+                        system,
+                        &chunk_map,
+                        btree::internal_blockptr(node, slot)?,
+                        btree::internal_ptr_gen(node, slot)?,
+                        verify_checksums,
+                    )
+                    .await?;
+                    btree::verify_child(node, slot, &child)?;
+                    children.push(child);
+                }
+            }
+            nodes = children;
+        }
+        let mut devices = BTreeMap::new();
+        for leaf in &nodes {
+            for slot in 0..btree::nritems(leaf)? as usize {
+                let key = btree::leaf_item_key(leaf, slot)?;
+                if key > LAST {
+                    break;
+                }
+                if key.objectid != format::DEV_ITEMS_OBJECTID
+                    || key.item_type != format::DEV_ITEM_KEY
+                {
+                    continue;
+                }
+                let uuid = btree::leaf_item_data(leaf, slot)?
+                    .get(format::DEV_ITEM_UUID..format::DEV_ITEM_UUID + 16)
+                    .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                    .ok_or(FsError::InvalidData)?;
+                devices.insert(key.offset, uuid);
+            }
+        }
+        Ok(devices)
+    }
+
+    /// Read the chunk-tree node at `logical`, written by transaction
+    /// `generation`, before any volume exists, from the devices in `system`
+    /// alone, the copies on `scanned[authority]` first. A copy of another
+    /// generation is a bad copy, as in `btrfs_read_extent_buffer`: a member
+    /// that missed a commit may hold one. No parity reconstruction.
+    async fn read_system_node(
+        scanned: &[ScannedMember<B>],
+        authority: usize,
+        system: &BTreeMap<u64, [u8; 16]>,
+        chunk_map: &ChunkMap,
+        logical: u64,
+        generation: u64,
+        verify_checksums: bool,
+    ) -> Result<Vec<u8>, FsError> {
+        let superblock = &scanned[authority].2;
+        let stripes = chunk_map.map_logical_stripes(logical)?;
+        let mut node = vec![0u8; superblock.nodesize as usize];
+        let mut order: Vec<usize> = (0..scanned.len()).collect();
+        order.swap(0, authority);
+        for index in order {
+            let (member, _, sb, _) = &scanned[index];
+            if system.get(&sb.devid) != Some(&sb.dev_uuid) {
+                continue;
+            }
+            for stripe in &stripes {
+                if stripe.devid != sb.devid {
+                    continue;
+                }
+                if member
+                    .read(stripe.physical, &mut node, false)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let intact = !verify_checksums
+                    || matches!(
+                        crate::checksum::verify(
+                            superblock.csum_type,
+                            &node[format::CSUM_SIZE..],
+                            &node[..format::CSUM_SIZE],
+                        ),
+                        Ok(true)
+                    );
+                // `btrfs_header.bytenr` sits where the superblock's does.
+                if intact
+                    && format::le64(&node, format::SUPERBLOCK_BYTENR_OFFSET) == Ok(logical)
+                    && format::le64(&node, 80) == Ok(generation)
+                {
+                    return Ok(node);
+                }
+            }
+        }
+        Err(FsError::InvalidData)
+    }
+
     async fn mount_devices_with(
         input: Vec<Arc<B>>,
         domain: DomainId,
@@ -3791,113 +4213,26 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let source_device = input.first().cloned().ok_or(FsError::NotFound)?;
         let mut scanned = Vec::new();
         for (index, device) in input.into_iter().enumerate() {
-            let logical = device.logical_block_size() as usize;
-            if !(512..=4096).contains(&logical) || !logical.is_power_of_two() {
-                if index == 0 {
-                    return Err(FsError::Unsupported);
-                }
-                continue;
-            }
-            let capacity = device
-                .capacity_blocks()
-                .checked_mul(logical as u64)
-                .ok_or(FsError::InvalidData)?;
-            if capacity < format::SUPERBLOCK_OFFSET + format::SUPERBLOCK_SIZE as u64 {
-                if index == 0 {
-                    return Err(FsError::InvalidData);
-                }
-                continue;
-            }
-            let member = VolumeDevice::new(
-                device,
-                capacity,
-                [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE],
-                domain,
-            );
-            let mut best: Option<(u64, Superblock, [u8; format::SUPERBLOCK_DEV_ITEM_SIZE], u64)> =
-                None;
-            let mut saw_unsupported = false;
-            for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
-                if offset + format::SUPERBLOCK_SIZE as u64 > capacity {
-                    continue;
-                }
-                let mut candidate = vec![0u8; format::SUPERBLOCK_SIZE];
-                if member.read(offset, &mut candidate, false).await.is_err() {
-                    continue;
-                }
-                if format::le64(&candidate, format::SUPERBLOCK_BYTENR_OFFSET) != Ok(offset) {
-                    continue;
-                }
-                let candidate_csum = match Superblock::checksum_type(&candidate) {
-                    Ok(kind) if crate::checksum::is_supported(kind) => kind,
-                    Ok(_) => {
-                        saw_unsupported = true;
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-                if verify_checksums
-                    && !matches!(
-                        crate::checksum::verify(
-                            candidate_csum,
-                            &candidate[format::CSUM_SIZE..format::SUPERBLOCK_SIZE],
-                            &candidate[..format::CSUM_SIZE],
-                        ),
-                        Ok(true)
-                    )
-                {
-                    continue;
-                }
-                let decoded = match Superblock::decode(&candidate) {
-                    Ok(sb) if sb.device_total_bytes <= capacity => sb,
-                    Ok(_) => continue,
-                    Err(FsError::Unsupported) => {
-                        saw_unsupported = true;
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, current, _, _)| superblock_preferred(&decoded, current))
-                {
-                    let start = format::SUPERBLOCK_DEV_ITEM_OFFSET;
-                    let mut dev_item = [0u8; format::SUPERBLOCK_DEV_ITEM_SIZE];
-                    dev_item.copy_from_slice(
-                        &candidate[start..start + format::SUPERBLOCK_DEV_ITEM_SIZE],
-                    );
-                    let flags = format::le64(&candidate, crate::rw_gate::OFF_SUPER_FLAGS)?;
-                    best = Some((offset, decoded, dev_item, flags));
-                }
-            }
-            match best {
-                Some((offset, superblock, dev_item, flags)) => {
-                    *member.dev_item.lock() = dev_item;
-                    scanned.push((member, offset, superblock, flags));
-                }
-                None if index == 0 && saw_unsupported => return Err(FsError::Unsupported),
-                None if index == 0 => return Err(FsError::InvalidData),
-                None => {}
+            match boxed!(Self::scan_member(device, domain, verify_checksums)).await {
+                Ok(member) => scanned.push(member),
+                // The requested source must carry a filesystem; any other
+                // device that does not is no candidate.
+                Err(error) if index == 0 => return Err(error),
+                Err(_) => {}
             }
         }
 
-        let source_fsid = scanned
-            .first()
-            .map(|(_, _, sb, _)| sb.fsid)
-            .ok_or(FsError::InvalidData)?;
-        let source_geometry = scanned
-            .first()
-            .map(|(_, _, sb, _)| (sb.sectorsize, sb.nodesize, sb.csum_type))
-            .ok_or(FsError::InvalidData)?;
-        // One member per devid, and no more members than the newest
-        // superblock declares. Two crash windows leave a scanned set that
-        // violates both, with every byte of the filesystem intact:
+        // One member per devid ([`Self::select_members`]), and no more
+        // members than the newest superblock declares. Two crash windows
+        // leave a scanned set that violates both, with every byte of the
+        // filesystem intact:
         //
         // - device replace writes the replacement's superblock (same
-        //   devid, same generation, copy already flushed) before zeroing
-        //   the source's, so a cut between them scans two devices with
-        //   one devid; a cut during the copy scans the target's stale
-        //   superblock from a previous life at an older generation.
+        //   devid and device UUID, same generation, copy already flushed)
+        //   before zeroing the source's, so a cut between them scans two
+        //   devices with one devid; a cut during the copy scans the
+        //   target's stale superblock from a previous life at an older
+        //   generation.
         // - device remove commits `num_devices - 1` to the survivors
         //   before zeroing the removed member's superblocks, so a cut
         //   between them scans one member too many, at an older
@@ -3906,39 +4241,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // Linux resolves both through the dev tree and the dev-replace
         // item; refusing the mount outright (the old behaviour) made the
         // filesystem unmountable until an operator wiped a superblock by
-        // hand. Keep, per devid, the newest generation (a tie is the
-        // replace window: identical common superblocks, either copy is
-        // the member; a tie that disagrees is inconsistent and degrades
-        // below), then drop excess members older than the newest
-        // generation (the removed member). Excess at the newest
-        // generation is still refused: nothing on disk says which of
-        // them the filesystem means.
-        let mut members: BTreeMap<u64, ScannedMember<B>> = BTreeMap::new();
+        // hand. Drop excess members older than the newest generation (the
+        // removed member). Excess at the newest generation is still
+        // refused: nothing on disk says which of them the filesystem
+        // means.
+        let mut members = boxed!(Self::select_members(scanned, verify_checksums)).await?;
         let mut inconsistent_members = false;
-        for (member, offset, candidate, flags) in scanned {
-            if candidate.fsid != source_fsid {
-                continue;
-            }
-            if (
-                candidate.sectorsize,
-                candidate.nodesize,
-                candidate.csum_type,
-            ) != source_geometry
-            {
-                return Err(FsError::InvalidData);
-            }
-            let keep_current = match members.get(&candidate.devid) {
-                Some((_, _, current, _)) if current.generation > candidate.generation => true,
-                Some((_, _, current, _)) if current.generation == candidate.generation => {
-                    inconsistent_members |= !same_common_superblock(current, &candidate);
-                    true
-                }
-                _ => false,
-            };
-            if !keep_current {
-                members.insert(candidate.devid, (member, offset, candidate, flags));
-            }
-        }
         let max_generation = members
             .values()
             .map(|(_, _, sb, _)| sb.generation)
@@ -4064,6 +4372,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             txn_gate: crate::txn_gate::TxnGate::new(),
             reaper: Mutex::new(()),
             rename_lock: Mutex::new(()),
+            raid56_lock: Mutex::new(()),
             durable_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             staged_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             dirty_objects: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -4092,6 +4401,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             commit_holds: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "kernel-test")]
             crash_before_super: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "kernel-test")]
+            crashed: core::sync::atomic::AtomicBool::new(false),
             pinned: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             data_inflight: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             reader_roots: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -4880,7 +5191,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// The objectid of the on-disk default subvolume, from the root tree's
     /// `ROOT_TREE_DIR` "default" `DIR_ITEM`. `None` if unset.
-    async fn default_subvol_id(&self, root_tree: u64) -> Result<Option<u64>, FsError> {
+    pub(crate) async fn default_subvol_id(&self, root_tree: u64) -> Result<Option<u64>, FsError> {
         let key = BtrfsKey::new(
             format::ROOT_TREE_DIR_OBJECTID,
             format::DIR_ITEM_KEY,
@@ -5368,7 +5679,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Boxed, out of line: every `fsync`/`msync`/`syncfs` future would
     /// otherwise hold the commit's and the write-out's states inline.
     #[inline(never)]
-    fn commit_through(&self, target: u64) -> crate::write::BoxFut<'_, ()> {
+    pub(crate) fn commit_through(&self, target: u64) -> crate::write::BoxFut<'_, ()> {
         Box::pin(self.commit_through_inner(target))
     }
 
@@ -5392,7 +5703,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             drop(commit);
         }
-        self.write_staged_super().await
+        self.write_staged_super().await?;
+        // Whoever waited for the write-out of `target` first was told it
+        // failed, and took the job with it: this caller finds none, nothing
+        // staged, and the device flushes. Its changes are lost all the same
+        // (Linux: every waiter on the transaction sees `cur_trans->aborted`).
+        if self.durable_gen() < target && self.transaction_aborted() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(())
     }
 
     /// `syncfs`: [`Self::sync_to_disk_exclusive`] plus a trailing device
@@ -5530,8 +5849,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Consume the armed crash, if any.
     #[cfg(feature = "kernel-test")]
     pub(crate) fn take_crash_before_super(&self) -> bool {
-        self.crash_before_super
-            .swap(false, core::sync::atomic::Ordering::AcqRel)
+        let crash = self
+            .crash_before_super
+            .swap(false, core::sync::atomic::Ordering::AcqRel);
+        if crash {
+            self.crashed
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        crash
     }
 
     /// Withhold `[start, start + len)`, freed by the transaction of
@@ -5817,7 +6142,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Read-modify-write one data slice and its P/Q parity. The caller splits
     /// writes at stripe boundaries, and writable mounts require every declared
     /// member, so all peer data is available without degraded reconstruction.
-    async fn write_raid56(
+    ///
+    /// One at a time: two writes to different data stripes of one full stripe
+    /// would each compute the parity from the other's old data, and the later
+    /// parity write would leave the stripe unable to rebuild either (Linux
+    /// holds the full stripe in `lock_stripe_add`; one lock for the
+    /// filesystem is enough here, where a write is a handful of transfers).
+    pub(crate) async fn write_raid56(
         &self,
         logical: u64,
         src: &[u8],
@@ -5832,14 +6163,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             return Err(FsError::InvalidData);
         }
 
+        let _stripe = self.raid56_lock.lock().await;
         let mut data = Vec::with_capacity(set.data.len());
         for (index, location) in set.data.iter().enumerate() {
             if index == target {
                 data.push(src.to_vec());
             } else {
                 let mut bytes = vec![0u8; src.len()];
-                self.read_physical_on(location.devid, location.physical + within, &mut bytes)
-                    .await?;
+                self.read_physical_unkillable(
+                    location.devid,
+                    location.physical + within,
+                    &mut bytes,
+                )
+                .await?;
                 data.push(bytes);
             }
         }
@@ -6355,6 +6691,21 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.state.lock().superblock.sys_chunk_array = array;
         Ok(())
     }
+}
+
+/// Say which device with the filesystem's UUID a mount left out (Linux
+/// `device_list_add`'s "duplicate device" warning).
+#[inline(never)]
+fn report_left_out(superblock: &Superblock) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        narf_console::Writer,
+        "btrfs: left out a device of fsid {} with devid {} generation {}: \
+         not listed by the filesystem, of another geometry, or a duplicate",
+        narf_block::registry::format_uuid_bytes(&superblock.fsid),
+        superblock.devid,
+        superblock.generation
+    );
 }
 
 /// Whether superblock copy `candidate` supersedes `current` at mount: the

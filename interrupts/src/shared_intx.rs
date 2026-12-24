@@ -108,6 +108,15 @@ pub(crate) fn claim_exclusive(source: u32, vector: u8) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether `source` is held without `IRQF_SHARED` (a
+/// [`crate::oneshot::Line`]): no other driver may join its vector.
+pub fn is_exclusive(source: u32) -> bool {
+    DESCS
+        .lock()
+        .iter()
+        .any(|x| x.source == source && x.exclusive)
+}
+
 /// The wired line delivered on `vector`, for [`crate::irq_desc`].
 pub(crate) fn line_of_vector(vector: u8) -> Option<(u32, Trigger)> {
     DESCS

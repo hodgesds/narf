@@ -1101,7 +1101,9 @@ async fn nap() {
     .await;
 }
 
-async fn wait_kernel(
+/// Wait for `fences` (a buffer's clear or move), up to five seconds from
+/// `started`; `NoDevice` once the card is lost.
+pub(crate) async fn wait_kernel(
     card: u32,
     fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
     started: u64,
@@ -1140,6 +1142,9 @@ async fn admit_submission<'a>(
     loop {
         crate::amdgpu_gem::ensure_placement_live(card)?;
         let mut pending = vm.kernel_fences();
+        if vm.clear_abandoned() {
+            return Err(FsError::NoDevice);
+        }
         let mut snapshots = Vec::with_capacity(objects.len());
         let mut implicit = Vec::new();
         for &object in objects {

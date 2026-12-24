@@ -394,9 +394,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// an error path) can hold a closed-but-not-released unlinked inode,
     /// and marking clean over it abandoned the recorded orphan — with
     /// `RECOVER` and `ORPHAN_PRESENT` cleared, the next mount might not
-    /// finish it. A drain that fails marks nothing clean, so the
-    /// superblock keeps saying "not clean" and e2fsck / the next mount
-    /// still sees the orphan.
+    /// finish it. An inode that cannot be released stays recorded and
+    /// leaves `EXT4_ERROR_FS`; an error that stops writing marks nothing
+    /// clean.
     ///
     /// The caller quiesces new writers first (the freeze in
     /// [`Self::remount_read_only`], or being the last reference in
@@ -413,6 +413,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if self.journaling() {
                 self.journal_flush().await?;
             }
+        }
+        // An error in the drain stopped writing and aborted the journal: the
+        // log still has to be replayed.
+        if self.is_read_only() {
+            return Err(FsError::ReadOnly);
         }
         let mut state = self.mount_state;
         if self.errors_seen.load(Ordering::Acquire) {

@@ -462,6 +462,8 @@ const LAPTOP_FIXTURE: &[u8] =
 /// seven), and an `/etc` large enough to spread its tree over many leaves.
 fn smoke_pacman_ldconfig_btrfs_subvolume_root() -> TestResult {
     with_setup(|| {
+        // An earlier copy of the fixture still being unmounted has its fsid.
+        flush_deactivations_for_test();
         narf_block::register_block_device(
             LAPTOP_DISK,
             Arc::new(SparseDevice::from_sparse(LAPTOP_FIXTURE)),
@@ -556,6 +558,8 @@ fn smoke_pacman_ldconfig_btrfs_mounted_at_root() -> TestResult {
             FAKE_TASK,
             narf_filesystem::MountNamespace::snapshot_global(),
         );
+        // An earlier copy of the fixture still being unmounted has its fsid.
+        flush_deactivations_for_test();
         narf_block::register_block_device(
             LAPTOP_DISK,
             Arc::new(SparseDevice::from_sparse(LAPTOP_FIXTURE)),

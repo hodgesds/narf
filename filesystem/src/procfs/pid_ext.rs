@@ -1276,6 +1276,9 @@ pub(crate) struct ProcFdFile {
 }
 
 impl FileOps for ProcFdFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }

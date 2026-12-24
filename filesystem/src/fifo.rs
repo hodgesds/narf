@@ -121,6 +121,11 @@ impl FifoShared {
         self.queue.snapshot().0
     }
 
+    /// The buffer of one FIFO inode of a disk filesystem, with no opener.
+    pub fn for_inode() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
     fn new() -> Self {
         FifoShared {
             queue: crate::pipe_queue::Queue::new(crate::pipe_buffer::PipeBufs::new()),

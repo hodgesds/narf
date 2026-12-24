@@ -39,6 +39,53 @@ root and `show_options` as `subvol=` for every subvolume mount (a
 subvolume whose backrefs cannot be walked keeps the `subvol=` spelling it was
 mounted with, or shows none for a `subvolid=` mount, and reports root `/`).
 
+Member selection (`BtrfsVolume::select_members`; Linux `device_list_add`,
+`btrfs_free_extra_devids`). A mount is given the device it names and every
+other registered block device `narf.disks=` lets it use:
+
+- The named device keeps its devid against every duplicate, unless a member it
+  lists proves to be at a newer commit and a duplicate is at that commit: then
+  the named device is a replaced disk that came back, and is left out.
+- Another device with the fsid is a member only when the chunk tree lists its
+  devid with its device UUID. The named device's chunk tree is read first, then
+  that of a member it lists at a newer generation (the named device missed a
+  commit), and so on. Only members choose the superblock generation to mount.
+- A device that is not listed, that differs in sector size, node size or
+  checksum type, or that duplicates a member is left out with a console line;
+  it neither replaces a member nor fails the mount. Of two devices with one
+  devid and device UUID, the one at the commit of the member whose chunk tree
+  was read last is taken, then the named one, then the newer one (device
+  replace leaves both until the source is zeroed).
+- Where the chunk tree cannot be read before assembly (RAID5/6 system chunks
+  with a member missing), the devices of `sys_chunk_array` and the named
+  device are members, and another unlisted device only when its superblock is
+  of that same commit.
+- A chunk-tree node read before assembly must carry the generation its pointer
+  (`chunk_root_generation` for the root) records; otherwise the next copy is
+  tried.
+
+`registry::mount` returns another view of a mounted filesystem only for a disk
+that instance runs on: the same registration, or the same partition of the same
+disk by `DiskIdentity` (its driver registered it again, or it is one NVMe
+namespace, with the same number, identifiers, serial and model, on another
+path). The disk that the instance's first mount named also gives another view
+when that mount left it out as replaced, as long as it carries the fsid.
+Another disk with the fsid of a mounted filesystem is refused, `AlreadyExists`
+(`EEXIST`) when its devid and device UUID are a member's and `Busy` (`EBUSY`)
+otherwise. Linux 6.7 and later mount a copy of a single-device filesystem under
+a temporary fsid instead; NARF does not.
+
+```rust
+impl VolCore {
+    pub(crate) fn member_devices(&self) -> Vec<Arc<B>>;
+    pub(crate) fn has_device(&self, devid: u64, uuid: &[u8; 16]) -> bool;
+}
+impl BtrfsVolume {
+    pub(crate) async fn device_superblock(device: Arc<B>, domain: DomainId)
+        -> Result<Superblock, FsError>;
+}
+```
+
 Directory ownership and mode updates through `DirOps` use the same persistent
 inode update path as `FileOps`. In particular, the ownership and mode assigned
 by `mkdir(2)` are visible through both views and survive remounting; directory
@@ -335,6 +382,19 @@ ACL takes the new owner and other bits, its mask (or `group::` without one)
 the group bits, named entries stay, and it is stored as `btrfs_set_acl`
 stores one; an inode without an access ACL gets none. Test:
 `smoke_btrfs_chmod_remasks_the_access_acl` (`drivers/fs/btrfs/acl-chmod`).
+
+What does not fit one leaf item is refused before anything is staged: an
+xattr larger than `BTRFS_MAX_XATTR_SIZE` with `NoSpace`, one whose name-hash
+bucket is full with `Overflow` (EOVERFLOW), a name whose back reference no
+longer fits the inode's `INODE_REF` item with `TooManyLinks` (extended
+references are read, not written). Creating what exists is `Busy` from the
+inode operations and `XATTR_CREATE`, `AlreadyExists` from the subvolume and
+snapshot ioctls; the caller maps both to EEXIST. Deleting the default
+subvolume is `OperationNotPermitted`. A directory entry or xattr whose name
+is not UTF-8 is left out of lookups and listings (`decode_nameable_items`);
+an edit of the item that holds one still fails. `st_blocks` is the inode's
+`nbytes` in whole sectors. Tests: `src/tests/item_limits.rs`,
+`src/tests/subvolumes.rs`.
 
 Space accounting (`src/space_info.rs`; Linux `btrfs_statfs`,
 `struct btrfs_space_info`, `btrfs_update_block_group`).
@@ -766,7 +826,12 @@ leaves the previous log whole. An inode logged earlier and changed since is
 logged again by the next logging, and one unlinked since stays as it was
 logged, so every log on the device holds each of its inodes as some
 operation left it, never older than its last `fsync`
-(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`).
+(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`) — unless another
+inode has one of its logged names by then: replay would give the name to
+whichever has the higher number, so the transaction commits
+(`smoke_btrfs_fsync_of_a_replacement_keeps_the_name`). A file reached
+through a nested subvolume's directory is logged in that subvolume's tree
+(`smoke_btrfs_fsync_in_a_nested_subvolume_is_durable`).
 
 The transaction commits instead (`Logged::Commit`,
 Linux `BTRFS_LOG_FORCE_COMMIT`) for: `notreelog`; an allocator without a
@@ -812,11 +877,15 @@ Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 Operations of different inodes run side by side (`txn_gate`, Linux
 `num_writers` and `TRANS_STATE_COMMIT_START`). An operation takes its locks
 first — a data operation (write, truncate or fallocate step, attribute or
-xattr change) its inode's `content_lock`; a namespace change its
-directories' locks by inode number, then the locks of the inodes it names
-by inode number, with the cross-directory rename lock (Linux
-`s_vfs_rename_mutex`) before both — and only then joins the running
-transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
+xattr change) its inode's `content_lock`; a namespace change its directory's
+lock, then the locks of the inodes it names, directories first, then by inode
+number (`sorted_anchors`). One that may lock two directories neither of which
+is in the other — every rename, and a link into another directory
+(`link_to`) — takes the filesystem's rename lock (Linux `s_vfs_rename_mutex`)
+before any of them; one of two parents locks both, an ancestor before its
+descendant (`lock_two_directories`, `two_dirs_in_order`), then the inodes,
+none of which may be an ancestor of a directory held. Only then an operation joins
+the running transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
 joined. Namespace changes also queue on `op_lock`, which keeps new inode
 numbers distinct; administrative work (subvolumes, snapshots, quota and
 qgroup changes, remount, device replace, orphan recovery at mount) queues
@@ -833,6 +902,8 @@ at once (`claim_for_eviction`), and one pass of the delayed iputs runs at a
 time (`reaper`). Tested on four CPUs
 (`smoke_btrfs_concurrent_creates_get_distinct_numbers`,
 `smoke_btrfs_cross_dir_renames_do_not_deadlock`,
+`smoke_btrfs_rename_up_against_rmdir`,
+`smoke_btrfs_sibling_directory_renames_do_not_deadlock`,
 `smoke_btrfs_orphan_eviction_beside_lookups`,
 `smoke_btrfs_quota_two_concurrent_writers`).
 
@@ -873,6 +944,12 @@ block a subvolume COW replaces first goes through `update_ref_for_cow`
 (`backref.rs`), so a block or data extent another tree (a snapshot, a
 reflink, a relocation tree) still references is never freed, and the extent
 tree's inline and keyed backrefs always add up to each extent's `refs`.
+Each tree of a transaction decides from the committed counts plus its own
+changes, so two trees that share blocks — a subvolume and its snapshot —
+cannot both change one extent's references in one transaction:
+`batch_stage_refs` finds the clash while staging, the open transaction
+commits, and the operation runs again in the next
+(`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
 Independently, every commit audits each tree block it is about to free
 against the extent tree (refs 1, one inline TREE_BLOCK_REF, no unreleased
 FULL_BACKREF or relocation flag) before writing anything, and aborts

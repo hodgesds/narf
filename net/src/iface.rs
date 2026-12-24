@@ -1318,12 +1318,34 @@ pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
     register_infallible(register_inner(name, mac, send, None, None, 0))
 }
 
+/// -ENFILE for a `%d` pattern whose next name does not fit in `IFNAMSIZ`
+/// (`__dev_alloc_name`). User space makes its devices under the RTNL, so the
+/// registration that follows gets this very name. Not part of
+/// [`register_inner`], which is on the kernel's deepest call path.
+#[inline(never)]
+fn check_pattern_fits(pattern: &str, mac: [u8; 6]) -> Result<(), i32> {
+    const ENFILE: i32 = 23;
+    const IFNAMSIZ: usize = 16;
+    if !pattern.contains("%d") {
+        return Ok(());
+    }
+    let g = IFACES.lock();
+    let reserved = RESERVED.lock();
+    let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, Some(mac));
+    if name.len() >= IFNAMSIZ {
+        return Err(ENFILE);
+    }
+    Ok(())
+}
+
 /// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
 /// the next free index, another one that index (`dev_index_reserve`:
 /// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
 /// `NETDEV_REGISTER` notifier's errno unregisters the new device again
-/// (`unregister_netdevice_queue`) and is returned.
+/// (`unregister_netdevice_queue`) and is returned. A `%d` pattern with no
+/// unit number left that fits in `IFNAMSIZ` is -ENFILE (`__dev_alloc_name`).
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
+    check_pattern_fits(name, mac)?;
     register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
 }
 
@@ -1386,6 +1408,7 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32> {
+    check_pattern_fits(name, mac)?;
     register_inner(
         name,
         mac,
@@ -1679,6 +1702,24 @@ fn register_inner(
     Ok(name)
 }
 
+/// What was configured on the device `name`, which is gone: its place in a
+/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
+/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
+/// [`unregister`], which is on the kernel's deepest call path.
+#[inline(never)]
+fn forget_configuration(name: &str) {
+    if let Some(bridge) = crate::bridge::bridge_of_port(name) {
+        let _ = crate::bridge::remove_port(&bridge, name);
+    }
+    crate::ipv4::remove_interface_binding(name);
+    crate::ifaddr::remove_interface(name);
+    crate::route::remove_interface(name);
+    crate::ipv6::addrs::remove_interface(name);
+    crate::ipv6::route::remove_interface(name);
+    crate::ipv6::ndp::remove_interface(name);
+    crate::ipv6_stack::remove_interface(name);
+}
+
 /// Remove a registered interface by name. Any snapshots copied before this
 /// call retain only the permanent in-tree dispatch trampoline; their cookie
 /// resolves fail-closed once the owning device context is removed.
@@ -1716,7 +1757,7 @@ pub fn unregister(name: &str) -> bool {
             crate::xps::netdev_xps_release(old.ifindex);
             crate::macsec::netdev_unregister(old);
         }
-        crate::ipv4::remove_interface_binding(name);
+        forget_configuration(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
@@ -2209,6 +2250,34 @@ pub fn send_on(iface_name: &str, frame: &[u8]) -> Result<(), ()> {
     };
     let result = send.call(frame, crate::TxMeta::plain());
     record_tx_result(&name, frame.len(), result.is_ok());
+    result
+}
+
+/// [`send_on`] for the device named `iface_name` in `net_ns_id`; `Err` when
+/// that namespace has no such device.
+pub fn send_on_in(net_ns_id: u64, iface_name: &str, frame: &[u8]) -> Result<(), ()> {
+    if net_ns_id != 0 && iface_name == "lo" {
+        let lo = namespace_loopback_snapshot(net_ns_id).ok_or(())?;
+        return if lo.link_up {
+            lo.xmit_direct(frame)
+        } else {
+            Err(())
+        };
+    }
+    let send = {
+        let g = IFACES.lock();
+        let v = g.as_ref().ok_or(())?;
+        let e = v
+            .iter()
+            .find(|e| e.net_ns_id == net_ns_id && e.name == iface_name)
+            .ok_or(())?;
+        if e.link_layer != LinkLayer::Ethernet {
+            return Err(());
+        }
+        send_dispatch(e)
+    };
+    let result = send.call(frame, crate::TxMeta::plain());
+    record_tx_result(iface_name, frame.len(), result.is_ok());
     result
 }
 

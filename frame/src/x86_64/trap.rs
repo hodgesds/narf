@@ -2940,6 +2940,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         kcore::dump(frame);
     }
     let _ = writeln!(TrapWriter, "*** kernel core written ***");
+    // The report is out: tell whoever wants to know that the kernel died.
+    narf_console::run_panic_notifiers();
 
     // SAFETY: after a fatal exception we have no policy to resume; exit with
     // a non-zero code so cargo narf / verification can see the failure.

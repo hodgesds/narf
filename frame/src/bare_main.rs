@@ -1140,6 +1140,36 @@ fn setup_pcid_domains() {
     );
 }
 
+/// Log the boot CPU's flaws, one line each with what is done about it, as
+/// Linux's `cpu_select_mitigations` does. Speculative Store Bypass, and a
+/// Spectre v2 mitigation that was deselected, are logged where they are
+/// selected; a selected one that this CPU does not have is logged here, once
+/// the CPU's policy is applied.
+///
+/// Its own frame: `_start_rust`'s stays on the boot stack.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn log_cpu_flaws() {
+    use narf_arch::x86_64::{
+        cpu_bugs::{CpuBug, CpuFacts},
+        spec_ctrl,
+    };
+    let facts = CpuFacts::read();
+    // A CPU without any speculation control publishes none.
+    let controls =
+        narf_arch::speculation::x86_controls(narf_arch::narf_arch_cpu_id()).unwrap_or_default();
+    if facts.bugs().has(CpuBug::SpectreV2)
+        && spec_ctrl::spectre_v2_status().kernel
+        && !controls.auto_ibrs
+        && (!controls.ibrs || facts.legacy_ibrs())
+    {
+        let _ = writeln!(console::Writer, "Spectre V2 : Vulnerable");
+    }
+    for (flaw, status) in facts.boot_report(controls.ibrs) {
+        let _ = writeln!(console::Writer, "{flaw}: {status}");
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // Status-panel diag: first non-firmware phase. set_phase is a
@@ -1499,8 +1529,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 ),
             );
         }
-        // KPTI detect — Renoir + Phoenix come back Posture::Native and
-        // we skip the dual-CR3 dance entirely. Log the decision once.
+        // Meltdown: Renoir + Phoenix come back Posture::Native. There is no
+        // page-table isolation, so a CPU with the flaw is Vulnerable.
         let pti = kpti::detect();
         let _ = writeln!(
             console::Writer,
@@ -1511,6 +1541,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             pti,
             speculation_state,
         );
+        log_cpu_flaws();
 
         // Initialise the global stack canary from RDRAND/RDSEED.
         // Subsequent stack-protected functions will see a real value
@@ -1527,7 +1558,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             p.kpti.store(
                 match pti {
                     kpti::Posture::Native => narf_security::posture::Posture::Native.as_byte(),
-                    kpti::Posture::Isolate => narf_security::posture::Posture::Isolate.as_byte(),
+                    kpti::Posture::Vulnerable => {
+                        narf_security::posture::Posture::Vulnerable.as_byte()
+                    }
                 },
                 Ordering::Release,
             );
@@ -1538,6 +1571,17 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             p.canary.store(true, Ordering::Release);
             p.w_xor_x.store(true, Ordering::Release);
         }
+    }
+
+    // The same canary on arm64, from RNDR where the CPU has it. Only the boot
+    // CPU runs, and this function, which never returns, is the only one with
+    // the initial value in its frame.
+    #[cfg(target_arch = "aarch64")]
+    {
+        canary::init_global_canary();
+        narf_security::posture::REPORT
+            .canary
+            .store(true, core::sync::atomic::Ordering::Release);
     }
 
     // Stage 2 feature probe. Print what the CPU supports; gate
@@ -7270,6 +7314,7 @@ fn boot_userspace_init() {
             let _ = narf_userspace::task::release_task(tid.raw());
             return false;
         }
+        narf_filesystem::registry().leave_outside(root);
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
         #[cfg(feature = "cgroup")]
         narf_filesystem::cgroupfs::attach_to_root(pid.raw());
@@ -7382,7 +7427,7 @@ fn boot_userspace_init() {
     if !rootfs_init {
         use narf_filesystem::{bootstrap_mount_authority, registry, MemFs};
         let auth = bootstrap_mount_authority();
-        let fs = MemFs::with_seeds(
+        let fs = MemFs::with_programs(
             "bin",
             &[
                 ("echo", narf_verification::NARF_COREUTIL_ECHO_ELF),
@@ -8150,7 +8195,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
             // when musl-gcc was absent at build time). liba/libb let
             // dso_smoke exercise a real DT_NEEDED chain (main → libb → liba
             // → libc), loaded by ld-musl via file-backed mmap.
-            let lib_fs = MemFs::with_seeds(
+            let lib_fs = MemFs::with_programs(
                 "lib",
                 &[
                     ("ld-musl-x86_64.so.1", narf_verification::NARF_LD_MUSL),
@@ -8213,7 +8258,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
                 b"NAME=\"NARF-Container\"\nID=narf-container\nPRETTY_NAME=\"NARF OCI Container\"\n";
             let oci_fs = MemFs::with_seeds("oci", &[("config.json", OCI_CONFIG_JSON)]);
             let _ = registry().mount(&auth, "/oci", oci_fs);
-            let rootfs = MemFs::with_seeds(
+            let rootfs = MemFs::with_programs(
                 "ocirootfs",
                 &[("init", narf_verification::NARF_OCI_SMOKE_ELF)],
             );
@@ -8227,7 +8272,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
             // process.rs), so the contained process loads *this* loader,
             // not the host's /lib — the container is self-contained.
             if !narf_verification::NARF_LD_MUSL.is_empty() {
-                let lib = MemFs::with_seeds(
+                let lib = MemFs::with_programs(
                     "ocilib",
                     &[("ld-musl-x86_64.so.1", narf_verification::NARF_LD_MUSL)],
                 );

@@ -126,8 +126,10 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   from snapshot data with ABI-documented formats only.
   `sysfs::publish_domain` publishes the domain/device/retimer
   directories under `/sys/bus/thunderbolt/devices/` from the CM's
-  live snapshot after every reconcile pass (idempotent; departed
-  routers are withdrawn, CM exit unpublishes): `domainX/security`
+  live snapshot after every reconcile pass and before a resume
+  replay (idempotent; departed routers are withdrawn, CM exit
+  unpublishes; `authorized` and `key` of a withdrawn directory no
+  longer act, even through a file held open): `domainX/security`
   reads the live level, `deauthorization` reads 1, and a device
   router's `authorized` is writable — `1` authorizes, `0`
   deauthorizes, key/challenge writes are refused
@@ -168,8 +170,16 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   tunnel down on the next reconcile pass and a quiesced one is not
   replayed. Authorization is keyed by (domain, route) and is
   dropped when the router leaves the topology, its subtree is
-  unplugged, or the CM exits, so a replacement device never
-  inherits it. The sysfs `authorized` write is the userspace
+  unplugged, the device at the route turns out to be another one,
+  or the CM exits, so a replacement device never
+  inherits it. Every scan compares each device router's UID
+  (`Router::uid`, ROUTER_CS_7) with the one recorded at its route,
+  as Linux `tb_switch_resume` does on resume: a device whose UID
+  changed is removed with its subtree and tunnels and scanned again
+  as new. After a sleep (`pm::transitions`) a UID that cannot be
+  read counts as changed, and under `secure` a device with a key is
+  held: the key challenge does not exist yet (§8), so the staged key
+  must be cleared before a plain approval works. The sysfs `authorized` write is the userspace
   authorize path; the flip takes effect on the next reconcile
   pass.
 - `register_initcalls()` registers PCI discovery at Device and starts one
@@ -358,8 +368,10 @@ drains each live path (hop drain before credit release, via the
 journaled teardown) and records it, after which the handler reports
 ready — an idle, stopped, cleanly-exited, or fully-quiesced CM with no
 logged-in XDomain link never vetoes suspend. On resume the CM re-scans
-the topology and replays
-each recorded tunnel through its original activation path; endpoints
+the topology, confirms by UID that each device router is the one it
+recorded (§3, `security`), and replays
+each recorded tunnel through its original activation path; tunnels of a
+device that changed and endpoints
 missing from the re-scan are dropped, and a replay that fails rolls
 back through its own journal and is named in the replay-failure
 registry (the resume handler reports it as `DriverError`, and the
@@ -550,7 +562,8 @@ Security remainders: filesystem publication of `/sys/bus/thunderbolt`
 now waits on), the `secure` key-challenge protocol (a plain authorize
 under `secure` with a key staged is refused until it exists), DROM /
 unique_id identity to key authorization and `boot_acl` on the device
-rather than its route, and pre-boot ACL admission at first scan.
+rather than its route (a device that returns, or moves to another port,
+needs approval again), and pre-boot ACL admission at first scan.
 AMD source encoder setup, firmware loading and link training belong to GPU.
 Composed-fixture boundary (issue #1098, `dock_tests`, seam #1188):
 the end-to-end dock scenario composes every stage this CM owns —

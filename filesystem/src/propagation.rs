@@ -27,8 +27,9 @@
 //! copies with the lock released, and commits only if a second survey under
 //! the lock still finds the same receivers.
 //!
-//! LINUX-GAP: `MNT_LOCKED` is not modelled, so a mount propagated into a
-//! namespace of a less privileged user namespace can be unmounted there.
+//! What a mount namespace of another user namespace gets, in its first copy or
+//! by propagation, is locked (`lock_mnt_tree`, [`mnt_flags::LOCKED`]): the
+//! mounts of a tree stay on each other and keep their restrictions there.
 //!
 //! LINUX-GAP: two mounts of a filesystem show the same directory where their
 //! `show_root` strings say so. Linux compares dentries, so there a bind still
@@ -48,9 +49,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
     covering_index, mnt_flags, mount_covers_path, mount_module_pins, move_mount_tree,
-    note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk, super_active, Dentry,
-    FsError, FsInstance, MntPropagation, Mount, MountNamespace, MountPoint, Placement, VfsRegistry,
-    PRIVATE_MOUNT_NS, REGISTRY,
+    note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk, sb_flags,
+    super_active, super_owner, Dentry, FsError, FsInstance, MntPropagation, Mount, MountNamespace,
+    MountPoint, Placement, VfsRegistry, PRIVATE_MOUNT_NS, REGISTRY,
 };
 
 /// `namespace_sem`: serialises changes to mount topology and propagation
@@ -373,7 +374,7 @@ pub struct TreeMount {
     /// else `/`-led.
     pub path: String,
     pub fs: Arc<dyn FsInstance>,
-    /// `MNT_*`.
+    /// `MNT_*`, locks included. The root is not [`mnt_flags::LOCKED`].
     pub flags: u64,
     /// `mnt_devname`.
     pub devname: Option<Arc<str>>,
@@ -390,6 +391,31 @@ impl fmt::Debug for TreeMount {
     }
 }
 
+/// The directories of proc and sysfs that are there to be mounted on
+/// (`proc_create_mount_point`, `sysfs_create_mount_point`): what is mounted
+/// there counts as hiding nothing.
+///
+/// LINUX-GAP: Linux asks the inode, which these functions make one of an always
+/// empty directory (`is_empty_dir_inode`). Here such a directory is known by
+/// its path in either filesystem, whatever is in it: `/kernel/tracing` has
+/// files of sysfs's own.
+const EMPTY_DIRS: &[&str] = &[
+    "/firmware/efi/efivars",
+    "/fs/bpf",
+    "/fs/cgroup",
+    "/fs/fuse/connections",
+    "/fs/nfsd",
+    "/fs/pstore",
+    "/fs/resctrl",
+    "/fs/selinux",
+    "/fs/smackfs",
+    "/kernel/config",
+    "/kernel/debug",
+    "/kernel/security",
+    "/kernel/tracing",
+    "/sys/fs/binfmt_misc",
+];
+
 /// What [`VfsRegistry::clone_mount_tree`] copies a mount for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloneFor {
@@ -399,8 +425,9 @@ pub enum CloneFor {
     /// `open_tree(OPEN_TREE_CLONE)`: the source is taken from the dentry
     /// cache.
     Detached,
-    /// A walk that leaves a detached mount through an absolute symbolic link.
-    /// Nothing is mounted from it, so unbindable mounts are there as well.
+    /// A walk that leaves a detached mount through an absolute symbolic link, or
+    /// `open_tree` without `OPEN_TREE_CLONE`. It stands for the place itself, so
+    /// unbindable mounts are there as well.
     Walk,
 }
 
@@ -475,6 +502,11 @@ fn mounted_at(mounts: &[Mount], path: &str) -> Option<usize> {
     covering_index(mounts, path).filter(|&index| mounts[index].path == path)
 }
 
+/// [`subtree`] of the entry `root` of a mount table.
+pub(crate) fn subtree_of(mounts: &[Mount], root: usize) -> Vec<usize> {
+    subtree(&table_parents(mounts), root)
+}
+
 /// The entry at `root` and every mount below it, in table order, given the
 /// table's [`parents`].
 fn subtree(parents: &[Option<usize>], root: usize) -> Vec<usize> {
@@ -507,24 +539,49 @@ fn trim_path(path: &str) -> &str {
     }
 }
 
-/// The mounts a recursive clone rooted at `path` copies (`copy_tree`), as
-/// indices into `mounts`, a tree's or table's mounts in attachment order:
-/// each one's path and whether it is unbindable. `source` is the mount `path`
-/// is on. An unbindable mount below it is left out with whatever is on it,
-/// and so is a mount another one hides from `path`.
-pub fn copied_mounts(mounts: &[(&str, bool)], source: usize, path: &str) -> Vec<usize> {
+/// A mount of a tree or table, as [`copied_mounts`] looks at it.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeEntry<'a> {
+    pub path: &'a str,
+    pub unbindable: bool,
+    /// [`mnt_flags::LOCKED`].
+    pub locked: bool,
+}
+
+/// The mounts a clone rooted at `path` copies, as indices into `mounts`, a
+/// tree's or table's mounts in attachment order. `source` is the mount `path`
+/// is on: the only one, unless the clone is `recursive` (`copy_tree`). Then an
+/// unbindable mount below it is left out with whatever is on it, and so is a
+/// mount another one hides from `path`.
+///
+/// No mount that is locked to its parent is left out below `path`:
+/// `InvalidData` for a clone that is not recursive (`has_locked_children`),
+/// `OperationNotPermitted` for one that is unbindable.
+pub fn copied_mounts(
+    mounts: &[TreeEntry<'_>],
+    source: usize,
+    path: &str,
+    recursive: bool,
+) -> Result<Vec<usize>, FsError> {
     let mut copied = alloc::vec![source];
-    let parents = parents(mounts.iter().map(|(at, _)| *at));
+    let parents = parents(mounts.iter().map(|mount| mount.path));
     for (index, parent) in parents.into_iter().enumerate().skip(source + 1) {
-        let (at, unbindable) = mounts[index];
-        if !unbindable
-            && parent.is_some_and(|parent| copied.binary_search(&parent).is_ok())
-            && below(at, path).is_some()
-        {
+        let mount = &mounts[index];
+        let is_on_copied = parent.is_some_and(|parent| copied.binary_search(&parent).is_ok());
+        if !is_on_copied || below(mount.path, path).is_none() {
+            continue;
+        }
+        if recursive && !mount.unbindable {
             copied.push(index);
+        } else if mount.locked {
+            return Err(if recursive {
+                FsError::OperationNotPermitted
+            } else {
+                FsError::InvalidData
+            });
         }
     }
-    copied
+    Ok(copied)
 }
 
 /// `base` with the relative path `rel` (see [`below`]) under it.
@@ -889,7 +946,8 @@ impl Survey {
         copies
     }
 
-    /// Put each receiver's copy in its table (`commit_tree`). Copies left
+    /// Put each receiver's copy in its table (`commit_tree`), locked where that
+    /// is of another user namespace than `own` (`lock_mnt_tree`). Copies left
     /// behind are those whose receiver is gone. Dentries it displaces go to
     /// `displaced`, to be dropped with no lock held.
     fn commit(
@@ -921,11 +979,27 @@ impl Survey {
                 }
             }
             let copies = (self.receivers.iter().zip(copies.iter_mut()))
-                .filter(|(receiver, copy)| receiver.table == index && !copy.is_empty());
+                .filter(|(receiver, copy)| receiver.table == index && !copy.is_empty())
+                .map(|(receiver, copy)| {
+                    if registry.user_ns != own.user_ns {
+                        lock_tree(copy);
+                    }
+                    (receiver, copy)
+                });
             insert_copies(&mut mounts, copies, displaced);
             registry.publish_lookup_locked(&mounts);
             registry.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
         }
+    }
+}
+
+/// `lock_mnt_tree` of a tree on its way to a namespace of another user
+/// namespace. Its root is not locked in place: what it is to cover can be seen
+/// there already.
+fn lock_tree(tree: &mut [Mount]) {
+    for (index, mount) in tree.iter_mut().enumerate() {
+        let flags = mount.flags.get_mut();
+        *flags = mnt_flags::locked(*flags, index != 0);
     }
 }
 
@@ -1002,7 +1076,8 @@ fn insert_copies<'a>(
 /// mounted on it that stays. A mount covering its root is no obstacle: it
 /// moves down to the mountpoint, though that keeps the mount it is then on.
 /// Each site comes with the superblock of what was unmounted there
-/// ([`MountPropagation::left_out`]).
+/// ([`MountPropagation::left_out`]). A mount locked to its parent goes only if
+/// that goes too (`handle_locked`).
 ///
 /// This is `propagate_umount` since Linux 6.17. Before, the mount below one
 /// that stays went as well, and what stayed moved to that one's mountpoint.
@@ -1060,6 +1135,14 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) 
                     held[parent] = true;
                 }
             }
+        }
+    }
+    // Now from each mount to what is on it, as one that stays keeps those that
+    // are locked to it.
+    for (index, parent) in parents.iter().enumerate() {
+        let parent_stays = parent.is_some_and(|parent| !cut[parent]);
+        if cut[index] && parent_stays && !is_victim(index) && mounts[index].is_locked() {
+            cut[index] = false;
         }
     }
     (0..mounts.len()).filter(|&index| cut[index]).collect()
@@ -1129,6 +1212,10 @@ impl VfsRegistry {
                 }
                 Graft::Move(source) => {
                     let top = mounted_at(&mounts, source).ok_or(FsError::NotFound)?;
+                    // "... it should be detachable from parent".
+                    if mounts[top].is_locked() {
+                        return Err(FsError::InvalidData);
+                    }
                     // "Don't move a mount residing in a shared parent."
                     if parent_index(&mounts, top).is_some_and(|parent| mounts[parent].is_shared()) {
                         return Err(FsError::InvalidData);
@@ -1421,8 +1508,9 @@ impl VfsRegistry {
     }
 
     /// For each mount table, the entries unmounting the topmost mount at
-    /// `path` takes — with `whole`, everything below it too. Called under
-    /// [`TOPOLOGY`], and the indices hold only while it is.
+    /// `path` takes — with `whole`, everything below it too. `InvalidData` if
+    /// that mount is locked. Called under [`TOPOLOGY`], and the indices hold
+    /// only while it is.
     fn cut(&self, path: &str, whole: bool) -> Result<Vec<(Table, Vec<usize>)>, FsError> {
         let (victims, sites) = {
             let mounts = self.inner.lock();
@@ -1430,6 +1518,9 @@ impl VfsRegistry {
                 .iter()
                 .rposition(|m| m.path == path)
                 .ok_or(FsError::NotFound)?;
+            if mounts[top].is_locked() {
+                return Err(FsError::InvalidData);
+            }
             let parents = table_parents(&mounts);
             let victims = if whole {
                 subtree(&parents, top)
@@ -1510,6 +1601,7 @@ impl VfsRegistry {
             let Mount { active, .. } = mount;
             super_active::deactivate(active);
         }
+        super_owner::release_unused();
         drop(displaced);
         notify_mount_change();
         Ok(())
@@ -1610,7 +1702,8 @@ impl VfsRegistry {
     /// `__do_loopback`: copy the mount a walk reaches at `path`, rooted
     /// there and, when `recursive`, with every mount below it, root first.
     /// An unbindable mount is refused as the source, and below it is left
-    /// out with whatever is on it.
+    /// out with whatever is on it. A mount locked to its parent is never left
+    /// out ([`copied_mounts`]), and the copy's root is not locked.
     pub fn clone_mount_tree(
         &self,
         path: &str,
@@ -1625,13 +1718,15 @@ impl VfsRegistry {
         if refused(&mounts[source]) {
             return Err(FsError::InvalidData);
         }
-        let copied = if recursive {
-            let table: Vec<(&str, bool)> = (mounts.iter())
-                .map(|mount| (mount.path.as_str(), refused(mount)))
+        let copied = {
+            let table: Vec<TreeEntry<'_>> = (mounts.iter())
+                .map(|mount| TreeEntry {
+                    path: &mount.path,
+                    unbindable: refused(mount),
+                    locked: mount.is_locked(),
+                })
                 .collect();
-            copied_mounts(&table, source, path)
-        } else {
-            alloc::vec![source]
+            copied_mounts(&table, source, path, recursive)?
         };
         let mut tree: Vec<TreeMount> = copied
             .iter()
@@ -1640,7 +1735,7 @@ impl VfsRegistry {
                 TreeMount {
                     path: String::from(below(&mount.path, path).unwrap_or("")),
                     fs: Arc::clone(&mount.fs),
-                    flags: mount.flags(),
+                    flags: mount.flags() & !mnt_flags::LEFT_BEHIND,
                     devname: mount.devname.clone(),
                     propagation: mount.propagation.copied(),
                 }
@@ -1652,6 +1747,7 @@ impl VfsRegistry {
         drop(topology);
         let rel = rel.trim_start_matches('/');
         if let Some(top) = tree.first_mut() {
+            top.flags &= !mnt_flags::LOCKED;
             top.fs = match purpose {
                 CloneFor::Bind => build_bind_fs(&top.fs, root, rel)?,
                 CloneFor::Detached | CloneFor::Walk => build_clone_fs(&top.fs, root, rel)?,
@@ -1660,10 +1756,80 @@ impl VfsRegistry {
         Ok(tree)
     }
 
-    /// Whether `path_pivot_root` refuses this pivot for its propagation:
-    /// neither the mount `put_old` is on, nor the parent of the new root, nor
-    /// the parent of the old one may be shared.
-    pub fn pivot_would_propagate(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
+    /// `has_locked_children`: whether a mount at or below `path`, a path on the
+    /// mount `id`, is locked to that one, so that the place may not be shown
+    /// without it. `true` also when the mount `id` is not there any more: what
+    /// was on it went with it.
+    pub fn has_locked_children(&self, id: u64, path: &str) -> bool {
+        let path = trim_path(path);
+        let mounts = self.inner.lock();
+        let Some(on) = mounts.iter().position(|mount| mount.id == id) else {
+            return true;
+        };
+        let is_in_place = |mount: &Mount| mount.is_locked() && below(&mount.path, path).is_some();
+        if !mounts.iter().any(is_in_place) {
+            return false;
+        }
+        let parents = table_parents(&mounts);
+        (mounts.iter().zip(&parents))
+            .any(|(mount, parent)| *parent == Some(on) && is_in_place(mount))
+    }
+
+    /// Mark every mount that is not at or below `root` as
+    /// [`mnt_flags::LEFT_BEHIND`], for the first process, whose root that
+    /// directory is. What the kernel has mounted outside it is on no mount
+    /// table on Linux.
+    pub fn leave_outside(&self, root: &str) {
+        let root = trim_path(root);
+        for mount in self.inner.lock().iter() {
+            if below(&mount.path, root).is_none() {
+                mount
+                    .flags
+                    .fetch_or(mnt_flags::LEFT_BEHIND, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// `mnt_already_visible`: whether a mount of all of a filesystem of type
+    /// `fs_type` already shows what a new one with `flags` would: it is not
+    /// read-only for good unless the new one is read-only, and nothing is
+    /// locked in place over a part of it. The locks that the new mount takes
+    /// over from it, or `None`. It may be anywhere in the namespace, also
+    /// outside the caller's root, but not [`mnt_flags::LEFT_BEHIND`].
+    ///
+    /// LINUX-GAP: the access time policy is not compared. The kernel's own
+    /// mounts of proc and sysfs have none, unlike those systemd makes.
+    pub fn already_visible(&self, fs_type: &str, flags: u64) -> Option<u64> {
+        let mounts = self.inner.lock();
+        // Which mounts have something locked in place over a part of them.
+        let mut covered = alloc::vec![false; mounts.len()];
+        for (mount, parent) in mounts.iter().zip(table_parents(&mounts)) {
+            let Some(on) = parent.filter(|_| mount.is_locked()) else {
+                continue;
+            };
+            let at = below(&mount.path, &mounts[on].path);
+            covered[on] |= at.is_none_or(|at| !EMPTY_DIRS.contains(&at));
+        }
+        (mounts.iter().zip(&covered)).find_map(|(mount, covered)| {
+            if *covered
+                || mount.flags() & mnt_flags::LEFT_BEHIND != 0
+                || mount.fs.fs_type() != fs_type
+                || mount.fs.show_root() != "/"
+            {
+                return None;
+            }
+            let mut locks = mount.flags() & mnt_flags::LOCK_READONLY;
+            if sb_flags::of(&mount.fs) & sb_flags::RDONLY != 0 {
+                locks |= mnt_flags::LOCK_READONLY;
+            }
+            (locks == 0 || flags & mnt_flags::READONLY != 0).then_some(locks)
+        })
+    }
+
+    /// Whether `path_pivot_root` refuses this pivot for its mounts: neither the
+    /// one `put_old` is on, nor the parent of the new root, nor the parent of
+    /// the old one may be shared, and the new root may not be locked.
+    pub fn pivot_is_refused(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
         let mounts = self.inner.lock();
         let shared = |index: Option<usize>| index.is_some_and(|i| mounts[i].is_shared());
         let parent_of = |path: &str| {
@@ -1672,5 +1838,6 @@ impl VfsRegistry {
         shared(covering_index(&mounts, put_old))
             || shared(parent_of(new_root))
             || shared(parent_of(old_root))
+            || covering_index(&mounts, new_root).is_some_and(|index| mounts[index].is_locked())
     }
 }

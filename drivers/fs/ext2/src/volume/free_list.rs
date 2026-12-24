@@ -71,10 +71,29 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
+    /// `ext4_free_blocks`: blocks that are not in the data zone (outside
+    /// the filesystem, or the filesystem's own metadata or journal) are
+    /// never freed, whatever named them. Recording the error takes
+    /// `allocation_lock`, so the caller must not hold it.
+    pub(super) async fn check_freeable(&self, start: u64, len: u64) -> Result<(), FsError> {
+        if self.extent_limits(0).block_valid(start, len) {
+            return Ok(());
+        }
+        self.fs_error(super::sb_state::ErrorSite {
+            func: "ext4_free_blocks",
+            ino: 0,
+            block: start,
+            errno: 0,
+        })
+        .await;
+        Err(FsError::Corrupted)
+    }
+
     /// `ext4_free_blocks` for `len` blocks from `start`: one bitmap,
     /// descriptor and superblock update per group the run touches. A bit
     /// already clear is skipped, as [`Self::free_block`] skips it.
     pub(crate) async fn free_run(&self, start: u64, len: u64) -> Result<(), FsError> {
+        self.check_freeable(start, len).await?;
         let _allocation = self.allocation_lock.lock().await;
         let bpg = u64::from(self.superblock.blocks_per_group);
         let first_block = u64::from(self.superblock.first_data_block);

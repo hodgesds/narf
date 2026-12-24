@@ -449,6 +449,12 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     ADDRS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
 }
 
+/// Forget the addresses of an interface that is unregistered. The multicast
+/// groups they held are the device's and went with it.
+pub(crate) fn remove_interface(iface: &str) {
+    ADDRS.lock().retain(|entry| entry.addr.iface != iface);
+}
+
 /// Classify an address by its scope (RFC 4291).
 pub fn scope_of(addr: &[u8; 16]) -> AddrScope {
     if *addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {

@@ -143,6 +143,7 @@ pub mod scsi_ioctl;
 pub mod securityfs;
 pub mod super_active;
 pub mod super_magic;
+pub mod super_owner;
 pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
@@ -171,6 +172,7 @@ mod propagation_tests;
 mod random_e2e_tests;
 mod scsi_generic_tests;
 mod securityfs_tests;
+mod super_owner_tests;
 mod sysfs_dmi_tests;
 mod sysfs_e2e_tests;
 mod sysfs_tests;
@@ -1242,6 +1244,17 @@ pub trait RemoteMm: Send + Sync + core::fmt::Debug {
     fn identity(&self) -> u64;
 }
 
+/// The network namespace of an ioctl's or an open's caller
+/// ([`IoctlContext::net_ns`]), kept by a file that belongs to it (Linux
+/// `get_net(current->nsproxy->net_ns)`).
+pub trait NetNs: Send + Sync + core::fmt::Debug {
+    /// Its id in the network layer; 0 is the initial namespace.
+    fn id(&self) -> u64;
+    /// Linux `ns_capable(net->user_ns, cap)` for the task that is calling
+    /// now, which need not be the one that opened the file.
+    fn capable(&self, cap: u32) -> bool;
+}
+
 /// `read(2)` and `write(2)` of a file whose requests hold pointers to other
 /// memory of the caller's, like `/dev/sg*`: it gets the caller's buffer as it
 /// is, and the memory through `context`. Both return a count, or an errno;
@@ -1284,6 +1297,30 @@ pub trait IoctlContext: Sync {
     /// key claim is recorded for. `None` when the context has no task
     /// credentials (no claim then matches).
     fn fsuid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `current_euid()`, as an id of the initial user namespace. `None`
+    /// when the context has no task credentials.
+    fn euid(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `in_egroup_p(gid)`: `gid` is the caller's effective group or
+    /// one of its supplementary groups. Fail-closed default.
+    fn in_egroup(&self, _gid: u32) -> bool {
+        false
+    }
+    /// Linux `make_kuid(current_user_ns(), uid)`: the caller's `uid` as an
+    /// id of the initial user namespace; `None` for one with no mapping.
+    fn make_kuid(&self, _uid: u32) -> Option<u32> {
+        None
+    }
+    /// Linux `make_kgid(current_user_ns(), gid)`; see [`Self::make_kuid`].
+    fn make_kgid(&self, _gid: u32) -> Option<u32> {
+        None
+    }
+    /// The calling task's network namespace. `None` when the context has no
+    /// task.
+    fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
     }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
@@ -1871,8 +1908,9 @@ pub trait FileOps: Send + Sync {
 
     /// Whether a change of the owner or the mode is for the filesystem's server
     /// to allow, which gets it with the caller's ids, and not for the VFS
-    /// (`ATTR_FORCE` in `fuse_setattr`). For a directory [`DirOps::mode_check`]
-    /// says so.
+    /// (`ATTR_FORCE` in `fuse_setattr`). Such a file may also be executed as
+    /// soon as one execute bit is set (`fuse_permission`). For a directory
+    /// [`DirOps::mode_check`] says so.
     fn setattr_forced(&self) -> bool {
         false
     }
@@ -2729,6 +2767,18 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for
+    /// before it asks for the device pages ([`FileOps::mmap_shared_backing`]):
+    /// device memory whose clear or move is still pending, which Linux waits
+    /// for in the first fault (`ttm_bo_vm_fault_idle`). `None`, the default,
+    /// when there is nothing to wait for. When the wait fails, so does the
+    /// `mmap`, as `EAGAIN` when it is `TimedOut`. A backing that is `Busy`
+    /// because such work was queued after the wait is waited for again. A
+    /// wrapper of another file asks that file.
+    fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
     /// Stable identity of the object whose direct mmap pages this operation
     /// exposes. Wrappers which forward `mmap_fault` and `truncate` to another
     /// file must forward this too, so truncation can find their VMA owners.
@@ -2889,11 +2939,10 @@ pub trait FileOps: Send + Sync {
         None
     }
 
-    /// Export one DRM GEM handle as a dma-buf-like file. DRM drivers whose
-    /// GEM namespace is per-open override this instead of using the legacy
-    /// card-global export hook below. Linux routes
-    /// `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling `drm_file` for the
-    /// same reason: an integer handle is meaningful only in that open.
+    /// Export one of this DRM open's GEM handles as a dma-buf-like file.
+    /// Linux routes `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling
+    /// `drm_file` too: an integer handle is meaningful only in that open.
+    /// `NotFound` for a handle the open does not hold.
     fn drm_prime_export_file(
         &self,
         _gem_handle: u32,
@@ -3756,9 +3805,8 @@ pub trait DirOps: Send + Sync {
 
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
-    /// Default: unsupported — filesystems that can't hold a socket inode
-    /// leave the bound path invisible (`bind` still succeeds; connection
-    /// routing is independent of this node). tmpfs/memfs override it.
+    /// Default: unsupported — `bind` to a pathname on a filesystem that can't
+    /// hold a socket inode fails with EPERM.
     fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
@@ -4011,16 +4059,13 @@ pub trait FsInstance: Send + Sync + 'static {
         None
     }
 
-    /// `sb->s_user_ns`: the user namespace this filesystem was mounted from.
-    /// `None` is the initial one.
+    /// `sb->s_user_ns`: the user namespace the superblock belongs to, as
+    /// [`super_owner::record`] was told when it was made. `None` is the initial
+    /// one. The same for every view of the superblock, as
+    /// [`Self::backing_identity`] is.
     fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        None
+        super_owner::of(self.backing_identity())
     }
-
-    /// Record [`FsInstance::user_ns`] of a filesystem just made. Only one that
-    /// can be mounted from another user namespace, and be ID-mapped, needs to
-    /// keep it.
-    fn set_user_ns(&self, _owner: Option<Arc<dyn NsOwner>>) {}
 
     /// Root directory. Path resolution starts here for any path under
     /// the mount.
@@ -5076,6 +5121,11 @@ pub struct PinnedScope {
     /// `RESOLVE_NO_MAGICLINKS` — a proc-fd magic link stops the walk
     /// instead of jumping to the fd's file.
     pub no_magiclinks: bool,
+    /// `nd_jump_link` of a walk with `RESOLVE_NO_XDEV`, `RESOLVE_BENEATH` or
+    /// `RESOLVE_IN_ROOT` — a `/proc/<pid>` link leads out of it and stops it
+    /// with `CrossDevice`. Under `RESOLVE_NO_XDEV` Linux follows one that
+    /// stays on the mount it is on; this refuses that as well.
+    pub no_jumps: bool,
     /// `RESOLVE_BENEATH` — the walk may not leave the pinned root: a `..`
     /// at it (`follow_dotdot`'s `in_root`) and an absolute symlink
     /// (`nd_jump_root`) stop it with `CrossDevice` (`-EXDEV`), where
@@ -5264,7 +5314,8 @@ pub enum PinnedTarget {
     Directory,
     /// A non-directory leaf: [`PinnedWalk::dir`] is its parent, `name`
     /// the leaf spelling the caller asked for. `symlink` says that it is a
-    /// symlink, which the walk was not to follow.
+    /// symlink, which the walk was not to follow, or that one is mounted
+    /// there, which no walk follows.
     Leaf {
         name: alloc::string::String,
         symlink: bool,
@@ -5551,6 +5602,31 @@ impl XdevScope {
             self.armed.store(true, Relaxed);
         }
         Ok(())
+    }
+}
+
+impl PinnedScope {
+    /// Why a walk may not go through a magic link, if it may not
+    /// (`nd_jump_link`).
+    fn refused_jump(&self) -> Option<FsError> {
+        if self.no_magiclinks {
+            Some(FsError::SymlinkLoop)
+        } else if self.no_jumps {
+            Some(FsError::CrossDevice)
+        } else {
+            None
+        }
+    }
+}
+
+/// The last component `name` of a walk, on which a file is mounted. That may be
+/// a symlink: a bind mount of `/proc/<pid>/exe` is one.
+fn mounted_leaf(name: &str, mount: &MountLink) -> PinnedTarget {
+    let symlink =
+        (mount.fs.root_file()).is_some_and(|file| file.stat().mode.file_type == FileType::Symlink);
+    PinnedTarget::Leaf {
+        name: alloc::string::String::from(name),
+        symlink,
     }
 }
 
@@ -6070,17 +6146,14 @@ pub fn resolve_pinned_async<'a>(
                         current_mount = link;
                         continue;
                     }
-                    Some(Ok(MountChildCross::File(_))) => {
+                    Some(Ok(MountChildCross::File(link))) => {
                         if is_final {
                             return outcome(
                                 current,
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &link)),
                             );
                         }
                         remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
@@ -6306,17 +6379,14 @@ pub fn resolve_pinned_async<'a>(
                                     current_mount = link;
                                     continue;
                                 }
-                                Some(Ok(MountChildCross::File(_))) => {
+                                Some(Ok(MountChildCross::File(link))) => {
                                     if is_final {
                                         return outcome(
                                             current,
                                             current_mount,
                                             remaining,
                                             None,
-                                            Some(PinnedTarget::Leaf {
-                                                name: seg.clone().into_owned(),
-                                                symlink: false,
-                                            }),
+                                            Some(mounted_leaf(&seg, &link)),
                                         );
                                     }
                                     remaining.push_front(alloc::borrow::Cow::Owned(
@@ -6429,10 +6499,7 @@ pub fn resolve_pinned_async<'a>(
                                     current_mount,
                                     remaining,
                                     None,
-                                    Some(PinnedTarget::Leaf {
-                                        name: seg.clone().into_owned(),
-                                        symlink: false,
-                                    }),
+                                    Some(mounted_leaf(&seg, &next_mount)),
                                 );
                             }
                             return outcome(
@@ -6493,16 +6560,13 @@ pub fn resolve_pinned_async<'a>(
                                     Some(PinnedTarget::Directory),
                                 );
                             }
-                            Some(Ok(MountChildCross::File(_))) => {
+                            Some(Ok(MountChildCross::File(link))) => {
                                 return outcome(
                                     current,
                                     current_mount,
                                     remaining,
                                     None,
-                                    Some(PinnedTarget::Leaf {
-                                        name: seg.clone().into_owned(),
-                                        symlink: false,
-                                    }),
+                                    Some(mounted_leaf(&seg, &link)),
                                 );
                             }
                             Some(Err(error)) => {
@@ -6778,10 +6842,7 @@ pub fn resolve_pinned_async<'a>(
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &next_mount)),
                             );
                         }
                         return outcome(
@@ -6808,16 +6869,13 @@ pub fn resolve_pinned_async<'a>(
                                 Some(PinnedTarget::Directory),
                             );
                         }
-                        Some(Ok(MountChildCross::File(_))) => {
+                        Some(Ok(MountChildCross::File(link))) => {
                             return outcome(
                                 current,
                                 current_mount,
                                 remaining,
                                 None,
-                                Some(PinnedTarget::Leaf {
-                                    name: seg.clone().into_owned(),
-                                    symlink: false,
-                                }),
+                                Some(mounted_leaf(&seg, &link)),
                             );
                         }
                         Some(Err(error)) => {
@@ -6903,22 +6961,21 @@ pub fn resolve_pinned_async<'a>(
                 // spliced): the readlink text describes the fd's file
                 // and for a pathless descriptor names nothing, so the
                 // walk stops here and the caller jumps to the fd's own
-                // file (`nd_jump_link`). Under `RESOLVE_NO_MAGICLINKS`
-                // the link is a refusal, not a jump.
-                if f.as_any()
-                    .and_then(|node| node.downcast_ref::<procfs::pid_ext::ProcFdFile>())
-                    .is_some()
-                {
-                    if scope.no_magiclinks {
-                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            Some(FsError::SymlinkLoop),
-                            None,
-                        );
-                    }
+                // file (`nd_jump_link`). Under a scope that forbids it the
+                // link is a refusal, not a jump, as are the
+                // `/proc/<pid>/{root,cwd,exe}` links, whose text is walked.
+                let is_fd_link =
+                    (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::ProcFdFile>());
+                let is_magic = is_fd_link
+                    || (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::PidExtFile>());
+                if let Some(refused) = scope.refused_jump().filter(|_| is_magic) {
+                    // `proc_pid_get_link` asks whether the caller may follow it
+                    // before it jumps, and reading it asks the same.
+                    let error = f.read(0, &mut [0u8; 1]).await.err().unwrap_or(refused);
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(error), None);
+                }
+                if is_fd_link {
                     return outcome(
                         current,
                         current_mount,
@@ -7002,6 +7059,10 @@ pub fn resolve_pinned_async<'a>(
                 // A magic link's readlink text is not a pathname — stop
                 // here so the caller jumps to the fd's own file.
                 if is_magic_link_target(target) {
+                    if let Some(refused) = scope.refused_jump() {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(refused), None);
+                    }
                     return outcome(
                         current,
                         current_mount,
@@ -7430,6 +7491,62 @@ pub mod mnt_flags {
     pub const ATIME_MASK: u64 = NOATIME | NODIRATIME | RELATIME;
     /// The bits a syscall path actually tests. See `note_mnt_flags`.
     pub const ENFORCED_MASK: u64 = READONLY | NOSUID | NODEV | NOEXEC | NOSYMFOLLOW;
+    /// `MNT_USER_SETTABLE_MASK` — what a remount and `mount_setattr` replace.
+    /// They leave the bits below as they are.
+    pub const USER_SETTABLE_MASK: u64 = ENFORCED_MASK | ATIME_MASK;
+
+    /// `MNT_LOCK_ATIME` — the atime policy cannot be changed.
+    pub const LOCK_ATIME: u64 = 1 << 18;
+    /// `MNT_LOCK_NOEXEC` — [`NOEXEC`] cannot be cleared.
+    pub const LOCK_NOEXEC: u64 = 1 << 19;
+    /// `MNT_LOCK_NOSUID` — [`NOSUID`] cannot be cleared.
+    pub const LOCK_NOSUID: u64 = 1 << 20;
+    /// `MNT_LOCK_NODEV` — [`NODEV`] cannot be cleared.
+    pub const LOCK_NODEV: u64 = 1 << 21;
+    /// `MNT_LOCK_READONLY` — [`READONLY`] cannot be cleared.
+    pub const LOCK_READONLY: u64 = 1 << 22;
+    /// `MNT_LOCKED` — the mount stays on the one it is on: what it covers is
+    /// not for the owner of this mount namespace to see. It goes only together
+    /// with that one, and no copy of that one is made without it.
+    pub const LOCKED: u64 = 1 << 23;
+    /// Not a flag of Linux's, and shown to nobody: the entry stays in the table
+    /// for who still holds it, but is no mount of the namespace any more
+    /// ([`super::VfsRegistry::attach_old_root`]). A copy of the namespace keeps
+    /// it; a bind or clone, which is a mount of its own, does not.
+    pub const LEFT_BEHIND: u64 = 1 << 24;
+
+    /// Each restriction, and the bit that locks it.
+    const LOCKS: [(u64, u64); 4] = [
+        (READONLY, LOCK_READONLY),
+        (NODEV, LOCK_NODEV),
+        (NOSUID, LOCK_NOSUID),
+        (NOEXEC, LOCK_NOEXEC),
+    ];
+
+    /// `lock_mnt_tree`: the flags of a mount with `flags` in a mount namespace
+    /// of another user namespace than it was made in. `in_place` is for all but
+    /// the root of the tree that came there.
+    pub(crate) fn locked(flags: u64, in_place: bool) -> u64 {
+        let mut locked = flags | LOCK_ATIME;
+        for (restriction, lock) in LOCKS {
+            if flags & restriction != 0 {
+                locked |= lock;
+            }
+        }
+        if in_place {
+            locked |= LOCKED;
+        }
+        locked
+    }
+
+    /// `can_change_locked_flags`: whether a mount with `flags` may get `new`.
+    /// Linux answers `EPERM` where it may not.
+    pub fn may_change(flags: u64, new: u64) -> bool {
+        LOCKS
+            .iter()
+            .all(|(restriction, lock)| flags & lock == 0 || new & restriction != 0)
+            && (flags & LOCK_ATIME == 0 || (flags ^ new) & ATIME_MASK == 0)
+    }
 
     /// Render the set the way `/proc/mounts` does: `rw` or `ro` first,
     /// then each restriction that is on. `show_mountinfo` and `show_vfsmnt`
@@ -7654,6 +7771,11 @@ impl Mount {
     /// This mount's `MNT_*` flags.
     pub fn flags(&self) -> u64 {
         self.flags.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `IS_MNT_LOCKED` ([`mnt_flags::LOCKED`]).
+    fn is_locked(&self) -> bool {
+        self.flags() & mnt_flags::LOCKED != 0
     }
 
     /// The mount's own options in `/proc/mounts` and mountinfo
@@ -8194,6 +8316,9 @@ pub struct VfsRegistry {
     pivots: IrqSafeSpinLock<Vec<PivotedRoot>>,
     /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
     entered: core::sync::atomic::AtomicBool,
+    /// The id of the user namespace that the mount namespace belongs to
+    /// ([`MountNamespace::owner`]), 0 for the initial one.
+    user_ns: u64,
 }
 
 /// One `pivot_root`: the old root's tree at `old_root`, minus the new root's
@@ -8223,6 +8348,7 @@ static REGISTRY: VfsRegistry = VfsRegistry {
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
     pivots: IrqSafeSpinLock::new(Vec::new()),
     entered: core::sync::atomic::AtomicBool::new(true),
+    user_ns: 0,
 };
 
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -8465,36 +8591,6 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
     f(uid, gid)
 }
 
-/// Hook exporting a DRM GEM handle as an mmap-able dma-buf `FileOps`.
-/// Installed by the gpu driver (which owns the card / dumb-buffer tables)
-/// so `sys_ioctl(DRM_IOCTL_PRIME_HANDLE_TO_FD)` in the syscall layer — the
-/// only layer that owns the fd table — can turn a `(card_index,
-/// gem_handle)` pair into a shareable, CPU-mmap-able buffer fd. Until
-/// installed, PRIME export reports `None` (ioctl → ENODEV).
-static DRM_PRIME_EXPORT_HOOK: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Install the DRM PRIME export hook (gpu `prime_export_fileops`).
-pub fn install_drm_prime_export_hook(f: fn(u32, u32) -> Option<Arc<dyn FileOps>>) {
-    DRM_PRIME_EXPORT_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
-}
-
-/// Export the dumb buffer named by `gem_handle` on card `card_index` as an
-/// mmap-able dma-buf `FileOps`, or `None` if the handle is unknown or the
-/// hook was never installed.
-pub fn drm_prime_export(card_index: u32, gem_handle: u32) -> Option<Arc<dyn FileOps>> {
-    let v = DRM_PRIME_EXPORT_HOOK.load(core::sync::atomic::Ordering::Acquire);
-    if v == 0 {
-        return None;
-    }
-    // SAFETY: v was stored by install_drm_prime_export_hook as exactly this
-    // `fn(u32, u32) -> Option<Arc<dyn FileOps>>` pointer; non-zero confirms
-    // it was installed.
-    let f: fn(u32, u32) -> Option<Arc<dyn FileOps>> =
-        unsafe { core::mem::transmute::<usize, fn(u32, u32) -> Option<Arc<dyn FileOps>>>(v) };
-    f(card_index, gem_handle)
-}
-
 /// The user namespace owning a namespace-scoped resource — Linux's
 /// `mnt_ns->user_ns`, fixed at creation by `copy_mnt_ns`.
 ///
@@ -8695,6 +8791,35 @@ pub fn mount_sources() -> Vec<String> {
     sources
 }
 
+/// Every mount, in any mount namespace, of a filesystem called `name`, with its
+/// path. The copies of one that other namespaces have at the same path count
+/// once.
+#[cfg(feature = "cgroup")]
+pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
+    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        for mount in registry.inner.lock().iter() {
+            if mount.fs.name() == name
+                && !found
+                    .iter()
+                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
+            {
+                found.push((mount.path.clone(), mount.fs.clone()));
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    found
+}
+
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
 pub fn dedupe_superblocks(all: Vec<Arc<dyn FsInstance>>) -> Vec<Arc<dyn FsInstance>> {
     let (mut dirs, files): (Vec<_>, Vec<_>) =
@@ -8794,7 +8919,8 @@ impl MountNamespace {
         owner: Option<Arc<dyn NsOwner>>,
     ) -> Arc<Self> {
         let user_ns = |owner: Option<&Arc<dyn NsOwner>>| owner.map_or(0, |owner| owner.ns_id());
-        let same_user_ns = user_ns(source_owner) == user_ns(owner.as_ref());
+        let owner_id = user_ns(owner.as_ref());
+        let same_user_ns = user_ns(source_owner) == owner_id;
         // Fresh ids for every copy, allocated first so parent ids can
         // be remapped old -> new: a copy's `parent` names the covering
         // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
@@ -8803,9 +8929,11 @@ impl MountNamespace {
             .iter()
             .map(|mount| (mount.id, alloc_mount_id()))
             .collect();
+        let on = propagation::parents(mounts.iter().map(|mount| mount.path.as_str()));
         let copied: Vec<Mount> = mounts
             .iter()
-            .map(|m| Mount {
+            .zip(on)
+            .map(|(m, on)| Mount {
                 path: m.path.clone(),
                 fs: m.fs.clone(),
                 root: m.root.clone(),
@@ -8819,7 +8947,15 @@ impl MountNamespace {
                 id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
-                flags: core::sync::atomic::AtomicU64::new(m.flags()),
+                // In another user namespace they are locked, and so is each
+                // mount to the one it is on (`lock_mnt_tree`).
+                // LINUX-GAP: the first one is on nothing. On Linux it is on the
+                // rootfs, and locked to that.
+                flags: core::sync::atomic::AtomicU64::new(if same_user_ns {
+                    m.flags()
+                } else {
+                    mnt_flags::locked(m.flags(), on.is_some())
+                }),
                 // Propagation: a copy in the same user namespace is a peer of
                 // a shared mount, and a slave of the same master as a slave
                 // (`clone_mnt`). This is what makes a service sandbox's /run
@@ -8842,7 +8978,6 @@ impl MountNamespace {
             })
             .collect();
         let id = alloc_mount_ns_id();
-        let owner_id = owner.as_ref().map_or(0, |o| o.ns_id());
         let lookup = RcuAtomic::new(MountLookupTable::from_mounts(&copied));
         // Registration happens AFTER the `Arc` exists: the tree holds a weak
         // handle, and there is nothing to downgrade until the object is built.
@@ -8858,6 +8993,7 @@ impl MountNamespace {
                 // attachment exists in this table.
                 pivots: IrqSafeSpinLock::new(Vec::new()),
                 entered: core::sync::atomic::AtomicBool::new(false),
+                user_ns: owner_id,
             }),
         });
         ns_tree_add(
@@ -9134,26 +9270,14 @@ impl MountNamespace {
         q.iter().rev().find(|m| m.path == path).map(Mount::flags)
     }
 
-    /// Replace the `MNT_*` flags of the mount at exactly `path` — Linux's
-    /// `do_reconfigure_mnt`, which changes an existing attachment rather
-    /// than creating one.
-    pub fn set_flags_at(&self, path: &str, flags: u64) -> bool {
-        let q = self.store().inner.lock();
-        let Some(mount) = q.iter().rev().find(|m| m.path == path) else {
-            return false;
-        };
-        mount
-            .flags
-            .store(flags, core::sync::atomic::Ordering::Release);
-        note_mnt_flags(flags);
-        self.store()
-            .mountinfo_generation
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
-        // A remount's changed options are a mountinfo change (Linux
-        // `do_reconfigure_mnt` → `touch_mnt_namespace`).
-        notify_mount_change();
-        true
+    /// [`VfsRegistry::change_flags_at`] in this namespace's table.
+    pub fn change_flags_at(
+        &self,
+        path: &str,
+        recursive: bool,
+        change: &dyn Fn(u64) -> u64,
+    ) -> Result<(), FsError> {
+        self.store().change_flags_at(path, recursive, change)
     }
 
     /// Namespace-scoped `do_change_type` — see
@@ -9295,10 +9419,9 @@ impl MountNamespace {
         self.store().share_group(from, to)
     }
 
-    /// [`VfsRegistry::pivot_would_propagate`] in this namespace's table.
-    pub fn pivot_would_propagate(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
-        self.store()
-            .pivot_would_propagate(old_root, new_root, put_old)
+    /// [`VfsRegistry::pivot_is_refused`] in this namespace's table.
+    pub fn pivot_is_refused(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
+        self.store().pivot_is_refused(old_root, new_root, put_old)
     }
 
     /// [`VfsRegistry::attach_old_root`] in this namespace's table.
@@ -9561,9 +9684,6 @@ impl fmt::Debug for BindMount {
 }
 
 impl FsInstance for BindMount {
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.source.user_ns()
-    }
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
@@ -9679,9 +9799,6 @@ impl fmt::Debug for FileMount {
 }
 
 impl FsInstance for FileMount {
-    fn user_ns(&self) -> Option<Arc<dyn NsOwner>> {
-        self.source.user_ns()
-    }
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
     }
@@ -10406,21 +10523,57 @@ impl VfsRegistry {
         q.iter().rev().find(|m| m.path == path).map(Mount::flags)
     }
 
-    /// Replace the `MNT_*` flags of the mount at exactly `path`.
+    /// Replace the `MNT_*` flags of the mount at exactly `path`. `false` when
+    /// there is none, or one with flags that are locked.
     pub fn set_flags_at(&self, path: &str, flags: u64) -> bool {
-        let q = self.inner.lock();
-        let Some(mount) = q.iter().rev().find(|m| m.path == path) else {
-            return false;
+        self.change_flags_at(path, false, &|_| flags).is_ok()
+    }
+
+    /// `do_reconfigure_mnt`, `mount_setattr_prepare` and
+    /// `mount_setattr_commit`: give the topmost mount at `path` and, when
+    /// `recursive`, every mount below it the flags `change` makes of its own.
+    ///
+    /// `NotFound` when nothing is mounted at `path`, and
+    /// `OperationNotPermitted` when that would clear a flag that is locked on
+    /// one of them ([`mnt_flags::may_change`]). No mount has changed then.
+    pub fn change_flags_at(
+        &self,
+        path: &str,
+        recursive: bool,
+        change: &dyn Fn(u64) -> u64,
+    ) -> Result<(), FsError> {
+        let mounts = self.inner.lock();
+        let top = (mounts.iter())
+            .rposition(|mount| mount.path == path)
+            .ok_or(FsError::NotFound)?;
+        let changed = if recursive {
+            propagation::subtree_of(&mounts, top)
+        } else {
+            alloc::vec![top]
         };
-        mount
-            .flags
-            .store(flags, core::sync::atomic::Ordering::Release);
-        note_mnt_flags(flags);
+        if !(changed.iter())
+            .map(|&index| mounts[index].flags())
+            .all(|flags| mnt_flags::may_change(flags, change(flags)))
+        {
+            return Err(FsError::OperationNotPermitted);
+        }
+        for index in changed {
+            let mount = &mounts[index];
+            let flags = mount.flags();
+            let settable = mnt_flags::USER_SETTABLE_MASK;
+            let next = (flags & !settable) | (change(flags) & settable);
+            mount
+                .flags
+                .store(next, core::sync::atomic::Ordering::Release);
+            note_mnt_flags(next);
+        }
         self.mountinfo_generation
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        drop(q);
+        drop(mounts);
+        // A remount's changed options are a mountinfo change (Linux
+        // `do_reconfigure_mnt` → `touch_mnt_namespace`).
         notify_mount_change();
-        true
+        Ok(())
     }
 
     /// Mount identity and hierarchy in attachment order.
@@ -10504,6 +10657,14 @@ impl VfsRegistry {
     /// The copies are appended in attachment order, the old root first, so
     /// a later lazy unmount of `put_old` takes all of them.
     ///
+    /// A lock on the old root ([`mnt_flags::LOCKED`]) goes over to the new one,
+    /// which is where the old one was; the old one can then be unmounted.
+    ///
+    /// Every entry that is not in the new root is [`mnt_flags::LEFT_BEHIND`]
+    /// from then on: the originals, and whatever is outside the old root, as
+    /// the kernel's own mounts are for a root below them.
+    /// LINUX-GAP: there, mounts outside the old root stay in the namespace.
+    ///
     /// Returns the mount id of the old root's attachment at `put_old`.
     pub fn attach_old_root(
         &self,
@@ -10563,7 +10724,7 @@ impl VfsRegistry {
             })
         };
         let mut originals = Vec::new();
-        let root_copy = match bind_root {
+        let mut root_copy = match bind_root {
             Some((fs, devname, active)) => Mount {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
@@ -10603,6 +10764,13 @@ impl VfsRegistry {
                 root_copy
             }
         };
+        if root_copy.is_locked() {
+            *root_copy.flags.get_mut() &= !mnt_flags::LOCKED;
+            if let Some(top) = new_top {
+                let flags = &q[top].flags;
+                flags.fetch_or(mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);
+            }
+        }
         let root_id = root_copy.id;
         // Below-root copies keep their internal mountpoint dentries,
         // but their parent ids must name the COPIES, not the
@@ -10634,6 +10802,13 @@ impl VfsRegistry {
         // propagation, or what the copy receives would appear there again.
         for mount in (q.iter_mut()).filter(|mount| id_map.contains_key(&mount.id)) {
             mount.propagation = propagation::MountPropagation::default();
+        }
+        for (index, mount) in q.iter().enumerate() {
+            if !in_new_root(index, mount) {
+                mount
+                    .flags
+                    .fetch_or(mnt_flags::LEFT_BEHIND, core::sync::atomic::Ordering::AcqRel);
+            }
         }
         q.push(root_copy);
         q.extend(below);

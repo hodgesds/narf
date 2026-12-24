@@ -3932,6 +3932,119 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_reply_errno_e2big_round_trips);
 
+/// The node of a pathname Unix socket is made with FUSE_MKNOD, which has the
+/// type and the permissions (`fuse_mknod`).
+fn smoke_fs_fuse_makes_socket_nodes() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseMknodIn, S_IFSOCK,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FileType, FsInstance};
+    use alloc::sync::Arc;
+    use core::mem::size_of;
+    use core::task::{Context, Poll, Waker};
+
+    const FUSE_MKNOD: u32 = 8;
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-socket", Arc::clone(&conn));
+    let root = fs.root();
+    let mut made = root.create_socket_with_attrs("s", 0o750, 1000, 1000);
+    let mut cx = Context::from_waker(Waker::noop());
+    if made.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a socket node was made without the server");
+    }
+    let Some(request) = conn.dequeue_request() else {
+        return TestResult::Fail("FUSE_MKNOD was not queued");
+    };
+    let body = request.get(size_of::<FuseInHeader>()..).unwrap_or(&[]);
+    let name = body.get(size_of::<FuseMknodIn>()..).unwrap_or(&[]);
+    let (Some(header), Some(input)) = (
+        pod_from_bytes::<FuseInHeader>(&request),
+        pod_from_bytes::<FuseMknodIn>(body),
+    ) else {
+        return TestResult::Fail("the FUSE_MKNOD request is malformed");
+    };
+    if header.opcode != FUSE_MKNOD || input.mode != S_IFSOCK | 0o750 || !name.starts_with(b"s\0") {
+        return TestResult::Fail("the server was not asked for a socket node");
+    }
+    let entry = FuseEntryOut {
+        nodeid: 2,
+        attr: FuseAttr {
+            ino: 2,
+            mode: input.mode,
+            nlink: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let reply = fuse_reply(header.unique, 0, &pod_as_bytes(&entry));
+    if conn.complete_reply(&reply).is_err() {
+        return TestResult::Fail("the FUSE_MKNOD reply was not accepted");
+    }
+    match made.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(file)) => {
+            let mode = file.stat().mode;
+            if mode.file_type != FileType::Socket || mode.perms != 0o750 {
+                return TestResult::Fail("the node is not the socket that the server made");
+            }
+            TestResult::Pass
+        }
+        Poll::Ready(Err(_)) => TestResult::Fail("the server's node was not taken"),
+        Poll::Pending => TestResult::Fail("completed FUSE reply stayed pending"),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_makes_socket_nodes);
+
+/// `create_new_entry`: a reply without a node of its own, or with one of another
+/// type than was asked for, is EIO.
+fn smoke_fs_fuse_checks_the_node_it_is_given() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FUSE_ROOT_ID, S_IFREG,
+        S_IFSOCK,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::task::{Context, Poll, Waker};
+
+    for (nodeid, node_type) in [(0, S_IFSOCK), (FUSE_ROOT_ID, S_IFSOCK), (2, S_IFREG)] {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-node", Arc::clone(&conn));
+        let root = fs.root();
+        let mut made = root.create_socket("s", 0o755);
+        let mut cx = Context::from_waker(Waker::noop());
+        if made.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("a socket node was made without the server");
+        }
+        let request = conn.dequeue_request();
+        let header = request.and_then(|request| pod_from_bytes::<FuseInHeader>(&request));
+        let Some(header) = header else {
+            return TestResult::Fail("FUSE_MKNOD was not queued");
+        };
+        let entry = FuseEntryOut {
+            nodeid,
+            attr: FuseAttr {
+                ino: 2,
+                mode: node_type | 0o755,
+                nlink: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let reply = fuse_reply(header.unique, 0, &pod_as_bytes(&entry));
+        if conn.complete_reply(&reply).is_err() {
+            return TestResult::Fail("the FUSE_MKNOD reply was not accepted");
+        }
+        match made.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(FsError::Io(_))) => {}
+            Poll::Ready(_) => return TestResult::Fail("a node that is not one was not EIO"),
+            Poll::Pending => return TestResult::Fail("completed FUSE reply stayed pending"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_checks_the_node_it_is_given);
+
 fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use alloc::sync::Arc;
@@ -8602,6 +8715,129 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
 kernel_test_in!(
     "filesystem/root_selector",
     smoke_root_mount_boot_only_skips_unidentified_disks
+);
+
+/// With `root=UUID=` / `PARTUUID=` / `PARTLABEL=` naming an identity that
+/// built-in and removable disks carry, the walk tries the built-in ones first
+/// although they were registered last, and the removable ones after them. A
+/// removable disk that alone carries the identity, or is selected by name,
+/// gives way to none.
+fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
+    use crate::root_mount::{passed_over, walk_order};
+    use crate::root_selector::RootSelector;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use narf_block::disk_policy::{self, DiskPolicy};
+    use narf_block::registry::PartitionMetadata;
+
+    struct Zeros;
+    impl narf_block::BlockDeviceSync for Zeros {
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn capacity(&self) -> u64 {
+            64
+        }
+        fn read(&self, _: u64, n: u16, out: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+            out[..n as usize * 512].fill(0);
+            Ok(())
+        }
+        fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), narf_block::BlockIoError> {
+            Ok(())
+        }
+    }
+    const SHARED: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e4f";
+    const CARD_ONLY: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e50";
+    let meta = |fs_uuid: &str, partuuid: &str| {
+        Some(PartitionMetadata {
+            fs_uuid: String::from(fs_uuid),
+            partuuid: String::from(partuuid),
+            partlabel: String::from("narf-root-copy"),
+            ..Default::default()
+        })
+    };
+    const REMOVABLE: [(&str, &str); 4] = [
+        ("usb-msc93", "usb-msc93p1"),
+        ("sdhci93", "sdhci93p1"),
+        ("mmcblk93", "mmcblk93p1"),
+        ("sd93", "sd93p1"),
+    ];
+    const BUILT_IN: [(&str, &str); 2] = [("emmc93", "emmc93p1"), ("rootcopy0", "rootcopy0p1")];
+    const CARD: &str = "sdhci93p2";
+    for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
+        narf_block::register_block_device(disk, Arc::new(Zeros));
+        let meta = meta(SHARED, SHARED);
+        narf_block::register_partition_device(partition, disk, Arc::new(Zeros), meta);
+    }
+    let card_only = meta(CARD_ONLY, CARD_ONLY);
+    narf_block::register_partition_device(CARD, "sdhci93", Arc::new(Zeros), card_only);
+
+    let result = (|| {
+        disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
+        let position = |devices: &[narf_block::RegisteredBlockDevice], name: &str| {
+            devices
+                .iter()
+                .position(|entry| entry.name == name)
+                .ok_or("test disk missing")
+        };
+        for selector in [
+            RootSelector::ByFsUuid(String::from(SHARED)),
+            RootSelector::ByPartUuid(SHARED.to_ascii_uppercase()),
+            RootSelector::ByPartLabel(String::from("narf-root-copy")),
+        ] {
+            let devices = walk_order(Some(&selector));
+            for (_, built_in) in BUILT_IN {
+                let at = position(&devices, built_in)?;
+                let over = passed_over(&devices[at], &devices, &selector);
+                for (_, removable) in REMOVABLE {
+                    if position(&devices, removable)? < at {
+                        return Err("a removable copy came before a built-in disk");
+                    }
+                    if !over.contains(&removable) {
+                        return Err("a removable copy was passed over without a word");
+                    }
+                }
+                if BUILT_IN.iter().any(|(_, name)| over.contains(name)) {
+                    return Err("a built-in disk was counted as removable");
+                }
+            }
+            for (_, removable) in REMOVABLE {
+                let at = position(&devices, removable)?;
+                if !passed_over(&devices[at], &devices, &selector).is_empty() {
+                    return Err("a removable root was reported as passed over");
+                }
+            }
+        }
+        let only = RootSelector::ByFsUuid(String::from(CARD_ONLY));
+        let devices = walk_order(Some(&only));
+        position(&devices, CARD)?;
+        let built_in = position(&devices, BUILT_IN[1].1)?;
+        if passed_over(&devices[built_in], &devices, &only) != [CARD] {
+            return Err("disks without the identity were taken for copies");
+        }
+        let named = RootSelector::ByName(String::from("usb-msc93p1"));
+        for selector in [None, Some(&named)] {
+            let devices = walk_order(selector);
+            if position(&devices, "usb-msc93p1")? > position(&devices, "rootcopy0p1")? {
+                return Err("a walk without an identity left registration order");
+            }
+        }
+        Ok(())
+    })();
+    disk_policy::__set_policy_for_test(None);
+    narf_block::unregister_block_device(CARD);
+    for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
+        narf_block::unregister_block_device(partition);
+        narf_block::unregister_block_device(disk);
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_selector",
+    smoke_root_mount_built_in_disk_before_removable_copy
 );
 
 // ── #3177 L1b: Mount mountpoint + parent id ─────────────────────────────

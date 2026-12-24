@@ -316,7 +316,7 @@ fn default_initramfs(build: &BuildArgs, root: &Path, plan: &composition::Plan) -
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
-    Ok(encode_cpio_newc(&entries))
+    Ok(encode_boot_initramfs(&entries))
 }
 
 fn boot(args: &Args, esp: &Path) -> Result<()> {

@@ -300,7 +300,6 @@ mod live {
     /// buffer phys, pitch).
     fn dumb_fb(
         file: &Arc<dyn FileOps>,
-        index: u32,
         surface: GenericFb,
         pixel: u32,
     ) -> Option<(u32, u32, u64, u32)> {
@@ -317,8 +316,7 @@ mod live {
         };
         ioctl(file, DRM_IOCTL_MODE_MAP_DUMB, &mut map).ok()?;
         // What a client's mmap of the MAP_DUMB offset maps.
-        let frames =
-            crate::drm_ioctl_bridge::dispatch_mmap(index, map.offset, create.size as usize).ok()?;
+        let frames = file.mmap_frames(map.offset, create.size as usize).ok()?;
         let phys = *frames.first()?;
         fill(phys, create.pitch, 0..H, pixel);
         let mut cmd = [0u8; 104];
@@ -455,7 +453,7 @@ mod live {
             let Some(file) = open(index) else {
                 return TestResult::Fail("card node did not open");
             };
-            let Some((_, first, phys, pitch)) = dumb_fb(&file, index, surface, 0x00ff_0000) else {
+            let Some((_, first, phys, pitch)) = dumb_fb(&file, surface, 0x00ff_0000) else {
                 return TestResult::Fail("dumb framebuffer setup");
             };
             let mut connector = CONNECTOR_ID;
@@ -516,7 +514,7 @@ mod live {
                 }
             }
             // PAGE_FLIP to a second buffer, with an event.
-            let Some((_, second, _, _)) = dumb_fb(&file, index, surface, 0x0000_00ff) else {
+            let Some((_, second, _, _)) = dumb_fb(&file, surface, 0x0000_00ff) else {
                 return TestResult::Fail("second dumb framebuffer");
             };
             let mut flip = DrmModePageFlipUapi {
@@ -573,8 +571,7 @@ mod live {
             if ioctl(&file, DRM_IOCTL_MODE_CREATE_DUMB, &mut create) != Ok(0) {
                 return TestResult::Fail("dumb allocation failed");
             }
-            let Some(dmabuf) = crate::drm_devfs_bridge::prime_export_fileops(index, create.handle)
-            else {
+            let Ok(dmabuf) = file.drm_prime_export_file(create.handle) else {
                 return TestResult::Fail("dumb export failed");
             };
             let foreign = crate::drm_registry::register_drm_card_with_state(
@@ -611,9 +608,20 @@ mod live {
             })();
             crate::drm_registry::unplug(foreign);
             drop(dmabuf);
-            // Fixture teardown is internal because the preceding negative
-            // case deliberately unplugged this card.
-            crate::drm_ioctl_bridge::release_dumb_backing_ref(index, create.handle);
+            // Closing each open drops the handle it got, and the pages go
+            // with the last of them, on an unplugged card too.
+            drop(file);
+            let one_left = crate::drm_registry::mode_state(index)
+                .and_then(|m| m.lock().dumb_backing(create.handle).map(|b| b.refcount));
+            drop(second);
+            let gone = crate::drm_registry::mode_state(index)
+                .is_some_and(|m| m.lock().dumb_backing(create.handle).is_none());
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+            if one_left != Some(1) || !gone {
+                return TestResult::Fail("an import did not get a handle of its own");
+            }
             result
         })
     }

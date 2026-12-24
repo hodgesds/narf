@@ -148,7 +148,9 @@ the descriptor mode is the only authority (no `CAP_SYS_TIME`):
 `pc_clock_adjtime` requires one only for modes ≠ 0; offsets/times/frequency
 modes are validated and copied through guarded user access. The PHC is independent of system time. `SO_TXTIME` and
 `SCM_TXTIME` propagate hardware launch times (and `SO_PRIORITY` queue selection)
-onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) expose
+onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) need
+CAP_NET_RAW over the network namespace to open, bind to that namespace's
+devices only (`ENODEV` for another's), and expose
 UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 `XDP_MMAP_OFFSETS`, `XDP_STATISTICS`, and `mmap` of RX/TX/FILL/COMPLETION rings)
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network
@@ -530,6 +532,25 @@ Mounts and unmounts propagate between peer groups and to slaves as
 bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
 shared mount, a move of a tree holding an unbindable mount onto a shared one,
 and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+In a mount namespace of another user namespace than the one it was copied from,
+the mounts it was made with are locked (narf-filesystem §3, `propagation`).
+Clearing a `ro`, `nosuid`, `nodev` or `noexec` that such a mount had, or
+changing its access time policy, is `EPERM` from `mount(MS_REMOUNT)` and
+`mount_setattr`, which changes nothing then. `EINVAL` are `umount2` and a move
+of such a mount, a `pivot_root` to one, and a bind,
+`open_tree(OPEN_TREE_CLONE)` or overlay layer of a directory with one at or
+below it, unless the clone is recursive. An fd of `open_tree` without
+`OPEN_TREE_CLONE` has every mount below its directory, so the same holds for a
+clone made from it. LINUX-GAP: `move_mount` from such an fd attaches a copy,
+with all that is locked below, where Linux moves the mount itself. A new proc or
+sysfs there is `EPERM` from `mount(2)` and
+`fsmount(2)` unless one in the namespace, also outside the caller's root,
+already shows all of it, with nothing locked over a part of it but on the
+directories made to be mounted on (`mount_too_revealing`); it is read-only if
+that one is for good. What `pivot_root` left outside the new root is not in the
+namespace. Renaming a directory with such a mount below it is `EBUSY`
+(LINUX-GAP: there the mount goes along). A bind keeps the `MNT_*` flags of its
+source, whatever flags are given with `MS_BIND`.
 A detached mount keeps the group, the `MNT_*` flags and the source of the mount
 it was cloned from, and `mount_setattr` changes them at once, with
 `AT_RECURSIVE` on every mount of the tree. `MOUNT_ATTR_IDMAP` gives a detached
@@ -745,7 +766,8 @@ The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
 descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
 length's rounding; `get_unmapped_area` (the fixed address's range,
 alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
-privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); the mapping
+privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); a file range that
+ends past 2^64 (`file_mmap_ok`, `EOVERFLOW`); the mapping
 type (`EINVAL`; an anonymous mapping has no `MAP_SHARED_VALIDATE`); for a
 file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
 (`EOPNOTSUPP`; `MAP_SHARED` drops such flags), the access mode (`EACCES`),
@@ -1869,7 +1891,14 @@ threads of its process are not traced. `PTRACE_SEIZE` attaches without stopping
 the thread; `addr` must be 0 and `data` hold only option bits, or it fails with
 `EIO`, and `PTRACE_O_SUSPEND_SECCOMP` needs `CAP_SYS_ADMIN` (`EPERM`).
 `PTRACE_SETOPTIONS`, on x86_64 also by its old number `PTRACE_OLDSETOPTIONS`,
-is `EINVAL` with an unknown bit. `PTRACE_ATTACH` sends
+is `EINVAL` with an unknown bit. A process of the same user can be traced only
+if the tracer has every capability it has, in the same user namespace; otherwise
+it takes CAP_SYS_PTRACE in the user namespace of the tracee, and also in that of
+its program (`mm->user_ns`) if that is not dumpable (`__ptrace_may_access`,
+`cap_ptrace_access_check`). `PTRACE_TRACEME` asks the same about the parent.
+What a later exec of the tracee and the tracer's access to its memory go by is
+the credential of whoever made the link, at that time (`ptracer_cred`).
+`PTRACE_ATTACH` sends
 SIGSTOP. A traced thread does not stop with its process: it traps. A thread of
 `PTRACE_SEIZE` reports that trap as `PTRACE_EVENT_STOP` with the stop signal, or
 with SIGTRAP when the process is not stopped (any more); one of `PTRACE_ATTACH`
@@ -2066,15 +2095,23 @@ rename. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root
-mount itself) and other non-regular images with `EACCES`. Executable lookup
+mount itself) and other non-regular images with `EACCES`, and so a file that the
+caller may not execute (`do_open_execat`'s MAY_EXEC): its mode or ACL decides,
+and a capability overrides that only for a file with at least one x bit. This
+holds for the interpreter of a script, for `PT_INTERP`, and for an image named by
+a descriptor, which must not be on a `noexec` mount either. A memfd has mode
+0777, or 0666 with `MFD_NOEXEC_SEAL`. Executable lookup
 preserves `ENOENT`, `ENOTDIR`, `ELOOP` and mapped filesystem errors; a directory
 reported as `InvalidPath` by the file-only resolver must not become `EIO`.
 Executable paths follow absolute and intermediate symlinks through the caller's
 mount namespace, restarting absolute targets at the process root rather than
 the owning filesystem's mount root. `NOEXEC` and set-id `NOSUID` policy use the
 resolved executable mount, including a script's selected interpreter; a symlink
-on another mount does not supply that policy. `AT_EXECFN` retains the caller's
-spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
+on another mount does not supply that policy. Set-id bits and file capabilities
+count only when that mount — for a descriptor's own file, the one it was opened
+on — is in the caller's mount namespace and its superblock belongs to the
+caller's user namespace or one above it (`mnt_may_suid`). `AT_EXECFN` retains
+the caller's spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
 An image's `PT_INTERP` is opened the way `open_exec` opens it: under the
 caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
@@ -2331,7 +2368,10 @@ requires `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` in that namespace's owning
 user namespace. Collisions and exhaustion preserve Linux `EEXIST`, `EAGAIN`,
 and `ENOMEM`, and partial allocation is rolled back atomically. PID-namespace
 `unshare` and `setns` affect future children; `setns` accepts the active
-namespace or one of its descendants. `CLONE_INTO_CGROUP | CLONE_THREAD`
+namespace or one of its descendants. `CLONE_INTO_CGROUP` needs what a write to
+the target's `cgroup.procs` would, whatever its descriptor was opened for:
+write permission on that file and on the one of the common ancestor with the
+caller's cgroup, else `EACCES`. `CLONE_INTO_CGROUP | CLONE_THREAD`
 performs per-thread placement within the same threaded domain and returns
 `EOPNOTSUPP` for a cross-domain move.
 On both architectures, each user task enters and resumes EL0/CPL3 with a
@@ -2684,10 +2724,22 @@ an existing file still opens there for reading. `bind(2)` of a pathname
 directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
 `EROFS` on a read-only mount, then Landlock, then write and search permission on
 the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
-bound already. The socket is registered under the node that was made there,
-whatever its pathname leads to by then. `connect(2)` and `sendto(2)` to a pathname need write permission
-on what is there as well (`EACCES`), ahead of `ECONNREFUSED` and `EPROTOTYPE`; a
-send to the connected peer looks nothing up. A core file is not written to a
+bound already. A filesystem that does not make the node fails the bind with its
+own error, `EPERM` if it has no socket nodes; the bind goes on without a node on
+the initramfs alone, which nothing can be added to. The socket is registered
+under the inode (`InodeKey`) of the node that was made there, on the filesystem
+of the directory it was made in, whatever its pathname leads to by then, and has
+that inode until it is closed, also once it is unlinked. A node without an inode
+number is registered under its name; if something with a number is mounted there
+by then, the bind is `EADDRINUSE`. LINUX-GAP: a bound socket does not keep the
+filesystem mounted; `umount(2)` is `EBUSY` in Linux. The name is its own from
+`bind(2)` on: `listen(2)` looks at no other socket, whatever `sun_path` that is
+bound to. `connect(2)` and `sendto(2)` to a pathname need write permission on
+what is there as well (`EACCES`), ahead of `ECONNREFUSED`, which is also for
+what is no socket (a directory included), and `EPROTOTYPE`. The inode that was
+checked is the one whose socket is looked for. A send without an address looks
+nothing up: it reaches the connected peer alone, by a pathname or an abstract
+name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
@@ -2701,7 +2753,12 @@ reference to their object. A regular file, directory or device node whose name
 is gone, or that never had one, is reopened as an object too, and is asked for
 its inode permissions, a writable mount, the device controller and its inode
 flags like any other open. `O_NOFOLLOW` preserves the final devtmpfs link and
-`RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`.
+`RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`, and
+`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT` and `RESOLVE_NO_XDEV` with `EXDEV`, also
+where the link is not the last component and where the open may create a file.
+The jump ends at the open file: one that is a symlink itself, opened with
+`O_PATH | O_NOFOLLOW`, is not followed further and fails a plain open with
+`ELOOP`.
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
 describes the pipe), and a proc-fd link that is NOT the last component is
@@ -2817,6 +2874,14 @@ The capability bounding set is per thread and only shrinks:
 the held sets alone, and bounds what execve and a raise of the inheritable set
 can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
 `unshare`, `setns`) starts over with a full one and default securebits.
+`setns` into a user or a mount namespace is `EINVAL` while another task shares
+the caller's root and working directory (`CLONE_FS`), as a thread does.
+A superblock belongs to the user namespace it was made for (`sb->s_user_ns`):
+the mounter's, or for proc and mqueue the owner of the PID or IPC namespace they
+show; sysfs, the cgroup filesystems and every type that only the host may mount
+belong to the initial one. Reconfiguring it (`mount(MS_REMOUNT)` without
+`MS_BIND`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) takes `CAP_SYS_ADMIN` over that
+namespace, beside the one over the mount namespace, and is `EPERM` without.
 Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
 `landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
 layers in the task's credential, so fork, clone and exec keep it and no change
@@ -3125,7 +3190,9 @@ made on and to the current task's events whose CPU is -1 or that CPU, each
 only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
 not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
 and removes its `remove_on_exec` ones before it makes the COMM and MMAP
-records (`perf_event_exec`). `FORK`
+records (`perf_event_exec`). A program that is not dumpable, like one that gives
+its user other ids, ends every event on the task as its exit would
+(`perf_event_exit_task`): each keeps its count. `FORK`
 and `EXIT` (one per exiting thread) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
 Variable records are eight-byte aligned;
@@ -4110,6 +4177,18 @@ image reads. Not yet Linux: `copy_file_range`, `sendfile` and `splice` wait
 uninterruptibly for their file side, and `munmap`/exit write a shared
 mapping's dirty fallback pages back synchronously and uninterruptibly, where
 Linux leaves them to writeback.
+
+AF_BLUETOOTH sockets exist only in the initial network namespace
+(`EAFNOSUPPORT` elsewhere). On an HCI socket the capabilities are those of
+`hci_sock.c`, asked for against the initial user namespace: `CAP_NET_ADMIN` to
+bind `HCI_CHANNEL_USER` and `HCI_CHANNEL_LOGGING` and for `HCIDEVUP` /
+`HCIDEVDOWN`, `CAP_NET_RAW` to bind `HCI_CHANNEL_MONITOR`. `HCI_CHANNEL_RAW` is
+open to any user, but without `CAP_NET_RAW` the socket sends only the commands
+and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
+no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
+bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
+commands and the adapter events. Every raw and user socket has its own queue of
+at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
 bind stores the local sockaddr (L2CAP psm + bdaddr + cid + address type;

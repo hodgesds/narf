@@ -5547,15 +5547,19 @@ fn proc_self_fd_path(fd: u64) -> [u8; 32] {
 // When the walk stopped on the link, the ACL landed on procfs instead of
 // card0, so card0 never got the greeter's `user:<uid>:rw` ACL and kwin's open of card0 was -EACCES.
 //
-// The walk recognises the magic link by its place (`/proc/<pid|self>/fd/N`)
-// and jumps through the caller's real fd table, so a MemFs at `/proc` with a
-// symlink there stands in for procfs. Its text is `pipe:[1]` — what an
-// anonymous descriptor reads back, naming nothing — so reaching the file
-// proves the walk jumped rather than following the text.
+// The text of the link is no way to the file here: it is made to read
+// `pipe:[1]`, so reaching the file proves that the walk jumped.
 fn smoke_abi_pathx_proc_self_fd_jump_reaches_the_file() -> TestResult {
     const O_PATH: u64 = 0o10000000;
-    with_memfs("/proc", "proc", &[("data", b"hello")], || {
-        let path = b"/proc/data\0";
+    fn no_path(pid: u64, fd: u32) -> Option<narf_filesystem::procfs::ProcFdSnapshot> {
+        let mut link = crate::handlers::fd_path_of(pid, fd)?;
+        link.path = alloc::string::String::from("pipe:[1]");
+        Some(link)
+    }
+    with_memfs("/pfd", "pfd", &[("data", b"hello")], || {
+        let _before = narf_filesystem::procfs::__TestTaskHooks::save();
+        narf_filesystem::procfs::__test_fd_path_hook_restore(no_path as usize);
+        let path = b"/pfd/data\0";
         let fd = match call(
             Syscall::Openat.raw(),
             a3(AT_FDCWD, path.as_ptr() as u64, O_PATH, 0),
@@ -5563,24 +5567,7 @@ fn smoke_abi_pathx_proc_self_fd_jump_reaches_the_file() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("could not O_PATH-open the seeded file"),
         };
-        for dir in [&b"/proc/self\0"[..], &b"/proc/self/fd\0"[..]] {
-            if call(
-                Syscall::Mkdirat.raw(),
-                a3(AT_FDCWD, dir.as_ptr() as u64, 0o755, 0),
-            ) != Some(0)
-            {
-                return Err("could not build /proc/self/fd");
-            }
-        }
         let magic = proc_self_fd_path(fd);
-        let text = b"pipe:[1]\0";
-        if call(
-            Syscall::Symlinkat.raw(),
-            a3(text.as_ptr() as u64, AT_FDCWD, magic.as_ptr() as u64, 0),
-        ) != Some(0)
-        {
-            return Err("could not create the fd link");
-        }
         let name = b"user.k\0";
         let val = b"v";
         let set = SyscallArgs {
