@@ -8745,6 +8745,35 @@ pub fn mount_sources() -> Vec<String> {
     sources
 }
 
+/// Every mount, in any mount namespace, of a filesystem called `name`, with its
+/// path. The copies of one that other namespaces have at the same path count
+/// once.
+#[cfg(feature = "cgroup")]
+pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
+    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
+    let mut collect = |registry: &VfsRegistry| {
+        for mount in registry.inner.lock().iter() {
+            if mount.fs.name() == name
+                && !found
+                    .iter()
+                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
+            {
+                found.push((mount.path.clone(), mount.fs.clone()));
+            }
+        }
+    };
+    collect(&REGISTRY);
+    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
+        .lock()
+        .iter()
+        .filter_map(|ns| ns.upgrade())
+        .collect();
+    for ns in private {
+        collect(ns.store());
+    }
+    found
+}
+
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
 pub fn dedupe_superblocks(all: Vec<Arc<dyn FsInstance>>) -> Vec<Arc<dyn FsInstance>> {
     let (mut dirs, files): (Vec<_>, Vec<_>) =

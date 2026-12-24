@@ -2348,7 +2348,10 @@ requires `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` in that namespace's owning
 user namespace. Collisions and exhaustion preserve Linux `EEXIST`, `EAGAIN`,
 and `ENOMEM`, and partial allocation is rolled back atomically. PID-namespace
 `unshare` and `setns` affect future children; `setns` accepts the active
-namespace or one of its descendants. `CLONE_INTO_CGROUP | CLONE_THREAD`
+namespace or one of its descendants. `CLONE_INTO_CGROUP` needs what a write to
+the target's `cgroup.procs` would, whatever its descriptor was opened for:
+write permission on that file and on the one of the common ancestor with the
+caller's cgroup, else `EACCES`. `CLONE_INTO_CGROUP | CLONE_THREAD`
 performs per-thread placement within the same threaded domain and returns
 `EOPNOTSUPP` for a cross-domain move.
 On both architectures, each user task enters and resumes EL0/CPL3 with a

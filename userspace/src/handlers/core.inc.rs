@@ -14305,11 +14305,11 @@ const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 #[cfg_attr(not(feature = "cgroup"), allow(dead_code))]
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
-/// Place a `clone3(CLONE_INTO_CGROUP)` child in the cgroup named by the O_PATH
-/// directory fd `cgroup_fd` in `parent_task`'s fd table (systemd opens it with
+/// Place a `clone3(CLONE_INTO_CGROUP)` child in the cgroup whose directory
+/// `cgroup_fd` is open on in `parent_task`'s fd table (systemd opens it with
 /// `open(cgroup, O_PATH|O_DIRECTORY|O_CLOEXEC)` for pidfd_spawn /
-/// POSIX_SPAWN_SETCGROUP). Resolves the fd to its recorded open path, strips the
-/// live cgroupfs mount prefix, and attaches `child_pid`.
+/// POSIX_SPAWN_SETCGROUP). The descriptor gives no permission by itself: the
+/// caller needs what a write to the cgroup's `cgroup.procs` would.
 ///
 /// The result is a positive Linux errno. Invalid/non-cgroup descriptors are
 /// EBADF; a cgroup removed after open is ENODEV; permission/controller vetoes
@@ -14323,81 +14323,63 @@ fn place_clone_into_cgroup(
     child_linux_id: u64,
     thread: bool,
 ) -> Result<(), u64> {
-    let full = crate::mqueue::fd_path(parent_task, cgroup_fd).ok_or(9u64)?; // EBADF
-    let rel = cgroup_rel_path(&full).ok_or(9u64)?; // not a cgroupfs fd
-    let result = if thread {
-        let parent_tgid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
-        let parent_tid = task_to_linux_tid_raw(parent_task).unwrap_or(parent_tgid);
-        narf_filesystem::cgroupfs::attach_thread_by_path(
-            &rel,
-            parent_tid,
-            parent_tgid,
-            child_linux_id,
-        )
-    } else {
-        narf_filesystem::cgroupfs::attach_by_path(&rel, child_linux_id)
-    }
+    let target = cgroup_of_fd(parent_task, cgroup_fd).ok_or(9u64)?; // EBADF
+    let parent_tgid = task_to_pid_raw(parent_task).unwrap_or(parent_task);
+    let parent_tid = task_to_linux_tid_raw(parent_task).unwrap_or(parent_tgid);
+    let result = narf_filesystem::cgroupfs::clone_into(
+        &target,
+        parent_tid,
+        parent_tgid,
+        child_linux_id,
+        thread,
+    )
     .map_err(|error| {
         match error {
-            narf_filesystem::FsError::NotFound => 19,         // ENODEV
+            narf_filesystem::FsError::NotFound => 2, // ENOENT
+            narf_filesystem::FsError::NoDevice => 19, // ENODEV
             narf_filesystem::FsError::PermissionDenied => 13, // EACCES
-            narf_filesystem::FsError::Busy => 16,             // EBUSY
-            narf_filesystem::FsError::BadFd => 9,             // EBADF
-            narf_filesystem::FsError::Unsupported => 95,      // EOPNOTSUPP
-            _ => 22,                                          // EINVAL
+            narf_filesystem::FsError::Busy => 16,    // EBUSY
+            narf_filesystem::FsError::BadFd => 9,    // EBADF
+            narf_filesystem::FsError::Unsupported => 95, // EOPNOTSUPP
+            _ => 22,                                 // EINVAL
         }
     });
     if narf_filesystem::cgroupfs::cgevt_trace_enabled() {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
-            "CGATTACH pid={} full={} rel={} result={:?}",
+            "CGATTACH pid={} full={:?} cgroup={} result={:?}",
             child_linux_id,
-            full,
-            rel,
+            crate::mqueue::fd_path(parent_task, cgroup_fd),
+            target.cgroup_id(),
             result
         );
     }
     result
 }
 
-/// Resolve an absolute path that lands inside a mounted cgroup2/cgroupfs to its
-/// cgroup-relative path (everything below the cgroupfs mount point).
-///
-/// cgroup2 is NOT fixed at `/sys/fs/cgroup`: it can be mounted anywhere, more
-/// than once, and — under a chroot — the recorded path is host-view
-/// (`/mnt/sys/fs/cgroup/...`). So this consults the live mount table and strips
-/// the LONGEST matching `cgroup2`/`cgroupfs` mount prefix rather than assuming a
-/// literal path. Returns `None` when `abs` is not under any cgroupfs mount (the
-/// clone caller reports EBADF). The mount table is in the caller's mount
-/// namespace, which is the space the cgroup fd was opened in.
+/// `cgroup_get_from_file`: the cgroup whose directory `fd` is open on in the
+/// fd table of `task`. It goes by the open directory and not by its path: a
+/// mount can show the hierarchy from any cgroup down, wherever it is.
 #[cfg(feature = "cgroup")]
-pub(crate) fn cgroup_rel_path(abs: &str) -> Option<alloc::string::String> {
-    current_mount_list_with_names()
-        .into_iter()
-        .filter(|(mnt, name)| {
-            (name.as_str() == "cgroup2" || name.as_str() == "cgroupfs")
-                && (abs == mnt.as_str()
-                    || (abs.starts_with(mnt.as_str())
-                        && abs.as_bytes().get(mnt.len()) == Some(&b'/')))
-        })
-        .max_by_key(|(mnt, _)| mnt.len())
-        .map(|(mnt, _)| {
-            let rel = &abs[mnt.len()..];
-            if rel.is_empty() {
-                alloc::string::String::from("/")
-            } else {
-                alloc::string::String::from(rel)
-            }
-        })
+pub(crate) fn cgroup_of_fd(
+    task: u64,
+    fd: u32,
+) -> Option<Arc<narf_filesystem::cgroupfs::Cgroup>> {
+    let ops = fd::with_table(task, |table| Some(table.get(fd)?.ops.clone())).flatten()?;
+    narf_filesystem::cgroupfs::cgroup_of_dir(&*ops.as_dir()?)
 }
 
 /// Test seam for [`place_clone_into_cgroup`] — exercises the clone3
 /// CLONE_INTO_CGROUP placement without spawning a real user task.
 #[cfg(feature = "cgroup")]
 #[doc(hidden)]
-pub fn place_clone_into_cgroup_for_test(parent_task: u64, cgroup_fd: u32, child_pid: u64) -> bool {
-    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false).is_ok()
+pub fn place_clone_into_cgroup_for_test(
+    parent_task: u64,
+    cgroup_fd: u32,
+    child_pid: u64,
+) -> Result<(), u64> {
+    place_clone_into_cgroup(parent_task, cgroup_fd, child_pid, false)
 }
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CLONE_PARENT: u64 = 0x0000_8000;
@@ -17112,6 +17094,7 @@ pub fn wait_init() {
         crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
+        narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
     }
     // Let the layers below the syscall boundary ask Linux's `capable()`
     // question. `narf_filesystem::caller_capable` has existed, and failed
@@ -19668,6 +19651,12 @@ pub(crate) fn release_exited_thread_task(pid: u64, tid: u64) {
     }
     notify_tracer_of_thread_exit(pid, tid);
     crate::task::release_task(tid);
+    // Not under the lock: a cgroup that empties looks through the mounts to
+    // tell its watchers. The tid is still this thread's, until `release_pid`.
+    #[cfg(feature = "cgroup")]
+    if let Some(linux_tid) = task_to_linux_tid_raw(tid) {
+        narf_filesystem::cgroupfs::thread_exited(linux_tid);
+    }
     let _mutation = PID_TASK_MUTATION.lock();
     let linux_tid = TASK_TO_LINUX_TID[pid_task_shard(tid)]
         .map
@@ -19677,8 +19666,6 @@ pub(crate) fn release_exited_thread_task(pid: u64, tid: u64) {
     if let Some(linux_tid) = linux_tid {
         // A PIDFD_THREAD pidfd on this thread now reports its exit.
         crate::pidfd::notify_thread_exit(linux_tid);
-        #[cfg(feature = "cgroup")]
-        narf_filesystem::cgroupfs::thread_exited(linux_tid);
         if let Some(m) = LINUX_TID_TO_TASK[pid_task_shard(linux_tid)]
             .map
             .lock()
@@ -21223,9 +21210,14 @@ pub fn report_ucred_to(reader: u64, mut cred: crate::socket::Ucred) -> crate::so
 /// this directly only when no inode is involved (e.g. building a FUSE
 /// request context, which needs the ids alone).
 pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
-    // One snapshot answers everything below: the groups and both DAC
-    // capabilities belong to the same credential as the ids.
-    let cred = crate::cred::snapshot(task);
+    // One snapshot answers everything: the groups and both DAC capabilities
+    // belong to the same credential as the ids.
+    accessor_of(&crate::cred::snapshot(task))
+}
+
+/// [`current_accessor`] for a credential that is not, or no longer, that of
+/// the current task, like the one a file was opened with.
+fn accessor_of(cred: &crate::cred::Cred) -> narf_filesystem::Accessor {
     let acc = cred.ids;
     // Supplementary groups are part of the identity, not an extra. Linux's
     // group triplet test is in_group_p(), which matches the fsgid OR any
@@ -21267,6 +21259,35 @@ pub(crate) fn current_accessor(task: u64) -> narf_filesystem::Accessor {
         dac_override: effective_caps & (1u64 << CAP_DAC_OVERRIDE) != 0,
         dac_read_search: effective_caps & (1u64 << CAP_DAC_READ_SEARCH) != 0,
     }
+}
+
+/// A credential as cgroupfs asks it for permission.
+#[cfg(feature = "cgroup")]
+struct CgroupCred(Arc<crate::cred::Cred>);
+
+#[cfg(feature = "cgroup")]
+impl narf_filesystem::cgroupfs::Credential for CgroupCred {
+    fn may_write(&self, uid: u32, gid: u32, perms: u16) -> bool {
+        narf_filesystem::posix_access_ok(
+            narf_filesystem::FileOwner {
+                uid,
+                gid,
+                perms,
+                is_dir: false,
+            },
+            &accessor_of(&self.0),
+            narf_filesystem::AccessRequest {
+                write: true,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+/// `current_cred()` for a cgroup file that is opened or a clone into a cgroup.
+#[cfg(feature = "cgroup")]
+fn cgroup_current_cred() -> Arc<dyn narf_filesystem::cgroupfs::Credential> {
+    Arc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
 }
 
 /// Calling task's fsuid in the host inode-id space, without materialising the

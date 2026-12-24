@@ -1830,21 +1830,41 @@ by a child. Cgroup-namespace paths are relative to the namespace root and use
 `..` components for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
 `fork_thread_inherit(parent_tid, parent_tgid, child_tid)` inherits a creating
-thread's css-set override, while
-`attach_thread_by_path(path, parent_tid, parent_tgid, child_tid)` implements
-`CLONE_INTO_CGROUP|CLONE_THREAD`: the destination must share the source's
-threaded domain or the call fails with `EOPNOTSUPP`. `thread_exited(tid)`
+thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
+thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
+`CLONE_THREAD` the destination must share the source's threaded domain or the
+call fails with `EOPNOTSUPP`. `attach_by_path` and `attach_thread_by_path` are
+the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
 propagation are not yet provided.
+
+Moving a task needs write permission on the `cgroup.procs` of the common
+ancestor of the two cgroups, else `EACCES` (`cgroup_procs_write_permission`).
+A `cgroup.procs` or `cgroup.threads` write is judged by the credential and the
+cgroup namespace that the file was opened with, whoever writes; `clone_into` by
+those of the caller, who also needs write permission on `dst` itself. The
+credentials are the userspace crate's: `install_current_cred_hook` gives
+cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
+perms)`. `rmdir` ends a cgroup for good, however long a mount or a descriptor
+still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
+leaves the task charged where it was, whatever the limits there; moving a task
+that exits meanwhile is `ESRCH`.
+
+A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
+at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
+an open directory is comes from the directory itself (`cgroup_of_dir`), not
+from its path. `cgroup.events` changes are published for every cgroup2 mount in
+any mount namespace, by the mount's path and the path from the cgroup at its
+root.
 
 `cgroup2` mount options are the hierarchy's flags (`cgroupfs::root_flags`):
 `nsdelegate`, `favordynmods` and `memory_recursiveprot` are accepted, anything
 else is `EINVAL`. A mount or remount from the initial cgroup namespace sets
 the flags to exactly what it names; one from another namespace changes
-nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a writer
-inside a cgroup namespace gets `EPERM` writing any file of its namespace root
-but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
+nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a file
+opened inside a cgroup namespace gets `EPERM` for a write to any of its namespace
+root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
 `memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
