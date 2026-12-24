@@ -519,7 +519,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `rfcomm_check_security`): SDP is open to any BR/EDR link; every
   other BR/EDR service needs encryption with a key of at least 7
   bytes, read with Read Encryption Key Size (Vol 4 Part E §7.5.7)
-  after each Encryption Change. LOW asks nothing of an LE link;
+  after each Encryption Change. A Command Status that refuses an
+  authentication or encryption command fails the link the command was
+  sent for, and no other; an HCI_Reset leaves none of them waiting. LOW asks nothing of an LE link;
   MEDIUM asks for encryption, HIGH for a key from an authenticated
   pairing, FIPS also for P-256 and 16 bytes. A BR/EDR request that
   comes before a paired link is encrypted, or before its key length
