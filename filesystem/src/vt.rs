@@ -204,6 +204,7 @@ fn show_active() -> bool {
 /// them perhaps, which acts now.
 fn notify_switch(old: u32, target: u32) {
     crate::console_tty::vt_port(old).typed_chars();
+    set_lamps(true);
     narf_console::prepare_vt(target);
     if show_active() {
         narf_console::fb_release_from_user();
@@ -565,6 +566,7 @@ pub fn __reset_for_test() {
     DONT_SWITCH.store(false, Ordering::Release);
     show_active();
     *KBD.lock() = Kbd::new();
+    show_lamps();
 }
 
 // ── Keyboard translation state (drivers/tty/vt/keyboard.c) ─────────────
@@ -799,6 +801,8 @@ pub fn set_kbd_lock_flags(vt: u32, flags: usize) -> Result<(), ()> {
     let kbd = k.vt(vt);
     kbd.leds = flags as u8 & 7;
     kbd.default_leds = (flags >> 4) as u8 & 7;
+    drop(k);
+    show_lamps();
     Ok(())
 }
 
@@ -816,6 +820,37 @@ pub fn kbd_lamps() -> u8 {
     })
 }
 
+/// `ledstate`: the lamps as every keyboard shows them.
+static LAMPS: IrqSafeSpinLock<u8> = IrqSafeSpinLock::new(0);
+
+/// `kbd_bh`: have the keyboards show [`kbd_lamps`], if those changed. Runs under no
+/// VT lock.
+pub(crate) fn show_lamps() {
+    set_lamps(false);
+}
+
+/// [`show_lamps`], and `all` of them after a switch ("ledstate = ~leds"): a program on
+/// the VT before may have set them itself.
+fn set_lamps(all: bool) {
+    use narf_input::evdev::{led, ROUTER};
+    // `LED_SCR`, `LED_NUM` and `LED_CAP`, in this order.
+    let as_leds = |lamps: u8| {
+        [led::LED_SCROLLL, led::LED_NUML, led::LED_CAPSL]
+            .iter()
+            .enumerate()
+            .fold(0u16, |leds, (bit, code)| {
+                leds | (u16::from((lamps >> bit) & 1) << code)
+            })
+    };
+    let mut shown = LAMPS.lock();
+    let lamps = kbd_lamps();
+    let changed = core::mem::replace(&mut *shown, lamps) ^ lamps;
+    let changed = if all { 7 } else { changed };
+    if changed != 0 {
+        ROUTER.set_leds(as_leds(changed), as_leds(lamps));
+    }
+}
+
 /// `KDSETLED`, `setledstate`: have the lamps show `lamps` while VT `vt` is in the
 /// foreground, or its lock flags again if that is no set of lamps.
 pub fn set_kbd_lamps(vt: u32, lamps: usize) {
@@ -825,6 +860,8 @@ pub fn set_kbd_lamps(vt: u32, lamps: usize) {
         k.led_ioctl = lamps as u8;
     }
     k.vt(vt).leds_by_ioctl = by_ioctl;
+    drop(k);
+    show_lamps();
 }
 
 /// `vt_do_kdgkbmeta`.

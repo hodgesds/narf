@@ -382,6 +382,32 @@ kernel_test_in!(
     smoke_vt_switch_notifies_repaint_hook
 );
 
+/// A switch sets all lamps again ("ledstate = ~leds"), also one that a program turned
+/// on by itself.
+fn smoke_vt_switch_sets_every_lamp() -> TestResult {
+    use narf_input::evdev::{led, DeviceCaps, EvdevEvent, EventType, ROUTER};
+    let _hook = SwitchHook::install();
+    let mut caps = DeviceCaps::new();
+    caps.add_led(led::LED_CAPSL);
+    let (id, node) = ROUTER.register_device(caps);
+    node.dispatch(EvdevEvent {
+        time: 0,
+        type_: EventType::Led,
+        code: led::LED_CAPSL,
+        value: 1,
+    });
+    let before = node.led_state();
+    let switched = activate(2);
+    let after = node.led_state();
+    let _ = activate(1);
+    ROUTER.unregister_device(id);
+    if switched.is_err() || before == 0 || after != 0 {
+        return TestResult::Fail("a lamp that is not the VT's stays on after a switch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/vt/process", smoke_vt_switch_sets_every_lamp);
+
 /// What a VT tty writes is drawn while the VT's text is on the screen, and goes
 /// to the screen kept for that VT while another is in the foreground or it is in
 /// graphics mode. Leaving graphics mode paints the VT again. A program that has

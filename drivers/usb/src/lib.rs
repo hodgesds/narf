@@ -1068,6 +1068,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 bluetooth_hooks::wake_watch(c).await;
             }
             pump_bound_devices(c);
+            hid::sync_leds(c).await;
             SUPERVISOR_PHASE.store(8, core::sync::atomic::Ordering::Relaxed);
             // Power management: suspend any downstream port whose
             // last activity is older than IDLE_SUSPEND_NS. Pumps
@@ -1130,6 +1131,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 let woke = supervisor_wait::park(c, seen_kicks, deadline).await;
                 seen_kicks = c.supervisor_kicks();
                 pump_bound_devices(c);
+                hid::sync_leds(c).await;
                 // A hub's status-change transfer completed: walk its
                 // ports now (Linux `hub_irq` → `kick_hub_wq`).
                 if attach::hub_status_changed(c).await {

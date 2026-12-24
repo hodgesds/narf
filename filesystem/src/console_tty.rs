@@ -279,6 +279,8 @@ impl TtyPort {
             let was_stopped = state.stopped;
             state.start();
             self.settle(&mut state, was_stopped, Vec::new());
+            drop(state);
+            crate::vt::show_lamps();
         }
     }
 
@@ -434,6 +436,7 @@ impl TtyPort {
         };
         self.settle(&mut state, was_stopped, Vec::new());
         drop(state);
+        crate::vt::show_lamps();
         if let ntty::Flow::Send(index) = flow {
             let c = Termios {
                 raw: self.termios(),
@@ -484,13 +487,14 @@ impl TtyPort {
     }
 
     /// `n_tty_receive_break`: the Break key is ignored with `IGNBRK`, sends SIGINT
-    /// with `BRKINT`, and is a NUL otherwise, marked with `PARMRK`.
+    /// with `BRKINT`, and is a NUL otherwise, marked with `PARMRK`. In raw mode it is a
+    /// NUL even with `IGNBRK` (`n_tty_receive_buf_real_raw`).
     fn receive_break(&self) {
         let t = *self.termios.lock().get_or_insert_with(Termios::default);
-        if t.ignbrk() {
+        if t.ignbrk() && !t.real_raw() {
             return;
         }
-        if t.brkint() {
+        if t.brkint() && !t.real_raw() {
             let mut state = self.discipline.lock();
             self.signal_foreground(0x03);
             if !t.noflsh() {
@@ -1126,6 +1130,7 @@ pub fn keyboard_work() {
             _ => {}
         }
     }
+    crate::vt::show_lamps();
     let asked = |want: ActKey| acts.iter().any(|&(_, act)| act == want);
     let switches = acts.iter().filter_map(|&(_, act)| match act {
         ActKey::Switch(to) => Some(to),
@@ -2004,8 +2009,14 @@ fn smoke_console_break_key_follows_the_termios() -> narf_kernel_test::TestResult
     // No such group: the signal goes nowhere.
     port.set_fg_pgrp(0x7fff_0001);
     let mut ok = crate::vt::set_kbent(1, KeyCode::F4 as u8, 0, 0x0205, true).is_ok();
-    // IGNBRK, BRKINT, PARMRK, none.
-    let cases: [(u32, &[u8]); 4] = [(1, b"a"), (2, b""), (8, b"a\xff\0\0"), (0, b"a\0")];
+    // IGNBRK with ISTRIP, and alone in raw mode, BRKINT, PARMRK, none.
+    let cases: [(u32, &[u8]); 5] = [
+        (0x21, b"a"),
+        (1, b"a\0"),
+        (2, b""),
+        (8, b"a\xff\0\0"),
+        (0, b"a\0"),
+    ];
     for (iflag, want) in cases {
         let mut raw = port.termios();
         raw[..4].copy_from_slice(&iflag.to_ne_bytes());
