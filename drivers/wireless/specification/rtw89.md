@@ -2122,7 +2122,9 @@ so deferring the mask cannot lose an event. `HALT_C2H` and `WDT_TIMEOUT`
 (`rtw89_ser_notify`) close the station with `station::Error::Halted`; the
 generation supervisor below then performs an SER L2-style reset. TX enqueue kicks the
 same line. The worker falls back to a 10ms period with MSI (host station
-timers) and keeps the 1ms polled period if MSI is unavailable. `Native::fail`
+timers) and keeps the 1ms polled period if MSI is unavailable. Until the vector
+is armed the worker polls on one CPU, whichever; then it starts its successor as
+an irq thread of the vector, on the CPU that takes the interrupt, and ends. `Native::fail`
 turns HIMR and MSI off before BME clears and returns the vector; if MSI
 disable cannot be proven, the vector is quarantined (reserved and masked).
 Smokes: `drivers/wireless/rtw89/irq` (literal Linux masks, W1C ownership,

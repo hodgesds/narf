@@ -11,7 +11,7 @@ use super::{
     station_lifecycle::Lifecycle,
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
@@ -96,6 +96,8 @@ impl Rings {
         }
     }
 }
+/// [`Device::vector`] before the interrupt is armed.
+const POLLED: u16 = u16::MAX;
 pub(super) struct Device<I: Io> {
     pub(super) lifecycle: Arc<Lifecycle<I>>,
     environment: Arc<dyn Environment>,
@@ -123,6 +125,8 @@ pub(super) struct Device<I: Io> {
     /// MSI deliveries and TX kicks wake the drain worker through this line.
     line: Arc<super::irq::Line>,
     interrupts: AtomicBool,
+    /// The vector those deliveries come by ([`POLLED`]: none yet).
+    vector: AtomicU16,
     sleep_capable: AtomicBool,
     /// RTL8852B WoW composed on this generation (sampled at activation).
     wow_capable: AtomicBool,
@@ -420,6 +424,7 @@ impl<I: Io + 'static> Device<I> {
             tx: IrqSafeSpinLock::new(Some(producer)),
             line: super::irq::Line::new(),
             interrupts: AtomicBool::new(false),
+            vector: AtomicU16::new(POLLED),
             sleep_capable: AtomicBool::new(false),
             wow_capable: AtomicBool::new(false),
             wow_armed: AtomicBool::new(false),
@@ -455,6 +460,7 @@ impl<I: Io + 'static> Device<I> {
         }
         let owner = storage.as_mut().ok_or(Error::State)?;
         let vector = owner.station_irq(&self.line)?;
+        self.vector.store(u16::from(vector), Ordering::Release);
         self.interrupts.store(true, Ordering::Release);
         self.line.raise();
         Ok(vector)
@@ -1960,11 +1966,25 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
     narf_net::iface::install_rx_drain(super::endpoints::drain);
     narf_wireless::registry::register(device.clone());
     device.published.store(true, Ordering::Release);
-    narf_scheduler::spawn(async move {
+    // The interrupt is armed only once the station has started. Until then,
+    // and where that fails, the worker polls on one CPU, whichever. After it
+    // the worker is `rtw89_pci_interrupt_threadfn` and `rtw89_pci_napi_poll`,
+    // which run where the interrupt arrives: its successor there takes over.
+    let worker = async move {
         while device.published.load(Ordering::Acquire) {
             device.service_once().await;
+            if let Ok(vector) = u8::try_from(device.vector.load(Ordering::Acquire)) {
+                let successor = crate::future_heap::build(|| async move {
+                    while device.published.load(Ordering::Acquire) {
+                        device.service_once().await;
+                    }
+                });
+                narf_interrupts::irq_thread::spawn_irq_thread(vector, successor);
+                return;
+            }
         }
-    });
+    };
+    narf_scheduler::spawn_with_spec(worker, narf_net::napi::polled_pump_spec());
     Ok(())
 }
 /// Linux `rtw89_core_unregister` for removal: close admission and carrier,
