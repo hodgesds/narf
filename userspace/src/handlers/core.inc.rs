@@ -7317,7 +7317,7 @@ fn write_pty_user(
     let (done, end) = write_pty_locked(ctx, endpoint, task, count, &mut copy);
     lock.unlock();
     if done != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description);
+        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
         ctx.set_return(SyscallReturn::ok(done as u64));
         return;
     }
