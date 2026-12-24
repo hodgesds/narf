@@ -408,7 +408,9 @@ kernel_test_in!("syscall_abi", smoke_abi_record_lock_server_wait_restarts);
 
 fn key(fd: u64) -> Result<locks::FileKey, &'static str> {
     fd::with_table(FAKE_TASK, |t| {
-        t.get(fd as u32).map(|e| locks::FileKey::of(&e.ops))
+        t.get(fd as u32)
+            .zip(t.description(fd as u32))
+            .map(|(e, description)| description.lock_key(&e.ops))
     })
     .flatten()
     .ok_or("no file")

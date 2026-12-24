@@ -68,7 +68,8 @@ impl State {
     }
 }
 
-struct SleepLock(IrqSafeSpinLock<State>);
+/// A sleeping lock, held alone or shared.
+pub(crate) struct SleepLock(IrqSafeSpinLock<State>);
 
 impl Default for SleepLock {
     fn default() -> Self {
@@ -84,7 +85,7 @@ impl Default for SleepLock {
 impl SleepLock {
     /// Take the lock, asleep until it is free or `ended` says so of the calling
     /// task, whose signals wake it.
-    fn acquire(&self, alone: bool, ended: fn(u64) -> bool) -> Result<(), Interrupted> {
+    pub(crate) fn acquire(&self, alone: bool, ended: fn(u64) -> bool) -> Result<(), Interrupted> {
         if self.0.lock().take(alone) {
             return Ok(());
         }
@@ -123,7 +124,7 @@ impl SleepLock {
         Err(Interrupted)
     }
 
-    fn release(&self, alone: bool) {
+    pub(crate) fn release(&self, alone: bool) {
         let mut state = self.0.lock();
         if alone {
             state.alone = false;

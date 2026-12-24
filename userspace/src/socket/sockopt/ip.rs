@@ -299,17 +299,19 @@ impl SocketFile {
                 return SocketOpResult::Err(SockError::NoDevice);
             }
             let mut o = self.options.lock();
-            let list = &mut o.ext.ip_mc_list;
+            let list = &o.ext.ip_mc_list;
             if list
                 .iter()
                 .any(|m| m.group == group && m.ifindex == ifindex)
             {
                 return SocketOpResult::Err(SockError::AddrInUse);
             }
-            if list.len() >= IGMP_MAX_MEMBERSHIPS {
+            if list.len() >= IGMP_MAX_MEMBERSHIPS
+                || !self.optmem_has_room(&o, optmem::IP_MC_SOCKLIST)
+            {
                 return SocketOpResult::Err(SockError::NoBufs);
             }
-            list.insert(
+            o.ext.ip_mc_list.insert(
                 0,
                 IpMcMembership {
                     group,

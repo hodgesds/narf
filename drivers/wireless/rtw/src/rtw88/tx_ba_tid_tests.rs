@@ -375,6 +375,52 @@ pub(super) fn current_q_and_partial<F: Fixture>() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Traffic that never lets the receive ring run empty holds no uplink session
+/// back: its request goes out, and it starts once what came before is read.
+pub(super) fn busy_ring<F: Fixture>() -> Result<(), &'static str> {
+    let budget = super::station::RX_POLL_BUDGET;
+    let (f, _, _) = setup::<F>(true, true)?;
+    let transmit = |bytes: &[u8]| -> Result<(), &'static str> {
+        let mut retained = f
+            .device()
+            .lifecycle
+            .retained
+            .try_lock()
+            .ok_or("busy ring owner lock")?;
+        crate::rtw88::firmware_transport::now(
+            retained
+                .as_mut()
+                .ok_or("busy ring native owner")?
+                .station_send(bytes),
+        )
+        .map_err(|_| "busy ring transmit")
+    };
+    let receive = |count: usize| -> Result<(), &'static str> {
+        for label in 0..count {
+            let mut ethernet = OWN.to_vec();
+            ethernet.extend_from_slice(&AP);
+            ethernet.extend_from_slice(&[0x88, 0xb5]);
+            ethernet.extend_from_slice(&[label as u8; 32]);
+            let bytes = f.peer().lock().downlink(&ethernet)?;
+            f.inject(&bytes, 19, 0);
+        }
+        Ok(())
+    };
+    // More than a step reads.
+    receive(budget + 8)?;
+    transmit(&frame(4, 1))?;
+    for _ in 0..16 {
+        super::rx_ba_tests::station_step(&f)?;
+        receive(budget)?;
+    }
+    let start = f.descriptors().len();
+    transmit(&frame(4, 2))?;
+    let descriptors = data_descriptors(&f, start);
+    if descriptors.len() != 1 || !aggregated(&descriptors[0]) {
+        return Err("a busy receive ring held an uplink session back");
+    }
+    Ok(())
+}
 pub(super) fn wrong_tid_held_control<F: Fixture>() -> Result<(), &'static str> {
     let (f, _, _) = setup::<F>(true, true)?;
     // Token2 belongs to demanded TID4; a TID5 success with that token

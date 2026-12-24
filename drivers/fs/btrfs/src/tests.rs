@@ -12853,6 +12853,35 @@ fn smoke_btrfs_shared_instance_views() -> TestResult {
     if !files_intact(&root2.root(), "r", 12) {
         return TestResult::Fail("second mount of @ does not see uncommitted writes");
     }
+    // Locks and write counts go by these: one file is one inode in every view.
+    let at_top = |subvol: &str, name: &str| {
+        let dir = poll_once(top.root().lookup_dir_async(subvol))?.ok()?;
+        let file = poll_once(dir.lookup_async(name))?.ok()?;
+        Some(file.inode_key())
+    };
+    let in_view = |view: &Arc<dyn narf_filesystem::DirOps>, name: &str| {
+        let file = poll_once(view.lookup_async(name))?.ok()?;
+        Some(file.inode_key())
+    };
+    let r = in_view(&root.root(), "r-0");
+    if r.is_none() || in_view(&root2.root(), "r-0") != r || at_top("@", "r-0") != r {
+        return TestResult::Fail("a file of @ is another inode in another view");
+    }
+    if at_top("@home", "h-0") != in_view(&home.root(), "h-0") {
+        return TestResult::Fail("a file of @home is another inode from the top");
+    }
+    let home_at_top = poll_once(top.root().lookup_dir_async("@home")).and_then(Result::ok);
+    let home_key = home.root().inode_key();
+    if home_at_top.map(|dir| dir.inode_key()) != Some(home_key)
+        || root.root().inode_key() == home_key
+    {
+        return TestResult::Fail("the root of a subvolume is not one inode of its own");
+    }
+    if top.inode_identity() != root.inode_identity()
+        || top.backing_identity() == root.backing_identity()
+    {
+        return TestResult::Fail("two views do not show the same inodes, or share a mount");
+    }
     if poll_once(srv_ro.root().create("nope")).is_some_and(|r| r.is_ok()) {
         return TestResult::Fail("read-only view accepted a write");
     }
