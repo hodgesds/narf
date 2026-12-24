@@ -26,8 +26,8 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
@@ -410,120 +410,43 @@ pub enum UdpError {
     IcmpError,
     /// ARP resolution for the destination failed.
     NetworkUnreachable,
-    /// The bounded unresolved-neighbor transmit queue is full.
-    QueueFull,
     /// `udp_send_skb`'s -EINVAL for a GSO send: more than
     /// `UDP_MAX_SEGMENTS` segments, or `SO_NO_CHECK` set.
     GsoInvalid,
 }
 
-/// An IPv4 UDP frame retained while ARP resolves its next hop.
-///
-/// Linux queues the skb on the neighbor entry (`neigh_resolve_output`) and
-/// reports a successful send. Keeping the complete post-netfilter frame here
-/// gives NARF the same first-datagram behavior without blocking `sendto(2)`.
-/// A fragmented datagram is queued as one entry per fragment, in order —
-/// `ip_do_fragment` hands each fragment to `neigh_output` separately.
-#[derive(Debug)]
-struct PendingUdp4 {
+/// Hand one frame of a datagram — the whole of it, a fragment, or a GSO
+/// segment — to `neigh_output`: it waits on `neighbor`'s own queue until ARP
+/// answers, and the send succeeds meanwhile (`neigh_resolve_output`). `frame`
+/// is complete but for its destination MAC. A frame dropped from a full queue,
+/// or because resolution gave up, is not reported to the sender.
+fn queue_udp4(
     net_ns_id: u64,
-    iface: String,
+    iface: &iface::NetIfaceSnapshot,
     neighbor: [u8; 4],
-    frame: Vec<u8>,
-    /// `skb->priority`.
-    priority: u32,
-    /// The datagram's timestamp request, on its first frame.
+    mut frame: Vec<u8>,
+    info: iface::TxSkbInfo,
     tstamp: Option<crate::sock_tstamp::TxReq>,
-    /// `skb->tstamp` EDT (`SCM_TXTIME`), on every frame.
-    edt_ns: u64,
-}
-
-const MAX_PENDING_UDP4_PACKETS: usize = 256;
-const MAX_PENDING_UDP4_BYTES: usize = 1024 * 1024;
-static PENDING_UDP4: IrqSafeSpinLock<VecDeque<PendingUdp4>> = IrqSafeSpinLock::new(VecDeque::new());
-
-/// Queue every frame of one datagram (one, or its fragments in order), or
-/// none of them: a datagram missing a fragment could never reassemble.
-fn queue_udp4(packets: Vec<PendingUdp4>) -> Result<(), UdpError> {
-    let mut queue = PENDING_UDP4.lock();
-    let bytes: usize = queue.iter().map(|entry| entry.frame.len()).sum();
-    let add: usize = packets.iter().map(|entry| entry.frame.len()).sum();
-    if queue.len() + packets.len() > MAX_PENDING_UDP4_PACKETS
-        || bytes.saturating_add(add) > MAX_PENDING_UDP4_BYTES
-    {
-        return Err(UdpError::QueueFull);
-    }
-    queue.extend(packets);
-    Ok(())
-}
-
-/// Flush UDP frames waiting for this neighbor after an ARP packet teaches us
-/// its MAC address. The queue lock is released before any driver callback.
-pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 4], mac: [u8; 6]) {
-    let mut ready = Vec::new();
-    {
-        let mut queue = PENDING_UDP4.lock();
-        let mut retained = VecDeque::new();
-        while let Some(packet) = queue.pop_front() {
-            if packet.net_ns_id == net_ns_id
-                && packet.iface == iface_name
-                && packet.neighbor == neighbor
-            {
-                ready.push(packet);
-            } else {
-                retained.push_back(packet);
-            }
-        }
-        *queue = retained;
-    }
-    let Some(iface) = iface::lookup_in(net_ns_id, iface_name) else {
-        return;
-    };
-    for mut packet in ready {
-        packet.frame[..6].copy_from_slice(&mac);
-        let info = iface::TxSkbInfo {
-            priority: packet.priority,
-            rx_queue: None,
-            edt_ns: packet.edt_ns,
+) {
+    let device = iface.name.clone();
+    let len = frame.len();
+    let send: crate::arp_cache::NeighCont = Box::new(move |mac| {
+        let Some(mac) = mac else {
+            return;
         };
+        let Some(iface) = iface::lookup_in(net_ns_id, &device) else {
+            return;
+        };
+        frame[..6].copy_from_slice(&mac);
         let _ = crate::sock_tstamp::xmit_tstamped(
             &iface,
-            &packet.frame,
+            &frame,
             crate::TxMeta::plain(),
             info,
-            packet.tstamp.as_ref(),
+            tstamp.as_ref(),
         );
-    }
-}
-
-/// Resolution of `neighbor` gave up: drop the UDP frames waiting for it, as
-/// `neigh_invalidate` frees the neighbour's queue.
-pub(crate) fn neighbor_failed(net_ns_id: u64, iface_name: &str, neighbor: [u8; 4]) {
-    PENDING_UDP4.lock().retain(|packet| {
-        !(packet.net_ns_id == net_ns_id
-            && packet.iface == iface_name
-            && packet.neighbor == neighbor)
     });
-}
-
-pub(crate) fn remove_interface(iface_name: &str) {
-    PENDING_UDP4
-        .lock()
-        .retain(|packet| packet.iface != iface_name);
-}
-
-#[doc(hidden)]
-pub fn __pending_udp4_test_count(net_ns_id: u64) -> usize {
-    PENDING_UDP4
-        .lock()
-        .iter()
-        .filter(|packet| packet.net_ns_id == net_ns_id)
-        .count()
-}
-
-#[doc(hidden)]
-pub fn __reset_pending_udp4_for_test() {
-    PENDING_UDP4.lock().clear();
+    crate::tcp_stack::neigh_output_on(net_ns_id, &iface.name, neighbor, len, send);
 }
 
 /// Bind a new UDP socket to `local`. If `local.port == 0`, an
@@ -926,28 +849,12 @@ fn udp_send_inner(
                 frames.push(frame);
             }
         }
-        queue_udp4(
-            frames
-                .into_iter()
-                .enumerate()
-                .map(|(i, frame)| PendingUdp4 {
-                    net_ns_id,
-                    iface: iface.name.clone(),
-                    neighbor,
-                    frame,
-                    priority: options.priority,
-                    tstamp: options.tstamp.clone().filter(|_| i == 0),
-                    edt_ns: options.edt_ns,
-                })
-                .collect(),
-        )?;
-        // Queue before starting ARP so an immediate reply cannot race past
-        // the pending frame. If another sender resolved it between our cache
-        // lookup and this call, flush synchronously with the returned MAC.
         // Resolution runs on the device the frames wait on, so the reply that
-        // releases them is the one that can arrive there.
-        if let Some(mac) = crate::tcp_stack::neigh_start_on(net_ns_id, &iface.name, neighbor) {
-            neighbor_resolved(net_ns_id, &iface.name, neighbor, mac);
+        // releases them is the one that can arrive there. The timestamp
+        // request rides the datagram's first frame.
+        let mut tstamp = options.tstamp.clone();
+        for frame in frames {
+            queue_udp4(net_ns_id, &iface, neighbor, frame, info, tstamp.take());
         }
         return Ok(payload.len());
     }
@@ -1022,9 +929,6 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
             .lock()
             .retain(|(_, socket)| socket.net_ns_id != net_ns_id);
     }
-    PENDING_UDP4
-        .lock()
-        .retain(|packet| packet.net_ns_id != net_ns_id);
 }
 
 // ── RX dispatch ────────────────────────────────────────────────────

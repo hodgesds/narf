@@ -58,6 +58,7 @@ use narf_scheduler::narf_time;
 
 use crate::iface;
 use crate::pkt;
+use crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -530,9 +531,10 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
 // Built-in domain scoping (#4011 S4, census in
 // `docs/BUILTIN_DOMAIN_SCOPING.md`): neighbour GC runs in DRIVER_0
 // ("net") with the rest of the net family. Audit: the pass only
-// retains/drops entries in the FRAME-heap caches and re-arms
-// itself; no driver, module or BPF callback, no foreign tagged
-// heap or private slot, and it does not sleep.
+// retains/drops entries in the FRAME-heap caches and IPv6 packets
+// whose neighbour did not answer, and re-arms itself; no driver,
+// module or BPF callback, no foreign tagged heap or private slot,
+// and it does not sleep.
 static NEIGH_GC_WORK: narf_scheduler::workqueue::DelayedWork =
     narf_scheduler::workqueue::DelayedWork::new_in_domain(
         narf_scheduler::workqueue::WorkFn::Sync(neigh_gc_fn),
@@ -542,6 +544,7 @@ static NEIGH_GC_WORK: narf_scheduler::workqueue::DelayedWork =
 
 fn neigh_gc_fn(_: narf_scheduler::workqueue::WorkRef) {
     let _ = neigh_periodic_gc(now_ns());
+    crate::ipv6_stack::expire_unresolved(now_ns());
     arm_gc();
 }
 
@@ -659,94 +662,221 @@ pub fn __force_retrans_due(iface_name: &str, ip: [u8; 4]) {
 /// full queue is never called, as Linux frees the oldest skb.
 pub type NeighCont = Box<dyn FnOnce(Option<[u8; 6]>) + Send>;
 
-struct Pending {
-    net_ns_id: u64,
-    iface: String,
-    ip: [u8; 4],
-    len: usize,
-    cont: NeighCont,
+/// A neighbour with transmits queued: network namespace, interface, address.
+pub(crate) type NeighKey<A> = (u64, String, A);
+
+/// One neighbour's queue (`neigh->arp_queue`), oldest frame first.
+pub(crate) struct NeighQueue<T> {
+    /// Each frame's charge and its transmit.
+    frames: VecDeque<(usize, T)>,
+    /// Sum of the charges (`neigh->arp_queue_len_bytes`).
+    bytes: usize,
+    /// The neighbour's key in `PendingTable::by_age`.
+    born: u64,
+    /// When the neighbour started to queue (monotonic ns).
+    since_ns: u64,
+}
+
+impl<T> NeighQueue<T> {
+    /// The queued transmits, oldest first.
+    pub(crate) fn into_frames(self) -> impl Iterator<Item = T> {
+        self.frames.into_iter().map(|(_, frame)| frame)
+    }
+}
+
+/// Every neighbour's queue, and the neighbours in the order they started one:
+/// `arp_tbl`'s here, `nd_tbl`'s in [`crate::ipv6_stack`].
+pub(crate) struct PendingTable<A, T> {
+    queues: BTreeMap<NeighKey<A>, NeighQueue<T>>,
+    by_age: BTreeMap<u64, NeighKey<A>>,
+    next_born: u64,
+}
+
+impl<A: Copy + Ord, T> PendingTable<A, T> {
+    pub(crate) const fn new() -> Self {
+        PendingTable {
+            queues: BTreeMap::new(),
+            by_age: BTreeMap::new(),
+            next_born: 0,
+        }
+    }
+
+    /// Queue `frame`, of `len` bytes, on the neighbour `key`. Past
+    /// [`UNRES_QLEN_BYTES`] the neighbour's oldest frames make room; past
+    /// [`GC_THRESH3`] neighbours the one that has waited longest does.
+    /// Returns the frames that left, for the caller to free outside the
+    /// table's lock, and that neighbour.
+    pub(crate) fn push(
+        &mut self,
+        key: NeighKey<A>,
+        len: usize,
+        frame: T,
+    ) -> (VecDeque<(usize, T)>, Option<NeighKey<A>>) {
+        let charge = len.saturating_add(SKB_TRUESIZE_OVERHEAD);
+        let mut dropped = VecDeque::new();
+        let mut overflowed = None;
+        if !self.queues.contains_key(&key) {
+            if self.queues.len() >= GC_THRESH3 {
+                if let Some((_, oldest)) = self.by_age.pop_first() {
+                    if let Some(queue) = self.queues.remove(&oldest) {
+                        dropped = queue.frames;
+                    }
+                    overflowed = Some(oldest);
+                }
+            }
+            let born = self.next_born;
+            self.next_born += 1;
+            self.by_age.insert(born, key.clone());
+            self.queues.insert(
+                key.clone(),
+                NeighQueue {
+                    frames: VecDeque::new(),
+                    bytes: 0,
+                    born,
+                    since_ns: now_ns(),
+                },
+            );
+        }
+        if let Some(queue) = self.queues.get_mut(&key) {
+            while queue.bytes.saturating_add(charge) > UNRES_QLEN_BYTES {
+                let Some(old) = queue.frames.pop_front() else {
+                    break;
+                };
+                queue.bytes -= old.0;
+                dropped.push_back(old);
+            }
+            queue.bytes = queue.bytes.saturating_add(charge);
+            queue.frames.push_back((charge, frame));
+        }
+        (dropped, overflowed)
+    }
+
+    pub(crate) fn contains(&self, key: &NeighKey<A>) -> bool {
+        self.queues.contains_key(key)
+    }
+
+    pub(crate) fn remove(&mut self, key: &NeighKey<A>) -> Option<NeighQueue<T>> {
+        let queue = self.queues.remove(key)?;
+        self.by_age.remove(&queue.born);
+        Some(queue)
+    }
+
+    /// Detach the queues of every neighbour `gone` picks.
+    pub(crate) fn remove_where(
+        &mut self,
+        gone: impl Fn(&NeighKey<A>) -> bool,
+    ) -> Vec<NeighQueue<T>> {
+        let keys: Vec<NeighKey<A>> = self.queues.keys().filter(|k| gone(k)).cloned().collect();
+        keys.iter().filter_map(|k| self.remove(k)).collect()
+    }
+
+    /// Detach the queues that neighbours started before `limit_ns`.
+    pub(crate) fn remove_older(&mut self, limit_ns: u64) -> Vec<(NeighKey<A>, NeighQueue<T>)> {
+        let mut gone = Vec::new();
+        while let Some((_, key)) = self.by_age.first_key_value() {
+            if self.queues.get(key).is_some_and(|q| q.since_ns >= limit_ns) {
+                break;
+            }
+            let Some((_, key)) = self.by_age.pop_first() else {
+                break;
+            };
+            if let Some(queue) = self.queues.remove(&key) {
+                gone.push((key, queue));
+            }
+        }
+        gone
+    }
+
+    /// Every queued frame with its neighbour.
+    pub(crate) fn frames(&self) -> impl Iterator<Item = (&NeighKey<A>, &T)> {
+        self.queues
+            .iter()
+            .flat_map(|(key, queue)| queue.frames.iter().map(move |(_, frame)| (key, frame)))
+    }
 }
 
 /// `neigh->parms->queue_len_bytes` (`/proc/sys/net/ipv4/neigh/*/unres_qlen_bytes`,
-/// default `SK_WMEM_MAX` = 212992): the bytes one neighbour may hold queued.
+/// default `SK_WMEM_MAX` = 212992): the bytes one neighbour may hold queued,
+/// each frame charged with [`SKB_TRUESIZE_OVERHEAD`] on top of its length as
+/// Linux charges `skb->truesize`.
 pub const UNRES_QLEN_BYTES: usize = 212_992;
 
-static PENDING: IrqSafeSpinLock<VecDeque<Pending>> = IrqSafeSpinLock::new(VecDeque::new());
+/// `arp_tbl.gc_thresh3` (`/proc/sys/net/ipv4/neigh/default/gc_thresh3`): how
+/// many neighbours, machine-wide, may hold a queue at once.
+pub const GC_THRESH3: usize = 1024;
+
+// Lock order: `CACHES`, then `PENDING`. Queued transmits are never run or
+// freed under either: what a continuation captured may take other locks.
+static PENDING: IrqSafeSpinLock<PendingTable<[u8; 4], NeighCont>> =
+    IrqSafeSpinLock::new(PendingTable::new());
 
 /// Queue `cont` (a frame of `len` bytes) on the neighbour `(iface, ip)`. Past
 /// [`UNRES_QLEN_BYTES`] the neighbour's oldest transmits are dropped first.
-pub fn queue_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4], len: usize, cont: NeighCont) {
-    let mut dropped = Vec::new();
-    {
-        let mut q = PENDING.lock();
-        let mine = |p: &Pending| p.net_ns_id == net_ns_id && p.iface == iface_name && p.ip == ip;
-        let mut held: usize = q.iter().filter(|p| mine(p)).map(|p| p.len).sum();
-        while held.saturating_add(len) > UNRES_QLEN_BYTES {
-            let Some(i) = q.iter().position(&mine) else {
-                break;
-            };
-            if let Some(old) = q.remove(i) {
-                held = held.saturating_sub(old.len);
-                dropped.push(old);
-            }
-        }
-        q.push_back(Pending {
-            net_ns_id,
-            iface: String::from(iface_name),
-            ip,
-            len,
-            cont,
-        });
-    }
-    // Freed outside the lock: a continuation's captures may hold other locks'
-    // owners alive, and dropping them must not run under this one.
+///
+/// Past [`GC_THRESH3`] waiting neighbours, the one that has waited longest
+/// loses its queue and is returned, for the caller to end its resolution.
+/// LINUX-GAP: `neigh_alloc` refuses the new neighbour instead ("neighbour
+/// table overflow").
+#[must_use]
+pub fn queue_pending(
+    net_ns_id: u64,
+    iface_name: &str,
+    ip: [u8; 4],
+    len: usize,
+    cont: NeighCont,
+) -> Option<(u64, String, [u8; 4])> {
+    let key = (net_ns_id, String::from(iface_name), ip);
+    let (dropped, overflowed) = PENDING.lock().push(key, len, cont);
     drop(dropped);
+    overflowed
 }
 
 /// Take every transmit queued on `(iface, ip)`, oldest first.
 pub fn take_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) -> Vec<NeighCont> {
-    let mut q = PENDING.lock();
-    let mut out = Vec::new();
-    let mut keep = VecDeque::with_capacity(q.len());
-    while let Some(p) = q.pop_front() {
-        if p.net_ns_id == net_ns_id && p.iface == iface_name && p.ip == ip {
-            out.push(p.cont);
-        } else {
-            keep.push_back(p);
-        }
-    }
-    *q = keep;
-    out
+    let key = (net_ns_id, String::from(iface_name), ip);
+    let queue = PENDING.lock().remove(&key);
+    queue.map(|q| q.into_frames().collect()).unwrap_or_default()
 }
 
 /// The neighbours with transmits queued, once each.
 pub fn pending_neighbours() -> Vec<(u64, String, [u8; 4])> {
-    let q = PENDING.lock();
-    let mut out: Vec<(u64, String, [u8; 4])> = Vec::new();
-    for p in q.iter() {
-        if !out
-            .iter()
-            .any(|(ns, name, ip)| *ns == p.net_ns_id && name == &p.iface && *ip == p.ip)
-        {
-            out.push((p.net_ns_id, p.iface.clone(), p.ip));
-        }
+    PENDING.lock().queues.keys().cloned().collect()
+}
+
+/// End the resolution of a neighbour that lost its queue to
+/// [`GC_THRESH3`], unless a frame has been queued on it again since.
+pub(crate) fn forget_unresolved(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) {
+    let key = (net_ns_id, String::from(iface_name), ip);
+    let mut g = CACHES.lock();
+    if PENDING.lock().contains(&key) {
+        return;
     }
-    out
+    let map = get_or_create_cache(&mut g, iface_name);
+    if map
+        .get(&ip)
+        .is_some_and(|entry| entry.state == ArpState::Incomplete)
+    {
+        map.remove(&ip);
+    }
 }
 
 /// Drop every transmit queued on `iface_name` (the interface is going away).
 pub fn remove_interface_pending(iface_name: &str) {
-    let gone: Vec<Pending> = {
-        let mut q = PENDING.lock();
-        let (gone, keep): (VecDeque<Pending>, VecDeque<Pending>) =
-            q.drain(..).partition(|p| p.iface == iface_name);
-        *q = keep;
-        gone.into_iter().collect()
-    };
+    let gone = PENDING
+        .lock()
+        .remove_where(|(_, name, _)| name == iface_name);
+    drop(gone);
+}
+
+/// Drop every transmit queued in `net_ns_id` (the namespace is going away).
+pub(crate) fn remove_namespace_pending(net_ns_id: u64) {
+    let gone = PENDING.lock().remove_where(|(ns, _, _)| *ns == net_ns_id);
     drop(gone);
 }
 
 /// Forget the retiring device's mappings as well as frames waiting for them.
+/// Out of line: the callers are on deep device teardown paths.
+#[inline(never)]
 pub(crate) fn remove_interface(iface_name: &str) {
     CACHES.lock().retain(|cache| cache.name != iface_name);
     remove_interface_pending(iface_name);
@@ -757,8 +887,18 @@ pub(crate) fn remove_interface(iface_name: &str) {
 pub fn __pending_count(iface_name: &str, ip: [u8; 4]) -> usize {
     PENDING
         .lock()
-        .iter()
-        .filter(|p| p.iface == iface_name && p.ip == ip)
+        .frames()
+        .filter(|((_, name, addr), _)| name == iface_name && *addr == ip)
+        .count()
+}
+
+/// Test helper: transmits queued on any neighbour of `net_ns_id`.
+#[doc(hidden)]
+pub fn __pending_count_in(net_ns_id: u64) -> usize {
+    PENDING
+        .lock()
+        .frames()
+        .filter(|((ns, _, _), _)| *ns == net_ns_id)
         .count()
 }
 
@@ -766,8 +906,8 @@ pub fn __pending_count(iface_name: &str, ip: [u8; 4]) -> usize {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     CACHES.lock().clear();
-    let q: VecDeque<Pending> = core::mem::take(&mut *PENDING.lock());
-    drop(q);
+    let gone = PENDING.lock().remove_where(|_| true);
+    drop(gone);
 }
 
 /// Snapshot of one ARP cache entry. Used by `/proc/net/arp` to

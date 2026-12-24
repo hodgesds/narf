@@ -1691,7 +1691,6 @@ fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
     crate::netfilter::__reset_all_for_test();
     narf_lib::sysctl::ipv4::__reset_for_test();
     crate::ip_forward::__reset_redirect_log_for_test();
-    crate::udp_sock::__reset_pending_udp4_for_test();
     let (nic, _, name) = setup("txskb%d");
     iface::set_link_state(&name, true);
     iface::set_iface_ipv4_fields(&name, SKB_LOCAL, SKB_GW);

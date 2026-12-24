@@ -146,6 +146,16 @@ pub fn neigh_remove_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
     g.len() != before
 }
 
+/// Remove the entry `(iface, ip)` unless its MAC is known.
+pub(crate) fn neigh_forget_incomplete_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
+    NEIGH.lock().retain(|e| {
+        !(e.net_ns_id == net_ns_id
+            && e.neigh.iface == iface
+            && &e.neigh.ip == ip
+            && e.neigh.mac.is_none())
+    });
+}
+
 /// Mark an entry `Stale` if it was `Reachable` for longer than its
 /// deadline (RFC 4861 §7.3.3 reachable-timer expiry).
 pub fn age_tick(now_ns: u64) {
