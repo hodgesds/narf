@@ -4,11 +4,12 @@
 // - kernel/ucount.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/ucount.c
 // Linux kernel credits: see LICENSES.md.
-// Modified for NARF, 2026-12-11. The counts of the resource limits are adapted
-// from that file; those of /proc/sys/user are not there.
+// Modified for NARF, 2026-12-11 and 2026-12-24. The counts of the resource limits
+// and those of `Held` are adapted from that file; the namespaces that
+// `crate::ns_ucount` counts are not there.
 
-//! What a user has, counted against resource limits that hold for the user and
-//! not for one process: Linux `struct ucounts`.
+//! What a user has, counted against resource limits and sysctls that hold for
+//! the user and not for one process: Linux `struct ucounts`.
 //!
 //! A credential names its user's counts (`cred::Cred::ucounts`): those of its
 //! real uid in its user namespace. Whatever is counted there is also counted
@@ -44,6 +45,45 @@ pub(crate) type Limits = [i64; COUNTED];
 #[cfg(feature = "container")]
 pub(crate) const NO_LIMITS: Limits = [i64::MAX; COUNTED];
 
+/// `enum ucount_type`: what a sysctl limits for each user.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Held {
+    /// `user.max_user_namespaces`.
+    #[cfg(feature = "container")]
+    UserNamespaces,
+    /// `fs.inotify.max_user_instances`.
+    InotifyInstances,
+    /// `fs.inotify.max_user_watches`.
+    InotifyWatches,
+    /// `fs.fanotify.max_user_groups`.
+    FanotifyGroups,
+    /// `fs.fanotify.max_user_marks`.
+    FanotifyMarks,
+}
+
+const HELD: usize = 5;
+
+impl Held {
+    /// The sysctl. LINUX-GAP: it is one for all user namespaces. Linux has one
+    /// in each, where a user is counted against its own namespace's, and the
+    /// owner of that namespace against the one above's.
+    fn max(self) -> i64 {
+        use narf_filesystem::procfs::sys_fs;
+        let max = match self {
+            #[cfg(feature = "container")]
+            Self::UserNamespaces => {
+                let index = crate::ns_ucount::NsKind::User.ucount_index();
+                return narf_filesystem::procfs::stubs::ucount_max(index);
+            }
+            Self::InotifyInstances => sys_fs::inotify_max_user_instances(),
+            Self::InotifyWatches => sys_fs::inotify_max_user_watches(),
+            Self::FanotifyGroups => sys_fs::fanotify_max_user_groups(),
+            Self::FanotifyMarks => sys_fs::fanotify_max_user_marks(),
+        };
+        i64::try_from(max).unwrap_or(i64::MAX)
+    }
+}
+
 /// Who made a user namespace, and how much all of it may have
 /// (`user_namespace::ucounts` and `rlimit_max`).
 #[derive(Debug)]
@@ -60,6 +100,7 @@ struct Counts {
     /// `None` in the initial namespace.
     above: Option<Arc<Above>>,
     counts: [AtomicI64; COUNTED],
+    held: [AtomicI64; HELD],
 }
 
 static ROOT: Counts = Counts {
@@ -67,6 +108,7 @@ static ROOT: Counts = Counts {
     uid: 0,
     above: None,
     counts: [const { AtomicI64::new(0) }; COUNTED],
+    held: [const { AtomicI64::new(0) }; HELD],
 };
 
 /// A reference to the counts of one user.
@@ -112,6 +154,7 @@ impl Ucounts {
             uid,
             above: above.cloned(),
             counts: Default::default(),
+            held: Default::default(),
         });
         let found = {
             let mut users = shard(ns, uid).lock();
@@ -185,6 +228,38 @@ impl Ucounts {
             _ => Some(charge),
         }
     }
+
+    /// How many of `what` the user has.
+    pub(crate) fn held(&self, what: Held) -> i64 {
+        self.counts().held[what as usize].load(Ordering::Relaxed)
+    }
+
+    /// `inc_ucount`: count one for as long as the [`Holding`] lives. `None` if
+    /// the user, or the owner of a user namespace around, has as many as the
+    /// sysctl allows.
+    pub(crate) fn hold(&self, what: Held) -> Option<Holding> {
+        let max = what.max();
+        for (level, (user, _)) in self.chain().enumerate() {
+            let one_more = |held: i64| (held < max).then_some(held + 1);
+            let held = &user.counts().held[what as usize];
+            if (held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)).is_err() {
+                self.let_go(what, level);
+                return None;
+            }
+        }
+        Some(Holding {
+            user: self.clone(),
+            what,
+        })
+    }
+
+    /// `dec_ucount`, for the first `levels` users that were counted.
+    fn let_go(&self, what: Held, levels: usize) {
+        for (user, _) in self.chain().take(levels) {
+            let before = user.counts().held[what as usize].fetch_sub(1, Ordering::Relaxed);
+            debug_assert!(before > 0, "a user's count went below zero");
+        }
+    }
 }
 
 impl PartialEq for Ucounts {
@@ -203,6 +278,27 @@ pub(crate) struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.user.sub(self.what);
+    }
+}
+
+/// One thing that a sysctl limits, counted for a user.
+#[derive(Debug)]
+pub(crate) struct Holding {
+    user: Ucounts,
+    what: Held,
+}
+
+impl Holding {
+    /// Another one for the same user, whoever asks: `inc_inotify_watches` and
+    /// the marks of a fanotify group go to the user who made the instance.
+    pub(crate) fn another(&self, what: Held) -> Option<Self> {
+        self.user.hold(what)
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.user.let_go(self.what, usize::MAX);
     }
 }
 
@@ -255,3 +351,46 @@ fn smoke_ucounts_count_per_user_and_namespace() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace", smoke_ucounts_count_per_user_and_namespace);
+
+/// What a sysctl limits is counted for the user and for the owner of its
+/// namespace, and one that is refused is in neither count.
+fn smoke_ucounts_hold_up_to_the_sysctl() -> TestResult {
+    use narf_filesystem::procfs::sys_fs::INOTIFY_MAX_USER_INSTANCES as LIMIT;
+    const NS: u64 = u64::MAX - 8;
+    let owner = Ucounts::of(0, 990_003, None);
+    let above = Arc::new(Above {
+        owner: owner.clone(),
+        limits: [i64::MAX; COUNTED],
+    });
+    let one = Ucounts::of(NS, 990_003, Some(&above));
+    let other = Ucounts::of(NS, 990_004, Some(&above));
+    let what = Held::InotifyInstances;
+    let counts = || [&one, &other, &owner].map(|user| user.held(what));
+    let restore = LIMIT.swap(2, Ordering::Relaxed);
+    let first = one.hold(what);
+    let second = other.hold(what);
+    let refused = one.hold(what).is_none();
+    let full = counts();
+    let watch = first
+        .as_ref()
+        .and_then(|held| held.another(Held::InotifyWatches));
+    let watches = (one.held(Held::InotifyWatches), one.held(what));
+    drop(second);
+    let again = one.hold(what).is_some();
+    LIMIT.store(restore, Ordering::Relaxed);
+    if first.is_none() || !refused || full != [1, 1, 2] {
+        return TestResult::Fail("two are allowed in a namespace, and each is counted once");
+    }
+    if watch.is_none() || watches != (1, 1) {
+        return TestResult::Fail("a watch goes to the user of its instance, in a count of its own");
+    }
+    if !again {
+        return TestResult::Fail("one that is gone still counted");
+    }
+    drop((first, watch));
+    if counts() != [0; 3] || owner.held(Held::InotifyWatches) != 0 {
+        return TestResult::Fail("a count was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_ucounts_hold_up_to_the_sysctl);

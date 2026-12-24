@@ -76,26 +76,29 @@ impl ProcFile for CgroupsFile {
 // only when the corresponding namespace type exists in the kernel.
 // In builds without the `container` feature none of these namespace types
 // is compiled, so all limits are 0. Container-enabled builds publish
-// the real limits: Linux `init_user_ns.ucount_max[]` defaults to
-// `INT_MAX` for every type, mode 0644, writes range-checked
+// the real limits, mode 0644, writes range-checked
 // 0..=INT_MAX (`proc_dointvec_minmax`, `kernel/ucount.c`).
 //
-// Enforcement: narf-userspace charges each unshare creation
-// against these limits per real uid (`inc_ucount`, #4120);
-// clone(CLONE_NEW*) charging and release on namespace teardown
-// remain the remainder.
+// Linux `fork_init` sets `init_user_ns.ucount_max[]` to `max_threads / 2`
+// for every type. User namespaces have that; the other types stay at
+// `INT_MAX`, because narf-userspace gives a count of theirs back only for
+// time namespaces (`inc_ucount`, #4120), so a lower limit would run out.
 //
-// Linux ref: kernel/ucount.c::create_user_ns_sysctl_table.
+// Linux ref: kernel/ucount.c::setup_userns_sysctls.
 
 #[cfg(not(feature = "container"))]
 fn read_zero() -> String {
     String::from("0\n")
 }
 
-/// `init_user_ns.ucount_max[]`: `INT_MAX` per type by default.
+/// The value of a limit that is still `max_threads / 2`.
+#[cfg(feature = "container")]
+const HALF_OF_MAX_THREADS: i32 = -1;
+
+/// `init_user_ns.ucount_max[]`.
 #[cfg(feature = "container")]
 static UCOUNT_MAX: [core::sync::atomic::AtomicI32; 8] = [
-    core::sync::atomic::AtomicI32::new(i32::MAX),
+    core::sync::atomic::AtomicI32::new(HALF_OF_MAX_THREADS),
     core::sync::atomic::AtomicI32::new(i32::MAX),
     core::sync::atomic::AtomicI32::new(i32::MAX),
     core::sync::atomic::AtomicI32::new(i32::MAX),
@@ -112,9 +115,15 @@ static UCOUNT_MAX: [core::sync::atomic::AtomicI32; 8] = [
 pub fn ucount_max(index: usize) -> i64 {
     #[cfg(feature = "container")]
     {
-        UCOUNT_MAX.get(index).map_or(0, |v| {
+        let max = UCOUNT_MAX.get(index).map_or(0, |v| {
             i64::from(v.load(core::sync::atomic::Ordering::Relaxed))
-        })
+        });
+        if max == i64::from(HALF_OF_MAX_THREADS) {
+            // What `fork_init` found, whatever kernel.threads-max is now.
+            narf_scheduler::boot_max_threads() as i64 / 2
+        } else {
+            max
+        }
     }
     #[cfg(not(feature = "container"))]
     {
@@ -123,12 +132,16 @@ pub fn ucount_max(index: usize) -> i64 {
     }
 }
 
+/// Set `max_user_namespaces`, and return what to set it back to.
+#[doc(hidden)]
+#[cfg(feature = "container")]
+pub fn __test_swap_max_user_namespaces(max: i32) -> i32 {
+    UCOUNT_MAX[0].swap(max, core::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(feature = "container")]
 fn ucount_read<const I: usize>() -> String {
-    alloc::format!(
-        "{}\n",
-        UCOUNT_MAX[I].load(core::sync::atomic::Ordering::Relaxed)
-    )
+    alloc::format!("{}\n", ucount_max(I))
 }
 
 #[cfg(feature = "container")]
@@ -332,13 +345,19 @@ kernel_test_in!(
 #[cfg(feature = "container")]
 fn smoke_namespace_limits_ucount_defaults() -> TestResult {
     register_all();
-    // Default INT_MAX (not the false zero), writable within
-    // 0..=INT_MAX, out-of-range writes refused and unchanged.
+    // Default `max_threads / 2` for user namespaces and INT_MAX for the others
+    // (not the false zero), writable within 0..=INT_MAX, out-of-range writes
+    // refused and unchanged.
     let snap = lookup_registry(&["sys", "user", "max_user_namespaces"]);
     let Some(ProcNodeSnapshot::File(f)) = snap else {
         return TestResult::Fail("container build missing max_user_namespaces");
     };
-    if f.read() != b"2147483647\n" {
+    let default = alloc::format!("{}\n", narf_scheduler::boot_max_threads() / 2);
+    if f.read() != default.as_bytes() {
+        return TestResult::Fail("max_user_namespaces is not half of the boot's max_threads");
+    }
+    let snap = lookup_registry(&["sys", "user", "max_net_namespaces"]);
+    if !matches!(snap, Some(ProcNodeSnapshot::File(ref f)) if f.read() == b"2147483647\n") {
         return TestResult::Fail("ucount default is not INT_MAX");
     }
     if f.write(b"15000\n").is_err() || f.read() != b"15000\n" {
@@ -348,7 +367,7 @@ fn smoke_namespace_limits_ucount_defaults() -> TestResult {
         return TestResult::Fail("ucount out-of-range write accepted");
     }
     // Restore the default for later tests.
-    if f.write(b"2147483647\n").is_err() {
+    if f.write(default.as_bytes()).is_err() {
         return TestResult::Fail("ucount restore refused");
     }
     TestResult::Pass

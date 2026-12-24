@@ -29,7 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::handlers::Caps;
 use crate::keyring::CredKeys;
 use crate::landlock::Domain;
-use crate::ucounts::{Counted, Ucounts};
+use crate::ucounts::{Counted, Held, Holding, Ucounts};
 
 /// The user and group ids of a [`Cred`], kernel-global (`kuid_t`, `kgid_t`).
 /// The default is root, as in `init_cred`.
@@ -173,6 +173,11 @@ fn count(old: Option<&Cred>, new: Option<&Cred>) {
 
 /// `set_cred_ucounts`.
 fn set_ucounts(cred: &mut Cred) {
+    cred.ucounts = ucounts_of(cred, cred.ids.uid);
+}
+
+/// What `uid` has in the user namespace of `cred`.
+fn ucounts_of(cred: &Cred, uid: u32) -> Ucounts {
     #[cfg(feature = "container")]
     let (ns, above) = match cred.user_ns.as_deref() {
         Some(ns) if !ns.is_initial() => (ns.id(), ns.above()),
@@ -180,9 +185,18 @@ fn set_ucounts(cred: &mut Cred) {
     };
     #[cfg(not(feature = "container"))]
     let (ns, above) = (0, None);
-    if !cred.ucounts.is(ns, cred.ids.uid) {
-        cred.ucounts = Ucounts::of(ns, cred.ids.uid, above);
+    if cred.ucounts.is(ns, uid) {
+        cred.ucounts.clone()
+    } else {
+        Ucounts::of(ns, uid, above)
     }
+}
+
+/// `inc_ucount(current_user_ns(), current_euid(), what)`, for what `task` makes.
+/// `None` is -EMFILE or -ENOSPC, as the caller has it.
+pub(crate) fn hold(task: u64, what: Held) -> Option<Holding> {
+    let cred = snapshot(task);
+    ucounts_of(&cred, cred.ids.euid).hold(what)
 }
 
 /// The credential of `task`; `None` is [`INIT_CRED`].
