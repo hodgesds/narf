@@ -435,8 +435,9 @@ fn rename_impl(
                 {
                     return rename_errno(error) as i64;
                 }
-                crate::mqueue::notify_moved(old_path, new_path);
-                crate::mqueue::notify_moved(new_path, old_path);
+                let new_is_dir = new_kind == Some(true);
+                crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
+                crate::mqueue::notify_moved(new_path, old_path, new_is_dir);
                 // `d_exchange`: open files under either name follow it.
                 crate::fd::names::exchanged(&open_file_name(old_path), &open_file_name(new_path));
                 0
@@ -466,6 +467,7 @@ fn rename_impl(
         // config or cache is never written.
         let ret = cross_dir_rename(old_path, &old_side, new_path, &new_side, noreplace);
         if ret == 0 {
+            crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
             crate::fd::names::renamed(
                 &open_file_name(old_path),
                 &open_file_name(new_path),
@@ -496,7 +498,7 @@ fn rename_impl(
                 return rename_errno(error) as i64;
             }
             // inotify: paired IN_MOVED_FROM/IN_MOVED_TO sharing a cookie.
-            crate::mqueue::notify_moved(old_path, new_path);
+            crate::mqueue::notify_moved(old_path, new_path, old_is_dir);
             // `d_move`: the files open at the old name, and below it when a
             // directory moved, now read the new one; a file the rename
             // replaced reads `(deleted)`.

@@ -294,12 +294,16 @@ fn join_timer_arm(app: &Arc<GarpApplicant>) {
     let ceil = timer::msecs_to_jiffies(GARP_JOIN_TIME_MS);
     // `get_random_u32_below(ceil)`.
     let delay = (u64::from(u32::from_ne_bytes(b)) * ceil) >> 32;
+    // The reference comes first: the callback, which gives it back as the
+    // shutdown in `garp_uninit_applicant` does, may run before this function
+    // goes on.
+    let pending = Arc::into_raw(Arc::clone(app));
     // SAFETY: the timer lives in the `Arc` allocation, which the reference
     // a pending timer holds keeps alive.
-    if unsafe { timer::mod_timer_checked(&app.join_timer, timer::jiffies() + delay, false) } == 0 {
-        // SAFETY: the caller holds a strong reference; the callback (or the
-        // shutdown in `garp_uninit_applicant`) gives this one back.
-        unsafe { Arc::increment_strong_count(Arc::as_ptr(app)) };
+    if unsafe { timer::mod_timer_checked(&app.join_timer, timer::jiffies() + delay, false) } != 0 {
+        // Pending already, with a reference of its own, or shut down.
+        // SAFETY: from `Arc::into_raw` above; the timer did not take it.
+        drop(unsafe { Arc::from_raw(pending) });
     }
 }
 

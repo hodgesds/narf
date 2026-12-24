@@ -458,3 +458,41 @@ kernel_test_in!(
     "drivers/gpu/drm-sync",
     sync_file_poll_wakes_when_another_task_signals_its_device_fence
 );
+
+/// The completion watch may run on any CPU: with this one, the boot CPU, stuck
+/// in one long poll, a signalled fence still wakes the poller.
+fn sync_file_poll_wakes_without_the_boot_cpu() -> TestResult {
+    use narf_filesystem::{FileOps, POLL_IN};
+    let fence = Arc::new(HintedFence {
+        done: core::sync::atomic::AtomicBool::new(false),
+        irq: narf_lib::readiness::Readiness::new(0),
+    });
+    let file = DrmSyncFile::device(fence.clone());
+    let count = Arc::new(WakeCount::default());
+    let waker = core::task::Waker::from(count.clone());
+    let mut parked = false;
+    let woke = narf_scheduler::__wait_off_this_cpu_for_test(
+        || {
+            parked = matches!(
+                file.arm_readiness(POLLER, POLL_IN, &waker),
+                Some(core::task::Poll::Pending)
+            );
+            fence.done.store(true, Ordering::Release);
+            fence.irq.set(POLL_IN, 0);
+        },
+        || count.0.load(Ordering::SeqCst) != 0,
+        5_000_000_000,
+    );
+    file.disarm_readiness(POLLER);
+    if !parked {
+        return TestResult::Fail("pending device-fence poll did not park on the file");
+    }
+    if !woke {
+        return TestResult::Fail("the completion watch waited for the boot CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm-sync",
+    sync_file_poll_wakes_without_the_boot_cpu
+);

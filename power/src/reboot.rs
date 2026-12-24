@@ -10,7 +10,9 @@
 //! `drivers/firmware/psci/psci.c::psci_sys_reset`).
 //!
 //! [`crate::system::reboot`] runs device shutdown, then [`restart`]:
-//! [`migrate_to_reboot_cpu`], then the restart method.
+//! [`migrate_to_reboot_cpu`], then the restart method. A panic restarts
+//! through [`emergency_restart`], with the `reboot=panic_` mode and nothing
+//! but the restart method.
 //!
 //! - x86_64 walks Linux's method chain from `reboot_type` (default `acpi`):
 //!   ACPI reset register → keyboard controller → ACPI once more → EFI
@@ -30,8 +32,6 @@
 //!   setting is kept and shown.
 //! - No DMI reboot-quirk table, and no FADT hardware-reduced test to make
 //!   `efi` the default (`reboot_init`).
-//! - The `panic_` modes are parsed and kept, but NARF's panic path does
-//!   not restart through here.
 
 use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU8, Ordering};
 
@@ -305,6 +305,43 @@ pub fn restart() -> ! {
     migrate_to_reboot_cpu(machine_restart)
 }
 
+/// `emergency_restart`: restart from this CPU, now, without shutting down any
+/// hardware or waiting for a lock.
+pub fn emergency_restart() -> ! {
+    narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Emergency);
+    apply_cmdline(narf_boot::cmdline());
+    machine_restart()
+}
+
+/// `panic_reboot_mode` replaces `reboot_mode` for the restart that ends a
+/// panic, unless no `reboot=panic_` named one.
+fn mode_after_panic(mode: RebootMode, panic_mode: RebootMode) -> RebootMode {
+    if panic_mode == RebootMode::Undefined {
+        mode
+    } else {
+        panic_mode
+    }
+}
+
+/// The end of `vpanic`: wait `delay_secs` (`panic=`), then
+/// [`emergency_restart`]. Interrupts are off, so the wait is `mdelay`'s.
+fn restart_after_panic(delay_secs: u32) {
+    let deadline = narf_time::Deadline::after_ms(u64::from(delay_secs) * 1000);
+    while !deadline.expired() {
+        core::hint::spin_loop();
+    }
+    apply_cmdline(narf_boot::cmdline());
+    let mode = mode_after_panic(mode(), panic_mode());
+    MODE.store(mode as i8, Ordering::Release);
+    emergency_restart()
+}
+
+/// Let a panic restart the machine. Called early in boot: the restart methods
+/// need no driver.
+pub fn install_panic_restart() {
+    narf_console::set_panic_restart_hook(restart_after_panic);
+}
+
 /// Run `then` on the reboot CPU (`migrate_to_reboot_cpu`), or here when this
 /// is it, or when it does not take over in time.
 pub fn migrate_to_reboot_cpu(then: fn() -> !) -> ! {
@@ -517,6 +554,11 @@ fn smoke_power_reboot_setup() -> narf_kernel_test::TestResult {
             || is_default()
         {
             return Err("reboot=w,panic_s,k,f misparsed");
+        }
+        if mode_after_panic(mode(), panic_mode()) != RebootMode::Soft
+            || mode_after_panic(mode(), RebootMode::Undefined) != RebootMode::Warm
+        {
+            return Err("a panic restarts with panic_reboot_mode only when it is set");
         }
         __reset_for_test();
         reboot_setup("s0,smp0x0,cold,pci,x");

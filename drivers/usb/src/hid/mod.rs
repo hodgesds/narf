@@ -81,6 +81,7 @@ pub mod logitech_dj;
 pub mod logitech_hidpp;
 pub mod microsoft;
 pub mod mouse;
+pub mod pump_gate;
 pub mod raw;
 #[cfg(feature = "kernel-test")]
 mod raw_tests;

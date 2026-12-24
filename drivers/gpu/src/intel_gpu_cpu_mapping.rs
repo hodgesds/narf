@@ -384,6 +384,49 @@ pub(crate) fn published(lifetime: Option<&Arc<dyn narf_filesystem::MmapLifetime>
     }
 }
 
+/// The kernel's mapping of a dma-buf ([`vmap`]).
+struct KernelMap {
+    object: Arc<GemObject>,
+    /// Counts as a process's mapping of the object, so that it moves only as
+    /// a mapped one does.
+    _mapping: Option<Arc<dyn narf_filesystem::MmapLifetime>>,
+    /// The LMEM BAR answers only while the card is awake.
+    _awake: IrqSafeSpinLock<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
+}
+
+impl narf_filesystem::dma_buf::DmaBufVmap for KernelMap {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), FsError> {
+        // The LMEM BAR holds nothing of the object until its resume restore.
+        if self.object.restore_pending() {
+            return Err(FsError::WouldBlock);
+        }
+        self.object.range(offset, data.len())?;
+        self.object.store(offset, data)
+    }
+}
+
+/// `drm_gem_dmabuf_vmap`: the kernel's mapping of `object`, exported by `card`.
+pub(crate) async fn vmap(
+    card: u32,
+    object: Arc<GemObject>,
+) -> Result<Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>, FsError> {
+    if object.is_read_only() {
+        return Err(FsError::PermissionDenied);
+    }
+    let backend = crate::intel_gpu_render::DeviceInfo::for_card(card).and_then(|d| d.backend);
+    let awake = match backend {
+        Some(backend) if object.is_vram() => Some(backend.cpu_vram_wakeref().await?),
+        _ => None,
+    };
+    let mapping = object.backing(0, object.size() as usize)?.lifetime;
+    published(mapping.as_ref());
+    Ok(Arc::new(KernelMap {
+        object,
+        _mapping: mapping,
+        _awake: IrqSafeSpinLock::new(awake),
+    }))
+}
+
 #[cfg(feature = "kernel-test")]
 #[path = "intel_gpu_cpu_mapping_tests.rs"]
 mod tests;

@@ -1791,17 +1791,31 @@ mod wake_tests {
         if wrote != Ok(64) || woken() != (2, 0) {
             return TestResult::Fail("a write woke its reader under the locks of the FIFO");
         }
+        // The reader that was woken leaves data and wakes the next one.
+        let (r, w) = pipe_pair();
+        for id in [0x91_0203, 0x91_0204] {
+            if r.arm_readiness_exclusive(id, POLL_IN | POLL_HUP, &waker) != Some(Poll::Pending) {
+                return TestResult::Fail("empty pipe did not park both readers");
+            }
+        }
+        let wrote = write(&w, &[1; 64], false);
+        let left = read(&r, 32, true);
+        r.disarm_readiness(0x91_0203);
+        r.disarm_readiness(0x91_0204);
+        if wrote != Ok(64) || left != Ok(32) || woken() != (4, 0) {
+            return TestResult::Fail("a reader woke the next one under the locks of the pipe");
+        }
         TestResult::Pass
     }
     kernel_test_in!("userspace/pipe", smoke_pipe_wakes_the_peer_after_its_locks);
 
-    /// #3111 gating: a relay — a non-edge transfer — keeps the plain wake
-    /// even when the relayed waiter is a real scheduler waker. Only the
-    /// empty-to-non-empty edge takes the sync handoff, so streaming
-    /// (same-level writes, relays) never gains a handoff it did not ask
-    /// for. The first reader's foreign waker also proves a non-scheduler
-    /// waker never takes the sync path.
-    fn smoke_pipe_relay_keeps_plain_wake() -> TestResult {
+    /// A relay is a synchronous wake too: Linux `anon_pipe_read` wakes the next
+    /// reader with `wake_up_interruptible_sync_poll`, like the peer. This test
+    /// used to expect a plain wake, which was issued under the locks of the
+    /// pipe and so left the next reader behind a busy CPU. The first reader's
+    /// foreign waker also proves a non-scheduler waker never takes the sync
+    /// path.
+    fn smoke_pipe_relay_takes_sync_handoff() -> TestResult {
         narf_scheduler::__reset_queues_for_test();
         let cpu = narf_lib::percpu::current_cpu();
         const TID: u64 = 0x91_1002;
@@ -1836,8 +1850,10 @@ mod wake_tests {
             if narf_scheduler::__waker_flag_for_test(&probe) != Some(true) {
                 break 'checks TestResult::Fail("the relay did not wake the next reader");
             }
-            if narf_scheduler::__take_urgent_wake_waker_for_test(cpu).is_some() {
-                break 'checks TestResult::Fail("a relay took the sync handoff");
+            if !narf_scheduler::__take_urgent_wake_waker_for_test(cpu)
+                .is_some_and(|hint| hint.will_wake(&probe))
+            {
+                break 'checks TestResult::Fail("the relay was not a synchronous wake");
             }
             TestResult::Pass
         };
@@ -1846,7 +1862,7 @@ mod wake_tests {
         narf_scheduler::__reset_queues_for_test();
         result
     }
-    kernel_test_in!("userspace/pipe", smoke_pipe_relay_keeps_plain_wake);
+    kernel_test_in!("userspace/pipe", smoke_pipe_relay_takes_sync_handoff);
 
     /// #2710: the sync handoff must not ask the writer to yield. The old
     /// per-small-write urgent handoff forced a switch per message

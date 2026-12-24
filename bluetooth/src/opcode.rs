@@ -146,6 +146,12 @@ pub const HCI_SET_CONNECTION_ENCRYPTION: u16 = opcode(OGF_LINK_CONTROL, 0x0013);
 /// HCI_Read_Encryption_Key_Size (§7.5.7): the length of a BR/EDR link's
 /// encryption key.
 pub const HCI_READ_ENCRYPTION_KEY_SIZE: u16 = opcode(OGF_STATUS, 0x0008);
+/// §7.1.21: the peer's LMP features. Ends in Read Remote Supported
+/// Features Complete.
+pub const HCI_READ_REMOTE_SUPPORTED_FEATURES: u16 = opcode(OGF_LINK_CONTROL, 0x001B);
+/// §7.1.22: one further page of them (Handle, Page). Page 1 is what the
+/// peer's host has switched on.
+pub const HCI_READ_REMOTE_EXTENDED_FEATURES: u16 = opcode(OGF_LINK_CONTROL, 0x001C);
 pub const HCI_SETUP_SYNCHRONOUS_CONNECTION: u16 = opcode(OGF_LINK_CONTROL, 0x0028);
 pub const HCI_ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x0029);
 pub const HCI_IO_CAPABILITY_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x002B);
@@ -431,6 +437,9 @@ mod selftest_ext {
     const _: () = assert!(HCI_SET_CONNECTION_ENCRYPTION == 0x0413);
     // Linux HCI_OP_READ_ENC_KEY_SIZE.
     const _: () = assert!(HCI_READ_ENCRYPTION_KEY_SIZE == 0x1408);
+    // Linux HCI_OP_READ_REMOTE_FEATURES, HCI_OP_READ_REMOTE_EXT_FEATURES.
+    const _: () = assert!(HCI_READ_REMOTE_SUPPORTED_FEATURES == 0x041B);
+    const _: () = assert!(HCI_READ_REMOTE_EXTENDED_FEATURES == 0x041C);
     const _: () = assert!(HCI_IO_CAPABILITY_REQUEST_REPLY == 0x042B);
     const _: () = assert!(HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY == 0x042F);
     const _: () = assert!(HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY == 0x0433);

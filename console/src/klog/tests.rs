@@ -518,3 +518,149 @@ fn smoke_klog_export_since_chunks_without_gaps() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("console/klog", smoke_klog_export_since_chunks_without_gaps);
+
+/// Undo [`enter_panic`]: the test did not panic.
+fn leave_panic() {
+    PANIC_CPU.store(usize::MAX, Ordering::Release);
+    PANIC_ALONE.store(false, Ordering::Release);
+}
+
+/// The panic report reaches the store, and a dumper reads it back as the end
+/// of the log, although the store lock is held by a CPU that will never
+/// release it. While another CPU may still run, the lock is respected.
+fn smoke_klog_panic_report_enters_store_under_held_lock() -> TestResult {
+    let mut buf = [0u8; 256];
+    let held = RING.lock();
+    enter_panic(false);
+    let through_lock = record_panic("narf-panic-not-alone-5e1d\n");
+    enter_panic(true);
+    let stored = record_panic("narf-panic-alone-5e1d\n");
+    let mut iter = kmsg_dump_rewind();
+    let n = kmsg_dump_get_buffer(&mut iter, &mut buf);
+    leave_panic();
+    drop(held);
+    if through_lock {
+        return TestResult::Fail("wrote through a lock whose holder may still run");
+    }
+    if !stored {
+        return TestResult::Fail("the panic report did not enter the store");
+    }
+    let text = &buf[..n.unwrap_or(0)];
+    if !text.starts_with(b"<") || !text.ends_with(b"] narf-panic-alone-5e1d\n") {
+        return TestResult::Fail("the dumped log does not end with the panic report");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "console/klog",
+    smoke_klog_panic_report_enters_store_under_held_lock
+);
+
+/// `kmsg_dump_get_buffer`: whole records, newest block first and in order
+/// inside a block, back to the last `SYSLOG_ACTION_CLEAR`; the size limit
+/// leaves room for Linux's NUL; a record that never fits is cut.
+fn smoke_klog_dump_blocks_newest_first() -> TestResult {
+    let mut st = Store::boxed();
+    for line in [&b"zero\n"[..], b"one\n", b"two\n", b"three\n"] {
+        st.append(6, 1_500_000_000, 0, line);
+    }
+    st.clear_seq = 1;
+    let rewind = KmsgDumpIter {
+        cur_seq: 0,
+        next_seq: u64::MAX,
+    };
+    // "<6>[    1.500000] " is 18 bytes.
+    let (two, three) = (18 + 4, 18 + 6);
+    let mut buf = [0u8; 64];
+    let mut iter = rewind;
+    let n = st.dump_get_buffer(&mut iter, &mut buf[..two + three + 1]);
+    if n != Some(two + three)
+        || buf[..two + three] != b"<6>[    1.500000] two\n<6>[    1.500000] three\n"[..]
+    {
+        return TestResult::Fail("the newest block is not the two newest records in order");
+    }
+    let n = st.dump_get_buffer(&mut iter, &mut buf[..two + three + 1]);
+    if n != Some(18 + 4) || buf[..18 + 4] != b"<6>[    1.500000] one\n"[..] {
+        return TestResult::Fail("the older block is wrong, or crossed the cleared mark");
+    }
+    if st.dump_get_buffer(&mut iter, &mut buf).is_some() {
+        return TestResult::Fail("records left after the oldest block");
+    }
+    // One byte short of both records: only the newest fits.
+    let mut iter = rewind;
+    if st.dump_get_buffer(&mut iter, &mut buf[..two + three]) != Some(three) {
+        return TestResult::Fail("a block may use at most size - 1 bytes");
+    }
+    // Nothing fits: the record is cut and the iterator still moves on.
+    let mut iter = rewind;
+    if st.dump_get_buffer(&mut iter, &mut buf[..11]) != Some(10) || iter.next_seq != 3 {
+        return TestResult::Fail("a record longer than the buffer stopped the dump");
+    }
+    if st.dump_get_buffer(&mut iter, &mut []).is_some() {
+        return TestResult::Fail("an empty buffer took a record");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/klog", smoke_klog_dump_blocks_newest_first);
+
+/// A console replay goes through the log once from the oldest record, past the
+/// cleared mark, with the time of each line and without its priority.
+fn smoke_klog_replay_from_the_oldest() -> TestResult {
+    let mut st = Store::boxed();
+    st.append(6, 1_500_000_000, 0, b"one\n");
+    st.emit(1, 4, 2_000_000_000, b"two\nlines\n");
+    st.clear_seq = 1;
+    let mut buf = [0u8; 64];
+    let Some((next, len)) = st.replay_record(0, &mut buf) else {
+        return TestResult::Fail("the oldest record was not replayed");
+    };
+    if next != 1 || buf[..len] != b"[    1.500000] one\n"[..] {
+        return TestResult::Fail("the oldest record was replayed wrongly");
+    }
+    let Some((next, len)) = st.replay_record(next, &mut buf) else {
+        return TestResult::Fail("the newest record was not replayed");
+    };
+    if next != 2 || buf[..len] != b"[    2.000000] two\n[    2.000000] lines\n"[..] {
+        return TestResult::Fail("a record of two lines was replayed wrongly");
+    }
+    if st.replay_record(next, &mut buf).is_some() {
+        return TestResult::Fail("the replay went past the newest record");
+    }
+    // Cut, but it still goes on.
+    if st.replay_record(1, &mut buf[..5]) != Some((2, 5)) {
+        return TestResult::Fail("a record longer than the buffer stopped the replay");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/klog", smoke_klog_replay_from_the_oldest);
+
+/// `console_verbose`: a dying kernel shows every level, unless the console is
+/// off or `printk.console_no_auto_verbose` is set.
+fn smoke_klog_console_verbose() -> TestResult {
+    for (now, no_auto_verbose, expected) in
+        [(4, false, 15), (7, false, 15), (0, false, 0), (4, true, 4)]
+    {
+        if verbose_loglevel(now, no_auto_verbose) != expected {
+            return TestResult::Fail("console_verbose set a different loglevel from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/klog", smoke_klog_console_verbose);
+
+/// A descriptor a stopped CPU was writing may name a block outside the ring;
+/// reading it gives no text instead of a second panic.
+fn smoke_klog_torn_descriptor_reads_empty() -> TestResult {
+    let mut st = Store::boxed();
+    st.append(4, 0, 0, b"line\n");
+    let torn = Desc {
+        begin: DEFAULT_LOG_BUF_LEN as u64 - 2,
+        len: 100,
+        ..st.desc(0)
+    };
+    if !st.rec_text(&torn).is_empty() {
+        return TestResult::Fail("a torn descriptor returned text");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("console/klog", smoke_klog_torn_descriptor_reads_empty);
