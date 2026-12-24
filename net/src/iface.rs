@@ -116,6 +116,13 @@ pub struct DeviceConfig {
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+    /// The address the device has after a successful [`Self::configure`]:
+    /// the requested one, except where `ndo_set_mac_address` reports success
+    /// and leaves `dev_addr` alone (`bond_set_mac_address` with
+    /// `fail_over_mac`).
+    fn committed_mac(&self, requested: [u8; 6]) -> [u8; 6] {
+        requested
+    }
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         None
     }
@@ -2393,6 +2400,10 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if dev.net_ns_id == net_ns_id {
         return Ok(());
     }
+    // "The interface netns is immutable".
+    if crate::bonding::netns_immutable(name) {
+        return Err(EINVAL);
+    }
     // "If device is running close it first."
     if dev.link_up {
         let _ = admin::apply_name(name, admin::Change::Link(false));
@@ -4226,6 +4237,7 @@ fn configure_device(
             all_multicast: proposed.allmulti != 0,
             addresses: proposed.hw_addrs.clone(),
         })?;
+        proposed.mac = c.ops.committed_mac(proposed.mac);
     }
     let mut g = IFACES.lock();
     let entry = g

@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The delayed works of `drivers/net/bonding/bond_main.c`: the MII link
+//! monitor (`bond_mii_monitor`) and the resending of IGMP joins
+//! (`bond_resend_igmp_join_requests_delayed`).
+//!
+//! All bonds share one ordered workqueue, where Linux gives each its own. A
+//! queued work holds a strong reference on its [`BondDev`], taken when it is
+//! queued and given back by the work function or by the cancel that took it
+//! off its timer. Nothing waits for a running work: it checks `open` under
+//! the state lock, and only tries rtnl.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::narf_time::timer::msecs_to_jiffies;
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
+
+use super::main::{
+    bond_select_active_slave, bond_set_carrier, bond_update_slave_arr, lower_state_changed,
+    set_slave_inactive_flags, slaves_up, update_speed_duplex,
+};
+use super::{
+    netdev_event, BondDev, BondState, BOND_LINK_BACK, BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP,
+    BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
+};
+use crate::iface;
+use crate::netdev_notifier as nn;
+use crate::rtnl::rtnl_trylock;
+
+static BOND_WQ: IrqSafeSpinLock<Option<&'static Workqueue>> = IrqSafeSpinLock::new(None);
+
+/// `alloc_ordered_workqueue` of `bond_init`, once. Called in task context,
+/// with rtnl held, before the first bond exists.
+pub(super) fn ensure_workqueue() {
+    if BOND_WQ.lock().is_some() {
+        return;
+    }
+    let wq = workqueue::alloc_ordered_workqueue("bonding", 0);
+    *BOND_WQ.lock() = Some(wq);
+}
+
+/// `INIT_DELAYED_WORK(&bond->mii_work, bond_mii_monitor)`.
+pub(super) fn mii_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(mii_work_fn), false)
+}
+
+/// `INIT_DELAYED_WORK(&bond->mcast_work,
+/// bond_resend_igmp_join_requests_delayed)`.
+pub(super) fn mcast_work() -> DelayedWork {
+    DelayedWork::new(WorkFn::Sync(mcast_work_fn), false)
+}
+
+/// Works are left to the test (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+static MANUAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn manual() -> bool {
+    #[cfg(any(test, feature = "kernel-test"))]
+    if MANUAL.load(core::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    false
+}
+
+/// `queue_delayed_work(bond->wq, dw, delay)`, `dw` being one of `bond`'s: a
+/// work already pending keeps its time. The state lock is held across it so
+/// that nothing is queued behind `bond_close`, which clears `open` and then
+/// cancels.
+fn queue(bond: &Arc<BondDev>, dw: &DelayedWork, delay_jiffies: u64) {
+    if manual() {
+        return;
+    }
+    let Some(wq) = *BOND_WQ.lock() else {
+        return;
+    };
+    let s = bond.state.lock();
+    if !s.open {
+        return;
+    }
+    // SAFETY: `dw` lives in the `Arc` allocation of `bond`, which the
+    // reference a pending work holds (taken below) keeps in place.
+    if unsafe { workqueue::queue_delayed_work(wq, dw, delay_jiffies) } {
+        // SAFETY: the caller holds a strong reference, so the count is not
+        // zero even if the work ran and gave this one back already.
+        unsafe { Arc::increment_strong_count(Arc::as_ptr(bond)) };
+    }
+}
+
+/// `cancel_delayed_work` for one of `bond`'s works, without waiting.
+fn cancel(bond: &Arc<BondDev>, dw: &DelayedWork) {
+    if workqueue::cancel_delayed_work(dw) {
+        // SAFETY: the pending work's reference; its function will not run to
+        // give it back. `bond` is another one.
+        unsafe { Arc::decrement_strong_count(Arc::as_ptr(bond)) };
+    }
+}
+
+/// The bond of a running work, with the reference the queued work held.
+///
+/// # Safety
+/// `work` must be the work of the `DelayedWork` at `offset` in a [`BondDev`]
+/// that [`queue`] queued.
+unsafe fn from_work(work: WorkRef, offset: usize) -> Arc<BondDev> {
+    let dw = work.as_ptr() as *const u8;
+    // SAFETY: `work` is the first field of the repr(C) `DelayedWork`, which is
+    // `offset` bytes into the `BondDev` whose strong reference this takes over
+    // (caller contract).
+    unsafe { Arc::from_raw(dw.sub(offset) as *const BondDev) }
+}
+
+/// Queue the MII monitor.
+pub(super) fn queue_mii_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.mii_work, delay_jiffies);
+}
+
+/// Queue the IGMP resend.
+pub(super) fn queue_mcast_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+    queue(bond, &bond.mcast_work, delay_jiffies);
+}
+
+/// Take the MII monitor off its timer.
+pub(super) fn cancel_mii_work(bond: &Arc<BondDev>) {
+    cancel(bond, &bond.mii_work);
+}
+
+/// `bond_work_cancel_all`.
+pub(super) fn bond_work_cancel_all(bond: &Arc<BondDev>) {
+    cancel_mii_work(bond);
+    cancel(bond, &bond.mcast_work);
+}
+
+fn mii_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::mii_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, mii_work)) };
+    if let Some(delay) = bond_mii_monitor(&bond) {
+        queue_mii_work(&bond, delay);
+    }
+}
+
+fn mcast_work_fn(work: WorkRef) {
+    // SAFETY: only `BondDev::mcast_work` uses this function.
+    let bond = unsafe { from_work(work, core::mem::offset_of!(BondDev, mcast_work)) };
+    bond_resend_igmp_join_requests_delayed(&bond);
+}
+
+/// `bond_resend_igmp_join_requests_delayed`: `NETDEV_RESEND_IGMP` on the
+/// bond, `resend_igmp` times, 200 ms apart.
+fn bond_resend_igmp_join_requests_delayed(bond: &Arc<BondDev>) {
+    let Some(_rtnl) = rtnl_trylock() else {
+        queue_mcast_work(bond, 1);
+        return;
+    };
+    let again = {
+        let mut s = bond.state.lock();
+        if !s.open || s.igmp_retrans == 0 {
+            return;
+        }
+        s.igmp_retrans -= 1;
+        s.igmp_retrans != 0
+    };
+    netdev_event(&bond.name, nn::NETDEV_RESEND_IGMP);
+    if again {
+        queue_mcast_work(bond, msecs_to_jiffies(200));
+    }
+}
+
+/// `bond_miimon_inspect`: compare each slave's device (`up`: those that are
+/// up) with its link state and propose the next one, counting the up and
+/// down delays in monitor intervals. Returns whether there is something to
+/// commit.
+fn bond_miimon_inspect(s: &mut BondState, up: &[u32]) -> bool {
+    let (updelay, downdelay) = (s.params.updelay, s.params.downdelay);
+    // With no slave to send on, one that comes up is used at once.
+    let mut ignore_updelay = if s.params.mode == BOND_MODE_ACTIVEBACKUP {
+        s.curr_active == 0
+    } else {
+        s.params.can_use_xmit_hash() && s.usable.is_empty()
+    };
+    let mut commit = false;
+    for sl in &mut s.slaves {
+        sl.link_new_state = None;
+        let link_state = up.contains(&sl.ifindex);
+        match sl.link {
+            BOND_LINK_UP | BOND_LINK_FAIL => {
+                if sl.link == BOND_LINK_UP {
+                    if link_state {
+                        continue;
+                    }
+                    sl.link_new_state = Some(BOND_LINK_FAIL);
+                    commit = true;
+                    sl.delay = downdelay;
+                }
+                if link_state {
+                    // "recovered before downdelay expired"
+                    sl.link_new_state = Some(BOND_LINK_UP);
+                    commit = true;
+                } else if sl.delay == 0 {
+                    sl.link_new_state = Some(BOND_LINK_DOWN);
+                    commit = true;
+                } else {
+                    sl.delay -= 1;
+                }
+            }
+            _ => {
+                if sl.link == BOND_LINK_DOWN {
+                    if !link_state {
+                        continue;
+                    }
+                    sl.link_new_state = Some(BOND_LINK_BACK);
+                    commit = true;
+                    sl.delay = updelay;
+                }
+                if !link_state {
+                    sl.link_new_state = Some(BOND_LINK_DOWN);
+                    commit = true;
+                    continue;
+                }
+                if ignore_updelay {
+                    sl.delay = 0;
+                }
+                if sl.delay == 0 {
+                    sl.link_new_state = Some(BOND_LINK_UP);
+                    commit = true;
+                    ignore_updelay = false;
+                } else {
+                    sl.delay -= 1;
+                }
+            }
+        }
+    }
+    commit
+}
+
+/// `bond_miimon_commit`: take over what [`bond_miimon_inspect`] proposed,
+/// choose another active slave where that calls for it, and set the bond's
+/// carrier. rtnl held.
+fn bond_miimon_commit(bond: &Arc<BondDev>) {
+    let devs: Vec<iface::NetIfaceSnapshot> = {
+        let ids: Vec<u32> = {
+            let s = bond.state.lock();
+            s.slaves
+                .iter()
+                .filter(|sl| sl.link_new_state == Some(BOND_LINK_UP))
+                .map(|sl| sl.ifindex)
+                .collect()
+        };
+        ids.into_iter().filter_map(iface::lookup_ifindex).collect()
+    };
+    let (do_failover, hashes, changed) = {
+        let mut guard = bond.state.lock();
+        let s = &mut *guard;
+        let mut do_failover = false;
+        let mut changed: Vec<String> = Vec::new();
+        let mode = s.params.mode;
+        let active_prio = s.slave(s.curr_active).map(|sl| sl.prio);
+        for sl in &mut s.slaves {
+            let Some(mut new) = sl.link_new_state.take() else {
+                continue;
+            };
+            let before = (sl.link, sl.backup);
+            if new == BOND_LINK_UP {
+                let dev = devs.iter().find(|d| d.ifindex == sl.ifindex);
+                if !update_speed_duplex(sl, dev) && s.params.needs_speed_duplex() {
+                    // "failed to get link speed/duplex": a slave in use goes
+                    // through the whole down path, another stays down.
+                    if matches!(sl.link, BOND_LINK_FAIL | BOND_LINK_UP) {
+                        new = BOND_LINK_DOWN;
+                    } else {
+                        sl.link = BOND_LINK_DOWN;
+                        if before.0 != sl.link {
+                            changed.push(sl.name.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
+            match new {
+                BOND_LINK_UP => {
+                    sl.link = BOND_LINK_UP;
+                    if mode != BOND_MODE_ACTIVEBACKUP {
+                        // "make it immediately active"
+                        sl.backup = false;
+                    }
+                    if active_prio.is_none_or(|prio| sl.prio > prio) || sl.ifindex == s.primary {
+                        do_failover = true;
+                    }
+                }
+                BOND_LINK_DOWN => {
+                    // `bond_miimon_slave_down`.
+                    sl.link_failure_count = sl.link_failure_count.saturating_add(1);
+                    sl.link = BOND_LINK_DOWN;
+                    if matches!(mode, BOND_MODE_ACTIVEBACKUP | BOND_MODE_8023AD) {
+                        set_slave_inactive_flags(&s.params, sl);
+                    }
+                    if sl.ifindex == s.curr_active {
+                        do_failover = true;
+                    }
+                }
+                other => sl.link = other,
+            }
+            if before != (sl.link, sl.backup) {
+                changed.push(sl.name.clone());
+            }
+        }
+        if mode == BOND_MODE_8023AD {
+            // Without the state machines that would open it again, a port
+            // that is up receives.
+            for sl in s.slaves.iter_mut().filter(|sl| sl.link == BOND_LINK_UP) {
+                sl.inactive = false;
+            }
+        }
+        (do_failover, s.params.can_use_xmit_hash(), changed)
+    };
+    // `bond_miimon_link_change`.
+    if hashes {
+        bond_update_slave_arr(bond);
+    }
+    lower_state_changed(&changed);
+    if do_failover {
+        bond_select_active_slave(bond);
+    }
+    bond_set_carrier(bond);
+}
+
+/// `bond_mii_monitor`: one round. The next one is due after the returned
+/// jiffies; `None` when the bond is closed or `miimon` is 0.
+fn bond_mii_monitor(bond: &Arc<BondDev>) -> Option<u64> {
+    let up = slaves_up(bond);
+    let (miimon, commit) = {
+        let mut s = bond.state.lock();
+        if !s.open || s.params.miimon == 0 {
+            return None;
+        }
+        let commit = bond_miimon_inspect(&mut s, &up);
+        (s.params.miimon, commit)
+    };
+    if commit {
+        // "Race avoidance with bond_close cancel of workqueue"
+        let Some(_rtnl) = rtnl_trylock() else {
+            return Some(1);
+        };
+        if !bond.state.lock().open {
+            return None;
+        }
+        bond_miimon_commit(bond);
+    }
+    Some(msecs_to_jiffies(u64::from(miimon)).max(1))
+}
+
+/// Run one round of the MII monitor of `bond_name` (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __mii_monitor_for_test(bond_name: &str) -> Option<u64> {
+    let bond = super::bond_by_name(bond_name)?;
+    bond_mii_monitor(&bond)
+}
+
+/// Leave the works to the test (`true`) or to their timers.
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __set_manual_works_for_test(on: bool) {
+    MANUAL.store(on, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether a work of `bond_name` is pending (tests).
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __works_pending_for_test(bond_name: &str) -> bool {
+    super::bond_by_name(bond_name)
+        .is_some_and(|b| b.mii_work.is_pending() || b.mcast_work.is_pending())
+}

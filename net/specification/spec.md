@@ -3168,56 +3168,73 @@ egress map's PCP for `skb->priority`.
 
 ### Bonding devices (`bonding`, Linux `drivers/net/bonding`)
 
-`ip link add <name> type bond mode <mode> [miimon <ms>]` creates an
-interface through the `bond` link kind (`bonding::BOND_LINK_OPS`, default
-name `bond%d`, driver info "bonding" 5.4.0, carrier off, no address until
-`IFLA_ADDRESS` or the first slave). `IFLA_INFO_DATA` (`bonding::parse_data`,
-`bond_policy`) holds `IFLA_BOND_MODE`, `IFLA_BOND_MIIMON`,
-`IFLA_BOND_ACTIVE_SLAVE`, `IFLA_BOND_PRIMARY`,
-`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP`,
-`IFLA_BOND_MIN_LINKS`, and the delay, peer notifier, `fail_over_mac` and
-LACP rate / selection options, which are stored and reported. All seven
-modes are accepted; an out-of-range mode is -EINVAL. ARP monitoring
-(except at its off defaults), `use_carrier` 0 and any attribute not
-listed in `parse_data` are -EOPNOTSUPP. A mode change needs the bond down
-with no slaves (-EBUSY otherwise).
+`ip link add <name> type bond [options]` (`bonding::BOND_LINK_OPS`, default
+name `bond%d`) or `+<name>` written to `/sys/class/net/bonding_masters`
+creates a bond in the caller's network namespace: carrier off, a random
+locally administered address (`NET_ADDR_RANDOM`), mode balance-rr, driver
+info "bonding" with firmware version 2. A bond never changes its namespace
+(-EINVAL) and goes with it. `RTM_DELLINK` and `-<name>` close it, release
+its slaves and unregister it.
 
-- Enslave / release (`bonding::enslave` / `release_slave`, from
-  `IFLA_MASTER` in `RTM_NEWLINK` / `RTM_SETLINK`; index 0 is `nomaster`,
-  a non-bond master -EOPNOTSUPP): the slave must be Ethernet, down and
-  masterless (-EBUSY up or already mastered, including when another upper
-  device holds its `rx_handler`). It takes the bond's address (the bond
-  takes the first slave's, `NET_ADDR_STOLEN`) and MTU; release restores
-  both. The adjacency is the master link (`netdev_adj`), so `IFLA_MASTER`
-  dumps and the master dump filter see it.
-- Transmit (the device's send hook): usable slaves are up with carrier
-  (carrier never reported counts as present); none usable drops the
-  frame. `balance-rr` round-robins, `active-backup` uses the active
-  slave (the primary when usable), `balance-xor` hashes by
-  `xmit_hash_policy` (layer2 / layer2+3 / layer3+4; encap policies hash
-  as their inner equivalents), `broadcast` sends on every usable slave.
-  Offloads are the slaves' intersection; an offload a chosen slave lost
-  after the stack built the frame is done in software (TSO segmented,
-  L4 checksum completed).
-- Receive: the slave's `rx_handler` (`bond_handle_frame`) delivers on
-  the bond device; a down bond drops, and in active-backup a frame on a
-  non-active slave drops.
-- Carrier is present while usable slaves exceed `min_links`
-  (`bond_set_carrier`); slave up/down/carrier/feature events re-derive
-  carrier, the active slave (`NETDEV_BONDING_FAILOVER` on change) and
-  the offload intersection. `miimon` is stored and reported; failover is
-  driven by carrier events directly (no MII poll timer). MTU, address
-  and promiscuity/allmulti changes on the bond propagate to the slaves.
-  `RTM_DELLINK` releases every slave, then unregisters.
-- `ip -d link show`: `bond_fill_info` (`IFLA_BOND_MODE`, `ACTIVE_SLAVE`,
-  `MIIMON`, `PRIMARY`, `XMIT_HASH_POLICY`, `RESEND_IGMP`, `MIN_LINKS`,
-  the stored delay, peer notifier, `fail_over_mac` and LACP options, and
-  the off defaults of ARP monitoring).
-- Not yet: ARP monitoring, and a timer for `bond_tick` (periodic LACPDUs,
-  up/down delays) and peer notifications after failover (remainder of
-  #4060). An 802.3ad bond therefore spreads its traffic by hash and records
-  the partner, but sends no LACPDU, so a switch that waits for one does not
-  aggregate its ports.
+Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
+`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `alb`.
+
+- Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
+  spinlock over the parameters and slaves, never held over a transmit, an
+  interface setter, a notifier or the proc and sysfs hooks. Works
+  (`mii_work`, `mcast_work`, one ordered workqueue "bonding") only try rtnl
+  and come back after a jiffy; a pending work holds a reference on its
+  bond, and none is queued once the bond is closed.
+- Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
+  `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
+  device, -EBUSY for a device with another master or `rx_handler`,
+  -EOPNOTSUPP for another device that is not Ethernet, -EINVAL across
+  namespaces. The first slave gives the bond its address
+  (`NET_ADDR_STOLEN`) unless one was set. The slave gets the bond's MTU,
+  address (by `fail_over_mac`), VLAN ids and receive mode, and is opened; a
+  step that fails undoes the ones before it. A bond can be a slave of
+  another bond, not of itself through one (-EBUSY).
+- Release (`release_slave`; `nomaster`; `-<slave>`; the slave's
+  unregistration): the slave is closed and gets its own address and MTU
+  back; a bond without slaves takes a random address again.
+- Options (`options`, `bond_opts[]`): one table for netlink and sysfs with
+  each option's names, range, modes and state. -EINVAL for a value outside
+  it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,
+  -EBUSY while up, -EPERM for a delay without `miimon`; netlink answers
+  -ERANGE for an attribute shorter than its type. Not implemented, and
+  therefore -EOPNOTSUPP after those checks unless set to what the bond does
+  anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
+  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`), `lacp_active` off,
+  `lacp_strict`, `coupled_control` off, `broadcast_neighbor`,
+  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`. `lacp_rate`,
+  `ad_select`, `arp_missed_max` and `lp_interval` are stored and reported.
+- Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
+  up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
+  and `peer_notif_delay` count its rounds. The up delay is ignored while no
+  slave is usable. With `miimon` 0 a slave's link always counts as up.
+- Active slave (`bond_select_active_slave`): the primary by
+  `primary_reselect`, else the current one, else the first of the highest
+  priority, else the one whose up delay ends first. A change moves the
+  bond's promiscuity, allmulti and address lists, applies `fail_over_mac`
+  and raises `NETDEV_BONDING_FAILOVER`, `NETDEV_RESEND_IGMP`
+  (`resend_igmp` times) and `RTM_NEWLINK` with `IFLA_EVENT`.
+- Transmit: balance-rr gives each slave `packets_per_slave` frames in turn
+  (0: at random) and IGMP to the active one; active-backup the active slave;
+  balance-xor and 802.3ad hash by `xmit_hash_policy` over the slaves that
+  can transmit; broadcast every slave; balance-tlb and balance-alb the slave
+  that sent least, or by hash with `tlb_dynamic_lb` 0. A slave's `queue_id`
+  takes the frames of that transmit queue. Offloads are the slaves'
+  intersection; one the chosen slave lost since is done in software.
+- Receive (`bond_handle_frame`): a frame goes on as the bond's, with its
+  VLAN tag. On an inactive slave a link-local one (LLDP) stays with the
+  slave (`RxHandlerResult::Pass`) and the rest reaches only packet sockets
+  bound to the slave (`RxHandlerResult::Exact`), unless `all_slaves_active`.
+- Carrier while a slave's link is up; 802.3ad needs `min_links` of them.
+  Speed is the sum over the slaves that transmit, in broadcast the lowest.
+- 802.3ad does not negotiate yet: LACPDUs are checked and consumed, none is
+  sent. balance-alb does not balance received traffic yet.
+- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
+  and `/proc/net/bonding/<bond>` report the state in Linux's formats.
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 

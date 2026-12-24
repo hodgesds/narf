@@ -63,6 +63,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     }
     // `wg_netns_pre_exit`: devices whose socket lived here.
     wireguard::device::netns_pre_exit(net_ns_id);
+    // `bond_net_ops`: the bonds go with their namespace.
+    bonding::net_exit(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
@@ -89,7 +91,6 @@ pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bench;
 pub mod bonding;
-pub mod bonding_sysfs;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bonding_tests;
 pub mod bridge;

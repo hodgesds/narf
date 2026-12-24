@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! `/sys/class/net/bonding_masters` and `/sys/class/net/<bond>/bonding/*`
+//! (`drivers/net/bonding/bond_sysfs.c`). The filesystem side publishes the
+//! files of [`BOND_SYSFS_ATTRS`] and calls the show and store functions here;
+//! a store goes through the option table, as netlink does.
+
+use alloc::string::String;
+use core::fmt::Write;
+
+use super::options::{bond_opt_set, opt_by_name, opt_val_name, Input, Opt};
+use super::{
+    bond_by_name, bond_destroy, bond_newlink, bonds_in, dev_valid_name, netdev_event,
+    BOND_MODE_8023AD, EINVAL, ENODEV, EPERM,
+};
+use crate::netdev_notifier as nn;
+use crate::netlink_route::link_ops::LinkReq;
+use crate::rtnl::rtnl_lock;
+
+/// `per_bond_attrs`: each file under `bonding/` and whether it can be
+/// written.
+pub const BOND_SYSFS_ATTRS: &[(&str, bool)] = &[
+    ("slaves", true),
+    ("mode", true),
+    ("fail_over_mac", true),
+    ("arp_validate", true),
+    ("arp_all_targets", true),
+    ("arp_interval", true),
+    ("arp_ip_target", true),
+    ("downdelay", true),
+    ("updelay", true),
+    ("peer_notif_delay", true),
+    ("lacp_active", true),
+    ("lacp_rate", true),
+    ("ad_select", true),
+    ("xmit_hash_policy", true),
+    ("num_grat_arp", true),
+    ("num_unsol_na", true),
+    ("miimon", true),
+    ("primary", true),
+    ("primary_reselect", true),
+    ("use_carrier", true),
+    ("active_slave", true),
+    ("mii_status", false),
+    ("ad_aggregator", false),
+    ("ad_num_ports", false),
+    ("ad_actor_key", false),
+    ("ad_partner_key", false),
+    ("ad_partner_mac", false),
+    ("queue_id", true),
+    ("all_slaves_active", true),
+    ("resend_igmp", true),
+    ("min_links", true),
+    ("lp_interval", true),
+    ("packets_per_slave", true),
+    ("tlb_dynamic_lb", true),
+    ("ad_actor_sys_prio", true),
+    ("ad_actor_system", true),
+    ("ad_user_port_key", true),
+    ("arp_missed_max", true),
+];
+
+/// Items separated by spaces, on one line; nothing for no item ("eat the
+/// leftover space").
+fn line_of(items: impl Iterator<Item = String>) -> String {
+    let mut out = String::new();
+    for item in items {
+        out.push_str(&item);
+        out.push(' ');
+    }
+    if out.pop().is_some() {
+        out.push('\n');
+    }
+    out
+}
+
+/// `bonding_show_bonds`: the bonds of network namespace `net_ns_id`.
+pub fn masters_show(net_ns_id: u64) -> String {
+    line_of(bonds_in(net_ns_id).iter().map(|b| b.name.clone()))
+}
+
+/// `bonding_store_bonds`: the first word, `+name`, creates a bond with
+/// default options in namespace `net_ns_id` (`bond_create`), `-name`
+/// destroys one of that namespace; anything else is -EPERM.
+pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
+    let text = core::str::from_utf8(buf).map_err(|_| EPERM)?;
+    let command = text.split_ascii_whitespace().next().ok_or(EPERM)?;
+    // `sscanf(buffer, "%16s", command)`.
+    let command = command.get(..16).unwrap_or(command);
+    if let Some(name) = command.strip_prefix('+') {
+        if !dev_valid_name(name) {
+            return Err(EPERM);
+        }
+        let req = LinkReq {
+            ifname: Some(name),
+            net_ns_id,
+            ..LinkReq::default()
+        };
+        return bond_newlink(&req, None).map(|_| ());
+    }
+    let name = command.strip_prefix('-').ok_or(EPERM)?;
+    if !dev_valid_name(name) {
+        return Err(EPERM);
+    }
+    let _rtnl = rtnl_lock();
+    // `bond_get_by_name(bn, ifname)`: no bond of another namespace.
+    let bond = bonds_in(net_ns_id)
+        .into_iter()
+        .find(|b| b.name == name)
+        .ok_or(ENODEV)?;
+    bond_destroy(&bond);
+    Ok(())
+}
+
+/// The `show` functions of `per_bond_attrs`; `None` for an unknown file or a
+/// bond that is gone.
+pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
+    let bond = bond_by_name(bond_name)?;
+    let carrier = bond.dev().is_some_and(|d| d.carrier);
+    let s = bond.state.lock();
+    let p = &s.params;
+    let ad = p.mode == BOND_MODE_8023AD;
+    // "%s %d\n" of an option's value.
+    let named = |opt: Opt, val: u8| alloc::format!("{} {}\n", opt_val_name(opt, val.into()), val);
+    let slave = |ifindex: u32| {
+        s.slave_name(ifindex)
+            .map_or_else(String::new, |name| alloc::format!("{name}\n"))
+    };
+    let mut out = String::new();
+    let number: u32 = match attr {
+        "slaves" => return Some(line_of(s.slaves.iter().map(|sl| sl.name.clone()))),
+        "queue_id" => {
+            let pairs = s
+                .slaves
+                .iter()
+                .map(|sl| alloc::format!("{}:{}", sl.name, sl.queue_id));
+            return Some(line_of(pairs));
+        }
+        "arp_ip_target" => {
+            let targets = p
+                .arp_targets
+                .iter()
+                .map(|a| alloc::format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]));
+            return Some(line_of(targets));
+        }
+        "mode" => return Some(named(Opt::Mode, p.mode)),
+        "fail_over_mac" => return Some(named(Opt::FailOverMac, p.fail_over_mac)),
+        "arp_validate" => return Some(named(Opt::ArpValidate, p.arp_validate as u8)),
+        "arp_all_targets" => return Some(named(Opt::ArpAllTargets, p.arp_all_targets as u8)),
+        "lacp_active" => return Some(named(Opt::LacpActive, p.lacp_active)),
+        "lacp_rate" => return Some(named(Opt::LacpRate, p.lacp_fast)),
+        "ad_select" => return Some(named(Opt::AdSelect, p.ad_select)),
+        "xmit_hash_policy" => return Some(named(Opt::XmitHash, p.xmit_policy)),
+        "primary_reselect" => return Some(named(Opt::PrimaryReselect, p.primary_reselect)),
+        "primary" => return Some(slave(s.primary)),
+        "active_slave" => {
+            // `bond_option_active_slave_get_rcu`.
+            let active = if p.uses_primary() { s.curr_active } else { 0 };
+            return Some(slave(active));
+        }
+        "mii_status" => {
+            return Some(String::from(if carrier { "up\n" } else { "down\n" }));
+        }
+        "ad_actor_system" if ad => {
+            let m = p.ad_actor_system;
+            let _ = writeln!(
+                out,
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            );
+            return Some(out);
+        }
+        // `bond_3ad_get_active_agg_info` fails: there is no aggregator.
+        "ad_aggregator" | "ad_num_ports" | "ad_actor_key" | "ad_partner_key" if ad => 0,
+        "ad_actor_sys_prio" if ad => p.ad_actor_sys_prio.into(),
+        "ad_user_port_key" if ad => p.ad_user_port_key.into(),
+        // The files of another mode read empty, and so does the partner of no
+        // aggregator.
+        "ad_aggregator" | "ad_num_ports" | "ad_actor_key" | "ad_partner_key" | "ad_partner_mac"
+        | "ad_actor_sys_prio" | "ad_actor_system" | "ad_user_port_key" => return Some(out),
+        "arp_interval" => p.arp_interval,
+        "arp_missed_max" => p.missed_max.into(),
+        "updelay" => p.delay_ms(p.updelay),
+        "downdelay" => p.delay_ms(p.downdelay),
+        "peer_notif_delay" => p.delay_ms(p.peer_notif_delay),
+        "num_grat_arp" | "num_unsol_na" => p.num_peer_notif.into(),
+        "miimon" => p.miimon,
+        "use_carrier" => 1,
+        "all_slaves_active" => p.all_slaves_active.into(),
+        "resend_igmp" => p.resend_igmp,
+        "min_links" => p.min_links,
+        "lp_interval" => p.lp_interval,
+        "packets_per_slave" => p.packets_per_slave,
+        "tlb_dynamic_lb" => p.tlb_dynamic_lb.into(),
+        _ => return None,
+    };
+    let _ = writeln!(out, "{number}");
+    Some(out)
+}
+
+/// `bonding_sysfs_store_option` → `__bond_opt_set_notify`: a change is told
+/// with `NETDEV_CHANGEINFODATA`. The file names are the option names.
+pub fn bonding_sysfs_store(bond_name: &str, attr: &str, buf: &[u8]) -> Result<(), i32> {
+    let text = core::str::from_utf8(buf).map_err(|_| EINVAL)?;
+    let opt = opt_by_name(attr).ok_or(2)?;
+    let _rtnl = rtnl_lock();
+    let bond = bond_by_name(bond_name).ok_or(ENODEV)?;
+    bond_opt_set(&bond, opt, Input::Str(text))?;
+    netdev_event(&bond.name, nn::NETDEV_CHANGEINFODATA);
+    Ok(())
+}

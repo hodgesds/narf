@@ -128,6 +128,8 @@ pub const IFLA_XDP_DRV_PROG_ID: u16 = 5;
 pub const IFLA_XDP_SKB_PROG_ID: u16 = 6;
 pub const IFLA_XDP_HW_PROG_ID: u16 = 7;
 pub const IFLA_XDP_EXPECTED_FD: u16 = 8;
+/// `IFLA_EVENT`: the `IFLA_EVENT_*` a notification reports.
+pub const IFLA_EVENT: u16 = 44;
 pub const IF_OPER_UP: u8 = 6;
 pub const IF_OPER_DOWN: u8 = 2;
 
@@ -3558,6 +3560,23 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
         return;
     };
     if let Some((group_mask, message)) = link_message(net_ns_id, name, msg_type) {
+        sink(net_ns_id, group_mask, &message);
+    }
+}
+
+/// Linux `rtmsg_ifinfo_event` as `rtnetlink_event` uses it: an
+/// `RTM_NEWLINK` that says with `IFLA_EVENT` what happened, unless `event` is
+/// 0 (`IFLA_EVENT_NONE`).
+pub(crate) fn rtmsg_ifinfo_event(net_ns_id: u64, name: &str, event: u32) {
+    let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
+        return;
+    };
+    if let Some((group_mask, mut message)) = link_message(net_ns_id, name, RTM_NEWLINK) {
+        if event != 0 {
+            push_rtattr(&mut message, IFLA_EVENT, &event.to_ne_bytes());
+            let len = message.len() as u32;
+            message[0..4].copy_from_slice(&len.to_ne_bytes());
+        }
         sink(net_ns_id, group_mask, &message);
     }
 }

@@ -508,7 +508,8 @@ fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
         1 => FsError::OperationNotPermitted,
         2 => FsError::NotFound,
         13 => FsError::PermissionDenied,
-        16 => FsError::Busy,
+        // No variant for -ENOTEMPTY (39), a bond with slaves.
+        16 | 39 => FsError::Busy,
         17 => FsError::AlreadyExists,
         19 => FsError::NoDevice,
         31 => FsError::TooManyLinks,
@@ -542,9 +543,12 @@ fn install_procfs_net_hooks() {
         |buf| narf_net::bonding::masters_store(caller_net_ns_id(), buf).map_err(bond_store_errno),
     );
     narf_filesystem::sysfs::install_bonding_attrs(narf_filesystem::sysfs::BondingAttrHooks {
-        is_bond: narf_net::bonding::is_bond_master,
+        is_bond: narf_net::bonding::is_bond_netdev,
+        attrs: narf_net::bonding::BOND_SYSFS_ATTRS,
         show: narf_net::bonding::bonding_sysfs_show,
-        store: narf_net::bonding::bonding_sysfs_store,
+        store: |bond, attr, buf| {
+            narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
+        },
     });
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
