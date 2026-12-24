@@ -1483,7 +1483,7 @@ fn execute_pmu_command(command: RemotePmuCommand) -> RemotePmuReply {
             RemotePmuReply::Result(if routed {
                 Ok(())
             } else {
-                Err(ArchPmuError::NoPmu)
+                Err(narf_arch::x86_64::pmu::PmuError::NoPmu)
             })
         }
         RemotePmuCommand::Release(counter) => {
