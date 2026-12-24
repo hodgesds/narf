@@ -52,7 +52,7 @@ use narf_filesystem::{AclEntry, FsError, PosixAcl};
 
 use super::{metadata_csum, Ext2Volume};
 
-const XATTR_MAGIC: u32 = 0xEA02_0000;
+pub(crate) const XATTR_MAGIC: u32 = 0xEA02_0000;
 const BLOCK_HEADER_LEN: usize = 32;
 const ENTRY_HEAD: usize = 16;
 
@@ -542,6 +542,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Fill the inode body in order; what does not fit goes to the block.
         let mut in_body: Vec<XEntry> = Vec::new();
         let mut in_block: Vec<XEntry> = Vec::new();
+        // Before the attributes take the place of the extra fields for good.
+        let extra_isize = self.superblock.new_extra_isize();
+        super::super::inode::expand_extra_isize(&mut st.raw, extra_isize);
         let region = self.ibody_region(&st.raw);
         for e in entries {
             let mut trial = in_body.clone();
@@ -644,7 +647,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Some(perms) = mode {
             inode.mode = (inode.mode & 0xF000) | (perms & 0o7777);
         }
-        inode.touch_ctime(Self::now_secs());
+        inode.touch_ctime(self.current_time());
         // Overlay the authoritative inode on the raw slot. `encode_into`
         // writes neither `i_file_acl` nor the in-inode region, so the
         // attribute bytes laid out above survive; `i_file_acl` is then

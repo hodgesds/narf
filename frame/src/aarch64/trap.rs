@@ -130,6 +130,11 @@ fn dispatch_irq(frame: &mut TrapFrame) {
     }
     let tick = flags & IRQ_BODY_TICK != 0;
     if tick {
+        // A tick from user mode is an RCU quiescent state: the handlers have
+        // returned and nothing below has run yet (x86_64 parity).
+        if (frame.spsr & 0xF) == 0 {
+            narf_scheduler::rcu_user_tick();
+        }
         narf_userspace::handlers::realtime_watchdog_tick();
         // In EL1 too: nothing else samples the CPU-clock itimers.
         narf_userspace::handlers::timer_tick_raise_due_signals();

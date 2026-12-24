@@ -190,6 +190,8 @@ pub fn setup() {
         crate::handlers::proc_task_info,
     );
     narf_filesystem::procfs::install_proc_task_ops(Some(crate::proc_task::PROC_TASK_OPS));
+    // Without it `/proc/<pid>/fd` has no entries.
+    narf_filesystem::procfs::__test_fd_path_hook_restore(crate::handlers::fd_path_of as usize);
     // The no-AS baseline this harness promises is established above, by the
     // save-clear-restore of `address_space_lookup()`. An earlier version of this
     // file also installed a `None`-returning lookup here; upstream arrived at
@@ -1114,6 +1116,15 @@ pub fn stat_gid(sb: &[u8]) -> u32 {
     {
         stat_u32_at(sb, 28)
     }
+}
+
+/// `[st_atim, st_mtim]` of a raw `struct stat` buffer (x86_64 @72, arm64 @72).
+pub fn stat_times(sb: &[u8]) -> [(i64, i64); 2] {
+    let word = |off| {
+        let (low, high) = (stat_u32_at(sb, off), stat_u32_at(sb, off + 4));
+        (u64::from(low) | (u64::from(high) << 32)) as i64
+    };
+    [72, 88].map(|off| (word(off), word(off + 8)))
 }
 
 /// `st_rdev` of a raw `struct stat` buffer (x86_64 @40, arm64 @32).

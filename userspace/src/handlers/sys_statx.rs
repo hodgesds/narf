@@ -245,23 +245,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         // AT_SYMLINK_NOFOLLOW → describe the symlink itself (S_IFLNK),
         // not its target; otherwise follow like plain stat.
-        let mut follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
-        // A followed /proc/<pid>/fd/N magic link jumps to the fd's own file
-        // and stops there (`nd_jump_link`), so an O_PATH|O_NOFOLLOW fd on a
-        // symlink describes that symlink. See `proc_fd_magic_target`.
-        if follow_final {
-            match walk_fd_link(task, &resolve_from_pin_user(task, &effective)) {
-                Ok(Some(target)) => {
-                    walked = target;
-                    follow_final = false;
-                }
-                Ok(None) => {}
-                Err(errno) => {
-                    ctx.set_return(SyscallReturn::ok(errno as u64));
-                    return;
-                }
-            }
-        }
+        let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
         // A followed `/proc/<pid>/ns/<flavour>` link describes the nsfs
         // inode (see `stat_linux_path`).
         #[cfg(feature = "container")]
@@ -357,31 +341,15 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     };
     let mode_word: u16 = ftype_bits | (s.mode.perms & 0o7777);
 
-    // mtime: monotonic cycles → ns via the wall-clock calibration.
-    let mtime_ns = if attrs.mtime_ns != 0 {
-        attrs.mtime_ns
-    } else {
-        narf_time::cycles_to_ns(s.mtime_cycles)
+    let stamp = |ns| {
+        let (tv_sec, tv_nsec) = narf_filesystem::wall_ns_split(ns);
+        StatxTimestamp {
+            tv_sec,
+            tv_nsec,
+            __reserved: 0,
+        }
     };
-    let stamp = |ns: u64| StatxTimestamp {
-        tv_sec: (ns / 1_000_000_000) as i64,
-        tv_nsec: (ns % 1_000_000_000) as u32,
-        __reserved: 0,
-    };
-    let mtime = stamp(mtime_ns);
-    // A filesystem that tracks atime/ctime separately reports them
-    // separately; one that does not keeps mtime standing in for both, which
-    // is what this did for every filesystem.
-    let atime = stamp(if attrs.atime_ns != 0 {
-        attrs.atime_ns
-    } else {
-        mtime_ns
-    });
-    let ctime = stamp(if attrs.ctime_ns != 0 {
-        attrs.ctime_ns
-    } else {
-        mtime_ns
-    });
+    let (atime, mtime, ctime) = shown_times(s, &attrs);
 
     // Honour the request mask but only advertise what we filled.
     // STATX_BASIC_STATS = type|mode|nlink|uid|gid|atime|mtime|
@@ -432,9 +400,9 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         stx_mode: mode_word,
         stx_size: s.size,
         stx_blocks: s.blocks,
-        stx_mtime: mtime,
-        stx_ctime: ctime,
-        stx_atime: atime,
+        stx_mtime: stamp(mtime),
+        stx_ctime: stamp(ctime),
+        stx_atime: stamp(atime),
         // Every FileOps reports its inode (filesystem::inode_id); there is
         // no synthetic fallback, which aliased same-size files and changed
         // whenever a file did.

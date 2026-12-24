@@ -2066,6 +2066,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             stall_wd::stage(2);
         }
         if is_tick {
+            // A tick from user mode is an RCU quiescent state. The handlers
+            // have returned and nothing below has run yet, so no RCU reference
+            // is held on this CPU; the preemption hooks may switch away.
+            if (frame.cs & 3) == 3 {
+                narf_scheduler::rcu_user_tick();
+            }
             // Preemption hook for stackful kernel tasks. Runs AFTER
             // EOI so that yielding to the executor doesn't leave
             // the LAPIC's in-service bit set; subsequent timer

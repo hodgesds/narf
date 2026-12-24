@@ -37,7 +37,9 @@ use crate::{DirOps, FileOps, FileType, FsError};
 // lookup on every walk. The static cost is one RcuAtomic pointer per
 // bucket (16 KiB); dentries themselves are heap-allocated only when
 // cached, ≲3 MiB fully populated — the sizing Linux gets from a
-// memory-pressure-shrunk dcache, approximated here by a fixed ceiling.
+// memory-pressure-shrunk dcache. Referenced dentries and their ancestors
+// cannot be reclaimed: a bucket may exceed this target while they are
+// pinned, then shrinks back as those references are released.
 const DENTRY_BUCKET_COUNT: usize = 2048;
 const DENTRY_BUCKET_WAYS: usize = 8;
 
@@ -438,6 +440,31 @@ struct DentryBucket {
     generation: u64,
 }
 
+/// Select cache-only dentries for replacement, retaining every directory
+/// pin and every ancestor held by a child. The current bucket and this
+/// proposed snapshot each own one reference. Anything above those two is
+/// a user (or a retired RCU snapshot, conservatively retained).
+///
+/// A publisher rechecks the selected counts under the bucket writer lock.
+/// The first owned reference obtained from an RCU lookup takes that same
+/// lock, so it cannot race the final count check and unhash. Cloning an
+/// already owned reference needs no lock: its original already pins it.
+fn select_unused_dentries(entries: &mut Vec<Arc<Dentry>>, replace: &mut usize) -> Vec<Arc<Dentry>> {
+    let mut unused = Vec::new();
+    while entries.len() >= DENTRY_BUCKET_WAYS {
+        let start = *replace % entries.len();
+        let Some(index) = (0..entries.len())
+            .map(|offset| (start + offset) % entries.len())
+            .find(|index| Arc::strong_count(&entries[*index]) == 2)
+        else {
+            break;
+        };
+        unused.push(entries.remove(index));
+        *replace = index;
+    }
+    unused
+}
+
 static DENTRY_BUCKETS: [RcuAtomic<DentryBucket>; DENTRY_BUCKET_COUNT] =
     [const { RcuAtomic::null() }; DENTRY_BUCKET_COUNT];
 static DENTRY_WRITERS: [IrqSafeSpinLock<()>; DENTRY_BUCKET_COUNT] =
@@ -724,18 +751,14 @@ pub fn rename_dentry_same_dir(
             true
         }
     });
-    // The destination chain gains entries; evict round-robin when it is
-    // already full, exactly as `cache` does.
+    // A move must not invalidate an unrelated cwd in a full destination
+    // chain. Both bucket locks are held, including against RCU-to-owned
+    // conversions, so only cache-only entries can be reclaimed here.
     for dentry in moving {
-        if new_entries.len() == DENTRY_BUCKET_WAYS {
-            let index = new_replace % DENTRY_BUCKET_WAYS;
-            let evicted = new_entries[index].clone();
-            new_entries[index] = dentry;
+        for evicted in select_unused_dentries(&mut new_entries, &mut new_replace) {
             evicted.unhash();
-            new_replace = new_replace.wrapping_add(1);
-        } else {
-            new_entries.push(dentry);
         }
+        new_entries.push(dentry);
     }
     publish(old_bucket, old_entries, old_replace, old_generation);
     publish(new_bucket, new_entries, new_replace, new_generation);
@@ -1044,7 +1067,7 @@ fn cache_with_token(
     loop {
         let guard = narf_rcu::pin();
         let current = DENTRY_BUCKETS[bucket_index].load(&guard);
-        let (mut entries, replace, generation) = current.as_ref().map_or_else(
+        let (mut entries, mut replace, generation) = current.as_ref().map_or_else(
             || (Vec::with_capacity(DENTRY_BUCKET_WAYS), 0, 0),
             |bucket| (bucket.entries.clone(), bucket.replace, bucket.generation),
         );
@@ -1070,28 +1093,24 @@ fn cache_with_token(
             in_dcache: true,
         });
 
-        let evicting = existing.is_none() && entries.len() == DENTRY_BUCKET_WAYS;
-        let evicted = if let Some(index) = existing {
-            let old = entries[index].clone();
-            entries[index] = dentry.clone();
-            Some(old)
-        } else if entries.len() < DENTRY_BUCKET_WAYS {
+        let (replaced, unused) = if let Some(index) = existing {
+            (
+                Some(core::mem::replace(&mut entries[index], dentry.clone())),
+                Vec::new(),
+            )
+        } else {
+            let unused = select_unused_dentries(&mut entries, &mut replace);
+            // A miss need not be cached. Keep negative probes bounded even
+            // when every slot is held by a cwd, child, or retired snapshot.
+            if entries.len() >= DENTRY_BUCKET_WAYS && dentry.is_negative() {
+                return None;
+            }
             entries.push(dentry.clone());
-            None
-        } else {
-            let index = replace % DENTRY_BUCKET_WAYS;
-            let old = entries[index].clone();
-            entries[index] = dentry.clone();
-            Some(old)
-        };
-        let next_replace = if evicting {
-            replace.wrapping_add(1)
-        } else {
-            replace
+            (None, unused)
         };
         let next = RcuOwned::new(DentryBucket {
             entries,
-            replace: next_replace,
+            replace,
             generation: generation.wrapping_add(1),
         });
 
@@ -1112,7 +1131,13 @@ fn cache_with_token(
             }
             continue;
         }
-        if let Some(evicted) = evicted {
+        // RCU readers take this lock before acquiring their first owned
+        // reference. A pin acquired while the snapshot was being built
+        // cancels eviction, even when the bucket generation did not move.
+        if unused.iter().any(|dentry| Arc::strong_count(dentry) != 2) {
+            continue;
+        }
+        for evicted in unused.into_iter().chain(replaced) {
             evicted.unhash();
         }
         DENTRY_BUCKETS[bucket_index].store(next, &guard);
@@ -1221,6 +1246,7 @@ pub(crate) fn resolve_directory(root: Arc<Dentry>, path: &str) -> FastDirectory 
     let guard = narf_rcu::pin();
     let mut current = root.as_ref();
     let mut current_arc = None;
+    let mut current_bucket = None;
     let Some(mut current_sequence) = current.read_sequence() else {
         return FastDirectory::Retry;
     };
@@ -1248,8 +1274,11 @@ pub(crate) fn resolve_directory(root: Arc<Dentry>, path: &str) -> FastDirectory 
         }
         current = child.as_ref();
         current_arc = Some(child);
+        current_bucket = Some(token.bucket);
         current_sequence = child_sequence;
     }
+    // Serialize the first owned reference with cache-pressure eviction.
+    let _writer = current_bucket.map(|bucket| DENTRY_WRITERS[bucket].lock());
     if current.sequence_valid(current_sequence) {
         FastDirectory::Hit(current_arc.map_or(root, Arc::clone))
     } else {
@@ -1325,6 +1354,7 @@ pub(crate) fn cache_negative(parent: &Arc<Dentry>, name: &str, token: LookupToke
 pub(crate) fn cached_child(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
     let guard = narf_rcu::pin();
     let (child, sequence, token) = lookup_rcu(&guard, parent.as_ref(), name)?;
+    let _writer = DENTRY_WRITERS[token.bucket].lock();
     (child.sequence_valid(sequence) && token_valid(parent.as_ref(), token))
         .then(|| Arc::clone(child))
 }
@@ -1526,8 +1556,8 @@ fn pins_target(dentry: &Dentry, targets: &[usize]) -> bool {
     hit(dentry) || dentry.parent.as_deref().is_some_and(hit)
 }
 
-/// Unhash every dentry of bucket `bucket_index` that [`pins_target`];
-/// returns how many went.
+/// Unhash cache-only dentries of bucket `bucket_index` that [`pins_target`];
+/// referenced paths remain live. Returns how many went.
 fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
     loop {
         let guard = narf_rcu::pin();
@@ -1537,13 +1567,17 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
         };
         let generation = bucket.generation;
         let replace = bucket.replace;
-        let next: Vec<Arc<Dentry>> = bucket
-            .entries
-            .iter()
-            .filter(|d| !pins_target(d, targets))
-            .cloned()
-            .collect();
-        let evicted = bucket.entries.len() - next.len();
+        let mut next = bucket.entries.clone();
+        let mut unused = Vec::new();
+        next.retain(|dentry| {
+            if pins_target(dentry, targets) && Arc::strong_count(dentry) == 2 {
+                unused.push(dentry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let evicted = unused.len();
         drop(guard);
         if evicted == 0 {
             return 0;
@@ -1563,7 +1597,10 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
         if bucket.generation != generation {
             continue;
         }
-        for dentry in bucket.entries.iter().filter(|d| pins_target(d, targets)) {
+        if unused.iter().any(|dentry| Arc::strong_count(dentry) != 2) {
+            continue;
+        }
+        for dentry in unused {
             dentry.unhash();
         }
         DENTRY_BUCKETS[bucket_index].store(next, &guard);
@@ -1580,10 +1617,10 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
 ///
 /// `targets` are the data addresses of the inodes' [`FileOps`] /
 /// [`DirOps`] objects (`Arc::as_ptr(&node) as *const () as usize`). Every
-/// cached dentry naming one of them, and every cached child of one, is
-/// unhashed, as cache eviction unhashes a dentry: a holder of the dentry
-/// (a working directory) keeps it and its inode, a later walk publishes a
-/// fresh one. When any went, one RCU grace period is awaited so the
+/// cache-only dentry naming one of them, and every cache-only child of one,
+/// is unhashed. Referenced dentries (working directories, directory fds,
+/// children) remain hashed and keep their live path and inode. When any
+/// went, one RCU grace period is awaited so the
 /// retired bucket snapshots release their references before the caller
 /// counts what is left. Returns how many dentries were dropped.
 pub async fn evict_inode_dentries(targets: &[usize]) -> usize {
@@ -2074,6 +2111,90 @@ mod tests {
             .map_err(|_| "resolving the fixture directory a/b/c failed")?;
         Ok((dir, root, a_dentry, c_dentry))
     }
+
+    fn collision_names(dir: &dyn DirOps, anchor: &str, count: usize) -> Vec<String> {
+        let key = directory_key(dir);
+        let bucket = hash(key, anchor, false);
+        (0..500_000)
+            .map(|n| alloc::format!("cwd-pressure-{n}"))
+            .filter(|name| hash(key, name, false) == bucket)
+            .take(count)
+            .collect()
+    }
+
+    fn smoke_dcache_pressure_preserves_referenced_cwd_chain() -> TestResult {
+        verdict((|| {
+            let (dir, root, a, c) = dpath_tree("cwd-cache-pressure")?;
+            // Exercise the fast walk's conversion to an owned reference,
+            // then leave only that cwd pin holding its ancestor chain.
+            let FastDirectory::Hit(cwd) = resolve_directory(root.clone(), "a/b/c") else {
+                return Err("the fixture did not take the RCU directory walk");
+            };
+            drop(a);
+            drop(c);
+            let names = collision_names(dir.as_ref(), "a", DENTRY_BUCKET_WAYS * 4);
+            if names.len() != DENTRY_BUCKET_WAYS * 4 {
+                return Err("not enough colliding fixture names");
+            }
+            for name in names {
+                let token = lookup_token(&root, &name).ok_or("no lookup token")?;
+                cache_negative(&root, &name, token);
+            }
+            if Dentry::d_path(&cwd, &root).as_deref() != Some("/a/b/c") {
+                return Err("cache pressure made the referenced cwd look deleted");
+            }
+            // Actual namespace invalidation must still kill the path.
+            let _mutation = begin_path_mutation(dir.as_ref(), &["a"]);
+            if Dentry::d_path(&cwd, &root).is_some() {
+                return Err("a removed ancestor still rendered as a live cwd");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_pressure_preserves_referenced_cwd_chain
+    );
+
+    fn smoke_dcache_full_bucket_retains_all_pinned_directories() -> TestResult {
+        verdict((|| {
+            let fs = crate::MemFs::new("cwd-pinned-bucket");
+            let dir = crate::FsInstance::root(&fs);
+            let root = Dentry::root(dir.clone());
+            let names = collision_names(dir.as_ref(), "held", DENTRY_BUCKET_WAYS + 4);
+            if names.len() != DENTRY_BUCKET_WAYS + 4 {
+                return Err("not enough colliding fixture names");
+            }
+            let mut pins = Vec::new();
+            for name in &names {
+                let Some(Ok(child)) = poll_once(dir.mkdir(name)) else {
+                    return Err("creating pinned directories failed");
+                };
+                let token = lookup_token(&root, name).ok_or("no lookup token")?;
+                pins.push(cache_directory(&root, name, token, child).ok_or("no dentry")?);
+            }
+            for (name, pin) in names.iter().zip(&pins) {
+                let cached = cached_child(&root, name).ok_or("a pinned directory was evicted")?;
+                if !Arc::ptr_eq(pin, &cached)
+                    || Dentry::d_path(pin, &root).as_deref()
+                        != Some(alloc::format!("/{name}").as_str())
+                {
+                    return Err("a pinned directory lost its identity or path");
+                }
+            }
+            // Inode pruning is cache reclamation too, not directory removal.
+            let target = Arc::as_ptr(&dir) as *const () as usize;
+            let bucket = hash(directory_key(dir.as_ref()), &names[0], false);
+            if evict_bucket_targets(bucket, &[target]) != 0 || pins.iter().any(|p| p.is_dropped()) {
+                return Err("inode pruning invalidated a referenced path");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_full_bucket_retains_all_pinned_directories
+    );
 
     fn smoke_dpath_renders_nested_path() -> TestResult {
         verdict((|| {

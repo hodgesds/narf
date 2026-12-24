@@ -2798,6 +2798,15 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
         free_block();
         return Err(-5);
     }
+    // Device-side MSI producers need the programmed remapping message,
+    // while callbacks below remain keyed by the allocated CPU vectors.
+    let data = match cfg.message_data(&cap) {
+        Ok(data) => data,
+        Err(_) => {
+            free_block();
+            return Err(-5);
+        }
+    };
     for i in 0..n {
         narf_interrupts::install_handler_named(
             base + i,
@@ -2834,7 +2843,7 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
         count: want,
         base_vector: base as u16,
         addr,
-        data: base as u32,
+        data,
     })
 }
 

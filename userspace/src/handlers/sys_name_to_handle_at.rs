@@ -187,7 +187,7 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
     let follow = flags & AT_SYMLINK_FOLLOW != 0;
     let walked = walk_path_at(task, dirfd_i, &raw).and_then(|path| {
         if follow {
-            path.follow_for_stat()
+            path.follow_to_open_file(false)
         } else {
             Ok(path)
         }
@@ -247,6 +247,12 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
             let _ = unsafe { copy_to_user(a.arg3, &mount_id.to_ne_bytes()) };
         }
         ctx.set_return(SyscallReturn::ok(0));
+        return;
+    }
+    // `exportfs_can_encode_fh`. LINUX-GAP: this form of the handle is the path, so
+    // there is none for a file that no path leads to.
+    if open_file_at(&path).is_some() {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
     let needed = path.len();
