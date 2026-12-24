@@ -308,8 +308,9 @@ DOWN/DELETE, every sparse-ID UNMAP and STOP/STOPPED with receive
 quiescence, and retains DMA. Recovery parks all CEs and verifies BME
 disable before a fresh chip reset, authenticated ROM provisioning and a new
 runtime/interface; retirement tokens, unique TX cookies and reserved old
-names fence cancelled control and late publication, and three attempts per
-boot bound the retained generations. AP, P2P, PFC, VHT160, WoW, DFS client,
+names fence cancelled control and late publication. Three fresh boots
+without a published station, or three retired generations whose DMA stays
+pinned, end recovery. AP, P2P, PFC, VHT160, WoW, DFS client,
 hardware keys, credential replay after recovery and DT/NVMEM calibration
 are implemented pending validation.
 
