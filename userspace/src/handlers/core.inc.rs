@@ -15911,7 +15911,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // it. The generic AP-only user-task preference could stall a burst when
     // every AP is held by a parent entering __WCLONE wait4 and no child is
     // queued on the idle BSP, so every online allowed CPU counts.
-    if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed, share_vm) {
+    if let Some(cpu) =
+        handler_sys_fork::fork_cpu(child_spec.affinity.allowed, share_vm, share_thread)
+    {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {

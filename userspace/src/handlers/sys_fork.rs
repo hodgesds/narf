@@ -55,6 +55,7 @@ fn parent_rotated_cpu(
 pub(super) fn fork_cpu(
     allowed: narf_scheduler::CpuSet,
     share_vm: bool,
+    share_thread: bool,
 ) -> Option<narf_scheduler::CpuId> {
     let candidates = allowed.intersection(narf_scheduler::online_cpu_set()).mask();
     let current_cpu = narf_lib::percpu::current_cpu() as u32;
@@ -67,9 +68,10 @@ pub(super) fn fork_cpu(
     let preferred = rotated.unwrap_or(narf_scheduler::CpuId(current_cpu));
     let node = if share_vm { numa_preferred_node() } else { None };
     // What a new thread works with is taken to be what its process has in
-    // memory. That is an upper bound, so its weight is small. A process with a
-    // copy of the memory gets no such guess: most execute a program next.
-    let footprint = (share_vm && narf_scheduler::last_level_caches_differ())
+    // memory. That is an upper bound, so its weight is small. A new process
+    // gets no such guess, whether it has a copy of the memory or shares it
+    // until it executes a program (vfork, posix_spawn).
+    let footprint = (share_thread && narf_scheduler::last_level_caches_differ())
         .then(narf_scheduler::current_address_space)
         .flatten()
         .map(|space| space.memory_stats().resident_pages.saturating_mul(4096));
@@ -389,7 +391,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         child_spec.affinity.allowed = allowed;
     }
     trace_fork_affinity(parent_pid, child_spec.affinity.allowed, inherited.is_some());
-    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed, vfork) {
+    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed, vfork, false) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let pending_child = match child_state {

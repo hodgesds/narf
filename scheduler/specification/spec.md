@@ -1552,9 +1552,10 @@ pub struct TaskSpec {
   firmware ranks that die first in the `amd_x3d_mode` "cache" and the other one
   in "frequency", so the mode decides. The resident memory is an upper bound
   for what a process works with, which is why the weight is small. It is the
-  only signal; no performance counter and no cache monitoring is read. Forks
-  with a copy of the memory, execs, wakes and stealing do not look at sizes. On
-  a machine with equal caches the search makes the same choices as without.
+  only signal; no performance counter and no cache monitoring is read. New
+  processes (fork, and vfork and posix_spawn, which share the memory only until
+  the child executes a program), execs, wakes and stealing do not look at sizes.
+  On a machine with equal caches the search makes the same choices as without.
   Threads that already run are moved by cache-aware scheduling, below.
 - **Exec placement** is the same search with `WF_EXEC` (`sched_exec`, Linux
   `kernel/sched/core.c`). `execve` calls it where `bprm_execve` does: after
