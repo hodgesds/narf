@@ -404,8 +404,10 @@ struct ModelObject {
 }
 
 struct DeviceState {
-    /// The register file: one locality-0 window, byte-addressed.
-    regs: [u8; 0x1000],
+    /// The register file: one locality-0 window, byte-addressed. On the
+    /// heap, so that a helper that builds the model stays within the
+    /// kernel's 8192 bytes of stack for a frame.
+    regs: Vec<u8>,
     /// SHA-256 PCR bank.
     pcrs: [[u8; 32]; 24],
     started: bool,
@@ -492,7 +494,7 @@ unsafe impl Sync for FakeTpmDevice {}
 impl FakeTpmDevice {
     fn new(tis: bool) -> Self {
         let mut st = DeviceState {
-            regs: [0; 0x1000],
+            regs: alloc::vec![0; 0x1000],
             pcrs: [[0; 32]; 24],
             started: false,
             update_counter: 0,
