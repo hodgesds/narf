@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::ops::Bound;
 
 use self::events::Events;
-use crate::netfilter::filter::Ruleset;
+use crate::netfilter::filter::{Ruleset, MAX_HOOK_COUNT};
 use crate::netfilter::rules::{
     account, padded_key, BaseHook, Chain, Elem, ElemData, ElemKey, NftSet, Rule, Table, KEY_BYTES,
     NFT_SET_ANONYMOUS, NFT_SET_CONSTANT, NFT_SET_INTERVAL, NFT_SET_MAP,
@@ -36,6 +36,7 @@ use crate::nft_expr::{
 
 pub(crate) const EPERM: i32 = 1;
 pub(crate) const ENOENT: i32 = 2;
+pub(crate) const E2BIG: i32 = 7;
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EBUSY: i32 = 16;
 pub(crate) const EEXIST: i32 = 17;
@@ -1211,8 +1212,9 @@ impl Transaction {
         let Self {
             ruleset, events, ..
         } = self;
+        let table_name = name(attrs[NFTA_CHAIN_TABLE])?;
         let table = ruleset
-            .table_mut(message.family, name(attrs[NFTA_CHAIN_TABLE])?)
+            .table_mut(message.family, table_name)
             .ok_or(ENOENT)?;
         let mut tell = |table: &Table, handle: u64| {
             let chain = table.chain_index(handle);
@@ -1260,6 +1262,14 @@ impl Transaction {
                 None if flags & NFT_CHAIN_BASE != 0 => return Err(EINVAL),
                 None => None,
             };
+            // `nf_hook_entries_grow`.
+            let packets = table.packets();
+            if base.is_some_and(|base| ruleset.hooked(packets, base.hook) >= MAX_HOOK_COUNT) {
+                return Err(E2BIG);
+            }
+            let table = ruleset
+                .table_mut(message.family, table_name)
+                .ok_or(ENOENT)?;
             let handle = table.next_handle();
             let mut chain = Chain::new(String::from(name.ok_or(EINVAL)?), handle, base);
             chain.registered = registered;
@@ -1841,7 +1851,6 @@ fn read_set(attrs: &Attrs<'_, 21>) -> Result<NftSet, i32> {
 /// `nft_set_desc_concat`: the lengths of the parts of a key of `key_len`
 /// bytes, each of which begins a new register.
 fn set_fields(list: &[u8], key_len: u32) -> Result<Vec<u8>, i32> {
-    const E2BIG: i32 = 7;
     let mut fields = Vec::new();
     let mut total = 0u32;
     for (kind, raw) in entries(list) {

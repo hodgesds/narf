@@ -372,6 +372,8 @@ pub struct Table {
     pub sets: Vec<Arc<NftSet>>,
     chain_names: Names,
     set_names: Names,
+    /// How many base chains it has at each hook.
+    hooked: [usize; HookPoint::NUM],
     /// For what stands before and behind the number in the names of sets, a
     /// number below which none is free.
     numbered: BTreeMap<(String, String), usize>,
@@ -392,6 +394,7 @@ impl Table {
             sets: Vec::new(),
             chain_names: Names::default(),
             set_names: Names::default(),
+            hooked: [0; HookPoint::NUM],
             numbered: BTreeMap::new(),
             summary: None,
             _charge: Arc::default(),
@@ -434,6 +437,9 @@ impl Table {
     /// no other has.
     pub fn add_chain(&mut self, chain: Chain) {
         Arc::make_mut(&mut self.chain_names).insert(chain.name.as_str().into(), chain.handle);
+        if let Some(base) = chain.base {
+            self.hooked[base.hook as usize] += 1;
+        }
         self.chains.push(Arc::new(chain));
     }
 
@@ -442,7 +448,15 @@ impl Table {
         let index = self.chain_index(handle)?;
         let chain = self.chains.remove(index);
         Arc::make_mut(&mut self.chain_names).remove(chain.name.as_str());
+        if let Some(base) = chain.base {
+            self.hooked[base.hook as usize] -= 1;
+        }
         Some(chain)
+    }
+
+    /// How many base chains it has at `hook`.
+    pub fn base_chains(&self, hook: HookPoint) -> usize {
+        self.hooked[hook as usize]
     }
 
     /// Give the chain with `handle` a name that no other has. `None` when the

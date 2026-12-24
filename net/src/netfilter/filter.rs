@@ -313,6 +313,17 @@ impl Ruleset {
         }
     }
 
+    /// How many base chains the packets of families `packets` meet at `hook`,
+    /// of the family that meets the most.
+    pub fn hooked(&self, packets: &[u8], hook: HookPoint) -> usize {
+        let chains = |nfproto: &u8| {
+            let tables = self.tables.iter();
+            let theirs = tables.filter(|table| table.packets().contains(nfproto));
+            theirs.map(|table| table.base_chains(hook)).sum::<usize>()
+        };
+        packets.iter().map(chains).max().unwrap_or(0)
+    }
+
     /// The place of a new base chain among those of its hook.
     pub fn next_base_chain(&mut self) -> u64 {
         self.last_base_chain += 1;
@@ -477,6 +488,9 @@ fn rules_reached(table: &Table, bases: &[usize], pace: &Pace<'_>) -> u64 {
     }
     sum
 }
+
+/// The most base chains at a hook (`net/netfilter/core.c`).
+pub const MAX_HOOK_COUNT: usize = 1024;
 
 /// `NFT_JUMP_STACK_SIZE`.
 const JUMP_STACK: usize = 16;

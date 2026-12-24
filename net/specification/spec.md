@@ -1894,16 +1894,15 @@ A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
 in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
 (`nft_chain_parse_hook`; a missing number or priority or a type other than
 `filter` is `ENOENT`, an unknown hook, a device or chain counters `EOPNOTSUPP`).
-A chain
-without a hook never runs by itself, whatever its name, and a policy on it is
-`EOPNOTSUPP`. An update changes the policy, or, by handle, the name. Of the
+A chain without a hook never runs by itself, whatever its name, and a policy on
+it is `EOPNOTSUPP`. An update changes the policy, or, by handle, the name. Of the
 base chains of a hook all must accept a packet; of one priority the newest runs
-first (`nf_hook_entries_grow`). They run before or after connection tracking
-(-200) and address translation (-100 at PRE_ROUTING, 100 at POST_ROUTING) as
-their priority says, and see the packet as it is there; at PRE_ROUTING and
-LOCAL_OUT one below -200 sees every packet as `ct state invalid`. IPv6 fragments
-are put together, where that is done, before PRE_ROUTING, not at -400.
-`NFT_MSG_NEWRULE` needs
+first, and there are at most 1024 (`E2BIG`, `nf_hook_entries_grow`). They run
+before or after connection tracking (-200) and address translation (-100 at
+PRE_ROUTING, 100 at POST_ROUTING) as their priority says, and see the packet as
+it is there; at PRE_ROUTING and LOCAL_OUT one below -200 sees every packet as
+`ct state invalid`. IPv6 fragments are put together, where that is done, before
+PRE_ROUTING, not at -400. `NFT_MSG_NEWRULE` needs
 `NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule last
 with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION` or
 `NFTA_RULE_POSITION_ID`. A jump goes to an existing (`ENOENT`) regular

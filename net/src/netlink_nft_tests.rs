@@ -2188,3 +2188,34 @@ fn nft_flush_by_name_leaves_the_others() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_flush_by_name_leaves_the_others);
+
+/// `nf_hook_entries_grow`: a hook has at most 1024 chains (`E2BIG`), counted for
+/// each version of IP, whichever tables they are in.
+fn nft_hook_has_so_many_chains() -> TestResult {
+    let nft = Nft::new(0x7566_7745);
+    let base = |name: &str, hook: u32| chain(name, Some((hook, 0)), None);
+    let mut messages = alloc::vec![(NFT_MSG_NEWTABLE, NLM_F_CREATE, table())];
+    for number in 0..filter::MAX_HOOK_COUNT {
+        let name = alloc::format!("c{number}");
+        messages.push((NFT_MSG_NEWCHAIN, NLM_F_CREATE, base(&name, 1)));
+    }
+    kt_assert!(nft.send(&messages).is_empty());
+    let more = |hook: u32| nft.call(NFT_MSG_NEWCHAIN, NLM_F_CREATE, &base("more", hook));
+    kt_assert_eq!(more(1), E2BIG);
+    // The table and one chain in it, of `family`.
+    let elsewhere = |family: u8| {
+        let request = batch(&[
+            message(NFT_MSG_NEWTABLE, NLM_F_CREATE, family, 1, &table()),
+            message(NFT_MSG_NEWCHAIN, NLM_F_CREATE, family, 2, &base("c", 1)),
+        ]);
+        errors(&nft.raw(&request))
+    };
+    kt_assert_eq!(elsewhere(NFPROTO_INET), alloc::vec![(2, E2BIG)]);
+    kt_assert!(elsewhere(NFPROTO_IPV6).is_empty());
+    kt_assert_eq!(more(3), 0);
+    let gone = chain("c7", None, None);
+    kt_assert_eq!(nft.call(NFT_MSG_DELCHAIN, 0, &gone), 0);
+    kt_assert!(elsewhere(NFPROTO_INET).is_empty());
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_hook_has_so_many_chains);
