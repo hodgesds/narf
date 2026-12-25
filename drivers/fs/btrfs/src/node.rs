@@ -2463,6 +2463,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // inline for `mount_wait` (whose `Box::pin` poll LLVM inlines into
         // the caller) they made this future's poll frame 11,112 bytes, over
         // the 8 KiB kernel stack-frame budget. See `crate::out_of_line`.
+        // `btrfs_check_options`, on what the mount has and what it is given.
+        crate::mount_opts::MountOptions {
+            nologreplay: parsed.nologreplay || self.mount_options().nologreplay,
+            ..Default::default()
+        }
+        .check(want_ro.unwrap_or_else(|| self.is_read_only()))?;
         match want_ro {
             Some(true) if !self.is_read_only() => {
                 narf_filesystem::fs_registry::mount_wait(boxed!(self.remount_read_only()))?;

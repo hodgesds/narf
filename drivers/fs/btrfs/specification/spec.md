@@ -944,15 +944,15 @@ checker accepts, and a data extent is whole sectors inside one chunk. A log
 that fails there, or later in the replay, has changed nothing but free space:
 the superblock is as it was
 (`smoke_btrfs_log_replay_broken_log_changes_nothing`).
-A read-write mount fails under every profile if its log cannot be replayed, as
+A mount fails under every profile if its log cannot be replayed, as
 in Linux (`btrfs_replay_log`), and leaves the log in place: with what the
 replay or the reading of the log failed with, or `Unsupported` (EOPNOTSUPP) for
 the log of a filesystem with a member missing, which is never written
 (`smoke_btrfs_degraded_mount_fails_for_a_pending_log`). The error is not
-`ReadOnly`, for which `mount(8)` would mount the filesystem read-only without
-its last fsyncs (`smoke_btrfs_mount_fails_for_a_log_it_cannot_replay`). A
-filesystem the gate refuses before it comes to the log, for a feature say, is
-read-only like any other it refuses.
+`ReadOnly`, for which `mount(8)` would try again read-only
+(`smoke_btrfs_mount_fails_for_a_log_it_cannot_replay`). A filesystem the gate
+refuses to write for something else, a feature say, fails with `Unsupported` as
+long as it has a log.
 Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 
 Operations of different inodes run side by side (`txn_gate`, Linux
@@ -1014,12 +1014,16 @@ refusal makes the core
 read-only for its lifetime, is logged, and makes later read-write mounts of
 it fail. A read-write `mount -t btrfs` that cannot be honoured returns
 `FsError::ReadOnly` (EROFS), except for a log that cannot be replayed (above).
-A mount requested read-only, or on a read-only device, with an unreplayed
-fsync log shows the committed trees without replaying it (Linux
-`rescue=nologreplay`; without that option Linux replays the log on a writable
-device and fails on a read-only one), logs a warning, and leaves the log for
-the next writable mount: files fsynced after the last commit show their
-committed state there. Such a core never becomes writable: a read-write
+A mount requested read-only replays a pending log all the same and is
+read-only afterwards (`smoke_btrfs_read_only_mount_replays_the_log`); on a
+device that takes no writes it fails with EIO, and a read-write one with
+`ReadOnly` (Linux `btrfs_replay_log`, "log replay required on RO media"). With
+`rescue=nologreplay` (or `norecovery`, `nologreplay`), which only a read-only
+mount may have (`MountOptions::check`), the committed trees are shown without
+it, with a warning, and the log stays for the next mount: files fsynced after
+the last commit show their committed state there. The root mount adds the
+option under `narf.disks=root-ro`, where nothing may write to the disk.
+Such a core never becomes writable: a read-write
 remount, or a second mount that asks for one, is `InvalidData` (EINVAL, Linux
 `btrfs_remount_rw`), or `ReadOnly` if a device takes no writes
 (`smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only`).

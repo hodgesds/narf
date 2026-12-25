@@ -187,8 +187,8 @@ pub struct RootMountOptions {
     /// resolve from the selected filesystem, while all mutations are copied up
     /// into RAM and vanish at shutdown.
     pub tmpfs_overlay: bool,
-    /// Construct the filesystem read-only (a btrfs volume then never replays
-    /// its log or starts a commit timer).
+    /// Construct the filesystem read-only (a btrfs volume then starts no
+    /// commit timer).
     pub read_only: bool,
     /// `rootflags=`: the filesystem data string, e.g. `subvol=/@`. When set,
     /// the root is built through the named `mount -t <type>` constructor so
@@ -289,12 +289,20 @@ fn build_named_root(
 ) -> Result<Arc<dyn FsInstance>, RootMountError> {
     let name = fstype_name(detect).ok_or(RootMountError::NoFactory(detect))?;
     let fs_type = crate::lookup_fstype(name).ok_or(RootMountError::NoFactory(detect))?;
-    let data = options.flags.as_deref().unwrap_or("");
+    let mut data = String::from(options.flags.as_deref().unwrap_or(""));
+    // Under `narf.disks=root-ro` nothing may write to the disk, the replay of
+    // a log a crash left included; without this the root would not mount.
+    if detect == FsType::Btrfs
+        && options.read_only
+        && narf_block::disk_policy::policy() == narf_block::disk_policy::DiskPolicy::RootRo
+    {
+        data.push_str(",rescue=nologreplay");
+    }
     fs_type
         .init(&crate::MountRequest {
             fs_type: name,
             source,
-            options: data,
+            options: &data,
             uid: 0,
             gid: 0,
             umask: 0o022,

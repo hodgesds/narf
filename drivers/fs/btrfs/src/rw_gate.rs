@@ -672,7 +672,7 @@ pub(crate) fn report_refused_mount(fsid: &[u8; 16], profile: Profile, why: &Refu
     );
 }
 
-/// Log that a read-write mount fails because the log at `log_root` was not
+/// Log that a mount fails because the log at `log_root` was not
 /// replayed, and remember it (Linux `btrfs_replay_log`: "failed to recover
 /// log trees with error: %d").
 pub(crate) fn report_unreplayed_log(
@@ -683,7 +683,7 @@ pub(crate) fn report_unreplayed_log(
 ) {
     let outcome = alloc::format!(
         "it was not replayed ({error:?}) and the mount fails \
-         (mount it once on Linux to replay it, or read-only to go without it)"
+         (ro,rescue=nologreplay mounts the filesystem without it)"
     );
     report_with(fsid, profile, &Refusal::LogTree(log_root), &outcome);
 }

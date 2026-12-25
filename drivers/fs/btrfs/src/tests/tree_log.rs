@@ -1472,18 +1472,41 @@ fn mount_as(
     root_rw: bool,
     read_only: bool,
 ) -> Result<Vol, FsError> {
+    mount_with(device, root_rw, read_only, false)
+}
+
+/// [`mount_as`] with `ro,rescue=nologreplay`.
+fn mount_without_the_log(
+    device: &Arc<WritableSparseDevice>,
+    root_rw: bool,
+) -> Result<Vol, FsError> {
+    mount_with(device, root_rw, true, true)
+}
+
+fn mount_with(
+    device: &Arc<WritableSparseDevice>,
+    root_rw: bool,
+    read_only: bool,
+    nologreplay: bool,
+) -> Result<Vol, FsError> {
     use narf_block::disk_policy::{DiskPolicy, __set_policy_for_test};
     let source = device.clone() as Arc<dyn narf_block::BlockDeviceSync>;
     let members = alloc::vec![narf_block::SyncBlock::new(source.clone())];
     __set_policy_for_test(root_rw.then_some(DiskPolicy::RootRw));
-    let mounted = poll_once(crate::registry::mount(&source, members, None, read_only));
+    let mounted = poll_once(crate::registry::mount_with(
+        &source,
+        members,
+        None,
+        read_only,
+        nologreplay,
+    ));
     __set_policy_for_test(None);
     mounted.unwrap_or(Err(FsError::Busy))
 }
 
-/// A read-write mount whose log cannot be replayed fails with the reason,
-/// as on Linux (`btrfs_replay_log`), and not with EROFS, after which
-/// `mount(8)` would mount the filesystem read-only without its last
+/// A mount, read-write or read-only, whose log cannot be replayed fails with
+/// the reason, as on Linux (`btrfs_replay_log`), and not with EROFS, after
+/// which `mount(8)` would mount the filesystem read-only without its last
 /// `fsync`s. It writes nothing, and the log stays.
 fn mount_fails_for_a_log_it_cannot_replay() -> Result<(), &'static str> {
     let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
@@ -1508,10 +1531,10 @@ fn mount_fails_for_a_log_it_cannot_replay() -> Result<(), &'static str> {
     // A log tree that loops.
     make_the_log_loop(&vol, &device)?;
     let image = &crash_image(&device);
-    for root_rw in [false, true] {
+    for (root_rw, read_only) in [(false, false), (true, false), (false, true)] {
         let named = log_root(image);
         let before = image.overlay.lock().clone();
-        match mount_as(image, root_rw, false) {
+        match mount_as(image, root_rw, read_only) {
             Err(FsError::InvalidData) => {}
             Err(_) => return Err("the mount failed with the wrong error"),
             Ok(_) => return Err("a log that cannot be replayed did not fail the mount"),
@@ -1523,8 +1546,9 @@ fn mount_fails_for_a_log_it_cannot_replay() -> Result<(), &'static str> {
         if !crate::rw_gate::last_refusal().is_some_and(|line| line.contains(&reason)) {
             return Err("the reason was not logged");
         }
-        // Read-only, the last commit is still within reach.
-        let vol = mount_as(image, root_rw, true).map_err(|_| "the read-only mount failed")?;
+        // Without the log, the last commit is still within reach.
+        let vol =
+            mount_without_the_log(image, root_rw).map_err(|_| "the read-only mount failed")?;
         holds(&vol, &lookup(&vol, "logged.bin")?, b"committed")?;
         drop(vol);
         if *image.overlay.lock() != before {
@@ -1596,7 +1620,7 @@ kernel_test_in!(
     smoke_btrfs_degraded_mount_fails_for_a_pending_log
 );
 
-/// A filesystem mounted read-only over a pending log does not become
+/// A filesystem mounted without its pending log does not become
 /// writable, by a remount or by another mount: only a new mount replays the
 /// log. Both fail with EINVAL, as `btrfs_remount_rw` does. On a device that
 /// takes no writes the answer is EROFS, log or not.
@@ -1612,7 +1636,8 @@ fn pending_log_keeps_a_read_only_filesystem_read_only() -> Result<(), &'static s
 
     for root_rw in [false, true] {
         let before = image.overlay.lock().clone();
-        let vol = mount_as(&image, root_rw, true).map_err(|_| "the read-only mount failed")?;
+        let vol =
+            mount_without_the_log(&image, root_rw).map_err(|_| "the read-only mount failed")?;
         if !matches!(
             poll_once(vol.remount_read_write()),
             Some(Err(FsError::InvalidData))
@@ -1627,16 +1652,18 @@ fn pending_log_keeps_a_read_only_filesystem_read_only() -> Result<(), &'static s
         }
     }
 
-    let guarded = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
-    narf_block::disk_policy::__set_policy_for_test(Some(
-        narf_block::disk_policy::DiskPolicy::BootOnly,
-    ));
-    let remounted = poll_once(guarded.remount_read_write());
-    narf_block::disk_policy::__set_policy_for_test(None);
-    if !matches!(remounted, Some(Err(FsError::ReadOnly))) {
+    // On a device that takes no writes the log keeps the filesystem from
+    // being mounted at all, but without it.
+    let before = image.overlay.lock().clone();
+    if !matches!(
+        mount_through_boot_only_guard(&image),
+        Err(FsError::ReadOnly)
+    ) {
         return Err("a read-only device did not answer ReadOnly");
     }
-    drop(guarded);
+    if *image.overlay.lock() != before {
+        return Err("the failed mount wrote to the device");
+    }
 
     // With no mount left, a read-write one replays the log.
     let vol = mount_as(&image, true, false).map_err(|_| "the read-write mount failed")?;
@@ -1649,6 +1676,45 @@ fn smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only() -> TestResul
 kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only
+);
+
+/// A read-only mount replays a pending log, as Linux's does, and is read-only
+/// all the same; it can be remounted read-write afterwards.
+fn a_read_only_mount_replays_the_log() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "pending.bin")?;
+    put(&file, 0, b"committed")?;
+    sync(&vol)?;
+    put(&file, 0, b"fsynced!!")?;
+    fsync(&file)?;
+    let image = crash_image(&device);
+    let vol = mount_as(&image, false, true).map_err(|_| "the read-only mount failed")?;
+    if log_root(&image) != 0 {
+        return Err("the log was not replayed");
+    }
+    holds(&vol, &lookup(&vol, "pending.bin")?, b"fsynced!!")?;
+    if !vol.is_read_only()
+        || !vol.is_core_read_only()
+        || !matches!(
+            poll_once(vol.root().create("new")),
+            Some(Err(FsError::ReadOnly))
+        )
+    {
+        return Err("the read-only mount takes writes");
+    }
+    if poll_once(vol.remount_read_write()) != Some(Ok(())) {
+        return Err("the filesystem did not become writable");
+    }
+    create(&vol.root(), "new").map(|_| ())
+}
+
+fn smoke_btrfs_read_only_mount_replays_the_log() -> TestResult {
+    test(a_read_only_mount_replays_the_log())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_read_only_mount_replays_the_log
 );
 
 /// `commit=N` sets the interval the commit timer reads each tick, from

@@ -8577,13 +8577,25 @@ fn smoke_btrfs_mount_options_cachyos_fstab() -> TestResult {
         "rescue=usebackuproot",
         "usebackuproot",
         "degraded",
-        "norecovery",
+        "rescue=nologreplay:all",
         "device=/dev/sda",
         "compress=brotli",
         "compress=zstd:99",
     ] {
         if parse(bad).is_ok() {
             return TestResult::Fail("format-affecting btrfs option accepted");
+        }
+    }
+    // Leaving a log alone is for a read-only mount.
+    for name in ["norecovery", "nologreplay", "rescue=nologreplay"] {
+        let Ok(options) = parse(name) else {
+            return TestResult::Fail("an option to leave the log alone was refused");
+        };
+        if options.check(true) != Ok(())
+            || options.check(false) != Err(FsError::InvalidData)
+            || options.render() != ",rescue=nologreplay"
+        {
+            return TestResult::Fail("rescue=nologreplay is not kept to a read-only mount");
         }
     }
     TestResult::Pass
@@ -11821,10 +11833,11 @@ kernel_test_in!(
     smoke_btrfs_read_only_device_mount_never_writes
 );
 
-/// A pending fsync log tree is never replayed onto a read-only device. The
-/// mount succeeds without replay (Linux `nologreplay`): the committed state is
-/// read, nothing is written, the log is still there, writes are refused, and
-/// a later writable mount replays it.
+/// A pending fsync log tree is never replayed onto a read-only device, and
+/// the filesystem does not mount there as if it had none (Linux "log replay
+/// required on RO media"). Without the log (`rescue=nologreplay`) it does: the
+/// committed state is read, nothing is written, the log is still there, writes
+/// are refused, and a later writable mount replays it.
 fn smoke_btrfs_read_only_device_refuses_log_replay() -> TestResult {
     use narf_filesystem::FsInstance;
     let device = writable_sparse(FIXTURE_FST_SPARSE);
@@ -11860,9 +11873,12 @@ fn smoke_btrfs_read_only_device_refuses_log_replay() -> TestResult {
         return TestResult::Fail("super.log_root not set after write_log");
     }
     let before = device.overlay.lock().clone();
-    let ro = match mount_through_boot_only_guard(&device) {
+    if mount_through_boot_only_guard(&device).is_ok() {
+        return TestResult::Fail("a read-only device with a pending log mounted");
+    }
+    let ro = match mount_writable_ro(device.clone()) {
         Ok(v) => v,
-        Err(_) => return TestResult::Fail("read-only mount with a pending log failed"),
+        Err(_) => return TestResult::Fail("mount without the pending log failed"),
     };
     if !ro.is_read_only() {
         return TestResult::Fail("mount with an unreplayed log is not read-only");
