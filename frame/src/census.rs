@@ -848,7 +848,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 216
+    ], // subsys: 223
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -1031,7 +1031,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 107
+    ], // late: 108
 ];
 
 /// The recorded baseline for the running arch, if one has been
