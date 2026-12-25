@@ -19,16 +19,16 @@
 // License texts are in the repository LICENSES directory.
 
 //! The Security Policy Database (RFC 4301 §4.4.1, Linux
-//! `xfrm_policy.c`): per-direction lists ordered by priority (lower
-//! first; among equals the older policy wins, as
-//! `xfrm_policy_insert_list` places a new one after its equals), index
-//! allocation (`xfrm_gen_index`: the direction in the low three bits),
+//! `xfrm_policy.c`): policies per direction, of which the one with the
+//! lowest priority counts (among equals the older one, as
+//! `xfrm_policy_insert_list` places a new one after its equals; `spd.rs` has
+//! where they are and how one is found), index allocation
+//! (`xfrm_gen_index`: the direction in the low three bits),
 //! exact-selector replacement (`UPDPOLICY`), lifetimes, the namespace
 //! default actions (`XFRM_MSG_SETDEFAULT`) and the inbound check
 //! (`__xfrm_policy_check`) against the SAs a packet was decapsulated
 //! with.
 
-use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -36,6 +36,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
+use super::spd::{Kind, Policies};
 use super::state::{proto_match, EEXIST, EINVAL, ENOENT};
 use super::uapi::*;
 use super::{Mib, NetXfrm};
@@ -262,6 +263,15 @@ impl XfrmPolicy {
         }
     }
 
+    pub(super) fn kind(&self, dir: u8) -> Kind {
+        Kind {
+            dir,
+            ptype: self.ptype,
+            family: self.family,
+            if_id: self.if_id,
+        }
+    }
+
     /// `xfrm_policy_match` (selector, family, type, `if_id`, mark).
     pub fn matches(&self, fl: &Flow, family: u16, ptype: u8, if_id: u32) -> bool {
         self.family == family
@@ -322,30 +332,24 @@ impl XfrmPolicy {
 /// The namespace SPD.
 #[derive(Debug)]
 pub struct Spd {
-    /// In / out / fwd, each in lookup order.
-    pub pols: [Vec<Arc<XfrmPolicy>>; 3],
+    pub(super) pols: Policies,
     idx_generator: u32,
     pos_generator: u64,
     /// `net->xfrm.policy_default[]` for in, fwd, out.
     pub default_in: u8,
     pub default_fwd: u8,
     pub default_out: u8,
-    /// `XFRMA_SPD_IPV4_HTHRESH` / `XFRMA_SPD_IPV6_HTHRESH` (lbits, rbits).
-    pub hthresh4: (u8, u8),
-    pub hthresh6: (u8, u8),
 }
 
 impl Default for Spd {
     fn default() -> Self {
         Self {
-            pols: [Vec::new(), Vec::new(), Vec::new()],
+            pols: Policies::default(),
             idx_generator: 0,
             pos_generator: 0,
             default_in: XFRM_USERPOLICY_ACCEPT,
             default_fwd: XFRM_USERPOLICY_ACCEPT,
             default_out: XFRM_USERPOLICY_ACCEPT,
-            hthresh4: (32, 32),
-            hthresh6: (128, 128),
         }
     }
 }
@@ -353,8 +357,6 @@ impl Default for Spd {
 impl Spd {
     /// `xfrm_gen_index` (`dir` 0..5: socket policies use `3 + dir`).
     pub fn gen_index(&mut self, dir: u8, mut index: u32) -> u32 {
-        // Read once, when the first index tried is taken.
-        let mut held: Option<BTreeSet<u32>> = None;
         loop {
             let idx = if index == 0 {
                 let i = self.idx_generator | u32::from(dir);
@@ -366,16 +368,8 @@ impl Spd {
                 i
             };
             let idx = if idx == 0 { 8 } else { idx };
-            let all = || self.pols.iter().flatten().map(|p| p.index());
-            let taken = match &held {
-                Some(held) => held.contains(&idx),
-                None => all().any(|i| i == idx),
-            };
-            if !taken && !super::sock::index_in_use(idx) {
+            if !self.pols.has_index(idx) && !super::sock::index_in_use(idx) {
                 return idx;
-            }
-            if held.is_none() {
-                held = Some(all().collect());
             }
         }
     }
@@ -403,16 +397,9 @@ impl NetXfrm {
         excl: bool,
     ) -> Result<Option<Arc<XfrmPolicy>>, i32> {
         let mut spd = self.spd.lock();
-        let d = usize::from(dir);
-        let old = spd.pols[d]
-            .iter()
-            .find(|p| {
-                p.ptype == pol.ptype
-                    && p.if_id == pol.if_id
-                    && p.sel == pol.sel
-                    && p.mark.v == pol.mark.v
-                    && p.mark.m == pol.mark.m
-            })
+        let old = spd
+            .pols
+            .by_selector(pol.kind(dir), &pol.mark, &pol.sel)
             .cloned();
         if old.is_some() && excl {
             return Err(EEXIST);
@@ -420,7 +407,7 @@ impl NetXfrm {
         let index = match &old {
             Some(o) => o.index(),
             None => {
-                super::check_room(self.net_ns_id, spd.pols.iter().map(Vec::len).sum())?;
+                super::check_room(self.net_ns_id, spd.pols.len())?;
                 let want = pol.index();
                 spd.gen_index(dir, want)
             }
@@ -429,20 +416,10 @@ impl NetXfrm {
         spd.pos_generator += 1;
         pol.pos.store(spd.pos_generator, Ordering::Relaxed);
         if let Some(o) = &old {
-            spd.pols[d].retain(|p| !Arc::ptr_eq(p, o));
+            spd.pols.take(dir, o);
             o.kill();
         }
-        // After every policy of a priority not above this one; a
-        // packet-offload policy at the head ("to speed-up lookups").
-        let at = if pol.packet_offload() {
-            0
-        } else {
-            spd.pols[d]
-                .iter()
-                .position(|p| p.priority > pol.priority)
-                .unwrap_or(spd.pols[d].len())
-        };
-        spd.pols[d].insert(at, pol.clone());
+        spd.pols.add(dir, pol.clone());
         drop(spd);
         match &old {
             Some(o) => super::device::policy_release(o),
@@ -464,18 +441,13 @@ impl NetXfrm {
         family: u16,
         if_id: u32,
     ) -> Option<Arc<XfrmPolicy>> {
-        let spd = self.spd.lock();
-        let live = || {
-            spd.pols[usize::from(dir)]
-                .iter()
-                .filter(|p| !p.is_dead() && p.matches(fl, family, ptype, if_id))
+        let kind = Kind {
+            dir,
+            ptype,
+            family,
+            if_id,
         };
-        // Packet-offload policies sit at the head of their chain, newest
-        // first, and a match among them ends the lookup.
-        if let Some(p) = live().find(|p| p.packet_offload()) {
-            return Some(p.clone());
-        }
-        live().min_by_key(|p| (p.priority, p.pos())).cloned()
+        self.spd.lock().pols.lookup(kind, fl).cloned()
     }
 
     /// `xfrm_policy_lookup` (`CONFIG_XFRM_SUB_POLICY`): a sub policy
@@ -492,12 +464,7 @@ impl NetXfrm {
     }
 
     fn policy_unlink(&self, dir: u8, pol: &Arc<XfrmPolicy>) -> bool {
-        let mut spd = self.spd.lock();
-        let v = &mut spd.pols[usize::from(dir)];
-        let before = v.len();
-        v.retain(|p| !Arc::ptr_eq(p, pol));
-        let removed = v.len() != before;
-        drop(spd);
+        let removed = self.spd.lock().pols.take(dir, pol);
         if removed {
             pol.kill();
             super::device::policy_release(pol);
@@ -517,19 +484,15 @@ impl NetXfrm {
         if gone.is_empty() {
             return Vec::new();
         }
-        let ids: BTreeSet<usize> = gone.iter().map(|p| Arc::as_ptr(p) as usize).collect();
-        let mut removed = Vec::with_capacity(gone.len());
-        for (dir, v) in (0u8..).zip(self.spd.lock().pols.iter_mut()) {
-            v.retain(|p| {
-                let keep = !ids.contains(&(Arc::as_ptr(p) as usize));
-                if !keep {
-                    removed.push((dir, p.clone()));
-                }
-                keep
-            });
-        }
+        let removed = {
+            let mut spd = self.spd.lock();
+            // No policy in the SPD is dead but these.
+            for p in &gone {
+                p.kill();
+            }
+            spd.pols.drain(XfrmPolicy::is_dead)
+        };
         for (_, p) in &removed {
-            p.kill();
             super::device::policy_release(p);
         }
         super::active_sub(removed.len());
@@ -549,14 +512,12 @@ impl NetXfrm {
         if (index & 7) as u8 != dir {
             return Err(ENOENT);
         }
-        let found = self.spd.lock().pols[usize::from(dir)]
-            .iter()
-            .find(|p| {
-                p.ptype == ptype
-                    && p.index() == index
-                    && p.if_id == if_id
-                    && p.mark.v == mark.v
-                    && p.mark.m == mark.m
+        let found = self
+            .spd
+            .lock()
+            .pols
+            .by_index(dir, index, |p| {
+                p.ptype == ptype && p.if_id == if_id && p.mark == *mark
             })
             .cloned()
             .ok_or(ENOENT)?;
@@ -575,11 +536,9 @@ impl NetXfrm {
         new: &Arc<XfrmPolicy>,
     ) -> Result<(), i32> {
         let mut spd = self.spd.lock();
-        let slot = spd.pols[usize::from(dir)]
-            .iter_mut()
-            .find(|p| Arc::ptr_eq(p, old))
-            .ok_or(ENOENT)?;
-        *slot = new.clone();
+        if !spd.pols.replace(dir, old, new) {
+            return Err(ENOENT);
+        }
         // The device keeps the policy: `xfrm_policy_migrate` rewrites the
         // templates in place.
         *new.xdo.lock() = old.xdo.lock().take();
@@ -598,15 +557,17 @@ impl NetXfrm {
         sel: &Selector,
         delete: bool,
     ) -> Result<Arc<XfrmPolicy>, i32> {
-        let found = self.spd.lock().pols[usize::from(dir)]
-            .iter()
-            .find(|p| {
-                p.ptype == ptype
-                    && p.if_id == if_id
-                    && p.mark.v == mark.v
-                    && p.mark.m == mark.m
-                    && p.sel == *sel
-            })
+        let kind = Kind {
+            dir,
+            ptype,
+            family: sel.family,
+            if_id,
+        };
+        let found = self
+            .spd
+            .lock()
+            .pols
+            .by_selector(kind, mark, sel)
             .cloned()
             .ok_or(ENOENT)?;
         if delete {
@@ -617,18 +578,8 @@ impl NetXfrm {
 
     /// `xfrm_policy_flush`: every policy of `ptype`.
     pub fn policy_flush(&self, ptype: u8) -> usize {
-        let mut gone = Vec::new();
-        {
-            let mut spd = self.spd.lock();
-            for v in spd.pols.iter_mut() {
-                let (g, keep): (Vec<_>, Vec<_>) = core::mem::take(v)
-                    .into_iter()
-                    .partition(|p| p.ptype == ptype);
-                *v = keep;
-                gone.extend(g);
-            }
-        }
-        for p in &gone {
+        let gone = self.spd.lock().pols.drain(|p| p.ptype == ptype);
+        for (_, p) in &gone {
             p.kill();
             super::device::policy_release(p);
         }
@@ -636,16 +587,16 @@ impl NetXfrm {
         gone.len()
     }
 
-    /// Every policy with its direction, in dump order.
+    /// Every policy with its direction: by direction, and each in the order of
+    /// a lookup.
     pub fn policies(&self) -> Vec<(u8, Arc<XfrmPolicy>)> {
-        let spd = self.spd.lock();
-        let mut out = Vec::new();
-        for (d, v) in spd.pols.iter().enumerate() {
-            for p in v {
-                out.push((d as u8, p.clone()));
-            }
-        }
-        out
+        let mut all: Vec<_> = {
+            let spd = self.spd.lock();
+            let all = spd.pols.iter();
+            all.map(|(dir, rank, p)| (dir, rank, p.clone())).collect()
+        };
+        all.sort_unstable_by_key(|(dir, rank, _)| (*dir, *rank));
+        all.into_iter().map(|(dir, _, p)| (dir, p)).collect()
     }
 }
 

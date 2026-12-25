@@ -90,6 +90,16 @@ pub enum ControlKind {
     /// per channel, with the layouts the sink takes as a TLV
     /// (`snd_hdac_add_chmap_ctls`).
     ChannelMap,
+    /// An integer control that the card names (`ControlWire::name`) and
+    /// describes (`PcmDevice::control_info`). AC'97 mixers differ from chip
+    /// to chip, so they have no kinds of their own. One or two channels make
+    /// a `ControlValue::Integer`, more a `ControlValue::Integers`.
+    NamedInteger,
+    /// A switch the card names, with the same values.
+    NamedSwitch,
+    /// An enumeration the card names. The value is the item's number and
+    /// `PcmDevice::control_items` lists the items.
+    NamedEnum,
 }
 
 impl ControlKind {
@@ -114,7 +124,16 @@ impl ControlKind {
             ControlKind::Iec958Default => "IEC958 Playback Default",
             ControlKind::Iec958Switch => "IEC958 Playback Switch",
             ControlKind::ChannelMap => "Playback Channel Map",
+            // Only seen when a card forgets to name one.
+            ControlKind::NamedInteger | ControlKind::NamedSwitch | ControlKind::NamedEnum => {
+                "Control"
+            }
         }
+    }
+
+    /// True if the control is an enumeration (`SNDRV_CTL_ELEM_TYPE_ENUMERATED`).
+    pub const fn is_enum(self) -> bool {
+        matches!(self, ControlKind::NamedEnum)
     }
 
     /// True if the control is a boolean (mute or sense).
@@ -185,7 +204,7 @@ pub const BYTES_MAX: usize = 128;
 /// A current control value.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ControlValue {
-    /// Integer value (volume / boost).
+    /// Integer value (volume / boost), or a named switch or enumeration.
     Integer { left: i32, right: i32 },
     /// Boolean (mute / jack-sense).
     Boolean(bool),
@@ -194,7 +213,8 @@ pub enum ControlValue {
     /// IEC958 channel status (`snd_aes_iec958.status`); subcode and
     /// subframe bytes are not carried.
     Iec958([u8; 24]),
-    /// Integer array (channel map); `len` entries of `values` are meaningful.
+    /// Integer array (channel map, or a named control of more than two
+    /// channels); `len` entries of `values` are meaningful.
     Integers {
         len: u8,
         values: [i32; INTEGERS_MAX],

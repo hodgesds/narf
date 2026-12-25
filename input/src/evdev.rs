@@ -634,6 +634,7 @@ pub const fn mask_code_count(type_: u32) -> usize {
 pub mod bus {
     pub const PCI: u16 = 0x01;
     pub const USB: u16 = 0x03;
+    pub const BLUETOOTH: u16 = 0x05;
     pub const VIRTUAL: u16 = 0x06;
     pub const I8042: u16 = 0x11;
     pub const I2C: u16 = 0x18;

@@ -782,7 +782,14 @@ pub fn on_icmp_rx_csum(
         // the originating socket sees EPROTO (`udp_err` / `tcp_v4_err`).
         ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
             // Route the error back to the originating socket.
-            deliver_error_in(net_ns_id, src_ip, icmp_type, icmp_code, icmp_body);
+            deliver_error_in(
+                net_ns_id,
+                meta.ifindex,
+                src_ip,
+                icmp_type,
+                icmp_code,
+                icmp_body,
+            );
         }
         _ => {}
     }
@@ -810,7 +817,7 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         dev: iface,
         nexthop,
         src,
-    } = match raw::route(net_ns_id, src_ip, 0) {
+    } = match raw::route(net_ns_id, src_ip, 0, 0) {
         Some(i) => i,
         None => return,
     };
@@ -1009,11 +1016,14 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
 /// Mirrors Linux `icmp_err` → `udp_err` (net/ipv4/udp.c:633) and
 /// `tcp_v4_err` (net/ipv4/tcp_ipv4.c:483).
 pub fn deliver_error(from_ip: [u8; 4], icmp_type: u8, icmp_code: u8, icmp_body: &[u8]) {
-    deliver_error_in(0, from_ip, icmp_type, icmp_code, icmp_body);
+    deliver_error_in(0, 0, from_ip, icmp_type, icmp_code, icmp_body);
 }
 
+/// [`deliver_error`] in a namespace, for an error that arrived on the device
+/// `dif`, 0 if that is not known.
 pub fn deliver_error_in(
     net_ns_id: u64,
+    dif: u32,
     from_ip: [u8; 4],
     icmp_type: u8,
     icmp_code: u8,
@@ -1100,6 +1110,7 @@ pub fn deliver_error_in(
             // sequence number, which `tcp_v4_err` checks against the window.
             crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
+                dif,
                 orig_src_ip,
                 orig_src_port,
                 orig_dst_ip,
