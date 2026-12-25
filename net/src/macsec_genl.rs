@@ -761,7 +761,7 @@ fn macsec_dump_txsc(
 ) -> core::result::Result<(), i32> {
     let _rtnl = dev::rtnl_lock();
     cb.seq = dev::generation();
-    let mut place = Some(Place::kept([cb.args[0], cb.args[1]]));
+    let mut place = Some(Place::kept(cb.args[0]));
     while let Some(from) = place {
         let (devices, next) = devices_from(ctx.net_ns_id, from);
         for (at, netdev) in devices {
@@ -775,7 +775,7 @@ fn macsec_dump_txsc(
                     return Ok(());
                 }
             }
-            [cb.args[0], cb.args[1]] = at.keep();
+            cb.args[0] = at.keep();
         }
         place = next;
     }

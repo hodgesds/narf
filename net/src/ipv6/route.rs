@@ -50,9 +50,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
-#[cfg(any(test, feature = "kernel-test"))]
-use crate::fib_rules::FibRule;
-use crate::fib_rules::{RuleSet, Shown};
+use crate::fib_rules::{FibRule, RuleSet, Shown};
 use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
@@ -1274,13 +1272,13 @@ fn forget_orphaned_redirects() {
 /// table.
 type Exception = (u32, Route, Option<u32>);
 
-/// `rt6_nh_dump_exceptions`: the exceptions of the next few destinations of
-/// `net_ns_id` behind `last`, or of the first ones, and the last destination that
-/// was looked at; `None` when there were none.
+/// `rt6_nh_dump_exceptions`: the next few destinations of `net_ns_id` behind
+/// `last`, or the first ones, each with its exceptions, which may be none. No
+/// destinations when there are no more.
 pub(crate) fn exceptions_from(
     net_ns_id: u64,
     last: Option<[u8; 16]>,
-) -> Option<([u8; 16], Vec<Exception>)> {
+) -> Vec<([u8; 16], Vec<Exception>)> {
     /// So many destinations at a time.
     const TAKEN: usize = 32;
     let now = monotonic_ns();
@@ -1299,21 +1297,24 @@ pub(crate) fn exceptions_from(
     dsts.sort_unstable();
     dsts.dedup();
     dsts.truncate(TAKEN);
-    let last = *dsts.last()?;
-    let mut found = Vec::new();
+    let mut found = Vec::with_capacity(dsts.len());
+    if dsts.is_empty() {
+        return found;
+    }
     let mut ask = false;
     let routes = ROUTES.of(net_ns_id);
     let mut routes = routes.lock();
     for dst in dsts {
         let redirects = redirected.remove(&dst).unwrap_or_default();
         let mtu = mtus.remove(&dst);
-        found.append(&mut routes.exceptions_of(net_ns_id, &dst, &redirects, mtu, now, &mut ask));
+        let exceptions = routes.exceptions_of(net_ns_id, &dst, &redirects, mtu, now, &mut ask);
+        found.push((dst, exceptions));
     }
     drop(routes);
     if ask {
         ask_soon();
     }
-    Some((last, found))
+    found
 }
 
 impl Tables {
@@ -1386,11 +1387,16 @@ impl Tables {
 pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<Exception> {
     let mut all = Vec::new();
     let mut last = None;
-    while let Some((behind, mut found)) = exceptions_from(net_ns_id, last) {
-        all.append(&mut found);
-        last = Some(behind);
+    loop {
+        let found = exceptions_from(net_ns_id, last);
+        if found.is_empty() {
+            return all;
+        }
+        for (dst, mut exceptions) in found {
+            all.append(&mut exceptions);
+            last = Some(dst);
+        }
     }
-    all
 }
 
 /// Redirects held in `net_ns_id`.

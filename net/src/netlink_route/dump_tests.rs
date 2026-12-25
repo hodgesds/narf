@@ -114,7 +114,8 @@ fn route_dumps_go_on_where_they_were() -> TestResult {
 kernel_test_in!("net/netlink_route", route_dumps_go_on_where_they_were);
 
 /// Rules of one priority are told by their number among them, whatever comes in
-/// front of that priority (`dump_rules`).
+/// front of that priority (`dump_rules`). When they are gone, the next priority
+/// follows.
 fn rule_dumps_go_on_where_they_were() -> TestResult {
     const NET: u64 = 0x6e73_6476;
     const COUNT: u32 = 150;
@@ -154,14 +155,29 @@ fn rule_dumps_go_on_where_they_were() -> TestResult {
         if !marks(&told).into_iter().eq(expected.chain([901])) {
             return Err("a rule is told twice, or not at all");
         }
+        if request_in(NET, RTM_NEWRULE, CREATE, &rule(2000, 902)) != 0 {
+            return Err("a rule was not added");
+        }
+        let (told, _) = read(NET, RTM_GETRULE, &asked, |_| {
+            let there = (1..=COUNT).filter(|mark| *mark != last + 3);
+            for mark in there.chain([901]) {
+                if request_in(NET, RTM_DELRULE, 0, &rule(1000, mark)) != 0 {
+                    return Err("a rule was not deleted");
+                }
+            }
+            Ok(())
+        })?;
+        if marks(&told).last() != Some(&902) {
+            return Err("the rule behind those that are gone is not told");
+        }
         Ok(())
     })
 }
 kernel_test_in!("net/netlink_route", rule_dumps_go_on_where_they_were);
 
-/// A dump of links goes on behind the last device that it told, though that is
-/// gone, and the message behind the change has `NLM_F_DUMP_INTR`
-/// (`nl_dump_check_consistent`).
+/// A dump of links goes on behind the last device that it told, though that and
+/// the one before it are gone, and the message behind the change has
+/// `NLM_F_DUMP_INTR` (`nl_dump_check_consistent`).
 fn link_dumps_tell_of_a_change() -> TestResult {
     const NET: u64 = 0x6e73_6477;
     const NLM_F_DUMP_INTR: u8 = 0x10;
@@ -191,8 +207,11 @@ fn link_dumps_tell_of_a_change() -> TestResult {
         }
         let (told, first) = read(NET, RTM_GETLINK, &[0; 16], |told| {
             let names = names(told);
-            let last = names.last().ok_or("no device is told")?;
-            gone(last).map_err(|_| "a device was not deleted")
+            let made_here = names.iter().filter(|name| name.starts_with("dmpd"));
+            for name in made_here.rev().take(2) {
+                gone(name).map_err(|_| "a device was not deleted")?;
+            }
+            Ok(())
         })?;
         if names(&told) != all {
             return Err("a device is told twice, or not at all");

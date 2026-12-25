@@ -1375,20 +1375,23 @@ keeps the place of the last one, so that the next pass goes on behind it.
 `next_datagram(max_recvmsg_len, portid, ext_ack, reader)` makes the next one and
 `ended` says that it was the last. A datagram has room for 3776 bytes
 (`NLMSG_GOODSIZE`), or for what the reader's largest buffer had, up to 32448; a
-message that is larger than that room gets the largest, and one that does not fit
-there ends the dump with `EMSGSIZE`. `Callback::seq` is the generation of what is
+message that is larger than that room doubles it until it fits, and one that does
+not fit into 32448 bytes ends the dump with `EMSGSIZE`. `Callback::seq` is the generation of what is
 listed: `Skb::put_checked` and `NLMSG_DONE` have `NLM_F_DUMP_INTR` when it moved
 since the last message (`nl_dump_check_consistent`). `NLMSG_DONE` has a datagram of
 its own where Linux gives it one (`Walk::done_apart`). `Reader` is the reading task:
 a scheduling point between pieces, and the namespace names of its socket.
 `Answer` is what a family answers a request with: `Messages` or a `Dump`, whose
 `into_messages(ext_ack, reader)` makes all of it for a caller that is no socket.
-A walk holds a table lock for a bounded number of entries and finds its place
-again without going over those before it: a trie by prefix, a sorted map by key, a
-list by the entry's number or, if the list changed, by the entry. An entry that is
-there all along is listed once, whatever comes or goes in between. LINUX-GAP: the
-devices of all namespaces are in one list, which a page of a dump looks through
-256 at a time.
+A walk copies a few entries at a time with the table's lock held and makes the
+messages without it. It finds its place again in a trie by prefix, in a sorted map
+by key, among devices by ifindex, and in another list by the entry's number or, if
+the list changed, by the entry. An entry that is there all along is listed once,
+whatever comes or goes in between, but for the lists by number (IPv6 addresses and
+neighbours, UDP sockets, rules of one priority, routes of one prefix): when the
+entry where the walk stopped goes away together with one before it, the next one
+may be left out, as with the numbers that Linux counts. LINUX-GAP: the devices of
+all namespaces are in one list, which each piece of a dump goes over.
 
 `NETLINK_ROUTE` (`netlink_route::dump_of(net_ns_id, request, options) ->
 Option<Box<Dump>>`) provides Linux wire-compatible dumps for
@@ -2150,14 +2153,14 @@ code in place of the ports of TCP and UDP, and one of another protocol neither. 
 acknowledgement behind it (`netlink_dump_start`).
 
 A socket reads one dump at a time: while it does, another is `EBUSY`, and
-nothing of it is made. A dump is made as it is read, some 16 KiB when it is
-asked for and again whenever half of the receive buffer is free after a message
-was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the buffer is
-full is `ENOBUFS` and goes on once there is room. A dump that waits keeps its
+nothing of it is made. A dump is made as it is read, one datagram when it is
+asked for and one again whenever half of the receive buffer is free after a
+datagram was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the
+buffer is full is `ENOBUFS` and goes on once there is room. A dump that waits keeps its
 place in nf_tables, not the ruleset: each message is made from the ruleset of its
-moment, the elements of a set from the last key on. From the first message made
-from another generation than the dump began with, all carry `NLM_F_DUMP_INTR`,
-`NLMSG_DONE` included (`nl_dump_check_consistent`), and a set that is gone ends
+moment, the elements of a set from the last key on. A message made from another
+generation than the one before it carries `NLM_F_DUMP_INTR`, and so does
+`NLMSG_DONE` (`nl_dump_check_consistent`), and a set that is gone ends
 the dump with `ENOENT` in `NLMSG_DONE` (`nf_tables_dump_set`). A dump makes no
 state for a namespace that has none. Between two messages of a datagram, and between two
 of a dump, the sending task has a scheduling point, and a fatal signal ends its

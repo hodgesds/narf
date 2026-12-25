@@ -99,17 +99,18 @@ fn waiting(fd: u64) -> Result<Vec<(u16, i64)>, &'static str> {
     let mut replies = Vec::new();
     // More than the connections that earlier tests can have left.
     for _ in 0..5000 {
-        let mut reply = [0u8; 512];
-        let args = a3(fd, reply.as_mut_ptr() as u64, 512, MSG_DONTWAIT);
-        match call(Syscall::SocketRecv.raw(), args) {
-            Some(n) if n >= 20 => {
-                let kind = u16::from_ne_bytes([reply[4], reply[5]]);
-                let errno = [reply[16], reply[17], reply[18], reply[19]];
-                let errno = i64::from(i32::from_ne_bytes(errno));
-                replies.push((kind, if kind == NLMSG_ERROR { errno } else { 0 }));
-            }
+        let mut datagram = alloc::vec![0u8; 8192];
+        let args = a3(fd, datagram.as_mut_ptr() as u64, 8192, MSG_DONTWAIT);
+        let n = match call(Syscall::SocketRecv.raw(), args) {
+            Some(n) if n >= 20 => n as usize,
             Some(EAGAIN) => return Ok(replies),
             _ => return Err("reading an nfnetlink answer failed"),
+        };
+        for reply in narf_net::netlink_dump::messages(&datagram[..n]) {
+            let kind = u16::from_ne_bytes([reply[4], reply[5]]);
+            let errno = [reply[16], reply[17], reply[18], reply[19]];
+            let errno = i64::from(i32::from_ne_bytes(errno));
+            replies.push((kind, if kind == NLMSG_ERROR { errno } else { 0 }));
         }
     }
     Err("an nfnetlink answer did not end")

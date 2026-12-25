@@ -599,8 +599,10 @@ pub fn build_replies(datagram: &[u8], ctx: RequestContext) -> Vec<Vec<u8>> {
     out
 }
 
-/// The answer to `request`, one whole message.
+/// The answer to `request`, one whole message, with or without its padding.
 pub fn answer(request: &[u8], ctx: RequestContext) -> Answer {
+    let len = u32::from_ne_bytes([request[0], request[1], request[2], request[3]]) as usize;
+    let request = &request[..len.clamp(NLMSG_HDRLEN, request.len())];
     let kind = u16::from_ne_bytes([request[4], request[5]]);
     let flags = u16::from_ne_bytes([request[6], request[7]]);
     if kind == CRYPTO_MSG_GETALG && flags & NLM_F_REQUEST != 0 && flags & NLM_F_DUMP != 0 {

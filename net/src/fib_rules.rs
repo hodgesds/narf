@@ -394,7 +394,9 @@ impl RuleSet {
             }
         };
         let first_of = |priority: u32| rules.partition_point(|held| held.rule.priority < priority);
-        let from = rules.len().min(first_of(priority) + number);
+        // When rules of `priority` went out, it goes on with those behind them.
+        let end = rules.partition_point(|held| held.rule.priority <= priority);
+        let from = end.min(first_of(priority) + number);
         let shown = |(at, held): (usize, &Held)| {
             let target = held.rule.target;
             let to = rules.get(first_of(target));

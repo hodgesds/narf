@@ -25,10 +25,10 @@ use crate::netfilter::rules::{
     NFT_SET_ANONYMOUS, NFT_SET_CONSTANT, NFT_SET_INTERVAL, NFT_SET_MAP,
 };
 use crate::netfilter::{self, HookPoint, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC};
+use crate::netlink_dump::{self, Callback, Skb, Walk, EMSGSIZE};
 use crate::netlink_netfilter::{
-    align, frame, push_attr, push_string_attr, Sender, NFNL_SUBSYS_NFTABLES, NLM_F_APPEND,
-    NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC,
-    NLM_F_REPLACE,
+    align, current_ruleset, frame, push_attr, push_string_attr, Sender, NFNL_SUBSYS_NFTABLES,
+    NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
 };
 use crate::nft_expr::{
     Base, CmpOp, Counter, Data, Expr, Limit, MapTarget, MetaKey, Reg, Verdict, DATA_BYTES,
@@ -191,8 +191,9 @@ const USERDATA_LEN: usize = 256;
 const TYPE_NAME_LEN: usize = 42;
 /// `NFT_RULE_MAXEXPRS`.
 const MAX_EXPRS: usize = 128;
-/// About as many bytes of set elements go into one message of a listing.
-const LIST_BYTES: usize = 16 * 1024;
+/// So many bytes of set elements go into one message at most: the length of an
+/// attribute has 16 bits.
+const LIST_BYTES: usize = 60 * 1024;
 const NLA_TYPE_MASK: u16 = !(3 << 14);
 
 // ── Attributes ───────────────────────────────────────────────────────
@@ -1643,7 +1644,9 @@ impl Transaction {
             };
             let added = set.elements.get_key_value(&key);
             events.push(&unnumbered(message), 0, false, |listing| {
-                listing.elements(table, set, added.into_iter()).0
+                listing
+                    .elements(table, set, added.into_iter(), usize::MAX)
+                    .0
             });
             if too_large(set) {
                 return Err(ENFILE);
@@ -1683,7 +1686,7 @@ impl Transaction {
             if let Some(set) = crate::nft_expr::find_set(&table.sets, handle) {
                 let gone = core::iter::once((key, elem));
                 events.push(&unnumbered(message), 0, true, |listing| {
-                    listing.elements(table, set, gone).0
+                    listing.elements(table, set, gone, usize::MAX).0
                 });
             }
         };
@@ -2201,15 +2204,21 @@ impl Listing {
     }
 
     /// `nf_tables_fill_setelem`: as many of the `elements` of `set` as go into
-    /// one message, and the last of them if more may follow.
+    /// one message of `room` bytes, the last of them, and whether they were all.
     fn elements<'e>(
         &self,
         table: &Table,
         set: &NftSet,
         elements: impl Iterator<Item = (&'e ElemKey, &'e Elem)>,
-    ) -> (Vec<u8>, Option<ElemKey>) {
+        room: usize,
+    ) -> (Vec<u8>, Option<ElemKey>, bool) {
+        let mut body = self.body(table.family);
+        put_name(&mut body, NFTA_SET_ELEM_LIST_TABLE, &table.name);
+        put_name(&mut body, NFTA_SET_ELEM_LIST_SET, &set.name);
+        // Less the headers of the message and of the list.
+        let room = room.saturating_sub(16 + body.len() + 4).min(LIST_BYTES);
         let mut list = Vec::new();
-        let mut last = None;
+        let (mut last, mut all) = (None, true);
         for (whole, elem) in elements {
             let (key, begins) = whole;
             let mut entry = Vec::new();
@@ -2233,22 +2242,20 @@ impl Listing {
             if let Some(userdata) = &elem.userdata {
                 put(&mut entry, NFTA_SET_ELEM_USERDATA, userdata);
             }
-            put(&mut list, NFTA_LIST_ELEM, &entry);
-            if list.len() >= LIST_BYTES {
-                last = Some(*whole);
+            if list.len() + 4 + entry.len().next_multiple_of(4) > room {
+                all = false;
                 break;
             }
+            put(&mut list, NFTA_LIST_ELEM, &entry);
+            last = Some(*whole);
         }
-        let mut body = self.body(table.family);
-        put_name(&mut body, NFTA_SET_ELEM_LIST_TABLE, &table.name);
-        put_name(&mut body, NFTA_SET_ELEM_LIST_SET, &set.name);
         put(&mut body, NFTA_SET_ELEM_LIST_ELEMENTS, &list);
         let kind = if self.deleted {
             NFT_MSG_DELSETELEM
         } else {
             NFT_MSG_NEWSETELEM
         };
-        (self.message(kind, &body), last)
+        (self.message(kind, &body), last, all)
     }
 
     /// `nft_get_set_elem`: the element a request names.
@@ -2266,7 +2273,8 @@ impl Listing {
         // The beginning at the key itself answers for an end too.
         let found = found.filter(|((at, begins), _)| *begins == key.1 || (*begins && *at == key.0));
         let found = found.ok_or(ENOENT)?;
-        Ok(self.elements(table, set, core::iter::once(found)).0)
+        let found = core::iter::once(found);
+        Ok(self.elements(table, set, found, usize::MAX).0)
     }
 }
 
@@ -2295,34 +2303,47 @@ enum Listed {
 }
 
 /// A listing being read (`struct netlink_callback`). It keeps its place, not a
-/// ruleset: each message is made from the ruleset of the moment, and says so
-/// when that is no longer the one that the listing began with.
+/// ruleset: each datagram is made from the ruleset of the moment.
 #[derive(Debug)]
 pub(crate) struct Dump {
-    /// Of the ruleset that it began with (`cb->prev_seq`).
-    generation: u32,
     family: u8,
     seq: u32,
     listed: Listed,
-    /// The next table, in it the next chain or set, and in it the next rule.
+    /// The next table, in it the next chain or set, and in it the next rule. Of
+    /// a set's elements, `at[1]` counts: 0 before the first message, 2 behind
+    /// the last.
     at: [usize; 3],
 }
 
-impl Dump {
-    /// `NLM_F_DUMP_INTR` when `ruleset` is not the one that the listing began
-    /// with (`nl_dump_check_consistent`): its reader may have missed something
-    /// and begins again.
-    pub(crate) fn interrupted(&self, ruleset: &Ruleset) -> u16 {
-        if ruleset.generation() == self.generation {
-            0
-        } else {
-            NLM_F_DUMP_INTR
+impl Walk for (u64, Dump) {
+    fn pass(
+        &mut self,
+        skb: &mut Skb,
+        cb: &mut Callback,
+        reader: &dyn netlink_dump::Reader,
+    ) -> Result<(), i32> {
+        let (net_ns_id, dump) = self;
+        let ruleset = current_ruleset(*net_ns_id);
+        cb.seq = ruleset.generation();
+        loop {
+            let place = dump.at;
+            let Some(message) = dump.next_of(&ruleset, skb.tailroom())? else {
+                return Ok(());
+            };
+            // Of a set's elements only as many are taken as fit.
+            if let Err(error) = skb.put_checked(cb, &message, 0) {
+                dump.at = place;
+                return Err(error);
+            }
+            reader.cond_resched();
         }
     }
+}
 
-    /// The next message, made from `ruleset`. An error ends the listing.
-    pub(crate) fn next_of(&mut self, ruleset: &Ruleset) -> Result<Option<Vec<u8>>, i32> {
-        let interrupted = self.interrupted(ruleset);
+impl Dump {
+    /// The next message, made from `ruleset`. An error ends the listing, but for
+    /// `EMSGSIZE`: what must not be made in vain is longer than `room`.
+    fn next_of(&mut self, ruleset: &Ruleset, room: usize) -> Result<Option<Vec<u8>>, i32> {
         let [at_table, at, at_rule] = &mut self.at;
         let append = matches!(self.listed, Listed::Rules { .. });
         let listing = Listing {
@@ -2330,20 +2351,23 @@ impl Dump {
             deleted: false,
             seq: self.seq,
             // `__nf_tables_dump_rules` marks rules so.
-            flags: NLM_F_MULTI | interrupted | if append { NLM_F_APPEND } else { 0 },
+            flags: NLM_F_MULTI | if append { NLM_F_APPEND } else { 0 },
         };
         if let Listed::Elements { table, set, last } = &mut self.listed {
             // `nf_tables_dump_set`: it may be gone, or another have its name.
             let table = ruleset.table_by_handle(*table).ok_or(ENOENT)?;
             let set = crate::nft_expr::find_set(&table.sets, *set).ok_or(ENOENT)?;
             let from = match (*at, *last) {
-                (0, _) => Bound::Unbounded,
-                (_, Some(last)) => Bound::Excluded(last),
-                (_, None) => return Ok(None),
+                (0, _) | (1, None) => Bound::Unbounded,
+                (1, Some(last)) => Bound::Excluded(last),
+                _ => return Ok(None),
             };
             let elements = set.elements.range((from, Bound::Unbounded));
-            let (message, reached) = listing.elements(table, set, elements);
-            *at = 1;
+            let (message, reached, all) = listing.elements(table, set, elements, room);
+            if message.len() > room || (reached.is_none() && !all) {
+                return Err(EMSGSIZE);
+            }
+            *at = if all { 2 } else { 1 };
             *last = reached;
             return Ok(Some(message));
         }
@@ -2382,7 +2406,15 @@ impl Dump {
                     if let Some(rule) = chain.rules.get(*at_rule) {
                         let before = at_rule.checked_sub(1).and_then(|at| chain.rules.get(at));
                         let before = before.map(|rule| rule.handle);
-                        break Some(listing.rule(table, chain, rule, before, *reset));
+                        let message = listing.rule(table, chain, rule, before, false);
+                        if !*reset {
+                            break Some(message);
+                        }
+                        // The counters start again, so it has to go out.
+                        if message.len() > room {
+                            return Err(EMSGSIZE);
+                        }
+                        break Some(listing.rule(table, chain, rule, before, true));
                     }
                     *at += 1;
                     *at_rule = 0;
@@ -2538,7 +2570,6 @@ pub(crate) fn get(
         return Ok(Answer::Messages(out));
     }
     Ok(Answer::Dump(Dump {
-        generation: ruleset.generation(),
         family,
         seq,
         listed,

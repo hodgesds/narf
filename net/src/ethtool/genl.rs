@@ -696,8 +696,8 @@ fn attributes(command: u8, raw: &[u8]) -> Result<Attributes<'_>, i32> {
     Ok(attrs)
 }
 
-/// `struct ethnl_dump_ctx` in `cb->args`: the [`Place`] of the last device in the
-/// first two, and the flags of the request's header.
+/// `struct ethnl_dump_ctx` in `cb->args`: the [`Place`] behind the last device in
+/// the first, and here the flags of the request's header.
 const ARG_FLAGS: usize = 2;
 
 /// `ethnl_default_start`: what is wrong with the request, for a dump of nothing
@@ -748,7 +748,7 @@ pub(super) fn dumpit(
         _ => attributes(command, raw)?,
     };
     let flags = cb.args[ARG_FLAGS] as u32;
-    let mut place = Some(Place::kept([cb.args[0], cb.args[1]]));
+    let mut place = Some(Place::kept(cb.args[0]));
     while let Some(from) = place {
         let (devices, next) = devices_from(context.net_ns_id, from);
         for (at, dev) in devices {
@@ -767,7 +767,7 @@ pub(super) fn dumpit(
                 Err(95) => {}
                 Err(errno) => return Err(errno),
             }
-            [cb.args[0], cb.args[1]] = at.keep();
+            cb.args[0] = at.keep();
         }
         place = next;
     }

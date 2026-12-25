@@ -1057,8 +1057,9 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             }
         }
     }
-    d.cb.seq = base_seq(d.net(), Counted::Devices);
-    d.for_each_device(|d, device| {
+    let net = d.net();
+    d.cb.seq = base_seq(net, Counted::Devices);
+    let result = d.for_each_device(|d, device| {
         let link = d.link(device);
         // `link_master_filtered`: -1 selects devices without a master,
         // another index the devices whose master it is.
@@ -1079,7 +1080,11 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         let message = build_newlink(&link, d.seq, 0, d.net_admin);
         d.push_target(message, flags, IFLA_TARGET_NETNSID)
-    })
+    });
+    // A pass holds no lock over all devices: what changed meanwhile marks the
+    // message behind it, or `NLMSG_DONE`.
+    d.cb.seq = base_seq(net, Counted::Devices);
+    result
 }
 
 /// `rtnl_stats_dump`.
@@ -1089,10 +1094,13 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
         errno
     })?;
     d.cb.seq = base_seq(d.net_ns_id, Counted::Devices);
-    d.for_each_device(|d, device| {
+    let result = d.for_each_device(|d, device| {
         let message = stats::fill(&d.link(device), filter, d.seq, NLM_F_MULTI);
         d.push_checked(message, 0)
-    })
+    });
+    // As in `dump_ifinfo`.
+    d.cb.seq = base_seq(d.net_ns_id, Counted::Devices);
+    result
 }
 
 /// `inet6_valid_dump_ifinfo`, the strict-only validator of
@@ -1277,8 +1285,9 @@ fn dump_addr4(d: &mut Dump<'_>) -> Result<(), i32> {
             }
         }
     }
-    d.cb.seq = base_seq(d.net(), Counted::Ipv4);
-    d.for_each_device(|d, device| {
+    let net = d.net();
+    d.cb.seq = base_seq(net, Counted::Ipv4);
+    let result = d.for_each_device(|d, device| {
         if ifindex != 0 && device.ifindex() != ifindex {
             return Ok(());
         }
@@ -1289,7 +1298,10 @@ fn dump_addr4(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.place.index = 0;
         Ok(())
-    })
+    });
+    // As in `dump_ifinfo`.
+    d.cb.seq = base_seq(net, Counted::Ipv4);
+    result
 }
 
 /// `inet6_dump_addr(UNICAST_ADDR)`.
@@ -1323,6 +1335,8 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     loop {
         let addrs = crate::ipv6::addrs::list_from(net, d.place.index, d.place.last);
         if addrs.is_empty() {
+            // As in `dump_ifinfo`.
+            d.cb.seq = base_seq(net, Counted::Ipv6);
             return Ok(());
         }
         for (at, addr) in addrs {
@@ -1624,41 +1638,44 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.reader.cond_resched();
     }
-    while filter.dump_exceptions {
-        let last = d.place.last;
-        let Some((last, exceptions)) = crate::ipv6::route::exceptions_from(d.net_ns_id, last)
-        else {
-            break;
-        };
-        let mut messages = Vec::new();
-        for (table, route, mtu) in exceptions.iter().filter(|(table, ..)| shown(*table)) {
-            let ifindex = numbers
-                .of(&route.iface)
-                .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex));
-            let Some(ifindex) = ifindex else {
-                continue;
-            };
-            let exception = Node6 {
-                table: *table,
-                kind: RTN_UNICAST,
-                rtm_flags: RTM_F_CLONED,
-                mtu: *mtu,
-                hops: &[Hop6 {
-                    route,
-                    ifindex,
-                    weight: 1,
-                    flags: 0,
-                }],
-                packets: None,
-            };
-            messages.push(build_route_v6(&exception, d.seq, 0));
+    if !filter.dump_exceptions {
+        return Ok(());
+    }
+    loop {
+        let found = crate::ipv6::route::exceptions_from(d.net_ns_id, d.place.last);
+        if found.is_empty() {
+            return Ok(());
         }
-        d.push_rest(messages.into_iter(), flags)?;
-        d.place.index = 0;
-        d.place.last = Some(last);
+        for (dst, exceptions) in found {
+            let mut messages = Vec::new();
+            for (table, route, mtu) in exceptions.iter().filter(|(table, ..)| shown(*table)) {
+                let ifindex = numbers
+                    .of(&route.iface)
+                    .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex));
+                let Some(ifindex) = ifindex else {
+                    continue;
+                };
+                let exception = Node6 {
+                    table: *table,
+                    kind: RTN_UNICAST,
+                    rtm_flags: RTM_F_CLONED,
+                    mtu: *mtu,
+                    hops: &[Hop6 {
+                        route,
+                        ifindex,
+                        weight: 1,
+                        flags: 0,
+                    }],
+                    packets: None,
+                };
+                messages.push(build_route_v6(&exception, d.seq, 0));
+            }
+            d.push_rest(messages.into_iter(), flags)?;
+            d.place.index = 0;
+            d.place.last = Some(dst);
+        }
         d.reader.cond_resched();
     }
-    Ok(())
 }
 
 /// `rt6_dump_route` for `group`, if `filter` lets it pass: one of several next
@@ -1854,10 +1871,13 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.reader.cond_resched();
     }
-    while family == 0 || family == AF_INET6 {
+    if family != 0 && family != AF_INET6 {
+        return Ok(());
+    }
+    loop {
         let entries = crate::ipv6::ndp::neigh_list_from(d.net_ns_id, d.place.index, d.place.last);
         if entries.is_empty() {
-            break;
+            return Ok(());
         }
         for (at, entry) in entries {
             let state = match entry.state {
@@ -1883,7 +1903,6 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.reader.cond_resched();
     }
-    Ok(())
 }
 
 // ── RTM_GETRULE ─────────────────────────────────────────────────────────

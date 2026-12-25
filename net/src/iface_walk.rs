@@ -13,8 +13,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{snapshot, DevUid, NetIfaceEntry, NetIfaceSnapshot, IFACES};
-use crate::netlink_dump::behind;
+use super::{snapshot, NetIfaceSnapshot, IFACES};
 
 /// What is counted for a namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,66 +58,42 @@ pub(super) fn forget_namespace(net_ns_id: u64) {
     CHANGES.lock().remove(&net_ns_id);
 }
 
-/// A place in the registered devices: behind the device `last`, which was the one
-/// with number `index`. The default is before the first.
+/// A place in the devices of a namespace: before the one with the ifindex `next`,
+/// or where it would be. The default is before the first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Place {
-    index: usize,
-    last: DevUid,
+    next: u32,
 }
 
 impl Place {
-    /// The place as the numbers that [`Self::kept`] takes.
-    pub(crate) fn keep(self) -> [u64; 2] {
-        [self.index as u64, u64::from(self.last.raw())]
+    /// The place as the number that [`Self::kept`] takes.
+    pub(crate) fn keep(self) -> u64 {
+        u64::from(self.next)
     }
 
-    /// What [`Self::keep`] gave; the default for zeros.
-    pub(crate) fn kept(kept: [u64; 2]) -> Self {
-        Self {
-            index: kept[0] as usize,
-            last: DevUid::from_raw(kept[1] as u32),
-        }
-    }
-
-    /// The number of the device behind the place.
-    fn next(self, entries: &[NetIfaceEntry]) -> usize {
-        if self.last == DevUid::NONE {
-            return self.index;
-        }
-        behind(entries, self.index, |entry| entry.uid == self.last)
+    /// What [`Self::keep`] gave; the default for zero.
+    pub(crate) fn kept(kept: u64) -> Self {
+        Self { next: kept as u32 }
     }
 }
 
-/// The next few devices of namespace `net_ns_id` behind `place`, each with the
+/// The next few devices of namespace `net_ns_id` from `place` on, each with the
 /// place behind it, and the place to go on from; `None` behind the last device.
 /// Not a namespace's own `lo`.
 pub(crate) fn devices_from(
     net_ns_id: u64,
     place: Place,
 ) -> (Vec<(Place, NetIfaceSnapshot)>, Option<Place>) {
-    /// So many are taken, and looked at, with the lock held.
-    const TAKEN: usize = 16;
-    const LOOKED_AT: usize = 256;
-    let mut taken = Vec::with_capacity(TAKEN);
-    let g = IFACES.lock();
-    let entries = g.as_deref().unwrap_or(&[]);
-    let start = place.next(entries);
-    let mut last = place;
-    for (index, entry) in entries.iter().enumerate().skip(start).take(LOOKED_AT) {
-        if taken.len() == TAKEN {
-            return (taken, Some(last));
-        }
-        last = Place {
-            index,
-            last: entry.uid,
-        };
-        if entry.net_ns_id == net_ns_id {
-            taken.push((last, snapshot(entry)));
-        }
-    }
-    let more = start + LOOKED_AT < entries.len();
-    (taken, more.then_some(last))
+    let behind = |nic: NetIfaceSnapshot| {
+        let next = nic.ifindex + 1;
+        (Place { next }, nic)
+    };
+    let taken: Vec<_> = by_ifindex_from(net_ns_id, place.next)
+        .into_iter()
+        .map(behind)
+        .collect();
+    let last = taken.last().map(|(place, _)| *place);
+    (taken, last)
 }
 
 /// The devices of namespace `net_ns_id` with the lowest numbers of those from

@@ -539,8 +539,8 @@ fn smoke_xfrm_netlink_dump_goes_on_where_it_was() -> TestResult {
         }
         let request = msg(XFRM_MSG_GETPOLICY, NLM_F_DUMP, &[], &[]);
         let listed = dumped(ns, &request, |_| {
-            let mut spd = super::net(ns).spd.lock();
-            spd.pols.set_thresholds([(0, 32), (64, 64)]);
+            let n = super::net(ns);
+            n.spd.lock().pols.set_thresholds([(0, 32), (64, 64)]);
         });
         check!(listed.len() > 2, "more than one datagram of policies");
         let hosts = listed.concat().iter().map(|m| m[19]).collect::<Vec<_>>();

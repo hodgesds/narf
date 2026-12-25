@@ -252,9 +252,12 @@ impl Dump {
             match self.walk.pass(&mut skb, &mut self.cb, reader) {
                 Ok(()) => self.result = Some(0),
                 Err(EMSGSIZE) if !skb.is_empty() => break,
-                // Linux asks the table for its largest message before it begins.
+                // Linux asks the table for its largest message before it begins
+                // (`min_dump_alloc`). No more room than the message needs, for
+                // the reader's buffer may have no more.
                 Err(EMSGSIZE) if room < LARGE => {
-                    (self.min_room, room) = (LARGE, LARGE);
+                    room = (2 * room).min(LARGE);
+                    self.min_room = room;
                     skb = Skb::new(room, portid);
                 }
                 Err(errno) => self.result = Some(-errno),
@@ -366,10 +369,14 @@ pub fn behind<T>(list: &[T], index: usize, is_last: impl Fn(&T) -> bool) -> usiz
         .map_or(index.min(list.len()), |at| at + 1)
 }
 
+/// See [`TEST_KNOBS`].
+#[cfg(any(test, feature = "kernel-test"))]
+type Knobs = (Option<usize>, Option<fn()>);
+
 /// For tests of a table: how large the datagrams of [`Dump::into_messages`] are,
 /// and what runs between two of them.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) static TEST_KNOBS: narf_lib::sync::IrqSafeSpinLock<(Option<usize>, Option<fn()>)> =
+pub(crate) static TEST_KNOBS: narf_lib::sync::IrqSafeSpinLock<Knobs> =
     narf_lib::sync::IrqSafeSpinLock::new((None, None));
 
 /// The answer to a request.
@@ -496,13 +503,13 @@ mod tests {
     }
     kernel_test_in!("net/netlink_dump", netlink_dump_fills_a_datagram_at_a_time);
 
-    /// A message that is too large for the datagrams makes them as large as they
-    /// get, and one that is too large for those ends the dump with `EMSGSIZE`.
+    /// A message that is too large for the datagrams doubles them until it fits,
+    /// and one that is too large for the largest ends the dump with `EMSGSIZE`.
     fn netlink_dump_makes_room_for_a_large_message() -> TestResult {
         let mut dump = Dump::new(1, Box::new(numbers(3, 20_000)));
         for _ in 0..3 {
             let made = dump.next_datagram(0, 0, false, &NoSocket);
-            kt_assert_eq!((made.room, made.messages.len()), (LARGE, 20_000));
+            kt_assert_eq!((made.room, made.messages.len()), (8 * GOODSIZE, 20_000));
         }
         let made = dump.next_datagram(0, 0, false, &NoSocket);
         kt_assert!(dump.ended());
