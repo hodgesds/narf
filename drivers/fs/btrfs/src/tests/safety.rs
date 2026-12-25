@@ -317,7 +317,8 @@ fn smoke_btrfs_rw_gate_refuses_shared_images() -> TestResult {
             let (root_tree, _) = vol.root_tree_root();
             let key = BtrfsKey::new(format::FS_TREE_OBJECTID, format::ROOT_ITEM_KEY, 0);
             if !poke_item(&vol, root_tree, &key, |body| {
-                body[220..228].copy_from_slice(&300u64.to_le_bytes())
+                body[220..228].copy_from_slice(&300u64.to_le_bytes());
+                body[237] = 1;
             }) {
                 return TestResult::Fail("could not mark FS_TREE half-dropped");
             }

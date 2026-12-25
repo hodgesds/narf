@@ -14,7 +14,7 @@ use narf_filesystem::FsError;
 
 use crate::btree;
 use crate::format::{self, le64, BtrfsKey};
-use crate::volume::BtrfsVolume;
+use crate::volume::{may_be_stale, BtrfsVolume};
 
 // Offsets within `struct btrfs_root_item` (which begins with a 160-byte
 // `btrfs_inode_item`).
@@ -50,7 +50,9 @@ pub async fn find_root_with_flags<B: BlockDevice + 'static>(
     let mut attempt = 0;
     let cursor = loop {
         match btree::Cursor::seek(vol, root_tree, &start).await {
-            Err(FsError::InvalidData) if attempt < 4 && vol.root_tree_root().0 != root_tree => {
+            Err(error)
+                if attempt < 4 && may_be_stale(error) && vol.root_tree_root().0 != root_tree =>
+            {
                 root_tree = vol.root_tree_root().0;
                 attempt += 1;
             }

@@ -299,9 +299,9 @@ impl<B: BlockDevice + 'static> Drop for ContentUpdate<'_, B> {
 }
 
 /// Run the lock-free read `$body` against `$root`, the root `$node` samples,
-/// and retry it from the tree's current root if it failed with `InvalidData`
-/// while the root moved underneath it: a block of the sampled tree was freed
-/// and reused (Linux `verify_parent_transid` and a fresh search). A failure
+/// and retry it from the tree's current root if it failed
+/// ([`crate::volume::may_be_stale`]) while the root moved underneath it: a
+/// block of the sampled tree was freed and reused (Linux `verify_parent_transid` and a fresh search). A failure
 /// against an unchanged root is real corruption and is returned.
 macro_rules! with_root_retry {
     ($node:expr, $vol:expr, |$root:ident| $body:expr) => {{
@@ -315,14 +315,14 @@ macro_rules! with_root_retry {
         let mut tries = 0u32;
         loop {
             match $body {
-                Err(FsError::InvalidData) if tries < 4 => {
+                Err(error) if tries < 4 && crate::volume::may_be_stale(error) => {
                     let next = $node.pin_root(&$vol);
                     let fresh = match &next {
                         Some(pin) => pin.root(),
                         None => $node.fresh_root(&$vol).await?,
                     };
                     if fresh == $root {
-                        break Err(FsError::InvalidData);
+                        break Err(error);
                     }
                     _pin = next;
                     $root = fresh;
@@ -1826,9 +1826,9 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     /// `btrfs_lookup`'s outcomes: the node, `NotFound` for a name the tree
     /// does not hold, or the error that stopped the lookup — `Io` from the
-    /// device, `Interrupted` when this task was killed while it waited,
-    /// `InvalidData` for a corrupt tree. Only `NotFound` may become a
-    /// negative dentry.
+    /// device or for a damaged block, `Interrupted` when this task was killed
+    /// while it waited, `InvalidData` for items that contradict each other.
+    /// Only `NotFound` may become a negative dentry.
     fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
         narf_filesystem::wait_sync(self.lookup_async(name))
     }

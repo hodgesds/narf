@@ -354,8 +354,8 @@ Read repair (`src/repair.rs`; Linux `btrfs_repair_io_failure`). A read of a
 mirrored range (DUP, RAID1/1C3/1C4, RAID10) that verified a good copy after
 a bad one rewrites the bad copy from it before returning: a tree block
 (`read_node*`) repairs the first copy that failed its bytenr, checksum,
-structure (`btree::check_node`) or — for a child read through its parent (`btree::read_child_shared`,
-`read_node_expecting`) — the parent's generation / level / first-key check,
+content (`tree_checker::check_block`) or — for a child read through its parent (`btree::read_child_shared`,
+`read_node_expecting`) — the parent's generation / level / owner / first-key check,
 as `btrfs_read_extent_buffer` → `btrfs_repair_eb_io_failure`; a data sector
 read through its checksum (`read_logical_checked`, every ordinary file read)
 repairs every copy that failed before the good one, as
@@ -1028,10 +1028,17 @@ FULL_BACKREF or relocation flag) before writing anything, and aborts
 read-only otherwise. A ROOT_ITEM's generation changes only when its root
 block moves. A superblock copy and every tree node reach the device as one
 request. Lock-free readers verify each child against its parent pointer
-(generation, level, first key) and retry from the live root. Every node read
-from the device passes `btree::check_node` (Linux `btrfs_check_leaf` and
-`btrfs_check_node`: counts, key order, item bodies, child addresses), only a
-root may be empty, and a walk refuses a leaf that does not begin after the one
+(generation, level, owner, first key) and retry from the live root. A tree
+block or a sector of data that no copy has as it should be is `EIO`
+(`volume::DAMAGED`, `btrfs_read_extent_buffer`). Every node
+read from the device passes `tree_checker::check_block` before it is cached or
+used (Linux `btrfs_check_leaf` and `btrfs_check_node`: counts, key order, item
+bodies, child addresses, the written flag, and every item by its key type as
+`check_leaf_item` checks it), and every node passes it again before it is
+written (`btree_csum_one_bio`): one that does not is `InvalidData`, nothing of
+that write reaches the device, and a commit it belongs to aborts. Only a root
+may be empty, and of the trees that are never empty not even that. A walk
+refuses a leaf that does not begin after the one
 it left, so it ends after at most as many steps as the tree has blocks. A
 commit's descent (`PathCow`) goes one level down with every step and checks
 each committed block against its parent as a reader does
@@ -1176,7 +1183,7 @@ is released — the same exposure as any dropped write future.
 
 Relocation (balance, device removal) and device replace copy what they read
 verified, never the raw first copy (`read_chunk_verified`): a tree block by
-its bytenr, checksum and structure, a data sector by its stored checksum, each
+its bytenr, checksum and content, a data sector by its stored checksum, each
 from the first good copy, which repairs the bad one — Linux relocation reads extents
 through the verified paths, and `btrfs_dev_replace` copies through scrub. A
 replaced member's stripe of a striped profile (RAID0/10/5/6) is copied piece

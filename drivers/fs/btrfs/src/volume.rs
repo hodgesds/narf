@@ -853,11 +853,23 @@ fn note_bad_copy(bad: &mut u32, copy: usize) {
     }
 }
 
+/// What a read of a tree block or of data ends with when no copy is what it
+/// should be: `-EIO`, as `btrfs_read_extent_buffer` and `btrfs_check_read_bio`
+/// have it.
+pub(crate) const DAMAGED: FsError = FsError::Io(BlockError::IOError);
+
+/// Whether a walk that ended with `error` may have gone through blocks that a
+/// commit freed and somebody else wrote since: another walk, from the tree's
+/// current root, can go well.
+pub(crate) fn may_be_stale(error: FsError) -> bool {
+    error == FsError::InvalidData || error == DAMAGED
+}
+
 /// What became of the copies a verified read tried, for the error it reports
 /// when none served.
 ///
 /// A copy that was read but failed verification is corruption
-/// (`InvalidData`, which `with_root_retry!` re-reads from a moved root).
+/// ([`DAMAGED`], which `with_root_retry!` re-reads from a moved root).
 /// Copies that could not be read at all report the device's error, as
 /// `btrfs_read_extent_buffer` returns `-EIO`: a failed device is not a
 /// corrupt tree. A killed caller's abandoned wait ends the read at once with
@@ -889,7 +901,7 @@ impl CopyFailure {
     fn into_error(self) -> FsError {
         match (self.mismatched, self.read_error) {
             (false, Some(error)) => error,
-            _ => FsError::InvalidData,
+            _ => DAMAGED,
         }
     }
 }
@@ -3419,8 +3431,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// The checks a node read applies (`btrfs_validate_extent_buffer`): its
-    /// recorded bytenr, its checksum when the mount verifies them, and its
-    /// structure ([`btree::check_node`]).
+    /// recorded bytenr, its checksum when the mount verifies them, and what it
+    /// holds ([`crate::tree_checker::check_block`]).
     fn node_verifies_as_read(&self, logical: u64, buf: &[u8]) -> Result<bool, FsError> {
         if format::le64(buf, 48)? != logical {
             return Ok(false);
@@ -3431,11 +3443,16 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 &buf[format::CSUM_SIZE..],
                 &buf[..format::CSUM_SIZE],
             )?;
-        Ok(intact && btree::check_node(buf, self.sectorsize).is_ok())
+        Ok(intact && crate::tree_checker::check_block(buf, &self.check_limits()).is_ok())
     }
 
-    /// A tree block's own checks: the bytenr it records, its checksum and its
-    /// structure.
+    /// What [`crate::tree_checker`] goes by on this filesystem.
+    fn check_limits(&self) -> crate::tree_checker::Limits {
+        crate::tree_checker::Limits::of(&self.state.lock().superblock)
+    }
+
+    /// A tree block's own checks: the bytenr it records, its checksum and what
+    /// it holds.
     fn node_verifies(&self, logical: u64, buf: &[u8]) -> bool {
         format::le64(buf, 48).ok() == Some(logical)
             && crate::checksum::verify(
@@ -3444,7 +3461,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 &buf[..format::CSUM_SIZE],
             )
             .unwrap_or(false)
-            && btree::check_node(buf, self.sectorsize).is_ok()
+            && crate::tree_checker::check_block(buf, &self.check_limits()).is_ok()
     }
 
     /// [`Self::read_physical_on`] that a fatal signal does not end, for a
@@ -3581,7 +3598,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // cache. A block that is genuinely bad fails every attempt.
         // Only a copy that failed verification is worth reading again; a
         // killed caller's abandoned wait ends the read at once.
-        let mut last = FsError::InvalidData;
+        let mut last = DAMAGED;
         for _ in 0..3 {
             match self.read_node_attempt(logical, expect).await {
                 Ok(node) => {
@@ -3764,8 +3781,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             }
             .await;
             match resolved {
-                Err(FsError::InvalidData)
-                    if attempt < 4 && self.root_tree_root().0 != root_tree =>
+                Err(error)
+                    if attempt < 4
+                        && may_be_stale(error)
+                        && self.root_tree_root().0 != root_tree =>
                 {
                     attempt += 1;
                 }
@@ -4275,6 +4294,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     ) -> Result<Vec<u8>, FsError> {
         let superblock = &scanned[authority].2;
         let stripes = chunk_map.map_logical_stripes(logical)?;
+        let limits = crate::tree_checker::Limits::of(superblock);
         let mut node = vec![0u8; superblock.nodesize as usize];
         let mut order: Vec<usize> = (0..scanned.len()).collect();
         order.swap(0, authority);
@@ -4307,13 +4327,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 if intact
                     && format::le64(&node, format::SUPERBLOCK_BYTENR_OFFSET) == Ok(logical)
                     && format::le64(&node, 80) == Ok(generation)
-                    && btree::check_node(&node, superblock.sectorsize).is_ok()
+                    && crate::tree_checker::check_block(&node, &limits).is_ok()
                 {
                     return Ok(node);
                 }
             }
         }
-        Err(FsError::InvalidData)
+        Err(DAMAGED)
     }
 
     async fn mount_devices_with(
@@ -5331,8 +5351,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         loop {
             let (root_tree, _) = self.root_tree_root();
             match boxed!(self.select_default_root_from(root_tree)).await {
-                Err(FsError::InvalidData)
-                    if attempt < 4 && self.root_tree_root().0 != root_tree =>
+                Err(error)
+                    if attempt < 4
+                        && may_be_stale(error)
+                        && self.root_tree_root().0 != root_tree =>
                 {
                     attempt += 1;
                 }
@@ -5554,6 +5576,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         };
         if refused {
             return Err(FsError::ReadOnly);
+        }
+        // `btree_csum_one_bio`: a block that no reader would take is not
+        // written, and the transaction it belongs to does not commit.
+        let limits = self.check_limits();
+        for &(logical, buf) in nodes {
+            if let Err(reason) = crate::tree_checker::check_block(buf, &limits) {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "btrfs: tree block {logical:#x} is not written: {reason}"
+                );
+                return Err(FsError::InvalidData);
+            }
         }
         // Nodes a frozen commit holds dirty in the cache: readers keep
         // finding them there through the write, and the write makes them

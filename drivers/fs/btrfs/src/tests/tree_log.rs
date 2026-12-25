@@ -1396,8 +1396,9 @@ fn gate_admits(device: &Arc<WritableSparseDevice>) -> Result<bool, &'static str>
 }
 
 /// The read-write gate refuses a log naming a data extent that cannot be
-/// one: not whole sectors, or longer than its chunk. The size of the extent
-/// does not decide how long that takes.
+/// one: longer than its chunk, or in none. The size of the extent does not
+/// decide how long that takes. One that is not of whole sectors is not even
+/// written.
 fn gate_refuses_a_log_with_an_impossible_extent() -> Result<(), &'static str> {
     // `disk_bytenr` and `disk_num_bytes` of a `btrfs_file_extent_item`.
     const DISK_BYTENR: usize = 21;
@@ -1427,22 +1428,26 @@ fn gate_refuses_a_log_with_an_impossible_extent() -> Result<(), &'static str> {
     let len = format::le64(&extent, DISK_NUM_BYTES).map_err(|_| "extent item short")?;
 
     for (bytenr, len, admitted) in [
-        (bytenr, len, true),
-        (bytenr, 1 << 62, false),
-        (bytenr, u64::MAX, false),
-        (bytenr + 1, len, false),
-        (u64::MAX - 4095, 4096, false),
+        (bytenr, len, Some(true)),
+        (bytenr, 1 << 62, Some(false)),
+        (bytenr, u64::MAX, None),
+        (bytenr + 1, len, None),
+        (u64::MAX - 4095, 4096, Some(false)),
     ] {
         let mut body = extent.clone();
         body[DISK_BYTENR..DISK_BYTENR + 8].copy_from_slice(&bytenr.to_le_bytes());
         body[DISK_NUM_BYTES..DISK_NUM_BYTES + 8].copy_from_slice(&len.to_le_bytes());
-        if !matches!(
-            poll_once(crate::write::write_log(
-                &vol,
-                &[(key, inode.clone()), (extent_key, body)]
-            )),
-            Some(Ok(()))
-        ) {
+        let written = poll_once(crate::write::write_log(
+            &vol,
+            &[(key, inode.clone()), (extent_key, body)],
+        ));
+        let Some(admitted) = admitted else {
+            if written != Some(Err(FsError::InvalidData)) {
+                return Err("a log with part of a sector was written");
+            }
+            continue;
+        };
+        if written != Some(Ok(())) {
             return Err("write_log failed");
         }
         if gate_admits(&device)? != admitted {

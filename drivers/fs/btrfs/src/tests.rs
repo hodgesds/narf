@@ -53,6 +53,7 @@ mod snapshot_gen;
 mod snapshots;
 mod space;
 mod subvolumes;
+mod tree_check;
 mod tree_log;
 mod two_handles;
 mod verified_copies;
@@ -1921,11 +1922,20 @@ kernel_test_in!(
 
 const HEADER_SIZE: usize = btree::HEADER_SIZE;
 
+/// The header flags of every block that is written: `BTRFS_HEADER_FLAG_WRITTEN`
+/// and the mixed backref revision.
+const NODE_FLAGS: u64 = (1 << 56) | 1;
+
+/// A key type of which nothing says what its items hold
+/// (`BTRFS_TEMPORARY_ITEM_KEY`), for trees made by hand.
+const PLAIN_KEY: u8 = 248;
+
 /// Build a leaf node (level 0) holding `items` (which must be key-sorted).
 /// Item bodies are packed from the end of the node, as on disk.
 fn build_leaf(items: &[(BtrfsKey, &[u8])]) -> Vec<u8> {
     let nodesize = 4096usize;
     let mut buf = alloc::vec![0u8; nodesize];
+    buf[56..64].copy_from_slice(&NODE_FLAGS.to_le_bytes());
     buf[96..100].copy_from_slice(&(items.len() as u32).to_le_bytes());
     buf[100] = 0; // level = leaf
     let mut data_end = nodesize;
@@ -1948,6 +1958,7 @@ fn build_leaf(items: &[(BtrfsKey, &[u8])]) -> Vec<u8> {
 fn build_internal(lvl: u8, ptrs: &[(BtrfsKey, u64)]) -> Vec<u8> {
     let nodesize = 4096usize;
     let mut buf = alloc::vec![0u8; nodesize];
+    buf[56..64].copy_from_slice(&NODE_FLAGS.to_le_bytes());
     buf[96..100].copy_from_slice(&(ptrs.len() as u32).to_le_bytes());
     buf[100] = lvl;
     for (i, (key, blockptr)) in ptrs.iter().enumerate() {
@@ -3475,10 +3486,7 @@ fn smoke_btrfs_checksum_enforced() -> TestResult {
         _ => return TestResult::Fail("corrupt-data lookup failed"),
     };
     let mut buf = [0u8; 512];
-    if !matches!(
-        poll_once(big.read(0, &mut buf)),
-        Some(Err(FsError::InvalidData))
-    ) {
+    if !matches!(poll_once(big.read(0, &mut buf)), Some(Err(FsError::Io(_)))) {
         return TestResult::Fail("ordinary file read accepted bad data checksum");
     }
     TestResult::Pass
@@ -7707,7 +7715,7 @@ fn smoke_btrfs_path_cow_engine() -> TestResult {
     let mut expected = orig.clone();
     let mut edits: Vec<Edit> = Vec::new();
     for i in 0..30u64 {
-        let k = BtrfsKey::new(1_000_000 + i, format::INODE_ITEM_KEY, 0);
+        let k = BtrfsKey::new(1_000_000 + i, PLAIN_KEY, 0);
         let body = alloc::vec![i as u8; 40 + (i as usize % 20)];
         edits.push(Edit::Upsert(k, body.clone()));
         match expected.binary_search_by(|(ek, _)| ek.cmp(&k)) {
@@ -7715,7 +7723,12 @@ fn smoke_btrfs_path_cow_engine() -> TestResult {
             Err(p) => expected.insert(p, (k, body)),
         }
     }
-    for (k, _) in orig.iter().step_by(37).take(10) {
+    // Not the first of an inode: the others would be left without theirs.
+    let follows = orig
+        .windows(2)
+        .filter(|pair| pair[0].0.objectid == pair[1].0.objectid)
+        .map(|pair| &pair[1]);
+    for (k, _) in follows.step_by(37).take(10) {
         edits.push(Edit::Delete(*k));
         if let Ok(p) = expected.binary_search_by(|(ek, _)| ek.cmp(k)) {
             expected.remove(p);
@@ -12465,7 +12478,13 @@ fn smoke_btrfs_rw_gate_tree_refusals() -> TestResult {
         };
         let result = patch_leaf_key(&mut image, logical, phys, nodesize, csum, |node| {
             let slot = if dev_tree { 0 } else { last_slot(node)? };
-            Some((slot, BtrfsKey::new(objectid, item_type, 0), patch))
+            // A relocation tree is one of a subvolume.
+            let of = if item_type == format::ROOT_ITEM_KEY {
+                format::FS_TREE_OBJECTID
+            } else {
+                0
+            };
+            Some((slot, BtrfsKey::new(objectid, item_type, of), patch))
         });
         if let Err(why) = result {
             return TestResult::Fail(why);

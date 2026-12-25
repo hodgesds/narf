@@ -67,6 +67,9 @@ pub const CHUNK_TREE_OBJECTID: u64 = 3;
 pub const FS_TREE_OBJECTID: u64 = 5;
 /// `btrfs_root_item.flags`: the subvolume must not be mutated.
 pub const ROOT_SUBVOL_RDONLY: u64 = 1;
+/// `btrfs_root_item.flags`: the subvolume was deleted and only its tree is
+/// left (`BTRFS_ROOT_SUBVOL_DEAD`).
+pub const ROOT_SUBVOL_DEAD: u64 = 1 << 48;
 /// Directory objectid inside the root tree that holds the "default" subvolume
 /// `DIR_ITEM` (`BTRFS_ROOT_TREE_DIR_OBJECTID`).
 pub const ROOT_TREE_DIR_OBJECTID: u64 = 6;
