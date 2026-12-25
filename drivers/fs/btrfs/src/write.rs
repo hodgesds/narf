@@ -10705,11 +10705,11 @@ fn chunk_data_stripes(flags: u64, num: u16, sub: u16) -> Result<u64, FsError> {
     match flags & format::BLOCK_GROUP_PROFILE_MASK {
         0 if num == 1 => Ok(1),
         format::BLOCK_GROUP_DUP if num == 2 => Ok(1),
-        format::BLOCK_GROUP_RAID0 if num >= 2 => Ok(n),
+        format::BLOCK_GROUP_RAID0 if num >= 1 => Ok(n),
         format::BLOCK_GROUP_RAID1 if num >= 2 => Ok(1),
         format::BLOCK_GROUP_RAID1C3 if num == 3 => Ok(1),
         format::BLOCK_GROUP_RAID1C4 if num == 4 => Ok(1),
-        format::BLOCK_GROUP_RAID10 if num >= 4 && sub >= 2 && num % sub == 0 => {
+        format::BLOCK_GROUP_RAID10 if num >= 2 && sub >= 2 && num % sub == 0 => {
             Ok(n / u64::from(sub))
         }
         format::BLOCK_GROUP_RAID5 if num >= 2 => Ok(n - 1),

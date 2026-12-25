@@ -94,7 +94,7 @@ impl RefKind {
     }
 
     /// Linux `hash_extent_data_ref`.
-    fn data_hash(root: u64, objectid: u64, offset: u64) -> u64 {
+    pub(crate) fn data_hash(root: u64, objectid: u64, offset: u64) -> u64 {
         let high = crate::checksum::crc32c(!0u32, &root.to_le_bytes());
         let mut low = crate::checksum::crc32c(!0u32, &objectid.to_le_bytes());
         low = crate::checksum::crc32c(low, &offset.to_le_bytes());

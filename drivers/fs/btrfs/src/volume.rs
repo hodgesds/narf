@@ -4214,7 +4214,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         const LAST: BtrfsKey =
             BtrfsKey::new(format::DEV_ITEMS_OBJECTID, format::DEV_ITEM_KEY, u64::MAX);
         let superblock = &scanned[authority].2;
-        let chunk_map = ChunkMap::seed_from_sys_array(&superblock.sys_chunk_array)?;
+        let chunk_map = ChunkMap::seed_from_superblock(superblock)?;
         let root = Self::read_system_node(
             scanned,
             authority,
@@ -4470,7 +4470,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
 
         // Seed the chunk map so the chunk tree is reachable by logical address.
-        let seed = ChunkMap::seed_from_sys_array(&superblock.sys_chunk_array)?;
+        let seed = ChunkMap::seed_from_superblock(&superblock)?;
         seed.map_logical(superblock.chunk_root)?;
 
         let node_cache = Arc::new(IrqSafeSpinLock::new(NodeCache::new(node_cache_budget())));

@@ -1034,9 +1034,13 @@ block or a sector of data that no copy has as it should be is `EIO`
 read from the device passes `tree_checker::check_block` before it is cached or
 used (Linux `btrfs_check_leaf` and `btrfs_check_node`: counts, key order, item
 bodies, child addresses, the written flag, and every item by its key type as
-`check_leaf_item` checks it), and every node passes it again before it is
+`check_leaf_item` checks it: inodes and their names, directory entries, xattrs,
+file extents, checksums, roots, orphans, chunks, devices, block groups, extents
+with their references, and free space), and every node passes it again before it is
 written (`btree_csum_one_bio`): one that does not is `InvalidData`, nothing of
-that write reaches the device, and a commit it belongs to aborts. Only a root
+that write reaches the device, and a commit it belongs to aborts. The chunks in
+the superblock are held to the same (`tree_checker::check_sys_chunks`, Linux
+`validate_sys_chunk_array`) before the first tree block is read. Only a root
 may be empty, and of the trees that are never empty not even that. A walk
 refuses a leaf that does not begin after the one
 it left, so it ends after at most as many steps as the tree has blocks. A

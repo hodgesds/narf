@@ -17,6 +17,7 @@ fn limits() -> Limits {
     Limits {
         sectorsize: SECTOR as u32,
         csum_size: 4,
+        incompat: format::INCOMPAT_SKINNY_METADATA,
         max_generation: GENERATION + 1,
     }
 }
@@ -483,3 +484,447 @@ kernel_test_in!(
     "drivers/fs/btrfs",
     smoke_btrfs_check_block_before_it_is_used
 );
+
+/// `btrfs_chunk` at 1 MiB of `kind` with `stripes` stripes.
+fn chunk(kind: u64, stripes: u16, sub_stripes: u16) -> Vec<u8> {
+    let mut body = alloc::vec![0u8; 48 + 32 * usize::from(stripes)];
+    for (at, value) in [(0, 8u64 << 20), (8, 3), (16, 64 << 10), (24, kind)] {
+        body[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    body[40..44].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+    body[44..46].copy_from_slice(&stripes.to_le_bytes());
+    body[46..48].copy_from_slice(&sub_stripes.to_le_bytes());
+    body
+}
+
+fn smoke_btrfs_check_chunk_items() -> TestResult {
+    use format::{
+        BLOCK_GROUP_DATA as DATA, BLOCK_GROUP_DUP as DUP, BLOCK_GROUP_METADATA as METADATA,
+        BLOCK_GROUP_RAID1 as RAID1, BLOCK_GROUP_RAID10 as RAID10, BLOCK_GROUP_RAID6 as RAID6,
+        BLOCK_GROUP_SYSTEM as SYSTEM,
+    };
+    let at = |logical| BtrfsKey::new(256, format::CHUNK_ITEM_KEY, logical);
+    let key = at(1 << 20);
+    let good = chunk(DATA, 1, 0);
+    let dev_key = BtrfsKey::new(1, format::DEV_ITEM_KEY, 1);
+    let mut device = alloc::vec![0u8; 98];
+    for (at, value) in [(0, 1u64), (8, 1 << 30), (16, 1 << 20)] {
+        device[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let chunks = |good: Vec<u8>, bad| Case {
+        owner: format::CHUNK_TREE_OBJECTID,
+        before: Vec::new(),
+        good: (key, good),
+        bad,
+    };
+    run(alloc::vec![
+        chunks(
+            good.clone(),
+            alloc::vec![
+                ("a chunk between sectors", at(1), good.clone()),
+                (
+                    "a chunk past the largest address",
+                    at(u64::MAX - SECTOR + 1),
+                    good.clone(),
+                ),
+                ("a chunk without a length", key, with(&good, 0, &[0; 8])),
+                ("part of a sector in a chunk", key, with(&good, 0, &[1])),
+                ("a chunk without stripes", key, chunk(DATA, 0, 0)),
+                ("a stripe that is not there", key, with(&good, 44, &[2])),
+                ("another stripe length", key, with(&good, 18, &[2])),
+                ("another sector size", key, with(&good, 41, &[32])),
+                ("a chunk without a type", key, chunk(0, 1, 0)),
+                ("a chunk of an unknown type", key, {
+                    chunk(DATA | (1 << 11), 1, 0)
+                }),
+                ("two profiles", key, chunk(DATA | DUP | RAID1, 2, 0)),
+                ("system and data", key, chunk(SYSTEM | DATA, 1, 0)),
+                ("a mixed chunk", key, chunk(METADATA | DATA, 1, 0)),
+                ("two single stripes", key, chunk(DATA, 2, 0)),
+                ("a mirror of one", key, chunk(DATA | RAID1, 1, 0)),
+                ("a mirror of three", key, chunk(DATA | RAID1, 3, 0)),
+                ("two stripes with two parities", key, {
+                    chunk(DATA | RAID6, 2, 0)
+                }),
+                ("half a mirror in a stripe", key, {
+                    chunk(DATA | RAID10, 5, 2)
+                }),
+                ("a mirror without halves", key, {
+                    chunk(DATA | RAID10, 4, 1)
+                }),
+            ],
+        ),
+        chunks(chunk(SYSTEM | DUP, 2, 0), Vec::new()),
+        chunks(chunk(METADATA | RAID10, 4, 2), Vec::new()),
+        chunks(chunk(METADATA | RAID6, 3, 0), Vec::new()),
+        Case {
+            owner: format::CHUNK_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (dev_key, device.clone()),
+            bad: alloc::vec![
+                ("a short device item", dev_key, device[..97].to_vec()),
+                ("another device's id", dev_key, with(&device, 0, &[2])),
+                (
+                    "more in use than there is",
+                    dev_key,
+                    with(&device, 16, &(2u64 << 30).to_le_bytes()),
+                ),
+                (
+                    "a device under another object",
+                    BtrfsKey::new(2, format::DEV_ITEM_KEY, 1),
+                    device.clone(),
+                ),
+            ],
+        },
+    ])
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_check_chunk_items);
+
+/// An extent item: `refs`, a generation, `flags` and `inline` references.
+fn extent_item(refs: u64, flags: u64, inline: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for value in [refs, GENERATION, flags] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    body.extend(inline.iter().flat_map(|bytes| bytes.iter()));
+    body
+}
+
+/// An inline reference of type `kind`: its words, and a count.
+fn inline_ref(kind: u8, words: &[u64], count: Option<u32>) -> Vec<u8> {
+    let mut body = alloc::vec![kind];
+    for word in words {
+        body.extend_from_slice(&word.to_le_bytes());
+    }
+    body.extend(count.into_iter().flat_map(u32::to_le_bytes));
+    body
+}
+
+fn smoke_btrfs_check_extent_items() -> TestResult {
+    const DATA: u64 = 1;
+    const BLOCK: u64 = 2;
+    const FULL: u64 = 1 << 8;
+    let at = 1u64 << 20;
+    let block = BtrfsKey::new(at, format::METADATA_ITEM_KEY, 1);
+    let data = BtrfsKey::new(at, format::EXTENT_ITEM_KEY, 2 * SECTOR);
+    let tree = |root: u64| inline_ref(176, &[root], None);
+    let of_file = |root: u64, ino: u64, offset: u64, count| {
+        inline_ref(178, &[root, ino, offset], Some(count))
+    };
+    let in_leaf = |parent: u64, count| inline_ref(184, &[parent], Some(count));
+    let shared = inline_ref(182, &[8 * SECTOR], None);
+    let one = |reference: Vec<u8>| extent_item(1, DATA, &[&reference]);
+    let good = extent_item(3, DATA, &[&of_file(5, 257, 0, 2), &in_leaf(SECTOR, 1)]);
+    let blocks = extent_item(3, BLOCK, &[&tree(300), &tree(257), &shared]);
+    let keyed = |kind, offset| BtrfsKey::new(at, kind, offset);
+    let count_and = |body: Vec<u8>| body[1..].to_vec();
+    run(alloc::vec![
+        Case {
+            owner: format::EXTENT_TREE_OBJECTID,
+            before: alloc::vec![(
+                BtrfsKey::new(at - SECTOR, format::METADATA_ITEM_KEY, 0),
+                extent_item(1, BLOCK, &[&tree(5)]),
+            )],
+            good: (data, good.clone()),
+            bad: alloc::vec![
+                ("a short extent item", data, good[..23].to_vec()),
+                (
+                    "overlapping extents",
+                    BtrfsKey::new(at - SECTOR, format::METADATA_ITEM_KEY, 1),
+                    extent_item(1, BLOCK, &[&tree(5)]),
+                ),
+                (
+                    "part of a sector",
+                    BtrfsKey::new(at, format::EXTENT_ITEM_KEY, SECTOR + 1),
+                    good.clone(),
+                ),
+                (
+                    "a data extent between sectors",
+                    BtrfsKey::new(at + 1, format::EXTENT_ITEM_KEY, SECTOR),
+                    good.clone(),
+                ),
+                ("neither data nor a block", data, extent_item(1, 0, &[])),
+                ("data and a block", data, extent_item(1, 3, &[])),
+                ("data with a block's flag", data, {
+                    extent_item(1, DATA | FULL, &[])
+                }),
+                (
+                    "a block of another length",
+                    data,
+                    extent_item(1, BLOCK, &[])
+                ),
+                ("data under a block's key", block, good.clone()),
+                (
+                    "a generation of the future",
+                    data,
+                    with(&good, 8, &(GENERATION + 2).to_le_bytes()),
+                ),
+                (
+                    "a reference that ends early",
+                    data,
+                    good[..good.len() - 1].to_vec(),
+                ),
+                (
+                    "an unknown reference",
+                    data,
+                    one(inline_ref(175, &[5], None))
+                ),
+                ("more references than counted", data, {
+                    extent_item(2, DATA, &[&of_file(5, 257, 0, 3)])
+                }),
+                ("references out of order", data, {
+                    let (leaf, file) = (in_leaf(SECTOR, 1), of_file(5, 257, 0, 1));
+                    extent_item(2, DATA, &[&leaf, &file])
+                }),
+                ("parents out of order", data, {
+                    let (low, high) = (in_leaf(SECTOR, 1), in_leaf(2 * SECTOR, 1));
+                    extent_item(2, DATA, &[&low, &high])
+                }),
+                ("a parent between sectors", data, one(in_leaf(7, 1))),
+                ("a parent without references", data, one(in_leaf(SECTOR, 0))),
+                (
+                    "a file without references",
+                    data,
+                    one(of_file(5, 257, 0, 0))
+                ),
+                (
+                    "a file of the extent tree",
+                    data,
+                    one(of_file(2, 257, 0, 1))
+                ),
+                ("a reference of no inode", data, one(of_file(5, 255, 0, 1))),
+                (
+                    "a reference between sectors",
+                    data,
+                    one(of_file(5, 257, 1, 1))
+                ),
+            ],
+        },
+        Case {
+            owner: format::EXTENT_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (block, blocks.clone()),
+            bad: alloc::vec![(
+                "a block of level 8",
+                BtrfsKey::new(at, format::METADATA_ITEM_KEY, 8),
+                blocks,
+            )],
+        },
+        Case {
+            owner: format::EXTENT_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (keyed(176, 5), Vec::new()),
+            bad: alloc::vec![
+                ("a tree's reference with a body", keyed(176, 5), {
+                    alloc::vec![0]
+                }),
+                ("a parent between sectors", keyed(182, 5), Vec::new()),
+                ("a shared reference without a count", keyed(184, SECTOR), {
+                    Vec::new()
+                }),
+            ],
+        },
+        Case {
+            owner: format::EXTENT_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (keyed(178, 77), count_and(of_file(257, 300, SECTOR, 1))),
+            bad: alloc::vec![
+                ("an empty data reference", keyed(178, 77), Vec::new()),
+                ("a data reference of no inode", keyed(178, 77), {
+                    count_and(of_file(257, 3, SECTOR, 1))
+                }),
+                ("a data reference that counts 0", keyed(178, 77), {
+                    count_and(of_file(257, 300, SECTOR, 0))
+                }),
+            ],
+        },
+    ])
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_check_extent_items);
+
+fn smoke_btrfs_check_space_items() -> TestResult {
+    let start = 1u64 << 20;
+    let length = 1u64 << 20;
+    let key = |kind, at, len| BtrfsKey::new(at, kind, len);
+    let group_key = key(format::BLOCK_GROUP_ITEM_KEY, start, length);
+    let group = |used: u64, chunk: u64, flags: u64| {
+        let mut body = Vec::new();
+        for value in [used, chunk, flags] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body
+    };
+    let info_key = key(format::FREE_SPACE_INFO_KEY, start, length);
+    let info = |extents: u32, flags: u32| {
+        let mut body = extents.to_le_bytes().to_vec();
+        body.extend_from_slice(&flags.to_le_bytes());
+        body
+    };
+    let free = |at, len| key(format::FREE_SPACE_EXTENT_KEY, at, len);
+    let bits = |at, len| key(format::FREE_SPACE_BITMAP_KEY, at, len);
+    let mut dev_extent = Vec::new();
+    for value in [3, 256, start, length, 0, 0] {
+        dev_extent.extend_from_slice(&u64::to_le_bytes(value));
+    }
+    let on_device = |physical| key(format::DEV_EXTENT_KEY, 1, physical);
+    run(alloc::vec![
+        Case {
+            owner: format::BLOCK_GROUP_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (group_key, group(length, 256, 1)),
+            bad: alloc::vec![
+                (
+                    "a block group without a length",
+                    key(format::BLOCK_GROUP_ITEM_KEY, start, 0),
+                    group(0, 256, 1),
+                ),
+                ("more in use than there is", group_key, {
+                    group(length + 1, 256, 1)
+                }),
+                ("another object's chunk", group_key, group(0, 257, 1)),
+                ("a block group without a type", group_key, group(0, 256, 0)),
+                ("system and data", group_key, group(0, 256, 3)),
+                ("two profiles", group_key, group(0, 256, 1 | 16 | 32)),
+                ("a short block group item", group_key, {
+                    group(0, 256, 1)[..23].to_vec()
+                }),
+            ],
+        },
+        Case {
+            owner: format::DEV_TREE_OBJECTID,
+            before: alloc::vec![(on_device(start), dev_extent.clone())],
+            good: (on_device(start + length), dev_extent.clone()),
+            bad: alloc::vec![
+                (
+                    "overlapping device extents",
+                    on_device(start + SECTOR),
+                    dev_extent.clone(),
+                ),
+                (
+                    "a device extent between sectors",
+                    on_device(start + length + 1),
+                    dev_extent.clone(),
+                ),
+                (
+                    "a device extent of another tree",
+                    on_device(start + length),
+                    with(&dev_extent, 0, &[4]),
+                ),
+                (
+                    "a short device extent",
+                    on_device(start + length),
+                    dev_extent[..47].to_vec(),
+                ),
+            ],
+        },
+        Case {
+            owner: format::FREE_SPACE_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (info_key, info(256, 0)),
+            bad: alloc::vec![
+                ("more free extents than sectors", info_key, info(257, 0)),
+                ("unknown free-space flags", info_key, info(1, 2)),
+                (
+                    "a short free-space info",
+                    info_key,
+                    info(1, 0)[..7].to_vec()
+                ),
+                (
+                    "a free-space info between sectors",
+                    key(format::FREE_SPACE_INFO_KEY, start + 1, length),
+                    info(1, 0),
+                ),
+            ],
+        },
+        Case {
+            owner: format::FREE_SPACE_TREE_OBJECTID,
+            before: alloc::vec![
+                (info_key, info(2, 0)),
+                (free(start, 2 * SECTOR), Vec::new()),
+            ],
+            good: (free(start + 3 * SECTOR, SECTOR), Vec::new()),
+            bad: alloc::vec![
+                (
+                    "overlapping free space",
+                    free(start + SECTOR, SECTOR),
+                    Vec::new(),
+                ),
+                (
+                    "free space without a length",
+                    free(start + 3 * SECTOR, 0),
+                    Vec::new(),
+                ),
+                (
+                    "a free extent with a body",
+                    free(start + 3 * SECTOR, SECTOR),
+                    alloc::vec![0],
+                ),
+                (
+                    "free space in two forms",
+                    bits(start + 3 * SECTOR, SECTOR),
+                    alloc::vec![1],
+                ),
+            ],
+        },
+        Case {
+            owner: format::FREE_SPACE_TREE_OBJECTID,
+            before: alloc::vec![(info_key, info(1, 1))],
+            good: (bits(start, 9 * SECTOR), alloc::vec![1, 0]),
+            bad: alloc::vec![
+                (
+                    "a bitmap of another size",
+                    bits(start, 9 * SECTOR),
+                    alloc::vec![1],
+                ),
+                (
+                    "a bitmap past its block group",
+                    bits(start, length + SECTOR),
+                    alloc::vec![0; 33],
+                ),
+                (
+                    "a free extent in a group of bitmaps",
+                    free(start + SECTOR, SECTOR),
+                    Vec::new(),
+                ),
+            ],
+        },
+        Case {
+            owner: format::EXTENT_TREE_OBJECTID,
+            before: Vec::new(),
+            good: (key(PLAIN_KEY, start, 0), alloc::vec![7]),
+            bad: alloc::vec![(
+                "a stripe extent in a filesystem without them",
+                key(230, start, SECTOR),
+                alloc::vec![0; 16],
+            )],
+        },
+    ])
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_check_space_items);
+
+/// The system chunks of a superblock are valid chunks of that type.
+fn smoke_btrfs_check_superblock_chunks() -> TestResult {
+    let image = decode_sparse(FIXTURE_FST_SPARSE);
+    let at = format::SUPERBLOCK_OFFSET as usize;
+    let Ok(sb) = Superblock::decode(&image[at..at + format::SUPERBLOCK_SIZE]) else {
+        return TestResult::Fail("the fixture's superblock does not decode");
+    };
+    let check = |sb: &Superblock| crate::tree_checker::check_sys_chunks(sb).is_ok();
+    if !check(&sb) || ChunkMap::seed_from_superblock(&sb).is_err() {
+        return TestResult::Fail("the fixture's system chunks were refused");
+    }
+    // The first chunk's type, stripe length and sector size, after its key.
+    for (what, at, byte) in [
+        ("a data chunk among the system chunks passed", 24, 1),
+        ("a system chunk of another stripe length passed", 18, 2),
+        ("a system chunk of another sector size passed", 41, 32),
+    ] {
+        let mut bad = sb.clone();
+        bad.sys_chunk_array[format::DISK_KEY_SIZE + at] = byte;
+        if check(&bad) || ChunkMap::seed_from_superblock(&bad).is_ok() {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_check_superblock_chunks);

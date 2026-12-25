@@ -21,6 +21,9 @@
 use crate::btree;
 use crate::format::{self, le16, le32, le64, BtrfsKey};
 
+mod space;
+pub(crate) use space::check_sys_chunks;
+
 /// Why a block was refused.
 pub(crate) type Reason = &'static str;
 type Check = Result<(), Reason>;
@@ -31,6 +34,8 @@ pub(crate) struct Limits {
     pub(crate) sectorsize: u32,
     /// Bytes of one checksum of the filesystem's algorithm.
     pub(crate) csum_size: usize,
+    /// `btrfs_super_block.incompat_flags`.
+    pub(crate) incompat: u64,
     /// The newest generation an item may carry: the committed one and one, for
     /// the running transaction and its log.
     pub(crate) max_generation: u64,
@@ -43,6 +48,7 @@ impl Limits {
         Limits {
             sectorsize: sb.sectorsize,
             csum_size: crate::checksum::size(sb.csum_type).unwrap_or(0),
+            incompat: sb.incompat_flags,
             max_generation: sb.generation.saturating_add(1),
         }
     }
@@ -195,7 +201,7 @@ fn check_item(item: &Item<'_>, limits: &Limits) -> Check {
         format::EXTENT_DATA_KEY => check_extent_data(item, limits),
         format::EXTENT_CSUM_KEY => check_csum(item, limits),
         format::ROOT_ITEM_KEY => check_root(item, limits),
-        _ => Ok(()),
+        _ => space::check(item, limits),
     }
 }
 
