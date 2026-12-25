@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use async_trait::async_trait;
 use narf_filesystem::devfs_uhid::UhidFile;
 use narf_filesystem::{wait_sync, FileOps, FsError};
+use narf_hid::quirks;
 use narf_input::evdev::{
     led, DeviceId, EvdevEvent, EventType, InputId, KeymapSelector, Reader, ROUTER,
 };
@@ -114,8 +115,15 @@ struct Asked {
     open: bool,
 }
 
+/// What the device is like to talk to.
+#[derive(Clone, Debug, Default)]
+struct Manner {
+    /// `HID_QUIRK_*`.
+    quirks: u32,
+}
+
 #[derive(Debug)]
-struct Wire(IrqSafeSpinLock<Asked>);
+struct Wire(IrqSafeSpinLock<Asked>, Manner);
 
 #[async_trait]
 impl HidTransport for Wire {
@@ -132,6 +140,10 @@ impl HidTransport for Wire {
         _set: bool,
     ) -> Result<usize, HidIoError> {
         Err(HidIoError::Io)
+    }
+
+    fn quirks(&self) -> u32 {
+        self.1.quirks
     }
 
     fn open(&self) {
@@ -156,23 +168,29 @@ impl Drop for Rig {
     }
 }
 
+/// Device `vendor`:`product`.
+fn device(vendor: u32, product: u32, report_descriptor: Vec<u8>) -> HidInfo {
+    HidInfo {
+        bus: BUS_BLUETOOTH,
+        vendor,
+        product,
+        version: 1,
+        name: String::from("Rig"),
+        report_descriptor,
+        ..HidInfo::default()
+    }
+}
+
 impl Rig {
     fn new(report_descriptor: Vec<u8>) -> Self {
+        Self::of(device(0x1234, 0x5678, report_descriptor), Manner::default())
+    }
+
+    fn of(info: HidInfo, manner: Manner) -> Self {
         hid_device::set_probe(super::probe);
-        let wire = Arc::new(Wire(IrqSafeSpinLock::new(Asked::default())));
+        let wire = Arc::new(Wire(IrqSafeSpinLock::new(Asked::default()), manner));
         let before = ROUTER.device_ids();
-        let hid = hid_device::register(
-            HidInfo {
-                bus: BUS_BLUETOOTH,
-                vendor: 0x1234,
-                product: 0x5678,
-                version: 1,
-                name: String::from("Rig"),
-                report_descriptor,
-                ..HidInfo::default()
-            },
-            wire.clone(),
-        );
+        let hid = hid_device::register(info, wire.clone());
         hid.bind();
         let nodes = ROUTER
             .device_ids()
@@ -744,6 +762,130 @@ kernel_test_in!(
     "drivers/input/hid_generic",
     smoke_hid_generic_touchscreen_with_pen
 );
+
+/// A pen that is turned over: the tool changes, and touches as what it is.
+fn smoke_hid_generic_pen_and_eraser() -> TestResult {
+    run(|| {
+        // Tip Switch, Invert, Eraser, In Range and X, without a report id.
+        let rig = Rig::new(vec![
+            0x05, 0x0d, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x20, 0xa1, 0x00, 0x09, 0x42, 0x09, 0x3c,
+            0x09, 0x45, 0x09, 0x32, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
+            0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
+            0x02, 0xc0, 0xc0,
+        ]);
+        let client = rig.client(0)?;
+        const PEN: u16 = 0x140;
+        const RUBBER: u16 = 0x141;
+        const TOUCH: u16 = 0x14a;
+        check(
+            rig.after(&client, &[0x08, 0x34, 0x12])
+                == [(EV_KEY, PEN, 1), (EV_ABS, abs::ABS_X, 0x1234), SYN],
+            "the pen comes near",
+        )?;
+        check(
+            rig.after(&client, &[0x09, 0x34, 0x12]) == [scan(0xd_0042), (EV_KEY, TOUCH, 1), SYN],
+            "and touches",
+        )?;
+        check(
+            rig.after(&client, &[0x0a, 0x34, 0x12])
+                == [
+                    (EV_KEY, TOUCH, 0),
+                    (EV_KEY, PEN, 0),
+                    SYN,
+                    (EV_KEY, RUBBER, 1),
+                    SYN,
+                ],
+            "one tool leaves before the other comes",
+        )?;
+        check(
+            rig.after(&client, &[0x0e, 0x34, 0x12]) == [scan(0xd_0045), (EV_KEY, TOUCH, 1), SYN],
+            "the eraser touches",
+        )?;
+        check(
+            rig.after(&client, &[0x00, 0x34, 0x12])
+                == [scan(0xd_0045), (EV_KEY, TOUCH, 0), (EV_KEY, RUBBER, 0), SYN],
+            "and is gone",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_pen_and_eraser
+);
+
+/// Each flag, on a pad of two reports with a button, X and Y each.
+fn smoke_hid_generic_quirk_flags() -> TestResult {
+    run(|| {
+        let mut pads = vec![0x05, 0x01, 0x09, 0x04, 0xa1, 0x01];
+        for id in [1, 2] {
+            pads.extend_from_slice(&[
+                0x85, id, 0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01,
+                0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x25, 0x64, 0x95, 0x02, 0x81, 0x02,
+            ]);
+        }
+        pads.push(0xc0);
+        let with = |quirks: u32, report_descriptor: &[u8]| {
+            let manner = Manner { quirks };
+            Rig::of(device(0x1234, 0x5678, report_descriptor.to_vec()), manner)
+        };
+        check(
+            with(quirks::NO_INIT_REPORTS, &pads).nodes.len() == 1,
+            "one application is one node",
+        )?;
+        let rig = with(quirks::MULTI_INPUT, &pads);
+        check(rig.nodes.len() == 2, "MULTI_INPUT: a node for each report")?;
+        let second = rig.client(1)?;
+        check(
+            rig.after(&second, &[2, 1, 0, 0])
+                .contains(&(EV_KEY, 0x120, 1)),
+            "the second report is the second node's",
+        )?;
+        drop((second, rig));
+
+        let rig = with(quirks::INCREMENT_USAGE_ON_DUPLICATE, &pads);
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[2, 1, 0, 0]) == [scan(0x9_0001), (EV_KEY, 0x121, 1), SYN],
+            "a usage that comes again has the next code",
+        )?;
+        drop((client, rig));
+
+        let rig = with(quirks::X_INVERT, &pads);
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[1, 0, 10, 10])
+                == [(EV_ABS, abs::ABS_X, 90), (EV_ABS, abs::ABS_Y, 10), SYN],
+            "X_INVERT counts X from the other end",
+        )?;
+        drop((client, rig));
+
+        let rig = with(quirks::BADPAD, &pads);
+        let client = rig.client(0)?;
+        let axis = client.node().caps.abs_info(abs::ABS_X).ok_or("no ABS_X")?;
+        check((axis.min, axis.max) == (0, 255), "BADPAD: the usual range")?;
+        check(
+            rig.after(&client, &[1, 0, 200, 0])
+                .contains(&(EV_ABS, abs::ABS_X, 200)),
+            "and what is beyond the stated one counts",
+        )?;
+        drop((client, rig));
+
+        // Buttons in a vendor's application.
+        let vendor = [
+            0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15,
+            0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xc0,
+        ];
+        check(
+            with(quirks::NO_INIT_REPORTS, &vendor).nodes.is_empty(),
+            "no input application, no node",
+        )?;
+        check(
+            with(quirks::HIDINPUT_FORCE, &vendor).nodes.len() == 1,
+            "unless HIDINPUT_FORCE says so",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_quirk_flags);
 
 fn smoke_hid_generic_volume_knob() -> TestResult {
     run(|| {
