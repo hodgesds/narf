@@ -247,7 +247,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             // Per page: MAX_USER_COPY bounds copies, not pinned ranges.
             validate_user_range(va, 4096).map_err(|_| FsError::BadAddress)?;
             let at = narf_memory::VirtAddr::new(va);
-            let region = space.lookup(at).ok_or(FsError::BadAddress)?;
+            let region = space.mapping_at(at).ok_or(FsError::BadAddress)?;
             if !region.perms.contains(RegionPerms::READ) {
                 return Err(FsError::BadAddress);
             }
@@ -255,8 +255,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
                 return Err(FsError::OperationNotPermitted);
             }
             // Fault a lazy page in through a guarded user access first.
-            let index = ((va - region.base.as_u64()) / 4096) as usize;
-            if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
+            if space
+                .page_backing(at)
+                .is_none_or(|(_, phys)| phys.raw() == 0)
+            {
                 self.read(va, &mut [0])?;
             }
             let pin = if writable {

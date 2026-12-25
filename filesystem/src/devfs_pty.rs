@@ -191,6 +191,12 @@ pub const VT_GETSTATE: u32 = 0x5603;
 pub const VT_ACTIVATE: u32 = 0x5606;
 /// `ioctl(fd, VT_WAITACTIVE, vtnum)` — block until VT `vtnum` is active.
 pub const VT_WAITACTIVE: u32 = 0x5607;
+/// `ioctl(fd, VT_DISALLOCATE, vtnum)` — free the memory of an unused VT.
+pub const VT_DISALLOCATE: u32 = 0x5608;
+/// `ioctl(fd, VT_LOCKSWITCH)` — no VT switch until [`VT_UNLOCKSWITCH`].
+pub const VT_LOCKSWITCH: u32 = 0x560B;
+/// `ioctl(fd, VT_UNLOCKSWITCH)` — VT switches work again.
+pub const VT_UNLOCKSWITCH: u32 = 0x560C;
 /// `ioctl(fd, VT_SETMODE, &vt_mode)` — install the VT switching mode (logind
 /// sets `VT_PROCESS` on a session's VT so it is signalled on switch requests).
 pub const VT_SETMODE: u32 = 0x5602;
@@ -278,11 +284,10 @@ impl<const N: usize> ByteRing<N> {
         self.inner.lock().len
     }
 
-    /// Discard everything queued — `TCFLSH`'s output half.
-    pub(crate) fn clear(&self) {
+    /// Discard all but the oldest `keep` bytes.
+    fn truncate(&self, keep: usize) {
         let mut g = self.inner.lock();
-        g.head = 0;
-        g.len = 0;
+        g.len = g.len.min(keep);
     }
 }
 
@@ -341,6 +346,9 @@ const L_ECHOKE: u32 = 0x0000_0800;
 const L_IEXTEN: u32 = 0x0000_8000;
 const L_EXTPROC: u32 = 0x0001_0000;
 // c_iflag bits (`termbits-common.h` + `termbits.h`).
+const I_IGNBRK: u32 = 0x0000_0001;
+const I_BRKINT: u32 = 0x0000_0002;
+const I_PARMRK: u32 = 0x0000_0008;
 const I_ISTRIP: u32 = 0x0000_0020;
 const I_INLCR: u32 = 0x0000_0040;
 const I_IGNCR: u32 = 0x0000_0080;
@@ -426,6 +434,18 @@ impl Termios {
     }
 
     // ── c_iflag ───────────────────────────────────────────────────────
+    /// IGNBRK: ignore a break.
+    pub fn ignbrk(&self) -> bool {
+        self.iflag() & I_IGNBRK != 0
+    }
+    /// BRKINT: a break sends SIGINT.
+    pub fn brkint(&self) -> bool {
+        self.iflag() & I_BRKINT != 0
+    }
+    /// PARMRK: a break is `\377 \0 \0`, not a NUL.
+    pub fn parmrk(&self) -> bool {
+        self.iflag() & I_PARMRK != 0
+    }
     /// ISTRIP: clear the 8th bit of every input byte.
     pub fn istrip(&self) -> bool {
         self.iflag() & I_ISTRIP != 0
@@ -548,12 +568,13 @@ impl Default for Termios {
     fn default() -> Self {
         // Cooked-mode default matching Linux's `n_tty_set_termios` initial
         // state: ICRNL|IXON in, OPOST|ONLCR out, CS8|CREAD control,
-        // ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN local, sane control chars.
+        // ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHOCTL|ECHOKE|IEXTEN local
+        // (`tty_std_termios`), sane control chars.
         let mut raw = [0u8; TERMIOS_WIRE_LEN];
         raw[0..4].copy_from_slice(&0x0000_0500u32.to_ne_bytes()); // c_iflag: ICRNL|IXON
         raw[4..8].copy_from_slice(&0x0000_0005u32.to_ne_bytes()); // c_oflag: OPOST|ONLCR
         raw[8..12].copy_from_slice(&0x0000_00bfu32.to_ne_bytes()); // c_cflag: B38400|CS8|CREAD
-        raw[12..16].copy_from_slice(&0x0000_803bu32.to_ne_bytes()); // c_lflag
+        raw[12..16].copy_from_slice(&0x0000_8a3bu32.to_ne_bytes()); // c_lflag
                                                                     // c_cc[] begins at offset 17 (after c_line@16). Indices:
                                                                     // VINTR=0 VQUIT=1 VERASE=2 VKILL=3 VEOF=4 VTIME=5 VMIN=6.
                                                                     // Exactly Linux's `INIT_C_CC` (`include/linux/termios_internal.h:21`).
@@ -618,48 +639,115 @@ struct PtyControl {
     fg_pgrp: u64,
 }
 
-/// `tty->atomic_write_lock`: a `write(2)` holds it until its last byte is in
-/// the other end's queue, so two writes that wait for room do not mix.
+/// `tty->atomic_write_lock` of a console tty or of one end of a pty.
 #[derive(Debug)]
-pub struct WriteLock {
+pub(crate) struct WriteLock {
     held: AtomicBool,
     wait: narf_lib::readiness::WaitQueue,
 }
 
 impl WriteLock {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             held: AtomicBool::new(false),
             wait: narf_lib::readiness::WaitQueue::new(),
         }
     }
 
+    /// Whether nobody writes (`!tty_is_writelocked`).
+    pub(crate) fn is_free(&self) -> bool {
+        !self.held.load(Ordering::Acquire)
+    }
+}
+
+/// What a [`PtyWriter`] writes to.
+#[derive(Clone, Copy, Debug)]
+enum End<'a> {
+    Master(&'a Pty),
+    Slave(&'a Pty),
+    Console(&'a crate::console_tty::TtyPort),
+}
+
+/// The write lock of a console tty or of one end of a pty: a `write(2)` holds it
+/// until its last byte is on the device or in the other end's queue, so two
+/// writes that wait for room do not mix. While it is held `poll` does not report
+/// `POLLOUT` (`tty_is_writelocked`).
+#[derive(Clone, Copy, Debug)]
+pub struct PtyWriter<'a> {
+    end: End<'a>,
+}
+
+impl<'a> PtyWriter<'a> {
+    /// The write lock of a console tty.
+    pub(crate) fn console(port: &'a crate::console_tty::TtyPort) -> Self {
+        Self {
+            end: End::Console(port),
+        }
+    }
+
+    fn lock(&self) -> &WriteLock {
+        match self.end {
+            End::Master(pty) => &pty.master_writer,
+            End::Slave(pty) => &pty.slave_writer,
+            End::Console(port) => port.writer(),
+        }
+    }
+
     /// `mutex_trylock`.
     pub fn try_lock(&self) -> bool {
-        self.held
+        self.lock()
+            .held
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
     }
 
-    /// Release the lock and wake whoever waits for it.
+    /// Release the lock and wake whoever waits for it, and the pollers of the
+    /// tty (`tty_write_unlock`).
     pub fn unlock(&self) {
-        self.held.store(false, Ordering::Release);
-        self.wait.wake(crate::POLL_OUT);
+        self.lock().held.store(false, Ordering::Release);
+        self.lock().wait.wake(crate::POLL_OUT);
+        match self.end {
+            End::Master(pty) => pty.sync_master_readiness(),
+            End::Slave(pty) => pty.sync_slave_readiness(),
+            End::Console(port) => {
+                if !port.output_stopped() {
+                    narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_OUT);
+                }
+            }
+        }
     }
 
     /// Whether the lock is free, for a waiter to try again.
     pub fn is_free(&self) -> bool {
-        !self.held.load(Ordering::Acquire)
+        self.lock().is_free()
+    }
+
+    /// Whether the tty takes output now, for the write that holds the lock.
+    pub fn has_room(&self) -> bool {
+        match self.end {
+            End::Master(pty) => pty.master_poll_mask() & crate::POLL_OUT != 0,
+            End::Slave(pty) => pty.slave_poll_mask() & crate::POLL_OUT != 0,
+            End::Console(port) => !port.output_stopped(),
+        }
     }
 
     /// Have `waker` woken when the lock is released, for the waiter `id`.
     pub fn arm(&self, id: u64, waker: &core::task::Waker) {
-        let _ = self.wait.arm(id, crate::POLL_OUT, waker, || 0);
+        let _ = self.lock().wait.arm(id, crate::POLL_OUT, waker, || 0);
     }
 
     /// Forget the waiter `id`.
     pub fn disarm(&self, id: u64) {
-        self.wait.disarm(id);
+        self.lock().wait.disarm(id);
+    }
+
+    /// `mask` as `poll` reports it.
+    fn polled(&self, mask: u32) -> u32 {
+        if self.is_free() {
+            mask
+        } else {
+            mask & !crate::POLL_OUT
+        }
     }
 }
 
@@ -811,6 +899,10 @@ pub struct Pty {
     /// and relies on the framing; without it its read loop desyncs.
     pub(crate) packet: AtomicBool,
 
+    /// `TCOOFF` on the master: its writes wait. What `^S` and `TCOOFF` on the
+    /// slave stop is the slave's output (`LineState::stopped`).
+    master_stopped: AtomicBool,
+
     /// One `write(2)` at a time on each end.
     master_writer: WriteLock,
     slave_writer: WriteLock,
@@ -890,17 +982,12 @@ impl Pty {
     /// must NOT already hold it.
     pub(crate) fn master_poll_mask(&self) -> u32 {
         let mut mask = 0;
-        let (stopped, room) = {
-            let st = self.input.lock();
-            (
-                st.stopped,
-                st.held() + Self::MASTER_WRITE_MIN_ROOM <= PTY_INPUT_MAX,
-            )
-        };
-        if room {
+        let room = self.input.lock().held() + Self::MASTER_WRITE_MIN_ROOM <= PTY_INPUT_MAX;
+        if room && !self.master_stopped.load(Ordering::Acquire) {
             mask |= crate::POLL_OUT;
         }
-        if !stopped && self.slave_tx_to_master.len() > 0 {
+        // What was written before output was stopped can still be read.
+        if self.slave_tx_to_master.len() > 0 {
             mask |= crate::POLL_IN;
         }
         if self.packet.load(Ordering::Acquire) && self.pktstatus.load(Ordering::Acquire) != 0 {
@@ -922,13 +1009,18 @@ impl Pty {
     /// Takes the input lock; callers must NOT already hold it.
     pub(crate) fn slave_poll_mask(&self) -> u32 {
         let mut mask = 0;
-        if self.slave_tx_to_master.free_space() >= Self::SLAVE_WRITE_MIN_ROOM {
+        let (stopped, input) = {
+            let st = self.input.lock();
+            (st.stopped, !st.would_block())
+        };
+        // `pty_write_room` is 0 while output is stopped.
+        if !stopped && self.slave_tx_to_master.free_space() >= Self::SLAVE_WRITE_MIN_ROOM {
             mask |= crate::POLL_OUT;
         }
         // `input_available_p`: a completed line, raw bytes, or a pending `^D`
         // EOF (a zero-length canonical line, which a read returns as 0). The
         // EOF counts: a `^D` on an empty line must wake the parked reader.
-        if !self.input.lock().would_block() {
+        if input {
             mask |= crate::POLL_IN;
         }
         mask
@@ -936,15 +1028,17 @@ impl Pty {
 
     /// Discard all queued slave input lines/bytes (`TCSETSF` / `TCSETSF2`).
     pub(crate) fn flush_input(&self) {
-        {
-            let mut st = self.input.lock();
-            st.ready.clear();
-            st.line.clear();
-            st.eof = false;
-        }
+        self.input.lock().flush();
         self.sync_slave_readiness();
         // The queue has room again for a waiting master write.
         self.sync_master_readiness();
+    }
+
+    /// `pty_flush_buffer`: drop what the slave wrote, but for what the master's
+    /// `n_tty` has taken already.
+    fn flush_output(&self) {
+        self.slave_tx_to_master
+            .truncate(crate::ntty::N_TTY_BUF_SIZE - 1);
     }
 
     /// Run the leading bytes of `buf` through the line discipline as slave
@@ -964,16 +1058,20 @@ impl Pty {
         // input lock and the output lock from nesting.
         let mut echo_raw: Vec<u8> = Vec::new();
         let mut taken = 0usize;
-        let (t, was_stopped, now_stopped) = {
+        let mut flushed = false;
+        let (t, now_stopped, flow_changed) = {
             let mut state = self.input.lock();
             // Sample termios under the input lock (`termios_rwsem` held for
             // read by `n_tty_receive_buf_common`; see `set_termios_locked`).
             let t = *self.termios.lock();
             let was_stopped = state.stopped;
+            let mut restarted = false;
             for &b in buf.iter().take(RECEIVE_STEP) {
                 if state.held() >= PTY_INPUT_MAX || echo_raw.len() >= crate::ntty::N_TTY_BUF_SIZE {
                     break;
                 }
+                let stopped = state.stopped;
+                let (signals, echoed) = (sigs.len(), echo_raw.len());
                 crate::ntty::feed_byte(&mut state, &t, b, &mut |c| echo_raw.push(c), &mut |bb| {
                     match signal_for_cc(&t, bb) {
                         Some(sig) => {
@@ -983,21 +1081,26 @@ impl Pty {
                         None => false,
                     }
                 });
+                if sigs.len() != signals && !t.noflsh() {
+                    // `isig` drops the echo from before the character.
+                    echo_raw.drain(..echoed);
+                    flushed = true;
+                }
+                restarted |= stopped && !state.stopped;
                 taken += 1;
             }
-            (t, was_stopped, state.stopped)
+            echo_raw = state.take_echo(echo_raw);
+            let changed = restarted || state.stopped != was_stopped;
+            (t, state.stopped, changed)
         };
-        if !echo_raw.is_empty() {
-            let mut processed: Vec<u8> = Vec::with_capacity(echo_raw.len() + 8);
-            {
-                let mut out = self.output.lock();
-                crate::ntty::process_output(&mut out, &t, &echo_raw, &mut |b| processed.push(b));
-            }
-            self.slave_tx_to_master.push(&processed);
+        if flushed {
+            self.flush_output();
+            self.raise_pkt(TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE, 0);
         }
+        self.put_echo(&t, &echo_raw);
         // IXON transitions driven by a typed ^S/^Q become START/STOP control
         // packets, the `pty_start`/`pty_stop` handlers' job in Linux.
-        if now_stopped != was_stopped {
+        if flow_changed {
             self.note_flow_change(now_stopped);
         }
         if !sigs.is_empty() {
@@ -1007,6 +1110,26 @@ impl Pty {
             }
         }
         (taken, echo_raw.len())
+    }
+
+    /// `__process_echoes`: put `echo` in the output, through OPOST.
+    fn put_echo(&self, t: &Termios, echo: &[u8]) {
+        if echo.is_empty() {
+            return;
+        }
+        let mut processed: Vec<u8> = Vec::with_capacity(echo.len() + 8);
+        {
+            let mut out = self.output.lock();
+            crate::ntty::process_output(&mut out, t, echo, &mut |b| processed.push(b));
+        }
+        self.slave_tx_to_master.push(&processed);
+    }
+
+    /// `process_echoes`: put out the echo that waited while output was stopped.
+    fn put_held_echo(&self) {
+        let echo = self.input.lock().take_echo(Vec::new());
+        let t = *self.termios.lock();
+        self.put_echo(&t, &echo);
     }
 
     /// Wake every master waiter whose interest the master's current readiness
@@ -1237,6 +1360,7 @@ impl Pty {
         drop(input);
         self.note_termios_change(&previous, &updated);
         if restarted {
+            self.put_held_echo();
             self.note_flow_change(false);
         }
         // `n_tty_set_termios`: `wake_up_interruptible(&tty->write_wait)` and
@@ -1276,7 +1400,11 @@ impl Pty {
         // (`if (!I_IXON(tty) && old && (old->c_iflag & IXON) && !tty->flow.tco_stopped)
         // start_tty(tty)`). Otherwise output stopped by a ^S stays stopped for
         // good, since ^Q is no longer recognised.
-        old.ixon() && !new.ixon() && core::mem::replace(&mut st.stopped, false)
+        if !old.ixon() || new.ixon() || !st.stopped {
+            return false;
+        }
+        st.start();
+        !st.stopped
     }
 
     /// `TIOCSTI`: push one byte back into this tty's input queue.
@@ -1337,13 +1465,19 @@ impl Pty {
             let queued = {
                 let mut input = self.input.lock();
                 *self.termios.lock() = Termios::default();
-                core::mem::take(&mut *input)
+                let queued = core::mem::take(&mut *input);
+                // `tty->flow` is not the line discipline's: what was stopped stays
+                // so.
+                input.stopped = queued.stopped;
+                input.tco_stopped = queued.tco_stopped;
+                queued
             };
             *self.output.lock() = crate::ntty::OutputState::new();
             self.pktstatus.store(0, Ordering::Release);
             (queued, core::mem::take(&mut *self.ctrl.lock()))
         };
         drop(queued);
+        self.flush_output();
         if ctrl.sid != 0 {
             session_lost_tty(self.id, ctrl);
         }
@@ -1408,10 +1542,10 @@ impl Pty {
         } else {
             self.raise_pkt(TIOCPKT_START, TIOCPKT_STOP);
         }
-        // `stopped` gates the master's readable output; a packet-mode status
-        // byte is itself readable — reconcile so a TCXONC/^S/^Q transition wakes
-        // the master.
+        // A packet-mode status byte is readable, and output that goes on lets the
+        // slave's writers and pollers go on.
         self.sync_master_readiness();
+        self.sync_slave_readiness();
     }
 
     /// Note a termios change for packet mode.
@@ -1468,17 +1602,12 @@ impl Pty {
         const TCIOFLUSH: usize = 2;
         match arg {
             TCIFLUSH | TCIOFLUSH => {
-                {
-                    let mut st = self.input.lock();
-                    st.ready.clear();
-                    st.line.clear();
-                    st.eof = false;
-                }
+                self.input.lock().flush();
                 // `n_tty_packet_mode_flush` (`n_tty.c:327`) tells the master
                 // that the input it had queued is gone.
                 self.raise_pkt(TIOCPKT_FLUSHREAD, 0);
                 if arg == TCIOFLUSH {
-                    self.slave_tx_to_master.clear();
+                    self.flush_output();
                     // `pty_flush_buffer` (`pty.c:214`).
                     self.raise_pkt(TIOCPKT_FLUSHWRITE, 0);
                 }
@@ -1488,7 +1617,7 @@ impl Pty {
                 Ok(0)
             }
             TCOFLUSH => {
-                self.slave_tx_to_master.clear();
+                self.flush_output();
                 self.raise_pkt(TIOCPKT_FLUSHWRITE, 0);
                 self.sync_master_readiness();
                 self.sync_slave_readiness();
@@ -1498,43 +1627,49 @@ impl Pty {
         }
     }
 
-    /// `TCXONC` (`tcflow`): suspend or resume the flow the IXON control
-    /// characters drive.
-    ///
-    /// `tty_ioctl.c` TCXONC: TCOOFF(0) stops output, TCOON(1) restarts it,
-    /// TCIOFF(2) transmits a STOP char and TCION(3) a START char; anything
-    /// else is -EINVAL.
+    /// `TCXONC` (`tcflow`) on the slave (`n_tty_ioctl_helper`): TCOOFF(0) stops
+    /// its output and TCOON(1) restarts it, TCIOFF(2) sends the STOP character to
+    /// the master and TCION(3) the START character; anything else is -EINVAL.
     fn flow_control(&self, arg: usize) -> Result<u64, FsError> {
-        const TCOOFF: usize = 0;
-        const TCOON: usize = 1;
-        const TCIOFF: usize = 2;
-        const TCION: usize = 3;
-        match arg {
-            TCOOFF => {
-                self.input.lock().stopped = true;
-                self.note_flow_change(true);
-                Ok(0)
+        let (flow, stopped) = {
+            let mut state = self.input.lock();
+            (state.flow_control(arg), state.stopped)
+        };
+        match flow.ok_or(FsError::InvalidData)? {
+            crate::ntty::Flow::Same => {}
+            crate::ntty::Flow::Changed => self.note_flow_change(stopped),
+            crate::ntty::Flow::Send(index) => {
+                let c = self.termios.lock().cc(index);
+                if c != 0 {
+                    self.slave_tx_to_master.push(&[c]);
+                    self.sync_master_readiness();
+                }
             }
-            TCOON => {
-                self.input.lock().stopped = false;
-                self.note_flow_change(false);
-                Ok(0)
-            }
-            // TCIOFF/TCION transmit the flow characters toward the peer.
-            // With no physical line the observable effect is the same flag
-            // the received character would have set.
-            TCIOFF => {
-                self.input.lock().stopped = true;
-                self.note_flow_change(true);
-                Ok(0)
-            }
-            TCION => {
-                self.input.lock().stopped = false;
-                self.note_flow_change(false);
-                Ok(0)
-            }
-            _ => Err(FsError::InvalidData),
         }
+        Ok(0)
+    }
+
+    /// `TCXONC` on the master, which has a flow of its own: its writes stop and
+    /// go on, and the characters it sends are typed on the slave.
+    fn master_flow_control(&self, arg: usize) -> Result<u64, FsError> {
+        /// `INIT_C_CC`: no ioctl changes the termios of the master.
+        const STOP: u8 = 0x13;
+        const START: u8 = 0x11;
+        match arg {
+            0 | 1 => {
+                self.master_stopped.store(arg == 0, Ordering::Release);
+                self.sync_master_readiness();
+            }
+            2 | 3 => {
+                if !self.master_stopped.load(Ordering::Acquire) {
+                    self.receive_input(&[if arg == 2 { STOP } else { START }]);
+                    self.sync_slave_readiness();
+                    self.sync_master_readiness();
+                }
+            }
+            _ => return Err(FsError::InvalidData),
+        }
+        Ok(0)
     }
 
     /// Apply a new window size, signalling the foreground process group
@@ -1622,6 +1757,7 @@ impl Pty {
             slave_ever_opened: AtomicBool::new(false),
             master_closed: AtomicBool::new(false),
             packet: AtomicBool::new(false),
+            master_stopped: AtomicBool::new(false),
             master_writer: WriteLock::new(),
             slave_writer: WriteLock::new(),
         }
@@ -2100,7 +2236,7 @@ pub fn install_pty_signal_hook(hook: fn(u64, u32) -> bool) {
 /// Map an input byte to the signal its `c_cc` entry generates under ISIG:
 /// VINTR→SIGINT, VQUIT→SIGQUIT, VSUSP→SIGTSTP. `None` for non-signal bytes
 /// (and for an unset `c_cc[]` slot, which is 0).
-fn signal_for_cc(t: &Termios, b: u8) -> Option<u32> {
+pub(crate) fn signal_for_cc(t: &Termios, b: u8) -> Option<u32> {
     if b == 0 {
         None
     } else if b == t.cc(0) {
@@ -2397,11 +2533,17 @@ impl PtyMaster {
         self.hung_up.load(Ordering::Acquire)
     }
 
+    fn writer(&self) -> PtyWriter<'_> {
+        PtyWriter {
+            end: End::Master(&self.pty),
+        }
+    }
+
     fn poll_mask(&self) -> u32 {
         if self.hung_up() {
             HUNG_UP_MASK
         } else {
-            self.pty.master_poll_mask()
+            self.writer().polled(self.pty.master_poll_mask())
         }
     }
 }
@@ -2434,11 +2576,8 @@ impl FileOps for PtyMaster {
         // with no pending control event the byte is TIOCPKT_DATA and ordinary
         // output follows. (The flush/stop/start control packets are a
         // documented gap — see `Pty::packet`.)
-        // A pending control packet outranks everything, including the flow
-        // gate below. `n_tty_read` tests `pktstatus` at the very top of its
-        // loop, and it has to: the STOP packet exists precisely to announce
-        // that output stopped, so refusing to deliver it *because* output
-        // stopped would strand the reader waiting for news it already has.
+        // A pending control packet outranks the data: `n_tty_read` tests
+        // `pktstatus` at the very top of its loop.
         if self.pty.packet.load(Ordering::Acquire) && !buf.is_empty() {
             let status = self.pty.take_pkt();
             if status != 0 {
@@ -2446,19 +2585,11 @@ impl FileOps for PtyMaster {
                 return Box::pin(async move { Ok(1) });
             }
         }
-        // IXON/TCXONC flow control: while output is stopped the master sees
-        // no DATA, which is the whole point of ^S. Linux gates the transmit
-        // path on `tty->flow.stopped`; a flag that stopped nothing would be
-        // an accepted-and-discarded control.
-        if self.pty.input.lock().stopped && !self.pty.hung_up() {
-            return Box::pin(async move { Err(FsError::WouldBlock) });
-        }
         if self.pty.packet.load(Ordering::Acquire) {
             if buf.is_empty() {
                 return Box::pin(async move { Ok(0) });
             }
-            // The control status was already taken above, where it has to
-            // be so a STOP packet escapes the flow gate. Delivering it
+            // The control status was already taken above. Delivering it
             // alone is the point: a reader distinguishes a control event
             // from data by the packet being exactly one byte, so folding
             // data in behind it would make the two ambiguous.
@@ -2513,6 +2644,9 @@ impl FileOps for PtyMaster {
         if self.hung_up() {
             // `hung_up_tty_write`.
             return Box::pin(async { Err(FsError::Io(narf_block::BlockError::IOError)) });
+        }
+        if self.pty.master_stopped.load(Ordering::Acquire) && !buf.is_empty() {
+            return Box::pin(async { Err(FsError::WouldBlock) });
         }
         // A write stops early when the slave's queue is full, or once it has
         // echoed more than the master could hold: a short count, as from any
@@ -2581,8 +2715,8 @@ impl FileOps for PtyMaster {
         Some(self.pty.ctrl.lock().fg_pgrp)
     }
 
-    fn tty_write_lock(&self) -> Option<&WriteLock> {
-        Some(&self.pty.master_writer)
+    fn tty_write_lock(&self) -> Option<PtyWriter<'_>> {
+        Some(self.writer())
     }
 
     fn tty_hung_up(&self) -> bool {
@@ -2771,7 +2905,7 @@ impl FileOps for PtyMaster {
                 Ok(0)
             }
             TCFLSH => self.pty.flush_queues(arg),
-            TCXONC => self.pty.flow_control(arg),
+            TCXONC => self.pty.master_flow_control(arg),
             // TCSBRK / tcdrain: a PTY has no transmitter to drain and no
             // BREAK to send, so Linux's pty (which supplies no `break_ctl`)
             // waits for output to drain and returns success.
@@ -2948,11 +3082,17 @@ impl PtySlave {
             || self.pty.hangups.load(Ordering::Acquire) != self.opened_at
     }
 
+    fn writer(&self) -> PtyWriter<'_> {
+        PtyWriter {
+            end: End::Slave(&self.pty),
+        }
+    }
+
     fn poll_mask(&self) -> u32 {
         if self.hung_up() {
             HUNG_UP_MASK
         } else {
-            self.pty.slave_poll_mask()
+            self.writer().polled(self.pty.slave_poll_mask())
         }
     }
 }
@@ -3088,8 +3228,18 @@ impl FileOps for PtySlave {
         if buf.is_empty() {
             return Box::pin(async move { Ok(0) });
         }
+        // `pty_write` takes nothing while output is stopped, and the echo that
+        // waited goes first.
+        let echo = {
+            let mut state = self.pty.input.lock();
+            (!state.stopped).then(|| state.take_echo(Vec::new()))
+        };
+        let Some(echo) = echo else {
+            return Box::pin(async { Err(FsError::WouldBlock) });
+        };
         let consumed = {
             let t = *self.pty.termios.lock();
+            self.pty.put_echo(&t, &echo);
             let mut out = self.pty.output.lock();
             self.pty
                 .slave_tx_to_master
@@ -3422,8 +3572,8 @@ impl FileOps for PtySlave {
         Some(self.pty.ctrl.lock().fg_pgrp)
     }
 
-    fn tty_write_lock(&self) -> Option<&WriteLock> {
-        Some(&self.pty.slave_writer)
+    fn tty_write_lock(&self) -> Option<PtyWriter<'_>> {
+        Some(self.writer())
     }
 
     fn tty_hung_up(&self) -> bool {
@@ -3930,154 +4080,4 @@ pub fn __reset_for_test() {
     *BOOT_DEVPTS.lock() = None;
     ALL_PTYS.lock().clear();
     PTY_COUNT.store(0, Ordering::Relaxed);
-}
-
-/// TCXONC flow-control decision matching Linux: 0 stops output, 1 restarts
-/// output, 2 stops input, 3 restarts input, and any other argument is
-/// EINVAL. Restarting an already-running direction is a successful no-op
-/// rather than a state toggle.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PtyTcxoncArgInput {
-    /// arg.
-    pub arg: u32,
-    /// output stopped.
-    pub output_stopped: bool,
-    /// input stopped.
-    pub input_stopped: bool,
-}
-
-/// Outcome of the TCXONC argument decision core.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PtyTcxoncArgDecision {
-    /// StopOutput.
-    StopOutput,
-    /// StartOutput.
-    StartOutput,
-    /// StopInput.
-    StopInput,
-    /// StartInput.
-    StartInput,
-    /// NoOp.
-    NoOp,
-    /// RefuseEinval.
-    RefuseEinval,
-}
-
-/// Decide the pty tcxonc arg outcome. Rules are ordered: the first matching
-/// guard wins, so refusal and deferral states take precedence over the
-/// admitting outcome.
-#[allow(dead_code)]
-pub fn decide_pty_tcxonc_arg(input: PtyTcxoncArgInput) -> PtyTcxoncArgDecision {
-    if input.arg > 3 {
-        return PtyTcxoncArgDecision::RefuseEinval;
-    }
-    if input.arg == 0 && input.output_stopped {
-        return PtyTcxoncArgDecision::NoOp;
-    }
-    if input.arg == 1 && !input.output_stopped {
-        return PtyTcxoncArgDecision::NoOp;
-    }
-    if input.arg == 0 {
-        return PtyTcxoncArgDecision::StopOutput;
-    }
-    if input.arg == 1 {
-        return PtyTcxoncArgDecision::StartOutput;
-    }
-    if input.arg == 2 {
-        return PtyTcxoncArgDecision::StopInput;
-    }
-    PtyTcxoncArgDecision::StartInput
-}
-
-/// Stable numeric code for logging and fixture comparison.
-#[allow(dead_code)]
-pub fn pty_tcxonc_arg_decision_code(decision: PtyTcxoncArgDecision) -> u32 {
-    match decision {
-        PtyTcxoncArgDecision::StopOutput => 0,
-        PtyTcxoncArgDecision::StartOutput => 1,
-        PtyTcxoncArgDecision::StopInput => 2,
-        PtyTcxoncArgDecision::StartInput => 3,
-        PtyTcxoncArgDecision::NoOp => 4,
-        PtyTcxoncArgDecision::RefuseEinval => 5,
-    }
-}
-
-/// Whether the decision refuses the request outright.
-#[allow(dead_code)]
-pub fn pty_tcxonc_arg_is_refusal(decision: PtyTcxoncArgDecision) -> bool {
-    matches!(decision, PtyTcxoncArgDecision::RefuseEinval)
-}
-
-#[cfg(test)]
-mod pty_tcxonc_arg_wave3700_tests {
-    use super::*;
-
-    #[test]
-    fn pty_tcxonc_arg_decision_table() {
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 4,
-                output_stopped: false,
-                input_stopped: false
-            }),
-            PtyTcxoncArgDecision::RefuseEinval
-        );
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 0,
-                output_stopped: true,
-                input_stopped: false
-            }),
-            PtyTcxoncArgDecision::NoOp
-        );
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 1,
-                output_stopped: false,
-                input_stopped: false
-            }),
-            PtyTcxoncArgDecision::NoOp
-        );
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 0,
-                output_stopped: false,
-                input_stopped: false
-            }),
-            PtyTcxoncArgDecision::StopOutput
-        );
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 1,
-                output_stopped: true,
-                input_stopped: false
-            }),
-            PtyTcxoncArgDecision::StartOutput
-        );
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 2,
-                output_stopped: false,
-                input_stopped: false
-            }),
-            PtyTcxoncArgDecision::StopInput
-        );
-        assert_eq!(
-            decide_pty_tcxonc_arg(PtyTcxoncArgInput {
-                arg: 3,
-                output_stopped: false,
-                input_stopped: true
-            }),
-            PtyTcxoncArgDecision::StartInput
-        );
-        assert_eq!(
-            pty_tcxonc_arg_decision_code(PtyTcxoncArgDecision::StopOutput),
-            0
-        );
-        assert!(pty_tcxonc_arg_is_refusal(
-            PtyTcxoncArgDecision::RefuseEinval
-        ));
-    }
 }

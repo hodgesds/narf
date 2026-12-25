@@ -536,6 +536,7 @@ pub fn release_pid(pid: ProcessId) {
     // state, and a row left behind hands the next occupant of this pid a
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
+    handlers::cad_pid_released(raw);
     PID_IDR.lock().remove(raw);
 }
 
