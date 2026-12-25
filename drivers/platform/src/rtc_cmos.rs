@@ -41,7 +41,7 @@ use narf_filesystem::rtc_class::{
     errno::{EINVAL, ERANGE},
     month_days, tm_to_time64, RtcHardware,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
 use narf_power::pm_trace::{self, MagicTime};
 
@@ -68,8 +68,41 @@ struct State {
     alarm_expires: i64,
 }
 
-/// `rtc_lock`: the CMOS index/data port pair, and the driver's state.
-static CMOS_LOCK: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+/// The driver's state and, inside it, `rtc_lock`.
+struct CmosLock(IrqSafeSpinLock<State>);
+
+impl CmosLock {
+    fn lock(&self) -> CmosGuard<'_> {
+        let state = self.0.lock();
+        CmosGuard {
+            _ports: cmos::RTC_LOCK.lock(),
+            state,
+        }
+    }
+}
+
+/// [`CmosLock`], held. Dropped in this order.
+struct CmosGuard<'a> {
+    _ports: IrqSafeSpinLockGuard<'static, ()>,
+    state: IrqSafeSpinLockGuard<'a, State>,
+}
+
+impl core::ops::Deref for CmosGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl core::ops::DerefMut for CmosGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+/// `rtc_lock`: the CMOS index/data port pair, which firmware methods use too
+/// ([`cmos::RTC_LOCK`]), and the driver's state.
+static CMOS_LOCK: CmosLock = CmosLock(IrqSafeSpinLock::new(State {
     suspend_ctrl: None,
     saved_alarm: cmos::AlarmRegs {
         second: None,
@@ -79,7 +112,7 @@ static CMOS_LOCK: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
         month: None,
     },
     alarm_expires: 0,
-});
+}));
 
 /// Whether the driver is bound, and so has the ACPI RTC event.
 static BOUND: AtomicBool = AtomicBool::new(false);

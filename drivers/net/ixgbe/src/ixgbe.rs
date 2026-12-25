@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
 use narf_io::{alloc_coherent, DmaBuffer};
-use narf_ipc::{channel, Consumer, Producer, TrySendError};
+use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::{Frame, L4CsumKind, TxMeta, RX_RING_N, TX_RING_N};
@@ -1587,7 +1587,7 @@ impl Ixgbe {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         // Per-queue TX channels, only for multi-TX-queue configs:
-        // the dispatcher round-robins stack frames across them and
+        // the dispatcher hands each stack frame to its flow's queue and
         // each queue's TX pump drains its own. Single-TX-queue
         // setups keep the direct pump (see `spawn_pumps`), so no
         // per-queue channel exists there at all.
@@ -4721,13 +4721,19 @@ fn spawn_pumps(
     // carrier publisher. Other MACs keep queue 0's pump as the
     // observer.
     let link_task = device.mac_info.lock().kind != link::MacKind::Other;
+    // The receive queues are polled, without interrupts that would name their
+    // CPUs. Every such pump keeps its CPU busy, so all of a device share one.
+    let rx_spec = narf_net::napi::polled_pump_spec();
     for q in 0..cfg.num_rx {
         let d = device.clone();
         // Only one publisher for carrier transitions.
         let observe_link = q == 0 && !link_task;
-        narf_scheduler::spawn(async move {
-            ixgbe_rx_pump(d, q, observe_link).await;
-        });
+        narf_scheduler::spawn_with_spec(
+            async move {
+                ixgbe_rx_pump(d, q, observe_link).await;
+            },
+            rx_spec,
+        );
     }
     if cfg.num_tx == 1 {
         // Single TX queue keeps the direct pump: the stack channel
@@ -5061,41 +5067,33 @@ impl narf_net::watchdog::NetdevWatchdog for Ixgbe {
     }
 }
 
-/// Round-robin TX dispatcher for multi-queue setups: moves frames
-/// from the stack-facing channel to per-queue channels, one queue
-/// per frame. No flow steering — queue choice is position, not
-/// hash (RSS steering is `configure_rss`'s job and stays opt-in);
-/// ordering across queues is NOT preserved, matching multi-queue
-/// TX semantics. A full target queue is skipped for the next one;
-/// all-full yields and retries rather than dropping.
+/// `skb_tx_hash`: the transmit queue of a frame's flow, one of `n`. Its frames
+/// all take the same one, so the queues, whose pumps run on any CPU, cannot
+/// reorder a flow.
+fn tx_queue_of_flow(frame: &[u8], n: usize) -> usize {
+    let ethertype = match frame.get(12..14) {
+        Some(b) => u16::from_be_bytes([b[0], b[1]]),
+        None => 0,
+    };
+    let hash = narf_net::rps::skb_get_hash_symmetric(frame, 14, ethertype);
+    // `reciprocal_scale`.
+    ((u64::from(hash) * n as u64) >> 32) as usize
+}
+
+/// TX dispatcher for multi-queue setups: moves frames from the
+/// stack-facing channel to the per-queue channel of their flow. A full
+/// target queue holds the dispatcher until its pump has made room.
 async fn ixgbe_tx_dispatch(
     mut stack_cons: Consumer<Frame, TX_RING_N>,
     prods: &mut [Producer<Frame, TX_RING_N>],
 ) {
-    let n = prods.len();
-    if n == 0 {
+    if prods.is_empty() {
         return;
     }
-    let mut next = 0usize;
-    while let Ok(mut frame) = stack_cons.recv().await {
-        // Labeled break, not a `placed` flag: the flag's value correlates
-        // with whether `frame` was moved, which the borrow checker cannot
-        // track across the retry loop (E0382). The moved path exits the
-        // loop outright, so every path that reaches the next retry still
-        // owns `frame` (recovered from Full/Closed).
-        'place: loop {
-            for _ in 0..n {
-                let q = next;
-                next = (next + 1) % n;
-                match prods[q].try_send(frame) {
-                    Ok(()) => break 'place,
-                    Err(TrySendError::Full(f)) | Err(TrySendError::Closed(f)) => {
-                        frame = f;
-                    }
-                }
-            }
-            narf_scheduler::yield_now().await;
-        }
+    while let Ok(frame) = stack_cons.recv().await {
+        let q = tx_queue_of_flow(frame.payload(), prods.len());
+        // Fails only once the queue's pump is gone; the frame goes with it.
+        let _ = prods[q].send(frame).await;
     }
 }
 
@@ -5265,4 +5263,46 @@ mod w2l5_ixgbe_ptp_tests {
         assert_eq!(timinca_word(-1), Some(1 | (1 << 31)));
         assert_eq!(timinca_word(MAX_PPB + 1), None);
     }
+}
+
+mod tx_steering_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A flow keeps its transmit queue, whatever it sends, and flows spread
+    /// over all of them (`skb_tx_hash`).
+    fn smoke_ixgbe_tx_flow_keeps_its_queue() -> TestResult {
+        const QUEUES: usize = 4;
+        let frame = |port: u16, fill: u8| {
+            let mut f = [fill; 64];
+            f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            f[14..34].copy_from_slice(&[
+                0x45, 0, 0, 50, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+            ]);
+            f[34..36].copy_from_slice(&port.to_be_bytes());
+            f[36..38].copy_from_slice(&53u16.to_be_bytes());
+            f
+        };
+        let mut used = [false; QUEUES];
+        for port in 1024..1280 {
+            let q = tx_queue_of_flow(&frame(port, 0), QUEUES);
+            if q >= QUEUES {
+                return TestResult::Fail("ixgbe TX queue out of range");
+            }
+            if q != tx_queue_of_flow(&frame(port, 0xff), QUEUES) {
+                return TestResult::Fail("ixgbe TX queue depends on the payload");
+            }
+            used[q] = true;
+        }
+        // 256 flows miss one of four queues with a chance of 1 in 10^31.
+        if used.contains(&false) {
+            return TestResult::Fail("ixgbe TX flows do not spread over the queues");
+        }
+        // Shorter than an Ethernet header: any queue, but no fault.
+        if tx_queue_of_flow(&[0; 4], QUEUES) >= QUEUES {
+            return TestResult::Fail("ixgbe TX queue of a runt out of range");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_flow_keeps_its_queue);
 }

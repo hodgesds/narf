@@ -435,7 +435,9 @@ pub fn install_all() -> usize {
     }
     if total > 0 && !DRAIN_SPAWNED.swap(true, Ordering::AcqRel) {
         acpi_work::register_source(|| run_pending() != 0);
-        narf_scheduler::spawn(drain_task());
+        // On its own stack: an `_EVT` method sleeps, and waits for the methods
+        // of other tasks (`acpi_gpio_irq_handler_threaded` is a kthread).
+        narf_scheduler::spawn_stackful(drain_task());
     }
     total
 }

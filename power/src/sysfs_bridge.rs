@@ -686,9 +686,11 @@ impl BatterySupply {
                     narf_filesystem::uevent::UeventAction::Change,
                 );
             }
+            // A swap, not a store: a change that found the event still queued
+            // is visible to the look below.
             supply
                 .event_queued
-                .store(false, core::sync::atomic::Ordering::Release);
+                .swap(false, core::sync::atomic::Ordering::AcqRel);
             if supply
                 .cache
                 .generation

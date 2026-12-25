@@ -2466,7 +2466,7 @@ pub async fn try_bind_ncm_already_addressed(
         g[idx].iface_name = assigned;
         g[idx].pump_running = true;
     }
-    narf_scheduler::spawn(async move {
+    crate::giveback::spawn_giveback(xhci_dev.id(), async move {
         ncm_rx_pump(idx).await;
     });
     Ok(idx)

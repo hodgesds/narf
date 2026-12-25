@@ -27,10 +27,14 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll};
 
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{AmlError, NodeKind};
@@ -44,6 +48,9 @@ pub(crate) enum ExecutionOwner {
 }
 
 pub(crate) fn execution_owner() -> ExecutionOwner {
+    // The timer may move a kernel task to another CPU between the lookup of the
+    // CPU and that of its task.
+    let _stay = narf_scheduler::preempt_disable();
     let task = narf_scheduler::current_task_id().raw();
     if task == 0 {
         ExecutionOwner::BootCpu(narf_lib::percpu::current_cpu())
@@ -68,10 +75,16 @@ pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
 /// Runtime state for a single AML Mutex object.
 pub struct MutexState {
     pub path: String,
+    /// `SyncLevel` of the declaration.
     pub sync_level: u8,
     /// These two fields are published/released together under MUTEXES.
     owner: Option<ExecutionOwner>,
     depth: u32,
+    /// `original_sync_level`: the owner's level before it took the mutex.
+    outer_level: u8,
+    /// Position in the owner's `acquired_mutex_list`: the highest is its head.
+    /// 0 for a mutex taken outside AML (`acpi_acquire_global_lock`).
+    acquired: u64,
 }
 
 impl core::fmt::Debug for MutexState {
@@ -122,67 +135,280 @@ impl core::fmt::Debug for NotifyEntry {
 
 static MUTEXES: IrqSafeSpinLock<Vec<MutexState>> = IrqSafeSpinLock::new(Vec::new());
 static EVENTS: IrqSafeSpinLock<Vec<EventState>> = IrqSafeSpinLock::new(Vec::new());
-static EVALUATIONS: IrqSafeSpinLock<Vec<(ExecutionOwner, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static EVALUATIONS: IrqSafeSpinLock<Evaluations> = IrqSafeSpinLock::new(Evaluations {
+    running: Vec::new(),
+    closed: None,
+});
 static HANDLERS: IrqSafeSpinLock<Vec<NotifyEntry>> = IrqSafeSpinLock::new(Vec::new());
 
-/// An interpreter thread's acquired-mutex lifetime. Nested public evaluation
-/// reentry shares the owner's depth and cannot release an outer method's locks.
-/// The guard is not Send: its synchronous evaluation stays on this task.
+/// `struct acpi_thread_state`, one per owner that is evaluating AML.
+#[derive(Debug)]
+struct Evaluation {
+    owner: ExecutionOwner,
+    /// Live [`EvaluationScope`]s.
+    depth: u32,
+    /// `current_sync_level` of the innermost evaluation.
+    sync_level: u8,
+}
+
+#[derive(Debug)]
+struct Evaluations {
+    running: Vec<Evaluation>,
+    /// Set from [`stop_evaluations`] to [`allow_evaluations`].
+    closed: Option<Closed>,
+}
+
+/// Who may begin an evaluation while a system sleep has the other CPUs parked.
+#[derive(Clone, Copy, Debug)]
+struct Closed {
+    /// The task that puts the system to sleep, and its CPU.
+    owner: ExecutionOwner,
+    cpu: usize,
+    /// It still waits for the evaluations that run. Then no other task begins
+    /// one, not even on `cpu`, which it could still leave.
+    draining: bool,
+}
+
+impl Evaluations {
+    /// Whether `owner`, which evaluates nothing yet, may begin now.
+    /// `synchronous`: it cannot sleep, so it is done before its CPU does
+    /// anything else, and the sleeping system need not wait for it.
+    fn admits(&self, owner: ExecutionOwner, synchronous: bool) -> bool {
+        self.closed.is_none_or(|closed| {
+            closed.owner == owner
+                || (closed.cpu == narf_lib::percpu::current_cpu()
+                    && (synchronous || !closed.draining))
+        })
+    }
+}
+
+/// Tasks asleep until a Mutex or method mutex is free, an Event is signaled, or
+/// evaluations are allowed again.
+static WAITERS: WaitQueue = WaitQueue::new();
+/// [`WAITERS`]' only event.
+const CHANGED: u32 = 1;
+/// Counts what [`WAITERS`] wait for, so that nothing is missed between a
+/// failed attempt and going to sleep.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// A Mutex or method mutex was freed, or an Event signaled.
+pub(crate) fn released() {
+    CHANGES.fetch_add(1, Ordering::AcqRel);
+    WAITERS.wake(CHANGED);
+}
+
+/// One evaluation: it holds the interpreter ([`crate::interpreter`]), its own
+/// sync level, and, if it is the owner's outermost, everything the methods
+/// acquired and did not release. Nested public evaluation reentry shares the
+/// owner's depth and cannot release an outer method's locks. The guard is not
+/// Send: its synchronous evaluation stays on this task.
 pub(crate) struct EvaluationScope {
     owner: ExecutionOwner,
+    /// The sync level of the evaluation around this one.
+    outer_level: u8,
+    interpreter: Option<crate::interpreter::Entered>,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
-pub(crate) fn evaluation_scope() -> EvaluationScope {
-    evaluation_scope_for_owner(execution_owner())
+pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
+    let mut scope = begin_evaluation()?;
+    scope.interpreter = Some(crate::interpreter::enter()?);
+    Ok(scope)
+}
+
+/// An [`EvaluationScope`] without the interpreter. Waits while a system sleep
+/// has evaluations stopped ([`stop_evaluations`]), unless the caller is in one.
+pub(crate) fn begin_evaluation() -> Result<EvaluationScope, AmlError> {
+    /// The queue wakes the task; this only bounds one sleep.
+    const RECHECK_MS: u64 = 1_000;
+
+    let owner = execution_owner();
+    if let Some(scope) = try_begin_evaluation(owner, false) {
+        return Ok(scope);
+    }
+    let synchronous =
+        !may_leave_cpu() || narf_scheduler::stackful::current_stackful_waker().is_none();
+    loop {
+        if let Some(scope) = try_begin_evaluation(owner, synchronous) {
+            return Ok(scope);
+        }
+        // No limit: the system may sleep for days.
+        let soon = narf_time::Deadline::after_ms(RECHECK_MS);
+        if !sleep_on(&WAITERS, CHANGED, soon, || {
+            EVALUATIONS.lock().admits(owner, synchronous)
+        }) {
+            break;
+        }
+    }
+    // On another CPU than the one that stays. That CPU will not park with this
+    // task spinning on it, so the system sleep gives up and lets it on.
+    let mut scope = None;
+    let mut spins = 0u32;
+    narf_scheduler::responsive_spin_until(
+        || {
+            // A caller with interrupts masked takes no shootdown IPI.
+            if spins & 0xFF == 0 {
+                narf_lib::sync::service_masked_spin();
+            }
+            spins = spins.wrapping_add(1);
+            scope = try_begin_evaluation(owner, synchronous);
+            scope.is_some()
+        },
+        narf_time::Deadline::after_ms(crate::interpreter::WAIT_MS),
+    );
+    scope.ok_or(AmlError::ExecutionLimit)
 }
 
 fn evaluation_scope_for_owner(owner: ExecutionOwner) -> EvaluationScope {
+    try_begin_evaluation(owner, false).expect("evaluations are stopped")
+}
+
+fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<EvaluationScope> {
     let mut evaluations = EVALUATIONS.lock();
-    if let Some((_, depth)) = evaluations.iter_mut().find(|(id, _)| *id == owner) {
+    let running = evaluations.running.iter_mut().find(|e| e.owner == owner);
+    let outer_level = if let Some(entry) = running {
         // Firmware's method/nesting bounds are many orders below this limit.
-        *depth = depth
+        entry.depth = entry
+            .depth
             .checked_add(1)
             .expect("AML evaluation scope depth overflow");
+        // ACPICA creates a thread state for each evaluation from outside AML.
+        core::mem::replace(&mut entry.sync_level, 0)
     } else {
-        evaluations.push((owner, 1));
-    }
-    EvaluationScope {
+        if !evaluations.admits(owner, synchronous) {
+            return None;
+        }
+        evaluations.running.push(Evaluation {
+            owner,
+            depth: 1,
+            sync_level: 0,
+        });
+        0
+    };
+    Some(EvaluationScope {
         owner,
+        outer_level,
+        interpreter: None,
         _not_send: core::marker::PhantomData,
+    })
+}
+
+/// The caller is about to park the other CPUs for a system sleep. Wait, for at
+/// most `limit_ms`, until no other task evaluates AML, and let none begin: one
+/// that sleeps in a method on a parked CPU keeps the method's mutex, for which
+/// `_PTS` and `_WAK` would then wait in vain. Linux needs none of this. It
+/// evaluates the platform's methods while every CPU runs.
+///
+/// Call [`cpus_are_parked`] when they are, and [`allow_evaluations`] when they
+/// run again or could not be parked. After an error, which is
+/// [`AmlError::ExecutionLimit`] when the time is up, evaluations are allowed.
+pub fn stop_evaluations(limit_ms: u64) -> Result<(), AmlError> {
+    let owner = execution_owner();
+    {
+        let mut evaluations = EVALUATIONS.lock();
+        if evaluations.closed.is_some() {
+            return Err(AmlError::ExecutionLimit);
+        }
+        evaluations.closed = Some(Closed {
+            owner,
+            cpu: narf_lib::percpu::current_cpu(),
+            draining: true,
+        });
+    }
+    let idle = wait_until(u16::MAX, narf_time::Deadline::after_ms(limit_ms), || {
+        let mut evaluations = EVALUATIONS.lock();
+        // This wait may have moved the caller.
+        if let Some(closed) = evaluations.closed.as_mut() {
+            closed.cpu = narf_lib::percpu::current_cpu();
+        }
+        Ok(evaluations.running.iter().all(|e| e.owner == owner))
+    });
+    if let Err(error) = idle {
+        allow_evaluations();
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// After [`stop_evaluations`]: only the caller's CPU still runs, so its tasks
+/// may evaluate AML again. None of them can end up on a parked one.
+pub fn cpus_are_parked() {
+    if let Some(closed) = EVALUATIONS.lock().closed.as_mut() {
+        closed.draining = false;
+    }
+    released();
+}
+
+/// Undo [`stop_evaluations`]; does nothing without it.
+pub fn allow_evaluations() {
+    let closed = EVALUATIONS.lock().closed.take();
+    if closed.is_some() {
+        released();
     }
 }
 
 impl Drop for EvaluationScope {
     fn drop(&mut self) {
+        let stopping;
         let outermost = {
             let mut evaluations = EVALUATIONS.lock();
-            let Some(index) = evaluations.iter().position(|(id, _)| *id == self.owner) else {
+            stopping = evaluations.closed.is_some();
+            let running = &mut evaluations.running;
+            let Some(index) = running.iter().position(|e| e.owner == self.owner) else {
                 return;
             };
-            let depth = &mut evaluations[index].1;
-            *depth -= 1;
-            if *depth != 0 {
+            let entry = &mut running[index];
+            entry.depth -= 1;
+            entry.sync_level = self.outer_level;
+            if entry.depth != 0 {
                 false
             } else {
-                evaluations.swap_remove(index);
+                running.swap_remove(index);
                 true
             }
         };
-        if outermost {
-            // No evaluation-list lock is held while taking the mutex table.
-            // ACPICA acpi_ex_release_all_mutexes: terminal error paths may
-            // bypass AML Release, so clear every depth of this owner only.
-            for mutex in MUTEXES.lock().iter_mut() {
-                if mutex.owner == Some(self.owner) {
-                    mutex.depth = 0;
-                    mutex.owner = None;
-                    if mutex.path == GLOBAL_LOCK {
-                        narf_acpi::global_lock::release();
-                    }
+        if !outermost {
+            return;
+        }
+        // No evaluation-list lock is held while taking the mutex table.
+        // ACPICA acpi_ex_release_all_mutexes: terminal error paths may
+        // bypass AML Release, so clear every depth of this owner only.
+        let mut freed = false;
+        for mutex in MUTEXES.lock().iter_mut() {
+            if mutex.owner == Some(self.owner) {
+                mutex.depth = 0;
+                mutex.owner = None;
+                freed = true;
+                if mutex.path == GLOBAL_LOCK {
+                    narf_acpi::global_lock::release();
                 }
             }
         }
+        // `stopping`: a system sleep waits for this evaluation.
+        if freed || stopping {
+            released();
+        }
+        drop(self.interpreter.take());
+        run_notifies(self.owner);
+    }
+}
+
+/// `walk_state->thread->current_sync_level` of the caller's evaluation.
+pub(crate) fn sync_level() -> u8 {
+    let owner = execution_owner();
+    EVALUATIONS
+        .lock()
+        .running
+        .iter()
+        .find(|e| e.owner == owner)
+        .map_or(0, |e| e.sync_level)
+}
+
+pub(crate) fn set_sync_level(level: u8) {
+    let owner = execution_owner();
+    let mut evaluations = EVALUATIONS.lock();
+    if let Some(entry) = evaluations.running.iter_mut().find(|e| e.owner == owner) {
+        entry.sync_level = level;
     }
 }
 
@@ -200,20 +426,25 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
     }
     // Validate namespace kind; `\_GL` is predefined whether or not a
     // namespace was parsed.
-    if path != GLOBAL_LOCK {
+    let sync_level = if path == GLOBAL_LOCK {
+        0
+    } else {
         let node = crate::find_node(path).ok_or(AmlError::Truncated)?;
         if node.kind != NodeKind::Mutex {
             return Err(AmlError::Truncated);
         }
-    }
+        node.method_flags & 0x0F
+    };
     let mut g = MUTEXES.lock();
     // Double-check (benign on single-CPU but good hygiene).
     if !g.iter().any(|m| m.path == path) {
         g.push(MutexState {
             path: String::from(path),
-            sync_level: 0,
+            sync_level,
             owner: None,
             depth: 0,
+            outer_level: 0,
+            acquired: 0,
         });
     }
     Ok(())
@@ -250,10 +481,50 @@ pub(crate) fn may_leave_cpu() -> bool {
         && narf_scheduler::preempt_count() == 0
 }
 
-/// Let other tasks of this CPU run when the caller has a stack of its own;
-/// does nothing for a plain executor poll or boot code.
-fn own_stack_yield() -> bool {
-    may_leave_cpu() && narf_scheduler::cooperative_yield()
+/// Drive `future` to its end with the calling task asleep in between. `None`,
+/// with nothing done, if the caller cannot sleep: interrupts masked (a lock
+/// may be held), an interrupt handler, preemption disabled, or no stack of its
+/// own.
+fn park<F: Future>(future: F) -> Option<F::Output> {
+    if !may_leave_cpu() {
+        return None;
+    }
+    let waker = narf_scheduler::stackful::current_stackful_waker()?;
+    let mut future = core::pin::pin!(future);
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return Some(output);
+        }
+        // SAFETY: `current_stackful_waker` returned this task's waker, so it
+        // runs on its own stack under its executor; what the future waits for
+        // holds that waker and makes the task runnable again.
+        unsafe { narf_scheduler::stackful::yield_current_stackful() };
+    }
+}
+
+/// Put the calling task to sleep until `queue` is woken with `event`, `ready`
+/// holds, or `deadline` passes. False if the caller cannot sleep.
+pub(crate) fn sleep_on(
+    queue: &WaitQueue,
+    event: u32,
+    deadline: narf_time::Deadline,
+    ready: impl Fn() -> bool,
+) -> bool {
+    let id = {
+        let _stay = narf_scheduler::preempt_disable();
+        narf_scheduler::current_task_id().raw()
+    };
+    let woken = core::future::poll_fn(|cx: &mut Context<'_>| {
+        queue
+            .arm(id, event, cx.waker(), || if ready() { event } else { 0 })
+            .map(|_| ())
+    });
+    let slept = park(narf_time::timeout(deadline, woken)).is_some();
+    if slept {
+        queue.disarm(id);
+    }
+    slept
 }
 
 /// Whether `owner` holds something another AML task may wait for: a mutex
@@ -267,7 +538,7 @@ fn holds_aml_lock(owner: ExecutionOwner) -> bool {
 /// included. A system sleep waits for it (`narf_power::freezer`): the platform
 /// methods it then runs could not get a mutex from a task that no longer runs.
 pub fn evaluating() -> bool {
-    !EVALUATIONS.lock().is_empty()
+    !EVALUATIONS.lock().running.is_empty()
 }
 
 /// A CPU already running its other tasks under a [`contention_yield`].
@@ -319,7 +590,13 @@ pub fn wait_for_tasks(timeout_ms: u64, mut done: impl FnMut() -> bool) -> bool {
     )
 }
 
-fn wait_until(
+/// A task asleep for a Mutex or Event looks again this often even without a
+/// wake: the firmware gives the global lock back without one here.
+const LOOK_AGAIN_MS: u64 = 10;
+
+/// `acpi_ex_system_wait_mutex` / `acpi_ex_system_wait_semaphore`: try once,
+/// and only if that fails wait, with the interpreter released.
+pub(crate) fn wait_until(
     timeout_ms: u16,
     deadline: narf_time::Deadline,
     mut attempt: impl FnMut() -> Result<bool, AmlError>,
@@ -327,6 +604,40 @@ fn wait_until(
     let ready = attempt()?;
     if ready || timeout_ms == 0 {
         return Ok(ready);
+    }
+    let outcome = crate::interpreter::unlocked(|| wait_unlocked(deadline, &mut attempt))?;
+    outcome.unwrap_or(if timeout_ms == u16::MAX {
+        Err(AmlError::ExecutionLimit)
+    } else {
+        Ok(false)
+    })
+}
+
+/// The wait of [`wait_until`]. `None` when the deadline passed.
+fn wait_unlocked(
+    deadline: narf_time::Deadline,
+    attempt: &mut impl FnMut() -> Result<bool, AmlError>,
+) -> Option<Result<bool, AmlError>> {
+    loop {
+        let seen = CHANGES.load(Ordering::Acquire);
+        match attempt() {
+            Ok(false) => {}
+            result => return Some(result),
+        }
+        if deadline.expired() {
+            return None;
+        }
+        let soon = narf_time::Deadline::after_ms(LOOK_AGAIN_MS);
+        let until = if soon.remaining_cycles() < deadline.remaining_cycles() {
+            soon
+        } else {
+            deadline
+        };
+        if !sleep_on(&WAITERS, CHANGED, until, || {
+            CHANGES.load(Ordering::Acquire) != seen
+        }) {
+            break;
+        }
     }
     let mut outcome = None;
     narf_scheduler::responsive_spin_until(
@@ -344,11 +655,7 @@ fn wait_until(
         },
         deadline,
     );
-    outcome.unwrap_or(if timeout_ms == u16::MAX {
-        Err(AmlError::ExecutionLimit)
-    } else {
-        Ok(false)
-    })
+    outcome
 }
 
 fn wait_deadline(timeout_ms: u16) -> narf_time::Deadline {
@@ -393,7 +700,8 @@ pub fn acquire(path: &str, timeout_ms: u16) -> Result<bool, AmlError> {
     })
 }
 
-fn release_owned(path: &str, owner: ExecutionOwner) -> Result<(), AmlError> {
+/// `Ok(true)` if that was the last level and the mutex is free now.
+fn release_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError> {
     let mut mutexes = MUTEXES.lock();
     let mutex = mutexes
         .iter_mut()
@@ -409,13 +717,87 @@ fn release_owned(path: &str, owner: ExecutionOwner) -> Result<(), AmlError> {
             narf_acpi::global_lock::release();
         }
     }
-    Ok(())
+    let free = mutex.depth == 0;
+    drop(mutexes);
+    if free {
+        released();
+    }
+    Ok(free)
 }
 
 /// Only the real owner can decrement recursion or release this Mutex.
 pub fn release(path: &str) -> Result<(), AmlError> {
     ensure_mutex(path)?;
-    release_owned(path, execution_owner())
+    release_owned(path, execution_owner()).map(|_| ())
+}
+
+/// The AML `Acquire` operator (`acpi_ex_acquire_mutex`): as [`acquire`], in
+/// the order the sync levels give. A mutex below the caller's current level
+/// is refused with [`AmlError::MutexOrder`].
+pub(crate) fn acquire_in_method(path: &str, timeout_ms: u16) -> Result<bool, AmlError> {
+    static ACQUIRED: AtomicU64 = AtomicU64::new(1);
+    ensure_mutex(path)?;
+    let current = sync_level();
+    let level = MUTEXES
+        .lock()
+        .iter()
+        .find(|m| m.path == path)
+        .map(|m| m.sync_level)
+        .ok_or(AmlError::Truncated)?;
+    if current > level {
+        return Err(AmlError::MutexOrder);
+    }
+    if !acquire(path, timeout_ms)? {
+        return Ok(false);
+    }
+    let first = {
+        let mut mutexes = MUTEXES.lock();
+        let mutex = mutexes
+            .iter_mut()
+            .find(|m| m.path == path)
+            .ok_or(AmlError::Truncated)?;
+        let first = mutex.depth == 1;
+        if first {
+            mutex.outer_level = current;
+            mutex.acquired = ACQUIRED.fetch_add(1, Ordering::Relaxed);
+        }
+        first
+    };
+    if first {
+        set_sync_level(level);
+    }
+    Ok(true)
+}
+
+/// The AML `Release` operator (`acpi_ex_release_mutex`): the mutex has to be
+/// at the caller's current level, and freeing it takes the caller back to the
+/// level it had before the mutex it acquired last.
+pub(crate) fn release_in_method(path: &str) -> Result<(), AmlError> {
+    ensure_mutex(path)?;
+    let owner = execution_owner();
+    let current = sync_level();
+    let previous = {
+        let mutexes = MUTEXES.lock();
+        let mutex = mutexes
+            .iter()
+            .find(|m| m.path == path)
+            .ok_or(AmlError::Truncated)?;
+        if mutex.owner != Some(owner) {
+            return Err(AmlError::OperandValue);
+        }
+        if mutex.sync_level != current {
+            return Err(AmlError::MutexOrder);
+        }
+        mutexes
+            .iter()
+            .filter(|m| m.owner == Some(owner))
+            .max_by_key(|m| m.acquired)
+            .map_or(0, |m| m.outer_level)
+    };
+    if release_owned(path, owner)? {
+        set_sync_level(previous);
+    }
+    Ok(())
 }
 
 /// `acpi_acquire_global_lock(timeout)`: the global lock for a non-AML
@@ -458,6 +840,8 @@ pub fn signal(path: &str) -> Result<(), AmlError> {
         let signals = e.signaled.load(Ordering::Relaxed);
         e.signaled
             .store(signals.saturating_add(1), Ordering::Release);
+        drop(g);
+        released();
         Ok(())
     } else {
         Err(AmlError::Truncated)
@@ -523,6 +907,71 @@ pub fn dispatch_notify(target_path: &str, value: u64) {
     }
 }
 
+/// Most notifications one evaluation can have waiting or cause in a row.
+/// ACPICA queues each on `kacpi_notify_wq`; a method that notifies in a loop,
+/// or a handler whose method notifies its own device, must not run for ever:
+/// what is beyond this is dropped.
+const MAX_NOTIFIES: usize = 256;
+
+/// The notifications of the methods an owner is evaluating.
+#[derive(Debug)]
+struct Notifies {
+    owner: ExecutionOwner,
+    /// The owner is running them.
+    running: bool,
+    events: VecDeque<(String, u64)>,
+}
+
+static NOTIFIES: IrqSafeSpinLock<Vec<Notifies>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The AML `Notify` operator (`acpi_ev_queue_notify_request`). As in ACPICA
+/// the handlers do not run inside the method: they run when the evaluation is
+/// over, with no interpreter, Mutex or method mutex held, so that a handler
+/// may evaluate AML or wait for a lock whose holder evaluates AML. ACPICA has
+/// a work queue run them; here the evaluating task does, before its call
+/// returns.
+pub(crate) fn queue_notify(target_path: &str, value: u64) {
+    if !HANDLERS.lock().iter().any(|e| e.path == target_path) {
+        return;
+    }
+    let owner = execution_owner();
+    let event = (String::from(target_path), value);
+    let mut notifies = NOTIFIES.lock();
+    let Some(index) = notifies.iter().position(|n| n.owner == owner) else {
+        notifies.push(Notifies {
+            owner,
+            running: false,
+            events: VecDeque::from([event]),
+        });
+        return;
+    };
+    let events = &mut notifies[index].events;
+    if events.len() < MAX_NOTIFIES {
+        events.push_back(event);
+    }
+}
+
+/// Run what [`queue_notify`] left for `owner`. Evaluations of the handlers
+/// add to the same queue instead of running theirs inside.
+fn run_notifies(owner: ExecutionOwner) {
+    match NOTIFIES.lock().iter_mut().find(|n| n.owner == owner) {
+        Some(waiting) if !waiting.running => waiting.running = true,
+        _ => return,
+    }
+    for _ in 0..MAX_NOTIFIES {
+        let next = NOTIFIES
+            .lock()
+            .iter_mut()
+            .find(|n| n.owner == owner)
+            .and_then(|n| n.events.pop_front());
+        let Some((target, value)) = next else {
+            break;
+        };
+        dispatch_notify(&target, value);
+    }
+    NOTIFIES.lock().retain(|n| n.owner != owner);
+}
+
 // ── Timing primitives ─────────────────────────────────────────────────────────
 
 /// Maximum `Stall` operand in microseconds (SEC-F6, #1301). ACPI 6.2
@@ -556,31 +1005,26 @@ pub fn stall(microseconds: u64) -> Result<(), AmlError> {
     Ok(())
 }
 
-/// Sleep remains a synchronous interpreter operation, clamped to ACPICA's
-/// two-second resource bound. Use a calibrated responsive deadline and yield
-/// an own-stack caller when safe; never re-enter block_on from an executor
-/// poll. A fully parked async interpreter remains future work.
-pub fn sleep(milliseconds: u64) {
-    let deadline = narf_time::Deadline::after_ms(clamped_sleep_ms(milliseconds));
-    narf_scheduler::responsive_spin_until(
-        || {
-            if deadline.expired() {
-                true
-            } else {
-                let _ = own_stack_yield();
-                false
-            }
-        },
-        deadline,
-    );
+/// The ACPI Sleep operator (`acpi_ex_system_do_sleep`), clamped to ACPICA's
+/// two-second bound, with the interpreter released. A task on its own stack
+/// sleeps; a plain kernel task and boot code cannot, and poll the clock.
+pub fn sleep(milliseconds: u64) -> Result<(), AmlError> {
+    let milliseconds = clamped_sleep_ms(milliseconds);
+    crate::interpreter::unlocked(|| {
+        if park(narf_time::sleep_ms(milliseconds)).is_none() {
+            let deadline = narf_time::Deadline::after_ms(milliseconds);
+            narf_scheduler::responsive_spin_until(|| deadline.expired(), deadline);
+        }
+    })
 }
 
 // ── Test helper ───────────────────────────────────────────────────────────────
 
-/// Run `f` as if an AML evaluation of this task were in progress.
+/// Run `f` as if an AML evaluation of this task were in progress, one that
+/// waits and has given up the interpreter.
 #[doc(hidden)]
 pub fn __test_while_evaluating<R>(f: impl FnOnce() -> R) -> R {
-    let _scope = evaluation_scope();
+    let _scope = evaluation_scope_for_owner(execution_owner());
     f()
 }
 
@@ -590,7 +1034,12 @@ pub fn __reset_for_test() {
     MUTEXES.lock().clear();
     EVENTS.lock().clear();
     HANDLERS.lock().clear();
-    EVALUATIONS.lock().clear();
+    {
+        let mut evaluations = EVALUATIONS.lock();
+        evaluations.running.clear();
+        evaluations.closed = None;
+    }
+    NOTIFIES.lock().clear();
 }
 
 // ── Tests (SEC-F6, #1301) ───────────────────────────────────────────────────
@@ -720,6 +1169,8 @@ impl SyncFixture {
             sync_level: 0,
             owner: None,
             depth: 0,
+            outer_level: 0,
+            acquired: 0,
         });
         Self { path }
     }
@@ -835,3 +1286,7 @@ fn sync_outer_error_releases_all_owned_depths() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aml/sync", sync_outer_error_releases_all_owned_depths);
+
+#[cfg(feature = "kernel-test")]
+#[path = "sync_stop_tests.rs"]
+mod stop_tests;

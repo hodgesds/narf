@@ -77,3 +77,31 @@ fn smoke_xhci_reset_empties_the_event_ring() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/xhci", smoke_xhci_reset_empties_the_event_ring);
+/// The slot table is refused only while a controller reset holds it: the
+/// reset runs the sleep pumps, and a USB task they poll on the same CPU
+/// must not spin on it. The end of the reset opens it again.
+fn smoke_xhci_slot_table_refused_only_during_reset() -> TestResult {
+    let slots = IrqSafeSpinLock::new(7u32);
+    let flag = core::sync::atomic::AtomicBool::new(false);
+    if lock_unless_resetting(&slots, &flag).map(|g| *g) != Some(7) {
+        return TestResult::Fail("free slot table refused");
+    }
+    {
+        let _reservation = slots.lock();
+        let _resetting = SlotsResetting::begin(&flag);
+        if lock_unless_resetting(&slots, &flag).is_some() {
+            return TestResult::Fail("slot table given out during a reset");
+        }
+    }
+    if flag.load(Ordering::Acquire) {
+        return TestResult::Fail("reset still flagged after its end");
+    }
+    if lock_unless_resetting(&slots, &flag).is_none() {
+        return TestResult::Fail("slot table refused after the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci",
+    smoke_xhci_slot_table_refused_only_during_reset
+);

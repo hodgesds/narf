@@ -662,11 +662,13 @@ pub fn kbd_evdev_node() -> Option<Arc<DeviceNode>> {
 /// Shared by `reprobe()` and the test hook below — this is the
 /// half of re-probe that does not touch the I/O ports.
 fn drop_stale_registration() {
+    // Unpublish the node, then wait for a handler that may still use it.
+    KBD_NODE_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    synchronize_port_irqs();
     if let Some(id) = KBD_EVDEV_ID.lock().take() {
         ROUTER.unregister_device(id);
     }
     *KBD_EVDEV_NODE.lock() = None;
-    KBD_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
     // A power-cycled keyboard forgets its LED state and any
     // half-decoded escape sequence; the fresh probe starts clean.
     *LED_TX.lock() = LedTx::new();
@@ -1242,6 +1244,21 @@ pub unsafe fn on_irq1() {
     }
     i8042_pm::KBD.wakeup_event();
     keyboard_byte(byte);
+}
+
+/// Wait until no handler of the two port interrupts runs any more. Either
+/// one can carry a byte of either port. Task context, without [`PORT_LOCK`],
+/// which the handlers take.
+pub(crate) fn synchronize_port_irqs() {
+    for vector in [
+        &narf_input::I8042_KBD_IRQ_VECTOR,
+        &narf_input::I8042_MOUSE_IRQ_VECTOR,
+    ] {
+        let vector = vector.load(Ordering::Acquire);
+        if vector != 0 {
+            narf_interrupts::synchronize_irq(vector);
+        }
+    }
 }
 
 /// Linux `i8042_lock`: one reader of the controller at a time. The IRQ

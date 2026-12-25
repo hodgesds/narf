@@ -1214,9 +1214,15 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // task context (AllocContext::Sleepable is valid). It has its
         // own stack, so its waits for the EC and for AML mutexes sleep,
         // as those of Linux's `kacpid` / `kec_query` workers do.
-        narf_scheduler::spawn_stackful(sci_drain_task());
+        //
+        // On CPU 0, as `acpi_os_execute` queues GPE work there: "on some
+        // machines, a software-initiated SMI causes corruption unless the SMI
+        // runs on CPU 0", and GPE methods are what starts one.
+        narf_scheduler::spawn_stackful_on_boot_cpu(sci_drain_task());
         if let Some(b) = ec_gpe_bit {
-            narf_scheduler::spawn(ec_resync_task(b as u32));
+            // On CPU 0 with the drain it feeds, for the same SMI: it reads the
+            // EC's status port.
+            narf_scheduler::spawn_on_boot_cpu(ec_resync_task(b as u32));
         }
         s2idle::register();
         crate::acpi_interrupts::publish();

@@ -1621,6 +1621,9 @@ fn stop(installed: &Installed) {
 /// pass (`intel_hpd_irq_handler` → `i915_hotplug_work_func`) with no lock of
 /// the owner held, under the display `DC_off` reference the pass takes.
 async fn service_task(installed: alloc::sync::Arc<Installed>) {
+    // A hotplug trigger whose pass has not run yet, because another CPU was
+    // in one.
+    let mut hotplug = false;
     loop {
         // Snapshot the vector's count before the pass: an edge after it
         // still ends the wait.
@@ -1644,8 +1647,12 @@ async fn service_task(installed: alloc::sync::Arc<Installed>) {
             report_underruns(events.underruns);
         }
         match result {
-            Ok(events) if events.hotplug => crate::intel_gpu::poll_dp_hpd_events(),
-            Ok(_) => {}
+            Ok(events) => {
+                hotplug |= events.hotplug;
+                if hotplug && crate::intel_gpu::poll_dp_hpd_events() {
+                    hotplug = false;
+                }
+            }
             Err(_) => {
                 log("Gen9 interrupts: registers unavailable; delivery stopped");
                 stop(&installed);
