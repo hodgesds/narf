@@ -189,12 +189,15 @@ pub struct ConntrackSnapshot {
     pub l3proto: &'static str,
     /// 2 for IPv4, 10 for IPv6 (Linux AF_INET / AF_INET6).
     pub l3proto_num: u8,
-    /// "tcp", "udp", "icmp", ...
+    /// "tcp", "udp", "icmp", or "unknown".
     pub l4proto: &'static str,
     /// IPPROTO number (6=tcp, 17=udp, 1=icmp).
     pub l4proto_num: u8,
     pub timeout: u32,
+    /// The state of a TCP connection; empty for any other flow.
     pub state: &'static str,
+    /// The ports of TCP and UDP; for ICMP `sport` has the type and the code of
+    /// the message and `dport` its identifier.
     pub orig_src: [u8; 4],
     pub orig_dst: [u8; 4],
     pub orig_sport: u16,
@@ -203,6 +206,7 @@ pub struct ConntrackSnapshot {
     pub reply_dst: [u8; 4],
     pub reply_sport: u16,
     pub reply_dport: u16,
+    pub seen_reply: bool,
     pub assured: bool,
     pub use_count: u32,
 }
@@ -1156,33 +1160,61 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// `print_tuple`.
+fn print_ct_tuple(s: &mut String, proto: u8, src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) {
+    use core::fmt::Write as _;
+    let [a, b, c, d] = src;
+    let _ = write!(s, "src={a}.{b}.{c}.{d} ");
+    let [a, b, c, d] = dst;
+    let _ = write!(s, "dst={a}.{b}.{c}.{d} ");
+    match proto {
+        1 => {
+            let [kind, code] = sport.to_be_bytes();
+            let _ = write!(s, "type={kind} code={code} id={dport} ");
+        }
+        6 | 17 => {
+            let _ = write!(s, "sport={sport} dport={dport} ");
+        }
+        _ => {}
+    }
+}
+
+/// `ct_seq_show` (`net/netfilter/nf_conntrack_standalone.c`).
 fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let mut s = String::new();
     for ct in conntrack_snapshot(namespace) {
-        // Linux ref: net/netfilter/nf_conntrack_standalone.c::ct_seq_show
-        // <l3proto> <l3proto_num> <l4proto> <l4proto_num>
-        //   <timeout> <state>
-        //   src=... dst=... sport=... dport=...
-        //   src=... dst=... sport=... dport=...
-        //   [ASSURED] mark=0 use=N
         let _ = write!(
             s,
-            "{:<8} {} {:<7} {} {:>6} {:<10} src={}.{}.{}.{} dst={}.{}.{}.{} sport={} dport={} src={}.{}.{}.{} dst={}.{}.{}.{} sport={} dport={}",
-            ct.l3proto, ct.l3proto_num,
-            ct.l4proto, ct.l4proto_num,
-            ct.timeout, ct.state,
-            ct.orig_src[0], ct.orig_src[1], ct.orig_src[2], ct.orig_src[3],
-            ct.orig_dst[0], ct.orig_dst[1], ct.orig_dst[2], ct.orig_dst[3],
-            ct.orig_sport, ct.orig_dport,
-            ct.reply_src[0], ct.reply_src[1], ct.reply_src[2], ct.reply_src[3],
-            ct.reply_dst[0], ct.reply_dst[1], ct.reply_dst[2], ct.reply_dst[3],
-            ct.reply_sport, ct.reply_dport,
+            "{:<8} {} {:<8} {} {} ",
+            ct.l3proto, ct.l3proto_num, ct.l4proto, ct.l4proto_num, ct.timeout,
+        );
+        if !ct.state.is_empty() {
+            let _ = write!(s, "{} ", ct.state);
+        }
+        print_ct_tuple(
+            &mut s,
+            ct.l4proto_num,
+            ct.orig_src,
+            ct.orig_dst,
+            ct.orig_sport,
+            ct.orig_dport,
+        );
+        if !ct.seen_reply {
+            s.push_str("[UNREPLIED] ");
+        }
+        print_ct_tuple(
+            &mut s,
+            ct.l4proto_num,
+            ct.reply_src,
+            ct.reply_dst,
+            ct.reply_sport,
+            ct.reply_dport,
         );
         if ct.assured {
-            let _ = write!(s, " [ASSURED]");
+            s.push_str("[ASSURED] ");
         }
-        let _ = writeln!(s, " mark=0 use={}", ct.use_count);
+        let _ = writeln!(s, "mark=0 use={}", ct.use_count);
     }
     s.into_bytes()
 }
@@ -1203,7 +1235,7 @@ pub enum TableNamespace {
 }
 
 impl TableNamespace {
-    fn id(&self) -> u64 {
+    pub(super) fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
             Self::Private(namespace, _) => namespace.ns_id(),
@@ -1226,7 +1258,7 @@ pub fn install_namespace_resolver(resolve: NamespaceResolver) {
     let _ = NAMESPACE_RESOLVER.set(resolve);
 }
 
-fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
+pub(super) fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
     match NAMESPACE_RESOLVER.get() {
         Some(resolve) => resolve(target),
         None => target.is_none().then_some(TableNamespace::Initial),
@@ -1835,9 +1867,10 @@ kernel_test_in!(
     smoke_snmp_tcp_has_15_standard_counters
 );
 
+/// The lines are those of Linux, to the space.
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
-    *FAKE_CT.lock() = alloc::vec![ConntrackSnapshot {
+    let tcp = ConntrackSnapshot {
         l3proto: "ipv4",
         l3proto_num: 2,
         l4proto: "tcp",
@@ -1852,9 +1885,24 @@ fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
         reply_dst: [203, 0, 113, 7],
         reply_sport: 80,
         reply_dport: 32768,
+        seen_reply: true,
         assured: true,
         use_count: 2,
-    }];
+    };
+    let ping = ConntrackSnapshot {
+        l4proto: "icmp",
+        l4proto_num: 1,
+        timeout: 29,
+        state: "",
+        orig_sport: 0x0800,
+        orig_dport: 7,
+        reply_sport: 0,
+        reply_dport: 7,
+        seen_reply: false,
+        assured: false,
+        ..tcp.clone()
+    };
+    *FAKE_CT.lock() = alloc::vec![tcp, ping];
     fn fake_fn(_: u64) -> Vec<ConntrackSnapshot> {
         FAKE_CT.lock().clone()
     }
@@ -1862,11 +1910,12 @@ fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     let body = render_nf_conntrack(0);
     CONNTRACK_HOOK.store(prev, Ordering::Release);
     let text = core::str::from_utf8(&body).unwrap_or("");
-    let ok = text.lines().count() == 1
-        && text.contains("ESTABLISHED")
-        && text.contains("[ASSURED]")
-        && text.contains("src=10.0.0.5")
-        && text.contains("dport=32768");
+    let ok = text
+        == "ipv4     2 tcp      6 431999 ESTABLISHED src=10.0.0.5 dst=8.8.8.8 \
+            sport=42000 dport=80 src=8.8.8.8 dst=203.0.113.7 sport=80 dport=32768 \
+            [ASSURED] mark=0 use=2\n\
+            ipv4     2 icmp     1 29 src=10.0.0.5 dst=8.8.8.8 type=8 code=0 id=7 \
+            [UNREPLIED] src=8.8.8.8 dst=203.0.113.7 type=0 code=0 id=7 mark=0 use=2\n";
     if ok {
         TestResult::Pass
     } else {

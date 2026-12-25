@@ -13,9 +13,10 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::netfilter::conntrack::TcpSnapshot;
 use crate::netfilter::filter::{Filter, RulePlace, Ruleset, RulesetError, Update};
 use crate::netfilter::rules::{BaseHook, Chain, NftSet, Rule, Table};
-use crate::netfilter::HookPoint;
+use crate::netfilter::{HookPoint, L4Proto};
 
 const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
@@ -86,8 +87,16 @@ const NFTA_LIST_ELEM: u16 = 1;
 const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_TUPLE_REPLY: u16 = 2;
 const CTA_STATUS: u16 = 3;
+const CTA_PROTOINFO: u16 = 4;
 const CTA_TIMEOUT: u16 = 7;
+const CTA_USE: u16 = 11;
 const CTA_ID: u16 = 12;
+const CTA_PROTOINFO_TCP: u16 = 1;
+const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+const CTA_PROTOINFO_TCP_WSCALE_ORIGINAL: u16 = 2;
+const CTA_PROTOINFO_TCP_WSCALE_REPLY: u16 = 3;
+const CTA_PROTOINFO_TCP_FLAGS_ORIGINAL: u16 = 4;
+const CTA_PROTOINFO_TCP_FLAGS_REPLY: u16 = 5;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
 const CTA_IP_V4_SRC: u16 = 1;
@@ -95,6 +104,9 @@ const CTA_IP_V4_DST: u16 = 2;
 const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
+const CTA_PROTO_ICMP_ID: u16 = 4;
+const CTA_PROTO_ICMP_TYPE: u16 = 5;
+const CTA_PROTO_ICMP_CODE: u16 = 6;
 const IPS_SEEN_REPLY: u32 = 1 << 1;
 const IPS_ASSURED: u32 = 1 << 2;
 const IPS_CONFIRMED: u32 = 1 << 3;
@@ -163,17 +175,55 @@ fn push_userdata(body: &mut Vec<u8>, kind: u16, userdata: &[u8]) {
     }
 }
 
+/// `ctnetlink_dump_tuples`. An ICMP tuple has the type and code of the message
+/// in place of the source port and the identifier in place of the other; a
+/// protocol without a tracker of its own has only its number.
 fn tuple(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, proto_num: u8) -> Vec<u8> {
     let mut ip = Vec::new();
     push_attr(&mut ip, CTA_IP_V4_SRC, &src);
     push_attr(&mut ip, CTA_IP_V4_DST, &dst);
     let mut proto = Vec::new();
     push_attr(&mut proto, CTA_PROTO_NUM, &[proto_num]);
-    push_attr(&mut proto, CTA_PROTO_SRC_PORT, &sport.to_be_bytes());
-    push_attr(&mut proto, CTA_PROTO_DST_PORT, &dport.to_be_bytes());
+    match L4Proto::from_u8(proto_num) {
+        L4Proto::Tcp | L4Proto::Udp => {
+            push_attr(&mut proto, CTA_PROTO_SRC_PORT, &sport.to_be_bytes());
+            push_attr(&mut proto, CTA_PROTO_DST_PORT, &dport.to_be_bytes());
+        }
+        L4Proto::Icmp => {
+            let [kind, code] = sport.to_be_bytes();
+            push_attr(&mut proto, CTA_PROTO_ICMP_ID, &dport.to_be_bytes());
+            push_attr(&mut proto, CTA_PROTO_ICMP_TYPE, &[kind]);
+            push_attr(&mut proto, CTA_PROTO_ICMP_CODE, &[code]);
+        }
+        L4Proto::Other(_) => {}
+    }
     let mut out = Vec::new();
     push_attr(&mut out, CTA_TUPLE_IP | NLA_F_NESTED, &ip);
     push_attr(&mut out, CTA_TUPLE_PROTO | NLA_F_NESTED, &proto);
+    out
+}
+
+/// `tcp_to_nlattr`.
+fn tcp_protoinfo(tcp: &TcpSnapshot) -> Vec<u8> {
+    let mut info = Vec::new();
+    push_attr(&mut info, CTA_PROTOINFO_TCP_STATE, &[tcp.state]);
+    let scales = [
+        CTA_PROTOINFO_TCP_WSCALE_ORIGINAL,
+        CTA_PROTOINFO_TCP_WSCALE_REPLY,
+    ];
+    for (kind, scale) in scales.into_iter().zip(tcp.scale) {
+        push_attr(&mut info, kind, &[scale]);
+    }
+    let flags = [
+        CTA_PROTOINFO_TCP_FLAGS_ORIGINAL,
+        CTA_PROTOINFO_TCP_FLAGS_REPLY,
+    ];
+    for (kind, flags) in flags.into_iter().zip(tcp.flags) {
+        // `struct nf_ct_tcp_flags`, whose mask is for changes.
+        push_attr(&mut info, kind, &[flags, 0]);
+    }
+    let mut out = Vec::new();
+    push_attr(&mut out, CTA_PROTOINFO_TCP | NLA_F_NESTED, &info);
     out
 }
 
@@ -200,7 +250,7 @@ fn encode_entry(
     );
     push_attr(&mut body, CTA_TUPLE_REPLY | NLA_F_NESTED, &reply);
     let mut status = IPS_CONFIRMED;
-    if entry.state != "NEW" {
+    if entry.seen_reply {
         status |= IPS_SEEN_REPLY;
     }
     if entry.assured {
@@ -208,7 +258,14 @@ fn encode_entry(
     }
     push_attr(&mut body, CTA_STATUS, &status.to_be_bytes());
     push_attr(&mut body, CTA_TIMEOUT, &entry.timeout.to_be_bytes());
+    if let Some(tcp) = &entry.tcp {
+        push_attr(&mut body, CTA_PROTOINFO | NLA_F_NESTED, &tcp_protoinfo(tcp));
+    }
     push_attr(&mut body, CTA_ID, &(entry.id as u32).to_be_bytes());
+    // A query holds the flow that it found; a dump goes through the table and
+    // holds none.
+    let users = entry.use_count.saturating_sub(u32::from(multipart));
+    push_attr(&mut body, CTA_USE, &users.to_be_bytes());
     frame(
         (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW,
         if multipart { NLM_F_MULTI } else { 0 },
@@ -241,8 +298,16 @@ fn requested_tuple(attrs: &[u8]) -> Option<crate::netfilter::Tuple> {
     let src_ip = find_attr(ip, CTA_IP_V4_SRC)?.try_into().ok()?;
     let dst_ip = find_attr(ip, CTA_IP_V4_DST)?.try_into().ok()?;
     let proto_num = *find_attr(proto, CTA_PROTO_NUM)?.first()?;
-    let src_port = u16::from_be_bytes(find_attr(proto, CTA_PROTO_SRC_PORT)?.try_into().ok()?);
-    let dst_port = u16::from_be_bytes(find_attr(proto, CTA_PROTO_DST_PORT)?.try_into().ok()?);
+    let number = |kind: u16| Some(u16::from_be_bytes(find_attr(proto, kind)?.try_into().ok()?));
+    let (src_port, dst_port) = match L4Proto::from_u8(proto_num) {
+        L4Proto::Tcp | L4Proto::Udp => (number(CTA_PROTO_SRC_PORT)?, number(CTA_PROTO_DST_PORT)?),
+        L4Proto::Icmp => {
+            let kind = *find_attr(proto, CTA_PROTO_ICMP_TYPE)?.first()?;
+            let code = *find_attr(proto, CTA_PROTO_ICMP_CODE)?.first()?;
+            (u16::from_be_bytes([kind, code]), number(CTA_PROTO_ICMP_ID)?)
+        }
+        L4Proto::Other(_) => (0, 0),
+    };
     Some(crate::netfilter::Tuple {
         src_ip,
         dst_ip,
@@ -3336,6 +3401,89 @@ mod tests {
         "net/netlink_netfilter",
         point_query_finds_canonical_tuple_and_omits_multi_flag
     );
+
+    /// The record of the flow that `packet` begins, as a point query for it
+    /// returns it, without the headers.
+    fn record_of(packet: &mut [u8], attrs: &[u8]) -> Option<Vec<u8>> {
+        use crate::netfilter::{conntrack, PktCtx, Verdict};
+        conntrack::__reset_for_test();
+        let verdict = conntrack::conntrack_hook(&mut PktCtx::new_ipv4(
+            HookPoint::LocalOut,
+            "",
+            "eth0",
+            packet,
+        ));
+        let mut body = alloc::vec![AF_INET, 0, 0, 0];
+        push_attr(&mut body, CTA_TUPLE_ORIG | NLA_F_NESTED, attrs);
+        let kind = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
+        let replies = build_replies(&frame(kind, NLM_F_REQUEST, 79, &body));
+        conntrack::__reset_for_test();
+        let reply = replies.ok()?.into_iter().next()?;
+        let is_record =
+            reply[4..6] == ((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW).to_ne_bytes();
+        (verdict == Verdict::Accept && is_record).then(|| reply[NLMSG_HDRLEN + 4..].to_vec())
+    }
+
+    /// `ctnetlink_fill_info`: the record of a connection says how it stands,
+    /// and that of a ping has the ICMP fields in its tuple.
+    fn records_say_what_is_tracked() -> narf_kernel_test::TestResult {
+        let (us, them) = ([192, 0, 2, 1], [198, 51, 100, 2]);
+        let datagram = |proto: u8, l4: &[u8]| {
+            let mut packet = alloc::vec![0u8; 20];
+            packet[0] = 0x45;
+            packet[3] = 20 + l4.len() as u8;
+            packet[9] = proto;
+            packet[12..16].copy_from_slice(&us);
+            packet[16..20].copy_from_slice(&them);
+            packet.extend_from_slice(l4);
+            packet
+        };
+        // A SYN from port 4242 to port 443 that offers to scale by 7.
+        let mut syn = [0u8; 24];
+        syn[..2].copy_from_slice(&4242u16.to_be_bytes());
+        syn[2..4].copy_from_slice(&443u16.to_be_bytes());
+        syn[12] = 0x60;
+        syn[13] = 0x02;
+        syn[14] = 4;
+        syn[20..].copy_from_slice(&[3, 3, 7, 1]);
+        let attrs = tuple(us, them, 4242, 443, 6);
+        let Some(record) = record_of(&mut datagram(6, &syn), &attrs) else {
+            return narf_kernel_test::TestResult::Fail("no record of the connection");
+        };
+        narf_kernel_test::kt_assert_eq!(
+            find_attr(&record, CTA_STATUS),
+            Some(&IPS_CONFIRMED.to_be_bytes()[..])
+        );
+        let info =
+            find_attr(&record, CTA_PROTOINFO).and_then(|info| find_attr(info, CTA_PROTOINFO_TCP));
+        let of = |kind: u16| info.and_then(|info| find_attr(info, kind));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_STATE), Some(&[1][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_WSCALE_ORIGINAL), Some(&[7][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_WSCALE_REPLY), Some(&[0][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_FLAGS_ORIGINAL), Some(&[1, 0][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_FLAGS_REPLY), Some(&[0, 0][..]));
+
+        let mut ping = [8, 0, 0, 0, 0x12, 0x34, 0, 1];
+        let sum = crate::pkt::ip_checksum(&ping);
+        ping[2..4].copy_from_slice(&sum.to_be_bytes());
+        let attrs = tuple(us, them, 0x0800, 0x1234, 1);
+        let Some(record) = record_of(&mut datagram(1, &ping), &attrs) else {
+            return narf_kernel_test::TestResult::Fail("no record of the ping");
+        };
+        narf_kernel_test::kt_assert!(find_attr(&record, CTA_PROTOINFO).is_none());
+        narf_kernel_test::kt_assert_eq!(find_attr(&record, CTA_USE), Some(&2u32.to_be_bytes()[..]));
+        let answer = find_attr(&record, CTA_TUPLE_REPLY)
+            .and_then(|tuple| find_attr(tuple, CTA_TUPLE_PROTO))
+            .unwrap_or(&[]);
+        narf_kernel_test::kt_assert_eq!(find_attr(answer, CTA_PROTO_ICMP_TYPE), Some(&[0][..]));
+        narf_kernel_test::kt_assert_eq!(
+            find_attr(answer, CTA_PROTO_ICMP_ID),
+            Some(&[0x12, 0x34][..])
+        );
+        narf_kernel_test::kt_assert!(find_attr(answer, CTA_PROTO_SRC_PORT).is_none());
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_netfilter", records_say_what_is_tracked);
 
     fn missing_point_query_returns_enoent() -> narf_kernel_test::TestResult {
         crate::netfilter::conntrack::__reset_for_test();

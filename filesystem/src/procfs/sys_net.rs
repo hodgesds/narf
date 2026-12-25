@@ -56,7 +56,8 @@
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
-//! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`            |
+//! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
+//! |                                | for each network namespace             |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,
@@ -93,11 +94,15 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::net::{callers_net_ns_id, resolve_namespace};
 use super::sys::{register_sysctl, SysctlEntry};
+use super::{register_proc, ProcFile};
 use crate::FsError;
 
 // ── net.core atomics ────────────────────────────────────────────────────
@@ -326,15 +331,81 @@ fn write_at_least(a: &'static AtomicU32, s: &str, min: u32) -> Result<(), FsErro
     write_u8_minmax(a, s, min, i32::MAX as u32)
 }
 
-/// `proc_dointvec_jiffies`: seconds that have to fit an int as jiffies
-/// (`INT_MAX / HZ`, HZ 1000).
-fn write_seconds(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
-    let v = parse_u32(s)?;
-    if v > i32::MAX as u32 / 1000 {
-        return Err(FsError::InvalidData);
+/// `nf_conntrack_max` and `nf_conntrack_buckets`: numbers of the host, which the
+/// other network namespaces only read (`nf_conntrack_standalone_init_sysctl`).
+/// The keys that each namespace has a value of its own for are
+/// `narf_userspace::conntrack_sysctl`.
+#[derive(Clone, Copy, Debug)]
+struct ConntrackSize {
+    value: &'static AtomicU32,
+    write: fn(&str) -> Result<(), FsError>,
+    /// The network namespace that a lookup bound the file to.
+    namespace: Option<u64>,
+}
+
+impl ConntrackSize {
+    fn is_the_hosts(&self) -> bool {
+        self.namespace.or_else(callers_net_ns_id) == Some(0)
     }
-    a.store(v, Ordering::Relaxed);
-    Ok(())
+
+    fn register(name: &str, value: &'static AtomicU32, write: fn(&str) -> Result<(), FsError>) {
+        let file = Self {
+            value,
+            write,
+            namespace: None,
+        };
+        let path = format!("sys/net/netfilter/nf_conntrack_{name}");
+        register_proc(&path, Arc::new(file));
+    }
+}
+
+impl ProcFile for ConntrackSize {
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        let namespace = Some(resolve_namespace(target)?.id());
+        Some(Arc::new(Self { namespace, ..*self }))
+    }
+
+    fn read(&self) -> Vec<u8> {
+        read_atomic(self.value).into_bytes()
+    }
+
+    fn writable(&self) -> bool {
+        self.is_the_hosts()
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.is_the_hosts() {
+            return Err(FsError::ReadOnly);
+        }
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+        (self.write)(text.trim())?;
+        Ok(buf.len())
+    }
+}
+
+/// `net.nf_conntrack_max`, which the initial namespace alone has
+/// (`nf_ct_netfilter_table`).
+#[derive(Debug)]
+struct HostConntrackMax;
+
+impl ProcFile for HostConntrackMax {
+    fn net_ns_id(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        read_atomic(&narf_lib::sysctl::conntrack::MAX).into_bytes()
+    }
+
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+        write_conntrack_max(text.trim())?;
+        Ok(buf.len())
+    }
 }
 
 /// `nf_conntrack_max` and `net.nf_conntrack_max`, two names of one value,
@@ -1013,53 +1084,9 @@ pub fn register_all() {
     // ── net.netfilter (`nf_ct_sysctl_table`) ─────────────────────────────
 
     use narf_lib::sysctl::conntrack as ct;
-    for path in [
-        "net/netfilter/nf_conntrack_max",
-        // `nf_ct_netfilter_table`.
-        "net/nf_conntrack_max",
-    ] {
-        register_sysctl(SysctlEntry {
-            path,
-            read: || read_atomic(&ct::MAX),
-            write: Some(write_conntrack_max),
-            perms: 0o644,
-        });
-    }
-    register_sysctl(SysctlEntry {
-        path: "net/netfilter/nf_conntrack_buckets",
-        read: || read_atomic(&ct::BUCKETS),
-        write: Some(write_conntrack_buckets),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/netfilter/nf_conntrack_tcp_loose",
-        read: || read_atomic(&ct::TCP_LOOSE),
-        write: Some(|s| write_bool_atomic(&ct::TCP_LOOSE, s)),
-        perms: 0o644,
-    });
-    macro_rules! conntrack_timeout {
-        ($key:literal, $timeout:expr) => {
-            register_sysctl(SysctlEntry {
-                path: concat!("net/netfilter/nf_conntrack_", $key),
-                read: || read_atomic(&$timeout),
-                write: Some(|s| write_seconds(&$timeout, s)),
-                perms: 0o644,
-            });
-        };
-    }
-    conntrack_timeout!("generic_timeout", ct::GENERIC);
-    conntrack_timeout!("icmp_timeout", ct::ICMP);
-    conntrack_timeout!("udp_timeout", ct::UDP);
-    conntrack_timeout!("udp_timeout_stream", ct::UDP_STREAM);
-    conntrack_timeout!("tcp_timeout_syn_sent", ct::TCP_SYN_SENT);
-    conntrack_timeout!("tcp_timeout_syn_recv", ct::TCP_SYN_RECV);
-    conntrack_timeout!("tcp_timeout_established", ct::TCP_ESTABLISHED);
-    conntrack_timeout!("tcp_timeout_fin_wait", ct::TCP_FIN_WAIT);
-    conntrack_timeout!("tcp_timeout_close_wait", ct::TCP_CLOSE_WAIT);
-    conntrack_timeout!("tcp_timeout_last_ack", ct::TCP_LAST_ACK);
-    conntrack_timeout!("tcp_timeout_time_wait", ct::TCP_TIME_WAIT);
-    conntrack_timeout!("tcp_timeout_close", ct::TCP_CLOSE);
-    conntrack_timeout!("tcp_timeout_unacknowledged", ct::TCP_UNACKNOWLEDGED);
+    ConntrackSize::register("max", &ct::MAX, write_conntrack_max);
+    ConntrackSize::register("buckets", &ct::BUCKETS, write_conntrack_buckets);
+    register_proc("sys/net/nf_conntrack_max", Arc::new(HostConntrackMax));
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -1919,8 +1946,8 @@ kernel_test_in!(
     smoke_ipv6_conf_device_keys_reach_the_stack
 );
 
-/// The connection-tracking keys exist, are what tracking reads, and refuse
-/// what Linux refuses.
+/// The connection-tracking keys of the host are what tracking reads, refuse what
+/// Linux refuses, and are only read in another network namespace.
 fn smoke_conntrack_keys() -> TestResult {
     use narf_lib::sysctl::conntrack as ct;
     register_all();
@@ -1928,38 +1955,15 @@ fn smoke_conntrack_keys() -> TestResult {
         Some(ProcNodeSnapshot::File(f)) => Some(f),
         _ => None,
     };
-    for (key, value) in [
-        ("nf_conntrack_max", &ct::MAX),
-        ("nf_conntrack_tcp_loose", &ct::TCP_LOOSE),
-        ("nf_conntrack_generic_timeout", &ct::GENERIC),
-        ("nf_conntrack_icmp_timeout", &ct::ICMP),
-        ("nf_conntrack_udp_timeout", &ct::UDP),
-        ("nf_conntrack_udp_timeout_stream", &ct::UDP_STREAM),
-        ("nf_conntrack_tcp_timeout_syn_sent", &ct::TCP_SYN_SENT),
-        ("nf_conntrack_tcp_timeout_syn_recv", &ct::TCP_SYN_RECV),
-        ("nf_conntrack_tcp_timeout_established", &ct::TCP_ESTABLISHED),
-        ("nf_conntrack_tcp_timeout_fin_wait", &ct::TCP_FIN_WAIT),
-        ("nf_conntrack_tcp_timeout_close_wait", &ct::TCP_CLOSE_WAIT),
-        ("nf_conntrack_tcp_timeout_last_ack", &ct::TCP_LAST_ACK),
-        ("nf_conntrack_tcp_timeout_time_wait", &ct::TCP_TIME_WAIT),
-        ("nf_conntrack_tcp_timeout_close", &ct::TCP_CLOSE),
-        (
-            "nf_conntrack_tcp_timeout_unacknowledged",
-            &ct::TCP_UNACKNOWLEDGED,
-        ),
-    ] {
-        let Some(f) = file(&["sys", "net", "netfilter", key]) else {
-            return TestResult::Fail("a conntrack key is missing");
-        };
-        let before = value.load(Ordering::Relaxed);
-        let written = f.write(b"1\n");
-        let after = value.load(Ordering::Relaxed);
-        let read = f.read();
-        let refused = f.write(b"4294967295\n").is_err();
-        value.store(before, Ordering::Relaxed);
-        if written.is_err() || after != 1 || read != b"1\n" || !refused {
-            return TestResult::Fail("a conntrack key does not take what it should");
-        }
+    let Some(max) = file(&["sys", "net", "netfilter", "nf_conntrack_max"]) else {
+        return TestResult::Fail("nf_conntrack_max is missing");
+    };
+    let before = ct::MAX.load(Ordering::Relaxed);
+    let written = max.write(b"1\n").is_ok() && max.write(b"4294967295\n").is_err();
+    let read = max.read();
+    ct::MAX.store(before, Ordering::Relaxed);
+    if !written || read != b"1\n" {
+        return TestResult::Fail("nf_conntrack_max does not take what it should");
     }
     let Some(max) = file(&["sys", "net", "nf_conntrack_max"]) else {
         return TestResult::Fail("net.nf_conntrack_max is missing");
@@ -1976,6 +1980,15 @@ fn smoke_conntrack_keys() -> TestResult {
     ct::BUCKETS.store(before, Ordering::Relaxed);
     if !written || read != b"1024\n" {
         return TestResult::Fail("nf_conntrack_buckets is not in whole pages");
+    }
+    let elsewhere = ConntrackSize {
+        value: &ct::MAX,
+        write: write_conntrack_max,
+        namespace: Some(0x7566_7901),
+    };
+    let refused = matches!(elsewhere.write(b"5\n"), Err(FsError::ReadOnly));
+    if !refused || elsewhere.perms() != 0o444 {
+        return TestResult::Fail("a namespace may change the size of every table");
     }
     TestResult::Pass
 }

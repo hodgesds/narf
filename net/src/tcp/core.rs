@@ -724,10 +724,11 @@ fn emit_tcb_frame_on(
                 dev.mtu,
             ) == crate::xfrm::output::Out::Consumed)
     } else {
-        crate::tcp_stack::nf_tx_filter_in(
+        crate::tcp_stack::nf_tx_filter_csum_in(
             net_ns_id,
             iface_name,
             &mut frame.bytes_mut()[crate::pkt::ETH_HDR_LEN..],
+            meta.csum_l4.is_some(),
         ) == crate::netfilter::Verdict::Accept
     };
     if !accepted {

@@ -97,7 +97,7 @@ impl NetfilterNamespace {
         Self {
             id,
             filter: Filter::new(),
-            conntrack: Conntrack::sized_by_ram(),
+            conntrack: Conntrack::of_namespace(id),
             nat: Nat::new(),
         }
     }
@@ -128,6 +128,7 @@ pub(crate) fn lookup(id: u64) -> Option<Arc<NetfilterNamespace>> {
 pub(crate) fn remove(id: u64) {
     if id != 0 {
         NAMESPACES.lock().remove(&id);
+        narf_lib::sysctl::conntrack::remove_namespace(id);
     }
 }
 

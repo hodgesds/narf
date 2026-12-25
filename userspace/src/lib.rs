@@ -56,6 +56,7 @@ pub(crate) mod cgroup_bpf;
 /// i386 table.
 #[cfg(target_arch = "x86_64")]
 pub mod compat32;
+mod conntrack_sysctl;
 pub mod coredump;
 mod cpu_timer;
 mod cred;
@@ -194,6 +195,7 @@ mod abi_coherence_btrfs_tests;
 mod abi_coherence_exfat_tests;
 mod abi_coherence_minix_tests;
 mod abi_compat32_tests;
+mod abi_conntrack_sysctl_tests;
 mod abi_cpu_timer_tests;
 mod abi_create_race_tests;
 mod abi_creds_tests;
