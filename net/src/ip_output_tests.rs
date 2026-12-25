@@ -964,3 +964,35 @@ kernel_test_in!(
     "net/ip_output",
     smoke_ipout_hash_key_is_drawn_again_from_the_seeded_pool
 );
+
+/// Opening a device and changing its address put the address into the random
+/// pool's input.
+fn smoke_mac_addresses_go_into_the_random_pool() -> TestResult {
+    const NAME: &str = "ipout-mac0";
+    const FIRST: [u8; 6] = [0x02, 0x72, 0x6e, 0x64, 0, 1];
+    const SECOND: [u8; 6] = [0x02, 0x72, 0x6e, 0x64, 0, 2];
+    static SEEN: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+    SEEN.lock().clear();
+    crate::iface::register(NAME, FIRST, capture);
+    let mut after_open = false;
+    ip_output::with_device_randomness_hook(
+        |buf| SEEN.lock().push(buf.to_vec()),
+        || {
+            crate::iface::set_link_state(NAME, true);
+            after_open = SEEN.lock().iter().any(|buf| buf[..] == FIRST);
+            crate::iface::set_mac(NAME, SECOND);
+        },
+    );
+    crate::iface::unregister(NAME);
+    let after_change = core::mem::take(&mut *SEEN.lock())
+        .iter()
+        .any(|buf| buf[..] == SECOND);
+    if !after_open {
+        return TestResult::Fail("opening a device did not put its address in");
+    }
+    if !after_change {
+        return TestResult::Fail("a new address was not put in");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ip_output", smoke_mac_addresses_go_into_the_random_pool);

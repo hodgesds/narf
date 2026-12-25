@@ -865,6 +865,30 @@ fn csprng_seeds_a_copied_machine_again() -> TestResult {
 }
 kernel_test_in!("filesystem/csprng", csprng_seeds_a_copied_machine_again);
 
+/// Going to sleep and waking up go into the pool's input, and neither changes
+/// the class of the pool.
+fn csprng_takes_in_a_sleep() -> TestResult {
+    init_csprng();
+    let class = seed_class();
+    for resumed in [false, true] {
+        let before = hwrng_input::digest();
+        let from = narf_console::klog::next_seq();
+        pm_notification(resumed);
+        let log = narf_console::klog::text_since(from);
+        let line = b"random: crng reseeded on system resumption\n";
+        if resumed && is_seeded() && !log.windows(line.len()).any(|w| w == line) {
+            return TestResult::Fail("the seed after a sleep is not in the kernel log");
+        }
+        if hwrng_input::digest() == before || seed_class() != class {
+            return TestResult::Fail(
+                "a sleep did not reach the pool's input, or changed its class",
+            );
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/csprng", csprng_takes_in_a_sleep);
+
 /// What is written to `/dev/random` goes into the input of the next seed.
 fn csprng_takes_in_what_is_written() -> TestResult {
     let before = hwrng_input::digest();

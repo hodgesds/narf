@@ -2033,7 +2033,9 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
 check is ignored, and none of these changes the child.
-Random bytes come through `ip_output::install_random_hook(fill, ready)`.
+Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
+through `stir` a device's MAC address goes into the pool when it is opened and
+when the address changes (`add_device_randomness`).
 `get_random_bytes` always answers, `get_random_bytes_seeded` also says whether
 from the seeded pool, and `random_ready` whether that is seeded. The hash keys
 behind initial sequence numbers, ephemeral ports, IP IDs and RPS are drawn once

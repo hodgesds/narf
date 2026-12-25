@@ -225,6 +225,9 @@ static RANDOM_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// `crng_ready`, from the same crate.
 static RANDOM_READY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
+/// `add_device_randomness`, from the same crate.
+static DEVICE_RANDOMNESS_HOOK: AtomicUsize = AtomicUsize::new(0);
+
 /// Fills a buffer in any case, and says whether from the seeded pool.
 pub type RandomFill = fn(&mut [u8]) -> bool;
 
@@ -232,10 +235,12 @@ pub type RandomFill = fn(&mut [u8]) -> bool;
 /// the kernel-test image, which does not run `install_net_stack`.
 const UNBOOTED: bool = cfg!(any(not(target_os = "none"), feature = "kernel-test"));
 
-/// Install the CSPRNG fill function (`get_random_bytes`) and the test for a
-/// seeded pool (`crng_ready`). Must be IRQ-safe: the ID generator runs on
-/// RX-driven send paths (ICMP echo replies).
-pub fn install_random_hook(fill: RandomFill, ready: fn() -> bool) {
+/// Install the CSPRNG fill function (`get_random_bytes`), the test for a
+/// seeded pool (`crng_ready`) and the function that mixes bytes into the pool
+/// without credit (`add_device_randomness`). Must be IRQ-safe: the ID generator
+/// runs on RX-driven send paths (ICMP echo replies).
+pub fn install_random_hook(fill: RandomFill, ready: fn() -> bool, stir: fn(&[u8])) {
+    DEVICE_RANDOMNESS_HOOK.store(stir as usize, Ordering::Release);
     RANDOM_READY_HOOK.store(ready as usize, Ordering::Release);
     RANDOM_HOOK.store(fill as usize, Ordering::Release);
 }
@@ -253,6 +258,26 @@ pub(crate) fn with_random_hooks<R>(
     RANDOM_READY_HOOK.store(ready, Ordering::Release);
     RANDOM_HOOK.store(fill, Ordering::Release);
     outcome
+}
+
+/// Run `body` with `stir` in place of the hook.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn with_device_randomness_hook(stir: fn(&[u8]), body: impl FnOnce()) {
+    let stir = DEVICE_RANDOMNESS_HOOK.swap(stir as usize, Ordering::AcqRel);
+    body();
+    DEVICE_RANDOMNESS_HOOK.store(stir, Ordering::Release);
+}
+
+/// `add_device_randomness`: what tells this machine from others goes into the
+/// random pool, without credit. Without the hook there is no pool.
+pub(crate) fn add_device_randomness(buf: &[u8]) {
+    let raw = DEVICE_RANDOMNESS_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: only `install_random_hook` stores here, and it stores a valid
+        // `fn(&[u8])`.
+        let stir: fn(&[u8]) = unsafe { core::mem::transmute::<usize, fn(&[u8])>(raw) };
+        stir(buf);
+    }
 }
 
 /// `crng_ready`: whether random bytes come from a seeded pool. It only looks;

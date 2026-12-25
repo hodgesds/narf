@@ -491,6 +491,9 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
 - `csprng::add_vmfork_randomness(id)` is for a virtual machine that is a copy:
   it takes `id` in, seeds the pool again and calls whoever used
   `register_vmfork_notifier`. The VM Generation ID driver calls it.
+- `csprng::pm_notification(resumed)` (`random_pm_notification`) runs before and
+  after every suspend and hibernation: it mixes the moment in, and seeds the pool
+  again after the sleep. `narf-power` registers it.
 - `csprng::reseed()` (`crng_reseed`) does it at once: for `RNDRESEEDCRNG`, and
   for a machine that may be running from a copy of its memory. What is written
   to the devices or passed to `RNDADDENTROPY` is mixed into the input of the

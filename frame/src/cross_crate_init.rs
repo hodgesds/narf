@@ -380,6 +380,7 @@ fn install_net_stack() {
     narf_net::ip_output::install_random_hook(
         narf_filesystem::csprng::fill,
         narf_filesystem::csprng::is_seeded,
+        narf_filesystem::csprng::add_uncredited,
     );
     // `register_random_vmfork_notifier(&vm_notifier)` in `wg_device_init`.
     narf_filesystem::csprng::register_vmfork_notifier(

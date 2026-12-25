@@ -768,7 +768,7 @@ fn log_refusal_once() {
     if !REFUSAL_LOGGED.swap(true, Ordering::AcqRel) {
         narf_console::klog::record(
             "csprng: no usable hardware entropy source - pool NOT seeded; \
-             getrandom(2) and /dev/random reads will fail EAGAIN (#1026)",
+             getrandom(2) and /dev/random reads will fail EAGAIN (#1026)\n",
         );
     }
 }
@@ -777,7 +777,7 @@ fn log_reseed_failure_once() {
     if !RESEED_FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
         narf_console::klog::record(
             "csprng: entropy reseed draw failed - continuing on the existing \
-             pool key (#1026)",
+             pool key (#1026)\n",
         );
     }
 }
@@ -797,13 +797,13 @@ fn publish_class(class: SeedClass) {
     if class == SeedClass::Conditioned && previous == 0 {
         narf_console::klog::record(
             "csprng: WARNING - no seed-grade entropy source; pool seeded from \
-             RDRAND conditioned output (DEGRADED class, #1026)",
+             RDRAND conditioned output (DEGRADED class, #1026)\n",
         );
     }
     if class == SeedClass::HwRng && previous == 0 {
         narf_console::klog::record(
             "csprng: WARNING - no architectural entropy source; pool seeded \
-             from a hardware RNG device (DEGRADED class, #1074)",
+             from a hardware RNG device (DEGRADED class, #1074)\n",
         );
     }
 }
@@ -942,6 +942,23 @@ pub fn reseed() -> Result<(), CsprngError> {
     Ok(())
 }
 
+/// `random_pm_notification`: the machine goes to sleep, or is back (`resumed`).
+/// The moment goes into the input of the next seed, and after a sleep the pool
+/// is seeded again at once.
+pub fn pm_notification(resumed: bool) {
+    add_uncredited(&[u8::from(resumed)]);
+    add_uncredited(&narf_time::monotonic_ns().to_le_bytes());
+    add_uncredited(&narf_time::wall::wall_offset_ns().to_le_bytes());
+    add_uncredited(&narf_time::now_cycles().to_le_bytes());
+    if resumed && reseed().is_ok() {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::PriorityWriter::<5>,
+            "random: crng reseeded on system resumption"
+        );
+    }
+}
+
 /// `vmfork_chain`: whom a copy of this machine concerns.
 static VMFORK_CHAIN: IrqSafeSpinLock<Vec<fn()>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -963,7 +980,11 @@ pub fn unregister_vmfork_notifier(f: fn()) {
 pub fn add_vmfork_randomness(id: &[u8]) {
     add_uncredited(id);
     if reseed().is_ok() {
-        narf_console::klog::record("random: crng reseeded due to virtual machine fork");
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::PriorityWriter::<5>,
+            "random: crng reseeded due to virtual machine fork"
+        );
     }
     let chain = VMFORK_CHAIN.lock().clone();
     for f in chain {
