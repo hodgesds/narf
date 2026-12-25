@@ -169,6 +169,7 @@ mod ucounts;
 pub mod umh;
 pub mod user_task;
 pub mod vdso;
+mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
@@ -186,6 +187,8 @@ mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
 mod abi_btrfs_subvol_tests;
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+mod abi_cgroup_cpuset_tests;
 #[cfg(feature = "cgroup")]
 mod abi_cgroup_permission_tests;
 mod abi_close_tests;
@@ -537,6 +540,7 @@ pub fn release_pid(pid: ProcessId) {
     // state, and a row left behind hands the next occupant of this pid a
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
+    handlers::cad_pid_released(raw);
     PID_IDR.lock().remove(raw);
 }
 

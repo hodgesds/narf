@@ -146,8 +146,10 @@ static NEXT_CGROUP_INO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x2000_0000);
 static NEXT_CGROUP_ATTR_INO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x3000_0000);
-static CGROUP_ATTR_INOS: IrqSafeSpinLock<BTreeMap<(u64, &'static str), u64>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Linux `cgroup_mutex`: one change of the tree at a time, so that a limit of the
+/// hierarchy is compared with what the `mkdir` before has counted.
+static CGROUP_MUTEX: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
 /// Runtime toggle for the `CGEVT` populated-transition trace (kernel cmdline
 /// `cgevt_trace`, set by boot-init). Off by default. Diagnostic only: prints
@@ -183,16 +185,6 @@ fn alloc_cgroup_ino() -> u64 {
     NEXT_CGROUP_INO.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Stable kernfs-style inode identity for one named attribute in one cgroup.
-/// Lookup creates fresh `FileOps` objects, so the identity must live outside
-/// the open object to remain stable across path walks.
-pub(crate) fn cgroup_attr_ino(cgroup_ino: u64, name: &'static str) -> u64 {
-    let mut inos = CGROUP_ATTR_INOS.lock();
-    *inos
-        .entry((cgroup_ino, name))
-        .or_insert_with(|| NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed))
-}
-
 /// One node in the cgroup-v2 hierarchy. The root has an empty `name`
 /// and no parent; children are created by userspace `mkdir`.
 pub struct Cgroup {
@@ -207,6 +199,13 @@ pub struct Cgroup {
     depth: u64,
     /// Child cgroups by name.
     children: IrqSafeSpinLock<BTreeMap<String, Arc<Cgroup>>>,
+    /// How many cgroups are below this one (`nr_descendants`).
+    nr_descendants: AtomicU64,
+    /// How many of these there are: a set of member processes that is not
+    /// empty, a set of threads that is not empty, a populated child
+    /// (`nr_populated_csets` and `nr_populated_*_children`). A set is counted
+    /// with its lock held, so this is never lower than what is there.
+    nr_populated: AtomicU64,
     /// Pids of member processes (v2: a process is in exactly one cgroup).
     members: IrqSafeSpinLock<BTreeSet<u64>>,
     /// Tids of member threads, for threaded cgroups.
@@ -269,8 +268,16 @@ pub struct Cgroup {
     /// then `cgroup.procs` / `cgroup.subtree_control` / `cgroup.threads`
     /// INDIVIDUALLY, and Linux tracks each kernfs node separately, so a
     /// per-file entry is required rather than one owner for the whole
-    /// cgroup. Absent entry = root-owned, matching the kernfs default.
+    /// cgroup. Absent entry = [`Self::creator`].
     file_owners: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>>,
+    /// Who made the cgroup: `cgroup_add_file` gives them its interface files.
+    /// Those of a controller that is enabled later have an entry in
+    /// `file_owners` instead ([`Self::add_files`]).
+    creator: (u32, u32),
+    /// The inode numbers of the interface files, by name. Lookup makes fresh
+    /// `FileOps` objects, so what keeps a number the same across path walks is
+    /// here; it goes with the cgroup.
+    attr_inos: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
     /// Directory permission bits (kernfs default 0755).
     mode: IrqSafeSpinLock<u16>,
     /// Per-attribute-file permission bits, keyed by the file's inode.
@@ -307,6 +314,28 @@ impl core::fmt::Debug for Cgroup {
     }
 }
 
+/// Let go of `first` and, where that was the last reference to it, of what is
+/// above it: `parent` takes the reference that each one holds. One after the
+/// other, since a hierarchy is as deep as userspace made it.
+///
+/// Out of line like the drops that call it: each level's own drop comes back here
+/// once, with no parent, and the stack-frame gate takes no function that calls
+/// itself.
+#[inline(never)]
+fn drop_parents<T>(first: Option<Arc<T>>, mut parent: impl FnMut(&mut T) -> Option<Arc<T>>) {
+    let mut next = first;
+    while let Some(mut last) = next.and_then(Arc::into_inner) {
+        next = parent(&mut last);
+    }
+}
+
+impl Drop for Cgroup {
+    #[inline(never)]
+    fn drop(&mut self) {
+        drop_parents(self.parent.take(), |cg| cg.parent.take());
+    }
+}
+
 impl Cgroup {
     fn new_root() -> Arc<Self> {
         Arc::new(Cgroup {
@@ -315,6 +344,8 @@ impl Cgroup {
             parent: None,
             depth: 0,
             children: IrqSafeSpinLock::new(BTreeMap::new()),
+            nr_descendants: AtomicU64::new(0),
+            nr_populated: AtomicU64::new(0),
             members: IrqSafeSpinLock::new(BTreeSet::new()),
             threads: IrqSafeSpinLock::new(BTreeSet::new()),
             threaded: AtomicBool::new(false),
@@ -333,6 +364,8 @@ impl Cgroup {
             last_populated: AtomicBool::new(false),
             owner: IrqSafeSpinLock::new((0, 0)),
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            creator: (0, 0),
+            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
             xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -340,7 +373,7 @@ impl Cgroup {
         })
     }
 
-    fn new_child(name: String, parent: Arc<Cgroup>) -> Arc<Self> {
+    fn new_child(name: String, parent: Arc<Cgroup>, creator: (u32, u32)) -> Arc<Self> {
         let depth = parent.depth + 1;
         // The child's active controllers = the parent's enabled set.
         // Build each child state, linking to the parent cgroup's state
@@ -359,6 +392,8 @@ impl Cgroup {
             parent: Some(parent),
             depth,
             children: IrqSafeSpinLock::new(BTreeMap::new()),
+            nr_descendants: AtomicU64::new(0),
+            nr_populated: AtomicU64::new(0),
             members: IrqSafeSpinLock::new(BTreeSet::new()),
             threads: IrqSafeSpinLock::new(BTreeSet::new()),
             threaded: AtomicBool::new(false),
@@ -375,8 +410,10 @@ impl Cgroup {
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
-            owner: IrqSafeSpinLock::new((0, 0)),
+            owner: IrqSafeSpinLock::new(creator),
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            creator,
+            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
             xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -401,23 +438,39 @@ impl Cgroup {
         !self.dead.load(Ordering::Acquire)
     }
 
-    /// The owner of the interface file whose inode is `ino`.
+    /// The inode number of the interface file `name`.
+    fn attr_ino(&self, name: &'static str) -> u64 {
+        *self
+            .attr_inos
+            .lock()
+            .entry(name)
+            .or_insert_with(|| NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The owner of the interface file whose inode is `ino`: who it was last
+    /// given to, or who made the cgroup (`cgroup_kn_set_ugid`). That lets an
+    /// unprivileged `systemd --user` write the `cgroup.procs` of the cgroups
+    /// it makes. It does not follow the directory: a cgroup is delegated with
+    /// a chown of the directory and of `cgroup.procs`, `cgroup.threads` and
+    /// `cgroup.subtree_control`, and its limits stay with who set them.
     fn attr_owners(&self, ino: u64) -> (u32, u32) {
-        // No explicit chown yet ⇒ inherit the CGROUP DIRECTORY's owner, not
-        // a hardcoded root. Linux stamps a new cgroup's interface files with
-        // the creating task's ids (`cgroup_mkdir` → `cgroup_kn_set_ugid`),
-        // which is what lets an unprivileged `systemd --user` write its own
-        // `cgroup.procs`. Reporting (0,0) with 0644 put uid 1000 in the
-        // "other" triplet (read-only), so open(O_WRONLY) was refused and the
-        // user manager's children died 219/EXIT_CGROUP.
-        //
-        // Bind the first lookup to a `let` so its lock guard is dropped at
-        // the end of the statement — matching on the guard directly would
-        // hold `file_owners` while taking `owner`.
-        let explicit = self.file_owners.lock().get(&ino).copied();
-        match explicit {
-            Some(owner) => owner,
-            None => *self.owner.lock(),
+        let given = self.file_owners.lock().get(&ino).copied();
+        given.unwrap_or(self.creator)
+    }
+
+    /// `css_populate_dir`: the interface files `files` of a controller that
+    /// `maker` enables on the cgroup are new ones, and belong to `maker`.
+    fn add_files(&self, files: &[&'static str], maker: (u32, u32)) {
+        // `cpu.stat` is there without the controller too.
+        for &name in files.iter().filter(|&&name| name != "cpu.stat") {
+            let ino = NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed);
+            let old = self.attr_inos.lock().insert(name, ino);
+            if let Some(old) = old {
+                self.file_owners.lock().remove(&old);
+                self.file_modes.lock().remove(&old);
+                self.xattrs.lock().remove(&old);
+            }
+            self.file_owners.lock().insert(ino, maker);
         }
     }
 
@@ -484,18 +537,70 @@ impl Cgroup {
     /// the subtree). `cgroup.events` reports this; `cgroup.freeze`
     /// reads back only the self-requested bit.
     fn effective_frozen(&self) -> bool {
-        if self.frozen.load(Ordering::Acquire) {
-            return true;
+        let mut cur = Some(self);
+        while let Some(cg) = cur {
+            if cg.frozen.load(Ordering::Acquire) {
+                return true;
+            }
+            cur = cg.parent.as_deref();
         }
-        self.parent.as_ref().is_some_and(|p| p.effective_frozen())
+        false
     }
 
-    /// `true` if this cgroup or any descendant has a member process.
+    /// Every cgroup below this one, parents before children and siblings in
+    /// name order, as `css_for_each_descendant_pre` goes. The tree is as deep
+    /// as userspace made it, so the walk keeps its own stack, and no lock is
+    /// held between two steps.
+    fn descendants(&self) -> impl Iterator<Item = Arc<Cgroup>> {
+        self.descendants_through(|_| true)
+    }
+
+    /// [`Self::descendants`], leaving out each cgroup that `enter` refuses and
+    /// all that is below it (`css_rightmost_descendant`).
+    fn descendants_through(
+        &self,
+        enter: impl Fn(&Cgroup) -> bool,
+    ) -> impl Iterator<Item = Arc<Cgroup>> {
+        let mut stack: Vec<Arc<Cgroup>> = self.children.lock().values().rev().cloned().collect();
+        core::iter::from_fn(move || loop {
+            let cg = stack.pop()?;
+            if enter(&cg) {
+                stack.extend(cg.children.lock().values().rev().cloned());
+                return Some(cg);
+            }
+        })
+    }
+
+    /// Linux `cgroup_is_populated`: this cgroup or any descendant has a member
+    /// process or thread.
     fn populated(&self) -> bool {
-        if !self.members.lock().is_empty() || !self.threads.lock().is_empty() {
-            return true;
+        self.nr_populated.load(Ordering::Acquire) != 0
+    }
+
+    /// Linux `cgroup_update_populated`: `members` or `threads` of this cgroup
+    /// has its first id now (`more`), or has lost its last one. Goes up as far
+    /// as that changes whether a level is populated.
+    fn update_populated(&self, more: bool) {
+        let mut cur = Some(self);
+        while let Some(cg) = cur {
+            let changed = if more {
+                cg.nr_populated.fetch_add(1, Ordering::AcqRel) == 0
+            } else {
+                cg.nr_populated.fetch_sub(1, Ordering::AcqRel) == 1
+            };
+            if !changed {
+                break;
+            }
+            cur = cg.parent.as_deref();
         }
-        self.children.lock().values().any(|c| c.populated())
+    }
+
+    /// Take `id` out of `ids`, which is this cgroup's `members` or `threads`.
+    fn forget(&self, ids: &IrqSafeSpinLock<BTreeSet<u64>>, id: u64) {
+        let mut ids = ids.lock();
+        if ids.remove(&id) && ids.is_empty() {
+            self.update_populated(false);
+        }
     }
 
     /// Linux `cgroup_is_threaded`.
@@ -593,12 +698,21 @@ impl Cgroup {
 
     /// Number of descendant cgroups (not counting self).
     fn nr_descendants(&self) -> u64 {
-        let children = self.children.lock();
-        let mut n = children.len() as u64;
-        for c in children.values() {
-            n += c.nr_descendants();
+        self.nr_descendants.load(Ordering::Acquire)
+    }
+
+    /// A child of this cgroup is made (`more`) or removed: count it here and at
+    /// every level above.
+    fn count_descendant(&self, more: bool) {
+        let mut cur = Some(self);
+        while let Some(cg) = cur {
+            if more {
+                cg.nr_descendants.fetch_add(1, Ordering::AcqRel);
+            } else {
+                cg.nr_descendants.fetch_sub(1, Ordering::AcqRel);
+            }
+            cur = cg.parent.as_deref();
         }
-        n
     }
 
     /// Controllers available to *this* cgroup (its `cgroup.controllers`):
@@ -734,7 +848,7 @@ impl Cgroup {
                         path: &format!("{}{rel}/cgroup.events", mount.point),
                         superblock: mount.superblock,
                         dir: self.ino,
-                        ino: cgroup_attr_ino(self.ino, "cgroup.events"),
+                        ino: self.attr_ino("cgroup.events"),
                     });
                 }
             }
@@ -907,6 +1021,11 @@ impl Placed {
             index.insert(id, dst.clone());
             Ok(())
         })?;
+        // With the set's lock held (`css_set_lock`), so that its last id is counted
+        // out only after its first one was counted in.
+        if ids.is_empty() {
+            dst.update_populated(true);
+        }
         ids.insert(id);
         Ok(())
     }
@@ -915,8 +1034,8 @@ impl Placed {
     fn leave(self, id: u64, cg: &Arc<Cgroup>) {
         let mut ids = self.ids(cg).lock();
         let back = self.with_index(|index| index.get(&id).is_some_and(|now| Arc::ptr_eq(now, cg)));
-        if !back {
-            ids.remove(&id);
+        if !back && ids.remove(&id) && ids.is_empty() {
+            cg.update_populated(false);
         }
     }
 }
@@ -973,23 +1092,17 @@ fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<Arc<dyn Contro
 /// `None` when no live cgroup carries `state` (it has gone offline).
 #[cfg(feature = "cgroup-memory")]
 pub(super) fn memcg_member_pids(state: &Arc<dyn ControllerState>) -> Option<Vec<u64>> {
-    // Parents before children, in name order. The tree is as deep as userspace
-    // made it, so the walk keeps its own stack.
-    let mut stack = alloc::vec![root()];
-    let cg = loop {
-        let cg = stack.pop()?;
-        if snapshot_ctrl_state(&cg, "memory").is_some_and(|s| Arc::ptr_eq(&s, state)) {
-            break cg;
-        }
-        stack.extend(cg.children.lock().values().rev().cloned());
+    let root = root();
+    let carries = |cg: &Arc<Cgroup>| {
+        snapshot_ctrl_state(cg, "memory").is_some_and(|s| Arc::ptr_eq(&s, state))
     };
-    stack.clear();
-    stack.push(cg);
+    let cg = if carries(&root) {
+        root
+    } else {
+        root.descendants().find(carries)?
+    };
     let mut pids = Vec::new();
-    while let Some(cg) = stack.pop() {
-        pids.extend(cg.members.lock().iter().copied());
-        stack.extend(cg.children.lock().values().rev().cloned());
-    }
+    subtree_pids(&cg, &mut pids);
     Some(pids)
 }
 
@@ -1428,6 +1541,28 @@ pub fn fork_inherit_thread(parent_tid: u64, parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, || thread_cgroup_of(parent_tid, parent_pid));
 }
 
+/// The controllers' part of Linux `cgroup_post_fork`: the thread `tid` of the
+/// process `tgid` (`tid == tgid` for a leader) is in its cgroup, its ids are
+/// published and it has not run yet. Its placement came before that, when no
+/// controller could reach the task.
+pub fn post_fork(tid: u64, tgid: u64) {
+    #[cfg(feature = "cgroup-cpuset")]
+    {
+        // A cgroup without the controller is in the cpuset of the nearest one
+        // above it that has it.
+        let mut level = Some(thread_cgroup_of(tid, tgid));
+        while let Some(cg) = level {
+            if let Some(state) = snapshot_ctrl_state(&cg, "cpuset") {
+                state.post_fork(tid);
+                break;
+            }
+            level = cg.parent.clone();
+        }
+    }
+    #[cfg(not(feature = "cgroup-cpuset"))]
+    let _ = (tid, tgid);
+}
+
 /// Linux `cgrp->dom_cgrp`: the nearest cgroup at or above `cg` that is not
 /// threaded. That is the thread root for a threaded cgroup and the cgroup
 /// itself for any domain, "domain invalid" included.
@@ -1618,7 +1753,7 @@ pub fn thread_exited(tid: u64) {
     let previous = THREAD_CGROUP.lock().remove(&tid);
     if let Some(cgroup) = previous {
         detach_chain(&cgroup, tid);
-        cgroup.threads.lock().remove(&tid);
+        cgroup.forget(&cgroup.threads, tid);
         cgroup.notify_events();
     }
 }
@@ -1630,7 +1765,7 @@ pub fn task_exited(pid: u64) {
     psi::publish(pid, None);
     if let Some(cg) = cg {
         detach_chain(&cg, pid);
-        cg.members.lock().remove(&pid);
+        cg.forget(&cg.members, pid);
         cg.notify_events();
     }
     // Sweep any thread entry for `pid` itself or sibling `CLONE_THREAD` TIDs
@@ -2142,15 +2277,8 @@ fn render_visible_ids(ids: &[u64]) -> String {
 /// a domain's `cgroup.procs` lists.
 fn thread_subtree_members(cg: &Arc<Cgroup>, out: &mut BTreeSet<u64>) {
     out.extend(cg.members.lock().iter().copied());
-    let threaded: Vec<Arc<Cgroup>> = cg
-        .children
-        .lock()
-        .values()
-        .filter(|child| child.is_threaded())
-        .cloned()
-        .collect();
-    for child in threaded {
-        thread_subtree_members(&child, out);
+    for below in cg.descendants_through(Cgroup::is_threaded) {
+        out.extend(below.members.lock().iter().copied());
     }
 }
 
@@ -2516,6 +2644,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     };
     vet_subtree_control_enable(cg, &newly_enabled)?;
 
+    let maker = Mover::current().fsids();
     // `children` before `enabled`, as `mkdir` takes them.
     let children = cg.children.lock();
     let mut enabled = cg.enabled.lock();
@@ -2544,6 +2673,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                         continue;
                     }
                     let state = ctrl.new_state(parent_cs.clone());
+                    child.add_files(state.files(), maker);
                     mutate_ctrl_state(child, |states| {
                         states.entry(name).or_insert(state);
                     });
@@ -2600,8 +2730,8 @@ pub fn install_kill_hook(h: KillHook) {
 /// Collect every member pid in `cg`'s subtree.
 fn subtree_pids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
     out.extend(cg.members.lock().iter().copied());
-    for child in cg.children.lock().values() {
-        subtree_pids(child, out);
+    for below in cg.descendants() {
+        out.extend(below.members.lock().iter().copied());
     }
 }
 
@@ -2610,9 +2740,8 @@ fn subtree_pids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
 /// descendant, each of which may have its own `cgroup.events` watcher.
 fn bump_events_subtree(cg: &Arc<Cgroup>) {
     cg.bump_events();
-    let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-    for child in children {
-        bump_events_subtree(&child);
+    for below in cg.descendants() {
+        below.bump_events();
     }
 }
 
@@ -2630,16 +2759,16 @@ fn cgroup_tids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
 /// the walk skips a descendant with its own `cgroup.freeze`: it was frozen
 /// already, and it stays frozen when an ancestor thaws.
 fn freeze_subtree(cg: &Arc<Cgroup>, freeze: bool, hook: FreezeHook) {
-    let mut tids = Vec::new();
-    cgroup_tids(cg, &mut tids);
-    for tid in tids {
-        hook(tid, freeze);
-    }
-    let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-    for child in children {
-        if !child.frozen.load(Ordering::Acquire) {
-            freeze_subtree(&child, freeze, hook);
+    let freeze_one = |cg: &Arc<Cgroup>| {
+        let mut tids = Vec::new();
+        cgroup_tids(cg, &mut tids);
+        for tid in tids {
+            hook(tid, freeze);
         }
+    };
+    freeze_one(cg);
+    for below in cg.descendants_through(|below| !below.frozen.load(Ordering::Acquire)) {
+        freeze_one(&below);
     }
 }
 
@@ -2771,7 +2900,7 @@ impl CgroupAttrFile {
             FileKind::Ctrl(_, file) => file,
             FileKind::CpuStatBase => "cpu.stat",
         };
-        let ino = cgroup_attr_ino(cg.ino, name);
+        let ino = cg.attr_ino(name);
         Arc::new(CgroupAttrFile {
             cg,
             kind,
@@ -3039,6 +3168,24 @@ impl CgroupDir {
         self.cg.children.lock().get(name).cloned()
     }
 
+    /// The part of `cgroup_mkdir` that puts the new cgroup into the tree.
+    fn make_child(&self, name: &str) -> Result<Arc<Cgroup>, FsError> {
+        // `cgroup_kn_set_ugid`: `current_fsuid()` and `current_fsgid()`.
+        let creator = Mover::current().fsids();
+        let mut children = self.cg.children.lock();
+        // `cgroup_kn_lock_live`: this directory can outlive its cgroup, as
+        // the root of a mount does.
+        if !self.cg.is_online() {
+            return Err(FsError::NoDevice);
+        }
+        if children.contains_key(name) {
+            return Err(FsError::Busy);
+        }
+        let child = Cgroup::new_child(name.to_string(), self.cg.clone(), creator);
+        children.insert(name.to_string(), child.clone());
+        Ok(child)
+    }
+
     /// Active controller file on this cgroup as `(controller, file)`.
     fn ctrl_file(&self, name: &str) -> Option<(&'static str, &'static str)> {
         let states = snapshot_ctrl_states(&self.cg);
@@ -3268,21 +3415,12 @@ impl DirOps for CgroupDir {
             if self.lookup(name).is_some() {
                 return Err(FsError::Busy);
             }
+            let _one_at_a_time = CGROUP_MUTEX.lock().await;
             // Enforce cgroup.max.depth / cgroup.max.descendants up the
             // ancestor chain.
             check_limits_for_new_child(&self.cg)?;
-            let mut children = self.cg.children.lock();
-            // `cgroup_kn_lock_live`: this directory can outlive its cgroup, as
-            // the root of a mount does.
-            if !self.cg.is_online() {
-                return Err(FsError::NoDevice);
-            }
-            if children.contains_key(name) {
-                return Err(FsError::Busy);
-            }
-            let child = Cgroup::new_child(name.to_string(), self.cg.clone());
-            children.insert(name.to_string(), child.clone());
-            drop(children);
+            let child = self.make_child(name)?;
+            self.cg.count_descendant(true);
             if let Some(hooks) = PERF_HOOKS.get() {
                 (hooks.css_online)(&child);
             }
@@ -3292,6 +3430,7 @@ impl DirOps for CgroupDir {
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            let _one_at_a_time = CGROUP_MUTEX.lock().await;
             let child = self.child(name).ok_or(FsError::NotFound)?;
             // v2: removable only when it has no child cgroups and no
             // member processes/threads. From here on it gets none either.
@@ -3308,6 +3447,7 @@ impl DirOps for CgroupDir {
                 }
             }
             self.cg.children.lock().remove(name);
+            self.cg.count_descendant(false);
             // The removed cgroup's memory state goes offline; pages charged
             // to it keep uncharging it until the last one is freed.
             #[cfg(feature = "cgroup-memory")]
@@ -3320,19 +3460,19 @@ impl DirOps for CgroupDir {
 }
 
 /// Reject `mkdir` that would exceed an ancestor's `cgroup.max.depth` or
-/// `cgroup.max.descendants`.
+/// `cgroup.max.descendants` (`cgroup_check_hierarchy_limits`): `EAGAIN`.
 fn check_limits_for_new_child(parent: &Arc<Cgroup>) -> Result<(), FsError> {
     let new_depth = parent.depth + 1;
     let mut cur = Some(parent.clone());
     while let Some(c) = cur {
         if let Some(maxd) = *c.max_depth.lock() {
             if new_depth - c.depth > maxd {
-                return Err(FsError::NoSpace);
+                return Err(FsError::TryAgain);
             }
         }
         if let Some(maxn) = *c.max_descendants.lock() {
             if c.nr_descendants() + 1 > maxn {
-                return Err(FsError::NoSpace);
+                return Err(FsError::TryAgain);
             }
         }
         cur = c.parent.clone();

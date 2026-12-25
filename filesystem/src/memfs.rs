@@ -1789,6 +1789,9 @@ struct FileData {
     /// file gets a page there again it is this one ([`FileData::revive`]), so
     /// they do not add up either.
     retired: BTreeMap<(u64, u64), FilePage>,
+    /// How many pages a truncate took out of the file and has not let go yet.
+    /// They are charged until it has.
+    leaving: u64,
 }
 
 impl FileData {
@@ -1798,7 +1801,13 @@ impl FileData {
             len: 0,
             pages: BTreeMap::new(),
             retired: BTreeMap::new(),
+            leaving: 0,
         }
+    }
+
+    /// How many blocks the file is charged for.
+    fn charged(&self) -> u64 {
+        (self.pages.len() + self.retired.len()) as u64 + self.leaving
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> usize {
@@ -2116,9 +2125,9 @@ impl MemFile {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(FsError::NoSpace)?;
-        let uid = self.uid.load(Ordering::Relaxed);
-        let gid = self.gid.load(Ordering::Relaxed);
         let mut data = self.data.lock();
+        // With the data locked: `set_owners` moves what is charged by then.
+        let (uid, gid) = self.owners();
         data.revive(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
         let missing = data.missing_pages(offset, buf.len())?;
         let count = missing.len() as u64;
@@ -2282,15 +2291,54 @@ impl MemFile {
                     }
                 }
             }
+            self.release_blocks(&data, released);
             drop(data);
-            self.release_blocks(released);
             if seen < STEP_PAGES {
                 return;
             }
         }
     }
 
-    fn release_blocks(&self, blocks: u64) {
+    /// Take the pages past `len` out of the file. In one go, so that a write
+    /// which grows the file again keeps what it writes; [`Self::let_go`] frees
+    /// them one by one after the lock.
+    fn take_tail(&self, len: u64) -> BTreeMap<u64, FilePage> {
+        let mut data = self.data.lock();
+        let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
+        data.leaving += removed.len() as u64;
+        if len % PAGE_SIZE != 0 {
+            if let Some(page) = data.pages.get(&(len / PAGE_SIZE)) {
+                let from = (len % PAGE_SIZE) as usize;
+                page.zero_range(from, PAGE_SIZE as usize - from);
+            }
+        }
+        removed
+    }
+
+    /// Free what [`Self::take_tail`] took, and then release its charge. A page
+    /// that a mapping can still reach stays charged
+    /// ([`FileData::release_page`]).
+    fn let_go(&self, removed: BTreeMap<u64, FilePage>) {
+        let mut released = 0;
+        for (index, page) in removed {
+            if page.mapped {
+                let mut data = self.data.lock();
+                data.leaving -= 1;
+                data.release_page(index, page);
+            } else {
+                released += 1;
+            }
+        }
+        let mut data = self.data.lock();
+        data.leaving -= released;
+        self.release_blocks(&data, released);
+    }
+
+    /// Release the charge of `blocks` blocks that are not among `_data` any
+    /// more. With the data locked, so that they are given back to the owner that
+    /// [`FileOps::set_owners`] left them with (`dquot_free_block_nodirty` and
+    /// `__dquot_transfer` exclude each other).
+    fn release_blocks(&self, _data: &FileData, blocks: u64) {
         self._inode_lease.superblock.release_blocks(
             self.uid.load(Ordering::Relaxed),
             self.gid.load(Ordering::Relaxed),
@@ -2303,9 +2351,8 @@ impl MemFile {
     /// the caller to take back.
     fn preallocate(&self, first: u64, stop: u64, call: u32) -> Result<(), FsError> {
         let superblock = &self._inode_lease.superblock;
-        let uid = self.uid.load(Ordering::Relaxed);
-        let gid = self.gid.load(Ordering::Relaxed);
         let mut data = self.data.lock();
+        let (uid, gid) = self.owners();
         data.revive(first, stop);
         let mut missing = (stop - first) - data.pages.range(first..stop).count() as u64;
         superblock.reserve_blocks(uid, gid, missing)?;
@@ -2579,8 +2626,7 @@ impl FileOps for MemFile {
             // Hold `data` so the page count is stable against a concurrent
             // write; lock order is data -> super.
             let data = self.data.lock();
-            self._inode_lease
-                .rechown(uid, gid, (data.pages.len() + data.retired.len()) as u64)?;
+            self._inode_lease.rechown(uid, gid, data.charged())?;
             self.uid.store(uid, Ordering::Relaxed);
             self.gid.store(gid, Ordering::Relaxed);
             drop(data);
@@ -2640,25 +2686,8 @@ impl FileOps for MemFile {
                     self.data.lock().len = old_len;
                     return Err(error);
                 }
-                let mut data = self.data.lock();
-                // Out of the file in one go, so that a write which grows the
-                // file again keeps what it writes, and let go one by one
-                // after the lock.
-                let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
-                if len % PAGE_SIZE != 0 {
-                    if let Some(page) = data.pages.get(&(len / PAGE_SIZE)) {
-                        let from = (len % PAGE_SIZE) as usize;
-                        page.zero_range(from, PAGE_SIZE as usize - from);
-                    }
-                }
-                drop(data);
-                let mut released = 0;
-                for (index, page) in removed {
-                    if !page.mapped || self.data.lock().release_page(index, page) {
-                        released += 1;
-                    }
-                }
-                self.release_blocks(released);
+                let removed = self.take_tail(len);
+                self.let_go(removed);
             } else {
                 // Extending a tmpfs file creates a hole. No page/block is
                 // charged until a write or fallocate materialises it.
@@ -2887,9 +2916,8 @@ impl FileOps for MemFile {
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
         let index = offset / PAGE_SIZE;
-        let uid = self.uid.load(Ordering::Relaxed);
-        let gid = self.gid.load(Ordering::Relaxed);
         let mut data = self.data.lock();
+        let (uid, gid) = self.owners();
         // `shmem_get_folio_gfp(.., SGP_CACHE)`: a page at or past i_size is
         // refused, and `vmf_error` turns that into VM_FAULT_SIGBUS. A fault
         // never grows the file — only write/ftruncate/fallocate do.
@@ -3905,6 +3933,14 @@ impl MemDir {
 impl DirOps for MemDir {
     fn ino(&self) -> u64 {
         self.ino
+    }
+
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.superblock) as *const () as usize,
+            0,
+            self.ino,
+        )
     }
 
     fn rcu_walkable(&self) -> bool {
@@ -4970,3 +5006,6 @@ impl FsInstance for RamFs {
         self.inner.statfs()
     }
 }
+
+#[path = "memfs_quota_tests.rs"]
+mod quota_tests;

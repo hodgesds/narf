@@ -247,7 +247,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             // Per page: MAX_USER_COPY bounds copies, not pinned ranges.
             validate_user_range(va, 4096).map_err(|_| FsError::BadAddress)?;
             let at = narf_memory::VirtAddr::new(va);
-            let region = space.lookup(at).ok_or(FsError::BadAddress)?;
+            let region = space.mapping_at(at).ok_or(FsError::BadAddress)?;
             if !region.perms.contains(RegionPerms::READ) {
                 return Err(FsError::BadAddress);
             }
@@ -255,8 +255,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
                 return Err(FsError::OperationNotPermitted);
             }
             // Fault a lazy page in through a guarded user access first.
-            let index = ((va - region.base.as_u64()) / 4096) as usize;
-            if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
+            if space
+                .page_backing(at)
+                .is_none_or(|(_, phys)| phys.raw() == 0)
+            {
                 self.read(va, &mut [0])?;
             }
             let pin = if writable {
@@ -336,18 +338,21 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
-        self.file_opened(number).map(|(file, _)| file)
+        self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
         &self,
         number: i32,
-    ) -> Result<(Arc<dyn narf_filesystem::FileOps>, bool), narf_filesystem::FsError> {
+    ) -> Result<narf_filesystem::OpenedFile, narf_filesystem::FsError> {
         // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
             let flags = t.status_flags(number as u32)?;
             let entry = t.get(number as u32)?;
-            (flags & crate::fd::O_PATH == 0)
-                .then(|| (entry.ops.clone(), crate::fd::opened_for_writing(flags)))
+            (flags & crate::fd::O_PATH == 0).then(|| narf_filesystem::OpenedFile {
+                file: entry.ops.clone(),
+                writable: crate::fd::opened_for_writing(flags),
+                description: t.description(number as u32).map(|file| file as _),
+            })
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)
@@ -1335,8 +1340,13 @@ fn fuse_backing_open(
     if backing.ops.stat().mode.file_type == narf_filesystem::FileType::Dir {
         return Err(EISDIR);
     }
-    let (readable, writable) = (backing.readable(), backing.writable());
-    conn.register_backing(backing.ops, readable, writable)
+    let readable = backing.readable();
+    let opened = narf_filesystem::OpenedFile {
+        writable: backing.writable(),
+        file: backing.ops,
+        description: Some(backing.description),
+    };
+    conn.register_backing(opened, readable)
         .map_err(|error| match error {
             FsError::Unsupported => EPERM,
             FsError::SymlinkLoop => ELOOP,
@@ -2005,7 +2015,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::devfs_pty::{
             TCFLSH, TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC,
-            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP,
+            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP, TIOCVHANGUP,
         };
 
         let master_id = ops.as_pty_master_id();
@@ -2059,6 +2069,18 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                         return;
                     }
                     no_tty(task);
+                    ctx.set_return(SyscallReturn::ok(0));
+                    return;
+                }
+                // A pty hangs itself up.
+                TIOCVHANGUP if console.is_some() => {
+                    if !capable(CAP_SYS_ADMIN) {
+                        ctx.set_return(errno_ret(EPERM));
+                        return;
+                    }
+                    if let Some(port) = console {
+                        console_vhangup(port);
+                    }
                     ctx.set_return(SyscallReturn::ok(0));
                     return;
                 }

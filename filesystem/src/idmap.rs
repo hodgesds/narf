@@ -41,8 +41,8 @@ use crate::{
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
     IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, NewTimes,
-    PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, StatSync,
-    UserIo, WallNs,
+    OpenedFile, PrivatePfnMap, QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat,
+    StatSync, UserIo, WallNs,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -1370,8 +1370,16 @@ impl FileOps for IdmappedFile {
         self.inner.tty_acquire_controlling(arg, readable)
     }
 
-    fn tty_write_lock(&self) -> Option<&crate::devfs_pty::WriteLock> {
+    fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
         self.inner.tty_write_lock()
+    }
+
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        self.inner.tty_redirect()
+    }
+
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
     }
 
     fn tty_tostop(&self) -> bool {
@@ -1584,7 +1592,7 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.file(fd)
     }
 
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
+    fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
         self.inner.file_opened(fd)
     }
 
@@ -1677,6 +1685,10 @@ impl FsInstance for IdmappedFs {
 
     fn kill_sb(&self) {
         self.inner.kill_sb()
+    }
+
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        self.inner.put_super()
     }
 
     fn show_devname(&self) -> Option<String> {

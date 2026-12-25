@@ -101,10 +101,10 @@
 //! (AR9550 2 GHz only, from that path) still has no live caller: no
 //! AR9550 is modeled.
 //!
-//! Not ported: the AR9550 three-pass `ar955x_tx_iq_cal_median` (no
-//! AR9550 is modeled in `Revision::Chip`, and the median belongs to the
-//! SoC three-pass `ar9003_hw_tx_iq_cal_post_proc`); blocked on AR9550
-//! modeling first.
+//! The AR9550 three-pass `ar955x_tx_iq_cal_median` coefficient
+//! selection is ported (`tx_iq_cal_median_3pass`, fixture-pinned);
+//! its live caller still needs AR9550 modeling in `Revision::Chip`
+//! and the SoC three-pass `ar9003_hw_tx_iq_cal_post_proc`.
 #![cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
 
 use super::{eeprom::Identity, field, phy::Prepared, rmw, Chip, Revision};
@@ -1417,6 +1417,60 @@ pub(in crate::ath9k) async fn tx_iq_cal_run(
     wait_clear(io, start, TX_IQCAL_START_DO_CAL, AH_WAIT_TIMEOUT).await
 }
 
+/// Median of three pass values: the middle value, ties keeping
+/// that value (never an average — Linux selects one pass's
+/// coefficient, it does not blend passes).
+pub(in crate::ath9k) const fn median3(a: i32, b: i32, c: i32) -> i32 {
+    if a <= b {
+        if b <= c {
+            b
+        } else if a <= c {
+            c
+        } else {
+            a
+        }
+    } else if a <= c {
+        a
+    } else if b <= c {
+        c
+    } else {
+        b
+    }
+}
+
+/// `ar955x_tx_iq_cal_median` (`ar9003_calib.c:1033`): the AR9550
+/// SoC TX-IQ calibration runs three passes and, per chain and
+/// measurement, keeps the median magnitude and median phase
+/// coefficient across the passes instead of the single-pass
+/// outlier detection the other chips use. Pure selection over
+/// the three passes' `mag`/`phs` tables (the shape
+/// `tx_iq_cal_post_proc` fills per pass); the register load is
+/// the existing `tx_iq_cal_outlier_detection` table write with
+/// outlier detection skipped, and the live three-pass caller
+/// still needs AR9550 modeling (no AR9550 in `Revision::Chip`).
+pub(in crate::ath9k) fn tx_iq_cal_median_3pass(
+    mag_passes: &[[[i32; MAX_MEASUREMENT]; 3]; 3],
+    phs_passes: &[[[i32; MAX_MEASUREMENT]; 3]; 3],
+) -> ([[i32; MAX_MEASUREMENT]; 3], [[i32; MAX_MEASUREMENT]; 3]) {
+    let mut mag = [[0i32; MAX_MEASUREMENT]; 3];
+    let mut phs = [[0i32; MAX_MEASUREMENT]; 3];
+    for chain in 0..3 {
+        for im in 0..MAX_MEASUREMENT {
+            mag[chain][im] = median3(
+                mag_passes[0][chain][im],
+                mag_passes[1][chain][im],
+                mag_passes[2][chain][im],
+            );
+            phs[chain][im] = median3(
+                phs_passes[0][chain][im],
+                phs_passes[1][chain][im],
+                phs_passes[2][chain][im],
+            );
+        }
+    }
+    (mag, phs)
+}
+
 /// One chain's OSDAC step decision (#1949), the pure half of
 /// `dynamic_osdac_selection`'s inner loop: offsets inside
 /// [`OFF_LOWER_LT`, `OFF_UPPER_LT`] finish the chain at its
@@ -1525,8 +1579,8 @@ pub(in crate::ath9k) async fn dynamic_osdac_selection(
 /// the separate TX IQ run. Returns the saved coefficients
 /// (`TXIQCAL_DONE`), or `None` when the calibration failed — Linux logs
 /// and continues the reset without coefficients. The AR9550 three-pass
-/// median is not implemented (no AR9550 is modeled): `outlier_detect`
-/// stays true, so outlier detection always runs. Linux's SoC call
+/// median selection is `tx_iq_cal_median_3pass`; no AR9550 caller
+/// exists yet, so here outlier detection always runs. Linux's SoC call
 /// passes `is_reusable=false`, which only leaves the `TXIQCAL_DONE`
 /// cal-flag clear (see `Report::tx_iq_cal`); the port takes no
 /// `is_reusable`.

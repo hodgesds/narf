@@ -94,6 +94,10 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
         true
     }
 
+    /// Linux `cgroup_subsys::fork`: the new task with the Linux id `_tid`, a
+    /// member of this level, can be reached now and has not run yet.
+    fn post_fork(&self, _tid: u64) {}
+
     /// Commit: a process joined this cgroup level. Charge counters here.
     fn on_attach(&self, _pid: u64) {}
 

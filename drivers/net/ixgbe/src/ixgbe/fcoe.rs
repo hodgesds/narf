@@ -14,16 +14,22 @@
 //! against two independent kernel mirrors (TI trees) since the
 //! local Linux tree is drivers-only and has no `include/`.
 //!
-//! ⚠️ DATASHEET GAP (issue #1264's stated requirement, NOT met):
-//! no 82599/X540/X550 datasheet copy exists in this workspace
-//! (searched: workspace top level, queue/, tools/, scratch/ — no
-//! PDFs, no 82599/X540 datasheet files), so no FCoE register here
-//! is datasheet-grounded. The in-tree driver cites datasheet
-//! sections for other registers (e.g. RSS §8.2.3.7.12), but the
-//! FCoE block has zero in-tree cross-checks (grep-confirmed: no
-//! prior ETQF/FCRETA/FCRXCTRL references anywhere in-tree).
-//! Re-grounding against the datasheet stays a named follow-up,
-//! and the maintainer may bounce this module on that ground alone.
+//! Datasheet re-grounding (#4303, consolidating #1264): every
+//! register address below was checked against the Intel 82599
+//! datasheet rev. 3.4 (331520-005) Table 8-2 / §8.2.3.20 and,
+//! for the X550-only direct path, the X550 datasheet rev. 2.7
+//! (333369-009) §8.2.2.14. Addresses confirmed: ETQF
+//! 0x05128+4n, ETQS 0x0EC00+4n, FCRXCTRL 0x05100, FCRECTL
+//! 0x0ED00, FCRETA 0x0ED10+4n (n=0..7 on 82599; n=0..31 on
+//! X550, §8.2.2.14.12 — matching `FCRETA_SIZE` /
+//! `FCRETA_SIZE_X550`), FCPTRL 0x02410, FCPTRH 0x02414, FCBUFF
+//! 0x02418, FCDMARW 0x02420, FCFLT 0x05108, FCPARAM 0x051D8,
+//! FCFLTRW 0x05110, and X550 FCDDC at 0x00020000 (§8.2.2.14.13,
+//! 4 DWs per context, m=0..2047 — matching `DDP_MAX_X550`).
+//! No address disagreed with the datasheet. Bit-field values
+//! and the DDP sequences remain Linux-transcribed where the
+//! datasheet field tables were not re-derived bit by bit; the
+//! address table is pinned by `reground_tests`.
 //!
 //! SCOPE (what this module is and is not):
 //! - It IS the driver-side programming surface: `configure_fcoe`

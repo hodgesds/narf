@@ -134,7 +134,7 @@ Resource controllers are **additive sub-features**, each implying
 | `cgroup-pids`   | pids       | **real** — `pids.max` vetoes attach |
 | `cgroup-misc`   | misc       | **real** — keyed scalar resources |
 | `cgroup-memory` | memory     | **real** `memory.max` (page-charge against the frame allocator; needs the task layer to install the pid-provider to attribute charges); `memory.high`/min/low accounting-only (no reclaim) |
-| `cgroup-cpu`    | cpu        | `cpu.weight`→scheduler priority (real under PriorityScheduler); `cpu.max` accepted, not throttled (cooperative executor) |
+| `cgroup-cpu`    | cpu        | `cpu.weight`→scheduler priority (real under PriorityScheduler); `cpu.max` throttles the fair class at every level |
 | `cgroup-cpuset` | cpuset     | **real** — `cpuset.cpus.effective` pushed as task affinity; `cpuset.mems` parsed not applied (no NUMA seam) |
 | `cgroup-io`     | io         | **real** per-device accounting (`io.stat`); `io.max` stored, not throttled (no block rate-limit seam) |
 | `cgroup-psi`    | PSI        | interface complete (`*.pressure` + `/proc/pressure`); stall data zero pending cross-subsystem accounting |

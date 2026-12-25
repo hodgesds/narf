@@ -950,6 +950,9 @@ pub struct OverlayFs {
     /// weak volume reference), so an overlay built from `instance.root()`
     /// owns the instance too.
     pinned: Vec<Arc<dyn FsInstance>>,
+    /// The superblocks that the layers are on (`clone_private_mount`): an
+    /// unmount of one goes ahead, and the overlay has it until its own.
+    layer_mounts: IrqSafeSpinLock<Vec<Arc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -997,6 +1000,7 @@ impl OverlayFs {
             mount,
             root_upper,
             pinned: Vec::new(),
+            layer_mounts: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 
@@ -1053,9 +1057,20 @@ impl OverlayFs {
         self.pinned.push(instance);
         self
     }
+
+    /// Keep the superblocks of the layers active for as long as this overlay.
+    pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
+        self.layer_mounts = IrqSafeSpinLock::new(layers);
+        self
+    }
 }
 
 impl FsInstance for OverlayFs {
+    /// `ovl_put_super` -> `ovl_free_fs`.
+    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+        core::mem::take(&mut *self.layer_mounts.lock())
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(OverlayDir {
             upper: Arc::clone(&self.root_upper),

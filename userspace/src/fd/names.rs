@@ -629,8 +629,12 @@ pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
     })
 }
 
-/// Whether a live open file was opened through one of the mounts `ids`.
+/// Whether a live open file was opened through one of the mounts `ids`, or is
+/// the fd that one of them was made with.
 pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
+    if crate::mount_api::any_fd_of_mounts(ids) {
+        return true;
+    }
     INDEX.iter().any(|shard| {
         // A description may be closed by the time it is looked at, and this
         // reference its last; its drop takes the shard lock.

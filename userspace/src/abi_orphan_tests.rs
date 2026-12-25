@@ -12,8 +12,8 @@ use crate::abi_tid_lookup_tests::{
 };
 use crate::handlers::{
     __test_orphanize_children_of, __test_parent_link, __test_parent_of_set_with_signal,
-    __test_set_sigaction_flags, on_child_exit, set_signal_mask_for_task, sig_bit,
-    signal_pending_of, INIT_PID, SA_NOCLDWAIT,
+    __test_set_sigaction_flags, exec_reset_exit_signals, on_child_exit, set_signal_mask_for_task,
+    sig_bit, signal_pending_of, INIT_PID, SA_NOCLDWAIT,
 };
 
 const SIGCHLD: u8 = 17;
@@ -97,6 +97,62 @@ fn smoke_abi_orphan_parent_ignores_only_sigchld() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_orphan_parent_ignores_only_sigchld);
+
+/// "Check if it has changed security domain": after an exec of the parent its
+/// children tell it with SIGCHLD, whichever thread has them by then. A wait
+/// still knows them by the signal they were made with, and those that the new
+/// program makes keep theirs. A child's own exec makes it a child with SIGCHLD.
+fn smoke_abi_orphan_exit_signal_ends_with_the_parents_program() -> TestResult {
+    const SIG_IGN: u64 = 1;
+    const WCLONE_WNOHANG: u64 = 0x8000_0001;
+    let bit = |signum: u8| sig_bit(u32::from(signum));
+    let exit = || {
+        on_child_exit(OTHER_PID, OTHER_TASK);
+        let pending = signal_pending_of(LEADER_TASK) & (bit(SIGCHLD) | bit(SIGUSR1));
+        crate::handlers::__test_signal_reset();
+        pending
+    };
+    let reap = || call(Syscall::Wait4.raw(), a2(u64::MAX, 0, WCLONE_WNOHANG));
+    with_family(|| {
+        set_signal_mask_for_task(LEADER_TASK, bit(SIGCHLD) | bit(SIGUSR1));
+        __test_parent_of_set_with_signal(OTHER_PID, SIB_TASK, SIGUSR1);
+        // The thread that made it is gone, as it is before an exec goes on.
+        crate::task::mark_zombie(SIB_TASK);
+        exec_reset_exit_signals(LEADER_TASK);
+        __test_orphanize_children_of(SIB_TASK);
+        if __test_parent_link(OTHER_PID) != Some((LEADER_TASK, SIGUSR1)) {
+            return Err("the child changed with its parent's program");
+        }
+        if exit() != bit(SIGCHLD) {
+            return Err("the new program got the signal chosen by the old one");
+        }
+        if reap() != Some(OTHER_PID as i64) {
+            return Err("a wait does not know the child any more");
+        }
+        __test_parent_of_set_with_signal(OTHER_PID, LEADER_TASK, SIGUSR1);
+        set_signal_mask_for_task(LEADER_TASK, bit(SIGCHLD) | bit(SIGUSR1));
+        if exit() != bit(SIGUSR1) || reap() != Some(OTHER_PID as i64) {
+            return Err("a child of the new program lost its signal");
+        }
+        // Told with SIGCHLD, it is not kept for a parent that ignores that.
+        __test_parent_of_set_with_signal(OTHER_PID, LEADER_TASK, SIGUSR1);
+        __test_set_sigaction_flags(LEADER_TASK, SIGCHLD as usize, SIG_IGN, 0);
+        exec_reset_exit_signals(LEADER_TASK);
+        if exit() != 0 || __test_parent_link(OTHER_PID).is_some() {
+            return Err("a child was kept for a parent that ignores SIGCHLD");
+        }
+        __test_parent_of_set_with_signal(OTHER_PID, LEADER_TASK, SIGUSR1);
+        exec_reset_exit_signals(OTHER_TASK);
+        if __test_parent_link(OTHER_PID) != Some((LEADER_TASK, SIGCHLD)) {
+            return Err("a child's own exec kept its exit signal");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_orphan_exit_signal_ends_with_the_parents_program
+);
 
 /// `signal->is_child_subreaper` is the process's, whichever thread asked for it.
 /// The orphan goes to a thread that is not exiting itself.

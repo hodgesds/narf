@@ -382,7 +382,10 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         child_spec.affinity.allowed = allowed;
     }
     trace_fork_affinity(parent_pid, child_spec.affinity.allowed, inherited.is_some());
-    if let Some(cpu) = fork_cpu(child_spec.affinity.allowed, vfork) {
+    // The CPUs of the parent's cpuset, which the child will be in as well.
+    let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
+        .unwrap_or(child_spec.affinity.allowed);
+    if let Some(cpu) = fork_cpu(place, vfork) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let pending_child = match child_state {
@@ -446,6 +449,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // by the optional container feature. A child always shares its parent's
     // current mount namespace until it explicitly unshares a new one.
     crate::handlers::mount_ns_inherit(parent_pid, child_tid.raw());
+    // `dup_mmap` -> `shm_open`: the child has the parent's System V attachments,
+    // each counted in `shm_nattch`. A vfork child's memory is a copy here too.
+    shm_fork_process(&parent_as, &child_as, child_pid.raw(), false);
 
     #[cfg(feature = "container")]
     {

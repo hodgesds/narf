@@ -89,17 +89,24 @@ pub fn bound() -> Vec<(String, &'static str)> {
     BOUND.lock().clone()
 }
 
-/// The registered driver claiming a node whose `compatible` property is
-/// `value` (NUL-separated, most specific first).
-fn best_match(drivers: &[DtMatch], value: &[u8]) -> Option<DtMatch> {
-    let mut hit = None;
+/// Every registered driver claiming a node whose `compatible`
+/// property is `value`, most specific compatible first, then
+/// registration order, deduplicated by name. A probe declining
+/// with `NotForThisDriver` falls through to the next claimant —
+/// the SDHCI arbitration case (#2984): the storage host and the
+/// SDIO host both claim `brcm,bcm2835-sdhci`, and which owns it
+/// depends on the card behind it / the board shape, which only
+/// the probe can tell.
+fn matching_drivers(drivers: &[DtMatch], value: &[u8]) -> Vec<DtMatch> {
+    let mut hits: Vec<DtMatch> = Vec::new();
     narf_firmware_fdt::for_each_compatible_string(value, |c| {
-        if hit.is_some() {
-            return;
+        for d in drivers.iter().filter(|d| d.compatible.contains(&c)) {
+            if !hits.iter().any(|h| h.name == d.name) {
+                hits.push(*d);
+            }
         }
-        hit = drivers.iter().find(|d| d.compatible.contains(&c)).copied();
     });
-    hit
+    hits
 }
 
 /// Walk `blob` and probe every enabled, not yet bound node a registered
@@ -123,7 +130,7 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
         return 0;
     }
     // Collect first: probes run outside the FDT walk and the locks.
-    let mut todo: Vec<(String, DtMatch)> = Vec::new();
+    let mut todo: Vec<(String, Vec<DtMatch>)> = Vec::new();
     narf_firmware_fdt::walk_with_cells(blob, |path, props, _| {
         if narf_firmware_fdt::node_status(props) != narf_firmware_fdt::Status::Okay {
             return;
@@ -140,9 +147,10 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
                 return;
             }
         }
-        let Some(m) = best_match(&drivers, compat_value) else {
+        let m = matching_drivers(&drivers, compat_value);
+        if m.is_empty() {
             return;
-        };
+        }
         let mut p = String::new();
         for i in 0..path.depth() as usize {
             p.push('/');
@@ -154,13 +162,23 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
         todo.push((p, m));
     });
     let mut n = 0;
-    for (path, m) in todo {
+    for (path, claimants) in todo {
         if BOUND.lock().iter().any(|(p, _)| *p == path) {
             continue;
         }
-        if (m.probe)(blob, &path).is_ok() {
-            BOUND.lock().push((path, m.name));
-            n += 1;
+        for m in claimants {
+            match (m.probe)(blob, &path) {
+                Ok(()) => {
+                    BOUND.lock().push((path.clone(), m.name));
+                    n += 1;
+                    break;
+                }
+                // Declined: offer the node to the next claimant.
+                Err(ProbeError::NotForThisDriver) => continue,
+                // A real failure leaves the node unbound for a
+                // later walk (deferred probe), as before.
+                Err(_) => break,
+            }
         }
     }
     n
