@@ -179,7 +179,7 @@ pub mod oflag {
 ///
 /// Field names mirror the spec; the rust-keyword-clashing `type`
 /// and `dev` are renamed to `kernel_type` / `kernel_dev`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct P9Stat {
     pub kernel_type: u16,
     pub kernel_dev: u32,
@@ -195,6 +195,26 @@ pub struct P9Stat {
 }
 
 impl P9Stat {
+    /// Linux `v9fs_blank_wstat`: a `Twstat` that changes nothing. Every field
+    /// of a stat(5) with all its bits set, or an empty string, tells the
+    /// server to leave that part alone.
+    pub fn blank() -> Self {
+        Self {
+            kernel_type: !0,
+            kernel_dev: !0,
+            qid: Qid {
+                qid_type: !0,
+                version: !0,
+                path: !0,
+            },
+            mode: !0,
+            atime: !0,
+            mtime: !0,
+            length: !0,
+            ..Default::default()
+        }
+    }
+
     /// Number of body bytes the encoder will emit AFTER the leading
     /// `size[2]` field. The leading size itself encodes this count.
     /// Used by Rstat outer framing (which wraps the stat body in its
@@ -523,6 +543,15 @@ pub fn encode_tclunk(w: &mut WireWrite, fid: u32) -> Result<(), DecodeError> {
 /// Tstat body: `fid[4]`.
 pub fn encode_tstat(w: &mut WireWrite, fid: u32) -> Result<(), DecodeError> {
     w.write_u32(fid)
+}
+
+/// Twstat body: `fid[4] stat[n]`, the stat behind its own count like the
+/// one in Rstat (stat(5)).
+pub fn encode_twstat(w: &mut WireWrite, fid: u32, stat: &P9Stat) -> Result<(), DecodeError> {
+    let outer = u16::try_from(stat.body_len() + 2).map_err(|_| DecodeError::StringTooLong)?;
+    w.write_u32(fid)?;
+    w.write_u16(outer)?;
+    stat.encode(w)
 }
 
 /// Rread body decode. Returns the data slice as an owned Vec since

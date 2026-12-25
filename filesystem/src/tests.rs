@@ -4552,7 +4552,7 @@ fn smoke_fs_fuse_batches_forgets() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_batches_forgets);
 
 /// Encode a `fuse_out_header` + `body` reply for `unique`.
-fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
+pub(crate) fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
     use crate::fuse::*;
     let total = core::mem::size_of::<FuseOutHeader>() + body.len();
     let hdr = FuseOutHeader {

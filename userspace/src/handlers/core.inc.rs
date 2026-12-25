@@ -2839,7 +2839,10 @@ fn open_impl_reserved(
                             Some(file)
                         }
                         Err(error) => {
-                            if error.stops_lookup() {
+                            // A refusal is no miss either (`lookup_slow`).
+                            if error.stops_lookup()
+                                || error == narf_filesystem::FsError::PermissionDenied
+                            {
                                 walk_failure = Some(error);
                             }
                             None
@@ -5331,7 +5334,8 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    stat_linux_path(ctx, &raw, WalkStart::default(), out_arg, follow_final);
+    let start = WalkStart::default();
+    stat_linux_path(ctx, &raw, start, out_arg, follow_final, StatRequest::STAT);
 }
 
 /// `cp_new_stat` of an already-resolved file object.
@@ -5341,8 +5345,7 @@ fn stat_linux_ops(
     ops: &Arc<dyn narf_filesystem::FileOps>,
     out_ptr: *mut linux_compat::Stat,
 ) {
-    // `fuse_getattr`.
-    if let Err(errno) = attr_permission(&**ops) {
+    if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -5376,6 +5379,7 @@ fn stat_linux_path(
     start: WalkStart,
     out_arg: u64,
     follow_final: bool,
+    request: StatRequest,
 ) {
     let out_ptr = out_arg as *mut linux_compat::Stat;
     let task = current_task_id();
@@ -5447,11 +5451,15 @@ fn stat_linux_path(
     // `/tmp`, …) rel is empty and `resolve(_, "")` rejects with
     // InvalidPath. busybox `ls /bin` lands here, so synthesise a
     // directory-shaped stat for the mount root.
-    // `fuse_getattr` refuses after the lookup.
-    let found = match stat_walked(&walked, follow_final) {
-        Ok((_, landing)) if landing.refused => Err(narf_filesystem::FsError::PermissionDenied),
-        found => found,
-    };
+    let found = stat_walked(&walked, follow_final, request);
+    // `fuse_getattr` refuses or fails after the lookup.
+    if let Ok((_, landing)) = &found {
+        let failed = landing.refused.then_some(EACCES).or(landing.failed);
+        if let Some(errno) = failed {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     let (s, ino, rdev, uid, gid, attrs) = match found {
         Ok((tuple, _)) => tuple,
         Err(error) => {
@@ -11017,6 +11025,13 @@ impl XattrTarget {
         }
     }
 
+    fn allow_utime(&self) -> u16 {
+        match self {
+            Self::File(file) => file.allow_utime(),
+            Self::Dir(dir) => dir.dir_allow_utime(),
+        }
+    }
+
     /// `(uid, gid, perms, is_dir)` — everything `xattr_permission` needs.
     fn meta(&self) -> (u32, u32, u16, bool) {
         match self {
@@ -11037,14 +11052,18 @@ impl XattrTarget {
     /// The filesystem's part of `notify_change` for a timestamp, with a
     /// positive errno. One that stores none keeps the lenient accept: the path
     /// was validated, and there is nothing to update.
-    fn set_times(
-        &self,
-        atime: Option<narf_filesystem::WallNs>,
-        mtime: Option<narf_filesystem::WallNs>,
-    ) -> Result<(), i64> {
+    fn set_times(&self, times: narf_filesystem::NewTimes) -> Result<(), i64> {
         let set = match self {
-            Self::File(file) => poll_blocking(file.set_times_async(atime, mtime)),
-            Self::Dir(dir) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
+            Self::File(file) => {
+                // What was stored through a mapping before this moved mtime
+                // then (`file_update_time` in `page_mkwrite`), and must not
+                // when it is written back.
+                if times.mtime_ns.is_some() {
+                    crate::mapped_file::flush_file_for_read(file);
+                }
+                poll_blocking(file.set_new_times(times))
+            }
+            Self::Dir(dir) => poll_blocking(dir.set_new_dir_times(times)),
         };
         match set {
             Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
@@ -11772,8 +11791,8 @@ fn xattr_remove_core(
 // scripts don't regress. tar -x, cp -p, and make's newer-than checks
 // are the consumers that need the real store.
 //
-// LINUX-GAP: that takes in FAT, FUSE and 9p, and devfs, sysfs and the other
-// kernel filesystems, which all keep the times they are given on Linux.
+// LINUX-GAP: that takes in devfs, sysfs and the other kernel filesystems, which
+// all keep the times they are given on Linux.
 
 /// Wall-clock now as ns since the epoch (the UTIME_NOW value).
 fn wall_now_ns() -> narf_filesystem::WallNs {
@@ -11791,20 +11810,22 @@ pub(crate) const UTIME_NOW: i64 = 0x3FFF_FFFF;
 pub(crate) const UTIME_OMIT: i64 = 0x3FFF_FFFE;
 
 /// What [`utimes_request`] makes of a [`UtimesSpec`].
-type UtimesRequest = (
-    Option<narf_filesystem::WallNs>,
-    Option<narf_filesystem::WallNs>,
-    bool,
-);
+type UtimesRequest = (narf_filesystem::NewTimes, bool);
 
-/// `fs/utimes.c::vfs_utimes`' reading of the times: `(atime, mtime,
-/// touch)`, with `None` for an omitted slot. `touch` is Linux's ATTR_TOUCH
+/// `fs/utimes.c::vfs_utimes`' reading of the times, and whether it is a
+/// `touch`. That is Linux's ATTR_TOUCH
 /// — times NULL, or both UTIME_NOW — which is the only form a non-owner
 /// with write permission may use. Returns a negative errno.
 fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     let now = wall_now_ns();
+    let touch = narf_filesystem::NewTimes {
+        atime_ns: Some(now),
+        mtime_ns: Some(now),
+        atime_now: true,
+        mtime_now: true,
+    };
     let Some(t) = times else {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     };
     // `nsec_valid`: UTIME_NOW / UTIME_OMIT, or 0..=999_999_999.
     let nsec_valid = |n: i64| n == UTIME_NOW || n == UTIME_OMIT || (0..1_000_000_000).contains(&n);
@@ -11814,14 +11835,20 @@ fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     // "if (times && times[0].tv_nsec == UTIME_NOW && times[1].tv_nsec ==
     // UTIME_NOW) times = NULL;"
     if t[0].1 == UTIME_NOW && t[1].1 == UTIME_NOW {
-        return Ok((Some(now), Some(now), true));
+        return Ok((touch, true));
     }
     let slot = |(sec, nsec): (i64, i64)| match nsec {
         UTIME_OMIT => None,
         UTIME_NOW => Some(now),
         n => Some(narf_filesystem::wall_ns(sec, n as u32)),
     };
-    Ok((slot(t[0]), slot(t[1]), false))
+    let times = narf_filesystem::NewTimes {
+        atime_ns: slot(t[0]),
+        mtime_ns: slot(t[1]),
+        atime_now: t[0].1 == UTIME_NOW,
+        mtime_now: t[1].1 == UTIME_NOW,
+    };
+    Ok((times, false))
 }
 
 /// `fs/attr.c::may_setattr` + `setattr_prepare` for a timestamp change.
@@ -11855,7 +11882,13 @@ fn utimes_permission(target: &XattrTarget, touch: bool, task: u64) -> Result<(),
         if narf_filesystem::has_unmapped_id((uid, gid)) {
             return Err(-EOVERFLOW);
         }
-        return if forced || inode_owner_or_capable(task, uid, gid) {
+        // `fat_allow_set_time`: with `allow_utime`, those who do not own the
+        // file may do this as well.
+        let mut others = target.allow_utime();
+        if others != 0 && accessor_for_inode(task, uid, gid).in_group(gid) {
+            others >>= 3;
+        }
+        return if forced || inode_owner_or_capable(task, uid, gid) || others & 0o2 != 0 {
             Ok(())
         } else {
             Err(-EPERM)
@@ -12009,7 +12042,7 @@ pub(crate) fn do_utimes(
             return;
         }
     }
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12031,7 +12064,7 @@ pub(crate) fn do_utimes(
                 return;
             }
         }
-        if let Err(errno) = target.set_times(atime, mtime) {
+        if let Err(errno) = target.set_times(new_times) {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -12068,7 +12101,7 @@ fn utimes_fd(
     ),
     times: UtimesSpec,
 ) {
-    let (atime, mtime, touch) = match utimes_request(times) {
+    let (new_times, touch) = match utimes_request(times) {
         Ok(req) => req,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -12087,7 +12120,7 @@ fn utimes_fd(
             return;
         }
     }
-    if let Err(errno) = target.set_times(atime, mtime) {
+    if let Err(errno) = target.set_times(new_times) {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -22480,8 +22513,60 @@ fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesy
         .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
 }
 
-/// `fuse_update_get_attr` ahead of a look at the attributes of a directory: the
-/// ones that it shows may have expired.
+/// What a stat asks for: `STATX_*` bits, and how up to date.
+#[derive(Copy, Clone)]
+struct StatRequest {
+    mask: u32,
+    sync: narf_filesystem::StatSync,
+}
+
+impl StatRequest {
+    /// As stat(2).
+    const STAT: Self = Self {
+        mask: narf_filesystem::STATX_BASIC_STATS,
+        sync: narf_filesystem::StatSync::AsStat,
+    };
+
+    /// As `flags` with the bits of `AT_STATX_SYNC_TYPE` say.
+    fn new(mask: u32, flags: u32) -> Self {
+        const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+        const AT_STATX_DONT_SYNC: u32 = 0x4000;
+        let sync = if flags & AT_STATX_FORCE_SYNC != 0 {
+            narf_filesystem::StatSync::Force
+        } else if flags & AT_STATX_DONT_SYNC != 0 {
+            narf_filesystem::StatSync::Dont
+        } else {
+            narf_filesystem::StatSync::AsStat
+        };
+        Self { mask, sync }
+    }
+}
+
+/// `->getattr` as far as it asks a server what a file is now.
+fn update_attributes(
+    file: &dyn narf_filesystem::FileOps,
+    request: StatRequest,
+) -> Result<(), narf_filesystem::FsError> {
+    if !file.attrs_due(request.mask, request.sync) {
+        return Ok(());
+    }
+    poll_blocking(file.refresh_attrs()).unwrap_or(Err(narf_filesystem::FsError::Io(
+        narf_block::BlockError::IOError,
+    )))
+}
+
+/// `vfs_getattr` of an open file, ahead of a look at what it shows:
+/// `fuse_getattr` can refuse the caller, or fetch it. The error is a positive
+/// errno.
+fn getattr(file: &dyn narf_filesystem::FileOps, request: StatRequest) -> Result<(), i64> {
+    if !file.admits_caller() {
+        return Err(EACCES);
+    }
+    update_attributes(file, request).map_err(copy_fs_errno)
+}
+
+/// `fuse_update_get_attr` ahead of a look at the owners and the mode of a
+/// directory: the ones that it shows may have expired.
 fn update_dir_attributes(
     dir: &dyn narf_filesystem::DirOps,
 ) -> Result<(), narf_filesystem::FsError> {
@@ -22519,7 +22604,7 @@ fn dir_attr_permission(dir: &dyn narf_filesystem::DirOps) -> Result<(), i64> {
 fn fresh_attr_permission(file: &dyn narf_filesystem::FileOps) -> Result<(), i64> {
     match file.as_dir() {
         Some(dir) => dir_fresh_attr_permission(&*dir),
-        None => attr_permission(file),
+        None => getattr(file, StatRequest::STAT),
     }
 }
 

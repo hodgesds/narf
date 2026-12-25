@@ -213,6 +213,7 @@ mod abi_fsx_tests;
 mod abi_futex_pi_tests;
 mod abi_futex_requeue_pi_tests;
 mod abi_futex_tests;
+mod abi_getattr_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]
 mod abi_hidraw_tests;

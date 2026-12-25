@@ -167,6 +167,7 @@ mod devfs_uhid_tests;
 mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
+mod fuse_times_tests;
 mod hidraw_tests;
 mod idmap_tests;
 mod memfs_tests;
@@ -464,6 +465,45 @@ impl InodeAttrs {
             .ok_or(FsError::Unsupported)
     }
 }
+
+/// The times that utimensat(2) and its kin give an inode (`struct iattr`), in
+/// wall-clock nanoseconds since the epoch. `None` leaves one alone.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewTimes {
+    pub atime_ns: Option<WallNs>,
+    pub mtime_ns: Option<WallNs>,
+    /// The access time is the current one, not one that the caller chose (no
+    /// `ATTR_ATIME_SET`).
+    pub atime_now: bool,
+    /// So is the modification time (no `ATTR_MTIME_SET`).
+    pub mtime_now: bool,
+}
+
+/// How up to date a stat has to be (`AT_STATX_SYNC_TYPE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum StatSync {
+    /// As stat(2) is: whatever the filesystem does.
+    #[default]
+    AsStat,
+    /// `AT_STATX_FORCE_SYNC`: ask the server whatever is known.
+    Force,
+    /// `AT_STATX_DONT_SYNC`: what is known will do.
+    Dont,
+}
+
+/// The `STATX_*` bits of what stat(2) shows (`STATX_BASIC_STATS`), and those of
+/// its parts that a filesystem with a server tells apart
+/// ([`FileOps::attrs_due`]).
+pub const STATX_MODE: u32 = 0x2;
+pub const STATX_NLINK: u32 = 0x4;
+pub const STATX_UID: u32 = 0x8;
+pub const STATX_GID: u32 = 0x10;
+pub const STATX_ATIME: u32 = 0x20;
+pub const STATX_MTIME: u32 = 0x40;
+pub const STATX_CTIME: u32 = 0x80;
+pub const STATX_SIZE: u32 = 0x200;
+pub const STATX_BLOCKS: u32 = 0x400;
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
 
 /// Filesystem-wide capacity information returned by `statfs(2)`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -2192,6 +2232,32 @@ pub trait FileOps: Send + Sync {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
     }
 
+    /// [`Self::set_times_async`], told which times are the current one. Only a
+    /// filesystem whose server has a clock of its own cares (FUSE).
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// Whether what [`Self::stat`], [`Self::owners`] and [`Self::inode_attrs`]
+    /// show has to be fetched from a server first ([`Self::refresh_attrs`]),
+    /// for a stat that asks for `mask` (`STATX_*`). A file that shows another
+    /// one's inode has to forward both.
+    fn attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring them up to date (`->getattr` of FUSE and 9p).
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The `allow_utime` mount option of FAT and exFAT, as permission bits:
+    /// `S_IWOTH` lets everybody who does not own the file set its times to
+    /// whatever they like, and `S_IWGRP` its group.
+    fn allow_utime(&self) -> u16 {
+        0
+    }
+
     /// Stable inode identity for this file, unique within its filesystem.
     /// Disk-backed filesystems return the real on-disk inode number;
     /// synthetic filesystems leave the default `0` (meaning "no stable
@@ -2453,6 +2519,12 @@ pub trait FileOps: Send + Sync {
 
     fn seek<'a>(&'a self, _offset: u64, _whence: u32) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// Where the file ends, for a seek that goes by it. A server may have to be
+    /// asked (`fuse_file_llseek`).
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async { Ok(self.stat().size) })
     }
 
     /// A file-specific `llseek` (`file_operations.llseek`) that REPLACES the
@@ -3603,8 +3675,13 @@ pub trait DirOps: Send + Sync {
         ModeCheck::Vfs
     }
 
-    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
-    /// [`Self::mode_check`] asks for it.
+    /// [`FileOps::attrs_due`] of a directory, for [`Self::refresh_mode`].
+    fn dir_attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring [`Self::dir_owners`], [`Self::dir_mode`] and the times up to date,
+    /// where [`Self::mode_check`] or [`Self::dir_attrs_due`] asks for it.
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -3915,6 +3992,16 @@ pub trait DirOps: Send + Sync {
         _mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::set_new_times`] of the directory.
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_dir_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// [`FileOps::allow_utime`] of the directory.
+    fn dir_allow_utime(&self) -> u16 {
+        0
     }
 
     /// [`FileOps::inode_flags`] of the directory: nothing is made, removed or

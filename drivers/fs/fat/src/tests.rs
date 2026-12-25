@@ -402,7 +402,7 @@ fn noop_waker() -> core::task::Waker {
 /// Synchronous-only future poll. RamBlockDevice's `submit` returns
 /// `Ready` after the in-memory copy, so every FAT operation we
 /// drive here completes on the first poll.
-fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(super) fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     let waker = noop_waker();
@@ -422,7 +422,7 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
 /// on [`DeferredDmaDevice`], whose submits pend exactly once, every
 /// op needs only a handful of polls; a future still pending after
 /// the bound is a harness failure, not a slow device.
-fn drive<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(super) fn drive<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     let waker = noop_waker();
@@ -495,7 +495,7 @@ fn fat12_set(fat: &mut [u8], idx: u32, val: u16) {
 /// Build a minimal valid FAT12 image with a single root-dir entry
 /// pointing at one cluster of `data`. `total_sectors` controls the
 /// volume size; FAT region is one sector × 2, root dir one sector.
-fn build_fat12_image(total_sectors: u32, data: &[u8]) -> alloc::vec::Vec<u8> {
+pub(super) fn build_fat12_image(total_sectors: u32, data: &[u8]) -> alloc::vec::Vec<u8> {
     build_fat12_image_fat_sectors(total_sectors, 1, data)
 }
 
@@ -1129,8 +1129,7 @@ kernel_test_in!("drivers/fs/fat", smoke_fat_rename_replaces_destination);
 // of the write date/time with no 10 ms part; atime = the access date at
 // local midnight; the root (`fat_read_root`) is all zero. NARF decodes
 // with `fat_tz_offset` = 0 (no `tz=`/`time_offset=`, no kernel timezone).
-// The driver used to report mtime 0 for everything and stamp 1980-01-01
-// on every metadata flush.
+// How they change is in `time_tests.rs`.
 
 const NS: u64 = 1_000_000_000;
 /// 2023-11-14 22:13:20 UTC (1_700_000_000) as a DOS date / time.
@@ -1143,7 +1142,7 @@ const DOS_TIME_LEAP: u16 = (12 << 11) | (34 << 5) | (56 / 2);
 const UNIX_LEAP: u64 = 951_827_696;
 
 /// Root-directory slot `idx` of a [`build_fat12_image`] image.
-fn fat12_root_slot(img: &mut [u8], idx: usize) -> &mut [u8] {
+pub(super) fn fat12_root_slot(img: &mut [u8], idx: usize) -> &mut [u8] {
     let off = 3 * 512 + idx * 32;
     &mut img[off..off + 32]
 }
@@ -1161,8 +1160,7 @@ fn put_fat_times(e: &mut [u8], crt: (u8, u16, u16), adate: u16, wrt: (u16, u16))
 
 /// A file reports its write date/time exactly as mtime and ctime, its
 /// access date at midnight as atime; the create-time 10 ms byte does NOT
-/// leak into mtime; and a write's metadata flush leaves the on-disk write
-/// time alone instead of stamping a placeholder.
+/// leak into mtime.
 fn smoke_fat_file_reports_exact_times() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -1200,17 +1198,6 @@ fn smoke_fat_file_reports_exact_times() -> TestResult {
     }
     if file.stat().mtime_cycles != narf_time::ns_to_cycles(UNIX_2023 * NS) {
         return TestResult::Fail("Stat::mtime_cycles does not encode the mtime");
-    }
-    // A write flushes the entry (size, cluster); the write time must survive.
-    if !matches!(poll_once(file.write(0, b"NARF\n")), Some(Ok(5))) {
-        return TestResult::Fail("write failed");
-    }
-    let again = match poll_once(root.lookup_async("NARF.TXT")) {
-        Some(Ok(f)) => f,
-        _ => return TestResult::Fail("re-lookup failed"),
-    };
-    if again.inode_attrs().mtime_ns != (UNIX_2023 * NS).into() {
-        return TestResult::Fail("metadata flush overwrote the on-disk write time");
     }
     TestResult::Pass
 }
@@ -1819,7 +1806,7 @@ kernel_test_in!(
 /// here rather than hidden: a pending submit never wakes its waker
 /// — the harness re-polls it directly (`drive` / `poll_two`).
 /// Test-only; never used outside this module.
-struct DeferredDmaDevice {
+pub(super) struct DeferredDmaDevice {
     storage: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
     fat_sector_reads: core::sync::atomic::AtomicUsize,
     writes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u32, bool)>>,
@@ -1831,7 +1818,7 @@ struct DeferredDmaDevice {
 }
 
 impl DeferredDmaDevice {
-    fn from_image(lbs: u32, image: alloc::vec::Vec<u8>) -> alloc::sync::Arc<Self> {
+    pub(super) fn from_image(lbs: u32, image: alloc::vec::Vec<u8>) -> alloc::sync::Arc<Self> {
         assert!(
             image.len() % lbs as usize == 0,
             "DeferredDmaDevice image length must be a multiple of lbs"
@@ -1849,7 +1836,7 @@ impl DeferredDmaDevice {
         })
     }
 
-    fn snapshot(&self) -> alloc::vec::Vec<u8> {
+    pub(super) fn snapshot(&self) -> alloc::vec::Vec<u8> {
         self.storage.lock().clone()
     }
 

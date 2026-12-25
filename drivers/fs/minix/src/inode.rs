@@ -211,32 +211,32 @@ impl Inode {
 
     /// Build a fresh regular-file inode. `mode_bits` are the low 9
     /// POSIX bits; `IFREG` is OR'd in here.
-    pub fn new_regular(mode_bits: u16, mtime: u32) -> Self {
+    pub fn new_regular(mode_bits: u16, now: u32) -> Self {
         Self {
             mode: mode::IFREG | (mode_bits & 0o777),
             nlinks: 1,
             uid: 0,
             gid: 0,
             size: 0,
-            mtime,
-            atime: mtime,
-            ctime: mtime,
+            mtime: now,
+            atime: now,
+            ctime: now,
             zones: [0; 10],
         }
     }
 
     /// Build a fresh directory inode. `nlinks` starts at 2 (self +
     /// `.` reference back to itself) per Tanenbaum §5.
-    pub fn new_directory(mode_bits: u16, mtime: u32) -> Self {
+    pub fn new_directory(mode_bits: u16, now: u32) -> Self {
         Self {
             mode: mode::IFDIR | (mode_bits & 0o777),
             nlinks: 2,
             uid: 0,
             gid: 0,
             size: 0,
-            mtime,
-            atime: mtime,
-            ctime: mtime,
+            mtime: now,
+            atime: now,
+            ctime: now,
             zones: [0; 10],
         }
     }
@@ -250,7 +250,7 @@ impl Inode {
     /// -> `inode->i_rdev`, written back by `minix_write_inode` as
     /// `raw_inode->i_zone[0] = cpu_to_*(old_encode_dev(inode->i_rdev))`),
     /// so `zones[0]` carries `rdev` here and no data zones exist.
-    pub fn new_special(ifmt: u16, mode_bits: u16, rdev: u32, mtime: u32) -> Self {
+    pub fn new_special(ifmt: u16, mode_bits: u16, rdev: u32, now: u32) -> Self {
         let mut zones = [0u32; 10];
         zones[0] = rdev;
         Self {
@@ -259,23 +259,23 @@ impl Inode {
             uid: 0,
             gid: 0,
             size: 0,
-            mtime,
-            atime: mtime,
-            ctime: mtime,
+            mtime: now,
+            atime: now,
+            ctime: now,
             zones,
         }
     }
 
-    pub fn new_symlink(mtime: u32) -> Self {
+    pub fn new_symlink(now: u32) -> Self {
         Self {
             mode: mode::IFLNK | 0o777,
             nlinks: 1,
             uid: 0,
             gid: 0,
             size: 0,
-            mtime,
-            atime: mtime,
-            ctime: mtime,
+            mtime: now,
+            atime: now,
+            ctime: now,
             zones: [0; 10],
         }
     }

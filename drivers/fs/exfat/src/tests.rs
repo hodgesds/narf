@@ -257,7 +257,7 @@ kernel_test_in!("drivers/fs/exfat", smoke_exfat_fat_classify);
 
 /// One-shot future poller — RamBlockDevice resolves on the first
 /// poll, so all our exFAT operations complete synchronously.
-fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(super) fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     fn raw_waker() -> RawWaker {
@@ -324,7 +324,7 @@ fn lba_off(img: &mut [u8], lba: u64) -> &mut [u8] {
 /// - sectors 24..32: FAT.
 /// - sectors 32..: cluster heap (cluster 2 = root dir, cluster 3
 ///   = bitmap, cluster 4 = up-case table, cluster 5 = file data).
-fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
+pub(super) fn build_exfat_image(file_name: &str, file_data: &[u8]) -> Vec<u8> {
     let mut img: Vec<u8> = vec![0u8; (TOTAL_SECTORS as usize) * LBS];
 
     // ── Boot sector (§3.1) ───────────────────────────────────────
@@ -879,7 +879,7 @@ const fn exfat_ts(y: u32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> u32 {
 }
 
 /// The image's single §7.4 file entry (root directory cluster, slot 2).
-fn exfat_file_entry(img: &mut [u8]) -> &mut [u8] {
+pub(super) fn exfat_file_entry(img: &mut [u8]) -> &mut [u8] {
     let root_lba =
         (CLUSTER_HEAP_OFFSET + (ROOT_DIRECTORY_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
     &mut lba_off(img, root_lba)[64..96]
