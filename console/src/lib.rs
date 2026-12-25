@@ -26,6 +26,7 @@ pub mod klog;
 pub mod kmsg_dump;
 mod panicking;
 mod sys_info;
+pub mod vt;
 
 pub use panicking::{
     begin_fatal_report, fatal_exception, may_not_wait, note_panic_print_deprecated,

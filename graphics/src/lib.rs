@@ -295,6 +295,7 @@ pub mod edid;
 pub mod font8x8;
 pub mod logo;
 pub mod splash;
+pub mod vt;
 pub use console::{install_fb_console, FbConsole};
 pub use cursor::Cursor;
 pub use splash::{render as render_splash, BootInfo};

@@ -123,6 +123,12 @@ previous raw framebuffer pointers or authorize destructive GPU reset: callers
 must independently own the function, backing and reset protocol. Tests use
 local gate instances and never close or reset the actual global gates.
 
+`vt::unimap::UniMap` is a font's map from characters to glyphs (`consolemap.c`):
+`code_page_437()`, `insert`, `pairs`, `glyph` with Linux's replacements for characters
+that the font lacks, `character` for the reverse, and `bytes` for a character set
+(`Charset`) of `ESC (`. `vt::ucs` says which characters are two columns wide or none, and
+which two make one (`ucs.c`), after Unicode 16.0.
+
 `console::repaint_installed(vt)` puts the character grid of the VT in the
 foreground (`narf_console::shown_vt`) on the installed framebuffer console and
 redraws its whole text region from it (`FbConsole::repaint_all`), or paints

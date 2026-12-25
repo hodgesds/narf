@@ -174,6 +174,12 @@ pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]);
 pub fn set_vt_cursor(vt: u32, col: u32, row: u32);
 pub fn free_vt(vt: u32);                          // VT_DISALLOCATE
 pub fn resize_vt_text(cols: u32, rows: u32) -> Option<bool>;  // VT_RESIZE
+// What the VT layer and the framebuffer console share.
+pub fn vt::screen_map() -> [u16; 256];            // the map of ESC ( K
+pub fn vt::screen_map_entry(byte: u8) -> u16;
+pub fn vt::set_screen_map(map: &[u16; 256]);
+pub fn vt::byte_to_unicode(byte: u8) -> u32;
+pub fn vt::unicode_to_byte(c: u32) -> Option<u8>;
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's
