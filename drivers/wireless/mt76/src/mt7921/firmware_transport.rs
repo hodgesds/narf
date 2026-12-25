@@ -1304,6 +1304,11 @@ pub(crate) fn boot_go_stations() -> Vec<[u8; 6]> {
         .unwrap_or_default()
 }
 
+/// `wcid->stats.tx_failed` of a GO peer.
+pub(crate) fn boot_go_station_tx_failed(peer: [u8; 6]) -> Option<u32> {
+    BOOT_OWNER.try_lock()?.as_ref()?.go_station_tx_failed(peer)
+}
+
 /// Recovery owns its transport across polls, including after caller
 /// cancellation. Carrier must be closed before this operation is requested.
 pub async fn recover_boot_radio(expected_mac: [u8; 6]) -> Result<(), Error> {

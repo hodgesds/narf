@@ -54,9 +54,7 @@ impl<B: Backend> Session<B> {
                 // `mt7921_mac_tx_free`: the frame is freed whatever its TX
                 // status. One that the peer did not acknowledge says nothing
                 // about the BSS.
-                Ok(Some(completion)) => {
-                    let _ = self.retire_ap_completion(completion);
-                }
+                Ok(Some(completion)) => self.retire_ap_completion(completion),
                 Ok(None)
                     if self.backend.now_ns().saturating_sub(started)
                         >= super::super::TIMEOUT_MS * 1_000_000 =>
@@ -189,7 +187,7 @@ impl<B: Backend> Session<B> {
             return Err(Error::Busy);
         }
         self.backend.submit_ap_frame(vif, &wire, wcid, rate)?;
-        self.push_ap_pending();
+        self.push_ap_pending(destination);
         Ok(true)
     }
     pub(in crate::mt7921::firmware_transport) fn pop_ap_event(
@@ -198,13 +196,18 @@ impl<B: Backend> Session<B> {
         if !self.ap_receive_current(self.receive_epoch)? {
             return Ok(None);
         }
-        while let Some(event) = self
+        while let Some(mut event) = self
             .ap_owner
             .as_mut()
             .ok_or(Error::Busy)?
             .events
             .pop_front()
         {
+            // A packet loss is no received data: no key or station change
+            // retires it.
+            if matches!(event.event, ApEvent::PacketLoss { .. }) {
+                event.epoch = self.receive_epoch;
+            }
             if self
                 .ap_owner
                 .as_ref()
@@ -217,10 +220,9 @@ impl<B: Backend> Session<B> {
     }
     fn queue_ap_event(&mut self, event: ApEvent) {
         if let Some(owner) = self.ap_owner.as_mut() {
-            // Radio input is untrusted and cannot allocate an unbounded
-            // notification backlog. Overflow drops this event, never grants
-            // host data or changes native packet ownership.
-            if owner.events.len() < 64 {
+            // Overflow drops this event, never grants host data or changes
+            // native packet ownership.
+            if owner.events.len() < MAX_EVENTS {
                 owner.events.push_back(ApRxEvent {
                     epoch: self.receive_epoch,
                     event,

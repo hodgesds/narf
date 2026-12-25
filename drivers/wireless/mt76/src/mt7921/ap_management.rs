@@ -78,9 +78,11 @@ impl<B: Backend> Session<B> {
                 self.backend.arm_ap_management(vif, wcid)?;
             }
             self.backend.submit_ap_management(vif, frame, wcid, rate)?;
-            self.push_ap_pending();
-            self.wait(super::super::TIMEOUT_MS, |b| b.management_complete())
-                .await?;
+            self.push_ap_pending(destination);
+            let status = self
+                .wait(super::super::TIMEOUT_MS, |b| b.management_complete())
+                .await?
+                .status;
             self.data_pending.pop_front();
             // A no-ACK multicast frame cannot produce a positive peer ACK.
             // Its actual packet completion still bounds native ownership;
@@ -90,6 +92,10 @@ impl<B: Backend> Session<B> {
             } else {
                 false
             };
+            let now = self.backend.now_ns();
+            if let Some(owner) = self.ap_owner.as_mut() {
+                owner.frame_done(status, if report { ack } else { status == 0 }, now);
+            }
             self.finish_ap_peer_request(&authority)?;
             Ok(ack)
         }

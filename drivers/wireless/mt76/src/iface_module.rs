@@ -1070,6 +1070,14 @@ impl ModuleNetdev {
                 };
                 let _ = self.report(wifi::OP_AP_EVENT, &payload);
             }
+            ApEvent::PacketLoss { peer, packets } => {
+                let Some(payload) = narf_wireless::module_wire::encode_ap_event(
+                    &narf_wireless::module_wire::ApEvent::PacketLoss { peer, packets },
+                ) else {
+                    return;
+                };
+                let _ = self.report(wifi::OP_AP_EVENT, &payload);
+            }
         }
     }
 

@@ -2028,11 +2028,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // through the unchanged single-page path, which keeps its fatal
         // semantics — a past-EOF page still SIGBUSes on first touch
         // instead of being published as a zero page.
+        // Population is best-effort, as Linux specifies for
+        // MAP_LOCKED/MCL_FUTURE.
         crate::mapped_file::account_populated(true, || {
-            // SAFETY: the successful mapping owns a live user root. Population
-            // is best-effort, as Linux specifies for MAP_LOCKED/MCL_FUTURE;
-            // a racing unmap or file fault refusal simply leaves the page lazy.
-            unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) }
+            crate::mapped_file::populate_quietly(&as_ref, base, len)
         });
     }
     if let Some(publication) = shared_publication.take() {

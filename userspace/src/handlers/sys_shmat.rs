@@ -334,6 +334,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         ipc_ns,
         shmid,
         base,
+        offset: 0,
         fragments,
         pending_mremap: None,
     };
