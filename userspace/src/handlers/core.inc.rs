@@ -8621,8 +8621,9 @@ impl CapCred {
         self.ns_capable(target, CAP_NET_ADMIN)
     }
 
+    /// `file_ns_capable` for the credential of a file's opener.
     #[cfg(feature = "container")]
-    fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+    pub(crate) fn ns_capable(self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
         if u64::from(cap) > CAP_LAST_CAP {
             return false;
         }
@@ -22553,7 +22554,7 @@ pub(crate) fn gid_from_user(task: u64, gid: u32) -> Option<u32> {
     }
 }
 
-fn uid_to_user(task: u64, uid: u32) -> u32 {
+pub(crate) fn uid_to_user(task: u64, uid: u32) -> u32 {
     #[cfg(feature = "container")]
     {
         crate::namespaces::current_user_ns(task)

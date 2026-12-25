@@ -5134,6 +5134,16 @@ a link-local source that ifindex as `sin6_scope_id` (`rawv6_recvmsg`), and
 requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 (libndp) needs to attribute a Router Advertisement to its device.
 
+A netlink socket hears the multicasts of its own network namespace. With
+`NETLINK_LISTEN_ALL_NSID`, which needs CAP_NET_BROADCAST over that namespace
+(`EPERM`), it also hears those of every namespace that its own has an id for and that
+its opener has CAP_NET_BROADCAST over (`do_one_broadcast`). `recvmsg(2)` then tells
+the id in a `SOL_NETLINK` control message of that type; a message of the own
+namespace has none, unless the namespace has an id for itself. Route, generic, XFRM,
+netfilter and user messages are covered, and the kernel's uevents: one about something that has
+no network namespace comes once for each namespace that the initial user namespace
+owns.
+
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
 `SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
@@ -5145,7 +5155,8 @@ and returns the native
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
 `SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
-`SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFHWADDR` (and `SIOCSIFNAME`, which needs CAP_NET_ADMIN and gives the device
+`ifr_newname`) invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown

@@ -381,17 +381,17 @@ fn routes_of_a_device(_a: u32, _b: u32) -> Result<(), &'static str> {
     let direct = |dev| NextHop::Direct(String::from(dev));
     let flow = route::Flow6::default();
     if route::lookup_in(0, &PEER, None) != direct(B)
-        || route::lookup_on_in(0, &PEER, A, &flow) != direct(A)
-        || route::lookup_on_in(0, &PEER, "v6e2e-none", &flow) != NextHop::Unreachable
+        || route::find_on_in(0, &PEER, A, &flow) != Ok(direct(A))
+        || route::find_on_in(0, &PEER, "v6e2e-none", &flow) != Err(None)
     {
         return Err("a lookup on a device does not take that device's route");
     }
-    if route::lookup_preferring_in(0, &PEER, A, &flow) != direct(B) {
+    if route::find_preferring_in(0, &PEER, A, &flow) != Ok(direct(B)) {
         return Err("a preferred device came before a more specific route");
     }
     add_route(A, 96, None);
-    if route::lookup_preferring_in(0, &PEER, A, &flow) != direct(A)
-        || route::lookup_preferring_in(0, &PEER, B, &flow) != direct(B)
+    if route::find_preferring_in(0, &PEER, A, &flow) != Ok(direct(A))
+        || route::find_preferring_in(0, &PEER, B, &flow) != Ok(direct(B))
     {
         return Err("the preferred device was not taken among equal routes");
     }

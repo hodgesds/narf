@@ -487,6 +487,33 @@ fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
 }
 kernel_test_in!("net/rps", smoke_rps_default_mask_seeds_new_queues);
 
+/// `dev->_rx` of a namespace's own `lo`: sysfs finds the device, and its queue is
+/// not that of another namespace's `lo`, whose ifindex is the same.
+fn smoke_rps_queues_of_a_namespace_loopback() -> TestResult {
+    const NET: u64 = 0x7270_7331;
+    isolated(|_| {
+        crate::create_network_namespace(NET);
+        let key = iface::sysfs_key(NET, "lo");
+        let dev = iface::snapshot_by_sysfs_key(&key);
+        let queue = rps::queue_dev(NET, iface::LOOPBACK_IFINDEX);
+        let stored = rps::store_rps_flow_cnt(queue, 0, "8");
+        let theirs = rps::show_rps_flow_cnt(queue, 0);
+        let ours = rps::show_rps_flow_cnt(iface::LOOPBACK_IFINDEX, 0);
+        crate::release_network_namespace(NET);
+        if !dev.is_some_and(|dev| dev.net_ns_id == NET && dev.name == "lo") {
+            return TestResult::Fail("sysfs does not find a namespace's own lo");
+        }
+        if stored.is_err() || theirs != "8\n" || ours != "0\n" {
+            return TestResult::Fail("two namespaces' lo share a receive queue");
+        }
+        if rps::show_rps_flow_cnt(queue, 0) != "0\n" {
+            return TestResult::Fail("the queue outlived its device");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_queues_of_a_namespace_loopback);
+
 /// A driver whose channel count `ETHTOOL_SCHANNELS` changes.
 #[derive(Debug)]
 struct ChannelCtl(core::sync::atomic::AtomicU32);
