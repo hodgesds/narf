@@ -1390,7 +1390,8 @@ there all along is listed once, whatever comes or goes in between. LINUX-GAP: th
 devices of all namespaces are in one list, which a page of a dump looks through
 256 at a time.
 
-`NETLINK_ROUTE` provides Linux wire-compatible dumps for
+`NETLINK_ROUTE` (`netlink_route::dump_of(net_ns_id, request, options) ->
+Option<Box<Dump>>`) provides Linux wire-compatible dumps for
 `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`, `RTM_GETNEIGH`, and
 `RTM_GETRULE`, plus `RTM_GETQDISC`. Replies expose the interface registry,
 configured IPv4 and IPv6 addresses, both IP-version FIBs, live IPv4 ARP plus IPv6 NDP neighbor

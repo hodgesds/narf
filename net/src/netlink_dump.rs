@@ -49,6 +49,15 @@ impl ExtAck {
     pub fn set(&mut self, msg: &'static str) {
         self.msg = Some(msg);
     }
+
+    /// `NL_SET_ERR_MSG_ATTR` / `NL_SET_ERR_MSG_ATTR_POL`.
+    // LINUX-GAP: NL_SET_ERR_MSG_ATTR_POL also records the policy, which Linux
+    // reports as a nested NLMSGERR_ATTR_POLICY (netlink_policy_dump_write_attr);
+    // NARF reports the message and NLMSGERR_ATTR_OFFS only.
+    pub(crate) fn set_attr(&mut self, msg: &'static str, attr_off: usize) {
+        self.msg = Some(msg);
+        self.bad_attr = Some(attr_off);
+    }
 }
 
 /// The task that reads a dump, and its socket.

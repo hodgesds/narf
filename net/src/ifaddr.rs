@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::iface::walk::{changed, Counted};
 use crate::ipv4::Ipv4Addr;
 use crate::obj_memory::ObjMemory;
 
@@ -152,6 +153,7 @@ pub(crate) fn iface_add_peer(
     let ns = dev.as_ref().map_or(0, |dev| dev.net_ns_id);
     let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
+    changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(iface_name)).or_default();
     let at = addrs.iter().position(|b| b.address == address);
     let own = Binding {
@@ -206,6 +208,7 @@ pub(crate) fn replace_primary(
     memory: ObjMemory,
 ) {
     let mut g = IFACE_ADDRS.lock();
+    changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(name)).or_default();
     let old = addrs.iter().find(|b| b.address.addr == current);
     let prefix_route = old.is_none_or(|b| b.prefix_route);
@@ -241,6 +244,7 @@ pub fn iface_del_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
     let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
     if let Some(addrs) = g.get_mut(iface_name) {
+        changed(ns, Counted::Ipv4);
         let own = addrs.iter().find(|b| b.address == address);
         let prefix = own.map_or(address, Binding::prefix);
         let old = prefix_source(addrs, prefix);

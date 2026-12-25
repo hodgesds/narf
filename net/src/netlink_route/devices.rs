@@ -33,6 +33,14 @@ pub(super) enum Device<'a> {
 }
 
 impl Device<'_> {
+    pub(super) fn ifindex(&self) -> u32 {
+        match self {
+            Self::Loopback(_) => LOOPBACK_IFINDEX,
+            Self::Registered(_, nic) => nic.ifindex,
+            Self::Ring(link) => link.ifindex,
+        }
+    }
+
     pub(super) fn link(&self) -> LinkInfo {
         match self {
             Self::Loopback(net_ns_id) => loopback_link(*net_ns_id),
@@ -83,6 +91,47 @@ pub(super) fn for_each(
         *place = Place::End;
     }
     Ok(())
+}
+
+/// `dev_get_by_index`, whether there is one.
+pub(super) fn exists(net_ns_id: u64, ifindex: u32) -> bool {
+    ifindex == LOOPBACK_IFINDEX
+        || iface::by_index_in(net_ns_id, ifindex).is_some()
+        || ring_links(net_ns_id)
+            .iter()
+            .any(|link| link.ifindex == ifindex)
+}
+
+/// The numbers of the devices of a namespace that a pass came across.
+#[derive(Debug)]
+pub(super) struct Numbers {
+    net_ns_id: u64,
+    known: Vec<(alloc::string::String, Option<u32>)>,
+}
+
+impl Numbers {
+    pub(super) fn new(net_ns_id: u64) -> Self {
+        Self {
+            net_ns_id,
+            known: Vec::new(),
+        }
+    }
+
+    /// The ifindex of the device that the kernel calls `name`, if it is in the
+    /// namespace.
+    pub(super) fn of(&mut self, name: &str) -> Option<u32> {
+        /// Entries in a table come in runs of one device.
+        const KEPT: usize = 8;
+        if let Some((_, ifindex)) = self.known.iter().find(|(known, _)| known == name) {
+            return *ifindex;
+        }
+        let ifindex = number_of(self.net_ns_id, name);
+        if self.known.len() == KEPT {
+            self.known.remove(0);
+        }
+        self.known.push((name.into(), ifindex));
+        ifindex
+    }
 }
 
 /// The ifindex of `net_ns_id`'s device that the kernel calls `name`.

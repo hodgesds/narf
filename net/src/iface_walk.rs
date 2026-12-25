@@ -1,16 +1,63 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source (v7.1-rc5): include/linux/netdevice.h
-// (for_each_netdev_dump)
+// (for_each_netdev_dump), net/core/dev.c (dev_base_seq_inc), net/ipv4/devinet.c
+// (inet_base_seq), net/ipv6/addrconf.c (inet6_base_seq)
 // Linux kernel credits: see LICENSES.md.
 
 //! The devices of a namespace a few at a time, for a listing that is made in
-//! pieces.
+//! pieces, and the numbers that say whether they changed in between.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{snapshot, DevUid, NetIfaceEntry, NetIfaceSnapshot, IFACES};
 use crate::netlink_dump::behind;
+
+/// What is counted for a namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counted {
+    /// `net->dev_base_seq`: devices that come, go or get another name.
+    Devices,
+    /// `net->ipv4.dev_addr_genid`.
+    Ipv4,
+    /// `net->ipv6.dev_addr_genid`.
+    Ipv6,
+}
+
+/// Those of each namespace, by [`Counted`]. A namespace that is not in it had no
+/// change.
+static CHANGES: IrqSafeSpinLock<BTreeMap<u64, [u32; 3]>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Something changed in namespace `net_ns_id`. Called behind the change, or with
+/// the lock over it held.
+pub(crate) fn changed(net_ns_id: u64, what: Counted) {
+    let mut changes = CHANGES.lock();
+    let count = &mut changes.entry(net_ns_id).or_default()[what as usize];
+    *count = count.wrapping_add(1);
+}
+
+/// `dev_base_seq`, `inet_base_seq` or `inet6_base_seq` of namespace `net_ns_id`:
+/// another number after each change of the devices and of `what`. Never zero.
+pub(crate) fn base_seq(net_ns_id: u64, what: Counted) -> u32 {
+    let counts = CHANGES.lock().get(&net_ns_id).copied().unwrap_or_default();
+    let mut seq = counts[0].wrapping_add(1);
+    if what != Counted::Devices {
+        seq = seq.wrapping_add(counts[what as usize]);
+    }
+    if seq == 0 {
+        1 << 31
+    } else {
+        seq
+    }
+}
+
+/// Namespace `net_ns_id` ended.
+pub(super) fn forget_namespace(net_ns_id: u64) {
+    CHANGES.lock().remove(&net_ns_id);
+}
 
 /// A place in the registered devices: behind the device `last`, which was the one
 /// with number `index`. The default is before the first.

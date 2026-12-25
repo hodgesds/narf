@@ -18,33 +18,39 @@
 //!   net/netlink/af_netlink.c), with `NLM_F_MULTI | cb->answer_flags` and,
 //!   under `NETLINK_EXT_ACK`, the extack message / offending-attribute offset.
 //!
+//! A dump is made in pieces ([`crate::netlink_dump`]): each pass runs the dumpit
+//! again, as in Linux, from the place where the one before it stopped.
+//!
 //! Every validator below names the Linux function it mirrors; the check order
 //! and errno of each branch are taken from that function.
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
 use super::{
     append_attr, build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
     build_newroute, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in,
-    frame_message, ifindex_for_name_in, links_seen_from, nlmsg_align, parse_hdr, push_rtattr,
-    rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL,
-    ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS,
-    NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE,
-    RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH,
-    RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS,
-    RTM_GETTFILTER, RTN_UNICAST,
+    nlmsg_align, parse_hdr, rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6,
+    EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER,
+    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
+    RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID,
+    RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
 use super::stats::{self, RTM_GETSTATS};
+use crate::iface::walk::{base_seq, Counted};
+use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
+
+pub use crate::netlink_dump::ExtAck;
 
 pub const ERANGE: i32 = 34;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
-pub const NLMSGERR_ATTR_OFFS: u16 = 2;
 pub const AF_BRIDGE: u8 = 7;
 pub const RTNL_FAMILY_IPMR: u8 = 128;
 pub const RTNL_FAMILY_IP6MR: u8 = 129;
@@ -74,32 +80,6 @@ const RTM_F_CLONED: u32 = 0x200;
 const RTM_F_PREFIX: u32 = 0x800;
 // ndmsg flags (include/uapi/linux/neighbour.h).
 const NTF_PROXY: u8 = 0x08;
-
-// ── extended ACK ────────────────────────────────────────────────────────
-
-/// The parts of Linux `struct netlink_ext_ack` a dump reports: `_msg` and
-/// `bad_attr` (as its byte offset from the request's `nlmsghdr`).
-#[derive(Default)]
-pub struct ExtAck {
-    pub msg: Option<&'static str>,
-    pub bad_attr: Option<usize>,
-}
-
-impl ExtAck {
-    /// `NL_SET_ERR_MSG`.
-    pub fn set(&mut self, msg: &'static str) {
-        self.msg = Some(msg);
-    }
-
-    /// `NL_SET_ERR_MSG_ATTR` / `NL_SET_ERR_MSG_ATTR_POL`.
-    // LINUX-GAP: NL_SET_ERR_MSG_ATTR_POL also records the policy, which Linux
-    // reports as a nested NLMSGERR_ATTR_POLICY (netlink_policy_dump_write_attr);
-    // NARF reports the message and NLMSGERR_ATTR_OFFS only.
-    fn set_attr(&mut self, msg: &'static str, attr_off: usize) {
-        self.msg = Some(msg);
-        self.bad_attr = Some(attr_off);
-    }
-}
 
 // ── attribute policy validation (lib/nlattr.c) ──────────────────────────
 
@@ -554,7 +534,7 @@ const TCAA_POLICY: Policy = Policy {
 
 /// The dumpit functions Linux registers for the request types NARF answers.
 #[derive(Clone, Copy)]
-enum Dumpit {
+enum Table {
     /// `rtnl_dump_ifinfo`.
     Link,
     /// `inet6_dump_ifinfo`.
@@ -563,14 +543,10 @@ enum Dumpit {
     LinkBridge,
     /// `ipmr_rtm_dumplink`.
     LinkIpmr,
-    /// `rtnl_dump_all` over PF_INET, PF_INET6.
-    AddrAll,
     /// `inet_dump_ifaddr`.
     Addr4,
     /// `inet6_dump_ifaddr`.
     Addr6,
-    /// `rtnl_dump_all` over PF_INET, PF_INET6, IPMR, IP6MR.
-    RouteAll,
     /// `inet_dump_fib`.
     Route4,
     /// `inet6_dump_fib`.
@@ -607,41 +583,42 @@ enum Dumpit {
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
 /// registered by core, IPv4, IPv6, IPv4/IPv6 multicast routing, nexthop,
-/// and the traffic-control core. Modules NARF does not model (MPLS, CAN gw,
-/// Phonet, MCTP) are treated as not loaded.
-fn registered(msg_type: u16, family: u8) -> Option<Dumpit> {
+/// and the traffic-control core; with `PF_UNSPEC` for addresses and routes it is
+/// `rtnl_dump_all`, which has the tables of several families. Modules NARF does
+/// not model (MPLS, CAN gw, Phonet, MCTP) are treated as not loaded.
+fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
     Some(match (msg_type, family) {
-        (RTM_GETLINK, 0) => Dumpit::Link,
-        (RTM_GETLINK, AF_INET6) => Dumpit::LinkInet6,
-        (RTM_GETLINK, AF_BRIDGE) => Dumpit::LinkBridge,
-        (RTM_GETLINK, RTNL_FAMILY_IPMR) => Dumpit::LinkIpmr,
-        (RTM_GETADDR, 0) => Dumpit::AddrAll,
-        (RTM_GETADDR, AF_INET) => Dumpit::Addr4,
-        (RTM_GETADDR, AF_INET6) => Dumpit::Addr6,
-        (RTM_GETROUTE, 0) => Dumpit::RouteAll,
-        (RTM_GETROUTE, AF_INET) => Dumpit::Route4,
-        (RTM_GETROUTE, AF_INET6) => Dumpit::Route6,
-        (RTM_GETROUTE, RTNL_FAMILY_IPMR) => Dumpit::Ipmr,
-        (RTM_GETROUTE, RTNL_FAMILY_IP6MR) => Dumpit::Ip6mr,
-        (RTM_GETNEIGH, 0) => Dumpit::Neigh,
-        (RTM_GETNEIGH, AF_BRIDGE) => Dumpit::Fdb,
-        (RTM_GETRULE, 0) => Dumpit::Rule,
-        (RTM_GETQDISC, 0) => Dumpit::Qdisc,
-        (RTM_GETTCLASS, 0) => Dumpit::Tclass,
-        (RTM_GETTFILTER, 0) => Dumpit::Tfilter,
-        (RTM_GETACTION, 0) => Dumpit::Action,
-        (RTM_GETADDRLABEL, AF_INET6) => Dumpit::AddrLabel,
-        (RTM_GETMDB, AF_BRIDGE) => Dumpit::Mdb,
-        (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => Dumpit::Nexthop,
-        (RTM_GETNSID, 0) => Dumpit::Nsid,
-        (RTM_GETSTATS, 0) => Dumpit::Stats,
+        (RTM_GETLINK, 0) => &[Table::Link],
+        (RTM_GETLINK, AF_INET6) => &[Table::LinkInet6],
+        (RTM_GETLINK, AF_BRIDGE) => &[Table::LinkBridge],
+        (RTM_GETLINK, RTNL_FAMILY_IPMR) => &[Table::LinkIpmr],
+        (RTM_GETADDR, 0) => &[Table::Addr4, Table::Addr6],
+        (RTM_GETADDR, AF_INET) => &[Table::Addr4],
+        (RTM_GETADDR, AF_INET6) => &[Table::Addr6],
+        (RTM_GETROUTE, 0) => &[Table::Route4, Table::Route6, Table::Ipmr, Table::Ip6mr],
+        (RTM_GETROUTE, AF_INET) => &[Table::Route4],
+        (RTM_GETROUTE, AF_INET6) => &[Table::Route6],
+        (RTM_GETROUTE, RTNL_FAMILY_IPMR) => &[Table::Ipmr],
+        (RTM_GETROUTE, RTNL_FAMILY_IP6MR) => &[Table::Ip6mr],
+        (RTM_GETNEIGH, 0) => &[Table::Neigh],
+        (RTM_GETNEIGH, AF_BRIDGE) => &[Table::Fdb],
+        (RTM_GETRULE, 0) => &[Table::Rule],
+        (RTM_GETQDISC, 0) => &[Table::Qdisc],
+        (RTM_GETTCLASS, 0) => &[Table::Tclass],
+        (RTM_GETTFILTER, 0) => &[Table::Tfilter],
+        (RTM_GETACTION, 0) => &[Table::Action],
+        (RTM_GETADDRLABEL, AF_INET6) => &[Table::AddrLabel],
+        (RTM_GETMDB, AF_BRIDGE) => &[Table::Mdb],
+        (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => &[Table::Nexthop],
+        (RTM_GETNSID, 0) => &[Table::Nsid],
+        (RTM_GETSTATS, 0) => &[Table::Stats],
         _ => return None,
     })
 }
 
 /// `rtnetlink_rcv_msg`: `rtnl_get_link(family, type)`, and on a miss (or a
 /// family beyond RTNL_FAMILY_MAX) `rtnl_get_link(PF_UNSPEC, type)`.
-fn lookup(msg_type: u16, family: u8) -> Option<Dumpit> {
+fn lookup(msg_type: u16, family: u8) -> Option<&'static [Table]> {
     registered(msg_type, family).or_else(|| registered(msg_type, 0))
 }
 
@@ -666,8 +643,8 @@ pub fn is_dump_type(msg_type: u16) -> bool {
     )
 }
 
-/// State shared by one dump: the request, `cb->strict_check`,
-/// `cb->answer_flags`, `cb->extack`, and the messages written so far.
+/// A pass of a dump: the request, `cb->strict_check`, the datagram that it
+/// fills, and where it goes on.
 struct Dump<'a> {
     req: &'a [u8],
     family: u8,
@@ -677,31 +654,75 @@ struct Dump<'a> {
     net_admin: bool,
     /// The sender's namespace.
     net_ns_id: u64,
-    nets: Option<&'a dyn LinkNets>,
     /// The other namespace that the request asks about, and the sender's id for it.
     target: Option<(LinkNet, i32)>,
-    answer_flags: u16,
-    extack: ExtAck,
-    out: Vec<Vec<u8>>,
-    links: Vec<LinkInfo>,
+    skb: &'a mut Skb,
+    cb: &'a mut Callback,
+    reader: &'a dyn Reader,
+    place: &'a mut Place,
+}
+
+/// `cb->args`: where the next pass goes on. Each table uses what it needs.
+#[derive(Default)]
+struct Place {
+    devices: devices::Place,
+    /// Of a device's messages, or of a list: how many are done, or the number of
+    /// the last one, and the last one itself.
+    index: usize,
+    last: Option<[u8; 16]>,
+    /// The first part of a listing with two is done.
+    begun: bool,
 }
 
 impl Dump<'_> {
-    fn push(&mut self, mut message: Vec<u8>, extra_flags: u16) {
-        if extra_flags != 0 && message.len() >= NLMSG_HDRLEN {
-            let flags = u16::from_ne_bytes([message[6], message[7]]) | extra_flags;
-            message[6..8].copy_from_slice(&flags.to_ne_bytes());
+    fn push(&mut self, message: Vec<u8>, extra_flags: u16) -> Result<(), i32> {
+        self.skb.put(&message, extra_flags)
+    }
+
+    /// [`Self::push`] of a message of a table whose generation is `cb.seq`.
+    fn push_checked(&mut self, message: Vec<u8>, extra_flags: u16) -> Result<(), i32> {
+        self.skb.put_checked(self.cb, &message, extra_flags)
+    }
+
+    /// Push those of `messages` that no pass before pushed.
+    fn push_rest(
+        &mut self,
+        messages: impl Iterator<Item = Vec<u8>>,
+        extra_flags: u16,
+    ) -> Result<(), i32> {
+        for message in messages.skip(self.place.index) {
+            self.push(message, extra_flags)?;
+            self.place.index += 1;
         }
-        self.out.push(message);
+        Ok(())
+    }
+
+    /// Call `f` for each device of the namespace that the dump is of, from where
+    /// the pass before stopped.
+    fn for_each_device(
+        &mut self,
+        mut f: impl FnMut(&mut Self, &Device<'_>) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let (net_ns_id, reader) = (self.net(), self.reader);
+        let mut place = self.place.devices;
+        let result = devices::for_each(net_ns_id, &mut place, reader, |device| f(self, device));
+        self.place.devices = place;
+        result
+    }
+
+    /// The link that a message about `device` shows.
+    fn link(&self, device: &Device<'_>) -> LinkInfo {
+        let mut link = device.link();
+        // The namespace that the message goes to.
+        link.nets.1 = self.net_ns_id;
+        link
     }
 
     /// `rtnl_get_net_ns_capable`: the dump is of the namespace that the sender
     /// calls `id`.
     fn set_target(&mut self, id: i32) -> Result<(), i32> {
-        let net = net_by_id_capable(self.nets, self.net_ns_id, id)?;
-        let target = (net, id);
-        self.links = links_seen_from(self.net_ns_id, Some(&target));
-        self.target = Some(target);
+        let net = net_by_id_capable(self.reader.nets(), self.net_ns_id, id)?;
+        self.target = Some((net, id));
         Ok(())
     }
 
@@ -712,23 +733,139 @@ impl Dump<'_> {
             .map_or(self.net_ns_id, |(net, _)| net.net_ns_id)
     }
 
-    /// [`Self::push`] with the id of [`Self::set_target`] as attribute `kind`.
-    fn push_target(&mut self, mut message: Vec<u8>, extra_flags: u16, kind: usize) {
+    /// [`Self::push_checked`] with the id of [`Self::set_target`] as attribute
+    /// `kind`.
+    fn push_target(
+        &mut self,
+        mut message: Vec<u8>,
+        extra_flags: u16,
+        kind: usize,
+    ) -> Result<(), i32> {
         if let Some((_, id)) = &self.target {
             append_attr(&mut message, kind as u16, &id.to_ne_bytes());
         }
-        self.push(message, extra_flags);
+        self.push_checked(message, extra_flags)
     }
 
-    /// `dev_get_by_index` in the request's namespace.
+    /// `dev_get_by_index` in the namespace that the dump is of.
     fn dev_exists(&self, ifindex: u32) -> bool {
-        self.links.iter().any(|link| link.ifindex == ifindex)
+        devices::exists(self.net(), ifindex)
     }
 }
 
-/// Build the complete reply for a dump request: `NLMSG_ERROR(-EOPNOTSUPP)`
-/// when no dumpit is registered, otherwise the dump's messages terminated by
-/// `NLMSG_DONE` carrying the dumpit's return value.
+/// A dump of one table, or of the tables of several families one after another
+/// (`rtnl_dump_all`), and how far it is.
+struct Listing {
+    net_ns_id: u64,
+    req: Vec<u8>,
+    family: u8,
+    seq: u32,
+    strict: bool,
+    net_admin: bool,
+    tables: &'static [Table],
+    /// The number of the table in `tables`, and the place there.
+    table: usize,
+    place: Place,
+}
+
+impl Walk for Listing {
+    fn pass(&mut self, skb: &mut Skb, cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        while let Some(table) = self.tables.get(self.table) {
+            table.dump(&mut Dump {
+                req: &self.req,
+                family: self.family,
+                seq: self.seq,
+                strict: self.strict,
+                net_admin: self.net_admin,
+                net_ns_id: self.net_ns_id,
+                target: None,
+                skb: &mut *skb,
+                cb: &mut *cb,
+                reader,
+                place: &mut self.place,
+            })?;
+            self.table += 1;
+            self.place = Place::default();
+            if self.table < self.tables.len() {
+                cb.next_table();
+            }
+        }
+        Ok(())
+    }
+
+    fn done_apart(&self) -> bool {
+        !matches!(
+            self.tables,
+            [Table::Addr6
+                | Table::Route6
+                | Table::Neigh
+                | Table::Rule
+                | Table::Stats
+                | Table::Nexthop]
+        )
+    }
+}
+
+impl Table {
+    fn dump(self, d: &mut Dump<'_>) -> Result<(), i32> {
+        match self {
+            Self::Link => dump_ifinfo(d),
+            Self::LinkInet6 => dump_inet6_ifinfo(d),
+            Self::LinkBridge => dump_bridge_getlink(d),
+            Self::LinkIpmr => dump_ipmr_link(d),
+            Self::Addr4 => dump_addr4(d),
+            Self::Addr6 => dump_addr6(d),
+            Self::Route4 => dump_fib4(d),
+            Self::Route6 => dump_fib6(d),
+            Self::Ipmr => dump_mr(d, RTNL_FAMILY_IPMR),
+            Self::Ip6mr => dump_mr(d, RTNL_FAMILY_IP6MR),
+            Self::Neigh => dump_neigh(d),
+            // LINUX-GAP: rtnl_fdb_dump (valid_fdb_dump_strict / legacy) is not
+            // implemented; NARF has no bridge FDB and does not synthesise the
+            // per-device unicast/multicast entries ndo_dflt_fdb_dump reports.
+            Self::Fdb => Ok(()),
+            Self::Rule => dump_rule(d),
+            Self::Qdisc => dump_qdisc(d),
+            Self::Tclass => Ok(()), // tc_dump_tclass: no classful qdiscs exist
+            Self::Tfilter => dump_tfilter(d),
+            Self::Action => dump_action(d),
+            Self::AddrLabel => dump_addrlabel(d),
+            Self::Mdb => dump_mdb(d),
+            Self::Nexthop => dump_nexthop(d),
+            Self::Nsid => dump_nsid(d),
+            Self::Stats => dump_stats(d),
+        }
+    }
+}
+
+/// The dump that `req` asks for, a whole message sent in namespace `net_ns_id`.
+/// `None` where no dumpit is registered.
+pub fn start(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    net_admin: bool,
+) -> Option<Box<netlink_dump::Dump>> {
+    let hdr = parse_hdr(req)?;
+    let family = byte(req, NLMSG_HDRLEN);
+    let tables = lookup(hdr.msg_type, family)?;
+    let listing = Listing {
+        net_ns_id,
+        req: req.to_vec(),
+        family,
+        seq: hdr.seq,
+        strict,
+        net_admin,
+        tables,
+        table: 0,
+        place: Place::default(),
+    };
+    Some(netlink_dump::Dump::new(hdr.seq, Box::new(listing)))
+}
+
+/// The complete reply for a dump request of a caller that is no socket:
+/// `NLMSG_ERROR(-EOPNOTSUPP)` when no dumpit is registered, otherwise the dump's
+/// messages terminated by `NLMSG_DONE` carrying the dumpit's return value.
 pub fn run(
     net_ns_id: u64,
     req: &[u8],
@@ -740,100 +877,21 @@ pub fn run(
     let Some(hdr) = parse_hdr(req) else {
         return Vec::new();
     };
-    let family = byte(req, NLMSG_HDRLEN);
-    let Some(dumpit) = lookup(hdr.msg_type, family) else {
-        return vec![build_error(EOPNOTSUPP, hdr.seq, 0, req)];
-    };
-    let (links, _) = enumerate_in(net_ns_id);
-    let mut dump = Dump {
-        req,
-        family,
-        seq: hdr.seq,
-        strict,
-        net_admin,
-        net_ns_id,
-        nets,
-        target: None,
-        answer_flags: 0,
-        extack: ExtAck::default(),
-        out: Vec::new(),
-        links,
-    };
-    let result = match dumpit {
-        Dumpit::Link => dump_ifinfo(&mut dump),
-        Dumpit::LinkInet6 => dump_inet6_ifinfo(&mut dump),
-        Dumpit::LinkBridge => dump_bridge_getlink(&mut dump),
-        Dumpit::LinkIpmr => dump_ipmr_link(&mut dump),
-        Dumpit::AddrAll => dump_addr4(&mut dump).and_then(|()| dump_addr6(&mut dump)),
-        Dumpit::Addr4 => dump_addr4(&mut dump),
-        Dumpit::Addr6 => dump_addr6(&mut dump),
-        Dumpit::RouteAll => dump_fib4(&mut dump)
-            .and_then(|()| dump_fib6(&mut dump))
-            .and_then(|()| dump_mr(&mut dump, RTNL_FAMILY_IPMR))
-            .and_then(|()| dump_mr(&mut dump, RTNL_FAMILY_IP6MR)),
-        Dumpit::Route4 => dump_fib4(&mut dump),
-        Dumpit::Route6 => dump_fib6(&mut dump),
-        Dumpit::Ipmr => dump_mr(&mut dump, RTNL_FAMILY_IPMR),
-        Dumpit::Ip6mr => dump_mr(&mut dump, RTNL_FAMILY_IP6MR),
-        Dumpit::Neigh => dump_neigh(&mut dump),
-        // LINUX-GAP: rtnl_fdb_dump (valid_fdb_dump_strict / legacy) is not
-        // implemented; NARF has no bridge FDB and does not synthesise the
-        // per-device unicast/multicast entries ndo_dflt_fdb_dump reports.
-        Dumpit::Fdb => Ok(()),
-        Dumpit::Rule => dump_rule(&mut dump),
-        Dumpit::Qdisc => dump_qdisc(&mut dump),
-        Dumpit::Tclass => Ok(()), // tc_dump_tclass: no classful qdiscs exist
-        Dumpit::Tfilter => dump_tfilter(&mut dump),
-        Dumpit::Action => dump_action(&mut dump),
-        Dumpit::AddrLabel => dump_addrlabel(&mut dump),
-        Dumpit::Mdb => dump_mdb(&mut dump),
-        Dumpit::Nexthop => dump_nexthop(&mut dump),
-        Dumpit::Nsid => dump_nsid(&mut dump),
-        Dumpit::Stats => dump_stats(&mut dump),
-    };
-    let errno = match result {
-        Ok(()) => 0,
-        Err(errno) => -errno,
-    };
-    let done = build_dump_done(
-        dump.seq,
-        errno,
-        dump.answer_flags,
-        ext_ack.then_some(&dump.extack),
-    );
-    dump.out.push(done);
-    dump.out
+    match start(net_ns_id, req, strict, net_admin) {
+        Some(dump) => dump.into_messages(ext_ack, &Asks(nets)),
+        None => vec![build_error(EOPNOTSUPP, hdr.seq, 0, req)],
+    }
 }
 
-/// `netlink_dump_done`: NLMSG_DONE whose payload is the dump's return value,
-/// flagged `NLM_F_MULTI | cb->answer_flags`, plus `netlink_ack_tlv_fill`
-/// TLVs when the socket enabled `NETLINK_EXT_ACK`.
-fn build_dump_done(seq: u32, errno: i32, answer_flags: u16, extack: Option<&ExtAck>) -> Vec<u8> {
-    let mut body = errno.to_ne_bytes().to_vec();
-    let mut flags = NLM_F_MULTI | answer_flags;
-    if let Some(extack) = extack {
-        let mut tlvs = Vec::new();
-        if let Some(msg) = extack.msg {
-            let mut text = msg.as_bytes().to_vec();
-            text.push(0);
-            push_rtattr(&mut tlvs, NLMSGERR_ATTR_MSG, &text);
-        }
-        // Attribute-pointing TLVs are reported only for an error.
-        if errno != 0 {
-            if let Some(offset) = extack.bad_attr {
-                push_rtattr(
-                    &mut tlvs,
-                    NLMSGERR_ATTR_OFFS,
-                    &(offset as u32).to_ne_bytes(),
-                );
-            }
-        }
-        if !tlvs.is_empty() {
-            flags |= NLM_F_ACK_TLVS;
-            body.extend_from_slice(&tlvs);
-        }
+/// Who asks for all of a dump at once.
+struct Asks<'a>(Option<&'a dyn LinkNets>);
+
+impl Reader for Asks<'_> {
+    fn cond_resched(&self) {}
+
+    fn nets(&self) -> Option<&dyn LinkNets> {
+        self.0
     }
-    frame_message(NLMSG_DONE, flags, seq, 0, &body)
 }
 
 // ── RTM_GETNSID ─────────────────────────────────────────────────────────
@@ -841,27 +899,25 @@ fn build_dump_done(seq: u32, errno: i32, answer_flags: u16, extack: Option<&ExtA
 /// `rtnl_net_dumpid`.
 fn dump_nsid(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
-        let tb = nsid::parse_dump(d.req, &mut d.extack)?;
+        let tb = nsid::parse_dump(d.req, &mut d.cb.extack)?;
         for (i, attr) in tb.iter().enumerate() {
             let Some(attr) = *attr else { continue };
             let attr_off = attr.0 - NLA_HDRLEN;
             if i != nsid::NETNSA_TARGET_NSID {
-                d.extack
+                d.cb.extack
                     .set_attr("Unsupported attribute in dump request", attr_off);
                 return Err(EINVAL);
             }
             if let Err(err) = d.set_target(attr_u32(d.req, attr) as i32) {
-                d.extack
+                d.cb.extack
                     .set_attr("Invalid target network namespace id", attr_off);
                 return Err(err);
             }
         }
     }
     let target = d.target.as_ref().map(|(net, _)| net.net_ns_id);
-    for message in nsid::dump(d.net_ns_id, target, d.seq) {
-        d.push(message, 0);
-    }
-    Ok(())
+    let messages = nsid::dump(d.net_ns_id, target, d.seq);
+    d.push_rest(messages.into_iter(), 0)
 }
 
 // ── RTM_GETLINK ─────────────────────────────────────────────────────────
@@ -888,16 +944,16 @@ fn ifinfo_index(req: &[u8]) -> u32 {
 fn valid_dump_ifinfo_req(d: &mut Dump<'_>) -> Result<Tb, i32> {
     if d.strict {
         if !has_payload(d.req, IFINFOMSG_LEN) {
-            d.extack.set("Invalid header for link dump");
+            d.cb.extack.set("Invalid header for link dump");
             return Err(EINVAL);
         }
         if ifinfo_header_dirty(d.req) {
-            d.extack
+            d.cb.extack
                 .set("Invalid values in header for link dump request");
             return Err(EINVAL);
         }
         if ifinfo_index(d.req) != 0 {
-            d.extack
+            d.cb.extack
                 .set("Filter by device index not supported for link dumps");
             return Err(EINVAL);
         }
@@ -906,7 +962,7 @@ fn valid_dump_ifinfo_req(d: &mut Dump<'_>) -> Result<Tb, i32> {
             IFINFOMSG_LEN,
             &IFLA_POLICY,
             NL_VALIDATE_DEPRECATED_STRICT,
-            &mut d.extack,
+            &mut d.cb.extack,
         );
     }
     // The pre-v3.9 iproute2 hack: a request shorter than ifinfomsg carries a
@@ -921,7 +977,7 @@ fn valid_dump_ifinfo_req(d: &mut Dump<'_>) -> Result<Tb, i32> {
         hdrlen,
         &IFLA_POLICY,
         NL_VALIDATE_LIBERAL,
-        &mut d.extack,
+        &mut d.cb.extack,
     )
 }
 
@@ -939,7 +995,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                 match i {
                     IFLA_TARGET_NETNSID => {
                         if let Err(err) = d.set_target(attr_u32(d.req, attr) as i32) {
-                            d.extack.set("Invalid target network namespace id");
+                            d.cb.extack.set("Invalid target network namespace id");
                             return Err(err);
                         }
                     }
@@ -957,7 +1013,8 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                     }
                     _ => {
                         if d.strict {
-                            d.extack.set("Unsupported attribute in link dump request");
+                            d.cb.extack
+                                .set("Unsupported attribute in link dump request");
                             return Err(EINVAL);
                         }
                     }
@@ -968,8 +1025,9 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             }
         }
     }
-    let links = core::mem::take(&mut d.links);
-    for link in &links {
+    d.cb.seq = base_seq(d.net(), Counted::Devices);
+    d.for_each_device(|d, device| {
+        let link = d.link(device);
         // `link_master_filtered`: -1 selects devices without a master,
         // another index the devices whose master it is.
         if master_idx != 0 {
@@ -980,33 +1038,29 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                 master != Some(master_idx as u32)
             };
             if filtered {
-                continue;
+                return Ok(());
             }
         }
         // `link_kind_filtered`.
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
-            continue;
+            return Ok(());
         }
-        let message = build_newlink(link, d.seq, 0, d.net_admin);
-        d.push_target(message, flags, IFLA_TARGET_NETNSID);
-    }
-    d.links = links;
-    Ok(())
+        let message = build_newlink(&link, d.seq, 0, d.net_admin);
+        d.push_target(message, flags, IFLA_TARGET_NETNSID)
+    })
 }
 
 /// `rtnl_stats_dump`.
 fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
     let (_, filter) = stats::valid_req(d.req, d.strict, true).map_err(|(errno, msg)| {
-        d.extack.set(msg);
+        d.cb.extack.set(msg);
         errno
     })?;
-    let links = core::mem::take(&mut d.links);
-    for link in &links {
-        let message = stats::fill(link, filter, d.seq, NLM_F_MULTI);
-        d.push(message, 0);
-    }
-    d.links = links;
-    Ok(())
+    d.cb.seq = base_seq(d.net_ns_id, Counted::Devices);
+    d.for_each_device(|d, device| {
+        let message = stats::fill(&d.link(device), filter, d.seq, NLM_F_MULTI);
+        d.push_checked(message, 0)
+    })
 }
 
 /// `inet6_valid_dump_ifinfo`, the strict-only validator of
@@ -1014,38 +1068,37 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
 fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, IFINFOMSG_LEN) {
-            d.extack.set("ipv6: Invalid header for link dump request");
+            d.cb.extack
+                .set("ipv6: Invalid header for link dump request");
             return Err(EINVAL);
         }
         if has_attrs(d.req, IFINFOMSG_LEN) {
-            d.extack.set("ipv6: Invalid data after header");
+            d.cb.extack.set("ipv6: Invalid data after header");
             return Err(EINVAL);
         }
         if ifinfo_header_dirty(d.req) || ifinfo_index(d.req) != 0 {
-            d.extack
+            d.cb.extack
                 .set("ipv6: Invalid values in header for dump request");
             return Err(EINVAL);
         }
     }
     // LINUX-GAP: inet6_fill_ifinfo emits AF_INET6 RTM_NEWLINK messages with
     // IFLA_PROTINFO (IFLA_INET6_*); NARF emits its AF_UNSPEC link shape.
-    let links = core::mem::take(&mut d.links);
-    for link in &links {
-        d.push(build_newlink(link, d.seq, 0, d.net_admin), 0);
-    }
-    d.links = links;
-    Ok(())
+    d.for_each_device(|d, device| {
+        let message = build_newlink(&d.link(device), d.seq, 0, d.net_admin);
+        d.push(message, 0)
+    })
 }
 
 /// `rtnl_bridge_getlink` / `valid_bridge_getlink_req`.
 fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
     let parsed = if d.strict {
         if !has_payload(d.req, IFINFOMSG_LEN) {
-            d.extack.set("Invalid header for bridge link dump");
+            d.cb.extack.set("Invalid header for bridge link dump");
             return Err(EINVAL);
         }
         if ifinfo_header_dirty(d.req) || ifinfo_index(d.req) != 0 {
-            d.extack
+            d.cb.extack
                 .set("Invalid values in header for bridge link dump request");
             return Err(EINVAL);
         }
@@ -1054,7 +1107,7 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
             IFINFOMSG_LEN,
             &IFLA_POLICY,
             NL_VALIDATE_DEPRECATED_STRICT,
-            &mut d.extack,
+            &mut d.cb.extack,
         )
     } else {
         nlmsg_parse(
@@ -1062,7 +1115,7 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
             IFINFOMSG_LEN,
             &IFLA_POLICY,
             NL_VALIDATE_LIBERAL,
-            &mut d.extack,
+            &mut d.cb.extack,
         )
     };
     let mut filter = 0;
@@ -1078,31 +1131,34 @@ fn dump_bridge_getlink(d: &mut Dump<'_>) -> Result<(), i32> {
                 .enumerate()
                 .any(|(i, attr)| attr.is_some() && i != IFLA_EXT_MASK);
             if unsupported && d.strict {
-                d.extack
+                d.cb.extack
                     .set("Unsupported attribute in bridge link dump request");
                 return Err(EINVAL);
             }
         }
     }
-    for message in super::bridge::getlink(&d.links, d.seq, filter) {
-        d.push(message, 0);
-    }
-    Ok(())
+    d.for_each_device(
+        |d, device| match super::bridge::getlink(&d.link(device), d.seq, filter) {
+            Some(message) => d.push(message, 0),
+            None => Ok(()),
+        },
+    )
 }
 
 /// `ipmr_rtm_dumplink` / `ipmr_valid_dumplink`.
 fn dump_ipmr_link(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, IFINFOMSG_LEN) {
-            d.extack.set("ipv4: Invalid header for ipmr link dump");
+            d.cb.extack.set("ipv4: Invalid header for ipmr link dump");
             return Err(EINVAL);
         }
         if has_attrs(d.req, IFINFOMSG_LEN) {
-            d.extack.set("Invalid data after header in ipmr link dump");
+            d.cb.extack
+                .set("Invalid data after header in ipmr link dump");
             return Err(EINVAL);
         }
         if ifinfo_header_dirty(d.req) || ifinfo_index(d.req) != 0 {
-            d.extack
+            d.cb.extack
                 .set("Invalid values in header for ipmr link dump request");
             return Err(EINVAL);
         }
@@ -1138,7 +1194,7 @@ fn valid_dump_ifaddr_req(d: &mut Dump<'_>, v6: bool) -> Result<u32, i32> {
         )
     };
     if !has_payload(d.req, IFADDRMSG_LEN) {
-        d.extack.set(invalid_header);
+        d.cb.extack.set(invalid_header);
         return Err(EINVAL);
     }
     // ifa_prefixlen, ifa_flags, ifa_scope.
@@ -1146,29 +1202,29 @@ fn valid_dump_ifaddr_req(d: &mut Dump<'_>, v6: bool) -> Result<u32, i32> {
         || byte(d.req, NLMSG_HDRLEN + 2) != 0
         || byte(d.req, NLMSG_HDRLEN + 3) != 0
     {
-        d.extack.set(invalid_values);
+        d.cb.extack.set(invalid_values);
         return Err(EINVAL);
     }
     let ifindex = read_u32(d.req, NLMSG_HDRLEN + 4);
     if ifindex != 0 {
-        d.answer_flags |= NLM_F_DUMP_FILTERED;
+        d.cb.answer_flags |= NLM_F_DUMP_FILTERED;
     }
     let tb = nlmsg_parse(
         d.req,
         IFADDRMSG_LEN,
         policy,
         NL_VALIDATE_DEPRECATED_STRICT,
-        &mut d.extack,
+        &mut d.cb.extack,
     )?;
     for (i, attr) in tb.iter().enumerate() {
         let Some(attr) = *attr else { continue };
         if i == IFA_TARGET_NETNSID {
             if let Err(err) = d.set_target(attr_u32(d.req, attr) as i32) {
-                d.extack.set(bad_netns);
+                d.cb.extack.set(bad_netns);
                 return Err(err);
             }
         } else {
-            d.extack.set(unsupported);
+            d.cb.extack.set(unsupported);
             return Err(EINVAL);
         }
     }
@@ -1189,13 +1245,19 @@ fn dump_addr4(d: &mut Dump<'_>) -> Result<(), i32> {
             }
         }
     }
-    let (_links, addrs) = enumerate_in(d.net());
-    for addr in &addrs {
-        if ifindex == 0 || addr.ifindex == ifindex {
-            d.push_target(build_newaddr(addr, d.seq, 0), flags, IFA_TARGET_NETNSID);
+    d.cb.seq = base_seq(d.net(), Counted::Ipv4);
+    d.for_each_device(|d, device| {
+        if ifindex != 0 && device.ifindex() != ifindex {
+            return Ok(());
         }
-    }
-    Ok(())
+        for addr in device.addrs().iter().skip(d.place.index) {
+            let message = build_newaddr(addr, d.seq, 0);
+            d.push_target(message, flags, IFA_TARGET_NETNSID)?;
+            d.place.index += 1;
+        }
+        d.place.index = 0;
+        Ok(())
+    })
 }
 
 /// `inet6_dump_addr(UNICAST_ADDR)`.
@@ -1216,23 +1278,34 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     // on NETDEV_DOWN); the initial namespace's `lo` is always up.
     let net = d.net();
     let loopback_up = net == 0 || crate::iface::namespace_loopback(net).is_none_or(|lo| lo.up);
-    if loopback_up && (ifindex == 0 || ifindex == 1) {
-        let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
-        d.push_target(message, flags, IFA_TARGET_NETNSID);
+    d.cb.seq = base_seq(net, Counted::Ipv6);
+    if !d.place.begun {
+        if loopback_up && (ifindex == 0 || ifindex == 1) {
+            let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
+            d.push_target(message, flags, IFA_TARGET_NETNSID)?;
+        }
+        d.place.begun = true;
     }
     // `inet6_dump_addr` walks the devices of one namespace only.
-    for addr in crate::ipv6::addrs::list_all_in(net) {
-        if addr.state == crate::ipv6::addrs::AddrState::Invalid {
-            continue;
+    let mut numbers = Numbers::new(net);
+    loop {
+        let addrs = crate::ipv6::addrs::list_from(net, d.place.index, d.place.last);
+        if addrs.is_empty() {
+            return Ok(());
         }
-        if let Some(addr_ifindex) = ifindex_for_name_in(net, &addr.iface) {
-            if ifindex == 0 || ifindex == addr_ifindex {
-                let message = build_newaddr_v6(&addr, addr_ifindex, d.seq, 0);
-                d.push_target(message, flags, IFA_TARGET_NETNSID);
+        for (at, addr) in addrs {
+            let shown = numbers.of(&addr.iface).filter(|number| {
+                addr.state != crate::ipv6::addrs::AddrState::Invalid
+                    && (ifindex == 0 || ifindex == *number)
+            });
+            if let Some(number) = shown {
+                let message = build_newaddr_v6(&addr, number, d.seq, 0);
+                d.push_target(message, flags, IFA_TARGET_NETNSID)?;
             }
+            (d.place.index, d.place.last) = (at, Some(addr.addr));
         }
+        d.reader.cond_resched();
     }
-    Ok(())
 }
 
 // ── RTM_GETROUTE ────────────────────────────────────────────────────────
@@ -1290,7 +1363,7 @@ impl FibDumpFilter {
 fn valid_fib_dump_req(d: &mut Dump<'_>, filter: &mut FibDumpFilter) -> Result<(), i32> {
     let req = d.req;
     if !has_payload(req, RTMSG_LEN) {
-        d.extack.set("Invalid header for FIB dump request");
+        d.cb.extack.set("Invalid header for FIB dump request");
         return Err(EINVAL);
     }
     // rtm_dst_len, rtm_src_len, rtm_tos, rtm_scope.
@@ -1299,13 +1372,13 @@ fn valid_fib_dump_req(d: &mut Dump<'_>, filter: &mut FibDumpFilter) -> Result<()
         || byte(req, NLMSG_HDRLEN + 3) != 0
         || byte(req, NLMSG_HDRLEN + 6) != 0
     {
-        d.extack
+        d.cb.extack
             .set("Invalid values in header for FIB dump request");
         return Err(EINVAL);
     }
     let rtm_flags = read_u32(req, NLMSG_HDRLEN + 8);
     if rtm_flags & !(RTM_F_CLONED | RTM_F_PREFIX) != 0 {
-        d.extack.set("Invalid flags for FIB dump request");
+        d.cb.extack.set("Invalid flags for FIB dump request");
         return Err(EINVAL);
     }
     if rtm_flags & RTM_F_CLONED != 0 {
@@ -1323,7 +1396,7 @@ fn valid_fib_dump_req(d: &mut Dump<'_>, filter: &mut FibDumpFilter) -> Result<()
         RTMSG_LEN,
         &RTM_IPV4_POLICY,
         NL_VALIDATE_DEPRECATED_STRICT,
-        &mut d.extack,
+        &mut d.cb.extack,
     )?;
     for (i, attr) in tb.iter().enumerate() {
         let Some(attr) = *attr else { continue };
@@ -1337,7 +1410,7 @@ fn valid_fib_dump_req(d: &mut Dump<'_>, filter: &mut FibDumpFilter) -> Result<()
                 filter.dev = ifindex;
             }
             _ => {
-                d.extack.set("Unsupported attribute in dump request");
+                d.cb.extack.set("Unsupported attribute in dump request");
                 return Err(EINVAL);
             }
         }
@@ -1349,7 +1422,7 @@ fn valid_fib_dump_req(d: &mut Dump<'_>, filter: &mut FibDumpFilter) -> Result<()
         || filter.dev != 0
     {
         filter.filter_set = true;
-        d.answer_flags = NLM_F_DUMP_FILTERED;
+        d.cb.answer_flags = NLM_F_DUMP_FILTERED;
     }
     Ok(())
 }
@@ -1425,7 +1498,7 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
             if d.family != AF_INET {
                 return Ok(());
             }
-            d.extack.set("ipv4: FIB table does not exist");
+            d.cb.extack.set("ipv4: FIB table does not exist");
             return Err(ENOENT);
         }
     }
@@ -1435,7 +1508,8 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         return Ok(());
     }
     let flags = filter.entry_flags();
-    let links = core::mem::take(&mut d.links);
+    let links = enumerate_in(d.net_ns_id).0;
+    let mut messages = Vec::new();
     for alias in &routes {
         let route = &alias.route;
         if filter.table_id != 0 && route.table != filter.table_id {
@@ -1458,10 +1532,9 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         {
             continue;
         }
-        d.push(build_newroute(alias, ifindex, d.seq, 0), flags);
+        messages.push(build_newroute(alias, ifindex, d.seq, 0));
     }
-    d.links = links;
-    Ok(())
+    d.push_rest(messages.into_iter(), flags)
 }
 
 /// `inet6_dump_fib` (net/ipv6/ip6_fib.c).
@@ -1478,7 +1551,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
             if d.family != AF_INET6 {
                 return Ok(());
             }
-            d.extack.set("ipv6: FIB table does not exist");
+            d.cb.extack.set("ipv6: FIB table does not exist");
             return Err(ENOENT);
         }
     }
@@ -1490,7 +1563,8 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         return Ok(());
     }
     let flags = filter.entry_flags();
-    let links = core::mem::take(&mut d.links);
+    let links = enumerate_in(d.net_ns_id).0;
+    let mut messages = Vec::new();
     let ifindex_of = |route: &crate::ipv6::route::Route| {
         let link = links.iter().find(|link| link.name == route.iface)?;
         Some(link.ifindex)
@@ -1533,7 +1607,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                         hops,
                         packets: None,
                     };
-                    d.push(build_route_v6(&node, d.seq, 0), flags);
+                    messages.push(build_route_v6(&node, d.seq, 0));
                 }
             }
         }
@@ -1554,12 +1628,11 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                     }],
                     packets: None,
                 };
-                d.push(build_route_v6(&exception, d.seq, 0), flags);
+                messages.push(build_route_v6(&exception, d.seq, 0));
             }
         }
     }
-    d.links = links;
-    Ok(())
+    d.push_rest(messages.into_iter(), flags)
 }
 
 /// `ipmr_rtm_dumproute` / `ip6mr_rtm_dumproute`: the default multicast
@@ -1573,7 +1646,7 @@ fn dump_mr(d: &mut Dump<'_>, family: u8) -> Result<(), i32> {
         if d.family != family {
             return Ok(());
         }
-        d.extack.set(if family == RTNL_FAMILY_IPMR {
+        d.cb.extack.set(if family == RTNL_FAMILY_IPMR {
             "ipv4: MR table does not exist"
         } else {
             "ipv6: MR table does not exist"
@@ -1593,7 +1666,7 @@ const NDA_MASTER: usize = 9;
 fn valid_neigh_dump_req(d: &mut Dump<'_>) -> Result<(i32, i32), i32> {
     let tb = if d.strict {
         if !has_payload(d.req, NDMSG_LEN) {
-            d.extack.set("Invalid header for neighbor dump request");
+            d.cb.extack.set("Invalid header for neighbor dump request");
             return Err(EINVAL);
         }
         // ndm_pad1, ndm_pad2, ndm_ifindex, ndm_state, ndm_type.
@@ -1603,12 +1676,12 @@ fn valid_neigh_dump_req(d: &mut Dump<'_>) -> Result<(i32, i32), i32> {
             || read_u16(d.req, NLMSG_HDRLEN + 8) != 0
             || byte(d.req, NLMSG_HDRLEN + 11) != 0
         {
-            d.extack
+            d.cb.extack
                 .set("Invalid values in header for neighbor dump request");
             return Err(EINVAL);
         }
         if byte(d.req, NLMSG_HDRLEN + 10) & !NTF_PROXY != 0 {
-            d.extack
+            d.cb.extack
                 .set("Invalid flags in header for neighbor dump request");
             return Err(EINVAL);
         }
@@ -1617,7 +1690,7 @@ fn valid_neigh_dump_req(d: &mut Dump<'_>) -> Result<(i32, i32), i32> {
             NDMSG_LEN,
             &NDA_POLICY,
             NL_VALIDATE_DEPRECATED_STRICT,
-            &mut d.extack,
+            &mut d.cb.extack,
         )?
     } else {
         nlmsg_parse(
@@ -1625,7 +1698,7 @@ fn valid_neigh_dump_req(d: &mut Dump<'_>) -> Result<(i32, i32), i32> {
             NDMSG_LEN,
             &NDA_POLICY,
             NL_VALIDATE_LIBERAL,
-            &mut d.extack,
+            &mut d.cb.extack,
         )?
     };
     let (mut dev_idx, mut master_idx) = (0, 0);
@@ -1636,7 +1709,7 @@ fn valid_neigh_dump_req(d: &mut Dump<'_>) -> Result<(i32, i32), i32> {
             NDA_MASTER => master_idx = attr_u32(d.req, attr) as i32,
             _ => {
                 if d.strict {
-                    d.extack
+                    d.cb.extack
                         .set("Unsupported attribute in neighbor dump request");
                     return Err(EINVAL);
                 }
@@ -1669,7 +1742,8 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         (dev_idx == 0 || ifindex as i32 == dev_idx) && (master_idx == 0 || master_idx == -1)
     };
     let family = d.family;
-    let links = core::mem::take(&mut d.links);
+    let links = enumerate_in(d.net_ns_id).0;
+    let mut messages = Vec::new();
     if family == 0 || family == AF_INET {
         // `neigh_dump_table` over `arp_tbl`: the table resolution uses, the
         // one `/proc/net/arp` lists. `neigh_fill_info` carries NDA_LLADDR
@@ -1702,7 +1776,7 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                 d.seq,
                 0,
             );
-            d.push(message, flags);
+            messages.push(message);
         }
     }
     if family == 0 || family == AF_INET6 {
@@ -1733,11 +1807,10 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                 d.seq,
                 0,
             );
-            d.push(message, flags);
+            messages.push(message);
         }
     }
-    d.links = links;
-    Ok(())
+    d.push_rest(messages.into_iter(), flags)
 }
 
 // ── RTM_GETRULE ─────────────────────────────────────────────────────────
@@ -1745,9 +1818,9 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
 const FIB_RULE_HDR_LEN: usize = 12;
 
 /// `dump_rules`: the rules of `family` in their order.
-fn push_rules(d: &mut Dump<'_>, family: u8, rules: &[crate::fib_rules::FibRule]) {
-    let nets = d.nets;
-    for rule in rules {
+fn rule_messages(d: &Dump<'_>, family: u8, rules: &[crate::fib_rules::FibRule]) -> Vec<Vec<u8>> {
+    let nets = d.reader.nets();
+    let message = |rule: &crate::fib_rules::FibRule| {
         let shown = rule::Shown {
             family,
             net_ns_id: d.net_ns_id,
@@ -1756,15 +1829,16 @@ fn push_rules(d: &mut Dump<'_>, family: u8, rules: &[crate::fib_rules::FibRule])
                 .is_ok(),
             uid_to_user: &|uid: u32| nets.map_or(uid, |nets| nets.uid_to_user(uid)),
         };
-        d.push(rule::build_newrule(rule, &shown, d.seq, 0), 0);
-    }
+        rule::build_newrule(rule, &shown, d.seq, 0)
+    };
+    rules.iter().map(message).collect()
 }
 
 /// `fib_nl_dumprule` / `fib_valid_dumprule_req` (net/core/fib_rules.c).
 fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, FIB_RULE_HDR_LEN) {
-            d.extack.set("Invalid header for fib rule dump request");
+            d.cb.extack.set("Invalid header for fib rule dump request");
             return Err(EINVAL);
         }
         // dst_len, src_len, tos, table, res1, res2, action, flags.
@@ -1773,29 +1847,30 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
             .any(|&b| b != 0)
             || read_u32(d.req, NLMSG_HDRLEN + 8) != 0
         {
-            d.extack
+            d.cb.extack
                 .set("Invalid values in header for fib rule dump request");
             return Err(EINVAL);
         }
         if has_attrs(d.req, FIB_RULE_HDR_LEN) {
-            d.extack
+            d.cb.extack
                 .set("Invalid data after header in fib rule dump request");
             return Err(EINVAL);
         }
     }
     match d.family {
         0 | AF_INET | AF_INET6 => {
+            let mut messages = Vec::new();
             if d.family != AF_INET6 {
                 let rules = crate::route::fib_rules_in(d.net_ns_id);
-                push_rules(d, AF_INET, &rules);
+                messages.append(&mut rule_messages(d, AF_INET, &rules));
             }
             if d.family != AF_INET {
                 let rules = crate::ipv6::route::fib_rules_in(d.net_ns_id);
-                push_rules(d, AF_INET6, &rules);
+                messages.append(&mut rule_messages(d, AF_INET6, &rules));
             }
             // LINUX-GAP: an AF_UNSPEC dump also walks the IPMR and IP6MR
             // rules_ops (their default rules), which NARF does not have.
-            Ok(())
+            d.push_rest(messages.into_iter(), 0)
         }
         // LINUX-GAP: `lookup_rules_ops` finds IPMR/IP6MR rule tables whose
         // default rules NARF does not model; the dump is empty.
@@ -1818,16 +1893,14 @@ fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
         TCMSG_LEN,
         &RTM_TCA_POLICY,
         NL_VALIDATE_LIBERAL,
-        &mut d.extack,
+        &mut d.cb.extack,
     )?;
-    let links = core::mem::take(&mut d.links);
-    for link in &links {
-        for msg in build_qdisc_messages(d.net_ns_id, link, d.seq, 0) {
-            d.push(msg, 0);
-        }
-    }
-    d.links = links;
-    Ok(())
+    d.for_each_device(|d, device| {
+        let messages = build_qdisc_messages(d.net_ns_id, &d.link(device), d.seq, 0);
+        d.push_rest(messages.into_iter(), 0)?;
+        d.place.index = 0;
+        Ok(())
+    })
 }
 
 /// `tc_dump_tfilter` (net/sched/cls_api.c): a short tcmsg is an empty dump;
@@ -1841,7 +1914,7 @@ fn dump_tfilter(d: &mut Dump<'_>) -> Result<(), i32> {
         TCMSG_LEN,
         &TCF_TFILTER_DUMP_POLICY,
         NL_VALIDATE_LIBERAL,
-        &mut d.extack,
+        &mut d.cb.extack,
     )?;
     Ok(())
 }
@@ -1854,7 +1927,7 @@ fn dump_action(d: &mut Dump<'_>) -> Result<(), i32> {
         TCAMSG_LEN,
         &TCAA_POLICY,
         NL_VALIDATE_LIBERAL,
-        &mut d.extack,
+        &mut d.cb.extack,
     )?;
     Ok(())
 }
@@ -1871,7 +1944,7 @@ const NHA_MASTER: usize = 10;
 fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, IFADDRLBLMSG_LEN) {
-            d.extack
+            d.cb.extack
                 .set("ipv6: Invalid header for address label dump request");
             return Err(EINVAL);
         }
@@ -1882,12 +1955,12 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
             || read_u32(d.req, NLMSG_HDRLEN + 4) != 0
             || read_u32(d.req, NLMSG_HDRLEN + 8) != 0
         {
-            d.extack
+            d.cb.extack
                 .set("ipv6: Invalid values in header for address label dump request");
             return Err(EINVAL);
         }
         if has_attrs(d.req, IFADDRLBLMSG_LEN) {
-            d.extack
+            d.cb.extack
                 .set("ipv6: Invalid data after header for address label dump request");
             return Err(EINVAL);
         }
@@ -1902,16 +1975,16 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
 fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, BR_PORT_MSG_LEN) {
-            d.extack.set("Invalid header for mdb dump request");
+            d.cb.extack.set("Invalid header for mdb dump request");
             return Err(EINVAL);
         }
         if read_u32(d.req, NLMSG_HDRLEN + 4) != 0 {
-            d.extack
+            d.cb.extack
                 .set("Filtering by device index is not supported for mdb dump request");
             return Err(EINVAL);
         }
         if has_attrs(d.req, BR_PORT_MSG_LEN) {
-            d.extack
+            d.cb.extack
                 .set("Invalid data after header in mdb dump request");
             return Err(EINVAL);
         }
@@ -1928,18 +2001,18 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
         NHMSG_LEN,
         &RTM_NH_POLICY_DUMP,
         NL_VALIDATE_STRICT,
-        &mut d.extack,
+        &mut d.cb.extack,
     )?;
     // `__nh_valid_dump_req`.
     if let Some(attr) = tb[NHA_OIF] {
         if attr_u32(d.req, attr) > i32::MAX as u32 {
-            d.extack.set("Invalid device index");
+            d.cb.extack.set("Invalid device index");
             return Err(EINVAL);
         }
     }
     if let Some(attr) = tb[NHA_MASTER] {
         if attr_u32(d.req, attr) > i32::MAX as u32 {
-            d.extack.set("Invalid master device index");
+            d.cb.extack.set("Invalid master device index");
             return Err(EINVAL);
         }
     }
@@ -1949,7 +2022,7 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
         || byte(d.req, NLMSG_HDRLEN + 3) != 0
         || read_u32(d.req, NLMSG_HDRLEN + 4) != 0
     {
-        d.extack
+        d.cb.extack
             .set("Invalid values in header for nexthop dump request");
         return Err(EINVAL);
     }

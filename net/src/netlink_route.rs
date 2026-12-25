@@ -4126,6 +4126,23 @@ pub fn build_replies_with_options_in(
     build_replies_and_notifications_in(net_ns_id, datagram, admin, options).map(|(r, _)| r)
 }
 
+/// The dump that `request` asks for, one whole message sent in namespace
+/// `net_ns_id`: the socket reads it as it has room (`netlink_dump_start`).
+/// `None` where [`build_replies_and_notifications_in`] has the answer.
+pub fn dump_of(
+    net_ns_id: u64,
+    request: &[u8],
+    options: ReplyOptions<'_>,
+) -> Option<alloc::boxed::Box<crate::netlink_dump::Dump>> {
+    let hdr = parse_hdr(request)?;
+    let request = request.get(..hdr.len as usize)?;
+    let asks = hdr.flags & NLM_F_REQUEST != 0 && hdr.flags & NLM_F_DUMP != 0;
+    if !asks || request.len() <= NLMSG_HDRLEN || !dump::is_dump_type(hdr.msg_type) {
+        return None;
+    }
+    dump::start(net_ns_id, request, options.strict_check, options.net_admin)
+}
+
 /// The unicast replies and the `(multicast group, message)` notifications
 /// a request produced.
 pub type RepliesAndNotifications = (Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>);
