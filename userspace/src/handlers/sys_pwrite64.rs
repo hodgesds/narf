@@ -60,6 +60,12 @@ pub(super) fn write_at(
     // (`pwrite(fd, buf, 1, INT64_MAX)`), checked on the uncapped count.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
+    if let Some(device) = endpoint.ops.message_ops() {
+        return handler_sys_write::write_message(endpoint, device, count, |at, part| {
+            // SAFETY: the complete source range was validated above.
+            unsafe { copy_from_user(part, ptr + at as u64) }
+        });
+    }
     if count == 0 {
         return Ok(0);
     }
@@ -68,18 +74,9 @@ pub(super) fn write_at(
     // why a single copy the size of the request is not an option.
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
-    // `generic_write_checks`: "if (iocb->ki_flags & IOCB_APPEND) iocb->ki_pos =
-    // i_size_read(inode);", whatever offset the caller gave.
-    let _append_guard = append_write_guard(endpoint)?;
-    let mut offset = match _append_guard {
-        Some(_) => endpoint.ops.stat().size,
-        None => offset,
-    };
-    // RLIMIT_FSIZE against the offset that the write goes to.
-    swapfile_check(endpoint.ops.as_ref())?;
-    let count = fsize_check_write(task, offset, count, || {
-        endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
-    })?;
+    let append = appends(endpoint, 0);
+    let _append_guard = lock_append(endpoint, append)?;
+    let (mut offset, count) = begin_write_at(task, endpoint, offset, count, append)?;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         // SAFETY: the complete source range passed validate_rw_user_range;
@@ -99,13 +96,7 @@ pub(super) fn write_at(
         )
         .with_sb_flags(endpoint.description.sb_flags())
         .with_inode_flags(endpoint.ops.inode_flags());
-        let outcome = match crate::killable_wait::write(
-            &endpoint.ops,
-            Some(endpoint.description.clone()),
-            offset,
-            &mut payload,
-            sync,
-        ) {
+        let outcome = match write_step(endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => return Err(EINTR),
         };

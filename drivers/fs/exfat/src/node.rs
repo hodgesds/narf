@@ -134,8 +134,10 @@ pub struct ExfatNode<B: BlockDevice> {
     /// What every node of the file shares, its times among it.
     file_id: Arc<FileId>,
     /// First clusters of this directory and its ancestors (root
-    /// first), for refusing to rename a directory into its own
-    /// subtree — exFAT directories carry no `..` entry to walk.
+    /// first) as its lookup found them, for refusing to rename a
+    /// directory into its own subtree — exFAT directories carry no
+    /// `..` entry to walk. `ExfatVolume::is_within` knows which of
+    /// them moved since.
     ancestors: Vec<u32>,
     /// The volume's shared `MAP_SHARED` identity anchor for this
     /// file's entry slot position, minted on first use (see
@@ -1460,6 +1462,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         let now = now_ns();
         self.volume.forget_file_id(slot_pos, Some(now));
         if first >= 2 {
+            self.volume.forget_moved_dir(first);
             let chain = self.volume.chain_clusters(first, no_fat, data_len).await?;
             self.volume.free_cluster_list(&chain).await?;
         }
@@ -1551,10 +1554,27 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         if flags & RENAME_NOREPLACE != 0 && dst.is_some() {
             return Err(FsError::AlreadyExists);
         }
-        // A directory may not move into its own subtree.
+        // `lock_rename`: a directory does not go below itself, nor anything in
+        // the place of a directory that it is in.
         let src_first_cluster = src.stream.first_cluster;
-        if src.is_directory() && dest_dir.ancestors.contains(&src_first_cluster) {
+        if src.is_directory()
+            && self
+                .volume
+                .is_within(&dest_dir.ancestors, src_first_cluster)
+        {
             return Err(FsError::InvalidData);
+        }
+        if let Some(dst) = dst.filter(|dst| dst.is_directory()) {
+            let holds_source = self
+                .volume
+                .is_within(&self.ancestors, dst.stream.first_cluster);
+            if holds_source {
+                return Err(if flags == RENAME_EXCHANGE {
+                    FsError::InvalidData
+                } else {
+                    FsError::Busy // ENOTEMPTY
+                });
+            }
         }
 
         if flags == RENAME_EXCHANGE {
@@ -1643,6 +1663,10 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         let home = dest_dir.home_of(index);
         self.volume
             .move_file_ids(&[(src_snapshot.4, new_slot_pos, home)], now_ns());
+        if src.is_directory() && !same_dir {
+            self.volume
+                .note_moved_dir(src_first_cluster, &dest_dir.ancestors);
+        }
 
         // Tombstone the replaced destination, then the source.
         // Re-read the destination slots: capacity growth may have
@@ -1655,6 +1679,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             self.volume.bump_cache_generation(d_pos);
             self.volume.forget_file_id(d_pos, None);
             if d_first >= 2 {
+                self.volume.forget_moved_dir(d_first);
                 let chain = self.volume.chain_clusters(d_first, d_no_fat, d_len).await?;
                 self.volume.free_cluster_list(&chain).await?;
             }
@@ -1731,6 +1756,16 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
             self.home_of(index),
         );
         self.volume.move_file_ids(&[src_moved, dst_moved], now_ns());
+        if !same_dir {
+            if src.is_directory() {
+                self.volume
+                    .note_moved_dir(src.stream.first_cluster, &dest_dir.ancestors);
+            }
+            if dst.is_directory() {
+                self.volume
+                    .note_moved_dir(dst.stream.first_cluster, &self.ancestors);
+            }
+        }
         self.volume.bump_cache_generation(src_pos);
         self.volume.bump_cache_generation(dst_pos);
 
@@ -1819,6 +1854,11 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
             let result = self.set_times_locked(atime_ns, mtime_ns).await;
             self.volume.mutation_result(result)
         })
+    }
+
+    fn fallocate_modes(&self) -> u32 {
+        // KEEP_SIZE
+        0x01
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
@@ -2161,6 +2201,15 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         _gid: u32,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         self.create(name)
+    }
+
+    /// `exfat_mkdir`: as a file, with the owner and mode of the mount.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        _attrs: narf_filesystem::NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        self.mkdir(name)
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {

@@ -14,7 +14,7 @@ const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const DGRAM_TRUESIZE_OVERHEAD: usize = 576;
 
-fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
+pub(super) fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
     if addr[..10] == [0; 10] && addr[10..12] == [0xff, 0xff] {
         Some([addr[12], addr[13], addr[14], addr[15]])
     } else {
@@ -63,33 +63,15 @@ fn conflicts(map: &Inet6DgramMap, ns: u64, port: u16, addr: [u8; 16], me: &Socke
     })
 }
 
-/// Pick an ephemeral port no socket in `ns` conflicts on, of either family,
-/// and reserve it for `me` at `addr`.
+/// Pick a port of `ns`'s `ip_local_port_range` that no socket conflicts on, of
+/// either family, and reserve it for `me` at `addr`.
 fn alloc_port(
     map: &Inet6DgramMap,
     ns: u64,
     me: &Arc<SocketFile>,
     addr: inet_port::BindAddr,
 ) -> Option<u16> {
-    use crate::ephemeral_port::{alloc, free, SocketProto, EPHEMERAL_COUNT};
-    let mut rejected = Vec::new();
-    for _ in 0..EPHEMERAL_COUNT {
-        let Some(port) = alloc(0, SocketProto::Udp) else {
-            break;
-        };
-        if conflicts(map, ns, port, UNSPEC, me) || inet_port::reserve(me, port, addr).is_err() {
-            rejected.push(port);
-        } else {
-            for p in rejected {
-                free(0, SocketProto::Udp, p);
-            }
-            return Some(port);
-        }
-    }
-    for p in rejected {
-        free(0, SocketProto::Udp, p);
-    }
-    None
+    inet_port::pick_and_reserve(me, addr, |port| conflicts(map, ns, port, UNSPEC, me))
 }
 
 fn lookup(
@@ -297,6 +279,18 @@ fn v4_mapped(v4: u32) -> [u8; 16] {
     ]
 }
 
+/// The route of a socket that is bound to no address: the one its sends take
+/// too (`Udp6TxOpts::route_src`), so that they leave by the device whose address
+/// they carry.
+fn route_unbound(
+    ns: u64,
+    dst: &[u8; 16],
+    scope_iface: Option<&str>,
+) -> narf_net::ipv6::route::NextHop {
+    const IPPROTO_UDP: u8 = 17;
+    narf_net::ipv6::route::lookup_from_in(ns, dst, scope_iface, UNSPEC, IPPROTO_UDP)
+}
+
 fn select_source_v6(
     ns: u64,
     dst: [u8; 16],
@@ -320,14 +314,14 @@ fn select_source_v6(
     let iface = if link_local || super::sockopt::is_multicast_v6(&dst) {
         match scope_iface {
             Some(i) => i,
-            None => match narf_net::ipv6::route::lookup_in(ns, &dst, None) {
+            None => match route_unbound(ns, &dst, None) {
                 narf_net::ipv6::route::NextHop::Direct(i)
                 | narf_net::ipv6::route::NextHop::Gateway { iface: i, .. } => i,
                 narf_net::ipv6::route::NextHop::Unreachable => return Err(SockError::NetUnreach),
             },
         }
     } else {
-        match narf_net::ipv6::route::lookup_in(ns, &dst, scope_iface.as_deref()) {
+        match route_unbound(ns, &dst, scope_iface.as_deref()) {
             narf_net::ipv6::route::NextHop::Direct(i)
             | narf_net::ipv6::route::NextHop::Gateway { iface: i, .. } => {
                 if let Some(ref pinned) = scope_iface {
@@ -394,6 +388,7 @@ impl SocketFile {
     /// locked.
     fn install_inet6_binding(&self, addr: [u8; 16], port: u16, scope_id: u32, port_locked: bool) {
         let mut state = self.state.lock();
+        self.xfrm_port_changed(port);
         let (inbox, rmem, peer) = match &mut *state {
             SocketState::Inet6Dgram {
                 inbox, rmem, peer, ..
@@ -471,7 +466,7 @@ impl SocketFile {
             Ok(v) => v,
             Err(e) => return SocketOpResult::Err(e),
         };
-        if inet_port_denied(requested_port) {
+        if self.port_denied(requested_port) {
             return SocketOpResult::Err(SockError::Access);
         }
         // This takes the interface registry's lock, so it comes before the
@@ -640,6 +635,7 @@ impl SocketFile {
                 if !*port_locked && *local_port != 0 {
                     let port = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(port)
                 } else {
                     None
@@ -662,7 +658,6 @@ impl SocketFile {
                     }
                 }
             }
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
             inet_port::release(self, port);
         }
     }
@@ -698,15 +693,23 @@ impl SocketFile {
         if flags & MSG_OOB != 0 {
             return SocketOpResult::Err(SockError::NotSupported);
         }
-        let (local, local_port, connected) = match &*self.state.lock() {
+        let (local, local_port, connected, bound_addr) = match &*self.state.lock() {
             SocketState::Inet6Dgram {
                 local_addr,
                 local_port,
                 peer,
+                addr_locked,
                 ..
-            } => (*local_addr, *local_port, *peer),
+            } => (
+                *local_addr,
+                *local_port,
+                *peer,
+                // Not one that connect took from the route.
+                if *addr_locked { *local_addr } else { UNSPEC },
+            ),
             _ => return SocketOpResult::Err(SockError::InvalidArg),
         };
+        let route_src = src_override.unwrap_or(bound_addr);
         let dest = match addr {
             Some(a) => match inet6_sockaddr_scoped(a) {
                 Ok((_, 0, _)) => return SocketOpResult::Err(SockError::InvalidArg),
@@ -815,6 +818,7 @@ impl SocketFile {
                 gso_size,
                 cmsg_oif,
                 src_override,
+                route_src,
                 edt_ns,
             );
         }
@@ -853,6 +857,7 @@ impl SocketFile {
                     // `ipc6.sockc.priority` (`ipcm6_init_sk`, the cmsg).
                     priority: self.send_priority(),
                     edt_ns,
+                    route_src,
                 },
                 tstamp.clone(),
             );
@@ -994,6 +999,7 @@ impl SocketFile {
         gso_size: u16,
         cmsg_oif: u32,
         src_override: Option<[u8; 16]>,
+        route_src: [u8; 16],
         edt_ns: u64,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
@@ -1101,6 +1107,7 @@ impl SocketFile {
                 no_check6_tx: options.ext.udp_no_check6_tx,
                 priority: self.send_priority(),
                 edt_ns,
+                route_src,
             },
             tstamp,
         ) {
@@ -1181,7 +1188,7 @@ impl SocketFile {
         }
     }
 
-    pub(super) fn inet6_dgram_unregister(&self, port: u16, port_locked: bool) {
+    pub(super) fn inet6_dgram_unregister(&self, port: u16) {
         let ns = self.net_ns_id();
         if let Some(map) = INET6_DGRAM_BOUND.lock().as_mut() {
             if let Some(socks) = map.get_mut(&(ns, port)) {
@@ -1190,9 +1197,6 @@ impl SocketFile {
                     map.remove(&(ns, port));
                 }
             }
-        }
-        if port != 0 && !port_locked {
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
         }
         inet_port::release(self, port);
     }

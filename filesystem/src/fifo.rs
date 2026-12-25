@@ -228,19 +228,30 @@ impl FifoNode {
     /// bits, owned by root (0, 0). The shared buffer starts empty with no
     /// openers.
     pub fn new(ino: u64, perms: u16) -> Self {
+        Self::new_owned(ino, perms, 0, 0)
+    }
+
+    /// [`Self::new`] for a FIFO of `uid:gid`.
+    pub fn new_owned(ino: u64, perms: u16, uid: u32, gid: u32) -> Self {
         FifoNode {
             ino,
             shared: Arc::new(FifoShared::new()),
-            perms: AtomicU32::new((perms & 0o777) as u32),
-            uid: AtomicU32::new(0),
-            gid: AtomicU32::new(0),
+            perms: AtomicU32::new((perms & 0o7777) as u32),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
         }
     }
 
     /// The FIFO's permission bits — read by the per-open handle's `stat`
     /// so `chmod` on the path is reflected through either surface.
     fn perms(&self) -> u16 {
-        (self.perms.load(Ordering::Relaxed) & 0o777) as u16
+        (self.perms.load(Ordering::Relaxed) & 0o7777) as u16
+    }
+
+    /// The permission and special bits, for the ACL code of the filesystem that
+    /// has the node.
+    pub(crate) fn mode_bits(&self) -> &AtomicU32 {
+        &self.perms
     }
 }
 
@@ -281,13 +292,15 @@ impl FileOps for FifoNode {
         Box::pin(async move {
             self.uid.store(uid, Ordering::Relaxed);
             self.gid.store(gid, Ordering::Relaxed);
+            // `chown_common`: ATTR_KILL_SUID | ATTR_KILL_SGID.
+            self.perms.fetch_and(!0o6000, Ordering::Relaxed);
             Ok(())
         })
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            self.perms.store((perms & 0o777) as u32, Ordering::Relaxed);
+            self.perms.store((perms & 0o7777) as u32, Ordering::Relaxed);
             Ok(())
         })
     }

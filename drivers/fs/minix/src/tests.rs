@@ -692,6 +692,20 @@ fn smoke_minix_new_file_is_born_with_owner_and_mode() -> TestResult {
         if own.owners() != (1000, gid) || own.stat().mode.perms != 0o4600 {
             return TestResult::Fail("the new file has another owner or mode");
         }
+        let attrs = narf_filesystem::NewDirAttrs {
+            perms: 0o2700,
+            uid: 1000,
+            gid,
+        };
+        match poll_once(root.mkdir_with_attrs("dir", attrs)) {
+            Some(Ok(dir)) if dir.dir_owners() == (1000, gid) && dir.dir_mode() == 0o2700 => {}
+            _ => return TestResult::Fail("the new directory has another owner or mode"),
+        }
+        let fifo = narf_filesystem::FileType::Fifo;
+        match poll_once(root.mknod_with_attrs("fifo", fifo, 0, 0o620, 1000, gid)) {
+            Some(Ok(node)) if node.owners() == (1000, gid) && node.stat().mode.perms == 0o620 => {}
+            _ => return TestResult::Fail("the new FIFO has another owner or mode"),
+        }
         // A mount of its own reads the disk.
         let again = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
             Some(Ok(v)) => v,

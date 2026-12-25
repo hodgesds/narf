@@ -594,7 +594,10 @@ remove hook (§9.6). The bridge-ISR event source is
 one MSI vector per root/downstream port to `pcie_aer::aer_isr`
 + `hotplug::hotplug_isr`, enables AER root-error reporting on
 root ports and Slot Control `HPIE|PDC` on hot-plug-capable
-slots. PME/DPC port services and INTx fallback remain unwired.
+slots. The hot-plug and AER workers run on any CPU and hold
+`PORT_SERVICE_WORK` while they call drivers, so a driver is never
+probed or removed in the middle of a recovery that they drive.
+PME/DPC port services and INTx fallback remain unwired.
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
 slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm
@@ -752,6 +755,15 @@ pub type ModuleContextRetiredHook = fn(owner: u64, token: u64);
 pub fn set_module_context_retired_hook(hook: ModuleContextRetiredHook);
 pub fn module_context_retired(owner: u64, token: u64);
 ```
+
+The pollers and interrupt tasks of a module run on any CPUs, but call into it
+one at a time: each holds `module_upcall_turn(owner)` for one upcall, never
+across a wait. Interrupt tasks and IRQ pollers are irq threads of their vector
+(`narf_interrupts::irq_thread`); a poller without a vector keeps the CPU that
+`narf_net::napi::polled_pump_spec` picks. For a module that is loaded during
+boot they start once the initcalls are done
+(`narf_scheduler::run_after_initcalls`): they may drive a driver's start, which
+needs firmware of the root filesystem.
 
 IRQ pollers reserve the claimed vector's callback slot and the device's single
 poller slot together. Return 1 yields and repolls; 0 waits for an IRQ or the

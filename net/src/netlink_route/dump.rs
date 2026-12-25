@@ -1290,8 +1290,8 @@ fn legacy_rtm_flags(req: &[u8]) -> u32 {
 }
 
 /// The IPv4 routes NARF exposes, including the synthetic loopback route.
-fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::Route> {
-    let mut routes = crate::route::route_list_in(net_ns_id);
+fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::FibAlias> {
+    let mut routes = crate::route::alias_list_in(net_ns_id);
     // A namespace's own `lo` gets its local routes from `fib_add_ifaddr`:
     // `local 127.0.0.0/8` only once 127.0.0.1/8 is configured and the
     // device is up.
@@ -1305,13 +1305,13 @@ fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::Route> {
     // canonical loopback FIB entry.
     // Only the local-table entry counts: a 127/8 route on lo in another
     // table does not stand in for it.
-    if !routes.iter().any(|r| {
+    if !routes.iter().map(|a| &a.route).any(|r| {
         r.iface == "lo"
             && r.table == crate::route::TABLE_LOCAL
             && r.dst.addr.0 == [127, 0, 0, 0]
             && r.dst.prefix_len == 8
     }) {
-        routes.push(crate::route::Route {
+        let route = crate::route::Route {
             net_ns_id,
             dst: crate::route::Ipv4Net {
                 addr: crate::ipv4::Ipv4Addr([127, 0, 0, 0]),
@@ -1324,7 +1324,8 @@ fn ipv4_routes(net_ns_id: u64) -> Vec<crate::route::Route> {
             scope: crate::route::Scope::Host,
             table: crate::route::TABLE_LOCAL,
             protocol: crate::route::RTPROT_KERNEL,
-        });
+        };
+        routes.push(route.into());
     }
     routes
 }
@@ -1344,11 +1345,10 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
     let routes = ipv4_routes(d.net_ns_id);
     if filter.table_id != 0 {
         // `fib_get_table`: local and main always exist (the local table's
-        // creation creates main); other tables exist once a route uses them.
-        // LINUX-GAP: Linux keeps an emptied table until the netns exits.
-        let exists = filter.table_id == RT_TABLE_LOCAL
-            || filter.table_id == RT_TABLE_MAIN
-            || routes.iter().any(|r| r.table as u32 == filter.table_id);
+        // creation creates main); other tables exist from their first route
+        // until the namespace ends.
+        let exists = u8::try_from(filter.table_id)
+            .is_ok_and(|id| crate::route::table_exists_in(d.net_ns_id, id));
         if !exists {
             if d.family != AF_INET {
                 return Ok(());
@@ -1364,7 +1364,8 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let flags = filter.entry_flags();
     let links = core::mem::take(&mut d.links);
-    for route in &routes {
+    for alias in &routes {
+        let route = &alias.route;
         if filter.table_id != 0 && route.table as u32 != filter.table_id {
             continue;
         }
@@ -1379,7 +1380,7 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
         if !filter.matches(route.protocol, rt_type, link.ifindex) {
             continue;
         }
-        d.push(build_newroute(route, link.ifindex, d.seq, 0), flags);
+        d.push(build_newroute(alias, link.ifindex, d.seq, 0), flags);
     }
     d.links = links;
     Ok(())
@@ -1415,24 +1416,35 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let flags = filter.entry_flags();
     let links = core::mem::take(&mut d.links);
+    let ifindex_of = |route: &crate::ipv6::route::Route| {
+        let link = links.iter().find(|link| link.name == route.iface)?;
+        Some(link.ifindex)
+    };
     let link_of = |route: &crate::ipv6::route::Route| {
-        links
-            .iter()
-            .find(|link| link.name == route.iface)
-            .map(|link| link.ifindex)
-            .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
+        ifindex_of(route).filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
     };
     if filter.dump_routes {
-        for route in crate::ipv6::route::list_all_in(d.net_ns_id) {
-            if let Some(ifindex) = link_of(&route) {
-                d.push(build_newroute_v6(&route, ifindex, d.seq, 0), flags);
+        for group in crate::ipv6::route::list_groups_in(d.net_ns_id) {
+            // `rt6_dump_route`: a filter that one of several next hops passes
+            // shows the whole route.
+            let passes = group.iter().any(|route| link_of(route).is_some());
+            let hops: Vec<_> = group
+                .iter()
+                .filter_map(|route| Some((route, ifindex_of(route)?)))
+                .collect();
+            if passes {
+                // An attribute holds 64 KiB, and programs read 32 KiB at once:
+                // a route with more next hops is shown in parts.
+                for hops in hops.chunks(1024) {
+                    d.push(build_newroute_v6(hops, d.seq, 0), flags);
+                }
             }
         }
     }
     if filter.dump_exceptions {
         for (route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
             if let Some(ifindex) = link_of(&route) {
-                let message = build_route_v6(&route, RTM_F_CLONED, mtu, ifindex, d.seq, 0);
+                let message = build_route_v6(&route, RTM_F_CLONED, mtu, ifindex, &[], d.seq, 0);
                 d.push(message, flags);
             }
         }
@@ -1623,6 +1635,19 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
 
 const FIB_RULE_HDR_LEN: usize = 12;
 
+/// `fib_nl_fill_rule` for a rule that was added.
+fn push_rule(d: &mut Dump<'_>, rule: &crate::route::FibRule) {
+    let msg = build_newrule_fwmark(
+        AF_INET,
+        rule.table,
+        rule.priority,
+        Some((rule.mark, rule.mask)),
+        d.seq,
+        0,
+    );
+    d.push(msg, 0);
+}
+
 /// `fib_nl_dumprule` / `fib_valid_dumprule_req` (net/core/fib_rules.c).
 fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
@@ -1649,26 +1674,22 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     match d.family {
         0 | AF_INET => {
             // Linux installs these IPv4 policy-routing rules by default:
-            // priority 0 → local, 32766 → main, 32767 → default.
+            // priority 0 → local, 32766 → main, 32767 → default. The others
+            // are between them by priority.
+            let rules = crate::route::fib_rules_in(d.net_ns_id);
+            let mut rules = rules.iter().peekable();
             for (table, priority) in [
                 (crate::route::TABLE_LOCAL, 0),
                 (crate::route::TABLE_MAIN, 32_766),
                 (crate::route::TABLE_DEFAULT, 32_767),
             ] {
+                while let Some(rule) = rules.next_if(|r| r.priority < priority) {
+                    push_rule(d, rule);
+                }
                 d.push(build_newrule(AF_INET, table, priority, d.seq, 0), 0);
             }
-            for rule in crate::route::fib_rules_in(d.net_ns_id) {
-                d.push(
-                    build_newrule_fwmark(
-                        AF_INET,
-                        rule.table,
-                        rule.priority,
-                        Some((rule.mark, rule.mask)),
-                        d.seq,
-                        0,
-                    ),
-                    0,
-                );
+            for rule in rules {
+                push_rule(d, rule);
             }
             // LINUX-GAP: an AF_UNSPEC dump also walks the IPv6, IPMR, and
             // IP6MR rules_ops (their default rules); NARF has IPv4 rules only.

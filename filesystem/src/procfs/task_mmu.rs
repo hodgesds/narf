@@ -264,7 +264,10 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("io", vm_flags.io),
         ("sr", advised(0)),
         ("rr", advised(1)),
-        ("dc", vm_flags.dont_copy),
+        (
+            "dc",
+            vm_flags.dont_copy || perms.contains(RegionPerms::DONT_FORK),
+        ),
         ("de", vm_flags.dont_expand),
         ("lf", perms.contains(RegionPerms::LOCK_ONFAULT)),
         (
@@ -276,7 +279,11 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
             "bt",
             cfg!(target_arch = "aarch64") && perms.contains(RegionPerms::GUARDED),
         ),
-        ("dd", vm_flags.dont_dump),
+        ("wf", perms.contains(RegionPerms::WIPE_ON_FORK)),
+        (
+            "dd",
+            vm_flags.dont_dump || perms.contains(RegionPerms::DONT_DUMP),
+        ),
         // `clear_refs_test_walk` skips a `VM_PFNMAP` VMA, which so keeps the
         // `VM_SOFTDIRTY` every new VMA gets.
         (

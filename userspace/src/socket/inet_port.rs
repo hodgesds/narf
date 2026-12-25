@@ -15,6 +15,8 @@
 //! never enters a family table, establishing the fixed order
 //! `family table -> RESERVATIONS` and excluding an IPv4/IPv6 ABBA cycle.
 
+use narf_net::local_ports::{LocalPorts, PortSet};
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -58,35 +60,88 @@ fn cross_family_overlap(a: BindAddr, b: BindAddr) -> bool {
     mapped_v4(&v6).is_some_and(|mapped| v4 == 0 || mapped == 0 || mapped == v4)
 }
 
+/// What a bind of one socket is compared by.
+struct Binding {
+    net_ns_id: u64,
+    addr: BindAddr,
+    reuseaddr: bool,
+    reuseport: bool,
+    uid: u32,
+}
+
+impl Binding {
+    fn of(sock: &SocketFile, addr: BindAddr) -> Self {
+        let (reuseaddr, reuseport) = {
+            let options = sock.options.lock();
+            (options.reuseaddr, options.reuseport)
+        };
+        Self {
+            net_ns_id: sock.net_ns_id(),
+            addr,
+            reuseaddr,
+            reuseport,
+            uid: sock.local_cred.lock().uid,
+        }
+    }
+
+    /// Whether `entry` keeps this socket off its port.
+    fn conflicts(&self, entry: &Reservation) -> bool {
+        entry.net_ns_id == self.net_ns_id
+            && cross_family_overlap(entry.addr, self.addr)
+            && !(entry.reuseaddr && self.reuseaddr)
+            && !(entry.reuseport && self.reuseport && entry.uid == self.uid)
+    }
+}
+
 pub(super) fn reserve(sock: &Arc<SocketFile>, port: u16, addr: BindAddr) -> Result<(), SockError> {
-    let ns = sock.net_ns_id();
-    let (reuseaddr, reuseport) = {
-        let options = sock.options.lock();
-        (options.reuseaddr, options.reuseport)
-    };
-    let uid = sock.local_cred.lock().uid;
+    let binding = Binding::of(sock, addr);
     let mut reservations = RESERVATIONS.lock();
     reservations.retain(|entry| entry.owner.strong_count() != 0);
-    let conflict = reservations.iter().any(|entry| {
-        entry.net_ns_id == ns
-            && entry.port == port
-            && cross_family_overlap(entry.addr, addr)
-            && !(entry.reuseaddr && reuseaddr)
-            && !(entry.reuseport && reuseport && entry.uid == uid)
-    });
-    if conflict {
+    if reservations
+        .iter()
+        .any(|entry| entry.port == port && binding.conflicts(entry))
+    {
         return Err(SockError::AddrInUse);
     }
     reservations.push(Reservation {
-        net_ns_id: ns,
+        net_ns_id: binding.net_ns_id,
         port,
         addr,
-        reuseaddr,
-        reuseport,
-        uid,
+        reuseaddr: binding.reuseaddr,
+        reuseport: binding.reuseport,
+        uid: binding.uid,
         owner: Arc::downgrade(sock),
     });
     Ok(())
+}
+
+/// The port of an unbound UDP socket (`udp_lib_get_port` with port 0): one
+/// that is free in the socket's own family, says `taken`, and in the other,
+/// reserved at once. `None` when there is none left.
+pub(super) fn pick_and_reserve(
+    sock: &Arc<SocketFile>,
+    addr: BindAddr,
+    mut taken: impl FnMut(u16) -> bool,
+) -> Option<u16> {
+    let binding = Binding::of(sock, addr);
+    let ports = LocalPorts::of(
+        binding.net_ns_id,
+        sock.options.lock().ext.ip_local_port_range,
+    );
+    loop {
+        // One pass over the reservations for the whole walk.
+        let mut other_family = PortSet::default();
+        for entry in RESERVATIONS.lock().iter() {
+            if entry.owner.strong_count() != 0 && binding.conflicts(entry) {
+                other_family.insert(entry.port);
+            }
+        }
+        let port = ports.udp_port(|p| other_family.contains(p) || taken(p))?;
+        // The other family can have come first since; look again then.
+        if reserve(sock, port, addr).is_ok() {
+            return Some(port);
+        }
+    }
 }
 
 pub(super) fn release(sock: &SocketFile, port: u16) {

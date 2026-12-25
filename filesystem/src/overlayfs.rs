@@ -26,8 +26,8 @@ use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
     AclType, DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance,
-    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, NewTimes, Stat, StatSync, WallNs,
-    FS_PRIVILEGED_FL,
+    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, NewDirAttrs, NewTimes, Stat,
+    StatSync, WallNs, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -1940,6 +1940,54 @@ impl OverlayDir {
         cleared
     }
 
+    /// Make the directory `name`, the caller's with `attrs`, or else the
+    /// mounter's.
+    async fn make_directory(
+        &self,
+        name: &str,
+        attrs: Option<NewDirAttrs>,
+    ) -> Result<Arc<dyn DirOps>, FsError> {
+        if !valid_visible_name(name) {
+            return Err(FsError::InvalidPath);
+        }
+        let _layout = self.mount.layout.lock().await;
+        let _changing = self.mount.changing();
+        if self.upper.is_removed() {
+            return Err(FsError::NotFound);
+        }
+        if self.entry(name).await?.is_some() {
+            return Err(FsError::Busy);
+        }
+        let upper = self.upper_to_modify().await?;
+        // `ovl_create_over_whiteout`: a directory made where a lower one
+        // was deleted starts empty, so it is opaque. The whiteout goes
+        // last, when the new directory hides the lower one by itself.
+        self.clear_for_directory(upper.as_ref(), name).await?;
+        let over_whiteout = probe_whiteout_async(upper.as_ref(), name).await?;
+        let created = match (attrs, self.mount.access.ids()) {
+            (Some(attrs), _) => upper.mkdir_with_attrs(name, attrs).await?,
+            // The mounter's.
+            (None, Some((uid, gid))) => {
+                let attrs = NewDirAttrs {
+                    perms: 0o755,
+                    uid,
+                    gid,
+                };
+                upper.mkdir_with_attrs(name, attrs).await?
+            }
+            (None, None) => upper.mkdir(name).await?,
+        };
+        if over_whiteout {
+            if let Err(error) = self.mount.mark_new_opaque(created.as_ref()).await {
+                let _ = upper.rmdir(name).await;
+                return Err(error);
+            }
+            self.drop_marker(upper.as_ref(), name).await;
+        }
+        let merged = self.child_dir_locked(name).await?;
+        Ok(merged.ok_or(FsError::NotFound)? as Arc<dyn DirOps>)
+    }
+
     /// Get ready to make something at `name`, once that is known to be free. A
     /// whiteout of a lower entry stays until the new one is there
     /// ([`OverlayDir::created`]), so a create that fails does not bring that
@@ -2604,45 +2652,36 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            if !valid_visible_name(name) {
-                return Err(FsError::InvalidPath);
-            }
-            let _layout = self.mount.layout.lock().await;
-            let _changing = self.mount.changing();
-            if self.upper.is_removed() {
-                return Err(FsError::NotFound);
-            }
-            if self.entry(name).await?.is_some() {
-                return Err(FsError::Busy);
-            }
-            let upper = self.upper_to_modify().await?;
-            // `ovl_create_over_whiteout`: a directory made where a lower one
-            // was deleted starts empty, so it is opaque. The whiteout goes
-            // last, when the new directory hides the lower one by itself.
-            self.clear_for_directory(upper.as_ref(), name).await?;
-            let over_whiteout = probe_whiteout_async(upper.as_ref(), name).await?;
-            let created = upper.mkdir(name).await?;
-            if let Some((uid, gid)) = self.mount.access.ids() {
-                // LINUX-GAP: `ovl_create_or_link` makes it with the caller's
-                // ids. Here it is the mounter's until the caller's are set,
-                // for which a mounter needs CAP_CHOWN and CAP_FOWNER.
-                if let Err(error) = created.set_dir_owners_async(uid, gid).await {
-                    let _ = upper.rmdir(name).await;
-                    return Err(error);
-                }
-            }
-            if over_whiteout {
-                if let Err(error) = self.mount.mark_new_opaque(created.as_ref()).await {
-                    let _ = upper.rmdir(name).await;
-                    return Err(error);
-                }
-                self.drop_marker(upper.as_ref(), name).await;
-            }
-            let merged = self.child_dir_locked(name).await?;
-            Ok(merged.ok_or(FsError::NotFound)? as Arc<dyn DirOps>)
+            self.mount.access.mknod(file_type, rdev)?;
+            let at = self.new_name(name).await?;
+            let made = (at.upper).mknod_with_attrs(name, file_type, rdev, perms, uid, gid);
+            let created = made.await?;
+            self.created(at, name).await;
+            Ok(created)
         })
+    }
+
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(self.make_directory(name, None))
+    }
+
+    /// `ovl_create_or_link` makes the directory with the caller's ids.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(self.make_directory(name, Some(attrs)))
     }
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -3421,6 +3460,12 @@ impl FileOps for OverlayFile {
 
     fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async move { self.inode().access(mask, real_ids).await })
+    }
+
+    fn fallocate_modes(&self) -> u32 {
+        // "Update mode": `ovl_fallocate` calls `file_remove_privs` before it asks
+        // the real file.
+        u32::MAX
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
