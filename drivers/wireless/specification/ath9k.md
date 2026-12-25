@@ -160,6 +160,16 @@ acceptance remain separate.
   RF-silent GPIO state; metadata and packet publication share terminal closure.
   Disconnect, cancellation, peer loss, policy loss or ambiguous completion
   closes the initial profile permanently and retains every published mapping.
+- Missed beacons alone never end an open link. `station.rs` runs
+  `narf_wireless::conn_monitor` (mac80211's `ieee80211_mgd_probe_ap`): seven
+  missed beacons, or 30 s without a frame to this station or an ACK, make it
+  send a Null frame at the basic rate, on an HT link a QoS Null frame of TID 7
+  (QCU of AC_VO under the QoS program). `Packet::submit` admits exactly that
+  Null form. An ACK for any frame, a beacon or a probe response keeps the link.
+  Two unanswered Null frames, or 500 ms without a TX status, close the
+  generation as `Error::ConnectionLost`, reported as reason 4. The start of a
+  poll after missed beacons is reported as the CQM beacon-loss event, by the
+  module through `OP_CQM`. The four-way handshake keeps its own 5 s deadline.
 
 ### 3.1 Optional AR9285 revision2 HT20 continuation
 
@@ -3104,7 +3114,9 @@ subsystems), and only then does the netdev advertise `wowlan_support`
 bytes, no offset; `set_wowlan`/`wowlan_config` keep a cfg80211-validated
 `WowlanConfig`). System suspend with a configuration, an associated
 station (`ATH_OP_PRIM_STA_VIF`), a non-zero `ath9k_wow_map_triggers` and a
-settled generation (Open, nothing in flight, no queued reset) takes
+settled generation (Open, nothing in flight, no queued reset; a frame in
+flight gets up to 20 ms, `Radio::wow_flush`, as `ath9k_flush` waits for it,
+`smoke_ar9285_wow_flush_waits_for_a_connection_poll`) takes
 `ar9300_owner::wow_suspend` (`wow.c::ath9k_suspend`): disassociate/
 deauthenticate patterns in slots 0/1, user patterns in slots 2.. (zero
 padded, cfg80211 mask bytes as is), `Radio::wow_suspend` (interrupt mask
@@ -3126,9 +3138,9 @@ TSF2 enable clear and a TSF2 timer (index 8..15) was allocated. RX DMA, which `a
 restarted by the in-place reset with the association kept: Linux reaches
 it through `ath_restart_work` -> `ath_hw_rx_inactive_check` about 5 s
 later; here `wow_resume` queues `ResetType::RxInactive` directly (RX is
-known stopped) and restarts the link-loss clock, so the access-proved
-packet path never runs against the WoW-sleeping chip and the 5 s
-link-loss window cannot expire first. Not done: PCI PME_En / D-state
+known stopped) and restarts the connection monitor, so the access-proved
+packet path never runs against the WoW-sleeping chip and no beacon loss
+is found first. Not done: PCI PME_En / D-state
 (platform-owned; `narf_bus::pci_pme::arm` has no driver caller) and the
 MCI engine work in suspend (setup, GPM handling, profile flush); the
 WoW `mci_enabled` flag itself is wired at probe (§3.12). Smoke (written, not executed):

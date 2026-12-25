@@ -211,7 +211,11 @@ enum ExtOp {
     },
     CancelRemainOnChannel {
         cookie: u64,
+        /// The cookie is a frame's; those are counted on their own.
+        frame: bool,
     },
+    /// An SA Query Request that no program took.
+    SaQueryRequest(Vec<u8>),
     /// A control-port frame (802.3), with the optional nl80211 TX-status
     /// cookie that mac80211 stores alongside `IEEE80211_TX_CTL_REQ_TX_STATUS`.
     Tx {
@@ -279,15 +283,6 @@ struct ControlPortTxStatus {
     cookie: u64,
     frame: Vec<u8>,
     ack_id: Option<u32>,
-}
-
-/// One `NL80211_CMD_REGISTER_FRAME` filter. Linux keys registrations by the
-/// requesting netlink port as well; NARF's delegated interface capability has
-/// one userspace wireless owner, so the filter set belongs to the netdev.
-#[derive(Clone, PartialEq, Eq)]
-struct MgmtRegistration {
-    frame_type: u16,
-    match_prefix: Vec<u8>,
 }
 
 /// What nl80211 may already know synchronously about the keys
@@ -477,9 +472,6 @@ pub struct Ath11kNetdev<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// `cookie` → ath11k private ACK-status ID. Entries remain here until
     /// WBM reports an outcome (or an ordered TX enqueue rejects the frame).
     control_port_tx_status: IrqSafeSpinLock<alloc::collections::VecDeque<ControlPortTxStatus>>,
-    /// Userspace management frame subscriptions. WMI RX is queued under the
-    /// MAC mutex, then these filters run after the mutex is released.
-    mgmt_registrations: IrqSafeSpinLock<Vec<MgmtRegistration>>,
     keys: IrqSafeSpinLock<KeyBook>,
     /// The association's control port: EtherType, whether pre-authentication
     /// frames go to nl80211 (`over_nl80211 && !no_preauth`) in bit 16, and
@@ -701,7 +693,6 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 last_assoc: IrqSafeSpinLock::new(None),
                 ext_ops: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
                 control_port_tx_status: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
-                mgmt_registrations: IrqSafeSpinLock::new(Vec::new()),
                 keys: IrqSafeSpinLock::new(KeyBook::default()),
                 ctrl_port: AtomicU32::new(0),
                 ps: AtomicBool::new(true),
@@ -1623,6 +1614,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                     let _ = self.shared.refresh_tx_power(pdev_id).await;
                 }
             }
+            m.offer_sa_query_to_userspace();
             let loss = m.poll().await;
             let gtk_rekey = m.take_gtk_rekey_notify();
             let cqm_pktloss = m.take_cqm_pktloss();
@@ -1631,6 +1623,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             let bss_surveys = m.take_bss_survey();
             let mgmt_rx = m.take_registered_mgmt_rx();
             let roc_events = m.take_remain_on_channel_events();
+            let expired_frame_waits = m.take_expired_frame_waits();
             let ap_channel_switch_events = m.take_ap_channel_switch_events();
             let ap_color_change_events = m.take_ap_color_change_events();
             let dfs_events = m.take_dfs_events();
@@ -1657,7 +1650,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             let ap_beaconing = m.ap_beaconing();
             let mbssid_beacons = m.mbssid_beacon_set();
             let linked = m.connected_bssid();
-            let scan_idle = m.scan_state() == super::mac::ScanState::Idle;
+            // Before the MAC lock goes: a frame's stay claims the scan engine
+            // under it (`mgmt_tx`).
+            if m.scan_state() == super::mac::ScanState::Idle && self.shared.owns_scan(self.vdev_id)
+            {
+                self.shared.release_scan(self.vdev_id);
+            }
             let why = if linked.is_none() {
                 m.take_disconnect()
             } else {
@@ -1669,9 +1667,6 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             }
             if let Some(color) = mbssid_color_update {
                 self.propagate_mbssid_he_bss_color(color);
-            }
-            if scan_idle && self.shared.owns_scan(self.vdev_id) {
-                self.shared.release_scan(self.vdev_id);
             }
             // A deferred CSA failure calls `stop_ap()` from the MAC poll
             // path. Unlike an explicit STOP_AP it has no queued ExtOp, so
@@ -1710,14 +1705,25 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name, event.high, event.level_dbm);
             }
             for received in mgmt_rx {
-                if self.has_mgmt_registration(&received.frame) {
-                    narf_wireless::nl80211::notify_mgmt_rx(
-                        self.name,
-                        received.frequency_mhz,
-                        received.signal_dbm,
-                        &received.frame,
-                    );
+                // cfg80211_rx_mgmt: unicast to the socket that registered.
+                let taken = narf_wireless::nl80211::rx_mgmt(
+                    self.name,
+                    &narf_wireless::nl80211::RxMgmt {
+                        frequency_mhz: received.frequency_mhz,
+                        signal_dbm: received.signal_dbm,
+                        frame: &received.frame,
+                        link_id: None,
+                        rx_timestamp_ns: 0,
+                        ack_timestamp_ns: 0,
+                    },
+                );
+                // ieee80211_rx_h_action_post_userspace.
+                if !taken && super::mac::sec::is_sa_query_request(&received.frame) {
+                    self.queue_ext(ExtOp::SaQueryRequest(received.frame));
                 }
+            }
+            for (cookie, frequency_mhz) in expired_frame_waits {
+                narf_wireless::nl80211::notify_frame_wait_expired(self.name, cookie, frequency_mhz);
             }
             for event in roc_events {
                 narf_wireless::nl80211::notify_remain_on_channel(
@@ -1875,11 +1881,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                         e.report("asynchronous REMAIN_ON_CHANNEL");
                     }
                 }
-                ExtOp::CancelRemainOnChannel { cookie } => {
-                    if let Err(e) = m.cancel_remain_on_channel(cookie).await {
+                ExtOp::CancelRemainOnChannel { cookie, frame } => {
+                    if let Err(e) = m.cancel_remain_on_channel(cookie, frame).await {
                         e.report("asynchronous CANCEL_REMAIN_ON_CHANNEL");
                     }
                 }
+                ExtOp::SaQueryRequest(request) => m.sa_query_rx(&request),
                 ExtOp::Tx {
                     eth,
                     cookie,
@@ -2099,22 +2106,6 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         if !up.is_empty() {
             self.deliver(up);
         }
-    }
-
-    /// `cfg80211_mlme_register_mgmt` matching: the registration names the
-    /// management subtype and an optional prefix immediately after the
-    /// 24-byte 802.11 management header.  WMI frames are already structurally
-    /// checked by `Mac::mgmt_rx` before they reach this point.
-    fn has_mgmt_registration(&self, frame_bytes: &[u8]) -> bool {
-        if frame_bytes.len() < frame::MGMT_HDR_LEN {
-            return false;
-        }
-        let fc = u16::from_le_bytes([frame_bytes[0], frame_bytes[1]]);
-        let kind = fc & frame::FCTL_TYPE_STYPE;
-        self.mgmt_registrations.lock().iter().any(|registration| {
-            registration.frame_type & frame::FCTL_TYPE_STYPE == kind
-                && frame_bytes[frame::MGMT_HDR_LEN..].starts_with(&registration.match_prefix)
-        })
     }
 
     fn queue_ext(&self, op: ExtOp) {
@@ -3294,6 +3285,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
     // sent the supplicant down the userspace-SME path, whose ASSOCIATE
     // the driver refuses (issue #3068).
 
+    fn supports_ap_userspace_mlme(&self) -> bool {
+        // ath11k has no device AP SME: hostapd answers Authentication and
+        // Association itself, through REGISTER_FRAME and FRAME.
+        true
+    }
+
     fn supports_external_supplicant(&self) -> bool {
         true
     }
@@ -3452,33 +3449,22 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         self.sme_leave(peer, reason, false).await
     }
 
-    fn register_mgmt_frame(
-        &self,
-        frame_type: u16,
-        match_prefix: &[u8],
-    ) -> Result<(), WirelessError> {
-        // cfg80211 registrations match only management type/subtype and a
-        // body prefix. Keep the finite filter list bounded exactly where it
-        // is owned, independent of a malformed generic-netlink caller.
-        if frame_type & 0x000c != 0 || match_prefix.len() > u8::MAX as usize {
-            return Err(WirelessError::InvalidArgs);
+    // nl80211 keeps the registrations per socket (`cfg80211_mlme_register_mgmt`).
+    fn mgmt_rx_stypes(&self) -> u16 {
+        use super::mac::VifKind;
+        match self.current_iftype() {
+            2 => VifKind::Station,
+            3 => VifKind::Ap,
+            8 => VifKind::P2pClient,
+            9 => VifKind::P2pGo,
+            10 => VifKind::P2pDevice,
+            _ => return 0,
         }
-        let registration = MgmtRegistration {
-            frame_type: frame_type & frame::FCTL_TYPE_STYPE,
-            match_prefix: match_prefix.to_vec(),
-        };
-        let mut registrations = self.mgmt_registrations.lock();
-        if registrations.iter().any(|r| r == &registration) {
-            return Ok(());
-        }
-        if registrations.len() == 64 {
-            return Err(WirelessError::Busy);
-        }
-        registrations.push(registration);
-        Ok(())
+        .mgmt_rx_stypes()
     }
 
-    async fn mgmt_tx(&self, _cookie: u64, request: MgmtTxRequest) -> Result<bool, WirelessError> {
+    // `ieee80211_mgmt_tx`.
+    async fn mgmt_tx(&self, cookie: u64, request: MgmtTxRequest) -> Result<bool, WirelessError> {
         if self.shared.is_dead() || !self.admin_up() {
             return Err(WirelessError::HardwareError);
         }
@@ -3486,19 +3472,61 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
             return Err(WirelessError::InvalidArgs);
         }
         let mut m = self.mac.lock().await;
-        let current_frequency = m.vif().and_then(|vif| vif.chanctx.map(|def| def.freq));
-        let on_roc =
-            request.frequency_mhz != 0 && m.remain_on_channel_active(request.frequency_mhz);
-        if request.frequency_mhz != 0 && current_frequency != Some(request.frequency_mhz) && !on_roc
-        {
-            return Err(WirelessError::InvalidArgs);
+        let wanted = request.frequency_mhz;
+        let current = m.vif().and_then(|vif| vif.chanctx.map(|def| def.freq));
+        let station = matches!(self.current_iftype(), 2 | 8);
+        let mut on_roc = wanted != 0 && m.remain_on_channel_active(wanted);
+        if on_roc {
+            if station {
+                m.join_remain_on_channel(cookie, request.duration);
+            }
+        } else {
+            // `need_offchan`: a station without an association, or one that
+            // waits for the answer of another AP, leaves its channel.
+            let elsewhere = station
+                && m.connected_bssid().is_none_or(|ap| {
+                    request.offchannel_ok && request.duration != 0 && request.frame[16..22] != ap
+                });
+            if elsewhere || wanted != 0 && current != Some(wanted) {
+                if !station || wanted == 0 {
+                    return Err(WirelessError::InvalidArgs);
+                }
+                if !request.offchannel_ok || !self.shared.claim_scan(self.vdev_id) {
+                    return Err(WirelessError::Busy);
+                }
+                if let Err(error) = m.remain_for_frame(cookie, wanted, request.duration).await {
+                    self.shared.release_scan(self.vdev_id);
+                    return Err(error.wireless());
+                }
+                on_roc = true;
+            }
         }
-        if request.offchannel_ok && !on_roc {
-            return Err(WirelessError::InvalidArgs);
-        }
-        m.registered_mgmt_tx(&request.frame, on_roc.then_some(request.frequency_mhz))
+        m.registered_mgmt_tx(&request.frame, on_roc.then_some(wanted))
             .await
             .map_err(|error| error.wireless())
+    }
+
+    fn supports_station_mgmt_tx(&self) -> bool {
+        matches!(self.current_iftype(), 2 | 8)
+    }
+
+    fn supports_mgmt_tx_cancel_wait(&self) -> bool {
+        matches!(self.current_iftype(), 2 | 8)
+    }
+
+    /// `ieee80211_mgmt_tx_cancel_wait`.
+    fn mgmt_tx_cancel_wait(&self, cookie: u64) -> Result<(), i32> {
+        use super::mac::errno;
+        let m = self.mac.try_lock().ok_or(errno::EBUSY)?;
+        if !m.has_remain_on_channel(cookie, true) {
+            return Err(errno::ENOENT);
+        }
+        drop(m);
+        self.queue_ext(ExtOp::CancelRemainOnChannel {
+            cookie,
+            frame: true,
+        });
+        Ok(())
     }
 
     fn max_remain_on_channel_duration_ms(&self) -> u32 {
@@ -3517,7 +3545,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         frequency_mhz: u32,
         duration_ms: u32,
     ) -> Result<(), WirelessError> {
-        if !matches!(self.current_iftype(), 8..=10) {
+        if !matches!(self.current_iftype(), 2 | 8..=10) {
             return Err(WirelessError::NotSupported);
         }
         if self.shared.is_dead() || !self.admin_up() {
@@ -3535,7 +3563,6 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         if !m.can_remain_on_channel(frequency_mhz) {
             return Err(WirelessError::InvalidArgs);
         }
-        drop(m);
         if !self.shared.claim_scan(self.vdev_id) {
             return Err(WirelessError::Busy);
         }
@@ -3544,21 +3571,27 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
             frequency_mhz,
             duration_ms,
         });
+        // The poll loop gives back a claim that it finds unused, so it may
+        // only see this one together with the op.
+        drop(m);
         Ok(())
     }
 
     fn cancel_remain_on_channel(&self, cookie: u64) -> Result<(), WirelessError> {
-        if !matches!(self.current_iftype(), 8..=10) {
+        if !matches!(self.current_iftype(), 2 | 8..=10) {
             return Err(WirelessError::NotSupported);
         }
         let Some(m) = self.mac.try_lock() else {
             return Err(WirelessError::Busy);
         };
-        if !m.has_remain_on_channel(cookie) {
+        if !m.has_remain_on_channel(cookie, false) {
             return Err(WirelessError::InvalidArgs);
         }
         drop(m);
-        self.queue_ext(ExtOp::CancelRemainOnChannel { cookie });
+        self.queue_ext(ExtOp::CancelRemainOnChannel {
+            cookie,
+            frame: false,
+        });
         Ok(())
     }
 

@@ -378,7 +378,10 @@ checksum/TSO/VLAN offloads, which no rtlwifi chip provides (see section 8).
 
 RX security uses original native MPDUs and actual descriptor software-decrypt
 metadata; exact authenticated Ethernet reaches both the real RX Narf-Ring and
-stack. A consumed invalid/report descriptor is distinguished from true OWN-idle,
+stack. A pass delivers all frames it decrypted, also when it did not empty the
+ring; when no further frame can be kept, the rest waits in the ring. Block Ack
+requests beyond eight queued action frames get no answer. A consumed
+invalid/report descriptor is distinguished from true OWN-idle,
 so queued peer loss/failure is processed before carrier or received data escapes.
 An environment-owned admission flag and publication lock serialize close with
 all bounded packet-start, ordinary MLME/data and reserved-beacon DMA publication.

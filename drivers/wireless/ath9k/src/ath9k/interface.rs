@@ -14,7 +14,7 @@ use crate::ath9k::platform::compat::{
     narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler, narf_time,
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
@@ -126,6 +126,8 @@ pub(super) struct Device<P: Port, E: Environment, K: Engine = Packet<P>> {
     publication: Arc<IrqSafeSpinLock<()>>,
     manual: Option<Arc<super::ar9003::antenna::manual::Latch>>,
     up: AtomicBool,
+    /// Reason code of the next loss of the link that the station reports.
+    loss_reason: AtomicU16,
     bssid: AtomicU64,
     epoch: AtomicU64,
     /// Held from taking a batch of received frames until all are delivered. If
@@ -214,6 +216,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             publication,
             manual,
             up: AtomicBool::new(false),
+            loss_reason: AtomicU16::new(1),
             bssid: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             receive_turn: Mutex::new(Batch::default()),
@@ -260,12 +263,20 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         // invokes an administrative open/stop hook under retained locks.
         narf_net::iface::set_link_metadata(&self.name, up, None, None);
         if previous && !up {
+            let reason = self.loss_reason.swap(1, Ordering::AcqRel);
             #[cfg(feature = "builtin")]
-            narf_wireless::nl80211::notify_disconnect(&self.name, 1, false);
+            narf_wireless::nl80211::notify_disconnect(&self.name, reason, false);
             // The module reports carrier through the `WIFI` host.
             #[cfg(feature = "module")]
-            super::iface_module::link_lost(1);
+            super::iface_module::link_lost(reason);
         }
+    }
+    /// `ieee80211_cqm_beacon_loss_notify`.
+    fn beacon_loss(&self) {
+        #[cfg(feature = "builtin")]
+        narf_wireless::nl80211::notify_cqm_beacon_loss(&self.name);
+        #[cfg(feature = "module")]
+        super::iface_module::beacon_loss();
     }
     fn link(&self, peer: Option<[u8; 6]>) {
         let _publication = self.publication.lock();
@@ -593,6 +604,9 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         }
         let result: Result<Vec<Vec<u8>>, Error> = (|| {
             let frames = radio.poll()?;
+            if radio.take_beacon_loss() {
+                self.beacon_loss();
+            }
             self.link(radio.peer());
             let epoch = radio.receive_epoch();
             if self.epoch.swap(epoch, Ordering::AcqRel) != epoch {
@@ -687,7 +701,13 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             Ok(frames) => (radio.receive_epoch(), frames),
             // The failure queued an in-place reset; the generation stays.
             Err(_) if radio.service_held() => (0, Vec::new()),
-            Err(_) => {
+            Err(error) => {
+                if error == Error::ConnectionLost {
+                    self.loss_reason.store(
+                        narf_wireless::conn_monitor::REASON_INACTIVITY,
+                        Ordering::Release,
+                    );
+                }
                 self.close();
                 let _ = radio.stop();
                 self.clear_state(&mut state);
@@ -856,7 +876,7 @@ fn wireless(error: Error) -> WirelessError {
     match error {
         Error::State | Error::Busy => WirelessError::Busy,
         Error::Profile | Error::Management(_) => WirelessError::InvalidArgs,
-        Error::Timeout => WirelessError::Timeout,
+        Error::Timeout | Error::ConnectionLost => WirelessError::Timeout,
         Error::Entropy => WirelessError::NotSupported,
         _ => WirelessError::HardwareError,
     }

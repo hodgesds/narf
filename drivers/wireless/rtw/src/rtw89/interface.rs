@@ -117,6 +117,8 @@ pub(super) struct Device<I: Io> {
     activating: AtomicBool,
     admitted: AtomicBool,
     up: AtomicBool,
+    /// Reason code of the next loss of the link that the station reports.
+    loss_reason: AtomicU16,
     port: AtomicBool,
     bssid: AtomicU64,
     metadata: IrqSafeSpinLock<()>,
@@ -132,6 +134,8 @@ pub(super) struct Device<I: Io> {
     wow_capable: AtomicBool,
     /// The WoW image owns the radio; host control and packets are refused.
     wow_armed: AtomicBool,
+    /// The TX queue is stopped for a WoW suspend ([`QueueStop`]).
+    tx_stopped: AtomicBool,
     /// cfg80211 `wiphy->wowlan_config`, carried into later generations.
     wowlan: IrqSafeSpinLock<Option<narf_wireless::WowlanConfig>>,
     /// The last resume's `rtw89_wow_show_wakeup_reason` subset.
@@ -214,6 +218,22 @@ impl<I: Io + 'static> narf_net::iface::OpenStopTarget for SleepTarget<I> {
         }
         *device.sleep_identity.lock() = identity;
         device.line.raise();
+    }
+}
+/// The longest wait of a WoW suspend for frames in flight.
+const WOW_FLUSH_MS: u32 = 100;
+/// `IEEE80211_QUEUE_STOP_REASON_SUSPEND`: frames of the stack stay in the ring
+/// while this lives. Frames of the station itself still go out.
+struct QueueStop<'a>(&'a AtomicBool);
+impl<'a> QueueStop<'a> {
+    fn new(stopped: &'a AtomicBool) -> Self {
+        stopped.store(true, Ordering::Release);
+        Self(stopped)
+    }
+}
+impl Drop for QueueStop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 /// Polled-mode worker period (no MSI binding).
@@ -417,6 +437,7 @@ impl<I: Io + 'static> Device<I> {
             activating: AtomicBool::new(false),
             admitted: AtomicBool::new(false),
             up: AtomicBool::new(false),
+            loss_reason: AtomicU16::new(1),
             port: AtomicBool::new(false),
             bssid: AtomicU64::new(0),
             metadata: IrqSafeSpinLock::new(()),
@@ -428,6 +449,7 @@ impl<I: Io + 'static> Device<I> {
             sleep_capable: AtomicBool::new(false),
             wow_capable: AtomicBool::new(false),
             wow_armed: AtomicBool::new(false),
+            tx_stopped: AtomicBool::new(false),
             wowlan: IrqSafeSpinLock::new(None),
             wakeup: IrqSafeSpinLock::new(None),
             sleep_enabled: AtomicBool::new(false),
@@ -668,10 +690,26 @@ impl<I: Io + 'static> Device<I> {
         }
         let identity = self.sleep_identity.lock().clone();
         let mut storage = self.lifecycle.retained.lock().await;
+        // `__ieee80211_suspend` stops the queues and flushes them first. A
+        // frame in flight, such as the Null frame of a connection poll, is done
+        // in a few ms. The worker goes on meanwhile, but sends no new data.
+        let _stopped = QueueStop::new(&self.tx_stopped);
+        for _ in 0..WOW_FLUSH_MS {
+            if self.closed()
+                || storage.as_ref().is_none_or(|owner| {
+                    owner.station_peer().is_none() || owner.station_wow_settled()
+                })
+            {
+                break;
+            }
+            drop(storage);
+            narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
+            storage = self.lifecycle.retained.lock().await;
+        }
         let Some(owner) = storage.as_mut() else {
             return Ok(false);
         };
-        if owner.station_peer().is_none() || !owner.station_ready() {
+        if self.closed() || !owner.station_wow_settled() {
             return Ok(false);
         }
         self.wow_armed.store(true, Ordering::Release);
@@ -927,7 +965,8 @@ impl<I: Io + 'static> Device<I> {
         // particular, do not invoke ndo_open/ndo_stop under retained locks.
         narf_net::iface::set_link_metadata(&self.name, up, None, None);
         if was && !up && !self.ap_selected() {
-            narf_wireless::nl80211::notify_disconnect(&self.name, 1, false);
+            let reason = self.loss_reason.swap(1, Ordering::AcqRel);
+            narf_wireless::nl80211::notify_disconnect(&self.name, reason, false);
         }
     }
     fn control_ready(&self) -> Result<(), WirelessError> {
@@ -1032,6 +1071,9 @@ impl<I: Io + 'static> Device<I> {
                     .then(|| self.desired.clone()),
             );
             let frames = owner.station_poll()?;
+            if owner.station_take_beacon_loss() {
+                narf_wireless::nl80211::notify_cqm_beacon_loss(&self.name);
+            }
             self.link(owner.station_peer(), owner.station_ready());
             if self.closed() {
                 rings.clear();
@@ -1044,7 +1086,10 @@ impl<I: Io + 'static> Device<I> {
             if rings.pending.is_none() {
                 rings.pending = rings.next(self.local, owner.station_qos_all());
             }
-            if owner.station_ready() && rings.pending.is_some() {
+            if owner.station_ready()
+                && rings.pending.is_some()
+                && !self.tx_stopped.load(Ordering::Acquire)
+            {
                 let qos_all = owner.station_qos_all();
                 let result = owner.station_send_prefix(&rings.prefix(qos_all));
                 match result {
@@ -1077,7 +1122,13 @@ impl<I: Io + 'static> Device<I> {
                     frames
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                if error == Error::ConnectionLost {
+                    self.loss_reason.store(
+                        narf_wireless::conn_monitor::REASON_INACTIVITY,
+                        Ordering::Release,
+                    );
+                }
                 rings.clear();
                 self.close();
                 if !self.admission.teardown_pending() {
@@ -1192,7 +1243,7 @@ fn error(error: Error) -> WirelessError {
     match error {
         Error::Busy | Error::State => WirelessError::Busy,
         Error::Profile | Error::Management(_) => WirelessError::InvalidArgs,
-        Error::Timeout => WirelessError::Timeout,
+        Error::Timeout | Error::ConnectionLost => WirelessError::Timeout,
         Error::Entropy => WirelessError::NotSupported,
         _ => WirelessError::HardwareError,
     }

@@ -1557,7 +1557,10 @@ RX_SIGNAL_DBM, FRAME, MLO_LINK_ID, RX_/TX_HW_TIMESTAMP), and the call returns
 whether a socket took it. GET_WIPHY lists REGISTER_FRAME for such a driver.
 FRAME on a station IFINDEX runs `cfg80211_mlme_mgmt_tx`'s station checks
 before the native path (a non-Public Action frame only to the connected AP,
--ENOTCONN otherwise; the own source address; no +HTC). FRAME_WAIT_CANCEL
+-ENOTCONN otherwise; the own source address; no +HTC). A driver that keeps its
+own SME takes it through `mgmt_tx` when `supports_station_mgmt_tx()`, on another
+channel as well, and reports the end of the stay there with
+`nl80211::notify_frame_wait_expired` (`cfg80211_tx_mgmt_expired`). FRAME_WAIT_CANCEL
 (67) reaches `mgmt_tx_cancel_wait(cookie)` on an up interface when
 `supports_mgmt_tx_cancel_wait()`, which also lists it in GET_WIPHY.
 
@@ -2545,6 +2548,30 @@ second local-disconnect event.
 `cfg80211_calculate_bitrate_ht/_vht/_he`). Every MCS, NSS, width, GI and RU
 index is bounds-checked and returns `None` outside the tables. ath11k and
 mt76 share them for `StationInfo` rates. Test: `wireless/rate`.
+
+`conn_monitor.rs` holds `ConnectionMonitor`, mac80211's software beacon and
+connection monitor for a station driver that reports ACKs and has no firmware
+monitor. `new(beacon_interval, now)` starts it with the open link. The driver
+passes it every received frame (`frame`) and the TX status of every frame to
+the access point (`status`), and calls `run(now)` in each service step. Seven
+missed beacons (`beacon_loss_count`), or 30 s without a frame to this station
+or an ACK, start a poll: `run` returns `Action::Probe` until the driver has
+handed a `null_frame` to the hardware (`sent`). An ACK for any frame, a beacon
+or a probe response ends the poll; on 6 GHz (`frame`'s `six_ghz`) also a probe
+response to the broadcast address. Two Null frames without an ACK, or one
+without a TX status for 500 ms, are `Action::Lost`: the driver disconnects
+with reason 4 (`REASON_INACTIVITY`) and sends nothing. Both timers round up to
+a whole second, as `round_jiffies_up` does. While `polling()` the station must
+stay awake; `take_beacon_loss()` says when to call
+`nl80211::notify_cqm_beacon_loss`; `restart(now)` belongs after a channel
+switch or a resume. `beacons_unheard(now)` restarts the beacon time alone, for a
+radio that slept while its firmware kept the beacons; `due_unheard` leaves the
+beacon time out. A driver that stopped with frames left in its receive ring asks
+`status_may_be_unread(now)` before `run`: it holds back the end of the link for
+at most 16 steps, since the TX status may lie behind those frames.
+`null_frame_qos` is the check of a transmit path: it admits
+only the Null form of a poll, not one with the PM bit. ath9k, rtw88 and rtw89
+use it. Test: `wireless/conn_monitor`.
 
 `cqm.rs` holds `SoftwareCqm`, mac80211's software RSSI monitor for a
 station driver without firmware CQM. `beacon(signal, config)` keeps

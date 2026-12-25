@@ -2643,6 +2643,8 @@ fn change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
         crate::bonding::release_slave(&bond, name)?;
     }
     crate::iface::forget_configuration(name);
+    // `inetdev_init` in the new namespace.
+    narf_lib::sysctl::ipv4::init_device_conf(name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
     crate::iface::dev_change_net_namespace(name, net_ns_id)
 }

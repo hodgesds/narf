@@ -365,7 +365,15 @@ fn allocator_owns(at: u64, len: u64) -> bool {
 
 /// Publish the EFI view of the boot handoff, if NARF booted from EFI.
 pub(super) fn populate() {
-    let Some(systab) = narf_boot::firmware_handoff().efi_system_table else {
+    // Firmware boot names the system table in the handoff; a
+    // kexec boot names it in the carried `efi_info` (#4269).
+    // Either way the table is read at its physical address and
+    // its converted pointers translated through the recorded
+    // runtime map by `parse`.
+    let Some(systab) = narf_boot::firmware_handoff()
+        .efi_system_table
+        .or_else(|| narf_boot::kexec_firmware().map(|fw| fw.systab))
+    else {
         return;
     };
     let map: Vec<EfiMemoryDescriptor> = narf_boot::firmware::efi_memory_map()

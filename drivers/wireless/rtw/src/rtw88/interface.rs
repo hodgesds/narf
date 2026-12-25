@@ -16,7 +16,9 @@ use crate::rtw88::platform::{
     narf_console, narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler, narf_time, narf_wireless,
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -84,6 +86,8 @@ pub(super) struct Device<I: Io> {
     activating: AtomicBool,
     admitted: AtomicBool,
     up: AtomicBool,
+    /// Reason code of the next loss of the link that the station reports.
+    loss_reason: AtomicU16,
     port: AtomicBool,
     rts_capable: AtomicBool,
     rts: AtomicU32,
@@ -109,6 +113,8 @@ pub(super) struct Device<I: Io> {
     /// The WoW firmware owns the association until `wow_resume`; host
     /// control and packet paths are closed (`admitted` is down) meanwhile.
     wow_armed: AtomicBool,
+    /// The TX queue is stopped for a WoW suspend ([`QueueStop`]).
+    tx_stopped: AtomicBool,
     /// The last resume's `ieee80211_report_wowlan_wakeup` subset.
     wakeup: IrqSafeSpinLock<Option<super::wow::WakeReport>>,
     /// `SUPPORTS_PS` for this generation (`Owner::lps_capable` at activate).
@@ -204,6 +210,7 @@ impl<I: Io + 'static> Device<I> {
             activating: AtomicBool::new(false),
             admitted: AtomicBool::new(false),
             up: AtomicBool::new(false),
+            loss_reason: AtomicU16::new(1),
             port: AtomicBool::new(false),
             rts_capable: AtomicBool::new(false),
             rts: AtomicU32::new(u32::MAX),
@@ -223,6 +230,7 @@ impl<I: Io + 'static> Device<I> {
             tx: IrqSafeSpinLock::new(Some(producer)),
             wowlan: IrqSafeSpinLock::new(None),
             wow_armed: AtomicBool::new(false),
+            tx_stopped: AtomicBool::new(false),
             wakeup: IrqSafeSpinLock::new(None),
             mode: AtomicU32::new(IFTYPE_STATION),
             monitor_channel: IrqSafeSpinLock::new(None),
@@ -267,6 +275,22 @@ impl<I: Io + 'static> Device<I> {
             return Ok(None);
         };
         let mut storage = self.lifecycle.retained.lock().await;
+        // `__ieee80211_suspend` stops the queues and flushes them first. A
+        // frame in flight, such as the Null frame of a connection poll, is done
+        // in a few ms. The worker goes on meanwhile, but sends no new data.
+        let _stopped = QueueStop::new(&self.tx_stopped);
+        for _ in 0..WOW_FLUSH_MS {
+            if self.closed()
+                || storage
+                    .as_ref()
+                    .is_none_or(|owner| owner.station_peer().is_none() || owner.station_ready())
+            {
+                break;
+            }
+            drop(storage);
+            narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
+            storage = self.lifecycle.retained.lock().await;
+        }
         if self.closed()
             || self.withdrawn()
             || !self.published.load(Ordering::Acquire)
@@ -605,7 +629,8 @@ impl<I: Io + 'static> Device<I> {
         // particular, do not invoke ndo_open/ndo_stop under retained locks.
         narf_net::iface::set_link_metadata(&self.name, up, None, None);
         if was && !up {
-            narf_wireless::nl80211::notify_disconnect(&self.name, 1, false);
+            let reason = self.loss_reason.swap(1, Ordering::AcqRel);
+            narf_wireless::nl80211::notify_disconnect(&self.name, reason, false);
         }
     }
     fn publish_link(
@@ -761,6 +786,9 @@ impl<I: Io + 'static> Device<I> {
         }
         let result: Result<Vec<(Vec<u8>, super::publication::Publication)>, Error> = async {
             let frames = settle::<I, _>(owner.station_poll()).await?;
+            if owner.station_take_beacon_loss() {
+                narf_wireless::nl80211::notify_cqm_beacon_loss(&self.name);
+            }
             self.publish_link(owner)?;
             if self.closed() {
                 rings.clear();
@@ -784,7 +812,7 @@ impl<I: Io + 'static> Device<I> {
                     }
                 }
             }
-            if owner.station_ready() {
+            if owner.station_ready() && !self.tx_stopped.load(Ordering::Acquire) {
                 if owner.station_batch_active() && rings.pending.is_some() {
                     let capacity = owner.station_batch_capacity();
                     for _ in 0..16 {
@@ -865,7 +893,13 @@ impl<I: Io + 'static> Device<I> {
                     frames
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                if error == Error::ConnectionLost {
+                    self.loss_reason.store(
+                        narf_wireless::conn_monitor::REASON_INACTIVITY,
+                        Ordering::Release,
+                    );
+                }
                 rings.clear();
                 self.close();
                 if !self.admission.teardown_pending() {
@@ -1139,7 +1173,7 @@ fn error(error: Error) -> WirelessError {
     match error {
         Error::Busy | Error::State => WirelessError::Busy,
         Error::Profile | Error::Management(_) => WirelessError::InvalidArgs,
-        Error::Timeout => WirelessError::Timeout,
+        Error::Timeout | Error::ConnectionLost => WirelessError::Timeout,
         Error::Entropy => WirelessError::NotSupported,
         _ => WirelessError::HardwareError,
     }
@@ -1719,6 +1753,22 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
     Ok(())
 }
 
+/// The longest wait of a WoW suspend for frames in flight.
+const WOW_FLUSH_MS: u32 = 100;
+/// `IEEE80211_QUEUE_STOP_REASON_SUSPEND`: frames of the stack stay in the ring
+/// while this lives. Frames of the station itself still go out.
+struct QueueStop<'a>(&'a AtomicBool);
+impl<'a> QueueStop<'a> {
+    fn new(stopped: &'a AtomicBool) -> Self {
+        stopped.store(true, Ordering::Release);
+        Self(stopped)
+    }
+}
+impl Drop for QueueStop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 /// `RTW_WATCH_DOG_DELAY_TIME`: the watchdog period.
 const WATCHDOG_PERIOD_MS: u64 = 2000;
 

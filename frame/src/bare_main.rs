@@ -849,6 +849,7 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
         narf_graphics::console::prepare_vt,
         narf_graphics::console::write_vt,
     );
+    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -4754,6 +4755,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         narf_graphics::console::prepare_vt,
                         narf_graphics::console::write_vt,
                     );
+                    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -5082,6 +5084,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     narf_graphics::console::prepare_vt,
                     narf_graphics::console::write_vt,
                 );
+                console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
@@ -7086,6 +7089,9 @@ fn boot_userspace_init() {
     sigaction_init();
     signal_init();
     narf_userspace::handlers::init_per_task_state();
+    // Alt+Fn, and ^C on a console, act when the key arrives.
+    let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
+    narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
     // Install the process OOM policy so the kswapd pump can kill the
     // highest-badness process (and the reaper reclaim it) once in-kernel
     // reclaim can no longer hold the free pool above the emergency watermark.

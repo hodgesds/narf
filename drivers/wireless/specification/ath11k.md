@@ -1065,7 +1065,11 @@ no Wi-Fi diag latch),
 Vec<BssInfo>` / `hw_scan(ssids, freqs, random_mac, colocated_6ghz)`
 (`ath11k_mac_op_hw_scan`,
 `ath11k_start_scan`, scan event state machine, timeout work, cfg80211
-BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
+BSS table: at most `BSS_ENTRIES_LIMIT` = 1000 entries (`bss_entries_limit`),
+the one seen longest ago making room; entries not seen for 30 s leave it when
+a scan reports; the entry of the connection is held through both, refreshed by
+its AP's beacons outside a scan too, and moves with a channel switch),
+`associate(&AssociateRequest)` / `connect`, `disassociate()`,
 `poll() -> Option<LinkLoss>` (dispatch events: a `PEER_STA_KICKOUT` of
 the AP or an AP client is `ieee80211_report_low_ack(sta, 10)` — a CQM
 packet-loss event only (`Mac::take_cqm_pktloss`), the station stays
@@ -1423,7 +1427,9 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   H2E (Commit status 126) when the AP's RSNXE has `SAE_H2E`, else hunting
   and pecking (status 0) — wpa_supplicant `sae_pwe=2`; group 19 only;
   each frame gets `IEEE80211_AUTH_MAX_TRIES` tries (TX status ≤ 500 ms,
-  then `IEEE80211_AUTH_TIMEOUT_SAE` 2 s); an anti-clogging request (76)
+  then `IEEE80211_AUTH_TIMEOUT_SAE` 2 s), and an Authentication or
+  (Re)Association Response is used only while the exchange it answers waits,
+  one per exchange; an anti-clogging request (76)
   resends the same scalar / element with the token (inline, or an
   Anti-Clogging Token Container for H2E; NARF bounds it to 3 rounds);
   77 / other statuses end the attempt; a reflected Commit is ignored;
@@ -1475,7 +1481,9 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   Subsequent associated beacons compare WMM and MU-EDCA parameter-set counts
   as one generation and replay that identical ordered AC programming only on
   change; the counts are retained before malformed WMM records are rejected,
-  matching mac80211's no-retry behavior for a broken AP. A missing or invalid
+  matching mac80211's no-retry behavior for a broken AP. The beacon's event
+  only records the parameters; `Mac::poll` (and a running scan's slices) sends
+  the newest ones, as mac80211 does from its interface work. A missing or invalid
   association-response WMM parameter set leaves QoS enabled with defaults and
   disables later WMM beacon tracking, avoiding mac80211's known invalid/valid
   layout oscillation.
@@ -3213,6 +3221,24 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   driver's `Mac::sme_authenticate` / `Mac::sme_associate` implementations
   remain for a future SAE/external-auth path; they are not reachable over
   nl80211 while userspace MLME is not advertised.
+  Management frames for userspace follow `cfg80211_rx_mgmt`: `mgmt_rx_stypes`
+  is mac80211's `ieee80211_default_mgmt_stypes` set of the interface type, so
+  nl80211 owns the REGISTER_FRAME registrations and each frame is unicast to
+  the socket that registered for it. An Action frame that the station's own
+  handlers take (Block Ack, HT / VHT, channel switch) is not passed on, and of a
+  sender without a station entry only Public and Self-Protected Action frames
+  are (`ieee80211_accept_frame`, `ieee80211_rx_h_action`). In AP
+  and GO mode hostapd's REGISTER_FRAME and FRAME are accepted
+  (`supports_ap_userspace_mlme`). FRAME of a station or P2P client
+  (`supports_station_mgmt_tx`) follows `ieee80211_mgmt_tx`: to its AP on the
+  operating channel, or with `offchannel_ok` on another one, where the vdev
+  stays for `duration` (at least 10 ms, `Mac::remain_for_frame`) and
+  FRAME_WAIT_CANCEL reports the end; the command of that name ends it early.
+  A further frame on that channel shares the stay, which then lasts for its
+  wait too (`Mac::join_remain_on_channel`), and has its own FRAME_WAIT_CANCEL.
+  An SA Query Request goes to a program that registered for it, and is
+  answered by the kernel when none takes it
+  (`ieee80211_rx_h_action_post_userspace`).
   EAPOL (`Mac::take_control_port_rx`) goes to the connection owner as
   CONTROL_PORT_FRAME, or up the netdev with DA = our address
   (PF_PACKET / l2_packet); requested CONTROL_PORT_FRAME TX carries its

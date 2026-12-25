@@ -170,8 +170,9 @@ pub struct HrTimer {
     cpu: AtomicU32,
     /// `STATE_*`, written under the base lock.
     state: AtomicU8,
-    /// Callback in progress (`cpu_base->running == timer`).
-    running: AtomicBool,
+    /// Counts the starts and ends of the callback: odd while it is in progress
+    /// (`cpu_base->running == timer`). Written under the base lock.
+    run_seq: AtomicU32,
 }
 
 // SAFETY: the `UnsafeCell` fields are touched only under the lock of the CPU
@@ -186,7 +187,7 @@ impl core::fmt::Debug for HrTimer {
         f.debug_struct("HrTimer")
             .field("cpu", &self.cpu.load(Ordering::Relaxed))
             .field("state", &self.state.load(Ordering::Relaxed))
-            .field("running", &self.running.load(Ordering::Relaxed))
+            .field("running", &self.callback_running())
             .finish_non_exhaustive()
     }
 }
@@ -205,7 +206,7 @@ impl HrTimer {
             base_index: AtomicU8::new(clock as u8 + if soft { HRTIMER_BASE_SOFT as u8 } else { 0 }),
             cpu: AtomicU32::new(CPU_UNBOUND),
             state: AtomicU8::new(STATE_INACTIVE),
-            running: AtomicBool::new(false),
+            run_seq: AtomicU32::new(0),
         }
     }
 
@@ -280,12 +281,24 @@ impl HrTimer {
 
     /// `hrtimer_callback_running`.
     pub fn callback_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.run_seq.load(Ordering::Acquire) & 1 != 0
     }
 
-    /// `hrtimer_active`: queued or its callback is running.
+    /// `hrtimer_active`: queued or its callback is running. A timer whose
+    /// callback queues it again is active all the time: it is unlinked after
+    /// the callback started, and the callback ends after it is queued. So an
+    /// unlinked timer is inactive only if no callback started or ended
+    /// meanwhile; Linux compares the sequence count of the base for that.
     pub fn is_active(&self) -> bool {
-        self.is_queued() || self.callback_running()
+        loop {
+            let seq = self.run_seq.load(Ordering::Acquire);
+            if seq & 1 != 0 || self.is_queued() {
+                return true;
+            }
+            if self.run_seq.load(Ordering::Acquire) == seq {
+                return false;
+            }
+        }
     }
 
     /// `hrtimer_set_expires_range_ns`. Only while not queued (from the
@@ -966,7 +979,7 @@ fn run_queues(base: &'static HrTimerCpuBase, mut g: Guard, now: Ktime, mask: u16
 
 /// `__run_hrtimer`: unlink, run the callback unlocked, re-queue on restart.
 fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now: Ktime) -> Guard {
-    timer.running.store(true, Ordering::Release);
+    timer.run_seq.fetch_add(1, Ordering::AcqRel);
     remove_hrtimer(base, &mut g, timer);
     base.callbacks.fetch_add(1, Ordering::Relaxed);
     drop(g);
@@ -978,7 +991,7 @@ fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now
         unsafe { enqueue_hrtimer(base, &mut g, timer) };
     }
     // Last touch of `timer`: after this a waiting `hrtimer_cancel` may free it.
-    timer.running.store(false, Ordering::Release);
+    timer.run_seq.fetch_add(1, Ordering::AcqRel);
     g
 }
 
