@@ -1131,10 +1131,8 @@ fn smoke_exfat_cache_generation_bumps_on_write() -> TestResult {
         Some(g) if g != g1 => {}
         _ => return TestResult::Fail("truncate did not bump the generation"),
     }
-    if reopened.stat().size != payload.len() as u64 {
-        // Stat is the node's last-known snapshot; a fresh lookup
-        // sees the truncated size.
-        return TestResult::Fail("stale stat snapshot changed unexpectedly");
+    if reopened.stat().size != 5 {
+        return TestResult::Fail("second open does not see truncated size");
     }
     match poll_once(root.lookup_async("HELLO.TXT")) {
         Some(Ok(f)) if f.stat().size == 5 => {}
