@@ -256,6 +256,13 @@ pub fn kernel_window_va(phys: u64) -> Option<u64> {
         .then(|| crate::kaslr::kernel_virt_base().wrapping_add(off))
 }
 
+/// The frame address that the window has at the virtual address `va`, the
+/// inverse of [`kernel_window_va`], or `None` outside the window.
+pub fn kernel_window_phys(va: u64) -> Option<u64> {
+    let off = va.checked_sub(crate::kaslr::kernel_virt_base())?;
+    (off < (kernel_window_leaves() << 21)).then(|| off + crate::kaslr::image_phys_delta())
+}
+
 /// True if a leaf covering `[phys, phys + len)` must be executable through the
 /// *kernel image* window — the higher-half `-2 GiB` map, where only the
 /// kernel's own text is ever fetched.

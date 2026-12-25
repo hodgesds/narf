@@ -137,7 +137,8 @@ On aarch64, restorer-based Linux signal handlers receive an `rt_sigframe`
 with Linux arm64 ucontext/GPR offsets and an FPSIMD context record. Delivery
 uses guarded user copies before publishing the handler's PC/SP/LR. `rt_sigreturn`
 snapshots the user frame once and validates user addresses, alignment, context
-records and EL0-only PSTATE before restoring GPR/FP state. It never restores
+records and EL0-only PSTATE, less the bit of a single step that the signal came
+into, before restoring GPR/FP state. It never restores
 kernel domain-control state from user memory. The existing NARF non-restorer
 signal entry remains separate. On both architectures a signal frame is written
 and read back with a check of the whole range, by `narf_userspace::signal_frame`

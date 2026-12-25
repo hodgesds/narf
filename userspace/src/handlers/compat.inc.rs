@@ -17355,6 +17355,9 @@ fn signal_delivery_with(
     if !ctx.returning_to_user() {
         return false;
     }
+    // get_signal runs the task work before it looks for a signal, whose frame
+    // is not part of what a deferred call chain has to tell.
+    crate::perf_event::deferred::tell_frames();
     // Take the notification BEFORE testing the global empty fast path. A
     // later raise sets it again and survives this return; clearing it after
     // the empty check could erase that raise. Clear stale notifications even

@@ -33,7 +33,8 @@
 
 use super::callchain::program::Place;
 use super::callchain::{
-    running_user_regs, state_of_words, state_words, Share, Site, TraceContext, STATE_WORDS,
+    cookie_part, running_user_regs, state_of_words, state_words, Share, Site, TraceContext,
+    STATE_WORDS,
 };
 use super::*;
 #[path = "perf_bpf_output.rs"]
@@ -90,8 +91,8 @@ pub(super) struct TraceEvent {
     sigtrap: bool,
     /// Uses CLOCK_MONOTONIC.
     monotonic: bool,
-    /// Not a group's member, so the one that a throttle is reported for.
-    leads: bool,
+    /// The id of its group's leader, the one that a throttle is reported for.
+    group: u64,
     /// `PERF_EVENT_STATE_ACTIVE` where it is found.
     enabled: AtomicBool,
     /// The budget of `PERF_EVENT_IOC_REFRESH` is used up: stopped, until the
@@ -117,7 +118,7 @@ pub(super) fn open(
     (cpu, of_cgroup): (i32, bool),
     (period, frequency): (u64, u64),
     monotonic: bool,
-    leads: bool,
+    group: u64,
 ) -> Result<Arc<TraceEvent>, i64> {
     install();
     let sampling = period != 0;
@@ -152,7 +153,7 @@ pub(super) fn open(
         exclude_kernel: has(PERF_ATTR_FLAG_EXCLUDE_KERNEL),
         sigtrap: has(PERF_ATTR_FLAG_SIGTRAP),
         monotonic,
-        leads,
+        group,
         enabled: AtomicBool::new(false),
         spent: AtomicBool::new(false),
         count: AtomicU64::new(0),
@@ -684,13 +685,13 @@ fn ensure_buffers() -> bool {
         .all(|cpu| ensure(&cpu.ring, ring) && ensure(&cpu.contexts, contexts))
 }
 
-/// Have `slot` point to zeroed memory of this `layout`, for which zeros must be
-/// a valid value.
-fn ensure<T>(slot: &AtomicPtr<T>, layout: core::alloc::Layout) -> bool {
+/// Have `slot` point to zeroed memory of this `layout`, that of a `T` or of an
+/// array of them, for which zeros must be a valid value.
+pub(super) fn ensure<T>(slot: &AtomicPtr<T>, layout: core::alloc::Layout) -> bool {
     if !slot.load(Ordering::Acquire).is_null() {
         return true;
     }
-    // SAFETY: neither caller's `layout` has size 0.
+    // SAFETY: no caller's `layout` has size 0.
     let memory = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
     if memory.is_null() {
         return false;
@@ -985,6 +986,8 @@ impl Hit<'_> {
         let event = &node.event;
         if !event.enabled.load(Ordering::Acquire)
             || event.spent.load(Ordering::Acquire)
+            // perf_tp_event_match: "if (event->hw.state & PERF_HES_STOPPED)".
+            || rate::group_throttled(self.cpu, event.group)
             || (event.exclude_kernel && !self.user_mode)
         {
             return false;
@@ -1049,7 +1052,7 @@ impl Hit<'_> {
     /// Stage `samples` equal samples for `event`, or a record of its own.
     fn stage(&mut self, event: &TraceEvent, cgroup: u64, samples: u64, period: u64, flags: u32) {
         let about_event = flags & (THROTTLE | UNTHROTTLE) != 0;
-        if about_event && !event.leads {
+        if about_event && event.group != event.id {
             // perf_event_throttle: "if (event == event->group_leader)".
             return;
         }
@@ -1064,6 +1067,15 @@ impl Hit<'_> {
                 ip,
                 context.map_or(Share::EMPTY, |context| context.share(event.needs)),
             )
+        };
+        let mut words = [0; reads::WORDS];
+        let reads: &[u64] = if event.needs.reads() && !about_event {
+            let staged = StagedReads::new();
+            let own = core::iter::once((0, event.id));
+            staged.stage_all(self.cpu, self.current.task, None, own);
+            staged.copy(0, &mut words)
+        } else {
+            &[]
         };
         let staged = Staged {
             event: event.id,
@@ -1081,7 +1093,10 @@ impl Hit<'_> {
             samples: u32::try_from(samples).unwrap_or(u32::MAX),
             flags: flags | if self.user_mode { USER_MODE } else { 0 },
             ip,
+            // No tracepoint is about an address.
+            code_page_size: event.needs.pages(ip, 0).code_page_size,
             share,
+            reads,
             raw: if about_event { &[] } else { self.record },
         };
         let Some(used) = staged.write(self.cpu) else {
@@ -1204,7 +1219,7 @@ const HAS_USER: u32 = 1 << 5;
 const OUTPUT: u32 = 1 << 6;
 
 /// The words of a staged sample before its registers.
-const HEAD_WORDS: usize = 13;
+const HEAD_WORDS: usize = 15;
 /// In place of a sample: go on at the start of the ring.
 const WRAP: u64 = 0;
 
@@ -1221,7 +1236,11 @@ struct Staged<'a> {
     samples: u32,
     flags: u32,
     ip: u64,
+    /// `perf_sample_data::code_page_size`
+    code_page_size: u64,
     share: Share<'a>,
+    /// `PERF_SAMPLE_READ`, or nothing for the reader to read it.
+    reads: &'a [u64],
     raw: &'a [u8],
 }
 
@@ -1298,6 +1317,7 @@ impl Staged<'_> {
             + self.share.kernel_frames.len()
             + self.share.user_frames.len()
             + self.share.user_stack.len().div_ceil(8)
+            + self.reads.len()
             + raw.div_ceil(8);
         for (state, flag) in [
             (self.share.interrupted, HAS_INTERRUPTED),
@@ -1323,6 +1343,7 @@ impl Staged<'_> {
             user,
             kernel_frames,
             user_frames,
+            deferred,
             user_stack,
         } = self.share;
         // SAFETY: the caller's contract; `measure` counts just these.
@@ -1339,8 +1360,10 @@ impl Staged<'_> {
                 pair(self.samples, flags),
                 self.ip,
                 pair(kernel_frames.len() as u32, user_frames.len() as u32),
-                user_stack.len() as u64,
+                pair(user_stack.len() as u32, self.reads.len() as u32),
                 raw as u64,
+                deferred.first().copied().unwrap_or(0),
+                self.code_page_size,
             ]);
             for state in [interrupted, user].into_iter().flatten() {
                 to.words(&state_words(state));
@@ -1348,6 +1371,7 @@ impl Staged<'_> {
             to.words(kernel_frames);
             to.words(user_frames);
             to.bytes(user_stack);
+            to.words(self.reads);
         }
     }
 
@@ -1616,11 +1640,11 @@ fn drain_cpu(cpu: usize, files: &mut Files) -> bool {
 /// record went to a ring or the event ended.
 fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     let mut rest = sample;
-    let Some(&[_, id, task, ids, time, clock_time, cgroup, period, what, ip, frames, dump, raw]) =
-        take(&mut rest, HEAD_WORDS).first_chunk::<HEAD_WORDS>()
-    else {
+    let Some(head) = take(&mut rest, HEAD_WORDS).first_chunk::<HEAD_WORDS>() else {
         return false;
     };
+    let &[_, id, task, ids, time, clock_time, cgroup, period, what, ip, frames, dump, raw, cookie, code_page_size] =
+        head;
     let Some(event) = files.find(id) else {
         return false;
     };
@@ -1642,7 +1666,9 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     let (kernel_frames, user_frames) = halves(frames);
     let kernel_frames = take(&mut rest, kernel_frames as usize);
     let user_frames = take(&mut rest, user_frames as usize);
+    let (dump, reads) = halves(dump);
     let user_stack = take_bytes(&mut rest, dump as usize);
+    let reads = take(&mut rest, reads as usize);
     let raw = take_bytes(&mut rest, raw as usize);
     // Without the registers, the mode they are of is still known.
     let mode = narf_interrupts::InterruptedUserState {
@@ -1661,9 +1687,15 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
             user: user.as_ref(),
             kernel_frames,
             user_frames,
+            deferred: cookie_part(&cookie),
             user_stack,
         },
-    );
+    )
+    .with_pages(SampledPages {
+        code_page_size,
+        ..SampledPages::default()
+    })
+    .with_reads(reads);
     let cgroup = drained_cgroup_id(cgroup, task);
     let identity = RecordIdentity { pid, tid, now };
     let mut notify = false;

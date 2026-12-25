@@ -99,7 +99,7 @@ pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
         overflow.addr = addr;
         overflow.task = Some(task);
         let clock = Some((event.id, needs, event.clock));
-        let staged = at_site(&|| capture_sample(cpu, &overflow, clock, None));
+        let staged = at_site(&|| capture_sample(cpu, &overflow, clock, None, Some(event)));
         if spent {
             if staged {
                 // The drain, which finds the end of the budget with the sample,

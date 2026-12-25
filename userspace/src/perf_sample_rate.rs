@@ -149,6 +149,8 @@ struct CpuRate {
     frequencies: AtomicU32,
     /// The leaders of the throttled groups, 0 for a free entry.
     throttled: [AtomicU64; THROTTLED_GROUPS],
+    /// An event here is stopped that would count by itself ([`hold`]).
+    holding: AtomicBool,
     /// [`Self::keep_ticking`] since the last [`tick_timer`].
     #[cfg(target_arch = "aarch64")]
     wants_tick: AtomicBool,
@@ -237,6 +239,7 @@ impl CpuRate {
         self.wants_tick.swap(false, Ordering::Relaxed)
             || self.frequencies.load(Ordering::Relaxed) != 0
             || self.throttles.load(Ordering::Relaxed) != 0
+            || self.holding.load(Ordering::Relaxed)
     }
 
     /// This CPU, `cpu`, gets its next [`tick`] on time, seen from `now`. With
@@ -315,9 +318,10 @@ impl CpuRate {
 
     /// `perf_event_throttle_group` on this CPU, `cpu`, in the overflow handler
     /// or another interrupt: every counter of `group` stops until the next
-    /// tick, and its leader gets a `PERF_RECORD_THROTTLE`. The clocks of the
-    /// group look at [`Self::is_throttled`]. Returns false when there was no
-    /// room to note the group.
+    /// tick, and its leader gets a `PERF_RECORD_THROTTLE`. The timers of the
+    /// group's clocks, and what counts for its other events, look at
+    /// [`Self::is_throttled`]; what counts by itself is stopped here. Returns
+    /// false when there was no room to note the group.
     fn throttle(&self, cpu: usize, group: u64) -> bool {
         for (slot, event) in self.counters.iter().enumerate() {
             if event.id.load(Ordering::Acquire) != 0 && event.group.load(Ordering::Relaxed) == group
@@ -333,6 +337,7 @@ impl CpuRate {
         let noted = self.note_throttled(group);
         if noted == Some(true) {
             stage_throttle_record(cpu, group, PERF_RECORD_THROTTLE);
+            hold::hold_group(cpu, group);
         }
         noted.is_some()
     }
@@ -455,7 +460,8 @@ pub(super) fn tick(cpu: usize, now: u64) {
     rate.tick_ns.store(tick_due(last, now), Ordering::Relaxed);
     rate.seq.fetch_add(1, Ordering::Relaxed);
     let throttled = rate.throttles.swap(0, Ordering::Relaxed) != 0;
-    if !throttled && rate.frequencies.load(Ordering::Relaxed) == 0 {
+    let holding = rate.holding.swap(false, Ordering::Relaxed);
+    if !throttled && !holding && rate.frequencies.load(Ordering::Relaxed) == 0 {
         return;
     }
     counter::in_interrupt(|| {
@@ -482,9 +488,18 @@ pub(super) fn tick(cpu: usize, now: u64) {
         }
         counter::enable_all(control);
     });
+    if holding && !hold::release(cpu) {
+        note_held(cpu);
+    }
     if throttled {
         queue_sample_drain(cpu);
     }
+}
+
+/// Throttle `group` on `cpu`, the running CPU, with interrupts masked.
+#[cfg(feature = "kernel-test")]
+pub(super) fn throttle_for_test(cpu: usize, group: u64) -> bool {
+    ensure() && cpu_rate(cpu).is_some_and(|rate| rate.throttle(cpu, group))
 }
 
 /// [`tick`], whenever the last one was.
@@ -619,6 +634,14 @@ pub(super) fn defer_budget_end(cpu: usize, spent: u32) {
         if event.meter.interrupts.load(Ordering::Relaxed) != MAX_INTERRUPTS {
             counter::start_slot(slot);
         }
+    }
+}
+
+/// An event on `cpu`, the running CPU, is stopped, for the next [`tick`] to have
+/// it go on.
+pub(super) fn note_held(cpu: usize) {
+    if let Some(rate) = cpu_rate(cpu) {
+        rate.holding.store(true, Ordering::Relaxed);
     }
 }
 
