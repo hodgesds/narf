@@ -656,7 +656,6 @@ static INDEX: IrqSafeSpinLock<BTreeMap<i32, Weak<Key>>> = IrqSafeSpinLock::new(B
 /// how many keys the others make.
 fn reserve_serial() -> i32 {
     let mut random = [0u8; 4];
-    // Before the pool is seeded this is all zeros, and the numbers count up.
     narf_filesystem::csprng::fill(&mut random);
     let mut serial = ((u32::from_ne_bytes(random) >> 1) as i32).max(3);
     let mut index = INDEX.lock();
