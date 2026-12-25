@@ -807,7 +807,7 @@ fn a_route_refuses_its_packets_by_type() -> TestResult {
             }
             let shown = crate::ipv6::route::list_groups_in(NET);
             let of_lo = shown.iter().any(|group| {
-                let route = &group.routes[0].0;
+                let route = &group.routes[0].route;
                 (group.kind, route.iface.as_str(), route.metric) == (kind, "lo", 1024)
             });
             if !of_lo {

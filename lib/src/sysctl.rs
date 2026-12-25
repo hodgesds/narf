@@ -801,9 +801,11 @@ pub mod ipv6 {
         MaxAddresses,
         AcceptDad,
         DadTransmits,
+        KeepAddrOnDown,
+        IgnoreRoutesWithLinkdown,
     }
 
-    const KEYS: usize = 12;
+    const KEYS: usize = 14;
 
     impl Key {
         /// Every key, in procfs order.
@@ -820,6 +822,8 @@ pub mod ipv6 {
             Key::MaxAddresses,
             Key::AcceptDad,
             Key::DadTransmits,
+            Key::KeepAddrOnDown,
+            Key::IgnoreRoutesWithLinkdown,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -837,6 +841,8 @@ pub mod ipv6 {
                 Key::MaxAddresses => "max_addresses",
                 Key::AcceptDad => "accept_dad",
                 Key::DadTransmits => "dad_transmits",
+                Key::KeepAddrOnDown => "keep_addr_on_down",
+                Key::IgnoreRoutesWithLinkdown => "ignore_routes_with_linkdown",
             }
         }
 
@@ -873,6 +879,7 @@ pub mod ipv6 {
                 Key::AcceptRa | Key::Autoconf | Key::AcceptRedirects => 1,
                 Key::AcceptDad | Key::DadTransmits => 1,
                 Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
+                Key::KeepAddrOnDown | Key::IgnoreRoutesWithLinkdown => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
                 // IPV6_MAX_ADDRESSES.
@@ -895,6 +902,8 @@ pub mod ipv6 {
             AtomicI32::new(Key::MaxAddresses.linux_default()),
             AtomicI32::new(Key::AcceptDad.linux_default()),
             AtomicI32::new(Key::DadTransmits.linux_default()),
+            AtomicI32::new(Key::KeepAddrOnDown.linux_default()),
+            AtomicI32::new(Key::IgnoreRoutesWithLinkdown.linux_default()),
         ]
     }
 
@@ -917,10 +926,14 @@ pub mod ipv6 {
     /// Write `conf.all.<key>`. `disable_ipv6` reaches every device, as
     /// `addrconf_disable_ipv6` writes it into each `inet6_dev`;
     /// `forwarding` likewise (`addrconf_sysctl_forwarding` writes
-    /// every device's `cnf.forwarding` and the default).
+    /// every device's `cnf.forwarding` and the default), and
+    /// `ignore_routes_with_linkdown` (`addrconf_fixup_linkdown`).
     pub fn set_all(key: Key, v: i32) {
         ALL[key.index()].store(v, Ordering::Relaxed);
-        if key == Key::DisableIpv6 || key == Key::Forwarding {
+        if matches!(
+            key,
+            Key::DisableIpv6 | Key::Forwarding | Key::IgnoreRoutesWithLinkdown
+        ) {
             DEFAULT[key.index()].store(v, Ordering::Relaxed);
             for values in DEV_CONF.lock().values_mut() {
                 values[key.index()] = v;
@@ -1002,6 +1015,23 @@ pub mod ipv6 {
     /// does not arise until the forwarding datapath lands.
     pub fn accept_ra(iface: &str) -> bool {
         device(iface, Key::AcceptRa) != 0
+    }
+
+    /// Whether the addresses of `iface` without an end stay when it is set down:
+    /// `keep_addr_on_down` for all or, where that is 0, of the device is above 0,
+    /// and IPv6 is not disabled for it (`addrconf_ifdown`).
+    pub fn keep_addr_on_down(iface: &str) -> bool {
+        let keep = match all(Key::KeepAddrOnDown) {
+            0 => device(iface, Key::KeepAddrOnDown),
+            keep => keep,
+        };
+        keep > 0 && device(iface, Key::DisableIpv6) == 0
+    }
+
+    /// `ip6_ignore_linkdown`: whether IPv6 routes out of `iface` go unused while it
+    /// has no carrier.
+    pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
+        device(iface, Key::IgnoreRoutesWithLinkdown) != 0
     }
 
     /// `in6_dev->cnf.autoconf`: whether a prefix makes SLAAC addresses.

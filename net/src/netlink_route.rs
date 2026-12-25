@@ -730,9 +730,17 @@ struct Node6<'a> {
     rtm_flags: u32,
     /// The MTU of the route itself, if it has one.
     mtu: Option<u32>,
-    /// One route, or those that share its packets, each with its device and its
-    /// weight.
-    hops: &'a [(&'a crate::ipv6::route::Route, u32, u16)],
+    /// One route, or those that share its packets.
+    hops: &'a [Hop6<'a>],
+}
+
+/// One next hop of a [`Node6`].
+struct Hop6<'a> {
+    route: &'a crate::ipv6::route::Route,
+    ifindex: u32,
+    weight: u16,
+    /// RTNH_F_DEAD, RTNH_F_LINKDOWN.
+    flags: u8,
 }
 
 /// `rt6_fill_node`. Several next hops are in RTA_MULTIPATH.
@@ -744,7 +752,7 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         mtu,
         hops,
     } = node;
-    let (route, ifindex, _) = hops[0];
+    let (route, ifindex) = (hops[0].route, hops[0].ifindex);
     const RTA_METRICS: u16 = 8;
     const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
@@ -755,7 +763,9 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
     body.push(route.protocol); // `rtm_protocol = rt->fib6_protocol`
     body.push(0);
     body.push(kind);
-    body.extend_from_slice(&rtm_flags.to_ne_bytes());
+    // Those of several next hops are with them.
+    let own_flags = if hops.len() == 1 { hops[0].flags } else { 0 };
+    body.extend_from_slice(&(rtm_flags | u32::from(own_flags)).to_ne_bytes());
     if route.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.prefix);
     }
@@ -770,14 +780,12 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
             push_rtattr(&mut body, RTA_GATEWAY, &gateway);
         }
     } else {
-        let shown = hops
-            .iter()
-            .map(|(route, ifindex, weight)| multipath::Shown {
-                flags: 0,
-                weight: *weight,
-                ifindex: *ifindex,
-                gateway: route.gateway.as_ref().map(|gateway| &gateway[..]),
-            });
+        let shown = hops.iter().map(|hop| multipath::Shown {
+            flags: hop.flags,
+            weight: hop.weight,
+            ifindex: hop.ifindex,
+            gateway: hop.route.gateway.as_ref().map(|gateway| &gateway[..]),
+        });
         multipath::push(&mut body, shown);
     }
     if route.metric != 0 {
@@ -4152,6 +4160,49 @@ pub(crate) fn rtmsg_ifaddr6(net_ns_id: u64, msg_type: u16, addr: &crate::ipv6::a
         let mut message = ifaddr6_message(addr, ifindex);
         message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
         sink(net_ns_id, IPV6_IFADDR_GROUP, &message);
+    }
+}
+
+/// `inet6_rt_notify`: multicast IPv6 routes that the kernel changed on its own, as
+/// `msg_type` (RTM_NEWROUTE, RTM_DELROUTE).
+pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6::route::Group]) {
+    /// `RTNLGRP_IPV6_ROUTE` as a legacy group mask.
+    const IPV6_ROUTE_GROUP: u32 = 1 << (11 - 1);
+    let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
+        return;
+    };
+    // Routes that go with a device are many, and out of one.
+    let mut last: Option<(&str, Option<u32>)> = None;
+    for group in groups {
+        let mut hops = Vec::new();
+        for sibling in &group.routes {
+            let iface = sibling.route.iface.as_str();
+            let ifindex = match last {
+                Some((known, ifindex)) if known == iface => ifindex,
+                _ => ifindex_for_name_in(net_ns_id, iface),
+            };
+            last = Some((iface, ifindex));
+            hops.extend(ifindex.map(|ifindex| Hop6 {
+                route: &sibling.route,
+                ifindex,
+                weight: sibling.weight,
+                flags: sibling.flags,
+            }));
+        }
+        if hops.is_empty() {
+            continue;
+        }
+        let node = Node6 {
+            table: group.table,
+            kind: group.kind,
+            rtm_flags: 0,
+            mtu: None,
+            hops: &hops,
+        };
+        let mut message = build_route_v6(&node, 0, 0);
+        clear_multipart(&mut message);
+        message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+        sink(net_ns_id, IPV6_ROUTE_GROUP, &message);
     }
 }
 

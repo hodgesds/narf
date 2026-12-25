@@ -51,7 +51,7 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet};
-use crate::netlink_route::RTN_UNICAST;
+use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
@@ -61,7 +61,7 @@ mod change;
 pub use change::Flow6;
 pub(crate) use change::{
     delete_in, device_of_in, gateway_device_in, insert_in, list_groups_in, own_prefix_route_in,
-    RouteKey,
+    Group, RouteKey,
 };
 
 /// Next-hop classification.
@@ -139,6 +139,11 @@ struct NamespacedRoute {
     silent_since: Option<u64>,
     /// [`ask_silent_routers`] is to ask the gateway again.
     ask: bool,
+    /// RTNH_F_DEAD: the device is down. A sibling stays so while another one is
+    /// not (`fib6_ifdown`).
+    dead: bool,
+    /// RTNH_F_LINKDOWN: the device has no carrier.
+    linkdown: bool,
 }
 
 impl NamespacedRoute {
@@ -151,7 +156,21 @@ impl NamespacedRoute {
             learned,
             silent_since: None,
             ask: false,
+            dead: false,
+            linkdown: false,
         }
+    }
+
+    /// Whether no packet takes it now (`rt6_is_dead`): its device is down, or has
+    /// no carrier where such routes are ignored.
+    fn unusable(&self) -> bool {
+        self.dead || (self.linkdown && sysctl::ignores_routes_with_linkdown(&self.route.iface))
+    }
+
+    /// `fib_nexthop_info`: RTNH_F_DEAD and RTNH_F_LINKDOWN as rtnetlink shows them.
+    fn flags(&self) -> u8 {
+        let linkdown = self.dead || self.linkdown;
+        u8::from(self.unusable()) | (u8::from(linkdown) << 4)
     }
 
     /// `fib6_rule_suppress` and `fib6_rule_saddr`: whether `rule` leaves this
@@ -408,14 +427,48 @@ pub fn add(route: Route) {
 }
 
 pub fn add_in(net_ns_id: u64, route: Route) {
+    let iface = route.iface.clone();
+    let linkdown = without_carrier(net_ns_id, &iface);
     let routes = ROUTES.of_mut(net_ns_id);
     let mut g = routes.lock();
     let _ = remove_from(&mut g.main, &route.prefix, route.prefix_len, |r| {
         r.route.iface == route.iface
     });
-    insert_sorted(&mut g.main, NamespacedRoute::new(net_ns_id, route, false));
+    let entry = NamespacedRoute {
+        linkdown,
+        ..NamespacedRoute::new(net_ns_id, route, false)
+    };
+    insert_sorted(&mut g.main, entry);
     drop(g);
+    recheck_carrier(net_ns_id, &iface, linkdown);
     forget_orphaned_redirects();
+}
+
+/// Whether `iface` has no carrier (`!netif_carrier_ok`).
+#[inline(never)]
+fn without_carrier(net_ns_id: u64, iface: &str) -> bool {
+    crate::iface::lookup_in(net_ns_id, iface).is_some_and(|dev| dev.no_carrier())
+}
+
+/// A route out of `iface` was added as one of a device that was so: where it is
+/// not any more, the routes hear of it. On Linux nothing can change in between
+/// (rtnl).
+fn recheck_carrier(net_ns_id: u64, iface: &str, linkdown: bool) {
+    let now = without_carrier(net_ns_id, iface);
+    if now != linkdown {
+        carrier_changed(net_ns_id, iface, !now);
+    }
+}
+
+/// `rt6_sync_up` and `rt6_sync_down_dev` for NETDEV_CHANGE: note at the routes out
+/// of `iface` whether it has carrier. Those out of a device without are used all
+/// the same unless its `ignore_routes_with_linkdown` is set.
+pub(crate) fn carrier_changed(net_ns_id: u64, iface: &str, carrier: bool) {
+    let routes = ROUTES.of(net_ns_id);
+    let mut tables = routes.lock();
+    for r in tables.iter_mut().filter(|r| r.route.iface == iface) {
+        r.linkdown = !carrier;
+    }
 }
 
 /// Add `entry` behind the routes of its prefix that are as good: they are by
@@ -967,7 +1020,7 @@ fn find_rr_leaf(
         let mut best: Option<(usize, u8)> = None;
         for at in range {
             let r = &mut routes[at];
-            if oif.is_some_and(|o| r.route.iface != o) {
+            if r.unusable() || oif.is_some_and(|o| r.route.iface != o) {
                 continue;
             }
             // `fib6_check_expired`.
@@ -1217,6 +1270,55 @@ pub(crate) fn redirects_held_in(net_ns_id: u64) -> usize {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTES.remove(net_ns_id);
     forget_redirects(|ns, _, _| ns == net_ns_id);
+}
+
+/// `rt6_disable_ip`: `iface` was set down, and the routes out of it go. One with
+/// siblings out of devices that are up stays, and has no flow until `iface` is up
+/// again.
+pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
+    let mut gone = Vec::new();
+    {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        without_device(TABLE_MAIN, &mut tables.main, iface, &mut gone);
+        for (id, table) in &mut tables.others {
+            without_device(*id, table, iface, &mut gone);
+        }
+    }
+    forget_orphaned_redirects();
+    crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
+}
+
+/// [`device_down`] for the table `id`. What is no longer in it is added to `gone`.
+fn without_device(id: u32, table: &mut Fib6, iface: &str, gone: &mut Vec<Group>) {
+    let of = |r: &NamespacedRoute| (r.route.prefix, r.route.prefix_len, r.route.metric);
+    for r in table.iter_mut() {
+        r.dead |= r.route.iface == iface;
+    }
+    let alive = table.inner_first().filter(|r| r.shares() && !r.dead);
+    let mut alive: Vec<_> = alive.map(of).collect();
+    alive.sort_unstable();
+    table.retain(|r| {
+        let stays = !r.dead || (r.shares() && alive.binary_search(&of(r)).is_ok());
+        if !stays {
+            gone.push(Group::of_one(id, r.kind, r.route.clone()));
+        }
+        stays
+    });
+}
+
+/// `rt6_sync_up`: `iface` is up, and the routes out of it are used again.
+pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
+    let linkdown = without_carrier(net_ns_id, iface);
+    {
+        let routes = ROUTES.of(net_ns_id);
+        let mut tables = routes.lock();
+        for r in tables.iter_mut().filter(|r| r.route.iface == iface) {
+            r.dead = false;
+            r.linkdown = linkdown;
+        }
+    }
+    recheck_carrier(net_ns_id, iface, linkdown);
 }
 
 /// Drop every route out of an interface that is unregistered.

@@ -29,12 +29,12 @@ use alloc::vec::Vec;
 use super::{
     build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh, build_newroute,
     build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in, frame_message,
-    ifindex_for_name_in, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule, LinkInfo, NeighInfo,
-    Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG,
-    NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE,
-    NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
-    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
-    RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
+    ifindex_for_name_in, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule, Hop6, LinkInfo,
+    NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP,
+    NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER,
+    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
+    RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETQDISC,
+    RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
 pub const ERANGE: i32 = 34;
@@ -1403,11 +1403,18 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
             let passes = group
                 .routes
                 .iter()
-                .any(|(route, _)| link_of(route, group.kind).is_some());
+                .any(|sibling| link_of(&sibling.route, group.kind).is_some());
             let hops: Vec<_> = group
                 .routes
                 .iter()
-                .filter_map(|(route, weight)| Some((route, ifindex_of(route)?, *weight)))
+                .filter_map(|sibling| {
+                    Some(Hop6 {
+                        route: &sibling.route,
+                        ifindex: ifindex_of(&sibling.route)?,
+                        weight: sibling.weight,
+                        flags: sibling.flags,
+                    })
+                })
                 .collect();
             if passes {
                 // An attribute holds 64 KiB, and programs read 32 KiB at once:
@@ -1433,7 +1440,12 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                     kind: RTN_UNICAST,
                     rtm_flags: RTM_F_CLONED,
                     mtu,
-                    hops: &[(&route, ifindex, 1)],
+                    hops: &[Hop6 {
+                        route: &route,
+                        ifindex,
+                        weight: 1,
+                        flags: 0,
+                    }],
                 };
                 d.push(build_route_v6(&exception, d.seq, 0), flags);
             }

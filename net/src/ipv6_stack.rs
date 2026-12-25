@@ -1403,6 +1403,25 @@ pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
     );
 }
 
+/// `ndisc_send_rs`: ask the routers on `iface` for their advertisement, from the
+/// link-local address `source`.
+pub(crate) fn send_router_solicitation(net_ns_id: u64, iface: &str, source: [u8; 16]) {
+    let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) else {
+        return;
+    };
+    let mut all_routers = crate::ipv6::addrs::ALL_NODES_MULTICAST;
+    all_routers[15] = 2;
+    let body = ndp::build_rs(dev.mac);
+    let _ = send_icmp6_in(
+        net_ns_id,
+        iface,
+        source,
+        all_routers,
+        &body,
+        ICMPV6_ND_HOP_LIMIT,
+    );
+}
+
 /// Build an ICMPv6 Echo Request, set the checksum, return the body.
 pub fn build_echo_request(
     src_ip: [u8; 16],

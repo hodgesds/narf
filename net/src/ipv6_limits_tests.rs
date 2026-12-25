@@ -1191,6 +1191,7 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_configured_duplicate_is_marked);
 /// address came with IFA_F_NOPREFIXROUTE.
 fn smoke_v6_configured_address_has_lifetimes_and_a_prefix_route() -> TestResult {
     with_iface("v6lim-lft", |iface| {
+        iface::set_link_state(iface, true);
         let (ends, stays, bare) = (global(26, 1), global(26, 2), global(27, 1));
         // The deadline of the route to a /64, 0 for none.
         let route_to = |net: u8| {
@@ -1252,6 +1253,155 @@ fn smoke_v6_configured_address_has_lifetimes_and_a_prefix_route() -> TestResult 
 kernel_test_in!(
     "net/ipv6_limits",
     smoke_v6_configured_address_has_lifetimes_and_a_prefix_route
+);
+
+/// The messages of the kernel's own changes to routes and addresses while a test
+/// listens: RTM_*, and the namespace.
+static TOLD: IrqSafeSpinLock<Vec<(u16, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn listen(net_ns_id: u64, _groups: u32, message: &[u8]) {
+    let kind = u16::from_ne_bytes([message[4], message[5]]);
+    TOLD.lock().push((kind, net_ns_id));
+}
+
+/// `addrconf_ifdown`: a device that is set down has no IPv6 address, route or
+/// neighbour, and says so. Its link-local address comes back with it. With
+/// `keep_addr_on_down` the addresses without an end stay, unused, and are asked for
+/// again when the device is up.
+fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
+    use crate::netlink_route::{
+        clear_event_sink, install_event_sink, RTM_DELADDR, RTM_DELROUTE, RTM_NEWROUTE,
+    };
+    use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
+    let prior = install_event_sink(listen);
+    let keep_all = all(Key::KeepAddrOnDown);
+    set_all(Key::KeepAddrOnDown, 0);
+    let outcome = with_iface("v6lim-down", |iface| {
+        set_device(iface, Key::KeepAddrOnDown, 0);
+        set_device(iface, Key::AcceptDad, 1);
+        set_device(iface, Key::AddrGenMode, 0);
+        set_device(iface, Key::DisableIpv6, 0);
+        iface::set_link_state(iface, true);
+        let own = addrs::link_local_from_mac(MAC);
+        let (stays, sure, ends) = (global(28, 1), global(28, 2), global(29, 1));
+        let state = |addr: [u8; 16]| {
+            addrs::list_iface(iface)
+                .iter()
+                .find(|a| a.addr == addr)
+                .map(|a| a.state)
+        };
+        let routes = || {
+            route::list_all()
+                .iter()
+                .filter(|r| r.iface == iface)
+                .map(|r| (r.prefix, r.metric))
+                .collect::<Vec<_>>()
+        };
+        let told = |kind: u16| {
+            let mut told = TOLD.lock();
+            let count = told.iter().filter(|told| **told == (kind, 0)).count();
+            told.retain(|told| *told != (kind, 0));
+            count
+        };
+        let nodad = Ifa6Config {
+            flags: addrs::IFA_F_NODAD,
+            ..Ifa6Config::default()
+        };
+        let configure = || {
+            addrs::configure_in(0, iface, own, 64, nodad);
+            addrs::configure_in(0, iface, stays, 64, Ifa6Config::default());
+            let metric = Ifa6Config {
+                rt_priority: 77,
+                ..nodad
+            };
+            addrs::configure_in(0, iface, sure, 64, metric);
+            let lasting = Ifa6Config {
+                preferred_lft: 60,
+                valid_lft: 60,
+                ..nodad
+            };
+            addrs::configure_in(0, iface, ends, 64, lasting);
+            ndp::neigh_upsert(Neigh {
+                iface: String::from(iface),
+                ip: global(28, 9),
+                mac: Some(peer_mac(9)),
+                state: NeighState::Reachable,
+                is_router: false,
+                deadline_ns: monotonic_ns() + 30 * SECOND_NS,
+            });
+        };
+
+        configure();
+        if ndp::neigh_lookup(iface, &global(28, 9)).is_none() || routes().len() != 3 {
+            return Err("the addresses did not bring their routes");
+        }
+        if told(RTM_NEWROUTE) < 3 {
+            return Err("nobody was told of the routes of the new addresses");
+        }
+        let _ = told(RTM_DELROUTE);
+        if !addrs::remove(iface, &own) || told(RTM_DELROUTE) == 0 {
+            return Err("nobody was told that the route of an address went with it");
+        }
+        configure();
+        TOLD.lock().clear();
+        iface::set_link_state(iface, false);
+        if !addrs::list_iface(iface).is_empty() || !routes().is_empty() {
+            return Err("an address or a route outlived the device being up");
+        }
+        if ndp::neigh_lookup(iface, &global(28, 9)).is_some() {
+            return Err("a neighbour outlived the device being up");
+        }
+        if told(RTM_DELADDR) < 4 || told(RTM_DELROUTE) < 3 {
+            return Err("nobody was told what went with the device");
+        }
+        iface::set_link_state(iface, true);
+        if state(own).is_none() || addrs::list_iface(iface).len() != 1 {
+            return Err("the link-local address alone does not come back with the device");
+        }
+
+        set_device(iface, Key::KeepAddrOnDown, 1);
+        configure();
+        iface::set_link_state(iface, false);
+        if addrs::list_iface(iface).len() != 2 || !routes().is_empty() {
+            return Err("other addresses stayed than those without an end, or a route did");
+        }
+        if state(stays) != Some(AddrState::Tentative) || state(sure) != Some(AddrState::Preferred) {
+            return Err("an address that stayed is not to be asked for again");
+        }
+        let _ = told(RTM_NEWROUTE);
+        iface::set_link_state(iface, true);
+        let back = routes();
+        if !back.iter().any(|(prefix, _)| *prefix == global(28, 0)) || told(RTM_NEWROUTE) == 0 {
+            return Err("the prefix of an address that stayed is not on the link again");
+        }
+        let now = monotonic_ns();
+        for second in 0..4 {
+            let _ = addrs::dad_pass(now + (10 + second) * SECOND_NS);
+        }
+        if state(stays) != Some(AddrState::Preferred) {
+            return Err("an address that stayed did not come back into use");
+        }
+        // For all devices: above that of the device, and -1 is no.
+        set_all(Key::KeepAddrOnDown, -1);
+        iface::set_link_state(iface, false);
+        if !addrs::list_iface(iface).is_empty() {
+            return Err("keep_addr_on_down of all did not come before that of the device");
+        }
+        Ok(())
+    });
+    set_all(Key::KeepAddrOnDown, keep_all);
+    match prior {
+        Some(prior) => {
+            install_event_sink(prior);
+        }
+        None => clear_event_sink(),
+    }
+    TOLD.lock().clear();
+    outcome
+}
+kernel_test_in!(
+    "net/ipv6_limits",
+    a_device_that_is_down_keeps_what_its_sysctl_says
 );
 
 /// `ipv6_create_tempaddr`: another random address replaces a temporary one that

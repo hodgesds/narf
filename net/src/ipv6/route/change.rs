@@ -53,7 +53,7 @@ impl RouteKey<'_> {
 
 impl NamespacedRoute {
     /// `rt6_qualify_for_ecmp`.
-    fn shares(&self) -> bool {
+    pub(super) fn shares(&self) -> bool {
         !self.learned && self.route.gateway.is_some()
     }
 }
@@ -83,12 +83,15 @@ pub(crate) fn insert_in(
     nlflags: u16,
     any_iface: bool,
 ) -> Result<(), i32> {
+    let iface = route.iface.clone();
+    let linkdown = super::without_carrier(net_ns_id, &iface);
     let routes = ROUTES.of_mut(net_ns_id);
     let mut tables = routes.lock();
     let g = tables.new_table(table);
     let entry = NamespacedRoute {
         kind,
         weight,
+        linkdown,
         ..NamespacedRoute::new(net_ns_id, route, false)
     };
     let replace = nlflags & NLM_F_REPLACE != 0;
@@ -101,6 +104,7 @@ pub(crate) fn insert_in(
         if replace {
             replace_at(g, node, equals, entry, any_iface)?;
             drop(tables);
+            super::recheck_carrier(net_ns_id, &iface, linkdown);
             forget_orphaned_redirects();
             return Ok(());
         }
@@ -116,6 +120,8 @@ pub(crate) fn insert_in(
         return Err(ENOENT as i32);
     }
     insert_sorted(g, entry);
+    drop(tables);
+    super::recheck_carrier(net_ns_id, &iface, linkdown);
     Ok(())
 }
 
@@ -220,8 +226,9 @@ fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<Str
     let mut up = g.longest(key(gateway));
     while let Some(node) = up {
         let found = g.items(node).iter().find(|r| {
-            let r = &r.route;
-            (r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
+            let (dead, r) = (r.dead, &r.route);
+            !dead
+                && (r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
                 && oif.is_none_or(|oif| r.iface == oif)
         });
         if let Some(r) = found {
@@ -270,7 +277,10 @@ pub(super) fn select_path(
         return at;
     }
     let equals = of_metric(held, held[at].route.metric);
-    let siblings = || equals.clone().filter(move |i| held[*i].shares());
+    let siblings = || {
+        let equals = equals.clone();
+        equals.filter(move |i| held[*i].shares() && !held[*i].unusable())
+    };
     let total: u64 = siblings().map(|i| u64::from(held[i].weight)).sum();
     let hash = u64::from(hash & 0x7fff_ffff);
     // `rt6_upper_bound_set`: each has as many of the hashes as its weight says.
@@ -370,8 +380,33 @@ pub(crate) struct Group {
     pub(crate) table: u32,
     /// `fib6_type`.
     pub(crate) kind: u8,
-    /// The siblings, each with its weight, or the one route.
-    pub(crate) routes: Vec<(Route, u16)>,
+    /// The siblings, or the one route.
+    pub(crate) routes: Vec<Sibling>,
+}
+
+/// One of the routes that rtnetlink shows as one.
+#[derive(Clone, Debug)]
+pub(crate) struct Sibling {
+    pub(crate) route: Route,
+    pub(crate) weight: u16,
+    /// RTNH_F_DEAD, RTNH_F_LINKDOWN.
+    pub(crate) flags: u8,
+}
+
+impl Group {
+    /// `route` alone.
+    pub(crate) fn of_one(table: u32, kind: u8, route: Route) -> Self {
+        let alone = Sibling {
+            route,
+            weight: 1,
+            flags: 0,
+        };
+        Self {
+            table,
+            kind,
+            routes: alloc::vec![alone],
+        }
+    }
 }
 
 /// Every route as rtnetlink shows them: siblings together, the others each for
@@ -391,21 +426,26 @@ fn groups_of(id: u32, table: &Fib6, groups: &mut Vec<(bool, Group)>) {
     let start = groups.len();
     for r in table.inner_first() {
         let shares = r.shares();
+        let sibling = Sibling {
+            route: r.route.clone(),
+            weight: r.weight,
+            flags: r.flags(),
+        };
         // Routes of one prefix are listed one after the other, by metric.
         let group = groups[start..].iter_mut().rev().take_while(|(_, group)| {
-            let first = &group.routes[0].0;
+            let first = &group.routes[0].route;
             first.prefix == r.route.prefix
                 && first.prefix_len == r.route.prefix_len
                 && first.metric == r.route.metric
         });
         match group.filter(|(other, _)| shares && *other).last() {
-            Some((_, group)) => group.routes.push((r.route.clone(), r.weight)),
+            Some((_, group)) => group.routes.push(sibling),
             None => groups.push((
                 shares,
                 Group {
                     table: id,
                     kind: r.kind,
-                    routes: alloc::vec![(r.route.clone(), r.weight)],
+                    routes: alloc::vec![sibling],
                 },
             )),
         }

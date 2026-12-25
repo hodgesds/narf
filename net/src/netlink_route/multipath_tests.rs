@@ -181,6 +181,7 @@ kernel_test_in!("net/netlink_route", ipv4_next_hops_share_the_flows);
 /// gateway.
 fn ipv6_next_hops_share_the_flows() -> TestResult {
     use crate::ipv6::route::{find_in, held_in, Flow6, NextHop};
+    use narf_lib::sysctl::ipv6 as sysctl6;
     const NET: u64 = 0x6e73_7285;
     let mut dst = NEAR6;
     dst[15] = 7;
@@ -209,6 +210,34 @@ fn ipv6_next_hops_share_the_flows() -> TestResult {
         if !(350..650).contains(&taken[0]) || taken[0] + taken[1] != 2000 {
             return Err("the IPv6 next hops do not share the flows by weight");
         }
+        let dead = || -> Option<Vec<String>> {
+            let groups = crate::ipv6::route::list_groups_in(NET);
+            let group = groups.into_iter().find(|group| group.routes.len() == 2)?;
+            // RTNH_F_DEAD.
+            let dead = group.routes.into_iter().filter(|s| s.flags & 1 != 0);
+            Some(dead.map(|sibling| sibling.route.iface).collect())
+        };
+        crate::ipv6::route::device_down(NET, DEVS[1]);
+        if shares(way) != [2000, 0] || dead().is_none_or(|dead| dead != [DEVS[1]]) {
+            return Err("an IPv6 flow took a next hop whose device is down");
+        }
+        crate::ipv6::route::device_up(NET, DEVS[1]);
+        if shares(way) != taken || dead().is_none_or(|dead| !dead.is_empty()) {
+            return Err("an IPv6 next hop did not come back with its device");
+        }
+        crate::ipv6::route::carrier_changed(NET, DEVS[1], false);
+        if shares(way) != taken {
+            return Err("an IPv6 next hop without carrier went unused");
+        }
+        sysctl6::set_device(DEVS[1], sysctl6::Key::IgnoreRoutesWithLinkdown, 1);
+        if shares(way) != [2000, 0] || dead().is_none_or(|dead| dead != [DEVS[1]]) {
+            return Err("ignore_routes_with_linkdown does not count for IPv6");
+        }
+        crate::ipv6::route::carrier_changed(NET, DEVS[1], true);
+        if shares(way) != taken {
+            return Err("an IPv6 next hop did not come back with its carrier");
+        }
+        let before = held_in(NET) - 2;
         // Another one and a known one: neither is there then.
         let mut third = gateway;
         third[15] = 3;
@@ -227,6 +256,14 @@ fn ipv6_next_hops_share_the_flows() -> TestResult {
             || request_in(NET, RTM_DELROUTE, 0, &of(&two)) != -ESRCH
         {
             return Err("an IPv6 route is not deleted by its next hops");
+        }
+        if request_in(NET, RTM_NEWROUTE, CREATE, &of(&two)) != 0 {
+            return Err("the IPv6 route was not added again");
+        }
+        crate::ipv6::route::device_down(NET, DEVS[0]);
+        crate::ipv6::route::device_down(NET, DEVS[1]);
+        if way(1).is_some() || dead().is_some() {
+            return Err("an IPv6 route outlived the last of its next hops");
         }
         Ok(())
     })

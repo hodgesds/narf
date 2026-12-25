@@ -1178,6 +1178,21 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTERS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
 }
 
+/// `neigh_ifdown`: forget the neighbours and routers of `iface`, which was set
+/// down, and what waited for an answer.
+pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
+    let of_device = |ns: u64, name: &str| ns == net_ns_id && name == iface;
+    NEIGH
+        .lock()
+        .retain(|entry| !of_device(entry.net_ns_id, &entry.neigh.iface));
+    ROUTERS
+        .lock()
+        .retain(|entry| !of_device(entry.net_ns_id, &entry.router.iface));
+    if iface != "lo" {
+        crate::ipv6_stack::remove_interface(iface);
+    }
+}
+
 /// Forget the neighbours and routers of an interface that is unregistered.
 pub(crate) fn remove_interface(iface: &str) {
     NEIGH.lock().retain(|entry| entry.neigh.iface != iface);

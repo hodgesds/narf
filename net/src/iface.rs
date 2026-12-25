@@ -2865,15 +2865,17 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Opti
             }
         }
     };
-    if change == LoopbackChange::Link(false) {
-        // `addrconf_ifdown` without keep_addr_on_down drops every IPv6
-        // address of a device that goes down (IPv4 addresses stay).
-        for addr in crate::ipv6::addrs::list_iface_in(net_ns_id, "lo") {
-            crate::ipv6::addrs::remove_in(net_ns_id, "lo", &addr.addr);
+    match change {
+        LoopbackChange::Link(false) => {
+            crate::ipv6::addrs::device_down(net_ns_id, "lo");
+            if changed {
+                crate::route::device_down(net_ns_id, "lo");
+            }
         }
-        if changed {
-            crate::route::device_down(net_ns_id, "lo");
+        LoopbackChange::Link(true) if changed => {
+            crate::ipv6::addrs::device_up(net_ns_id, "lo");
         }
+        _ => {}
     }
     Some(changed)
 }
@@ -4999,6 +5001,7 @@ fn update_link_metadata(
 fn tell_routes(change: Option<&CarrierChange>) {
     if let Some(CarrierChange { dev, .. }) = change {
         crate::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
+        crate::ipv6::route::carrier_changed(dev.net_ns_id, &dev.name, !dev.no_carrier());
     }
 }
 

@@ -40,6 +40,8 @@
 //! | `ipv6/conf/<dev>/accept_redirects` | `net::ipv6::ndp::on_redirect`      |
 //! | `ipv6/conf/{all,<dev>}/accept_dad` | `net::ipv6::addrs`: DAD off where both are below 1 (2 is as 1) |
 //! | `ipv6/conf/<dev>/dad_transmits` | ditto, how many probes DAD sends      |
+//! | `ipv6/conf/{all,<dev>}/keep_addr_on_down` | ditto, when a device is set down |
+//! | `ipv6/conf/<dev>/ignore_routes_with_linkdown` | `net::ipv6::route` lookups |
 //!
 //! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
 //! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
@@ -1023,6 +1025,16 @@ pub fn register_all() {
         "net/ipv6/conf/all/dad_transmits",
         "net/ipv6/conf/default/dad_transmits",
         V6::DadTransmits
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/keep_addr_on_down",
+        "net/ipv6/conf/default/keep_addr_on_down",
+        V6::KeepAddrOnDown
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/ignore_routes_with_linkdown",
+        "net/ipv6/conf/default/ignore_routes_with_linkdown",
+        V6::IgnoreRoutesWithLinkdown
     );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",

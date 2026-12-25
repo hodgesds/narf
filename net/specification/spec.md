@@ -1294,7 +1294,8 @@ only way to change a namespace's `lo`. `LoopbackChange` is one of `Link(up)`,
 nothing changed. It applies the Linux side effects: bringing `lo` up adds
 127.0.0.1/8 unless that address is already there (`inetdev_event`
 NETDEV_UP), and it holds `::1/128` while it is up. Taking it down keeps its
-IPv4 addresses and drops its IPv6 ones (`addrconf_ifdown`).
+IPv4 addresses and drops its IPv6 ones (`addrconf_ifdown`), as for any device
+(`ipv6::addrs::device_down`).
 `RTM_NEWLINK`/`RTM_SETLINK`, `RTM_NEWADDR`/`RTM_DELADDR` and
 SIOCSIFFLAGS/SIOCSIFMTU on that namespace's `lo` call it, and require
 CAP_NET_ADMIN over the namespace. No delegated `AdminHandle` names it.
@@ -4519,13 +4520,30 @@ References (public-only, all IETF documents):
   `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
   it is given, and its prefix gets an on-link route (metric 256 or
   IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
-  it (`check_cleanup_prefix_route`); there is none with `IFA_F_NOPREFIXROUTE`,
-  or beside a route that somebody else installed for the prefix and interface.
+  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it;
+  there is none with `IFA_F_NOPREFIXROUTE`, or beside a route that somebody else
+  installed for the prefix and interface.
   There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
   where `accept_dad` is below 1 for the device and for `all`; 2 is as 1. The
   end of a detection, and an autoconfigured address that needs none, is
   announced to `RTNLGRP_IPV6_IFADDR`. Expired routes leave within 30 s
   (`ip6_rt_gc_interval`).
+- A device that is set down loses its IPv6 routes, neighbours, routers and
+  addresses (`addrs::device_down`, `addrconf_ifdown`), which RTM_DELROUTE and
+  RTM_DELADDR announce. One of several next hops out of it stays, marked
+  RTNH_F_DEAD, while another one's device is up, and takes no flow until its own
+  is. Where `net.ipv6.conf.{all,<dev>}.keep_addr_on_down` is above 0 (the one for
+  all decides unless it is 0), the addresses without an end stay, but for
+  link-local ones, and are tentative. When the device is up (`addrs::device_up`)
+  the prefixes of these are on the link again, their duplicate address detection
+  starts anew unless they came with `IFA_F_NODAD`, and a link-local address that
+  went is made again from the MAC where `addr_gen_mode` is 0. Once duplicate
+  address detection lets a link-local address into use, one Router Solicitation
+  asks for the routes and prefixes that went, where `accept_ra` is set. A request
+  that gives an address to a device that is down makes no route. The routes out of
+  a device without carrier are shown with RTNH_F_LINKDOWN, and go unused only where
+  `net.ipv6.conf.<dev>.ignore_routes_with_linkdown` is set; a write to that for all
+  reaches every device (`addrconf_fixup_linkdown`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's
