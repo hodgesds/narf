@@ -3687,8 +3687,12 @@ fn mlme_handle(
     }
     // cfg80211 rejects these on a driver that offloads its SME (-EOPNOTSUPP
     // before the op is attempted).
+    let station_frame = command == FRAME
+        && matches!(iface.current_iftype(), 2 | 8)
+        && iface.supports_station_mgmt_tx();
     if !(iface.supports_userspace_mlme()
-        || matches!(iface.current_iftype(), 3 | 9) && iface.supports_ap_userspace_mlme())
+        || matches!(iface.current_iftype(), 3 | 9) && iface.supports_ap_userspace_mlme()
+        || station_frame)
     {
         return Err(EOPNOTSUPP);
     }
@@ -3720,7 +3724,7 @@ fn mlme_handle(
             Ok(Vec::new())
         }
         FRAME => {
-            reject_unknown(&attrs, &[3, 38, 51, 87, 108])?;
+            reject_unknown(&attrs, &[3, 38, 51, 87, 108, 135])?;
             // `nl80211_tx_mgmt` is NL80211_FLAG_NEED_NETDEV_UP.
             station::netdev_up(iface.as_ref())?;
             let frame = attr(&attrs, 51).ok_or(EINVAL)?;
@@ -3737,8 +3741,12 @@ fn mlme_handle(
                 frame: frame.to_vec(),
                 offchannel_ok: attr(&attrs, 108).is_some(),
                 duration: u32_attr(&attrs, 87)?.unwrap_or(0),
-                no_cck: false,
+                no_cck: attr(&attrs, 135).is_some(),
             };
+            if station_frame {
+                let wait = attr(&attrs, 87).map(|_| request.duration);
+                mgmt_rx::station_request_check(iface.as_ref(), &request, wait)?;
+            }
             let cookie = FRAME_COOKIE
                 .fetch_update(
                     core::sync::atomic::Ordering::Relaxed,

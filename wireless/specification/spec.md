@@ -1547,7 +1547,10 @@ RX_SIGNAL_DBM, FRAME, MLO_LINK_ID, RX_/TX_HW_TIMESTAMP), and the call returns
 whether a socket took it. GET_WIPHY lists REGISTER_FRAME for such a driver.
 FRAME on a station IFINDEX runs `cfg80211_mlme_mgmt_tx`'s station checks
 before the native path (a non-Public Action frame only to the connected AP,
--ENOTCONN otherwise; the own source address; no +HTC). FRAME_WAIT_CANCEL
+-ENOTCONN otherwise; the own source address; no +HTC). A driver that keeps its
+own SME takes it through `mgmt_tx` when `supports_station_mgmt_tx()`, on another
+channel as well, and reports the end of the stay there with
+`nl80211::notify_frame_wait_expired` (`cfg80211_tx_mgmt_expired`). FRAME_WAIT_CANCEL
 (67) reaches `mgmt_tx_cancel_wait(cookie)` on an up interface when
 `supports_mgmt_tx_cancel_wait()`, which also lists it in GET_WIPHY.
 

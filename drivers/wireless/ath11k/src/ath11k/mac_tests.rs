@@ -4956,7 +4956,7 @@ fn smoke_ath11k_mac_roc_waits_for_foreign_chan() -> TestResult {
                 && m.remain_on_channel_active(2437),
             "ready on channel, ROC active"
         );
-        block(m.cancel_remain_on_channel(7)).map_err(|_| "cancel")?;
+        block(m.cancel_remain_on_channel(7, false)).map_err(|_| "cancel")?;
         let _ = m.take_remain_on_channel_events();
         take_sent(&w);
 
@@ -4999,6 +4999,101 @@ fn smoke_ath11k_mac_roc_waits_for_foreign_chan() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_roc_waits_for_foreign_chan
+);
+
+/// `IEEE80211_ROC_TYPE_MGMT_TX`: the stay for a userspace frame reports no
+/// remain-on-channel transitions, lasts at least 10 ms and ends with
+/// `cfg80211_tx_mgmt_expired` for each frame's cookie and channel.
+fn smoke_ath11k_mac_roc_for_a_userspace_frame() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        set_cfg(&w, |c| c.scan_completed = false);
+        w.lock().scan_events = vec![foreign_chan_ev(2412)];
+        ensure!(
+            block(m.remain_for_frame(5, 2412, 0)).is_ok(),
+            "on the frame's channel"
+        );
+        ensure!(
+            m.has_remain_on_channel(5, true) && !m.has_remain_on_channel(5, false),
+            "cancelled by its own command only"
+        );
+        let mut gas = frame::mgmt_hdr(frame::stype::ACTION, &BSSID2, &OWN, &BSSID2);
+        gas.extend_from_slice(&[4, 10, 1, 0]);
+        ensure!(
+            block(m.registered_mgmt_tx(&gas, Some(2412))).is_ok_and(|acked| acked)
+                && w.lock().mgmt.last() == Some(&gas),
+            "sent and acknowledged"
+        );
+        ensure!(m.take_expired_frame_waits().is_empty(), "still waiting");
+        // A second frame on the channel shares the stay, which then lasts for
+        // its wait.
+        m.join_remain_on_channel(6, 50);
+        ensure!(
+            m.has_remain_on_channel(6, true) && !m.has_remain_on_channel(6, false),
+            "the second frame waits too"
+        );
+        w.lock().now += 10;
+        block(m.poll());
+        ensure!(
+            m.take_expired_frame_waits().is_empty(),
+            "the second still waits"
+        );
+        w.lock().now += 40;
+        block(m.poll());
+        ensure!(
+            m.take_expired_frame_waits() == [(5, 2412), (6, 2412)]
+                && m.scan_state() == ScanState::Idle,
+            "both waits expired"
+        );
+        ensure!(
+            !m.has_remain_on_channel(6, true),
+            "nothing waits after the stay"
+        );
+        ensure!(
+            m.take_remain_on_channel_events().is_empty(),
+            "no remain-on-channel events for a frame"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_roc_for_a_userspace_frame
+);
+
+/// `ieee80211_rx_h_action_post_userspace`: an SA Query Request goes to
+/// userspace first and is answered here once it comes back.
+fn smoke_ath11k_mac_sa_query_after_userspace() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        m.offer_sa_query_to_userspace();
+        let _ = m.take_registered_mgmt_rx();
+        let mut request = frame::mgmt_hdr(frame::stype::ACTION, &OWN, &BSSID, &BSSID);
+        request.extend_from_slice(&[8, 0, 1, 2]);
+        let sent = w.lock().mgmt.len();
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 60, 2437, 0, &request));
+        block(m.poll());
+        block(m.poll());
+        let offered = m.take_registered_mgmt_rx();
+        ensure!(
+            offered.len() == 1 && offered[0].frame == request && w.lock().mgmt.len() == sent,
+            "offered, not answered"
+        );
+        m.sa_query_rx(&request);
+        block(m.poll());
+        ensure!(
+            w.lock().mgmt.last() == Some(&mac::sec::build_sa_query(&OWN, &BSSID, 1, [1, 2])),
+            "answered when no program took it"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_sa_query_after_userspace
 );
 
 /// The ROC scan goes through `ath11k_wmi_start_scan_init` like any other:

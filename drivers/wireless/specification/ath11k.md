@@ -3223,7 +3223,16 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   sender without a station entry only Public and Self-Protected Action frames
   are (`ieee80211_accept_frame`, `ieee80211_rx_h_action`). In AP
   and GO mode hostapd's REGISTER_FRAME and FRAME are accepted
-  (`supports_ap_userspace_mlme`); FRAME from a station or P2P client is not.
+  (`supports_ap_userspace_mlme`). FRAME of a station or P2P client
+  (`supports_station_mgmt_tx`) follows `ieee80211_mgmt_tx`: to its AP on the
+  operating channel, or with `offchannel_ok` on another one, where the vdev
+  stays for `duration` (at least 10 ms, `Mac::remain_for_frame`) and
+  FRAME_WAIT_CANCEL reports the end; the command of that name ends it early.
+  A further frame on that channel shares the stay, which then lasts for its
+  wait too (`Mac::join_remain_on_channel`), and has its own FRAME_WAIT_CANCEL.
+  An SA Query Request goes to a program that registered for it, and is
+  answered by the kernel when none takes it
+  (`ieee80211_rx_h_action_post_userspace`).
   EAPOL (`Mac::take_control_port_rx`) goes to the connection owner as
   CONTROL_PORT_FRAME, or up the netdev with DA = our address
   (PF_PACKET / l2_packet); requested CONTROL_PORT_FRAME TX carries its

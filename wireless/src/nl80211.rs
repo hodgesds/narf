@@ -625,6 +625,28 @@ pub fn notify_remain_on_channel(
     duration_ms: u32,
     started: bool,
 ) {
+    let (command, duration_ms) = if started {
+        (55, Some(duration_ms))
+    } else {
+        (56, None)
+    };
+    notify_off_channel(name, command, cookie, frequency_mhz, duration_ms);
+}
+
+/// `cfg80211_tx_mgmt_expired`: the stay on the channel of the FRAME sent under
+/// `cookie` ended (NL80211_CMD_FRAME_WAIT_CANCEL as an event).
+pub fn notify_frame_wait_expired(name: &str, cookie: u64, frequency_mhz: u32) {
+    notify_off_channel(name, 67, cookie, frequency_mhz, None);
+}
+
+/// `nl80211_send_remain_on_chan_event`.
+fn notify_off_channel(
+    name: &str,
+    command: u8,
+    cookie: u64,
+    frequency_mhz: u32,
+    duration_ms: Option<u32>,
+) {
     let Some(ifindex) = narf_net::netlink_route::ifindex_for_name(name) else {
         return;
     };
@@ -642,27 +664,22 @@ pub fn notify_remain_on_channel(
         NL80211_ATTR_WDEV,
         &control::station::wdev_id(wiphy, ifindex).to_ne_bytes(),
     );
+    push_attr(
+        &mut attrs,
+        NL80211_ATTR_WIPHY_FREQ,
+        &frequency_mhz.to_ne_bytes(),
+    );
+    // NL80211_ATTR_WIPHY_CHANNEL_TYPE: NL80211_CHAN_NO_HT.
+    push_attr(&mut attrs, 39, &0u32.to_ne_bytes());
     push_attr(&mut attrs, NL80211_ATTR_COOKIE, &cookie.to_ne_bytes());
-    if started {
-        push_attr(
-            &mut attrs,
-            NL80211_ATTR_WIPHY_FREQ,
-            &frequency_mhz.to_ne_bytes(),
-        );
-        push_attr(
-            &mut attrs,
-            NL80211_ATTR_DURATION,
-            &duration_ms.to_ne_bytes(),
-        );
+    if let Some(ms) = duration_ms {
+        push_attr(&mut attrs, NL80211_ATTR_DURATION, &ms.to_ne_bytes());
     }
     narf_net::netlink_generic::publish_event(
         NL80211_FAMILY_ID,
         19,
         net.net_ns_id,
-        GenlReply {
-            command: if started { 55 } else { 56 },
-            attrs,
-        },
+        GenlReply { command, attrs },
     );
 }
 
@@ -1535,6 +1552,7 @@ fn wiphy_attrs(
             command_list.push(58); // REGISTER_FRAME.
         }
         if legacy
+            || iface.supports_station_mgmt_tx()
             || iface.async_radio_management_tx_control()
             || p2p_netdev && iface.async_p2p_netdev_management_tx_control()
         {

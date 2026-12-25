@@ -1592,6 +1592,11 @@ struct Pending {
     registered_mgmt_rx: VecDeque<RegisteredMgmtRx>,
     /// Started / expired remain-on-channel notifications.
     roc_events: VecDeque<RemainOnChannelEvent>,
+    /// Cookie and channel of userspace frames whose stay on their channel
+    /// ended.
+    expired_frame_waits: Vec<(u64, u32)>,
+    /// Cookies of further frames that share the stay in progress.
+    joined_frame_waits: Vec<u64>,
     /// Started / completed local AP/GO CSA notifications.
     ap_channel_switch_events: VecDeque<ApChannelSwitchEvent>,
     /// Started / completed / aborted local AP HE BSS-color transitions.
@@ -1723,6 +1728,9 @@ struct RocCtx {
     started: bool,
     /// `complete(&ar->scan.on_channel)`: FOREIGN_CHAN reported `roc_freq`.
     on_channel: bool,
+    /// `IEEE80211_ROC_TYPE_MGMT_TX`: the stay belongs to a userspace frame
+    /// and `cookie` is that frame's.
+    frame: bool,
 }
 
 /// HMAC-SHA1 for the PSK AKM's PRF and MIC.
@@ -1797,6 +1805,9 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     hw_rate_code: u32,
     link: Option<Link>,
     mlme_wait: Option<MlmeWait>,
+    /// The runtime hands an SA Query Request to userspace first and brings
+    /// it back ([`Self::sa_query_rx`]) when no program took it.
+    sa_query_after_userspace: bool,
     /// BSSID displaced by an external-SME authentication. It survives the
     /// necessary firmware teardown of that old peer until ASSOCIATE consumes
     /// `NL80211_ATTR_PREV_BSSID` for the Reassociation Request.
@@ -2092,6 +2103,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             hw_rate_code: 0,
             link: None,
             mlme_wait: None,
+            sa_query_after_userspace: false,
             mlme_prev_bssid: None,
             disconnect: None,
             sup: None,
@@ -3316,6 +3328,18 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// lock inversion with generic-netlink delivery.
     pub fn take_remain_on_channel_events(&mut self) -> Vec<RemainOnChannelEvent> {
         self.pending.roc_events.drain(..).collect()
+    }
+
+    /// Drain `cfg80211_tx_mgmt_expired`: cookie and channel (MHz) of the frames
+    /// whose stay on their channel ended.
+    pub fn take_expired_frame_waits(&mut self) -> Vec<(u64, u32)> {
+        core::mem::take(&mut self.pending.expired_frame_waits)
+    }
+
+    /// `ieee80211_rx_h_action_post_userspace` for SA Query: from now on the
+    /// caller offers each request to userspace before it is answered.
+    pub fn offer_sa_query_to_userspace(&mut self) {
+        self.sa_query_after_userspace = true;
     }
 
     /// Drain AP / GO CSA state transitions after releasing the MAC lock.
@@ -9992,13 +10016,25 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 self.scan.state = ScanState::Idle;
                 self.scan.deadline = None;
                 self.scan.completed = true;
+                let joined = core::mem::take(&mut self.pending.joined_frame_waits);
                 if let Some(roc) = roc.filter(|roc| roc.started) {
-                    self.pending.roc_events.push_back(RemainOnChannelEvent {
-                        cookie: roc.cookie,
-                        frequency_mhz: roc.frequency_mhz,
-                        duration_ms: roc.duration_ms,
-                        started: false,
-                    });
+                    let frequency_mhz = roc.frequency_mhz;
+                    if roc.frame {
+                        // ieee80211_roc_notify_destroy: cfg80211_tx_mgmt_expired.
+                        self.pending
+                            .expired_frame_waits
+                            .push((roc.cookie, frequency_mhz));
+                    } else {
+                        self.pending.roc_events.push_back(RemainOnChannelEvent {
+                            cookie: roc.cookie,
+                            frequency_mhz,
+                            duration_ms: roc.duration_ms,
+                            started: false,
+                        });
+                    }
+                    self.pending
+                        .expired_frame_waits
+                        .extend(joined.into_iter().map(|cookie| (cookie, frequency_mhz)));
                 }
             }
         }
@@ -10277,7 +10313,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     && f[frame::MGMT_HDR_LEN] == sec::WLAN_CATEGORY_SA_QUERY
                 {
                     self.queue_registered_mgmt_rx(stype, &st, f);
-                    self.sa_query_rx(f);
+                    // ieee80211_rx_h_action_post_userspace: a request is
+                    // answered here only when no program took it.
+                    if !self.sa_query_after_userspace || !sec::is_sa_query_request(f) {
+                        self.sa_query_rx(f);
+                    }
                     return;
                 }
                 if hdr.sa != l.bss.bssid
@@ -10855,6 +10895,41 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         frequency_mhz: u32,
         duration_ms: u32,
     ) -> Result<(), MacError> {
+        self.start_roc(cookie, frequency_mhz, duration_ms, false)
+            .await
+    }
+
+    /// `ieee80211_start_roc_work` with a frame: stay on `frequency_mhz` for
+    /// the userspace frame `cookie` and the answers to it. At least 10 ms,
+    /// also for a frame that asks for no wait.
+    pub async fn remain_for_frame(
+        &mut self,
+        cookie: u64,
+        frequency_mhz: u32,
+        wait_ms: u32,
+    ) -> Result<(), MacError> {
+        self.start_roc(cookie, frequency_mhz, wait_ms.max(10), true)
+            .await
+    }
+
+    /// `ieee80211_coalesce_hw_started_roc`: the userspace frame `cookie` goes
+    /// out during the stay in progress, which lasts for its answers too. The
+    /// firmware leaves after 10 s in any case.
+    pub fn join_remain_on_channel(&mut self, cookie: u64, wait_ms: u32) {
+        let until = self.wmi.now_ms() + u64::from(wait_ms.max(10));
+        if let Some(deadline) = self.scan.deadline.as_mut() {
+            *deadline = (*deadline).max(until);
+        }
+        self.pending.joined_frame_waits.push(cookie);
+    }
+
+    async fn start_roc(
+        &mut self,
+        cookie: u64,
+        frequency_mhz: u32,
+        duration_ms: u32,
+        frame: bool,
+    ) -> Result<(), MacError> {
         const MAX_REMAIN_ON_CHANNEL_MS: u32 = 5000;
         if duration_ms == 0 || duration_ms > MAX_REMAIN_ON_CHANNEL_MS {
             return fail(
@@ -10904,6 +10979,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 duration_ms,
                 started: false,
                 on_channel: false,
+                frame,
             }),
         };
         // ath11k_wmi_start_scan_init, as for every scan: medium priority
@@ -10942,12 +11018,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // STARTED, before the on-channel wait below.
         let roc = self.scan.roc.as_mut().unwrap();
         roc.started = true;
-        self.pending.roc_events.push_back(RemainOnChannelEvent {
-            cookie,
-            frequency_mhz,
-            duration_ms,
-            started: true,
-        });
+        if !frame {
+            self.pending.roc_events.push_back(RemainOnChannelEvent {
+                cookie,
+                frequency_mhz,
+                duration_ms,
+                started: true,
+            });
+        }
         // `wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ)`: the
         // FOREIGN_CHAN event for `roc_freq` says firmware is on the
         // channel. Without it Linux stops the scan and fails with
@@ -10975,9 +11053,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_mac_op_cancel_remain_on_channel`: cancel only the matching
-    /// cookie; scan completion produces the normal ROC-expired event.
-    pub async fn cancel_remain_on_channel(&mut self, cookie: u64) -> Result<(), MacError> {
-        if self.scan.roc.is_none_or(|roc| roc.cookie != cookie) {
+    /// cookie, a remain-on-channel request's or a frame's (`frame`); scan
+    /// completion produces the normal ROC-expired event.
+    pub async fn cancel_remain_on_channel(
+        &mut self,
+        cookie: u64,
+        frame: bool,
+    ) -> Result<(), MacError> {
+        if !self.has_remain_on_channel(cookie, frame) {
             return fail(
                 step::ROC_CANCEL,
                 cookie as u32,
@@ -11008,8 +11091,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             .is_some_and(|channel| channel.flags & chan_flag::DISABLED == 0)
     }
 
-    pub fn has_remain_on_channel(&self, cookie: u64) -> bool {
-        self.scan.roc.is_some_and(|roc| roc.cookie == cookie)
+    /// `ieee80211_cancel_roc`'s search: a remain-on-channel request and a
+    /// frame's stay (`frame`) are cancelled by their own command only.
+    pub fn has_remain_on_channel(&self, cookie: u64, frame: bool) -> bool {
+        self.scan
+            .roc
+            .is_some_and(|roc| roc.cookie == cookie && roc.frame == frame)
+            || frame && self.pending.joined_frame_waits.contains(&cookie)
     }
 
     /// `WirelessNetIface::scan` semantics: a cfg80211 scan of explicit
