@@ -78,9 +78,11 @@ use crate::i2c_hid_touch::{
 mod battery;
 mod codes;
 mod keys;
+mod microsoft;
 mod scroll;
 mod special;
 pub mod tests;
+mod wheels;
 
 use battery::Battery;
 use scroll::Multiplier;
@@ -295,6 +297,8 @@ enum Target {
     Charge,
     /// Whether the battery is charging.
     Charging,
+    /// For the device's own driver ([`Special::event`]) to say.
+    Vendor,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -332,6 +336,8 @@ struct Draft {
     leds: Vec<Led>,
     /// Its keys repeat (`EV_REP`).
     repeats: bool,
+    /// Usages that would have the same code all have it.
+    repeated_usages: bool,
 }
 
 impl Draft {
@@ -554,7 +560,7 @@ impl Draft {
     /// The code for a second usage that would have `code` too: none, or the
     /// next free one for a device whose usages repeat on purpose.
     fn spare(&self, code: u16, last: u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
-        if !taken(code) {
+        if self.repeated_usages || !taken(code) {
             return Some(code);
         }
         if self.flags & quirks::INCREMENT_USAGE_ON_DUPLICATE == 0 {
@@ -1171,6 +1177,7 @@ impl Draft {
             keymap: Keymap::new(),
             leds: Vec::new(),
             repeats: false,
+            repeated_usages: false,
         }
     }
 }
@@ -1640,7 +1647,7 @@ impl<'a> Frame<'a> {
         }
         let (min, max) = (layout.logical_min, layout.logical_max);
         match usage.target {
-            Target::Nothing => return,
+            Target::Nothing | Target::Vendor => return,
             Target::Charge => {
                 if let Some(battery) = self.battery {
                     battery.update(value);
@@ -1699,7 +1706,7 @@ impl<'a> Frame<'a> {
             return;
         }
         match usage.target {
-            Target::Nothing | Target::Hat | Target::Charge | Target::Charging => {}
+            Target::Nothing | Target::Vendor | Target::Hat | Target::Charge | Target::Charging => {}
             Target::Key(code) => self.key(layout, usage.hid, code, value != 0),
             Target::Fixed(code) => self.press(layout, usage.hid, code, value != 0),
             Target::Rel(code) => self.emit(EventType::Rel, code, value),
@@ -1841,6 +1848,14 @@ impl<'a> Frame<'a> {
         self.press(layout, hid, code, pressed);
         if pressed {
             self.node.settle_press(hid, default, code);
+        }
+    }
+
+    /// `input_report_key`, for a key that no scancode stands for.
+    fn report_key(&mut self, code: u16, pressed: bool) {
+        if self.node.is_key_down(code) != pressed {
+            self.emit(EventType::Key, code, i32::from(pressed));
+            console(code, pressed);
         }
     }
 

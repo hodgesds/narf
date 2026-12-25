@@ -14,7 +14,8 @@
 //! From Linux `drivers/hid/`: `hid-asus.c`, `hid-cherry.c`, `hid-chicony.c`,
 //! `hid-lenovo.c`, `hid-lg.c`, `hid-monterey.c`, `hid-petalynx.c`,
 //! `hid-samsung.c`, `hid-sunplus.c`, `hid-topseed.c` and `hid-zydacron.c`;
-//! adapted December 2026.
+//! adapted December 2026. Microsoft's are in [`microsoft`], and what is odd
+//! about wheels and buttons in [`wheels`](super::wheels).
 
 use alloc::boxed::Box;
 
@@ -23,6 +24,8 @@ use narf_hid::quirks::{self, Id, BUS_BLUETOOTH, BUS_USB};
 use narf_input::hid_device::HidInfo;
 
 use super::codes::*;
+use super::microsoft;
+use super::wheels::{ButtonKeyboard, Repeating, ScrollPoint, TiltWheel};
 use super::{full, Draft, Frame, Target, Usage, BUTTON, CONSUMER, KEYBOARD as KEYBOARD_PAGE};
 
 /// `struct hid_driver`, as far as input goes. A device has one, or none.
@@ -395,9 +398,21 @@ pub(super) fn of(info: &HidInfo) -> Option<Box<dyn Special>> {
     if !quirks::takes_special_driver(id) {
         return None;
     }
+    if id.vendor == 0x045e {
+        if let Some(driver) = microsoft::of(id) {
+            return Some(Box::new(driver));
+        }
+    }
     match (id.bus, id.vendor, id.product) {
         (BUS_USB, 0x17ef, 0x6062) => Some(Box::new(ThinkPadTablet { ultrabook: true })),
         (BUS_USB, 0x17ef, 0x60a3 | 0x60b5) => Some(Box::new(ThinkPadTablet { ultrabook: false })),
+        (BUS_USB, 0x04b3, 0x3100 | 0x3103 | 0x3105 | 0x3108 | 0x3109)
+        | (BUS_USB, 0x17ef, 0x6049) => Some(Box::new(ScrollPoint)),
+        (BUS_USB, 0x046d, 0xc30a | 0xc512) => Some(Box::new(ButtonKeyboard)),
+        (BUS_USB, 0x046d, 0xc704) | (BUS_USB, 0x045e, 0x076c) => Some(Box::new(Repeating)),
+        (BUS_USB, 0x09da, 0x0006) => Some(Box::new(TiltWheel::by_button(7))),
+        (BUS_USB, 0x09da, 0x000a | 0x001a | 0x022b) => Some(Box::new(TiltWheel::by_orientation())),
+        (BUS_USB, 0x04b4, 0x0001) => Some(Box::new(TiltWheel::by_button(5))),
         // The keys are on the second interface.
         (BUS_USB, 0x0419, 0x0600) if !info.phys.ends_with("/input1") => None,
         _ => ROWS

@@ -1089,6 +1089,67 @@ fn smoke_hid_special_keys_by_table() -> TestResult {
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_keys_by_table);
 
+fn smoke_hid_special_microsoft_keyboard() -> TestResult {
+    run(|| {
+        let rig = usb(
+            0x045e,
+            0x00db,
+            controls(&[
+                (0xff00, 0xff00),
+                (0xff00, 0xff01),
+                (0xff00, 0xff05),
+                (0x000c, 0x29d),
+            ]),
+        );
+        let client = rig.client(0)?;
+        // KEY_KPLEFTPAREN, and the wheel two steps up.
+        check(
+            rig.after(&client, &[0x02, 0x21, 0, 0]) == [(EV_KEY, 179, 1), (EV_REL, 8, 2), SYN],
+            "the keypad's keys are bits, the wheel a direction and a speed",
+        )?;
+        check(
+            rig.after(&client, &[0, 0x1f, 0x01, 0])
+                == [(EV_KEY, 179, 0), (EV_REL, 8, -1), (EV_KEY, 184, 1), SYN],
+            "the first favorites key is F14",
+        )?;
+        check(
+            rig.after(&client, &[0, 0, 0, 1])
+                == [(EV_KEY, 184, 0), scan(0xc_029d), (EV_KEY, 148, 1), SYN],
+            "it is released, and Office Home is KEY_PROG1",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_special_microsoft_keyboard
+);
+
+/// A mouse with one wheel usage for both of its wheels.
+fn smoke_hid_special_tilt_wheel() -> TestResult {
+    run(|| {
+        // Buttons 1 to 8 and a wheel, as Cypress's 04b4:0001.
+        let rig = usb(
+            0x04b4,
+            0x0001,
+            vec![
+                0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00,
+                0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81,
+                0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0,
+            ],
+        );
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[0, 1]) == [(EV_REL, 8, 1), (EV_REL, 0x0b, 120), SYN],
+            "the wheel",
+        )?;
+        check(
+            rig.after(&client, &[0x10, 1]) == [(EV_REL, 6, 1), (EV_REL, 0x0c, 120), SYN],
+            "with the fifth button it is the horizontal one, and that is no button",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_special_tilt_wheel);
+
 /// ThinkPad Ultrabook Keyboard: sixteen keys of one usage, each known by its
 /// place.
 fn smoke_hid_special_keys_by_place() -> TestResult {
