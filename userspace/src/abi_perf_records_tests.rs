@@ -765,6 +765,7 @@ kernel_test_in!(
 
 /// `perf_callchain_deferred_output`: an event of the task gets the frames under
 /// their cookie, and so does one of its CPU that is among `pmu_sb_events`.
+#[cfg(feature = "kernel-test")]
 fn smoke_abi_perf_deferred_callchain_record() -> TestResult {
     use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DEFER_OUTPUT, PERF_RECORD_CALLCHAIN_DEFERRED};
     const COOKIE: u64 = 0x5_0000_0001;
@@ -810,6 +811,7 @@ fn smoke_abi_perf_deferred_callchain_record() -> TestResult {
         Ok(())
     })
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_deferred_callchain_record
@@ -817,6 +819,7 @@ kernel_test_in!(
 
 /// `perf_event_text_poke_output`: the address, both lengths and both texts,
 /// filled up to a whole word.
+#[cfg(feature = "kernel-test")]
 fn smoke_abi_perf_text_poke_record() -> TestResult {
     use narf_linux_perf_uapi::{
         PERF_ATTR_FLAG_TEXT_POKE, PERF_RECORD_MISC_KERNEL, PERF_RECORD_TEXT_POKE,
@@ -848,6 +851,7 @@ fn smoke_abi_perf_text_poke_record() -> TestResult {
         Ok(())
     })
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_text_poke_record);
 
 /// `perf_try_init_event` looks at the registers once the PMU has the event: a
@@ -971,6 +975,7 @@ kernel_test_in!(
 
 /// `perf_event_throttle` stops every event of the group: a CPU's software event
 /// and its clock count nothing of what comes before the next tick.
+#[cfg(feature = "kernel-test")]
 fn smoke_abi_perf_throttled_group_stands_still() -> TestResult {
     with_setup(|| {
         let cpu = narf_lib::percpu::current_cpu() as i32;
@@ -998,6 +1003,7 @@ fn smoke_abi_perf_throttled_group_stands_still() -> TestResult {
         Ok(())
     })
 }
+#[cfg(feature = "kernel-test")]
 kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_throttled_group_stands_still
