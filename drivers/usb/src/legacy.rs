@@ -61,9 +61,9 @@
 //! A per-controller supervisor task polls root-hub ports (and
 //! hub downstream ports), debounces connects, resets, assigns
 //! addresses, reads descriptors, sets the configuration and
-//! dispatches: hubs are walked by the supervisor itself, boot
-//! keyboard/mouse interfaces are pumped into the input stack,
-//! and everything else is offered to the USB class-driver
+//! dispatches: hubs are walked by the supervisor itself, HID
+//! interfaces bind through usbhid ([`crate::hid::raw`]) as they do
+//! on xHCI, and everything else is offered to the USB class-driver
 //! registry with a [`crate::device::USBDevice`], exactly as the
 //! xHCI cascade offers it. Disconnect detaches class bindings
 //! (`dispatch_unbind`), tears the endpoint queues out of the
@@ -82,6 +82,8 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
@@ -3479,18 +3481,14 @@ fn level_in(devices: &BTreeMap<u8, Device>, slot: u8) -> u32 {
     level
 }
 
-enum HidBinding {
-    Keyboard(crate::hid::BootKeyboard),
-    Mouse(crate::hid::mouse::BootMouse),
-}
-
 struct Bound {
     usb: crate::device::USBDevice,
     root_port: u8,
     #[allow(dead_code)]
     parent: Option<(u8, u8)>,
     hub_ports: Option<u8>,
-    hid: Option<(HidBinding, u8)>, // binding + interrupt dci
+    /// Its port on the root hub, and the hub ports after it (`devpath`).
+    devpath: String,
     /// Downstream slots by hub port.
     children: BTreeMap<u8, u8>,
     /// Hub ports released/failed, with retry tick (ms).
@@ -3739,13 +3737,15 @@ async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<crate::hub::Hu
     crate::hub::HubDescriptor::decode(buf.get(..n)?)
 }
 
-/// Dispatch an enumerated device: hub walk, boot HID pump, or
+/// Dispatch an enumerated device: hub walk, HID interfaces, and
 /// the class-driver registry.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     controller: &Arc<LegacyController>,
     slot: u8,
     root_port: u8,
     parent: Option<(u8, u8)>,
+    devpath: String,
     speed: PortSpeed,
     descriptor: [u8; 18],
     cfg: Vec<u8>,
@@ -3770,7 +3770,7 @@ async fn dispatch(
         root_port,
         parent,
         hub_ports: None,
-        hid: None,
+        devpath,
         children: BTreeMap::new(),
         hub_retry: BTreeMap::new(),
     };
@@ -3807,44 +3807,17 @@ async fn dispatch(
             return bound;
         }
     }
-    // Boot keyboard / mouse: pump reports in the supervisor.
-    if let Ok((iface, ep)) = crate::hid::find_boot_keyboard(&cfg) {
-        let dci = ep.dci();
-        let _ = bound
-            .usb
-            .control_out(0x21, 0x0B, 0, u16::from(iface), &[])
-            .await;
-        let _ = bound
-            .usb
-            .control_out(0x21, 0x0A, 0, u16::from(iface), &[])
-            .await;
-        if bound.usb.arm_interrupt_in(dci, 8).is_ok() {
-            let identity = narf_input::evdev::InputId::new(
-                narf_input::evdev::bus::USB,
-                vid,
-                pid,
-                u16::from_le_bytes([descriptor[12], descriptor[13]]),
-            );
-            let kbd = crate::hid::BootKeyboard::from_configured_endpoint(
-                slot, iface, dci, parent, identity,
-            );
-            bound.hid = Some((HidBinding::Keyboard(kbd), dci));
-            return bound;
-        }
-    }
-    if let Ok((iface, ep)) = crate::hid::mouse::find_boot_mouse(&cfg) {
-        let dci = ep.dci();
-        let _ = bound
-            .usb
-            .control_out(0x21, 0x0B, 0, u16::from(iface), &[])
-            .await;
-        if bound.usb.arm_interrupt_in(dci, 8).is_ok() {
-            let mouse = crate::hid::mouse::BootMouse::from_configured_endpoint(
-                slot, iface, dci, parent, vid, pid,
-            );
-            bound.hid = Some((HidBinding::Mouse(mouse), dci));
-            return bound;
-        }
+    let hid = crate::hid::raw::bind_legacy(
+        &bound.usb,
+        controller.bus_addr(),
+        &descriptor,
+        &cfg,
+        &bound.devpath,
+        parent,
+    )
+    .await;
+    if hid > 0 && crate::hid::raw::is_only_hid(&cfg) {
+        return bound;
     }
     // Class-driver registry (rtl8xxxu, module drivers, ...).
     let dev = Arc::new(bound.usb.clone());
@@ -3866,12 +3839,8 @@ async fn detach_bound(
     for child in children {
         Box::pin(detach_bound(controller, bound, child)).await;
     }
-    if let Some(mut b) = bound.remove(&slot) {
-        if let Some((HidBinding::Mouse(mouse), _)) = &b.hid {
-            mouse.unregister_evdev();
-        }
-        // Drop HID binding (keyboard drop unregisters evdev).
-        b.hid = None;
+    if bound.remove(&slot).is_some() {
+        crate::hid::raw::detach(controller.id, slot);
         crate::class_registry::dispatch_unbind(controller.id, slot);
         controller.remove_device(slot).await;
         log_line(format_args!(
@@ -3895,34 +3864,7 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
     let mut root_retry: BTreeMap<u8, u64> = BTreeMap::new();
     loop {
         controller.reap();
-        // HID pump.
-        for b in bound.values_mut() {
-            if let Some((hid, dci)) = &mut b.hid {
-                let dci = *dci;
-                let mut buf = [0u8; 8];
-                match b.usb.poll_interrupt_in(dci, &mut buf) {
-                    Ok(Some(n)) => {
-                        match hid {
-                            HidBinding::Keyboard(kbd) => {
-                                let mut report = [0u8; 8];
-                                report[..n.min(8)].copy_from_slice(&buf[..n.min(8)]);
-                                kbd.translate_report(crate::hid::KbdReport::from_bytes(report));
-                            }
-                            HidBinding::Mouse(mouse) => {
-                                mouse.translate_report(crate::hid::mouse::MouseReport::from_bytes(
-                                    &buf[..n.min(8)],
-                                ));
-                            }
-                        }
-                        let _ = b.usb.arm_interrupt_in(dci, 8);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let _ = b.usb.arm_interrupt_in(dci, 8);
-                    }
-                }
-            }
-        }
+        crate::hid::raw::pump_legacy(controller.id).await;
         // Root disconnects.
         let mut gone: Vec<(u8, u8)> = Vec::new();
         for (port, slot) in &root_slot {
@@ -3978,8 +3920,17 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                     .await
                     {
                         Some((slot, descriptor, cfg)) => {
-                            let b = dispatch(&controller, slot, port, None, speed, descriptor, cfg)
-                                .await;
+                            let b = dispatch(
+                                &controller,
+                                slot,
+                                port,
+                                None,
+                                format!("{port}"),
+                                speed,
+                                descriptor,
+                                cfg,
+                            )
+                            .await;
                             bound.insert(slot, b);
                             root_slot.insert(port, slot);
                         }
@@ -4071,11 +4022,16 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
                 };
                 match result {
                     Some((slot, descriptor, cfg)) => {
+                        let devpath = bound.get(&hub_slot).map_or_else(
+                            || format!("{port}"),
+                            |hub| format!("{}.{port}", hub.devpath),
+                        );
                         let b = dispatch(
                             &controller,
                             slot,
                             root_port,
                             Some((hub_slot, port)),
+                            devpath,
                             speed,
                             descriptor,
                             cfg,

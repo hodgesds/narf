@@ -2,26 +2,29 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Raw HID over USB: the usbhid half of hidraw.
+//! usbhid: HID devices on USB, whatever host controller they are on (Linux
+//! `drivers/hid/usbhid/hid-core.c`).
 //!
-//! Linux binds usbhid to every HID-class interface. Each becomes a
-//! `hid_device`, and every input report it receives reaches hidraw.
-//! Here, an interface no in-kernel input binder claimed binds through
-//! [`bind_interface`]. FIDO authenticators (page 0xF1D0) are the main
-//! case: no input mapping exists for them, and raw access through
-//! `/dev/hidrawN` is how browsers and libfido2 reach them.
+//! Every HID-class interface that no driver of its own took binds through
+//! [`bind_interface`] (xHCI) or [`bind_legacy`] (EHCI, OHCI and UHCI). The
+//! binding:
 //!
-//! The binding:
-//!
+//! - leaves devices alone that no HID driver is for ([`quirks::ignored`]);
 //! - registers a [`narf_input::hid_device`] device with usbhid's
 //!   identity (name, phys, uniq, bcdHID, country) and the report
-//!   descriptor;
+//!   descriptor, corrected for the devices that need it
+//!   ([`narf_hid::fixup`]);
+//! - offers it to hid-generic, which makes evdev nodes of keyboards, mice,
+//!   game pads and the like. FIDO authenticators (page 0xF1D0) have none, and
+//!   raw access through `/dev/hidrawN` is how browsers and libfido2 reach
+//!   them;
 //! - pumps its interrupt-IN endpoint into `report_in`;
 //! - serves output and get/set report requests ([`UsbHidTransport`],
 //!   `usbhid_output_report` / `usbhid_raw_request`).
 //!
-//! Interfaces bound by an input binder (boot keyboard, mouse, …)
-//! publish through the same registry from their own pumps.
+//! Interfaces that a driver of their own has bound (touch pads, tablets, a
+//! boot keyboard whose descriptor cannot be used) publish through the same
+//! registry from their own pumps.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -30,11 +33,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use async_trait::async_trait;
+use narf_hid::quirks::{self, Id};
+use narf_hid::{FieldKind, ReportDescriptor};
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::device::{USBDevice, UsbError};
 use crate::usbdev::{Owner, UsbDev};
-use crate::xhci::{EndpointConfig, EndpointKind, Xhci, XhciError, USB_REQ_GET_DESCRIPTOR};
+use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed, Xhci, USB_REQ_GET_DESCRIPTOR};
 
 const HID_INTERFACE_CLASS: u8 = 0x03;
 const HID_DT_HID: u8 = 0x21;
@@ -57,6 +64,8 @@ const OUT_TIMEOUT_NS: u64 = 5_000_000_000;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HidInterface {
     pub number: u8,
+    pub subclass: u8,
+    pub protocol: u8,
     /// `bcdHID` from the HID class descriptor.
     pub bcd_hid: u16,
     pub country: u8,
@@ -105,7 +114,6 @@ pub fn parse_interface(cfg: &[u8], offset: usize) -> Option<HidInterface> {
                         EndpointKind::InterruptOut
                     },
                     interval: cfg[at + 6],
-
                     companion: None,
                 };
                 if addr & 0x80 != 0 {
@@ -121,6 +129,8 @@ pub fn parse_interface(cfg: &[u8], offset: usize) -> Option<HidInterface> {
     let (bcd_hid, country, report_len) = hid?;
     Some(HidInterface {
         number,
+        subclass: head[6],
+        protocol: head[7],
         bcd_hid,
         country,
         report_len,
@@ -147,46 +157,50 @@ pub fn hid_interface_offsets(cfg: &[u8]) -> Vec<usize> {
     out
 }
 
-/// `hid_find_max_report(hid, HID_INPUT_REPORT, &insize)`: the longest
-/// input report in bytes, counting the report-ID byte when the device
-/// numbers its reports.
-pub fn max_input_report(report_desc: &[u8]) -> usize {
-    let Ok(desc) = narf_hid::parse(report_desc) else {
-        return 0;
-    };
-    let mut per_id: Vec<(u8, u32)> = Vec::new();
-    for f in &desc.fields {
-        if f.kind != narf_hid::FieldKind::Input {
-            continue;
-        }
-        let end = f.bit_offset + f.report_size * f.report_count;
-        match per_id.iter_mut().find(|(id, _)| *id == f.report_id) {
-            Some((_, bits)) => *bits = (*bits).max(end),
-            None => per_id.push((f.report_id, end)),
-        }
+impl HidInterface {
+    /// `USB_INTERFACE_SUBCLASS_BOOT` with the protocol of a keyboard or a
+    /// mouse.
+    fn is_boot_device(&self) -> bool {
+        self.subclass == 1 && matches!(self.protocol, 1 | 2)
     }
-    let numbered = usize::from(desc.has_report_ids);
-    per_id
+}
+
+/// Whether `cfg` has nothing but HID interfaces.
+pub(crate) fn is_only_hid(cfg: &[u8]) -> bool {
+    crate::usbdev::interfaces_of(cfg)
         .iter()
-        .map(|&(_, bits)| (bits as usize).div_ceil(8) + numbered)
-        .max()
-        .unwrap_or(0)
+        .all(|i| i.class == HID_INTERFACE_CLASS)
+}
+
+/// `hid_find_max_report(hid, HID_INPUT_REPORT, &insize)`: the longest
+/// input report in bytes, counting the report-ID byte of a numbered one.
+pub fn max_input_report(report_desc: &[u8]) -> usize {
+    narf_hid::parse(report_desc).map_or(0, |desc| desc.max_report_len(FieldKind::Input))
 }
 
 /// usbhid's `hid->name`: manufacturer and product, else `HID vvvv:pppp`.
 pub fn hid_name(dev: &UsbDev) -> String {
-    let mut name = String::new();
-    if let Some(m) = &dev.manufacturer {
-        name.push_str(m);
-    }
-    if let Some(p) = &dev.product {
+    name_of(
+        dev.manufacturer.as_deref(),
+        dev.product.as_deref(),
+        (dev.vendor(), dev.product_id()),
+    )
+}
+
+pub(super) fn name_of(
+    manufacturer: Option<&str>,
+    product: Option<&str>,
+    ids: (u16, u16),
+) -> String {
+    let mut name = String::from(manufacturer.unwrap_or(""));
+    if let Some(p) = product {
         if !name.is_empty() {
             name.push(' ');
         }
         name.push_str(p);
     }
     if name.is_empty() {
-        name = format!("HID {:04x}:{:04x}", dev.vendor(), dev.product_id());
+        name = format!("HID {:04x}:{:04x}", ids.0, ids.1);
     }
     truncate_to(&mut name, 127);
     name
@@ -204,14 +218,22 @@ fn truncate_to(s: &mut String, max: usize) {
 
 /// `usb_make_path` + `/input<n>`: `usb-<hcd bus name>-<devpath>/input<n>`.
 pub fn hid_phys(pci_slot: &str, dev: &UsbDev, iface: u8) -> String {
-    let mut phys = format!("usb-{}-{}/input{}", pci_slot, dev.devpath, iface);
+    phys_of(pci_slot, &dev.devpath, iface)
+}
+
+pub(super) fn phys_of(bus_name: &str, devpath: &str, iface: u8) -> String {
+    let mut phys = format!("usb-{bus_name}-{devpath}/input{iface}");
     truncate_to(&mut phys, 63);
     phys
 }
 
 /// The xHCI's PCI slot name (`0000:c6:00.4`), the HCD's `bus_name`.
 pub fn pci_slot_name(xhci: &Xhci) -> String {
-    match xhci.bus_addr() {
+    bus_name(xhci.bus_addr())
+}
+
+pub(super) fn bus_name(controller: narf_bus::BusAddr) -> String {
+    match controller {
         narf_bus::BusAddr::Pcie(a) => format!(
             "{:04x}:{:02x}:{:02x}.{}",
             a.segment, a.bus, a.device, a.function
@@ -238,34 +260,52 @@ pub fn interface_sysfs_path(xhci: &Xhci, dev: &UsbDev, config: u8, iface: u8) ->
     format!("{pci}/usb{}/{name}/{name}:{config}.{iface}", dev.busnum)
 }
 
-fn io_error(e: XhciError) -> HidIoError {
+fn io_error(e: UsbError) -> HidIoError {
     match e {
-        XhciError::CmdFailed(6) => HidIoError::Stall,
-        XhciError::CmdFailed(0xFD) | XhciError::BadPort => HidIoError::NoDevice,
-        XhciError::CmdTimeout | XhciError::PortResetTimeout | XhciError::ResetTimeout => {
-            HidIoError::Timeout
-        }
+        UsbError::Stall => HidIoError::Stall,
+        UsbError::StaleSlot => HidIoError::NoDevice,
+        UsbError::Timeout => HidIoError::Timeout,
         _ => HidIoError::Io,
     }
 }
 
 /// The HID transport of one bound USB interface.
-#[derive(Debug)]
 pub struct UsbHidTransport {
-    controller: u8,
-    slot: u8,
-    generation: u64,
+    usb: USBDevice,
     iface: u8,
     out_ep: Option<EndpointConfig>,
+    /// `hdev->quirks`.
+    flags: u32,
+    /// Held for one transfer: the endpoint takes one at a time.
+    out_turn: Mutex<()>,
+}
+
+impl core::fmt::Debug for UsbHidTransport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UsbHidTransport")
+            .field("usb", &self.usb)
+            .field("iface", &self.iface)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UsbHidTransport {
-    fn xhci(&self) -> Result<Arc<Xhci>, HidIoError> {
-        let x = crate::xhci::controller_by_id(self.controller).ok_or(HidIoError::NoDevice)?;
-        if x.device_generation(self.slot) != Some(self.generation) {
-            return Err(HidIoError::NoDevice);
+    fn new(usb: USBDevice, iface: u8, out_ep: Option<EndpointConfig>, flags: u32) -> Self {
+        Self {
+            usb,
+            iface,
+            out_ep,
+            flags,
+            out_turn: Mutex::new(()),
         }
-        Ok(x)
+    }
+
+    fn device(&self) -> Result<&USBDevice, HidIoError> {
+        if self.usb.is_current() {
+            Ok(&self.usb)
+        } else {
+            Err(HidIoError::NoDevice)
+        }
     }
 }
 
@@ -274,10 +314,12 @@ impl HidTransport for UsbHidTransport {
     /// `usbhid_output_report`: interrupt OUT, a leading 0 report ID not
     /// sent but counted.
     async fn output_report(&self, data: &[u8]) -> Result<usize, HidIoError> {
+        if self.flags & quirks::NO_OUTPUT_REPORTS_ON_INTR_EP != 0 {
+            return Err(HidIoError::Unsupported);
+        }
         let Some(ep) = self.out_ep else {
             return Err(HidIoError::Unsupported);
         };
-        let xhci = self.xhci()?;
         let (payload, skipped) = match data.first() {
             Some(0) => (&data[1..], 1),
             _ => (data, 0),
@@ -286,16 +328,21 @@ impl HidTransport for UsbHidTransport {
             return Err(HidIoError::InvalidArgs);
         }
         let dci = ep.dci();
-        xhci.arm_interrupt_out(self.slot, dci, payload)
-            .map_err(io_error)?;
+        let _turn = self.out_turn.lock().await;
+        let usb = self.device()?;
+        usb.arm_interrupt_out(dci, payload).map_err(io_error)?;
         let deadline = now_ns().saturating_add(OUT_TIMEOUT_NS);
         loop {
-            match xhci.poll_interrupt_out(self.slot, dci, payload.len() as u32) {
+            match usb.poll_interrupt_out(dci, payload.len() as u32) {
                 Ok(Some(n)) => return Ok(n + skipped),
                 Ok(None) => {}
                 Err(e) => return Err(io_error(e)),
             }
             if now_ns() >= deadline {
+                if usb.is_legacy() {
+                    // Take the transfer back, so that the next one has room.
+                    let _ = usb.clear_endpoint_halt(ep.ep_addr).await;
+                }
                 return Err(HidIoError::Timeout);
             }
             narf_scheduler::yield_now().await;
@@ -312,61 +359,30 @@ impl HidTransport for UsbHidTransport {
         kind: ReportType,
         set: bool,
     ) -> Result<usize, HidIoError> {
-        let xhci = self.xhci()?;
+        let usb = self.device()?;
         if buf.is_empty() {
             return Err(HidIoError::InvalidArgs);
         }
         let value = (u16::from(kind.wire()) << 8) | u16::from(id);
         let index = u16::from(self.iface);
+        let without_id =
+            set && kind == ReportType::Output && self.flags & quirks::SKIP_OUTPUT_REPORT_ID != 0;
+        buf[0] = if without_id { 0 } else { id };
+        let skipped = usize::from(buf[0] == 0);
+        let wire = &mut buf[skipped..];
         let n = if set {
-            let (wire, skipped) = if buf[0] == 0 {
-                (&buf[1..], 1)
-            } else {
-                (&buf[..], 0)
-            };
-            let n = xhci
-                .control_out_generation(
-                    self.slot,
-                    self.generation,
-                    RT_CLASS_IFACE_OUT,
-                    HID_REQ_SET_REPORT,
-                    value,
-                    index,
-                    wire,
-                )
+            usb.control_out(RT_CLASS_IFACE_OUT, HID_REQ_SET_REPORT, value, index, wire)
                 .await
-                .map_err(io_error)?;
-            if n > 0 {
-                n + skipped
-            } else {
-                n
-            }
         } else {
-            buf[0] = id;
-            let (wire, skipped) = if id == 0 {
-                (&mut buf[1..], 1)
-            } else {
-                (&mut buf[..], 0)
-            };
-            let n = xhci
-                .control_in_generation(
-                    self.slot,
-                    self.generation,
-                    RT_CLASS_IFACE_IN,
-                    HID_REQ_GET_REPORT,
-                    value,
-                    index,
-                    wire,
-                )
+            usb.control_in(RT_CLASS_IFACE_IN, HID_REQ_GET_REPORT, value, index, wire)
                 .await
-                .map_err(io_error)?;
-            if n > 0 {
-                n + skipped
-            } else {
-                n
-            }
-        };
-        Ok(n)
+        }
+        .map_err(io_error)?;
+        Ok(if n > 0 { n + skipped } else { n })
+    }
+
+    fn quirks(&self) -> u32 {
+        self.flags
     }
 }
 
@@ -379,33 +395,249 @@ pub(crate) fn now_ns() -> u64 {
 struct RawBinding {
     controller: u8,
     slot: u8,
+    usb: USBDevice,
     /// `(parent hub slot, port)` behind a hub, kept out of idle suspend.
     hub_port: Option<(u8, u8)>,
     iface: u8,
-    in_dci: u8,
+    in_ep: EndpointConfig,
     in_len: u32,
     dev: Arc<HidDevice>,
 }
 
-static RAW: IrqSafeSpinLock<Vec<RawBinding>> = IrqSafeSpinLock::new(Vec::new());
+static RAW: IrqSafeSpinLock<Vec<Arc<RawBinding>>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The bindings that `wanted` says, out of the list.
+fn take(wanted: impl Fn(&RawBinding) -> bool) -> Vec<Arc<RawBinding>> {
+    let mut all = RAW.lock();
+    let (gone, keep) = core::mem::take(&mut *all)
+        .into_iter()
+        .partition(|b| wanted(b));
+    *all = keep;
+    gone
+}
 
 /// Why [`bind_interface`] did not bind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RawError {
-    /// Not a usable HID interface (no report descriptor or interrupt IN).
+    /// Not a usable HID interface: no report descriptor, one that does not
+    /// parse, or no interrupt IN.
     NotHid,
+    /// Not a device for HID drivers (`hid_ignore`).
+    Ignored,
     /// Another owner holds the interface.
     Claimed,
     /// The interface is not authorized (`usb_probe_interface`).
     Unauthorized,
     /// A control or endpoint operation failed.
-    Transfer(XhciError),
+    Transfer(UsbError),
+}
+
+/// What `usbhid_probe` takes from the device its interface is of.
+struct Parent {
+    usb: USBDevice,
+    bcd_device: u16,
+    name: String,
+    /// The controller's name and the ports from there (`usb_make_path`).
+    bus_name: String,
+    devpath: String,
+    uniq: String,
+    /// The interface's directory in sysfs, empty without one.
+    sysfs_parent: String,
+    hub_port: Option<(u8, u8)>,
+}
+
+impl Parent {
+    fn of(xhci: &Xhci, usb: &UsbDev, iface: u8) -> Option<Self> {
+        let controller = crate::xhci::controller_by_id(xhci.id())?;
+        let mut handle = USBDevice::new(controller, usb.slot, usb.root_port, usb.speed);
+        handle.set_ids(usb.vendor(), usb.product_id());
+        (handle.generation() == usb.generation).then(|| Self {
+            usb: handle,
+            bcd_device: usb.bcd_device(),
+            name: hid_name(usb),
+            bus_name: pci_slot_name(xhci),
+            devpath: usb.devpath.clone(),
+            uniq: usb.serial.clone().unwrap_or_default(),
+            sysfs_parent: interface_sysfs_path(xhci, usb, usb.config_value(), iface),
+            hub_port: usb.hub_port(),
+        })
+    }
+
+    fn id(&self) -> Id {
+        Id {
+            bus: narf_input::evdev::bus::USB,
+            vendor: self.usb.vendor_id(),
+            product: self.usb.product_id(),
+        }
+    }
+
+    /// `usbhid_parse`: the report descriptor, corrected.
+    async fn report_descriptor(&self, hi: &HidInterface) -> Result<Vec<u8>, RawError> {
+        let len = usize::from(hi.report_len);
+        if len == 0 || len > hid_device::HID_MAX_DESCRIPTOR_SIZE {
+            return Err(RawError::NotHid);
+        }
+        let mut rdesc = alloc::vec![0u8; len];
+        let mut tries = 4;
+        // `hid_get_class_descriptor`
+        let n = loop {
+            tries -= 1;
+            let got = self
+                .usb
+                .control_in(
+                    RT_STD_IFACE_IN,
+                    USB_REQ_GET_DESCRIPTOR,
+                    u16::from(HID_DT_REPORT) << 8,
+                    u16::from(hi.number),
+                    &mut rdesc,
+                )
+                .await;
+            match got {
+                Ok(n) if n >= len || tries == 0 => break n.min(len),
+                Err(e) if tries == 0 => return Err(RawError::Transfer(e)),
+                _ => {}
+            }
+        };
+        rdesc.truncate(n);
+        narf_hid::fixup::apply(self.id(), Some(hi.number), &mut rdesc);
+        Ok(rdesc)
+    }
+
+    fn hid_info(&self, hi: &HidInterface, report_descriptor: Vec<u8>) -> HidInfo {
+        let id = self.id();
+        HidInfo {
+            bus: id.bus,
+            vendor: u32::from(id.vendor),
+            product: u32::from(id.product),
+            version: u32::from(hi.bcd_hid),
+            country: hi.country,
+            name: self.name.clone(),
+            phys: phys_of(&self.bus_name, &self.devpath, hi.number),
+            uniq: self.uniq.clone(),
+            report_descriptor,
+            sysfs_parent: self.sysfs_parent.clone(),
+        }
+    }
+
+    /// `usbhid_probe` and `usbhid_start`: SET_IDLE(0), the report descriptor,
+    /// the interrupt endpoints, the HID device and its input driver, and the
+    /// first IN transfer.
+    async fn start(&self, hi: &HidInterface) -> Result<Arc<HidDevice>, RawError> {
+        let id = self.id();
+        let details = quirks::Details {
+            version: self.bcd_device,
+            protocol: Some(hi.protocol),
+            name: &self.name,
+        };
+        if quirks::ignored(id, &details) {
+            return Err(RawError::Ignored);
+        }
+        let mut flags = quirks::lookup(id, self.bcd_device);
+        if hi.is_boot_device() {
+            // "Many keyboards and mice don't like to be polled for reports"
+            flags |= quirks::NOGET;
+        }
+        let usb = &self.usb;
+        // hid_set_idle(dev, ifnum, 0, 0), result ignored.
+        let _ = usb
+            .control_out(
+                RT_CLASS_IFACE_OUT,
+                HID_REQ_SET_IDLE,
+                0,
+                u16::from(hi.number),
+                &[],
+            )
+            .await;
+        let rdesc = self.report_descriptor(hi).await?;
+        let parsed = narf_hid::parse(&rdesc).map_err(|_| RawError::NotHid)?;
+        let mut in_ep = hi.in_ep;
+        in_ep.interval = super::params::interval(
+            in_ep.interval,
+            flags & quirks::FULLSPEED_INTERVAL != 0 && usb.speed() == PortSpeed::High,
+            parsed.top_level_apps.first().copied(),
+        );
+        let mut eps = alloc::vec![in_ep];
+        eps.extend(hi.out_ep);
+        usb.configure_endpoints(&eps)
+            .await
+            .map_err(RawError::Transfer)?;
+
+        let in_len = parsed
+            .max_report_len(FieldKind::Input)
+            .max(usize::from(in_ep.max_packet))
+            .clamp(1, MAX_TRANSFER) as u32;
+        let transport = UsbHidTransport::new(usb.clone(), hi.number, hi.out_ep, flags);
+        let dev = hid_device::register(self.hid_info(hi, rdesc), Arc::new(transport));
+        dev.bind();
+        let binding = Arc::new(RawBinding {
+            controller: usb.controller_id(),
+            slot: usb.slot_id(),
+            usb: usb.clone(),
+            hub_port: self.hub_port,
+            iface: hi.number,
+            in_ep,
+            in_len,
+            dev: dev.clone(),
+        });
+        RAW.lock().push(binding.clone());
+        if let Err(e) = usb.arm_interrupt_in(in_ep.dci(), in_len) {
+            take(|b| core::ptr::eq(b, Arc::as_ptr(&binding)));
+            hid_device::unregister(&dev);
+            return Err(RawError::Transfer(e));
+        }
+        if hi.is_boot_device() && hi.protocol == super::HID_PROTOCOL_KBD {
+            if let Some(report) = leds_off(&parsed) {
+                narf_scheduler::spawn(send_output(dev.clone(), report));
+            }
+        }
+        {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  usb-hid: {} iface={} on {}-{} ({})",
+                dev.sysfs_name(),
+                hi.number,
+                self.bus_name,
+                self.devpath,
+                self.name
+            );
+        }
+        Ok(dev)
+    }
+}
+
+/// The output report that turns a keyboard's LEDs off, id first. "Some
+/// keyboards don't work until their LEDs have been set"
+/// (`usbhid_set_leds`).
+pub(super) fn leds_off(parsed: &ReportDescriptor) -> Option<Vec<u8>> {
+    let num_lock = parsed.fields.iter().find(|field| {
+        field.kind == FieldKind::Output
+            && field
+                .as_linux
+                .usage_ranges
+                .iter()
+                .any(|&(page, first, last)| page == 0x08 && (first..=last).contains(&1))
+    })?;
+    let id = num_lock.report_id;
+    let len = parsed.report_body_bits(id, FieldKind::Output).div_ceil(8) as usize;
+    let mut report = alloc::vec![0u8; 1 + len];
+    report[0] = id;
+    Some(report)
+}
+
+/// `usbhid_submit_report` of an output report, id first.
+async fn send_output(dev: Arc<HidDevice>, mut report: Vec<u8>) {
+    let transport = dev.transport();
+    if let Err(HidIoError::Unsupported) = transport.output_report(&report).await {
+        let id = report[0];
+        let _ = transport
+            .raw_request(id, &mut report, ReportType::Output, true)
+            .await;
+    }
 }
 
 /// Bind the HID interface at `offset` of `cfg` (the active
-/// configuration) as raw HID: claim it, SET_IDLE(0), read its report
-/// descriptor, configure its interrupt endpoints, register the device
-/// and arm the first IN transfer.
+/// configuration) of a device on an xHCI controller, and claim it.
 pub async fn bind_interface(
     xhci: &Xhci,
     usb: &Arc<UsbDev>,
@@ -416,107 +648,60 @@ pub async fn bind_interface(
     if !crate::usb_authorization::interface_authorized(usb, hi.number) {
         return Err(RawError::Unauthorized);
     }
-    if hi.report_len == 0 || usize::from(hi.report_len) > hid_device::HID_MAX_DESCRIPTOR_SIZE {
-        return Err(RawError::NotHid);
-    }
+    let parent = Parent::of(xhci, usb, hi.number).ok_or(RawError::Transfer(UsbError::StaleSlot))?;
     let owner = Owner::Driver("usbhid");
     usb.claim(hi.number, owner.clone())
         .map_err(|_| RawError::Claimed)?;
-    let r = bind_claimed(xhci, usb, &hi).await;
+    let r = parent.start(&hi).await;
     if r.is_err() {
         usb.release(hi.number, &owner);
     }
     r
 }
 
-async fn bind_claimed(
-    xhci: &Xhci,
-    usb: &Arc<UsbDev>,
-    hi: &HidInterface,
-) -> Result<Arc<HidDevice>, RawError> {
-    let slot = usb.slot;
-    let generation = usb.generation;
-    // usbhid_parse: hid_set_idle(dev, ifnum, 0, 0), result ignored.
-    let _ = xhci
-        .control_out_generation(
-            slot,
-            generation,
-            RT_CLASS_IFACE_OUT,
-            HID_REQ_SET_IDLE,
-            0,
-            u16::from(hi.number),
-            &[],
-        )
-        .await;
-    let mut rdesc = alloc::vec![0u8; usize::from(hi.report_len)];
-    let n = xhci
-        .control_in_generation(
-            slot,
-            generation,
-            RT_STD_IFACE_IN,
-            USB_REQ_GET_DESCRIPTOR,
-            u16::from(HID_DT_REPORT) << 8,
-            u16::from(hi.number),
-            &mut rdesc,
-        )
-        .await
-        .map_err(RawError::Transfer)?;
-    rdesc.truncate(n);
-
-    let mut eps = alloc::vec![hi.in_ep];
-    eps.extend(hi.out_ep);
-    xhci.configure_endpoints(slot, &eps)
-        .await
-        .map_err(RawError::Transfer)?;
-
-    let in_len = max_input_report(&rdesc)
-        .max(usize::from(hi.in_ep.max_packet))
-        .clamp(1, MAX_TRANSFER) as u32;
-    let in_dci = hi.in_ep.dci();
-    xhci.arm_interrupt_in(slot, in_dci, in_len)
-        .map_err(RawError::Transfer)?;
-
-    let info = HidInfo {
-        bus: narf_input::evdev::bus::USB,
-        vendor: u32::from(usb.vendor()),
-        product: u32::from(usb.product_id()),
-        version: u32::from(hi.bcd_hid),
-        country: hi.country,
-        name: hid_name(usb),
-        phys: hid_phys(&pci_slot_name(xhci), usb, hi.number),
-        uniq: usb.serial.clone().unwrap_or_default(),
-        report_descriptor: rdesc,
-        sysfs_parent: interface_sysfs_path(xhci, usb, usb.config_value(), hi.number),
-    };
-    let transport = Arc::new(UsbHidTransport {
-        controller: xhci.id(),
-        slot,
-        generation,
-        iface: hi.number,
-        out_ep: hi.out_ep,
-    });
-    let dev = hid_device::register(info, transport);
-    RAW.lock().push(RawBinding {
-        controller: xhci.id(),
-        slot,
-        hub_port: usb.hub_port(),
-        iface: hi.number,
-        in_dci,
-        in_len,
-        dev: dev.clone(),
-    });
-    {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  usb-hid: raw {} iface={} on {} ({})",
-            dev.sysfs_name(),
-            hi.number,
-            usb.name(),
-            dev.info().name
-        );
+/// Bind every HID interface of a device on an EHCI, OHCI or UHCI controller,
+/// whose first configuration `cfg` is set. `devpath` is its port on the root
+/// hub and the hub ports after it. Returns how many bound.
+pub(crate) async fn bind_legacy(
+    usb: &USBDevice,
+    controller: narf_bus::BusAddr,
+    descriptor: &[u8; 18],
+    cfg: &[u8],
+    devpath: &str,
+    hub_port: Option<(u8, u8)>,
+) -> usize {
+    let offsets = hid_interface_offsets(cfg);
+    if offsets.is_empty() {
+        return 0;
     }
-    Ok(dev)
+    let string = |index: u8| super::identity::fetch_string(usb, index);
+    let manufacturer = string(descriptor[14]).await;
+    let product = string(descriptor[15]).await;
+    let serial = string(descriptor[16]).await;
+    let parent = Parent {
+        usb: usb.clone(),
+        bcd_device: u16::from_le_bytes([descriptor[12], descriptor[13]]),
+        name: name_of(
+            manufacturer.as_deref(),
+            product.as_deref(),
+            (usb.vendor_id(), usb.product_id()),
+        ),
+        bus_name: bus_name(controller),
+        devpath: String::from(devpath),
+        uniq: serial.unwrap_or_default(),
+        // These devices are not in sysfs.
+        sysfs_parent: String::new(),
+        hub_port,
+    };
+    let mut bound = 0;
+    for offset in offsets {
+        if let Some(hi) = parse_interface(cfg, offset) {
+            if parent.start(&hi).await.is_ok() {
+                bound += 1;
+            }
+        }
+    }
+    bound
 }
 
 /// Bind every HID interface of the active configuration that nobody
@@ -538,104 +723,196 @@ pub async fn bind_unclaimed(xhci: &Xhci, usb: &Arc<UsbDev>) -> usize {
     bound
 }
 
-/// Drain every raw-bound interface on `xhci` into its device's
-/// `report_in`. Called from the supervisor's pump.
-pub fn pump_all(xhci: &Xhci) -> usize {
-    let targets: Vec<(u8, u8, u32, Arc<HidDevice>)> = RAW
-        .lock()
-        .iter()
-        .filter(|b| b.controller == xhci.id())
-        .map(|b| (b.slot, b.in_dci, b.in_len, b.dev.clone()))
-        .collect();
-    let mut reports = 0;
-    let mut buf = [0u8; MAX_TRANSFER];
-    for (slot, dci, len, dev) in targets {
-        let window = &mut buf[..len as usize];
-        while let Ok(Some(n)) = xhci.poll_interrupt_in(slot, dci, window) {
-            dev.report_in(&window[..n.min(window.len())]);
-            reports += 1;
+impl RawBinding {
+    /// Hand every report that has arrived to the device, through `buf`. How
+    /// many there were, and whether the endpoint failed.
+    fn drain(&self, buf: &mut [u8; MAX_TRANSFER]) -> (usize, bool) {
+        let dci = self.in_ep.dci();
+        let window = &mut buf[..self.in_len as usize];
+        let mut reports = 0;
+        loop {
+            match self.usb.poll_interrupt_in(dci, window) {
+                Ok(Some(n)) => {
+                    self.dev.report_in(&window[..n.min(window.len())]);
+                    reports += 1;
+                }
+                // xHCI posts the next transfer itself.
+                Ok(None) if !self.usb.is_legacy() => return (reports, false),
+                Ok(None) => {
+                    // Already posted, or posted now.
+                    let armed = self.usb.arm_interrupt_in(dci, self.in_len).is_ok();
+                    return (reports, !armed);
+                }
+                Err(_) => return (reports, true),
+            }
         }
     }
-    reports
 }
 
-/// Unbind the raw interfaces of `(controller, slot)`.
-pub fn detach(controller: u8, slot: u8) {
-    let gone: Vec<RawBinding> = {
-        let mut g = RAW.lock();
-        let (gone, keep) = core::mem::take(&mut *g)
-            .into_iter()
-            .partition(|b| b.controller == controller && b.slot == slot);
-        *g = keep;
-        gone
+fn bindings_on(controller: u8) -> Vec<Arc<RawBinding>> {
+    RAW.lock()
+        .iter()
+        .filter(|b| b.controller == controller)
+        .cloned()
+        .collect()
+}
+
+/// Whether `usb` has a boot keyboard that a HID driver is for.
+pub(crate) fn has_boot_keyboard(usb: &UsbDev) -> bool {
+    let id = Id {
+        bus: narf_input::evdev::bus::USB,
+        vendor: usb.vendor(),
+        product: usb.product_id(),
     };
+    let name = hid_name(usb);
+    let details = quirks::Details {
+        version: usb.bcd_device(),
+        protocol: Some(super::HID_PROTOCOL_KBD),
+        name: &name,
+    };
+    let keyboard = usb
+        .configs
+        .first()
+        .is_some_and(|cfg| super::find_boot_keyboard(cfg).is_ok());
+    keyboard && !quirks::ignored(id, &details)
+}
+
+/// Drain every interface bound here on `xhci` into its device's
+/// `report_in`. Called from the supervisor's pump.
+pub fn pump_all(xhci: &Xhci) -> usize {
+    let targets = bindings_on(xhci.id());
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut buf = [0u8; MAX_TRANSFER];
+    targets.iter().map(|b| b.drain(&mut buf).0).sum()
+}
+
+#[inline(never)]
+fn drain_legacy(targets: &[Arc<RawBinding>]) -> Vec<Arc<RawBinding>> {
+    let mut buf = [0u8; MAX_TRANSFER];
+    targets
+        .iter()
+        .filter(|b| b.drain(&mut buf).1)
+        .cloned()
+        .collect()
+}
+
+/// The same for the EHCI, OHCI or UHCI controller `controller`, whose
+/// supervisor calls it. An endpoint that failed is started again (`hid_reset`
+/// with `HID_CLEAR_HALT`).
+pub(crate) async fn pump_legacy(controller: u8) {
+    let targets = bindings_on(controller);
+    if targets.is_empty() {
+        return;
+    }
+    for failed in drain_legacy(&targets) {
+        let dci = failed.in_ep.dci();
+        if failed.usb.endpoint_halted(dci) {
+            let _ = failed.usb.clear_endpoint_halt(failed.in_ep.ep_addr).await;
+        }
+        let _ = failed.usb.arm_interrupt_in(dci, failed.in_len);
+    }
+}
+
+fn unregister(gone: &[Arc<RawBinding>]) {
     for b in gone {
         hid_device::unregister(&b.dev);
     }
 }
 
-/// Unbind the raw binding of interface `iface` alone (usbfs DISCONNECT,
+/// Unbind the interfaces of `(controller, slot)`.
+pub fn detach(controller: u8, slot: u8) {
+    unregister(&take(|b| b.controller == controller && b.slot == slot));
+    withdraw(|p| (p.controller, p.slot) == (controller, slot));
+}
+
+/// Unbind interface `iface` alone (usbfs DISCONNECT,
 /// `usb_driver_release_interface`), releasing its claim. Returns whether
 /// one was bound. Its armed interrupt TRB stays posted until the caller
 /// reprograms the endpoints.
 pub fn unbind_interface(controller: u8, slot: u8, iface: u8) -> bool {
-    let gone: Vec<RawBinding> = {
-        let mut g = RAW.lock();
-        let (gone, keep) = core::mem::take(&mut *g)
-            .into_iter()
-            .partition(|b| b.controller == controller && b.slot == slot && b.iface == iface);
-        *g = keep;
-        gone
-    };
-    let any = !gone.is_empty();
-    for b in gone {
-        hid_device::unregister(&b.dev);
+    let gone = take(|b| b.controller == controller && b.slot == slot && b.iface == iface);
+    unregister(&gone);
+    if gone.is_empty() {
+        return false;
     }
-    if any {
-        if let Some(usb) = crate::usbdev::find(controller, slot) {
-            usb.release(iface, &Owner::Driver("usbhid"));
-        }
+    if let Some(usb) = crate::usbdev::find(controller, slot) {
+        usb.release(iface, &Owner::Driver("usbhid"));
     }
-    any
+    true
 }
 
-/// Unbind every raw interface on `controller` (controller recovery).
+/// Unbind every interface on `controller` (controller recovery).
 pub fn detach_all(controller: u8) {
-    let gone: Vec<RawBinding> = {
-        let mut g = RAW.lock();
-        let (gone, keep) = core::mem::take(&mut *g)
-            .into_iter()
-            .partition(|b| b.controller == controller);
-        *g = keep;
-        gone
-    };
-    for b in gone {
-        hid_device::unregister(&b.dev);
-    }
+    unregister(&take(|b| b.controller == controller));
+    withdraw(|p| p.controller == controller);
 }
 
-/// Drain the endpoint of the raw binding behind `dev`, for a caller
+/// Drain the endpoint of the binding behind `dev`, for a caller
 /// that waits on its reports synchronously (the CTAPHID pipe).
 pub fn pump_device(dev: &Arc<HidDevice>) -> usize {
     let target = RAW
         .lock()
         .iter()
         .find(|b| Arc::ptr_eq(&b.dev, dev))
-        .map(|b| (b.controller, b.slot, b.in_dci, b.in_len));
-    let Some((controller, slot, dci, len)) = target else {
-        return 0;
-    };
-    let Some(xhci) = crate::xhci::controller_by_id(controller) else {
+        .cloned();
+    let Some(target) = target else {
         return 0;
     };
     let mut buf = [0u8; MAX_TRANSFER];
-    let window = &mut buf[..len as usize];
-    let mut reports = 0;
-    while let Ok(Some(n)) = xhci.poll_interrupt_in(slot, dci, window) {
-        dev.report_in(&window[..n.min(window.len())]);
-        reports += 1;
+    target.drain(&mut buf).0
+}
+
+/// The HID device of an interface that a driver of its own has bound, for the
+/// drivers whose bindings do not keep it.
+struct Published {
+    controller: u8,
+    slot: u8,
+    raw: Arc<RawHidHandle>,
+}
+
+static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Remove the published devices that `gone` says, outside the lock.
+fn withdraw(gone: impl Fn(&Published) -> bool) {
+    let removed: Vec<Published> = {
+        let mut all = PUBLISHED.lock();
+        let (removed, keep) = core::mem::take(&mut *all).into_iter().partition(gone);
+        *all = keep;
+        removed
+    };
+    drop(removed);
+}
+
+/// [`register_binder_interface`] for a driver that hands its reports to
+/// [`tee`]: one interface of the device in `slot`. The HID device goes when
+/// the slot is detached.
+pub async fn publish(xhci: &Xhci, slot: u8, iface: u8) {
+    let Some(raw) = register_binder_interface(xhci, slot, iface).await else {
+        return;
+    };
+    let controller = xhci.id();
+    // Bound again without a detach in between.
+    withdraw(|p| (p.controller, p.slot) == (controller, slot));
+    PUBLISHED.lock().push(Published {
+        controller,
+        slot,
+        raw: Arc::new(raw),
+    });
+}
+
+/// Hand one input report of the interface [`publish`]ed for `slot` to its raw
+/// users.
+pub fn tee(controller: u8, slot: u8, report: &[u8]) {
+    let raw = PUBLISHED
+        .lock()
+        .iter()
+        .find(|p| (p.controller, p.slot) == (controller, slot))
+        .map(|p| p.raw.clone());
+    if let Some(raw) = raw {
+        raw.report_in(report);
     }
-    reports
 }
 
 /// A HID device an input binder owns, unregistered when the binding
@@ -682,40 +959,18 @@ pub async fn register_binder_interface(xhci: &Xhci, slot: u8, iface: u8) -> Opti
     // claim so recording it again later keeps the claim.
     usb.set_config_value(config_value);
     let _ = usb.claim(iface, Owner::Driver("usbhid"));
-    let mut rdesc = alloc::vec![0u8; usize::from(hi.report_len)];
-    let n = xhci
-        .control_in_generation(
-            slot,
-            usb.generation,
-            RT_STD_IFACE_IN,
-            USB_REQ_GET_DESCRIPTOR,
-            u16::from(HID_DT_REPORT) << 8,
-            u16::from(iface),
-            &mut rdesc,
-        )
-        .await
-        .ok()?;
-    rdesc.truncate(n);
-    let info = HidInfo {
-        bus: narf_input::evdev::bus::USB,
-        vendor: u32::from(usb.vendor()),
-        product: u32::from(usb.product_id()),
-        version: u32::from(hi.bcd_hid),
-        country: hi.country,
-        name: hid_name(&usb),
-        phys: hid_phys(&pci_slot_name(xhci), &usb, iface),
-        uniq: usb.serial.clone().unwrap_or_default(),
-        report_descriptor: rdesc,
-        sysfs_parent: interface_sysfs_path(xhci, &usb, config_value, iface),
-    };
-    let transport = Arc::new(UsbHidTransport {
-        controller: xhci.id(),
-        slot,
-        generation: usb.generation,
+    let parent = Parent::of(xhci, &usb, iface)?;
+    let rdesc = parent.report_descriptor(&hi).await.ok()?;
+    let transport = UsbHidTransport::new(
+        parent.usb.clone(),
         iface,
-        out_ep: None,
-    });
-    Some(RawHidHandle(hid_device::register(info, transport)))
+        None,
+        quirks::lookup(parent.id(), parent.bcd_device),
+    );
+    Some(RawHidHandle(hid_device::register(
+        parent.hid_info(&hi, rdesc),
+        Arc::new(transport),
+    )))
 }
 
 /// Hub ports with raw-bound devices on `controller`: an authenticator
@@ -728,8 +983,6 @@ pub fn hub_ports(controller: u8) -> Vec<(u8, u8)> {
         .collect()
 }
 
-/// Whether `(controller, slot)` has a raw-bound interface (the idle
-/// suspend pass keeps such devices awake).
 /// Whether raw HID drives interface `iface` of `(controller, slot)`.
 pub fn binds_interface(controller: u8, slot: u8, iface: u8) -> bool {
     RAW.lock()
@@ -737,6 +990,8 @@ pub fn binds_interface(controller: u8, slot: u8, iface: u8) -> bool {
         .any(|b| b.controller == controller && b.slot == slot && b.iface == iface)
 }
 
+/// Whether `(controller, slot)` has a raw-bound interface (the idle
+/// suspend pass keeps such devices awake).
 pub fn has_binding(controller: u8, slot: u8) -> bool {
     RAW.lock()
         .iter()

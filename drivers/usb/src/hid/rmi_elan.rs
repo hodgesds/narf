@@ -2136,7 +2136,10 @@ pub async fn try_bind_rmi_elan_already_addressed(
     )
     .await
     {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            super::raw::publish(xhci_dev, slot_id, eps.interface_num).await;
+            Ok(outcome)
+        }
         Err(e) => {
             use core::fmt::Write as _;
             // Elan probe failure (issue #2796): do NOT fall back
@@ -2653,6 +2656,11 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                 Ok(Some(n)) => {
                     reports += 1;
                     binding.pump_recovery.lock().on_success();
+                    super::raw::tee(
+                        xhci_dev.id(),
+                        binding.slot_id,
+                        &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)],
+                    );
                     total += pump_report(binding, &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)]);
                     total += deliver_aside(binding);
                 }

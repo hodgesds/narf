@@ -597,6 +597,7 @@ pub async fn try_bind_touchpad_already_addressed(
         evdev_node,
     });
     TOUCHPADS.of(xhci_dev.id()).lock().push(pad);
+    super::raw::publish(xhci_dev, slot_id, interface_num).await;
     Ok(())
 }
 
@@ -837,9 +838,10 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
         let mut reports = 0usize;
         loop {
             match xhci_dev.poll_interrupt_in(pad.slot_id, pad.interrupt_in_dci, &mut buf) {
-                Ok(Some(_)) => {
+                Ok(Some(n)) => {
                     reports += 1;
                     pad.recovery.lock().on_clean_frame();
+                    super::raw::tee(xhci_dev.id(), pad.slot_id, &buf[..n.min(buf.len())]);
                     if let Ok(decoded) = ptp::decode_input(&pad.profile, &buf) {
                         // MT class driver (issue #2799): the decoded
                         // report flows through `mt_report` — slot-B

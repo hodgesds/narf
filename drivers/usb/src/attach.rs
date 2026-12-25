@@ -131,8 +131,8 @@ pub enum AttachOutcome {
     /// subclass 0x00 / protocol 0x00). Slot stays alive; entry in
     /// `ccid::CCID_READERS`. PC/SC daemon attaches via /dev/ccid0.
     CcidReader,
-    /// No in-kernel class driver, but at least one HID interface bound
-    /// as raw HID (`hid::raw`, `/dev/hidrawN`) — FIDO authenticators,
+    /// No class driver for the device, but at least one HID interface bound
+    /// through usbhid (`hid::raw`): keyboards, mice, FIDO authenticators,
     /// vendor HID. Slot stays alive.
     RawHid,
     /// No kernel driver at all: the device stays addressed and
@@ -1872,12 +1872,11 @@ pub(crate) fn claims_for(
 ///
 /// - A class binder took the device: record the configuration it set,
 ///   claim the interfaces it holds, and bind the device's remaining HID
-///   interfaces as raw HID (a YubiKey's FIDO interface beside its OTP
-///   keyboard).
+///   interfaces through usbhid (a headset's volume keys).
 /// - None did: keep the device addressed, set the configuration Linux
-///   would choose, and bind its HID interfaces as raw HID (`RawHid`) or
-///   leave it for usbfs (`Unbound`). Only a device without a registry
-///   record is released.
+///   would choose, and bind its HID interfaces through usbhid (`RawHid`:
+///   keyboards, mice, authenticators) or leave it for usbfs (`Unbound`).
+///   Only a device without a registry record is released.
 async fn settle_outcome(
     xhci_dev: &Xhci,
     slot_id: u8,
@@ -1929,6 +1928,16 @@ async fn settle_outcome(
     if hid::raw::bind_unclaimed(xhci_dev, &usb).await > 0 {
         return AttachOutcome::RawHid;
     }
+    // LINUX-GAP: a keyboard whose report descriptor cannot be used still
+    // types, by the boot protocol.
+    if hid::raw::has_boot_keyboard(&usb)
+        && boot_keyboard_authorized(xhci_dev.id(), slot_id)
+        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed, usb.hub_port())
+            .await
+            .is_ok()
+    {
+        return AttachOutcome::Keyboard;
+    }
     log_unknown_device_classes(xhci_dev, slot_id, port).await;
     AttachOutcome::Unbound
 }
@@ -1954,27 +1963,12 @@ async fn class_cascade(
     // → `usb_set_configuration` → per-driver probe; the device
     // remains addressed until the dispatcher gives up.
     //
-    // Order: HID Boot Keyboard (fast device-descriptor-only path) →
-    // PTP touchpad → HID Boot Mouse → CDC-ACM → MSC → UVC (+ its UAC
-    // function) → UAC →
-    // CDC-NCM → btusb → WBDI fingerprint. Keyboard and mouse use
-    // class-at-interface match; the rest fingerprint via the config
-    // descriptor blob.
-    if boot_keyboard_authorized(xhci_dev.id(), slot_id)
-        && hid::try_bind_kbd_already_addressed(
-            xhci_dev,
-            slot_id,
-            port,
-            speed,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
-        .is_ok()
-    {
-        return AttachOutcome::Keyboard;
-    }
+    // Order: tablet → PTP touchpad → RMI4 / Elan touchpad → CDC-ACM →
+    // MSC → UVC (+ its UAC function) → UAC → CDC-NCM → btusb → WBDI
+    // fingerprint, each by the config descriptor blob. Keyboards, mice and
+    // other HID interfaces are usbhid's and bind after them.
     // PTP touchpad / CDC-ACM serial / MSC / UAC / UVC / CDC-NCM /
-    // btusb / mouse: every binder downstream consumes the device's
+    // btusb: every binder downstream consumes the device's
     // full configuration descriptor. Fetch once + hand to each in
     // turn so we don't issue multiple GET_DESCRIPTOR(CONFIG) round-
     // trips.
@@ -2051,40 +2045,8 @@ async fn class_cascade(
         {
             return outcome;
         }
-        // HID Consumer Control — Usage Page 0x0C (volume / media /
-        // brightness). Runs after touchpad (same HID class, different
-        // report-descriptor shape) and before Boot Mouse (protocol 2)
-        // because consumer interfaces present protocol=0 and would
-        // look like a non-boot HID device to the mouse scanner.
-        if hid::consumer::try_bind_consumer_already_addressed(
-            xhci_dev,
-            slot_id,
-            0,
-            &cfg_blob,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
-        .is_ok()
-        {
-            return AttachOutcome::ConsumerControl;
-        }
-        // HID Boot Mouse — class 0x03 / subclass 0x01 / protocol
-        // 0x02. Runs after touchpad so a PTP-capable touchpad isn't
-        // demoted to a boot mouse, but before CDC-ACM so a USB mouse
-        // isn't misclassified as a serial dongle.
-        if mouse::find_boot_mouse(&cfg_blob).is_ok()
-            && mouse::try_bind_mouse_already_addressed(
-                xhci_dev,
-                slot_id,
-                speed,
-                port,
-                parent_hub_slot.map(|slot| (slot, port)),
-            )
-            .await
-            .is_ok()
-        {
-            return AttachOutcome::Mouse;
-        }
+        // Every other HID interface binds in `settle_outcome`, beside
+        // whatever binds the device's other functions.
         // RNDIS ethernet — any of the four RNDIS triples
         // (classic 0x02/0x02/0xFF, wireless 0xE0/0x01/0x03,
         // ActiveSync 0xEF/0x01/0x01, Misc WWAN 0xEF/0x04/0x01;

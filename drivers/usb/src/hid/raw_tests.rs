@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::hid::raw::{
-    hid_interface_offsets, hid_name, hid_phys, max_input_report, parse_interface,
+    bus_name, hid_interface_offsets, hid_name, hid_phys, is_only_hid, leds_off, max_input_report,
+    name_of, parse_interface, phys_of,
 };
 use crate::usbdev::{self, UsbDevSpec};
 use crate::xhci::{EndpointKind, PortSpeed};
@@ -54,6 +55,12 @@ fn smoke_raw_interface_walk() -> TestResult {
     };
     if kbd.number != 0 || kbd.report_len != 71 || kbd.out_ep.is_some() {
         return TestResult::Fail("keyboard: iface 0, 71-byte report descriptor, no OUT");
+    }
+    if (kbd.subclass, kbd.protocol, fido.protocol) != (1, 1, 0) {
+        return TestResult::Fail("the boot keyboard's interface says so");
+    }
+    if is_only_hid(&cfg) {
+        return TestResult::Fail("the CCID interface is for another driver");
     }
     if kbd.in_ep.kind != EndpointKind::InterruptIn || kbd.in_ep.max_packet != 8 {
         return TestResult::Fail("keyboard interrupt IN must be ep 1, 8 bytes");
@@ -99,6 +106,29 @@ fn smoke_raw_max_input_report() -> TestResult {
 }
 kernel_test_in!("drivers/usb/hid/raw", smoke_raw_max_input_report);
 
+fn smoke_raw_boot_keyboard_starts_with_its_leds_off() -> TestResult {
+    // Num, Caps and Scroll Lock and five bits of padding, report 3.
+    let keyboard: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x03, 0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x15,
+        0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x91, 0x02, 0x95, 0x05, 0x91, 0x01, 0xC0,
+    ];
+    let off = narf_hid::parse(keyboard).ok().and_then(|d| leds_off(&d));
+    if off.as_deref() != Some(&[3, 0][..]) {
+        return TestResult::Fail("the LED report is its id and a zero");
+    }
+    let none = narf_hid::parse(FIDO_REPORT_DESCRIPTOR)
+        .ok()
+        .and_then(|d| leds_off(&d));
+    if none.is_some() {
+        return TestResult::Fail("an output report without LEDs is not sent");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/hid/raw",
+    smoke_raw_boot_keyboard_starts_with_its_leds_off
+);
+
 fn device(manufacturer: Option<&str>, product: Option<&str>) -> usbdev::UsbDev {
     let mut descriptor = [0u8; 18];
     descriptor[8..10].copy_from_slice(&0x1050u16.to_le_bytes());
@@ -138,6 +168,35 @@ fn smoke_raw_usbhid_identity() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hid/raw", smoke_raw_usbhid_identity);
+
+/// Devices of EHCI, OHCI and UHCI controllers have the identity they would
+/// have on an xHCI one.
+fn smoke_raw_usbhid_identity_on_every_controller() -> TestResult {
+    let ids = (0x046d, 0xc31c);
+    if name_of(Some("Logitech"), Some("USB Keyboard"), ids) != "Logitech USB Keyboard"
+        || name_of(None, None, ids) != "HID 046d:c31c"
+    {
+        return TestResult::Fail("the name is manufacturer and product, or the ids");
+    }
+    let controller = bus_name(narf_bus::BusAddr::Pcie(narf_bus::PcieAddr {
+        segment: 0,
+        bus: 0,
+        device: 0x1d,
+        function: 7,
+    }));
+    // Port 3 of a hub on port 1 of the root hub.
+    if phys_of(&controller, "1.3", 0) != "usb-0000:00:1d.7-1.3/input0" {
+        return TestResult::Fail("phys names the controller and the ports from there");
+    }
+    if phys_of(&controller, &"1.".repeat(40), 0).len() != 63 {
+        return TestResult::Fail("phys has room for 63 characters");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/hid/raw",
+    smoke_raw_usbhid_identity_on_every_controller
+);
 
 fn smoke_raw_configuration_choice_and_claims() -> TestResult {
     let yk = device(None, None);

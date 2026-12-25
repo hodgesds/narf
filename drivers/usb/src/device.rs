@@ -228,6 +228,15 @@ impl USBDevice {
         self.generation
     }
 
+    /// Whether the slot still holds the device that this handle is for.
+    pub fn is_current(&self) -> bool {
+        let generation = match &self.backend {
+            Backend::Xhci(c) => c.device_generation(self.slot_id),
+            Backend::Legacy(c) => c.device_generation(self.slot_id),
+        };
+        generation == Some(self.generation)
+    }
+
     /// Controller id in the unified space: xHCI ids below
     /// `xhci::MAX_CONTROLLERS`, legacy ids above it.
     pub fn controller_id(&self) -> u8 {
