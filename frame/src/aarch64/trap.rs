@@ -141,6 +141,7 @@ fn dispatch_irq(frame: &mut TrapFrame) {
         if (frame.spsr & 0xF) == 0 {
             narf_scheduler::rcu_user_tick();
         }
+        narf_userspace::perf_event::on_timer_tick();
         narf_userspace::handlers::realtime_watchdog_tick();
         // In EL1 too: nothing else samples the CPU-clock itimers.
         narf_userspace::handlers::timer_tick_raise_due_signals();
