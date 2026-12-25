@@ -12881,10 +12881,11 @@ impl SocketFile {
                         let ns = self.net_ns_id();
                         let to = ip.to_be_bytes();
                         if narf_net::tcp_stack::loopback_is_hooked(ns, to.into()) {
-                            let (src_ip, src_port, claimed) = match self.inet_loopback_source(ip) {
-                                Ok(source) => source,
-                                Err(e) => return SocketOpResult::Err(e),
-                            };
+                            let (src_ip, src_port, claimed) =
+                                match self.inet_loopback_source(ip, port) {
+                                    Ok(source) => source,
+                                    Err(e) => return SocketOpResult::Err(e),
+                                };
                             let from = (src_ip.to_be_bytes(), src_port).into();
                             let unheard =
                                 self.inet_connect_hooks(from, (to, port).into(), false, |tcb_id| {
@@ -12895,7 +12896,7 @@ impl SocketFile {
                                     }
                                 });
                             if claimed {
-                                self.inet_tcp_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             if let Some(result) = unheard {
                                 return result;
@@ -12936,7 +12937,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet_tcp_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
@@ -14429,7 +14430,7 @@ impl SocketFile {
                                 || narf_net::ipv6::addrs::is_local_in(ns, &dst_ip))
                         {
                             let (src_ip, src_port, claimed) =
-                                match self.inet6_loopback_source(dst_ip) {
+                                match self.inet6_loopback_source(dst_ip, port) {
                                     Ok(source) => source,
                                     Err(e) => return SocketOpResult::Err(e),
                                 };
@@ -14445,7 +14446,7 @@ impl SocketFile {
                                 },
                             );
                             if claimed {
-                                self.inet6_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             if let Some(result) = unheard {
                                 return result;
@@ -14530,7 +14531,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet6_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
