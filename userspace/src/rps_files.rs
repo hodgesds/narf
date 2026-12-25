@@ -59,7 +59,7 @@ fn rx_queue_added(dev: &str, queue: u16) {
 
 /// The errno a sysctl write reports: `bitmap_parse`'s `-EOVERFLOW`, else
 /// `-EINVAL`.
-fn sysctl_errno(e: i32) -> narf_filesystem::FsError {
+pub(crate) fn sysctl_errno(e: i32) -> narf_filesystem::FsError {
     match e {
         75 => narf_filesystem::FsError::Overflow,
         _ => narf_filesystem::FsError::InvalidData,
@@ -131,6 +131,7 @@ pub(crate) fn install() {
         path: "net/core/rps_default_mask",
         read: narf_net::rps::show_rps_default_mask,
         write: |ns, value| narf_net::rps::store_rps_default_mask(ns, value).map_err(sysctl_errno),
+        append: None,
     }
     .register();
     for (path, read, write) in [

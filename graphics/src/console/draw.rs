@@ -131,7 +131,7 @@ impl FbConsole {
         let (cols, rows) = vc.size();
         let mut note = |rows: Range<u32>| {
             let all = &mut progress.rows;
-            *all = if all.is_empty() {
+            *all = if all.start >= all.end {
                 rows
             } else {
                 all.start.min(rows.start)..all.end.max(rows.end)

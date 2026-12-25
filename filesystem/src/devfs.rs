@@ -2494,8 +2494,8 @@ impl DirOps for DevDir {
             if !valid_leaf_name(name) || static_entry_type(name).is_some() {
                 return Err(FsError::Busy);
             }
-            // mknod_common immediately applies the caller's mode and owners;
-            // use Linux devtmpfs's conservative initial root-owned mode.
+            // Linux devtmpfs's conservative root-owned mode, which the caller's
+            // mode and owners follow (`DirOps::mknod_with_attrs`).
             mknod_register(&DYNAMIC_NODES, name, MknodMetadata::device(file_type, rdev))
         })
     }
