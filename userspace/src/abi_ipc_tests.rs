@@ -4904,6 +4904,58 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_rdonly_stays_read_only
 );
 
+/// `migrate_folio_add`: `mbind(MPOL_MF_MOVE)` takes the page of a segment that
+/// has one mapping, and only `MPOL_MF_MOVE_ALL` one with more. The local policy
+/// has no nodes, so that each page counts as misplaced, and the target is the
+/// node it is on: nothing has to be free on another one.
+fn smoke_abi_ipc_mbind_moves_segment_pages() -> TestResult {
+    const MPOL_LOCAL: u64 = 4;
+    const MPOL_MF_STRICT: u64 = 1;
+    const MPOL_MF_MOVE: u64 = 2;
+    const MPOL_MF_MOVE_ALL: u64 = 4;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .ok_or("setup: shmat failed")
+            };
+            let first = attach()? as u64;
+            let local = |flags| {
+                call(
+                    Syscall::Mbind.raw(),
+                    SyscallArgs {
+                        arg0: first,
+                        arg1: 4096,
+                        arg2: MPOL_LOCAL,
+                        arg3: 0,
+                        arg4: 0,
+                        arg5: MPOL_MF_STRICT | flags,
+                    },
+                )
+            };
+            let alone = local(MPOL_MF_MOVE);
+            let second = attach()? as u64;
+            let shared = [local(MPOL_MF_MOVE), local(MPOL_MF_MOVE_ALL)];
+            for base in [first, second] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if alone != Some(0) {
+                return Err("MPOL_MF_MOVE did not take a page with one mapping");
+            }
+            if shared != [Some(EIO), Some(0)] {
+                return Err("a page with two mappings must need MPOL_MF_MOVE_ALL");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_mbind_moves_segment_pages);
+
 /// `folio_migrate_mapping` refuses a page with more references than the
 /// mappings it is about to move: `move_pages` leaves a segment's page alone
 /// while a fork's child that has no task yet maps it. With every mapping at
