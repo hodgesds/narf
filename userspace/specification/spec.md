@@ -909,6 +909,10 @@ it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
 past the end is SIGBUS. Seals are looked at and the file is changed under one
 lock, which `F_ADD_SEALS` takes too. `fallocate` follows `shmem_fallocate`:
 punching a hole under a write seal and growing under `F_SEAL_GROW` are `EPERM`.
+`F_SEAL_WRITE` is `EBUSY` while a shared mapping may write the file, now or after
+an `mprotect` (`FileOps::mmap_map_writable` counts them), and from it on none can
+be made. `F_SEAL_EXEC` on an executable memfd adds the shrink, grow and write
+seals. `MFD_NOEXEC_SEAL` allows sealing and sets `F_SEAL_EXEC`, as in Linux.
 
 File/device mapping publication holds the address-space transaction and that
 address space's owner bucket while it atomically retires overlapping owners
