@@ -212,6 +212,11 @@ fn classify_profile(
 
         // Broadcast probe request of an active scan (see probe_request).
         0x40 if probe_request(frame, own) => Ok(Queue::Management),
+        // `rtw89_core_get_tx_type`: a Null frame counts as management. Only
+        // the form that a connection poll sends is admitted.
+        0x48 | 0xc8 if narf_wireless::conn_monitor::null_frame_qos(frame).is_some() => {
+            Ok(Queue::Management)
+        }
         0x08 if frame[1] & 3 == 1 && unicast(&frame[4..10]) => Ok(Queue::Data),
         // QoS DATA: TID0..7, normal ack policy; HE +HTC carries EOSP.
         0x88 if frame[1] & 3 == 1

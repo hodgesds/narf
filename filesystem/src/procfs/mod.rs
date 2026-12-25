@@ -921,25 +921,27 @@ pub(crate) fn hook_exe_path(pid: u64) -> Option<String> {
 }
 
 /// Return the absolute cwd path for `pid`, or `None` if no hook is installed.
-pub(crate) fn hook_cwd_path(pid: u64) -> Option<String> {
+/// ENOENT for a task that has no `fs` any more (`proc_cwd_link`).
+pub(crate) fn hook_cwd_path(pid: u64) -> Result<Option<String>, FsError> {
     let v = CWD_PATH_HOOK.load(Ordering::Acquire);
     if v == 0 {
-        return None;
+        return Ok(None);
     }
     // SAFETY: v was stored by install_proc_path_hooks as a CwdPathFn fn-pointer; non-zero confirms it.
     let f: CwdPathFn = unsafe { core::mem::transmute(v) };
-    f(pid)
+    f(pid).map(Some).ok_or(FsError::NotFound)
 }
 
 /// Return the absolute root path for `pid`, or `None` if no hook is installed.
-pub(crate) fn hook_root_path(pid: u64) -> Option<String> {
+/// ENOENT for a task that has no `fs` any more (`proc_root_link`).
+pub(crate) fn hook_root_path(pid: u64) -> Result<Option<String>, FsError> {
     let v = ROOT_PATH_HOOK.load(Ordering::Acquire);
     if v == 0 {
-        return None;
+        return Ok(None);
     }
     // SAFETY: v was stored by install_proc_path_hooks as a RootPathFn fn-pointer; non-zero confirms it.
     let f: RootPathFn = unsafe { core::mem::transmute(v) };
-    f(pid)
+    f(pid).map(Some).ok_or(FsError::NotFound)
 }
 
 static FD_PATH_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -1259,14 +1261,16 @@ pub(crate) fn hook_fd_path(pid: u64, fd: u32) -> Option<String> {
 /// `(pid, flavour) -> readlink text` e.g. "uts:[4026531838]".
 /// `flavour` is the [`crate::NsFlavourTag`] discriminant.
 type NsReadlinkFn = fn(u64, u8) -> Option<String>;
-/// `pid -> per-ns mountinfo body`. `None` ⇒ fall back to the global.
+/// `pid -> per-ns mountinfo body`. `None` ⇒ the task has exited and has no
+/// mount namespace any more.
 type MountinfoFn = fn(u64) -> Option<String>;
-/// `pid -> the visible mount namespace's change generation`.
+/// `pid -> the visible mount namespace's change generation`, `None` as for
+/// [`MountinfoFn`].
 ///
 /// Linux wakes pollers of `/proc/<pid>/mountinfo` with `POLLPRI` when this
 /// value advances. Keeping the lookup here preserves the one-way procfs →
 /// userspace dependency used by the renderer hook above.
-type MountinfoGenerationFn = fn(u64) -> u64;
+type MountinfoGenerationFn = fn(u64) -> Option<u64>;
 /// Which user-namespace proc file is being accessed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NsIdMapFile {
@@ -1416,6 +1420,13 @@ impl MountinfoHookGuard {
             prev: NS_MOUNTINFO_HOOK.swap(mountinfo as usize, Ordering::AcqRel),
         }
     }
+
+    /// No renderer, as before userspace is up.
+    pub fn none() -> Self {
+        Self {
+            prev: NS_MOUNTINFO_HOOK.swap(0, Ordering::AcqRel),
+        }
+    }
 }
 
 impl Drop for MountinfoHookGuard {
@@ -1442,20 +1453,24 @@ pub(crate) fn hook_ns_readlink(pid: u64, flavour: u8) -> Option<String> {
     f(pid, flavour)
 }
 
-pub(crate) fn hook_ns_mountinfo(pid: u64) -> Option<String> {
+/// The mount rows of `pid`, or `None` with no hook installed: the global
+/// registry's are its rows then. EINVAL for a task without a mount namespace,
+/// as `mounts_open_common` has it.
+pub(crate) fn hook_ns_mountinfo(pid: u64) -> Result<Option<String>, FsError> {
     let v = NS_MOUNTINFO_HOOK.load(Ordering::Acquire);
     if v == 0 {
-        return None;
+        return Ok(None);
     }
     // SAFETY: stored by install_ns_proc_hooks as a MountinfoFn; non-zero confirms it.
     let f: MountinfoFn = unsafe { core::mem::transmute(v) };
-    f(pid)
+    f(pid).map(Some).ok_or(FsError::InvalidData)
 }
 
-pub(crate) fn hook_ns_mountinfo_generation(pid: u64) -> u64 {
+/// `None` for a task without a mount namespace.
+pub(crate) fn hook_ns_mountinfo_generation(pid: u64) -> Option<u64> {
     let v = NS_MOUNTINFO_GENERATION_HOOK.load(Ordering::Acquire);
     if v == 0 {
-        return 0;
+        return Some(0);
     }
     // SAFETY: stored by install_mountinfo_generation_hook as exactly this
     // fn-pointer type; non-zero confirms it was initialized.
@@ -1734,8 +1749,8 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         self.write(buf)
     }
 
-    /// See [`FileOps::owners`]. Host root owns a proc file unless it belongs to
-    /// a namespace.
+    /// See [`FileOps::owners`] (`proc_set_user`). Host root owns a proc file
+    /// unless it belongs to a namespace.
     fn owners(&self) -> (u32, u32) {
         (0, 0)
     }
@@ -4058,9 +4073,10 @@ fn vfsmnt_options(mnt_opts: &str, show_options: &str, super_opts: &str) -> Strin
     out
 }
 
-/// `(path, fs_name, options)` for every mount visible to `pid`, preferring
-/// that task's private mount namespace and falling back to the global
-/// registry. `options` is the finished `/proc/mounts` options column.
+/// `(path, fs_name, options)` for every mount visible to `pid`: the hook's
+/// rows, which are the whole answer also when there are none, or the global
+/// registry's with no hook installed. `options` is the finished `/proc/mounts`
+/// options column.
 ///
 /// Both `/proc/mounts` and `/proc/<pid>/mountinfo` must answer from the SAME
 /// list. They did not: `mountinfo` consulted the per-namespace hook while
@@ -4078,15 +4094,19 @@ fn vfsmnt_options(mnt_opts: &str, show_options: &str, super_opts: &str) -> Strin
 /// is a mount point at all.
 pub(crate) fn ns_mounts_for(pid: u64) -> Vec<(String, String, String)> {
     ns_vfsmnt_rows(pid)
+        .unwrap_or_default()
         .into_iter()
         .map(|(path, fs_name, options, _)| (path, fs_name, options))
         .collect()
 }
 
-/// [`ns_mounts_for`] with each mount's source field: `(path, fstype,
-/// options, source)`.
-fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
-    if let Some(rows) = hook_ns_mountinfo(pid) {
+/// `(path, fstype, options, source)`.
+type VfsmntRow = (String, String, String, String);
+
+/// [`ns_mounts_for`] with each mount's source field. EINVAL for a task without
+/// a mount namespace.
+fn ns_vfsmnt_rows(pid: u64) -> Result<Vec<VfsmntRow>, FsError> {
+    if let Some(rows) = hook_ns_mountinfo(pid)? {
         // Hook rows are "id\tparent\tpath\tfsname\tmount-options\t
         // show-options\tsuper-options\tsource\troot\tpropagation" — TEN
         // fields; the last six are optional (older rows stop after fsname, or
@@ -4095,7 +4115,7 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
         // tail in one field, which put a tab and extra columns into every
         // /proc/mounts line. A row with no source is a mount made without
         // one, which reports its filesystem's name.
-        let parsed: Vec<(String, String, String, String)> = rows
+        return Ok(rows
             .lines()
             .filter_map(|line| {
                 let mut it = line.splitn(9, '\t');
@@ -4114,12 +4134,9 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
                     String::from(source),
                 ))
             })
-            .collect();
-        if !parsed.is_empty() {
-            return parsed;
-        }
+            .collect());
     }
-    crate::registry()
+    Ok(crate::registry()
         .list_mountinfo_from("/")
         .into_iter()
         .map(
@@ -4128,7 +4145,7 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
                 (path, fs_name, options, source)
             },
         )
-        .collect()
+        .collect())
 }
 
 /// `/proc/mounts` — Linux `fs/proc_namespace.c::show_vfsmnt`.
@@ -4140,7 +4157,7 @@ fn ns_vfsmnt_rows(pid: u64) -> Vec<(String, String, String, String)> {
 /// tooling and from anything that parses the size out of /proc/mounts.
 fn gen_mounts() -> String {
     // Linux `/proc/mounts` is `/proc/self/mounts`: the CALLER's namespace.
-    render_proc_mounts(current_pid())
+    render_proc_mounts(current_outer_pid()).unwrap_or_default()
 }
 
 /// `/proc/<pid>/mounts` body for `pid`'s mount namespace, one
@@ -4151,9 +4168,9 @@ fn gen_mounts() -> String {
 /// [`crate::Mount::source`]. Device and type go through `mangle()` and the
 /// mount point through `seq_path_root`'s escape set, so whitespace or a
 /// backslash in any field cannot split the row.
-pub(crate) fn render_proc_mounts(pid: u64) -> String {
+pub(crate) fn render_proc_mounts(pid: u64) -> Result<String, FsError> {
     let mut s = String::new();
-    for (path, fs_name, options, source) in ns_vfsmnt_rows(pid) {
+    for (path, fs_name, options, source) in ns_vfsmnt_rows(pid)? {
         mangle_into(&mut s, &source, MANGLE_NAME);
         s.push(' ');
         mangle_into(&mut s, &path, MANGLE_PATH);
@@ -4163,7 +4180,7 @@ pub(crate) fn render_proc_mounts(pid: u64) -> String {
         s.push_str(&options);
         s.push_str(" 0 0\n");
     }
-    s
+    Ok(s)
 }
 
 fn gen_cmdline() -> String {
@@ -6828,7 +6845,7 @@ fn mounts_ns_hook_seven_field_rows(pid: u64) -> Option<alloc::string::String> {
 
 fn smoke_proc_mounts_from_seven_field_hook_rows_is_linux_shape() -> TestResult {
     let _hook = MountinfoHookGuard::install(mounts_ns_hook_seven_field_rows);
-    let got = render_proc_mounts(0x4d4f);
+    let got = render_proc_mounts(0x4d4f).unwrap_or_default();
     let want = "tmpfs /run tmpfs rw,sync,nosuid,nodev,size=8192k,inode64 0 0\n\
                 ext2 /ro-sb ext2 ro 0 0\n";
     if got != want {
@@ -6853,7 +6870,7 @@ fn mounts_ns_hook_needs_mangling(pid: u64) -> Option<alloc::string::String> {
 
 fn smoke_proc_mounts_mangles_like_show_vfsmnt() -> TestResult {
     let _hook = MountinfoHookGuard::install(mounts_ns_hook_needs_mangling);
-    let got = render_proc_mounts(0x4d50);
+    let got = render_proc_mounts(0x4d50).unwrap_or_default();
     let want = "fuse.my\\040fs\\0431 /mnt/a\\040b\\134c#d fuse.my\\040fs\\0431 rw 0 0\n";
     if got != want {
         return TestResult::Fail("/proc/mounts fields are not octal-escaped like mangle()");

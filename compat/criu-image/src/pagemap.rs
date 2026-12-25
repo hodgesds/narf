@@ -3,7 +3,7 @@
 //! plan — the next executor-input sub-slice of #4157 (slice 1 of
 //! #4054), on top of the mm/core decode ([`crate::mm_core`]).
 //!
-//! This module still restores nothing. It decodes the pagemap, cross-
+//! This module decodes only; [`crate::production`] consumes it. It decodes the pagemap, cross-
 //! checks every run against the task's VMAs, accounts the raw pages
 //! image byte-for-byte, and returns the ordered [`PopulationPlan`]
 //! the executor will copy from. Restore is all-or-nothing, so every

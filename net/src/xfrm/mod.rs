@@ -124,6 +124,22 @@ static NETS: IrqSafeSpinLock<BTreeMap<u64, Arc<NetXfrm>>> = IrqSafeSpinLock::new
 /// to one load.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// The most states, and the most policies, that a network namespace other than
+/// the initial one has. Linux has no number: it hashes both and charges their
+/// memory to nobody. Here a lookup reads the namespace's list with interrupts
+/// off, which is why this is not more.
+pub(crate) const MAX_ENTRIES: usize = 4096;
+
+/// Whether namespace `net_ns_id`, with `held` states or policies, may have one
+/// more (`ENOMEM`, what `xfrm_state_alloc` and `xfrm_policy_alloc` failing
+/// becomes).
+pub(crate) fn check_room(net_ns_id: u64, held: usize) -> Result<(), i32> {
+    if net_ns_id != 0 && held >= MAX_ENTRIES {
+        return Err(state::ENOMEM);
+    }
+    Ok(())
+}
+
 /// Whether any namespace has xfrm configuration.
 #[inline]
 pub fn active() -> bool {

@@ -135,7 +135,7 @@ impl SocketFile {
                     }
                     val.max(0) as u32
                 } else {
-                    (val as u32).min(WMEM_MAX)
+                    (val as u32).min(WMEM_MAX.load(Ordering::Relaxed))
                 };
                 let v = requested.min((i32::MAX / 2) as u32);
                 // `__sock_set_sndbuf`: the doubled size, and SOCK_SNDBUF_LOCK
@@ -161,7 +161,7 @@ impl SocketFile {
                     }
                     val.max(0)
                 } else {
-                    (val as u32).min(RMEM_MAX) as i32
+                    (val as u32).min(RMEM_MAX.load(Ordering::Relaxed)) as i32
                 };
                 // `__sock_set_rcvbuf`.
                 let v = requested.min(i32::MAX / 2) as u32;
@@ -439,13 +439,16 @@ impl SocketFile {
             SO_INCOMING_CPU => put_int(buf, o.ext.incoming_cpu),
             SO_INCOMING_NAPI_ID => put_int(buf, 0),
             SO_MEMINFO => {
-                // LINUX-GAP: sk_get_meminfo — only the buffer sizes are
-                // modelled; the allocation counters read 0.
+                // LINUX-GAP: sk_get_meminfo — the counters that are not set
+                // here read 0.
                 let mut m = [0u8; SK_MEMINFO_VARS * 4];
                 // SK_MEMINFO_OPTMEM.
                 m[24..28].copy_from_slice(&(self.optmem_with(&o) as u32).to_ne_bytes());
                 m[4..8].copy_from_slice(&o.rcvbuf.to_ne_bytes());
                 m[12..16].copy_from_slice(&o.sndbuf.to_ne_bytes());
+                // SK_MEMINFO_WMEM_ALLOC, which takes other locks.
+                drop(o);
+                m[8..12].copy_from_slice(&(self.unix_outq_len() as u32).to_ne_bytes());
                 put_bytes(buf, &m)
             }
             SO_COOKIE => {

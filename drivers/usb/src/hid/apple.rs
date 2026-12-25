@@ -403,14 +403,12 @@ pub const APPLE_FN_KEYS: &[FnRemap] = &[
     r_fkey(KeyCode::F12, KeyCode::VolumeUp),
 ];
 
-/// ISO-layout Apple keyboard remap — swap Grave (`) and the 102nd
-/// key (\\ next to LeftShift). Mirrors `apple_iso_keyboard[]`
-/// at `hid-apple.c:322`. NARF uses `KeyCode::Backslash` (43) for the
-/// 102nd key — it's the same Linux evdev code as `KEY_102ND` on most
-/// ISO layouts.
+/// ISO-layout Apple keyboard remap: swap Grave (`) and the key between left
+/// Shift and Z (`KEY_102ND`). Mirrors `apple_iso_keyboard[]` at
+/// `hid-apple.c:322`.
 pub const APPLE_ISO_KEYBOARD: &[(KeyCode, KeyCode)] = &[
-    (KeyCode::Grave, KeyCode::Backslash),
-    (KeyCode::Backslash, KeyCode::Grave),
+    (KeyCode::Grave, KeyCode::Key102nd),
+    (KeyCode::Key102nd, KeyCode::Grave),
 ];
 
 /// Remap a raw keycode against the Fn-key table given the current
@@ -639,12 +637,12 @@ mod tests {
 
     fn smoke_apple_iso_swap() -> TestResult {
         let got = apply_iso_swap(KeyCode::Grave, true);
-        if got != KeyCode::Backslash {
-            return TestResult::Fail("ISO Grave should map to Backslash");
+        if got != KeyCode::Key102nd {
+            return TestResult::Fail("ISO Grave should map to the 102nd key");
         }
-        let got = apply_iso_swap(KeyCode::Backslash, true);
+        let got = apply_iso_swap(KeyCode::Key102nd, true);
         if got != KeyCode::Grave {
-            return TestResult::Fail("ISO Backslash should map to Grave");
+            return TestResult::Fail("the ISO 102nd key should map to Grave");
         }
         let got = apply_iso_swap(KeyCode::A, true);
         if got != KeyCode::A {

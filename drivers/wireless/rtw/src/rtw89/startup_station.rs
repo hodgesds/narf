@@ -323,7 +323,7 @@ unsafe impl Io for Startup {
         idle: bool,
         force: bool,
         admission: &control::Admission,
-    ) -> Result<(bool, bool), power::Error> {
+    ) -> Result<(bool, Option<crate::rtw89::lps::Wake>), power::Error> {
         self.sleep_service(identity, enabled, idle, force, admission)
             .await
     }

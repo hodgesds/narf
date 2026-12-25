@@ -451,6 +451,16 @@ impl USBDevice {
         }
     }
 
+    /// [`Self::stop_bulk`] for usbfs: `Ok` says that the transfer had not
+    /// completed. One that had stays, and its result can be polled.
+    pub(crate) async fn stop_urb(&self, token: &BulkToken) -> Result<(), UsbError> {
+        self.validate_bulk_token(token)?;
+        match (&self.backend, token) {
+            (Backend::Legacy(c), BulkToken::Legacy(t)) => c.stop_unfinished(t).await,
+            _ => self.stop_bulk(token).await,
+        }
+    }
+
     pub fn begin_isoch_in(&self, dci: u8, length: usize) -> Result<BulkToken, UsbError> {
         match &self.backend {
             Backend::Xhci(c) => c

@@ -170,7 +170,7 @@ impl Pipe for XhciPipe {
                 .ok_or(UsbError::StaleSlot)?;
             receipts.remove(i)
         };
-        let r = self.device.stop_bulk(&taken.2).await;
+        let r = self.device.stop_urb(&taken.2).await;
         if r.is_err() {
             // The TD may have completed first: keep it pollable.
             self.receipts.lock().push(taken);

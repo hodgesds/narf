@@ -443,6 +443,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // by the optional container feature. A child always shares its parent's
     // current mount namespace until it explicitly unshares a new one.
     crate::handlers::mount_ns_inherit(parent_pid, child_tid.raw());
+    // `dup_mmap` -> `shm_open`: the child has the parent's System V attachments,
+    // each counted in `shm_nattch`. A vfork child's memory is a copy here too.
+    shm_fork_process(&parent_as, &child_as, child_pid.raw(), false);
 
     #[cfg(feature = "container")]
     {

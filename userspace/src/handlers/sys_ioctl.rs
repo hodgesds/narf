@@ -2007,7 +2007,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::devfs_pty::{
             TCFLSH, TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC,
-            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP,
+            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP, TIOCVHANGUP,
         };
 
         let master_id = ops.as_pty_master_id();
@@ -2061,6 +2061,18 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                         return;
                     }
                     no_tty(task);
+                    ctx.set_return(SyscallReturn::ok(0));
+                    return;
+                }
+                // A pty hangs itself up.
+                TIOCVHANGUP if console.is_some() => {
+                    if !capable(CAP_SYS_ADMIN) {
+                        ctx.set_return(errno_ret(EPERM));
+                        return;
+                    }
+                    if let Some(port) = console {
+                        console_vhangup(port);
+                    }
                     ctx.set_return(SyscallReturn::ok(0));
                     return;
                 }

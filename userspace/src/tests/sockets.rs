@@ -2040,6 +2040,35 @@ fn smoke_proc_net_table_lifetime() -> TestResult {
 #[cfg(feature = "container")]
 kernel_test_in!("userspace/socket", smoke_proc_net_table_lifetime);
 
+/// `nf_conntrack_standalone_init_proc`: the connections of a network namespace
+/// are for the root of the user namespace that it was made in, and for the
+/// host's root where that one had no ids yet.
+#[cfg(feature = "container")]
+fn smoke_net_ns_files_have_its_root() -> TestResult {
+    use crate::namespaces::{IdMapEntry, NetNamespace, UserNamespace};
+    const ROOT: u32 = 100_000;
+    let user = UserNamespace::new_child(UserNamespace::new_initial(), ROOT);
+    let before = NetNamespace::new_with_loopback_in(Some(user.clone()));
+    let entries = || {
+        alloc::vec![IdMapEntry {
+            inner_start: 0,
+            outer_start: ROOT,
+            count: 10,
+        }]
+    };
+    if user.write_uid_map(entries()).is_err() || user.write_gid_map(entries()).is_err() {
+        return TestResult::Fail("writing the ID maps failed");
+    }
+    let after = NetNamespace::new_with_loopback_in(Some(user));
+    if (before.root_ids(), after.root_ids()) == ((0, 0), (ROOT, ROOT)) {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("a network namespace's files belong to somebody else")
+    }
+}
+#[cfg(feature = "container")]
+kernel_test_in!("userspace/socket", smoke_net_ns_files_have_its_root);
+
 fn smoke_stack_admin_delegates_only_to_current_netlink_socket() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
     use narf_net::{StackAttach, StackDaemon};

@@ -31,6 +31,7 @@ pub mod nv2;
 pub mod pac;
 pub mod pie;
 pub mod pmu;
+pub mod pmu_events;
 pub mod probe;
 pub mod psci;
 pub mod rme;
