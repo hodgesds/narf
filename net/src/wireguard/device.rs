@@ -947,7 +947,12 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
             .map_err(|_| ENODEV)
         }
         IpAddr::V6(ip) => {
-            let out = match crate::ipv6::route::lookup_in(ns, &ip, None) {
+            let src = match ep.src {
+                Some(IpAddr::V6(s)) if crate::ipv6::addrs::is_local_in(ns, &s) => Some(s),
+                _ => None,
+            };
+            let route_src = src.unwrap_or([0; 16]);
+            let out = match crate::ipv6::route::lookup_from_in(ns, &ip, None, route_src, 17) {
                 crate::ipv6::route::NextHop::Direct(i)
                 | crate::ipv6::route::NextHop::Gateway { iface: i, .. } => i,
                 crate::ipv6::route::NextHop::Unreachable => return Err(ENODEV),
@@ -955,10 +960,6 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
             if crate::iface::lookup_in(ns, &out).is_some_and(|d| by_uid(d.uid).is_some()) {
                 return Err(ELOOP);
             }
-            let src = match ep.src {
-                Some(IpAddr::V6(s)) if crate::ipv6::addrs::is_local_in(ns, &s) => Some(s),
-                _ => None,
-            };
             crate::ipv6_stack::send_udp(
                 ns,
                 src,
@@ -972,7 +973,10 @@ fn send_to_endpoint(dev: &Arc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result<()
                 None,
                 0,
                 false,
-                crate::ipv6_stack::Udp6TxOpts::default(),
+                crate::ipv6_stack::Udp6TxOpts {
+                    route_src,
+                    ..Default::default()
+                },
             )
             .map(|_| ())
             .map_err(|_| ENODEV)

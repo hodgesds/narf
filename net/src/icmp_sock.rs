@@ -804,7 +804,7 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         dev: iface,
         nexthop,
         src,
-    } = match raw::route(net_ns_id, src_ip, 0) {
+    } = match raw::route(net_ns_id, src_ip, 0, 0) {
         Some(i) => i,
         None => return,
     };

@@ -279,6 +279,18 @@ fn v4_mapped(v4: u32) -> [u8; 16] {
     ]
 }
 
+/// The route of a socket that is bound to no address: the one its sends take
+/// too (`Udp6TxOpts::route_src`), so that they leave by the device whose address
+/// they carry.
+fn route_unbound(
+    ns: u64,
+    dst: &[u8; 16],
+    scope_iface: Option<&str>,
+) -> narf_net::ipv6::route::NextHop {
+    const IPPROTO_UDP: u8 = 17;
+    narf_net::ipv6::route::lookup_from_in(ns, dst, scope_iface, UNSPEC, IPPROTO_UDP)
+}
+
 fn select_source_v6(
     ns: u64,
     dst: [u8; 16],
@@ -302,14 +314,14 @@ fn select_source_v6(
     let iface = if link_local || super::sockopt::is_multicast_v6(&dst) {
         match scope_iface {
             Some(i) => i,
-            None => match narf_net::ipv6::route::lookup_in(ns, &dst, None) {
+            None => match route_unbound(ns, &dst, None) {
                 narf_net::ipv6::route::NextHop::Direct(i)
                 | narf_net::ipv6::route::NextHop::Gateway { iface: i, .. } => i,
                 narf_net::ipv6::route::NextHop::Unreachable => return Err(SockError::NetUnreach),
             },
         }
     } else {
-        match narf_net::ipv6::route::lookup_in(ns, &dst, scope_iface.as_deref()) {
+        match route_unbound(ns, &dst, scope_iface.as_deref()) {
             narf_net::ipv6::route::NextHop::Direct(i)
             | narf_net::ipv6::route::NextHop::Gateway { iface: i, .. } => {
                 if let Some(ref pinned) = scope_iface {
@@ -376,6 +388,7 @@ impl SocketFile {
     /// locked.
     fn install_inet6_binding(&self, addr: [u8; 16], port: u16, scope_id: u32, port_locked: bool) {
         let mut state = self.state.lock();
+        self.xfrm_port_changed(port);
         let (inbox, rmem, peer) = match &mut *state {
             SocketState::Inet6Dgram {
                 inbox, rmem, peer, ..
@@ -622,6 +635,7 @@ impl SocketFile {
                 if !*port_locked && *local_port != 0 {
                     let port = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(port)
                 } else {
                     None
@@ -678,15 +692,23 @@ impl SocketFile {
         if flags & MSG_OOB != 0 {
             return SocketOpResult::Err(SockError::NotSupported);
         }
-        let (local, local_port, connected) = match &*self.state.lock() {
+        let (local, local_port, connected, bound_addr) = match &*self.state.lock() {
             SocketState::Inet6Dgram {
                 local_addr,
                 local_port,
                 peer,
+                addr_locked,
                 ..
-            } => (*local_addr, *local_port, *peer),
+            } => (
+                *local_addr,
+                *local_port,
+                *peer,
+                // Not one that connect took from the route.
+                if *addr_locked { *local_addr } else { UNSPEC },
+            ),
             _ => return SocketOpResult::Err(SockError::InvalidArg),
         };
+        let route_src = src_override.unwrap_or(bound_addr);
         let dest = match addr {
             Some(a) => match inet6_sockaddr_scoped(a) {
                 Ok((_, 0, _)) => return SocketOpResult::Err(SockError::InvalidArg),
@@ -792,6 +814,7 @@ impl SocketFile {
                 gso_size,
                 cmsg_oif,
                 src_override,
+                route_src,
                 edt_ns,
             );
         }
@@ -830,6 +853,7 @@ impl SocketFile {
                     // `ipc6.sockc.priority` (`ipcm6_init_sk`, the cmsg).
                     priority: self.send_priority(),
                     edt_ns,
+                    route_src,
                 },
                 tstamp.clone(),
             );
@@ -947,6 +971,7 @@ impl SocketFile {
         gso_size: u16,
         cmsg_oif: u32,
         src_override: Option<[u8; 16]>,
+        route_src: [u8; 16],
         edt_ns: u64,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
@@ -1038,6 +1063,7 @@ impl SocketFile {
                 no_check6_tx: options.ext.udp_no_check6_tx,
                 priority: self.send_priority(),
                 edt_ns,
+                route_src,
             },
             tstamp,
         ) {

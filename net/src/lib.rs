@@ -126,6 +126,8 @@ pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_route_tests;
 pub mod ipv6_stack;
 pub mod key;
 pub mod ktls;
@@ -175,11 +177,14 @@ pub mod pkt_sctp;
 pub mod pkt_tcp;
 pub mod pkt_tftp;
 pub mod pkt_udp;
+mod prefix_trie;
 pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
+#[cfg(any(test, feature = "kernel-test"))]
+mod route_tests;
 pub mod rps;
 pub mod rss;
 pub mod rtnl;
@@ -226,8 +231,8 @@ pub mod xfrm;
 pub mod xps;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
-    AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
-    StackAttachReply, StackDaemon,
+    AdminHandle, AdminIpv4Route, AdminIpv4RouteKey, AdminIpv6Route, AdminIpv6RouteKey, AttachError,
+    ControlRetirement, StackAttach, StackAttachReply, StackDaemon,
 };
 
 // In-kernel test suites: compiled only under the `kernel-test` feature (or

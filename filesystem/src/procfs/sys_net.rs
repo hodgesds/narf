@@ -31,6 +31,7 @@
 //! | `conf/{all,<dev>}/accept_local` | `net::ip_local::martian`, ARP input |
 //! | `conf/{all,<dev>}/route_localnet` | ditto                                |
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
+//! | `conf/<dev>/ignore_routes_with_linkdown` | `net::route` lookups         |
 //! | `ipv6/conf/<dev>/accept_ra`    | `net::ipv6_stack` RA processing        |
 //! | `ipv6/conf/<dev>/autoconf`     | ditto, SLAAC on a PIO                  |
 //! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
@@ -739,6 +740,18 @@ pub fn register_all() {
         path: "net/ipv4/conf/default/log_martians",
         read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/ignore_routes_with_linkdown",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/ignore_routes_with_linkdown",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1485,16 +1498,18 @@ enum DevKey {
     AcceptLocal,
     RouteLocalnet,
     LogMartians,
+    IgnoreLinkdown,
 }
 
 impl DevKey {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         DevKey::Forwarding,
         DevKey::SendRedirects,
         DevKey::RpFilter,
         DevKey::AcceptLocal,
         DevKey::RouteLocalnet,
         DevKey::LogMartians,
+        DevKey::IgnoreLinkdown,
     ];
 
     fn name(self) -> &'static str {
@@ -1505,6 +1520,7 @@ impl DevKey {
             DevKey::AcceptLocal => "accept_local",
             DevKey::RouteLocalnet => "route_localnet",
             DevKey::LogMartians => "log_martians",
+            DevKey::IgnoreLinkdown => "ignore_routes_with_linkdown",
         }
     }
 
@@ -1516,6 +1532,7 @@ impl DevKey {
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
+            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
         }
     }
 
@@ -1529,6 +1546,7 @@ impl DevKey {
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
+            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),
         }
     }
 }
