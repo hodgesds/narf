@@ -15,6 +15,7 @@
 //! - [`recovery`] — the transmit timer, giving up, loss probes, undo.
 //! - [`mib`] — the loss-recovery counters of `/proc/net/netstat`.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
+//! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
@@ -27,6 +28,7 @@ pub mod congestion;
 pub mod core;
 pub mod mib;
 pub mod options;
+pub mod port_users;
 pub mod rack;
 pub mod recovery;
 pub mod retransmit;

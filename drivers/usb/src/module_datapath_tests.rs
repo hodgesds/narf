@@ -672,3 +672,62 @@ kernel_test_in!(
     "drivers/usb/module-datapath",
     smoke_module_video_control_relay_and_interval
 );
+
+/// The completion of a request waits for its turn while a poller or an
+/// interrupt task of the module is in an upcall. The result is there before,
+/// so that upcall can poll for it, and a device that goes meanwhile gets no
+/// callback any more.
+fn smoke_module_datapath_completion_takes_its_turn() -> TestResult {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    extern "C" fn completion(_cookie: u64) -> i32 {
+        0
+    }
+    crate::class_registry::install_module_host();
+    let Some(device) = first_device() else {
+        return TestResult::Skip("no addressed USB device in this VM");
+    };
+    let token = module_usb_token(0xEF, 0xEE);
+    if !super::__open_for_test(OWNER, token, Arc::new(device), &CONFIG) {
+        return TestResult::Fail("could not mint a test context");
+    }
+    let result = (|| {
+        let Ok(id) = super::next_urb_id() else {
+            return TestResult::Fail("no request id");
+        };
+        if let Ok(ctx) = super::find(&mut super::CONTEXTS.lock(), OWNER, token) {
+            ctx.urbs.push(super::Urb {
+                id,
+                endpoint: 0,
+                state: super::State::Pending(super::Pending::Future),
+                done: Completion {
+                    callback: Some(completion),
+                    cookie: 0,
+                },
+            });
+        }
+        let turn = narf_bus::driver_match::module_upcall_turn(OWNER);
+        let Some(upcall) = turn.try_lock() else {
+            return TestResult::Fail("the test module is in an upcall");
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut finish = alloc::boxed::Box::pin(super::finish(OWNER, token, id, 0, 0, Vec::new()));
+        if finish.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("a completion entered the module beside another upcall");
+        }
+        if module_usb::poll(OWNER, token, id, &mut []).0 != 0 {
+            return TestResult::Fail("the running upcall cannot see the result");
+        }
+        drop(upcall);
+        if finish.as_mut().poll(&mut cx) != Poll::Ready(()) {
+            return TestResult::Fail("the completion did not get its turn");
+        }
+        TestResult::Pass
+    })();
+    super::__retire_for_test(token);
+    result
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_completion_takes_its_turn
+);

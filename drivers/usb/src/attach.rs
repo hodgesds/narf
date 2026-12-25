@@ -1053,11 +1053,28 @@ pub async fn detach_slot(xhci_dev: &Xhci, slot_id: u8) {
     let _ = release_slot(xhci_dev, slot_id).await;
 }
 
+/// Wait until no bind runs for the device in `slot_id`, whose transfers may run
+/// into their deadlines. The controller's other devices keep reporting
+/// meanwhile, as in the other waits of the supervisor (Linux completes their
+/// URBs in the interrupt).
+async fn wait_for_bind(xhci_dev: &Xhci, slot_id: u8) {
+    let controller = xhci_dev.id();
+    if crate::class_registry::probing(controller, Some(slot_id)) {
+        crate::resume_bound_ports(xhci_dev).await;
+        crate::enumeration_wait::run(
+            crate::class_registry::wait_for_probes(controller, Some(slot_id)),
+            || crate::pump_bound_devices(xhci_dev),
+        )
+        .await;
+    }
+}
+
 /// Steps 1 and 2 of [`detach_slot`]: every class binding of the device in
 /// `slot_id`, then, for a hub, the devices below it and its registry
 /// entry. The slot stays.
 pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
     let controller = xhci_dev.id();
+    wait_for_bind(xhci_dev, slot_id).await;
     // 1. Class bindings.
     unbind_classes(controller, slot_id);
     hid::raw::detach(controller, slot_id);
@@ -1715,7 +1732,9 @@ pub(crate) async fn unbind_interface_forced(
             let _ = drop_endpoints(xhci_dev, dev, &dcis).await;
         }
         Some(Owner::Driver(_)) => {
-            // LINUX-GAP: the class binder lets go of the whole device.
+            // LINUX-GAP: the class binder lets go of the whole device. What a
+            // bind still publishes has to be there for it to find.
+            wait_for_bind(xhci_dev, dev.slot).await;
             resume_for_change(xhci_dev, dev).await;
             unbind_classes(controller, dev.slot);
             let raw: Vec<u8> = dev

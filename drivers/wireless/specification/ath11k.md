@@ -1829,7 +1829,11 @@ vector 0 (shared with MHI / CE). `dp_irq_vector`, `dp_vector_cookie`,
 handler only marks groups pending and wakes the device owner; NAPI is the
 next service pass. `ce::MsiCeIrq` waits wake on CE **or** DP pending and
 keep up to four waiters (the runtime loop and a mac operation wait
-concurrently).
+concurrently). A PCI netdev's service loop follows the DP vector to the CPU
+that takes it, as NAPI does; an AHB netdev's loop, the TX pump, the bring-up,
+the crash monitor and autoconnect run on any CPU. `rx_turn` holds the frames
+that were taken and not delivered yet, and is locked while they are delivered,
+so a socket wait that drains on another CPU cannot overtake the loop.
 
 **Runtime** (`Rt` = core + `Dp` + `LinkState` + management TX IDR;
 `Shared` = `Mutex<Rt>` + a clone of the interrupt source + clock / RNG /

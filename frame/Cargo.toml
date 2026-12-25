@@ -425,6 +425,7 @@ kernel-test  = [
     "narf-pinctrl/kernel-test",
     "narf-usbpd/kernel-test",
     "narf-drivers-usb/kernel-test",
+    "narf-drivers-virtio/kernel-test",
     "narf-drivers-wwan/kernel-test",
     "narf-drivers-net?/kernel-test",
     "narf-drivers-storage/kernel-test",

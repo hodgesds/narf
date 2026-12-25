@@ -533,7 +533,6 @@ fn dump(sk: &Arc<PfkeySock>, _: &[u8], hdr: &Hdr, exts: &Exts<'_>) -> Result<(),
     let items: VecDeque<DumpItem> = net(sk)
         .states()
         .into_iter()
-        .rev()
         .filter(|x| x.km_state() != KM_DEAD && proto_match(x.proto, proto))
         .filter(|x| {
             let Some((saddr, daddr, family, splen, dplen)) = &filter else {

@@ -1108,6 +1108,9 @@ pub enum FsError {
     /// of a root hub (`usb_reset_device`). Linux returns `-EISDIR`. Maps to
     /// `EISDIR`.
     IsADirectory,
+    /// The operation needs a directory and this is something else. Maps to
+    /// `ENOTDIR`.
+    NotADirectory,
     /// A transfer that must be one piece was refused: usbfs rejects a bulk
     /// continuation URB after its transfer failed (`proc_do_submiturb`).
     /// Linux returns `-EREMOTEIO`. Maps to `EREMOTEIO`.
@@ -1376,6 +1379,29 @@ pub trait NetNs: Send + Sync + core::fmt::Debug {
 pub trait UserIo {
     fn read_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
     fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
+}
+
+/// Copies the part of a message that begins at an offset, for
+/// [`MessageOps::write_message`].
+pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
+
+/// `read(2)` and `write(2)` of a device that passes whole messages, one in each
+/// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
+/// fills no buffer for a message longer than the next one.
+pub trait MessageOps {
+    /// Give the next message of at most `max` bytes, the length of the caller's
+    /// buffer, to `copy`, which puts it there, and return its length.
+    /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
+    fn read_message(
+        &self,
+        max: usize,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+    ) -> Result<usize, FsError>;
+
+    /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
+    /// part of it that begins at its first argument. A device looks at the front
+    /// before it finds room for the rest.
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
@@ -1718,8 +1744,8 @@ pub struct FsQuotaInherit {
     pub limit: [u64; 5],
 }
 
-/// What the root directory of a new subvolume is born with, worked out by the
-/// syscall layer (`btrfs_new_subvol_inode`, `posix_acl_create`).
+/// What a new directory, the root of a new subvolume too, is born with, worked
+/// out by the syscall layer (`inode_init_owner`, `posix_acl_create`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewDirAttrs {
     pub perms: u16,
@@ -2488,6 +2514,13 @@ pub trait FileOps: Send + Sync {
 
     fn set_lock<'a>(&'a self, _owner: u64, _lock: FileLock, _wait: bool) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// The `FALLOC_FL_*` flags that [`Self::fallocate`] knows. A mode with any
+    /// other is `EOPNOTSUPP` before the file is touched, its privileges
+    /// included. A mode of these alone may still be refused.
+    fn fallocate_modes(&self) -> u32 {
+        0
     }
 
     fn fallocate<'a>(&'a self, _mode: u32, _offset: u64, _len: u64) -> FsFuture<'a, ()> {
@@ -3383,6 +3416,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Every read and write of this file is one whole message
+    /// ([`MessageOps`]).
+    fn message_ops(&self) -> Option<&dyn MessageOps> {
+        None
+    }
+
     /// If this file is a named-pipe (FIFO) inode — created by
     /// `mkfifo`/`mknod(S_IFIFO)` — return its shared pipe buffer. Every
     /// `open()` of the same path resolves to the same FIFO node and thus
@@ -4170,16 +4209,24 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let file = self.create_socket(name, perms).await?;
-            file.set_owners(uid, gid).await?;
-            Ok(file)
+            match file.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => Ok(file),
+                Err(error) => {
+                    drop(file);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
         })
     }
 
-    /// Create a device node named `name` of the given file type (char or
+    /// Create a device node or FIFO named `name` of the given file type (char or
     /// block) with the Linux `dev_t` `rdev` (`(major << 8) | minor` in the
     /// common small-number encoding). Default: unsupported. devfs overrides it
     /// so `mknod`/`mknodat` from udev create a real `/dev/<name>` char/block
     /// node that `stat`s as `S_IFCHR`/`S_IFBLK` with the right `st_rdev`.
+    /// Until it is given an owner and a mode ([`Self::mknod_with_attrs`]) the
+    /// node is root's and nobody else's, 0600 as devtmpfs makes one.
     /// Linux ref: `vfs_mknod` → `shmem_mknod` / `devtmpfs` (drivers/base/devtmpfs.c).
     fn mknod<'a>(
         &'a self,
@@ -4190,9 +4237,64 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::mknod`] with the final mode and owner of the node, as
+    /// [`Self::create_with_attrs`] is [`Self::create`] with them. The default
+    /// is for a [`Self::mknod`] whose nodes begin as root's and for root alone:
+    /// each step opens the node to no one who may not have it in the end. If
+    /// one is refused, the node goes again and the refusal is the answer.
+    fn mknod_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let node = self.mknod(name, file_type, rdev).await?;
+            let given = match node.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => node.set_perms(perms).await,
+                refused => refused,
+            };
+            match given {
+                Ok(()) | Err(FsError::Unsupported) => Ok(node),
+                Err(error) => {
+                    drop(node);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
+        })
+    }
+
     /// Create a new empty subdirectory named `name`.
     fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::mkdir`] with the final mode and owner of the directory. A
+    /// filesystem that keeps both overrides this and gives them to the inode
+    /// before its name is there; elsewhere they are set afterwards, and if that
+    /// is refused the directory goes again.
+    fn mkdir_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+        Box::pin(async move {
+            let dir = self.mkdir(name).await?;
+            let given = match dir.set_dir_owners_async(attrs.uid, attrs.gid).await {
+                Ok(()) => dir.set_dir_mode_async(attrs.perms).await,
+                refused => refused,
+            };
+            if let Err(error) = given {
+                drop(dir);
+                let _ = self.rmdir(name).await;
+                return Err(error);
+            }
+            Ok(dir)
+        })
     }
 
     /// [`Self::mkdir`] where it is a server that gives the new directory its
@@ -5631,12 +5733,20 @@ pub struct PinnedSearch {
     pub dirs: alloc::vec::Vec<Arc<Dentry>>,
     /// A magic link on the way may not be followed by this caller.
     pub refused: bool,
+    /// The owners of the links that `fs.protected_symlinks` lets nobody but
+    /// them follow (`may_follow_link`).
+    pub links: alloc::vec::Vec<u32>,
+    /// The last magic link that was jumped through had nothing after it: the
+    /// walk ended by that, and not by the lookup of a name.
+    pub landed: bool,
     jump: Option<ProcJump>,
     /// How many of the components still ahead spell the way to `held`.
     exempt: usize,
     held: Option<HeldInode>,
     /// The directories of that way so far.
     skipped: alloc::vec::Vec<Arc<Dentry>>,
+    /// The owner of a link at the end of that way, for `links`.
+    skipped_link: Option<u32>,
 }
 
 /// What the `/proc/<tid>/{root,cwd,exe}` link of a thread, by its outer tid,
@@ -5680,8 +5790,10 @@ impl PinnedSearch {
             .is_some_and(|(held, reached)| held.is(&reached))
         {
             self.skipped.clear();
+            self.skipped_link = None;
         } else {
             self.dirs.append(&mut self.skipped);
+            self.links.extend(self.skipped_link.take());
         }
     }
 
@@ -5709,6 +5821,36 @@ impl PinnedSearch {
         }
         self.dirs.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
         self.dirs.push(Arc::clone(dir));
+        Ok(())
+    }
+
+    /// `may_follow_link`: the walk is about to follow `link`, the last component
+    /// of a path, in `dir`. With `fs.protected_symlinks` only its owner may, if
+    /// `dir` is a sticky directory that everybody may write to and belongs to
+    /// somebody else.
+    fn note_last_link(&mut self, dir: &Dentry, link: &dyn FileOps) -> Result<(), FsError> {
+        const STICKY_FOR_ALL: u16 = 0o1002;
+        if !procfs::sys_fs::protected_symlinks() {
+            return Ok(());
+        }
+        let Some(dir) = dir.directory() else {
+            return Ok(());
+        };
+        let (owner, _) = link.owners();
+        if dir.dir_mode() & STICKY_FOR_ALL != STICKY_FOR_ALL
+            || (owner != idmap::INVALID_ID && owner == dir.dir_owners().0)
+        {
+            return Ok(());
+        }
+        // `end_skip` may move the other one over, and cannot fail.
+        self.links
+            .try_reserve(2)
+            .map_err(|_| FsError::OutOfMemory)?;
+        if self.on_exempt_way() {
+            self.skipped_link = Some(owner);
+        } else {
+            self.links.push(owner);
+        }
         Ok(())
     }
 }
@@ -7400,6 +7542,14 @@ pub fn resolve_pinned_async<'a>(
             }
 
             if kind == FileType::Symlink {
+                // `pick_link`: `may_follow_link` comes first, and looks at the
+                // last component alone.
+                if let Some(search) = search.as_deref_mut().filter(|_| is_final) {
+                    if let Err(error) = search.note_last_link(&current, &*f) {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(error), None);
+                    }
+                }
                 // `RESOLVE_NO_SYMLINKS`, or the mount the link lives on
                 // carrying `MNT_NOSYMFOLLOW` (Linux checks both in the
                 // same breath, `fs/namei.c:2036`): encountering a symlink
