@@ -1906,7 +1906,14 @@ string or a cursor sequence, combines with the next character, or asks for one o
 the switches below. In `K_RAW` and `K_MEDIUMRAW` a key types its code, pressed and
 released, and in `K_OFF` nothing. Caps, Num and Scroll Lock, the locked modifiers
 and what Alt does (`KDSKBMETA`, ESC before the character at boot) are each VT's own
-(`KDGKBLED`, `KDSKBLED`). `console_tty::keyboard_work`,
+(`KDGKBLED`, `KDSKBLED`), and the lamps of every keyboard show those of the VT in
+the foreground, or what `KDSETLED` said (`vt::show_lamps`), all of them again after a
+switch. A key that is held
+types again and again, as fast as `KDKBDREP` says; `KDGETKEYCODE` and
+`KDSETKEYCODE` (which takes `CAP_SYS_TTY_CONFIG`) are about the scancodes of the
+keyboards. A `/dev/uinput` keyboard
+types on the VT too, and one that a client has grabbed does not.
+`console_tty::keyboard_work`,
 which a kernel task runs when input arrives (`spawn_keyboard_task`), does what
 must not wait for a reader: an INTR, QUIT or SUSP character (`c_cc`) on the VT in
 the foreground or on `ttyS0` signals that tty's foreground group and nobody else,
@@ -1926,8 +1933,13 @@ its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_SETACTIVATE` sets the mode of a VT and switches to it, `VT_GETCONSIZECSRPOS` is
 the size of the text and the cursor, and `TIOCLINUX` answers the subcodes that ask
 for the state of the console.
+`VT_RESIZE` and `VT_RESIZEX` give the text of every VT a size, `EINVAL` for one that
+the screen has no room for (`vt::resize`); it is every VT's `winsize` then.
+`VT_WAITEVENT` waits for a switch or a change of the size, whatever made it
+(`vt::wait_event`, `console_tty::grid_changed`). Init's descriptors 0, 1 and 2 wait
+as `/dev/console` does (`console_tty::wait_ioctl`).
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
-unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
+unregisters on cancellation, and a signal ends it with `EINTR`; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
 The console aliases (`/dev/console`, `/dev/tty`) forward the VT ioctls
 (`VT_ACTIVATE`, `VT_DISALLOCATE`, `VT_LOCKSWITCH`, `VT_UNLOCKSWITCH`, `VT_GETMODE`,

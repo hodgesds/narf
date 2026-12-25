@@ -21,7 +21,6 @@
 //! LINUX-GAPs:
 //! - no battery strength, no wheel resolution multiplier (it stays at 1, the
 //!   device's default) and no force feedback through the PID page;
-//! - no autorepeat events (`EV_REP`), which the input core does not make;
 //! - touch devices are read as I2C-HID reads them. There are as many fingers
 //!   as one report has places for, a touch screen's frame is one report, a
 //!   touch pad's buttons follow the Win8 rule whatever its class, and
@@ -740,7 +739,7 @@ impl HidGeneric {
                         .node
                         .is_key_down(frame.node.keycode_for(usage.hid, default))
                     {
-                        frame.console(usage.hid, default, false);
+                        Frame::console(frame.console_key(usage.hid, default), false);
                     }
                 }
             }
@@ -1389,28 +1388,30 @@ impl Frame<'_> {
         if self.node.is_key_down(code) == pressed {
             return;
         }
+        let console = self.console_key(hid, default);
         // "report the usage code as scancode if the key status has changed"
         self.emit(EventType::Msc, msc::MSC_SCAN, hid as i32);
         self.emit(EventType::Key, code, i32::from(pressed));
         if pressed {
             self.node.settle_press(hid, default, code);
         }
-        self.console(hid, default, pressed);
+        Self::console(console, pressed);
         if pressed && layout.flags.contains(FieldFlags::RELATIVE) {
             // Such a key is never reported released.
             self.sync();
             self.emit(EventType::Key, code, 0);
-            self.console(hid, default, false);
+            Self::console(console, false);
         }
     }
 
+    fn console_key(&self, hid: u32, default: u16) -> KeyCode {
+        self.node.console_key_for(hid, KeyCode::from_evdev(default))
+    }
+
     /// The in-kernel console types on every keyboard.
-    fn console(&self, hid: u32, default: u16, pressed: bool) {
-        match self.node.console_key_for(hid, KeyCode::from_evdev(default)) {
-            KeyCode::Unknown => {}
-            key => {
-                let _ = push_key(key, pressed);
-            }
+    fn console(key: KeyCode, pressed: bool) {
+        if key != KeyCode::Unknown {
+            let _ = push_key(key, pressed);
         }
     }
 

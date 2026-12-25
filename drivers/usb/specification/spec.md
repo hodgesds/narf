@@ -321,6 +321,9 @@ also consult upstream Linux GPL sources.
   key/modifier transitions to both the console ring and `/dev/input/eventN`.
   Unplug, controller recovery and binding destruction release held keys and
   remove the evdev node. The USB identity comes from the Device Descriptor.
+  The node declares the three lock LEDs. A change of them wakes the supervisor,
+  which sends the boot output report (`hid::sync_leds`, SET_REPORT); on the older
+  controllers the report loop does.
 - HID boot-interface selectors return an endpoint together with its owning
   alternate-zero interface. Declared boot interfaces take precedence over
   subclass-zero compatibility matches; a declared boot mouse prevents its

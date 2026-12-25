@@ -13,8 +13,7 @@
 //! LINUX-GAP: the keypad and the cursor keys send what they send at boot. The
 //! escape sequences that switch them (DECCKM, DECKPAM) and LNM are not
 //! interpreted by the console. `SAK`, the keys that dump registers, memory or
-//! tasks to the kernel log, and the Braille keys do nothing. The lamps of a
-//! keyboard follow the lock keys pressed on it, not the VT.
+//! tasks to the kernel log, and the Braille keys do nothing.
 //!
 //! Linux ref: `drivers/tty/vt/keyboard.c`, `drivers/tty/vt/defkeymap.map`.
 

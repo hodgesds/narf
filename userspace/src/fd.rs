@@ -2097,6 +2097,18 @@ impl FileOps for ConsoleFile {
     fn tty_tostop(&self) -> bool {
         console_port().tostop()
     }
+    /// The waits of `/dev/console` sleep here too.
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        _context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        match narf_filesystem::console_tty::wait_ioctl(console_port(), cmd, arg) {
+            Some(wait) => wait,
+            None => Box::pin(async move { self.ioctl(cmd, arg as usize) }),
+        }
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // Terminal ioctls. All return Ok(0) on success; any
         // user-pointer fault is FsError::BadAddress (EFAULT).
@@ -2403,8 +2415,7 @@ impl FileOps for ConsoleFile {
                     return Err(FsError::OperationNotPermitted);
                 }
                 // The synchronous ioctl: succeed only when the target is
-                // already active; the async wait lives in the devfs
-                // `ioctl_user` path.
+                // already active; the async wait lives in `ioctl_user`.
                 if !(1..=narf_filesystem::vt::MAX_VT as usize).contains(&arg) {
                     Err(FsError::NoDeviceAddress)
                 } else if narf_filesystem::vt::active_vt() as usize == arg {
