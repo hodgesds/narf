@@ -5,6 +5,7 @@
 //! What the layer of the VT devices and the console that draws them share: neither
 //! can call the other.
 
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// `UNI_DIRECT_BASE`: a character that names a position in the font.
@@ -112,4 +113,71 @@ pub enum VtEvent {
     PowerDownAfter(u32),
     /// `poke_blanked_console`.
     Unblank,
+}
+
+/// `fn(vt, event)`, 0 for none.
+static EVENT_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// `fn(vt, cols, rows)`, 0 for none.
+static SIZE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install who sees to the events of the VTs. It is called with no console lock held, but
+/// by a CPU that may hold locks of the tty that the output is for.
+pub fn set_event_hook(hook: fn(u32, VtEvent)) {
+    EVENT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// The output of VT `vt` asks for `event`.
+pub(crate) fn event(vt: u32, event: VtEvent) {
+    let raw = EVENT_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: stored from a function of this type by `set_event_hook`; fn pointers
+        // and usize share size and alignment.
+        let hook: fn(u32, VtEvent) = unsafe { core::mem::transmute(raw) };
+        hook(vt, event);
+    }
+}
+
+/// Install who tells the tty of a VT its size, where that is not the one of
+/// [`crate::set_text_grid`].
+pub fn set_size_hook(hook: fn(u32, u16, u16)) {
+    SIZE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// The text of VT `vt` has `cols` columns and `rows` rows from now on.
+pub fn size_changed(vt: u32, cols: u32, rows: u32) {
+    let raw = SIZE_HOOK.load(Ordering::Acquire);
+    if raw != 0 && cols != 0 && rows != 0 {
+        // SAFETY: as for the event hook, by `set_size_hook`.
+        let hook: fn(u32, u16, u16) = unsafe { core::mem::transmute(raw) };
+        let most = |n: u32| n.min(u32::from(u16::MAX)) as u16;
+        hook(vt, most(cols), most(rows));
+    }
+}
+
+/// Whoever has the framebuffer now has it instead of the console.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+/// The console has it again, and somebody else drew on it.
+static RETURNED: AtomicBool = AtomicBool::new(false);
+
+/// The console's hook was detached for somebody who draws, or attached again.
+pub(crate) fn note_taken(taken: bool) {
+    if !taken && TAKEN.load(Ordering::Acquire) {
+        RETURNED.store(true, Ordering::Release);
+    }
+    TAKEN.store(taken, Ordering::Release);
+}
+
+/// Whether nobody has taken the framebuffer from the console.
+pub fn has_framebuffer() -> bool {
+    !TAKEN.load(Ordering::Acquire) && !crate::fb_user_owned()
+}
+
+/// Whether the console draws: it has the framebuffer, and the VT is in text mode.
+pub fn drawing() -> bool {
+    crate::shown_vt().1 && has_framebuffer()
+}
+
+/// Whether the console has the framebuffer back from somebody since the last call.
+pub fn take_returned() -> bool {
+    RETURNED.load(Ordering::Acquire) && RETURNED.swap(false, Ordering::AcqRel)
 }

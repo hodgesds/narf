@@ -144,28 +144,31 @@ fn smoke_vt_text_devices_and_disallocate() -> TestResult {
     use crate::devfs_vt::{DevVcs, VcsKind};
     use crate::{FileOps, FsError};
     use narf_console::{VtText, VtTextOps};
-    static TEXT: IrqSafeSpinLock<([u8; 6], (u32, u32))> = IrqSafeSpinLock::new(([0; 6], (0, 0)));
+    static TEXT: IrqSafeSpinLock<([u16; 6], (u32, u32))> = IrqSafeSpinLock::new(([0; 6], (0, 0)));
     static FREED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
     static OPS: VtTextOps = VtTextOps {
-        size: || Some((3, 2)),
+        size: |_| Some((3, 2)),
         read: |_| {
-            let (chars, cursor) = *TEXT.lock();
+            let (cells, cursor) = *TEXT.lock();
             Some(VtText {
                 cols: 3,
                 rows: 2,
                 cursor,
-                chars: chars.to_vec(),
+                cells: cells.to_vec(),
+                chars: cells.iter().map(|&cell| u32::from(cell & 0xff)).collect(),
             })
         },
-        write: |_, first, bytes, _| {
-            TEXT.lock().0[first..first + bytes.len()].copy_from_slice(bytes);
+        write: |_, first, cells, mask| {
+            for (old, new) in TEXT.lock().0[first..].iter_mut().zip(cells) {
+                *old = (*old & !mask) | (new & mask);
+            }
         },
         set_cursor: |_, col, row| TEXT.lock().1 = (col, row),
         free: |vt| FREED.lock().push(vt),
-        resize: |_, _| None,
+        ..VtTextOps::NONE
     };
     let _hooks = Hooks::install();
-    *TEXT.lock() = (*b"ab\0cd\0", (2, 1));
+    *TEXT.lock() = (b"ab cd ".map(|c| 0x0700 | u16::from(c)), (2, 1));
     FREED.lock().clear();
     let saved = narf_console::__test_swap_vt_text_ops(Some(&OPS));
     allocate(7);
@@ -189,8 +192,10 @@ fn smoke_vt_text_devices_and_disallocate() -> TestResult {
     let written = [
         write(VcsKind::Text, 5, b"xyz"),
         write(VcsKind::Text, 7, b"x"),
-        // Column 0, row 0; then "E" with an attribute, and half of a cell.
+        // Column 0, row 0; then "E" with an attribute, and "F" with none. Then an
+        // attribute without a character.
         write(VcsKind::Attr, 2, &[0, 0, b'E', 0x70, b'F']),
+        write(VcsKind::Attr, 9, &[0x17]),
         write(VcsKind::Unicode, 0, &[0; 4]),
     ];
     let after = *TEXT.lock();
@@ -232,9 +237,10 @@ fn smoke_vt_text_devices_and_disallocate() -> TestResult {
             Ok(1),
             Err(FsError::InvalidData),
             Ok(5),
+            Ok(1),
             Err(FsError::OperationNotSupported),
         ]
-        || after != (*b"EF\0cdx", (0, 0))
+        || after != ([0x7045, 0x0746, 0x1720, 0x0763, 0x0764, 0x0778], (0, 0))
     {
         return TestResult::Fail("a write to /dev/vcs* did not change the text as it should");
     }
@@ -409,20 +415,12 @@ fn smoke_vt_switch_sets_every_lamp() -> TestResult {
 }
 kernel_test_in!("filesystem/vt/process", smoke_vt_switch_sets_every_lamp);
 
-/// What a VT tty writes is drawn while the VT's text is on the screen, and goes
-/// to the screen kept for that VT while another is in the foreground or it is in
+/// What a VT tty writes goes to the screen kept for that VT, and is drawn while the
+/// VT's text is on the screen: not while another is in the foreground or it is in
 /// graphics mode. Leaving graphics mode paints the VT again. A program that has
 /// the framebuffer loses it to a text VT that comes to the foreground.
 fn smoke_vt_output_is_drawn_only_in_the_foreground() -> TestResult {
-    static DRAWN: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
-    static KEPT: IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
-    fn draw(bytes: &[u8]) {
-        DRAWN.lock().extend_from_slice(bytes);
-    }
-    fn keep(vt: u32, bytes: &[u8]) {
-        KEPT.lock().push((vt, bytes.to_vec()));
-    }
-    fn prepare(_vt: u32) {}
+    static KEPT: IrqSafeSpinLock<Vec<(u32, Vec<u8>, bool)>> = IrqSafeSpinLock::new(Vec::new());
 
     if narf_console::fb_user_owned() {
         return TestResult::Skip("a program has the framebuffer");
@@ -430,11 +428,15 @@ fn smoke_vt_output_is_drawn_only_in_the_foreground() -> TestResult {
     let _switch = SwitchHook::install();
     crate::console_tty::__test_reset_cooked();
     let screens = narf_console::__test_swap_vt_screen_hooks((0, 0));
-    let fb = narf_console::take_fb_hook();
-    DRAWN.lock().clear();
     KEPT.lock().clear();
-    narf_console::set_vt_screen_hooks(prepare, keep);
-    narf_console::set_fb_hook(draw);
+    narf_console::set_vt_screen_hooks(
+        |_| {},
+        |vt, bytes| {
+            let drawn = narf_console::shown_vt().0 == vt && narf_console::vt::drawing();
+            KEPT.lock().push((vt, bytes.to_vec(), drawn));
+            (bytes.len(), None)
+        },
+    );
     let write = |vt: u32, text: &[u8]| {
         crate::console_tty::vt_port(vt).write_user(text);
     };
@@ -454,25 +456,23 @@ fn smoke_vt_output_is_drawn_only_in_the_foreground() -> TestResult {
     ok &= activate(3).is_ok();
     write(3, b"3a");
     let owned = narf_console::fb_release_from_user();
-    narf_console::restore_fb_hook(fb);
     let _ = narf_console::__test_swap_vt_screen_hooks(screens);
 
     if owned {
         return TestResult::Fail("a text VT came up while a program kept the framebuffer");
     }
-    if !ok || DRAWN.lock().as_slice() != b"1a2b2d3a" {
-        return TestResult::Fail("something else than the foreground VT's text was drawn");
-    }
     let kept = [
-        (2, b"2a".to_vec()),
-        (1, b"1b".to_vec()),
-        (2, b"2c".to_vec()),
-        (2, b"2e".to_vec()),
+        (1, b"1a".to_vec(), true),
+        (2, b"2a".to_vec(), false),
+        (1, b"1b".to_vec(), false),
+        (2, b"2b".to_vec(), true),
+        (2, b"2c".to_vec(), false),
+        (2, b"2d".to_vec(), true),
+        (2, b"2e".to_vec(), false),
+        (3, b"3a".to_vec(), true),
     ];
-    // Kernel messages of another CPU go to the shown VT's screen too.
-    KEPT.lock().retain(|(_, text)| text.len() == 2);
-    if KEPT.lock().as_slice() != kept {
-        return TestResult::Fail("output that is not drawn did not reach its VT's screen");
+    if !ok || KEPT.lock().as_slice() != kept {
+        return TestResult::Fail("not just the foreground VT's text is for drawing");
     }
     if before != [2] || after != [2, 2] {
         return TestResult::Fail("leaving graphics mode did not paint the VT once");
@@ -539,15 +539,14 @@ kernel_test_in!(
 fn smoke_vt_events_and_resize() -> TestResult {
     use crate::FsError;
     use narf_console::VtTextOps;
+    /// Of VT 2, the last that is resized.
     static GRID: IrqSafeSpinLock<(u32, u32)> = IrqSafeSpinLock::new((3, 2));
     static OPS: VtTextOps = VtTextOps {
-        size: || Some(*GRID.lock()),
-        read: |_| None,
-        write: |_, _, _, _| {},
-        set_cursor: |_, _, _| {},
-        free: |_| {},
-        resize: |cols, rows| {
-            let mut grid = GRID.lock();
+        size: |_| Some(*GRID.lock()),
+        resize: |vt, cols, rows| {
+            let mut other = (3, 2);
+            let mut shown = GRID.lock();
+            let grid = if vt == 2 { &mut *shown } else { &mut other };
             if cols > 3 || rows > 2 {
                 return None;
             }
@@ -559,11 +558,13 @@ fn smoke_vt_events_and_resize() -> TestResult {
             }
             Some(*grid)
         },
+        ..VtTextOps::NONE
     };
     let _hooks = Hooks::install();
     *GRID.lock() = (3, 2);
     let saved = narf_console::__test_swap_vt_text_ops(Some(&OPS));
-    narf_console::set_text_grid_hook(crate::console_tty::grid_changed);
+    narf_console::vt::set_size_hook(crate::console_tty::vt_size_changed);
+    crate::console_tty::grid_changed(3, 2);
     let count = Arc::new(Counter(AtomicU64::new(0)));
     let waker = core::task::Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
@@ -574,10 +575,10 @@ fn smoke_vt_events_and_resize() -> TestResult {
         switched.as_mut().poll(&mut cx).is_pending() && resized.as_mut().poll(&mut cx).is_pending();
     let moved = activate(2).is_ok();
     let switch = switched.as_mut().poll(&mut cx);
-    let too_wide = resize(4, 0);
-    let same = resize(3, 2);
+    let too_wide = resize_all(4, 0);
+    let same = resize_all(3, 2);
     let early = resized.as_mut().poll(&mut cx).is_ready();
-    let narrower = resize(2, 0);
+    let narrower = resize_all(2, 0);
     let resize = resized.as_mut().poll(&mut cx);
     let none = narf_scheduler::block_on_spin(wait_event(VT_MAX_EVENT + 1));
     let size = *GRID.lock();
@@ -585,8 +586,6 @@ fn smoke_vt_events_and_resize() -> TestResult {
     let left = EVENT_WAITS.lock().len();
 
     let _ = narf_console::__test_swap_vt_text_ops(saved);
-    let (cols, rows) = narf_console::vt_text_size().unwrap_or((0, 0));
-    narf_console::set_text_grid(cols, rows);
     crate::console_tty::__test_reset_cooked();
 
     if !idle || !moved || switch != Poll::Ready(Ok([VT_EVENT_SWITCH, 1, 2])) {

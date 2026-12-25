@@ -377,9 +377,9 @@ fn post_event(event: u32, old: u32, new: u32) {
     }
 }
 
-/// The text of every VT has another size (`vc_do_resize`).
-pub(crate) fn post_resize() {
-    for vt in (1..=MAX_VT).filter(|&vt| is_allocated(vt)) {
+/// The text of `vt` has another size (`vc_do_resize`).
+pub(crate) fn post_resize(vt: u32) {
+    if is_allocated(vt) {
         post_event(VT_EVENT_RESIZE, vt, vt);
     }
 }
@@ -429,25 +429,30 @@ pub(crate) async fn wait_event(mask: u32) -> Result<VtEvent, crate::FsError> {
     wait.await
 }
 
-/// `VT_RESIZE`: `cols` columns and `rows` rows for the text of every VT, 0 for as
-/// many as it has. `EINVAL` if the screen has no room for them.
-pub(crate) fn resize(cols: u16, rows: u16) -> Result<(), crate::FsError> {
+/// `VT_RESIZE`: [`resize`] for every VT there is, up to the first that fails.
+pub(crate) fn resize_all(cols: u16, rows: u16) -> Result<(), crate::FsError> {
+    (1..=MAX_VT)
+        .filter(|&vt| is_allocated(vt))
+        .try_for_each(|vt| resize(vt, cols, rows))
+}
+
+/// `vc_resize`: `cols` columns and `rows` rows for the text of `vt`, 0 for as many as
+/// it has. `EINVAL` if the screen has no room for them.
+pub(crate) fn resize(vt: u32, cols: u16, rows: u16) -> Result<(), crate::FsError> {
     /// `VC_MAXCOL`, `VC_MAXROW`.
     const MOST: u16 = 32767;
     if cols > MOST || rows > MOST {
         return Err(crate::FsError::InvalidData);
     }
-    match narf_console::resize_vt_text(u32::from(cols), u32::from(rows)) {
+    match narf_console::resize_vt_text(vt, u32::from(cols), u32::from(rows)) {
         Some(true) => Ok(()),
         Some(false) => Err(crate::FsError::InvalidData),
         // `dummycon` has nothing to say about it.
         None => {
             let or_same = |new: u16, old: u16| if new == 0 { old } else { new };
-            let was = crate::console_tty::vt_port(1).winsize();
+            let was = crate::console_tty::vt_port(vt).winsize();
             let (cols, rows) = (or_same(cols, was.cols), or_same(rows, was.rows));
-            if (cols, rows) != (was.cols, was.rows) {
-                crate::console_tty::grid_changed(cols, rows);
-            }
+            crate::console_tty::vt_size_changed(vt, cols, rows);
             Ok(())
         }
     }

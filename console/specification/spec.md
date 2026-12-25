@@ -159,21 +159,22 @@ pub fn shown_vt() -> (u32, bool);                 // VT, false in KD_GRAPHICS
 pub fn set_shown_vt(vt: u32, text: bool);         // by the VT layer
 pub fn write_vt_raw(vt: u32, bytes: &[u8]);       // a VT tty's write path
 pub type VtPrepareHook = fn(u32);
-pub type VtWriteHook = fn(u32, &[u8]);
+pub type VtWriteHook = fn(u32, &[u8]) -> (usize, Option<vt::VtEvent>); // taken, asked for
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook);
 pub fn prepare_vt(vt: u32);
-pub struct VtText { cols, rows, cursor, chars }
-pub struct VtTextOps { size, read, write, set_cursor, free, resize }  // framebuffer console's
+pub struct VtText { cols, rows, cursor, cells, chars }   // glyph and attribute; Unicode
+pub struct VtTextOps { size, read, write, set_cursor, free, resize, draw }  // framebuffer console's
 pub fn set_vt_text_ops(ops: &'static VtTextOps);
 pub fn vt_text(vt: u32) -> Option<VtText>;        // /dev/vcs*
-pub fn vt_text_size() -> Option<(u32, u32)>;      // columns, rows
+pub fn vt_text_size(vt: u32) -> Option<(u32, u32)>;  // columns, rows
 pub fn vt_text_generation(vt: u32) -> u32;        // changes; 0: the foreground VT
 pub static VT_TEXT_WAIT: WaitQueue;               // pollers of /dev/vcs*
 pub fn flush_vt_text_wakeups();                   // from an executor pump
-pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]);
+pub fn draw_pending_vt();                         // from an executor pump: echo
+pub fn write_vt_text(vt: u32, first: usize, cells: &[u16], mask: u16);
 pub fn set_vt_cursor(vt: u32, col: u32, row: u32);
 pub fn free_vt(vt: u32);                          // VT_DISALLOCATE
-pub fn resize_vt_text(cols: u32, rows: u32) -> Option<bool>;  // VT_RESIZE
+pub fn resize_vt_text(vt: u32, cols: u32, rows: u32) -> Option<bool>;  // VT_RESIZE
 // What the VT layer and the framebuffer console share.
 pub fn vt::screen_map() -> [u16; 256];            // the map of ESC ( K
 pub fn vt::screen_map_entry(byte: u8) -> u16;
@@ -184,6 +185,12 @@ pub struct vt::VtAnswer;                          // new(&[u8]), as_bytes()
 pub enum vt::VtEvent { Answer, Keyboard, ResetKeyboard, Lamps, Switch, Bell, BlankAfter,
                        PowerDownAfter, Unblank }  // what VT output asks of the VT layer
 pub const vt::KBD_KEYPAD, KBD_CURSOR, KBD_REPEAT, KBD_NEWLINE: u8;
+pub fn vt::set_event_hook(hook: fn(u32, VtEvent));
+pub fn vt::set_size_hook(hook: fn(u32, u16, u16)); // a VT's columns and rows
+pub fn vt::size_changed(vt: u32, cols: u32, rows: u32);
+pub fn vt::has_framebuffer() -> bool;             // nobody took it
+pub fn vt::drawing() -> bool;                     // and the VT is in text mode
+pub fn vt::take_returned() -> bool;               // it came back since the last call
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's
@@ -258,7 +265,8 @@ hook at syscall init, which makes the grid the `TIOCGWINSZ` answer of
 every `/dev/ttyN` (and of `/dev/console` and fds 0/1/2 when those are one) and
 raises SIGWINCH on the foreground process group of each whose size changed. The hook is called right away with
 the current grid, so installing it after the console came up loses nothing.
-Without a framebuffer console the tty keeps 80x24.
+Without a framebuffer console the tty keeps 80x24. A VT whose text has a size of its
+own, from another font or `VT_RESIZE`, gets that through `vt::set_size_hook`.
 
 `set_vt_switch_hook` is how the framebuffer console repaints on VT-switch
 completion: the VT layer calls `notify_vt_switch` with the newly active VT
@@ -270,12 +278,16 @@ hook, so every console install carries the repaint with it. With no hook
 installed (serial-only boot) the notification is a no-op, and the hook never
 waits or re-enters VT state.
 
-`write_vt_raw(vt, bytes)` draws the output of a VT's tty through the FB hook
-while that VT is the one `shown_vt` names, its text is on the screen and the
-hook is attached. Otherwise the `write` hook of `set_vt_screen_hooks` changes
-only the screen kept for the VT, after the `prepare` hook, called with no console
-lock held, made sure there is one. Kernel log text goes to the foreground VT, and
-not to the framebuffer while that VT is in graphics mode; the panic report does
+`write_vt_raw(vt, bytes)` gives the output of a VT's tty to the `write` hook of
+`set_vt_screen_hooks`, after the `prepare` hook, called with no console
+lock held, made sure that the VT has a screen. The hook changes cells in memory, up to
+64 bytes a call. `VtTextOps::draw` then draws what changed, with no console lock held, if
+the VT is the one `shown_vt` names and `vt::drawing()`; a caller with interrupts masked
+leaves it to `draw_pending_vt`. The hook ends a call early after a byte that asks for
+something (`vt::VtEvent`), which goes to the hook of `vt::set_event_hook` before the
+rest is written. That one may be called with the locks of the tty held, so it neither
+waits nor takes them. Kernel log text goes to the foreground VT through the FB hook, the
+same way, and not while that VT is in graphics mode; the panic report does
 then too, unless a program has the display. The VT layer calls `set_shown_vt` under a lock of its own before
 `notify_vt_switch`, also when the foreground VT enters or leaves graphics mode.
 

@@ -144,30 +144,31 @@ answer is how many bytes it took, and a `narf_console::vt::VtEvent` if the last 
 asks for something that is not about the screen. Numbers in control sequences are bounded,
 there are at most 16 in one, and coordinates are clamped to the screen.
 
-`console::repaint_installed(vt)` puts the character grid of the VT in the
+`console::repaint_installed(vt)` puts the text of the VT in the
 foreground (`narf_console::shown_vt`) on the installed framebuffer console and
-redraws its whole text region from it (`FbConsole::repaint_all`), or paints
-nothing if that VT is in graphics mode; it is the VT-switch repaint hook the boot
-path installs, and a no-op when no console is installed. `FbConsole` keeps a grid
-and a cursor for every VT that had output or was shown. `console::write_vt(vt,
-bytes)` changes the grid of `vt` and paints nothing, and `console::prepare_vt(vt)`
-allocates the grid with no lock held; they are the hooks for
-`narf_console::set_vt_screen_hooks`. Between `console::set_painting(false)` and
+redraws its whole text region (`FbConsole::repaint_all`), or paints
+nothing if that VT is in graphics mode; it is the VT-switch repaint hook, and a no-op
+when no console is installed. `FbConsole` keeps a `Vc` for every VT that had output or was
+shown. `console::print(bytes)`, for kernel text, and `console::write_vt(vt, bytes)`
+change the cells in memory, and `console::prepare_vt(vt)`
+allocates the screen with no lock held. `console::draw()` then draws the cells of the
+shown VT that differ from what was drawn there last, 8192 pixels at most under the
+console's lock at a time; a dying CPU draws in `print`, and only tries the lock.
+`console::install_hooks()` has `narf_console` use all of them. Between `console::set_painting(false)` and
 `set_painting(true)`, while a display driver has the pixels, the console goes on
-keeping every grid and touches no pixel; `repaint_installed` then paints what was
-written meanwhile. `set_reserved` fits every grid, and a newly
+keeping the text and touches no pixel; `repaint_installed` then paints what was
+written meanwhile. `set_reserved` fits every screen, and a newly
 installed console takes over those of the one it replaces, as many rows as fit,
-the newest up to the cursor first. `console::VT_TEXT_OPS` gives `/dev/vcs*` access to the grids, and
-`VT_RESIZE` their size, which stays in the top left of the text region;
-`repaint_installed` clears the rest of that region, and nothing is painted while the VT
-is in graphics mode. `repaint_all` paints every cell with the current
-palette, clears a pending scroll repaint, and leaves the cursor where it was.
+the newest up to the cursor first. `console::VT_TEXT_OPS` gives `/dev/vcs*` access to the text, and
+`VT_RESIZE` its size, which stays in the top left of the text region;
+the rest of that region is cleared, and nothing is painted while the VT
+is in graphics mode.
 
 `FbConsole::set_reserved(header_px, footer_px)` pins a header below the
 32px top band (`console::TOP_BAND_PX`) and keeps a footer at the bottom
 free of text, shrinking the text grid to the rows that fit between them.
 The newest text is kept (rows that no longer fit fall off the top, as if
-scrolled), the new text region is repainted from the grid, and bands the
+scrolled), the new text region is drawn with the next `draw`, and bands the
 console gives up are cleared once and then belong to the caller. A
 request that would leave no row is clamped (footer dropped first, then the
 header trimmed) so at least one row survives. `console::reserve_footer(px,

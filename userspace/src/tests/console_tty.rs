@@ -590,7 +590,7 @@ kernel_test_in!("userspace", smoke_tty_background_read_raises_sigttin);
 //   5. Capture the VT's device output and require "hello world\r\n";
 //      userspace tty output must not create a kernel log record.
 //
-// Select the VT so its existing framebuffer hook observes the actual output
+// Select the VT so that the hook of its screen observes the actual output
 // sink without conflating terminal output with printk.
 
 #[cfg(target_arch = "x86_64")]
@@ -604,19 +604,20 @@ fn smoke_echo_hello_world_end_to_end() -> TestResult {
     use narf_filesystem::console_tty::{self, ConsoleConfig};
     static OUTPUT: IrqSafeSpinLock<alloc::vec::Vec<u8>> =
         IrqSafeSpinLock::new(alloc::vec::Vec::new());
-    fn capture(bytes: &[u8]) {
+    fn capture(_vt: u32, bytes: &[u8]) -> (usize, Option<narf_console::vt::VtEvent>) {
         OUTPUT.lock().extend_from_slice(bytes);
+        (bytes.len(), None)
     }
     struct OutputGuard {
         config: Option<ConsoleConfig>,
-        fb_hook: usize,
+        screens: (usize, usize),
         termios: [u8; 60],
     }
     impl Drop for OutputGuard {
         fn drop(&mut self) {
             console_tty::VT.set_termios(self.termios);
             let _ = console_tty::__test_swap_config(self.config.take());
-            narf_console::restore_fb_hook(self.fb_hook);
+            let _ = narf_console::__test_swap_vt_screen_hooks(self.screens);
             OUTPUT.lock().clear();
         }
     }
@@ -624,10 +625,10 @@ fn smoke_echo_hello_world_end_to_end() -> TestResult {
         config: console_tty::__test_swap_config(Some(console_tty::parse_console_config(
             "console=tty0",
         ))),
-        fb_hook: narf_console::take_fb_hook(),
+        screens: narf_console::__test_swap_vt_screen_hooks((0, 0)),
         termios: console_tty::VT.termios(),
     };
-    narf_console::set_fb_hook(capture);
+    narf_console::set_vt_screen_hooks(|_| {}, capture);
     use crate::{
         fd, install_core_syscalls, install_global, install_task_id_lookup, kernel_syscall_entry,
         syscall::__test_clear_global, Syscall, SyscallArgs, SyscallReturn, SyscallTable,

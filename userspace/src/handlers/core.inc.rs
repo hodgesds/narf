@@ -1786,6 +1786,7 @@ pub fn init_per_task_state() {
         // grid (Linux `vc_do_resize` → `tty_do_resize`); applied at once if
         // the framebuffer console is already up.
         narf_console::set_text_grid_hook(narf_filesystem::console_tty::grid_changed);
+        narf_console::vt::set_size_hook(narf_filesystem::console_tty::vt_size_changed);
     }
 }
 
@@ -18019,6 +18020,8 @@ pub fn wait_init() {
         narf_scheduler::sleep_pumps::register(|| {
             narf_console::klog::flush_kmsg_wakeups();
             narf_console::flush_vt_text_wakeups();
+            // Echo is written under the line discipline's lock, and drawn here.
+            narf_console::draw_pending_vt();
         });
     }
     // The orderly power-off (power button with no logind, thermal trip)

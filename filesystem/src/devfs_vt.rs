@@ -26,9 +26,8 @@
 //!
 //! LINUX-GAP: NARF's console driver has no loadable font, so every font
 //! operation ends where dummycon's does (-ENOSYS). `/dev/vcs*` show the text the
-//! framebuffer console keeps for each VT, and are empty without one. Its cells
-//! are one byte and have no attributes: every attribute reads as 0x07, and a
-//! written one is ignored. They send no `SIGIO`.
+//! framebuffer console keeps for each VT, and are empty without one. They send no
+//! `SIGIO`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -142,7 +141,7 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
             // SAFETY: `arg` is the caller's `struct vt_sizes *`.
             unsafe { copy_in(arg, &mut raw)? };
             let [rows, cols] = [0, 2].map(|at| u16::from_ne_bytes([raw[at], raw[at + 1]]));
-            crate::vt::resize(cols, rows).map(|()| 0)
+            crate::vt::resize_all(cols, rows).map(|()| 0)
         }
         VT_RESIZEX => {
             let mut raw = [0u8; 12];
@@ -150,7 +149,7 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
             unsafe { copy_in(arg, &mut raw)? };
             let field = |i: usize| u16::from_ne_bytes([raw[2 * i], raw[2 * i + 1]]);
             let (cols, rows) = consize([0, 1, 2, 3, 4, 5].map(field))?;
-            crate::vt::resize(cols, rows).map(|()| 0)
+            crate::vt::resize_all(cols, rows).map(|()| 0)
         }
         // Fonts have at most 256 characters.
         VT_GETHIFONTMASK => {
@@ -687,7 +686,8 @@ impl DevVcs {
     /// `vcs_size`: how long the file is now. Empty without a framebuffer
     /// console.
     fn size(&self) -> usize {
-        let cells = narf_console::vt_text_size().map(|(cols, rows)| cols as usize * rows as usize);
+        let size = self.vt().ok().and_then(narf_console::vt_text_size);
+        let cells = size.map(|(cols, rows)| cols as usize * rows as usize);
         match (cells, self.kind) {
             (None, _) => 0,
             (Some(cells), VcsKind::Text) => cells,
@@ -701,17 +701,16 @@ impl DevVcs {
         let Some(text) = narf_console::vt_text(vt) else {
             return Vec::new();
         };
-        let chars = text.chars.iter().map(|&c| if c == 0 { b' ' } else { c });
         match self.kind {
-            VcsKind::Text => chars.collect(),
-            VcsKind::Unicode => chars.flat_map(|c| u32::from(c).to_ne_bytes()).collect(),
+            VcsKind::Text => text.cells.iter().map(|&cell| cell as u8).collect(),
+            VcsKind::Unicode => text.chars.iter().flat_map(|c| c.to_ne_bytes()).collect(),
             VcsKind::Attr => {
                 let clamp = |n: u32| n.min(0xFF) as u8;
                 let (col, row) = text.cursor;
                 [text.rows, text.cols, col, row]
                     .map(clamp)
                     .into_iter()
-                    .chain(chars.flat_map(|c| [c, 0x07]))
+                    .chain(text.cells.iter().flat_map(|cell| cell.to_ne_bytes()))
                     .collect()
             }
         }
@@ -721,8 +720,12 @@ impl DevVcs {
     /// `size` bytes, to VT `vt`.
     fn store(&self, vt: u32, size: usize, offset: usize, buf: &[u8]) -> usize {
         let buf = &buf[..buf.len().min(size - offset)];
+        if buf.is_empty() {
+            return 0;
+        }
         if self.kind == VcsKind::Text {
-            narf_console::write_vt_text(vt, offset, buf);
+            let glyphs: Vec<u16> = buf.iter().map(|&b| u16::from(b)).collect();
+            narf_console::write_vt_text(vt, offset, &glyphs, 0x00ff);
             return buf.len();
         }
         let at = |pos: usize| pos.checked_sub(offset).and_then(|i| buf.get(i)).copied();
@@ -735,14 +738,33 @@ impl DevVcs {
                 narf_console::set_vt_cursor(vt, col, row);
             }
         }
-        // The characters are at the even offsets.
-        let first = offset.max(VCSA_HEADER).next_multiple_of(2);
-        let cells: Vec<u8> = (first..offset + buf.len())
-            .step_by(2)
-            .filter_map(at)
-            .collect();
+        // A cell of which only one byte is written keeps the other.
+        let write = |pos: usize, cells: &[u16], mask: u16| {
+            narf_console::write_vt_text(vt, (pos - VCSA_HEADER) / 2, cells, mask);
+        };
+        let (mut first, end) = (offset.max(VCSA_HEADER), offset + buf.len());
+        if first % 2 != 0 {
+            if let Some(byte) = at(first) {
+                write(
+                    first,
+                    &[u16::from_ne_bytes([0, byte])],
+                    u16::from_ne_bytes([0, 0xff]),
+                );
+            }
+            first += 1;
+        }
+        let whole = buf.get(first.saturating_sub(offset)..).unwrap_or(&[]);
+        let pairs = whole.chunks_exact(2);
+        let cells: Vec<u16> = pairs.map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
         if !cells.is_empty() {
-            narf_console::write_vt_text(vt, (first - VCSA_HEADER) / 2, &cells);
+            write(first, &cells, 0xffff);
+        }
+        if let Some(byte) = at(end - 1).filter(|_| whole.len() % 2 != 0) {
+            write(
+                end - 1,
+                &[u16::from_ne_bytes([byte, 0])],
+                u16::from_ne_bytes([0xff, 0]),
+            );
         }
         buf.len()
     }

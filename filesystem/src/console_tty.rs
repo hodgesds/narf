@@ -295,15 +295,17 @@ impl TtyPort {
     /// `tty_do_resize` (`drivers/tty/tty_io.c`): an unchanged size returns
     /// early, otherwise `kill_pgrp(pgrp, SIGWINCH, 1)` and store. The early
     /// return keeps a program that re-sends its size from storming SIGWINCH.
-    pub fn resize(&self, ws: WinSize) {
+    /// The answer is whether the size changed.
+    pub fn resize(&self, ws: WinSize) -> bool {
         {
             let mut cur = self.winsize.lock();
             if *cur == ws {
-                return;
+                return false;
             }
             *cur = ws;
         }
         crate::devfs_pty::pty_deliver_signal(self.fg_pgrp(), crate::devfs_pty::SIGWINCH);
+        true
     }
 
     /// Run `bytes` through OPOST and put the result on this port's device
@@ -1664,20 +1666,27 @@ pub fn tiocgsid() -> u64 {
 }
 
 /// The framebuffer console's text grid changed (installed by the userspace
-/// crate as `narf_console`'s grid hook). Linux's `vc_do_resize` does the
-/// same for each VT: rows and columns become its winsize, its foreground
-/// process group gets SIGWINCH, and `VT_WAITEVENT` a `VT_EVENT_RESIZE`. The serial
+/// crate as `narf_console`'s grid hook): it is the size of every VT. The serial
 /// line is unaffected.
 pub fn grid_changed(cols: u16, rows: u16) {
-    for port in vt_ports() {
-        port.resize(WinSize {
-            rows,
-            cols,
-            xpixel: 0,
-            ypixel: 0,
-        });
+    for vt in 1..=crate::vt::MAX_VT {
+        vt_size_changed(vt, cols, rows);
     }
-    crate::vt::post_resize();
+}
+
+/// The text of `vt` has another size (`narf_console::vt::set_size_hook`). As in
+/// `vc_do_resize`, rows and columns become its winsize, its foreground process group
+/// gets SIGWINCH, and `VT_WAITEVENT` a `VT_EVENT_RESIZE`.
+pub fn vt_size_changed(vt: u32, cols: u16, rows: u16) {
+    let size = WinSize {
+        rows,
+        cols,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    if vt_port(vt).resize(size) {
+        crate::vt::post_resize(vt);
+    }
 }
 
 /// Test-only: clear the line disciplines of `ttyS0` and the VTs and set them
@@ -1700,12 +1709,31 @@ pub fn __test_reset_raw() {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-/// Capture sink for the output tests: the framebuffer fan-out receives what
-/// the VT draws, which makes it the one place a test can see VT output.
+/// Capture sink for the output tests: what the VTs write to their screens.
 static CAPTURE: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
 
-fn capture_hook(bytes: &[u8]) {
-    CAPTURE.lock().extend_from_slice(bytes);
+/// Have VT output go to [`CAPTURE`] for as long as the value is there.
+struct Capture((usize, usize));
+
+impl Capture {
+    fn install() -> Self {
+        let before = narf_console::__test_swap_vt_screen_hooks((0, 0));
+        CAPTURE.lock().clear();
+        narf_console::set_vt_screen_hooks(
+            |_| {},
+            |_, bytes| {
+                CAPTURE.lock().extend_from_slice(bytes);
+                (bytes.len(), None)
+            },
+        );
+        Self(before)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = narf_console::__test_swap_vt_screen_hooks(self.0);
+    }
 }
 
 /// A userspace write to the VT is processed by OPOST, not by the UART
@@ -1720,8 +1748,7 @@ fn capture_hook(bytes: &[u8]) {
 fn smoke_console_userspace_write_honours_opost() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let saved_termios = VT.termios();
-    let prior = narf_console::take_fb_hook();
-    narf_console::set_fb_hook(capture_hook);
+    let capture = Capture::install();
 
     // Default cooked termios carries OPOST|ONLCR: the newline expands.
     let mut t = Termios::default();
@@ -1740,7 +1767,7 @@ fn smoke_console_userspace_write_honours_opost() -> narf_kernel_test::TestResult
     let raw = CAPTURE.lock().clone();
 
     VT.set_termios(saved_termios);
-    narf_console::restore_fb_hook(prior);
+    drop(capture);
 
     if n != 3 {
         return TestResult::Fail("write_user must report the caller's byte count");
@@ -1764,8 +1791,7 @@ narf_kernel_test::kernel_test_in!(
 fn smoke_console_log_replay_does_not_generate_kernel_records() -> narf_kernel_test::TestResult {
     use narf_console::klog::{self, KmsgRead};
     use narf_kernel_test::TestResult;
-    let prior = narf_console::take_fb_hook();
-    narf_console::set_fb_hook(capture_hook);
+    let _capture = Capture::install();
     let mut passed = true;
     for kind in [PortKind::Vt(1), PortKind::Serial] {
         let tty = TtyPort::new(kind);
@@ -1786,7 +1812,6 @@ fn smoke_console_log_replay_does_not_generate_kernel_records() -> narf_kernel_te
         let end = klog::kmsg_read(&mut cursor, &mut record);
         passed &= written == n && before == after && end == KmsgRead::Empty;
     }
-    narf_console::restore_fb_hook(prior);
     if !passed {
         return TestResult::Fail("printing a kernel log record to a tty generated another record");
     }
@@ -1806,15 +1831,13 @@ fn smoke_console_serial_and_vt_are_separate_ttys() -> narf_kernel_test::TestResu
     use narf_kernel_test::TestResult;
     narf_input::__reset_global_ring_for_test();
     __test_reset_raw();
-    let prior = narf_console::take_fb_hook();
-    narf_console::set_fb_hook(capture_hook);
-    CAPTURE.lock().clear();
+    let capture = Capture::install();
     SERIAL.write_user(b"serial-only");
     let fb_after_serial = CAPTURE.lock().clone();
     CAPTURE.lock().clear();
     VT.write_user(b"vt");
     let fb_after_vt = CAPTURE.lock().clone();
-    narf_console::restore_fb_hook(prior);
+    drop(capture);
 
     SERIAL.set_fg_pgrp(41);
     VT.set_fg_pgrp(42);
