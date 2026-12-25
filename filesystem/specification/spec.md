@@ -1843,6 +1843,12 @@ its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
 is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
 tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
 that nobody has open and `VT_GETSTATE` the VTs in use.
+`TtyPort::hang_up` (`vhangup(2)`, `TIOCVHANGUP` and the exit of the session
+leader) hangs up every file open on a console tty but those of `/dev/console`:
+they answer as a hung-up pty slave does, and `FileOps::tty_hung_up` is true, by
+which a `write(2)` of no bytes is `EIO` too. Unread input is dropped, a VT gets its
+default termios, and the tty can be opened again. Ending the session is the
+syscall layer's part.
 Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
 device 4:n): termios, window size, line discipline, foreground group, and
 through its id the session. Queued key events go to the VT in the foreground

@@ -1088,9 +1088,10 @@ session holds, whose processes then have no terminal. Opening a tty other than
 path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
-caller's terminal is `ENOTTY`. When a session leader exits, the foreground
-process group of its console gets `SIGHUP`, but the files that are still open
-on it are not hung up.
+caller's terminal is `ENOTTY`. `vhangup(2)` and `TIOCVHANGUP` on a console tty
+hang up the files open on it and end its session as on a pty. When a session
+leader exits, the files still open on its console are hung up as well, and the
+foreground process group gets `SIGHUP`.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs

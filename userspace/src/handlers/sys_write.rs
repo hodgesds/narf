@@ -75,7 +75,11 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // `count != sizeof(ucnt)` is -EINVAL); such an object takes its
     // synchronous entry below.
     if count == 0 && !endpoint.ops.sync_io() {
-        ctx.set_return(SyscallReturn::ok(0));
+        ctx.set_return(if endpoint.ops.tty_hung_up() {
+            errno_ret(EIO)
+        } else {
+            SyscallReturn::ok(0)
+        });
         return;
     }
 

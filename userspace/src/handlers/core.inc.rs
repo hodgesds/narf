@@ -1763,7 +1763,7 @@ pub fn init_per_task_state() {
         // a fn pointer to avoid a userspace→filesystem dep cycle.
         narf_filesystem::devfs_pty::set_controlling_tty_hook(set_controlling_tty);
         // A hangup of the slave takes it from the session that has it.
-        narf_filesystem::devfs_pty::install_pty_hangup_hook(pty_session_hung_up);
+        narf_filesystem::devfs_pty::install_pty_hangup_hook(tty_session_hung_up);
         // Route /dev/console TIOCSCTTY / TIOCNOTTY / TIOCGSID into the same
         // per-task CTTY + session tables so getty/login can claim the console
         // as their session's controlling terminal via /dev/console (or
@@ -21345,10 +21345,9 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
 
 /// `disassociate_ctty`: the session of `leader`, which is its leader, gives up
 /// its controlling terminal, because the leader asked for it or `on_exit`.
-/// The foreground process group is told.
-///
-/// LINUX-GAP: the files that are still open on a console tty are not hung up
-/// when its session leader exits (`tty_vhangup_session`).
+/// The foreground process group is told. When the leader exits, the files that
+/// are still open on a console tty are hung up (`tty_vhangup_session`), those of
+/// a pty are not.
 pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
     let exiting = on_exit.then_some(leader);
     let old_pgrp = TTY_OLD_PGRP.lock().remove(&leader);
@@ -21362,9 +21361,12 @@ pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
         None => {}
         Some(tty_id) => match narf_filesystem::console_tty::port_by_id(tty_id) {
             Some(port) => {
-                session_clear_tty(leader, tty_id);
                 let pgrp = port.fg_pgrp();
-                port.set_fg_pgrp(0);
+                if on_exit {
+                    port.hang_up();
+                }
+                port.clear_fg_pgrp(pgrp);
+                session_clear_tty(leader, tty_id);
                 hang_up_pgrp(pgrp, !on_exit, exiting);
             }
             None => {
@@ -21386,11 +21388,28 @@ fn no_tty(task: u64) {
     detach_controlling_tty(task);
 }
 
-/// `tty_signal_session_leader`: pty `tty_id`, the controlling terminal of the
+/// `tty_vhangup` of a console tty, for `vhangup(2)` and `TIOCVHANGUP`: the files
+/// that are open on it are hung up, and the session that has it loses it. It is
+/// free for the next `open` then.
+pub(crate) fn console_vhangup(port: &narf_filesystem::console_tty::TtyPort) {
+    let tty_id = port.tty_id();
+    // Session 0 is nobody's.
+    let leader = console_other_leaders(0, tty_id)
+        .into_iter()
+        .find(|&leader| crate::task::task_get(leader).is_some());
+    let pgrp = port.fg_pgrp();
+    port.hang_up();
+    port.clear_fg_pgrp(pgrp);
+    if let Some(leader) = leader {
+        tty_session_hung_up(tty_id, leader, pgrp);
+    }
+}
+
+/// `tty_signal_session_leader`: `tty_id`, the controlling terminal of the
 /// session of `leader`, was hung up. `pgrp` was its foreground process group,
 /// which hears of it when the leader exits, or now if the leader is gone.
 /// Installed in `init_per_task_state`.
-fn pty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
+fn tty_session_hung_up(tty_id: u32, leader: u64, pgrp: u64) {
     session_clear_tty(leader, tty_id);
     let alive = crate::task::task_get(leader).is_some();
     let left_to_leader = alive && {

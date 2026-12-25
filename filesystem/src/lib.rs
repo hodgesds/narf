@@ -3180,6 +3180,13 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// `tty_hung_up_p`: this file is on a tty that was hung up since. What
+    /// [`Self::write`] answers then holds for a write of no bytes too
+    /// (`hung_up_tty_write`), which the syscall layer does not pass on.
+    fn tty_hung_up(&self) -> bool {
+        false
+    }
+
     /// True when this tty has `TOSTOP` set (background writes raise
     /// SIGTTOU). Default off — background writes are allowed.
     fn tty_tostop(&self) -> bool {

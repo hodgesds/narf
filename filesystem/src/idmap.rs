@@ -1315,6 +1315,10 @@ impl FileOps for IdmappedFile {
         self.inner.tty_write_lock()
     }
 
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
+    }
+
     fn tty_tostop(&self) -> bool {
         self.inner.tty_tostop()
     }

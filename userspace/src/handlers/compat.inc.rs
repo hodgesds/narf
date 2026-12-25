@@ -4428,6 +4428,10 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.tty_write_lock()
     }
 
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
+    }
+
     fn tty_acquire_controlling(
         &self,
         arg: usize,

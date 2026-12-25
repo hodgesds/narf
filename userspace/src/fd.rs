@@ -1745,11 +1745,11 @@ pub struct ConsoleFile;
 
 /// Whether a console read parked on tty `tty_id` should wake and re-run:
 /// that tty has input a read would consume (completed line-discipline input
-/// or bytes still queued by its device). An unknown id falls back to any
-/// console input.
-pub fn console_input_ready(tty_id: u32) -> bool {
+/// or bytes still queued by its device), or was hung up since it had been
+/// `hangups` times. An unknown id falls back to any console input.
+pub fn console_input_ready(tty_id: u32, hangups: u32) -> bool {
     match narf_filesystem::console_tty::port_by_id(tty_id) {
-        Some(port) => port.readable_bytes() > 0,
+        Some(port) => port.hangups() != hangups || port.readable_bytes() > 0,
         None => narf_input::pending_input() > 0,
     }
 }
