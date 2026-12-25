@@ -854,3 +854,19 @@ fn smoke_iso9660_record_across_sectors() -> TestResult {
     }
 }
 kernel_test_in!("drivers/fs/iso9660", smoke_iso9660_record_across_sectors);
+
+/// Every root the volume makes is a new object, and yet the unmount finds the
+/// names below the one that was mounted (`shrink_dcache_for_umount`).
+fn smoke_iso9660_unmount_lets_go_of_the_volume() -> TestResult {
+    let Some(volume) = mount_dated(build_iso9660_dated_image()) else {
+        return TestResult::Fail("mount failed");
+    };
+    match narf_filesystem::__test_unmount_lets_go(volume, "SUB") {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/iso9660",
+    smoke_iso9660_unmount_lets_go_of_the_volume
+);

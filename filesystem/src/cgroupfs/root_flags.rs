@@ -230,8 +230,8 @@ narf_kernel_test::kernel_test_in!("filesystem/cgroup/root_flags", smoke_cgroup2_
 fn smoke_cgroup2_nsdelegate_boundary() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let host = super::root();
-    let nsroot = Cgroup::new_child(String::from("t_nsdelegate"), host.clone());
-    let inner = Cgroup::new_child(String::from("t_nsdelegate_inner"), nsroot.clone());
+    let nsroot = Cgroup::new_child(String::from("t_nsdelegate"), host.clone(), (0, 0));
+    let inner = Cgroup::new_child(String::from("t_nsdelegate_inner"), nsroot.clone(), (0, 0));
     let (inside, outside) = (
         CgroupNamespace::new(nsroot.clone()),
         initial_cgroup_namespace(),

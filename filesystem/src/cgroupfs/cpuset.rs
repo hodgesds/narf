@@ -54,7 +54,8 @@
 //! - Where Linux keeps an invalid partition and reports `root invalid
 //!   (...)`, a write that would make one is refused instead.
 //! - **`cpuset.mems` / `.effective`**: REAL — the effective mask is
-//!   published as a hard per-task constraint through `narf-scheduler`.
+//!   worked out from the live ancestor chain and published as a hard per-task
+//!   constraint through `narf-scheduler`.
 //!   The fault-time mempolicy resolver intersects placement policy
 //!   with this mask before asking the buddy allocator.
 //! - Linux's legacy-v1 `cpuset.memory_migrate` is deliberately absent from
@@ -243,19 +244,14 @@ impl Controller for CpuSetController {
         // effective masks track later ancestor writes, and this state
         // registers weakly with the parent so ancestor writes can
         // re-propagate into this subtree.
-        let parent_effective = parent
-            .as_ref()
-            .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
-            .map(CpuSetState::current_effective_cpus)
-            .unwrap_or_else(all_online_mask);
-        let parent_effective_mems = parent
-            .as_ref()
-            .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
-            .map(|ps| *ps.effective_mems.lock())
-            .unwrap_or_else(all_memory_mask);
         let is_root = parent.is_none();
-        let state = Arc::new(CpuSetState {
+        let parent = parent
+            .as_ref()
+            .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
+            .and_then(|p| p.me.upgrade());
+        let state = Arc::new_cyclic(|me: &Weak<CpuSetState>| CpuSetState {
             is_root,
+            me: me.clone(),
             parent,
             children: IrqSafeSpinLock::new(Vec::new()),
             cpus: IrqSafeSpinLock::new(String::new()),
@@ -264,9 +260,6 @@ impl Controller for CpuSetController {
             // The hierarchy root is always a partition root (Linux);
             // every other level starts as a plain member.
             partition: IrqSafeSpinLock::new(String::from(if is_root { "root" } else { "member" })),
-            effective_mems: IrqSafeSpinLock::new(parent_effective_mems),
-            parent_effective_cpus: IrqSafeSpinLock::new(parent_effective),
-            parent_effective_mems: IrqSafeSpinLock::new(parent_effective_mems),
             members: IrqSafeSpinLock::new(alloc::collections::BTreeSet::new()),
             live: core::sync::atomic::AtomicBool::new(false),
         });
@@ -285,11 +278,13 @@ pub struct CpuSetState {
     /// when read (Linux's top_cpuset tracks hot-plug), so a root created
     /// before the APs came up does not stay narrowed to the boot CPU.
     is_root: bool,
+    /// This state, for a child that is made to refer to it.
+    me: Weak<CpuSetState>,
     /// Parent cgroup's cpuset state, retained so effective masks are
     /// computed from the live ancestor chain instead of a creation-time
     /// snapshot. `None` at the root (or when this is the topmost level
     /// with the controller active).
-    parent: Option<Arc<dyn ControllerState>>,
+    parent: Option<Arc<CpuSetState>>,
     /// Child cpuset states, weakly held: a write here re-propagates
     /// into every live descendant. Dead entries are pruned on use.
     children: IrqSafeSpinLock<Vec<Weak<CpuSetState>>>,
@@ -301,14 +296,6 @@ pub struct CpuSetState {
     exclusive: IrqSafeSpinLock<String>,
     mems: IrqSafeSpinLock<String>,
     partition: IrqSafeSpinLock<String>,
-    /// Effective memory-node mask, enforced at page-fault allocation.
-    effective_mems: IrqSafeSpinLock<u64>,
-    /// Snapshot of the parent's effective cpu mask captured at
-    /// `new_state`. Only a fallback for a topmost-active level whose
-    /// parent cgroup has no cpuset state to consult live.
-    parent_effective_cpus: IrqSafeSpinLock<CpuMask>,
-    /// Snapshot of the parent's effective memory-node mask.
-    parent_effective_mems: IrqSafeSpinLock<u64>,
     /// Pids attached at this cgroup level. The core attaches a task
     /// at every ancestor level, so this is the subtree's membership
     /// as seen from here.
@@ -319,23 +306,24 @@ pub struct CpuSetState {
     live: core::sync::atomic::AtomicBool,
 }
 
+/// What one level of the tree has. Each level's is worked out from the one
+/// above it, see [`CpuSetState::share_in`].
+struct Share {
+    /// The CPUs it holds before handing any to child partitions.
+    base: CpuMask,
+    /// `cpuset.cpus.effective`: what it holds less what its child partitions
+    /// took. May be empty when the request is disjoint from the parent.
+    effective: CpuMask,
+    /// `effective` of the nearest level, from this one up, that has any.
+    /// Empty never widens to every CPU.
+    nearest: CpuMask,
+    /// The mask to push to member tasks, see [`CpuSetState::binding_mask`].
+    binding: CpuMask,
+}
+
 impl CpuSetState {
     fn parent_state(&self) -> Option<&CpuSetState> {
-        self.parent
-            .as_ref()
-            .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
-    }
-
-    /// The parent's effective CPUs: every online CPU for the root, the
-    /// live parent state when present, else the creation snapshot.
-    fn parent_cpus(&self) -> CpuMask {
-        if self.is_root {
-            all_online_mask()
-        } else if let Some(parent) = self.parent_state() {
-            parent.current_effective_cpus()
-        } else {
-            *self.parent_effective_cpus.lock()
-        }
+        self.parent.as_deref()
     }
 
     fn requested_cpus(&self) -> CpuMask {
@@ -365,60 +353,82 @@ impl CpuSetState {
         !self.is_root && self.is_partition_root()
     }
 
-    /// The CPUs this level holds before handing any to child partitions.
-    /// A partition root holds its claim, taken from its parent's holding;
-    /// any other level holds `parent.effective ∩ requested`, or the
-    /// parent's effective set when the request is empty ("inherit").
-    fn base_cpus(&self) -> CpuMask {
-        if self.is_partition_child() {
-            let pool = match self.parent_state() {
-                Some(parent) => parent.base_cpus(),
-                None => *self.parent_effective_cpus.lock(),
-            };
-            return self.claim() & pool;
-        }
+    /// What this level has, below a level that has `above` (`None`: it is the
+    /// topmost).
+    ///
+    /// A partition root holds its claim, taken from its parent's holding; any
+    /// other level holds `parent.effective ∩ requested`, or the parent's
+    /// effective set when the request is empty ("inherit"). The parent of the
+    /// hierarchy root is every online CPU.
+    fn share_in(&self, above: Option<&Share>) -> Share {
         let requested = self.requested_cpus();
-        let parent = self.parent_cpus();
-        if requested.is_empty() {
-            parent
+        let partition = self.is_partition_child();
+        let base = if partition {
+            let pool = above.map_or_else(all_online_mask, |a| a.base);
+            self.claim() & pool
         } else {
-            requested & parent
-        }
-    }
-
-    /// The CPUs handed to child partition roots, which no other task of
-    /// this level or its other children may use (`subpartitions_cpus`).
-    fn granted_cpus(&self) -> CpuMask {
-        self.children_states()
+            let pool = match above {
+                Some(above) => above.effective,
+                None => all_online_mask(),
+            };
+            if requested.is_empty() {
+                pool
+            } else {
+                requested & pool
+            }
+        };
+        // The CPUs handed to child partition roots, which no other task of
+        // this level or its other children may use (`subpartitions_cpus`).
+        let granted = self
+            .children_states()
             .iter()
             .filter(|child| child.is_partition_root())
-            .fold(CpuMask::EMPTY, |acc, child| acc | child.base_cpus())
+            .fold(CpuMask::EMPTY, |acc, child| acc | (child.claim() & base));
+        let effective = base.and_not(&granted);
+        let nearest = if effective.is_empty() {
+            above.map_or(CpuMask::EMPTY, |a| a.nearest)
+        } else {
+            effective
+        };
+        let inherits = requested.is_empty() && !partition;
+        let binding = match above {
+            Some(above) if inherits => above.binding,
+            // Unconstrained but for the CPUs child partitions took.
+            None if inherits && self.is_root => CpuMask::FULL.and_not(&granted),
+            _ => nearest,
+        };
+        Share {
+            base,
+            effective,
+            nearest,
+            binding,
+        }
     }
 
-    /// This level's effective CPUs, computed from the live ancestor
-    /// chain: what it holds less what its child partitions took. May be
-    /// empty when the request is disjoint from the parent.
+    /// What this level has, worked out from the live ancestor chain. That is
+    /// as long as userspace made it, so no call per level.
+    fn share(&self) -> Share {
+        let mut ancestors = Vec::new();
+        let mut level = self.parent_state();
+        while let Some(state) = level {
+            ancestors.push(state);
+            level = state.parent_state();
+        }
+        let mut above: Option<Share> = None;
+        while let Some(state) = ancestors.pop() {
+            above = Some(state.share_in(above.as_ref()));
+        }
+        self.share_in(above.as_ref())
+    }
+
+    /// The CPUs this level holds before handing any to child partitions.
+    fn base_cpus(&self) -> CpuMask {
+        self.share().base
+    }
+
+    /// This level's effective CPUs.
     fn current_effective_cpus(&self) -> CpuMask {
-        self.base_cpus().and_not(&self.granted_cpus())
-    }
-
-    /// The mask member tasks actually run under: the effective set,
-    /// or — when it is empty — the nearest non-empty ancestor
-    /// effective set. Empty never widens to every CPU.
-    fn effective_or_fallback(&self) -> CpuMask {
-        let effective = self.current_effective_cpus();
-        if !effective.is_empty() {
-            return effective;
-        }
-        let mut ancestor = self.parent_state();
-        while let Some(state) = ancestor {
-            let effective = state.current_effective_cpus();
-            if !effective.is_empty() {
-                return effective;
-            }
-            ancestor = state.parent_state();
-        }
-        CpuMask::EMPTY
+        self.share().effective
     }
 
     /// The mask to push to member tasks. An inheriting level binds
@@ -427,16 +437,7 @@ impl CpuSetState {
     /// a stale online snapshot); any other level binds its effective
     /// set with the empty-set ancestor fallback.
     fn binding_mask(&self) -> CpuMask {
-        if self.requested_cpus().is_empty() && !self.is_partition_child() {
-            if self.is_root {
-                // Unconstrained but for the CPUs child partitions took.
-                return CpuMask::FULL.and_not(&self.granted_cpus());
-            }
-            if let Some(parent) = self.parent_state() {
-                return parent.binding_mask();
-            }
-        }
-        self.effective_or_fallback()
+        self.share().binding
     }
 
     fn children_states(&self) -> Vec<Arc<CpuSetState>> {
@@ -445,33 +446,41 @@ impl CpuSetState {
         children.iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Effective mask of the deepest level in this subtree containing
-    /// `pid` — the constraint that actually binds the task. The core
-    /// attaches/detaches leaf-to-root, so every level pushes this
-    /// rather than its own wider set.
-    fn deepest_effective_for(&self, pid: u64) -> Option<CpuMask> {
-        for child in self.children_states() {
-            if let Some(mask) = child.deepest_effective_for(pid) {
-                return Some(mask);
-            }
-        }
-        self.members
-            .lock()
-            .contains(&pid)
-            .then(|| self.binding_mask())
+    /// Every level below this one, each before those below it. No lock is held
+    /// between two steps.
+    fn descendants(&self) -> impl Iterator<Item = Arc<CpuSetState>> {
+        let mut stack = self.children_states();
+        core::iter::from_fn(move || {
+            let state = stack.pop()?;
+            stack.extend(state.children_states());
+            Some(state)
+        })
     }
 
-    /// Member pids of this whole subtree, deduplicated.
-    fn subtree_members(&self) -> Vec<u64> {
-        let mut pids: Vec<u64> = self.members.lock().iter().copied().collect();
-        for child in self.children_states() {
-            for pid in child.subtree_members() {
-                if !pids.contains(&pid) {
-                    pids.push(pid);
-                }
-            }
+    /// Call `visit` with this level and each one below it, in the order of
+    /// [`Self::descendants`], and with what it has.
+    fn for_each_share(&self, mut visit: impl FnMut(&CpuSetState, &Share)) {
+        let share = Arc::new(self.share());
+        visit(self, &share);
+        let below = |state: &CpuSetState, share: &Arc<Share>| -> Vec<_> {
+            let children = state.children_states().into_iter();
+            children.map(|child| (child, share.clone())).collect()
+        };
+        let mut stack = below(self, &share);
+        while let Some((state, above)) = stack.pop() {
+            let share = Arc::new(state.share_in(Some(&above)));
+            visit(&state, &share);
+            stack.extend(below(&state, &share));
         }
-        pids
+    }
+
+    /// Whether a level right below this one has `pid`. The core attaches and
+    /// detaches leaf-to-root, so that one, or one below it, binds the task.
+    fn child_holds(&self, pid: u64) -> bool {
+        let children = self.children_states();
+        children
+            .iter()
+            .any(|child| child.members.lock().contains(&pid))
     }
 
     /// Re-apply the binding constraint to every member of this
@@ -479,13 +488,16 @@ impl CpuSetState {
     /// effective sets are recomputed from the live chain, so a
     /// narrowing (or widening) at this level reaches tasks placed in
     /// child cgroups earlier, each under its own deepest set.
-    fn recompute_and_apply_cpus(&self) -> Result<(), FsError> {
-        for pid in self.subtree_members() {
-            if let Some(mask) = self.deepest_effective_for(pid) {
-                push_affinity(pid, mask);
+    fn recompute_and_apply_cpus(&self) {
+        let mut masks = alloc::collections::BTreeMap::new();
+        self.for_each_share(|state, share| {
+            for &pid in state.members.lock().iter() {
+                masks.insert(pid, share.binding);
             }
+        });
+        for (pid, mask) in masks {
+            push_affinity(pid, mask);
         }
-        Ok(())
     }
 
     fn partition_kind(&self) -> String {
@@ -550,7 +562,7 @@ impl CpuSetState {
                 }
                 available
             }
-            None => *self.parent_effective_cpus.lock(),
+            None => all_online_mask(),
         };
         if claim.is_empty()
             || !claim.is_subset_of(&available)
@@ -558,13 +570,10 @@ impl CpuSetState {
         {
             return Err(FsError::InvalidData);
         }
-        fn descendant_partitions_fit(state: &CpuSetState, mask: CpuMask) -> bool {
-            state.children_states().iter().all(|child| {
-                (!child.is_partition_root() || child.claim().is_subset_of(&mask))
-                    && descendant_partitions_fit(child, mask)
-            })
-        }
-        if !descendant_partitions_fit(self, claim) {
+        if !self
+            .descendants()
+            .all(|below| !below.is_partition_root() || below.claim().is_subset_of(&claim))
+        {
             return Err(FsError::InvalidData);
         }
         Ok(())
@@ -623,7 +632,7 @@ impl CpuSetState {
         if !requested.is_empty() {
             let pool = match self.parent_state() {
                 Some(parent) => parent.exclusive_pool(),
-                None => *self.parent_effective_cpus.lock(),
+                None => all_online_mask(),
             };
             if !requested.is_subset_of(&pool)
                 || self.sibling_exclusive_overlap(requested)
@@ -649,7 +658,7 @@ impl CpuSetState {
         }
         let pool = match self.parent_state() {
             Some(parent) => parent.exclusive_pool(),
-            None => *self.parent_effective_cpus.lock(),
+            None => all_online_mask(),
         };
         self.requested_exclusive() & pool
     }
@@ -657,14 +666,12 @@ impl CpuSetState {
     /// The CPUs of every `isolated` partition in this subtree
     /// (`isolated_cpus`).
     fn isolated_cpus(&self) -> CpuMask {
-        let mut mask = if !self.is_root && self.partition_kind() == "isolated" {
-            self.base_cpus()
-        } else {
-            CpuMask::EMPTY
-        };
-        for child in self.children_states() {
-            mask |= child.isolated_cpus();
-        }
+        let mut mask = CpuMask::EMPTY;
+        self.for_each_share(|state, share| {
+            if !state.is_root && state.partition_kind() == "isolated" {
+                mask |= share.base;
+            }
+        });
         mask
     }
 
@@ -693,29 +700,82 @@ impl CpuSetState {
             Some(parent) if moved => parent,
             _ => self,
         };
-        let _ = scope.recompute_and_apply_cpus();
+        scope.recompute_and_apply_cpus();
         let top = self.top();
         if top.live.load(core::sync::atomic::Ordering::Acquire) {
             narf_scheduler::isolation::set_isolated_cpus(&top.isolated_cpus());
         }
     }
 
-    fn recompute_and_apply_mems(&self, requested: u64) -> Result<(), FsError> {
-        let parent = *self.parent_effective_mems.lock();
-        let effective = if requested == 0 {
-            parent
-        } else {
-            requested & parent
+    /// This level is going away: a partition root hands its CPUs back to its
+    /// parent and siblings (and out of the isolated set).
+    fn hand_back(&self) {
+        if self.is_partition_child() {
+            if let Some(parent) = self.parent_state() {
+                parent.apply_change(false);
+            }
+        }
+    }
+
+    /// The memory nodes that this level holds its tasks to, below a level that
+    /// holds them to `above`: what it asks for of what the parent has, or all of
+    /// that if it asks for nothing the parent has (`update_nodemasks_hier`).
+    /// `None` where nobody asked for any, so that a node which comes later is
+    /// not left out.
+    fn mems_in(&self, above: Option<u64>) -> Option<u64> {
+        let own = parse_nodelist(&self.mems.lock()).unwrap_or(0);
+        if own == 0 {
+            return above;
+        }
+        let pool = above.unwrap_or_else(all_memory_mask);
+        Some(match pool & own {
+            0 => pool,
+            both => both,
+        })
+    }
+
+    /// [`Self::mems_in`], worked out from the live ancestor chain.
+    fn mems(&self) -> Option<u64> {
+        let mut levels = alloc::vec![self];
+        while let Some(parent) = levels[levels.len() - 1].parent_state() {
+            levels.push(parent);
+        }
+        levels
+            .iter()
+            .rev()
+            .fold(None, |above, level| level.mems_in(above))
+    }
+
+    /// `cpuset.mems.effective`.
+    fn current_effective_mems(&self) -> u64 {
+        self.mems().unwrap_or_else(all_memory_mask)
+    }
+
+    /// The memory nodes to push to member tasks.
+    fn binding_mems(&self) -> u64 {
+        self.mems().unwrap_or(narf_scheduler::ALL_NUMA_NODES)
+    }
+
+    /// Hold every task of this subtree to the nodes of its own level
+    /// (`cpuset_update_tasks_nodemask`), after a `cpuset.mems` write here.
+    fn apply_mems(&self) {
+        let mut masks = alloc::collections::BTreeMap::new();
+        // A level comes before those below it, so the one a task is in decides.
+        let mut visit = |state: &CpuSetState, mems: Option<u64>| -> Vec<_> {
+            for &pid in state.members.lock().iter() {
+                masks.insert(pid, mems);
+            }
+            let children = state.children_states().into_iter();
+            children.map(|child| (child, mems)).collect()
         };
-        if effective == 0 {
-            return Err(FsError::InvalidData);
+        let mut stack = visit(self, self.mems());
+        while let Some((state, above)) = stack.pop() {
+            let mems = state.mems_in(above);
+            stack.extend(visit(&state, mems));
         }
-        *self.effective_mems.lock() = effective;
-        let members: Vec<u64> = self.members.lock().iter().copied().collect();
-        for pid in members {
-            narf_scheduler::set_task_mems_allowed(pid, effective);
+        for (pid, mems) in masks {
+            push_mems(pid, mems.unwrap_or(narf_scheduler::ALL_NUMA_NODES));
         }
-        Ok(())
     }
 }
 
@@ -754,15 +814,22 @@ fn clear_affinity(pid: u64) {
 #[cfg(not(feature = "cgroup"))]
 fn clear_affinity(_pid: u64) {}
 
+#[cfg(feature = "cgroup")]
+fn push_mems(pid: u64, mask: u64) {
+    let _ = narf_scheduler::set_cgroup_mems(pid, mask);
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn push_mems(_pid: u64, _mask: u64) {}
+
 impl Drop for CpuSetState {
-    /// A removed partition root hands its CPUs back to its parent and
-    /// siblings (and out of the isolated set).
+    #[inline(never)]
     fn drop(&mut self) {
-        if self.is_partition_child() {
-            if let Some(parent) = self.parent_state() {
-                parent.apply_change(false);
-            }
-        }
+        self.hand_back();
+        super::drop_parents(self.parent.take(), |state| {
+            state.hand_back();
+            state.parent.take()
+        });
     }
 }
 
@@ -781,7 +848,7 @@ impl ControllerState for CpuSetState {
             "cpuset.cpus" => line(&self.cpus.lock()),
             "cpuset.cpus.effective" => line(&format_cpus(&self.current_effective_cpus())),
             "cpuset.mems" => line(&self.mems.lock()),
-            "cpuset.mems.effective" => line(&format_nodelist(*self.effective_mems.lock())),
+            "cpuset.mems.effective" => line(&format_nodelist(self.current_effective_mems())),
             "cpuset.cpus.partition" => line(&self.partition.lock()),
             "cpuset.cpus.exclusive" => line(&self.exclusive.lock()),
             "cpuset.cpus.exclusive.effective" => line(&format_cpus(&self.effective_exclusive())),
@@ -814,9 +881,14 @@ impl ControllerState for CpuSetState {
                 Ok(())
             }
             "cpuset.mems" => {
-                let m = parse_nodelist(text)?;
-                self.recompute_and_apply_mems(m)?;
+                // Nodes that the parent does not have are kept and give
+                // nothing now; ones that the machine does not have are refused
+                // (`update_nodemask`).
+                if parse_nodelist(text)? & !all_memory_mask() != 0 {
+                    return Err(FsError::InvalidData);
+                }
                 *self.mems.lock() = String::from(text);
+                self.apply_mems();
                 Ok(())
             }
             "cpuset.cpus.partition" => {
@@ -845,34 +917,46 @@ impl ControllerState for CpuSetState {
 
     fn on_attach(&self, pid: u64) {
         self.members.lock().insert(pid);
-        // The core attaches leaf-to-root; push the deepest level
-        // containing the task so an ancestor's wider set cannot
-        // overwrite the leaf constraint it just received. The push
-        // lands in the scheduler's cpuset mask, leaving the user
+        // `cpuset_attach`: a task is bound to the cpuset it is in. The core
+        // attaches leaf-to-root, so the levels above find it bound already.
+        // The push lands in the scheduler's cpuset mask, leaving the user
         // mask intact for detach.
-        let effective = self
-            .deepest_effective_for(pid)
-            .unwrap_or_else(|| self.binding_mask());
+        if self.child_holds(pid) {
+            return;
+        }
         trace_attach(pid, self.current_effective_cpus());
-        push_affinity(pid, effective);
-        let effective_mems = *self.effective_mems.lock();
-        narf_scheduler::set_task_mems_allowed(pid, effective_mems);
+        push_affinity(pid, self.binding_mask());
+        push_mems(pid, self.binding_mems());
+    }
+
+    /// `cpuset_fork`. The masks are pushed until they are the ones of the
+    /// moment, since a write to this level or one above may come in between.
+    fn post_fork(&self, tid: u64) {
+        let now = || (self.binding_mask(), self.binding_mems());
+        let mut masks = now();
+        loop {
+            push_affinity(tid, masks.0);
+            push_mems(tid, masks.1);
+            let after = now();
+            if after == masks {
+                break;
+            }
+            masks = after;
+        }
     }
 
     fn on_detach(&self, pid: u64) {
         self.members.lock().remove(&pid);
-        // Restore in stages as the core detaches leaf-to-root: while
-        // a descendant or ancestor level still contains the task, its
-        // set binds; once no level does, drop the cpuset constraint
-        // and the user mask becomes effective again.
-        if let Some(mask) = self.deepest_effective_for(pid) {
-            push_affinity(pid, mask);
-        } else {
+        // Restore in stages as the core detaches leaf-to-root: while a level
+        // below still contains the task, its set binds; then that of the next
+        // level above; once no level does, the user mask is effective again.
+        if !self.child_holds(pid) {
             let mut ancestor = self.parent_state();
             let mut bound = false;
             while let Some(state) = ancestor {
                 if state.members.lock().contains(&pid) {
                     push_affinity(pid, state.binding_mask());
+                    push_mems(pid, state.binding_mems());
                     bound = true;
                     break;
                 }
@@ -880,9 +964,9 @@ impl ControllerState for CpuSetState {
             }
             if !bound {
                 clear_affinity(pid);
+                push_mems(pid, narf_scheduler::ALL_NUMA_NODES);
             }
         }
-        narf_scheduler::clear_task_mems_allowed(pid);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -890,34 +974,103 @@ impl ControllerState for CpuSetState {
     }
 }
 
-fn smoke_cpuset_mems_propagates_to_task() -> narf_kernel_test::TestResult {
+/// What a level gives to its tasks reaches each of them by its Linux id, the
+/// threads of a process like its leader, and the scheduler keeps it by task.
+/// The level a task is in decides, not one above it.
+#[cfg(feature = "cgroup")]
+fn smoke_cpuset_reaches_every_thread() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
+    use narf_scheduler::{task_affinity, task_mems_allowed, CpuSet, TaskId, ALL_NUMA_NODES};
 
-    const TASK: u64 = 0x4350_5553_4554;
-    let state = CpuSetController.new_state(None);
-    // Any memory node will do; node 0 need not be one.
-    let node = all_memory_mask().trailing_zeros();
-    let node_text = alloc::format!("{node}");
-    if state.files().contains(&"cpuset.memory_migrate")
-        || state.write("cpuset.memory_migrate", b"1").is_ok()
-    {
-        return TestResult::Fail("legacy cpuset.memory_migrate leaked into cgroup2");
+    /// A process and another thread of it, and their tasks: other numbers.
+    const IDS: [u64; 2] = [3_300_000_711, 3_300_000_712];
+    const TASKS: [u64; 2] = [0x4350_5553_4554, 0x4350_5553_4555];
+    fn task_of(id: u64) -> Option<u64> {
+        let at = IDS.iter().position(|known| *known == id)?;
+        TASKS.get(at).copied()
     }
-    if state.write("cpuset.mems", node_text.as_bytes()).is_err() {
-        return TestResult::Fail("cpuset.mems rejected a memory node");
+    fn attached() -> TestResult {
+        let root = CpuSetController.new_state(None);
+        let leaf = CpuSetController.new_state(Some(root.clone()));
+        if leaf.files().contains(&"cpuset.memory_migrate")
+            || leaf.write("cpuset.memory_migrate", b"1").is_ok()
+        {
+            return TestResult::Fail("legacy cpuset.memory_migrate leaked into cgroup2");
+        }
+        // Any memory node will do; node 0 need not be one.
+        let node = all_memory_mask().trailing_zeros();
+        let node_text = alloc::format!("{node}");
+        let Some(cpu) = all_online_mask().last() else {
+            return TestResult::Fail("no CPU is online");
+        };
+        let cpu_text = alloc::format!("{cpu}");
+        for id in IDS {
+            leaf.on_attach(id);
+            root.on_attach(id);
+        }
+        // Nobody asked for anything: no constraint.
+        if TASKS.map(task_mems_allowed) != [ALL_NUMA_NODES; 2] {
+            return TestResult::Fail("a cpuset without cpuset.mems held its tasks to some nodes");
+        }
+        if leaf.write("cpuset.cpus", cpu_text.as_bytes()).is_err()
+            || leaf.write("cpuset.mems", node_text.as_bytes()).is_err()
+        {
+            return TestResult::Fail("a CPU or a memory node of the machine was refused");
+        }
+        let one = Some(CpuSet::from_mask(CpuMask::single(cpu)));
+        if TASKS.map(|task| task_affinity(TaskId(task))) != [one; 2] {
+            return TestResult::Fail("cpuset.cpus did not reach every thread");
+        }
+        if TASKS.map(task_mems_allowed) != [1u64 << node; 2] {
+            return TestResult::Fail("cpuset.mems did not reach every thread");
+        }
+        // They keep it when the levels above are attached after their own.
+        for id in IDS {
+            leaf.on_attach(id);
+            root.on_attach(id);
+        }
+        if TASKS.map(task_mems_allowed) != [1u64 << node; 2] {
+            return TestResult::Fail("a level above replaced the nodes of a task's own");
+        }
+        // A write above gives the tasks what their own level then has.
+        if root.write("cpuset.mems", b"").is_err()
+            || TASKS.map(task_mems_allowed) != [1u64 << node; 2]
+        {
+            return TestResult::Fail("a write above took the tasks out of their own cpuset");
+        }
+        for id in IDS {
+            leaf.on_detach(id);
+            root.on_detach(id);
+        }
+        if TASKS.map(task_mems_allowed) != [ALL_NUMA_NODES; 2]
+            || TASKS
+                .iter()
+                .any(|task| task_affinity(TaskId(*task)).is_some())
+        {
+            return TestResult::Fail("detaching did not lift the constraints");
+        }
+        // A node that the machine does not have.
+        let absent = (!all_memory_mask()).trailing_zeros();
+        if absent < MASK_BITS
+            && leaf
+                .write("cpuset.mems", alloc::format!("{absent}").as_bytes())
+                .is_ok()
+        {
+            return TestResult::Fail("a memory node that does not exist was accepted");
+        }
+        TestResult::Pass
     }
-    state.on_attach(TASK);
-    if narf_scheduler::task_mems_allowed(TASK) != 1u64 << node {
-        state.on_detach(TASK);
-        return TestResult::Fail("cpuset.mems did not reach scheduler task policy");
+    // A scheduler test may have taken the hook out.
+    narf_scheduler::install_cgroup_affinity_hook(narf_scheduler::apply_affinity);
+    let result = narf_scheduler::cgroup::with_process_task_resolver_for_test(task_of, attached);
+    for task in TASKS {
+        narf_scheduler::clear_task_mems_allowed(task);
+        let _ = narf_scheduler::clear_task_cpuset_mask(TaskId(task));
     }
-    state.on_detach(TASK);
-    if narf_scheduler::task_mems_allowed(TASK) != u64::MAX {
-        return TestResult::Fail("cpuset detach did not clear task memory mask");
-    }
-    TestResult::Pass
+    result
 }
-narf_kernel_test::kernel_test_in!("filesystem/cgroupfs", smoke_cpuset_mems_propagates_to_task);
+#[cfg(feature = "cgroup")]
+narf_kernel_test::kernel_test_in!("filesystem/cgroupfs", smoke_cpuset_reaches_every_thread);
 
 /// The root cpuset's effective CPUs are every online CPU — the APs
 /// included — and a child that inherits ("" request) sees the same set.

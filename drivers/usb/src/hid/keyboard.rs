@@ -42,7 +42,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_input::{
     evdev::{
-        dispatch_key_with_scan_to_node, key, msc, DeviceCaps, DeviceId, DeviceNode, InputId,
+        dispatch_key_with_scan_to_node, key, led, msc, DeviceCaps, DeviceId, DeviceNode, InputId,
         Keymap, ROUTER,
     },
     push_key, update_modifiers, KeyCode, Modifiers,
@@ -64,11 +64,11 @@ use super::report_descriptor::{
 /// SET_REPORT class request (HID §7.2.2). Sends Output/Feature report.
 pub(crate) const HID_REQ_SET_REPORT: u8 = 0x09;
 /// bmRequestType for Host→Device, Class, Interface.
-const RT_HOST_TO_DEV_CLASS_IFACE: u8 = 0x21;
+pub(crate) const RT_HOST_TO_DEV_CLASS_IFACE: u8 = 0x21;
 
 /// Boot-keyboard LED report type: Output report (HID §7.2.2, table 7-2).
 /// wValue for SET_REPORT = (report_type<<8 | report_id).
-const HID_REPORT_TYPE_OUTPUT: u16 = 0x02;
+pub(crate) const HID_REPORT_TYPE_OUTPUT: u16 = 0x02;
 
 /// Rollover indicator: all 6 keycode slots contain 0x01 when the
 /// keyboard cannot decode the current key combination (ghosting).
@@ -153,6 +153,7 @@ impl UsbKeyboard {
             identity,
         );
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
+        evdev_node.set_led_sink(leds_changed);
         Self {
             slot_id,
             interrupt_in_dci,
@@ -166,6 +167,25 @@ impl UsbKeyboard {
             evdev_id,
             evdev_node,
         }
+    }
+
+    /// The LEDs of the evdev node, if the keyboard was not told of them yet.
+    pub(crate) fn leds_due(&mut self) -> Option<LedState> {
+        let lit = self.evdev_node.led_state();
+        let on = |code: u16| (lit >> code) & 1 != 0;
+        let want = LedState {
+            num_lock: on(led::LED_NUML),
+            caps_lock: on(led::LED_CAPSL),
+            scroll_lock: on(led::LED_SCROLLL),
+        };
+        (core::mem::replace(&mut self.leds, want) != want).then_some(want)
+    }
+}
+
+/// The LEDs of a node changed: the supervisors send them ([`super::sync_leds`]).
+fn leds_changed(_: u16) {
+    for controller in crate::xhci::controllers() {
+        controller.kick_supervisor();
     }
 }
 
@@ -225,14 +245,14 @@ fn diff_modifiers(prev_byte: u8, cur_byte: u8, node: &DeviceNode) -> (usize, Mod
             // Legacy global ring, through the node's keymap.
             let scan = hid_scancode(usage);
             let code = node.console_key_for(scan, code);
+            // evdev ROUTER, MSC_SCAN (keyboard page 0x07) first.
+            dispatch_key_with_scan_to_node(node, evdev_code, now, scan);
             let mods = update_modifiers(code, now);
             push_global(InputEvent::Key(KeyEvent {
                 code,
                 pressed: now,
                 modifiers: mods,
             }));
-            // evdev ROUTER, MSC_SCAN (keyboard page 0x07) first.
-            dispatch_key_with_scan_to_node(node, evdev_code, now, scan);
             emitted += 1;
         }
     }
@@ -265,10 +285,12 @@ pub fn diff_keycodes(
         if !cur.contains(&k) {
             let kc = usage_to_keycode(k);
             let scan = hid_scancode(u32::from(k));
-            // Legacy ring.
-            push_key(node.console_key_for(scan, kc), false);
-            // evdev ROUTER — use KeyCode as u16 (matches set-1/evdev code).
+            let console = node.console_key_for(scan, kc);
+            // evdev ROUTER — use KeyCode as u16 (matches set-1/evdev code). It is
+            // told first, or the key could repeat after the ring has its release.
             dispatch_key_with_scan_to_node(node, kc as u16, false, scan);
+            // Legacy ring.
+            push_key(console, false);
             emitted += 1;
         }
     }
@@ -280,10 +302,11 @@ pub fn diff_keycodes(
         if !prev.contains(&k) {
             let kc = usage_to_keycode(k);
             let scan = hid_scancode(u32::from(k));
-            // Legacy ring.
-            push_key(node.console_key_for(scan, kc), true);
+            let console = node.console_key_for(scan, kc);
             // evdev ROUTER.
             dispatch_key_with_scan_to_node(node, kc as u16, true, scan);
+            // Legacy ring.
+            push_key(console, true);
             emitted += 1;
         }
     }
@@ -456,6 +479,10 @@ pub fn keyboard_evdev_caps() -> DeviceCaps {
         keymap.push(hid_scancode(u32::from(usage)), code);
     }
     caps.set_keymap(keymap);
+    // The LEDs of the boot output report (HID 1.11 §B.1).
+    for code in [led::LED_NUML, led::LED_CAPSL, led::LED_SCROLLL] {
+        caps.add_led(code);
+    }
     // Autorepeat (EV_REP): boot-protocol keyboard.
     caps.add_rep();
     // Raw HID usage as MSC_SCAN before each EV_KEY (#4139).
@@ -623,9 +650,9 @@ pub(crate) mod tests {
     /// Build a test `UsbKeyboard` already wired to a fresh evdev DeviceNode.
     /// Each test that calls `process_boot_report` or `diff_keycodes` should
     /// use this so it gets a valid `evdev_node`.
-    fn make_test_kbd() -> UsbKeyboard {
+    fn make_test_kbd() -> TestKbd {
         let (evdev_id, evdev_node) = ROUTER.register_device(keyboard_evdev_caps());
-        UsbKeyboard {
+        TestKbd(UsbKeyboard {
             slot_id: 0,
             interrupt_in_dci: 0,
             interface_num: 0,
@@ -637,6 +664,29 @@ pub(crate) mod tests {
             leds: LedState::default(),
             evdev_id,
             evdev_node,
+        })
+    }
+
+    /// A keyboard that goes when the test ends: a key that it holds repeats.
+    struct TestKbd(UsbKeyboard);
+
+    impl core::ops::Deref for TestKbd {
+        type Target = UsbKeyboard;
+
+        fn deref(&self) -> &UsbKeyboard {
+            &self.0
+        }
+    }
+
+    impl core::ops::DerefMut for TestKbd {
+        fn deref_mut(&mut self) -> &mut UsbKeyboard {
+            &mut self.0
+        }
+    }
+
+    impl Drop for TestKbd {
+        fn drop(&mut self) {
+            ROUTER.unregister_device(self.0.evdev_id);
         }
     }
 
@@ -819,11 +869,13 @@ pub(crate) mod tests {
         __reset_global_ring_for_test();
         narf_input::__reset_modifiers_for_test();
 
-        let (_id, node) = ROUTER.register_device(keyboard_evdev_caps());
+        let (id, node) = ROUTER.register_device(keyboard_evdev_caps());
         let prev = [0u8; 6];
         let cur: [u8; 6] = [0x04, 0x05, 0, 0, 0, 0]; // A, B
         let mods = Modifiers::EMPTY;
         let n = diff_keycodes(&prev, &cur, mods, &node);
+        // It holds the keys, which would repeat.
+        ROUTER.unregister_device(id);
         if n != 2 {
             return TestResult::Fail("expected 2 press events");
         }
@@ -869,6 +921,29 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/hid/keyboard", smoke_kbd_modifier_only);
+
+    /// The driver sends the LEDs of the node once for each change (`usbhid`).
+    fn smoke_kbd_leds_follow_the_node() -> TestResult {
+        use narf_input::evdev::{EvdevEvent, EventType};
+        let mut kbd = make_test_kbd();
+        // What the lamps of the console show already.
+        let _ = kbd.leds_due();
+        let was_lit = kbd.evdev_node.led_state() & (1 << led::LED_CAPSL) != 0;
+        let mut turn = |on: bool| {
+            kbd.evdev_node.dispatch(EvdevEvent {
+                time: 0,
+                type_: EventType::Led,
+                code: led::LED_CAPSL,
+                value: i32::from(on),
+            });
+            [kbd.leds_due(), kbd.leds_due()].map(|due| due.map(|leds| leds.caps_lock))
+        };
+        if turn(!was_lit) != [Some(!was_lit), None] || turn(was_lit) != [Some(was_lit), None] {
+            return TestResult::Fail("an LED that changed is not due exactly once");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/hid/keyboard", smoke_kbd_leds_follow_the_node);
 
     // ── Test 8: LedState::as_byte encoding ───────────────────────────
 

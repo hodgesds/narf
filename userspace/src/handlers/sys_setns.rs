@@ -109,6 +109,7 @@ fn join(caller: u64, set: &[HeldNs]) -> Result<(), i64> {
         set_fs_root(caller, root.path.clone(), active(), pin());
         set_fs_pwd(caller, alloc::string::String::from("/"), active(), pin());
     }
+    crate::perf_event::on_namespaces(caller);
     Ok(())
 }
 

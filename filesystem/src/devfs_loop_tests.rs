@@ -101,6 +101,7 @@ struct TestContext {
     files: BTreeMap<i32, Arc<dyn FileOps>>,
     writable: bool,
     read_only: Option<i32>,
+    description: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 impl TestContext {
@@ -110,6 +111,7 @@ impl TestContext {
             files,
             writable: true,
             read_only: None,
+            description: None,
         }
     }
 }
@@ -153,8 +155,12 @@ impl IoctlContext for TestContext {
         self.files.get(&fd).cloned().ok_or(FsError::BadFd)
     }
 
-    fn file_opened(&self, fd: i32) -> Result<(Arc<dyn FileOps>, bool), FsError> {
-        Ok((self.file(fd)?, self.read_only != Some(fd)))
+    fn file_opened(&self, fd: i32) -> Result<crate::OpenedFile, FsError> {
+        Ok(crate::OpenedFile {
+            file: self.file(fd)?,
+            writable: self.read_only != Some(fd),
+            description: self.description.clone(),
+        })
     }
 }
 
@@ -358,6 +364,198 @@ kernel_test_in!(
     smoke_loop_configure_partscan_autoclear
 );
 
+/// A bound device has the open file that was given to it, not only what the
+/// file is on: closing the descriptor leaves its mount in use.
+fn holds_the_open_file() -> Result<(), &'static str> {
+    cleanup(218);
+    control_ioctl(LOOP_CTL_ADD, 218).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop218").ok_or("node missing")?;
+    let description: Arc<dyn core::any::Any + Send + Sync> = Arc::new(());
+    let mut files = BTreeMap::new();
+    files.insert(5, RamFile::new(64 * 1024, 0) as Arc<dyn FileOps>);
+    let mut ctx = TestContext::new(files);
+    ctx.description = Some(description.clone());
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
+    ctx.description = None;
+    if Arc::strong_count(&description) != 2 {
+        return Err("a bound device let go of its open file");
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_CLR_FD, 0, &ctx)).map_err(|_| "clr-fd")?;
+    if Arc::strong_count(&description) != 1 {
+        return Err("an unbound device kept its open file");
+    }
+    Ok(())
+}
+
+fn smoke_loop_holds_the_open_file() -> TestResult {
+    let result = holds_the_open_file();
+    cleanup(218);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_holds_the_open_file);
+
+/// A file that keeps a request waiting until the device is unbound.
+struct UnboundMeanwhile {
+    file: Arc<RamFile>,
+    seen: narf_lib::sync::IrqSafeSpinLock<Option<bool>>,
+    description: narf_lib::sync::IrqSafeSpinLock<alloc::sync::Weak<()>>,
+}
+
+impl FileOps for UnboundMeanwhile {
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> crate::FsFuture<'a, usize> {
+        if let Some(device) = lookup_loop_file("loop219") {
+            let ctx = TestContext::new(BTreeMap::new());
+            let _ = crate::wait_sync(device.ioctl_user(LOOP_CLR_FD, 0, &ctx));
+            let open = self.description.lock().strong_count() != 0;
+            self.seen.lock().get_or_insert(open);
+        }
+        self.file.read(offset, buf)
+    }
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> crate::FsFuture<'a, usize> {
+        self.file.write(offset, buf)
+    }
+    fn stat(&self) -> crate::Stat {
+        self.file.stat()
+    }
+}
+
+/// A request that runs while the device is unbound still has the open file.
+fn a_request_holds_the_open_file() -> Result<(), &'static str> {
+    cleanup(219);
+    control_ioctl(LOOP_CTL_ADD, 219).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop219").ok_or("node missing")?;
+    let description = Arc::new(());
+    let file = Arc::new(UnboundMeanwhile {
+        file: RamFile::new(64 * 1024, 0),
+        seen: narf_lib::sync::IrqSafeSpinLock::new(None),
+        description: narf_lib::sync::IrqSafeSpinLock::new(Arc::downgrade(&description)),
+    });
+    let mut files = BTreeMap::new();
+    files.insert(5, file.clone() as Arc<dyn FileOps>);
+    let mut ctx = TestContext::new(files);
+    ctx.description = Some(description);
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
+    ctx.description = None;
+    let device = narf_block::find_block_device("loop219").ok_or("not registered")?;
+    let mut sector = [0u8; 512];
+    let _ = device.read(0, 1, &mut sector);
+    if *file.seen.lock() != Some(true) {
+        return Err("a running request let go of the open file");
+    }
+    if file.description.lock().strong_count() != 0 {
+        return Err("the open file outlived the last request");
+    }
+    Ok(())
+}
+
+fn smoke_loop_request_holds_the_open_file() -> TestResult {
+    let result = a_request_holds_the_open_file();
+    cleanup(219);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/devfs_loop",
+    smoke_loop_request_holds_the_open_file
+);
+
+/// A mount has the device open (`bdev_open_by_path`): neither closing the last
+/// descriptor of an automatic device nor `LOOP_CLR_FD` unbinds it before the
+/// unmount, which then does.
+fn a_mount_holds_the_device() -> Result<(), &'static str> {
+    const AT: &str = "/__narf_loop_mount";
+    cleanup(220);
+    control_ioctl(LOOP_CTL_ADD, 220).map_err(|_| "add")?;
+    let auth = crate::bootstrap_mount_authority();
+    for cleared in [false, true] {
+        let last_write = Arc::new(AtomicBool::new(false));
+        let node = lookup_loop_file("loop220").ok_or("node missing")?;
+        let open = |node: &dyn FileOps| match node.open_instance_checked(true) {
+            Ok(Some(open)) => Ok(open),
+            _ => Err("open"),
+        };
+        let fd = open(&*node)?;
+        let mut files = BTreeMap::new();
+        files.insert(5, RamFile::new(64 * 1024, 0) as Arc<dyn FileOps>);
+        let ctx = TestContext::new(files);
+        crate::wait_sync(fd.ioctl_user(LOOP_SET_FD, 5, &ctx)).map_err(|_| "set-fd")?;
+        let device = find_device(220).ok_or("device missing")?;
+        let block = narf_block::find_block_device("loop220").ok_or("not registered")?;
+        let fs: Arc<dyn crate::FsInstance> = Arc::new(OnDevice {
+            files: crate::MemFs::new("ext4"),
+            device: narf_block::SyncBlock::new(block),
+            last_write: Arc::clone(&last_write),
+        });
+        let handle = crate::registry()
+            .mount_arc_with_source(&auth, AT, fs, 0, Some("/dev/loop220"))
+            .map_err(|_| "mount")?;
+        let outcome = if cleared {
+            crate::wait_sync(fd.ioctl_user(LOOP_CLR_FD, 0, &ctx))
+                .map(|_| ())
+                .map_err(|_| "LOOP_CLR_FD of a mounted device failed")
+        } else {
+            device.state.lock().flags |= LO_FLAGS_AUTOCLEAR;
+            Ok(())
+        };
+        drop(fd);
+        let mounted = device.is_bound();
+        let _ = crate::registry().unmount(&handle, AT);
+        outcome?;
+        if !mounted {
+            return Err("a device was unbound under its mount");
+        }
+        if device.is_bound() {
+            return Err("the unmount did not unbind the device");
+        }
+        if !last_write.load(Ordering::Acquire) {
+            return Err("the device was gone before the filesystem's last write");
+        }
+    }
+    Ok(())
+}
+
+/// A filesystem on a disk that writes to it when the last user lets go, as
+/// ext4 marks itself clean.
+struct OnDevice {
+    files: crate::MemFs,
+    device: Arc<narf_block::SyncBlock>,
+    last_write: Arc<AtomicBool>,
+}
+
+impl Drop for OnDevice {
+    fn drop(&mut self) {
+        let written = self.device.0.write(0, 1, &[0; 512]).is_ok();
+        self.last_write.store(written, Ordering::Release);
+    }
+}
+
+impl crate::FsInstance for OnDevice {
+    fn root(&self) -> Arc<dyn crate::DirOps> {
+        self.files.root()
+    }
+    fn name(&self) -> &str {
+        "ext4"
+    }
+    fn fs_type(&self) -> &str {
+        "narf-loop-test"
+    }
+}
+
+fn smoke_loop_mount_holds_the_device() -> TestResult {
+    let result = a_mount_holds_the_device();
+    cleanup(220);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_mount_holds_the_device);
+
 /// `BLKPG` adds, resizes and deletes partitions of a loop device bound
 /// without `LO_FLAGS_PARTSCAN`; `BLKRRPART` needs that flag.
 fn partition_ioctls() -> Result<(), &'static str> {
@@ -455,6 +653,32 @@ fn partition_ioctls() -> Result<(), &'static str> {
         if result.err() != Some(expected) {
             return Err(what);
         }
+    }
+    // Whoever has the partition open has the device open: an open description
+    // of its node, a filesystem, a mapped device.
+    let device = find_device(213).ok_or("device")?;
+    let opens = || device.opens.load(Ordering::Acquire);
+    let window = narf_block::find_block_device("loop213p1").ok_or("partition")?;
+    let entry = narf_block::block_devices()
+        .into_iter()
+        .find(|entry| entry.name == "loop213p1")
+        .ok_or("partition entry")?;
+    let before = opens();
+    let description = match part.open_instance_checked(false) {
+        Ok(Some(description)) => description,
+        _ => return Err("open of the partition"),
+    };
+    if opens() != before + 1 || description.stat().size != 65536 {
+        return Err("an open partition does not count as an opener");
+    }
+    let filesystem = narf_block::SyncBlock::new(window.clone());
+    let table = narf_block::dm::TableDevice::new(window, entry.name, 0, entry.dev_id);
+    if opens() != before + 3 {
+        return Err("a filesystem or a mapped device does not count as an opener");
+    }
+    drop((description, filesystem, table, entry));
+    if opens() != before {
+        return Err("a user of the partition is still counted");
     }
     drop(part);
     pg(2, 1, 0, 0).map_err(|_| "BLKPG_DEL_PARTITION")?;

@@ -96,6 +96,7 @@ pub mod pm_qos;
 /// Matching devices with drivers that turn up in any order.
 pub mod probe_slot;
 pub mod registry;
+pub mod reset_audit;
 pub mod smmu_dt;
 pub mod sriov;
 pub mod vgaarb;
@@ -155,6 +156,11 @@ pub use registry::{
     append_devices, append_devices_parked, boot_dtb, bootstrap_registry_authority, claim_device,
     claim_device_cap, devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap,
     ClaimError,
+};
+pub use reset_audit::{
+    audit_counts as pci_reset_audit_counts, audit_snapshot as pci_reset_audit_snapshot,
+    register_reset_declaration as register_pci_reset_declaration, AuditRecord, AuditVerdict,
+    DrainVerdict, ResetDeclaration,
 };
 pub use vmd_domain::{
     allocate_domain_mmio as allocate_vmd_mmio, domain_for_device as vmd_domain_for_device,
