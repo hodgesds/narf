@@ -8,8 +8,8 @@
 //! ---------------------
 //! Turns the per-report state produced by
 //! [`narf_hid::keyboard::decode_input`] into evdev `EV_KEY` events on
-//! a per-device [`DeviceNode`], with press (1) / release (0) /
-//! autorepeat (2) derived by diffing against the previous report —
+//! a per-device [`DeviceNode`], and into keys of the in-kernel console, with
+//! press (1) / release (0) derived by diffing against the previous report —
 //! exactly the model the i8042 PS/2 driver uses, but sourced from a
 //! HID Keyboard collection over I2C instead of scancode-set-1 bytes.
 //!
@@ -26,10 +26,9 @@
 //! decoded report and emit:
 //!   - press   (value 1) for a usage/modifier newly held,
 //!   - release (value 0) for one no longer held,
-//!   - repeat  (value 2) for a usage still held across reports (Linux
-//!     input-core auto-repeats at the driver level for keyboards),
 //!
-//! then one `EV_SYN SYN_REPORT` to close the frame.
+//! then one `EV_SYN SYN_REPORT` to close the frame. The input core repeats a key
+//! that stays held (`EV_REP`).
 //!
 //! Consumer (Fn / media) row
 //! -------------------------
@@ -49,9 +48,10 @@ use core::fmt::Write as _;
 
 use narf_hid::keyboard::{consumer_usage_to_keycode, hid_usage_to_keycode, DecodedKeyboardReport};
 use narf_input::evdev::{key, msc, DeviceNode, EvdevEvent, EventType, Keymap};
+use narf_input::{push_key, KeyCode};
 
 /// Per-device keyboard state carried between reports. Owns the
-/// previous decoded report so the pump can diff press/release/repeat.
+/// previous decoded report so the pump can diff press/release.
 #[derive(Clone, Debug, Default)]
 pub struct KeyboardPumpState {
     /// Modifier bitmap from the previous report.
@@ -70,7 +70,7 @@ impl KeyboardPumpState {
 }
 
 /// One emitted evdev key transition — `(KEY_* code, value)` where
-/// value is 1=press, 0=release, 2=autorepeat. Returned by the
+/// value is 1=press, 0=release. Returned by the
 /// test-only diff helper; the live pump feeds these straight into a
 /// `DeviceNode`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -127,8 +127,7 @@ fn default_key_emits(usages: &[UsageEmit]) -> Vec<KeyEmit> {
 /// Emission order matches Linux's evdev convention and keeps the frame
 /// self-consistent: releases first (so a key can be released and its
 /// slot reused in the same frame without a spurious double-press),
-/// then modifiers, then key presses/repeats. Autorepeat (value 2) is
-/// emitted for any key still held across the two reports.
+/// then modifiers, then key presses.
 pub fn diff_report(state: &mut KeyboardPumpState, decoded: &DecodedKeyboardReport) -> Vec<KeyEmit> {
     default_key_emits(&diff_report_usages(state, decoded))
 }
@@ -164,17 +163,14 @@ fn diff_report_usages(
         });
     }
 
-    // ── Key array presses / repeats ──
+    // ── Key array presses ──
     for &usage in &decoded.keys {
-        let value = if state.prev_keys.contains(&usage) {
-            2 // still held → autorepeat
-        } else {
-            1 // newly pressed
-        };
-        out.push(UsageEmit {
-            scan: hid_scancode(PAGE_KEYBOARD, usage),
-            value,
-        });
+        if !state.prev_keys.contains(&usage) {
+            out.push(UsageEmit {
+                scan: hid_scancode(PAGE_KEYBOARD, usage),
+                value: 1,
+            });
+        }
     }
 
     // Latch the new baseline.
@@ -269,17 +265,15 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
     let mut keys = 0;
     let mut sent = false;
     for e in emits {
-        // Repeats are the input core's own in Linux, with no scancode.
-        if e.value != 2 {
-            node.dispatch(EvdevEvent {
-                time: now,
-                type_: EventType::Msc,
-                code: msc::MSC_SCAN,
-                value: e.scan as i32,
-            });
-            sent = true;
-        }
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Msc,
+            code: msc::MSC_SCAN,
+            value: e.scan as i32,
+        });
+        sent = true;
         let fallback = default_keymap_code(e.scan);
+        let console = node.console_key_for(e.scan, KeyCode::from_evdev(fallback));
         let code = node.keycode_for(e.scan, fallback);
         // A key remapped while down was released then, under its old code.
         let known = e.value == 1 || node.is_key_down(code);
@@ -294,7 +288,9 @@ fn dispatch_emits(node: &DeviceNode, emits: &[UsageEmit]) -> usize {
                 node.settle_press(e.scan, fallback, code);
             }
             keys += 1;
-            sent = true;
+        }
+        if console != KeyCode::Unknown {
+            let _ = push_key(console, e.value != 0);
         }
     }
     if sent {

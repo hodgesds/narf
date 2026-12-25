@@ -12733,6 +12733,47 @@ kernel_test_in!(
     smoke_abi_socket_sockopt_ipv6_multicast_pos
 );
 
+/// A socket's IPv6 memberships take 56 bytes each of its option memory, which
+/// stays below `net.core.optmem_max` (`sock_kmalloc`): then ENOMEM, before the
+/// device is looked at and after EADDRINUSE; leaving a group makes room.
+fn smoke_abi_socket_ipv6_memberships_are_bounded() -> TestResult {
+    with_setup(|| {
+        let u = sockopt_socket(so::AF_INET6, SOCK_DGRAM)?;
+        let nth = |n: usize, ifindex| {
+            let mut group = so::MDNS_V6;
+            group[8..16].copy_from_slice(&(n as u64 + 0x1000).to_be_bytes());
+            ipv6_mreq(group, ifindex)
+        };
+        let set = |name, m: &[u8]| sockopt_set(u, so::IPPROTO_IPV6, name, m);
+        let most = (narf_filesystem::procfs::sys_net::optmem_max() - 1) / 56;
+        for n in 0..most {
+            if set(so::IPV6_ADD_MEMBERSHIP, &nth(n, 1))? != 0 {
+                return Err("a membership within optmem_max was refused");
+            }
+        }
+        for (m, want, what) in [
+            (nth(most, 1), ENOMEM, "one membership too many"),
+            (nth(most, so::NO_IFINDEX), ENOMEM, "ENOMEM before ENODEV"),
+            (nth(0, 1), EADDRINUSE, "EADDRINUSE before ENOMEM"),
+        ] {
+            if set(so::IPV6_ADD_MEMBERSHIP, &m)? != want {
+                return Err(what);
+            }
+        }
+        if set(so::IPV6_DROP_MEMBERSHIP, &nth(0, 1))? != 0
+            || set(so::IPV6_ADD_MEMBERSHIP, &nth(most, 1))? != 0
+        {
+            return Err("leaving a group did not make room for another");
+        }
+        sockopt_close(&[u]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_ipv6_memberships_are_bounded
+);
+
 /// The IPv6-level errno contract (`do_ipv6_setsockopt` / `ipv6_setsockopt`).
 fn smoke_abi_socket_sockopt_ipv6_multicast_neg() -> TestResult {
     with_setup(|| {

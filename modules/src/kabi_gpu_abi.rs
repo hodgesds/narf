@@ -14,7 +14,11 @@
 
 /// ABI version a module passes to `narf_gpu_register`. Bump on any
 /// incompatible change to the constants or signatures in this file.
-pub const VERSION: u32 = 1;
+/// v2 (#3976, amdgpu first customer): scanout publish may name a
+/// framebuffer DMA handle (`narf_gpu_scanout_publish_fb`) and the
+/// submission record (`narf_gpu_submit`) is defined. v1 geometry
+/// publish is unchanged.
+pub const VERSION: u32 = 2;
 
 /// Capability bits a module declares at registration. Declaring a bit is a
 /// claim the driver can service that surface; the kernel never grants a
@@ -25,9 +29,12 @@ pub mod caps {
     /// Driver can publish a scanout framebuffer for console/modeset
     /// handoff (`narf_gpu_scanout_publish`).
     pub const SCANOUT: u32 = 1 << 0;
-    /// Driver accepts command-submission upcalls. Reserved until the
-    /// submission slice defines its record format; declaring it today
-    /// grants nothing.
+    /// Driver accepts command submission: it may report submitted
+    /// work through `narf_gpu_submit` and receives `op::SUBMIT`
+    /// upcalls. The record is (bytes, sequence) over a DMA ring the
+    /// module owns through the generic DMA exports; the kernel
+    /// fences generation and monotonic sequence, it does not parse
+    /// vendor command buffers.
     pub const SUBMIT: u32 = 1 << 1;
     /// Every bit this ABI version defines.
     pub const KNOWN: u32 = SCANOUT | SUBMIT;
@@ -43,6 +50,10 @@ pub mod op {
     /// context or module text goes away (remove/unload path). Return 0
     /// once quiesced.
     pub const QUIESCE: u32 = 1;
+    /// A submission was recorded for this bind; `arg` is the
+    /// sequence number. The module rings its doorbell / schedules
+    /// the work; returning 0 acknowledges.
+    pub const SUBMIT: u32 = 2;
 }
 
 /// PCI base class for display controllers. Linux `PCI_BASE_CLASS_DISPLAY`
@@ -89,6 +100,14 @@ pub struct ScanoutDesc {
     /// Bytes per scanline; must cover `width * bytes_per_pixel(format)`.
     pub stride: u32,
     pub format: u32,
+    /// Framebuffer memory: a generic DMA handle
+    /// (`narf_dma_alloc_mapped`) plus offset, or 0 for the v1
+    /// geometry-only publish (no console takeover). Ownership
+    /// follows framebuffer registration: publish with a handle
+    /// registers the fb, unpublish/retire withdraws it and the
+    /// console falls back to the boot fb.
+    pub fb_dma: u64,
+    pub fb_offset: u64,
 }
 
 /// Upper bound on one scanout dimension. NARF-chosen sanity bound (no
@@ -146,6 +165,8 @@ mod tests {
             height: 1080,
             stride: 1920 * 4,
             format: fourcc::XRGB8888,
+            fb_dma: 0,
+            fb_offset: 0,
         };
         assert_eq!(ok.validate(), Ok(()));
         // Padded stride is fine; short stride is not.

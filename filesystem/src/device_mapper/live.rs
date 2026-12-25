@@ -467,7 +467,14 @@ impl BlockDeviceSync for LiveDevice {
     }
     fn topology(&self) -> BlockTopology {
         self.bound()
-            .map_or_else(BlockTopology::default, |b| b.limits.topology(b.rotational))
+            .map_or_else(BlockTopology::default, |b| BlockTopology {
+                // A mapping is as external as what it lies on.
+                external: b.table.devices().iter().any(|d| {
+                    let below = d.topology();
+                    below.external || below.removable
+                }),
+                ..b.limits.topology(b.rotational)
+            })
     }
     fn trim(&self, lba: u64, count: u64) -> Result<(), BlockIoError> {
         let (_request, bound) = self.enter()?;
