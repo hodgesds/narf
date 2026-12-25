@@ -1055,6 +1055,24 @@ fn smoke_abi_fsx_readonly_mount_refuses_writes() -> TestResult {
         if touched != Some(EROFS) {
             return finish(Err("futimens on a read-only mount must return -EROFS"));
         }
+        // And `chattr`, by descriptor and by path.
+        for (path, flags) in [(file.as_ptr(), 0u64), (dir.as_ptr(), 0o200000)] {
+            let set =
+                call(Syscall::Openat.raw(), a3(AT_FDCWD, path as u64, flags, 0)).and_then(|fd| {
+                    let nodump = 0x40u32;
+                    let args = a2(fd as u64, 0x4008_6602, &raw const nodump as u64);
+                    let set = call(Syscall::Ioctl.raw(), args);
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                    set
+                });
+            if set != Some(EROFS) {
+                return finish(Err("chattr on a read-only mount must return -EROFS"));
+            }
+            if call_access(path as u64, 2) != Some(EROFS) || call_access(path as u64, 4) != Some(0)
+            {
+                return finish(Err("access(W_OK) on a read-only mount must be -EROFS"));
+            }
+        }
         // Opening an EXISTING file for writing is refused too.
         let opened_w = call(
             Syscall::Openat.raw(),
@@ -2818,6 +2836,188 @@ fn smoke_abi_fsx_immutable_file_refuses_changes() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_immutable_file_refuses_changes);
 
+/// `chattr` on a directory. In an immutable one no name is made or taken away,
+/// and in an append-only one none is taken away, for root either
+/// (`inode_permission`, `may_delete`). `statx` and `FS_IOC_FSGETXATTR` show
+/// the flags, and what is made in it gets the ones that tmpfs hands down.
+fn smoke_abi_fsx_chattr_protects_a_directory() -> TestResult {
+    use narf_filesystem::{FS_APPEND_FL, FS_IMMUTABLE_FL, FS_NOATIME_FL, FS_NODUMP_FL};
+
+    const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+    const FS_IOC_FSGETXATTR: u64 = 0x801c_581f;
+    const FS_IOC_FSSETXATTR: u64 = 0x401c_5820;
+    const FS_JOURNAL_DATA_FL: u32 = 0x0000_4000;
+    const O_CREAT_WRONLY: u64 = 0o101;
+    const O_TMPFILE_RDWR: u64 = 0o20200002;
+    const W_OK: u64 = 2;
+    with_memfs("/abi-chattr", "abi-chattr", &[], || {
+        let dir = c"/abi-chattr/d".as_ptr() as u64;
+        let old = c"/abi-chattr/d/old".as_ptr() as u64;
+        let sub = c"/abi-chattr/d/sub".as_ptr() as u64;
+        let new = c"/abi-chattr/d/new".as_ptr() as u64;
+        let out = c"/abi-chattr/out".as_ptr() as u64;
+        let close = |fd: Option<i64>| match fd {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                Ok(())
+            }
+            _ => Err("an open failed"),
+        };
+        let make = |path: u64| {
+            let fd = call_open(path, O_CREAT_WRONLY);
+            let _ = close(fd);
+            fd
+        };
+        // An ioctl on what is at `path`, opened for reading.
+        let on = |path: u64, cmd: u64, arg: u64| {
+            let fd = call_open(path, 0).filter(|&fd| fd >= 0)?;
+            let done = call(Syscall::Ioctl.raw(), a2(fd as u64, cmd, arg));
+            let _ = close(Some(fd));
+            done
+        };
+        let set = |path: u64, flags: u32| on(path, FS_IOC_SETFLAGS, &raw const flags as u64);
+        let get = |path: u64| {
+            let mut flags = 0u32;
+            (on(path, FS_IOC_GETFLAGS, &raw mut flags as u64) == Some(0)).then_some(flags)
+        };
+        if call_mkdir(dir, 0o755) != Some(0) || call_mkdir(sub, 0o755) != Some(0) {
+            return Err("mkdir failed");
+        }
+        close(call_open(old, O_CREAT_WRONLY))?;
+
+        if set(dir, FS_IMMUTABLE_FL) != Some(0) || get(dir) != Some(FS_IMMUTABLE_FL) {
+            return Err("chattr +i on a directory failed");
+        }
+        for (done, why) in [
+            (make(new), "a file was made in an immutable directory"),
+            (call_mkdir(new, 0o755), "an immutable directory took one"),
+            (
+                call_symlink(old, new),
+                "a link was made in an immutable directory",
+            ),
+            (call_link(old, new), "an immutable directory took a name"),
+            (
+                call(Syscall::Mknodat.raw(), a3(AT_FDCWD, new, 0o010600, 0)),
+                "a FIFO was made in an immutable directory",
+            ),
+            (
+                call_open(dir, O_TMPFILE_RDWR),
+                "an immutable directory took a file without a name",
+            ),
+            (call_unlink(old), "an immutable directory lost a file"),
+            (call_rmdir(sub), "an immutable directory lost a directory"),
+            (call_rename(old, out), "a file left an immutable directory"),
+            (call_rmdir(dir), "an immutable directory was removed"),
+            (call_rename(dir, out), "an immutable directory was renamed"),
+            (call_chmod(dir, 0o700), "an immutable directory was chmoded"),
+            (
+                call_access(dir, W_OK),
+                "access(W_OK) allows an immutable directory",
+            ),
+        ] {
+            if done != Some(EPERM) {
+                return Err(why);
+            }
+        }
+        // Its files are not immutable for it.
+        close(call_open(old, 0o1))?;
+
+        // `stx_attributes` is at 8 and its mask at 56.
+        let mut stx = [0u8; 256];
+        let at = |stx: &[u8; 256], at: usize| {
+            u32::from_ne_bytes([stx[at], stx[at + 1], stx[at + 2], stx[at + 3]])
+        };
+        let args = a4(-100i64 as u64, dir, 0, 0x7ff, stx.as_mut_ptr() as u64);
+        let shown = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL;
+        if call(Syscall::Statx.raw(), args) != Some(0)
+            || at(&stx, 8) & shown != FS_IMMUTABLE_FL
+            || at(&stx, 56) & shown != shown
+        {
+            return Err("statx does not show that the directory is immutable");
+        }
+        let mut fsx = [0u32; 7];
+        if on(dir, FS_IOC_FSGETXATTR, fsx.as_mut_ptr() as u64) != Some(0)
+            || fsx != [8, 0, 0, 0, 0, 0, 0]
+        {
+            return Err("FS_IOC_FSGETXATTR does not show FS_XFLAG_IMMUTABLE");
+        }
+
+        // FS_XFLAG_APPEND | FS_XFLAG_NOATIME | FS_XFLAG_NODUMP.
+        fsx[0] = 0x10 | 0x40 | 0x80;
+        let flags = FS_APPEND_FL | FS_NOATIME_FL | FS_NODUMP_FL;
+        if on(dir, FS_IOC_FSSETXATTR, fsx.as_ptr() as u64) != Some(0) || get(dir) != Some(flags) {
+            return Err("FS_IOC_FSSETXATTR did not set the flags");
+        }
+        if make(new).is_none_or(|fd| fd < 0) {
+            return Err("an append-only directory took no new file");
+        }
+        for (done, why) in [
+            (call_unlink(new), "an append-only directory lost a file"),
+            (call_rmdir(sub), "an append-only directory lost a directory"),
+            (
+                call_rename(old, out),
+                "a file left an append-only directory",
+            ),
+        ] {
+            if done != Some(EPERM) {
+                return Err(why);
+            }
+        }
+        if get(new) != Some(FS_NOATIME_FL | FS_NODUMP_FL) {
+            return Err("a new file has not the flags its directory hands down");
+        }
+        // `shmem_fileattr_set`: tmpfs has no journal and no extent size hint.
+        if set(new, FS_JOURNAL_DATA_FL) != Some(EOPNOTSUPP) {
+            return Err("tmpfs took a flag that it does not have");
+        }
+        let hint = [0x800u32, 4096, 0, 0, 0, 0, 0];
+        if on(new, FS_IOC_FSSETXATTR, hint.as_ptr() as u64) != Some(EOPNOTSUPP) {
+            return Err("tmpfs took an extent size hint");
+        }
+        if set(dir, 0) != Some(0) {
+            return Err("chattr = failed");
+        }
+        // `vfs_rename`: a directory that gets another parent is written to.
+        let to = c"/abi-chattr/sub".as_ptr() as u64;
+        if call_rename(sub, to) != Some(0) || call_rename(to, sub) != Some(0) {
+            return Err("chattr = did not lift the protection");
+        }
+        // An owner without CAP_LINUX_IMMUTABLE has the other flags.
+        if call_chown(old, 1000, 1000) != Some(0)
+            || call_chmod(old, 0o644) != Some(0)
+            || call_chmod(new, 0o644) != Some(0)
+            || call_chmod(sub, 0o500) != Some(0)
+            || call_chown(sub, 1000, 1000) != Some(0)
+            || call_chmod(dir, 0o777) != Some(0)
+            || call_chmod(c"/abi-chattr".as_ptr() as u64, 0o777) != Some(0)
+            || call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0)
+        {
+            crate::handlers::__test_uidgid_reset();
+            return Err("setup for uid 1000 failed");
+        }
+        let nodump = set(old, FS_NODUMP_FL);
+        let immutable = set(old, FS_NODUMP_FL | FS_IMMUTABLE_FL);
+        let other = set(new, 0);
+        let moved = call_rename(sub, to);
+        crate::handlers::__test_uidgid_reset();
+        if nodump != Some(0) || immutable != Some(EPERM) || get(old) != Some(FS_NODUMP_FL) {
+            return Err("an owner could make a file immutable, or not set another flag");
+        }
+        if other != Some(EPERM) {
+            return Err("chattr of somebody else's file was allowed");
+        }
+        if moved != Some(EACCES) {
+            return Err("a read-only directory got another parent");
+        }
+        if call_unlink(old) != Some(0) || call_rmdir(sub) != Some(0) {
+            return Err("the directory kept its names");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_chattr_protects_a_directory);
+
 /// `chattr +a` — append-only lets the data grow and nothing else.
 ///
 /// `may_open`:
@@ -2875,9 +3075,38 @@ fn smoke_abi_fsx_append_only_allows_appends_only() -> TestResult {
             Syscall::Write.raw(),
             a2(fd, payload.as_ptr() as u64, payload.len() as u64),
         );
+        // `generic_write_checks`: at the end, whatever offset it is given.
+        let at_start = call(
+            Syscall::Pwrite64.raw(),
+            a3(fd, payload.as_ptr() as u64, 4, 0),
+        );
+        let iov = [payload.as_ptr() as u64, 4];
+        let vector = call(Syscall::Pwritev.raw(), a4(fd, iov.as_ptr() as u64, 1, 0, 0));
         let _ = call(Syscall::Close.raw(), a0(fd));
-        if wrote != Some(payload.len() as i64) {
+        if wrote != Some(payload.len() as i64) || at_start != Some(4) || vector != Some(4) {
             return Err("an append-only file refused an appending write");
+        }
+        let mut held = [0u8; 32];
+        let read = call_open(path.as_ptr() as u64, 0).and_then(|fd| {
+            let args = a2(fd as u64, held.as_mut_ptr() as u64, held.len() as u64);
+            let read = call(Syscall::Read.raw(), args);
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            read
+        });
+        if read != Some(17) || &held[..17] != b"startmoremoremore" {
+            return Err("pwrite changed what an append-only file held");
+        }
+        // "Make sure we don't allow writing to an append-only file.."
+        let fd = match call_open(path.as_ptr() as u64, 0o2 | O_APPEND) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("an append-only file refused an O_RDWR|O_APPEND open"),
+        };
+        install_test_address_space()?;
+        // PROT_READ, MAP_SHARED.
+        let mapped = call(Syscall::Mmap.raw(), a5(0, 4096, 1, 1, fd, 0));
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if mapped != Some(EACCES) {
+            return Err("an append-only file was mapped shared through a writable descriptor");
         }
         // Unlinking is still barred: the history cannot be dropped either.
         if call_unlink(path.as_ptr() as u64) != Some(EPERM) {
@@ -4250,7 +4479,7 @@ fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
         crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
         crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
         if crate::handlers::may_create_in(&*dir, FAKE_TASK).is_err()
-            || crate::handlers::may_delete_in(&*dir, 2000, 2000, FAKE_TASK).is_err()
+            || crate::handlers::may_delete_in(&*dir, (2000, 2000, 0), FAKE_TASK).is_err()
         {
             return Err("the mounting user may not change the mount's root");
         }
@@ -5650,6 +5879,58 @@ fn smoke_abi_fsx_name_to_handle_at_cgroup_dir_id() -> TestResult {
         let st_ino = u64::from_ne_bytes(sb[8..16].try_into().unwrap());
         if cgid != st_ino {
             return Err("cgroup id handle differs from the dir's st_ino");
+        }
+        // `kernfs_encode_fh`: the id is the whole handle, whatever the buffer
+        // holds. One that is too small learns the size and gets the mount id.
+        const FILEID_KERNFS: u32 = 0xfe;
+        for (cap, want) in [(0u32, EOVERFLOW), (7, EOVERFLOW), (128, 0), (129, EINVAL)] {
+            let mut handle = [0u8; 8 + 128];
+            handle[0..4].copy_from_slice(&cap.to_ne_bytes());
+            let mut mount_id = [0u8; 4];
+            let args = a3(
+                0,
+                svc.as_ptr() as u64,
+                handle.as_mut_ptr() as u64,
+                mount_id.as_mut_ptr() as u64,
+            );
+            if call(Syscall::NameToHandleAt.raw(), args) != Some(want) {
+                return Err("wrong result of name_to_handle_at for a buffer size on cgroupfs");
+            }
+            if want == EINVAL {
+                continue;
+            }
+            if u32::from_ne_bytes(handle[0..4].try_into().unwrap()) != 8
+                || i32::from_ne_bytes(mount_id) <= 0
+            {
+                return Err("name_to_handle_at did not tell the size and the mount on cgroupfs");
+            }
+            if want != 0 {
+                continue;
+            }
+            if u32::from_ne_bytes(handle[4..8].try_into().unwrap()) != FILEID_KERNFS
+                || u64::from_ne_bytes(handle[8..16].try_into().unwrap()) != cgid
+            {
+                return Err("a cgroup handle in a large buffer is not the cgroup id");
+            }
+            // `kernfs_fh_to_dentry`: the handle leads back to the cgroup.
+            let mount = b"/abicg\0";
+            let mount_fd = call_open(mount.as_ptr() as u64, crate::fd::O_RDONLY as u64)
+                .filter(|fd| *fd >= 0)
+                .ok_or("opening the cgroupfs mount failed")?;
+            let opened = call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(mount_fd as u64, handle.as_ptr() as u64, 0),
+            );
+            let id = opened
+                .and_then(|fd| u32::try_from(fd).ok())
+                .and_then(|fd| crate::handlers::cgroup_of_fd(FAKE_TASK, fd))
+                .map(|cgroup| cgroup.cgroup_id());
+            for fd in [opened, Some(mount_fd)].into_iter().flatten() {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            if id != Some(cgid) {
+                return Err("open_by_handle_at did not open the cgroup of the handle");
+            }
         }
         Ok(())
     })();

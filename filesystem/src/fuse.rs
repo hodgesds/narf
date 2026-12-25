@@ -705,6 +705,8 @@ pub struct FuseIoctlOut {
 }
 
 pub const FUSE_IOCTL_RETRY: u32 = 1 << 2;
+/// The ioctl is on a directory.
+pub const FUSE_IOCTL_DIR: u32 = 1 << 4;
 pub const FUSE_IOCTL_MAX_IOV: u32 = 256;
 
 #[repr(C)]

@@ -237,3 +237,21 @@ fn a_wakeup_ends_the_freeze() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/freezer", a_wakeup_ends_the_freeze);
+
+/// The machine does not go down in the middle of an AML evaluation, which may
+/// hold a mutex that `_PTS` or `_WAK` needs.
+fn freeze_waits_for_aml_evaluations() -> TestResult {
+    let busy = narf_aml::sync::__test_while_evaluating(|| {
+        drive(core::pin::pin!(freeze_kernel_threads_within(5_000_000)))
+    });
+    let idle = drive(core::pin::pin!(freeze_kernel_threads_within(1_000_000_000)));
+    thaw_kernel_threads();
+    if busy != Some(Err(FreezeError::WorkqueuesBusy)) {
+        return TestResult::Fail("the freeze went on during an AML evaluation");
+    }
+    if idle != Some(Ok(())) {
+        return TestResult::Fail("the freeze did not finish without one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/freezer", freeze_waits_for_aml_evaluations);

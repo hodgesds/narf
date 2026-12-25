@@ -45,10 +45,19 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use crate::fuse::*;
 use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache};
 use crate::{
-    DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageFetch, MessageOps, Mode, ModeCheck,
-    NsOwner, Stat, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
+    DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
+    FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageFetch, MessageOps,
+    Mode, ModeCheck, NsOwner, Stat, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
 };
+
+/// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
+/// the other three.
+const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
+const FS_IOC_FSGETXATTR: u32 = 0x801c_581f;
+const FS_IOC_FSSETXATTR: u32 = 0x401c_5820;
+/// `sizeof(struct fsxattr)`.
+const FSXATTR_SIZE: usize = 28;
 
 /// A completed reply from the daemon: the `error` field of the
 /// `fuse_out_header` (0 = success, negative errno on failure) plus the
@@ -1899,6 +1908,112 @@ impl FuseConnection {
         }
     }
 
+    /// `fuse_priv_ioctl`: an ioctl of the kernel's own on the open file `fh`,
+    /// with the server's answer unchanged.
+    async fn priv_ioctl(
+        self: &Arc<Self>,
+        nodeid: u64,
+        (fh, flags): (u64, u32),
+        cmd: u32,
+        input: &[u8],
+        out_size: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        if !self.is_connected() {
+            return Err(FsError::NotConnected);
+        }
+        let mut body = pod_as_bytes(&FuseIoctlIn {
+            fh,
+            flags,
+            cmd,
+            arg: 0,
+            in_size: input.len() as u32,
+            out_size: out_size as u32,
+        });
+        body.extend_from_slice(input);
+        let unique = self.submit(FuseOpcode::Ioctl, nodeid, &body);
+        let reply = self.await_reply(FuseOpcode::Ioctl, unique).await?;
+        let io = FsError::Io(narf_block::BlockError::IOError);
+        let mut error = reply.error;
+        if error == 0 {
+            let out: FuseIoctlOut = pod_from_bytes(&reply.body).ok_or(io)?;
+            if out.result >= 0 && out.flags & FUSE_IOCTL_RETRY != 0 {
+                return Err(io);
+            }
+            error = out.result.min(0);
+        }
+        match error {
+            0 => {}
+            // `fuse_send_ioctl`: "Translate ENOSYS, which shouldn't be returned
+            // from fs."
+            -38 => return Err(FsError::NotATty),
+            -95 => return Err(FsError::OperationNotSupported),
+            error => return Err(errno_to_fs_error(error)),
+        }
+        let data = reply.body.get(core::mem::size_of::<FuseIoctlOut>()..);
+        data.filter(|data| data.len() == out_size)
+            .map(<[u8]>::to_vec)
+            .ok_or(io)
+    }
+
+    /// `fuse_fileattr_get`.
+    async fn fileattr_get(
+        self: &Arc<Self>,
+        nodeid: u64,
+        file: (u64, u32),
+        fsx: bool,
+    ) -> Result<FileAttr, FsError> {
+        let word = |raw: &[u8], at: usize| {
+            u32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+        };
+        if !fsx {
+            let raw = self
+                .priv_ioctl(nodeid, file, FS_IOC_GETFLAGS, &[], 4)
+                .await?;
+            return Ok(FileAttr::from_flags(word(&raw, 0)));
+        }
+        let raw = self
+            .priv_ioctl(nodeid, file, FS_IOC_FSGETXATTR, &[], FSXATTR_SIZE)
+            .await?;
+        Ok(FileAttr {
+            extsize: word(&raw, 4),
+            nextents: word(&raw, 8),
+            projid: word(&raw, 12),
+            cowextsize: word(&raw, 16),
+            ..FileAttr::from_xflags(word(&raw, 0))
+        })
+    }
+
+    /// `fuse_fileattr_set`.
+    async fn fileattr_set(
+        self: &Arc<Self>,
+        nodeid: u64,
+        file: (u64, u32),
+        attr: FileAttr,
+    ) -> Result<(), FsError> {
+        let mut raw = [0u8; FSXATTR_SIZE];
+        let (cmd, len) = if attr.fsx {
+            for (at, word) in [
+                attr.xflags,
+                attr.extsize,
+                attr.nextents,
+                attr.projid,
+                attr.cowextsize,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                raw[at * 4..at * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            (FS_IOC_FSSETXATTR, FSXATTR_SIZE)
+        } else {
+            raw[..4].copy_from_slice(&attr.flags.to_ne_bytes());
+            (FS_IOC_SETFLAGS, 4)
+        };
+        self.priv_ioctl(nodeid, file, cmd, &raw[..len], 0)
+            .await
+            .map(|_| ())
+    }
+
     /// `fuse_access`, which `fuse_permission` leaves out with
     /// `default_permissions`. With `real_ids` the server is asked about the
     /// caller's real ids (`access_override_creds`).
@@ -3074,6 +3189,29 @@ impl FileOps for FuseFile {
         })
     }
 
+    fn fileattr_get<'a>(&'a self, fsx: bool) -> FsFuture<'a, FileAttr> {
+        Box::pin(async move {
+            // `fuse_priv_ioctl_prepare`.
+            if !self.conn.admits_caller() {
+                return Err(FsError::PermissionDenied);
+            }
+            let fh = self.ensure_open().await?;
+            self.conn.fileattr_get(self.attr.nodeid, (fh, 0), fsx).await
+        })
+    }
+
+    fn fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.conn.admits_caller() {
+                return Err(FsError::PermissionDenied);
+            }
+            let fh = self.ensure_open().await?;
+            self.conn
+                .fileattr_set(self.attr.nodeid, (fh, 0), attr)
+                .await
+        })
+    }
+
     fn ioctl_async<'a>(
         &'a self,
         cmd: u32,
@@ -3703,6 +3841,32 @@ impl DirOps for FuseDir {
                 .request(FuseOpcode::Getattr, self.nodeid, body)
                 .await?;
             self.attr_from_reply(&reply, version)
+        })
+    }
+
+    fn dir_fileattr_get<'a>(&'a self, fsx: bool) -> FsFuture<'a, FileAttr> {
+        Box::pin(async move {
+            if !self.conn.admits_caller() {
+                return Err(FsError::PermissionDenied);
+            }
+            let fh = self.open_handle().await?;
+            let file = (fh.unwrap_or(0), FUSE_IOCTL_DIR);
+            let attr = self.conn.fileattr_get(self.nodeid, file, fsx).await;
+            let _ = self.release_handle(fh).await;
+            attr
+        })
+    }
+
+    fn dir_fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.conn.admits_caller() {
+                return Err(FsError::PermissionDenied);
+            }
+            let fh = self.open_handle().await?;
+            let file = (fh.unwrap_or(0), FUSE_IOCTL_DIR);
+            let set = self.conn.fileattr_set(self.nodeid, file, attr).await;
+            let _ = self.release_handle(fh).await;
+            set
         })
     }
 

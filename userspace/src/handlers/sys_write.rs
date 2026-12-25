@@ -311,15 +311,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     }
 
-    // `ext4_generic_write_checks`: "if (unlikely(IS_IMMUTABLE(inode))) return
-    // -EPERM;". On tmpfs and Btrfs Linux has no such line, and a descriptor from
-    // before the flag was set goes on writing; here the flag holds on every
-    // filesystem. Append-only is for `may_open` to ask alone, so such a
-    // descriptor goes on writing.
-    if immutable_check(endpoint.ops.inode_flags(), false).is_err() {
-        ctx.set_return(errno_ret(EPERM));
-        return;
-    }
+    // An immutable file is not opened for writing. Whether a descriptor from
+    // before still writes is up to the filesystem (`ext4_write_checks`).
     // `vfs_write` -> `file_remove_privs`: a write strips the set-user-ID
     // bit (and set-group-ID, when it is a privilege rather than the
     // mandatory-locking marker) and the file's capabilities. Without this,
@@ -445,7 +438,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             let sync = crate::killable_wait::WriteSync::of_description(
                 endpoint.description.status_flags(),
             )
-            .with_sb_flags(endpoint.description.sb_flags());
+            .with_sb_flags(endpoint.description.sb_flags())
+            .with_inode_flags(endpoint.ops.inode_flags());
             match write_step(&endpoint, task, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
