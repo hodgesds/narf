@@ -35,6 +35,8 @@ mod monitor;
 mod names;
 #[path = "iface_rename.rs"]
 mod rename;
+#[path = "iface_walk.rs"]
+pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use monitor::{
