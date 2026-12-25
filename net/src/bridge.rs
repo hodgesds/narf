@@ -526,14 +526,15 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
     let pattern = req.ifname.unwrap_or("bridge%d");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
-    let name = iface::try_register_with_context(pattern, mac, id, bridge_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(
+        req.dev_net(),
+        pattern,
+        mac,
+        id,
+        bridge_xmit_ctx,
+        req.ifindex,
+    )?;
     iface::set_send_info(&name, id, bridge_hard_start_xmit);
-    if req.net_ns_id != 0 {
-        if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {
-            iface::unregister(&name);
-            return Err(e);
-        }
-    }
     if let Some(mtu) = req.mtu {
         if let Err(e) = iface::try_set_mtu(&name, mtu) {
             iface::unregister(&name);

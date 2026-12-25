@@ -501,9 +501,7 @@ fn netdev_event(name: &str, event: u32) {
 /// device again.
 fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let _rtnl = rtnl_lock();
-    // Linux creates every device in the namespace it is meant for; a bond
-    // cannot move there afterwards.
-    let net_ns_id = req.target_ns.unwrap_or(req.net_ns_id);
+    let net_ns_id = req.dev_net();
     let pattern = req.ifname.unwrap_or("bond%d");
     ensure_notifier();
     // `bond_init`: "Ensure valid dev_addr", a random one until the first
@@ -513,8 +511,14 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         None => (eth_random_addr(), NET_ADDR_RANDOM),
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let name =
-        iface::try_register_with_context(pattern, mac, id, xmit::bond_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(
+        net_ns_id,
+        pattern,
+        mac,
+        id,
+        xmit::bond_xmit_ctx,
+        req.ifindex,
+    )?;
     iface::set_send_info(&name, id, xmit::bond_hard_start_xmit);
     let _ = iface::with_features(&name, |e| {
         e.addr_assign_type = addr_assign_type;
@@ -527,17 +531,13 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_driver_info(&name, "bonding", None, String::new());
     iface::set_driver_fw_version(&name, String::from("2"));
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
-    // Before the bond exists: from then on it does not change its namespace
-    // (`netns_immutable`, see `netns_immutable`).
-    let mut set_up = iface::dev_change_net_namespace(&name, net_ns_id);
-    if let (Ok(()), Some(mtu)) = (set_up, req.mtu) {
-        set_up = iface::try_set_mtu(&name, mtu);
+    if let Some(mtu) = req.mtu {
+        if let Err(e) = iface::try_set_mtu(&name, mtu) {
+            iface::unregister(&name);
+            return Err(e);
+        }
     }
     let ifindex = iface::ifindex_of(&name).unwrap_or(0);
-    if let Err(e) = set_up {
-        iface::unregister(&name);
-        return Err(e);
-    }
     let bond = Arc::new(BondDev {
         id,
         name: name.clone(),
