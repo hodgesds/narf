@@ -5,6 +5,8 @@
 //! The virtual terminal: what `drivers/tty/vt/` does with the output of a VT, apart
 //! from drawing it, which is [`crate::console`]'s.
 
+pub mod font;
+mod font_tests;
 pub mod ucs;
 mod ucs_table;
 mod ucs_tests;

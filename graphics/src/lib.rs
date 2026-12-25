@@ -249,6 +249,42 @@ impl Framebuffer {
         }
     }
 
+    /// Draw a glyph of `font` with its top left at `(x, y)`, the last `inverse` rows with
+    /// the two colors exchanged (`bit_putcs`, `bit_cursor`). Nothing if a part of it is
+    /// off the screen. Pixels are written only, never read.
+    pub fn draw_glyph(
+        &mut self,
+        (x, y): (u32, u32),
+        font: &vt::font::Font,
+        glyph: u16,
+        [fg, bg]: [Pixel32; 2],
+        inverse: u32,
+    ) {
+        let (width, height) = (font.width(), font.height());
+        if x.saturating_add(width) > self.width || y.saturating_add(height) > self.height {
+            return;
+        }
+        for row in 0..height {
+            let mut bits = font.row(glyph, row);
+            if row + inverse >= height {
+                bits = !bits;
+            }
+            let start = (y + row) as usize * self.stride as usize + x as usize;
+            for column in 0..width {
+                let pixel = if bits & (1 << (63 - column)) != 0 {
+                    fg
+                } else {
+                    bg
+                };
+                // SAFETY: `x + column < width <= stride` and `y + row < height`, as
+                // checked above, and `base` maps `stride * height` pixels.
+                unsafe {
+                    ptr::write_volatile(self.base.add(start + column as usize), pixel.raw());
+                }
+            }
+        }
+    }
+
     /// Draw a string of 8x8 glyphs starting at `(x, y)`. Each char
     /// advances `x` by 8 pixels; `\n` advances `y` by 8 and resets
     /// `x` to the original. Characters not in the font render as a

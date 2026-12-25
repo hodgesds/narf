@@ -129,6 +129,10 @@ that the font lacks, `character` for the reverse, and `bytes` for a character se
 (`Charset`) of `ESC (`. `vt::ucs` says which characters are two columns wide or none, and
 which two make one (`ucs.c`), after Unicode 16.0.
 
+`vt::font::Font` is a console font of 256 or 512 glyphs, at most 64x128:
+`Font::built_in()` has the 8x8 glyphs of code page 437, `Font::new` and `export`
+take and give the layout of `KDFONTOP`. `Framebuffer::draw_glyph` draws one.
+
 `console::repaint_installed(vt)` puts the character grid of the VT in the
 foreground (`narf_console::shown_vt`) on the installed framebuffer console and
 redraws its whole text region from it (`FbConsole::repaint_all`), or paints
