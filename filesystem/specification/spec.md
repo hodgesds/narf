@@ -3898,7 +3898,17 @@ Reply-bearing operations submitted from non-awaitable teardown paths are
 tracked as background work. At most `max_background` such operations are
 visible to the daemon at once; completions promote deferred operations in FIFO
 order. `congestion_threshold` defines the connection's observable congestion
-state, and `waiting` includes deferred background work.
+state, and `waiting` includes deferred background work. A background request may
+name what follows its end, which gets the answer, the server's error, or
+`ENOTCONN` when the connection ends.
+
+A mount's requests wait for the end of its `FUSE_INIT`, unless their caller is
+killed (`fuse_get_req`); after one that failed they are `ECONNREFUSED`.
+
+With `FUSE_HAS_RESEND`, `FUSE_NOTIFY_RESEND` puts every request that the server
+has read and not answered at the head of the queue again, the oldest first
+(`fuse_resend`). The ID of such a request has `FUSE_UNIQUE_RESEND` (bit 63), and
+only an answer with that ID counts from then on.
 
 NARF advertises Linux's `FUSE_NO_OPEN_SUPPORT` and
 `FUSE_NO_OPENDIR_SUPPORT` negotiation bits. An `ENOSYS` response to the first
@@ -3908,7 +3918,8 @@ directory operations use the implicit handle zero and omit the matching
 
 When `FUSE_REQUEST_TIMEOUT` is negotiated with a non-zero timeout, the value is
 clamped to Linux's 15-second minimum and every subsequent request is
-deadline-bound using the monotonic timer wheel. An
+deadline-bound using the monotonic timer wheel. Those in the background are
+looked at every 15 seconds, as Linux does with all of them. An
 expired queued or in-flight request aborts the entire connection, retires all
 queued transport work, and completes parked callers with a connection error,
 matching Linux's connection-level timeout behavior.

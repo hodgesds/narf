@@ -169,6 +169,10 @@ pub const FUSE_PASSTHROUGH: u64 = 1 << 37;
 /// largest `max_stack_depth` a passthrough server may ask for.
 pub const FILESYSTEM_MAX_STACK_DEPTH: u32 = 2;
 pub const FUSE_REQUEST_TIMEOUT: u64 = 1 << 42;
+/// FUSE_NOTIFY_RESEND gets a server the requests again that it has not answered.
+pub const FUSE_HAS_RESEND: u64 = 1 << 39;
+/// In the number of such a request: the server may have seen it before.
+pub const FUSE_UNIQUE_RESEND: u64 = 1 << 63;
 /// Reads and writes of this open bypass the page cache.
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
 /// What the page cache has of the file is still good.
@@ -199,6 +203,7 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::SetxattrExt as u64
     | FuseInitFlag::InitExt as u64
     | FUSE_PASSTHROUGH
+    | FUSE_HAS_RESEND
     | FUSE_REQUEST_TIMEOUT;
 
 // ── Additional wire structs (Linux include/uapi/linux/fuse.h) ─────────

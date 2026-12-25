@@ -42,6 +42,11 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
+mod request;
+mod tests;
+
+use request::{encode, request_of, wire_unique, Background};
+
 use crate::fuse::*;
 use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache};
 use crate::{
@@ -696,8 +701,8 @@ pub struct FuseConnection {
     sysfs_registered: AtomicBool,
     pending: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
-    /// of before anything in `pending` (`fuse_iqueue::interrupts`). Nests inside
-    /// `replies`.
+    /// of before anything in `pending` (`fuse_iqueue::interrupts`), by the
+    /// number that the daemon knows them by. Nests inside `replies`.
     interrupts: IrqSafeSpinLock<VecDeque<u64>>,
     /// The daemon does not implement FUSE_INTERRUPT (`fuse_conn::no_interrupt`).
     no_interrupt: AtomicBool,
@@ -705,10 +710,12 @@ pub struct FuseConnection {
     /// readers sleep here; every enqueue onto `pending` and the disconnect
     /// wake it after the queue change is visible.
     request_wait: narf_lib::readiness::WaitQueue,
-    background_deferred: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
-    background_active: IrqSafeSpinLock<BTreeSet<u64>>,
+    background_deferred: IrqSafeSpinLock<VecDeque<(Vec<u8>, Background)>>,
+    background_active: IrqSafeSpinLock<BTreeMap<u64, Background>>,
     replies: IrqSafeSpinLock<BTreeMap<u64, FuseReplySlot>>,
-    delivered: IrqSafeSpinLock<BTreeSet<u64>>,
+    /// What the daemon has read and not answered, for a daemon that asks for it
+    /// again (`fuse_pqueue::processing`).
+    delivered: IrqSafeSpinLock<BTreeMap<u64, Vec<u8>>>,
     poll_requests: IrqSafeSpinLock<BTreeMap<u64, PendingPoll>>,
     poll_handles: IrqSafeSpinLock<BTreeMap<u64, PollState>>,
     next_unique: AtomicU64,
@@ -726,6 +733,12 @@ pub struct FuseConnection {
     mounts: AtomicUsize,
     /// True once FUSE_INIT has completed successfully.
     initialized: core::sync::atomic::AtomicBool,
+    /// A FUSE_INIT is on its way, and other requests wait for its end.
+    init_pending: AtomicBool,
+    /// `fuse_conn::conn_error`: it failed.
+    init_failed: AtomicBool,
+    /// `fuse_conn::blocked_waitq`, for that end.
+    init_wait: narf_lib::readiness::WaitQueue,
     negotiated_minor: AtomicU32,
     negotiated_flags: AtomicU64,
     max_write: AtomicU32,
@@ -786,9 +799,9 @@ impl FuseConnection {
             no_interrupt: AtomicBool::new(false),
             request_wait: narf_lib::readiness::WaitQueue::new(),
             background_deferred: IrqSafeSpinLock::new(VecDeque::new()),
-            background_active: IrqSafeSpinLock::new(BTreeSet::new()),
+            background_active: IrqSafeSpinLock::new(BTreeMap::new()),
             replies: IrqSafeSpinLock::new(BTreeMap::new()),
-            delivered: IrqSafeSpinLock::new(BTreeSet::new()),
+            delivered: IrqSafeSpinLock::new(BTreeMap::new()),
             poll_requests: IrqSafeSpinLock::new(BTreeMap::new()),
             poll_handles: IrqSafeSpinLock::new(BTreeMap::new()),
             next_unique: AtomicU64::new(FUSE_REQ_ID_STEP),
@@ -798,6 +811,9 @@ impl FuseConnection {
             installed: AtomicBool::new(false),
             mounts: AtomicUsize::new(0),
             initialized: core::sync::atomic::AtomicBool::new(false),
+            init_pending: AtomicBool::new(false),
+            init_failed: AtomicBool::new(false),
+            init_wait: narf_lib::readiness::WaitQueue::new(),
             negotiated_minor: AtomicU32::new(0),
             negotiated_flags: AtomicU64::new(0),
             max_write: AtomicU32::new(4096),
@@ -1197,8 +1213,8 @@ impl FuseConnection {
         }
         self.interrupts.lock().clear();
         self.delivered.lock().clear();
-        self.background_deferred.lock().clear();
-        self.background_active.lock().clear();
+        self.abort_background();
+        self.init_wait.wake(POLL_IN);
         // `fuse_abort_conn` → `wake_up_all(&fiq->waitq)`: a poller learns of
         // the disconnect from its recomputed readiness.
         self.request_wait
@@ -1233,19 +1249,7 @@ impl FuseConnection {
         body: &[u8],
     ) -> u64 {
         let unique = self.alloc_unique();
-        let total = core::mem::size_of::<FuseInHeader>() + body.len();
-        let hdr = FuseInHeader {
-            len: total as u32,
-            opcode: opcode as u32,
-            unique,
-            nodeid,
-            uid: context.uid,
-            gid: context.gid,
-            pid: context.pid,
-            _padding: 0,
-        };
-        let mut msg = pod_as_bytes(&hdr);
-        msg.extend_from_slice(body);
+        let msg = encode(context, opcode, unique, nodeid, &[body]);
         let slot = FuseReplySlot {
             sizes: answer_sizes(opcode, body),
             ..Default::default()
@@ -1258,50 +1262,14 @@ impl FuseConnection {
     /// Enqueue an operation whose reply will not be awaited.
     pub(crate) fn submit_noreply(&self, opcode: FuseOpcode, nodeid: u64, body: &[u8]) {
         let unique = self.alloc_unique();
-        let total = core::mem::size_of::<FuseInHeader>() + body.len();
-        let context = request_context();
-        let hdr = FuseInHeader {
-            len: total as u32,
-            opcode: opcode as u32,
-            unique,
-            nodeid,
-            uid: context.uid,
-            gid: context.gid,
-            pid: context.pid,
-            _padding: 0,
-        };
-        let mut msg = pod_as_bytes(&hdr);
-        msg.extend_from_slice(body);
-        self.queue_request(msg);
+        self.queue_request(encode(request_context(), opcode, unique, nodeid, &[body]));
     }
 
     /// Enqueue a reply-bearing operation whose caller cannot await it (for
     /// example RELEASE from `Drop`). Delivery is bounded by max_background;
     /// completion promotes the oldest deferred operation.
     pub(crate) fn submit_background_noreply(&self, opcode: FuseOpcode, nodeid: u64, body: &[u8]) {
-        let unique = self.alloc_unique();
-        let total = core::mem::size_of::<FuseInHeader>() + body.len();
-        let context = request_context();
-        let hdr = FuseInHeader {
-            len: total as u32,
-            opcode: opcode as u32,
-            unique,
-            nodeid,
-            uid: context.uid,
-            gid: context.gid,
-            pid: context.pid,
-            _padding: 0,
-        };
-        let mut msg = pod_as_bytes(&hdr);
-        msg.extend_from_slice(body);
-
-        let mut active = self.background_active.lock();
-        if active.len() < self.max_background() as usize {
-            active.insert(unique);
-            self.queue_request(msg);
-        } else {
-            self.background_deferred.lock().push_back(msg);
-        }
+        self.submit_background(request_context(), opcode, nodeid, &[body], None);
     }
 
     fn set_max_background(&self, value: u32) {
@@ -1316,13 +1284,10 @@ impl FuseConnection {
         let mut pending = self.pending.lock();
         let mut promoted = false;
         while active.len() < limit {
-            let Some(request) = deferred.pop_front() else {
+            let Some((request, background)) = deferred.pop_front() else {
                 break;
             };
-            let Some(header) = pod_from_bytes::<FuseInHeader>(&request) else {
-                continue;
-            };
-            active.insert(header.unique);
+            active.insert(wire_unique(&request), background);
             pending.push_back(request);
             promoted = true;
         }
@@ -1341,9 +1306,9 @@ impl FuseConnection {
         self.request_wait.wake(POLL_IN);
     }
 
-    fn complete_background(&self, unique: u64) -> bool {
+    fn complete_background(&self, unique: u64) -> Option<Background> {
         let removed = self.background_active.lock().remove(&unique);
-        if removed {
+        if removed.is_some() {
             self.promote_background();
         }
         removed
@@ -1353,12 +1318,12 @@ impl FuseConnection {
     fn cancel_request(&self, unique: u64) {
         let slot = self.replies.lock().remove(&unique);
         let told = slot.is_some_and(|slot| slot.interrupted);
-        if !self.remove_pending(unique)
-            && self.delivered.lock().remove(&unique)
-            && self.is_connected()
-            && !told
-        {
-            self.queue_interrupt(unique);
+        if self.remove_pending(unique) {
+            return;
+        }
+        let message = self.delivered.lock().remove(&unique);
+        if let Some(message) = message.filter(|_| self.is_connected() && !told) {
+            self.queue_interrupt(wire_unique(&message));
         }
     }
 
@@ -1369,7 +1334,8 @@ impl FuseConnection {
         // The server chose the number of a FUSE_NOTIFY_REPLY.
         let this = |request: &Vec<u8>| {
             pod_from_bytes::<FuseInHeader>(request).is_some_and(|header| {
-                header.unique == unique && header.opcode != FuseOpcode::NotifyReply as u32
+                request_of(header.unique) == unique
+                    && header.opcode != FuseOpcode::NotifyReply as u32
             })
         };
         match pending.iter().position(this) {
@@ -1378,8 +1344,8 @@ impl FuseConnection {
         }
     }
 
-    /// `queue_interrupt`: tell the daemon that the caller of a request got a
-    /// signal.
+    /// `queue_interrupt`: tell the daemon that the caller of a request, which it
+    /// knows by the number `unique`, got a signal.
     fn queue_interrupt(&self, unique: u64) {
         if self.no_interrupt.load(Ordering::Acquire) {
             return;
@@ -1401,22 +1367,27 @@ impl FuseConnection {
             Some(slot) => slot.interrupted = true,
             None => return,
         }
-        if self.delivered.lock().contains(&unique) {
-            self.interrupt_delivered(unique);
-        }
+        self.interrupt_delivered(unique);
     }
 
     fn interrupt_delivered(&self, unique: u64) {
-        self.queue_interrupt(unique);
+        let known_by = |message: &Vec<u8>| wire_unique(message);
+        let Some(wire) = self.delivered.lock().get(&unique).map(known_by) else {
+            return;
+        };
+        self.queue_interrupt(wire);
         // Answered meanwhile (`FR_FINISHED`): `complete_reply` clears
         // `delivered`, then `interrupts`, so one of the two sees the other.
-        if !self.delivered.lock().contains(&unique) {
-            self.interrupts.lock().retain(|&other| other != unique);
+        if !self.delivered.lock().contains_key(&unique) {
+            self.interrupts.lock().retain(|&other| other != wire);
         }
     }
 
-    /// The daemon has the request whose header this is.
-    fn note_delivered(&self, header: &FuseInHeader) {
+    /// The daemon has this message.
+    fn note_delivered(&self, message: Vec<u8>) {
+        let Some(header) = pod_from_bytes::<FuseInHeader>(&message) else {
+            return;
+        };
         let opcode = header.opcode;
         if [
             FuseOpcode::Forget,
@@ -1429,9 +1400,10 @@ impl FuseConnection {
         {
             return;
         }
-        self.delivered.lock().insert(header.unique);
+        let request = request_of(header.unique);
+        self.delivered.lock().insert(request, message);
         let interrupted = |slot: &FuseReplySlot| slot.interrupted;
-        let told = self.replies.lock().get(&header.unique).map(interrupted);
+        let told = self.replies.lock().get(&request).map(interrupted);
         if told == Some(true) {
             self.queue_interrupt(header.unique);
         }
@@ -1454,9 +1426,7 @@ impl FuseConnection {
     /// Daemon side: dequeue the next request bytes, if any. Non-blocking.
     pub fn dequeue_request(&self) -> Option<Vec<u8>> {
         let request = self.take_pending_request(usize::MAX).ok()??;
-        if let Some(header) = pod_from_bytes::<FuseInHeader>(&request) {
-            self.note_delivered(&header);
-        }
+        self.note_delivered(request.clone());
         Some(request)
     }
 
@@ -1547,7 +1517,7 @@ impl FuseConnection {
     fn end_unread(&self, header: &FuseInHeader, errno: i32) {
         // Nobody waits for a FUSE_NOTIFY_REPLY, and the server chose its number.
         if header.opcode != FuseOpcode::NotifyReply as u32 {
-            self.answered(header.unique, -errno, Vec::new());
+            self.answered(request_of(header.unique), -errno, Vec::new());
         }
     }
 
@@ -1574,8 +1544,9 @@ impl FuseConnection {
             self.end_unread(&header, EIO);
             return Err(error);
         }
-        self.note_delivered(&header);
-        Ok(message.len())
+        let len = message.len();
+        self.note_delivered(message);
+        Ok(len)
     }
 
     /// True when a request is queued for the daemon to read.
@@ -1669,8 +1640,12 @@ impl FuseConnection {
         if hdr.error <= -FIRST_KERNEL_ERROR || hdr.error > 0 {
             return Err(FsError::InvalidData);
         }
-        let request = hdr.unique & !FUSE_INT_REQ_BIT;
-        if !self.is_connected() || !self.delivered.lock().contains(&request) {
+        // An answer names the request as the daemon read it last, so one to a
+        // request that is to be read again is to none.
+        let request = request_of(hdr.unique);
+        let known_by = hdr.unique & !FUSE_INT_REQ_BIT;
+        let names = |message: &Vec<u8>| wire_unique(message) == known_by;
+        if !self.is_connected() || !self.delivered.lock().get(&request).is_some_and(names) {
             return Err(FsError::NotFound);
         }
         if hdr.unique & FUSE_INT_REQ_BIT != 0 {
@@ -1681,7 +1656,7 @@ impl FuseConnection {
             return Ok(len);
         }
         // Of two answers at once, one finds nothing.
-        if !self.delivered.lock().remove(&request) {
+        if self.delivered.lock().remove(&request).is_none() {
             return Err(FsError::NotFound);
         }
         let answer = self.answer_body(request, hdr.error, body_len, body);
@@ -1710,13 +1685,14 @@ impl FuseConnection {
         len: usize,
         fetch: &mut MessageFetch<'_>,
     ) -> Result<Vec<u8>, FsError> {
-        let (least, most) = if error != 0 || self.background_active.lock().contains(&unique) {
-            // Only a success has anything after the header, and a RELEASE has
-            // nothing then either.
+        let (least, most) = if error != 0 {
+            // Only a success has anything after the header.
             (0, 0)
         } else {
-            let sizes = self.replies.lock().get(&unique).map(|slot| slot.sizes);
-            let Some(sizes) = sizes else {
+            let background = |background: &Background| background.sizes;
+            let background = self.background_active.lock().get(&unique).map(background);
+            let waited = || self.replies.lock().get(&unique).map(|slot| slot.sizes);
+            let Some(sizes) = background.or_else(waited) else {
                 // Nobody waits for it: a FUSE_DESTROY, or the caller left.
                 return Ok(Vec::new());
             };
@@ -1781,7 +1757,11 @@ impl FuseConnection {
                 let data = inode.retrieve(notify.offset, notify.size)?;
                 self.enqueue_notify_reply(notify.notify_unique, notify.nodeid, notify.offset, &data)
             }
-            FUSE_NOTIFY_RESEND => sized(len == 0),
+            FUSE_NOTIFY_RESEND => {
+                sized(len == 0)?;
+                self.resend();
+                Ok(())
+            }
             FUSE_NOTIFY_INC_EPOCH => {
                 sized(len == 0)?;
                 self.notify_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1817,7 +1797,10 @@ impl FuseConnection {
     /// `fuse_request_end`: request `unique` ends with `error`, or with this
     /// answer.
     fn answered(&self, unique: u64, error: i32, body: Vec<u8>) {
-        if self.complete_background(unique) {
+        if let Some(background) = self.complete_background(unique) {
+            if let Some(end) = background.end {
+                end(if error == 0 { Ok(body) } else { Err(error) });
+            }
             return;
         }
         if let Some((kh, readiness, registered)) = self.poll_requests.lock().remove(&unique) {
@@ -1835,7 +1818,7 @@ impl FuseConnection {
                 slot.reply = Some(FuseReply { error, body });
                 if slot.interrupted {
                     // It is too late to tell the daemon.
-                    self.interrupts.lock().retain(|&other| other != unique);
+                    (self.interrupts.lock()).retain(|&other| request_of(other) != unique);
                 }
                 slot.waker.take()
             }
@@ -1869,8 +1852,10 @@ impl FuseConnection {
         nodeid: u64,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, FsError> {
-        // `fuse_get_req`: `if (!fc->connected) goto out;` with -ENOTCONN.
-        if !self.is_connected() {
+        // Those that Linux forces do not wait (`fuse_get_req`).
+        if opcode != FuseOpcode::Init && opcode != FuseOpcode::ReleaseDir {
+            self.admit().await?;
+        } else if !self.is_connected() {
             return Err(FsError::NotConnected);
         }
         let unique = self.submit(opcode, nodeid, &body);
@@ -1895,7 +1880,9 @@ impl FuseConnection {
         if missing.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !self.is_connected() {
+        if opcode != FuseOpcode::Flush {
+            self.admit().await?;
+        } else if !self.is_connected() {
             return Err(FsError::NotConnected);
         }
         let unique = self.submit_as(context, opcode, nodeid, &body);
@@ -1920,9 +1907,7 @@ impl FuseConnection {
         input: &[u8],
         out_size: usize,
     ) -> Result<Vec<u8>, FsError> {
-        if !self.is_connected() {
-            return Err(FsError::NotConnected);
-        }
+        self.admit().await?;
         let mut body = pod_as_bytes(&FuseIoctlIn {
             fh,
             flags,
@@ -2289,6 +2274,7 @@ pub(crate) fn errno_to_fs_error(neg_errno: i32) -> FsError {
         32 => FsError::BrokenPipe,          // EPIPE
         40 => FsError::SymlinkLoop,         // ELOOP
         107 => FsError::NotConnected,       // ENOTCONN
+        111 => FsError::ConnectionRefused,  // ECONNREFUSED
         7 => FsError::ArgumentListTooLong,  // E2BIG
         13 => FsError::PermissionDenied,    // EACCES
         11 | 16 | 17 | 39 => FsError::Busy, // EAGAIN / EBUSY / EEXIST / ENOTEMPTY
@@ -4433,6 +4419,19 @@ impl FuseFs {
     /// accept the daemon's negotiated reply. Must be awaited (concurrently
     /// with the daemon) before the mount serves traffic.
     pub async fn init(&self) -> Result<FuseInitOut, FsError> {
+        self.conn.init_started();
+        let out = self.exchange_init().await;
+        self.conn.init_ended(out.is_ok());
+        out
+    }
+
+    /// Have the requests that come before [`Self::init`] runs wait for its end
+    /// too (`fuse_send_init` runs before a mount is visible).
+    pub fn expect_init(&self) {
+        self.conn.init_started();
+    }
+
+    async fn exchange_init(&self) -> Result<FuseInitOut, FsError> {
         let body = pod_as_bytes(&FuseInitIn {
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION,
@@ -4476,6 +4475,7 @@ impl FuseFs {
             self.conn
                 .request_timeout_secs
                 .store(core::cmp::max(out.request_timeout, 15), Ordering::Release);
+            self.conn.watch_background();
         }
         if minor >= 13 {
             if out.max_background != 0 {
@@ -4489,7 +4489,6 @@ impl FuseFs {
                     .store(u32::from(out.congestion_threshold), Ordering::Release);
             }
         }
-        self.conn.initialized.store(true, Ordering::Release);
         Ok(out)
     }
 }

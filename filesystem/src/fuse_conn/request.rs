@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What becomes of a request besides the plain way from its caller to the
+//! server and back: requests that go on in the background, those that wait for
+//! the FUSE_INIT, those that a server asks for again, and those that it does not
+//! answer in time (`fs/fuse/dev.c`, `fs/fuse/dev_uring.c`'s callers aside).
+
+use alloc::boxed::Box;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::Ordering;
+use core::task::{Context, Poll};
+
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
+
+use super::{answer_sizes, FuseConnection, FuseRequestContext, ENOTCONN, FUSE_INT_REQ_BIT};
+use crate::fuse::*;
+use crate::{FsError, POLL_IN};
+
+/// What follows the end of a background request (`fuse_args::end`): it gets the
+/// answer, or the server's error (`-errno`). It runs where the server's answer
+/// or the end of the connection came in, and does not wait for anything.
+pub(super) type BackgroundEnd = Box<dyn FnOnce(Result<Vec<u8>, i32>) + Send>;
+
+/// A request that nobody waits for in a [`super::ReplyFuture`].
+pub(super) struct Background {
+    /// [`answer_sizes`] of the request.
+    pub(super) sizes: (usize, usize),
+    pub(super) end: Option<BackgroundEnd>,
+    /// `fuse_req::create_time`.
+    created_ns: u64,
+}
+
+/// `fuse_req::in.h.unique` of a whole message.
+pub(super) fn wire_unique(message: &[u8]) -> u64 {
+    pod_from_bytes::<FuseInHeader>(message).map_or(0, |header| header.unique)
+}
+
+/// A request's own number, from what a message or an answer to it names.
+pub(super) fn request_of(unique: u64) -> u64 {
+    unique & !(FUSE_INT_REQ_BIT | FUSE_UNIQUE_RESEND)
+}
+
+/// The message for a request: the header, then the parts of its body.
+pub(super) fn encode(
+    context: FuseRequestContext,
+    opcode: FuseOpcode,
+    unique: u64,
+    nodeid: u64,
+    body: &[&[u8]],
+) -> Vec<u8> {
+    let len: usize = body.iter().map(|part| part.len()).sum();
+    let total = core::mem::size_of::<FuseInHeader>() + len;
+    let mut message = Vec::with_capacity(total);
+    message.extend_from_slice(&pod_as_bytes(&FuseInHeader {
+        len: total as u32,
+        opcode: opcode as u32,
+        unique,
+        nodeid,
+        uid: context.uid,
+        gid: context.gid,
+        pid: context.pid,
+        _padding: 0,
+    }));
+    for part in body {
+        message.extend_from_slice(part);
+    }
+    message
+}
+
+/// See [`FuseConnection::admit`].
+struct InitEnd<'a> {
+    conn: &'a FuseConnection,
+    id: u64,
+}
+
+impl Future for InitEnd<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let conn = self.conn;
+        let ended = || match conn.init_pending.load(Ordering::Acquire) && conn.is_connected() {
+            true => 0,
+            false => POLL_IN,
+        };
+        (conn.init_wait)
+            .arm(self.id, POLL_IN, cx.waker(), ended)
+            .map(|_| ())
+    }
+}
+
+impl Drop for InitEnd<'_> {
+    fn drop(&mut self) {
+        self.conn.init_wait.disarm(self.id);
+    }
+}
+
+impl FuseConnection {
+    /// `fuse_get_req`: a request waits for the end of the FUSE_INIT, which says
+    /// what it may be like, unless its caller is killed. ENOTCONN on a dead
+    /// connection, ECONNREFUSED on one whose FUSE_INIT failed.
+    pub(super) async fn admit(&self) -> Result<(), FsError> {
+        if self.init_pending.load(Ordering::Acquire) {
+            let id = self.alloc_unique();
+            crate::killable::killable(InitEnd { conn: self, id })
+                .await
+                .ok_or(FsError::Interrupted)?;
+        }
+        if !self.is_connected() {
+            return Err(FsError::NotConnected);
+        }
+        if self.init_failed.load(Ordering::Acquire) {
+            return Err(FsError::ConnectionRefused);
+        }
+        Ok(())
+    }
+
+    /// The FUSE_INIT is on its way: from here on requests wait for its end.
+    pub(super) fn init_started(&self) {
+        if !self.initialized.load(Ordering::Acquire) {
+            self.init_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// `process_init_reply`: `ok` as there.
+    pub(super) fn init_ended(&self, ok: bool) {
+        self.init_failed.store(!ok, Ordering::Release);
+        self.initialized.store(ok, Ordering::Release);
+        self.init_pending.store(false, Ordering::Release);
+        self.init_wait.wake(POLL_IN);
+    }
+
+    /// `fuse_simple_background`: a request whose caller goes on. `end` follows
+    /// its end, whatever that is.
+    pub(super) fn submit_background(
+        &self,
+        context: FuseRequestContext,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[&[u8]],
+        end: Option<BackgroundEnd>,
+    ) {
+        let unique = self.alloc_unique();
+        let message = encode(context, opcode, unique, nodeid, body);
+        let background = Background {
+            sizes: answer_sizes(opcode, body.first().copied().unwrap_or(&[])),
+            end,
+            created_ns: narf_time::monotonic_ns(),
+        };
+        let refused = {
+            let mut active = self.background_active.lock();
+            // `disconnect` takes what is here after it cleared this.
+            if !self.is_connected() {
+                background.end
+            } else {
+                if active.len() < self.max_background() as usize {
+                    active.insert(unique, background);
+                    self.queue_request(message);
+                } else {
+                    self.background_deferred
+                        .lock()
+                        .push_back((message, background));
+                }
+                None
+            }
+        };
+        if let Some(end) = refused {
+            end(Err(-(ENOTCONN as i32)));
+        }
+    }
+
+    /// End the background requests of a connection that is gone.
+    pub(super) fn abort_background(&self) {
+        let (active, deferred) = {
+            let mut active = self.background_active.lock();
+            let mut deferred = self.background_deferred.lock();
+            (
+                core::mem::take(&mut *active),
+                core::mem::take(&mut *deferred),
+            )
+        };
+        let deferred = deferred.into_iter().map(|(_, background)| background);
+        for background in active.into_values().chain(deferred) {
+            if let Some(end) = background.end {
+                end(Err(-(ENOTCONN as i32)));
+            }
+        }
+    }
+
+    /// `fuse_resend`: a server that has started again on the same `/dev/fuse`
+    /// gets every request that it has not answered once more, the oldest first
+    /// and before the others. The number of such a request has
+    /// [`FUSE_UNIQUE_RESEND`], and so has that of its answer.
+    pub(super) fn resend(&self) {
+        let mut again = core::mem::take(&mut *self.delivered.lock());
+        // `struct fuse_in_header`'s `unique`.
+        let field = core::mem::offset_of!(FuseInHeader, unique);
+        for message in again.values_mut() {
+            let unique = wire_unique(message) | FUSE_UNIQUE_RESEND;
+            message[field..field + 8].copy_from_slice(&unique.to_ne_bytes());
+        }
+        // The daemon is told of a signal after it has read the request again.
+        (self.interrupts.lock()).retain(|&unique| !again.contains_key(&request_of(unique)));
+        {
+            let mut pending = self.pending.lock();
+            // `disconnect` clears the queue, and has ended the callers.
+            if !self.is_connected() {
+                return;
+            }
+            for message in again.into_values().rev() {
+                pending.push_front(message);
+            }
+        }
+        self.request_wait.wake(POLL_IN);
+    }
+
+    /// Whether a request in the background is older than the server's own limit
+    /// (`fuse_request_expired`). Those with a caller watch it themselves.
+    fn background_expired(&self, now: u64) -> bool {
+        let limit = u64::from(self.request_timeout_secs()) * 1_000_000_000;
+        let old = |background: &Background| background.created_ns.saturating_add(limit) < now;
+        let active = self.background_active.lock();
+        limit != 0
+            && (active.values().any(old)
+                || (self.background_deferred.lock().front())
+                    .is_some_and(|(_, background)| old(background)))
+    }
+
+    /// `set_request_timeout`: from here on `conn` is looked at regularly.
+    pub(super) fn watch_background(self: &Arc<Self>) {
+        TIMED.lock().push(Arc::downgrade(self));
+        queue_timeout_check();
+    }
+
+    pub(super) fn abort_expired(&self, now: u64) {
+        if self.background_expired(now) {
+            self.disconnect();
+        }
+    }
+}
+
+/// The connections whose server set a timeout.
+static TIMED: IrqSafeSpinLock<Vec<Weak<FuseConnection>>> = IrqSafeSpinLock::new(Vec::new());
+static TIMEOUT_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(check_timeouts), false);
+
+/// `FUSE_TIMEOUT_TIMER_FREQ`.
+const TIMEOUT_CHECK_NS: u64 = 15 * 1_000_000_000;
+
+fn queue_timeout_check() {
+    // SAFETY: the delayed work is a static.
+    unsafe {
+        workqueue::queue_delayed_work(
+            workqueue::system_unbound_wq(),
+            &TIMEOUT_WORK,
+            narf_time::timer::ns_to_jiffies(TIMEOUT_CHECK_NS),
+        )
+    };
+}
+
+/// `fuse_check_timeout`: a server that holds a request for longer than it said
+/// it would loses its connection.
+fn check_timeouts(_: WorkRef) {
+    let conns: Vec<Arc<FuseConnection>> = {
+        let mut timed = TIMED.lock();
+        let conns: Vec<_> = timed
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|conn| conn.is_connected())
+            .collect();
+        *timed = conns.iter().map(Arc::downgrade).collect();
+        conns
+    };
+    let now = narf_time::monotonic_ns();
+    for conn in &conns {
+        conn.abort_expired(now);
+    }
+    if !conns.is_empty() {
+        queue_timeout_check();
+    }
+}

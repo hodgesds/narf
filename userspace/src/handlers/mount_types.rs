@@ -397,6 +397,7 @@ fn build_fuse(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     // ahead of any later request, so the daemon still negotiates before
     // it serves traffic, and a failed negotiation leaves the connection
     // uninitialized exactly as an aborted Linux connection would.
+    fs.expect_init();
     let init_fs = alloc::sync::Arc::clone(&fs);
     narf_scheduler::spawn(async move {
         let _ = init_fs.init().await;

@@ -1158,6 +1158,10 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// The server of the filesystem and the kernel did not come to an agreement
+    /// (`fuse_conn::conn_error`). Linux returns `-ECONNREFUSED`. Maps to
+    /// `ECONNREFUSED`.
+    ConnectionRefused,
 }
 
 impl FsError {
