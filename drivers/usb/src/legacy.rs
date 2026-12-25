@@ -4115,8 +4115,15 @@ async fn unbind_class_drivers(
             crate::usb_port::remove_hub_ports(rec);
         }
     }
+    // The other devices keep reporting while a bind of this one runs into its
+    // deadlines.
+    crate::enumeration_wait::run(
+        crate::class_registry::wait_for_probes(controller.id, Some(slot)),
+        || crate::hid::raw::pump_legacy_reports(controller.id),
+    )
+    .await;
     crate::class_registry::dispatch_unbind(controller.id, slot);
-    if let Some(rec) = &b.rec {
+    if let Some(rec) = bound.get(&slot).and_then(|b| b.rec.as_ref()) {
         let _ = rec.release_drivers(|iface, owner| {
             *owner == Owner::Driver("usbhid")
                 && crate::hid::raw::binds_interface(controller.id, slot, iface)

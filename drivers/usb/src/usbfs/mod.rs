@@ -766,6 +766,8 @@ pub struct Shared {
     autopump: bool,
     state: IrqSafeSpinLock<FileState>,
     readiness: Readiness,
+    /// Orders [`Shared::refresh_readiness`] calls. Taken before `state`.
+    refresh: IrqSafeSpinLock<()>,
 }
 
 /// The file description: dropping it is `usbdev_release`.
@@ -859,6 +861,7 @@ impl UsbfsFile {
                 next_sync: 1,
             }),
             readiness: Readiness::new(0),
+            refresh: IrqSafeSpinLock::new(()),
         });
         OPEN.lock().push(Arc::downgrade(&shared));
         Arc::new(UsbfsFile(shared))
@@ -913,6 +916,11 @@ impl Shared {
     }
 
     fn refresh_readiness(&self) {
+        // The look and the publication are one step: a refresh on another
+        // CPU that looked before a completion must not publish after it, or
+        // a poller sleeps on a URB that is there to reap. (Linux
+        // `usbdev_poll` keeps no level, it looks at the lists each time.)
+        let _refresh = self.refresh.lock();
         let (completed, removed) = {
             let st = self.state.lock();
             (st.engine.has_completed(), st.removed)

@@ -853,6 +853,16 @@ pub(crate) async fn pump_legacy(controller: u8) {
     }
 }
 
+/// The part of [`pump_legacy`] that does not wait, for a supervisor that waits
+/// for something else. An endpoint that failed is started again by the next
+/// [`pump_legacy`].
+pub(crate) fn pump_legacy_reports(controller: u8) {
+    let targets = bindings_on(controller);
+    if !targets.is_empty() {
+        let _ = drain_legacy(&targets);
+    }
+}
+
 /// Unbind the interfaces of `(controller, slot)`. Their claims stay.
 pub async fn detach(controller: u8, slot: u8) {
     for b in take(|b| b.controller == controller && b.slot == slot) {

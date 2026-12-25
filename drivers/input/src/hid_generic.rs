@@ -1334,7 +1334,6 @@ fn touch_decoder(
         node_name(info, parsed, application)
     };
     decoder(&Touch {
-        hid,
         report: only(parsed, first.report_id, application),
         named: identity(info, &name),
         class: mt_class_for_device(info.vendor as u16, info.product as u16, fallback),
@@ -1342,14 +1341,13 @@ fn touch_decoder(
 }
 
 /// A report that one of the three below may take.
-struct Touch<'a> {
-    hid: &'a Arc<HidDevice>,
+struct Touch {
     report: ReportDescriptor,
     named: DeviceCaps,
     class: MtClass,
 }
 
-impl Touch<'_> {
+impl Touch {
     /// The quirks of its class, and the axis that goes with them.
     fn quirks(&self, confidence: bool, caps: &mut DeviceCaps) -> MtQuirks {
         let quirks = quirks_with_confidence(
@@ -1367,7 +1365,7 @@ impl Touch<'_> {
 // Each on its own, since the profiles are large.
 
 #[inline(never)]
-fn pen_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
+fn pen_decoder(touch: &Touch) -> Option<(Decoder, DeviceCaps)> {
     let state = Box::new((pen::detect(&touch.report)?, PenPumpState::default()));
     let fields = &state.0.fields;
     let mut caps = build_pen_caps(&state.0, &touch.named);
@@ -1377,7 +1375,7 @@ fn pen_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
 }
 
 #[inline(never)]
-fn touchpad_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
+fn touchpad_decoder(touch: &Touch) -> Option<(Decoder, DeviceCaps)> {
     let profile = ptp::detect(&touch.report)?;
     let mut caps = build_ptp_caps(&profile, &touch.named, ButtonType::Unknown);
     let contacts = &profile.contacts;
@@ -1390,7 +1388,7 @@ fn touchpad_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
 }
 
 #[inline(never)]
-fn touchscreen_decoder(touch: &Touch<'_>) -> Option<(Decoder, DeviceCaps)> {
+fn touchscreen_decoder(touch: &Touch) -> Option<(Decoder, DeviceCaps)> {
     let profile = touchscreen::detect(&touch.report)?;
     let mut caps = build_touchscreen_caps(&profile, &touch.named);
     let contacts = &profile.contacts;

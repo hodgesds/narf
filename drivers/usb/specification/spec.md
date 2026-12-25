@@ -243,6 +243,15 @@ also consult upstream Linux GPL sources.
   a deadline or a controller error runs a full cycle. A cycle does not
   park while a root port or a hub port still has an attempt to make.
   System resume kicks every supervisor (Linux `hub_activate(HUB_RESUME)`).
+- Which CPU: supervisors, class pumps without completions of their own and
+  module requests run on any CPU. The slot table lock is waited for when
+  another CPU holds it; `NotReady` from it means a controller reset only.
+  Tasks that take completions off a controller for a class (the receive,
+  status and notification pumps of the USB network drivers and the module
+  datapath's pump) go through `giveback::spawn_giveback`: they run on the
+  CPU that the controller's interrupt is delivered to and follow it, as
+  Linux gives URBs back from `system_bh_wq` on that CPU. A controller that
+  is polled keeps them on the boot CPU, so frames stay in order.
 - Runtime suspend dispatch is
   `class_registry::dispatch_suspend(controller, hub_slot, port)`;
   `UsbSuspendFn` receives the same three coordinates. r8152, CDC-NCM,
@@ -936,6 +945,15 @@ also consult upstream Linux GPL sources.
   `module_usb_token(controller, slot)` (tag `0x55` in bits 63:56,
   controller in 15:8, slot in 7:0; opaque to the module). 0 claims the
   device; any negative errno tries the next entry.
+- A class driver's asynchronous bind goes through
+  `class_registry::spawn_probe`. Detach of a slot, on every path, first waits
+  in `wait_for_probes` until no bind of that slot runs, and the wholesale
+  detach until none of the controller does, as `device_lock` keeps probe and
+  disconnect of an interface apart in Linux. So a bind cannot publish an
+  interface that its detach has already passed. While a supervisor waits for
+  the bind of one slot it resumes and pumps the controller's other devices
+  (`enumeration_wait::run`), so a keyboard works on while the bind of an
+  unplugged adapter runs into its deadlines.
 - Module datapath (`module_datapath`, the `narf_bus::module_usb::Datapath`
   backend behind the `narf_usb_*` kernel-ABI exports, installed with the
   registration host):
@@ -961,7 +979,11 @@ also consult upstream Linux GPL sources.
     completion (`-EBUSY`). Retirement stops posted bulk TDs the same way
     and never calls module text.
   - Completion callbacks run outside every datapath lock, only through
-    `call_module_usb_callback`.
+    `call_module_usb_callback`. A completion task records the result, then
+    takes the module's turn (`narf_bus::driver_match::module_upcall_turn`) for
+    the callback, as the module's pollers and interrupt tasks do, and drops
+    the callback when the context has gone meanwhile. `cancel` and the kicks
+    of a serial or video node run inside their caller and take no turn.
   - `serial_register` publishes `/dev/ttyUSB<N>` (family code 0 ch341,
     1 ftdi_sio, 2 pl2303, 3 cp210x) backed by the context: a writer's
     bytes queue in the node's TX ring and run the module's kick callback;

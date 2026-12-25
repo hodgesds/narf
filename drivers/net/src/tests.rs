@@ -3367,6 +3367,49 @@ fn smoke_netdev_publication_two_families() -> TestResult {
 }
 kernel_test_in!("drivers/net/core", smoke_netdev_publication_two_families);
 
+/// Two ports whose bring-up goes on after their probes (r8169) are numbered
+/// in probe order, whichever is ready first, and one that fails gives its
+/// number back.
+fn smoke_netdev_names_follow_the_probe_order() -> TestResult {
+    use crate::publish::{publish_named_netdev, LinkSample};
+    use narf_net::iface;
+    fn send(_cookie: u64, _frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    let mac_a = [0x02, 0x78, 0x40, 0x00, 0x01, 0x01];
+    let mac_b = [0x02, 0x78, 0x40, 0x00, 0x01, 0x02];
+    let failed = iface::reserve_ethernet_name([0x02, 0x78, 0x40, 0x00, 0x01, 0x03]);
+    iface::release_reserved_name(failed);
+    let first = iface::reserve_ethernet_name(mac_a);
+    let second = iface::reserve_ethernet_name(mac_b);
+    if first != failed {
+        return TestResult::Fail("a failed probe kept its number");
+    }
+    let b = publish_named_netdev(second, mac_b, 1, send, LinkSample::DOWN);
+    let a = publish_named_netdev(first, mac_a, 0, send, LinkSample::DOWN);
+    let entries = (iface::lookup(first), iface::lookup(second));
+    iface::unregister(&a);
+    iface::unregister(&b);
+    if a != first || b != second || first == second {
+        return TestResult::Fail("the ports are not named in probe order");
+    }
+    let (Some(a), Some(b)) = entries else {
+        return TestResult::Fail("a published port is not registered");
+    };
+    if a.mac != mac_a || b.mac != mac_b {
+        return TestResult::Fail("the names went to the wrong ports");
+    }
+    // NET_NAME_ENUM in /sys/class/net/<dev>/name_assign_type.
+    if a.name_assign_type != 1 || b.name_assign_type != 1 {
+        return TestResult::Fail("a reserved name is an enumerated one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/core",
+    smoke_netdev_names_follow_the_probe_order
+);
+
 fn smoke_netdev_carrier_transitions() -> TestResult {
     use crate::publish::{publish_link, publish_netdev, LinkSample};
     // The carrier contract the LSC / LinkChg / poll paths drive

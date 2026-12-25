@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use super::*;
 
-fn scatter_to_iovecs(
+pub(super) fn scatter_to_iovecs(
     iovecs: &[ImportedRwIovec],
     mut offset: usize,
     mut bytes: &[u8],
@@ -88,6 +88,13 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     let count: usize = iovecs.iter().map(|iov| iov.len).sum();
     if count == 0 {
         ctx.set_return(SyscallReturn::ok(0));
+        return;
+    }
+
+    if let Some(device) = endpoint.ops.message_ops() {
+        handler_sys_read::read_message_or_park(ctx, &endpoint, device, count, |message| {
+            scatter_to_iovecs(&iovecs, 0, message)
+        });
         return;
     }
 

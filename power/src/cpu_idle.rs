@@ -44,7 +44,8 @@ fn notify(path: &str, value: u64) {
         cpu.revision
     };
     let path = alloc::string::String::from(path);
-    narf_scheduler::spawn(async move {
+    // On its own stack: `_CST` is AML, which sleeps.
+    narf_scheduler::spawn_stackful(async move {
         let states = read_states(&path).unwrap_or_default();
         let processors = PROCESSORS.lock();
         if let Some(cpu) = processors

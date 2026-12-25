@@ -478,6 +478,9 @@ pub struct AtlNic {
     wol_filters: IrqSafeSpinLock<crate::wol::WolFilters>,
     /// True while the device is suspended (datapath gate).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// AR8161 (`0x2060`) at revision `0xc1`: magic-packet arming
     /// must also enable the pattern matcher (Linux `atl1c_hw.c`:
     /// `nic_type == athr_l2c_b && revision_id == L2CB_V11`).
@@ -706,6 +709,7 @@ impl AtlNic {
             duplex_full: true,
             wol_filters: IrqSafeSpinLock::new(crate::wol::WolFilters::default()),
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             is_l2cb_v11,
             addr: device.addr,
             ifname: crate::publish::IfName::new(),
@@ -1013,6 +1017,7 @@ impl AtlNic {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         pm::suspend_plan(&pm::MmioBank::new(&self.mmio));
         let wufc = self.wol_filters.lock().to_wufc();
         let (speed_1000, duplex_full) = if wufc != 0 {
@@ -1074,6 +1079,7 @@ impl AtlNic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write32(crate::wol::REG_WOL_CTRL, 0);
@@ -1361,9 +1367,13 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        atheros_rx_pump(d1, rx_prod).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            atheros_rx_pump(d1, rx_prod).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
 
     let d2 = device;
     narf_scheduler::spawn(async move {
@@ -1377,7 +1387,15 @@ async fn atheros_rx_pump(device: Arc<AtlNic>, mut rx_prod: Producer<Frame, RX_RI
     // republishes the iface metadata.
     let mut last_up = device.live_link_up();
     loop {
+        // `suspend` and `resume` hold several PHY transactions; one of
+        // ours in between would take their answer.
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_scheduler::yield_now().await;
+            continue;
+        };
         let up = device.live_link_up();
+        let received = device.receive();
+        drop(pass);
         if up != last_up {
             last_up = up;
             crate::publish::publish_link(
@@ -1385,7 +1403,7 @@ async fn atheros_rx_pump(device: Arc<AtlNic>, mut rx_prod: Producer<Frame, RX_RI
                 crate::publish::LinkSample::carrier_only(up),
             );
         }
-        if let Some(pkt) = device.receive() {
+        if let Some(pkt) = received {
             let dma_buf =
                 alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
