@@ -288,10 +288,15 @@ supports strict mode and classic-BPF filter chains, including TSYNC,
 `RET_ERRNO`, `RET_TRAP`, `RET_TRACE`, and `RET_USER_NOTIF`. A user-notify
 action without an attached listener returns `ENOSYS`; installing the filter
 with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns one listener fd for that filter
-(a second listener on the chain is `EBUSY`). The listener serves
+(a second listener on the chain is `EBUSY`). When the last descriptor of the
+listener is closed, the calls that wait for its answer and all later ones end
+with `ENOSYS`, and the chain may get another listener. When no task has the
+filter any more, the listener polls `POLLHUP` and a receive is `ENOENT`. The
+listener serves
 `SECCOMP_IOCTL_NOTIF_RECV`, `SECCOMP_IOCTL_NOTIF_SEND`, and
 `SECCOMP_IOCTL_NOTIF_ID_VALID`: received records use the 80-byte
-`seccomp_notif` layout, IDs are unique per listener and stale after a response,
+`seccomp_notif` layout, which has to be zero before, name the task by its number
+in the receiver's pid namespace (0 if it has none there), IDs are unique per listener and stale after a response,
 and a response either emulates a return or uses `CONTINUE` to dispatch the
 original syscall. Forked tasks share the filter's listener and therefore feed
 one notification stream. A tracer which opted into `PTRACE_O_TRACESECCOMP`
@@ -480,7 +485,9 @@ at their former paths; a task still rooted in the old tree (one chrooted
 below the old root, which `chroot_fs_refs` leaves where it is) sees that tree
 as it was, without the new root's subtree or the `put_old` attachment.
 Mounts left below a `put_old` attachment that is no longer mounted belong to
-no tree and are not listed.
+no tree and are not listed. A root that reaches no mount has empty listings.
+A task that has exited has none: `/proc/<pid>/{mountinfo,mounts,mountstats}`
+are `EINVAL` (`mounts_open_common`), and its `root` and `cwd` links `ENOENT`.
 As Linux `chroot_fs_refs` does, the swap moves every task of the caller's
 mount namespace, not only the caller: each one whose root is the old root
 gets the new root, and each whose cwd is at the old root moves to the new
@@ -1088,9 +1095,14 @@ session holds, whose processes then have no terminal. Opening a tty other than
 path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
-caller's terminal is `ENOTTY`. When a session leader exits, the foreground
-process group of its console gets `SIGHUP`, but the files that are still open
-on it are not hung up.
+caller's terminal is `ENOTTY`. `vhangup(2)` and `TIOCVHANGUP` on a console tty
+hang up the files open on it and end its session as on a pty. When a session
+leader exits, the files still open on its console are hung up as well, and the
+foreground process group gets `SIGHUP`. Ctrl+Alt+Del on a virtual terminal
+restarts the machine, or sends `SIGINT` to init after
+`reboot(LINUX_REBOOT_CMD_CAD_OFF)`. `/proc/sys/kernel/ctrl-alt-del` (0644) shows and
+sets which, and `/proc/sys/kernel/cad_pid` (0600) names the process that gets the
+signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
@@ -1297,8 +1309,16 @@ the existing `MSG_TRUNC` result path. Every record and every AF_UNIX datagram
 is charged at skb `truesize` to its sender until it is received or discarded:
 with `SO_SNDBUF` charged a send waits or returns `EAGAIN`, `POLL_OUT` returns
 once at most a quarter is charged (`unix_writable`), and a record over
-`SO_SNDBUF - 32` is `EMSGSIZE`. A datagram also waits while the receiver has
-more than 512 queued. A receive, a reconnect, a shutdown or the receiver's
+`SO_SNDBUF - 32` is `EMSGSIZE`. `SIOCOUTQ` and `SO_MEMINFO` report that charge. A datagram also
+waits while the receiver has more queued than `net.unix.max_dgram_qlen` was when
+it was created, unless the receiver is connected to its sender. The memory of all
+that is queued on an AF_UNIX socket is also charged to the memory cgroup of the
+sending task, and a send past `memory.max` is `ENOBUFS`. A new socket has
+`net.core.wmem_default` and `rmem_default` as `SO_SNDBUF` and `SO_RCVBUF`, or
+reports `net.ipv4.tcp_wmem[1]` and `tcp_rmem[1]` if it is TCP, whose stack sizes
+the queues itself until one of the options is set. `net.core.wmem_max`
+and `rmem_max` bound what an unprivileged task may ask for.
+A receive, a reconnect, a shutdown or the receiver's
 close wakes the sends of a socket that wait; one that finds no room again wakes
 nobody. A datagram to a receiver after its `shutdown(SHUT_RD)` is `EPIPE`.
 `EPIPE` from a socket raises `SIGPIPE` for `SOCK_STREAM` only, also from
@@ -1419,6 +1439,10 @@ watches (`EINVAL`, Linux `reverse_path_check`); any number may watch a file
 directly. The check and the registration are one step under one lock, whichever
 descriptor tables the epolls come from, so a wakeup always ends and visits a
 bounded number of nested epolls. An event wakes the epolls above once.
+The epolls of one user watch at most `fs.epoll.max_user_watches` files in all
+(`ENOSPC`, after `EEXIST` and before the number of chains), by default as many as
+take 4% of the memory at Linux's `EP_ITEM_COST`. They count for the real uid that
+made the epoll, whatever its user namespace.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
@@ -1513,6 +1537,12 @@ on the receive ring and takes the data in the handler once woken (Linux
 `unix_stream_read_generic`); it does not return to user mode to issue the
 call again. A signal or the SO_RCVTIMEO timeout ends it as described for
 sends above.
+A `FileOps` read that answers `FsError::Restart` (`-ERESTARTSYS`: a
+`/dev/hwrng` read that a signal or the freezer stopped before its first
+byte) leaves `read`, `readv`, `pread64`, `preadv` and `sendfile`
+with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
+call runs again, `O_NONBLOCK` or not, unless a handler without `SA_RESTART`
+makes it `EINTR`. In an `io_submit` request it is `-EINTR` (`aio_rw_done`).
 These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
@@ -2007,7 +2037,8 @@ the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
 a creator's included and 0 for one it does not own, which `move_pages(2)`
-compares with the mappings it found. It also
+compares with the mappings it found. `frame_position` is the page's place in an
+interleave cycle, the handle plus its index in the segment. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
 dispatched before the shared-file cache without scanning either registry. Every
@@ -2134,6 +2165,10 @@ the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
 A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
 it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
 whose tracer exits without waiting for it goes to its parent.
+A child tells its parent of its exit with the signal that clone(2) named, or
+with SIGCHLD once the parent has executed another program since then
+(`parent_exec_id` and `self_exec_id`); `__WCLONE` still selects by the signal
+that clone(2) named.
 A queued signal is charged to the real user of the task it is sent to
 (`sigqueue_alloc`), and so is each POSIX timer for as long as it exists.
 `RLIMIT_SIGPENDING` of the target limits the charges of the whole user, whose
@@ -2444,7 +2479,9 @@ it gets the mode as asked. Chown preserves a field requested as `(uid_t)-1` and
 clears setuid and setgid on non-directories; a setgid bit without group execute
 stays on a disk filesystem for a member of the old group or a `CAP_FSETID` holder
 (`setattr_should_drop_sgid`). `mknod(2)` of a name that exists is `EEXIST`,
-whatever is there. Successful disk-backed metadata calls return
+whatever is there; a regular file that it makes is born with its owner and mode,
+as one of `open(2)` is, and what the filesystem refuses it with is its errno
+(`EDQUOT`, `ENOSPC`, `EROFS`). Successful disk-backed metadata calls return
 only after persistence; failures do not emit an attribute notification.
 Credential-based authorization of these mutations is not yet enforced by the
 Linux-compatibility shim; capability-based filesystem authority remains the
@@ -2838,10 +2875,38 @@ cookie from `IA32_TSC_AUX`, while node queries and aarch64 use the syscall until
 their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
-another node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
-is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask;
-`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
+another node. What is wrong with one page is its status (`-EFAULT` without a
+mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+`MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
+failure of the call. A node without memory ends it with `ENODEV`, one outside
+`cpuset.mems` with `EACCES`, and a page that found no memory there with the
+number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
+between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
+covers private anonymous pages, pages read back from swap, copy-on-write
+copies, the pages a private mapping of a file keeps, pages that `mlock` fills,
+and shared anonymous and tmpfs pages (the mapping's policy, else the task's),
+and page-cache pages (the task's own policy only, as in Linux). `mmap` fills
+`MAP_POPULATE` pages by the task's policy, since a new mapping has none, unless
+the mapped tmpfs file has one of its own. When every node a binding or
+`cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
+nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
+wait for it and try again, up to 16 times. A copy-on-write break waits for one
+cycle, then takes a page from any node, where Linux would run its OOM killer. A range
+policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
+(`shmem_set_policy`): every process that maps the file follows it, reads it
+with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
+file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
+a file with 65536 ranges of different policies, the mappings before it bound.
+A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
+System V segment are made in `shmget`, by the creator's policy and cpuset, where
+Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+An interleaved segment starts its cycle at its own number, as tmpfs files do.
+`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+and the pages that `MCL_FUTURE` locks wait for a full node as a fault does;
+after 16 waits `shmget` and `mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the
+others go on without the page.
+`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
 entering the corresponding IRQ-safe global maps. Each writer raises its gate
@@ -2849,7 +2914,15 @@ before table publication and the gates are never lowered, so this optimization
 can add conservative slow-path lookups but can never hide live policy state.
 `get_mempolicy(2)` rejects unknown/conflicting flags, undersized nodemask
 buffers, and addresses supplied without `MPOL_F_ADDR`; address+node
-queries fault in valid lazy pages and report their actual SRAT node.
+queries fault in valid lazy pages and report their actual SRAT node. An
+address without a policy of its own answers `MPOL_DEFAULT`, not the task's
+policy. The mask it writes is the user's own under the static and relative
+flags, else the nodes in use; words past the kernel's are cleared
+and a failed copy is `EFAULT`.
+A node mask is read as Linux `get_nodes` does: `maxnode` is one more than its
+bits, it may be up to a page long if every id the kernel does not have
+(`MAX_NUMNODES`, 16) is clear, and an id without memory is left out of the
+policy rather than refused.
 `MPOL_F_STATIC_NODES` preserves physical node identities across cpuset
 changes; `MPOL_F_RELATIVE_NODES` maps user-mask ordinals into the current
 `cpuset.mems.effective` set and folds oversized ordinals as Linux does.
@@ -2858,20 +2931,25 @@ nearest member of its preferred set by SLIT distance and falls back only
 after preferred nodes are exhausted.
 `MPOL_WEIGHTED_INTERLEAVE` distributes new base-page and hardware-huge-page
 allocations according to the global per-node weights, while still intersecting
-the policy mask with `cpuset.mems`. Weights are configured through Linux's
+the policy mask with `cpuset.mems`. Both interleave modes only name the node to
+try first: when it is full, the page comes from the nearest node of the cpuset,
+in the policy's mask or not (`policy_nodemask` gives them no mask). Weights are configured through Linux's
 `/sys/kernel/mm/mempolicy/weighted_interleave/nodeN` ABI.
 Automatic mode consumes real local-node HMAT access-bandwidth coordinates,
 reduces them to bounded integer ratios, and is controlled by the sibling
 `auto` attribute. A manual node-weight write disables automatic mode.
 A page fault under ordinary or weighted interleave takes its position in the
-placement cycle from the faulting address (its page number), as Linux does
-for a mapping: neither the order of the faults nor a fault that finds its
-page already there changes the pattern, and a page read ahead from swap
-takes the position of its own address. Hugetlb mappings, which are filled at
-`mmap` time, use a task-owned sequence position instead (Linux takes the
-address there too); it survives CPU migration and is reclaimed with the
-task. CPU-local allocator state does not determine a process's placement
-cycle.
+placement cycle from the page's place in its mapping, as Linux
+`get_vma_policy` does: the page number for private anonymous memory, the page
+offset in the file for a file mapping (moved on by the inode number for
+tmpfs), so every mapping of a file agrees. Neither the order of the faults
+nor a fault that finds its page already there changes the pattern, and a page
+read ahead from swap takes the position of its own address. A hugetlb mapping
+takes each huge page's index in the mapped file, from the offset given to
+`mmap` on (`huge_node`), and a part cut off keeps its pages' places. The task-owned
+sequence position (`il_prev`), which survives CPU migration and is reclaimed
+with the task, is for pages without a mapping. CPU-local allocator state does
+not determine a process's placement cycle.
 `MPOL_F_NUMA_BALANCING` is accepted only with `MPOL_BIND` or
 `MPOL_PREFERRED_MANY`. A bounded periodic scan protects one eligible base page
 per task every 256 running timer ticks. Its next access restores the mapping
@@ -2879,15 +2957,24 @@ and, when the accessing CPU's node is inside the effective policy/cpuset mask,
 migrates the private page there. Shared, locked, lazy, and policy-ineligible
 pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
-range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
-`MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
+range: an interleaved page goes to the node its place in the mapping names,
+by weight under weighted interleave, any other to the policy's nearest node,
+and the rest of the binding, or of the cpuset for any other mode, is the
+fallback (`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
+outside the mask as `EIO`; without a MOVE flag one page outside it is enough,
+and then nothing is bound (`strictly_unmovable`). `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; with it a
+System V page that other processes map moves too, for all of them, where
+`MPOL_MF_MOVE` only moves one with a single mapping. LINUX-GAP: the pages of
+tmpfs, memfd and shared anonymous memory do not move, and count for
+`MPOL_MF_STRICT`.
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
 under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
 policy of what they unmap; every new mapping (`mmap`, including a
 replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
-the grown part of a VMA the policy of its old end (`vma_expand`); a fork
+the grown part of a VMA the policy of its old end (`vma_expand`), as a stack
+gives its lowest VMA's to what it grows by (`expand_downwards`); a fork
 child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
@@ -2896,9 +2983,9 @@ the new one unchanged, which matters for a mapping that refuses splits:
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`. Whatever its flags, `mbind` of a range with a
+hole is `EFAULT` and binds nothing; a return to `MPOL_DEFAULT` only needs one
+mapping in the range (`queue_pages_test_walk`).
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at
@@ -4544,6 +4631,35 @@ The TCP socket-option compatibility surface validates and round-trips Linux
 zero for `TCP_IS_MPTCP`. Unsupported options return Linux's option-specific
 errno rather than succeeding silently.
 
+SCTP, DCCP and MPTCP endpoints (`socket/alt.rs` over `narf_net::alt_proto`)
+have their (address, port) names in the socket's network namespace, and reach
+local addresses of that namespace only: any other destination is
+`ENETUNREACH`, a local one without a listener `ECONNREFUSED`. AF_VSOCK has one
+set of names for all namespaces whose `net.vsock.ns_mode` is "global", and one
+of its own for each "local" one. A new namespace gets the `child_ns_mode` of the
+one it was made from, which can be set once (`EBUSY`), and to "global" from a
+"global" one only (`EPERM`). AF_VSOCK ports below 1024 need
+CAP_NET_BIND_SERVICE (`EACCES`).
+
+What waits at a receiver is limited. An MPTCP stream holds half of the
+receiver's `SO_RCVBUF` and the sender's `SO_SNDBUF`; an AF_VSOCK stream the
+smaller `SO_VM_SOCKETS_BUFFER_SIZE` of its ends, at most 256 KiB
+(`VSOCK_DEFAULT_BUFFER_SIZE`). A send queues what fits, and a blocking `send`,
+`sendmsg`, `write` or `writev` waits for the rest. An AF_VSOCK `SOCK_SEQPACKET`
+message is queued whole when there is any room, and is `EMSGSIZE` above that
+size; a receive gets one message and drops what does not fit. An SCTP or DCCP message is in
+the send buffer of its sender until the receiver has room for it; a send waits,
+or returns `EAGAIN`, while that buffer is full, and is `EMSGSIZE` for a message
+over `SO_SNDBUF`. `POLL_OUT` shows whether there is room. AF_VSOCK datagrams are
+at most `VMCI_MAX_DG_PAYLOAD_SIZE` long and are dropped at a receiver whose
+`SO_RCVBUF` is full. When the sender of a message closes, the receive buffer
+takes it if it has room, and it is dropped otherwise; what the peer of a
+connection sent stays.
+
+A listener holds one connection more than its backlog. The next one is
+`ECONNRESET` for AF_VSOCK, `ECONNREFUSED` for SCTP and `EAGAIN` for DCCP and
+MPTCP. A socket that does not ask for a port gets one that nobody has.
+
 AF_INET `SOCK_DGRAM` with `IPPROTO_ICMP` is a distinct unprivileged echo
 endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
 namespace-scoped echo identifier, returned in the `sin_port` field of local
@@ -4841,9 +4957,11 @@ coredump socket) never creates a file; NARF cannot yet serve a coredump
 socket, so such a dump is reported on the console and skipped. Any other
 pattern is a file name template (`%%`, `%p`, `%P`, `%i`, `%I`, `%u`, `%g`,
 `%d`, `%s`, `%t`, `%h`, `%e`, `%f`, `%E`, `%c`, `%C`; substituted names
-have `/` replaced by `!`), relative to the crashing task's working
-directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set and
-the pattern has no `%p`. A process that is not dumpable writes no core.
+have `/` replaced by `!`, and so has the first character of one that is `.`,
+`..` or empty), relative to the crashing task's working
+directory, with `.` and the `%p` id appended when `kernel.core_uses_pid` is set
+and the pattern has no `%p`. `%p` and `%i` are the ids in the PID namespace of
+the crashing task, `%P` and `%I` those in the initial one. A process that is not dumpable writes no core.
 `PR_SET_DUMPABLE` is the process's, whichever thread asks. A system call that
 gives a thread another effective or file system id, or a capability it did not
 have, clears it and the thread's parent-death signal (`commit_creds`); an `execve`
@@ -4851,8 +4969,12 @@ sets it again.
 The old file is unlinked and the new one created `0600`, owned by the task's
 fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published
-(0644). Still not Linux: the wait status carries `WCOREDUMP` for every
-core-dumping signal, whether or not a core was written.
+(0644). The wait status carries `WCOREDUMP` only if a core was begun and SIGKILL
+did not end it (`coredump_finish`). LINUX-GAP: the `PTRACE_EVENT_EXIT` stop comes
+before the dump, so the status it reports carries it for every core-dumping
+signal.
+A file name whose directory cannot be looked up from the crashing task's root
+and working directory leaves no core: no other directory is tried.
 
 **Killable filesystem waits** (`killable_wait`). A task parked on a
 filesystem future is ended by a fatal signal (SIGKILL pending; no other
@@ -5123,7 +5245,7 @@ one handler serves several i386 entry points, from `TrapContext::ia32_abi()`
 (`time32`: `clock_gettime32`'s `struct old_timespec32`). `uname` reports
 machine "i686" to a task whose personality domain is PER_LINUX32, on either
 ABI. `compat_sys_ioctl` passes the inode-flags pair (renumbered) and the
-layout-compatible generic and tty commands, and answers ENOTTY (after EBADF)
+layout-compatible generic, tty and VT commands, and answers ENOTTY (after EBADF)
 for every other command until its `compat_ioctl` conversion exists. i386
 mmap keeps every result below `TASK_SIZE_32` (ENOMEM for a fixed range past
 it; a mapping a 64-bit address space hands back above it is undone).

@@ -76,19 +76,33 @@ returns the `ACPI_EVENT_FLAG_*` of `acpi_hw_get_gpe_status` except
 `HAS_HANDLER`, `None` outside every valid block.
 
 A GPE is off while it is served (`acpi_ev_gpe_dispatch`, `acpi_ev_finish_gpe`).
-`begin_dispatch_irq(block, number, kind)`, from the SCI handler, turns a
-latched GPE off and says whether it was on, that is, whether it can have raised
-the SCI; `finish_dispatch(number, claimed)`, after the method and its notify
-handlers, turns it on again if it still has a runtime enable, a reference or a
-lease. `GpeDispatch` is the kind, from `narf_aml::gpe::dispatch_kind`: `Edge`
+`begin_dispatch_irq(block, number, kind)`, from the SCI handler, turns off a GPE
+that is latched and on, and returns whether it found it so, that is, whether the
+GPE can have raised the SCI. A GPE that is off is left alone.
+`finish_dispatch(number, claimed)`, after the method and its notify handlers,
+turns it on again if it still has a runtime enable, a reference or a lease. `GpeDispatch` is the kind, from `narf_aml::gpe::dispatch_kind`: `Edge`
 (`_Exx`) has its status cleared before the method, `Level` (`_Lxx`, a notify
 list) after it, and `Raw` (a native handler, the EC's) is cleared at once and
-never turned off. A GPE nothing serves stays off, unless a reference or a lease
-wants it. While a GPE is served, unmasking it and releasing a lease leave its
+never turned off. A GPE nothing serves loses its runtime enable and stays off
+until something enables it again, unless a reference or a lease wants it. While a GPE is served, unmasking it and releasing a lease leave its
 enable bit alone. A masked GPE whose enable bit is off keeps its status latched.
-LINUX-GAP: `acpi_update_all_gpes` is missing. Linux turns on every GPE that has
-a method and cannot wake; NARF keeps the enables the firmware left, and serves a
-latched GPE that is off when some other event raises the SCI.
+`acpi_set_gpe(number, enable)` is ACPICA's `acpi_set_gpe`: a raw handler turns
+its GPE off while it polls the device (the EC's, `narf_aml::ec_transaction`).
+The references stay, and no other path turns the GPE on meanwhile except a
+first reference.
+
+The platform turns every GPE off when it installs the SCI handler
+(`disable_all_gpes`, as `acpi_ev_create_gpe_info_blocks`), whatever the firmware
+left on. `narf_aml::gpe::update_all_gpes` (`acpi_update_all_gpes`), once the
+ACPI drivers are bound, takes one reference for each GPE that has a method, no
+native handler and no device that names it in `_PRW`: `enable_method_gpe`,
+which keeps an event that is already latched. The platform then looks once for
+latched events, since an edge source does not raise its interrupt again. A
+native handler ends that reference. The GPE of a device's `_PRW` is enabled by
+that device's owner; for a power button, sleep button or lid whose wake GPE has
+a method that is `enable_button_gpe` (`acpi_button_probe`). All of it is done
+again by the SCI drain task after a run-time table load. ACPICA only registers
+the new methods then; its own comment expects the host to enable them.
 
 `narf_acpi::events` holds the `/sys/firmware/acpi/interrupts` counters
 (`u32` atomics: per GPE below `num_gpes`, per fixed event, `gpe_all`, SCIs

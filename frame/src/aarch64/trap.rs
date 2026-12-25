@@ -800,9 +800,7 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     if is_write && is_perm_fault {
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            // SAFETY: low-RAM identity map is live, frame allocator + COW
-            // refcount table initialised at boot; AS is the active user AS.
-            let split = unsafe { as_arc.cow_split_on_write(v) };
+            let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v);
             // The file refused the store (`page_mkwrite`).
             bus |= split == Err(narf_memory::AddressSpaceError::Bus);
             if split.is_ok() {

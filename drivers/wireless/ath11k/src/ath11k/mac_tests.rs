@@ -5740,6 +5740,56 @@ kernel_test_in!(
     smoke_ath11k_mac_beacon_erp_tracking
 );
 
+/// `ieee80211_sta_wmm_params` runs `drv_conf_tx` from the interface work: a
+/// beacon with a new parameter-set count sends nothing while its event is
+/// handled, and only the newest parameters are programmed afterwards.
+fn smoke_ath11k_mac_beacon_wmm_update_is_deferred() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        let _ = block(m.poll());
+        take_sent(&w);
+        // AP_WMM with another parameter-set count and AIFSN of AC_BE.
+        let update = |count: u8, be_aifsn: u8| {
+            let mut b = beacon(&BSSID, SSID, 6, false);
+            let at = b.windows(8).position(|x| *x == AP_WMM[..8]).unwrap();
+            b[at + 8] = count;
+            b[at + 10] = be_aifsn;
+            mgmt_rx_event(6, 50, 2437, 0, &b)
+        };
+        let mut wmm = m.vif().unwrap().wmm;
+        for count in 1..=6 {
+            m.handle_event(&update(count, 3 + count));
+        }
+        ensure!(
+            take_sent(&w).is_empty(),
+            "no command while events are handled"
+        );
+        // AC order VO, VI, BE, BK over the WME order BE, BK, VI, VO.
+        let mut q = [3usize, 2, 0, 1].map(|wme| TxQueueParams {
+            txop: wmm[wme].txop,
+            cw_min: wmm[wme].cwmin,
+            cw_max: wmm[wme].cwmax,
+            aifs: wmm[wme].aifs,
+            uapsd: false,
+        });
+        q[2].aifs = 9;
+        let _ = block(m.poll());
+        ensure!(
+            same_cmds(&take_sent(&w), &exp_conf_tx(&q, &mut wmm)),
+            "one conf_tx per AC with the newest parameters"
+        );
+        m.handle_event(&update(6, 9));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "an unchanged count sends nothing");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_beacon_wmm_update_is_deferred
+);
+
 /// `ath11k_mac_op_sta_rc_update` → `ath11k_sta_rc_update_wk` (ath11k
 /// mac.c:4992-5100, 5314-5352) driven by the AP's HT Notify Channel Width
 /// (net/mac80211/rx.c:3681-3694 → ht.c:607-643), VHT Operating Mode

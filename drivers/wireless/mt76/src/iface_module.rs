@@ -1427,7 +1427,10 @@ impl ModuleNetdev {
                 *pending = self.tx.lock().pop_front();
             }
             let result = transport::step_boot_ap_network(pending.as_deref());
-            if result.as_ref().is_ok_and(|(step, _)| step.transmitted) {
+            if result
+                .as_ref()
+                .is_ok_and(|(step, _)| step.transmitted || step.dropped)
+            {
                 *pending = None;
             }
             result
@@ -1443,7 +1446,7 @@ impl ModuleNetdev {
                 return;
             }
         };
-        let moved = u32::from(step.transmitted) + step.received.len() as u32;
+        let moved = u32::from(step.transmitted || step.dropped) + step.received.len() as u32;
         if moved != 0 {
             self.serviced.store(true, Ordering::Release);
         }

@@ -261,7 +261,7 @@ pub(crate) fn cow::is_dma_pinned(phys: PhysAddr) -> bool;
 pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// The page of a tmpfs file or a memfd: user memory above the `min` reserve,
 /// charged to the current task's memory cgroup as shmem. Not zeroed.
-pub fn frame::alloc_shmem_frame() -> Result<PhysFrame, FrameAllocError>;
+pub fn frame::alloc_shmem_frame(file: Option<RangePolicy>, position: u64) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
 /// After a refused allocation of user memory, with no lock held: wait for the
@@ -316,16 +316,74 @@ pub struct Mempolicy {
     /// MPOL_BIND/MPOL_PREFERRED_MANY distance anchor; u32::MAX selects
     /// the policy's default anchor.
     pub home_node: u32,
-    /// Position in an interleave cycle: a fault's page number, or the
-    /// task's sequence position for hugetlb mappings.
+    /// Position in an interleave cycle: the page's place in its mapping, or
+    /// the task's sequence position for a page without one.
     pub interleave_index: u64,
 }
 pub fn mempolicy_set(policy: Mempolicy);
 pub fn mempolicy_clear();
+/// Whose policy an allocation outside a fault's published one follows: a
+/// mapping's, a shared-memory file's, or the task's own at its running
+/// interleave position. The syscall layer installs the lookup.
+pub enum PolicyOf {
+    Mapping { space: u64, va: u64 },
+    File { file: Option<RangePolicy>, position: u64 },
+    Task,
+}
+/// A policy as `mbind` was given it, and the ones a shared-memory file keeps
+/// by page (Linux `struct shared_policy`).
+pub struct RangePolicy { pub mode: u32, pub nodemask: u64, pub home_node: u32 }
+/// A change makes a new list with interrupts on and swaps it in; equal
+/// neighbours are one range, and a file has at most `MAX_RANGES` of them.
+impl SharedPolicy {
+    pub const MAX_RANGES: usize = 65536;
+    pub const fn new() -> Self;
+    pub fn at(&self, index: u64) -> Option<RangePolicy>;
+    pub fn set(
+        &self,
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<(), SharedPolicyFull>;
+}
+/// Whether any file can have such a policy (`mbind`, or tmpfs `mpol=`).
+pub fn shared_policy_possible() -> bool;
+pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
+/// Told under the VMA transaction that the stack of address space `space` that
+/// began at `bottom` begins at `new_bottom`, so that its range policy grows too.
+pub type StackGrowthHook = fn(space: u64, bottom: u64, new_bottom: u64);
+pub fn install_stack_growth_hook(hook: StackGrowthHook);
+/// Allocations under a policy try one node at a time, nearest first: its
+/// default zone, then Dma32 above that zone's reserve; a node whose memory is
+/// all below 4 GiB begins with Dma32, also under a policy that only prefers
+/// it. When all nodes are full the error is
+/// `ReservePressure` with a ticket for the nearest one's reclaimer.
+/// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
+pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
+pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// A cache page was refused and the filesystem did not say why: ask for room
+/// where the task's policy, or its full memory cgroup, needs it.
+pub fn request_cache_room() -> Option<ReclaimTicket>;
+/// The page a private mapping of a file keeps: the mapping's policy.
+pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
+/// A page that `mmap` fills before the mapping is there: the policy `own` that
+/// the file has for it, else the task's.
+pub fn alloc_new_mapping_frame(
+    own: Option<RangePolicy>,
+    position: u64,
+    file: bool,
+) -> Result<PhysFrame, FrameAllocError>;
+/// Shared anonymous memory: the file's policy, else the task's.
+pub fn alloc_shared_anonymous_frame(
+    file: Option<RangePolicy>,
+    index: u64,
+) -> Result<PhysFrame, FrameAllocError>;
 /// Global Linux MPOL_WEIGHTED_INTERLEAVE ratios (valid weights 1..=255).
 pub fn interleave_weight(node: usize) -> Option<u8>;
 pub fn set_interleave_weight(node: usize, weight: u8) -> Result<(), ()>;
 pub fn interleave_node_at(mask: u64, weighted: bool, index: u64) -> usize;
+/// The node of `mask` nearest to `anchor`, itself first.
+pub fn nearest_node(mask: u64, anchor: usize) -> Option<usize>;
 pub fn interleave_auto() -> bool;
 pub fn set_interleave_auto(enabled: bool) -> Result<(), ()>;
 pub fn set_interleave_bandwidth(node: usize, bandwidth: u64) -> Result<(), ()>;
@@ -719,6 +777,7 @@ pub fn install_change_hook(f: fn(u32, bool)); // sysfs projection
 
 pub struct HugeRegion {
     pub base: VirtAddr,
+    pub index: u64, // which huge page of the mapped file `base` shows
     pub len: u64,
     pub perms: RegionPerms,
     pub size: HugeSize,
@@ -1229,9 +1288,11 @@ impl AddressSpace {
     /// `FileFaultError::NoOwner` → `Unmapped` (SIGSEGV);
     /// `FileFaultError::Bus` → `AddressSpaceError::Bus` — the file refused a
     /// mapped page (past EOF, out of space, I/O error; `VM_FAULT_SIGBUS`),
-    /// delivered as SIGBUS/BUS_ADRERR; `FileFaultError::NoMemory` →
-    /// `ReclaimPressure` (`VM_FAULT_OOM`: wait for reclaim, retry), or
-    /// `OutOfRange` when no reclaim can be requested. No failure backs the page.
+    /// delivered as SIGBUS/BUS_ADRERR; `FileFaultError::NoMemory(ticket)` →
+    /// `ReclaimPressure` (`VM_FAULT_OOM`: wait for reclaim, retry) with the
+    /// refused allocation's ticket, or without one for a cycle where the
+    /// mapping's policy puts the page, or `OutOfRange` when no reclaim can be
+    /// requested. No failure backs the page.
     /// `address_space_id` is the stable [`AddressSpace::identity`] of the
     /// faulting root, not an implicit "currently active" address space: a
     /// ptrace tracer may materialize a stopped tracee's FILE_DEMAND page while
@@ -2022,14 +2083,30 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Audit or migrate resident pages in a virtual range to a node mask.
+    /// Does any mapping, ordinary or hugetlb, reach into the range?
+    pub fn range_any_mapped(&self, base: VirtAddr, len: u64) -> bool;
+
+    /// Count the resident pages of a virtual range outside `keep_nodes`
+    /// (`Conform::Audit`), only those that cannot be moved
+    /// (`CountUnmovable`), or migrate them (`Move`) and count those left.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
         len: u64,
-        target_nodes: u64,
-        do_move: bool,
-    ) -> Result<usize, AddressSpaceError>;
+        keep_nodes: u64,
+        conform: Conform<'_>,
+    ) -> usize;
+}
+
+/// A page's first node and the mask to fall back on, from its address and, for
+/// a hugetlb page, its index in the mapped file.
+pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
+/// Try the page of a shared mapping on a node: whether it is there now.
+pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
+pub enum Conform<'a> {
+    Audit,
+    CountUnmovable,
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
 }
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared
@@ -3292,7 +3369,8 @@ breakdown. Modules in tree:
 - `atomic_pool.rs` — driver-side `AtomicPool<T>` fixed-capacity
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.
-- `context.rs` — `is_sleepable()`, `irqs_enabled()`,
+- `context.rs` — `is_sleepable()`, `irqs_enabled()`, `may_hold_spinlock()`
+  (IRQs off, and on aarch64 a held IRQ-safe lock too),
   `AllocContext` enum, debug assert at slab-alloc entry.
 
 Stage 2 / 4 still owe: domain tagging through `SlabOpts` and per-domain

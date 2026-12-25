@@ -34,6 +34,9 @@ pub fn install_all_hooks() {
     narf_scheduler::install_process_task_resolver(narf_userspace::handlers::pid_to_task_raw);
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_task_tid_resolver(narf_userspace::handlers::task_to_linux_tid_raw);
+    // Page cache, tmpfs and copy-on-write pages follow the task's memory
+    // policy and `cpuset.mems`.
+    narf_userspace::install_mempolicy_hooks();
     install_console_signal_hook();
     install_proc_hooks();
     install_proc_ext_hooks();
@@ -590,6 +593,7 @@ fn install_procfs_net_hooks() {
     // Builtin virtio leaf drivers claim bound mmio devices.
     narf_drivers_virtio::register_builtin_leaf_drivers();
 
+    pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_hooks(
         tcp_adapter,
         udp_adapter,

@@ -175,7 +175,10 @@ impl Mt76Iface {
                 *pending = self.next_ap_tx();
             }
             let result = boot_ap::step(pending.as_ref().map(Frame::payload));
-            if result.as_ref().is_ok_and(|(step, _)| step.transmitted) {
+            if result
+                .as_ref()
+                .is_ok_and(|(step, _)| step.transmitted || step.dropped)
+            {
                 *pending = None;
             }
             result
@@ -188,7 +191,8 @@ impl Mt76Iface {
                 return Err(map_error(error));
             }
         };
-        let progress = step.transmitted || !step.received.is_empty() || !events.is_empty();
+        let progress =
+            step.transmitted || step.dropped || !step.received.is_empty() || !events.is_empty();
         deliver_received_batch(
             step,
             |epoch| self.ap_receive_current(epoch),

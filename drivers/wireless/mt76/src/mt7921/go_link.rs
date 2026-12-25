@@ -25,8 +25,8 @@
 //!   capture stays open for the home station marks the GO `fenced`; it
 //!   renews again before its port reopens (`open_ap_capture`).
 //! - **TX completions.** `data_pending` entries carry `PendingOwner::Go`;
-//!   the home owner's waits credit a GO completion to the GO (`credit_go`)
-//!   and the GO's waits credit a station completion to the home link.
+//!   the home owner's waits retire a GO completion, whose TX status changes
+//!   nothing, and the GO's waits credit a station completion to the home link.
 //! - **Channel.** Same channel only: beside an associated home station the
 //!   GO requires the home grant's primary channel (no 6 GHz) and leaves the
 //!   device-global tuning to the home owner; beside an idle home station it
@@ -329,36 +329,6 @@ impl<B: Backend> Session<B> {
             _ => Some(completion),
         }
     }
-    /// Credit a GO entry's terminal status retired by a home-owner wait.
-    pub(super) fn credit_go(&mut self, status: u8) {
-        if let Some(owner) = self
-            .go
-            .as_mut()
-            .filter(|go| !go.swapped)
-            .and_then(|go| go.ap.as_mut())
-        {
-            if owner.tx_credit.len() < crate::mt7921::packet_tx::PIPELINE {
-                owner.tx_credit.push_back(status);
-            }
-        }
-    }
-    /// In the GO role: apply credited completions (a failure fails the GO
-    /// data path).
-    pub(super) fn settle_go_credit(&mut self) -> Result<(), Error> {
-        if !self.go_role() {
-            return Ok(());
-        }
-        while let Some(status) = self
-            .ap_owner
-            .as_mut()
-            .and_then(|owner| owner.tx_credit.pop_front())
-        {
-            if status != 0 {
-                return Err(Error::Rejected(status));
-            }
-        }
-        Ok(())
-    }
     /// In the GO role, the next copy for the AP receive loop: the GO's own
     /// demuxed copies first; a ring copy of the home station goes to the
     /// home `demuxed` queue.
@@ -523,7 +493,6 @@ impl<B: Backend> Session<B> {
             floor: 0,
             fenced: false,
             demuxed: alloc::collections::VecDeque::new(),
-            tx_credit: alloc::collections::VecDeque::new(),
         });
         role.stage(Stage::ApStart);
         role.boot_started = Some(role.backend.now_ns());

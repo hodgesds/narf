@@ -22,13 +22,16 @@
 //! ([`crate::iova`], Linux `iova.c`). Unmap is strict, as Linux
 //! `iommu.strict=1`: clear PTEs → backend IOTLB invalidation +
 //! completion wait → free IOVA → caller frees frames. `init` selects
-//! `Identity` unless the boot command line opts in with
-//! `iommu.passthrough=0`; AMD-Vi and Intel VT-d then bring up a hardware
+//! translated by default (Linux polarity, #4014): passthrough is the
+//! opt-in (`iommu=pt` / `iommu.passthrough=1`); AMD-Vi and Intel VT-d
+//! then bring up a hardware
 //! DMA backend and enter `PerDomain`. Entering `PerDomain` first blocks
 //! every requester ID nobody has attached ([`IommuHw::block_unattached`],
 //! Linux's blocking domain): attach is what grants DMA, not what restricts
-//! it. The default polarity is unchanged — translated-by-default awaits
-//! Daniel's scope/perf call on #1286; this is opt-in hardening only. Interrupt remapping
+//! it. Daniel's most-secure call (#4014) flipped the polarity: a
+//! backend that fails to come up leaves the outcome in
+//! [`per_domain_opt_in`] and DMA identity, stated in the boot log,
+//! never silently claimed translated. Interrupt remapping
 //! (`crate::irq_remap`, x86_64) is separate and on by default: `init`
 //! brings it up on VT-d or AMD-Vi whatever the DMA mode, unless
 //! `intremap=off`.
@@ -288,11 +291,12 @@ pub fn bus_mastering_refused() -> bool {
 /// `parse_ivrs`), inspects the first reported unit, and sets up
 /// identity-mapping mode.
 ///
-/// Opt-in only: with `iommu.passthrough=0` on the kernel command line, an
-/// supported platform whose devices have not yet been handed any DMA
-/// address starts the corresponding [`IommuHw`] backend and enters
-/// [`IommuMode::PerDomain`]; [`per_domain_opt_in`] reports the outcome.
-/// Without the switch DMA stays in identity mode. On x86_64 interrupt
+/// Translated by default (#4014): a supported platform whose devices
+/// have not yet been handed any DMA address starts the corresponding
+/// [`IommuHw`] backend and enters [`IommuMode::PerDomain`];
+/// [`per_domain_opt_in`] reports the outcome. Passthrough is the
+/// opt-in: `iommu=pt`, `iommu=off`, or `iommu.passthrough=1` keeps
+/// DMA in identity mode. On x86_64 interrupt
 /// remapping comes up either way (`crate::irq_remap::enable`), which on
 /// AMD-Vi enables the units with every DTE passing DMA through.
 ///
@@ -566,16 +570,34 @@ fn init_smmuv3(
     Ok(mode())
 }
 
-/// Boot switch for per-domain translation: Linux `iommu.passthrough=0`
-/// (default DMA domains instead of identity). Absent ⇒ [`IommuMode::Identity`].
+/// Boot switch for per-domain translation: Linux
+/// `iommu.passthrough=0` (default DMA domains instead of identity).
+/// Absent ⇒ translated (#4014); `iommu.passthrough=1` / `iommu=pt`
+/// is the passthrough opt-in.
 pub const PER_DOMAIN_CMDLINE_KEY: &str = "iommu.passthrough";
 
-/// Whether `cmdline` asks for per-domain translation (`iommu.passthrough=`
-/// `0` / `n` / `N` / `off`, the false spellings of Linux `kstrtobool`).
+/// Whether `cmdline` wants per-domain translation. Default `true`
+/// (Linux polarity); the last recognised polarity token wins:
+/// `iommu=pt` / `iommu=off` / `iommu.passthrough=` `1|y|Y|yes|on|true`
+/// opts out to identity, `iommu.passthrough=` `0|n|N|no|off|false`
+/// (the false spellings of Linux `kstrtobool`) opts back in.
 pub fn per_domain_requested_in(cmdline: &str) -> bool {
-    narf_boot::args::KernelCmdline::new(cmdline)
-        .value(PER_DOMAIN_CMDLINE_KEY)
-        .is_some_and(|v| matches!(v, "0" | "n" | "N" | "off"))
+    let mut requested = true;
+    for token in cmdline.split_whitespace() {
+        match token {
+            "iommu=pt" | "iommu=off" => requested = false,
+            _ => {
+                if let Some(v) = token.strip_prefix("iommu.passthrough=") {
+                    match v {
+                        "1" | "y" | "Y" | "yes" | "on" | "true" => requested = false,
+                        "0" | "n" | "N" | "no" | "off" | "false" => requested = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    requested
 }
 
 /// Outcome of the `iommu.passthrough=0` opt-in, for boot diagnostics.
@@ -583,7 +605,8 @@ pub fn per_domain_requested_in(cmdline: &str) -> bool {
 pub enum PerDomainOptIn {
     /// [`init`] has not run.
     Unknown,
-    /// Switch absent: identity mode, IOMMU hardware untouched.
+    /// Passthrough opted in (`iommu=pt` / `iommu.passthrough=1`):
+    /// identity mode, IOMMU hardware untouched for DMA.
     NotRequested,
     /// Silicon backend up, [`IommuMode::PerDomain`] active.
     Enabled,

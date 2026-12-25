@@ -169,6 +169,7 @@ mod ucounts;
 pub mod umh;
 pub mod user_task;
 pub mod vdso;
+mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
@@ -242,6 +243,7 @@ mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_new_inode_tests;
 mod abi_ns_root_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;
@@ -388,13 +390,13 @@ pub use handlers::{
     default_sync_signal_delivery, delegate_stack_admin_to_generic_socket,
     delegate_stack_admin_to_route_socket, exit_landing, hostname_init, init_per_task_state,
     install_address_space_for_task_lookup, install_address_space_lookup,
-    install_all_address_spaces_lookup, install_core_syscalls, install_signal_delivery_hook,
-    install_sync_signal_hook, install_task_id_lookup, nice_init, pgid_init, prctl_init,
-    publish_mempolicy_for_fault, release_external_shared_frame, restore_address_space_lookup,
-    retain_external_shared_frame, rlimit_init, sched_param_init, set_exit_landing, sid_init,
-    sigaction_init, sigaction_lookup, signal_delivery_hook, signal_init, signal_mask_for_delivery,
-    signal_mask_of, signal_pending_of, sync_signal_hook, umask_init, vector_to_signum,
-    SyncFaultInfo, SYNC_HW_BREAKPOINT,
+    install_all_address_spaces_lookup, install_core_syscalls, install_mempolicy_hooks,
+    install_signal_delivery_hook, install_sync_signal_hook, install_task_id_lookup, nice_init,
+    pgid_init, prctl_init, publish_mempolicy_for_fault, release_external_shared_frame,
+    restore_address_space_lookup, retain_external_shared_frame, rlimit_init, sched_param_init,
+    set_exit_landing, sid_init, sigaction_init, sigaction_lookup, signal_delivery_hook,
+    signal_init, signal_mask_for_delivery, signal_mask_of, signal_pending_of, sync_signal_hook,
+    umask_init, vector_to_signum, SyncFaultInfo, SYNC_HW_BREAKPOINT,
 };
 pub use loader::{
     apply_relocations, load_elf_bytes, load_elf_into_at, load_into, EntryPoint, LoadBytesError,
@@ -537,6 +539,7 @@ pub fn release_pid(pid: ProcessId) {
     // state, and a row left behind hands the next occupant of this pid a
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
+    handlers::cad_pid_released(raw);
     PID_IDR.lock().remove(raw);
 }
 
