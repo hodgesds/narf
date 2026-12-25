@@ -172,6 +172,13 @@ also consult upstream Linux GPL sources.
   transfer may be outstanding per endpoint (isochronous
   pipeline depth 1, unlike xHCI), and stale handles fail
   closed by generation after disconnect.
+  A descriptor holds at most 16 KiB on EHCI, 4 KiB on OHCI and one
+  packet on UHCI, in whole packets. A short packet ends a bulk or
+  interrupt read, and takes a control read to its status stage, on all
+  three kinds (Linux `qtd_fill`, `td_submit_urb`, `ed_halted`,
+  `uhci_fixup_short_transfer`). A split control or bulk transfer that
+  fails without a stall or is cancelled is followed by
+  `CLEAR_TT_BUFFER` to the hub.
   An unlinked queue head, its descriptors and its transfer buffers
   stay allocated until a running controller has let go of them:
   three frame boundaries on all three kinds, on EHCI also an

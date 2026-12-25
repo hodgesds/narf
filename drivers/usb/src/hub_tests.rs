@@ -680,7 +680,7 @@ kernel_test_in!("drivers/usb/hub", hub_nesting_ends_at_the_topology_limit);
 
 fn smoke_hub_tt_request_encodings() -> TestResult {
     // CLEAR_TT_BUFFER: bulk IN endpoint 2 of device 5 behind TT
-    // port 3. wValue = dir(1<<15) | bulk(2<<11) | ep(2<<7) | 5.
+    // port 3. wValue = dir(1<<15) | bulk(2<<11) | device(5<<4) | 2.
     let req = match clear_tt_buffer_request(5, 2, TtEndpointType::Bulk, true, 3) {
         Some(r) => r,
         None => return TestResult::Fail("valid CLEAR_TT_BUFFER refused"),
@@ -688,18 +688,18 @@ fn smoke_hub_tt_request_encodings() -> TestResult {
     if req.kind != RT_HOST_TO_DEV_CLASS_OTHER
         || req.code != REQ_CLEAR_TT_BUFFER
         || req.code != 8
-        || req.value != (1 << 15) | (2 << 11) | (2 << 7) | 5
+        || req.value != (1 << 15) | (2 << 11) | (5 << 4) | 2
         || req.index != 3
     {
         return TestResult::Fail("CLEAR_TT_BUFFER encoding wrong");
     }
     // Control OUT endpoint 0: only the device address remains.
     match clear_tt_buffer_request(1, 0, TtEndpointType::Control, false, 1) {
-        Some(r) if r.value == 1 && r.index == 1 => {}
+        Some(r) if r.value == 1 << 4 && r.index == 1 => {}
         _ => return TestResult::Fail("CLEAR_TT_BUFFER control encoding wrong"),
     }
-    // Refusals: unaddressed device, endpoint overflow, TT port 0.
-    if clear_tt_buffer_request(0, 1, TtEndpointType::Bulk, false, 1).is_some()
+    // Refusals: address overflow, endpoint overflow, TT port 0.
+    if clear_tt_buffer_request(128, 1, TtEndpointType::Bulk, false, 1).is_some()
         || clear_tt_buffer_request(5, 16, TtEndpointType::Bulk, false, 1).is_some()
         || clear_tt_buffer_request(5, 1, TtEndpointType::Bulk, false, 0).is_some()
     {
