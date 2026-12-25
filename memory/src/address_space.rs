@@ -1514,8 +1514,11 @@ fn resident_count(phys: &RegionBacking) -> u64 {
 /// snapshot: concurrent DMA into the pinned page after this point is the
 /// parent's, exactly as Linux's copy_present_page.
 fn copy_pinned_for_child(source: PhysAddr) -> Result<PhysAddr, AddressSpaceError> {
-    let frame =
-        crate::frame::alloc_user_frame_urgent().map_err(|_| AddressSpaceError::AllocationFailed)?;
+    // Under the region lock, so it cannot wait as `copy_present_page` does. Pinned
+    // pages are few: what is missing comes from the kernel's reserve.
+    let frame = crate::frame::alloc_user_frame_urgent()
+        .or_else(|_| crate::frame::alloc_frame())
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
     let copy = frame.start_address();
     // SAFETY: both frames are resident RAM reached through the kernel map; the
     // source is retained by its pin and the destination is exclusively ours.
@@ -15787,7 +15790,8 @@ impl AddressSpace {
     /// `Bus` if the owner of a shared file page refuses the store.
     /// Returns `Ok(())` if the split succeeded OR if the frame
     /// already had refcount 1 (sole owner — no split needed,
-    /// just regain WRITE).
+    /// just regain WRITE). `ReclaimPressure`: no page for the copy above the
+    /// `min` watermark; the caller waits for reclaim and tries again.
     ///
     /// The x86_64 #PF handler in `frame/src/x86_64/trap.rs` calls
     /// this routine on user-mode write-to-RO faults (P+W+U bits
@@ -15806,6 +15810,33 @@ impl AddressSpace {
         unsafe { self.cow_split_mode(vaddr, false) }
     }
 
+    /// [`Self::cow_split_mode`] outside a page fault (`get_user_pages`): waits for
+    /// memory as the fault does.
+    ///
+    /// # Safety
+    /// As [`Self::cow_split_mode`].
+    pub(crate) unsafe fn cow_split_waiting(
+        &self,
+        vaddr: VirtAddr,
+        force: bool,
+    ) -> Result<(), AddressSpaceError> {
+        let mut waits = 0;
+        loop {
+            // SAFETY: the caller's contract.
+            match unsafe { self.cow_split_mode(vaddr, force) } {
+                Err(AddressSpaceError::ReclaimPressure(ticket))
+                    if crate::reclaim::wait_to_retry(
+                        crate::FrameAllocError::ReservePressure(ticket),
+                        waits,
+                    ) =>
+                {
+                    waits += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// [`Self::cow_split_on_write`] with Linux's `FOLL_FORCE | FOLL_WRITE`
     /// admission (`check_vma_flags`: a forced write to a `!VM_WRITE` VMA is
     /// allowed when `is_cow_mapping`, i.e. any private mapping). `force`
@@ -15814,54 +15845,12 @@ impl AddressSpace {
     /// debugger plants a breakpoint without writing through to the frame the
     /// tracee's parent (or the vDSO master) still maps.
     ///
-    /// When the nodes the mapping's memory policy allows are full, this waits
-    /// for one reclaim cycle there if the caller may sleep.
-    ///
     /// # Safety
     /// As [`Self::cow_split_on_write`].
     pub(crate) unsafe fn cow_split_mode(
         &self,
         vaddr: VirtAddr,
         force: bool,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forwarded caller contract.
-        let first = unsafe { self.cow_split_attempt(vaddr, force, false) };
-        let Err(AddressSpaceError::ReclaimPressure(ticket)) = first else {
-            return first;
-        };
-        let pressure = crate::FrameAllocError::ReservePressure(ticket);
-        let _ = crate::reclaim::wait_to_retry(pressure, 0);
-        // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_attempt(vaddr, force, true) }
-    }
-
-    /// [`Self::cow_split_on_write`] for a page fault, which does its own
-    /// waiting: `ReclaimPressure` carries the ticket of a reclaim cycle on a
-    /// node the mapping's memory policy allows, and nothing has changed. After
-    /// the wait the fault asks again with `waited`, and that takes the copy from
-    /// any node before it fails.
-    ///
-    /// # Safety
-    /// As [`Self::cow_split_on_write`].
-    pub unsafe fn cow_split_for_fault(
-        &self,
-        vaddr: VirtAddr,
-        waited: bool,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_attempt(vaddr, false, waited) }
-    }
-
-    /// One try of [`Self::cow_split_mode`]; see [`Self::cow_split_for_fault`]
-    /// for `waited`.
-    ///
-    /// # Safety
-    /// As [`Self::cow_split_on_write`].
-    unsafe fn cow_split_attempt(
-        &self,
-        vaddr: VirtAddr,
-        force: bool,
-        waited: bool,
     ) -> Result<(), AddressSpaceError> {
         let splittable = |perms: RegionPerms| {
             if force {
@@ -15938,13 +15927,10 @@ impl AddressSpace {
             (ticket, old_phys)
         };
 
-        // A CoW break must not be refused at the `min` watermark: the faulting
-        // task already owns this shared page and is doing a legitimate write, so
-        // failing here would deliver a spurious SIGSEGV on writable memory.
-        // `AllocContext::UserReserve` stays `Movable` (frees in bulk on teardown)
-        // but may consume the reserve, matching Linux's CoW-break policy.
-        // The copy goes where the mapping's memory policy puts it.
-        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v, waited) {
+        // As `wp_page_copy`, the copy leaves the kernel its reserve, and goes where
+        // the mapping's memory policy puts it. The caller waits for reclaim and tries
+        // again: the page is there, so a shortage of memory is no reason for a signal.
+        let new_frame = match crate::mempolicy::alloc_cow_frame(self.identity(), v) {
             Ok(frame) => frame,
             Err(error) => {
                 let mut regions = self.regions.lock();
@@ -17069,10 +17055,10 @@ impl AddressSpace {
             // A clean shared file-cache page is read-only until its owner
             // records it dirty: the same call takes its write-notify path.
             // SAFETY: forwarded to the callees' documented contract.
-            if unsafe { self.cow_split_on_write(vaddr) }.is_err() {
+            if unsafe { self.cow_split_waiting(vaddr, false) }.is_err() {
                 return false;
             }
-            // SAFETY: cow_split_on_write just touched this region's page.
+            // SAFETY: cow_split_waiting just touched this region's page.
             match unsafe { self.remap_page(vaddr) } {
                 // Reclaim took the private copy: the write faults it back in,
                 // writable.
@@ -17163,7 +17149,7 @@ impl AddressSpace {
             // SAFETY: `pin_page` reports a shared page only for a live root,
             // which `self` keeps, and such a page came from the allocator
             // through a fork or a merge, so both and the direct map are up.
-            if unsafe { self.cow_split_mode(vaddr, true) }.is_err() {
+            if unsafe { self.cow_split_waiting(vaddr, true) }.is_err() {
                 return None;
             }
             // SAFETY: as above. Without a leaf the next access faults the

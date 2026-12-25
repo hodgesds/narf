@@ -213,10 +213,10 @@ pub fn init_watermarks(total_pages: usize) {
 pub fn init_watermarks_zoned(dma32_pages: usize, normal_pages: usize) {
     install_zone_watermarks(Zone::Dma32, dma32_pages as u64);
     install_zone_watermarks(Zone::Normal, normal_pages as u64);
-    // The lowmem reserve is sized from the Dma32 total; install the
+    // The lowmem reserve is sized from the Normal total; install the
     // auto size here so one boot call arms both the watermarks and the
     // reserve. The `lowmem_reserve=` cmdline override replaces it after.
-    init_lowmem_reserve(dma32_pages);
+    init_lowmem_reserve(normal_pages);
 }
 
 /// Install one zone's band from its total: `min` per [`zone_min_for`],
@@ -337,6 +337,13 @@ pub fn watermark_low_zone(zone: Zone) -> u64 {
 /// The `high` (stop-reclaim) free-page watermark for `zone`, or 0 if unconfigured.
 pub fn watermark_high_zone(zone: Zone) -> u64 {
     WMARK_HIGH[zone.index()].load(Ordering::Relaxed)
+}
+
+/// Test-only hook: install a raw `min` mark for `zone` and return the displaced
+/// one, which the caller must put back. `low` and `high` stay.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_swap_watermark_min(zone: Zone, pages: u64) -> u64 {
+    WMARK_MIN[zone.index()].swap(pages, Ordering::Relaxed)
 }
 
 /// Test-only hook: install a raw `high` mark for `zone` and return the
@@ -483,19 +490,17 @@ pub fn reclaim_goal_node_zone(node: usize, zone: Zone) -> usize {
 
 // ── Lowmem reserve (Linux `lowmem_reserve` analogue) ─────────────
 //
-// A higher-zone (Normal) allocation must not drain the low zone's
-// headroom: granting it is refused once the zone's free pages would
-// fall to or below `min + reserve` (Linux `mm/page_alloc.c:3653,3715`,
+// An allocation that could be served from Normal must not drain the low
+// zone's headroom: Dma32 refuses it once the zone's free pages would fall
+// to or below `min + reserve` (Linux `mm/page_alloc.c:3653,3715`,
 // `__zone_watermark_ok` with `lowmem_reserve`; `setup_per_zone_lowmem_reserve`,
-// `:6492`). The reserve is what stops ordinary allocations peppering
-// the low region — with zones split, a Normal allocation never takes a
-// Dma32 frame directly, but a masked allocation that could be served
-// from Normal must not take Dma32 frames below the reserve either, and
-// a Normal allocation must not consume Normal down to nothing while
-// the low zone's headroom is what DMA32 consumers will need next.
+// `:6492`). In its own zone an allocation has no such reserve to keep, as in
+// Linux, where `lowmem_reserve[Normal]` of the Normal zone is 0: user memory
+// stops there at `min`, and memory the kernel cannot do without goes below.
 //
 // Sizing (Phase 1 decision, design §6 item 1):
-// `reserve = max(64 MiB, Dma32_pages / 256)` — the 1/256 ratio is
+// `reserve = max(64 MiB, Normal_pages / 256)`: a share of the memory above
+// Dma32, whose requests it holds back — the 1/256 ratio is
 // Linux's `sysctl_lowmem_reserve_ratio` default (`mm/page_alloc.c:232`);
 // the 64 MiB floor is the design's own example for "enough for a wifi
 // card's rings + a QMI session". Sized for the ACTIVE device set
@@ -506,15 +511,14 @@ pub fn reclaim_goal_node_zone(node: usize, zone: Zone) -> usize {
 // unused compiled-in modules.
 //
 // Tunable via the `lowmem_reserve=<MiB>` boot cmdline (`0` or absent =
-// auto). A zone whose `min + reserve` covers its whole total is never
-// gated — the reserve must not make a tiny zone unusable.
+// auto).
 
 /// Boot cmdline key for the lowmem-reserve override, in MiB
 /// (`lowmem_reserve=<MiB>`; `0` = auto-sized).
 pub const LOWMEM_RESERVE_CMDLINE_KEY: &str = "lowmem_reserve";
 /// Floor on the lowmem reserve: 64 MiB in pages (4 KiB pages).
 pub const LOWMEM_RESERVE_FLOOR_PAGES: u64 = 16_384;
-/// `lowmem_reserve` ratio: reserve is at least `Dma32_pages / 256`
+/// `lowmem_reserve` ratio: reserve is at least `Normal_pages / 256`
 /// (Linux's `sysctl_lowmem_reserve_ratio` default).
 pub const LOWMEM_RESERVE_RATIO: u64 = 256;
 /// Parse clamp on `lowmem_reserve=<MiB>`: 1 TiB of reserve is already
@@ -531,22 +535,23 @@ pub fn lowmem_reserve_pages() -> u64 {
     LOWMEM_RESERVE_PAGES.load(Ordering::Relaxed)
 }
 
-/// Install the auto-sized reserve from the Dma32 total:
-/// `max(64 MiB, Dma32_pages / 256)`. Called by [`init_watermarks`];
+/// Install the auto-sized reserve from the memory above Dma32, whose requests it
+/// holds back (Linux `setup_per_zone_lowmem_reserve`):
+/// `max(64 MiB, Normal_pages / 256)`. Called by [`init_watermarks`];
 /// the cmdline override ([`set_lowmem_reserve_mib`]) replaces it after.
-pub fn init_lowmem_reserve(dma32_pages: usize) {
+pub fn init_lowmem_reserve(normal_pages: usize) {
     LOWMEM_RESERVE_PAGES.store(
-        LOWMEM_RESERVE_FLOOR_PAGES.max(dma32_pages as u64 / LOWMEM_RESERVE_RATIO),
+        LOWMEM_RESERVE_FLOOR_PAGES.max(normal_pages as u64 / LOWMEM_RESERVE_RATIO),
         Ordering::Relaxed,
     );
 }
 
 /// Boot-cmdline override for the lowmem reserve, in MiB. `0` re-derives
-/// the auto size from the live Dma32 total; any other value installs
+/// the auto size from the live Normal total; any other value installs
 /// exactly that many MiB (clamped to [`LOWMEM_RESERVE_MAX_MIB`]).
 pub fn set_lowmem_reserve_mib(mib: u64) {
     if mib == 0 {
-        init_lowmem_reserve(crate::frame::zone_total(Zone::Dma32));
+        init_lowmem_reserve(crate::frame::zone_total(Zone::Normal));
         return;
     }
     LOWMEM_RESERVE_PAGES.store(
@@ -568,40 +573,21 @@ pub fn reserve_headroom(zone: Zone) -> usize {
     (crate::frame::zone_free(zone) as u64).saturating_sub(min + lowmem_reserve_pages()) as usize
 }
 
-/// `true` when granting a `2^order`-page allocation from `zone` would
-/// leave its free pages at or below `min(zone) + reserve` — the
-/// lowmem-reserve refusal for higher-zone (Normal) allocations.
-/// Always `false` for Dma32: a DMA32 allocation may consume the
-/// reserve — it is theirs to use, and failing one for the reserve's
-/// sake would be the failure the reserve exists to prevent. Also
-/// `false` when the zone's `min + reserve` covers its whole total (a
-/// degenerate tiny zone the reserve would otherwise make unusable) and
-/// while watermarks are unset.
-pub fn zone_alloc_breaches_reserve(zone: Zone, order: u8) -> bool {
-    if zone != Zone::Normal {
-        return false;
-    }
+/// `true` when `zone` cannot give `2^order` pages without falling below its
+/// `min` watermark: `__zone_watermark_ok(z, order, min_wmark_pages(z), ..)` for
+/// an allocation without a claim on the reserves. `false` while watermarks are
+/// unset.
+pub fn zone_alloc_breaches_min(zone: Zone, order: u8) -> bool {
     let min = watermark_min_zone(zone);
-    if min == 0 {
-        return false;
-    }
-    // A zone smaller than its own reserve is never gated: blocking
-    // every allocation there would make the zone unusable rather than
-    // protected.
-    if min + lowmem_reserve_pages() >= crate::frame::zone_total(zone) as u64 {
-        return false;
-    }
-    reserve_headroom(zone) <= (1usize << order)
+    min != 0 && (crate::frame::zone_free(zone) as u64) < min + (1u64 << order)
 }
 
 /// `true` when a masked allocation that could be served from Normal
 /// must not take Dma32 frames: granting `2^order` pages from Dma32
 /// would leave its free pages at or below `min(Dma32) + reserve`.
-/// A true 32-bit request (no Normal leg) is never blocked by this —
-/// see [`zone_alloc_breaches_reserve`]: the reserve is the DMA32
-/// consumers' to use. `false` while watermarks are unset. Unlike
-/// [`zone_alloc_breaches_reserve`] there is deliberately no degenerate
-/// guard here: when `min + reserve` covers the whole Dma32 zone the
+/// A true 32-bit request (no Normal leg) is never blocked by this: the
+/// reserve is the DMA32 consumers' to use. `false` while watermarks are unset.
+/// There is no guard for a tiny zone: when `min + reserve` covers all of Dma32 the
 /// wide-mask request still has its Normal leg to take, so blocking the
 /// Dma32 leg costs it nothing — while letting it through would spend
 /// the very frames the reserve exists to keep for DMA32 consumers
@@ -972,13 +958,11 @@ pub fn under_min_watermark_zone(zone: Zone) -> bool {
     min != 0 && (crate::frame::zone_free(zone) as u64) < min
 }
 
-/// `true` when a userspace-backing allocation is refused right now: the zone that
-/// user memory comes from is down to its reserve, whatever another zone has
-/// free. Returns `false` (never blocks) when watermarks are unset. The OOM killer
-/// asks this before it kills.
+/// `true` when a userspace-backing allocation is refused right now, to keep the
+/// `min` watermark reserve for the kernel. Returns `false` (never blocks) when
+/// watermarks are unset. The OOM killer asks this before it kills.
 pub fn user_alloc_would_breach_reserve() -> bool {
-    let zone = crate::frame::default_zone();
-    zone_user_alloc_would_breach_reserve(zone) || zone_alloc_breaches_reserve(zone, 0)
+    zone_is_short(crate::frame::default_zone())
 }
 
 /// Whether an allocation of user memory that is limited to `constraint` is refused
@@ -991,15 +975,21 @@ pub fn user_memory_is_short(constraint: Constraint) -> bool {
     }
 }
 
-/// `true` when a userspace-backing allocation from `zone` must be
-/// refused to keep that zone's `min` reserve intact: granting one more
-/// page would drop the zone's free pages to or below its `min`.
-/// `false` when the zone's watermark is unset. The per-zone form of
-/// [`user_alloc_would_breach_reserve`], used by the zone-aware reserve
-/// gate.
-pub fn zone_user_alloc_would_breach_reserve(zone: Zone) -> bool {
-    let min = watermark_min_zone(zone);
-    min != 0 && (crate::frame::zone_free(zone) as u64) <= min
+/// `true` when a page of user memory asked from `zone` is refused, to keep the
+/// `min` watermark reserve for the kernel: `zone` has no page above its `min`,
+/// and Dma32 cannot help out.
+pub(crate) fn zone_is_short(zone: Zone) -> bool {
+    zone_alloc_breaches_min(zone, 0) && !(zone == Zone::Normal && dma32_can_stand_in(0))
+}
+
+/// Whether `2^order` pages of an ordinary allocation, which come from `Normal`,
+/// may be taken from Dma32: more is free there than its `min` and the lowmem
+/// reserve (`__zone_watermark_ok` with `lowmem_reserve`, for the next zone of
+/// the zonelist).
+pub(crate) fn dma32_can_stand_in(order: u8) -> bool {
+    crate::frame::default_zone() == Zone::Normal
+        && watermark_min_zone(Zone::Dma32) != 0
+        && !dma32_leg_blocked_by_reserve(order)
 }
 
 // ── kswapd/reaper kthread wake hook ────────────────────────────────

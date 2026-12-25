@@ -590,7 +590,7 @@ fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
         let start = position();
         let cache = narf_memory::alloc_cache_frame();
         let after_cache = position();
-        let shared = narf_memory::alloc_shared_anonymous_frame(None, 7);
+        let shared = narf_memory::frame::alloc_shmem_frame(None, 7);
         let after_shared = position();
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         let got = cache.is_ok() && shared.is_ok();
@@ -673,9 +673,9 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
         }
         let frames = [
             narf_memory::alloc_cache_frame(),
-            narf_memory::alloc_shared_anonymous_frame(None, 0),
+            narf_memory::frame::alloc_shmem_frame(None, 0),
             narf_memory::alloc_private_file_frame(u64::MAX, 0x1000),
-            narf_memory::alloc_new_mapping_frame(None, 0, true),
+            narf_memory::alloc_new_mapping_frame(None, 0),
         ];
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         // `MAP_POPULATE` of a private mapping of a tmpfs file that has a policy.
@@ -684,7 +684,7 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
             nodemask: nodes[0],
             home_node: u32::MAX,
         };
-        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0, true).map(node_of);
+        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0).map(node_of);
         if by_file != Ok(1) {
             return Err("a private copy filled at mmap ignored the file's own policy");
         }
