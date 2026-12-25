@@ -35,15 +35,16 @@ use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
 use super::{
     append_attr, build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
-    build_newroute, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in,
-    nlmsg_align, parse_hdr, rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6,
-    EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER,
-    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
+    build_newroute, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, nlmsg_align,
+    parse_hdr, rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT,
+    EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY,
+    NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
     RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID,
     RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
 use super::stats::{self, RTM_GETSTATS};
+use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
 use crate::prefix_trie as trie;
@@ -667,10 +668,16 @@ struct Dump<'a> {
 struct Place {
     devices: devices::Place,
     routes: trie::Place,
+    /// Before the rule with this priority and number.
+    rule: (u32, usize),
     /// Of a device's messages, or of a list: how many are done, or the number of
     /// the last one, and the last one itself.
     index: usize,
     last: Option<[u8; 16]>,
+    /// A device's neighbours, or those behind `last`, are next.
+    device: Option<alloc::string::String>,
+    /// The last id of a namespace.
+    nsid: Option<i32>,
     /// The first part of a listing with two is done.
     begun: bool,
 }
@@ -680,8 +687,11 @@ impl Default for Place {
         Self {
             devices: devices::Place::default(),
             routes: trie::Place::start_of(0),
+            rule: (0, 0),
             index: 0,
             last: None,
+            device: None,
+            nsid: None,
             begun: false,
         }
     }
@@ -929,8 +939,17 @@ fn dump_nsid(d: &mut Dump<'_>) -> Result<(), i32> {
         }
     }
     let target = d.target.as_ref().map(|(net, _)| net.net_ns_id);
-    let messages = nsid::dump(d.net_ns_id, target, d.seq);
-    d.push_rest(messages.into_iter(), 0)
+    loop {
+        let messages = nsid::dump(d.net_ns_id, target, d.seq, d.place.nsid);
+        if messages.is_empty() {
+            return Ok(());
+        }
+        for (id, message) in messages {
+            d.push(message, 0)?;
+            d.place.nsid = Some(id);
+        }
+        d.reader.cond_resched();
+    }
 }
 
 // ── RTM_GETLINK ─────────────────────────────────────────────────────────
@@ -1791,21 +1810,26 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         (dev_idx == 0 || ifindex as i32 == dev_idx) && (master_idx == 0 || master_idx == -1)
     };
     let family = d.family;
-    let links = enumerate_in(d.net_ns_id).0;
-    let mut messages = Vec::new();
-    if family == 0 || family == AF_INET {
-        // `neigh_dump_table` over `arp_tbl`: the table resolution uses, the
-        // one `/proc/net/arp` lists. `neigh_fill_info` carries NDA_LLADDR
-        // only for a NUD_VALID entry.
-        for entry in crate::arp_cache::snapshot_in(d.net_ns_id) {
-            let Some(link) = links.iter().find(|link| link.name == entry.iface) else {
-                continue;
-            };
-            if !keep(link.ifindex) {
-                continue;
-            }
+    let mut numbers = Numbers::new(d.net_ns_id);
+    // `neigh_dump_table` over `arp_tbl`: the table resolution uses, the
+    // one `/proc/net/arp` lists. `neigh_fill_info` carries NDA_LLADDR
+    // only for a NUD_VALID entry.
+    while (family == 0 || family == AF_INET) && !d.place.begun {
+        let last = d.place.last.map(|ip| [ip[0], ip[1], ip[2], ip[3]]);
+        let device = d.place.device.as_deref();
+        let next = crate::arp_cache::entries_from(d.net_ns_id, d.place.index, device, last);
+        let Some((at, device, entries)) = next else {
+            (d.place.index, d.place.last, d.place.begun) = (0, None, true);
+            break;
+        };
+        let ifindex = numbers.of(&device).filter(|ifindex| keep(*ifindex));
+        if d.place.device.as_deref() != Some(&*device) {
+            (d.place.device, d.place.last) = (Some(device), None);
+        }
+        d.place.index = at;
+        for (ip, state, mac) in entries {
             use crate::arp_cache::ArpState;
-            let (state, valid) = match entry.state {
+            let (state, valid) = match state {
                 ArpState::Incomplete => (NUD_INCOMPLETE, false),
                 ArpState::Reachable => (NUD_REACHABLE, true),
                 ArpState::Stale => (NUD_STALE, true),
@@ -1813,29 +1837,29 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                 ArpState::Probe => (NUD_PROBE, true),
                 ArpState::Failed => (super::NUD_FAILED, false),
             };
-            let message = build_newneigh(
-                &NeighInfo {
+            if let Some(ifindex) = ifindex {
+                let neigh = NeighInfo {
                     family: AF_INET,
-                    dst: &entry.ip,
-                    mac: valid.then_some(entry.mac),
-                    ifindex: link.ifindex,
+                    dst: &ip,
+                    mac: valid.then_some(mac),
+                    ifindex,
                     state,
                     flags: 0,
-                },
-                d.seq,
-                0,
-            );
-            messages.push(message);
-        }
-    }
-    if family == 0 || family == AF_INET6 {
-        for entry in crate::ipv6::ndp::neigh_list_in(d.net_ns_id) {
-            let Some(link) = links.iter().find(|link| link.name == entry.iface) else {
-                continue;
-            };
-            if !keep(link.ifindex) {
-                continue;
+                };
+                d.push(build_newneigh(&neigh, d.seq, 0), flags)?;
             }
+            let mut last = [0; 16];
+            last[..4].copy_from_slice(&ip);
+            d.place.last = Some(last);
+        }
+        d.reader.cond_resched();
+    }
+    while family == 0 || family == AF_INET6 {
+        let entries = crate::ipv6::ndp::neigh_list_from(d.net_ns_id, d.place.index, d.place.last);
+        if entries.is_empty() {
+            break;
+        }
+        for (at, entry) in entries {
             let state = match entry.state {
                 crate::ipv6::ndp::NeighState::Incomplete => NUD_INCOMPLETE,
                 crate::ipv6::ndp::NeighState::Reachable => NUD_REACHABLE,
@@ -1844,22 +1868,22 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                 crate::ipv6::ndp::NeighState::Probe => NUD_PROBE,
                 crate::ipv6::ndp::NeighState::Failed => super::NUD_FAILED,
             };
-            let message = build_newneigh(
-                &NeighInfo {
+            if let Some(ifindex) = numbers.of(&entry.iface).filter(|ifindex| keep(*ifindex)) {
+                let neigh = NeighInfo {
                     family: AF_INET6,
                     dst: &entry.ip,
                     mac: entry.mac,
-                    ifindex: link.ifindex,
+                    ifindex,
                     state,
                     flags: if entry.is_router { NTF_ROUTER } else { 0 },
-                },
-                d.seq,
-                0,
-            );
-            messages.push(message);
+                };
+                d.push(build_newneigh(&neigh, d.seq, 0), flags)?;
+            }
+            (d.place.index, d.place.last) = (at, Some(entry.ip));
         }
+        d.reader.cond_resched();
     }
-    d.push_rest(messages.into_iter(), flags)
+    Ok(())
 }
 
 // ── RTM_GETRULE ─────────────────────────────────────────────────────────
@@ -1867,20 +1891,30 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
 const FIB_RULE_HDR_LEN: usize = 12;
 
 /// `dump_rules`: the rules of `family` in their order.
-fn rule_messages(d: &Dump<'_>, family: u8, rules: &[crate::fib_rules::FibRule]) -> Vec<Vec<u8>> {
-    let nets = d.reader.nets();
-    let message = |rule: &crate::fib_rules::FibRule| {
-        let shown = rule::Shown {
-            family,
-            net_ns_id: d.net_ns_id,
-            followed: rules
-                .binary_search_by_key(&rule.target, |other| other.priority)
-                .is_ok(),
-            uid_to_user: &|uid: u32| nets.map_or(uid, |nets| nets.uid_to_user(uid)),
-        };
-        rule::build_newrule(rule, &shown, d.seq, 0)
-    };
-    rules.iter().map(message).collect()
+fn push_rules(
+    d: &mut Dump<'_>,
+    family: u8,
+    list: fn(u64, (u32, usize)) -> Vec<fib_rules::Shown>,
+) -> Result<(), i32> {
+    let reader = d.reader;
+    let uid_to_user = |uid: u32| reader.nets().map_or(uid, |nets| nets.uid_to_user(uid));
+    loop {
+        let rules = list(d.net_ns_id, d.place.rule);
+        if rules.is_empty() {
+            return Ok(());
+        }
+        for next in rules {
+            let shown = rule::Shown {
+                family,
+                net_ns_id: d.net_ns_id,
+                followed: next.followed,
+                uid_to_user: &uid_to_user,
+            };
+            d.push(rule::build_newrule(&next.rule, &shown, d.seq, 0), 0)?;
+            d.place.rule = next.behind;
+        }
+        reader.cond_resched();
+    }
 }
 
 /// `fib_nl_dumprule` / `fib_valid_dumprule_req` (net/core/fib_rules.c).
@@ -1908,18 +1942,16 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     match d.family {
         0 | AF_INET | AF_INET6 => {
-            let mut messages = Vec::new();
-            if d.family != AF_INET6 {
-                let rules = crate::route::fib_rules_in(d.net_ns_id);
-                messages.append(&mut rule_messages(d, AF_INET, &rules));
+            if d.family != AF_INET6 && !d.place.begun {
+                push_rules(d, AF_INET, crate::route::fib_rules_from)?;
+                (d.place.rule, d.place.begun) = ((0, 0), true);
             }
             if d.family != AF_INET {
-                let rules = crate::ipv6::route::fib_rules_in(d.net_ns_id);
-                messages.append(&mut rule_messages(d, AF_INET6, &rules));
+                push_rules(d, AF_INET6, crate::ipv6::route::fib_rules_from)?;
             }
             // LINUX-GAP: an AF_UNSPEC dump also walks the IPMR and IP6MR
             // rules_ops (their default rules), which NARF does not have.
-            d.push_rest(messages.into_iter(), 0)
+            Ok(())
         }
         // LINUX-GAP: `lookup_rules_ops` finds IPMR/IP6MR rule tables whose
         // default rules NARF does not model; the dump is empty.

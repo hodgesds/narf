@@ -50,7 +50,9 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
-use crate::fib_rules::{FibRule, RuleSet};
+#[cfg(any(test, feature = "kernel-test"))]
+use crate::fib_rules::FibRule;
+use crate::fib_rules::{RuleSet, Shown};
 use crate::netlink_route::{RTM_DELROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
@@ -748,7 +750,13 @@ pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
     crate::multipath::ports_count(true) || ROUTES.of(net_ns_id).lock().rules.is_changed()
 }
 
+/// [`RuleSet::list_from`] of the rules of namespace `net_ns_id`.
+pub(crate) fn fib_rules_from(net_ns_id: u64, place: (u32, usize)) -> Vec<Shown> {
+    ROUTES.of(net_ns_id).lock().rules.list_from(place)
+}
+
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
     ROUTES.of(net_ns_id).lock().rules.list()
 }

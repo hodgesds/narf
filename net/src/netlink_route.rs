@@ -4701,6 +4701,8 @@ mod tc;
 mod tests;
 
 #[cfg(any(test, feature = "kernel-test"))]
+mod dump_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rule_tests;

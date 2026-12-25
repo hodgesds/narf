@@ -51,7 +51,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::fib_rules::{RuleFlow, RuleSet, THIS_HOST};
+use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
 use crate::obj_memory::ObjMemory;
@@ -870,7 +870,13 @@ pub(crate) fn has_rules_in(net_ns_id: u64) -> bool {
     RULES_CHANGED.load(Ordering::Relaxed) && ROUTE_TABLE.of(net_ns_id).lock().rules.is_changed()
 }
 
+/// [`RuleSet::list_from`] of the rules of namespace `net_ns_id`.
+pub(crate) fn fib_rules_from(net_ns_id: u64, place: (u32, usize)) -> Vec<Shown> {
+    ROUTE_TABLE.of(net_ns_id).lock().rules.list_from(place)
+}
+
 /// The rules of namespace `net_ns_id` in their order, the default ones too.
+#[cfg(any(test, feature = "kernel-test"))]
 pub fn fib_rules_in(net_ns_id: u64) -> Vec<FibRule> {
     ROUTE_TABLE.of(net_ns_id).lock().rules.list()
 }
