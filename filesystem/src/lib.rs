@@ -1141,8 +1141,8 @@ pub enum FsError {
     Interrupted,
     /// A signal of the calling task, or the freezer, ended an interruptible
     /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
-    /// `read(2)` family runs the call again after the freeze and after a
-    /// handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
+    /// `read(2)` family and `ioctl(2)` run the call again after the freeze and
+    /// after a handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
     /// to `EINTR` where a call cannot be run again, as in Linux's
     /// `aio_rw_done`.
     Restart,

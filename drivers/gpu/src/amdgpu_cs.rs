@@ -90,7 +90,7 @@ use core::pin::Pin;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
-use narf_filesystem::killable::killable;
+use narf_filesystem::killable::{interruptible, killable};
 use narf_filesystem::FsError;
 
 use crate::amdgpu_uapi as uapi;
@@ -1078,6 +1078,63 @@ pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
     retire(card, &|ticket| engine.gone(ticket));
 }
 
+/// How long [`wait_gone`] lets an engine report its device lost before it
+/// takes the card for lost too. A recovery asked for by a fault first gets a
+/// task of its own and then the placement gate, which others hold for up to
+/// five seconds.
+const RESET_START_MS: u64 = 10_000;
+
+/// Wait until `jobs` are gone from card `card`'s hardware, however long that
+/// takes and however they end: `amdgpu_sync_wait` has no time limit and does
+/// not look at a fence's error. The caller holds no placement gate, which the
+/// reset that ends a hung job may need.
+///
+/// `NoDevice` once the card is lost, or its engine is and no reset brings a
+/// new one; `Restart` if the calling task has a signal to take or must freeze.
+pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
+    let mut lost = None;
+    loop {
+        crate::amdgpu_gem::ensure_placement_live(card)?;
+        // A reset begins before it withdraws the engine and ends after it
+        // registered the next one, so ask for it on both sides.
+        let reset = crate::amdgpu_ctx::in_reset();
+        let engine = submitter(card);
+        let reset = reset || crate::amdgpu_ctx::in_reset();
+        if let Some(engine) = engine {
+            let Some(&ticket) = jobs.iter().find(|&&t| !engine.gone(t)) else {
+                return Ok(());
+            };
+            let error = engine.error(ticket);
+            if error == Some(FsError::NoDevice) && !reset {
+                let now = narf_time::monotonic_ns();
+                let (since, polls) = lost.get_or_insert_with(|| {
+                    let cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(1);
+                    (now, cap)
+                });
+                if polls.tripped() || now.saturating_sub(*since) >= RESET_START_MS * 1_000_000 {
+                    return Err(FsError::NoDevice);
+                }
+            } else {
+                lost = None;
+            }
+            // The engine's own wait, while the job is healthy. Its end is not
+            // the job's: an error is reported before the hardware has stopped.
+            if error.is_none() {
+                let deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
+                let _ = interruptible(engine.wait(ticket, deadline))
+                    .await
+                    .ok_or(FsError::Restart)?;
+                if engine.gone(ticket) {
+                    continue;
+                }
+            }
+        } else if !reset {
+            return Err(FsError::NoDevice);
+        }
+        interruptible(nap()).await.ok_or(FsError::Restart)?;
+    }
+}
+
 /// Free what card `card` deferred for jobs `done` reports complete. A card's
 /// submitter calls this whenever it learns its engine's progress.
 pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {
@@ -1280,7 +1337,7 @@ pub async fn dispatch_async(
         let mut queued = false;
         let result = dispatch_on(card, engine.as_ref(), cmd, arg, open, &mut queued).await;
         let reset = engine.is_none_or(|engine| engine.resetting());
-        if !cs || queued || !reset || result.is_ok() {
+        if !cs || queued || !reset || matches!(result, Ok(_) | Err(FsError::Restart)) {
             return result;
         }
         drop(lock_serving(card).await?);
@@ -1492,7 +1549,18 @@ async fn dispatch_on(
     retired
         .try_reserve_exact(locked.len())
         .map_err(|_| FsError::OutOfMemory)?;
-    let mut admission = admit_submission(card, vm, &locked, started).await?;
+    // An edit of this address space that waits for its jobs keeps new ones
+    // out, as the reservation of the VM's root does in Linux.
+    let mut started = started;
+    let mut admission = loop {
+        if vm.edits_done().await? {
+            started = narf_time::monotonic_ns();
+        }
+        let admission = admit_submission(card, vm, &locked, started).await?;
+        if !vm.editing() {
+            break admission;
+        }
+    };
     deps.append(&mut admission.implicit);
     for object in &listed {
         if engine.resetting() {

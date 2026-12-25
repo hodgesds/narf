@@ -2673,6 +2673,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
 
     match ioctl_result {
         Ok(rc) => ctx.set_return(SyscallReturn::ok(rc)),
+        // Nothing was done yet: freeze if the task has to, then run the ioctl
+        // again from its original arguments, or -EINTR (`-ERESTARTSYS`).
+        Err(narf_filesystem::FsError::Restart) => {
+            handler_sys_read::restart_read(ctx);
+        }
         Err(narf_filesystem::FsError::Unsupported) => {
             // Recognised DRM feature ioctls use EOPNOTSUPP when the driver
             // lacks the advertised feature. They must not fall through to
