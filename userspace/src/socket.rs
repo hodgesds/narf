@@ -12944,7 +12944,7 @@ impl SocketFile {
                                     }
                                 });
                             if claimed {
-                                self.inet_tcp_release_port();
+                                self.tcp_unclaim_port(src_port);
                             }
                             if let Some(result) = unheard {
                                 return result;
@@ -12985,7 +12985,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet_tcp_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }
@@ -14490,7 +14490,7 @@ impl SocketFile {
                             }
                         });
                         if claimed {
-                            self.inet6_release_port();
+                            self.tcp_unclaim_port(src_port);
                         }
                         if let Some(result) = unheard {
                             return result;
@@ -14527,7 +14527,7 @@ impl SocketFile {
                     });
                 if let Some(result) = unheard {
                     if claimed {
-                        self.inet6_release_port();
+                        self.tcp_unclaim_port(src_port);
                     }
                     return result;
                 }

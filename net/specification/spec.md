@@ -1946,9 +1946,9 @@ A TCP connection of a host to itself (127.0.0.0/8, `::1`, an IPv6 address of its
 own, an IPv4 one that a socket listens on) joins two sockets without segments. The hooks of `lo`
 see its handshake (`loopback_handshake_passes`): the SYN and the SYN-ACK, or the
 reset where nothing listens on 127.0.0.0/8 or an IPv6 address of the host, each
-out and in. When one of them is dropped, nobody hears the SYN: it is sent `TCP_SYNCNT` times more, to the hooks
-only, and the connect is `ETIMEDOUT`, or `EINPROGRESS` first in a socket that
-does not block. The rules so decide once for the connection. What Linux does for
+out and in. When one of them is dropped, nobody hears the SYN: it is sent again
+as any unanswered SYN is, to the hooks only, and the connect is `ETIMEDOUT`, or
+`EINPROGRESS` first in a socket that does not block. The rules so decide once for the connection. What Linux does for
 each segment does not happen: no rule counts or limits the ACK, data and FIN of
 such a connection, a rule added later does not stop it, one taken away later does
 not complete a connect that is already waiting, and connection tracking forgets

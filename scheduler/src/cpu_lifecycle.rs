@@ -185,6 +185,8 @@ pub fn cpu_take_offline(
     // `rcutree_migrate_callbacks`: what it retired waits on here.
     narf_rcu::migrate_callbacks(id as usize);
     policy::notify_cpu_state(cpu, CpuState::Offline, None);
+    // It halted while it drained; now it does the work that was left to it.
+    crate::resched_remote(id);
     Ok(())
 }
 
