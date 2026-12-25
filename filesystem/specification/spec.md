@@ -949,6 +949,10 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::Restart: a signal or the freezer ended an interruptible wait
+// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read. The
+// read(2) family runs the call again, or returns EINTR after a handler
+// without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
 
@@ -1355,9 +1359,13 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 ```
 
 `DirOps::create_with_attrs` publishes a new inode with the requested owner and
-mode as one create operation when the backend supports it. The default adapts
-legacy backends by creating first and applying both metadata updates; tmpfs /
-`MemFs` initialises the inode and its quota charge atomically before insertion.
+mode, both there before the name is (`inode_init_owner` before `d_instantiate`):
+no other task sees the file with another owner or mode. Every filesystem that
+keeps either for each file implements it; tmpfs / `MemFs` also charge the quota
+of the owner, and a FUSE server gets the mode in `FUSE_CREATE` and gives the
+owner itself. The default is for a filesystem that keeps neither: it creates
+first, and if the owner or the mode is then refused, it removes the file and
+reports the refusal.
 `MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
 0755: `execve` refuses a file without an x bit to everybody.
 
@@ -2932,7 +2940,9 @@ from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
 description is missing or incomplete. `cpu<N>/cpu_capacity` is
 `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+registers the CPU recorded, by the first of which perf finds its event tables;
+`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -3859,6 +3869,9 @@ matching Linux's connection-level timeout behavior.
   `FUSE_INTERRUPT` unless a signal already did; late replies are ignored.
 - Directory traffic uses `OPENDIR`, `READDIR`, and `RELEASEDIR`, which
   are distinct from regular-file `OPEN` and `RELEASE`.
+- `FUSE_CREATE` carries the mode of the new file, less the umask, and the
+  flags `O_RDWR | O_CREAT | O_EXCL`; no `FUSE_SETATTR` follows it. A server
+  that answers it with `ENOSYS` gets `FUSE_MKNOD` from then on.
 - The bridge supports lookup, getattr/setattr, create, mknod, mkdir,
   unlink, rmdir, same- and cross-directory rename/link, symlink, open, read,
   write, flush, fsync/fdatasync, extended attributes, access checks,
@@ -4443,6 +4456,9 @@ are installed. That completed projection begins or extends the bounded udev
 replay window and queues one canonical `add` uevent per interface before PID 1,
 so a later systemd-udevd initializes every link before NetworkManager evaluates
 it.
+An event takes its variables from the lines of the device's `uevent` attribute.
+`uevent::uevent_value(text)` makes a string that a device, its firmware or user
+space supplied (an input or HID device's name, an ACPI ID) a value of one line.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` and `iflink` (the rtnetlink ifindex udev keys its database on),
 `type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
@@ -4522,9 +4538,13 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
-On aarch64, `cpu` publishes `format/event` (the 16-bit architectural event
-number) and `events/*` aliases for cycles, instructions, cache-miss,
-branch and branch-miss only when the corresponding PMCEID bit is set.
+On aarch64 each PMU of `narf_arch::aarch64::pmu::pmus` has a directory under
+its own name (`armv8_pmuv3`, `armv8_cortex_a53`, `armv8_pmuv3_0`, ...; there is
+no `cpu`) with its `type`, `cpus` (the CPUs it counts on), `format/{event,long,
+rdpmc,threshold,threshold_compare,threshold_count}`, `events/*` for the entries
+of `armv8_pmuv3_event_attrs` whose PMCEID bit is set, and `caps/{slots,
+bus_slots,bus_width,threshold_max}` from `PMMIR_EL1`. `caps/branches` is absent,
+as on Linux without a branch record buffer in use.
 `narf_trace` publishes Linux tracepoint type 2 and a 64-bit `id` config
 field for authoritative typed-event or dynamic-probe IDs.
 
@@ -4999,6 +5019,10 @@ impl PerfCallchainUser {
 `kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
 `callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
 is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
+
+`kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
+boots 0) lets user space read the counters of events that ask for it
+(`userspace/` §3.1, `armv8_pmu_sysctl_table`).
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata

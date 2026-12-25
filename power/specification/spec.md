@@ -766,21 +766,25 @@ pub enum SuspendOutcome { WokeUp(Cause), Aborted(Reason) }
 
 Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 
-1. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
+1. Tell the kernel threads that must stop first (`SleepNotifiers`, Linux's PM
+   notifiers): the hwrng feeder finishes its read and starts no other.
+   Hibernation does the same before its filesystem sync, and
+   `software_resume` before it reads the image (`PM_RESTORE_PREPARE`).
+2. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
    suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
-2. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
+3. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
    (`freeze_kernel_threads`).
-3. Suspend every device (`device_pm`, reverse registration order).
-4. Save the remaining CPU state, suspend the timekeeper and enter the
+4. Suspend every device (`device_pm`, reverse registration order).
+5. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
    until then, and a wakeup event that has come by then ends the suspend.
-5. On wake: restore the arch state, interrupt remapping and the IOAPIC
+6. On wake: restore the arch state, interrupt remapping and the IOAPIC
    entries saved before the sleep (`ioapic_resume`), resume the timekeeper
    with the length of the sleep, restart the HPET and its tick broadcast
-   (`timer_pump::resume`), then the devices, and undo steps 2 and 1.
+   (`timer_pump::resume`), then the devices, and undo steps 3, 2 and 1.
 
-The synchronous entries `suspend` and `suspend_to_idle` start at step 3. A
-wakeup event during any of steps 1 to 3 (`pm_wakeup_pending()`) aborts the
+The synchronous entries `suspend` and `suspend_to_idle` start at step 4. A
+wakeup event during any of steps 2 to 4 (`pm_wakeup_pending()`) aborts the
 suspend.
 
 **Time.** CLOCK_MONOTONIC stands still during the sleep and CLOCK_BOOTTIME and

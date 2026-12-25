@@ -539,6 +539,28 @@ kernel_test_in!(
     smoke_nl80211_attribute_and_security_validation
 );
 
+/// `nl80211_policy` for `NL80211_ATTR_IFNAME`.
+fn smoke_nl80211_interface_name_attribute() -> TestResult {
+    let cases: [(&[u8], Result<&str, i32>); 6] = [
+        (b"p2p-wlan0-0\0", Ok("p2p-wlan0-0")),
+        (b"wlan1\0x\0", Ok("wlan1")),
+        (b"fifteen-bytes-x\0", Ok("fifteen-bytes-x")),
+        (b"wlan1", Err(EINVAL)),
+        (b"sixteen-bytes-xx\0", Err(EINVAL)),
+        (b"wlan1\0-and-more-bytes\0", Err(ERANGE)),
+    ];
+    for (raw, want) in cases {
+        if interface_name(&[(4, raw)]) != want {
+            return TestResult::Fail("NL80211_ATTR_IFNAME read wrong");
+        }
+    }
+    if interface_name(&[]) != Err(EINVAL) {
+        return TestResult::Fail("a request without a name not -EINVAL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/nl80211", smoke_nl80211_interface_name_attribute);
+
 fn smoke_nl80211_authority_and_scan_completion() -> TestResult {
     let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
         name: "nlwifi-test",

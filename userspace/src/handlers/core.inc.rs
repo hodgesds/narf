@@ -3152,7 +3152,8 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::BadChecksum => 74, // EBADMSG
                         narf_filesystem::FsError::NameTooLong => 36, // ENAMETOOLONG
                         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-                        narf_filesystem::FsError::Interrupted => 4, // EINTR
+                        narf_filesystem::FsError::Interrupted
+                        | narf_filesystem::FsError::Restart => 4, // EINTR
                         narf_filesystem::FsError::NoKey => 126, // ENOKEY
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::NoSpace => 28,
@@ -4717,23 +4718,19 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
     }
 }
 
-/// The node that a filesystem made, `None` for one that could not, or the
-/// errno where it says that the caller may not or that the name was taken
-/// since it was looked up.
+/// The node that a filesystem made, `None` for one that has no such nodes, or
+/// the errno it refuses with: EEXIST for a name that was taken since it was
+/// looked up.
 fn made_or_refused(
     made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
 ) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
     match made {
         Some(Ok(node)) => Ok(Some(node)),
-        Some(Err(
-            error @ (narf_filesystem::FsError::PermissionDenied
-            | narf_filesystem::FsError::OperationNotPermitted
-            | narf_filesystem::FsError::Overflow),
-        )) => Err(copy_fs_errno(error)),
         Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
             Err(EEXIST)
         }
-        _ => Ok(None),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(None),
+        Some(Err(error)) => Err(copy_fs_errno(error)),
     }
 }
 
@@ -4757,6 +4754,15 @@ fn mknod_create(
     }
     // S_IFDIR never reaches here: `may_mknod` rejected it with -EPERM above,
     // as Linux does. mkdir(2) is the only way to create a directory.
+    // `inode_init_owner` and `posix_acl_create`, for every type: a setgid
+    // parent hands down its group.
+    let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
+    // `vfs_mknod` makes a regular file through `->create`, as open(2) does.
+    let create = || {
+        let (perms, uid, gid) = (inherited.mode, inherited.uid, inherited.gid);
+        made_or_refused(poll_blocking(parent.create_with_attrs(&leaf, perms, uid, gid)))
+    };
+    let is_device_or_fifo = fmt == S_IFCHR || fmt == S_IFBLK || fmt == S_IFIFO;
     // The created node handle, so the requested mode can be persisted below.
     let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = if fmt == S_IFCHR
         || fmt == S_IFBLK
@@ -4773,7 +4779,7 @@ fn mknod_create(
             narf_filesystem::FileType::Special
         };
         match made_or_refused(poll_blocking(parent.mknod(&leaf, file_type, dev))) {
-            Ok(None) => made_or_refused(poll_blocking(parent.create(&leaf))),
+            Ok(None) => create(),
             made => made,
         }
     } else if fmt == S_IFIFO {
@@ -4789,7 +4795,7 @@ fn mknod_create(
             0,
         )))
     } else {
-        made_or_refused(poll_blocking(parent.create(&leaf)))
+        create()
     };
     match node {
         Err(errno) => errno_ret(errno),
@@ -4803,13 +4809,11 @@ fn mknod_create(
             // (`st_mode & 0777 == 0600`) it created it with; and the DAC open
             // check needs the owner set so the non-root creator can reopen its
             // own 0600 pipe.
-            // `shmem_mknod` -> `shmem_get_inode` -> `inode_init_owner`: a
-            // setgid parent hands down its group. A device node or FIFO in
-            // a shared group directory has to land in that group like
-            // anything else.
-            let inherited = inherit_acls_from_parent(parent, (mode & 0o7777) as u16, false);
-            let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
-            let _ = poll_blocking(n.set_perms(inherited.mode));
+            // A regular file was born with both.
+            if is_device_or_fifo {
+                let _ = poll_blocking(n.set_owners(inherited.uid, inherited.gid));
+                let _ = poll_blocking(n.set_perms(inherited.mode));
+            }
             if let Some(blob) = inherited.access.as_ref() {
                 let _ = poll_blocking(n.set_xattr(
                     narf_filesystem::AclType::Access.xattr_name(),
@@ -5760,6 +5764,8 @@ fn rename_errno(e: narf_filesystem::FsError) -> u64 {
         FsError::NoKey => -narf_lib::errno::ENOKEY,
         FsError::OutOfMemory => -ENOMEM,
         FsError::ArgumentListTooLong => -E2BIG,
+        // The new name, longer than the filesystem has room for.
+        FsError::NameTooLong => -ENAMETOOLONG,
         // "everything else → EPERM", per the doc comment above.
         _ => -EPERM,
     };
@@ -6553,6 +6559,7 @@ fn link_impl(
                 | narf_filesystem::FsError::Corrupted
                 | narf_filesystem::FsError::BadChecksum
                 | narf_filesystem::FsError::NoSpace
+                | narf_filesystem::FsError::NameTooLong
                 | narf_filesystem::FsError::PermissionDenied
                 | narf_filesystem::FsError::OperationNotPermitted
                 | narf_filesystem::FsError::Overflow
@@ -7177,7 +7184,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::BadChecksum => EBADMSG,
         narf_filesystem::FsError::NameTooLong => ENAMETOOLONG,
         narf_filesystem::FsError::Canceled => 125, // ECANCELED
-        narf_filesystem::FsError::Interrupted => EINTR,
+        narf_filesystem::FsError::Interrupted | narf_filesystem::FsError::Restart => EINTR,
         narf_filesystem::FsError::NoKey => narf_lib::errno::ENOKEY,
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::Deadlock => EDEADLK,
@@ -14160,6 +14167,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             handler_sys_read::wait_for_message(ctx, &endpoint);
             return;
         }
+        Err(narf_lib::errno::ERESTARTSYS) => {
+            handler_sys_read::restart_read(ctx);
+            return;
+        }
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
@@ -14257,7 +14268,8 @@ fn begin_write_at(
 /// `count` bytes, the length of `iovecs`, through a descriptor whose access
 /// mode and `rw_verify_area` the caller has checked. An `io_submit(2)` PREADV
 /// or PWRITEV is the same transfer, so it runs here too. The result is where
-/// the transfer started and the bytes moved, or a positive errno.
+/// the transfer started and the bytes moved, or a positive errno;
+/// `ERESTARTSYS` is the caller's to act on.
 fn transfer_iovecs_at(
     task: u64,
     endpoint: &CopyFdEndpoint,
@@ -14394,6 +14406,9 @@ fn transfer_iovecs_at(
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
                 return Err(EAGAIN);
+            }
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                return Err(narf_lib::errno::ERESTARTSYS);
             }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 if endpoint.epipe_raises_sigpipe() {
