@@ -4196,9 +4196,12 @@ fn serve_fuse_root() {
         let Some(header) = pod_from_bytes::<FuseInHeader>(&request) else {
             return;
         };
-        if header.opcode != FuseOpcode::Getattr as u32 {
-            continue;
-        }
+        // It has no open directories (`-ENOSYS`).
+        let error = match header.opcode {
+            opcode if opcode == FuseOpcode::Getattr as u32 => 0,
+            opcode if opcode == FuseOpcode::OpenDir as u32 => -38,
+            _ => continue,
+        };
         let body = pod_as_bytes(&FuseAttrOut {
             attr: FuseAttr {
                 ino: header.nodeid,
@@ -4208,9 +4211,14 @@ fn serve_fuse_root() {
             },
             ..Default::default()
         });
+        let body = if error == 0 {
+            body
+        } else {
+            alloc::vec::Vec::new()
+        };
         let mut reply = pod_as_bytes(&FuseOutHeader {
             len: (core::mem::size_of::<FuseOutHeader>() + body.len()) as u32,
-            error: 0,
+            error,
             unique: header.unique,
         });
         reply.extend_from_slice(&body);

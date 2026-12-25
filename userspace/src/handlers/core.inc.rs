@@ -2926,6 +2926,7 @@ fn open_impl_reserved(
                 ctx.set_return(errno_ret(EISDIR)); // -EISDIR
                 return;
             }
+            let mut dirops = dirops;
             // An `O_PATH` open has neither `may_open`'s permission check nor
             // `security_file_open`.
             if flags & O_PATH == 0 {
@@ -2941,6 +2942,13 @@ fn open_impl_reserved(
                         return;
                     }
                 }
+                dirops = match open_served_dir(dirops, flags) {
+                    Ok(opened) => opened,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                };
             }
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
@@ -3581,6 +3589,13 @@ fn open_impl_reserved(
     // like a directory — read/write are rejected, getdents64 rides `as_dir`,
     // and poll reports NOT readable (so epoll never spuriously wakes on it).
     let ops = if let Some(dirops) = ops.as_dir() {
+        let dirops = match open_served_dir(dirops, flags) {
+            Ok(opened) => opened,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
         alloc::sync::Arc::new(DirFdFile { dir: dirops }) as Arc<dyn narf_filesystem::FileOps>
     } else {
         ops
@@ -3708,6 +3723,23 @@ pub(crate) fn open_served_file(
         ),
     };
     Ok(opened.unwrap_or(ops))
+}
+
+/// [`open_served_file`] for a directory.
+#[inline(never)]
+fn open_served_dir(
+    dir: Arc<dyn narf_filesystem::DirOps>,
+    flags: u64,
+) -> Result<Arc<dyn narf_filesystem::DirOps>, i64> {
+    let opened = match dir.open_dir(served_open_flags(flags)) {
+        None => None,
+        Some(opened) => Some(
+            poll_blocking(opened)
+                .ok_or(EIO)?
+                .map_err(copy_fs_errno)?,
+        ),
+    };
+    Ok(opened.unwrap_or(dir))
 }
 
 /// `may_open`'s `inode_permission(idmap, inode, acc_mode)`: the mode bits,

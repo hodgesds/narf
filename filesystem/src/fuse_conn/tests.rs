@@ -1298,3 +1298,119 @@ fn smoke_fs_fuse_writeback_cache_delays_writes() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_writeback_cache_delays_writes);
+
+/// `fuse_readdir`: what a listing says of the entries need not be looked up, and
+/// with FOPEN_CACHE_DIR the listing itself is asked for once, until a name in the
+/// directory changes. FUSE_CACHE_SYMLINKS does the same for a symlink.
+fn smoke_fs_fuse_listings_and_links_are_kept() -> TestResult {
+    use core::cell::{Cell, RefCell};
+    const NAMES: [&str; 3] = ["a", "link", "c"];
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let flags = FuseInitFlag::DoReaddirplus as u64
+            | FuseInitFlag::ReaddirplusAuto as u64
+            | FuseInitFlag::ParallelDirops as u64
+            | FuseInitFlag::CacheSymlinks as u64;
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        let fs = FuseFs::new("fuse-list", Arc::clone(&conn));
+        let root = fs.root();
+        let left = Cell::new(3);
+        let asked: RefCell<Vec<(u32, u64)>> = RefCell::new(Vec::new());
+        let released = Cell::new(0);
+        let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            let plus = is(FuseOpcode::ReadDirPlus);
+            Some(Ok(if is(FuseOpcode::OpenDir) {
+                pod_as_bytes(&FuseOpenOut {
+                    fh: 5,
+                    open_flags: FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
+                    padding: 0,
+                })
+            } else if plus || is(FuseOpcode::ReadDir) {
+                let input: FuseReadIn = pod_from_bytes(body)?;
+                asked.borrow_mut().push((header.opcode, input.offset));
+                let mut out = Vec::new();
+                for (index, name) in NAMES.iter().enumerate().take(left.get()) {
+                    if (index as u64) < input.offset {
+                        continue;
+                    }
+                    let link = *name == "link";
+                    let format = if link { S_IFLNK } else { S_IFREG };
+                    let mut entry_out = entry_of(index as u64 + 2, format | 0o644);
+                    (entry_out.entry_valid, entry_out.attr_valid) = (1000, 1000);
+                    let dirent = FuseDirent {
+                        ino: 9,
+                        off: index as u64 + 1,
+                        namelen: name.len() as u32,
+                        type_: if link { 10 } else { 8 },
+                    };
+                    out.extend(match plus {
+                        true => pod_as_bytes(&FuseDirentPlus { entry_out, dirent }),
+                        false => pod_as_bytes(&dirent),
+                    });
+                    out.extend(name.as_bytes());
+                    out.resize(fuse_dirent_align(out.len()), 0);
+                }
+                out
+            } else if is(FuseOpcode::Readlink) {
+                b"target".to_vec()
+            } else if is(FuseOpcode::ReleaseDir) {
+                released.set(released.get() + 1);
+                Vec::new()
+            } else if is(FuseOpcode::Unlink) {
+                left.set(2);
+                Vec::new()
+            } else {
+                return None;
+            }))
+        };
+        let list = |max: usize| -> Result<Vec<String>, &'static str> {
+            let open = root.open_dir(0).ok_or("nothing to open")?;
+            let dir = serve(&conn, open, &server)?.map_err(|_| "opendir failed")?;
+            let stream = crate::DirStream::new();
+            let (mut names, mut pos) = (Vec::new(), crate::DIR_POS_FIRST);
+            loop {
+                let some = dir.readdir_stream_async(&stream, pos, max);
+                let some = serve(&conn, some, &server)?.map_err(|_| "a listing failed")?;
+                let Some(last) = some.last() else {
+                    return Ok(names);
+                };
+                pos = last.next;
+                names.extend(some.into_iter().map(|entry| entry.name));
+            }
+        };
+        check(list(100)? == NAMES, "the listing is not the server's")?;
+        let (plus, plain) = (FuseOpcode::ReadDirPlus as u32, FuseOpcode::ReadDir as u32);
+        check(
+            *asked.borrow() == [(plus, 0), (plain, 3)],
+            "the attributes were asked for elsewhere than at the start",
+        )?;
+        let link = poll_once(root.lookup_async("link").as_mut());
+        let Poll::Ready(Ok(link)) = link else {
+            return Err("a name that was listed had to be looked up");
+        };
+        let mut target = [0u8; 16];
+        let read = serve(&conn, link.read(0, &mut target), &server)?;
+        check(
+            read == Ok(6) && target.starts_with(b"target"),
+            "wrong target",
+        )?;
+        let read = poll_once(link.read(0, &mut target).as_mut());
+        check(read == Poll::Ready(Ok(6)), "a symlink was read twice")?;
+
+        // The listing is all here, for a caller that takes it one by one too.
+        asked.borrow_mut().clear();
+        check(
+            list(100)? == NAMES && list(1)? == NAMES && asked.borrow().is_empty(),
+            "a listing that is here was asked for",
+        )?;
+        let unlink = serve(&conn, root.unlink("c"), &server)?;
+        check(
+            unlink == Ok(()) && list(100)? == NAMES[..2] && !asked.borrow().is_empty(),
+            "a listing outlasted a change of the directory",
+        )?;
+        serve_queued(&conn, &server);
+        check(released.get() == 4, "an open directory was not released")
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_listings_and_links_are_kept);

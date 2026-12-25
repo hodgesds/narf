@@ -423,6 +423,11 @@ impl DirOps for IdmappedDir {
         self.inner.readdir_async(pos, max)
     }
 
+    fn open_dir<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        let opened = self.inner.open_dir(flags)?;
+        Some(Box::pin(async move { Ok(self.dir(opened.await?)) }))
+    }
+
     fn readdir_stream_async<'a>(
         &'a self,
         stream: &'a DirStream,

@@ -3997,6 +3997,13 @@ pub trait DirOps: Send + Sync {
         Box::pin(readdir_by_ordinal(self, pos, max))
     }
 
+    /// `->open` of a directory where that is more than taking a reference: a
+    /// server opens it for an open(2) with these flags. The answer is the
+    /// directory as that open file has it. `None`: there is nothing to do.
+    fn open_dir<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        None
+    }
+
     /// [`Self::readdir_async`] for an open directory whose per-open state
     /// is `stream` — `->iterate_shared` with the file's `private_data`.
     /// `getdents64` calls this one. A directory whose positions are not

@@ -160,6 +160,7 @@ pub enum FuseInitFlag {
     ParallelDirops = 1 << 18,
     HandleKillpriv = 1 << 19,
     MaxPages = 1 << 22,
+    CacheSymlinks = 1 << 23,
     NoOpenDirSupport = 1 << 24,
     ExplicitInvalData = 1 << 25,
     HandleKillprivV2 = 1 << 28,
@@ -210,6 +211,7 @@ pub const FUSE_SUPPORTED_INIT_FLAGS: u64 = FuseInitFlag::AsyncRead as u64
     | FuseInitFlag::HandleKillpriv as u64
     | FuseInitFlag::HandleKillprivV2 as u64
     | FuseInitFlag::MaxPages as u64
+    | FuseInitFlag::CacheSymlinks as u64
     | FuseInitFlag::NoOpenDirSupport as u64
     | FuseInitFlag::ExplicitInvalData as u64
     | FuseInitFlag::SetxattrExt as u64

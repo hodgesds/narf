@@ -4340,10 +4340,19 @@ A read or write of a `/dev/fuse` on which nothing was mounted yet is `EPERM`, an
 read is `ENODEV` once the connection has ended; `poll` reports `POLLERR` for both.
 `max_pages` is at most 256 (`fuse_max_pages_limit`).
 
-When the daemon negotiates `DO_READDIRPLUS`, directory enumeration uses
-`READDIRPLUS`, validates each combined entry/dirent record, and emits an
-immediate `FORGET` for the otherwise-uncached lookup reference. Daemons
-without the capability continue to receive ordinary `READDIR`.
+`open(2)` of a directory sends `OPENDIR` (`DirOps::open_dir`), and an open that cannot
+have a handle of its own opens one for each use. When the daemon negotiates
+`DO_READDIRPLUS`, directory enumeration uses `READDIRPLUS`, with `READDIRPLUS_AUTO` only
+at the start and after names in the directory were looked up. The names and attributes
+that come with it are kept as those of a `LOOKUP` are, and an entry that is not valid is
+answered with a `FORGET`. Without the capability it is `READDIR`. A name with a `/` or
+too long is `EIO`.
+
+With `FOPEN_CACHE_DIR` a listing that was read to its end is served from the page cache
+of the directory, until its `mtime` is another, a name in it is made or removed here, its
+pages go, or an open comes without `FOPEN_KEEP_CACHE` (`fuse_readdir_cached`). With
+`FUSE_CACHE_SYMLINKS` the target of a symlink is kept there too. A daemon without
+`FUSE_PARALLEL_DIROPS` gets one `LOOKUP` or `READDIR` of a directory at a time.
 
 Pending inode lookup releases are coalesced into Linux `BATCH_FORGET`
 messages when the daemon reads its queue. Coalescing respects the daemon

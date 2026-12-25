@@ -29,7 +29,7 @@
 //! [`FuseConnection`].
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -44,6 +44,7 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 mod cache;
 mod delayed;
+mod dir;
 mod entry;
 mod open;
 mod request;
@@ -51,6 +52,7 @@ mod tests;
 mod write;
 mod writeback;
 
+use dir::{DirState, FuseDirHandle};
 use open::{
     caller_keeps_suidgid, caller_lock_owner, FuseHandle, IoUse, O_EXCL, O_LARGEFILE, O_NOCTTY,
     O_RDWR, O_TRUNC,
@@ -241,6 +243,7 @@ struct FuseInode {
     page_writes: IrqSafeSpinLock<PageWrites>,
     /// `fi->page_waitq`: a write of pages ended.
     page_wait: narf_lib::readiness::WaitQueue,
+    dir: DirState,
 }
 
 /// What `fi->lock` guards in Linux.
@@ -604,6 +607,35 @@ impl FuseInode {
         if let Some(folio) = pages.lookup(size / PAGE).filter(|_| tail != 0) {
             folio.zero(tail, PAGE_SIZE - tail);
         }
+    }
+
+    /// `fuse_get_link`: where a symlink leads to. With `FUSE_CACHE_SYMLINKS` the
+    /// page cache has that, and a NUL behind it.
+    async fn target(&self) -> Result<Vec<u8>, FsError> {
+        self.check_good()?;
+        let ask = || async {
+            let target = (self.conn)
+                .request(FuseOpcode::Readlink, self.nodeid, Vec::new())
+                .await?;
+            self.outdate(STATX_ATIME);
+            Ok(target)
+        };
+        if !self.conn.has(FuseInitFlag::CacheSymlinks) {
+            return ask().await;
+        }
+        let folio = self.mapping().get_or_fill(0, |mut folio| async {
+            let target = ask().await?;
+            folio[..target.len()].copy_from_slice(&target);
+            Ok(folio)
+        });
+        let folio = crate::killable::killable(folio)
+            .await
+            .ok_or(FsError::Interrupted)??;
+        let mut target = alloc::vec![0u8; PAGE_SIZE];
+        folio.read(0, &mut target);
+        let len = target.iter().position(|&byte| byte == 0);
+        target.truncate(len.unwrap_or(PAGE_SIZE));
+        Ok(target)
     }
 
     /// `fuse_notify_store`. As there, a page that is not in the cache gets there
@@ -1050,6 +1082,7 @@ pub struct FuseConnection {
     no_opendir: AtomicBool,
     no_flush: AtomicBool,
     no_fsync: AtomicBool,
+    no_fsyncdir: AtomicBool,
     no_syncfs: AtomicBool,
     no_access: AtomicBool,
     no_create: AtomicBool,
@@ -1138,6 +1171,7 @@ impl FuseConnection {
             no_opendir: AtomicBool::new(false),
             no_flush: AtomicBool::new(false),
             no_fsync: AtomicBool::new(false),
+            no_fsyncdir: AtomicBool::new(false),
             no_syncfs: AtomicBool::new(false),
             no_access: AtomicBool::new(false),
             no_create: AtomicBool::new(false),
@@ -1211,6 +1245,7 @@ impl FuseConnection {
                         writers: IrqSafeSpinLock::new(Vec::new()),
                         page_writes: IrqSafeSpinLock::new(PageWrites::default()),
                         page_wait: narf_lib::readiness::WaitQueue::new(),
+                        dir: DirState::default(),
                     });
                     inodes.insert(entry.nodeid, Arc::downgrade(&fresh));
                     fresh
@@ -3032,11 +3067,7 @@ impl FileOps for FuseFile {
                 if offset != 0 {
                     return Ok(0);
                 }
-                let data = self
-                    .conn
-                    .request(FuseOpcode::Readlink, self.inode.nodeid, Vec::new())
-                    .await?;
-                self.inode.outdate(STATX_ATIME);
+                let data = self.inode.target().await?;
                 let n = core::cmp::min(buf.len(), data.len());
                 buf[..n].copy_from_slice(&data[..n]);
                 return Ok(n);
@@ -3731,6 +3762,8 @@ pub struct FuseDir {
     conn: Arc<FuseConnection>,
     nodeid: u64,
     inode: Arc<FuseInode>,
+    /// The directory was opened as this.
+    open: Option<Arc<FuseDirHandle>>,
 }
 
 impl core::fmt::Debug for FuseDir {
@@ -3741,194 +3774,13 @@ impl core::fmt::Debug for FuseDir {
     }
 }
 
-/// An open FUSE directory's handle — the `fh` FUSE_OPENDIR returned
-/// (`fuse_file::fh` of a directory), kept in the open's
-/// [`crate::DirStream`] and released with FUSE_RELEASEDIR when the open
-/// goes (`fuse_dir_release`). `None` when the server answered FUSE_OPENDIR
-/// with ENOSYS (`no_opendir`): reads then pass `fh` 0.
-struct FuseDirHandle {
-    conn: Arc<FuseConnection>,
-    nodeid: u64,
-    fh: Option<u64>,
-}
-
-impl Drop for FuseDirHandle {
-    fn drop(&mut self) {
-        // Enqueued, not awaited (`Drop` cannot), as `FuseFile` releases.
-        let Some(fh) = self.fh else {
-            return;
-        };
-        if !self.conn.is_connected() {
-            return;
-        }
-        let body = pod_as_bytes(&FuseReleaseIn {
-            fh,
-            ..Default::default()
-        });
-        self.conn
-            .submit_background_noreply(FuseOpcode::ReleaseDir, self.nodeid, &body);
-    }
-}
-
 impl FuseDir {
-    /// Up to `max` entries of the directory open as `fh`, from directory
-    /// position `pos` — `fuse_readdir_uncached` with `parse_dirfile` /
-    /// `parse_dirplusfile`, repeated until `max` entries or an empty reply
-    /// (the end). The server's stream starts at offset 0 where the VFS has
-    /// already emitted `.` and `..`, so the offset sent is `pos` less
-    /// `DIR_POS_FIRST` and an entry's `next` is the offset the server gave
-    /// it (`ctx->pos = dirent->off`) plus `DIR_POS_FIRST`. The server's own
-    /// `.` and `..` are returned for the VFS to pass over.
-    async fn read_dir_at(
-        &self,
-        fh: u64,
-        pos: u64,
-        max: usize,
-    ) -> Result<Vec<crate::ReaddirEntry>, FsError> {
-        let plus = self.conn.negotiated_flags() & FuseInitFlag::DoReaddirplus as u64 != 0;
-        let header_len = if plus {
-            FUSE_DIRENTPLUS_HEADER_LEN
-        } else {
-            FUSE_DIRENT_HEADER_LEN
-        };
-        let mut out = Vec::new();
-        if pos >= crate::DIR_POS_MAX {
-            return Ok(out);
-        }
-        let mut offset = pos - pos.min(crate::DIR_POS_FIRST);
-        // A cookie names one place in the server's stream; a reply that
-        // repeats one (a server that ignores the offset it was sent) ends
-        // the read instead of returning the same entries forever.
-        let mut seen = BTreeSet::new();
-        'replies: while out.len() < max {
-            let readbody = pod_as_bytes(&FuseReadIn {
-                fh,
-                offset,
-                size: 4096,
-                read_flags: 0,
-                lock_owner: 0,
-                flags: 0,
-                padding: 0,
-            });
-            let data = self
-                .conn
-                .request(
-                    if plus {
-                        FuseOpcode::ReadDirPlus
-                    } else {
-                        FuseOpcode::ReadDir
-                    },
-                    self.nodeid,
-                    readbody,
-                )
-                .await?;
-            let mut at = 0usize;
-            let mut parsed = 0usize;
-            while at + header_len <= data.len() {
-                let (de, nodeid) = if plus {
-                    let entry: FuseDirentPlus =
-                        pod_from_bytes(&data[at..]).ok_or(FsError::InvalidData)?;
-                    (entry.dirent, Some(entry.entry_out.nodeid))
-                } else {
-                    let entry: FuseDirent =
-                        pod_from_bytes(&data[at..]).ok_or(FsError::InvalidData)?;
-                    (entry, None)
-                };
-                let namelen = de.namelen as usize;
-                let name_start = at + header_len;
-                let name_end = name_start + namelen;
-                if namelen == 0 || name_end > data.len() {
-                    return Err(FsError::InvalidData);
-                }
-                // READDIRPLUS looked the entry up: drop that reference,
-                // which nothing here keeps.
-                if let Some(nodeid) = nodeid.filter(|nodeid| *nodeid != 0) {
-                    self.conn.submit_noreply(
-                        FuseOpcode::Forget,
-                        nodeid,
-                        &pod_as_bytes(&FuseForgetIn { nlookup: 1 }),
-                    );
-                }
-                if !seen.insert(de.off) {
-                    break 'replies;
-                }
-                parsed += 1;
-                if out.len() < max {
-                    let name = String::from_utf8_lossy(&data[name_start..name_end]).into_owned();
-                    let file_type = match de.type_ {
-                        // fuse_dirent.type is the high bits of st_mode >> 12
-                        // (DT_DIR=4, DT_REG=8, DT_LNK=10).
-                        4 => FileType::Dir,
-                        10 => FileType::Symlink,
-                        _ => FileType::File,
-                    };
-                    out.push(crate::ReaddirEntry {
-                        name,
-                        file_type,
-                        next: de
-                            .off
-                            .saturating_add(crate::DIR_POS_FIRST)
-                            .min(crate::DIR_POS_MAX),
-                    });
-                    offset = de.off;
-                }
-                // Records are 8-byte aligned on the wire.
-                at = fuse_dirent_align(name_end);
-            }
-            if parsed == 0 {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    async fn open_handle(&self) -> Result<Option<u64>, FsError> {
-        if self.conn.no_opendir.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        match self
-            .conn
-            .request(
-                FuseOpcode::OpenDir,
-                self.nodeid,
-                pod_as_bytes(&FuseOpenIn::default()),
-            )
-            .await
-        {
-            Ok(reply) => {
-                let open: FuseOpenOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-                Ok(Some(open.fh))
-            }
-            Err(FsError::Unsupported) => {
-                self.conn.no_opendir.store(true, Ordering::Release);
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn release_handle(&self, fh: Option<u64>) -> Result<(), FsError> {
-        let Some(fh) = fh else {
-            return Ok(());
-        };
-        self.conn
-            .request(
-                FuseOpcode::ReleaseDir,
-                self.nodeid,
-                pod_as_bytes(&FuseReleaseIn {
-                    fh,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map(|_| ())
-    }
-
     fn dir_of(&self, inode: Arc<FuseInode>) -> Arc<dyn DirOps> {
         Arc::new(FuseDir {
             conn: Arc::clone(&self.conn),
             nodeid: inode.nodeid,
             inode,
+            open: None,
         })
     }
 
@@ -3941,6 +3793,7 @@ impl FuseDir {
     /// `fuse_dir_changed`: this directory has another name now, or one less.
     fn changed(&self) {
         self.inode.outdate(STATX_BASIC_STATS);
+        self.inode.names_changed();
     }
 
     /// `create_new_entry`: the answer to a request for a new `name` of a node of
@@ -4099,9 +3952,17 @@ impl FuseDir {
         let known = self.inode.known_entry(name);
         // Kept until the server has answered: see `known_entry`.
         let _expired = match known {
-            Some((node, true)) => return node.ok_or(FsError::NotFound),
+            Some((node, true)) => {
+                if node.as_ref().is_some_and(|node| node.was_listed()) {
+                    self.inode.advise_attributes();
+                }
+                return node.ok_or(FsError::NotFound);
+            }
             Some((node, false)) => node,
-            None => None,
+            None => {
+                self.inode.advise_attributes();
+                None
+            }
         };
         if name.len() > self.conn.name_max() as usize {
             return Err(FsError::NameTooLong);
@@ -4111,10 +3972,12 @@ impl FuseDir {
         body.extend_from_slice(name.as_bytes());
         body.push(0);
         let (changes, version) = (self.conn.entry_changes(), self.conn.attr_version());
+        let lock = self.inode.lock_names().await?;
         let reply = self
             .conn
             .request(FuseOpcode::Lookup, self.nodeid, body)
             .await;
+        drop(lock);
         let reply = match reply {
             // Not there, and nothing said about for how long.
             Err(FsError::NotFound) => {
@@ -4274,10 +4137,10 @@ impl DirOps for FuseDir {
             if !self.conn.admits_caller() {
                 return Err(FsError::PermissionDenied);
             }
-            let fh = self.open_handle().await?;
-            let file = (fh.unwrap_or(0), FUSE_IOCTL_DIR);
+            let handle = self.open_handle(O_LARGEFILE).await?;
+            let file = (handle.fh(), FUSE_IOCTL_DIR);
             let attr = self.conn.fileattr_get(self.nodeid, file, fsx).await;
-            let _ = self.release_handle(fh).await;
+            let _ = self.release_handle(handle).await;
             attr
         })
     }
@@ -4287,10 +4150,10 @@ impl DirOps for FuseDir {
             if !self.conn.admits_caller() {
                 return Err(FsError::PermissionDenied);
             }
-            let fh = self.open_handle().await?;
-            let file = (fh.unwrap_or(0), FUSE_IOCTL_DIR);
+            let handle = self.open_handle(O_LARGEFILE).await?;
+            let file = (handle.fh(), FUSE_IOCTL_DIR);
             let set = self.conn.fileattr_set(self.nodeid, file, attr).await;
-            let _ = self.release_handle(fh).await;
+            let _ = self.release_handle(handle).await;
             set
         })
     }
@@ -4421,22 +4284,25 @@ impl DirOps for FuseDir {
 
     fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            let handle = self.open_handle().await?;
-            let sync_result = self
-                .conn
-                .request(
+            // `fuse_dir_fsync`.
+            let open = match &self.open {
+                Some(open) => Arc::clone(open),
+                None => Arc::new(self.open_handle(O_LARGEFILE).await?),
+            };
+            let body = pod_as_bytes(&FuseFsyncIn {
+                fh: open.fh(),
+                fsync_flags: if data_only { FUSE_FSYNC_FDATASYNC } else { 0 },
+                padding: 0,
+            });
+            self.conn
+                .request_optional(
+                    request_context(),
+                    &self.conn.no_fsyncdir,
                     FuseOpcode::FsyncDir,
                     self.nodeid,
-                    pod_as_bytes(&FuseFsyncIn {
-                        fh: handle.unwrap_or(0),
-                        fsync_flags: if data_only { FUSE_FSYNC_FDATASYNC } else { 0 },
-                        padding: 0,
-                    }),
+                    body,
                 )
                 .await
-                .map(|_| ());
-            let release_result = self.release_handle(handle).await;
-            sync_result.and(release_result)
         })
     }
 
@@ -4458,9 +4324,9 @@ impl DirOps for FuseDir {
         Box::pin(async move {
             // FUSE_READDIR needs a directory `fh` from FUSE_OPENDIR; this
             // stateless form opens one for the whole listing.
-            let handle = self.open_handle().await?;
+            let handle = self.open_handle(O_LARGEFILE).await?;
             let entries = self
-                .read_dir_at(handle.unwrap_or(0), crate::DIR_POS_FIRST, usize::MAX)
+                .read_dir_at(&handle, crate::DIR_POS_FIRST, usize::MAX)
                 .await;
             let _ = self.release_handle(handle).await;
             Ok(entries?
@@ -4475,11 +4341,23 @@ impl DirOps for FuseDir {
 
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
         Box::pin(async move {
-            let handle = self.open_handle().await?;
-            let entries = self.read_dir_at(handle.unwrap_or(0), pos, max).await;
+            let handle = self.open_handle(O_LARGEFILE).await?;
+            let entries = self.read_dir_at(&handle, pos, max).await;
             let _ = self.release_handle(handle).await;
             entries
         })
+    }
+
+    fn open_dir<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        Some(Box::pin(async move {
+            let open = self.open_handle(flags).await?;
+            Ok(Arc::new(FuseDir {
+                conn: Arc::clone(&self.conn),
+                nodeid: self.nodeid,
+                inode: Arc::clone(&self.inode),
+                open: Some(Arc::new(open)),
+            }) as Arc<dyn DirOps>)
+        }))
     }
 
     /// `fuse_readdir`: every read of an open directory goes to the server
@@ -4494,19 +4372,16 @@ impl DirOps for FuseDir {
         max: usize,
     ) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
         Box::pin(async move {
-            let handle = match stream.get::<FuseDirHandle>() {
-                Some(handle) => handle,
-                None => {
-                    let handle = Arc::new(FuseDirHandle {
-                        conn: self.conn.clone(),
-                        nodeid: self.nodeid,
-                        fh: self.open_handle().await?,
-                    });
+            let handle = match (&self.open, stream.get::<FuseDirHandle>()) {
+                (Some(open), _) => Arc::clone(open),
+                (None, Some(handle)) => handle,
+                (None, None) => {
+                    let handle = Arc::new(self.open_handle(O_LARGEFILE).await?);
                     stream.set(Some(handle.clone()));
                     handle
                 }
             };
-            self.read_dir_at(handle.fh.unwrap_or(0), pos, max).await
+            self.read_dir_at(&handle, pos, max).await
         })
     }
 
@@ -4778,6 +4653,7 @@ impl FuseFs {
             inode: conn.iget(&entry, 0),
             conn: Arc::clone(&conn),
             nodeid: FUSE_ROOT_ID,
+            open: None,
         });
         FuseFs {
             name,
