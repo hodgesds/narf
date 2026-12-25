@@ -313,8 +313,8 @@ pub const HW_SUBMISSIONS: u32 = 2;
 /// submission into up to twelve CS ioctls, each paying its own HDP
 /// flush, fence and doorbell. The worst-case frame still fits half
 /// the GC11 ring (2048 dwords, two hardware submissions in flight):
-/// every optional packet plus 192 gfx IBs encodes to 852 dwords, and
-/// 125 compute IBs each resetting the GDS wave-id limit to 956 — both
+/// every optional packet plus 192 gfx IBs encodes to 867 dwords, and
+/// 125 compute IBs each resetting the GDS wave-id limit to 971 — both
 /// under 1024, as the fixture test proves against `encode_cp` itself.
 pub const MAX_IBS_GFX: usize = 192; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_GFX)
 pub const MAX_IBS_COMPUTE: usize = 125; // linux: amdgpu_ring_max_ibs(AMDGPU_RING_TYPE_COMPUTE)
@@ -546,8 +546,12 @@ pub struct Frame<'a> {
     /// A second, 64-bit fence the ring writes once the IBs complete: its
     /// GPU address and value. The packet runs in VMID 0, so the address is
     /// one of the kernel's address space (Linux's `job->uf_addr`), never
-    /// one a client chose.
+    /// one a client chose. It comes before the job's own fence, so that a
+    /// job whose fence is seen writes nothing more.
     pub user_fence: Option<(u64, u64)>,
+    /// Flush VMID 0 first, then write this 64-bit value at this address
+    /// (`amdgpu_gart`).
+    pub gart_flush: Option<(u64, u64)>,
 }
 
 /// Encode one CP submission (gfx or compute), in `amdgpu_ib_schedule`
@@ -560,6 +564,19 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
     let base = layout.gc_base;
     let eng_sel = u32::from(gfx);
     let mut w = Vec::new();
+    if let Some((address, value)) = f.gart_flush {
+        w.extend(wait_reg_mem(
+            eng_sel,
+            0,
+            1,
+            base + hub.inv_req + engine,
+            base + hub.inv_ack + engine,
+            invalidate_request(0),
+            1,
+            0x20,
+        ));
+        w.extend(release_mem_fence_64(address, value));
+    }
     if let Some((address, value)) = f.sync {
         // gfx_v11_0_ring_emit_pipeline_sync
         w.extend(wait_reg_mem(
@@ -682,12 +699,10 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
     if let Some(reg) = layout.hdp_read_cache_invalidate {
         w.extend(cp_wreg(gfx, reg, 1));
     }
-    w.extend(release_mem_fence(f.fence, f.seq));
     if let Some((address, ticket)) = f.user_fence {
-        // The job's own fence first, then the user fence: a client polling
-        // the slot sees the ticket only after the IBs ran.
         w.extend(release_mem_fence_64(address, ticket));
     }
+    w.extend(release_mem_fence(f.fence, f.seq));
     if gfx {
         // amdgpu_ib_schedule: emit_switch_buffer after the job fence
         // (gfx_v11_0_ring_emit_sb), gfx ring only.
@@ -1366,6 +1381,7 @@ impl Navi31Submitter {
             seq,
             // `amdgpu_cs::UserFence` stores a client's when its job retires.
             user_fence: None,
+            gart_flush: None,
         };
         let words = encode_cp(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;

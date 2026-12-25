@@ -15721,7 +15721,8 @@ through `amdgpu_sdma_navi48::Sdma::submit(Job)`, after both SDMA proofs
 (busy before). Its frame follows sdma_v7_0's ring functions in 256-dword
 slots of the 1024-dword ring: when flushing, a memory POLL_REGMEM pipeline
 sync and the GFX hub flush on invalidation engine 11 (REGISTER_WRITE /
-POLL_REGMEM); the LUT write; an unconditional SDMA0 HDP_FLUSH POLL_REGMEM
+POLL_REGMEM, with a read of the request before the wait for its
+acknowledgement); the LUT write; an unconditional SDMA0 HDP_FLUSH POLL_REGMEM
 (DONE then REQ byte addresses, bit 10, equal, retry 0xfff and interval 10);
 INDIRECT packets NOP-aligned to end on 8
 dwords, IBs 32-byte aligned with no CSA; and an uncached FENCE (no TRAP;

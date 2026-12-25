@@ -172,6 +172,7 @@ impl Backend {
                 fence: base,
                 seq: PROBE,
                 user_fence: None,
+                gart_flush: None,
             };
             let words =
                 submit::encode_cp(&config.layout, &submit::gfxhub_regs(config.die), &frame)?;

@@ -376,6 +376,7 @@ fn gfx11_encode_gfx_frame_order() -> TestResult {
         ibs: &ibs,
         fence: 0xcccc_0000,
         user_fence: None,
+        gart_flush: None,
         seq: 11,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -457,10 +458,11 @@ fn gfx11_encode_gfx_frame_order() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/gfx11-submit", gfx11_encode_gfx_frame_order);
 
-/// The ring writes the user fence as one 64-bit RELEASE_MEM after the job
-/// fence and before SWITCH_BUFFER: the full ticket in one packet, so a
-/// polling reader never sees a torn value. With no user fence the frame
-/// is the 72-dword frame above, byte for byte.
+/// The ring writes the user fence as one 64-bit RELEASE_MEM after the IBs
+/// and before the job fence: the full ticket in one packet, so a polling
+/// reader never sees a torn value, and nothing more once the job's end is
+/// seen. With no user fence the frame is the 72-dword frame above. A flush
+/// of VMID 0 and its report open the frame.
 fn gfx11_encode_gfx_frame_writes_the_user_fence() -> TestResult {
     let lay = layout();
     let hub = gfxhub_regs(Gfx11Die::Navi31);
@@ -489,6 +491,7 @@ fn gfx11_encode_gfx_frame_writes_the_user_fence() -> TestResult {
         fence: 0xcccc_0000,
         // Ring index 2, sequence 11: the ticket's high dword is nonzero.
         user_fence: Some((0xdddd_0000, (2 << 32) | 11)),
+        gart_flush: None,
         seq: 11,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -498,25 +501,25 @@ fn gfx11_encode_gfx_frame_writes_the_user_fence() -> TestResult {
     if w.len() != 80 {
         return TestResult::Fail("a gfx frame with a user fence must be 80 dwords");
     }
-    // Job fence unchanged at 62, then the user fence at 70: RELEASE_MEM
-    // with DATA_SEL 2 (64-bit, no interrupt), the slot address, and the
-    // full ticket (low 11, high 2) — then SWITCH_BUFFER closes the frame.
-    if w[62] != 0xc006_4900 || w[67] != 11 {
-        return TestResult::Fail("the job fence must carry sequence 11");
+    // The user fence at 62: RELEASE_MEM with DATA_SEL 2 (64-bit, no
+    // interrupt), the slot address, and the full ticket (low 11, high 2).
+    // Then the job fence at 70, and SWITCH_BUFFER closes the frame.
+    if w[70] != 0xc006_4900 || w[72] >> 29 != 1 || w[73] != 0xcccc_0000 || w[75] != 11 {
+        return TestResult::Fail("the job fence must come last and carry sequence 11");
     }
-    if w[70] != 0xc006_4900
-        || w[71] != w[63]
-        || w[72] != 0x4000_0000
-        || w[73] != 0xdddd_0000
-        || w[74] != 0
-        || w[75] != 11
-        || w[76] != 2
-        || w[77] != 0
+    if w[62] != 0xc006_4900
+        || w[63] != w[71]
+        || w[64] != 0x4000_0000
+        || w[65] != 0xdddd_0000
+        || w[66] != 0
+        || w[67] != 11
+        || w[68] != 2
+        || w[69] != 0
     {
         return TestResult::Fail("the user fence packet is not one 64-bit RELEASE_MEM");
     }
     if w[78] != pm4::packet3(pm4::PACKET3_SWITCH_BUFFER, 0) || w[79] != 0 {
-        return TestResult::Fail("SWITCH_BUFFER must close the frame after the user fence");
+        return TestResult::Fail("SWITCH_BUFFER must close the frame after the fences");
     }
     let plain = match encode_cp(
         &lay,
@@ -531,6 +534,26 @@ fn gfx11_encode_gfx_frame_writes_the_user_fence() -> TestResult {
     };
     if plain.len() != 72 || plain.windows(8).any(|p| p[2] == 0x4000_0000) {
         return TestResult::Fail("a frame without a user fence wrote one anyway");
+    }
+    let flushed = match encode_cp(
+        &lay,
+        &hub,
+        &Frame {
+            gart_flush: Some((0x9_0000_1000, (4 << 32) | 6)),
+            ..frame
+        },
+    ) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("a frame that flushes VMID 0 was refused"),
+    };
+    // The invalidate of VMID 0 alone on the ring's own engine, waited for,
+    // then its report; the rest is the frame above.
+    if flushed.len() != 95
+        || flushed[15..] != w[..]
+        || flushed[..7] != wait_reg_mem(1, 0, 1, 0x16ab, 0x16bd, 0x00f8_0001, 1, 0x20)
+        || flushed[7..15] != release_mem_fence_64(0x9_0000_1000, (4 << 32) | 6)
+    {
+        return TestResult::Fail("the flush of VMID 0 and its report must open the frame");
     }
     TestResult::Pass
 }
@@ -566,6 +589,7 @@ fn gfx11_encode_compute_frame_has_no_gfx_packets() -> TestResult {
         ibs: &ibs,
         fence: 0xdddd_0000,
         user_fence: None,
+        gart_flush: None,
         seq: 5,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -646,6 +670,7 @@ fn gfx11_encode_skips_flush_and_sync_without_switch() -> TestResult {
         ibs: &ibs,
         fence: 0xcccc_0000,
         user_fence: None,
+        gart_flush: None,
         seq: 2,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -703,6 +728,7 @@ fn gfx11_encode_mem_sync_packet() -> TestResult {
         ibs: &ibs,
         fence: 0xcccc_0000,
         user_fence: None,
+        gart_flush: None,
         seq: 1,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -1419,7 +1445,7 @@ kernel_test_in!(
 
 /// Linux `amdgpu_ring_max_ibs` counts (192 GFX / 125 compute) are what
 /// RADV packs to; the worst-case frame at those counts — every
-/// optional packet, mem-sync on the first IB, a user fence, and (on
+/// optional packet, mem-sync on the first IB, both fences, and (on
 /// compute) a GDS wave-id reset per IB — must still fit half the
 /// 2048-dword GC11 ring, so two hardware submissions in flight never
 /// overflow it.
@@ -1468,6 +1494,7 @@ fn gfx11_max_ibs_frame_fits_half_the_gc11_ring() -> TestResult {
             ibs: &ibs,
             fence: 0xcccc_0000,
             user_fence: Some((0xdddd_0000, 11)),
+            gart_flush: Some((0xeeee_0000, 1)),
             seq: 11,
         };
         let w = match encode_cp(&lay, &hub, &frame) {
