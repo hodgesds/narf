@@ -114,6 +114,11 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   `set_ignore_special_drivers` is `hid.ignore_special_drivers`.
   `takes_special_driver(id)` is whether a device may get what one maker's
   driver does.
+- `fixup::apply(id, interface, &mut descriptor) -> bool` corrects the report
+  descriptors that are wrong in a known way, by a table of bus, vendor,
+  products, interface, size, the bytes that must be there and the change. A
+  descriptor of another size or with other bytes is left as it is. A
+  transport calls it before it parses and registers the descriptor.
 - `group::scan_group(descriptor, vendor, product) -> HidGroup` —
   Linux `hid_scan_report()` as a pure function
   (`drivers/hid/hid-core.c:934-998`, v7.4-rc5): assigns Generic /

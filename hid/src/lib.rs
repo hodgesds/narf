@@ -91,6 +91,7 @@ macro_rules! bitflags_local {
 }
 
 pub mod descriptor;
+pub mod fixup;
 pub mod group;
 pub mod keyboard;
 pub mod pen;
