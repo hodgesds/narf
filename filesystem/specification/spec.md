@@ -940,6 +940,10 @@ impl FsError {
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::Restart: a signal or the freezer ended an interruptible wait
+// before anything was done (-ERESTARTSYS), as in a /dev/hwrng read. The
+// read(2) family runs the call again, or returns EINTR after a handler
+// without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
 

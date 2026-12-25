@@ -16884,6 +16884,10 @@ pub(crate) fn restart_interrupted_syscall(ctx: &mut dyn TrapContext, kind: u32) 
                 .syscall_parked_restarting
                 .store(true, Ordering::Release);
             (*uctx).syscall_restart_kind.store(kind, Ordering::Release);
+            // Another call blocks now, so no signal is kept for the last
+            // `rt_sigtimedwait` any more. Kept, it would end this wait and
+            // not be delivered, and the call would run again for ever.
+            (*uctx).sigwait_reserve.store(0, Ordering::Release);
         }
     }
 }
@@ -21919,7 +21923,7 @@ mod aio {
     use narf_lib::sync::IrqSafeSpinLock;
 
     // ── errno constants (negated on return, Linux convention) ────────
-    use crate::errno::wire::{EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM};
+    use crate::errno::wire::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL, ENOMEM};
 
     // ── Linux <uapi/linux/aio_abi.h> opcodes ─────────────────────────
     const IOCB_CMD_PREAD: u16 = 0;
@@ -22322,6 +22326,9 @@ mod aio {
         };
         match moved {
             Ok(moved) => moved as i64,
+            // `aio_rw_done`: other requests of the call may be done, so it
+            // cannot be run again.
+            Err(narf_lib::errno::ERESTARTSYS) => EINTR,
             Err(errno) => -errno,
         }
     }

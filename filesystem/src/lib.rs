@@ -1139,6 +1139,13 @@ pub enum FsError {
     /// lookup that ends this way must not be remembered as a miss: the name
     /// may well exist, and only the killed caller gets the error.
     Interrupted,
+    /// A signal of the calling task, or the freezer, ended an interruptible
+    /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
+    /// `read(2)` family runs the call again after the freeze and after a
+    /// handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
+    /// to `EINTR` where a call cannot be run again, as in Linux's
+    /// `aio_rw_done`.
+    Restart,
     /// The operation needs an encryption key that is not available: an
     /// encrypted file opened, created in, or linked into while its master
     /// key is absent, or a key the keyring does not hold
