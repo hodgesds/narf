@@ -1248,15 +1248,16 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
         ticket
     };
     let (gem, vm, handle) = client_space(CARD, VA, 0x2000);
-    let mut unmap = [0u8; 40];
-    unmap[0..4].copy_from_slice(&handle.to_le_bytes());
-    unmap[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_UNMAP.to_le_bytes());
-    unmap[16..24].copy_from_slice(&VA.to_le_bytes());
-    unmap[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
-    let unmap = || {
+    let edit = |operation: u32| {
+        let mut request = [0u8; 40];
+        request[0..4].copy_from_slice(&handle.to_le_bytes());
+        request[8..12].copy_from_slice(&operation.to_le_bytes());
+        request[12..16].copy_from_slice(&0x0eu32.to_le_bytes());
+        request[16..24].copy_from_slice(&VA.to_le_bytes());
+        request[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
         crate::amdgpu_vm::dispatch(
             0xc000_0000 | (0x64 << 8) | (0x40 + uapi::DRM_AMDGPU_GEM_VA),
-            unmap.as_ptr() as usize,
+            request.as_ptr() as usize,
             &vm,
             &gem,
             None,
@@ -1273,7 +1274,7 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
         .record(lost);
     drop((closed, submitter));
     assert_eq!(vm.last_jobs(), [lost, lost]);
-    assert_eq!(unmap(), Err(FsError::Busy));
+    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Err(FsError::Busy));
     engine.jobs.lock().hang(0);
     Navi31Submitter::withdraw_for_reset(CARD);
     assert!(!engine.retired(lost));
@@ -1282,10 +1283,12 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     assert_eq!(next.error(lost), None);
     // A ticket of a later lifetime is not one of the stopped jobs.
     assert!(!next.retired(u64::from(ring_index(14, 0)) << 32 | 1));
-    assert_eq!(unmap(), Ok(0));
+    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Ok(0));
     assert!(next.poll_clients());
     assert_eq!(crate::amdgpu_cs::deferred(CARD), 0);
     // The closed context is forgotten, though its own engine knows nothing.
+    // Without a mapping the job would not reach the ring, and hold nothing.
+    assert_eq!(edit(uapi::AMDGPU_VA_OP_MAP), Ok(0));
     submit(&next, &vm, &survivor);
     assert_eq!(vm.last_jobs().len(), 2);
     drop((vm, gem));
@@ -1305,13 +1308,15 @@ kernel_test_in!(
 
 /// A mode 2 reset keeps VRAM (`amdgpu_ctx_query2`, `amdgpu_vm_generation`):
 /// a context without an unfinished job goes on with the new queues, and its
-/// submission and its address space's edits wait for them. Only the context
-/// that lost a job is refused.
+/// submission and its address space's edits wait for them, the submission for
+/// the edit as well. Only the context that lost a job is refused.
 fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     use crate::amdgpu_cs::CsOpen;
     use core::task::{Context, Waker};
     const CARD: u32 = 0x9d31_0835;
     const VA: u64 = 0xffff_8001_0009_0000;
+    // The range that is edited: the jobs' own stays mapped.
+    const EDITED: u64 = VA + 0x1_0000;
     let amd = |nr: u32| 0xc000_0000 | (0x64 << 8) | (0x40 + nr);
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
@@ -1367,11 +1372,22 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
             &open,
         ))
     };
-    let mut unmap = [0u8; 40];
-    unmap[0..4].copy_from_slice(&handle.to_le_bytes());
-    unmap[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_UNMAP.to_le_bytes());
-    unmap[16..24].copy_from_slice(&VA.to_le_bytes());
-    unmap[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+    let edited = |operation: u32| {
+        let mut request = [0u8; 40];
+        request[0..4].copy_from_slice(&handle.to_le_bytes());
+        request[8..12].copy_from_slice(&operation.to_le_bytes());
+        request[12..16].copy_from_slice(&0x0eu32.to_le_bytes());
+        request[16..24].copy_from_slice(&EDITED.to_le_bytes());
+        request[32..40].copy_from_slice(&0x2000u64.to_le_bytes());
+        request
+    };
+    let gem_va = amd(uapi::DRM_AMDGPU_GEM_VA);
+    let map = edited(uapi::AMDGPU_VA_OP_MAP);
+    assert_eq!(
+        crate::amdgpu_vm::dispatch(gem_va, map.as_ptr() as usize, &vm, &gem, None),
+        Ok(0)
+    );
+    let unmap = edited(uapi::AMDGPU_VA_OP_UNMAP);
 
     let (first, backend) = start(40);
     assert_eq!(run(cs(&mut request(idle))), Ok(0));
@@ -1380,13 +1396,7 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     run(first.clone().drain(0));
     let mut cx = Context::from_waker(Waker::noop());
     let mut edit = Box::pin(crate::out_of_line::boxed!(
-        crate::amdgpu_vm::dispatch_async(
-            amd(uapi::DRM_AMDGPU_GEM_VA),
-            unmap.as_ptr() as usize,
-            &vm,
-            &gem,
-            None,
-        )
+        crate::amdgpu_vm::dispatch_async(gem_va, unmap.as_ptr() as usize, &vm, &gem, None,)
     ));
     assert!(edit.as_mut().poll(&mut cx).is_pending());
     // The watcher ends the ledger. Both calls wait for the next queues.
@@ -1403,11 +1413,13 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     crate::amdgpu_platform::count_phoenix_recovery(false);
     let (second, backend) = start(41);
     drop(gate);
+    // The edit was first, and keeps new jobs of its address space out.
+    assert!(submission.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(run(edit), Some(Ok(0)));
     assert_eq!(run(submission), Ok(0));
     assert_eq!((late[0] >> 32) as u32, ring_index(41, 0));
     finish(&second, &backend, 1);
     assert_eq!(run(cs(&mut request(busy))), Err(FsError::TimedOut));
-    assert_eq!(run(edit), Some(Ok(0)));
     // Both are told of the reset. Neither lost VRAM.
     let query = |id, op| {
         let mut words = [op, 0, id, 0];
@@ -1626,6 +1638,8 @@ fn phoenix_failed_queue_reset_blames_the_hung_job_only() -> TestResult {
         run(engine.clone().drain(0));
         if finished {
             backend.complete(Ring::Gfx, 1);
+            // Without the interrupt the last sample may still count.
+            crate::amdgpu_fence_navi22::notify_all();
             assert!(engine.progress().is_some());
         }
         engine.give_up(0, ticket);
