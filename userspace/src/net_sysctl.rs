@@ -27,6 +27,9 @@ use crate::namespaces::NetNamespace;
 /// How much of one write counts, `PAGE_SIZE - 1` (`do_proc_dointvec`).
 const WRITE_MAX: usize = 4095;
 
+/// Takes a written value, in the network namespace with this id.
+pub(crate) type SetValue = fn(u64, &str) -> Result<(), FsError>;
+
 /// One key.
 #[derive(Clone, Copy)]
 pub(crate) struct NetSysctl {
@@ -35,11 +38,11 @@ pub(crate) struct NetSysctl {
     /// What the key shows in the network namespace with this id.
     pub(crate) read: fn(u64) -> String,
     /// Set it there.
-    pub(crate) write: fn(u64, &str) -> Result<(), FsError>,
+    pub(crate) write: SetValue,
     /// What a write behind the start of the file does, for a list that may
     /// take several (`proc_do_large_bitmap`). `None` lets it do nothing
     /// (`proc_first_pos_non_zero_ignore`).
-    pub(crate) append: Option<fn(u64, &str) -> Result<(), FsError>>,
+    pub(crate) append: Option<SetValue>,
 }
 
 impl core::fmt::Debug for NetSysctl {
