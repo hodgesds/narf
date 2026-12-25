@@ -400,6 +400,47 @@ fn smoke_rx_meta_xsk_queue_binding() -> TestResult {
 }
 kernel_test_in!("net/rx-meta", smoke_rx_meta_xsk_queue_binding);
 
+/// An XSK map entry takes frames of the device its socket is bound to: one of
+/// that name in another namespace is another device.
+fn smoke_rx_meta_xsk_map_device_binding() -> TestResult {
+    use crate::bypass::{xsk, UmemSlot, XdpSocket};
+    const OTHER_NS: u64 = 0x5d23;
+    setup();
+    let umem = match crate::bypass::Umem::register(8192, 2048) {
+        Ok(u) => u,
+        Err(_) => return TestResult::Skip("Umem::register NoMemory (no DMA in test env)"),
+    };
+    let mut parts = XdpSocket::create(umem);
+    let _ = parts.fill_prod.try_send(
+        UmemSlot {
+            frame_idx: 0,
+            len: 0,
+        }
+        .pack(),
+    );
+    let bound = parts
+        .socket
+        .bind(alloc::string::String::from(IFACE), 0)
+        .is_ok();
+    let id = xsk::xsk_map_id(&parts.socket);
+    let namesake = xsk::xsk_generic_rcv(id, OTHER_NS, IFACE, 0, &[0x5a; 64]);
+    let own = xsk::xsk_generic_rcv(id, 0, IFACE, 0, &[0x5a; 64]);
+    parts.socket.close();
+    crate::bypass::__reset_for_test();
+    iface::set_link_state(IFACE, false);
+    if !bound {
+        return TestResult::Fail("bind failed");
+    }
+    if namesake != Err(-22) {
+        return TestResult::Fail("a frame of a device in another namespace was not -EINVAL");
+    }
+    if own != Ok(()) {
+        return TestResult::Fail("a frame of the socket's own device was refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/rx-meta", smoke_rx_meta_xsk_map_device_binding);
+
 /// `Interface::rx_queue_ring`: a device that publishes RX queue 1 on its
 /// own ring hands that consumer out through the registry; queues without
 /// one, and devices that publish every queue on `rx_ring` (the default),

@@ -35,8 +35,6 @@ pub(super) struct Owner {
     pub fenced: bool,
     /// Copies of this GO drained from the shared ring by the home station.
     pub demuxed: alloc::collections::VecDeque<super::CapturedData>,
-    /// Terminal TX statuses of this GO's entries retired by the home owner.
-    pub tx_credit: alloc::collections::VecDeque<u8>,
 }
 
 impl<B: Backend> Session<B> {
@@ -108,7 +106,6 @@ impl<B: Backend> Session<B> {
             floor: 0,
             fenced: false,
             demuxed: alloc::collections::VecDeque::new(),
-            tx_credit: alloc::collections::VecDeque::new(),
         });
         self.stage(Stage::ApStart);
         self.boot_started = Some(self.backend.now_ns());

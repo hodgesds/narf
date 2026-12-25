@@ -389,7 +389,10 @@ impl P2pGoIface {
                 *pending = self.next_tx();
             }
             let result = transport::step_boot_go_network(pending.as_ref().map(Frame::payload));
-            if result.as_ref().is_ok_and(|(step, _)| step.transmitted) {
+            if result
+                .as_ref()
+                .is_ok_and(|(step, _)| step.transmitted || step.dropped)
+            {
                 *pending = None;
             }
             result
@@ -402,7 +405,8 @@ impl P2pGoIface {
                 return Err(map_error(error));
             }
         };
-        let progress = step.transmitted || !step.received.is_empty() || !events.is_empty();
+        let progress =
+            step.transmitted || step.dropped || !step.received.is_empty() || !events.is_empty();
         deliver_received_batch(
             step,
             |epoch| self.receive_current(epoch),

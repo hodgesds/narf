@@ -42,9 +42,6 @@ impl<B: Backend> Session<B> {
         {
             return Err(Error::Busy);
         }
-        if let Err(error) = self.settle_go_credit() {
-            return Err(self.ap_data_failure(error));
-        }
         // A GO measures its timeout from its own oldest entry; a home
         // station entry ahead of it is credited to the home link.
         let oldest = if self.go_role() {
@@ -54,12 +51,12 @@ impl<B: Backend> Session<B> {
         };
         if let Some(started) = oldest {
             match self.backend.management_complete() {
-                Ok(Some(completion)) => match self.retire_ap_completion(completion) {
-                    Some(completion) if completion.status != 0 => {
-                        return Err(self.ap_data_failure(Error::Rejected(completion.status)));
-                    }
-                    _ => (),
-                },
+                // `mt7921_mac_tx_free`: the frame is freed whatever its TX
+                // status. One that the peer did not acknowledge says nothing
+                // about the BSS.
+                Ok(Some(completion)) => {
+                    let _ = self.retire_ap_completion(completion);
+                }
                 Ok(None)
                     if self.backend.now_ns().saturating_sub(started)
                         >= super::super::TIMEOUT_MS * 1_000_000 =>
@@ -71,6 +68,7 @@ impl<B: Backend> Session<B> {
             }
         }
         let mut transmitted = false;
+        let mut dropped = false;
         let idle = if self.go_role() {
             self.data_pending.go_owned() == 0
                 && self.data_pending.len() < crate::mt7921::packet_tx::PIPELINE
@@ -80,7 +78,8 @@ impl<B: Backend> Session<B> {
         if idle {
             if let Some(frame) = tx {
                 match self.ap_transmit(frame) {
-                    Ok(()) => transmitted = true,
+                    Ok(true) => transmitted = true,
+                    Ok(false) => dropped = true,
                     Err(Error::Busy) => (),
                     Err(error) => return Err(self.ap_data_failure(error)),
                 }
@@ -115,13 +114,18 @@ impl<B: Backend> Session<B> {
             .map_err(|e| self.ap_data_failure(e))?;
         Ok(super::super::PacketStep {
             transmitted,
+            dropped,
             again: false,
             received,
             link: None,
             receive_epoch: self.receive_epoch,
         })
     }
-    fn ap_transmit(&mut self, ethernet: &[u8]) -> Result<(), Error> {
+    /// `__ieee80211_subif_start_xmit` for one frame: `Ok(true)` when it was
+    /// handed to the hardware, `Ok(false)` when it is dropped because the BSS
+    /// has no authorized station or no key for it, or it is no ordinary data
+    /// frame. `Error::Busy` asks for the same frame again.
+    fn ap_transmit(&mut self, ethernet: &[u8]) -> Result<bool, Error> {
         if !self.ap_receive_current(self.receive_epoch)? {
             return Err(Error::Busy);
         }
@@ -129,7 +133,9 @@ impl<B: Backend> Session<B> {
         let own = owner.plan.own;
         let vif = owner.plan.vif;
         let secure = owner.plan.config.privacy;
-        let (header, body) = ap_packet::ethernet(own, ethernet, secure)?;
+        let Ok((header, body)) = ap_packet::ethernet(own, ethernet, secure) else {
+            return Ok(false);
+        };
         // EAPOL belongs to explicit control-port authority, even after the
         // peer is authorized. It never enters the ordinary data rings.
         let ethertype = u16::from_be_bytes([ethernet[12], ethernet[13]]);
@@ -138,27 +144,27 @@ impl<B: Backend> Session<B> {
             .as_ref()
             .is_some_and(|s| s.control_port.no_preauth);
         if ethertype == 0x888e || ethertype == 0x88c7 && !preauth_on_netdev {
-            return Err(Error::Bounds);
+            return Ok(false);
         }
         let destination: [u8; 6] = ethernet[..6].try_into().unwrap();
         let (wcid, target) = if destination[0] & 1 != 0 {
-            if !owner.peers.any_authorized() {
-                return Err(Error::Busy);
+            // `ieee80211_tx_h_check_assoc`: no associated station needs it.
+            if !owner.peers.any_authorized() || secure && owner.default_group.is_none() {
+                return Ok(false);
             }
             (
                 vif.bmc(),
-                if secure {
-                    Some(Target::Group(owner.default_group.ok_or(Error::Busy)?))
-                } else {
-                    None
-                },
+                owner.default_group.filter(|_| secure).map(Target::Group),
             )
         } else {
-            let peer = owner
+            // `ieee80211_lookup_ra_sta` / the unauthorized-port check.
+            let Some(peer) = owner
                 .peers
                 .get(destination)
                 .filter(|p| p.associated && p.authorized)
-                .ok_or(Error::Busy)?;
+            else {
+                return Ok(false);
+            };
             (
                 peer.wcid,
                 if secure {
@@ -171,12 +177,12 @@ impl<B: Backend> Session<B> {
         let rate = owner.plan.rate;
         let mut wire = header.clone();
         match target {
-            Some(target) => wire.extend_from_slice(
-                &self
-                    .ap_keys
-                    .protect(own, target, &header, &body)
-                    .map_err(|_| Error::Bounds)?,
-            ),
+            Some(target) => {
+                let Ok(cipher) = self.ap_keys.protect(own, target, &header, &body) else {
+                    return Ok(false);
+                };
+                wire.extend_from_slice(&cipher);
+            }
             None => wire.extend_from_slice(&body),
         }
         if !self.ap_receive_current(self.receive_epoch)? {
@@ -184,7 +190,7 @@ impl<B: Backend> Session<B> {
         }
         self.backend.submit_ap_frame(vif, &wire, wcid, rate)?;
         self.push_ap_pending();
-        Ok(())
+        Ok(true)
     }
     pub(in crate::mt7921::firmware_transport) fn pop_ap_event(
         &mut self,
