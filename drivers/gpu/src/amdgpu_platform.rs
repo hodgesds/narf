@@ -1738,6 +1738,7 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     if let Some(card) = card {
         crate::amdgpu_gfx11_submit::Navi31Submitter::withdraw_for_reset(card);
         crate::amdgpu_vm::unregister_table_heap(card);
+        crate::amdgpu_gart::detach(card);
     }
     let result = reset_phoenix(display).await;
     let replaced = |card| {

@@ -90,6 +90,7 @@ pub fn register_sysctl(entry: SysctlEntry) {
             read_fn: entry.read,
             write_fn: entry.write,
             perms: entry.perms,
+            net: path.starts_with("sys/net/"),
         }),
     );
 }
@@ -105,6 +106,9 @@ struct SysctlProcFile {
     /// and dropped on the floor here, so every writable key was reported
     /// 0666 and any task could write it.
     perms: u16,
+    /// A `net/` key: one value for the machine, which only the initial network
+    /// namespace changes ([`super::sys_net::may_write`]).
+    net: bool,
 }
 
 impl core::fmt::Debug for SysctlProcFile {
@@ -133,6 +137,9 @@ impl ProcFile for SysctlProcFile {
             Some(f) => f,
             None => return Err(FsError::ReadOnly),
         };
+        if self.net {
+            super::sys_net::may_write(None)?;
+        }
         // Convert the byte slice to UTF-8, stripping a trailing newline
         // if present (Linux userspace writes "value\n").
         let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;

@@ -279,6 +279,8 @@ impl TtyPort {
             let was_stopped = state.stopped;
             state.start();
             self.settle(&mut state, was_stopped, Vec::new());
+            drop(state);
+            crate::vt::show_lamps();
         }
     }
 
@@ -434,6 +436,7 @@ impl TtyPort {
         };
         self.settle(&mut state, was_stopped, Vec::new());
         drop(state);
+        crate::vt::show_lamps();
         if let ntty::Flow::Send(index) = flow {
             let c = Termios {
                 raw: self.termios(),
@@ -484,13 +487,14 @@ impl TtyPort {
     }
 
     /// `n_tty_receive_break`: the Break key is ignored with `IGNBRK`, sends SIGINT
-    /// with `BRKINT`, and is a NUL otherwise, marked with `PARMRK`.
+    /// with `BRKINT`, and is a NUL otherwise, marked with `PARMRK`. In raw mode it is a
+    /// NUL even with `IGNBRK` (`n_tty_receive_buf_real_raw`).
     fn receive_break(&self) {
         let t = *self.termios.lock().get_or_insert_with(Termios::default);
-        if t.ignbrk() {
+        if t.ignbrk() && !t.real_raw() {
             return;
         }
-        if t.brkint() {
+        if t.brkint() && !t.real_raw() {
             let mut state = self.discipline.lock();
             self.signal_foreground(0x03);
             if !t.noflsh() {
@@ -1126,6 +1130,7 @@ pub fn keyboard_work() {
             _ => {}
         }
     }
+    crate::vt::show_lamps();
     let asked = |want: ActKey| acts.iter().any(|&(_, act)| act == want);
     let switches = acts.iter().filter_map(|&(_, act)| match act {
         ActKey::Switch(to) => Some(to),
@@ -1584,6 +1589,28 @@ pub fn vt_perm(port: &TtyPort) -> bool {
     is_callers_ctty(port) || crate::caller_capable(CAP_SYS_TTY_CONFIG)
 }
 
+/// `VT_WAITACTIVE` and `VT_WAITEVENT` on the tty `port`, which sleep; `None` for any
+/// other ioctl.
+pub fn wait_ioctl(port: &TtyPort, cmd: u32, arg: u64) -> Option<crate::FsFuture<'static, u64>> {
+    match cmd {
+        crate::devfs_pty::VT_WAITACTIVE => {
+            let allowed = vt_perm(port);
+            Some(Box::pin(async move {
+                if !allowed {
+                    return Err(crate::FsError::OperationNotPermitted);
+                }
+                let target = u32::try_from(arg).map_err(|_| crate::FsError::NoDeviceAddress)?;
+                crate::vt::wait_active(target).await?;
+                Ok(0)
+            }))
+        }
+        crate::devfs_vt::VT_WAITEVENT => {
+            Some(Box::pin(crate::devfs_vt::wait_event_ioctl(arg as usize)))
+        }
+        _ => None,
+    }
+}
+
 /// The ioctls about the keyboard and the font of a VT that `vt_k_ioctl` has
 /// beside the modes. A UART has none.
 pub fn keyboard_ioctl(port: &TtyPort, cmd: u32, arg: usize) -> Result<u64, crate::FsError> {
@@ -1638,8 +1665,9 @@ pub fn tiocgsid() -> u64 {
 
 /// The framebuffer console's text grid changed (installed by the userspace
 /// crate as `narf_console`'s grid hook). Linux's `vc_do_resize` does the
-/// same for each VT: rows and columns become its winsize, and its foreground
-/// process group gets SIGWINCH. The serial line is unaffected.
+/// same for each VT: rows and columns become its winsize, its foreground
+/// process group gets SIGWINCH, and `VT_WAITEVENT` a `VT_EVENT_RESIZE`. The serial
+/// line is unaffected.
 pub fn grid_changed(cols: u16, rows: u16) {
     for port in vt_ports() {
         port.resize(WinSize {
@@ -1649,6 +1677,7 @@ pub fn grid_changed(cols: u16, rows: u16) {
             ypixel: 0,
         });
     }
+    crate::vt::post_resize();
 }
 
 /// Test-only: clear the line disciplines of `ttyS0` and the VTs and set them
@@ -2004,8 +2033,14 @@ fn smoke_console_break_key_follows_the_termios() -> narf_kernel_test::TestResult
     // No such group: the signal goes nowhere.
     port.set_fg_pgrp(0x7fff_0001);
     let mut ok = crate::vt::set_kbent(1, KeyCode::F4 as u8, 0, 0x0205, true).is_ok();
-    // IGNBRK, BRKINT, PARMRK, none.
-    let cases: [(u32, &[u8]); 4] = [(1, b"a"), (2, b""), (8, b"a\xff\0\0"), (0, b"a\0")];
+    // IGNBRK with ISTRIP, and alone in raw mode, BRKINT, PARMRK, none.
+    let cases: [(u32, &[u8]); 5] = [
+        (0x21, b"a"),
+        (1, b"a\0"),
+        (2, b""),
+        (8, b"a\xff\0\0"),
+        (0, b"a\0"),
+    ];
     for (iflag, want) in cases {
         let mut raw = port.termios();
         raw[..4].copy_from_slice(&iflag.to_ne_bytes());

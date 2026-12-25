@@ -36,6 +36,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{register_proc, slice_read, ProcFile};
@@ -195,14 +196,16 @@ pub struct ConntrackSnapshot {
     pub l4proto_num: u8,
     pub timeout: u32,
     pub state: &'static str,
-    pub orig_src: [u8; 4],
-    pub orig_dst: [u8; 4],
+    pub orig_src: IpAddr,
+    pub orig_dst: IpAddr,
     pub orig_sport: u16,
     pub orig_dport: u16,
-    pub reply_src: [u8; 4],
-    pub reply_dst: [u8; 4],
+    pub reply_src: IpAddr,
+    pub reply_dst: IpAddr,
     pub reply_sport: u16,
     pub reply_dport: u16,
+    /// The responder has answered.
+    pub seen_reply: bool,
     pub assured: bool,
     pub use_count: u32,
 }
@@ -275,6 +278,9 @@ pub struct SnmpMib {
     pub tcp_in_errs: u64,
     pub tcp_out_rsts: u64,
     pub tcp_in_csum_errors: u64,
+    /// The `TcpExt` counters the stack keeps (`net::tcp::mib`), by their
+    /// name in `/proc/net/netstat`.
+    pub tcp_ext: Vec<(&'static str, u64)>,
 
     // UDP
     pub udp_in_datagrams: u64,
@@ -816,19 +822,175 @@ fn render_sockstat6(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// `snmp4_net_list` (`net/ipv4/proc.c`): the `TcpExt` columns in order.
+const TCP_EXT_NAMES: &[&str] = &[
+    "SyncookiesSent",
+    "SyncookiesRecv",
+    "SyncookiesFailed",
+    "EmbryonicRsts",
+    "PruneCalled",
+    "RcvPruned",
+    "OfoPruned",
+    "OutOfWindowIcmps",
+    "LockDroppedIcmps",
+    "ArpFilter",
+    "TW",
+    "TWRecycled",
+    "TWKilled",
+    "PAWSActive",
+    "PAWSEstab",
+    "BeyondWindow",
+    "TSEcrRejected",
+    "PAWSOldAck",
+    "PAWSTimewait",
+    "DelayedACKs",
+    "DelayedACKLocked",
+    "DelayedACKLost",
+    "ListenOverflows",
+    "ListenDrops",
+    "TCPHPHits",
+    "TCPPureAcks",
+    "TCPHPAcks",
+    "TCPRenoRecovery",
+    "TCPSackRecovery",
+    "TCPSACKReneging",
+    "TCPSACKReorder",
+    "TCPRenoReorder",
+    "TCPTSReorder",
+    "TCPFullUndo",
+    "TCPPartialUndo",
+    "TCPDSACKUndo",
+    "TCPLossUndo",
+    "TCPLostRetransmit",
+    "TCPRenoFailures",
+    "TCPSackFailures",
+    "TCPLossFailures",
+    "TCPFastRetrans",
+    "TCPSlowStartRetrans",
+    "TCPTimeouts",
+    "TCPLossProbes",
+    "TCPLossProbeRecovery",
+    "TCPRenoRecoveryFail",
+    "TCPSackRecoveryFail",
+    "TCPRcvCollapsed",
+    "TCPBacklogCoalesce",
+    "TCPDSACKOldSent",
+    "TCPDSACKOfoSent",
+    "TCPDSACKRecv",
+    "TCPDSACKOfoRecv",
+    "TCPAbortOnData",
+    "TCPAbortOnClose",
+    "TCPAbortOnMemory",
+    "TCPAbortOnTimeout",
+    "TCPAbortOnLinger",
+    "TCPAbortFailed",
+    "TCPMemoryPressures",
+    "TCPMemoryPressuresChrono",
+    "TCPSACKDiscard",
+    "TCPDSACKIgnoredOld",
+    "TCPDSACKIgnoredNoUndo",
+    "TCPSpuriousRTOs",
+    "TCPMD5NotFound",
+    "TCPMD5Unexpected",
+    "TCPMD5Failure",
+    "TCPSackShifted",
+    "TCPSackMerged",
+    "TCPSackShiftFallback",
+    "TCPBacklogDrop",
+    "PFMemallocDrop",
+    "TCPMinTTLDrop",
+    "TCPDeferAcceptDrop",
+    "IPReversePathFilter",
+    "TCPTimeWaitOverflow",
+    "TCPReqQFullDoCookies",
+    "TCPReqQFullDrop",
+    "TCPRetransFail",
+    "TCPRcvCoalesce",
+    "TCPOFOQueue",
+    "TCPOFODrop",
+    "TCPOFOMerge",
+    "TCPChallengeACK",
+    "TCPSYNChallenge",
+    "TCPFastOpenActive",
+    "TCPFastOpenActiveFail",
+    "TCPFastOpenPassive",
+    "TCPFastOpenPassiveFail",
+    "TCPFastOpenListenOverflow",
+    "TCPFastOpenCookieReqd",
+    "TCPFastOpenBlackhole",
+    "TCPSpuriousRtxHostQueues",
+    "BusyPollRxPackets",
+    "TCPAutoCorking",
+    "TCPFromZeroWindowAdv",
+    "TCPToZeroWindowAdv",
+    "TCPWantZeroWindowAdv",
+    "TCPSynRetrans",
+    "TCPOrigDataSent",
+    "TCPHystartTrainDetect",
+    "TCPHystartTrainCwnd",
+    "TCPHystartDelayDetect",
+    "TCPHystartDelayCwnd",
+    "TCPACKSkippedSynRecv",
+    "TCPACKSkippedPAWS",
+    "TCPACKSkippedSeq",
+    "TCPACKSkippedFinWait2",
+    "TCPACKSkippedTimeWait",
+    "TCPACKSkippedChallenge",
+    "TCPWinProbe",
+    "TCPKeepAlive",
+    "TCPMTUPFail",
+    "TCPMTUPSuccess",
+    "TCPDelivered",
+    "TCPDeliveredCE",
+    "TCPAckCompressed",
+    "TCPZeroWindowDrop",
+    "TCPRcvQDrop",
+    "TCPWqueueTooBig",
+    "TCPFastOpenPassiveAltKey",
+    "TcpTimeoutRehash",
+    "TcpDuplicateDataRehash",
+    "TCPDSACKRecvSegs",
+    "TCPDSACKIgnoredDubious",
+    "TCPMigrateReqSuccess",
+    "TCPMigrateReqFailure",
+    "TCPPLBRehash",
+    "TCPAORequired",
+    "TCPAOBad",
+    "TCPAOKeyNotFound",
+    "TCPAOGood",
+    "TCPAODroppedIcmps",
+    "TCPRcvCollapseSkipped",
+];
+
+/// The two `TcpExt` rows: every column of Linux, 0 for what NARF does not
+/// count.
+fn render_tcp_ext(counters: &[(&'static str, u64)]) -> String {
+    use core::fmt::Write as _;
+    let mut names = String::from("TcpExt:");
+    let mut values = String::from("TcpExt:");
+    for name in TCP_EXT_NAMES {
+        let value = counters
+            .iter()
+            .find(|(counter, _)| counter == name)
+            .map_or(0, |(_, value)| *value);
+        let _ = write!(names, " {name}");
+        let _ = write!(values, " {value}");
+    }
+    alloc::format!("{names}\n{values}\n")
+}
+
 fn render_netstat(namespace: u64) -> Vec<u8> {
     let m = snmp_snapshot(namespace);
     // Linux emits each MIB family as a header row followed by a value row.
     // Keep the two lists positionally identical: iproute2 and procps parse
     // them by zipping fields rather than by accepting ad-hoc key/value text.
     alloc::format!(
-        "TcpExt: SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps TW TWRecycled TWKilled PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows ListenDrops TCPTimeouts TCPRetransFail\n\
-TcpExt: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0\n\
+        "{}\
 IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts\n\
 IpExt: {} 0 0 0 0 0 0 0 0 0 0 0\n\
 MPTcpExt: MPCapableSYNRX MPCapableSYNTX MPCapableSYNACKRX MPCapableACKRX\n\
 MPTcpExt: 0 0 0 0\n",
-        m.tcp_attempt_fails,
+        render_tcp_ext(&m.tcp_ext),
         m.ip_out_no_routes,
     )
     .into_bytes()
@@ -1156,33 +1318,72 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// An address as `ct_seq_show` prints it: `%pI4`, or `%pI6` with every digit.
+struct FlowAddr(IpAddr);
+
+impl core::fmt::Display for FlowAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let address = match self.0 {
+            IpAddr::V4(address) => return write!(f, "{address}"),
+            IpAddr::V6(address) => address,
+        };
+        for (index, word) in address.segments().iter().enumerate() {
+            let colon = if index == 0 { "" } else { ":" };
+            write!(f, "{colon}{word:04x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// `print_tuple`, for one direction of `ct`. The "ports" of an ICMP flow are
+/// the type and code, and the identifier; protocols without ports show none.
+fn print_tuple(s: &mut String, ct: &ConntrackSnapshot, src: (IpAddr, u16), dst: (IpAddr, u16)) {
+    use core::fmt::Write as _;
+    let _ = write!(s, "src={} dst={} ", FlowAddr(src.0), FlowAddr(dst.0));
+    let _ = match ct.l4proto_num {
+        1 | 58 => {
+            let [kind, code] = src.1.to_be_bytes();
+            write!(s, "type={kind} code={code} id={} ", dst.1)
+        }
+        // TCP, UDP, DCCP, SCTP and UDP-Lite.
+        6 | 17 | 33 | 132 | 136 => write!(s, "sport={} dport={} ", src.1, dst.1),
+        _ => Ok(()),
+    };
+}
+
 fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let mut s = String::new();
     for ct in conntrack_snapshot(namespace) {
         // Linux ref: net/netfilter/nf_conntrack_standalone.c::ct_seq_show
-        // <l3proto> <l3proto_num> <l4proto> <l4proto_num>
-        //   <timeout> <state>
-        //   src=... dst=... sport=... dport=...
-        //   src=... dst=... sport=... dport=...
-        //   [ASSURED] mark=0 use=N
         let _ = write!(
             s,
-            "{:<8} {} {:<7} {} {:>6} {:<10} src={}.{}.{}.{} dst={}.{}.{}.{} sport={} dport={} src={}.{}.{}.{} dst={}.{}.{}.{} sport={} dport={}",
-            ct.l3proto, ct.l3proto_num,
-            ct.l4proto, ct.l4proto_num,
-            ct.timeout, ct.state,
-            ct.orig_src[0], ct.orig_src[1], ct.orig_src[2], ct.orig_src[3],
-            ct.orig_dst[0], ct.orig_dst[1], ct.orig_dst[2], ct.orig_dst[3],
-            ct.orig_sport, ct.orig_dport,
-            ct.reply_src[0], ct.reply_src[1], ct.reply_src[2], ct.reply_src[3],
-            ct.reply_dst[0], ct.reply_dst[1], ct.reply_dst[2], ct.reply_dst[3],
-            ct.reply_sport, ct.reply_dport,
+            "{:<8} {} {:<8} {} {} ",
+            ct.l3proto, ct.l3proto_num, ct.l4proto, ct.l4proto_num, ct.timeout,
+        );
+        // `tcp_print_conntrack`; other protocols have no state to show.
+        if ct.l4proto_num == 6 {
+            let _ = write!(s, "{} ", ct.state);
+        }
+        print_tuple(
+            &mut s,
+            &ct,
+            (ct.orig_src, ct.orig_sport),
+            (ct.orig_dst, ct.orig_dport),
+        );
+        if !ct.seen_reply {
+            s.push_str("[UNREPLIED] ");
+        }
+        print_tuple(
+            &mut s,
+            &ct,
+            (ct.reply_src, ct.reply_sport),
+            (ct.reply_dst, ct.reply_dport),
         );
         if ct.assured {
-            let _ = write!(s, " [ASSURED]");
+            s.push_str("[ASSURED] ");
         }
-        let _ = writeln!(s, " mark=0 use={}", ct.use_count);
+        let _ = writeln!(s, "mark=0 use={}", ct.use_count);
     }
     s.into_bytes()
 }
@@ -1572,6 +1773,33 @@ kernel_test_in!(
     smoke_sockstat_linux_shape_and_counts
 );
 
+/// A counter stands under its own column, and a failed connect is no
+/// `TCPTimeouts`.
+fn smoke_netstat_places_tcp_ext_counters() -> TestResult {
+    let rows = render_tcp_ext(&[("TCPLossProbes", 7), ("TCPSpuriousRTOs", 3)]);
+    let mut lines = rows.lines();
+    let (Some(names), Some(values)) = (lines.next(), lines.next()) else {
+        return TestResult::Fail("want a header and a value row");
+    };
+    let mut pairs = names.split(' ').zip(values.split(' ')).skip(1);
+    let wrong = pairs.any(|(name, value)| {
+        value
+            != match name {
+                "TCPLossProbes" => "7",
+                "TCPSpuriousRTOs" => "3",
+                _ => "0",
+            }
+    });
+    if wrong || names.split(' ').count() != TCP_EXT_NAMES.len() + 1 {
+        return TestResult::Fail("a TcpExt counter is under another column");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_netstat_places_tcp_ext_counters
+);
+
 fn smoke_netstat_has_paired_linux_mib_rows() -> TestResult {
     let body = render_netstat(0);
     let text = core::str::from_utf8(&body).unwrap_or("");
@@ -1837,24 +2065,49 @@ kernel_test_in!(
 
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
-    *FAKE_CT.lock() = alloc::vec![ConntrackSnapshot {
+    let flow = ConntrackSnapshot {
         l3proto: "ipv4",
         l3proto_num: 2,
         l4proto: "tcp",
         l4proto_num: 6,
         timeout: 431999,
         state: "ESTABLISHED",
-        orig_src: [10, 0, 0, 5],
-        orig_dst: [8, 8, 8, 8],
+        orig_src: IpAddr::from([10, 0, 0, 5]),
+        orig_dst: IpAddr::from([8, 8, 8, 8]),
         orig_sport: 42000,
         orig_dport: 80,
-        reply_src: [8, 8, 8, 8],
-        reply_dst: [203, 0, 113, 7],
+        reply_src: IpAddr::from([8, 8, 8, 8]),
+        reply_dst: IpAddr::from([203, 0, 113, 7]),
         reply_sport: 80,
         reply_dport: 32768,
+        seen_reply: true,
         assured: true,
         use_count: 2,
-    }];
+    };
+    let us = [0xfd00, 0, 0, 0, 0, 0, 0, 1u16];
+    let flow6 = ConntrackSnapshot {
+        l3proto: "ipv6",
+        l3proto_num: 10,
+        orig_src: IpAddr::from(us),
+        reply_dst: IpAddr::from(us),
+        assured: false,
+        ..flow.clone()
+    };
+    // An Echo Request that nobody answered yet.
+    let ping = ConntrackSnapshot {
+        l4proto: "icmp",
+        l4proto_num: 1,
+        timeout: 29,
+        state: "NEW",
+        orig_sport: 8 << 8,
+        orig_dport: 77,
+        reply_sport: 0,
+        reply_dport: 77,
+        seen_reply: false,
+        assured: false,
+        ..flow.clone()
+    };
+    *FAKE_CT.lock() = alloc::vec![flow, flow6, ping];
     fn fake_fn(_: u64) -> Vec<ConntrackSnapshot> {
         FAKE_CT.lock().clone()
     }
@@ -1862,11 +2115,17 @@ fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     let body = render_nf_conntrack(0);
     CONNTRACK_HOOK.store(prev, Ordering::Release);
     let text = core::str::from_utf8(&body).unwrap_or("");
-    let ok = text.lines().count() == 1
-        && text.contains("ESTABLISHED")
-        && text.contains("[ASSURED]")
-        && text.contains("src=10.0.0.5")
-        && text.contains("dport=32768");
+    // As `ct_seq_show` prints them.
+    let expected = "\
+ipv4     2 tcp      6 431999 ESTABLISHED src=10.0.0.5 dst=8.8.8.8 sport=42000 dport=80 \
+src=8.8.8.8 dst=203.0.113.7 sport=80 dport=32768 [ASSURED] mark=0 use=2
+ipv6     10 tcp      6 431999 ESTABLISHED \
+src=fd00:0000:0000:0000:0000:0000:0000:0001 dst=8.8.8.8 sport=42000 dport=80 \
+src=8.8.8.8 dst=fd00:0000:0000:0000:0000:0000:0000:0001 sport=80 dport=32768 mark=0 use=2
+ipv4     2 icmp     1 29 src=10.0.0.5 dst=8.8.8.8 type=8 code=0 id=77 [UNREPLIED] \
+src=8.8.8.8 dst=203.0.113.7 type=0 code=0 id=77 mark=0 use=2
+";
+    let ok = text == expected;
     if ok {
         TestResult::Pass
     } else {

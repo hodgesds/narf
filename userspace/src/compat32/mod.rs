@@ -37,6 +37,7 @@ pub mod tls;
 use core::sync::atomic::Ordering;
 
 use crate::syscall::{Syscall, SyscallReturn, TrapContext};
+use narf_lib::tracepoint::syscalls as tracepoint_calls;
 
 /// i386 `set_thread_area` (`syscall_32.tbl` 243).
 pub const NR_SET_THREAD_AREA: u32 = 243;
@@ -60,6 +61,7 @@ const INT80_LEN: u64 = 2;
 /// `handle_signal` over `-ERESTARTSYS`).
 pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) {
     let entry_rip = ctx.rip();
+    let entered = nr;
     let uctx = crate::user_task::current_user_task();
     // `syscall_trace_enter`: syscall user dispatch first, then the ptrace
     // entry stop, after which the call is the one the tracer left in
@@ -90,6 +92,10 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) {
         // or queued the signal; deliver it below.
         None => None,
         Some(nr) => {
+            if ctx.returning_to_user() && tracepoint_calls::enabled() {
+                let reissued = crate::syscall::reissued_after_park();
+                crate::task_events::syscall_entered(ctx, nr, false, reissued);
+            }
             // The in-syscall number is recorded only once a reader has
             // armed the latch (see `task::IN_SYSCALL_TRACKING`); the
             // context is still resolved below for the park-restart flag.
@@ -137,17 +143,27 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) {
     // leaves in `eax` is what the call returns. A call that parked and runs
     // again has not returned unless a signal interrupts it.
     let traced_nr = u64::from(nr.unwrap_or(u32::MAX));
+    let events = tracepoint_calls::enabled();
+    let entered = nr.unwrap_or(entered);
     if crate::sud::take_on_dispatch() {
         // A dispatched call has no ptrace exit work.
     } else if !(marked && rewound) {
+        if events {
+            crate::task_events::syscall_exited(ctx, entered, false, None);
+        }
         crate::ptrace::syscall_exit(ctx, traced_nr, None);
-    } else if crate::ptrace::any_tracees()
+    } else if (events || crate::ptrace::any_tracees())
         && crate::handlers::has_interrupting_signal(crate::handlers::current_task_id())
     {
         let kind = uctx.map_or(crate::user_task::SYSCALL_RESTART_SYS, |u| {
             // SAFETY: as above.
             unsafe { (*u).syscall_restart_kind.load(Ordering::Acquire) }
         });
+        if events {
+            let native = served.map_or(crate::handlers::SYSCALL_NUM_NONE, Syscall::raw);
+            let errno = crate::ptrace::restart_errno(u64::from(native), kind);
+            crate::task_events::syscall_exited(ctx, entered, false, Some(errno));
+        }
         crate::ptrace::syscall_exit(ctx, traced_nr, Some(kind));
     }
     if marked && rewound {

@@ -20,10 +20,8 @@
 //!
 //! Per-system lifetime fields are stored as monotonic-ns deadlines so
 //! the scheduler's `narf_time::monotonic_ns()` clock is the only time
-//! source. The registry is held under a single `IrqSafeSpinLock`;
-//! per-iface manipulation is rare (RA arrives), per-iface lookup is
-//! also rare (only when emitting outbound packets), so a single global
-//! lock is fine for now.
+//! source. Each network namespace has a list and a lock of its own
+//! ([`crate::per_net`]).
 
 extern crate alloc;
 
@@ -31,7 +29,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use crate::per_net::PerNet;
 
 use super::route::{self, Route};
 use crate::netlink_route::{RTM_DELADDR, RTM_NEWADDR};
@@ -205,7 +203,7 @@ const DAD_WAIT_NS: u64 = 1_000_000_000;
 /// nodes have them.
 const REGEN_MAX_RETRY: u8 = 3;
 
-static ADDRS: IrqSafeSpinLock<Vec<NamespacedAddr>> = IrqSafeSpinLock::new(Vec::new());
+static ADDRS: PerNet<NamespacedAddr> = PerNet::new();
 
 /// `MIN_VALID_LIFETIME`: an advertisement does not shorten the life left to
 /// an address below two hours (RFC 4862 §5.5.3 e).
@@ -256,13 +254,11 @@ pub fn add(addr: Ipv6IfAddr) {
 
 pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
     let existed = {
-        let mut g = ADDRS.lock();
-        let existed = g.iter().any(|e| {
-            e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr
-        });
-        g.retain(|e| {
-            !(e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr)
-        });
+        let addrs = ADDRS.of_mut(net_ns_id);
+        let mut g = addrs.lock();
+        let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
+        let existed = g.iter().any(same);
+        g.retain(|e| !same(e));
         g.push(NamespacedAddr {
             net_ns_id,
             addr: addr.clone(),
@@ -347,10 +343,11 @@ fn add_configured(
     noprefixroute: bool,
     now_ns: u64,
 ) -> Option<bool> {
-    let mut g = ADDRS.lock();
-    let known = g.iter_mut().find(|e| {
-        e.net_ns_id == net_ns_id && e.addr.iface == entry.iface && e.addr.addr == entry.addr
-    });
+    let addrs = ADDRS.of_mut(net_ns_id);
+    let mut g = addrs.lock();
+    let known = g
+        .iter_mut()
+        .find(|e| e.addr.iface == entry.iface && e.addr.addr == entry.addr);
     if let Some(e) = known {
         entry.prefix_len = e.addr.prefix_len;
         entry.temporary = e.addr.temporary;
@@ -434,9 +431,8 @@ fn route_deadline(deadline_ns: u64) -> u64 {
 #[inline(never)]
 fn drop_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr) {
     let mut needed_until = None;
-    for e in ADDRS.lock().iter().filter(|e| {
-        e.net_ns_id == net_ns_id
-            && e.addr.iface == addr.iface
+    for e in ADDRS.of(net_ns_id).lock().iter().filter(|e| {
+        e.addr.iface == addr.iface
             && e.addr.prefix_len == addr.prefix_len
             && e.addr.addr != addr.addr
             && route::match_prefix(&e.addr.addr, &addr.addr, addr.prefix_len)
@@ -474,9 +470,10 @@ fn dad_run(net_ns_id: u64, iface: &str) {
     }
     let mut started = false;
     for e in ADDRS
+        .of(net_ns_id)
         .lock()
         .iter_mut()
-        .filter(|e| e.net_ns_id == net_ns_id && e.addr.iface == iface)
+        .filter(|e| e.addr.iface == iface)
     {
         if let Some(dad) = e.dad.as_mut().filter(|dad| dad.held) {
             dad.held = false;
@@ -529,10 +526,12 @@ pub(super) fn autoconf_in(
         addr.usable_state(now_ns)
     };
     {
-        let mut g = ADDRS.lock();
-        if let Some(e) = g.iter_mut().find(|e| {
-            e.net_ns_id == net_ns_id && e.addr.iface == addr.iface && e.addr.addr == addr.addr
-        }) {
+        let addrs = ADDRS.of_mut(net_ns_id);
+        let mut g = addrs.lock();
+        if let Some(e) = g
+            .iter_mut()
+            .find(|e| e.addr.iface == addr.iface && e.addr.addr == addr.addr)
+        {
             let known = &mut e.addr;
             if known.permanent() {
                 return true;
@@ -551,10 +550,7 @@ pub(super) fn autoconf_in(
             return false;
         }
         // `ipv6_count_addresses`: every address counts, configured ones too.
-        let held = g
-            .iter()
-            .filter(|e| e.net_ns_id == net_ns_id && e.addr.iface == addr.iface)
-            .count();
+        let held = g.iter().filter(|e| e.addr.iface == addr.iface).count();
         if max_addresses != 0 && i32::try_from(held).is_ok_and(|n| n >= max_addresses) {
             return false;
         }
@@ -582,7 +578,7 @@ pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, bool) {
     let mut probes = Vec::new();
     let mut completed = Vec::new();
     let mut waiting = false;
-    for e in ADDRS.lock().iter_mut() {
+    let mut pass = |e: &mut NamespacedAddr| {
         let a = &mut e.addr;
         if core::mem::take(&mut e.announce) {
             completed.push((e.net_ns_id, a.clone()));
@@ -592,14 +588,14 @@ pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, bool) {
             .as_mut()
             .filter(|dad| a.state == AddrState::Tentative && !dad.held)
         else {
-            continue;
+            return;
         };
         if now_ns >= dad.next_ns {
             if dad.probes == 0 {
                 a.state = a.usable_state(now_ns);
                 e.dad = None;
                 completed.push((e.net_ns_id, a.clone()));
-                continue;
+                return;
             }
             dad.probes -= 1;
             dad.next_ns = now_ns.saturating_add(DAD_WAIT_NS);
@@ -611,7 +607,8 @@ pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, bool) {
             });
         }
         waiting = true;
-    }
+    };
+    ADDRS.for_each(|addrs| addrs.iter_mut().for_each(&mut pass));
     // `addrconf_dad_completed`.
     for (net_ns_id, addr) in &completed {
         crate::netlink_route::rtmsg_ifaddr6(*net_ns_id, RTM_NEWADDR, addr);
@@ -626,12 +623,10 @@ pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, bool) {
 /// advertised again.
 pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     let gone = {
-        let mut g = ADDRS.lock();
+        let addrs = ADDRS.of(net_ns_id);
+        let mut g = addrs.lock();
         let Some(at) = g.iter().position(|e| {
-            e.net_ns_id == net_ns_id
-                && e.addr.iface == iface
-                && &e.addr.addr == addr
-                && e.addr.state == AddrState::Tentative
+            e.addr.iface == iface && &e.addr.addr == addr && e.addr.state == AddrState::Tentative
         }) else {
             return;
         };
@@ -666,7 +661,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         next.state = next.usable_state(narf_scheduler::narf_time::monotonic_ns());
     }
     let next_addr = next.addr;
-    ADDRS.lock().push(NamespacedAddr {
+    ADDRS.of_mut(net_ns_id).lock().push(NamespacedAddr {
         net_ns_id,
         addr: next,
         dad,
@@ -680,9 +675,8 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
 /// Whether `nonce` is the one of our own probe for `addr`: the link returned
 /// the probe, and no other node asks (`ndisc_recv_ns`).
 pub(super) fn is_own_probe(net_ns_id: u64, iface: &str, addr: &[u8; 16], nonce: &[u8]) -> bool {
-    ADDRS.lock().iter().any(|e| {
-        e.net_ns_id == net_ns_id
-            && e.addr.iface == iface
+    ADDRS.of(net_ns_id).lock().iter().any(|e| {
+        e.addr.iface == iface
             && &e.addr.addr == addr
             && e.dad.is_some_and(|dad| dad.nonce[..] == *nonce)
     })
@@ -701,12 +695,11 @@ pub(super) fn refresh_temporary_in(
     now_ns: u64,
 ) -> bool {
     let mut preferred = false;
-    for e in ADDRS.lock().iter_mut().filter(|e| {
-        e.net_ns_id == net_ns_id
-            && e.addr.iface == iface
-            && e.addr.temporary
-            && e.addr.addr[..8] == prefix[..8]
-    }) {
+    for e in
+        ADDRS.of(net_ns_id).lock().iter_mut().filter(|e| {
+            e.addr.iface == iface && e.addr.temporary && e.addr.addr[..8] == prefix[..8]
+        })
+    {
         let a = &mut e.addr;
         a.preferred_deadline_ns = a.preferred_deadline_ns.min(preferred_deadline_ns);
         a.valid_deadline_ns = a
@@ -726,10 +719,11 @@ pub fn remove(iface: &str, addr: &[u8; 16]) -> bool {
 /// address, unless another one needs it.
 pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     let removed = {
-        let mut g = ADDRS.lock();
-        let at = g.iter().position(|e| {
-            e.net_ns_id == net_ns_id && e.addr.iface == iface && &e.addr.addr == addr
-        });
+        let addrs = ADDRS.of(net_ns_id);
+        let mut g = addrs.lock();
+        let at = g
+            .iter()
+            .position(|e| e.addr.iface == iface && &e.addr.addr == addr);
         at.map(|at| g.remove(at))
     };
     let Some(gone) = removed else {
@@ -749,10 +743,11 @@ pub fn set_state(iface: &str, addr: &[u8; 16], state: AddrState) -> bool {
 }
 
 pub fn set_state_in(net_ns_id: u64, iface: &str, addr: &[u8; 16], state: AddrState) -> bool {
-    let mut g = ADDRS.lock();
+    let addrs = ADDRS.of(net_ns_id);
+    let mut g = addrs.lock();
     if let Some(e) = g
         .iter_mut()
-        .find(|e| e.net_ns_id == net_ns_id && e.addr.iface == iface && &e.addr.addr == addr)
+        .find(|e| e.addr.iface == iface && &e.addr.addr == addr)
     {
         e.addr.state = state;
         true
@@ -768,9 +763,11 @@ pub fn list_iface(iface: &str) -> Vec<Ipv6IfAddr> {
 }
 
 pub fn list_iface_in(net_ns_id: u64, iface: &str) -> Vec<Ipv6IfAddr> {
-    let g = ADDRS.lock();
-    g.iter()
-        .filter(|e| e.net_ns_id == net_ns_id && e.addr.iface == iface)
+    ADDRS
+        .of(net_ns_id)
+        .lock()
+        .iter()
+        .filter(|e| e.addr.iface == iface)
         .map(|e| e.addr.clone())
         .collect()
 }
@@ -782,11 +779,16 @@ pub fn list_all() -> Vec<Ipv6IfAddr> {
 
 pub fn list_all_in(net_ns_id: u64) -> Vec<Ipv6IfAddr> {
     ADDRS
+        .of(net_ns_id)
         .lock()
         .iter()
-        .filter(|entry| entry.net_ns_id == net_ns_id)
         .map(|entry| entry.addr.clone())
         .collect()
+}
+
+/// How many addresses namespace `net_ns_id` has.
+pub(crate) fn held_in(net_ns_id: u64) -> usize {
+    ADDRS.of(net_ns_id).lock().len()
 }
 
 /// Snapshot for `/proc/net/if_inet6`. The Linux format is one
@@ -916,9 +918,9 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6IfAddrSnapshot> {
         .into_iter()
         .chain(
             ADDRS
+                .of(net_ns_id)
                 .lock()
                 .iter()
-                .filter(|entry| entry.net_ns_id == net_ns_id)
                 .map(|entry| entry.addr.clone()),
         )
         .collect();
@@ -943,11 +945,8 @@ pub fn is_local(addr: &[u8; 16]) -> bool {
 }
 
 pub fn is_local_in(net_ns_id: u64, addr: &[u8; 16]) -> bool {
-    let g = ADDRS.lock();
-    g.iter().any(|e| {
-        e.net_ns_id == net_ns_id
-            && &e.addr.addr == addr
-            && matches!(e.addr.state, AddrState::Preferred | AddrState::Deprecated)
+    ADDRS.of(net_ns_id).lock().iter().any(|e| {
+        &e.addr.addr == addr && matches!(e.addr.state, AddrState::Preferred | AddrState::Deprecated)
     })
 }
 
@@ -958,10 +957,8 @@ pub fn is_local_on(iface: &str, addr: &[u8; 16]) -> bool {
 }
 
 pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
-    let g = ADDRS.lock();
-    g.iter().any(|e| {
-        e.net_ns_id == net_ns_id
-            && e.addr.iface == iface
+    ADDRS.of(net_ns_id).lock().iter().any(|e| {
+        e.addr.iface == iface
             && &e.addr.addr == addr
             && !matches!(e.addr.state, AddrState::Duplicate | AddrState::Invalid)
     })
@@ -970,8 +967,9 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
 /// Walk every address and demote/expire per the current time
 /// (`addrconf_verify_rtnl`). Returns when the next lifetime ends.
 pub fn age_tick(now_ns: u64) -> Option<u64> {
-    let (expired, next) = {
-        let mut g = ADDRS.lock();
+    let mut expired: Vec<(u64, String, [u8; 16])> = Vec::new();
+    let mut next: Option<u64> = None;
+    ADDRS.for_each(|g| {
         for e in g.iter_mut() {
             if e.addr.state == AddrState::Preferred && now_ns >= e.addr.preferred_deadline_ns {
                 e.addr.state = AddrState::Deprecated;
@@ -980,19 +978,18 @@ pub fn age_tick(now_ns: u64) -> Option<u64> {
                 e.addr.state = AddrState::Invalid;
             }
         }
-        let expired: Vec<(u64, String, [u8; 16])> = g
-            .iter()
-            .filter(|e| e.addr.state == AddrState::Invalid)
-            .map(|e| (e.net_ns_id, e.addr.iface.clone(), e.addr.addr))
-            .collect();
+        expired.extend(
+            g.iter()
+                .filter(|e| e.addr.state == AddrState::Invalid)
+                .map(|e| (e.net_ns_id, e.addr.iface.clone(), e.addr.addr)),
+        );
         g.retain(|e| e.addr.state != AddrState::Invalid);
-        let next = g
+        let ends = g
             .iter()
             .flat_map(|e| [e.addr.preferred_deadline_ns, e.addr.valid_deadline_ns])
-            .filter(|at| *at != u64::MAX && *at > now_ns)
-            .min();
-        (expired, next)
-    };
+            .filter(|at| *at != u64::MAX && *at > now_ns);
+        next = next.into_iter().chain(ends).min();
+    });
     // Expiry drops the address's multicast groups like an
     // explicit remove; the iface lock is never taken under ADDRS.
     for (net_ns_id, iface, addr) in expired {
@@ -1011,40 +1008,35 @@ pub fn pick_source(iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
 
 pub fn pick_source_in(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
     let dst_scope = scope_of(dst);
-    let g = ADDRS.lock();
+    let addrs = ADDRS.of(net_ns_id);
+    let g = addrs.lock();
     // First pass: state == Preferred and scopes match.
     if let Some(e) = g.iter().find(|e| {
-        e.net_ns_id == net_ns_id
-            && e.addr.iface == iface
-            && e.addr.state == AddrState::Preferred
-            && e.addr.scope == dst_scope
+        e.addr.iface == iface && e.addr.state == AddrState::Preferred && e.addr.scope == dst_scope
     }) {
         return Some(e.addr.addr);
     }
     // Second pass: any Preferred address.
-    if let Some(e) = g.iter().find(|e| {
-        e.net_ns_id == net_ns_id && e.addr.iface == iface && e.addr.state == AddrState::Preferred
-    }) {
+    if let Some(e) = g
+        .iter()
+        .find(|e| e.addr.iface == iface && e.addr.state == AddrState::Preferred)
+    {
         return Some(e.addr.addr);
     }
     // Third pass: a Deprecated one.
     g.iter()
-        .find(|e| {
-            e.net_ns_id == net_ns_id
-                && e.addr.iface == iface
-                && e.addr.state == AddrState::Deprecated
-        })
+        .find(|e| e.addr.iface == iface && e.addr.state == AddrState::Deprecated)
         .map(|e| e.addr.addr)
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    ADDRS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
+    ADDRS.remove(net_ns_id);
 }
 
 /// Forget the addresses of an interface that is unregistered. The multicast
 /// groups they held are the device's and went with it.
 pub(crate) fn remove_interface(iface: &str) {
-    ADDRS.lock().retain(|entry| entry.addr.iface != iface);
+    ADDRS.for_each(|addrs| addrs.retain(|entry| entry.addr.iface != iface));
 }
 
 /// Classify an address by its scope (RFC 4291).
@@ -1151,5 +1143,5 @@ pub fn slaac_compose(prefix: &[u8; 16], prefix_len: u8, iid: &[u8; 8]) -> [u8; 1
 /// Reset the registry. Test-only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    ADDRS.lock().clear();
+    ADDRS.for_each(Vec::clear);
 }

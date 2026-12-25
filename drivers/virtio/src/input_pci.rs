@@ -115,12 +115,7 @@ const CFG_ABS_INFO: u8 = 0x12;
 
 /// EV_LED event type (Linux input-event-codes.h §EV_*).
 const EV_LED: u16 = 0x11;
-
-/// LED_* codes we mirror from `narf_input::current_modifiers()` —
-/// the three keyboard indicator LEDs every laptop ships with.
-const LED_NUMLOCK: u8 = 0x00;
-const LED_CAPSLOCK: u8 = 0x01;
-const LED_SCROLLLOCK: u8 = 0x02;
+const EV_REP: u16 = 0x14;
 
 /// statusQ scratch buffer slot count. Each LED transition writes
 /// one 8-byte event into a slot. 64 slots × 8 B = 512 bytes —
@@ -403,6 +398,10 @@ unsafe fn register_evdev_node(
                 caps.add_key(code as u16);
             }
         }
+        // SAFETY: caller-asserted mapped region.
+        if unsafe { read_cfg(region, CFG_EV_BITS, EV_REP as u8, &mut key_bits) } != 0 {
+            caps.add_rep();
+        }
         let (_id, node) = ROUTER.register_device(caps);
         return (Some(node), EvdevKind::Keyboard);
     }
@@ -507,8 +506,8 @@ pub struct VirtioInputPci {
     /// without any LED bits skip sync_leds entirely so we don't
     /// pollute statusQ on mouse / tablet hardware.
     led_bits: u8,
-    /// Last-known LED bitmap we wrote. Diff'd against the live
-    /// modifier state in sync_leds so only transitions hit
+    /// Last-known LED bitmap we wrote. Diff'd against the evdev
+    /// node's in sync_leds so only transitions hit
     /// statusQ.
     last_leds: core::sync::atomic::AtomicU8,
     /// Evdev node this device is exposed as on `/dev/input/event*`, so a
@@ -724,6 +723,9 @@ impl VirtioInputPci {
                 &serial,
                 devids,
             );
+            for code in (0..8).filter(|code| (led_bits >> code) & 1 != 0) {
+                caps.add_led(code);
+            }
             caps
         };
 
@@ -877,8 +879,8 @@ impl VirtioInputPci {
         Ok(())
     }
 
-    /// Diff the live `narf_input::current_modifiers()` lock bits
-    /// against the last-known LED state and post deltas through
+    /// Diff the LED state of the evdev node against the
+    /// last-known one and post deltas through
     /// `set_led`. Idempotent — re-calling without a state change
     /// touches statusQ zero times. Skipped entirely when the device
     /// advertises no LED support.
@@ -886,20 +888,11 @@ impl VirtioInputPci {
         if self.led_bits == 0 {
             return;
         }
-        let mods = narf_input::current_modifiers();
-        let mut want = 0u8;
-        if mods.contains(narf_input::Modifiers::NUM_LOCK) {
-            want |= 1 << LED_NUMLOCK;
-        }
-        if mods.contains(narf_input::Modifiers::CAPS_LOCK) {
-            want |= 1 << LED_CAPSLOCK;
-        }
-        if mods.contains(narf_input::Modifiers::SCROLL_LOCK) {
-            want |= 1 << LED_SCROLLLOCK;
-        }
-        // Mask out LEDs the device doesn't support so we don't
-        // emit no-op events.
-        want &= self.led_bits;
+        let Some(node) = &self.evdev_node else {
+            return;
+        };
+        // Only LEDs that the device has, so that no event is for nothing.
+        let want = node.led_state() as u8 & self.led_bits;
         let prev = self.last_leds.load(Ordering::Acquire);
         let diff = prev ^ want;
         if diff == 0 {
@@ -967,16 +960,22 @@ impl VirtioInputPci {
                     // Keyboard evdev passthrough: forward the raw key to
                     // the node so libinput sees real key events. (Pointer
                     // devices forward buttons at EV_SYN instead.)
-                    if self.evdev_kind == EvdevKind::Keyboard {
-                        if let Some(node) = &self.evdev_node {
-                            node.dispatch(EvdevEvent {
-                                time: narf_time::monotonic_ns(),
-                                type_: EventType::Key,
-                                code,
-                                value: value as i32,
-                            });
-                        }
-                    }
+                    let keyboard = self
+                        .evdev_node
+                        .as_ref()
+                        .filter(|_| self.evdev_kind == EvdevKind::Keyboard);
+                    let kc = KeyCode::from_evdev(code);
+                    let kc = keyboard.map_or(kc, |node| node.console_key_for(u32::from(code), kc));
+                    // The host sends a key that is held again and again, which is
+                    // no news: the input core repeats keys itself.
+                    let news = keyboard.is_none_or(|node| {
+                        node.dispatch_change(EvdevEvent {
+                            time: narf_time::monotonic_ns(),
+                            type_: EventType::Key,
+                            code,
+                            value: value as i32,
+                        })
+                    });
                     // Mouse buttons (BTN_*) live in the EV_KEY code
                     // space but map onto PointerButtons, not KeyCode.
                     let btn = match code {
@@ -1026,8 +1025,9 @@ impl VirtioInputPci {
                         // narf_input::btn constants.
                         let _ = push_global(InputEvent::Button(ButtonEvent { code, pressed }));
                     } else {
-                        let kc = KeyCode::from_evdev(code);
-                        let _ = push_key(kc, pressed);
+                        if news {
+                            let _ = push_key(kc, pressed);
+                        }
                         count += 1;
                     }
                 }

@@ -132,7 +132,7 @@ pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<Arc<dyn File
     };
     Some(Arc::new(PsiFile {
         resource,
-        ino: super::cgroup_attr_ino(cg.ino, stable_name),
+        ino: cg.attr_ino(stable_name),
         cg: Arc::clone(cg),
     }))
 }

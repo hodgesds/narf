@@ -305,6 +305,9 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
     if optimized {
         cur_in = start_in.saturating_add(copied as u64);
         cur_out = start_out.saturating_add(copied as u64);
+    } else {
+        // `filemap_splice_read`. A clone reads nothing.
+        input.description.accessed(&*input.ops);
     }
 
     if copied != 0 {

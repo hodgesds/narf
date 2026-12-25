@@ -720,6 +720,17 @@ impl FileOps for FifoHandle {
             .unwrap_or_default()
     }
 
+    fn atime_needs_update(&self, relatime: bool) -> bool {
+        let inode = self.inode_owner.as_ref();
+        inode.is_some_and(|inode| inode.atime_needs_update(relatime))
+    }
+
+    fn update_atime(&self) {
+        if let Some(inode) = &self.inode_owner {
+            inode.update_atime();
+        }
+    }
+
     fn set_times_async<'a>(
         &'a self,
         atime_ns: Option<crate::WallNs>,

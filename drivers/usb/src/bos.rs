@@ -12,6 +12,7 @@
 
 use alloc::vec::Vec;
 
+use crate::device::USBDevice;
 use crate::usb_quirks::flags as quirks;
 use crate::xhci::{PortSpeed, Xhci, USB_REQ_GET_DESCRIPTOR};
 
@@ -180,29 +181,52 @@ pub fn supports_lpm(speed: PortSpeed, quirks: u32, bos: Option<&Bos>, parent_lpm
 /// then the whole set. `None` when `USB_QUIRK_NO_BOS` skips it or a read
 /// fails or comes back short.
 pub async fn fetch(xhci: &Xhci, slot: u8, quirks: u32) -> Option<Bos> {
+    fetch_from(Source::Xhci(xhci, slot), quirks).await
+}
+
+/// [`fetch`] for a device on an EHCI, OHCI or UHCI controller.
+pub(crate) async fn fetch_legacy(usb: &USBDevice, quirks: u32) -> Option<Bos> {
+    fetch_from(Source::Legacy(usb), quirks).await
+}
+
+#[derive(Copy, Clone)]
+enum Source<'a> {
+    Xhci(&'a Xhci, u8),
+    Legacy(&'a USBDevice),
+}
+
+async fn fetch_from(source: Source<'_>, quirks: u32) -> Option<Bos> {
     if quirks & quirks::NO_BOS != 0 {
         return None;
     }
     let mut header = [0u8; DT_BOS_SIZE];
-    let n = get(xhci, slot, &mut header).await?;
+    let n = get(source, &mut header).await?;
     if n < DT_BOS_SIZE || usize::from(header[0]) < DT_BOS_SIZE {
         return None;
     }
     let total = usize::from(u16::from_le_bytes([header[2], header[3]]));
-    // xHCI's control transfers move at most one page.
+    // A control transfer moves at most one page on xHCI.
     if total < usize::from(header[0]) || total > 4096 {
         return None;
     }
     let mut raw = alloc::vec![0u8; total];
-    if get(xhci, slot, &mut raw).await? < total {
+    if get(source, &mut raw).await? < total {
         return None;
     }
     parse(raw)
 }
 
 /// `usb_get_descriptor(dev, USB_DT_BOS, 0, buf, buf.len())`.
-async fn get(xhci: &Xhci, slot: u8, buf: &mut [u8]) -> Option<usize> {
-    xhci.control_in(slot, 0x80, USB_REQ_GET_DESCRIPTOR, DT_BOS << 8, 0, buf)
-        .await
-        .ok()
+async fn get(source: Source<'_>, buf: &mut [u8]) -> Option<usize> {
+    let value = DT_BOS << 8;
+    match source {
+        Source::Xhci(xhci, slot) => xhci
+            .control_in(slot, 0x80, USB_REQ_GET_DESCRIPTOR, value, 0, buf)
+            .await
+            .ok(),
+        Source::Legacy(usb) => usb
+            .control_in(0x80, USB_REQ_GET_DESCRIPTOR, value, 0, buf)
+            .await
+            .ok(),
+    }
 }
