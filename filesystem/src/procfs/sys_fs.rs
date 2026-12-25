@@ -862,35 +862,23 @@ kernel_test_in!(
 
 fn smoke_fs_protected_names_take_their_range() -> TestResult {
     ensure_registered();
-    let switches: [(&str, &AtomicU64, &[u8], &str, &[u8]); 3] = [
-        (
-            "protected_symlinks",
-            &PROTECTED_SYMLINKS,
-            b"1\n",
-            "1\n",
-            b"2\n",
-        ),
-        ("protected_fifos", &PROTECTED_FIFOS, b"2\n", "2\n", b"3\n"),
-        (
-            "protected_regular",
-            &PROTECTED_REGULAR,
-            b"2\n",
-            "2\n",
-            b"3\n",
-        ),
+    let switches: [(&str, &AtomicU64, &str, &str); 3] = [
+        ("protected_symlinks", &PROTECTED_SYMLINKS, "1\n", "2\n"),
+        ("protected_fifos", &PROTECTED_FIFOS, "2\n", "3\n"),
+        ("protected_regular", &PROTECTED_REGULAR, "2\n", "3\n"),
     ];
-    for (name, cell, most, shown, past) in switches {
+    for (name, cell, most, past) in switches {
         let path = ["sys", "fs", name];
         let found = cell.load(Ordering::Relaxed);
-        let set = sysctl_write(&path, most);
+        let set = sysctl_write(&path, most.as_bytes());
         let read = sysctl_read(&path);
-        let over = sysctl_write(&path, past);
+        let over = sysctl_write(&path, past.as_bytes());
         let kept = sysctl_read(&path);
         cell.store(found, Ordering::Relaxed);
-        if !matches!(set, Some(Ok(_))) || read.as_deref() != Some(shown) {
+        if !matches!(set, Some(Ok(_))) || read.as_deref() != Some(most) {
             return TestResult::Fail("a protected_* sysctl did not take its highest value");
         }
-        if matches!(over, Some(Ok(_))) || kept.as_deref() != Some(shown) {
+        if matches!(over, Some(Ok(_))) || kept.as_deref() != Some(most) {
             return TestResult::Fail("a protected_* sysctl took a value past its range");
         }
     }
