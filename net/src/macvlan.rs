@@ -7,7 +7,8 @@
 //!
 //! `ip link add link <lower> name macvlan0 type macvlan mode bridge` makes an
 //! Ethernet device with an address of its own on a lower device
-//! (`macvlan/port.rs`).
+//! (`macvlan/port.rs`). Its address and receive mode go to the lower device
+//! while it is up (`macvlan/filter.rs`).
 //!
 //! The modes (`enum macvlan_mode`, `IFLA_MACVLAN_MODE`) say what goes between
 //! the macvlan devices of one lower device: nothing (`private`), what a switch
@@ -34,6 +35,7 @@ use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
 use crate::rtnl::rtnl_lock;
 
+pub(crate) mod filter;
 pub(crate) mod port;
 
 use port::{port_of, Port, Vlan};
@@ -42,6 +44,7 @@ const ENODEV: i32 = 19;
 const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 const ERANGE: i32 = 34;
+const EADDRINUSE: i32 = 98;
 const EADDRNOTAVAIL: i32 = 99;
 
 /// `IFLA_MACVLAN_*` (include/uapi/linux/if_link.h).
@@ -257,6 +260,9 @@ fn register(
             name: key.clone(),
             mode,
             flags: data.flags.unwrap_or(0),
+            up: false,
+            mac,
+            held: Default::default(),
         });
         let mut devs = DEVS.lock();
         devs.insert(
@@ -282,6 +288,9 @@ fn register(
         .and_then(|()| iface::lookup_uid(lower.uid).ok_or(ENODEV));
     match linked {
         Ok(lower) => {
+            let control = Arc::new(filter::MacvlanControl { id, uid });
+            iface::set_device_control(&name, control);
+            iface::set_ndo_open_stop(&name, filter::macvlan_open_stop);
             transfer_features(&name, &lower);
             transfer_operstate(&name, &lower);
             Ok(name)
@@ -303,13 +312,24 @@ fn macvlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     let data = parse(data)?;
     let (id, _, port) = by_name(name).ok_or(ENODEV)?;
-    let passthru = port.state.lock().passthru;
+    let (old, passthru) = {
+        let state = port.state.lock();
+        let vlan = state.vlan(id).ok_or(ENODEV)?;
+        ((vlan.flags, vlan.up), state.passthru)
+    };
     // "Passthrough mode can't be set or cleared dynamically".
     if data
         .mode
         .is_some_and(|mode| (mode == MACVLAN_MODE_PASSTHRU) != passthru)
     {
         return Err(EINVAL);
+    }
+    if let Some(flags) = data.flags {
+        let changed = (flags ^ old.0) & MACVLAN_FLAG_NOPROMISC != 0;
+        if passthru && changed && old.1 {
+            let promisc = flags & MACVLAN_FLAG_NOPROMISC == 0;
+            filter::passthru_promisc_changed(&port, id, promisc)?;
+        }
     }
     let mut state = port.state.lock();
     let vlan = state.vlan_mut(id).ok_or(ENODEV)?;
@@ -322,10 +342,25 @@ fn macvlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
 fn macvlan_dellink(name: &str) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     let (id, uid, port) = by_name(name).ok_or(ENODEV)?;
+    // `unregister_netdevice` closes it first.
+    filter::macvlan_stop(&port, id);
+    release_vids(name, &port);
     unlink(&port, uid);
     forget(&port, id);
     iface::unregister(name);
     Ok(())
+}
+
+/// `macvlan_vlan_rx_kill_vid` for each VLAN id of the device `name`. The VLAN
+/// devices on it go once it is not registered any more, when nothing knows its
+/// lower device.
+fn release_vids(name: &str, port: &Port) {
+    let active = iface::active_features(name).unwrap_or(0);
+    for (proto, vid) in iface::vlan_vids(name) {
+        if iface::vlan_filter_active(active, proto) {
+            let _ = iface::vlan_vid_del(&port.dev_name, proto, vid);
+        }
+    }
 }
 
 /// `netdev_upper_dev_unlink(vlan->lowerdev, dev)`. Out of line: a snapshot is
@@ -337,7 +372,7 @@ fn unlink(port: &Port, uid: DevUid) {
     }
 }
 
-/// `macvlan_uninit` for device `id`.
+/// `macvlan_uninit` for device `id`, which is closed.
 fn forget(port: &Port, id: u64) {
     let last = {
         let mut state = port.state.lock();
@@ -438,6 +473,11 @@ fn macvlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 }
             }
         }
+        nn::NETDEV_CHANGEADDR => {
+            if filter::lower_address_changed(&port, dev.mac).is_err() {
+                return nn::NOTIFY_BAD;
+            }
+        }
         // "Forbid underlying device to change its type."
         nn::NETDEV_PRE_TYPE_CHANGE => return nn::NOTIFY_BAD,
         // "Propagate to all vlans".
@@ -466,6 +506,7 @@ fn unregistered(dev: &NetIfaceSnapshot) {
     }
     let _rtnl = rtnl_lock();
     if let Some((id, _, port)) = own {
+        filter::macvlan_stop(&port, id);
         forget(&port, id);
     }
     let Some(port) = port else {

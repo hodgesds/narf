@@ -13,7 +13,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::filter::RxMode;
 use crate::iface::{self, DevUid, NetIfaceSnapshot, RxHandlerResult};
+
+pub(crate) type Mac = [u8; 6];
 
 /// `struct macvlan_dev`.
 #[derive(Debug)]
@@ -23,6 +26,12 @@ pub(super) struct Vlan {
     pub(super) name: Arc<str>,
     pub(super) mode: u32,
     pub(super) flags: u16,
+    /// `IFF_UP`: the device is in [`PortState::by_addr`].
+    pub(super) up: bool,
+    /// `dev->dev_addr`.
+    pub(super) mac: Mac,
+    /// What the lower device has from this one.
+    pub(super) held: RxMode,
 }
 
 /// What changes in a [`Port`].
@@ -30,8 +39,15 @@ pub(super) struct Vlan {
 pub(super) struct PortState {
     /// `MACVLAN_F_PASSTHRU`.
     pub(super) passthru: bool,
+    /// `MACVLAN_F_ADDRCHANGE`: the macvlan device is changing the lower
+    /// device's address.
+    pub(super) addr_change: bool,
+    /// The lower device's own address, which a passthru device gives back.
+    pub(super) perm_addr: Mac,
     /// `vlans`, in the order of their creation.
     pub(super) vlans: Vec<Vlan>,
+    /// `vlan_hash`: the running devices, by address.
+    pub(super) by_addr: BTreeMap<Mac, u64>,
 }
 
 impl PortState {
@@ -41,6 +57,12 @@ impl PortState {
 
     pub(super) fn vlan_mut(&mut self, id: u64) -> Option<&mut Vlan> {
         self.vlans.iter_mut().find(|vlan| vlan.id == id)
+    }
+
+    /// `macvlan_addr_busy`: the lower device, whose address is `lower`, or a
+    /// running macvlan device has `addr`.
+    pub(super) fn addr_busy(&self, lower: Mac, addr: &Mac) -> bool {
+        (!self.passthru && !self.addr_change && lower == *addr) || self.by_addr.contains_key(addr)
     }
 }
 
@@ -79,7 +101,10 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
         dev_name: lower.name.clone(),
         state: IrqSafeSpinLock::new(PortState {
             passthru: false,
+            addr_change: false,
+            perm_addr: lower.mac,
             vlans: Vec::new(),
+            by_addr: BTreeMap::new(),
         }),
     });
     iface::netdev_rx_handler_register(&lower.name, macvlan_handle_frame)?;
@@ -89,7 +114,8 @@ pub(super) fn port_create(lower: &NetIfaceSnapshot) -> Result<Arc<Port>, i32> {
     Ok(port)
 }
 
-/// `macvlan_port_destroy`, once the last macvlan device of `port` is gone.
+/// `macvlan_port_destroy`, once the last macvlan device of `port` is gone. "If
+/// the lower device address has been changed by passthru macvlan, put it back."
 pub(super) fn port_destroy(port: &Port) {
     {
         let mut ports = PORTS.lock();
@@ -99,6 +125,15 @@ pub(super) fn port_destroy(port: &Port) {
         NR_PORTS.store(ports.len(), Ordering::Release);
     }
     iface::netdev_rx_handler_unregister(&port.dev_name);
+    let perm_addr = {
+        let state = port.state.lock();
+        state.passthru.then_some(state.perm_addr)
+    };
+    if let Some(addr) = perm_addr {
+        if iface::lookup_uid(port.dev).is_some_and(|lower| lower.mac != addr) {
+            let _ = iface::try_set_mac(&port.dev_name, addr);
+        }
+    }
 }
 
 /// The lower device's `rx_handler`.
