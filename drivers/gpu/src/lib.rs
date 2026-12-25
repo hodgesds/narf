@@ -681,6 +681,8 @@ pub mod amdgpu_rdna3;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna3_firmware;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_rdna3_stages;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna4;
 #[cfg(feature = "amdgpu")]
 mod amdgpu_reg_window;

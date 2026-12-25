@@ -517,7 +517,31 @@ pub fn ip_finish_output(
         bump(net_ns_id, |s| s.fails += 1);
         return Err(OutputError::MsgSize);
     }
-    ip_do_fragment(net_ns_id, frame, ll, mtu, output)
+    ip_do_fragment(net_ns_id, frame, ll, mtu, 0, output)
+}
+
+/// [`ip_finish_output`] of a datagram that was reassembled on its way: it
+/// leaves in fragments no longer than the largest it came in,
+/// `frag_max_size`, all with DF if that one had it (`IPSKB_FRAG_PMTU`).
+pub fn ip_refragment(
+    net_ns_id: u64,
+    frame: &[u8],
+    ll: usize,
+    mtu: u32,
+    frag_max_size: usize,
+    mut output: impl FnMut(&[u8]) -> Result<(), ()>,
+) -> Result<(), OutputError> {
+    let df = u16::from_be_bytes([frame[ll + 6], frame[ll + 7]]) & IP_DF;
+    // `ip_fragment`: what came whole with DF is not cut smaller.
+    if df != 0 && frag_max_size > mtu as usize {
+        bump(net_ns_id, |s| s.fails += 1);
+        return Err(OutputError::MsgSize);
+    }
+    let mtu = mtu.min(frag_max_size as u32);
+    if !needs_fragment(frame, ll, mtu) {
+        return output(frame).map_err(|()| OutputError::Output);
+    }
+    ip_do_fragment(net_ns_id, frame, ll, mtu, df, output)
 }
 
 /// `ip_options_fragment`: after the first fragment, options without the
@@ -551,12 +575,14 @@ fn ip_options_fragment(opts: &mut [u8]) {
     }
 }
 
-/// `ip_do_fragment`'s slow path (`ip_frag_init` + `ip_frag_next`).
+/// `ip_do_fragment`'s slow path (`ip_frag_init` + `ip_frag_next`). `df` is
+/// what every fragment's DF bit is to be.
 fn ip_do_fragment(
     net_ns_id: u64,
     frame: &[u8],
     ll: usize,
     mtu: u32,
+    df: u16,
     mut output: impl FnMut(&[u8]) -> Result<(), ()>,
 ) -> Result<(), OutputError> {
     let total = ip_len(frame, ll);
@@ -599,8 +625,7 @@ fn ip_do_fragment(
         buf.extend_from_slice(&hdr[..hlen]);
         buf.extend_from_slice(&pkt[ptr..ptr + len]);
         left -= len;
-        // IPSKB_FRAG_PMTU is never set on NARF's output path, so no DF.
-        let mut frag_off = (offset >> 3) as u16;
+        let mut frag_off = (offset >> 3) as u16 | df;
         if left > 0 || not_last_frag {
             frag_off |= IP_MF;
         }

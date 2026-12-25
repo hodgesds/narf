@@ -228,6 +228,11 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>>;
 /// lock is released, so it changes only with the cell, and before any
 /// switch hook that runs for the published address space.
 pub fn active_user_as_identity(cpu: usize) -> u64;
+/// The online CPUs that run a user task whose address space `selects` picks.
+/// Read under the lock of each cell, so the memory accesses of a task that is
+/// left out are ordered before or after those of the caller, who needs a
+/// barrier only on the CPUs returned (`membarrier(2)`).
+pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 /// In that hook, when a task leaves the CPU: whether it was preempted.
 pub fn stackful::perf_switch_preempted() -> bool;

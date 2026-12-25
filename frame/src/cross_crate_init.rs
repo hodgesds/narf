@@ -593,6 +593,7 @@ fn install_procfs_net_hooks() {
     // Builtin virtio leaf drivers claim bound mmio devices.
     narf_drivers_virtio::register_builtin_leaf_drivers();
 
+    pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_hooks(
         tcp_adapter,
         udp_adapter,

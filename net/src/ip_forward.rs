@@ -78,7 +78,7 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, None)
+    try_forward_from(net_ns_id, iface_in, packet, None, 0)
 }
 
 /// [`try_forward`] for a packet whose RX queue the driver recorded
@@ -86,12 +86,15 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
 /// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
 /// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
 /// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
-/// `ip_forward_update_priority` default).
+/// `ip_forward_update_priority` default). A datagram that was reassembled
+/// here has the length of its largest fragment as `frag_max_size`, any other
+/// 0.
 pub fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
     rx_queue: Option<u16>,
+    frag_max_size: usize,
 ) -> bool {
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
@@ -179,8 +182,14 @@ pub fn try_forward_from(
     // so the sender is told the next-hop MTU — `ip_exceeds_mtu` gates on
     // exactly that bit, and this is the reply path-MTU discovery depends on.
     // Without DF the packet is fragmented at send time instead.
+    // A datagram that was reassembled here leaves in fragments again, so it is
+    // the largest of those it came in that has to fit.
     let df = u16::from_be_bytes([packet[FRAG_OFF], packet[FRAG_OFF + 1]]) & IP_DF != 0;
-    if packet.len() > egress.mtu as usize && df {
+    let largest = match frag_max_size {
+        0 => packet.len(),
+        largest => largest,
+    };
+    if largest > egress.mtu as usize && df {
         if icmp_ok {
             send_icmp_error(
                 net_ns_id,
@@ -278,7 +287,7 @@ pub fn try_forward_from(
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned, info);
+                send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
             }
         }),
     );
@@ -334,13 +343,16 @@ pub(crate) fn icmp_error_permitted(packet: &[u8], ihl: usize) -> bool {
 /// fragmenter: the incoming offset is the base each piece's offset is added
 /// to, and an incoming More Fragments bit forces MF on every piece. Options
 /// without the copied bit are kept only in the first fragment
-/// (`ip_options_fragment`).
+/// (`ip_options_fragment`). A datagram that was reassembled here
+/// (`frag_max_size` not 0) leaves as it came, in fragments
+/// ([`crate::ip_output::ip_refragment`]).
 fn send_ipv4(
     net_ns_id: u64,
     egress: &iface::NetIfaceSnapshot,
     dst_mac: [u8; 6],
     packet: &[u8],
     info: iface::TxSkbInfo,
+    frag_max_size: usize,
 ) {
     // A forwarded skb has no socket: `ip_skb_dst_mtu` takes the route MTU
     // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
@@ -348,7 +360,7 @@ fn send_ipv4(
     // A packet that leaves whole is written straight into a buffer of the
     // egress queue's zero-copy pool and sent owned; a fragmented one is
     // built in memory.
-    if packet.len() <= mtu as usize {
+    if packet.len() <= mtu as usize && frag_max_size == 0 {
         let mut probe = [0u8; 58];
         write_eth_header(&mut probe, dst_mac, egress.mac, ETHERTYPE_IPV4);
         let head = packet.len().min(probe.len() - ETH_HDR_LEN);
@@ -362,9 +374,12 @@ fn send_ipv4(
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + packet.len()];
     write_eth_header(&mut frame, dst_mac, egress.mac, ETHERTYPE_IPV4);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
-    let _ = crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, false, |f| {
-        egress.xmit_meta_info(f, crate::TxMeta::plain(), info)
-    });
+    let output = |f: &[u8]| egress.xmit_meta_info(f, crate::TxMeta::plain(), info);
+    let _ = if frag_max_size != 0 {
+        crate::ip_output::ip_refragment(net_ns_id, &frame, ETH_HDR_LEN, mtu, frag_max_size, output)
+    } else {
+        crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, false, output)
+    };
 }
 
 /// Send an ICMP error built by `pkt_icmp_extra` back to `dst`.

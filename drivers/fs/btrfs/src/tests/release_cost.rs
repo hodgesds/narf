@@ -516,9 +516,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_directory_orphan_is_evicted);
 /// replaced target — stays an orphan until its handle goes, as a file's
 /// last unlink does (Linux `btrfs_rmdir` / `btrfs_rename`:
 /// `btrfs_orphan_add` before `btrfs_unlink_inode`). Deleting its inode at
-/// once reissued its number to the next create (numbers are max + 1), so
-/// the open handle then named a regular file and a create through it laid
-/// directory entries under that file. The orphan keeps the number, a
+/// once would take it from who has it open. The orphan keeps its number, a
 /// create through the stale handle is refused, and the delayed iput
 /// evicts it once the handle is gone.
 fn smoke_btrfs_open_directory_removal_leaves_orphan() -> TestResult {
