@@ -684,6 +684,17 @@ impl WbInode {
         drop(pin);
     }
 
+    /// An inode without links got one (`inc_nlink`, `linkat` of an
+    /// `O_TMPFILE` file): writeback keeps it again while it is dirty.
+    pub fn restore_nlink(&self) {
+        let _lists = self.bdi.list_lock.lock();
+        let mut st = self.i_lock.lock();
+        st.unlinked = false;
+        if st.pin.is_none() && self.io_list.load(Ordering::Relaxed) != IoList::None as u8 {
+            st.pin = self.ops.upgrade();
+        }
+    }
+
     /// The writeback half of Linux `evict()`: `inode_io_list_del` and
     /// `truncate_inode_pages_final`. Called from the node's drop, when
     /// nothing can be writing it any more.
@@ -717,6 +728,19 @@ impl WbInode {
         if sb_err.is_none() {
             *sb_err = Some(error);
         }
+    }
+
+    /// Whether an integrity sync of the inode has something to do: it or a page
+    /// of it is dirty or being written, or a failure was not reported yet.
+    pub fn owes_sync(&self) -> bool {
+        let failed = {
+            let st = self.i_lock.lock();
+            st.enospc || st.eio.is_some()
+        };
+        failed
+            || self.state() & I_DIRTY != 0
+            || self.mapping_tagged_dirty()
+            || self.mapping_tagged_writeback()
     }
 
     /// `filemap_check_errors`: report and clear a recorded writeback

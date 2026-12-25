@@ -946,7 +946,7 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_efault_neg);
 
 // ── open_by_handle_at: EINVAL on zero handle_bytes (right type) ───────
 //
-// htype matches NARF_HANDLE_TYPE, but handle_bytes == 0 → -EINVAL. The
+// htype is one that name_to_handle_at gives, but handle_bytes == 0 → -EINVAL. The
 // first file pins ESTALE (wrong type) and the success path, not this branch.
 // The correct handle type is whatever name_to_handle_at stamps, so we mint a
 // real header first then zero its handle_bytes field.

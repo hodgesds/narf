@@ -2588,8 +2588,14 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     let remapped = unsafe { as_arc.remap_page(v) };
                     // Reclaim can take the page between this fault and the
                     // remap. Its leaf is then a swap entry: the retried
-                    // access faults again and pages it back in.
-                    if remapped == Err(narf_memory::AddressSpaceError::InSwap) {
+                    // access faults again and pages it back in. A page of a
+                    // shared file can leave the mapping, or the mapping can go,
+                    // which the retried access finds out.
+                    if matches!(
+                        remapped,
+                        Err(narf_memory::AddressSpaceError::InSwap
+                            | narf_memory::AddressSpaceError::Unmapped)
+                    ) {
                         return;
                     }
                     if remapped.is_ok() {

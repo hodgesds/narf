@@ -54,7 +54,7 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         finish_sendfile(ctx, offset_ptr, initial_offset, -EBADF);
         return;
     }
-    if offset_ptr != 0 && input.ops.is_stream() {
+    if offset_ptr != 0 && (input.ops.is_stream() || !input.ops.positioned()) {
         // Explicit offsets require FMODE_PREAD; pipes/sockets fail ESPIPE.
         finish_sendfile(ctx, offset_ptr, initial_offset, -ESPIPE);
         return;
@@ -128,6 +128,17 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         finish_sendfile(ctx, offset_ptr, initial_offset, -EINVAL);
         return;
     }
+    let asked = input.may_read(Some(verify_in), count).and_then(|()| {
+        if output.is_pipe() {
+            Ok(())
+        } else {
+            output.may_write(Some(output.description.offset()), count)
+        }
+    });
+    if let Err(errno) = asked {
+        finish_sendfile(ctx, offset_ptr, initial_offset, -errno);
+        return;
+    }
     let copied = match output.ops.tty_write_lock() {
         Some(lock) => {
             match copy_fd_to_tty(ctx, &input, &output, lock, transfer_offset, count) {
@@ -142,7 +153,13 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
     };
     let (result, advanced) =
         match copied {
-            Ok(total) => (total as i64, total as u64),
+            Ok(total) => {
+                if total != 0 {
+                    input.accessed();
+                    output.modified();
+                }
+                (total as i64, total as u64)
+            }
             Err(CopyFdError::Fs(narf_filesystem::FsError::WouldBlock)) => {
                 if output.nonblocking() {
                     (-EAGAIN, 0)

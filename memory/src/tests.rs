@@ -12877,6 +12877,48 @@ fn smoke_memory_cow_fault_path_outside_region_fails() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_cow_fault_path_outside_region_fails);
 
+/// A store to a page of a shared file that left the mapping between the access
+/// and its fault is not refused: there is nothing to install, and the access that
+/// is made again faults the page in.
+fn smoke_memory_store_to_a_shared_page_that_left_is_made_again() -> TestResult {
+    use crate::address_space::{AddressSpace, AddressSpaceError, Region, RegionPerms};
+    use crate::VirtAddr;
+
+    const BASE: u64 = 0x0000_0080_0046_6000;
+    // SAFETY: the kernel's own root is live, whose upper half the new one shares.
+    let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+        return TestResult::Skip("AddressSpace::new_for_user not available");
+    };
+    let mapped = space.map_region(Region {
+        base: VirtAddr::new(BASE),
+        len: 4096,
+        perms: RegionPerms::READ
+            | RegionPerms::WRITE
+            | RegionPerms::SHARED
+            | RegionPerms::FILE_DEMAND
+            | RegionPerms::EXTERNAL_REFS,
+        phys: alloc::vec::Vec::new().into(),
+    });
+    if mapped.is_err() {
+        return TestResult::Fail("map_region");
+    }
+    // SAFETY: the space has a live root, and the frame allocator is up.
+    let split = unsafe { space.cow_split_on_write(VirtAddr::new(BASE)) };
+    // SAFETY: as above.
+    let remapped = unsafe { space.remap_page(VirtAddr::new(BASE)) };
+    if split != Ok(()) {
+        return TestResult::Fail("a store to a page that left the mapping was refused");
+    }
+    if remapped != Err(AddressSpaceError::Unmapped) {
+        return TestResult::Fail("a page that is not there was installed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_memory_store_to_a_shared_page_that_left_is_made_again
+);
+
 // ---------------------------------------------------------------
 // diag — fixed-region status state. Bare-metal bring-up surface;
 // every updater must be O(1) atomic + every read must be coherent

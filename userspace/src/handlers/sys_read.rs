@@ -120,9 +120,37 @@ pub(super) fn note_read_for_readahead(endpoint: &super::CopyFdEndpoint, start: u
     if pinned.supports_mmap_fault() || pinned.mmap_cache_generation().is_none() {
         return;
     }
-    init_file_readahead(&endpoint.description, narf_filesystem::FileType::File);
+    init_file_readahead(endpoint, narf_filesystem::FileType::File);
     for (offset, len) in endpoint.description.note_readahead_read(start, read as u64) {
         crate::mapped_file::populate_file_cache(&pinned, offset, len);
+    }
+}
+
+/// The same for a file whose filesystem fills the page cache itself
+/// ([`narf_filesystem::FileOps::read_ahead`]), before a read of `count` bytes at
+/// `start` (`filemap_get_pages`): what the read needs comes with what is read
+/// ahead of it.
+pub(super) fn read_ahead_of(endpoint: &super::CopyFdEndpoint, start: u64, count: usize) {
+    let cached = endpoint.status_flags & crate::fd::O_DIRECT == 0;
+    if !cached || endpoint.ops.read_ahead_pages().is_none() {
+        return;
+    }
+    init_file_readahead(endpoint, narf_filesystem::FileType::File);
+    let needed = start.saturating_add(count as u64);
+    for (offset, len) in (endpoint.description).note_readahead_read(start, count as u64) {
+        let end = offset.saturating_add(len);
+        // A window right after the read began with it.
+        let from = if offset <= needed.next_multiple_of(4096) {
+            start.min(offset)
+        } else {
+            offset
+        };
+        let ops = endpoint.ops.clone();
+        let ahead = async move { ops.read_ahead(from, end - from, needed).await };
+        // What does not come is asked for again by whoever needs it.
+        if crate::killable_wait::wait(alloc::boxed::Box::pin(ahead)).is_err() {
+            return;
+        }
     }
 }
 
@@ -130,13 +158,21 @@ pub(super) fn note_read_for_readahead(endpoint: &super::CopyFdEndpoint, start: u
 /// the file lives on (its mount's device, `/sys/block/<disk>/queue/
 /// read_ahead_kb`) — or, for a block device node, of that disk itself
 /// (the bdev inode's mapping) — and `bdi_init`'s defaults for a file on no
-/// disk.
+/// disk. A filesystem that reads ahead itself has a limit of its own.
 pub(super) fn init_file_readahead(
-    description: &crate::fd::OpenFileDescription,
+    endpoint: &super::CopyFdEndpoint,
     file_type: narf_filesystem::FileType,
 ) {
     use crate::fd::readahead::Bdi;
+    let description = &endpoint.description;
     if !description.readahead_needs_device() {
+        return;
+    }
+    if let Some(ra_pages) = endpoint.ops.read_ahead_pages() {
+        description.init_readahead(Bdi {
+            ra_pages,
+            ..Bdi::DEFAULT
+        });
         return;
     }
     let bdi = description
@@ -199,6 +235,54 @@ pub(super) fn transactional_stream_read(
     None
 }
 
+/// `fanotify_read` of the file `endpoint`, into each of the buffers `parts` (address
+/// and length) in turn. An event's descriptors are installed with it, once the
+/// caller has its metadata, so it is read in one piece. False for another file.
+pub(super) fn read_fanotify(
+    ctx: &mut dyn TrapContext,
+    endpoint: &super::CopyFdEndpoint,
+    parts: &[(u64, usize)],
+) -> bool {
+    use crate::fsnotify::fanotify::read::FanotifyFile;
+    let file = endpoint.ops.as_any();
+    let Some(file) = file.and_then(|file| file.downcast_ref::<FanotifyFile>()) else {
+        return false;
+    };
+    let mut total = 0;
+    for &(ptr, len) in parts {
+        let read = file.read_to(len, |at, bytes| {
+            let to = ptr + at as u64;
+            validate_fanotify_copy_range(to, bytes.len())?;
+            // SAFETY: the range was validated; the guarded copy catches a change of
+            // the protection meanwhile, before any descriptor is installed.
+            unsafe { copy_to_user(to, bytes) }
+        });
+        match read {
+            Ok(read) => {
+                total += read;
+                if read != len {
+                    break;
+                }
+            }
+            Err(_) if total != 0 => break,
+            Err(EAGAIN) if !endpoint.nonblocking() => {
+                if has_interrupting_signal(current_task_id()) {
+                    ctx.set_return(errno_ret(EINTR));
+                } else if !park_blocking_read(ctx, endpoint.ops.as_ref()) {
+                    ctx.set_return(errno_ret(EAGAIN));
+                }
+                return true;
+            }
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return true;
+            }
+        }
+    }
+    ctx.set_return(SyscallReturn::ok(total as u64));
+    true
+}
+
 /// One message of a device that passes them whole ([`MessageOps`]), which `copy`
 /// puts into the caller's buffer. The result is its length or a positive errno.
 ///
@@ -226,7 +310,10 @@ pub(super) fn read_message_or_park(
     copy: impl FnMut(&[u8]) -> Result<(), u64>,
 ) {
     match read_message(device, count, copy) {
-        Ok(read) => ctx.set_return(SyscallReturn::ok(read as u64)),
+        Ok(read) => {
+            endpoint.accessed();
+            ctx.set_return(SyscallReturn::ok(read as u64));
+        }
         Err(errno) if waits_for_message(endpoint, errno) => wait_for_message(ctx, endpoint),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
@@ -250,6 +337,12 @@ pub(super) fn wait_for_message(ctx: &mut dyn TrapContext, endpoint: &super::Copy
 
 /// `read(fd, buf, count)` with Linux `vfs_read` ordering and partial progress.
 pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_read(ctx);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::ACCESS);
+}
+
+fn vfs_read(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let user_ptr = args.arg1;
@@ -312,7 +405,12 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             let status_flags = endpoint.status_flags;
             let context = handler_sys_ioctl::DeviceIoctlContext::new(status_flags);
             match io.read_user(user_ptr, count, &context) {
-                Ok(read) => ctx.set_return(SyscallReturn::ok(read)),
+                Ok(read) => {
+                    if read != 0 {
+                        endpoint.accessed();
+                    }
+                    ctx.set_return(SyscallReturn::ok(read));
+                }
                 Err(EAGAIN) if !endpoint.nonblocking() => {
                     if has_interrupting_signal(task) {
                         ctx.set_return(errno_ret(EINTR));
@@ -484,23 +582,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // fanotify descriptors synthesize metadata and install object fds while
-    // draining their private event queue; preserve that special read surface.
-    let fanotify_group = crate::mqueue::fanotify_active()
-        .then(|| crate::mqueue::fanotify_instance_of(task, fd_num))
-        .flatten();
-    if let Some(group) = fanotify_group {
-        let max = core::cmp::min(count, 64 * 1024);
-        let result = fanotify_read_to_user(task, group, max, |bytes| {
-            validate_fanotify_copy_range(user_ptr, bytes.len())?;
-            // SAFETY: destination was range-validated above; guarded copy
-            // catches a racing protection change before fds are published.
-            unsafe { copy_to_user(user_ptr, bytes) }
-        });
-        match result {
-            Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
-            Err(errno) => ctx.set_return(errno_ret(errno as i64)),
-        }
+    if read_fanotify(ctx, &endpoint, &[(user_ptr, count)]) {
         return;
     }
     if endpoint
@@ -535,6 +617,18 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(errno));
             return;
         }
+        if let Err(errno) = endpoint.may_read(Some(offset), requested) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+    let segment = ImportedRwIovec {
+        base: user_ptr,
+        len: count,
+    };
+    if let Err(errno) = direct_io_check(&endpoint, offset, &[segment]) {
+        ctx.set_return(errno_ret(errno));
+        return;
     }
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
@@ -618,6 +712,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             }
             Err(_) => break,
         };
+        read_ahead_of(&endpoint, offset, want);
         // Poll the read future ONCE (Pending → WouldBlock) instead of
         // spin-pumping it in `poll_blocking` when either
         //   - the description is O_NONBLOCK on a stream/char device: it must
@@ -719,6 +814,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     // Mirror of the fifo wake in sys_write: draining a FIFO makes room, so a
     // writer parked on a full buffer must be re-enqueued now (see the helper).
     if total != 0 {
+        endpoint.transferred(crate::fsnotify::bits::ACCESS);
         wake_fifo_io_waiters(endpoint.ops.as_ref());
     }
     note_read_for_readahead(&endpoint, read_start, total);

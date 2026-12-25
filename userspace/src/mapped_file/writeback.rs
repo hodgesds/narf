@@ -2909,6 +2909,7 @@ pub(crate) fn register_shrinker() {
         super::shared_page_write_fault,
     );
     narf_filesystem::page_cache::install_mkclean_hook(super::mkclean_page);
+    narf_filesystem::page_cache::install_unmap_hook(super::unmap_cached_pages);
     narf_filesystem::procfs::set_page_cache_stats_hook(super::page_cache_stats);
     narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
         name: "shared-file-pages",

@@ -70,7 +70,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
     let task = current_task_id();
     let mut refused = None;
     let mut removed_from = None;
-    let mut last_name = None;
+    let mut watched = None;
     let outcome = current_resolve_parent_absolute(path, |fs, parent, leaf| {
         // `may_lookup`, ahead of the victim's lookup.
         if !parent.admits_caller() {
@@ -111,7 +111,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             return None;
         }
         removed_from = Some(alloc::sync::Arc::clone(&parent));
-        last_name = crate::mqueue::last_name(path, fs, &*parent, leaf);
+        watched = crate::fsnotify::hooks::victim(fs, &*parent, leaf);
         match poll_blocking(parent.rmdir(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
             Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
@@ -124,11 +124,13 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
     }
     match outcome {
         Some(Some(Ok(()))) => {
-            crate::mqueue::notify_delete(path, true, last_name);
             // `d_delete`: a directory still open reads `(deleted)`.
             let name = open_file_name(path);
             crate::fd::names::unlinked(&name, removed_from.as_ref());
             crate::fd::names::directory_removed(&name);
+            if let Some(watched) = watched {
+                watched.removed();
+            }
             ctx.set_return(SyscallReturn::ok(0));
         }
         // The parent filesystem resolved but rmdir reported an error — map it

@@ -12,7 +12,8 @@
 //!     An allocation that would cross the cap is refused there; for a
 //!     driver (domains 9 to 13) it then comes from the shared heap and is
 //!     counted in `shared_fallbacks`. Lowering the cap below current usage evicts
-//!     nothing live.
+//!     nothing live. The caps of domains 0 and 8 (FRAME and USERSPACE_K, which
+//!     system calls run as) have no effect: both allocate from the shared heap.
 //!   * `watermark_bytes` (0644, root-writable) — soft threshold; crossing
 //!     it flags the domain for background reclaim of its empty pages.
 //!     `0` disables. Must not exceed a nonzero `limit_bytes` (EINVAL).

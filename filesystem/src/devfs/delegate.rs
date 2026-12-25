@@ -37,6 +37,9 @@ pub(super) static SND_DYNAMIC: IrqSafeSpinLock<DynamicMap> =
 /// A driver's directory delegate plus the runtime entries beside it.
 pub(super) struct DelegateDir {
     pub(super) inner: Arc<dyn DirOps>,
+    /// The directory's own number: it stays the same directory when a driver
+    /// installs its delegate again.
+    pub(super) inode: u64,
     pub(super) overlay: &'static IrqSafeSpinLock<DynamicMap>,
 }
 
@@ -58,7 +61,7 @@ impl DelegateDir {
 
 impl DirOps for DelegateDir {
     fn ino(&self) -> u64 {
-        self.inner.ino()
+        self.inode
     }
 
     fn dir_mode(&self) -> u16 {

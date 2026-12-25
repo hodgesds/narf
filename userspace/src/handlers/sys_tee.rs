@@ -103,7 +103,7 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
             // empty source whose last writer is gone. Every other empty-source
             // case is WouldBlock below, so a caller never reads a transient
             // empty pipe as EOF.
-            Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
+            Ok(n) => teed(ctx, &input, &output, n),
             Err(narf_filesystem::FsError::WouldBlock) => {
                 tee_wait(ctx, task, &input, &output, flags);
             }
@@ -150,7 +150,7 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
     }
 
     match poll_blocking(output.ops.write(0, &data)) {
-        Some(Ok(n)) => ctx.set_return(SyscallReturn::ok(n as u64)),
+        Some(Ok(n)) => teed(ctx, &input, &output, n),
         Some(Err(narf_filesystem::FsError::WouldBlock)) => {
             if flags & SPLICE_F_NONBLOCK != 0
                 || input.nonblocking()
@@ -175,6 +175,20 @@ pub(crate) fn sys_tee(ctx: &mut dyn TrapContext) {
         Some(Err(error)) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         None => ctx.set_return(errno_ret(EIO)),
     }
+}
+
+/// The end of a tee of `copied` bytes.
+fn teed(
+    ctx: &mut dyn TrapContext,
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    copied: usize,
+) {
+    if copied != 0 {
+        input.accessed();
+        output.modified();
+    }
+    ctx.set_return(SyscallReturn::ok(copied as u64));
 }
 
 /// `tee_to` reports WouldBlock for two distinct states — an empty source with

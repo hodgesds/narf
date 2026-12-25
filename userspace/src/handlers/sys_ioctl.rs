@@ -2271,6 +2271,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 if let Some(path) = peer_path {
                     let mount_id = current_mount_id_at(&path);
                     crate::mqueue::register_fd_path_owned(task, f, path, mount_id);
+                    crate::fsnotify::hooks::opened(task, f);
                 }
                 ctx.set_return(SyscallReturn::ok(f as u64));
             }
@@ -2753,9 +2754,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EOPNOTSUPP));
                 return;
             }
-            if ops.inotify_instance().is_some() {
-                // `inotify_ioctl` handles its small command set directly and
-                // returns ENOTTY for every other request, irrespective of
+            if ops.inotify_instance().is_some() || ops.fanotify_instance().is_some() {
+                // `inotify_ioctl` and `fanotify_ioctl` handle their small command
+                // sets directly and return ENOTTY for every other request, irrespective of
                 // that request's `_IOC` direction/size bits. Do this before
                 // the generic filesystem ioctl relay: decoding an arbitrary
                 // unknown request there can instead fault its invented input

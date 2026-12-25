@@ -4178,6 +4178,72 @@ fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
     [stat, open]
 }
 
+/// The connection whose server says that its root is a directory with mode 0755,
+/// while a system call waits for that.
+static FUSE_ROOT_SERVER: narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+fn serve_fuse_root() {
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseOutHeader, S_IFDIR,
+    };
+    let Some(conn) = FUSE_ROOT_SERVER.lock().clone() else {
+        return;
+    };
+    while let Some(request) = conn.dequeue_request() {
+        let Some(header) = pod_from_bytes::<FuseInHeader>(&request) else {
+            return;
+        };
+        // It has no open directories (`-ENOSYS`).
+        let error = match header.opcode {
+            opcode if opcode == FuseOpcode::Getattr as u32 => 0,
+            opcode if opcode == FuseOpcode::OpenDir as u32 => -38,
+            _ => continue,
+        };
+        let body = pod_as_bytes(&FuseAttrOut {
+            attr: FuseAttr {
+                ino: header.nodeid,
+                mode: S_IFDIR | 0o755,
+                nlink: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let body = if error == 0 {
+            body
+        } else {
+            alloc::vec::Vec::new()
+        };
+        let mut reply = pod_as_bytes(&FuseOutHeader {
+            len: (core::mem::size_of::<FuseOutHeader>() + body.len()) as u32,
+            error,
+            unique: header.unique,
+        });
+        reply.extend_from_slice(&body);
+        let _ = conn.complete_reply(&reply);
+    }
+}
+
+/// Run `calls` with [`serve_fuse_root`] for `conn`.
+fn with_fuse_root_served<T>(
+    conn: &alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    calls: impl FnOnce() -> T,
+) -> T {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static SERVES: AtomicBool = AtomicBool::new(false);
+    if !SERVES.swap(true, Ordering::AcqRel) {
+        narf_scheduler::sleep_pumps::register(serve_fuse_root);
+    }
+    conn.__test_end_init();
+    *FUSE_ROOT_SERVER.lock() = Some(alloc::sync::Arc::clone(conn));
+    let result = calls();
+    let served = FUSE_ROOT_SERVER.lock().take();
+    drop(served);
+    result
+}
+
 /// `fuse_allow_current_process`: without `allow_other` nobody but the mounting
 /// user gets into the filesystem, and root is no exception. The daemon behind
 /// the mount answers nothing, so a refused call that asked it would hang.
@@ -4233,7 +4299,10 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-owner\0";
         let child = b"/abi-fuse-owner/file\0";
-        if mount_fuse(root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
             return Err("could not mount the fuse filesystem");
         }
         let outcome = (|| {
@@ -4268,7 +4337,7 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
             refused_everywhere(root, child)?;
 
             crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 return Err("the mounting user cannot use the mount");
             }
             Ok(())
@@ -4301,6 +4370,7 @@ fn fuse_lookup(
     };
 
     const FUSE_LOOKUP: u32 = 1;
+    conn.__test_end_init();
     let mut lookup = dir.lookup_async(name);
     let mut cx = Context::from_waker(Waker::noop());
     if core::future::Future::poll(lookup.as_mut(), &mut cx).is_ready() {
@@ -4542,13 +4612,16 @@ fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-other\0";
         let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
-        if mount_fuse(root, options) != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, options) != Some(0) {
             return Err("could not mount the fuse filesystem with allow_other");
         }
         let mut outcome = Ok(());
         for id in [0, 1000, 2000] {
             crate::handlers::__test_set_all_ids(FAKE_TASK, id, id);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 outcome = Err("a mount with allow_other refused somebody");
             }
         }
@@ -4786,8 +4859,9 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use narf_filesystem::fuse::{
-        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut, FuseOpcode,
-        FuseOutHeader, FuseWriteOut, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut,
+        FuseNotifyInvalInodeOut, FuseOpcode, FuseOutHeader, FuseWriteOut,
+        FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_NOTIFY_INVAL_INODE,
     };
     use narf_filesystem::fuse_conn::{DevFuse, FuseConnection, FuseFs};
     use narf_filesystem::FsInstance;
@@ -4912,6 +4986,20 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
                 return Err("a write of 128 KiB failed");
             }
             drop(write);
+            // The page cache has what was written, unless the server says else.
+            let mut inval = pod_as_bytes(&FuseOutHeader {
+                len: 40,
+                error: FUSE_NOTIFY_INVAL_INODE,
+                unique: 0,
+            });
+            inval.extend(pod_as_bytes(&FuseNotifyInvalInodeOut {
+                ino: file.ino(),
+                offset: 0,
+                len: 0,
+            }));
+            if conn.complete_reply(&inval).is_err() {
+                return Err("FUSE_NOTIFY_INVAL_INODE was refused");
+            }
 
             let mut back = alloc::vec![0u8; LEN];
             let mut read = file.read(0, &mut back);
@@ -5732,16 +5820,16 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx_fs_path_dual_write);
 //
 // name_to_handle_at: arg0=dirfd (AT_FDCWD), arg1=NUL-term path,
 // arg2=handle buffer whose first u32 is the caller's f_handle capacity,
-// arg3=mount_id out ptr. On success it writes an 8-byte header + the path
-// bytes into the buffer and returns 0. open_by_handle_at then reads that
-// buffer back and re-opens the stored path, returning a fresh fd.
+// arg3=mount_id out ptr. On success it writes an 8-byte header + what names the
+// inode into the buffer and returns 0. open_by_handle_at then reads that
+// buffer back and opens the inode, returning a fresh fd.
 
 fn smoke_abi_fsx_name_to_handle_at_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
         let path = b"/abi/f\0";
         // Buffer: first 4 bytes = capacity, rest = room for header+path.
         let mut hbuf = [0u8; 64];
-        let cap: u32 = 56; // > path.len() ("/abi/f" = 6)
+        let cap: u32 = 56;
         hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
         let mut mount_id = [0u8; 4];
         let args = a3(
@@ -5773,8 +5861,8 @@ fn smoke_abi_fsx_name_to_handle_at_empty_path_mount_id_pos() -> TestResult {
             _ => return Err("O_PATH open for AT_EMPTY_PATH setup failed"),
         };
         let empty = b"\0";
-        let mut hbuf = [0u8; 16];
-        hbuf[0..4].copy_from_slice(&8u32.to_ne_bytes());
+        let mut hbuf = [0u8; 40];
+        hbuf[0..4].copy_from_slice(&32u32.to_ne_bytes());
         let mut mount_id = [0u8; 4];
         let args = SyscallArgs {
             arg0: fd,
@@ -5947,22 +6035,72 @@ fn smoke_abi_fsx_name_to_handle_at_cgroup_dir_id() -> TestResult {
 #[cfg(feature = "cgroup")]
 kernel_test_in!("syscall_abi", smoke_abi_fsx_name_to_handle_at_cgroup_dir_id);
 
+/// A handle is of the inode: it is the same by every name, it opens the file after a
+/// rename and after its last name is removed, on the mount that is asked, and it is stale
+/// once the file is gone.
 fn smoke_abi_fsx_open_by_handle_at_pos() -> TestResult {
-    with_memfs("/abi", "abi", &[("f", b"hi")], || {
-        // First mint a real handle for /abi/f.
-        let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        hbuf[0..4].copy_from_slice(&56u32.to_ne_bytes());
-        let nargs = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        if call(Syscall::NameToHandleAt.raw(), nargs) != Some(0) {
-            return Err("name_to_handle_at setup failed");
+    let handle_of = |path: &core::ffi::CStr| {
+        let mut handle = [0u8; 64];
+        handle[0..4].copy_from_slice(&56u32.to_ne_bytes());
+        let args = a3(
+            AT_FDCWD,
+            path.as_ptr() as u64,
+            handle.as_mut_ptr() as u64,
+            0,
+        );
+        (call(Syscall::NameToHandleAt.raw(), args) == Some(0)).then_some(handle)
+    };
+    let files: &[(&str, &[u8])] = &[("f", b"hi"), ("g", b"other")];
+    with_memfs("/abi", "abi", files, || {
+        let handle = handle_of(c"/abi/f").ok_or("name_to_handle_at setup failed")?;
+        if handle_of(c"/abi/g") == Some(handle) {
+            return Err("two files have one handle");
         }
-        // open_by_handle_at(mount_fd, handle, flags) — re-open the path.
-        let oargs = a2(0, hbuf.as_ptr() as u64, 0);
-        match call(Syscall::OpenByHandleAt.raw(), oargs) {
-            Some(v) if v >= 0 => Ok(()),
-            _ => Err("open_by_handle_at of a fresh handle should return an fd"),
+        let mount = call_open(c"/abi".as_ptr() as u64, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening the mount failed")? as u64;
+        let open = || {
+            call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(mount, handle.as_ptr() as u64, 0),
+            )
+        };
+        if call_rename(c"/abi/f".as_ptr() as u64, c"/abi/moved".as_ptr() as u64) != Some(0) {
+            return Err("rename failed");
         }
+        if handle_of(c"/abi/moved") != Some(handle) {
+            return Err("a file has another handle after a rename");
+        }
+        let close = |fd: u64| {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        };
+        let open_the_file = || {
+            let fd = open()
+                .filter(|fd| *fd >= 0)
+                .ok_or("open_by_handle_at of a file that is there should return an fd")?;
+            let mut data = [0u8; 8];
+            let read = call(
+                Syscall::Read.raw(),
+                a2(fd as u64, data.as_mut_ptr() as u64, data.len() as u64),
+            );
+            if read != Some(2) || &data[..2] != b"hi" {
+                return Err("open_by_handle_at opened another file");
+            }
+            Ok(fd as u64)
+        };
+        let first = open_the_file()?;
+        if call_unlink(c"/abi/moved".as_ptr() as u64) != Some(0) {
+            return Err("unlink failed");
+        }
+        // Without a name it is there for as long as somebody has it open.
+        let second = open_the_file()?;
+        close(first);
+        close(open_the_file()?);
+        close(second);
+        if open() != Some(ESTALE) {
+            return Err("the handle of a file that is gone must be -ESTALE");
+        }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_open_by_handle_at_pos);

@@ -1616,7 +1616,9 @@ impl AddressSpace {
     /// `__access_remote_vm`'s `expand_stack` under the caller's limits.
     /// Lazy, file and swapped pages fault in through the demand path (a
     /// forced PROT_NONE page gets a frame but no leaf); a write breaks COW
-    /// in this AS only and repoints its leaf with a broadcast flush.
+    /// in this AS only and repoints its leaf with a broadcast flush. A write to
+    /// a clean page of a shared file takes the write notify first, as the
+    /// owner's own does.
     pub unsafe fn access_remote(&self, addr: u64, buf: RemoteBuf<'_>,
         access: RemoteAccess) -> usize;
     /// Linux `get_dump_page`: read within one page of RAM, whatever its
@@ -1926,7 +1928,9 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// region carries the write bit only while `write_enabled(phys)` says so; a
 /// store to a read-only one reaches `cow_split_on_write`, which calls
 /// `write_notify(phys)` instead of copying, and the fault path re-installs
-/// the PTE, or raises SIGBUS where the hook answers false. Both hooks run under the region lock and must not re-enter this
+/// the PTE, or raises SIGBUS where the hook answers false. A page that left the
+/// mapping before its fault was handled is no refusal: the access is made again.
+/// Both hooks run under the region lock and must not re-enter this
 /// crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool, write_notify: fn(u64) -> bool);
 impl AddressSpace {
@@ -2297,14 +2301,16 @@ pub fn slab::shrink() -> usize;
 /// `slab::shrink`. Backs `/proc/sys/vm/drop_caches`.
 pub fn reclaim::drop_slab() -> usize;
 
-/// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
-/// flag (off by default; runtime-toggleable via
+/// Per-domain slab backing (#4165 slice 2), on unless the boot flag
+/// `domain_slab=off` is given (runtime-toggleable via
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
-/// inside a non-FRAME domain scope is served from that domain's own slab
-/// pages — one central list per (domain, class), no page ever shared
-/// between domains — and charged against the domain's quota. When that slab
-/// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
-/// the global allocator then takes the memory from the shared heap,
+/// in the scope of a domain other than FRAME and USERSPACE_K is served from
+/// that domain's own slab pages — one central list per (domain, class), no
+/// page ever shared between domains — and charged against the domain's quota.
+/// What a system call allocates (USERSPACE_K) is the kernel's own and comes
+/// from the shared heap, under no quota. When a domain's slab refuses,
+/// `alloc_in_domain` and `slab::alloc` fail. For a driver domain the global
+/// allocator then takes the memory from the shared heap,
 /// uncharged and counted in `shared_fallbacks`, because a null there panics
 /// the kernel. Frees
 /// route by the owner recorded in the frame descriptor, so cross-domain
@@ -2317,7 +2323,7 @@ pub fn reclaim::drop_slab() -> usize;
 /// probe. Domain pages are lazy (unused domain = no pages) and empty pages
 /// are reclaimed on watermark drain/quota pressure/shrink. Tight
 /// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
-/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// watermark per domain with its own slab, 16 MiB global footprint budget
 /// (`total_limit_bytes`).
 pub fn slab::domain::mark_domains_ready();
 pub fn slab::domain::phase() -> BootstrapPhase;

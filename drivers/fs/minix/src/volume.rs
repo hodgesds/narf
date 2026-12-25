@@ -287,6 +287,9 @@ pub struct InodeCell {
     orphaned: AtomicBool,
     /// It is in the queue, or was.
     queued: AtomicBool,
+    /// It never had a link and may get one: made by `O_TMPFILE` without
+    /// `O_EXCL`.
+    linkable: AtomicBool,
     orphans: Arc<Orphans>,
 }
 
@@ -305,6 +308,7 @@ impl InodeCell {
             inode: IrqSafeSpinLock::new(inode),
             orphaned: AtomicBool::new(false),
             queued: AtomicBool::new(false),
+            linkable: AtomicBool::new(false),
             orphans: orphans.clone(),
         }
     }
@@ -321,6 +325,16 @@ impl InodeCell {
     /// Whether the file or directory was removed (`IS_DEADDIR`).
     pub fn is_orphaned(&self) -> bool {
         self.orphaned.load(Ordering::Acquire)
+    }
+
+    /// Whether it may get its first link ([`MinixVolume::hold_unnamed`]).
+    pub(crate) fn is_linkable(&self) -> bool {
+        self.linkable.load(Ordering::Acquire)
+    }
+
+    /// It gets no first link.
+    pub(crate) fn forbid_link(&self) {
+        self.linkable.store(false, Ordering::Release);
     }
 
     /// The cached decode, if any node (or `write_inode`) has
@@ -1063,6 +1077,23 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         }
         drop(cell);
         self.free_orphans().await;
+    }
+
+    /// `cell`'s inode was made without a link, for `O_TMPFILE`: it is freed
+    /// when nothing holds the cell any more. The caller holds `update`.
+    pub(crate) fn hold_unnamed(&self, cell: &InodeCell) {
+        self.orphans.count.fetch_add(1, Ordering::AcqRel);
+        cell.linkable.store(true, Ordering::Release);
+        cell.orphaned.store(true, Ordering::Release);
+    }
+
+    /// `cell`'s inode, of [`Self::hold_unnamed`], has a name now and stays.
+    /// The caller holds `update` and the cell.
+    pub(crate) fn keep_named(&self, cell: &InodeCell) {
+        cell.linkable.store(false, Ordering::Release);
+        if cell.orphaned.swap(false, Ordering::AcqRel) {
+            self.orphans.count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// A function of its own so that the queue is not locked over an await.

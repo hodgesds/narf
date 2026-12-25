@@ -126,8 +126,11 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if explicit_in.is_some() && input.ops.is_stream()
-        || explicit_out.is_some() && output.ops.is_stream()
+    let positioned = |endpoint: &CopyFdEndpoint| {
+        !endpoint.ops.is_stream() && endpoint.ops.positioned()
+    };
+    if explicit_in.is_some() && !positioned(&input)
+        || explicit_out.is_some() && !positioned(&output)
     {
         ctx.set_return(errno_ret(EINVAL)); // lacks PREAD/PWRITE
         return;
@@ -221,6 +224,18 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         }
         // Kernel-test context: fall through and report the 0-byte copy.
     }
+    // The end of that `rw_verify_area`, once nothing makes this wait first.
+    if let Some(pos) = verify {
+        let asked = if in_is_pipe {
+            output.may_write(Some(pos), requested)
+        } else {
+            input.may_read(Some(pos), requested)
+        };
+        if let Err(errno) = asked {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // Use the established copy core for both directions. A destructive
     // pipe-take fast path used to publish source capacity before the sink had
     // accepted the bytes; a concurrent writer could refill that capacity and
@@ -288,6 +303,12 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(copy_fs_errno(error)));
         }
         Ok(total) => {
+            if total != 0 {
+                // In this order, so that they merge with those of a sink that says
+                // the same itself.
+                output.modified();
+                input.accessed();
+            }
             // __do_splice writes explicit offsets back only after a
             // nonnegative result, in off_out then off_in order.
             if let Some(start) = explicit_out {

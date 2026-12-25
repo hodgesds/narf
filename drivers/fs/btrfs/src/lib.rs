@@ -39,6 +39,7 @@ pub mod crash_check;
 pub mod csum;
 pub mod cycles;
 pub mod databuf;
+pub(crate) mod dead_roots;
 pub mod decompress_cache;
 pub(crate) mod device_opts;
 pub mod dir;
@@ -60,6 +61,7 @@ pub mod rw_gate;
 pub(crate) mod space_info;
 pub mod stats;
 pub(crate) mod sysfs;
+pub(crate) mod tree_checker;
 pub(crate) mod txn_gate;
 pub mod volume;
 pub(crate) mod workspace;
@@ -90,8 +92,11 @@ pub fn register_initcalls() {
 /// block device.
 fn btrfs_factory(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
     let devices = discover_members(dev.clone());
-    let volume =
-        narf_filesystem::fs_registry::mount_wait(registry::mount(&dev, devices, None, false))?;
+    // A disk `narf.disks=` protects is mounted as it is, its log with it.
+    let guarded = dev.is_read_only();
+    let volume = narf_filesystem::fs_registry::mount_wait(registry::mount_with(
+        &dev, devices, None, guarded, guarded,
+    ))?;
     Ok(volume)
 }
 
@@ -132,15 +137,19 @@ fn btrfs_fstype_builder(
     let name = source.strip_prefix("/dev/").unwrap_or(source);
     let dev = narf_block::find_block_device(name).ok_or(FsError::NotFound)?;
     let devices = discover_members(dev.clone());
-    // A read-only request really mounts read-only: no log replay, no commit
-    // timer, no device write. Every mount of one filesystem is a view over one
-    // shared instance (see `registry`), whatever subvolume it selects.
+    // A read-only request really mounts read-only: no commit timer, and no
+    // device write but the replay of a pending log, which
+    // `rescue=nologreplay` does without. Every mount of one filesystem is a
+    // view over one shared instance (see `registry`), whatever subvolume it
+    // selects.
     let read_only = request.read_only || options.read_only;
-    let volume = narf_filesystem::fs_registry::mount_wait(registry::mount(
+    options.check(read_only)?;
+    let volume = narf_filesystem::fs_registry::mount_wait(registry::mount_with(
         &dev,
         devices,
         options.subvol.clone(),
         read_only,
+        options.nologreplay,
     ))?;
     // A read-write request that cannot be honoured — the device is read-only
     // under `narf.disks=`, or the write-safety gate (`rw_gate`) refused — fails

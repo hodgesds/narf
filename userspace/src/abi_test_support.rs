@@ -98,6 +98,9 @@ impl TrapContext for AbiCtx {
     fn set_return(&mut self, r: SyscallReturn) {
         self.ret = Some(r);
     }
+    fn pending_return(&self) -> Option<SyscallReturn> {
+        self.ret
+    }
     fn user_rsp(&self) -> u64 {
         0
     }

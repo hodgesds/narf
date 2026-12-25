@@ -3837,19 +3837,21 @@ kernel_test_in!(
 /// a fix that fired only for the emptied cgroup would still hang the
 /// parent slice's job.
 fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     static HITS: AtomicUsize = AtomicUsize::new(0);
     static SAW_CHILD: AtomicUsize = AtomicUsize::new(0);
     static SAW_ROOT: AtomicUsize = AtomicUsize::new(0);
+    // The directories, by inode number.
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    static ROOT: AtomicU64 = AtomicU64::new(0);
 
     fn record(file: &crate::ModifiedFile<'_>) {
-        let path = file.path;
         HITS.fetch_add(1, Ordering::AcqRel);
-        if !path.ends_with("/cgroup.events") {
+        if file.name != "cgroup.events" || file.inodes != crate::shared_inodes::CGROUP2 {
             return;
         }
-        if path == "/sys/fs/cgroup/t_evt_p/t_evt/cgroup.events" {
+        if file.dir == CHILD.load(Ordering::Acquire) {
             SAW_CHILD.fetch_add(1, Ordering::AcqRel);
         }
         // The ancestor watched is an intermediate cgroup this test CREATES,
@@ -3859,7 +3861,7 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
         // anywhere in the tree — and not emitting IN_MODIFY is then correct
         // Linux behaviour, not a bug. Watching the root made this test pass
         // alone and fail in the full suite purely on test ordering.
-        if path == "/sys/fs/cgroup/t_evt_p/cgroup.events" {
+        if file.dir == ROOT.load(Ordering::Acquire) {
             SAW_ROOT.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -3880,6 +3882,9 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("mkdir t_evt_p/t_evt failed"),
     };
+
+    CHILD.store(child.ino(), Ordering::Release);
+    ROOT.store(parent.ino(), Ordering::Release);
 
     // Empty → populated.
     const PID: u64 = 909_101;
@@ -3924,82 +3929,21 @@ kernel_test_in!(
     smoke_cgroup_events_emits_inotify_modify
 );
 
-/// inotify watches are keyed by the watcher's host-view path. A distro PID 1
-/// chrooted at /mnt watches `/mnt/sys/fs/cgroup/<unit>/cgroup.events`, so the
-/// populated edge must also be published under every other mount point of the
-/// hierarchy. Published only under `/sys/fs/cgroup`, systemd never saw a
-/// session scope empty and every power-off waited out the scope's stop
-/// timeout.
-fn smoke_cgroup_events_inotify_reaches_every_mount_point() -> TestResult {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    static SAW_ALT: AtomicUsize = AtomicUsize::new(0);
-    const ALT: &str = "/t-cgroup-chroot/sys/fs/cgroup";
-
-    fn record(file: &crate::ModifiedFile<'_>) {
-        let path = file.path;
-        if path == "/t-cgroup-chroot/sys/fs/cgroup/t_evt_alt/cgroup.events" {
-            SAW_ALT.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    SAW_ALT.store(0, Ordering::Release);
-    let auth = crate::bootstrap_mount_authority();
-    let handle = match crate::registry().mount(&auth, ALT, CgroupFs::new()) {
-        Ok(h) => h,
-        Err(_) => return TestResult::Fail("mounting cgroup2 at the alternate path failed"),
-    };
-    crate::set_modify_notifier(record);
-
-    let root = root_dir();
-    let _ = poll_once(root.rmdir("t_evt_alt"));
-    let result = (|| {
-        let child = match poll_once(root.mkdir("t_evt_alt")) {
-            Some(Ok(d)) => d,
-            _ => return Err("mkdir t_evt_alt failed"),
-        };
-        const PID: u64 = 909_211;
-        if attach_pid(&child, PID).is_err() {
-            return Err("attaching a pid to t_evt_alt failed");
-        }
-        let after_attach = SAW_ALT.load(Ordering::Acquire);
-        task_exited(PID);
-        let after_exit = SAW_ALT.load(Ordering::Acquire);
-        if after_attach == 0 {
-            return Err("populated 0->1 was not published under the second mount point");
-        }
-        if after_exit <= after_attach {
-            return Err("populated 1->0 was not published under the second mount point");
-        }
-        Ok(())
-    })();
-    let _ = poll_once(root.rmdir("t_evt_alt"));
-    let _ = crate::registry().unmount(&handle, ALT);
-    match result {
-        Ok(()) => TestResult::Pass,
-        Err(msg) => TestResult::Fail(msg),
-    }
-}
-kernel_test_in!(
-    "filesystem/cgroupfs",
-    smoke_cgroup_events_inotify_reaches_every_mount_point
-);
-
 /// A mount made in a cgroup namespace starts at the namespace's root, and a
-/// watch on a `cgroup.events` there is told of its changes by the name that
-/// the file has there, below whatever directory the mount namespace's tasks
-/// have as their root, for as long as the mount lives. A mount outlives its
-/// root's `rmdir`, but nothing is made in that cgroup any more.
+/// change of a `cgroup.events` below it is told once, by the file's inode, which
+/// every mount shows. A mount outlives its root's `rmdir`, but nothing is made in
+/// that cgroup any more.
 fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
     use crate::cgroupfs::{cgroup_namespace_of, unshare_cgroup_ns};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static INNER: AtomicU64 = AtomicU64::new(0);
     const READER: u64 = 3_300_000_721;
     const PID: u64 = 3_300_000_722;
     const POINT: &str = "/t-cgroup-pivot/sys/fs/cgroup";
 
     fn record(file: &crate::ModifiedFile<'_>) {
-        let path = file.path;
-        if path == "/t-cgroup-pivot/sys/fs/cgroup/t_evt_inner/cgroup.events" {
+        if file.name == "cgroup.events" && file.dir == INNER.load(Ordering::Acquire) {
             SEEN.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -4016,6 +3960,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
             Some(Ok(dir)) => dir,
             _ => return Err("mkdir t_evt_ns/t_evt_inner failed"),
         };
+        INNER.store(inner.ino(), Ordering::Release);
         attach_pid(&top, READER).map_err(|()| "attaching the namespace's process failed")?;
         unshare_cgroup_ns(READER);
         let mount_ns = crate::MountNamespace::snapshot_global();
@@ -4034,17 +3979,12 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         let populated = SEEN.load(Ordering::Acquire);
         task_exited(PID);
         let emptied = SEEN.load(Ordering::Acquire);
-        if populated == 0 || emptied <= populated {
-            return Err("a populated change was not published under the mount's own name");
+        if (populated, emptied) != (1, 2) {
+            return Err("a populated change was not told of once");
         }
         mount_ns
             .unmount(POINT)
             .map_err(|_| "unmounting cgroup2 failed")?;
-        attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
-        if SEEN.load(Ordering::Acquire) != emptied {
-            return Err("a change was published for a mount that is gone");
-        }
-        task_exited(PID);
         if poll_once(root.rmdir("t_evt_ns")) != Some(Err(FsError::Busy)) {
             return Err("a cgroup with a child or a process was removed");
         }

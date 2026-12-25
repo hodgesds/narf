@@ -134,7 +134,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         refused = !ops.admits_caller();
         if !refused {
-            if let Err(errno) = attr_permission(&*ops) {
+            if let Err(errno) = getattr_permission(&*ops, flags) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -287,7 +287,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let follow_final = walked.follows(follow_final || dir_named);
         let (st, executable_mount) = match ns_stat {
             Some(st) => (Ok(st), None),
-            None => match stat_walked(&walked, follow_final) {
+            None => match stat_walked(&walked, follow_final, flags) {
                 Ok((st, landing)) => {
                     refused = landing.refused;
                     (Ok(st), landing.mount)
@@ -370,10 +370,11 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     // requested and reports them all in stx_mask. Linux permits returning
     // MORE than was asked for (and systemd relies on that for STATX_MNT_ID,
     // below), but it also clears result_mask bits it could not fill, whereas
-    // NARF has no source for STATX_BTIME / STATX_DIOALIGN and simply never
-    // advertises them. A caller asking only for STATX_BTIME therefore gets
-    // a successful statx with that bit clear rather than an error — which
-    // is legal, just less informative than Linux.
+    // NARF has no source for STATX_BTIME, nor for STATX_DIOALIGN but on a
+    // block device, and simply never advertises them. A caller asking only
+    // for STATX_BTIME therefore gets a successful statx with that bit clear
+    // rather than an error — which is legal, just less informative than
+    // Linux.
     let filled = STATX_TYPE
         | STATX_MODE
         | STATX_NLINK
@@ -400,8 +401,13 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
     // extra mountinfo scan) for its early API-filesystem mount probe.
     // `vfs_getattr_nosec` advertises automounts and DAX likewise, which no
     // inode here has.
+    // `bdev_statx`, which the block node itself knows nothing of.
+    let disk = (s.mode.file_type == narf_filesystem::FileType::Block)
+        .then(|| narf_filesystem::block_node::limits_of(rdev))
+        .flatten();
+    let align = disk.filter(|_| mask & STATX_DIOALIGN != 0);
     let out = Statx {
-        stx_blksize: 4096,
+        stx_blksize: disk.map_or(4096, |limits| limits.io_min),
         // `STATX_ATTR_IMMUTABLE` and the like have the bits of `FS_*_FL`.
         stx_attributes: u64::from(attrs.flags.unwrap_or(0) & attrs.statx_flags)
             | if is_mount_root {
@@ -427,6 +433,8 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         stx_rdev_major: rdev_major,
         stx_rdev_minor: rdev_minor,
         stx_mnt_id: mnt_id.unwrap_or(0),
+        stx_dio_mem_align: align.map_or(0, |limits| limits.dma_align),
+        stx_dio_offset_align: align.map_or(0, |limits| limits.logical),
         // `st_dev` split into the major/minor statx reports separately.
         stx_dev_major: ((attrs.dev >> 8) & 0xfff) as u32,
         stx_dev_minor: ((attrs.dev & 0xff) | ((attrs.dev >> 12) & !0xff)) as u32,
@@ -440,7 +448,8 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
             } else {
                 mask | STATX_BASIC_STATS & filled
             })
-            | mnt_id_mask,
+            | mnt_id_mask
+            | align.map_or(0, |_| STATX_DIOALIGN),
         ..Default::default()
     };
     // `fuse_getattr` gives the refused caller `st_dev` and a `result_mask` of

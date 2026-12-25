@@ -489,6 +489,10 @@ All driver code is derived strictly from the references below.
   `AhciBlockSync` is per-disk (controller + port); its transfers chunk
   at the per-controller 128 KiB DMA transfer buffer, so the block
   surface takes any request size the registry contract allows (#930).
+  Its block is the disk's logical sector (`DiskInfo::sector_bytes`,
+  `identify_sector_bytes`: IDENTIFY words 106, 117 and 118), 512 bytes to
+  64 KiB, which every LBA, count and range counts; a disk with sectors of
+  another size has a capacity of zero.
   IDENTIFY features (`AtaFeatures` via `identify_ata_features`) drive
   real FLUSH CACHE / FLUSH CACHE EXT, WRITE DMA FUA EXT (write + flush
   emulation where unsupported), and DATA SET MANAGEMENT TRIM, with the
@@ -496,7 +500,7 @@ All driver code is derived strictly from the references below.
   The driver registers `ahci` with the `power` device_pm fan-out:
   suspend flushes + idles every published disk (failure aborts the
   suspend), resume re-runs the HBA init sequence and revalidates each
-  disk's capacity + model + serial (`disk_identity_matches`) before
+  disk's capacity + sector size + model + serial (`disk_identity_matches`) before
   serving I/O again; a mismatch keeps the controller suspended
   rather than serving a stranger's disk under the old name (#932, #981). Only the
   first installed HBA owns an IRQ (the ISR is a single-controller

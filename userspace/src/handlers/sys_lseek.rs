@@ -87,13 +87,20 @@ pub(crate) fn sys_lseek(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::FileType;
         let ty = ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE));
             return;
         }
     }
     const SEEK_DATA: u64 = 3;
     const SEEK_HOLE: u64 = 4;
+    // `fuse_file_llseek`: these go by the size, which the server has.
+    if [SEEK_END, SEEK_DATA, SEEK_HOLE].contains(&whence) {
+        if let Err(error) = update_attributes(&*ops, 0) {
+            ctx.set_return(errno_ret(copy_fs_errno(error)));
+            return;
+        }
+    }
     if whence == SEEK_DATA || whence == SEEK_HOLE {
         // `fs/read_write.c::must_set_pos`:
         //

@@ -2676,6 +2676,21 @@ impl DirOps for OverlayDir {
         })
     }
 
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let at = self.new_name(name).await?;
+            let created = at.upper.symlink_with_owner(name, target, uid, gid).await?;
+            self.created(at, name).await;
+            Ok(created)
+        })
+    }
+
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(self.rename_entry(old_name, self, new_name, 0))
     }
@@ -3239,6 +3254,14 @@ impl FileOps for OverlayFile {
         Box::pin(async move { self.active().read(offset, buffer).await })
     }
 
+    fn read_ahead_pages(&self) -> Option<u32> {
+        self.active().read_ahead_pages()
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.active().read_ahead(offset, len, needed).await })
+    }
+
     fn write<'a>(&'a self, offset: u64, buffer: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { self.ensure_copied_up().await?.write(offset, buffer).await })
     }
@@ -3286,6 +3309,18 @@ impl FileOps for OverlayFile {
                 None => shown_attrs(self.lower.inode_attrs()),
             },
         }
+    }
+
+    /// `ovl_getattr` asks the file below.
+    fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
+        let inode = self.inode();
+        inode.refresh_attrs(flags)?;
+        Some(Box::pin(async move {
+            match inode.refresh_attrs(flags) {
+                Some(refresh) => refresh.await,
+                None => Ok(()),
+            }
+        }))
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {

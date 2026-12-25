@@ -3125,7 +3125,8 @@ fn smoke_nvme_namespace_format_decode() -> TestResult {
     id[132 + 2] = 12;
     id[136..138].copy_from_slice(&8u16.to_le_bytes());
     id[136 + 2] = 9;
-    id[140 + 2] = 13;
+    id[140 + 2] = 16;
+    id[144 + 2] = 17;
     id[128 + 17 * 4 + 2] = 12;
     let at = |flbas: u8| {
         let mut b = id;
@@ -3143,8 +3144,13 @@ fn smoke_nvme_namespace_format_decode() -> TestResult {
     if at(2).usable || at(2).metadata_bytes != 8 {
         return TestResult::Fail("a metadata format must be unusable");
     }
-    if at(3).usable {
-        return TestResult::Fail("an LBA larger than the host page must be unusable");
+    // An LBA larger than the host page is a format like any other, up to
+    // the block layer's 64 KiB.
+    if at(3).lba_bytes != 65536 || !at(3).usable {
+        return TestResult::Fail("64 KiB format decode wrong");
+    }
+    if at(4).usable {
+        return TestResult::Fail("an LBA above 64 KiB must be unusable");
     }
     // FLBAS = 0x21: low nibble 1, bits 6:5 = 01 → index 0x11 = 17.
     let f = at(0x21);
@@ -3175,6 +3181,9 @@ fn smoke_nvme_sync_chunking_bounds() -> TestResult {
     // One-page fallback scratch still moves one 4 KiB block.
     if chunk(4096, 512 * 1024, 4096) != 1 {
         return TestResult::Fail("one-page scratch must move one 4 KiB block");
+    }
+    if chunk(128 * 1024, 512 * 1024, 65536) != 2 {
+        return TestResult::Fail("64 KiB blocks must fill the scratch");
     }
     TestResult::Pass
 }
