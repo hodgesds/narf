@@ -87,6 +87,7 @@ pub mod raw;
 mod raw_tests;
 pub mod report_descriptor;
 pub mod rmi_elan;
+pub mod rmi_work;
 pub mod touchpad;
 pub mod wacom;
 pub mod wacom_features;
