@@ -13,9 +13,14 @@
 //! toward a page target, and installs it with [`install`]. An out-of-tree crate
 //! could register a different policy the same way.
 
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
 #[cfg(target_arch = "x86_64")]
-use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags};
+use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags, KSWAPD_THREADS_MAX};
+#[cfg(target_arch = "x86_64")]
+use narf_memory::FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES;
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
 /// swap out their coldest private-anonymous ranges until the target is met.
@@ -26,8 +31,9 @@ static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 #[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
-        // The node scope is plumbed but not yet applied (tracker #3822
-        // remainder).
+        if let Some(node) = one_of_several_nodes(ctx) {
+            return reclaim_from_node(ctx, node, 0, 1);
+        }
         if ctx.memcg != 0 || ctx.flags.contains(ReclaimFlags::LAST_TRY) {
             return reclaim_from_cgroup(ctx);
         }
@@ -35,8 +41,148 @@ impl AnonReclaimer for TaskAnonReclaimer {
     }
 
     fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
+        if let Some(node) = one_of_several_nodes(ctx) {
+            return reclaim_from_node(ctx, node, worker, workers);
+        }
         self.reclaim_anon_partitioned(ctx.target_pages, Some((worker, workers)))
     }
+}
+
+/// The node that `ctx` reclaims from, unless it is the only one or the pages of a
+/// memory cgroup are wanted: then the address spaces are gone through.
+#[cfg(target_arch = "x86_64")]
+fn one_of_several_nodes(ctx: &ReclaimCtx) -> Option<usize> {
+    let several = narf_memory::online_node_mask().count_ones() > 1;
+    ctx.node
+        .filter(|node| several && ctx.memcg == 0 && *node < MAX_NUMA_NODES)
+}
+
+/// Where the look through the frames of a node goes on, for each worker of its
+/// kswapd.
+#[cfg(target_arch = "x86_64")]
+static NODE_CURSORS: [[AtomicU64; KSWAPD_THREADS_MAX]; MAX_NUMA_NODES] =
+    [const { [const { AtomicU64::new(0) }; KSWAPD_THREADS_MAX] }; MAX_NUMA_NODES];
+
+/// Take up to `ctx.target_pages` pages of programs back that lie on `node`, as
+/// `worker` of `workers`.
+///
+/// Linux has a list of them for each node. Here the frames of the node are gone
+/// through, a part of them for each call, and the reverse map says whose page a
+/// frame holds. So the pages of other nodes cost nothing, and every process gives
+/// its share.
+#[cfg(target_arch = "x86_64")]
+fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usize) -> usize {
+    use narf_memory::PhysAddr;
+
+    /// Frames looked at before what they hold is swapped out.
+    const LOOK: usize = 4096;
+    /// Frames looked at by one call at least, unless it has its pages before.
+    const LEAST: usize = 32 * 1024;
+
+    let target = ctx.target_pages;
+    let last_try = ctx.flags.contains(ReclaimFlags::LAST_TRY);
+    let scan = AnonScan {
+        memcg: 0,
+        node: Some(node),
+        used: last_try,
+        max_pages: usize::MAX,
+    };
+    let ranges = narf_memory::frame::node_ranges(node);
+    let cursor = &NODE_CURSORS[node][worker.min(KSWAPD_THREADS_MAX - 1)];
+    let from = cursor.load(Ordering::Relaxed);
+    // Once around, from where the last call stopped. Workers divide the frames by
+    // blocks of 2 MiB, so that what is swapped out together stays together.
+    let mut frames = (ranges.iter())
+        .map(|&(start, end)| start.max(from)..end)
+        .chain((ranges.iter()).map(|&(start, end)| start..end.min(from)))
+        .flat_map(|range| range.step_by(4096))
+        .filter(|phys| {
+            narf_memory::reclaim::kswapd_worker_owns_addr((phys >> 21) << 12, worker, workers)
+        });
+    let budget = if last_try {
+        usize::MAX
+    } else {
+        (narf_memory::node_total(node) / 16).max(LEAST)
+    };
+    let init = init_address_space();
+    let mut found: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    if found.try_reserve_exact(LOOK).is_err() || pages.try_reserve_exact(LOOK).is_err() {
+        return 0;
+    }
+    let mut freed = 0usize;
+    let mut looked = 0usize;
+    while freed < target && looked < budget {
+        found.clear();
+        let mut last = None;
+        for phys in frames.by_ref().take(LOOK) {
+            looked += 1;
+            last = Some(phys);
+            if let Some(owner) = narf_memory::rmap::sole_owner(PhysAddr::new(phys)) {
+                found.push((owner.root.as_u64(), owner.va.as_u64()));
+            }
+        }
+        let Some(last) = last else {
+            break;
+        };
+        cursor.store(last + 4096, Ordering::Relaxed);
+        found.sort_unstable();
+        for space in found.chunk_by(|a, b| a.0 == b.0) {
+            if freed >= target {
+                break;
+            }
+            let root = space[0].0;
+            if Some(root) != init {
+                pages.clear();
+                pages.extend(space.iter().map(|&(_, va)| va));
+                freed += swap_out_pages(ctx, scan, root, &pages, target - freed);
+            }
+        }
+    }
+    freed
+}
+
+/// The page-table root of init, whose pages stay.
+#[cfg(target_arch = "x86_64")]
+fn init_address_space() -> Option<u64> {
+    let (tid, _) = (crate::task::snapshot_identities().into_iter()).find(|&(_, pid)| pid == 1)?;
+    narf_scheduler::address_space_of_live(narf_scheduler::TaskId(tid))
+        .map(|aspace| aspace.root.as_u64())
+}
+
+/// Take up to `wanted` pages back from the address space with the page tables at
+/// `root`: of those at `pages`, in ascending order, the ones that `scan` takes.
+#[cfg(target_arch = "x86_64")]
+fn swap_out_pages(
+    ctx: &ReclaimCtx,
+    scan: AnonScan,
+    root: u64,
+    pages: &[u64],
+    wanted: usize,
+) -> usize {
+    let Some(aspace) =
+        narf_memory::migrate::resolve_address_space(narf_memory::PhysAddr::new(root))
+            .and_then(|aspace| aspace.mmget_not_zero())
+    else {
+        return 0;
+    };
+    // As in `reclaim_anon_partitioned`: what costs no write goes first.
+    aspace.flush_deferred();
+    let freed = aspace.discard_lazyfree_pages_on(scan.node, wanted);
+    if freed >= wanted || ctx.flags.contains(ReclaimFlags::NO_SWAP) {
+        return freed;
+    }
+    let wanted = wanted - freed;
+    let mut candidates = alloc::vec::Vec::new();
+    aspace.collect_anon_reclaim_candidates_at(&mut candidates, pages, scan);
+    let plan = narf_memory::reclaim::plan_reclaim_ranges(&candidates, wanted, wanted);
+    if plan.ranges.is_empty() {
+        return freed;
+    }
+    // SAFETY: `aspace` is a live identity-reachable root pinned by the `Arc`; the
+    // executor validates every range against it.
+    let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+    freed + report.swapped_pages
 }
 
 /// Pages of an address space looked at under one hold of its region lock, which

@@ -546,6 +546,11 @@ pub fn wake_flushers();
 /// dependency in this crate.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
+/// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
+/// low mark, take clean cache there. For callers that hold no lock.
+pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// The memory that lies on `node`, for a walk over its frames.
+pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;
 /// Publish bounded allocation-failure work. Concurrent requests for one node
 /// coalesce to their maximum target rather than accumulating without bound.
 pub fn request_reclaim(node: usize, target_pages: usize);
@@ -567,7 +572,7 @@ pub fn reclaim::user_memory_is_short(constraint: Constraint) -> bool;
 pub fn reclaim::could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool;
 /// The last look before a kill, with `ReclaimFlags::LAST_TRY`: every node, or
 /// each of `constraint`, every cache as a whole, pages in active use too. Returns
-/// the number freed; with a `constraint` only the pages of programs on its nodes.
+/// the number freed; with a `constraint` only what its nodes have got.
 /// kswapd only.
 pub fn reclaim::reclaim_last_try(constraint: Constraint, target: usize) -> usize;
 /// Rounds of reclaim that freed nothing, counted before a kill: sixteen in a row
@@ -3088,7 +3093,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   another cycle. Once a node enters the low band, kswapd keeps
   balancing against the live deficit to high rather than treating gross page
   eviction as net watermark progress; one zero-yield CLOCK ageing pass is
-  retried before declaring no progress. A `brk` extension
+  retried before declaring no progress. It takes pages of its own node alone,
+  as Linux's does from its `pglist_data`: a cache that knows the node of its
+  pages looks at those, and the pages of programs are found by a walk over the
+  frames of the node with the reverse map. An allocation that may use any node
+  wakes the kswapd of each. A `brk` extension
   reserves virtual address space only; physical user frames are allocated
   lazily by the demand-fault path and inherit the same watermark policy.
 - OOM victim execution liveness is independent of allocation lifetime. Each

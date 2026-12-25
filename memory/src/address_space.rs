@@ -10957,12 +10957,7 @@ impl AddressSpace {
 
                 for (_, entry) in table.by_base.range(first_base, hi) {
                     let region = &entry.region;
-                    // Match swap_out_private_batch's eligibility exactly.
-                    if region.perms.contains(RegionPerms::LOCKED)
-                        || region.perms.contains(RegionPerms::SHARED)
-                        || region.perms.contains(RegionPerms::FILE_DEMAND)
-                        || region.perms.prot_only().0 == 0
-                    {
+                    if !Self::may_swap_out(region.perms) {
                         continue;
                     }
                     let rb = region.base.as_u64();
@@ -10986,12 +10981,7 @@ impl AddressSpace {
                         // Skip holes (unbacked) and pages mid-swap-transition — no
                         // agable PTE there — and the pages the swap executor
                         // keeps resident.
-                        if region.phys[i].raw() == 0
-                            || table.swap_pages.contains_key(&va)
-                            || swap_must_keep(region.phys[i])
-                            || !scan.covers(region.phys[i])
-                            || !scope.takes(region.phys[i])
-                        {
+                        if !Self::reclaim_looks_at(&table, region, i, &scan, &mut scope) {
                             i += 1;
                             continue;
                         }
@@ -11013,12 +11003,7 @@ impl AddressSpace {
                         i += 1;
                         while i < last && collected + run_len < max_pages {
                             let cva = rb + (i as u64) * 4096;
-                            if region.phys[i].raw() == 0
-                                || table.swap_pages.contains_key(&cva)
-                                || swap_must_keep(region.phys[i])
-                                || !scan.covers(region.phys[i])
-                                || !scope.takes(region.phys[i])
-                            {
+                            if !Self::reclaim_looks_at(&table, region, i, &scan, &mut scope) {
                                 break;
                             }
                             looked += 1;
@@ -11077,6 +11062,97 @@ impl AddressSpace {
             walk.done = !stopped;
         }
         out.extend(scratch.iter().take(n).filter_map(|c| *c));
+    }
+
+    /// Whether reclaim may swap out pages of a mapping. Matches the eligibility of
+    /// `swap_out_private_batch` exactly.
+    #[cfg(target_arch = "x86_64")]
+    fn may_swap_out(perms: RegionPerms) -> bool {
+        !perms.contains(RegionPerms::LOCKED)
+            && !perms.contains(RegionPerms::SHARED)
+            && !perms.contains(RegionPerms::FILE_DEMAND)
+            && perms.prot_only().0 != 0
+    }
+
+    /// Whether `scan` looks at page `index` of `region`, which has a slot for it.
+    #[cfg(target_arch = "x86_64")]
+    fn reclaim_looks_at(
+        table: &RegionTable,
+        region: &Region,
+        index: usize,
+        scan: &crate::reclaim::AnonScan,
+        scope: &mut crate::memcg::SwapScope,
+    ) -> bool {
+        let phys = region.phys[index];
+        let va = region.base.as_u64() + (index as u64) * 4096;
+        phys.raw() != 0
+            && !table.swap_pages.contains_key(&va)
+            && !swap_must_keep(phys)
+            && scan.covers(phys)
+            && scope.takes(phys)
+    }
+
+    /// [`Self::collect_anon_reclaim_candidates_in`] for the pages at `pages`,
+    /// addresses in ascending order that the reverse map gave, instead of a walk
+    /// through the address space. An address with no such page any more is passed
+    /// over.
+    #[cfg(target_arch = "x86_64")]
+    pub fn collect_anon_reclaim_candidates_at(
+        &self,
+        out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
+        pages: &[u64],
+        scan: crate::reclaim::AnonScan,
+    ) {
+        /// Pages looked at under one hold of the region lock.
+        const CHUNK: usize = 512;
+        let mut scope = crate::memcg::SwapScope::new(scan.memcg);
+        for chunk in pages.chunks(CHUNK) {
+            // Nothing is allocated under the region lock.
+            if out.try_reserve(chunk.len()).is_err() {
+                return;
+            }
+            let table = self.regions.lock();
+            for &va in chunk {
+                let Some(region) = table
+                    .by_base
+                    .predecessor_or_equal(va)
+                    .map(|(_, entry)| &entry.region)
+                    .filter(|region| Self::may_swap_out(region.perms))
+                else {
+                    continue;
+                };
+                let index = ((va - region.base.as_u64()) >> 12) as usize;
+                if index >= region.phys.len()
+                    || !Self::reclaim_looks_at(&table, region, index, &scan, &mut scope)
+                {
+                    continue;
+                }
+                // SAFETY: `root` is this space's live identity-reachable root.
+                let cold = unsafe {
+                    crate::x86_64::paging::test_and_clear_accessed(self.root, VirtAddr::new(va))
+                };
+                if !scan.takes(cold) {
+                    continue;
+                }
+                let follows = |run: &crate::reclaim::ReclaimRangeCandidate| {
+                    run.base.as_u64() + (run.pages as u64) * 4096 == va
+                };
+                if let Some(run) = out.last_mut().filter(|run| follows(run)) {
+                    run.pages += 1;
+                    run.expected_free_pages += 1;
+                } else {
+                    out.push(crate::reclaim::ReclaimRangeCandidate {
+                        address_space_root: self.root,
+                        base: VirtAddr::new(va),
+                        pages: 1,
+                        mapcount: 1,
+                        expected_free_pages: 1,
+                        age: 0,
+                        locked: false,
+                    });
+                }
+            }
+        }
     }
 
     /// [`Self::collect_anon_reclaim_candidates_in`] for pages of any memory
@@ -14315,6 +14391,13 @@ impl AddressSpace {
     /// once `max_pages` have been collected.
     #[cfg(target_arch = "x86_64")]
     pub fn discard_lazyfree_pages(&self, max_pages: usize) -> usize {
+        self.discard_lazyfree_pages_on(None, max_pages)
+    }
+
+    /// [`Self::discard_lazyfree_pages`] for the pages that lie on `node`; `None`
+    /// for all.
+    #[cfg(target_arch = "x86_64")]
+    pub fn discard_lazyfree_pages_on(&self, node: Option<usize>, max_pages: usize) -> usize {
         if self.root.as_u64() == 0 || max_pages == 0 {
             return 0;
         }
@@ -14359,7 +14442,13 @@ impl AddressSpace {
                                 root,
                                 VirtAddr::new(rb + (first + window * 64) as u64 * 4096),
                                 run.len() as u64,
-                                |page| pinned & (1 << page) == 0,
+                                |page| {
+                                    pinned & (1 << page) == 0
+                                        && node.is_none_or(|node| {
+                                            let phys = run[page as usize].raw();
+                                            crate::frame::node_for_phys(phys) == node
+                                        })
+                                },
                                 |phys, va| taken.push((phys, va.as_u64())),
                             )
                         };

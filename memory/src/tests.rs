@@ -8935,6 +8935,34 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
         if bounded.first().map(|c| c.pages) != Some(1) {
             return TestResult::Fail("max_pages=1 did not bound the first run to 1 page");
         }
+
+        // The same for pages that the reverse map named: the hole, the shared page
+        // and an address with no mapping are passed over.
+        let named = [
+            base_a.as_u64(),
+            base_a.as_u64() + 4096,
+            base_a.as_u64() + 2 * 4096,
+            base_a.as_u64() + 3 * 4096,
+            base_a.as_u64() + 9 * 4096,
+            base_b.as_u64(),
+        ];
+        let scan = crate::reclaim::AnonScan::ALL;
+        let mut at = alloc::vec::Vec::new();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &named, scan);
+        let runs: alloc::vec::Vec<_> = at.iter().map(|c| (c.base.as_u64(), c.pages)).collect();
+        if runs != [(named[0], 2), (named[3], 1)] {
+            return TestResult::Fail("the pages named were not taken as two runs");
+        }
+        // No test machine has as many nodes.
+        let far = crate::reclaim::AnonScan {
+            node: Some(crate::frame::MAX_NUMA_NODES - 1),
+            ..scan
+        };
+        at.clear();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &named, far);
+        if !at.is_empty() {
+            return TestResult::Fail("reclaim for a node took the pages of another");
+        }
         TestResult::Pass
     })();
 
@@ -9368,6 +9396,28 @@ fn smoke_memory_brk_shrink_punches_demand_paged() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_brk_shrink_punches_demand_paged);
+
+/// A walk over the memory of a node meets every frame that lies there, once.
+fn smoke_memory_node_ranges_hold_their_frames() -> TestResult {
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address().raw();
+    let ranges = crate::frame::node_ranges(crate::frame::node_for_phys(phys));
+    crate::free_frame(frame);
+    if ranges.is_empty() {
+        return TestResult::Skip("the memory map is not known");
+    }
+    let holding = (ranges.iter()).filter(|&&(start, end)| (start..end).contains(&phys));
+    if holding.count() != 1 {
+        return TestResult::Fail("a frame is not in the memory of its node once");
+    }
+    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return TestResult::Fail("the ranges of a node overlap or touch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/numa", smoke_memory_node_ranges_hold_their_frames);
 
 /// The rmap wiring must record a `(root, va) → phys` reverse mapping for every
 /// resident page when a region is materialized, and drop it on unmap.

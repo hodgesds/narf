@@ -2279,7 +2279,15 @@ fn reserve_permits_zoned(
 /// nothing and the caller waits for it.
 #[cold]
 fn pressure_ticket(node: usize) -> FrameAllocError {
-    crate::reclaim::request_reclaim_ticket(reclaim_node(node), 1, true)
+    let node = reclaim_node(node);
+    // A page of any node will do, and the kswapd of a node reclaims there alone
+    // (Linux `wake_all_kswapds`, and `shrink_zones` along the zonelist).
+    let mut others = online_node_mask() & !(1 << node);
+    while others != 0 {
+        crate::reclaim::request_reclaim(others.trailing_zeros() as usize, 1);
+        others &= others - 1;
+    }
+    crate::reclaim::request_reclaim_ticket(node, 1, true)
         .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
 }
 
@@ -3627,6 +3635,9 @@ const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
 fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+    if crate::reclaim::zone_reclaim_mode() != 0 && !ctx.may_use_reserve() {
+        crate::reclaim::node_reclaim(node, default_zone());
+    }
     reserve_permits(ctx, node)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
@@ -9358,6 +9369,35 @@ fn phys_to_node(addr: u64) -> usize {
 
 pub fn node_for_phys(addr: u64) -> usize {
     phys_to_node(addr)
+}
+
+/// The memory that lies on `node`, as `(start, end)` in ascending order, for a walk
+/// over its frames. Nodes change at blocks of memory, so a frame next to such a
+/// border has to be asked with [`node_for_phys`].
+pub fn node_ranges(node: usize) -> Vec<(u64, u64)> {
+    let mut known: Vec<(u64, u64)> = BOOT_MEMORY_RANGES.lock().clone();
+    known.extend(
+        (HOTPLUG_RANGES.lock().iter())
+            .filter(|range| range.online)
+            .map(|range| (range.start, range.len)),
+    );
+    known.sort_unstable();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (start, len) in known {
+        let end = start.saturating_add(len) & !(PAGE_SIZE - 1);
+        let mut at = start.next_multiple_of(PAGE_SIZE);
+        while at < end {
+            let next = next_memory_block(at).min(end);
+            if phys_to_node(at) == node || phys_to_node(next - 1) == node {
+                match ranges.last_mut() {
+                    Some(last) if last.1 >= at => last.1 = last.1.max(next),
+                    _ => ranges.push((at, next)),
+                }
+            }
+            at = next;
+        }
+    }
+    ranges
 }
 
 /// Where the block of memory after the one of `addr` begins. Nodes change at such
