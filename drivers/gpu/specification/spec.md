@@ -13777,8 +13777,18 @@ the VA ioctl waits for all previously submitted jobs in that VM to retire,
 following `amdgpu_vm_clear_freed`'s same-VM dependencies and
 `amdgpu_vm_cpu_prepare`'s CPU update wait. Card placement admission covers
 sampling those jobs through the edit, excluding new submission publication.
-Waits have a five-second deadline; cancellation, timeout, device loss or an
-error without hardware retirement leaves the mappings and PTEs intact.
+The wait has no deadline, and how the jobs end does not matter, as in
+`amdgpu_sync_wait`: a job that failed is waited for until its hardware has
+stopped, by itself or through a reset (`amdgpu_cs::wait_gone`). The edit does
+not hold the card's admission while it waits. It keeps new submissions of its
+own address space out (`VmInner::hold_submissions`, Linux's reservation of the
+VM root); those of other spaces go on. A request that is refused for its
+address, flags, handle or range is refused before the wait.
+While a reset runs, the wait outlasts an engine that is gone or lost. It ends
+with `NoDevice` once the card is lost, without an engine and a reset, or after
+ten seconds of an engine that reports its device lost and gets no reset. A signal or the freezer ends the wait, and that of
+a submission kept out, with `Restart`: the ioctl runs again or is `EINTR`.
+Neither, nor cancellation, changes the mappings or PTEs.
 The synchronous entry returns `Busy` for pending work, including input
 syncobj fences. Input-fence waits occur before card placement admission,
 matching `amdgpu_gem_add_input_fence` before Linux's buffer reservations;
