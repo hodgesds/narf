@@ -538,6 +538,9 @@ mod remove_queue {
     pub const GANG_CONTEXT_ADDR: usize = 2;
     pub const FLAGS: usize = 4;
     pub const API_STATUS: usize = 5;
+    pub const PIPE_ID: usize = 9;
+    pub const QUEUE_ID: usize = 10;
+    pub const QUEUE_TYPE: usize = 14;
 }
 
 /// The `MESAPI__REMOVE_QUEUE` flag bits.
@@ -566,6 +569,118 @@ pub fn build_remove_queue(
     put64(&mut dws, f::API_STATUS, api_completion_fence_addr);
     put64(&mut dws, f::API_STATUS + 2, api_completion_fence_value);
     dws
+}
+
+// ── Kernel queue reset ─────────────────────────────────────────────
+
+/// A command with the dword at which its `MES_API_STATUS` begins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MesCommand {
+    pub(crate) words: Vec<u32>,
+    pub(crate) api_status: usize,
+}
+
+/// Dword indices within `union MESAPI__RESET`, from `offsetof`.
+mod reset {
+    pub const FLAGS: usize = 1;
+    pub const DOORBELL_OFFSET_ADDR: usize = 5;
+    pub const QUEUE_TYPE: usize = 7;
+    pub const PIPE_ID_LP: usize = 8;
+    pub const QUEUE_ID_LP: usize = 9;
+    pub const VMID_ID_LP: usize = 10;
+    pub const MQD_MC_ADDR_LP: usize = 11;
+    pub const DOORBELL_OFFSET_LP: usize = 13;
+    pub const WPTR_ADDR_LP: usize = 14;
+    pub const API_STATUS: usize = 24;
+    pub const HANG_DETECT_ONLY: u32 = 1 << 2;
+    pub const RESET_LEGACY_GFX: u32 = 1 << 3;
+}
+
+/// `suspend_all_gangs` and `resume_all_gangs`: bit 0 of the flags at dword 1.
+const ALL_GANGS: u32 = 1;
+
+/// The scheduler version from which a REMOVE_QUEUE is told that the driver
+/// reset the queue (`mes_v11_0_unmap_legacy_queue`).
+const REMOVE_AFTER_RESET_VERSION: u32 = 0x60;
+
+/// `mes_v11_0_reset_hw_queue` for a kernel graphics queue whose job on `vmid`
+/// hung: MES resets the queue and runs it again from its descriptor.
+pub(crate) fn reset_legacy_gfx(queue: &MesMapLegacyQueueArgs, vmid: u8) -> MesCommand {
+    use reset as f;
+    let mut words = frame(MesApiOpcode::Reset);
+    words[f::FLAGS] = f::RESET_LEGACY_GFX;
+    words[f::QUEUE_TYPE] = queue.queue_type as u32;
+    words[f::PIPE_ID_LP] = queue.pipe_id;
+    words[f::QUEUE_ID_LP] = queue.queue_id;
+    words[f::VMID_ID_LP] = u32::from(vmid);
+    put64(&mut words, f::MQD_MC_ADDR_LP, queue.mqd_addr);
+    words[f::DOORBELL_OFFSET_LP] = queue.doorbell_offset;
+    put64(&mut words, f::WPTR_ADDR_LP, queue.wptr_addr);
+    MesCommand {
+        words,
+        api_status: f::API_STATUS,
+    }
+}
+
+/// `mes_v11_0_detect_and_reset_hung_queues` with `detect_only`: MES writes the
+/// doorbells of the hung queues of type `kind` to `list`.
+pub(crate) fn detect_hung_queues(kind: MesQueueType, list: u64) -> MesCommand {
+    use reset as f;
+    let mut words = frame(MesApiOpcode::Reset);
+    words[f::FLAGS] = f::HANG_DETECT_ONLY;
+    put64(&mut words, f::DOORBELL_OFFSET_ADDR, list);
+    words[f::QUEUE_TYPE] = kind as u32;
+    MesCommand {
+        words,
+        api_status: f::API_STATUS,
+    }
+}
+
+/// `amdgpu_mes_suspend`: preempt every gang.
+pub(crate) fn suspend_all_gangs() -> MesCommand {
+    let mut words = frame(MesApiOpcode::Suspend);
+    words[1] = ALL_GANGS;
+    MesCommand {
+        words,
+        api_status: 7,
+    }
+}
+
+/// `amdgpu_mes_resume`: run every gang again.
+pub(crate) fn resume_all_gangs() -> MesCommand {
+    let mut words = frame(MesApiOpcode::Resume);
+    words[1] = ALL_GANGS;
+    MesCommand {
+        words,
+        api_status: 4,
+    }
+}
+
+/// `mes_v11_0_unmap_legacy_queue` with `RESET_QUEUES`: forget a kernel queue
+/// that the driver reset.
+pub(crate) fn unmap_reset_queue(queue: &MesMapLegacyQueueArgs, sched_version: u32) -> MesCommand {
+    use remove_queue as f;
+    let mut words = frame(MesApiOpcode::RemoveQueue);
+    words[f::DOORBELL_OFFSET] = queue.doorbell_offset;
+    words[f::FLAGS] = remove_queue_flags::UNMAP_LEGACY_QUEUE;
+    if sched_version >= REMOVE_AFTER_RESET_VERSION {
+        words[f::FLAGS] |= remove_queue_flags::REMOVE_QUEUE_AFTER_RESET;
+    }
+    words[f::PIPE_ID] = queue.pipe_id;
+    words[f::QUEUE_ID] = queue.queue_id;
+    words[f::QUEUE_TYPE] = queue.queue_type as u32;
+    MesCommand {
+        words,
+        api_status: f::API_STATUS,
+    }
+}
+
+/// [`build_map_legacy_queue`] as a command.
+pub(crate) fn map_legacy_queue(queue: &MesMapLegacyQueueArgs) -> MesCommand {
+    MesCommand {
+        words: build_map_legacy_queue(queue),
+        api_status: add_queue::API_STATUS,
+    }
 }
 
 // ── Status-query packet and submission pairing ─────────────────────
@@ -1864,6 +1979,83 @@ mod smoke_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/gpu/mes", smoke_remove_queue_field_placement);
+
+    /// The commands of a kernel queue reset, field by field at the offsets of
+    /// `mes_v11_api_def.h` (`pack(4)`), as `mes_v11_0.c` fills them.
+    fn mes_queue_reset_commands_match_the_api_header() -> TestResult {
+        let gfx = MesMapLegacyQueueArgs {
+            pipe_id: 1,
+            queue_id: 2,
+            doorbell_offset: 0x116,
+            mqd_addr: 0x80_1234_5000,
+            wptr_addr: 0x80_2345_6020,
+            queue_type: MesQueueType::Gfx,
+        };
+        let compute = MesMapLegacyQueueArgs {
+            queue_type: MesQueueType::Compute,
+            ..gfx
+        };
+        let expect = |opcode, fields: &[(usize, u32)], api_status| {
+            let mut words = frame(opcode);
+            for &(at, value) in fields {
+                words[at] = value;
+            }
+            MesCommand { words, api_status }
+        };
+        assert_eq!(
+            reset_legacy_gfx(&gfx, 5),
+            expect(
+                MesApiOpcode::Reset,
+                &[
+                    (1, 1 << 3),
+                    (8, 1),
+                    (9, 2),
+                    (10, 5),
+                    (11, 0x1234_5000),
+                    (12, 0x80),
+                    (13, 0x116),
+                    (14, 0x2345_6020),
+                    (15, 0x80),
+                ],
+                24,
+            )
+        );
+        assert_eq!(
+            detect_hung_queues(MesQueueType::Compute, 0x80_3456_7000),
+            expect(
+                MesApiOpcode::Reset,
+                &[(1, 1 << 2), (5, 0x3456_7000), (6, 0x80), (7, 1)],
+                24,
+            )
+        );
+        assert_eq!(
+            suspend_all_gangs(),
+            expect(MesApiOpcode::Suspend, &[(1, 1)], 7)
+        );
+        assert_eq!(
+            resume_all_gangs(),
+            expect(MesApiOpcode::Resume, &[(1, 1)], 4)
+        );
+        // remove_queue_after_reset is a field since scheduler 0x60.
+        for (version, flags) in [(0x5f, 1 << 3), (0x60, 1 << 3 | 1 << 4)] {
+            assert_eq!(
+                unmap_reset_queue(&compute, version),
+                expect(
+                    MesApiOpcode::RemoveQueue,
+                    &[(1, 0x116), (4, flags), (9, 1), (10, 2), (14, 1)],
+                    5,
+                )
+            );
+        }
+        let map = map_legacy_queue(&compute);
+        assert_eq!(map.words, build_map_legacy_queue(&compute));
+        assert_eq!(map.api_status, add_queue::API_STATUS);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/mes",
+        mes_queue_reset_commands_match_the_api_header
+    );
 
     fn smoke_mes_ring_rejects_misaligned() -> TestResult {
         match MesRing::new(0x1001, 4096, 0) {

@@ -96,9 +96,15 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
+use core::future::Future;
+use core::pin::pin;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 /// Platform-fixed locality 0 base for TPM 2.0 (PC Client PTP §5.2.1.1).
 /// Used only as the fallback when the TPM2 ACPI table publishes no
@@ -156,6 +162,18 @@ const TIS_STS_CMD_READY: u8 = 1 << 6;
 const TIS_STS_DATA_AVAIL: u8 = 1 << 4;
 const TIS_STS_GO: u8 = 1 << 5;
 const TIS_STS_EXPECT: u8 = 1 << 3;
+/// `TPM_STS_READ_ZERO`: bits that read as zero, unless nobody answers
+/// (a locality that is not held reads 0xFF).
+const TIS_STS_READ_ZERO: u8 = 0x23;
+
+/// `TPM2_TIMEOUT_A`, `_B` and `_C` (include/linux/tpm_command.h).
+const TIMEOUT_A_MS: u64 = 750;
+const TIMEOUT_B_MS: u64 = 4_000;
+const TIMEOUT_C_MS: u64 = 200;
+/// `TPM_RETRY`: how often a command that got lost on its way is sent.
+const TPM_RETRY: u32 = 50;
+/// `TPM_VID_IFX`: Infineon, in the low half of DID_VID.
+const TIS_VENDOR_INFINEON: u32 = 0x15D1;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TpmKind {
@@ -177,27 +195,296 @@ pub enum TpmError {
     /// failed.
     BufferAlloc,
     BadResponse,
+    /// The chip lost part of a command on its way (`-EIO`), or an
+    /// Infineon chip did not say whether it has it (`-EAGAIN`).
+    Io,
 }
 
-/// Yielding equivalent of `narf_scheduler::responsive_spin_until`.
-/// Polls `cond()` between `narf_scheduler::yield_now().await`s so
-/// peer tasks (FB drain, cursor pump, USB-HID supervisor) keep
-/// making progress while we wait on a TPM status bit that can take
-/// up to 5 s on real silicon. Returns true if `cond` succeeded
-/// before `deadline`, false on timeout. The TSC-based `Deadline`
-/// uses `RDTSC` directly so it doesn't depend on the timer wheel.
-async fn poll_yielding_until<F: FnMut() -> bool>(
+/// `usleep_range` between two looks at a CRB control register
+/// (Linux `crb_wait_for_reg_32`).
+const CRB_REG_POLL_US: (u64, u64) = (50, 100);
+/// `usleep_range` between two looks at a command in progress (Linux
+/// `tpm_msleep(TPM_TIMEOUT_POLL)`: one millisecond less
+/// `TPM_TIMEOUT_RANGE_US`).
+const COMMAND_POLL_US: (u64, u64) = (700, 1_000);
+/// `usleep_range` between two looks at a TIS register (Linux
+/// `TPM_TIMEOUT_USECS_MIN` / `TPM_TIMEOUT_USECS_MAX`).
+const TIS_POLL_US: (u64, u64) = (100, 500);
+
+/// Wait for `cond`, sleeping `every` (a `usleep_range`) between two
+/// looks, as Linux's TPM drivers do: a status bit can take seconds
+/// on real silicon, and the CPU is free meanwhile. Returns whether
+/// `cond` held; it is evaluated once more after `deadline`. The
+/// TSC-based `Deadline` uses `RDTSC` directly so the bound does not
+/// depend on the timer wheel.
+async fn poll_sleeping_until<F: FnMut() -> bool>(
     mut cond: F,
     deadline: narf_time::Deadline,
+    every: (u64, u64),
 ) -> bool {
     loop {
         if cond() {
             return true;
         }
         if deadline.expired() {
-            return false;
+            return cond();
         }
-        narf_scheduler::yield_now().await;
+        narf_time::usleep_range(every.0, every.1).await;
+    }
+}
+
+// ── One command at a time ───────────────────────────────────────────
+
+/// How a command reaches the chip.
+#[derive(Copy, Clone)]
+pub(crate) enum Wire {
+    /// The host-owned CRB buffers ([`submit_crb_over`]'s contract), and
+    /// their addresses as the chip sees them.
+    Crb {
+        cmd: SendBufPtr,
+        cmd_dma: u64,
+        cmd_len: usize,
+        rsp: SendBufPtr,
+        rsp_dma: u64,
+        rsp_len: usize,
+    },
+    /// The TIS data FIFO.
+    Tis,
+}
+
+/// What the holder of the chip's mutex knows of the wire.
+#[derive(Debug)]
+pub(crate) struct ChipState {
+    /// The chip may have a command in progress. Still set when the next
+    /// submitter takes the mutex, that command never ended: its future
+    /// was dropped before the chip answered, or the chip did not answer
+    /// in time.
+    in_command: bool,
+}
+
+impl ChipState {
+    /// Put `cmd` on the wire and wait for the answer, after taking
+    /// back a command that never ended and, if `buffers_lost`, telling a
+    /// CRB chip where its buffers are.
+    async fn transmit<R: CrbRegs>(
+        &mut self,
+        buffers_lost: &AtomicBool,
+        regs: &R,
+        wire: Wire,
+        cmd: &[u8],
+    ) -> Result<Vec<u8>, TpmError> {
+        if self.in_command {
+            cancel(regs, wire).await?;
+            self.in_command = false;
+        }
+        match wire {
+            Wire::Crb {
+                cmd_dma,
+                cmd_len,
+                rsp_dma,
+                rsp_len,
+                ..
+            } if buffers_lost.load(Ordering::Acquire) => {
+                crb_request_locality(regs).await?;
+                buffers_lost.store(false, Ordering::Release);
+                crb_program_buffers(regs, cmd_dma, cmd_len as u32, rsp_dma, rsp_len as u32);
+            }
+            _ => {}
+        }
+        self.in_command = true;
+        let resp = match wire {
+            Wire::Crb {
+                cmd: cmd_buf,
+                cmd_len,
+                rsp,
+                rsp_len,
+                ..
+            } => submit_crb_over(regs, cmd_buf, cmd_len, rsp, rsp_len, cmd).await,
+            Wire::Tis => submit_tis_over(regs, cmd).await,
+        };
+        // A chip that ran out of time was asked to cancel, but may
+        // still be at it: the next command asks again and waits, or it
+        // would take the answer of this one for its own.
+        self.in_command = matches!(resp, Err(TpmError::BusyTimeout));
+        resp
+    }
+}
+
+/// Have the chip give up the command in progress (Linux `crb_cancel`)
+/// and wait until it has. An error means that it still runs: no other
+/// command may go out. A TIS chip needs nothing here: one that is still
+/// at a command is not ready, and the commandReady that the next one then
+/// starts with aborts it (Linux `tpm_tis_ready`, that driver's `cancel`).
+async fn cancel<R: CrbRegs>(regs: &R, wire: Wire) -> Result<(), TpmError> {
+    if matches!(wire, Wire::Tis) {
+        return Ok(());
+    }
+    // A command that timed out gave the locality back, and without one
+    // the control area is not ours to write.
+    if regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED == 0 {
+        regs.wr32(REG_LOC_CTRL, LOC_CTRL_REQ_ACCESS);
+    }
+    let granted = poll_sleeping_until(
+        || regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED != 0,
+        narf_time::Deadline::after_ms(750),
+        CRB_REG_POLL_US,
+    )
+    .await;
+    if !granted {
+        return Err(TpmError::LocalityTimeout);
+    }
+    regs.wr32(REG_CRB_CTRL_CANCEL, 1);
+    let given_up = poll_sleeping_until(
+        || regs.rd32(REG_CRB_CTRL_START) & CTRL_START_GO == 0,
+        narf_time::Deadline::after_ms(750),
+        CRB_REG_POLL_US,
+    )
+    .await;
+    if !given_up {
+        crb_release(regs).await;
+        return Err(TpmError::BusyTimeout);
+    }
+    Ok(())
+}
+
+/// Linux `chip->tpm_mutex` and the states `tpm_try_get_ops`
+/// (drivers/char/tpm/tpm-chip.c) checks under it.
+///
+/// The chip has one command buffer (or FIFO), and `/dev/tpm0`,
+/// `/dev/tpmrm0`, measured boot, attestation and the hwrng feeder
+/// all submit to it: each holds the mutex from the locality request
+/// to the locality release, so no two commands mix. It is a sleeping
+/// lock, held across the waits for the chip.
+#[derive(Debug)]
+pub(crate) struct ChipOps {
+    state: Mutex<ChipState>,
+    /// `TPM_CHIP_FLAG_SUSPENDED`.
+    suspended: AtomicBool,
+    /// `chip->ops == NULL`: `tpm_class_shutdown` ran.
+    shut_down: AtomicBool,
+    /// The system slept: a CRB chip may no longer know where its buffers
+    /// are. The next command tells it, once it has the chip.
+    buffers_lost: AtomicBool,
+}
+
+impl ChipOps {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(ChipState { in_command: false }),
+            suspended: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
+            buffers_lost: AtomicBool::new(false),
+        }
+    }
+
+    /// `tpm_try_get_ops`: wait for the chip, and refuse one that is
+    /// suspended or shut down. Dropping the guard is `tpm_put_ops`.
+    async fn try_get(&self) -> Result<MutexGuard<'_, ChipState>, TpmError> {
+        let chip = self.state.lock().await;
+        if self.suspended.load(Ordering::Acquire) || self.shut_down.load(Ordering::Acquire) {
+            return Err(TpmError::NotPresent);
+        }
+        Ok(chip)
+    }
+
+    /// One whole command, from the locality request to its release.
+    pub(crate) async fn submit<R: CrbRegs>(
+        &self,
+        regs: &R,
+        wire: Wire,
+        cmd: &[u8],
+    ) -> Result<Vec<u8>, TpmError> {
+        let mut chip = self.try_get().await?;
+        chip.transmit(&self.buffers_lost, regs, wire, cmd).await
+    }
+
+    /// `tpm_pm_suspend` (drivers/char/tpm/tpm-interface.c): wait for
+    /// the command in progress, have the chip save its state
+    /// (TPM2_Shutdown(STATE)) and refuse commands until
+    /// [`Self::resume`]. Whatever the Shutdown answers, the chip is
+    /// suspended.
+    pub(crate) async fn suspend<R: CrbRegs>(&self, regs: &R, wire: Wire) -> Result<(), TpmError> {
+        let mut chip = self.try_get().await?;
+        let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_STATE);
+        let saved = chip
+            .transmit(&self.buffers_lost, regs, wire, &cmd)
+            .await
+            .map(drop);
+        self.mark_suspended();
+        saved
+    }
+
+    /// Refuse commands until [`Self::resume`]. Linux too sets the flag
+    /// without the mutex when it did not get the chip.
+    fn mark_suspended(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+
+    /// `tpm_pm_resume`: the firmware has restored the TPM's state. As in
+    /// Linux no register is touched: a kernel task that the suspend did not
+    /// get the chip from may have a command in progress.
+    ///
+    /// Linux uses the CRB buffers the firmware set up. This driver sets up
+    /// its own, so the chip has to hear of them again: it may have lost
+    /// power, or, after a hibernation, still have the buffers of the kernel
+    /// that restored the image. The next command does that, under the
+    /// mutex.
+    pub(crate) fn resume(&self) {
+        self.buffers_lost.store(true, Ordering::Release);
+        self.suspended.store(false, Ordering::Release);
+    }
+
+    /// `tpm_class_shutdown` (drivers/char/tpm/tpm-chip.c): wait for
+    /// the command in progress, submit TPM2_Shutdown(CLEAR) and
+    /// refuse every later command. Returns the chip's response.
+    pub(crate) async fn shut_down<R: CrbRegs>(
+        &self,
+        regs: &R,
+        wire: Wire,
+    ) -> Result<Vec<u8>, TpmError> {
+        let chip = self.state.lock().await;
+        self.shut_down_held(chip, regs, wire).await
+    }
+
+    /// [`Self::shut_down`] of a chip whose mutex the caller has.
+    async fn shut_down_held<R: CrbRegs>(
+        &self,
+        mut chip: MutexGuard<'_, ChipState>,
+        regs: &R,
+        wire: Wire,
+    ) -> Result<Vec<u8>, TpmError> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(TpmError::NotPresent);
+        }
+        let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_CLEAR);
+        let resp = chip.transmit(&self.buffers_lost, regs, wire, &cmd).await;
+        self.shut_down.store(true, Ordering::Release);
+        resp
+    }
+
+    /// The chip's mutex, for a kernel task that cannot sleep. Its CPU
+    /// runs its other kernel tasks meanwhile, so that one of them that
+    /// sleeps with a command in progress (the hwrng feeder) can finish
+    /// it. Nothing else runs when the chip is free. `None` once
+    /// `deadline` has passed.
+    pub(crate) fn lock_running_others(
+        &self,
+        deadline: narf_time::Deadline,
+    ) -> Option<MutexGuard<'_, ChipState>> {
+        // Queued, not tried again and again: a feeder that reads without
+        // a pause would have the mutex back at every look.
+        let mut lock = pin!(self.state.lock());
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(chip) = lock.as_mut().poll(&mut cx) {
+                return Some(chip);
+            }
+            if deadline.expired() {
+                return None;
+            }
+            let _ = narf_scheduler::poll_one_round_nested();
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -298,16 +585,44 @@ pub(crate) fn crb_acquire_and_program<R: CrbRegs>(
     if !granted {
         return Err(TpmError::LocalityTimeout);
     }
-    // The buffer registers are host-programmed (module doc): write
-    // all six. Nothing is read back as a precondition — firmware
-    // leaving them zero is the normal, expected state.
+    crb_program_buffers(regs, cmd_phys, cmd_size, rsp_phys, rsp_size);
+    Ok(())
+}
+
+/// Tell the chip where its buffers are, holding locality 0. The buffer
+/// registers are host-programmed (module doc): write all six. Nothing is
+/// read back as a precondition — firmware leaving them zero is the
+/// normal, expected state.
+fn crb_program_buffers<R: CrbRegs>(
+    regs: &R,
+    cmd_phys: u64,
+    cmd_size: u32,
+    rsp_phys: u64,
+    rsp_size: u32,
+) {
     regs.wr32(REG_CRB_CMD_SIZE, cmd_size);
     regs.wr32(REG_CRB_CMD_LO, cmd_phys as u32);
     regs.wr32(REG_CRB_CMD_HI, (cmd_phys >> 32) as u32);
     regs.wr32(REG_CRB_RSP_SIZE, rsp_size);
     regs.wr32(REG_CRB_RSP_LO, rsp_phys as u32);
     regs.wr32(REG_CRB_RSP_HI, (rsp_phys >> 32) as u32);
-    Ok(())
+}
+
+/// Request locality 0 and wait for the grant: 750 ms, TIMEOUT_A (Linux
+/// `__crb_request_locality`).
+async fn crb_request_locality<R: CrbRegs>(regs: &R) -> Result<(), TpmError> {
+    regs.wr32(REG_LOC_CTRL, LOC_CTRL_REQ_ACCESS);
+    let granted = poll_sleeping_until(
+        || regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED != 0,
+        narf_time::Deadline::after_ms(TIMEOUT_A_MS),
+        CRB_REG_POLL_US,
+    )
+    .await;
+    if granted {
+        Ok(())
+    } else {
+        Err(TpmError::LocalityTimeout)
+    }
 }
 
 #[derive(Debug)]
@@ -329,6 +644,8 @@ pub struct Tpm {
     /// failed query leaves the defaults in place (identity is
     /// diagnostic, not a liveness gate — see `set_info`).
     info: IrqSafeSpinLock<TpmInfo>,
+    /// Serializes the commands of every submitter.
+    ops: ChipOps,
 }
 
 /// The identity `get_info` reports before the probe-time
@@ -377,6 +694,7 @@ impl Tpm {
                 cmd_buf: None,
                 rsp_buf: None,
                 info: IrqSafeSpinLock::new(UNQUERIED_INFO),
+                ops: ChipOps::new(),
             }),
             TpmKind::Crb => {
                 // Host-owned buffers, programmed into the chip by
@@ -404,6 +722,7 @@ impl Tpm {
                     cmd_buf: Some(cmd_buf),
                     rsp_buf: Some(rsp_buf),
                     info: IrqSafeSpinLock::new(UNQUERIED_INFO),
+                    ops: ChipOps::new(),
                 })
             }
         }
@@ -429,42 +748,121 @@ impl Tpm {
     /// polls until the start bit clears, reads the response from
     /// the host-owned response buffer.
     ///
-    /// TIS path: writes byte-by-byte into the data FIFO with
-    /// EXPECT/VALID flow control, sets STS.GO, drains the FIFO
-    /// when DATA_AVAIL asserts.
+    /// TIS path: writes into the data FIFO, as many bytes at a time
+    /// as it takes, checking EXPECT after each lot, sets STS.GO,
+    /// drains the FIFO when DATA_AVAIL asserts.
     ///
     /// Async-shaped because the worst-case CRB / TIS poll budgets
     /// run up to 5 s on real silicon (RSA keygen, AMD PSP fTPM
     /// slow paths). A sync spin would block the executor for that
     /// entire window, starving every other task (FB drain, cursor
-    /// pump, USB-HID supervisor, init). Each polling loop yields
-    /// to the executor between MMIO reads so peers keep ticking.
+    /// pump, USB-HID supervisor, init). Each polling loop sleeps
+    /// between MMIO reads, as Linux's do, so peers keep running.
+    ///
+    /// The submitters take turns ([`ChipOps`]); a chip that is
+    /// suspended or shut down answers `NotPresent`.
     pub async fn submit(&self, cmd: &[u8]) -> Result<Vec<u8>, TpmError> {
-        match self.kind {
-            TpmKind::Crb => self.submit_crb(cmd).await,
-            TpmKind::Tis => self.submit_tis(cmd).await,
-        }
+        let wire = self.wire()?;
+        let regs = self.regs();
+        self.ops.submit(&regs, wire, cmd).await
     }
 
-    async fn submit_crb(&self, cmd: &[u8]) -> Result<Vec<u8>, TpmError> {
+    fn wire(&self) -> Result<Wire, TpmError> {
+        if self.kind == TpmKind::Tis {
+            return Ok(Wire::Tis);
+        }
         let (Some(cmd_buf), Some(rsp_buf)) = (self.cmd_buf.as_ref(), self.rsp_buf.as_ref()) else {
             // CRB device without its probe-time buffers: cannot
             // happen through `probe`; fail rather than guess.
             return Err(TpmError::BadResponse);
         };
-        submit_crb_over(
-            &self.regs(),
-            SendBufPtr::new(cmd_buf.cpu_mut_ptr::<u8>()),
-            cmd_buf.len(),
-            SendBufPtr::new(rsp_buf.cpu_mut_ptr::<u8>()),
-            rsp_buf.len(),
-            cmd,
-        )
-        .await
+        // The probe-time DMA buffers belong to whoever holds the
+        // chip's mutex, which is what `SendBufPtr` asks for.
+        Ok(Wire::Crb {
+            cmd: SendBufPtr::new(cmd_buf.cpu_mut_ptr::<u8>()),
+            cmd_dma: cmd_buf.dma_addr().raw(),
+            cmd_len: cmd_buf.len(),
+            rsp: SendBufPtr::new(rsp_buf.cpu_mut_ptr::<u8>()),
+            rsp_dma: rsp_buf.dma_addr().raw(),
+            rsp_len: rsp_buf.len(),
+        })
     }
 
-    async fn submit_tis(&self, cmd: &[u8]) -> Result<Vec<u8>, TpmError> {
-        submit_tis_over(&self.regs(), cmd).await
+    /// Linux `tpm_pm_suspend`, before the devices lose power.
+    async fn pm_suspend(&self) -> Result<(), TpmError> {
+        let wire = self.wire()?;
+        let regs = self.regs();
+        self.ops.suspend(&regs, wire).await
+    }
+
+    /// Linux `tpm_class_shutdown`: TPM2_Shutdown(CLEAR), and no
+    /// command after it.
+    async fn shut_down(&self) -> Result<(), HighLevelTpmError> {
+        let wire = self.wire().map_err(high_level_error)?;
+        let regs = self.regs();
+        shutdown_answer(self.ops.shut_down(&regs, wire).await)
+    }
+
+    /// [`Self::shut_down`] for a caller that cannot sleep; `None` if the
+    /// chip did not come free in time.
+    #[inline(never)]
+    fn shut_down_in_place(
+        &self,
+        deadline: narf_time::Deadline,
+    ) -> Option<Result<(), HighLevelTpmError>> {
+        if narf_lib::context::in_irq() || narf_lib::context::in_trap_handler() {
+            // No task may run from here.
+            return spin_for_chip(self.shut_down(), deadline);
+        }
+        // The rounds are safe here: `reboot(2)`, which sleeps, lets every
+        // task run at this point too. After a hibernation's snapshot,
+        // where none may, the feeder is stopped and the user tasks are
+        // frozen, so the chip is free and no round runs.
+        let chip = self.ops.lock_running_others(deadline)?;
+        let wire = match self.wire() {
+            Ok(wire) => wire,
+            Err(e) => return Some(Err(high_level_error(e))),
+        };
+        let regs = self.regs();
+        spin_for_chip(self.ops.shut_down_held(chip, &regs, wire), deadline).map(shutdown_answer)
+    }
+}
+
+/// What came of a TPM2_Shutdown: a non-zero response code is an error of
+/// its own.
+fn shutdown_answer(resp: Result<Vec<u8>, TpmError>) -> Result<(), HighLevelTpmError> {
+    let resp = resp.map_err(high_level_error)?;
+    let _ = narf_tpm::commands::ResponseParser::new(&resp)?;
+    Ok(())
+}
+
+/// The longest a caller that cannot sleep, or that powers the machine
+/// off, waits for the chip: one command of another submitter (at a CRB
+/// chip's limits 7.25 s: locality 750 ms, ready 750 ms, command 5 s, idle
+/// 750 ms) and its own.
+const CHIP_WAIT_MS: u64 = 10_000;
+
+/// Drive `chip_op` for a caller that cannot sleep: a device's suspend
+/// callback, or a plain kernel task that must not let others run in the
+/// middle of what it does. This CPU runs nothing else meanwhile, so an
+/// operation that waits for a task of this CPU ends at `deadline`, with
+/// `None`.
+#[inline(never)]
+fn spin_for_chip<F: Future>(chip_op: F, deadline: narf_time::Deadline) -> Option<F::Output> {
+    // Outside any task the bridge's wait would poll the CPU's tasks.
+    let _alone = narf_scheduler::sleep_pumps::block_nested();
+    narf_scheduler::block_on_spin(narf_time::timeout(deadline, chip_op)).ok()
+}
+
+/// The transport's error as the `TpmDevice` trait reports it.
+fn high_level_error(e: TpmError) -> HighLevelTpmError {
+    match e {
+        TpmError::NotPresent => HighLevelTpmError::NotPresent,
+        TpmError::LocalityTimeout => HighLevelTpmError::LocalityTimeout,
+        TpmError::BusyTimeout => HighLevelTpmError::BusyTimeout,
+        TpmError::NoCommandBuffer => HighLevelTpmError::NoCommandBuffer,
+        TpmError::BufferAlloc | TpmError::Io => HighLevelTpmError::HardwareError,
+        TpmError::BadResponse => HighLevelTpmError::BadResponse,
     }
 }
 
@@ -485,6 +883,7 @@ impl Tpm {
 /// the call: an unwrapped `*mut u8` parameter would itself be
 /// captured by the seam's future, poisoning it the same way —
 /// wrapping inside the callee comes too late.
+#[derive(Copy, Clone)]
 pub(crate) struct SendBufPtr(*mut u8);
 
 impl SendBufPtr {
@@ -513,7 +912,7 @@ unsafe impl Send for SendBufPtr {}
 /// `crb_relinquish_locality()`) implement, and the pre-#942 path
 /// omitted: it acquired locality once at probe and held it for the
 /// device's lifetime, and never wrote GO_IDLE. Factored out of
-/// `Tpm::submit_crb` so kernel-test fixtures can drive the identical
+/// `Tpm` so kernel-test fixtures can drive the identical
 /// sequence against a register-level device model (#946); the method
 /// is a thin wrapper passing the device's probe-time DMA buffers.
 ///
@@ -541,29 +940,23 @@ pub(crate) async fn submit_crb_over<R: CrbRegs>(
     // that lost the grant between commands — a peer locality
     // seized it, or the previous submit released it — is
     // re-acquired here instead of submitting without one.
-    // 750 ms TIMEOUT_A, the same budget the probe's bring-up
-    // uses for the locality grant.
-    regs.wr32(REG_LOC_CTRL, LOC_CTRL_REQ_ACCESS);
-    let granted = poll_yielding_until(
-        || regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED != 0,
-        narf_time::Deadline::after_ms(750),
-    )
-    .await;
-    if !granted {
-        return Err(TpmError::LocalityTimeout);
-    }
+    crb_request_locality(regs).await?;
     // 1. Set CMD_READY.
     regs.wr32(REG_CRB_CTRL_REQ, CTRL_REQ_CMD_READY);
     // Wait until idle clears (TPM is in command-ready state).
     // 750 ms TIMEOUT_A. Timeout ignored, mirroring prior
     // behaviour — the GO write below will fail loudly if the
     // TPM never left idle.
-    let _ = poll_yielding_until(
+    let _ = poll_sleeping_until(
         || regs.rd32(REG_CRB_CTRL_STS) & CTRL_STS_TPM_IDLE == 0,
         narf_time::Deadline::after_ms(750),
+        CRB_REG_POLL_US,
     )
     .await;
-    // 2. Write command into the host-owned command buffer.
+    // 2. Zero the cancel register, so that this command is not
+    // cancelled with an earlier one (Linux `crb_send`), and write
+    // the command into the host-owned command buffer.
+    regs.wr32(REG_CRB_CTRL_CANCEL, 0);
     // SAFETY: the caller contract guarantees `cmd_buf` is valid
     // for `cmd_buf_len` bytes; `cmd.len()` was bounded by it
     // above.
@@ -576,11 +969,12 @@ pub(crate) async fn submit_crb_over<R: CrbRegs>(
     regs.wr32(REG_CRB_CTRL_START, CTRL_START_GO);
     // 4. Poll for start bit to self-clear (cmd complete).
     // 5 s wall-clock budget — TIMEOUT_C / TIMEOUT_D worst
-    // cases (e.g. RSA keygen). Yields to the executor between
-    // MMIO reads so peer tasks make progress during the wait.
-    let done = poll_yielding_until(
+    // cases (e.g. RSA keygen). Sleeps between MMIO reads so peer
+    // tasks make progress during the wait.
+    let done = poll_sleeping_until(
         || regs.rd32(REG_CRB_CTRL_START) & CTRL_START_GO == 0,
         narf_time::Deadline::after_ms(5_000),
+        COMMAND_POLL_US,
     )
     .await;
     if !done {
@@ -637,82 +1031,60 @@ pub(crate) async fn submit_crb_over<R: CrbRegs>(
 /// later command.
 async fn crb_release<R: CrbRegs>(regs: &R) {
     regs.wr32(REG_CRB_CTRL_REQ, CTRL_REQ_GO_IDLE);
-    let _ = poll_yielding_until(
+    let _ = poll_sleeping_until(
         || regs.rd32(REG_CRB_CTRL_STS) & CTRL_STS_TPM_IDLE != 0,
         narf_time::Deadline::after_ms(750),
+        CRB_REG_POLL_US,
     )
     .await;
     regs.wr32(REG_LOC_CTRL, LOC_CTRL_RELINQUISH);
 }
 
 /// The TIS submit sequence (TIS v1.21) over an abstract register
-/// window: request locality 0, assert STS.commandReady and observe
-/// it set, push the command into DATA_FIFO under EXPECT flow
-/// control, issue STS.GO, then drain the response FIFO while
+/// window: request locality 0, push the command into DATA_FIFO
+/// ([`tis_send`]), issue STS.GO, then drain the response FIFO while
 /// DATA_AVAIL asserts, and release the locality — the step the
 /// pre-#942 path omitted (the function ended after the drain,
 /// holding locality 0 across commands, which on real TIS silicon
 /// stalls or fails the second and later commands). Every exit
 /// after the locality request relinquishes it, success or failure,
 /// so no command leaves the locality held. Factored out of
-/// `Tpm::submit_tis` for the same fixture seam as [`submit_crb_over`]
+/// `Tpm` for the same fixture seam as [`submit_crb_over`]
 /// (#946).
 pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<Vec<u8>, TpmError> {
     // 1. Request locality 0.
     regs.wr8(REG_TIS_ACCESS, TIS_ACCESS_REQUEST_USE);
-    // 750 ms TIMEOUT_A — locality acknowledgement.
-    let _ = poll_yielding_until(
+    let granted = poll_sleeping_until(
         || regs.rd8(REG_TIS_ACCESS) & TIS_ACCESS_ACTIVE != 0,
-        narf_time::Deadline::after_ms(750),
+        narf_time::Deadline::after_ms(TIMEOUT_A_MS),
+        TIS_POLL_US,
     )
     .await;
-    // 2. Assert commandReady (TIS §5.6). A powered-on TPM presents
-    //    commandReady set, but the device clears it when it takes a
-    //    command at GO; from the second command on, the host must
-    //    re-assert it and observe it set before the FIFO writes, or
-    //    the device drops the bytes and the command cannot complete
-    //    (Linux `tpm_tis_ready`, called at the head of every send;
-    //    the `drivers/tpm` reference flow documents the same step).
-    //    The neighbouring polls ignore their timeouts, but this one
-    //    cannot: proceeding without commandReady is exactly the
-    //    byte-drop failure, so surface the typed timeout instead
-    //    (#942).
-    regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
-    let ready = poll_yielding_until(
-        || regs.rd8(REG_TIS_STS) & TIS_STS_CMD_READY != 0,
-        narf_time::Deadline::after_ms(750),
-    )
-    .await;
-    if !ready {
-        // No command was written, but the locality was
-        // requested: release it before reporting (#942).
+    if !granted {
         tis_release(regs);
-        return Err(TpmError::BusyTimeout);
+        return Err(TpmError::LocalityTimeout);
     }
-    // 3. Write command into the FIFO.
-    for b in cmd {
-        // Wait for STS.EXPECT before each byte. 750 ms
-        // TIMEOUT_A — typical sub-microsecond on real TPMs.
-        let _ = poll_yielding_until(
-            || regs.rd8(REG_TIS_STS) & TIS_STS_EXPECT != 0,
-            narf_time::Deadline::after_ms(750),
-        )
-        .await;
-        regs.wr8(REG_TIS_DATA_FIFO, *b);
+    // 2.-3. Write the command into the FIFO.
+    if let Err(e) = tis_send(regs, cmd).await {
+        tis_release(regs);
+        return Err(e);
     }
     // 4. Issue STS.GO.
     regs.wr8(REG_TIS_STS, TIS_STS_GO);
     // 5. Wait for STS.DATA_AVAIL. 5 s wall-clock budget —
     // TIMEOUT_C / TIMEOUT_D worst cases (RSA keygen etc.).
-    let done = poll_yielding_until(
+    let done = poll_sleeping_until(
         || {
-            let s = regs.rd8(REG_TIS_STS);
+            let s = tis_status(regs);
             s & (TIS_STS_VALID | TIS_STS_DATA_AVAIL) == (TIS_STS_VALID | TIS_STS_DATA_AVAIL)
         },
         narf_time::Deadline::after_ms(5_000),
+        COMMAND_POLL_US,
     )
     .await;
     if !done {
+        // `tpm_chip_cancel`: commandReady aborts the command.
+        regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
         tis_release(regs);
         return Err(TpmError::BusyTimeout);
     }
@@ -726,10 +1098,15 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
         let b = regs.rd8(REG_TIS_DATA_FIFO);
         out.push(b);
         if out.len() > 0x1000 {
+            regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
             tis_release(regs);
             return Err(TpmError::BadResponse);
         }
     }
+    // Ready for the next command, as at the end of Linux's `tpm_tis_recv`:
+    // it finds the chip so, and need not ask for that right after it took
+    // the locality.
+    regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
     // 7. Release locality (#942): write TPM_ACCESS.activeLocality
     // (TIS v1.21 §5.6 step 7; Linux `tpm_tis_release_locality`,
     // called after every recv). The next submit re-requests the
@@ -737,6 +1114,121 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
     // later command.
     tis_release(regs);
     Ok(out)
+}
+
+/// Write `cmd` into the FIFO, from the start again if the chip lost a
+/// part of it (Linux `tpm_tis_send_main`, up to its GO).
+async fn tis_send<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError> {
+    for _ in 0..TPM_RETRY {
+        match tis_send_data(regs, cmd).await {
+            Err(TpmError::Io) => narf_time::usleep_range(TIS_POLL_US.0, TIS_POLL_US.1).await,
+            sent => return sent,
+        }
+    }
+    Err(TpmError::Io)
+}
+
+/// One attempt of [`tis_send`] (Linux `tpm_tis_send_data`). One that
+/// failed leaves the chip ready, the bytes it got thrown away.
+async fn tis_send_data<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError> {
+    let sent = tis_fill_fifo(regs, cmd).await;
+    if sent.is_err() {
+        regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
+    }
+    sent
+}
+
+async fn tis_fill_fifo<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError> {
+    let Some((last, head)) = cmd.split_last() else {
+        return Err(TpmError::BadResponse);
+    };
+    // commandReady must be set before the FIFO writes, or the device drops
+    // the bytes (TIS §5.6, #942). A device in the middle of a command or a
+    // response does not have it, and leaves that when it is asked to be
+    // ready. One that is ready is not asked: Infineon's STS can stick when
+    // commandReady follows the locality request too soon.
+    if tis_status(regs) & TIS_STS_CMD_READY == 0 {
+        regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
+        tis_wait_status(regs, TIS_STS_CMD_READY, TIMEOUT_B_MS).await?;
+    }
+    // As many bytes at a time as the chip has room for. After each lot
+    // it says whether it expects more: EXPECT must stay set up to the
+    // last byte, which clears it. Anything else means that bytes were
+    // lost, and waiting does not bring them back.
+    let mut rest = head;
+    while !rest.is_empty() {
+        let burst = tis_burst_count(regs).await?;
+        let (lot, later) = rest.split_at(burst.min(rest.len()));
+        for b in lot {
+            regs.wr8(REG_TIS_DATA_FIFO, *b);
+        }
+        rest = later;
+        tis_check_expect(regs, true).await?;
+    }
+    regs.wr8(REG_TIS_DATA_FIFO, *last);
+    tis_check_expect(regs, false).await
+}
+
+/// Linux `tpm_tis_status`: STS, or 0 where nobody answers.
+fn tis_status<R: CrbRegs>(regs: &R) -> u8 {
+    let status = regs.rd8(REG_TIS_STS);
+    if status & TIS_STS_READ_ZERO != 0 {
+        0
+    } else {
+        status
+    }
+}
+
+/// Linux `wait_for_tpm_stat`: wait for every bit of `mask` in STS.
+async fn tis_wait_status<R: CrbRegs>(regs: &R, mask: u8, timeout_ms: u64) -> Result<(), TpmError> {
+    let set = poll_sleeping_until(
+        || tis_status(regs) & mask == mask,
+        narf_time::Deadline::after_ms(timeout_ms),
+        TIS_POLL_US,
+    )
+    .await;
+    if set {
+        Ok(())
+    } else {
+        Err(TpmError::BusyTimeout)
+    }
+}
+
+/// Whether the chip expects more bytes of the command, as `more` says it
+/// must.
+async fn tis_check_expect<R: CrbRegs>(regs: &R, more: bool) -> Result<(), TpmError> {
+    if let Err(e) = tis_wait_status(regs, TIS_STS_VALID, TIMEOUT_C_MS).await {
+        // Linux `TPM_TIS_STATUS_VALID_RETRY`: an Infineon chip's STS can
+        // stick without VALID. More time does not help, but sending the
+        // command again does.
+        let sticks = regs.rd32(REG_TIS_DID_VID) & 0xFFFF == TIS_VENDOR_INFINEON;
+        return Err(if sticks { TpmError::Io } else { e });
+    }
+    if (tis_status(regs) & TIS_STS_EXPECT != 0) == more {
+        Ok(())
+    } else {
+        Err(TpmError::Io)
+    }
+}
+
+/// Linux `get_burstcount`: how many bytes the FIFO takes at once (bytes 1
+/// and 2 of STS), waiting until it takes any.
+async fn tis_burst_count<R: CrbRegs>(regs: &R) -> Result<usize, TpmError> {
+    let mut burst = 0;
+    let any = poll_sleeping_until(
+        || {
+            burst = (regs.rd32(REG_TIS_STS) >> 8) & 0xFFFF;
+            burst != 0
+        },
+        narf_time::Deadline::after_ms(TIMEOUT_A_MS),
+        TIS_POLL_US,
+    )
+    .await;
+    if any {
+        Ok(burst as usize)
+    } else {
+        Err(TpmError::BusyTimeout)
+    }
 }
 
 /// Release TIS locality 0: write `TPM_ACCESS.activeLocality`,
@@ -790,14 +1282,7 @@ impl TpmDevice for Tpm {
     }
 
     async fn submit_raw(&self, cmd: &[u8]) -> Result<Vec<u8>, HighLevelTpmError> {
-        self.submit(cmd).await.map_err(|e| match e {
-            TpmError::NotPresent => HighLevelTpmError::NotPresent,
-            TpmError::LocalityTimeout => HighLevelTpmError::LocalityTimeout,
-            TpmError::BusyTimeout => HighLevelTpmError::BusyTimeout,
-            TpmError::NoCommandBuffer => HighLevelTpmError::NoCommandBuffer,
-            TpmError::BufferAlloc => HighLevelTpmError::HardwareError,
-            TpmError::BadResponse => HighLevelTpmError::BadResponse,
-        })
+        self.submit(cmd).await.map_err(high_level_error)
     }
 
     async fn get_random(&self, bytes: u16) -> Result<Vec<u8>, HighLevelTpmError> {
@@ -903,6 +1388,32 @@ pub(crate) fn discovered_base() -> Option<u64> {
     }
 }
 
+/// `ACPI_TPM2_COMMAND_BUFFER_WITH_PLUTON`: the TPM2 table's start
+/// method of a Microsoft Pluton.
+const START_METHOD_PLUTON: u32 = 13;
+
+/// Whether the chip must not serve as an hwrng source
+/// (`TPM_CHIP_FLAG_HWRNG_DISABLED`). `crb_acpi_probe`
+/// (drivers/char/tpm/tpm_crb.c) sets it on an AMD CPU for every CRB
+/// but a Pluton, the quirk for AMD's PA-410: reading random numbers
+/// from the firmware TPM can stall the whole system. A discrete TPM
+/// (TIS) on an AMD system stays a source, as in Linux.
+pub(crate) fn hwrng_disabled(kind: TpmKind, amd: bool, start_method: u32) -> bool {
+    kind == TpmKind::Crb && amd && start_method != START_METHOD_PLUTON
+}
+
+/// `boot_cpu_data.x86_vendor == X86_VENDOR_AMD`.
+#[cfg(target_arch = "x86_64")]
+fn boot_cpu_is_amd() -> bool {
+    use narf_arch::x86_64::ident;
+    ident::read().vendor == ident::Vendor::Amd
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn boot_cpu_is_amd() -> bool {
+    false
+}
+
 /// Best-effort initialisation: probe the TPM2-table control area
 /// when firmware published one, else the fixed locality-0 window.
 /// Used from the Stage::Subsys initcall — silently no-ops on hosts
@@ -958,9 +1469,10 @@ pub fn try_init_default() {
         // The Stage::Subsys initcall runs synchronously on the BSP,
         // not inside an executor poll, no IrqSafeSpinLock is held
         // here (the TPM singleton guard above was dropped with its
-        // statement), and the submit paths are self-waking register
-        // polls — `block_on_spin` is the correct bridge, the same
-        // one the fixture seams use to drive these submit paths.
+        // statement), and nobody else has the chip yet, so its
+        // mutex is free — `block_on_spin` is the correct bridge,
+        // the same one the fixture seams use to drive these submit
+        // paths.
         //
         // Each lifecycle step below fails closed: a device that
         // would not start, or that fails its self-test, is
@@ -1008,14 +1520,20 @@ pub fn try_init_default() {
         narf_tpm::registry::register(dev.clone());
         // Entropy (Linux `tpm_add_hwrng`): the chip becomes the
         // hwrng source `tpm-rng-N`, fed to the pool by the hwrng
-        // core and served on /dev/hwrng while current.
-        let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
-        if let Err(e) = narf_tpm::hwrng::add(&dev_dyn) {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  tpm: hwrng registration failed ({e:?})"
-            );
+        // core and served on /dev/hwrng while current — unless it
+        // is an AMD fTPM (`tpm_is_hwrng_enabled`).
+        let start_method = narf_acpi::tpm2_info().map_or(0, |t| t.start_method);
+        if hwrng_disabled(dev.kind(), boot_cpu_is_amd(), start_method) {
+            narf_console::write_str("  tpm: Disabling hwrng\n");
+        } else {
+            let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
+            if let Err(e) = narf_tpm::hwrng::add(&dev_dyn) {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  tpm: hwrng registration failed ({e:?})"
+                );
+            }
         }
         // Userspace publication (#940): the devfs/sysfs
         // bridges, composed onto the same started device
@@ -1041,6 +1559,9 @@ pub fn try_init_default() {
         // out of this boot, so the device is never left registered
         // past the point its state is discarded.
         narf_power::system::register_shutdown_hook("tpm", tpm_shutdown_hook);
+        // System sleep: the chip saves its state and takes no command
+        // until the resume (Linux `crb_pm` / `tpm_tis_pm`).
+        narf_power::device_pm::register_device_pm_ops("tpm", Arc::new(TpmPm { dev: dev.clone() }));
         *TPM.lock() = Some(dev);
     }
 }
@@ -1050,22 +1571,23 @@ pub fn try_init_default() {
 /// Runs with the system otherwise idle, after the persistent-log
 /// flush, in reverse probe
 /// order with the other device hooks (Linux `device_shutdown`).
-/// The hook must be bounded and must not sleep on the scheduler:
-/// the submit is a self-waking register poll driven through
-/// `block_on_spin`, the same bridge `try_init_default` uses, and
-/// the Shutdown itself is a millisecond-scale command.
+/// The hook must be bounded: it waits for the command another
+/// submitter has in progress, then for its own Shutdown (a
+/// millisecond-scale command), and gives up after
+/// [`CHIP_WAIT_MS`].
 ///
-/// The order is the point: the hwrng source is withdrawn first (no
-/// more GetRandom from the entropy feeder), then
-/// `TPM2_Shutdown(TPM_SU_CLEAR)`, while the device is still
-/// registered and dispatchable, then
+/// The order is the point, and Linux's (`tpm_class_shutdown`):
+/// `TPM2_Shutdown(TPM_SU_CLEAR)` under the chip's mutex, after which
+/// the chip refuses every command — a GetRandom the hwrng feeder
+/// still asks for fails without reaching it, so its source needs no
+/// removal — then
 /// the unregisters — the registry (so `frame::measure` stops
 /// dispatching hardware extends to a shut-down TPM), the devfs
 /// transport (so `/dev/tpm0` writes fail cleanly instead of
 /// submitting to a shut-down TPM), and the devfs nodes. CLEAR is
 /// the power-off form: the machine is going away, so no state is
-/// saved for a resume — the suspend path owns Shutdown(STATE)
-/// (#1003) and never goes through this hook. A refused Shutdown
+/// saved for a resume — Shutdown(STATE) belongs to the chip's
+/// suspend callback ([`TpmPm`]), not to this hook. A refused Shutdown
 /// still unregisters: a shut-down-or-gone TPM must not stay
 /// dispatchable.
 ///
@@ -1076,22 +1598,63 @@ fn tpm_shutdown_hook() {
     let Some(dev) = TPM.lock().take() else {
         return;
     };
-    // The hwrng source goes first, so the feeder stops asking a
-    // TPM that is about to shut down (Linux `tpm_chip_unregister`).
-    let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
-    let _ = narf_tpm::hwrng::remove(&dev_dyn);
-    if let Err(e) = narf_scheduler::block_on_spin(dev.shutdown(narf_tpm::StartupType::Clear)) {
+    // Asleep where the caller can sleep (`reboot(2)`), so that a
+    // command in progress on this CPU can finish; a plain kernel task
+    // (the power button's) has its CPU run the others instead.
+    let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
+    let outcome = if narf_filesystem::wait_sync_can_complete() {
+        narf_filesystem::wait_sync(narf_time::timeout(deadline, dev.shut_down())).ok()
+    } else {
+        dev.shut_down_in_place(deadline)
+    };
+    if !matches!(outcome, Some(Ok(()))) {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
-            "  tpm: TPM2_Shutdown(CLEAR) failed ({e:?}) at power-off; unregistering anyway"
+            "  tpm: TPM2_Shutdown(CLEAR) failed ({outcome:?}) at power-off; unregistering anyway"
         );
     }
-    drop(dev);
+    let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev;
     let _ = narf_tpm::registry::unregister(&dev_dyn);
     narf_drivers_tpm::devfs_bridge::unregister_transport();
     narf_drivers_tpm::devfs_bridge::unregister_dev_nodes();
     narf_drivers_tpm::sysfs_bridge::unregister_sysfs_tpm0();
+}
+
+/// The TPM's system-sleep callbacks (Linux `tpm_pm_suspend` /
+/// `tpm_pm_resume`, drivers/char/tpm/tpm-interface.c). As with
+/// `SIMPLE_DEV_PM_OPS` they serve hibernation too: the freeze before the
+/// snapshot and the poweroff are the suspend, the thaw before the image
+/// is written (its key is sealed through this chip) and the restore are
+/// the resume. A hibernation that ends in suspend to RAM suspends the
+/// chip as any other suspend does.
+struct TpmPm {
+    dev: Arc<Tpm>,
+}
+
+impl DevicePmOps for TpmPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        // The user tasks are frozen and the hwrng feeder is stopped, so
+        // the chip is free. A kernel task that is not frozen may still have
+        // it: if that task is of this CPU, this wait ends at the deadline,
+        // and the task's command goes on after the resume.
+        let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
+        let saved = spin_for_chip(self.dev.pm_suspend(), deadline);
+        if !matches!(saved, Some(Ok(()))) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  tpm: ignoring error {saved:?} while suspending"
+            );
+        }
+        self.dev.ops.mark_suspended();
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), DevicePmError> {
+        self.dev.ops.resume();
+        Ok(())
+    }
 }
 
 // ── Userspace publication (#940) ─────────────────────────────────────
@@ -1102,23 +1665,43 @@ fn tpm_shutdown_hook() {
 /// The bridge trait is synchronous (the devfs nodes submit inside
 /// `FileOps::write`, mirroring Linux's tpm-dev write path) while
 /// `TpmDevice::submit_raw` is async. The bridge point is
-/// `block_on_spin`: the device's submit futures are self-waking
-/// register polls (they never pend on an external waker — the same
-/// property the Startup call in `try_init_default` relies on), and
-/// the write path runs in syscall context, never inside an executor
-/// poll. No lock is held across the call: `devfs_bridge` clones the
-/// transport `Arc` out of its slot before invoking `submit`, the
+/// [`narf_filesystem::wait_sync`]: the writer sleeps while another
+/// submitter has the chip and while the chip works, as Linux's does
+/// in `tpm_try_get_ops` and `tpm_try_transmit`. A spin there would
+/// keep the CPU from the very task whose command it waits for.
+///
+/// Hibernation seals its image key through here too, from a plain
+/// kernel task, which cannot sleep, and between the snapshot and the
+/// power-off, when no other task may run: what one changed then (a
+/// journal commit, say) would not be in the image. There the CPU spins,
+/// at most [`CHIP_WAIT_MS`]; the feeder is stopped and the user tasks
+/// are frozen, so the chip is free.
+///
+/// No lock is held across the call: `devfs_bridge` clones the
+/// transport `Arc` out of its slot before invoking `submit`, and the
 /// response slot the node holds is its own per-fd lock taken only
-/// after `submit` returns, and the registry device here is the
-/// concrete `Tpm` (or a fixture adapter), whose submit path takes
-/// no `IrqSafeSpinLock` across its polls.
-struct RegistryTransport {
+/// after `submit` returns.
+pub(crate) struct RegistryTransport {
     dev: Arc<dyn narf_tpm::TpmDevice>,
+}
+
+impl RegistryTransport {
+    pub(crate) fn new(dev: Arc<dyn narf_tpm::TpmDevice>) -> Self {
+        Self { dev }
+    }
 }
 
 impl narf_drivers_tpm::devfs_bridge::TpmTransport for RegistryTransport {
     fn submit(&self, cmd: &[u8]) -> Result<Vec<u8>, ()> {
-        narf_scheduler::block_on_spin(self.dev.submit_raw(cmd)).map_err(|_| ())
+        let submit = self.dev.submit_raw(cmd);
+        if narf_filesystem::wait_sync_can_complete() {
+            return narf_filesystem::wait_sync(submit).map_err(|_| ());
+        }
+        let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
+        match spin_for_chip(submit, deadline) {
+            Some(Ok(resp)) => Ok(resp),
+            Some(Err(_)) | None => Err(()),
+        }
     }
 }
 
@@ -1137,7 +1720,7 @@ impl narf_drivers_tpm::devfs_bridge::TpmTransport for RegistryTransport {
 /// transient-handle flush live and die with each fd.
 pub fn publish_userspace_surface(dev: Arc<dyn narf_tpm::TpmDevice>) {
     let transport: Arc<dyn narf_drivers_tpm::devfs_bridge::TpmTransport> =
-        Arc::new(RegistryTransport { dev });
+        Arc::new(RegistryTransport::new(dev));
     narf_drivers_tpm::devfs_bridge::register_transport(transport.clone());
     narf_drivers_tpm::devfs_bridge::register_dev_nodes();
     narf_drivers_tpm::sysfs_bridge::register_sysfs_tpm0(transport);

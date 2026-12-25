@@ -295,6 +295,8 @@ pub(crate) fn hwrng_read_from(
 struct VirtioHwRng;
 
 impl narf_crypto::hwrng::HwRng for VirtioHwRng {
+    /// For a caller outside the hwrng core, a wait of at most a second; the core
+    /// sleeps in [`Self::read_sleeping`].
     fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, narf_crypto::hwrng::HwRngError> {
         let mut read = Ok(0);
         let mut look = || {
@@ -308,9 +310,15 @@ impl narf_crypto::hwrng::HwRng for VirtioHwRng {
         read
     }
 
-    /// `wait_for_completion_killable(&vi->have_data)`.
-    fn ready(&self) -> Option<narf_crypto::hwrng::Ready<'_>> {
-        Some(alloc::boxed::Box::pin(async {
+    /// Linux `virtio_read`: what the device has delivered, and with `wait` the
+    /// rest too, asleep for as long as the device takes.
+    fn read_sleeping<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+        wait: bool,
+    ) -> narf_crypto::hwrng::HwRngRead<'a> {
+        alloc::boxed::Box::pin(async move {
+            let mut done = 0;
             loop {
                 // Counted before the look, so that an answer in between ends
                 // the wait.
@@ -318,9 +326,13 @@ impl narf_crypto::hwrng::HwRng for VirtioHwRng {
                     let deadline = narf_time::Deadline::after_ms(LOST_IRQ_MS);
                     narf_interrupts::wait_for_irq_until(v, deadline)
                 });
-                // An error, or no device, is for the read to report.
-                if !matches!(with_controller(VirtioRngPci::data_ready), Some(Ok(false))) {
-                    return;
+                match narf_crypto::hwrng::HwRng::read(self, &mut buf[done..], false) {
+                    Ok(n) => done += n,
+                    Err(e) if done == 0 => return Err(e),
+                    Err(_) => return Ok(done),
+                }
+                if !wait || done == buf.len() {
+                    return Ok(done);
                 }
                 match irq {
                     Some(irq) => {
@@ -329,7 +341,13 @@ impl narf_crypto::hwrng::HwRng for VirtioHwRng {
                     None => narf_time::sleep_ms(POLL_MS).await,
                 }
             }
-        }))
+        })
+    }
+
+    /// `wait_for_completion_killable(&vi->have_data)`. A request whose reader
+    /// is gone stays with the device and serves the next one.
+    fn killable(&self) -> bool {
+        true
     }
 }
 

@@ -1729,7 +1729,7 @@ fn pick_local_port(port_offset: u64, mut in_use: impl FnMut(u16) -> bool) -> Opt
 /// [`secure_tcp_seq`] under the same key.
 fn ipv4_port_offset(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], dport: u16) -> u64 {
     crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[
             u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
             u64::from(dport),
@@ -1744,7 +1744,7 @@ fn ipv6_port_offset(net_ns_id: u64, saddr: [u8; 16], daddr: [u8; 16], dport: u16
     let [s0, s1] = addr6_words(&saddr);
     let [d0, d1] = addr6_words(&daddr);
     crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[s0, s1, d0, d1, u64::from(dport), net_ns_id, 0],
     )
 }
@@ -3108,19 +3108,7 @@ pub fn connect6_errno_in(
 
 /// `net_secret`: the boot-random SipHash key behind every ISN
 /// (`net_secret_init` → `net_get_random_once`).
-static TCP_SEQ_KEY: narf_lib::sync::OnceLock<[u64; 2]> = narf_lib::sync::OnceLock::new();
-
-fn tcp_seq_key() -> &'static [u64; 2] {
-    TCP_SEQ_KEY.get_or_init(|| {
-        let mut b = [0u8; 16];
-        crate::ip_output::get_random_bytes(&mut b);
-        let (k0, k1) = b.split_at(8);
-        [
-            u64::from_le_bytes(k0.try_into().unwrap_or([0; 8])),
-            u64::from_le_bytes(k1.try_into().unwrap_or([0; 8])),
-        ]
-    })
-}
+static TCP_SEQ_KEY: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
 
 /// `seq_scale`: add a 64 ns clock (period 274 s), so one 4-tuple's ISNs keep
 /// increasing across incarnations. A peer's TIME-WAIT accepts a new SYN only
@@ -3140,7 +3128,7 @@ fn seq_scale(hash: u32) -> u32 {
 fn secure_tcp_seq(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16) -> u32 {
     let ports = u64::from(sport) << 16 | u64::from(dport);
     let hash = crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[
             u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
             ports | (net_ns_id & 0xFFFF_FFFF) << 32,
@@ -3160,7 +3148,7 @@ fn secure_tcpv6_seq(
 ) -> u32 {
     let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
     let hash = crate::ip_output::siphash24(
-        tcp_seq_key(),
+        &TCP_SEQ_KEY.get(),
         &[
             word(&saddr[..8]),
             word(&saddr[8..]),

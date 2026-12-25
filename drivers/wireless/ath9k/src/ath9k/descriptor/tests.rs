@@ -423,3 +423,36 @@ kernel_test_in!(
     "drivers/wireless/ath9k/descriptor",
     smoke_ath9k_monitor_capture_decode
 );
+
+/// The Null frame of a connection poll goes out at a basic rate and wants an
+/// ACK. A power-management or foreign Null form stays refused here.
+fn smoke_ath9k_transmit_admits_only_the_connection_poll_null_frame() -> TestResult {
+    use narf_wireless::conn_monitor::null_frame;
+    let own = [2, 0, 0, 0, 0, 1];
+    let ap = [2, 0, 0, 0, 0, 2];
+    for qos in [false, true] {
+        let frame = null_frame(own, ap, qos);
+        let Ok(words) = transmit(&frame, own, 0x1000, 0) else {
+            return TestResult::Fail("a Null frame was refused");
+        };
+        if words[2] & 0xfff != frame.len() as u32 + 4
+            || dma_bytes(&frame).ok().as_deref() != Some(&frame[..])
+        {
+            return TestResult::Fail("Null frame length or padding");
+        }
+        let mut asleep = frame.clone();
+        asleep[1] |= 0x10;
+        let mut downlink = frame.clone();
+        downlink[1] = 2;
+        for bad in [asleep, downlink] {
+            if transmit(&bad, own, 0x1000, 0).is_ok() {
+                return TestResult::Fail("another Null form was admitted");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/descriptor",
+    smoke_ath9k_transmit_admits_only_the_connection_poll_null_frame
+);
