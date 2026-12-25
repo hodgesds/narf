@@ -628,6 +628,15 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .await
     }
 
+    /// Whether [`Self::zero_tail_after`] has bytes to zero in a truncate to `len`.
+    async fn truncate_zeroes_tail(&self, len: u64) -> Result<bool, FsError> {
+        let inode = self.load_inode().await?;
+        Ok(len <= inode.size
+            && len % PAGE_SIZE as u64 != 0
+            && !inode.is_dir()
+            && !inode.is_special())
+    }
+
     /// `ext4_punch_hole`: deallocate `offset..offset + len`, which then reads
     /// as zeros; `i_size` never changes. Block-mapped and extent-mapped
     /// inodes both punch. A hole at or past EOF is a no-op, and one running
@@ -1718,7 +1727,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let mut done = 0usize;
-            let mut waits = 0;
+            let mut waits = narf_memory::reclaim::PageWaits::default();
             loop {
                 let run = &buf[done..buf.len().min(done.saturating_add(WRITE_RUN))];
                 let written = self
@@ -1729,7 +1738,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                     Ok(n) => {
                         done += n;
                         if n != 0 {
-                            waits = 0;
+                            waits = narf_memory::reclaim::PageWaits::default();
                             balance_dirty_pages_ratelimited(&self.wb).await;
                         }
                         // After a short run the next one finds out why: for
@@ -2063,14 +2072,41 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             // the lock — writeback takes the lock to start a folio, so
             // none can start once the check passes. Linux waits on the
             // folio lock in `truncate_pagecache` the same way.
+            //
+            // The rest of the page that holds the new end is zeroed below, under
+            // the lock. That page is read here, before anything is changed, and
+            // held until the end: without it the file would end up shorter with
+            // its old bytes behind the new end. While memory is short this waits;
+            // if it gives up, the file stays as it was (`ext2_setsize` calls
+            // `block_truncate_page` first).
             let first_wait_page = len / PAGE_SIZE as u64;
-            let _update = loop {
+            let mut waits = narf_memory::reclaim::PageWaits::default();
+            let (_update, _tail) = loop {
+                let _read = if self.truncate_zeroes_tail(len).await? {
+                    match self.file_page(first_wait_page).await {
+                        Ok(page) => Some(page),
+                        Err(FsError::OutOfMemory) if wait_for_folio(&mut waits) => continue,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
                 self.mapping
                     .wait_writeback_range(first_wait_page, u64::MAX)
                     .await;
                 let guard = self.volume.lock_inode_updates().await?;
-                if !self.mapping.writeback_in_range(first_wait_page, u64::MAX) {
-                    break guard;
+                // Another change to the file may have dropped the page meanwhile,
+                // or have moved the end of the file past `len`.
+                let zeroes_tail = self.truncate_zeroes_tail(len).await?;
+                let tail = if zeroes_tail {
+                    self.mapping.lookup(first_wait_page)
+                } else {
+                    None
+                };
+                if tail.is_some() == zeroes_tail
+                    && !self.mapping.writeback_in_range(first_wait_page, u64::MAX)
+                {
+                    break (guard, tail);
                 }
                 drop(guard);
             };

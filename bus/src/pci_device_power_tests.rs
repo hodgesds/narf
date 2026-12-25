@@ -28,7 +28,8 @@ fn endpoint_power_restores_config_before_mastering() -> TestResult {
     cfg.write32(0x128, 0x1122_000f);
     cfg.write32(0x12c, 0x5678);
     cfg.write32(0x10, 0xdf10_0000);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let power = DevicePower::new(cap, dev);
     kt_assert_eq!(power.park(), Ok(()));
     kt_assert_eq!(pci::read_command(&cap, &dev), Ok(0x402));

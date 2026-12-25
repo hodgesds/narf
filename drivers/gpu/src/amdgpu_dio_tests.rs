@@ -88,7 +88,7 @@ fn route() -> Route {
 fn encoder(route: Route) -> Encoder<Regs> {
     Encoder {
         io: Regs::new(),
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         route,
         dig: DCN_3_1_4_DIG,
         state: State::Disabled,

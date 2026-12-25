@@ -19,7 +19,8 @@ fn pci_probe_parks_inherited_dma_and_preserves_config() -> TestResult {
     cfg.write32(0x80, 0x4803_0001);
     cfg.write32(0x84, 0xa55a_0100); // D0, PME enabled, unrelated upper word.
     cfg.write32(0x10, 0xdf10_0000);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if pci::prepare_memory_probe(&cap, &device) != Ok(Some(PciPowerState::D0))
         || cfg.read32(0x04) != 0x0010_0401
         || cfg.read32(0x84) != 0xa55a_0000 // PME_Enable parked; upper word kept.
@@ -49,7 +50,8 @@ fn pci_probe_d3_exit_waits_and_restores_bars_without_mastering() -> TestResult {
     cfg.write32(0x10, 0x3030_000c);
     cfg.write32(0x14, 0xfc);
     cfg.write32(0x30, 0xdf00_0000);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let started = narf_time::wall::monotonic_ns();
     let result = pci::prepare_memory_probe(&cap, &device);
     if result != Ok(Some(PciPowerState::D3Hot))
@@ -76,7 +78,8 @@ fn pci_probe_refuses_missing_or_revoked_functions() -> TestResult {
         crate::ecam::__test_windows(&[(narf_memory::PhysAddr::new(cfg.phys), cfg.ptr, 4096)])
     };
     let device = fake_pcie(0x7f32, 3, 0x8086, 0x15f3, 0x020000, cfg.phys);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     cfg.write32(0x04, u32::MAX);
     if pci::prepare_memory_probe(&cap, &device) != Err(PciError::NotReady)
         || cfg.read32(0x04) != u32::MAX
@@ -108,7 +111,8 @@ fn pci_park_inherited_mastering_only_clears_bme() -> TestResult {
         crate::ecam::__test_windows(&[(narf_memory::PhysAddr::new(cfg.phys), cfg.ptr, 4096)])
     };
     let device = fake_pcie(0x7f32, 4, 0x8086, 0x15f3, 0x020000, cfg.phys);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // Linux left IO+MEM decode and mastering on, INTx not disabled:
     // parking clears BME alone and reports the park.
     cfg.write32(0x04, 0x0010_0007);
@@ -144,7 +148,8 @@ fn pci_park_inherited_interrupts_disables_msi_and_msix() -> TestResult {
         crate::ecam::__test_windows(&[(narf_memory::PhysAddr::new(cfg.phys), cfg.ptr, 4096)])
     };
     let device = fake_pcie(0x7f32, 5, 0x8086, 0x15f3, 0x020000, cfg.phys);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // Linux left decode+mastering on, CAP_LIST set, MSI enabled
     // (64-bit, per-vector mask, MME=2) and MSI-X enabled unmasked
     // with 8 table entries.
@@ -294,7 +299,8 @@ fn pci_probe_memory_forwarding_precedes_the_dma_grant() -> TestResult {
     // Deliberately reverse the path in the registry; lookup must use bus
     // identities including segment and function, not enumeration order.
     crate::registry::install(alloc::vec![dev, b, unrelated, unconfigured, a]);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if pci::set_command(&cap, &dev, pci::cmd::MEM_SPACE) != Ok(0x0402)
         || root.read32(0x04) != 0xa55a_0003
         || port.read32(0x04) != 0xa55a_0003
@@ -348,7 +354,8 @@ fn pci_probe_refuses_ambiguous_cyclic_or_unavailable_parents() -> TestResult {
     endpoint.write32(0x04, 0x0010_0400);
     let a = bridge_fixture(&one, 0x7f34, 0, 2, 1, 2, 2);
     let b = bridge_fixture(&two, 0x7f34, 0, 2, 2, 2, 2);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     crate::registry::install(alloc::vec![a, b, dev]);
     if pci::set_command(&cap, &dev, pci::cmd::MEM_SPACE) != Err(PciError::NotReady)
         || one.read32(0x04) != 0xa55a_0001

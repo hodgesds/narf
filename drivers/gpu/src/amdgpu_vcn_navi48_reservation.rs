@@ -32,7 +32,7 @@ pub(crate) const fn proof_bytes(ibs: bool, decode: bool, encode: bool) -> u64 {
             0
         }
 }
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) fn reserve_proofs(
         &mut self,
         ibs: bool,

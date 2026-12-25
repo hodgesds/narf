@@ -71,7 +71,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
             stall: None,
             revoke_on: None,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout,
         memory: pool.reserve(BYTES).unwrap(),
         vram_size: 16 << 30,
@@ -407,7 +408,7 @@ fn gmc_navi48_constructor_checks_exact_banks_and_pool_before_allocation() -> Tes
     };
     // SAFETY: initialization is not called; only metadata/backing ownership.
     let mapped = unsafe { Pool::from_owned_range(map, 0x8_0000_4000) }.unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     for case in 0..10 {
         let old_blocks = gpu.ip_blocks.clone();
         let old_bar = gpu.fb_bar;
@@ -756,7 +757,7 @@ kernel_test_in!(
 fn gmc_navi48_constructor_accepts_every_rdna4_profile() -> TestResult {
     use crate::amdgpu_rdna4::tests::Profile;
     let mut regs = vec![0; 0x80000 / 4];
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     for profile in Profile::ALL {
         let mut gpu = descriptor(&mut regs);
         profile.apply(&mut gpu);

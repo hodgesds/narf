@@ -140,7 +140,14 @@ pub(super) fn fixture_hub(
         stores: 0,
         mm,
     };
-    let engine = Engine::new(fake, Cap::bootstrap(), layout, &pool, 12 << 30).unwrap();
+    let engine = Engine::new(
+        fake,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        layout,
+        &pool,
+        12 << 30,
+    )
+    .unwrap();
     (pool, engine)
 }
 fn gmc_navi22_uses_vram_physical_ptes_and_bounds_vmid0() -> TestResult {
@@ -409,7 +416,8 @@ fn gmc_navi22_constructor_checks_exact_banks_before_allocation() -> TestResult {
     };
     let (pool, engine) = fixture();
     drop(engine);
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     authority.revoke();
     for case in 0..7 {
         let mut descriptor = gpu();
@@ -494,7 +502,8 @@ fn rdna2_gmc_exact_gc_and_supported_hubs_precede_allocation() -> TestResult {
                 }
                 let (pool, engine) = fixture();
                 drop(engine);
-                let authority = Cap::bootstrap();
+                let authority = Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)");
                 authority.revoke();
                 // SAFETY: inert mapping; construction performs no I/O. Revoked
                 // authority guarantees the attempted initialize cannot touch MMIO.
@@ -532,7 +541,15 @@ fn rdna2_gmc_exact_gc_and_supported_hubs_precede_allocation() -> TestResult {
                 let (pool, engine) = fixture();
                 drop(engine);
                 // SAFETY: malformed discovery must reject before any I/O/allocation.
-                if unsafe { Gmc::new_rdna2(&bad, Cap::bootstrap(), &pool) }.is_ok()
+                if unsafe {
+                    Gmc::new_rdna2(
+                        &bad,
+                        Cap::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)"),
+                        &pool,
+                    )
+                }
+                .is_ok()
                     || pool.available() != BYTES
                 {
                     return TestResult::Fail(

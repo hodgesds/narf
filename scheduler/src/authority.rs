@@ -13,7 +13,7 @@ use alloc::{
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use core::task::{Context, Waker};
 use narf_capabilities::{
-    Cap, CapError, CapKind, CapSlot, CapTable, CapType, Create, Grant, Read, Rights, Write,
+    Cap, CapError, CapKind, CapSlot, CapTable, CapType, Grant, Read, Rights, Write,
 };
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 
@@ -100,21 +100,6 @@ impl CapType for BootstrapClock {
     const KIND: CapKind = CapKind::Timer;
 }
 
-/// Root creator provenance (#2543/#1538): the scheduler is
-/// the task creator; it mints its `Cap<Task, Create>` once
-/// at first task preparation and holds it kernel-side
-/// forever. It is never installed into any task table.
-fn root_creator() -> Cap<crate::Task, Create> {
-    static CREATOR: IrqSafeSpinLock<Option<Cap<crate::Task, Create>>> = IrqSafeSpinLock::new(None);
-    let mut slot = CREATOR.lock();
-    if let Some(cap) = *slot {
-        return cap;
-    }
-    let cap = Cap::<crate::Task, Create>::bootstrap();
-    *slot = Some(cap);
-    cap
-}
-
 /// Enumerated bootstrap set (#2543): slots 0..6 =
 /// Task(Read), SubmissionRing(Write), CompletionRing(Read),
 /// Endpoint(Write), Memory(Write), Clock(Read). Validated
@@ -167,7 +152,7 @@ impl CallerAuthority {
         if self.bootstrap_populated() {
             return Ok(self.bootstrap_count());
         }
-        let creator = root_creator();
+        let creator = crate::creator::creator();
         let plan = bootstrap_plan();
         self.install_bootstrap_plan(&plan, &mut |entry| {
             use crate::bootstrap_slot_plan::BootstrapKind;
@@ -701,7 +686,8 @@ mod tests {
         }
         let a = CallerAuthority::prepared(TaskId(0xfa01_0002), DomainId::USERSPACE_K);
         let b = CallerAuthority::prepared(TaskId(0xfa01_0003), DomainId::USERSPACE_K);
-        let cap: Cap<Endpoint, narf_capabilities::Read> = Cap::bootstrap();
+        let cap: Cap<Endpoint, narf_capabilities::Read> =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let position = a.install_bootstrap(&cap).unwrap();
         a.publish();
         b.publish();

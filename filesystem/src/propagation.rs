@@ -1377,7 +1377,8 @@ impl VfsRegistry {
                 fs: node.fs,
                 mountpoint,
                 parent,
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
                 flags: Arc::new(AtomicU64::new(flags)),
                 propagation: node.propagation,

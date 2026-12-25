@@ -15,13 +15,15 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::{
+    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, StatSync, WallNs,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::message::{
     decode_header, decode_rerror, decode_rread, decode_rwalk, decode_rwrite, encode_tclunk,
-    encode_topen, encode_tread, encode_tstat, encode_twalk, encode_twrite, oflag, qtype, MsgType,
-    P9Stat, Qid, WireRead,
+    encode_topen, encode_tread, encode_tstat, encode_twalk, encode_twrite, encode_twstat, oflag,
+    qtype, MsgType, P9Stat, Qid, WireRead,
 };
 use super::session::{frame_message, P9Session, Transport};
 
@@ -48,6 +50,87 @@ impl P9Times {
             mtime_ns: u64::from(st.mtime) * NS,
             ctime_ns: u64::from(st.mtime) * NS,
         }
+    }
+}
+
+/// The seconds of a stat(5) time. `v9fs_set_super` gives a legacy 9P2000
+/// superblock the times 0 to `U32_MAX` (`timestamp_truncate`).
+fn wstat_seconds(ns: WallNs) -> u32 {
+    let secs = ns.div_euclid(1_000_000_000);
+    u32::try_from(secs.max(0)).unwrap_or(u32::MAX)
+}
+
+/// `p9_errstr2errno`: `p9_check_errors` reads the reason of an `Rerror` out of
+/// its text, as plain 9P2000 has no number. The few that [`FsError`] has no value
+/// for are EIO, and so is a text that Linux does not know (ESERVERFAULT there).
+fn server_error(ename: &str) -> FsError {
+    match ename {
+        "Operation not permitted"
+        | "wstat prohibited"
+        | "wstat can't convert between files and directories"
+        | "not a member of proposed group"
+        | "no access to special file"
+        | "only support truncation to zero length"
+        | "cannot remove root" => FsError::OperationNotPermitted,
+        "No such file or directory"
+        | "directory entry not found"
+        | "file not found"
+        | "file does not exist"
+        | "illegal path element"
+        | "directory entry is not allocated" => FsError::NotFound,
+        "Interrupted system call" => FsError::Interrupted,
+        "No such device or address" => FsError::NoDeviceAddress,
+        "Argument list too long" => FsError::ArgumentListTooLong,
+        "Bad file descriptor"
+        | "fid unknown or out of range"
+        | "bad use of fid"
+        | "fid already in use" => FsError::BadFd,
+        "Resource temporarily unavailable"
+        | "exclusive use file already open"
+        | "file is in use" => FsError::TryAgain,
+        "Cannot allocate memory" => FsError::OutOfMemory,
+        "Permission denied"
+        | "permission denied"
+        | "not owner"
+        | "only owner can change group in wstat" => FsError::PermissionDenied,
+        "Bad address" => FsError::BadAddress,
+        "Device or resource busy" => FsError::Busy,
+        "File exists"
+        | "file exists"
+        | "file already exists"
+        | "file or directory already exists" => FsError::AlreadyExists,
+        "Invalid cross-device link" => FsError::CrossDevice,
+        "No such device" => FsError::NoDevice,
+        "Is a directory" => FsError::IsADirectory,
+        "Invalid argument" | "illegal mode" | "unknown group" | "unknown user"
+        | "illegal offset" => FsError::InvalidData,
+        "Too many open files" => FsError::TooManyOpenFiles,
+        "File too large" | "file too big" => FsError::FileTooLarge,
+        "No space left on device" | "file system is full" => FsError::NoSpace,
+        "Read-only file system" | "read only file system" | "file is read only" => {
+            FsError::ReadOnly
+        }
+        "Too many links" => FsError::TooManyLinks,
+        "Broken pipe" => FsError::BrokenPipe,
+        "Numerical result out of range" => FsError::OutOfRange,
+        "Resource deadlock avoided" => FsError::Deadlock,
+        "File name too long" | "illegal name" => FsError::NameTooLong,
+        "No locks available" => FsError::NoLocks,
+        "Function not implemented" => FsError::NotImplemented,
+        "Too many levels of symbolic links" => FsError::SymlinkLoop,
+        "No data available" => FsError::NoData,
+        "Protocol error" | "bogus wstat buffer" | "protocol botch" => FsError::Protocol,
+        "Bad message" => FsError::BadChecksum,
+        "File descriptor in bad state" => FsError::BadFileState,
+        "Streams pipe error" => FsError::StreamSuspended,
+        "Operation not supported" => FsError::OperationNotSupported,
+        "Transport endpoint is not connected" => FsError::NotConnected,
+        "Connection timed out" => FsError::TransferTimedOut,
+        "No route to host" => FsError::HostUnreachable,
+        "Operation already in progress" => FsError::AlreadyStarted,
+        "Remote I/O error" => FsError::RemoteIo,
+        "Disk quota exceeded" => FsError::QuotaExceeded,
+        _ => FsError::Io(narf_block::BlockError::IOError),
     }
 }
 
@@ -138,19 +221,20 @@ impl NinepNode {
         match self.tstat(fid).await {
             Ok(st) => {
                 let node = self.child_node(fid, qid);
-                *node.times.lock() = Some(P9Times::from_stat(&st));
-                *node.length.lock() = st.length;
-                // The Rstat's qid is fresher than the walk's: adopt
-                // its version so the new node's page-cache generation
-                // starts current (#681).
-                if st.qid.path == qid.path {
-                    *node.version.lock() = st.qid.version;
-                }
+                // The Rstat's qid is fresher than the walk's: with its
+                // version the new node's page-cache generation starts
+                // current (#681).
+                node.adopt_stat(&st);
                 Ok(node)
             }
             Err(e) => {
                 let _ = self.tclunk(fid).await;
-                Err(e)
+                // The name is there, so the lookup has to stop.
+                Err(match e {
+                    FsError::NotFound | FsError::PermissionDenied => e,
+                    _ if e.stops_lookup() => e,
+                    _ => FsError::Io(narf_block::BlockError::IOError),
+                })
             }
         }
     }
@@ -307,11 +391,71 @@ impl NinepNode {
                 P9Stat::decode(&mut r).map_err(Self::map_err)
             }
             MsgType::Rerror => {
-                let _ = decode_rerror(&mut r);
-                Err(FsError::Io(narf_block::BlockError::IOError))
+                let reason = decode_rerror(&mut r).map_err(Self::map_err)?;
+                Err(server_error(&reason))
             }
             _ => Err(FsError::Io(narf_block::BlockError::IOError)),
         }
+    }
+
+    async fn twstat(&self, fid: u32, stat: &P9Stat) -> Result<(), FsError> {
+        let tag = self.session.alloc_tag();
+        let req = frame_message(self.session.msize(), MsgType::Twstat, tag, |w| {
+            encode_twstat(w, fid, stat)
+        })
+        .map_err(Self::map_err)?;
+        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let mut r = WireRead::new(&reply);
+        let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
+        match mt {
+            MsgType::Rwstat => Ok(()),
+            MsgType::Rerror => Err(server_error(&decode_rerror(&mut r).map_err(Self::map_err)?)),
+            _ => Err(FsError::Io(narf_block::BlockError::IOError)),
+        }
+    }
+
+    /// Take in what an `Rstat` of this fid says (`v9fs_stat2inode`): the
+    /// times, the length and, unless the server now has another file here,
+    /// the version. Returns the times.
+    fn adopt_stat(&self, st: &P9Stat) -> P9Times {
+        let times = P9Times::from_stat(st);
+        *self.times.lock() = Some(times);
+        *self.length.lock() = st.length;
+        // Refresh the cached qid.version from the reply: this is
+        // how a node learns the server changed the file, and the
+        // page-cache generation follows it (#681).
+        if st.qid.path == self.qid.path {
+            *self.version.lock() = st.qid.version;
+        }
+        times
+    }
+
+    /// `v9fs_vfs_setattr` with times: a wstat that names only those, then the
+    /// attributes are the server's again (`v9fs_invalidate_inode_attr`).
+    async fn wstat_times(
+        &self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> Result<(), FsError> {
+        let mut st = P9Stat::blank();
+        if let Some(ns) = atime_ns {
+            st.atime = wstat_seconds(ns);
+        }
+        if let Some(ns) = mtime_ns {
+            st.mtime = wstat_seconds(ns);
+        }
+        self.twstat(self.fid, &st).await?;
+        // The times are set by now, so a failed stat is not this call's
+        // failure: the next one that has to ask the server reports it.
+        let _ = self.restat().await;
+        Ok(())
+    }
+
+    /// `v9fs_vfs_getattr`.
+    async fn restat(&self) -> Result<(), FsError> {
+        let st = self.tstat(self.fid).await?;
+        self.adopt_stat(&st);
+        Ok(())
     }
 
     async fn tclunk(&self, fid: u32) -> Result<(), FsError> {
@@ -483,15 +627,7 @@ impl FileOps for NinepNode {
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
         Box::pin(async move {
             let st = self.tstat(self.fid).await?;
-            let times = P9Times::from_stat(&st);
-            *self.times.lock() = Some(times);
-            *self.length.lock() = st.length;
-            // Refresh the cached qid.version from the reply: this is
-            // how a node learns the server changed the file, and the
-            // page-cache generation follows it (#681).
-            if st.qid.path == self.qid.path {
-                *self.version.lock() = st.qid.version;
-            }
+            let times = self.adopt_stat(&st);
             let ft = if (st.mode & super::message::statmode::DIR) != 0 {
                 FileType::Dir
             } else {
@@ -510,6 +646,23 @@ impl FileOps for NinepNode {
                 mtime_cycles: narf_time::ns_to_cycles(times.mtime_ns),
             })
         })
+    }
+
+    /// `v9fs_vfs_getattr` without a cache asks the server every time.
+    fn attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        true
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.restat())
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(self.wstat_times(atime_ns, mtime_ns))
     }
 
     /// Generic-fallback mmap opt-in (#681): the generation is the
@@ -569,6 +722,22 @@ impl DirOps for NinepNode {
     /// The directory's mtime from its last `Rstat`, not the epoch.
     fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.times.lock().map_or(0, |t| t.mtime_ns.into())
+    }
+
+    fn dir_attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        true
+    }
+
+    fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(self.restat())
+    }
+
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(self.wstat_times(atime_ns, mtime_ns))
     }
 
     fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {

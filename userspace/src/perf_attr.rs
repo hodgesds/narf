@@ -325,26 +325,32 @@ pub(super) fn check_alloc(
     Ok(())
 }
 
-/// What the PMUs that are not of the CPU's counters refuse, and what
-/// `perf_try_init_event` does for all of them: only a CPU's own PMU can record
-/// branches, and none but arm64's samples registers past the 32 ordinary ones
+/// What `event_init` of the PMUs that are not of the CPU's counters begins with:
+/// only a CPU's own PMU can record branches.
+pub(super) fn check_branches(attr: &PerfEventAttr) -> Result<(), i64> {
+    if pmu_has(attr) {
+        Ok(())
+    } else {
+        Err(EOPNOTSUPP)
+    }
+}
+
+/// `has_extended_regs`: whether `attr` names registers past the 32 ordinary
+/// ones, sampled or not. arm64 has no such mask. No x86 PMU here samples them
 /// (`PERF_PMU_CAP_EXTENDED_REGS`).
-pub(super) fn check_sampled_state(attr: &PerfEventAttr) -> Result<(), i64> {
-    if !pmu_has(attr) {
-        return Err(EOPNOTSUPP);
+pub(super) fn has_extended_regs(attr: &PerfEventAttr) -> bool {
+    // PERF_REG_EXTENDED_MASK
+    const EXTENDED: u64 = 0xffff_ffff_0000_0000;
+    cfg!(target_arch = "x86_64") && (attr.sample_regs_user | attr.sample_regs_intr) & EXTENDED != 0
+}
+
+/// What `perf_try_init_event` refuses once `event_init` has taken the event.
+pub(super) fn check_extended_regs(attr: &PerfEventAttr) -> Result<(), i64> {
+    if has_extended_regs(attr) {
+        Err(EOPNOTSUPP)
+    } else {
+        Ok(())
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // PERF_REG_EXTENDED_MASK
-        const EXTENDED: u64 = 0xffff_ffff_0000_0000;
-        if (attr.sample_type & PERF_SAMPLE_REGS_USER != 0 && attr.sample_regs_user & EXTENDED != 0)
-            || (attr.sample_type & PERF_SAMPLE_REGS_INTR != 0
-                && attr.sample_regs_intr & EXTENDED != 0)
-        {
-            return Err(EOPNOTSUPP);
-        }
-    }
-    Ok(())
 }
 
 /// The rules above, for attributes and callers that the syscall's own tests

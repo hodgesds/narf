@@ -4854,6 +4854,7 @@ struct Transport {
 /// dispatch callbacks can route to it from the moment the stack knows
 /// the name. Factoring this out keeps PCI and AHB registration from
 /// drifting apart — the exact failure mode the AHB side just fixed.
+#[inline(never)]
 fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     dev: Arc<Ath11kNetdev<Io, Irq, Q>>,
     tx_cons: Consumer<Frame, TX_RING_N>,
@@ -4939,6 +4940,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
 /// The radio's first netdev owns its system PM; any other one was asked for by
 /// user space (`NL80211_CMD_NEW_INTERFACE`), and only that one can fail, when its
 /// name is taken.
+#[inline(never)]
 fn register_pci_netdev(
     dev: Arc<PciNetdev>,
     tx_cons: Consumer<Frame, TX_RING_N>,

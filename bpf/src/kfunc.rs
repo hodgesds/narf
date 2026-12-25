@@ -52,6 +52,7 @@ use alloc::vec::Vec;
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use narf_bpf_verifier::kfunc::MAX_KFUNC_ARGS;
 use narf_bpf_verifier::kfunc::{ArgDesc, ArgFlags, Context, KfuncDesc, KfuncError, TypeKind};
@@ -235,9 +236,8 @@ pub enum RegistryError {
 
 /// The collected, validated kfunc set.
 ///
-/// Built once at boot and never mutated, so lookups need no lock. Held behind
-/// an `IrqSafeSpinLock<Option<_>>` only for the one-shot install; the hot path
-/// takes a `&'static` snapshot via [`registry`].
+/// Built once at boot and never mutated, so lookups need no lock: [`registry`]
+/// loads a pointer, which a program that runs in an NMI may do too.
 #[derive(Debug)]
 pub struct Registry {
     entries: Vec<KfuncEntry>,
@@ -301,8 +301,10 @@ impl Registry {
 // One-shot boot install. `&'static Registry` is leaked deliberately: the set
 // is immutable for the kernel's life, and a `&'static` lets the interpreter
 // resolve a kfunc without taking a lock on a path that may run with IRQs
-// masked under `tracing::dispatch`'s table lock.
-static REGISTRY: IrqSafeSpinLock<Option<&'static Registry>> = IrqSafeSpinLock::new(None);
+// masked under `tracing::dispatch`'s table lock, or in an NMI.
+static REGISTRY: AtomicPtr<Registry> = AtomicPtr::new(core::ptr::null_mut());
+/// Serialises [`install`].
+static INSTALL: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Build and install the registry. Idempotent; the second call is a no-op.
 ///
@@ -310,21 +312,22 @@ static REGISTRY: IrqSafeSpinLock<Option<&'static Registry>> = IrqSafeSpinLock::n
 ///
 /// Propagates [`Registry::build`].
 pub fn install() -> Result<usize, RegistryError> {
-    let mut slot = REGISTRY.lock();
-    if let Some(r) = *slot {
+    let _installing = INSTALL.lock();
+    if let Some(r) = registry() {
         return Ok(r.len());
     }
     let built = Registry::build()?;
     let n = built.len();
-    let leaked: &'static Registry = alloc::boxed::Box::leak(alloc::boxed::Box::new(built));
-    *slot = Some(leaked);
+    REGISTRY.store(Box::into_raw(Box::new(built)), Ordering::Release);
     Ok(n)
 }
 
 /// The installed registry, or `None` before `install()` runs.
 #[must_use]
 pub fn registry() -> Option<&'static Registry> {
-    *REGISTRY.lock()
+    // SAFETY: null, or what `install` leaked: valid for good, and nothing
+    // changes it.
+    unsafe { REGISTRY.load(Ordering::Acquire).as_ref() }
 }
 
 // ── macro support ───────────────────────────────────────────────────

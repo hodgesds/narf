@@ -431,7 +431,10 @@ fn smoke_aqc_w2_rx_xdp_setup_via_ndo_bpf() -> TestResult {
     use narf_net::bypass::classifier::{remove_xdp, unregister_xdp_device, ClassifyError};
     let (nic, name) = published_nic("aqw2xd%d");
     crate::netdev::aq_xdp_register(&nic);
-    let cap = narf_capabilities::Cap::<TestAttach, narf_capabilities::Grant>::bootstrap();
+    let cap = narf_capabilities::Cap::<TestAttach, narf_capabilities::Grant>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     {
         let mut g = nic.lock();
         g.ndev.mtu = 9000;

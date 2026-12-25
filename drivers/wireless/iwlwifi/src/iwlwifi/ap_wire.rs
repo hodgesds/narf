@@ -28,6 +28,7 @@ pub(super) struct Plan {
     pub go: Option<super::p2p_go::Identity>,
 }
 impl Plan {
+    #[inline(never)]
     pub fn new(
         config: ApConfig,
         settings: &ApStartSettings,
@@ -239,6 +240,7 @@ impl Plan {
     /// firmware GO8 value also used by ordinary AP3. This plan grants no RF.
     /// `noa_index` versions the driver-owned NoA attribute: 0 at GO
     /// start, +1 per live power-save update (tracked by the Session).
+    #[inline(never)]
     pub fn new_go(
         config: ApConfig,
         settings: &ApStartSettings,
