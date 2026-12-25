@@ -569,6 +569,7 @@ pub fn capture() {
 // Device gains `pvpanic-acpi` (before `intel-pmc-core`).
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
 // (after `cpu-idle`).
+// DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -850,6 +851,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd64-edac",
         "igen6-edac",
         "pvpanic-acpi",
+        "vmgenid",
         "intel-pmc-core",
         "amd-pmc",
         "amd-pmf",
@@ -891,7 +893,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 54
+    ], // device: 55
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",

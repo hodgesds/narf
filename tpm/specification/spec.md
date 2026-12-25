@@ -81,10 +81,9 @@ startup type did not match the TPM's state — the device was
 already started, or a `State` startup found no saved state. The
 trait folds both into the caller's goal state (`Clear` +
 `TPM_RC_VALUE` ⇒ success; `State` + `TPM_RC_VALUE` ⇒ one retry as
-`Clear`); every other response code propagates. The
-Shutdown(STATE) → Startup(STATE) suspend/resume sequencing that
-consumes the `State` form is owned by the power-suspend program
-(#1003), not by this interface.
+`Clear`); every other response code propagates. After a system sleep
+that began with Shutdown(STATE) (§3.4) the firmware submits
+Startup(STATE), as on Linux; the platform transport does not.
 
 **Lifecycle (`self_test`, #942).** `TPM2_SelfTest` (Part 3 §9.5)
 is the edge that proves the TPM can execute commands before any
@@ -102,10 +101,9 @@ command failures later.
 prepares the TPM for power loss. Provided method over the
 canonical codec; the operand reuses `StartupType`: `Clear`
 discards state (the reboot / power-off teardown the platform
-shutdown hook submits), `State` saves it for a resume. The
-`State` form's sequencing is owned by the power-suspend program
-(#1003); this method is the raw operation, with no response-code
-folding.
+shutdown hook submits), `State` saves it for a resume (the platform
+transport submits it on suspend, §3.4). This method is the raw
+operation, with no response-code folding.
 
 **Identity (`query_info`, #941).** `get_info` is the synchronous
 cached read; `query_info` is the live query behind it. It is a
@@ -217,6 +215,39 @@ contract:
   Its probe/discovery semantics (PTP register map, host-programmed
   CRB buffers, TPM2-table discovery via `narf_acpi::tpm2_info()`)
   are #939's.
+- **One command at a time (Linux `chip->tpm_mutex`,
+  `tpm_try_get_ops`).** `/dev/tpm0`, `/dev/tpmrm0`, measured boot,
+  attestation and the hwrng source share the chip's one command
+  buffer. The platform transport holds an async mutex over each whole
+  command, from the locality request to its release, and sleeps
+  between two looks at a status register (`usleep_range`, as
+  `tpm_crb.c`, `tpm_tis_core.c` and `tpm_try_transmit` do).
+  A CRB command that was abandoned or ran out of time is cancelled
+  (`crb_cancel`) before the next one goes out, which waits until the
+  chip has let go of it. A TIS command goes out in lots of burstCount
+  bytes; when EXPECT is not as it must be after a lot, the command is
+  aborted and sent again, at most 50 times, then fails
+  (`tpm_tis_send_data`, `tpm_tis_send_main`). An Infineon chip (vendor
+  0x15D1) that does not set STS.VALID after a lot is treated the same way
+  (`TPM_TIS_STATUS_VALID_RETRY`); on any other chip that is a timeout.
+- **System sleep.** The chip is a `narf_power::device_pm` device. Its
+  suspend callback takes the mutex, submits `TPM2_Shutdown(STATE)` and
+  refuses commands (`NotPresent`) until the resume (`tpm_pm_suspend`,
+  `tpm_pm_resume`). The resume touches no register. The next command
+  programs the CRB buffers again before it goes out: the chip may have
+  lost them, or have those of the kernel that restored a hibernation
+  image. As in Linux the same callbacks serve suspend to
+  idle and RAM, hibernation's freeze and poweroff (suspend) and its thaw
+  and restore (resume). The image key is sealed after the thaw, while
+  the chip is usable; a hibernation that ends in suspend to RAM suspends
+  it again. The power-off / reboot hook takes the mutex, submits
+  `TPM2_Shutdown(CLEAR)` and refuses every later command
+  (`tpm_class_shutdown`).
+- **The chip as an hwrng source.** The probe registers it as
+  `tpm-rng-N` (`narf_tpm::hwrng`, Linux `tpm_add_hwrng`), except a CRB
+  TPM on an AMD CPU whose TPM2-table start method is not Pluton's (13):
+  reads of AMD's firmware TPM can stall the system, and Linux does not
+  register it either (`crb_acpi_probe`, "Disabling hwrng").
 - **`drivers/tpm` is not a stack.** It is an extension surface
   (extended command set, devfs/sysfs bridges, register models). It
   must not grow a second `TpmDevice` trait, registry, transport,
@@ -229,8 +260,12 @@ contract:
   their surfaces: `/dev/tpm0` + `/dev/tpmrm0` (via
   `filesystem::register_tpm`) and `/sys/class/tpm/tpm0`. The
   transport is the bridges' only production implementation; it
-  bridges sync→async with `block_on_spin` over `submit_raw` (the
-  submit futures are self-waking register polls). The bridges keep
+  bridges sync→async with `narf_filesystem::wait_sync` over
+  `submit_raw`, so the calling task sleeps while the chip is busy. A
+  plain kernel task cannot sleep: there the CPU spins, 10 s at most,
+  and runs no other task. Hibernation relies on that when it seals the
+  image key between the snapshot and the power-off.
+  The bridges keep
   no registry of their own — devfs writes and sysfs attribute reads
   alike submit through the installed transport, i.e. through the
   §3.3 registry device. Per-fd state (response slot; the RM node's

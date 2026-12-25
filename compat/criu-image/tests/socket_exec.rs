@@ -2,8 +2,8 @@
 //! Linux-ABI backend really creates, binds, listens,
 //! shutdowns and unwinds sockets in this process at the
 //! recorded fd numbers. Synthetic plans to the pinned CRIU
-//! subset; a real `criu dump` fixture resume remains
-//! #4157's acceptance, not claimed here.
+//! subset; a real `criu dump` fixture resume is a follow-on, and
+//! synthetic-fixture resume is covered by the production tests.
 //!
 //! Tests serialise on a mutex: they place sockets at fixed
 //! recorded fd numbers, which must not race each other.

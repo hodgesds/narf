@@ -36,9 +36,7 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
                 && !socket_listener_nonblock(current_task_id(), fd, sock.as_ref())
             {
                 let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-                if sock.domain == crate::socket::AF_UNIX
-                    && sock.kind == crate::socket::SOCK_STREAM
-                {
+                if sock.sends_in_units() {
                     unix_blocking_send(ctx, flags, &sock, buf_ptr, buf_len, resumed, false);
                     return;
                 }
@@ -250,8 +248,9 @@ impl SendStaging {
     }
 }
 
-/// The AF_UNIX counterpart of [`tcp_blocking_send`]: `send`/`sendto`/`write`
-/// on a BLOCKING connected stream. See [`unix_stream_send_loop`].
+/// The counterpart of [`tcp_blocking_send`] for AF_UNIX, MPTCP and AF_VSOCK:
+/// `send`/`sendto`/`write` on a BLOCKING connected stream. See
+/// [`unix_stream_send_loop`].
 pub(super) fn unix_blocking_send(
     ctx: &mut dyn TrapContext,
     flags: u32,
@@ -261,17 +260,34 @@ pub(super) fn unix_blocking_send(
     resumed: Option<u64>,
     nonblocking: bool,
 ) {
+    unix_send_from(ctx, flags, sock, buf_len, resumed, nonblocking, |offset, dst, len| {
+        // SAFETY: the caller validated the complete range and `dst` has room
+        // for `len` bytes. This bounded copy still handles an unmap race;
+        // after committed progress Linux returns that prefix rather than
+        // replacing it with EFAULT.
+        unsafe { copy_raw_from_user(dst, buf_ptr + offset as u64, len) }
+    });
+}
+
+/// [`unix_blocking_send`] of `total` bytes that `fetch(offset, dst, len)`
+/// copies in from the caller, `len` at a time.
+#[inline(never)] // The staging buffer stays out of the callers' frames.
+pub(super) fn unix_send_from(
+    ctx: &mut dyn TrapContext,
+    flags: u32,
+    sock: &crate::socket::SocketFile,
+    total: usize,
+    resumed: Option<u64>,
+    nonblocking: bool,
+    mut fetch: impl FnMut(usize, *mut u8, usize) -> Result<(), u64>,
+) {
     let mut staging = SendStaging::new();
-    let outcome = unix_stream_send_loop(ctx, sock, buf_len, resumed, nonblocking, |done| {
-        let bytes = staging.from(done, buf_len, |offset, dst, len| {
-            // SAFETY: the caller validated the complete range and `dst` has
-            // room for `len` bytes. This bounded copy still handles an unmap
-            // race; after committed progress Linux returns that prefix
-            // rather than replacing it with EFAULT.
-            unsafe { copy_raw_from_user(dst, buf_ptr + offset as u64, len) }
+    let outcome = unix_stream_send_loop(ctx, sock, total, resumed, nonblocking, |done| {
+        let bytes = staging.from(done, total, |offset, dst, len| {
+            fetch(offset, dst, len)
                 .map_err(|errno| crate::socket::SockError::Stack(errno as i32))
         })?;
-        sock.unix_sendmsg(bytes, alloc::vec::Vec::new(), None)
+        sock.stream_sendmsg(bytes, alloc::vec::Vec::new(), None)
     });
     match outcome {
         UnixSend::Done(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
@@ -387,7 +403,7 @@ pub(super) fn unix_stream_send_loop(
         match handler_sys_socket_recv::stream_wait_with_progress(
             ctx,
             sock,
-            narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP,
+            sock.send_wait_interest(),
             sock.sndtimeo(),
             resumed_timeo,
             done,
@@ -439,6 +455,36 @@ fn import_sendto_addr(ptr: u64, raw_len: u64) -> Result<Option<crate::socket::So
     }))
 }
 
+/// A `write` or `writev` of `payload` to a socket that
+/// [`writes_are_messages`](crate::socket::SocketFile::writes_are_messages):
+/// `send` without flags (`sock_write_iter`).
+#[inline(never)] // Keeps the callers' frames small.
+pub(super) fn message_write(
+    ctx: &mut dyn TrapContext,
+    fd: u32,
+    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    payload: &[u8],
+) {
+    let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, sock);
+    match sock.dispatch_op(crate::socket::SocketOp::Send {
+        buf: payload,
+        flags: 0,
+        addr: None,
+    }) {
+        crate::socket::SocketOpResult::Ok(n) => ctx.set_return(SyscallReturn::ok(n)),
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
+            socket_send_would_block(ctx, fd, 0, sock, resumed);
+        }
+        crate::socket::SocketOpResult::Err(e) => {
+            if e == crate::socket::SockError::Pipe && sock.epipe_raises_sigpipe() {
+                raise_signal_pending(current_task_id(), 13); // SIGPIPE
+            }
+            ctx.set_return(errno_ret(e.errno() as i64));
+        }
+        _ => ctx.set_return(errno_ret(EINVAL)),
+    }
+}
+
 pub(super) fn socket_send_would_block(
     ctx: &mut dyn TrapContext,
     fd: u32,
@@ -458,7 +504,7 @@ pub(super) fn socket_send_would_block(
     handler_sys_socket_recv::socket_block(
         ctx,
         sock,
-        narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP,
+        sock.send_wait_interest(),
         sock.sndtimeo(),
         resumed,
     );

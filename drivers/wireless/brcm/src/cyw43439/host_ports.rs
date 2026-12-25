@@ -35,9 +35,9 @@ pub enum HostPortKind {
 pub enum HostPort {
     /// The retained PCI SDHCI profile (see [`super::bootstrap`]).
     PciSdhci,
-    /// A non-PCI SDHCI controller. Described, but not openable until
-    /// `drivers/sdio` gains a platform MMIO aperture (see the module
-    /// docs); `is_available()` is false for this kind.
+    /// A non-PCI SDHCI controller at a DT-described aperture.
+    /// Available once the platform SDHCI owner (#2984) has bound
+    /// a host at this base and dispatched its card.
     PlatformSdhci {
         /// Physical MMIO base of the SDHCI register aperture.
         mmio_base: u64,
@@ -94,7 +94,13 @@ impl HostPort {
     /// platform candidates do not establish a selected, current native owner.
     /// A diagnostic gSPI protocol session may still be attempted explicitly.
     pub fn is_available(&self) -> bool {
-        matches!(self, HostPort::PciSdhci)
+        match self {
+            HostPort::PciSdhci => true,
+            HostPort::PlatformSdhci { mmio_base } => {
+                narf_drivers_sdio::native::platform_bound(*mmio_base)
+            }
+            HostPort::SpiGspi { .. } => false,
+        }
     }
 
     /// Open the gSPI transport for a `SpiGspi` port, configuring the

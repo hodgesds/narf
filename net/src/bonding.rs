@@ -144,7 +144,6 @@ const EPERM: i32 = 1;
 const ENODEV: i32 = 19;
 const EACCES: i32 = 13;
 const EBUSY: i32 = 16;
-const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const ERANGE: i32 = 34;
 const ENOTEMPTY: i32 = 39;
@@ -452,17 +451,6 @@ fn eth_random_addr() -> [u8; 6] {
     mac
 }
 
-/// `dev_valid_name`.
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
-}
-
 /// `call_netdevice_notifiers(event, dev)`, with the `RTM_NEWLINK` that
 /// `rtnetlink_event` makes of it.
 fn netdev_event(name: &str, event: u32) {
@@ -481,18 +469,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     // Linux creates every device in the namespace it is meant for; a bond
     // cannot move there afterwards.
     let net_ns_id = req.target_ns.unwrap_or(req.net_ns_id);
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        None => String::from("bond%d"),
-    };
-    if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
-        return Err(EEXIST);
-    }
+    let pattern = req.ifname.unwrap_or("bond%d");
     ensure_notifier();
     // `bond_init`: "Ensure valid dev_addr", a random one until the first
     // slave's replaces it.
@@ -502,7 +479,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let name =
-        iface::try_register_with_context(&pattern, mac, id, xmit::bond_xmit_ctx, req.ifindex)?;
+        iface::try_register_with_context(pattern, mac, id, xmit::bond_xmit_ctx, req.ifindex)?;
     iface::set_send_info(&name, id, xmit::bond_hard_start_xmit);
     let _ = iface::with_features(&name, |e| {
         e.addr_assign_type = addr_assign_type;

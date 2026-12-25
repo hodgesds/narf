@@ -3681,6 +3681,9 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         .unwrap_or_else(|| format!("narf-input{}", n));
     let dev_phys = caps.as_ref().map(|c| c.phys.clone()).unwrap_or_default();
     let dev_uniq = caps.as_ref().map(|c| c.uniq.clone()).unwrap_or_default();
+    // The three as the variables of the two `uevent` files.
+    let [event_name, event_phys, event_uniq] =
+        [&dev_name, &dev_phys, &dev_uniq].map(|text| crate::uevent::uevent_value(text));
     let dev_id = caps
         .as_ref()
         .map(|c| c.id)
@@ -3748,9 +3751,9 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
             dev_id.vendor,
             dev_id.product,
             dev_id.version,
-            dev_name,
-            dev_phys,
-            dev_uniq
+            event_name,
+            event_phys,
+            event_uniq
         );
         let weak = alloc::sync::Arc::downgrade(&inputn);
         kobject_add_writable_attr(
@@ -3790,9 +3793,9 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         dev_id.vendor,
         dev_id.product,
         dev_id.version,
-        dev_name,
-        dev_phys,
-        dev_uniq,
+        event_name,
+        event_phys,
+        event_uniq,
         caps_lines
     );
     // Writable so `udevadm trigger` (which writes "add"/"change" to the
@@ -5221,14 +5224,51 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_lscpu_siblings);
 
+/// The directory of an Arm PMUv3 (`armpmu_common_attr_group` in
+/// drivers/perf/arm_pmu.c, `armv8_pmuv3_{format,events,caps}_attr_group` in
+/// drivers/perf/arm_pmuv3.c). `caps/branches` shows only with a branch record
+/// buffer in use, which NARF has not.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn populate_arm_pmu(
+    devices: &Arc<Kobject>,
+    pmu: &'static narf_arch::aarch64::pmu::ArmPmu,
+) {
+    use narf_arch::aarch64::pmu_events::{EVENT_ATTRS, FORMAT_ATTRS};
+    let dir = get_or_create_child(devices, &pmu.name);
+    kobject_add_attr(&dir, "type", move || alloc::format!("{}\n", pmu.type_));
+    kobject_add_attr(&dir, "cpus", move || {
+        cpu_list(&pmu.cpus, narf_lib::smp::cpu_id_bound())
+    });
+    let format = get_or_create_child(&dir, "format");
+    for &(name, field) in &FORMAT_ATTRS {
+        kobject_add_attr(&format, name, move || String::from(field));
+    }
+    let events = get_or_create_child(&dir, "events");
+    for &(name, id) in &EVENT_ATTRS {
+        if pmu.caps.event_visible(id) {
+            kobject_add_attr(&events, name, move || alloc::format!("event=0x{id:04x}\n"));
+        }
+    }
+    let caps = get_or_create_child(&dir, "caps");
+    for (name, value) in [
+        ("slots", pmu.caps.slots()),
+        ("bus_slots", pmu.caps.bus_slots()),
+        ("bus_width", pmu.caps.bus_width()),
+        ("threshold_max", pmu.caps.threshold_max()),
+    ] {
+        kobject_add_attr(&caps, name, move || alloc::format!("0x{value:08x}\n"));
+    }
+}
+
 /// Populate the Linux perf event-source discovery tree.
 ///
 /// The core PMUs follow Linux's registration: on x86_64 `perf_x86` builds
 /// `cpu`, or `cpu_core` + `cpu_atom` on a hybrid Intel part, from the
 /// boot CPU's PMU identification and the core-PMU topology
-/// (`narf_arch::x86_64::pmu_hybrid`). No core PMU has a `cpumask` file:
-/// perf (`pmu_is_uncore`, tools/perf/util/pmu.c) takes any PMU that has
-/// one for an uncore PMU and forces system-wide counting on it.
+/// (`narf_arch::x86_64::pmu_hybrid`), and on aarch64 there is one directory
+/// for each PMU firmware describes (`populate_arm_pmu`). No core PMU has a
+/// `cpumask` file: perf (`pmu_is_uncore`, tools/perf/util/pmu.c) takes any PMU
+/// that has one for an uncore PMU and forces system-wide counting on it.
 ///
 /// The directory set is decided here, not at read time: the per-CPU core
 /// types it depends on are recorded during SMP bring-up (`start_aps` runs
@@ -5247,24 +5287,8 @@ pub fn populate_perf_event_sources() {
         narf_arch::x86_64::pmu_hybrid::topology,
     );
     #[cfg(target_arch = "aarch64")]
-    {
-        let cpu = get_or_create_child(&devices, "cpu");
-        kobject_add_attr(&cpu, "type", || "4\n".to_string());
-        let format = get_or_create_child(&cpu, "format");
-        kobject_add_attr(&format, "event", || "config:0-15\n".to_string());
-        let events = get_or_create_child(&cpu, "events");
-        for (name, event) in [
-            ("cycles", 0x11u16),
-            ("instructions", 0x08),
-            ("cache-misses", 0x03),
-            ("branch-instructions", 0x0c),
-            ("branch-misses", 0x10),
-        ] {
-            if narf_arch::aarch64::pmu::event_supported(event) {
-                let encoding = alloc::format!("event=0x{event:x}\n");
-                kobject_add_attr(&events, name, move || encoding.clone());
-            }
-        }
+    for pmu in narf_arch::aarch64::pmu::pmus() {
+        populate_arm_pmu(&devices, pmu);
     }
 
     let software = get_or_create_child(&devices, "software");

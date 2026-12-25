@@ -2884,8 +2884,9 @@ fn add_onlink_route(iface: &str, prefix: [u8; 16]) {
 }
 
 /// UDP, TCP and ICMPv6 packets with `::1` as source or destination, or with
-/// a v4-mapped source, are dropped on an ordinary device; `::1` traffic on
-/// `lo` and ordinary traffic on the device are delivered.
+/// a v4-mapped source, are dropped on an ordinary device, and so are those from
+/// a group or to one of scope 0 or 1; `::1` traffic on `lo` and ordinary traffic
+/// on the device are delivered.
 fn smoke_v6_loopback_addresses_only_on_lo() -> TestResult {
     use crate::pkt_tcp::FLAG_SYN;
     const IFACE: &str = "v6e2e-lo1";
@@ -2898,6 +2899,10 @@ fn smoke_v6_loopback_addresses_only_on_lo() -> TestResult {
         0x20, 0x01, 0x0d, 0xb8, 0, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
     ];
     const MAPPED: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+    /// All nodes, in `scope`.
+    const fn group(scope: u8) -> [u8; 16] {
+        [0xff, scope, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    }
 
     reset_v6(IFACE, MAC);
     crate::tcp::core::__reset_for_test();
@@ -2926,9 +2931,12 @@ fn smoke_v6_loopback_addresses_only_on_lo() -> TestResult {
             (addrs::LOOPBACK, ll),
             (addrs::LOOPBACK, addrs::LOOPBACK),
             (MAPPED, ll),
+            (group(2), ll),
+            (PEER_IP, group(0)),
+            (PEER_IP, group(1)),
         ] {
             if udp(IFACE, src, dst) != 0 {
-                return TestResult::Fail("UDP with a loopback address was delivered from a device");
+                return TestResult::Fail("UDP with such an address was delivered from a device");
             }
             ipv6_stack::rx_frame(IFACE, &tcp6_packet(src, dst, 51_300, 1, 0, FLAG_SYN));
         }
