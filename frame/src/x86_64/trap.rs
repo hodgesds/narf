@@ -2098,6 +2098,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             if (frame.cs & 3) == 3 {
                 narf_scheduler::rcu_user_tick();
             }
+            // The interrupted task's events are still on their counters here;
+            // the preemption below may switch them out.
+            narf_userspace::perf_event::on_timer_tick();
             // Preemption hook for stackful kernel tasks. Runs AFTER
             // EOI so that yielding to the executor doesn't leave
             // the LAPIC's in-service bit set; subsequent timer
@@ -2515,12 +2518,14 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         if refusing_key.is_none() && (ec & (PF_P | PF_W)) == (PF_P | PF_W) && cr2_is_user {
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
-                // SAFETY: low-4-GiB identity map is live, frame
-                // allocator + COW refcount table are
-                // initialised at boot. AS is the active user AS by
-                // construction (cr2 in user half + active_user_as).
-                // SAFETY: Valid memory or trusted environment
-                let split = unsafe { as_arc.cow_split_on_write(v) };
+                // The split can wait for memory on the nodes of the mapping's
+                // policy, so a guarded copy's recovery is lifted off this CPU,
+                // as for `demand_page` above.
+                let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
+                let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v);
+                if let Some(s) = suspended {
+                    narf_arch::x86_64::smap::resume_guarded_copy(s);
+                }
                 // The file refused the store (`page_mkwrite`).
                 file_fault_bus |= split == Err(narf_memory::AddressSpaceError::Bus);
                 if split.is_ok() {

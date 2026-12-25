@@ -50,6 +50,7 @@ struct AnonymousSharedFile {
     len: u64,
     inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
     overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
+    policy: narf_memory::SharedPolicy,
 }
 
 impl AnonymousSharedFile {
@@ -58,11 +59,15 @@ impl AnonymousSharedFile {
             len,
             inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
             overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
+            policy: narf_memory::SharedPolicy::new(),
         }
     }
 
-    fn allocate_zeroed() -> Result<narf_memory::PhysFrame, FsError> {
-        let frame = narf_memory::frame::alloc_frame().map_err(|_| FsError::OutOfMemory)?;
+    fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
+        // Where the memory policy puts it (`shmem_get_pgoff_policy`).
+        let index = index as u64;
+        let frame = narf_memory::alloc_shared_anonymous_frame(self.policy.at(index), index)
+            .map_err(|_| FsError::OutOfMemory)?;
         // Shared anonymous memory is shmem: charged to the memory cgroup of
         // the task that faults it in, uncharged by its final free.
         if narf_memory::frame::charge_shmem_frame_to_current(frame, 0).is_err() {
@@ -83,7 +88,7 @@ impl AnonymousSharedFile {
         if existing != 0 {
             return Ok(existing);
         }
-        let frame = Self::allocate_zeroed()?;
+        let frame = self.allocate_zeroed(index)?;
         let candidate = frame.start_address().raw();
         match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(candidate),
@@ -102,7 +107,7 @@ impl AnonymousSharedFile {
         backing
             .reserve_slot(index)
             .map_err(|_| FsError::OutOfMemory)?;
-        let frame = Self::allocate_zeroed()?;
+        let frame = self.allocate_zeroed(index)?;
         let phys = frame.start_address();
         *backing
             .get_mut(index)
@@ -146,6 +151,11 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn mmap_is_ram(&self) -> bool {
+        true
+    }
+
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        f(&self.policy);
         true
     }
 
@@ -898,6 +908,113 @@ pub(crate) fn shared_futex_key_at(address_space_id: u64, va: u64) -> Option<Shar
     });
     bucket.futex_view.prepare(&owners);
     result
+}
+
+/// The interleave position of the page at `va` in a mapping of a file
+/// (`get_vma_policy`): its page offset in the file, which is the same in every
+/// mapping of it, moved on by the inode number for tmpfs (`shmem_get_policy`).
+/// `None` for private anonymous memory. Shared anonymous memory has no inode
+/// number here, so it starts at 0.
+pub(crate) fn interleave_position(address_space_id: u64, va: u64) -> Option<u64> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let mapping = find_owner(&owners, va)?;
+    let page = mapping.file_offset.wrapping_add(va - mapping.base) >> 12;
+    let inode = match &mapping.provenance {
+        Some(file) if mapping.ops.is_shmem() => file.inode,
+        _ => 0,
+    };
+    Some(inode.wrapping_add(page))
+}
+
+/// The policy that `ops` has of its own for its page `index`, and the page's
+/// interleave position, for a mapping of the file that is not there yet
+/// ([`shared_policy_at`], [`interleave_position`]).
+pub(crate) fn file_page_policy(
+    ops: &Arc<dyn FileOps>,
+    index: u64,
+) -> (Option<narf_memory::RangePolicy>, u64) {
+    let mut policy = None;
+    let _ = ops.with_shared_policy(&mut |shared| policy = shared.at(index));
+    let inode = if ops.is_shmem() { ops.ino() } else { 0 };
+    (policy, inode.wrapping_add(index))
+}
+
+/// The policy at `va` of a mapping whose policies belong to its file
+/// (`shmem_get_policy`): `Some(None)` when the file has none for the page,
+/// `None` when a policy there belongs to the mapping.
+pub(crate) fn shared_policy_at(
+    address_space_id: u64,
+    va: u64,
+) -> Option<Option<narf_memory::RangePolicy>> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let mapping = find_owner(&owners, va)?;
+    let index = mapping.file_offset.wrapping_add(va - mapping.base) >> 12;
+    let mut policy = None;
+    let shared = mapping
+        .ops
+        .with_shared_policy(&mut |shared| policy = shared.at(index));
+    shared.then_some(policy)
+}
+
+/// The pages `[first, last)` of a file that keeps its own policies, and where
+/// they are mapped.
+pub(crate) struct PolicyFile {
+    ops: Arc<dyn FileOps>,
+    base: u64,
+    first: u64,
+    last: u64,
+}
+
+/// The files mapped in `[start, end)` that keep their own policies, in address
+/// order, for [`set_shared_policy`]. The error is no memory for the list.
+pub(crate) fn shared_policy_files(
+    address_space_id: u64,
+    start: u64,
+    end: u64,
+) -> Result<Vec<PolicyFile>, narf_memory::SharedPolicyFull> {
+    let mut files = Vec::new();
+    let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        return Ok(files);
+    };
+    let owners = bucket.lock();
+    let from = owners.partition_point(|m| m.base.saturating_add(m.len) <= start);
+    for m in owners[from..].iter().take_while(|m| m.base < end) {
+        if !m.ops.with_shared_policy(&mut |_| {}) {
+            continue;
+        }
+        files
+            .try_reserve(1)
+            .map_err(|_| narf_memory::SharedPolicyFull)?;
+        let base = m.base.max(start);
+        let to = m.base.saturating_add(m.len).min(end);
+        let first = m.file_offset.wrapping_add(base - m.base) >> 12;
+        files.push(PolicyFile {
+            ops: Arc::clone(&m.ops),
+            base,
+            first,
+            last: first.saturating_add(to.saturating_sub(base) >> 12),
+        });
+    }
+    Ok(files)
+}
+
+/// Give those pages of `files` the policy `policy` (`shmem_set_policy`). A file
+/// that has no room for another policy ends it: the error is the address of its
+/// mapping, and the ones before it are done. Call it with no lock held: a file
+/// with many policies has them all copied.
+pub(crate) fn set_shared_policy(
+    files: &[PolicyFile],
+    policy: Option<narf_memory::RangePolicy>,
+) -> Result<(), u64> {
+    for file in files {
+        let mut done = Ok(());
+        file.ops
+            .with_shared_policy(&mut |shared| done = shared.set(file.first, file.last, policy));
+        done.map_err(|narf_memory::SharedPolicyFull| file.base)?;
+    }
+    Ok(())
 }
 
 /// Retain the actual owner for mmap identity tests, outside the futex hot path.
@@ -2659,7 +2776,10 @@ fn demand_frame_inner(
     };
     if private_copy {
         let watch = FillWatch::start();
-        let phys = crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
+        // The mapping keeps this copy, so its own policy places it.
+        let phys = crate::handlers::load_file_demand_page(&ops, offset, || {
+            narf_memory::alloc_private_file_frame(address_space_id, page)
+        })?;
         note_file_fault(fault_task, watch.was_read());
         // `padzero()`: the bytes from an ELF segment's `p_filesz` to the end of
         // that page are `.bss` and must read as zero, not as whatever the file
@@ -2697,7 +2817,7 @@ fn demand_frame_inner(
         return crate::killable_wait::mmap_fault(&ops, offset)
             .map_err(|_: crate::killable_wait::Killed| FileFaultError::Bus)?
             .ok_or(FileFaultError::Bus)?
-            .map_err(fault_error)
+            .map_err(|error| fault_error(&ops, error))
             .map(|phys| {
                 note_file_fault(fault_task, watch.was_read());
                 (phys, None)
@@ -2718,17 +2838,18 @@ fn demand_frame_inner(
         let expected_generation = ops.mmap_cache_generation();
         if let Some((phys, publication)) = reserve_cached_shared_file_pages(&ops, offset, 1) {
             break (
-                *phys.first().ok_or(FileFaultError::NoMemory)?,
+                *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
                 expected_generation,
             );
         }
+        // A page of the file's cache, which only the task's policy places.
         let candidate =
-            crate::handlers::load_file_demand_page(&ops, offset).map_err(fault_error)?;
+            crate::handlers::load_file_demand_page(&ops, offset, narf_memory::alloc_cache_frame)?;
         let mut candidates = Vec::new();
         if candidates.try_reserve_exact(1).is_err() {
             narf_memory::free_frame(narf_memory::PhysFrame::new(candidate));
-            return Err(FileFaultError::NoMemory);
+            return Err(FileFaultError::NoMemory(None));
         }
         candidates.push(candidate);
         attempts += 1;
@@ -2748,7 +2869,7 @@ fn demand_frame_inner(
             checked,
         ) {
             break (
-                *phys.first().ok_or(FileFaultError::NoMemory)?,
+                *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
                 expected_generation,
             );
@@ -2916,10 +3037,15 @@ fn fault_around(
 }
 
 /// `vmf_error`: `-ENOMEM` waits for reclaim and retries (`VM_FAULT_OOM`);
-/// every other filesystem error is `VM_FAULT_SIGBUS`.
-fn fault_error(error: FsError) -> FileFaultError {
+/// every other filesystem error is `VM_FAULT_SIGBUS`. `ops` is the file whose
+/// page was refused: shared memory waits where the policy at the address puts
+/// the page, a regular file's cache where the task's own does.
+pub(crate) fn fault_error(ops: &Arc<dyn FileOps>, error: FsError) -> FileFaultError {
     match error {
-        FsError::OutOfMemory => FileFaultError::NoMemory,
+        FsError::OutOfMemory if ops.with_shared_policy(&mut |_| {}) => {
+            FileFaultError::NoMemory(None)
+        }
+        FsError::OutOfMemory => FileFaultError::NoMemory(narf_memory::request_cache_room()),
         _ => FileFaultError::Bus,
     }
 }
@@ -2993,7 +3119,11 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
             if candidates.try_reserve_exact(1).is_err() {
                 break;
             }
-            let candidate = match crate::handlers::load_file_demand_page(ops, page) {
+            let candidate = match crate::handlers::load_file_demand_page(
+                ops,
+                page,
+                narf_memory::alloc_cache_frame,
+            ) {
                 Ok(frame) => frame,
                 Err(_) => break,
             };
@@ -3389,19 +3519,18 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
 }
 
 /// Why a strict population — `MADV_POPULATE_READ` /
-/// `MADV_POPULATE_WRITE` — did not complete. The variants carry the
-/// syscall's errno mapping: `Invalid` is Linux's `EINVAL`,
-/// `NoMemory` its `ENOMEM`.
+/// `MADV_POPULATE_WRITE` — did not complete, by what `madvise_populate` makes
+/// of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PopulateError {
+    /// `EINVAL`: the mapping does not allow the access, or is a device's.
     Invalid,
+    /// `ENOMEM`: no mapping, or no memory.
     NoMemory,
-}
-
-fn note_populate_error(slot: &mut Option<PopulateError>, error: PopulateError) {
-    if slot.is_none() {
-        *slot = Some(error);
-    }
+    /// `EFAULT`: an access would be a SIGBUS or a SIGSEGV.
+    Fault,
+    /// `EINTR`: the task was killed.
+    Killed,
 }
 
 /// The owner-table class of one page, for the strict populate walk.
@@ -3498,6 +3627,52 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
     false
 }
 
+/// Pages populated between two looks at a pending kill.
+const POPULATE_BATCH: u64 = 512 * 4096;
+
+/// Fault in the missing pages of `[base, base + len)`, as far as that goes, until
+/// the task is killed: the best-effort population of `mmap` (`mm_populate`).
+/// Returns how many were installed.
+///
+/// The contract for `aspace` is that of [`populate_range`].
+pub(crate) fn populate_quietly(aspace: &AddressSpace, base: u64, len: u64) -> usize {
+    let mut installed = 0;
+    let mut done = 0;
+    while done < len && !crate::handlers::current_task_fatal_signal_pending() {
+        let part = (len - done).min(POPULATE_BATCH);
+        // SAFETY: the caller's own space, live on this CPU in syscall context.
+        // A racing unmap or a refused page leaves the page lazy.
+        installed +=
+            unsafe { aspace.demand_alloc_range(VirtAddr::new(base + done), part.div_ceil(4096)) };
+        done += part;
+    }
+    installed
+}
+
+/// Fault in the page at `va`, which a batch left out: it is in swap, there was
+/// no memory for it, or it cannot be had. Waits for memory as an access would.
+fn populate_page(aspace: &AddressSpace, va: u64) -> Result<(), PopulateError> {
+    let mut waits = 0;
+    loop {
+        // SAFETY: the caller's own space, live on this CPU in syscall context.
+        match unsafe { aspace.demand_alloc_page(VirtAddr::new(va)) } {
+            Ok(()) => return Ok(()),
+            Err(AddressSpaceError::ReclaimPressure(ticket))
+                if narf_memory::reclaim::wait_to_retry(
+                    narf_memory::FrameAllocError::ReservePressure(ticket),
+                    waits,
+                ) =>
+            {
+                waits += 1;
+            }
+            Err(AddressSpaceError::Bus | AddressSpaceError::GuardPage) => {
+                return Err(PopulateError::Fault);
+            }
+            Err(_) => return Err(PopulateError::NoMemory),
+        }
+    }
+}
+
 /// Populate `[base, base + len)` of the caller's own address space —
 /// the strict walk behind `MADV_POPULATE_READ` (`write == false`) and
 /// `MADV_POPULATE_WRITE` (`write == true`), #741.
@@ -3505,44 +3680,23 @@ fn resolve_cow_page(_aspace: &AddressSpace, _va: u64) -> bool {
 /// Where `MADV_WILLNEED` populates the *cache* and stops, POPULATE
 /// must leave the pages *installed*: the successful return is the
 /// caller's guarantee that the whole range can be touched without a
-/// major fault. The walk is Linux-shaped (`mm/madvise.c::
-/// madvise_populate` over `madvise_walk_vmas`): segments are
-/// processed per VMA in address order, the first error in that order
-/// is the one returned, and processing continues past a failed
-/// segment — pages populated before (or after) a failure stay
-/// populated, which the man page states outright ("if population
-/// fails, some page tables might have been populated").
+/// major fault. As in Linux (`madvise_populate` over
+/// `faultin_page_range`), the range is worked off in address order, the
+/// first page that cannot be populated ends the call with its error, and
+/// a fatal signal ends it too. The pages before it stay populated.
 ///
-/// Per segment, in order:
+/// Per mapping: the permission rule ([`populate_perm_error`]) and the
+/// refusal of device memory. Then, [`POPULATE_BATCH`] at a time:
 ///
-/// 1. **Validate** — the permission rule ([`populate_perm_error`])
-///    and, for a `FILE_DEMAND` segment, the device refusal
-///    ([`classify_owner`]).
-/// 2. **Install** — one [`AddressSpace::demand_alloc_range`] batch
-///    for the segment's missing pages. The batch is advisory (it
-///    reports a count, never an error, and skips backed / in-flight /
-///    guarded / swap-owned pages), so its count is *not* the
-///    success criterion — step 4 is.
-/// 3. **Resolve** (`write` only) — every backed page of a `COW`
-///    segment is split to its private writable copy
-///    ([`resolve_cow_page`]); `POPULATE_READ` deliberately leaves
-///    COW sharing intact, as a read fault would.
-/// 4. **Verify** — every page of the segment must report resident
-///    backing through `AddressSpace::page_backing`. This single
-///    check is what turns the advisory batch into the all-or-nothing
-///    return: a hole in coverage, a fill the hook refused (a page at
-///    or past `i_size` — the batch hook answers it exactly as a
-///    fault does, with `Bus`, so a range extending past EOF fails
-///    here with `ENOMEM`; `madvise` itself never raises the
-///    `SIGBUS` a touch would), a swap-owned page, and a guard page
-///    all leave the slot empty and fail the range the same way.
-///
-/// Known limits, all deliberate: swap-owned pages are *not* swapped
-/// in by the walk (the single-fault path owns that transaction; a
-/// later touch faults them in), so a range containing one reports
-/// `ENOMEM` where Linux — which swaps in on populate — would
-/// succeed. Guard markers are checked separately from backing: a shared
-/// page can retain its frame while its leaf is deliberately inaccessible.
+/// 1. **Install** the missing pages with one
+///    [`AddressSpace::demand_alloc_range`] batch. It is advisory: it
+///    reports a count, never an error, and skips backed, in-flight,
+///    guarded and swapped pages.
+/// 2. **Settle** every page: a guard page is an error, a page the batch
+///    left out is faulted in on its own ([`populate_page`]), and for
+///    `write` a backed page of a `COW` mapping is split to its private
+///    writable copy ([`resolve_cow_page`]). `POPULATE_READ` leaves COW
+///    sharing intact, as a read fault would.
 ///
 /// # Safety contract
 /// `aspace` must be the caller's own address space with its root live
@@ -3557,99 +3711,84 @@ pub(crate) fn populate_range(
     write: bool,
 ) -> Result<(), PopulateError> {
     let address_space_id = aspace.identity();
-    // Pre-warm the shared cache for the generic owners in the range,
-    // exactly as MADV_WILLNEED does, so the batch fills below find
-    // their pages already canonical instead of re-reading them
-    // through the hook one by one. Advisory only — installation,
-    // not the cache, is this walk's guarantee.
-    populate_mapped_range(address_space_id, base, len);
     let end = base.saturating_add(len);
-    let mut first_error: Option<PopulateError> = None;
     let mut cur = base;
     while cur < end {
-        let Some(region) = aspace.lookup(VirtAddr::new(cur)) else {
-            // No ordinary region covers this page. A hardware-huge
-            // region is installed whole at mmap time, so a page it
-            // backs is populated by construction (its perms still
-            // take the permission rule); anything else is a hole.
-            match aspace.page_backing(VirtAddr::new(cur)) {
-                Some((perms, phys)) if phys.raw() != 0 => {
-                    if let Some(error) = populate_perm_error(perms, write) {
-                        note_populate_error(&mut first_error, error);
-                    }
-                }
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
+        let at = VirtAddr::new(cur);
+        let Some(region) = aspace.mapping_at(at) else {
+            // A hugetlb mapping has all its pages from the start; anything else
+            // is a hole.
+            let (Some(size), Some((perms, phys))) =
+                (aspace.mapped_page_size(at), aspace.page_backing(at))
+            else {
+                return Err(PopulateError::NoMemory);
+            };
+            if let Some(error) = populate_perm_error(perms, write) {
+                return Err(error);
             }
-            cur = cur.saturating_add(4096);
+            if phys.raw() == 0 {
+                return Err(PopulateError::NoMemory);
+            }
+            if crate::handlers::current_task_fatal_signal_pending() {
+                return Err(PopulateError::Killed);
+            }
+            cur = (cur & !(size - 1)).saturating_add(size);
             continue;
         };
-        let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
         let perms = region.perms;
+        let file = perms.contains(RegionPerms::FILE_DEMAND);
         // `__get_user_pages` under `FOLL_MADV_POPULATE`: a VMA
         // `check_vma_flags` refuses, `VM_IO | VM_PFNMAP` (a perf ring)
         // among them, is `EINVAL`.
         if gup_refused_at(address_space_id, cur) {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+            return Err(PopulateError::Invalid);
         }
         if let Some(error) = populate_perm_error(perms, write) {
-            note_populate_error(&mut first_error, error);
-            cur = seg_end;
-            continue;
+            return Err(error);
         }
-        if perms.contains(RegionPerms::FILE_DEMAND)
-            && matches!(classify_owner(address_space_id, cur), OwnerClass::Device)
-        {
-            note_populate_error(&mut first_error, PopulateError::Invalid);
-            cur = seg_end;
-            continue;
+        if file && matches!(classify_owner(address_space_id, cur), OwnerClass::Device) {
+            return Err(PopulateError::Invalid);
         }
-        // Install the segment's missing pages as one batch (#737):
-        // claim set taken atomically, fills outside the lock, each
-        // page published through the single fault's own transaction,
-        // so an installed page is indistinguishable from a faulted
-        // one. The count says nothing about errors — step 4 decides.
-        let file = perms.contains(RegionPerms::FILE_DEMAND);
-        account_populated(file, || {
-            // SAFETY: the caller's own space, live on this CPU in
-            // syscall context (see the contract above); the batch never
-            // serves a faulting page and cannot fail the caller.
-            unsafe { aspace.demand_alloc_range(VirtAddr::new(cur), (seg_end - cur) / 4096) }
-        });
-        if write && perms.contains(RegionPerms::COW) {
-            let mut va = cur;
-            while va < seg_end {
-                if !aspace.is_guard_page(VirtAddr::new(va))
-                    && aspace
-                        .page_backing(VirtAddr::new(va))
-                        .is_some_and(|(_, phys)| phys.raw() != 0)
-                    && !resolve_cow_page(aspace, va)
-                {
-                    note_populate_error(&mut first_error, PopulateError::NoMemory);
+        let seg_end = end.min(region.base.as_u64().saturating_add(region.len));
+        while cur < seg_end {
+            if crate::handlers::current_task_fatal_signal_pending() {
+                return Err(PopulateError::Killed);
+            }
+            let stop = seg_end.min(cur.saturating_add(POPULATE_BATCH));
+            if file {
+                // Bring the pages into the shared cache first, as
+                // MADV_WILLNEED does, so that the batch finds them there
+                // instead of reading them through the hook one by one.
+                populate_mapped_range(address_space_id, cur, stop - cur);
+            }
+            account_populated(file, || {
+                // SAFETY: the caller's own space, live on this CPU in
+                // syscall context (see the contract above); the batch never
+                // serves a faulting page and cannot fail the caller.
+                unsafe {
+                    aspace.demand_alloc_range(VirtAddr::new(cur), (stop - cur).div_ceil(4096))
                 }
-                va = va.saturating_add(4096);
+            });
+            while cur < stop {
+                let page = VirtAddr::new(cur);
+                // First: a guarded page of a shared mapping keeps its frame.
+                if aspace.is_guard_page(page) {
+                    return Err(PopulateError::Fault);
+                }
+                if aspace
+                    .page_backing(page)
+                    .is_none_or(|(_, phys)| phys.raw() == 0)
+                {
+                    populate_page(aspace, cur)?;
+                }
+                if write && perms.contains(RegionPerms::COW) && !resolve_cow_page(aspace, cur) {
+                    return Err(PopulateError::NoMemory);
+                }
+                cur = cur.saturating_add(4096);
             }
         }
-        let mut va = cur;
-        while va < seg_end {
-            if aspace.is_guard_page(VirtAddr::new(va)) {
-                note_populate_error(&mut first_error, PopulateError::NoMemory);
-                va = va.saturating_add(4096);
-                continue;
-            }
-            match aspace.page_backing(VirtAddr::new(va)) {
-                Some((_, phys)) if phys.raw() != 0 => {}
-                _ => note_populate_error(&mut first_error, PopulateError::NoMemory),
-            }
-            va = va.saturating_add(4096);
-        }
-        cur = seg_end;
     }
-    match first_error {
-        None => Ok(()),
-        Some(error) => Err(error),
-    }
+    Ok(())
 }
 
 /// Idle pages a fault replaced with a fresh read that differed from them
@@ -4853,6 +4992,16 @@ pub(crate) fn dont_copy_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
             .map(|mapping| (mapping.base, mapping.len))
             .collect()
     })
+}
+
+/// The `(base, len)` ranges under `MADV_DONTFORK`. A fork child takes the set
+/// over, and until it runs those are the ranges that it was not given.
+pub(crate) fn dont_fork_ranges(address_space_id: u64) -> Vec<(u64, u64)> {
+    MADV_DONTFORK_RANGES
+        .lock()
+        .get(&address_space_id)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// `VM_DONTCOPY` ranges a fork child's region copy still holds, keyed by the
