@@ -1562,7 +1562,11 @@ pub(crate) struct FdReservation {
     active: bool,
     landlock_denied: u32,
     writer: Option<Arc<WriteCount>>,
+    kept: Option<Arc<KeptFile>>,
 }
+
+/// Where the file goes that a kernel-internal open opened ([`reserve_kept`]).
+pub(crate) type KeptFile = IrqSafeSpinLock<Option<FdEntry>>;
 
 impl FdReservation {
     /// `do_dentry_open`: the file `ops` on the superblock `active` is being opened
@@ -1589,7 +1593,13 @@ impl FdReservation {
         self.fd
     }
 
+    /// `None`: the file did not get the number. So it is for one that is kept
+    /// ([`reserve_kept`]).
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
+        if let Some(kept) = &self.kept {
+            *kept.lock() = Some(entry);
+            return None;
+        }
         let installed = with_table(self.task_id, |table| {
             table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
         })
@@ -1621,7 +1631,18 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         active: true,
         landlock_denied: 0,
         writer: None,
+        kept: None,
     })
+}
+
+/// [`reserve`] for an open whose file is for the kernel alone (`filp_open`): it
+/// goes to the second of the two and never has a descriptor, so that no thread
+/// can put another one in its place.
+pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>)> {
+    let kept = Arc::new(KeptFile::new(None));
+    let mut reservation = reserve(task_id)?;
+    reservation.kept = Some(Arc::clone(&kept));
+    Some((reservation, kept))
 }
 
 /// Install two descriptors that must both exist, or neither.
@@ -1805,11 +1826,11 @@ pub struct ConsoleFile;
 
 /// Whether a console read parked on tty `tty_id` should wake and re-run:
 /// that tty has input a read would consume (completed line-discipline input
-/// or bytes still queued by its device). An unknown id falls back to any
-/// console input.
-pub fn console_input_ready(tty_id: u32) -> bool {
+/// or bytes still queued by its device), or was hung up since it had been
+/// `hangups` times. An unknown id falls back to any console input.
+pub fn console_input_ready(tty_id: u32, hangups: u32) -> bool {
     match narf_filesystem::console_tty::port_by_id(tty_id) {
-        Some(port) => port.readable_bytes() > 0,
+        Some(port) => port.hangups() != hangups || port.readable_bytes() > 0,
         None => narf_input::pending_input() > 0,
     }
 }

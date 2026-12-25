@@ -4428,6 +4428,10 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.tty_write_lock()
     }
 
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
+    }
+
     fn tty_acquire_controlling(
         &self,
         arg: usize,
@@ -5431,7 +5435,7 @@ pub(crate) fn exec_commit(
     // do_clone3's vfork park. (Load succeeded above, so the exec is committed.)
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     vfork_child_release(task_to_pid_raw(task).unwrap_or(task));
-    exec_reset_exit_signal(task_to_pid_raw(task).unwrap_or(task));
+    exec_reset_exit_signals(task);
 
     // POSIX execve: reset caught signal handlers to SIG_DFL — their code
     // addresses belong to the old image. (Inherited e.g. via fork from a shell

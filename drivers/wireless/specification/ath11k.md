@@ -1475,7 +1475,9 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   Subsequent associated beacons compare WMM and MU-EDCA parameter-set counts
   as one generation and replay that identical ordered AC programming only on
   change; the counts are retained before malformed WMM records are rejected,
-  matching mac80211's no-retry behavior for a broken AP. A missing or invalid
+  matching mac80211's no-retry behavior for a broken AP. The beacon's event
+  only records the parameters; `Mac::poll` (and a running scan's slices) sends
+  the newest ones, as mac80211 does from its interface work. A missing or invalid
   association-response WMM parameter set leaves QoS enabled with defaults and
   disables later WMM beacon tracking, avoiding mac80211's known invalid/valid
   layout oscillation.
