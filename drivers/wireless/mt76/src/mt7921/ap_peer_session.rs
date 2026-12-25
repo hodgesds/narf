@@ -220,20 +220,15 @@ impl<B: Backend> Session<B> {
     pub(in crate::mt7921::firmware_transport) async fn ap_drain_packets(
         &mut self,
     ) -> Result<(), Error> {
-        self.settle_go_credit()?;
         while !self.data_pending.is_empty() {
             let completion = self
                 .wait(super::super::TIMEOUT_MS, |backend| {
                     backend.management_complete()
                 })
                 .await?;
-            // A home station entry (GO role) is credited to the home link.
-            let Some(completion) = self.retire_ap_completion(completion) else {
-                continue;
-            };
-            if completion.status != 0 {
-                return Err(Error::Rejected(completion.status));
-            }
+            // A home station entry (GO role) is credited to the home link. An
+            // AP frame is done whether or not its peer acknowledged it.
+            self.retire_ap_completion(completion);
         }
         Ok(())
     }

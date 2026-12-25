@@ -1560,7 +1560,10 @@ impl RenderFile {
                 let user_ptr = u64_at(&request, 0);
                 let user_size = u64_at(&request, 8);
                 let flags = u32_at(&request, 16);
-                let handle = self.gem.userptr(user_ptr, user_size, flags, user)?;
+                let has_read_only = info.platform.has_read_only_ptes();
+                let handle = self
+                    .gem
+                    .userptr(user_ptr, user_size, flags, has_read_only, user)?;
                 put32(&mut request, 20, handle);
                 user.write(arg, &request)
             }
@@ -4111,7 +4114,31 @@ pub(crate) mod tests {
             put64(&mut userptr_req, 8, 4096);
             put32(&mut userptr_req, 16, abi::I915_USERPTR_READ_ONLY);
             user.store(64, &userptr_req);
-            invoke(&file, &user, abi::GEM_USERPTR).map_err(|_| "ro userptr")?;
+            // Graphics 11 and 12 write through a read-only entry.
+            for platform in [
+                GtPlatform::Integrated(Generation::MeteorLake),
+                GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::TigerLake),
+                GtPlatform::Gen11(crate::intel_gpu_gt::Gen11Platform::IceLake),
+            ] {
+                let mut old = info(Generation::MeteorLake);
+                old.platform = platform;
+                if file.dispatch(&old, abi::GEM_USERPTR, 64, &user) != Some(Err(FsError::NoDevice))
+                {
+                    return Err("a read-only userptr must return ENODEV on graphics 11 and 12");
+                }
+            }
+            let mut gen9 = info(Generation::MeteorLake);
+            gen9.platform = GtPlatform::Gen9(crate::intel_gpu_gt::Gen9Platform::CometLake);
+            put32(&mut userptr_req, 16, abi::I915_USERPTR_UNSYNCHRONIZED);
+            user.store(64, &userptr_req);
+            if file.dispatch(&gen9, abi::GEM_USERPTR, 64, &user) != Some(Err(FsError::NoDevice)) {
+                return Err("an unsynchronized userptr must return ENODEV");
+            }
+            put32(&mut userptr_req, 16, abi::I915_USERPTR_READ_ONLY);
+            user.store(64, &userptr_req);
+            file.dispatch(&gen9, abi::GEM_USERPTR, 64, &user)
+                .expect("Intel command")
+                .map_err(|_| "ro userptr")?;
             let ro_handle = u32_at(&user.load(64, 24), 20);
             let ro_obj = file.gem.object(ro_handle).map_err(|_| "lookup ro")?;
             if !ro_obj.is_read_only() {

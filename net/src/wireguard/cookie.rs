@@ -183,7 +183,8 @@ impl CookieChecker {
     }
 
     /// The cookie reply to handshake message `msg` (whose sender index is
-    /// `receiver_index`) from `src`.
+    /// `receiver_index`) from `src`. `None` also until the random pool is
+    /// seeded (`get_random_bytes_wait`).
     pub fn create_reply(
         &mut self,
         msg: &[u8],
@@ -192,7 +193,9 @@ impl CookieChecker {
         now: u64,
     ) -> Option<[u8; REPLY_LEN]> {
         let mut nonce = [0u8; COOKIE_NONCE_LEN];
-        crate::ip_output::get_random_bytes(&mut nonce);
+        if !crate::ip_output::get_random_bytes_seeded(&mut nonce) {
+            return None;
+        }
         self.create_reply_with(msg, receiver_index, src, now, &nonce)
     }
 
