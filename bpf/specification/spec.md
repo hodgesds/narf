@@ -900,6 +900,10 @@ capability is asked at load and not at attach: attaching takes the program's
 descriptor. `PERF_EVENT_IOC_SET_BPF` takes only the types that see the
 system's events, `RAW_TRACEPOINT` and `TRACING`; another is `EINVAL`.
 
+`prog::set_unload_hook(fn(&BpfProg))` installs what is called with a program when
+its last reference goes, wherever that is; perf events hear of an unloaded program
+through it.
+
 **4.11 — The verifier fails closed.** Any construct it cannot prove safe is
 rejected. `VerifyError` carries an instruction index wherever one exists.
 

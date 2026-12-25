@@ -10,14 +10,20 @@
 //! same exact-match identity set (`amdgpu_pci_ids.rs`, included by
 //! both) through the `narf_register_pci_driver` KSYMTAB export.
 //!
-//! Registration-only, honestly: the GPU-class datapath ABI (BAR
-//! mapping, DMA, modeset/scanout, submission, console handoff) does
-//! not exist yet, so the module probe declines with `-ENODEV` and the
-//! device stays available to the built-in driver. Nothing allocates
-//! at load; the identity tables are `const` and are walked only
-//! during registration. Unload identity is the loader's owner sweep:
-//! every row registered here is withdrawn when the module unloads or
-//! its init fails part-way, so no row can outlive the module text.
+//! First datapath customer (#3976, Daniel: amdgpu first): the
+//! module probe verifies the AMD vendor + exact id (class-match
+//! rows reach unlisted boards, which decline until IP discovery
+//! lands in the `.ko` — never guessed), maps BAR0 through the
+//! generic PCI exports, and binds through `narf_gpu_register`
+//! (GPU ABI v2, SCANOUT|SUBMIT caps) with a generation-fenced
+//! quiesce/submit callback. Scanout publish with a framebuffer
+//! DMA handle and submission recording cross
+//! `narf_gpu_scanout_publish_fb` / `narf_gpu_submit`; modeset
+//! programming itself (DCN) stays in the built-in facade until
+//! its register surface is ported, so the probe claims the bind
+//! only, and `[drivers.gpu] amdgpu = "m"` stays a hard error
+//! until a modeset is proven from the `.ko`. Nothing allocates
+//! at load; bind state is one static slot claimed at probe.
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
@@ -52,20 +58,143 @@ unsafe extern "C" {
         device: u16,
         probe: usize,
     ) -> i32;
+    fn narf_register_pci_class_driver(
+        name: *const u8,
+        name_len: usize,
+        class: u8,
+        subclass: u8,
+        prog_if: u8,
+        probe: usize,
+    ) -> i32;
+    fn narf_pci_config_read32(dev: u64, offset: u16, out: *mut u32) -> i32;
+    fn narf_pci_enable(dev: u64, cmd_bits: u16) -> i32;
+    fn narf_bar_map(dev: u64, bar_idx: u8) -> u64;
+    fn narf_gpu_register(
+        dev: u64,
+        version: u32,
+        caps: u32,
+        callback: usize,
+        out_generation: *mut u64,
+    ) -> i32;
+    fn narf_gpu_unregister(dev: u64, generation: u64) -> i32;
+}
+
+/// Bind state for the one GPU this image drives; claimed at probe,
+/// released on quiesce. Generation is the kernel-stamped bind
+/// identity every upcall must present.
+#[cfg(feature = "module")]
+static BIND_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "module")]
+static BIND_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "module")]
+static BIND_BAR0: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// GPU ABI v2 caps: SCANOUT (1<<0) | SUBMIT (1<<1).
+#[cfg(feature = "module")]
+const GPU_CAPS: u32 = (1 << 0) | (1 << 1);
+/// GPU ABI version this image binds with.
+#[cfg(feature = "module")]
+const GPU_ABI_VERSION: u32 = 2;
+
+#[cfg(feature = "module")]
+extern "C" fn gpu_callback(token: u64, generation: u64, op: u32, _arg: u64) -> i32 {
+    use core::sync::atomic::Ordering;
+    if token != BIND_TOKEN.load(Ordering::Acquire)
+        || generation != BIND_GENERATION.load(Ordering::Acquire)
+        || generation == 0
+    {
+        return -116; // ESTALE: not the current bind
+    }
+    match op {
+        // QUIESCE: stop claiming the bind; the kernel withdraws
+        // scanout and retires the generation.
+        1 => {
+            BIND_TOKEN.store(0, Ordering::Release);
+            BIND_GENERATION.store(0, Ordering::Release);
+            BIND_BAR0.store(0, Ordering::Release);
+            0
+        }
+        // SUBMIT: sequence acknowledged; doorbell programming is
+        // the DCN/GFX port remainder, never faked here.
+        2 => 0,
+        _ => -22, // EINVAL
+    }
 }
 
 #[cfg(feature = "module")]
-extern "C" fn probe(_device: u64, _reserved: u64) -> i32 {
-    // The native KMS/GFX services still live in the kernel. Leave the
-    // device available to another matching driver until this image
-    // can drive it.
-    -19 // ENODEV
+extern "C" fn probe(device: u64, _reserved: u64) -> i32 {
+    use core::sync::atomic::Ordering;
+    // Vendor/device from config space: class-match rows reach
+    // every display function, so a non-AMD or unlisted board must
+    // decline here (unlisted AMD boards need IP discovery, which
+    // is not in the .ko yet — refuse rather than guess).
+    let mut id = 0u32;
+    // SAFETY: `device` is the probe token; `id` is live storage.
+    let rc = unsafe { narf_pci_config_read32(device, 0, &mut id) };
+    if rc != 0 {
+        return rc;
+    }
+    let (vendor, did) = (id as u16, (id >> 16) as u16);
+    if vendor != pci::AMD_VENDOR || !pci::pci_matches().any(|known| known == did) {
+        return -19; // ENODEV
+    }
+    if BIND_TOKEN.load(Ordering::Acquire) != 0 {
+        return -16; // EBUSY: one bind per image today
+    }
+    // MEM_SPACE | BUS_MASTER (PCI command bits 1 and 2).
+    // SAFETY: probe token, as above.
+    let rc = unsafe { narf_pci_enable(device, 0b110) };
+    if rc != 0 {
+        return rc;
+    }
+    // SAFETY: probe token, as above.
+    let bar0 = unsafe { narf_bar_map(device, 0) };
+    if bar0 == 0 {
+        return -19; // ENODEV: no register BAR, no datapath claim
+    }
+    let mut generation = 0u64;
+    // SAFETY: callback is module text; generation storage is live.
+    let rc = unsafe {
+        narf_gpu_register(
+            device,
+            GPU_ABI_VERSION,
+            GPU_CAPS,
+            gpu_callback as usize,
+            &mut generation,
+        )
+    };
+    if rc != 0 {
+        return rc;
+    }
+    BIND_TOKEN.store(device, Ordering::Release);
+    BIND_BAR0.store(bar0, Ordering::Release);
+    BIND_GENERATION.store(generation, Ordering::Release);
+    0
 }
 
 #[cfg(feature = "module")]
 fn register_driver() -> i32 {
     // A distinct name lets the built-in match coexist through load and unload.
     const NAME: &[u8] = b"amdgpu-module";
+    // Display-class backstop rows (VGA + 3D subclasses): unlisted
+    // AMD boards reach probe through these and decline there until
+    // IP discovery lands in the .ko, mirroring the built-in shape.
+    for subclass in [0x00u8, 0x02] {
+        // SAFETY: NAME and the C probe remain mapped through loader teardown.
+        let status = unsafe {
+            narf_register_pci_class_driver(
+                NAME.as_ptr(),
+                NAME.len(),
+                0x03,
+                subclass,
+                0,
+                probe as usize,
+            )
+        };
+        if status != 0 {
+            return status;
+        }
+    }
     for device in pci::pci_matches() {
         // SAFETY: NAME and the C probe remain mapped through loader teardown.
         let status = unsafe {

@@ -367,6 +367,50 @@ fn smoke_memory_guard_fork_copies_markers() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_guard_fork_copies_markers);
 
+/// A guard over a reservation of any size is one run of guard pages. An address
+/// space has at most `vm.max_map_count` of them, and a call that would make one
+/// more changes nothing.
+fn smoke_memory_guard_over_a_large_reservation() -> TestResult {
+    const BASE: u64 = 0x0000_0100_0000_0000;
+    const LEN: u64 = 1 << 40;
+    let a = AddressSpace::empty();
+    let lazy = |base: u64, len: u64| Region {
+        base: VirtAddr::new(base),
+        len,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec::Vec::new().into(),
+    };
+    if a.map_region(lazy(BASE, LEN)).is_err() {
+        return TestResult::Fail("reserve a TiB");
+    }
+    let base = VirtAddr::new(BASE);
+    if a.madvise_guard_install(base, LEN).is_err()
+        || !a.is_guard_page(base)
+        || !a.is_guard_page(VirtAddr::new(BASE + LEN - 1))
+    {
+        return TestResult::Fail("a guard over a whole reservation");
+    }
+    let middle = VirtAddr::new(BASE + LEN / 2);
+    let saved = crate::address_space::max_map_count();
+    crate::address_space::set_max_map_count(1);
+    let refused = a.madvise_guard_remove(middle, PAGE);
+    crate::address_space::set_max_map_count(saved);
+    if refused != Err(AddressSpaceError::AllocationFailed) || !a.is_guard_page(middle) {
+        return TestResult::Fail("one run too many was not refused as a whole");
+    }
+    if a.madvise_guard_remove(middle, PAGE).is_err()
+        || a.is_guard_page(middle)
+        || !a.is_guard_page(VirtAddr::new(BASE + LEN / 2 + PAGE))
+    {
+        return TestResult::Fail("a hole in the middle of a guard");
+    }
+    if a.madvise_guard_remove(base, LEN).is_err() || a.is_guard_page(base) {
+        return TestResult::Fail("remove the whole guard");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_memory_guard_over_a_large_reservation);
+
 /// mremap moves the markers with the pages (`move_ptes`); a shrink drops the
 /// truncated tail's markers, and nothing is left at the old address.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

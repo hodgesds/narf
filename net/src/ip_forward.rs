@@ -78,7 +78,7 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, None)
+    try_forward_from(net_ns_id, iface_in, packet, None, 0)
 }
 
 /// [`try_forward`] for a packet whose RX queue the driver recorded
@@ -86,12 +86,15 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
 /// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
 /// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
 /// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
-/// `ip_forward_update_priority` default).
+/// `ip_forward_update_priority` default). A datagram that was reassembled
+/// here has the length of its largest fragment as `frag_max_size`, any other
+/// 0.
 pub fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
     rx_queue: Option<u16>,
+    frag_max_size: usize,
 ) -> bool {
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
@@ -179,8 +182,14 @@ pub fn try_forward_from(
     // so the sender is told the next-hop MTU — `ip_exceeds_mtu` gates on
     // exactly that bit, and this is the reply path-MTU discovery depends on.
     // Without DF the packet is fragmented at send time instead.
+    // A datagram that was reassembled here leaves in fragments again, so it is
+    // the largest of those it came in that has to fit.
     let df = u16::from_be_bytes([packet[FRAG_OFF], packet[FRAG_OFF + 1]]) & IP_DF != 0;
-    if packet.len() > egress.mtu as usize && df {
+    let largest = match frag_max_size {
+        0 => packet.len(),
+        largest => largest,
+    };
+    if largest > egress.mtu as usize && df {
         if icmp_ok {
             send_icmp_error(
                 net_ns_id,
@@ -278,7 +287,7 @@ pub fn try_forward_from(
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned, info);
+                send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
             }
         }),
     );
@@ -334,13 +343,16 @@ pub(crate) fn icmp_error_permitted(packet: &[u8], ihl: usize) -> bool {
 /// fragmenter: the incoming offset is the base each piece's offset is added
 /// to, and an incoming More Fragments bit forces MF on every piece. Options
 /// without the copied bit are kept only in the first fragment
-/// (`ip_options_fragment`).
+/// (`ip_options_fragment`). A datagram that was reassembled here
+/// (`frag_max_size` not 0) leaves as it came, in fragments
+/// ([`crate::ip_output::ip_refragment`]).
 fn send_ipv4(
     net_ns_id: u64,
     egress: &iface::NetIfaceSnapshot,
     dst_mac: [u8; 6],
     packet: &[u8],
     info: iface::TxSkbInfo,
+    frag_max_size: usize,
 ) {
     // A forwarded skb has no socket: `ip_skb_dst_mtu` takes the route MTU
     // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
@@ -348,7 +360,7 @@ fn send_ipv4(
     // A packet that leaves whole is written straight into a buffer of the
     // egress queue's zero-copy pool and sent owned; a fragmented one is
     // built in memory.
-    if packet.len() <= mtu as usize {
+    if packet.len() <= mtu as usize && frag_max_size == 0 {
         let mut probe = [0u8; 58];
         write_eth_header(&mut probe, dst_mac, egress.mac, ETHERTYPE_IPV4);
         let head = packet.len().min(probe.len() - ETH_HDR_LEN);
@@ -362,9 +374,12 @@ fn send_ipv4(
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + packet.len()];
     write_eth_header(&mut frame, dst_mac, egress.mac, ETHERTYPE_IPV4);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
-    let _ = crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, false, |f| {
-        egress.xmit_meta_info(f, crate::TxMeta::plain(), info)
-    });
+    let output = |f: &[u8]| egress.xmit_meta_info(f, crate::TxMeta::plain(), info);
+    let _ = if frag_max_size != 0 {
+        crate::ip_output::ip_refragment(net_ns_id, &frame, ETH_HDR_LEN, mtu, frag_max_size, output)
+    } else {
+        crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, false, output)
+    };
 }
 
 /// Send an ICMP error built by `pkt_icmp_extra` back to `dst`.
@@ -436,6 +451,12 @@ fn send_icmp_error_with(
     );
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
+    // `icmp_push_reply` → `ip_local_out`, `ip_output`.
+    let packet = &mut frame[ETH_HDR_LEN..];
+    let verdict = crate::tcp_stack::nf_tx_filter_in(net_ns_id, &egress.name, packet);
+    if verdict != crate::netfilter::Verdict::Accept {
+        return;
+    }
     let len = frame.len();
     let name = egress.name.clone();
     crate::tcp_stack::neigh_output_on(
@@ -758,8 +779,7 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     use crate::ipv6::route::NextHop;
     use crate::ipv6_stack::Icmp6ErrorKind;
 
-    let forwarding = narf_lib::sysctl::ipv6::device_forwarding(iface_in);
-    if !forwarding || packet.len() < 40 || packet[0] >> 4 != 6 {
+    if packet.len() < 40 || packet[0] >> 4 != 6 {
         return false;
     }
     let mut src = [0u8; 16];
@@ -767,7 +787,15 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
     // `ip6_rcv_core` drops these ahead of the routing decision.
-    if crate::ip_local::is_loopback_martian6(iface_in, &src, &dst) {
+    if crate::ip_local::is_martian6(iface_in, &src, &dst) {
+        return false;
+    }
+    // `ipv6_rcv`: the first hook comes before the routing decision.
+    let first = [crate::netfilter::HookPoint::PreRouting];
+    if !crate::netfilter::ipv6_passes(net_ns_id, &first, iface_in, "", packet) {
+        return false;
+    }
+    if !narf_lib::sysctl::ipv6::device_forwarding(iface_in) {
         return false;
     }
     // Multicast destinations are never unicast-forwarded and a
@@ -823,6 +851,25 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
             true
         }
         Ip6ForwardDecision::Forward { hop_limit } => {
+            // `ip6_forward` and `ip6_output` show the hooks the packet as it
+            // leaves.
+            if crate::netfilter::filter::meets_ipv6(net_ns_id) {
+                let mut leaving = packet.to_vec();
+                leaving[7] = hop_limit;
+                let points = [
+                    crate::netfilter::HookPoint::Forward,
+                    crate::netfilter::HookPoint::PostRouting,
+                ];
+                if !crate::netfilter::ipv6_passes(
+                    net_ns_id,
+                    &points,
+                    iface_in,
+                    &egress_name,
+                    &leaving,
+                ) {
+                    return true;
+                }
+            }
             let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
             let Some(frame) =
                 ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)

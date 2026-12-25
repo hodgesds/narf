@@ -63,8 +63,8 @@
 //!
 //! `mmap`, `PERF_EVENT_IOC_SET_OUTPUT` on both of its events, and the last
 //! unmap hold the event's `mmap_mutex`, a sleeping lock, as Linux does. The
-//! last unmap can run where nothing may sleep (NARF's VMA transaction is a
-//! spinlock, where Linux's `mmap_lock` is a sleeping one), so it only tries
+//! last unmap can run where nothing may sleep (where an address space's last
+//! reference drops), so it only tries
 //! the mutex: when that is held, it marks the ring closing and the holder
 //! takes the ring off before it lets the mutex go ([`MmapMutexGuard`]).
 //! Under the mutex a ring whose last mapping is gone is treated as gone, as
@@ -90,6 +90,7 @@ use narf_filesystem::{FileOps, FsError, MmapBacking, MmapLifetime};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
 use super::{
     as_perf_event, OutputTarget, PerfEventFile, PerfRing, RecordIdentity, RecordPush,
@@ -101,6 +102,48 @@ use super::{
 use crate::locked_vm::{self, UserStruct};
 
 const PAGE_SHIFT: u32 = 12;
+
+/// The largest ring whose frames are freed with interrupts masked, in pages.
+const FREE_MASKED_PAGES: usize = 256;
+/// The frames of larger rings that lost their last reference where interrupts
+/// are masked, for [`RING_FREE_WORK`].
+static RINGS_TO_FREE: IrqSafeSpinLock<Vec<Vec<narf_memory::PhysFrame>>> =
+    IrqSafeSpinLock::new(Vec::new());
+static RING_FREE_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(ring_free_work));
+
+/// `rb_free`, for the frames of a ring nothing refers to. The last reference
+/// mostly goes with the last mapping, in the task that unmaps it, and the
+/// frames go back there. Linux's `ring_buffer_put` always leaves them to
+/// `call_rcu`, because a record may be on its way into the ring under
+/// `rcu_read_lock`; here a writer holds the event's slot, and so the ring.
+pub(super) fn free_ring_frames(frames: Vec<narf_memory::PhysFrame>) {
+    if frames.len() > FREE_MASKED_PAGES && !narf_arch::interrupts_enabled() {
+        let mut waiting = RINGS_TO_FREE.lock();
+        if waiting.try_reserve(1).is_ok() {
+            waiting.push(frames);
+            drop(waiting);
+            // SAFETY: a static work, which is never freed. One that is pending
+            // finds these frames too.
+            let _ = unsafe { schedule_work(&RING_FREE_WORK) };
+            return;
+        }
+    }
+    free_frames(&frames);
+}
+
+fn free_frames(frames: &[narf_memory::PhysFrame]) {
+    for batch in frames.chunks(64) {
+        narf_memory::frame::free_frame_batch(batch);
+    }
+}
+
+/// `rb_free_rcu`.
+fn ring_free_work(_: WorkRef) {
+    let rings = core::mem::take(&mut *RINGS_TO_FREE.lock());
+    for frames in rings {
+        free_frames(&frames);
+    }
+}
 
 /// The most data pages a ring may have, and Linux's limit too, though Linux
 /// states it nowhere: `rb_alloc` (`kernel/events/ring_buffer.c`) keeps the
@@ -151,6 +194,13 @@ impl MmapState {
     /// The slot, under its spinlock.
     pub(super) fn lock(&self) -> narf_lib::sync::IrqSafeSpinLockGuard<'_, Option<PerfMmap>> {
         self.slot.lock()
+    }
+
+    /// [`Self::lock`], if nothing has it.
+    pub(super) fn try_lock(
+        &self,
+    ) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'_, Option<PerfMmap>>> {
+        self.slot.try_lock()
     }
 
     /// `perf_mmap_close` after `refcount_dec_and_mutex_lock`, with the mutex
@@ -982,7 +1032,10 @@ impl PerfRing {
             let poll = self.poll.load(Ordering::Acquire);
             cell.set(poll, 0);
             cell.notify(
-                narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR,
+                narf_filesystem::POLL_IN
+                    | narf_filesystem::POLL_RDNORM
+                    | narf_filesystem::POLL_HUP
+                    | narf_filesystem::POLL_ERR,
             );
         }
     }
@@ -991,8 +1044,9 @@ impl PerfRing {
 /// An event that has just lost its ring polls `EPOLLHUP` until it has
 /// another; wake its waiters to see that.
 fn wake_detached(cell: &Readiness) {
-    cell.set(narf_filesystem::POLL_HUP, narf_filesystem::POLL_IN);
-    cell.notify(narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR);
+    const TAKEN: u32 = narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+    cell.set(narf_filesystem::POLL_HUP, TAKEN);
+    cell.notify(TAKEN | narf_filesystem::POLL_HUP | narf_filesystem::POLL_ERR);
 }
 
 /// Run `body` holding the `mmap_mutex` of the perf event at `fd` of the

@@ -185,8 +185,9 @@ pub mod tpm;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
-pub mod tpm_slot_conversation;
 pub mod vendor_hwmon;
+/// The Virtual Machine Generation ID: whether this machine is a copy.
+pub mod vmgenid;
 pub mod watchdog_dt;
 /// Vendor WMI hotkey dispatch — Dell, HP, and Lenovo laptop Fn-key
 /// events delivered through ACPI WMI event GUIDs.
@@ -302,6 +303,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     pvpanic::register_initcalls();
+    vmgenid::register_initcalls();
     // `pmc_core_probe` (Intel TGL/ADL/RPL): PWRMBASE and `pmc_core/`.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Device, "intel-pmc-core", || {

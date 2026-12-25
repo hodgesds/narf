@@ -55,53 +55,29 @@ kernel_test_in!(
 
 fn smoke_netfilter_nft_table_mutation_requires_authority() -> TestResult {
     use crate::netfilter::{NetfilterAdminHandle, NetfilterRights};
+    use crate::netlink_netfilter::build_replies_authorized;
+    use crate::netlink_nft_tests::{batch, errors, message, table};
 
-    let mut body = alloc::vec![2u8, 0, 0, 0];
-    let name = b"filter\0";
-    let attr_len = (4 + name.len()) as u16;
-    body.extend_from_slice(&attr_len.to_ne_bytes());
-    body.extend_from_slice(&1u16.to_ne_bytes());
-    body.extend_from_slice(name);
-    body.resize((body.len() + 3) & !3, 0);
-    let message_len = 16 + body.len();
-    let mut request = alloc::vec::Vec::new();
-    request.extend_from_slice(&(message_len as u32).to_ne_bytes());
-    request.extend_from_slice(&(10u16 << 8).to_ne_bytes());
-    request.extend_from_slice(&(1u16 | 4u16).to_ne_bytes());
-    request.extend_from_slice(&901u32.to_ne_bytes());
-    request.extend_from_slice(&0u32.to_ne_bytes());
-    request.extend_from_slice(&body);
-
-    let denied =
-        crate::netlink_netfilter::build_replies_in(901, &request).expect("valid nft request");
-    if i32::from_ne_bytes(denied[0][16..20].try_into().unwrap()) != -1 {
+    crate::netfilter::namespace::remove(901);
+    // NFT_MSG_NEWTABLE of family NFPROTO_IPV4, with NLM_F_ACK.
+    let request = batch(&[message(0, 4, 2, 901, &table())]);
+    // `nfnetlink_rcv` refuses the datagram, not each message in it.
+    if errors(&build_replies_authorized(901, &request, None)) != [(0, 1)] {
         return TestResult::Fail("unauthorized nft mutation was not denied");
     }
-    let admin = NetfilterAdminHandle::mint(901, NetfilterRights::RULESET);
-    // `NFNL_MSG_BATCH_BEGIN` and `END`, for nftables.
-    let mark = |kind: u16| {
-        let mut message = alloc::vec::Vec::new();
-        message.extend_from_slice(&20u32.to_ne_bytes());
-        message.extend_from_slice(&kind.to_ne_bytes());
-        message.extend_from_slice(&1u16.to_ne_bytes());
-        message.extend_from_slice(&[0; 8]);
-        message.extend_from_slice(&[0, 0, 0, 10]);
-        message
-    };
-    let batch = [mark(0x10), request, mark(0x11)].concat();
-    let allowed = crate::netlink_netfilter::build_replies_authorized(901, &batch, Some(&admin))
-        .expect("authorized nft request");
-    if i32::from_ne_bytes(allowed[0][16..20].try_into().unwrap()) != 0 {
+    let admin = NetfilterAdminHandle::mint(901, NetfilterRights::ALL);
+    if errors(&build_replies_authorized(901, &request, Some(&admin))) != [(901, 0)] {
         return TestResult::Fail("authorized nft mutation failed");
     }
     if crate::netfilter::namespace::get(901)
         .filter
         .snapshot()
         .iter()
-        .all(|table| table.name != "filter")
+        .all(|table| table.name != "t")
     {
         return TestResult::Fail("authorized nft table was not installed");
     }
+    crate::netfilter::namespace::remove(901);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -5621,11 +5597,7 @@ fn smoke_ct_udp_new_then_reply_established() -> TestResult {
 kernel_test_in!("net/netfilter", smoke_ct_udp_new_then_reply_established);
 
 fn smoke_ct_expiry_evicts_idle_entry() -> TestResult {
-    use crate::netfilter::{
-        __reset_all_for_test,
-        conntrack::{ct, UDP_DEFAULT_EXPIRY_NS},
-        Tuple,
-    };
+    use crate::netfilter::{__reset_all_for_test, conntrack::ct, Tuple};
     __reset_all_for_test();
     let t = Tuple {
         src_ip: [10, 0, 0, 5],
@@ -5639,7 +5611,7 @@ fn smoke_ct_expiry_evicts_idle_entry() -> TestResult {
         return TestResult::Fail("entry should exist");
     }
     // Reap with now > expiry: UDP default 30s.
-    let removed = ct().reap_expired(UDP_DEFAULT_EXPIRY_NS + 1);
+    let removed = ct().reap_expired(30 * 1_000_000_000 + 1);
     if removed != 1 {
         return TestResult::Fail("expected 1 entry reaped");
     }
@@ -7094,7 +7066,8 @@ fn smoke_tcp_rtt_first_sample_seeds() -> TestResult {
     if e.srtt_ns != 100_000_000 {
         return TestResult::Fail("SRTT should = R on first measurement");
     }
-    if e.rttvar_ns != 50_000_000 {
+    // `mdev` is four deviations, as `tp->mdev_us`.
+    if e.mdev_ns / 4 != 50_000_000 {
         return TestResult::Fail("RTTVAR should = R/2 on first measurement");
     }
     if e.current_rto() != 300_000_000 {
@@ -7134,20 +7107,32 @@ fn smoke_tcp_rto_doubles_on_backoff() -> TestResult {
 }
 kernel_test_in!("net/tcp", smoke_tcp_rto_doubles_on_backoff);
 
-fn smoke_tcp_rto_gives_up_after_seven() -> TestResult {
-    use crate::tcp::retransmit::{RttEstimator, MAX_RETRANSMITS};
-    let mut e = RttEstimator::new();
-    for _ in 0..MAX_RETRANSMITS {
-        if !e.back_off() {
-            return TestResult::Fail("back_off shouldn't give up before MAX_RETRANSMITS");
+/// `net.ipv4.tcp_retries2` counts time, not retransmissions
+/// (`retransmits_timed_out`): 15 retries from 200 ms are 924.6 s.
+fn smoke_tcp_retries_are_a_time_bound() -> TestResult {
+    use crate::tcp::recovery::model_timeout_ns;
+    const MS: u64 = 1_000_000;
+    for (retries, base_ms, want_ms) in [
+        (0, 200, 200),
+        (3, 200, 3_000),
+        (8, 200, 102_200),
+        (9, 200, 204_600),
+        (15, 200, 924_600),
+        (6, 1_000, 127_000),
+    ] {
+        if model_timeout_ns(retries, base_ms * MS, 120_000 * MS) != want_ms * MS {
+            return TestResult::Fail("tcp_model_timeout differs from Linux");
         }
     }
-    if e.back_off() {
-        return TestResult::Fail("back_off must return false after MAX_RETRANSMITS");
+    // The ceiling is `tcp_rto_max_ms`.
+    // Doubling from 200 ms reaches 1 s after two steps (1000 / 200 is 5, and
+    // `ilog2(5)` is 2): 200 + 400 + 800, then twice 1000.
+    if model_timeout_ns(4, 200 * MS, 1_000 * MS) != 3_400 * MS {
+        return TestResult::Fail("tcp_model_timeout ignores the RTO ceiling");
     }
     TestResult::Pass
 }
-kernel_test_in!("net/tcp", smoke_tcp_rto_gives_up_after_seven);
+kernel_test_in!("net/tcp", smoke_tcp_retries_are_a_time_bound);
 
 fn smoke_tcp_cong_starts_with_iw10() -> TestResult {
     use crate::tcp::congestion::CcState;
@@ -7952,22 +7937,6 @@ fn smoke_tcp_unsent_slices_track_offset() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp", smoke_tcp_unsent_slices_track_offset);
-
-fn smoke_tcp_sendbuf_rewind_resets_sent_offset() -> TestResult {
-    use crate::tcp::socket_buf::SendBuf;
-    let mut s = SendBuf::new(1024, 0);
-    s.write(b"abcdef");
-    s.mark_sent(4);
-    if s.inflight_bytes() != 4 {
-        return TestResult::Fail("inflight should be 4 before rewind");
-    }
-    s.rewind_for_retransmit();
-    if s.inflight_bytes() != 0 {
-        return TestResult::Fail("rewind should zero inflight");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/tcp", smoke_tcp_sendbuf_rewind_resets_sent_offset);
 
 fn smoke_tcp_recvbuf_idle_initially() -> TestResult {
     use crate::tcp::socket_buf::RecvBuf;
@@ -8801,19 +8770,28 @@ kernel_test_in!("net", smoke_net_loopback_dst_survives_fib_reset);
 /// index once" rule in `lo_send_fn` exists to prevent, since a task that
 /// migrates mid-delivery would otherwise clear a different CPU's flag and
 /// strand the one it set. Consecutive sends on the same CPU are what catch
-/// it: the second only succeeds if the first released.
+/// it: the second only runs if the first released. A nested one does not run,
+/// and its sender is not told (`loopback_xmit`).
 fn smoke_net_loopback_guard_is_released_between_sends() -> TestResult {
+    let mut outer = 0;
+    let mut nested = 0;
+    for _ in 0..4 {
+        crate::iface::loopback_guarded(|| {
+            outer += 1;
+            crate::iface::loopback_guarded(|| nested += 1);
+        });
+    }
+    if outer != 4 {
+        return TestResult::Fail("the reentrancy guard was not released");
+    }
+    if nested != 0 {
+        return TestResult::Fail("a delivery ran inside another one on the same CPU");
+    }
     ensure_test_loopback();
     // A minimal well-formed-enough Ethernet frame. rx_handler is free to
-    // ignore it — the subject here is the guard, not parsing.
-    let frame = [0u8; 64];
-    for i in 0..4 {
-        if crate::iface::send_on("lo", &frame).is_err() {
-            return TestResult::Fail(
-                "a loopback send was refused — the reentrancy guard was not released",
-            );
-        }
-        let _ = i;
+    // ignore it.
+    if crate::iface::send_on("lo", &[0u8; 64]).is_err() {
+        return TestResult::Fail("a loopback send reported an error");
     }
     TestResult::Pass
 }

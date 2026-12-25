@@ -286,3 +286,24 @@ pub fn __reset_rt_throttle() {
     RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, Ordering::Relaxed);
     RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, Ordering::Relaxed);
 }
+
+/// `sysctl_sched_cfs_bandwidth_slice` default (Linux `kernel/sched/fair.c`).
+pub const DEFAULT_CFS_BANDWIDTH_SLICE_US: u64 = 5_000;
+
+static CFS_BANDWIDTH_SLICE_US: AtomicU64 = AtomicU64::new(DEFAULT_CFS_BANDWIDTH_SLICE_US);
+
+/// `kernel.sched_cfs_bandwidth_slice_us`: the CPU time that one run takes from
+/// a `cpu.max` pool at once.
+pub fn cfs_bandwidth_slice_us() -> u64 {
+    CFS_BANDWIDTH_SLICE_US.load(Ordering::Relaxed)
+}
+
+/// Store `sched_cfs_bandwidth_slice_us`, 1 to `INT_MAX` (`proc_dointvec_minmax`).
+/// Anything else is refused (`false`, no state change).
+pub fn set_cfs_bandwidth_slice_us(us: u64) -> bool {
+    if us == 0 || i32::try_from(us).is_err() {
+        return false;
+    }
+    CFS_BANDWIDTH_SLICE_US.store(us, Ordering::Relaxed);
+    true
+}

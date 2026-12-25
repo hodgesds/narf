@@ -1166,7 +1166,7 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
             let config = CgroupCpuConfig {
                 weight: 500,
                 idle: false,
-                quotas: [0, 0, 0, 0],
+                quota: 0,
                 key: OUTER_PID,
                 tid_key: 0,
             };
@@ -1186,7 +1186,7 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
             let config = CgroupCpuConfig {
                 weight: 500,
                 idle: true,
-                quotas: [GROUP, 0, 0, 0],
+                quota: GROUP,
                 key: OUTER_PID,
                 tid_key: 0,
             };
@@ -1217,21 +1217,41 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
             if !folded {
                 return TestResult::Fail("sibling thread did not fold the process config");
             }
-            // Quota: charging one full quota throttles the group; the
-            // next period replenishes it.
-            let now = narf_time::now_cycles();
+            // Quota: a run of one full quota throttles the group; the
+            // next period replenishes it. `cpu.max` does not hold the FIFO
+            // task, whose class has a bandwidth of its own.
             let quota_cycles = narf_time::ns_to_cycles(1_000_000);
             let mut throttled = false;
             let mut replenished = false;
+            let mut fifo_held = false;
+            let mut kernel_held = false;
             for q in crate::READY.iter() {
                 let g = q.lock();
+                // No other CPU looks at these slots later than this.
+                let now = narf_time::now_cycles();
                 if let Some(dq) = g.as_ref() {
-                    if let Some(slot) = dq.iter().find(|s| s.id == main) {
-                        crate::cgroup::charge_cgroup_cpu(slot, quota_cycles, now);
+                    fifo_held |= dq
+                        .iter()
+                        .filter(|slot| slot.id == main)
+                        .any(|slot| crate::cgroup::cgroup_quota_view(slot, now).is_some());
+                    if let Some(slot) = dq.iter().find(|s| s.id == thread) {
+                        if let Some(slice) = crate::cgroup::take_quota_slice(slot, now) {
+                            slice.settle(quota_cycles, now);
+                        }
                         throttled = crate::cgroup::cgroup_quota_view(slot, now).is_some_and(|v| {
                             v.eligibility == crate::BudgetEligibility::Throttled
                                 && v.replenish_at_cycles.is_some_and(|at| at > now)
                         });
+                        // One that stopped inside the kernel goes on to its return
+                        // to user mode, and is not held before that.
+                        slot.awake
+                            .at_user
+                            .store(false, core::sync::atomic::Ordering::Release);
+                        kernel_held |= crate::cgroup::cgroup_quota_view(slot, now).is_some()
+                            || crate::cgroup::cgroup_quota_exhausted_hint(slot, now);
+                        slot.awake
+                            .at_user
+                            .store(true, core::sync::atomic::Ordering::Release);
                         // Placement's look at the same group agrees.
                         let later = now.saturating_add(narf_time::ns_to_cycles(100_000_000));
                         throttled &= crate::cgroup::cgroup_quota_exhausted_hint(slot, now)
@@ -1246,6 +1266,12 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
             }
             if !throttled || !replenished {
                 return TestResult::Fail("cpu.max quota did not throttle/replenish");
+            }
+            if kernel_held {
+                return TestResult::Fail("cpu.max held a task inside the kernel");
+            }
+            if fifo_held {
+                return TestResult::Fail("cpu.max of the fair class held a FIFO task");
             }
             if crate::cgroup_quota_stats(GROUP).nr_throttled == 0 {
                 return TestResult::Fail("quota group recorded no throttling");
@@ -1275,6 +1301,369 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
 kernel_test_in!(
     "scheduler",
     smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority
+);
+
+/// Publish quota groups of 100 ms periods and `quotas_us`, each below the one
+/// before it, run `body` with the ids and withdraw them.
+#[cfg(feature = "cgroup")]
+fn with_quota_groups(
+    quotas_us: &[u64],
+    body: impl FnOnce(&[u64]) -> Result<(), &'static str>,
+) -> TestResult {
+    const FIRST: u64 = 0x3711_0100;
+    let _ = crate::tunables::set_cfs_bandwidth_slice_us(
+        crate::tunables::DEFAULT_CFS_BANDWIDTH_SLICE_US,
+    );
+    let ids: alloc::vec::Vec<u64> = (FIRST..).take(quotas_us.len()).collect();
+    let mut parent = 0;
+    for (&id, &quota) in ids.iter().zip(quotas_us) {
+        crate::set_cgroup_quota_group(id, Some(quota), 100_000, 0);
+        crate::link_cgroup_quota_groups(&[(id, parent)]);
+        parent = id;
+    }
+    let result = body(&ids);
+    for id in ids {
+        crate::set_cgroup_quota_group(id, None, 0, 0);
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+
+/// What a member of the group `id` finds at `now`, and the slice it takes.
+#[cfg(feature = "cgroup")]
+fn quota_view(id: u64, now: u64) -> Result<crate::BudgetView, &'static str> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    // Two looks at the same moment hear the same, so each one is a cycle later.
+    static LOOKS: AtomicU64 = AtomicU64::new(1);
+    let now = now + LOOKS.fetch_add(1, Ordering::Relaxed);
+    let group = crate::cgroup::quota_group(id).ok_or("the group is not there")?;
+    Ok(crate::cgroup::quota_view(&group, now))
+}
+#[cfg(feature = "cgroup")]
+fn quota_slice(id: u64, now: u64) -> Result<crate::cgroup::QuotaSlice, &'static str> {
+    let group = crate::cgroup::quota_group(id).ok_or("the group is not there")?;
+    Ok(crate::cgroup::QuotaSlice::take(&group, now))
+}
+
+/// A run takes its time from every quota group above it, so an outer limit
+/// holds however many smaller ones there are below.
+#[cfg(feature = "cgroup")]
+fn smoke_scheduler_cpu_max_outer_limit_holds_below_others() -> TestResult {
+    use crate::BudgetEligibility::{Eligible, Throttled};
+
+    // The outermost has the most. Two subtrees share it.
+    with_quota_groups(&[12_000, 9_000, 8_000, 8_000, 8_000, 8_000], |ids| {
+        let ms = |ms: u64| narf_time::ns_to_cycles(ms * 1_000_000);
+        let (outer, leaf) = (ids[0], ids[5]);
+        // The other subtree: one level, right below the outermost.
+        let other = ids[5] + 1;
+        crate::set_cgroup_quota_group(other, Some(9_000), 100_000, 0);
+        crate::link_cgroup_quota_groups(&[(other, outer)]);
+        let now = narf_time::now_cycles();
+        let run = |group: u64, length: u64| -> Result<(), &'static str> {
+            let slice = quota_slice(group, now)?;
+            slice.settle(length, now);
+            Ok(())
+        };
+        let result = (|| {
+            run(leaf, ms(5))?;
+            run(other, ms(5))?;
+            if quota_view(leaf, now)?.eligibility != Eligible
+                || quota_view(other, now)?.remaining_cycles > ms(3)
+            {
+                return Err("the time of one subtree was not taken from the limit of both");
+            }
+            run(other, ms(3))?;
+            if quota_view(leaf, now)?.eligibility != Throttled
+                || quota_view(other, now)?.eligibility != Throttled
+            {
+                return Err("an outer limit that is used up let its subtrees run");
+            }
+            if quota_view(leaf, now + ms(101))?.eligibility != Eligible {
+                return Err("the next period did not bring time");
+            }
+            Ok(())
+        })();
+        crate::set_cgroup_quota_group(other, None, 0, 0);
+        result
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpu_max_outer_limit_holds_below_others
+);
+
+/// Runs on several CPUs take their time before they start, so together they
+/// have one quota; what one leaves comes back, and what it runs beyond its
+/// slice is paid by the periods after.
+#[cfg(feature = "cgroup")]
+fn smoke_scheduler_cpu_max_is_shared_by_all_cpus() -> TestResult {
+    use crate::BudgetEligibility::{Eligible, Throttled};
+
+    with_quota_groups(&[10_000], |ids| {
+        let ms = |ms: u64| narf_time::ns_to_cycles(ms * 1_000_000);
+        let group = ids[0];
+        let now = narf_time::now_cycles();
+        let take = || quota_slice(group, now);
+        // The rounding of a conversion.
+        let near = |cycles: u64, want: u64| cycles.abs_diff(want) <= 16;
+        let (first, second, third) = (take()?, take()?, take()?);
+        if !near(first.view().remaining_cycles, ms(5))
+            || !near(second.view().remaining_cycles, ms(5))
+            || !near(third.view().remaining_cycles, 0)
+        {
+            return Err("three runs at once got more than one quota");
+        }
+        if first.is_empty() || !third.is_empty() {
+            return Err("a slice does not say whether it holds time");
+        }
+        let view = quota_view(group, now)?;
+        if view.eligibility != Throttled
+            || view.replenish_at_cycles.is_none_or(|at| at > now + ms(6))
+        {
+            return Err("a run waits for the next period though time may come back sooner");
+        }
+        third.settle(0, now);
+        first.settle(0, now);
+        if quota_view(group, now)?.eligibility != Eligible {
+            return Err("what a run left did not come back");
+        }
+        // 30 ms more than its slice: 5 ms are there, and 25 ms are owed.
+        second.settle(ms(35), now);
+        let start = now + ms(1);
+        if quota_view(group, start)?.eligibility != Throttled
+            || quota_view(group, start + ms(200))?.eligibility != Throttled
+        {
+            return Err("a group that owes time was let run");
+        }
+        let view = quota_view(group, start + ms(300))?;
+        if view.eligibility != Eligible || !near(view.remaining_cycles, ms(5)) {
+            return Err("the group did not get what was left once it had paid");
+        }
+        if crate::cgroup_quota_stats(group).nr_throttled < 3 {
+            return Err("nr_throttled does not count every period without time");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!("scheduler", smoke_scheduler_cpu_max_is_shared_by_all_cpus);
+
+/// The limits above a group get back what a run left, also when the group goes
+/// while the task runs, and however many of them there are.
+#[cfg(feature = "cgroup")]
+fn smoke_scheduler_cpu_max_settles_above_a_group_that_went() -> TestResult {
+    with_quota_groups(&[5_000; 7], |ids| {
+        let ms = |ms: u64| narf_time::ns_to_cycles(ms * 1_000_000);
+        let leaf = ids[ids.len() - 1];
+        let now = narf_time::now_cycles();
+        let slice = quota_slice(leaf, now)?;
+        crate::set_cgroup_quota_group(leaf, None, 0, 0);
+        slice.settle(ms(1), now);
+        for &above in &ids[..ids.len() - 1] {
+            let view = quota_view(above, now)?;
+            if view.eligibility != crate::BudgetEligibility::Eligible
+                || view.remaining_cycles > ms(5) - ms(1)
+            {
+                return Err("a limit above did not get back what the run left");
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpu_max_settles_above_a_group_that_went
+);
+
+/// A group that has used up its time holds the tasks below it, and not those of
+/// the groups above, however often each of them asks.
+#[cfg(feature = "cgroup")]
+fn smoke_scheduler_cpu_max_holds_only_what_is_below() -> TestResult {
+    use crate::BudgetEligibility::{Eligible, Throttled};
+
+    with_quota_groups(&[20_000, 5_000, 20_000], |ids| {
+        let ms = |ms: u64| narf_time::ns_to_cycles(ms * 1_000_000);
+        let now = narf_time::now_cycles();
+        // Answers that are out of date after the run.
+        for &id in ids {
+            if quota_view(id, now)?.eligibility != Eligible {
+                return Err("a group with time left holds its tasks");
+            }
+        }
+        quota_slice(ids[2], now)?.settle(ms(5), now);
+        for _ in 0..2 {
+            if quota_view(ids[2], now)?.eligibility != Throttled
+                || quota_view(ids[1], now)?.eligibility != Throttled
+            {
+                return Err("a group without time let the tasks below it run");
+            }
+            if quota_view(ids[0], now)?.eligibility != Eligible {
+                return Err("a group held the tasks above it");
+            }
+        }
+        if quota_view(ids[2], now + ms(101))?.eligibility != Eligible {
+            return Err("the next period did not bring time");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpu_max_holds_only_what_is_below
+);
+
+/// All tasks of one look through a queue hear the same of a group, and the next
+/// look hears what has changed.
+#[cfg(feature = "cgroup")]
+fn smoke_scheduler_cpu_max_one_answer_for_one_look() -> TestResult {
+    use crate::BudgetEligibility::{Eligible, Throttled};
+
+    with_quota_groups(&[20_000, 5_000], |ids| {
+        let (outer, inner) = (
+            crate::cgroup::quota_group(ids[0]).ok_or("the outer group is not there")?,
+            crate::cgroup::quota_group(ids[1]).ok_or("the inner group is not there")?,
+        );
+        let now = narf_time::now_cycles();
+        let first = crate::cgroup::quota_view(&inner, now).eligibility;
+        // All that there is.
+        let slice = crate::cgroup::QuotaSlice::take(&inner, now);
+        let same = crate::cgroup::quota_view(&inner, now).eligibility;
+        let next = crate::cgroup::quota_view(&inner, now + 1).eligibility;
+        slice.settle(0, now);
+        if first != Eligible || same != Eligible {
+            return Err("one look asked twice");
+        }
+        if next != Throttled {
+            return Err("the next look missed a change");
+        }
+        // The outer group uses up its time. What the inner one still hears of it at
+        // this moment is no news for the next look.
+        let later = now + 2;
+        if crate::cgroup::quota_view(&outer, later).eligibility != Eligible {
+            return Err("what a run left did not come back");
+        }
+        let used = narf_time::ns_to_cycles(20_000_000);
+        crate::cgroup::QuotaSlice::take(&outer, later).settle(used, later);
+        let _ = crate::cgroup::quota_view(&inner, later);
+        if crate::cgroup::quota_view(&inner, later + 1).eligibility != Throttled {
+            return Err("an answer from before a change was taken for a new one");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!("scheduler", smoke_scheduler_cpu_max_one_answer_for_one_look);
+
+/// A queued task that a `cpu.max` held is looked at again once it has another one.
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+fn smoke_scheduler_cpu_max_change_reaches_a_queued_task() -> TestResult {
+    use crate::CgroupCpuConfig;
+
+    const KEY: u64 = 0x3711_0201;
+    let cpu = narf_lib::percpu::current_cpu();
+    let none = CgroupCpuConfig {
+        key: KEY,
+        ..CgroupCpuConfig::DEFAULT
+    };
+    let mut slot = crate::user_policy::tests::slot();
+    slot.spec.cgroup = CgroupCpuConfig {
+        quota: 0x3711_0200,
+        ..none
+    };
+    if crate::cgroup::update_slot_cgroup(&mut slot, cpu, &[(KEY + 1, none)], &[]) {
+        return TestResult::Fail("a config of another task was taken");
+    }
+    if !crate::cgroup::update_slot_cgroup(&mut slot, cpu, &[(KEY, none)], &[])
+        || slot.spec.cgroup.quota != 0
+    {
+        return TestResult::Fail("a task that left its limit was not looked at again");
+    }
+    TestResult::Pass
+}
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpu_max_change_reaches_a_queued_task
+);
+
+/// A thread that leaves a `cpu.max` of its own has what its process has at once, in
+/// the queue and on the way there.
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+fn smoke_scheduler_cpu_max_of_a_thread_ends_at_once() -> TestResult {
+    use crate::CgroupCpuConfig;
+
+    const PID: u64 = 0x3711_0203;
+    const TID: u64 = 0x3711_0204;
+    let cpu = narf_lib::percpu::current_cpu();
+    with_quota_groups(&[5_000], |ids| {
+        let queued = || {
+            let mut slot = crate::user_policy::tests::slot();
+            slot.spec.cgroup = CgroupCpuConfig {
+                quota: ids[0],
+                key: PID,
+                tid_key: TID,
+                ..CgroupCpuConfig::DEFAULT
+            };
+            slot.quota_group = crate::cgroup::quota_group(ids[0]);
+            slot
+        };
+        let none = CgroupCpuConfig {
+            key: TID,
+            ..CgroupCpuConfig::DEFAULT
+        };
+        let mut slot = queued();
+        if !crate::cgroup::update_slot_cgroup(&mut slot, cpu, &[(TID, none)], &[])
+            || slot.quota_group.is_some()
+            || (slot.spec.cgroup.key, slot.spec.cgroup.tid_key) != (PID, TID)
+        {
+            return Err("a queued thread kept the limit that it left");
+        }
+        let mut slot = queued();
+        crate::cgroup::fold_before_queueing(&mut slot, cpu);
+        if slot.quota_group.is_some() {
+            return Err("a thread took a limit that it had left into the queue");
+        }
+        Ok(())
+    })
+}
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpu_max_of_a_thread_ends_at_once
+);
+
+/// A config that is published while a task is between its queue and its CPU is
+/// seen before the task runs.
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+fn smoke_scheduler_cgroup_config_during_a_dispatch_is_seen() -> TestResult {
+    use crate::CgroupCpuConfig;
+
+    const KEY: u64 = 0x3711_0202;
+    let mut slot = crate::user_policy::tests::slot();
+    crate::cgroup::refresh_slot_cgroup(&mut slot);
+    let config = CgroupCpuConfig {
+        weight: 200,
+        ..CgroupCpuConfig::DEFAULT
+    };
+    let published = crate::apply_cgroup_cpu(KEY, config);
+    let seen = crate::cgroup::config_moved_on(&slot);
+    crate::clear_cgroup_cpu(KEY);
+    if !published || !seen {
+        return TestResult::Fail("a config that came during a dispatch was missed");
+    }
+    TestResult::Pass
+}
+#[cfg(all(feature = "cgroup", feature = "kernel-test"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cgroup_config_during_a_dispatch_is_seen
 );
 
 fn smoke_scheduler_donate_to_rejects_revoked_cap() -> TestResult {
@@ -9585,3 +9974,41 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_sched_public_freq_hint_reaches_hook);
+
+/// A CPU counts as running the address space that it has published for the task
+/// it polls, and as running none without one.
+fn smoke_scheduler_cpus_running_user_follow_the_publication() -> TestResult {
+    use alloc::sync::Arc;
+    use narf_memory::AddressSpace;
+
+    let ran = Arc::new(AddressSpace::default());
+    let other = Arc::new(AddressSpace::default());
+    let selects = |which: &Arc<AddressSpace>| {
+        let which = Arc::as_ptr(which);
+        crate::cpus_running_user(|space| core::ptr::eq(space, which))
+    };
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let before = crate::active_user_as_slot().lock().replace(ran.clone());
+        let running = selects(&ran);
+        let elsewhere = selects(&other);
+        let any = crate::cpus_running_user(|_| true);
+        *crate::active_user_as_slot().lock() = None;
+        let after = crate::cpus_running_user(|_| true);
+        *crate::active_user_as_slot().lock() = before;
+        if running.count() != 1 || !running.contains(cpu) || !any.contains(cpu) {
+            return TestResult::Fail("the CPU of a running task was left out");
+        }
+        if !elsewhere.is_empty() {
+            return TestResult::Fail("a CPU was taken to run a task of another process");
+        }
+        if after.contains(cpu) {
+            return TestResult::Fail("a CPU without a user task was taken to run one");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_cpus_running_user_follow_the_publication
+);

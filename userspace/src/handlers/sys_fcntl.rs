@@ -314,26 +314,34 @@ fn deliver_fasync(wake: &FasyncWake) {
     // `send_sigio_to_task(p, fown, fd, band, type)`: F_OWNER_TID signals the
     // thread (PIDTYPE_PID); F_OWNER_PID / F_OWNER_PGRP signal each owning
     // process through its shared pending set.
-    let (targets, group) = match state.owner {
+    let mut to_group = None;
+    let (mut targets, group) = match state.owner {
         crate::fd::FasyncOwner::None => (alloc::vec::Vec::new(), false),
         crate::fd::FasyncOwner::Tid(task) => (alloc::vec![task], false),
         crate::fd::FasyncOwner::Process(task) => (alloc::vec![task], true),
         crate::fd::FasyncOwner::ProcessGroup(pgrp) => {
-            let mut per_process: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-            for t in pgrp_task_snapshot(pgrp) {
-                if !per_process
-                    .iter()
-                    .any(|&p| process_state_key(p) == process_state_key(t))
-                {
-                    per_process.push(t);
-                }
-            }
-            (per_process, true)
+            let (send, processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+            to_group = Some(send);
+            let members = processes.into_iter().map(|(_, member)| member);
+            (members.collect(), true)
         }
     };
-    for target in targets {
-        if sigio_permitted(target, state) && in_scope(target) {
-            raise_sigio_pending(target, state.signal, poll_code, poll_band, state.fd, group);
+    const SIGIO: u32 = 29;
+    let signum = if state.signal == 0 {
+        SIGIO
+    } else {
+        state.signal
+    };
+    let mut next = 0;
+    while let Some(&target) = targets.get(next) {
+        next += 1;
+        if !sigio_permitted(target, state) || !in_scope(target) {
+            continue;
+        }
+        raise_sigio_pending(target, state.signal, poll_code, poll_band, state.fd, group);
+        if let Some(send) = &to_group {
+            // Children that the process is making, or made meanwhile.
+            targets.extend(send.sent(process_state_key(target), signum));
         }
     }
 }
@@ -750,7 +758,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EPERM));
             return;
         }
-        const O_NOATIME: u32 = 0o1000000;
+        use crate::fd::O_NOATIME;
         if requested & O_NOATIME != 0 && old & O_NOATIME == 0 {
             let (uid, gid) = ops.owners();
             if !inode_owner_or_capable(task, uid, gid) {

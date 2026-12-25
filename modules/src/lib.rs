@@ -279,6 +279,21 @@ fn module_pci_probe_call_gate(
 /// reference for as long as it stays loaded, and is dropped by
 /// `drop_dependency_refs` on unload or init failure. Returns false
 /// when the provider is absent or no longer Live.
+/// Boot-flag polarity for the isolation defaults (#4165/#4011):
+/// on unless the cmdline opts out with `<name>=off|0|no|false`.
+/// The bare `<name>` flag (the old opt-in spelling) also enables.
+fn isolation_default_on(cmdline: &str, name: &str) -> bool {
+    let mut on = true;
+    for token in cmdline.split_whitespace() {
+        if token == name {
+            on = true;
+        } else if let Some(v) = token.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            on = !matches!(v, "off" | "0" | "no" | "false");
+        }
+    }
+    on
+}
+
 pub fn pin_module(id: crate::symbols::ModuleId) -> bool {
     let Some(module) = registry::lookup_by_id(id) else {
         return false;
@@ -529,16 +544,26 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
 
     narf_init::register(Stage::Subsys, "modules-abi", || {
-        // #4011 S5 slice 1: `frame_confinement` reclaims key 15
-        // (SCRATCH) as FRAME_TCB; undeclared modules then refuse to
-        // load instead of sharing the TCB key. Off by default until
-        // the docs/FRAME_CONFINEMENT.md perf gate passes on PKS
-        // hardware. Set before any module can resolve a domain.
-        domain::set_frame_confinement(narf_boot::args().has_flag("frame_confinement"));
-        // #4165 slice 2: per-domain slab backing behind `domain_slab`.
-        // Off by default until footprint/throughput are measured; sysfs
-        // (/sys/kernel/mm/domain_slab/enabled) can toggle it at runtime.
-        narf_memory::slab::domain::set_enabled(narf_boot::args().has_flag("domain_slab"));
+        // #4011 S5: `frame_confinement` reclaims key 15 (SCRATCH)
+        // as FRAME_TCB, on by default (Daniel most-secure call;
+        // `frame_confinement=off` opts out): undeclared modules
+        // refuse to load instead of sharing the TCB key. TCB page
+        // tagging/alias audit remain the hardware-gated remainder
+        // in docs/FRAME_CONFINEMENT.md. Set before any module can
+        // resolve a domain.
+        domain::set_frame_confinement(isolation_default_on(
+            narf_boot::cmdline(),
+            "frame_confinement",
+        ));
+        // #4165: per-domain slab backing on by default (Daniel
+        // most-secure call); `domain_slab=off` opts out, sysfs
+        // (/sys/kernel/mm/domain_slab/enabled) toggles at runtime.
+        // Pages are segregated per domain; PKS/MTE keying of slab
+        // pages is the FRAME-close slice, not claimed here.
+        narf_memory::slab::domain::set_enabled(isolation_default_on(
+            narf_boot::cmdline(),
+            "domain_slab",
+        ));
         domain::install_standard_domains();
         // Domains exist now: open the domain-slab ready phase (before any
         // driver probe). Before this point domain allocation fails closed.

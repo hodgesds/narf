@@ -79,6 +79,50 @@ pub mod core {
     }
 }
 
+/// `net.netfilter.nf_conntrack_*` tunables: connection tracking in `narf-net`
+/// obeys them.
+pub mod conntrack {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// `nf_conntrack_max`: the most flows one network namespace tracks. The
+    /// network stack's boot sizes it by RAM (`nf_conntrack_init_start`); this
+    /// is the least.
+    pub static MAX: AtomicU32 = AtomicU32::new(1024);
+
+    /// `nf_conntrack_buckets`: by default as many as [`MAX`]. Tracking has no
+    /// hash table to size by it.
+    pub static BUCKETS: AtomicU32 = AtomicU32::new(1024);
+
+    /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in the
+    /// middle.
+    pub static TCP_LOOSE: AtomicU32 = AtomicU32::new(1);
+
+    // The timeouts, `nf_conntrack_generic_timeout` and so on: how many
+    // seconds a flow without packets is remembered.
+    pub static GENERIC: AtomicU32 = AtomicU32::new(600);
+    pub static ICMP: AtomicU32 = AtomicU32::new(30);
+    pub static ICMPV6: AtomicU32 = AtomicU32::new(30);
+    pub static UDP: AtomicU32 = AtomicU32::new(30);
+    /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
+    pub static UDP_STREAM: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_SYN_SENT: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_SYN_RECV: AtomicU32 = AtomicU32::new(60);
+    pub static TCP_ESTABLISHED: AtomicU32 = AtomicU32::new(5 * 24 * 3600);
+    pub static TCP_FIN_WAIT: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_CLOSE_WAIT: AtomicU32 = AtomicU32::new(60);
+    pub static TCP_LAST_ACK: AtomicU32 = AtomicU32::new(30);
+    pub static TCP_TIME_WAIT: AtomicU32 = AtomicU32::new(120);
+    pub static TCP_CLOSE: AtomicU32 = AtomicU32::new(10);
+    /// `TCP_CONNTRACK_UNACK`: at most this long for a connection picked up in
+    /// the middle of which only one side was seen.
+    pub static TCP_UNACKNOWLEDGED: AtomicU32 = AtomicU32::new(300);
+
+    /// One of the timeouts, in nanoseconds.
+    pub fn timeout_ns(seconds: &AtomicU32) -> u64 {
+        u64::from(seconds.load(Ordering::Relaxed)) * 1_000_000_000
+    }
+}
+
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
     use alloc::string::String;
@@ -124,6 +168,30 @@ pub mod ipv4 {
     /// 0 (the Linux default).
     static RP_FILTER_DEVICES: AtomicU32 = AtomicU32::new(0);
 
+    /// `net.ipv4.conf.all.accept_local`: take packets that have one of this
+    /// host's own addresses as their source from a device. On for a device
+    /// when this or its own value is (`IN_DEV_ORCONF`). Linux default 0.
+    pub static ACCEPT_LOCAL_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.accept_local`, seeding new devices.
+    pub static ACCEPT_LOCAL_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.all.route_localnet`: 127.0.0.0/8 is not martian on a
+    /// device other than `lo`. On for a device when this or its own value is
+    /// (`IN_DEV_ORCONF`). Linux default 0.
+    pub static ROUTE_LOCALNET_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.route_localnet`, seeding new devices.
+    pub static ROUTE_LOCALNET_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.all.log_martians`: log packets with impossible
+    /// addresses. On for a device when this or its own value is
+    /// (`IN_DEV_ORCONF`). Linux default 0.
+    pub static LOG_MARTIANS_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.log_martians`, seeding new devices.
+    pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
     fn count_rp_filter_devices(g: &[DevConf]) {
         let n = g.iter().filter(|d| d.rp_filter != 0).count() as u32;
         RP_FILTER_DEVICES.store(n, Ordering::Release);
@@ -149,6 +217,24 @@ pub mod ipv4 {
         forwarding: u32,
         send_redirects: u32,
         rp_filter: u32,
+        accept_local: u32,
+        route_localnet: u32,
+        log_martians: u32,
+    }
+
+    impl DevConf {
+        /// What a new device starts with (`devconf_dflt`).
+        fn new(iface: &str) -> Self {
+            Self {
+                name: String::from(iface),
+                forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
+                send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
+                rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
+                accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+                route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
+                log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+            }
+        }
     }
 
     /// Per-interface conf, for interfaces that have been seeded. Absent means
@@ -234,6 +320,72 @@ pub mod ipv4 {
     /// default 4 MiB.
     pub static TCP_LIMIT_OUTPUT_BYTES: AtomicU32 = AtomicU32::new(4 << 20);
 
+    /// `net.ipv4.tcp_retries1`: unanswered retransmissions after which the
+    /// route is looked up again and the segment size doubted. Default 3.
+    pub static TCP_RETRIES1: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_retries2`: unanswered retransmissions an established
+    /// connection gets, taken as the time they need when the timeout starts
+    /// at 200 ms and doubles. Default 15, which is 924.6 s.
+    pub static TCP_RETRIES2: AtomicU32 = AtomicU32::new(15);
+
+    /// `net.ipv4.tcp_orphan_retries`: the same for a connection its
+    /// application closed. Default 0, which stands for 8.
+    pub static TCP_ORPHAN_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_syn_retries`: SYN retransmissions of an active open,
+    /// unless `TCP_SYNCNT` sets them. Default 6.
+    pub static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
+
+    /// `net.ipv4.tcp_synack_retries`: SYN-ACK retransmissions of a passive
+    /// open, unless the listener's `TCP_SYNCNT` sets them. Default 5.
+    pub static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
+
+    /// `net.ipv4.tcp_syn_linear_timeouts`: SYN timeouts before the back-off
+    /// starts, on top of `tcp_syn_retries`. Default 4.
+    pub static TCP_SYN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(4);
+
+    /// `net.ipv4.tcp_early_retrans`: 3 or 4 enables tail loss probes.
+    /// Default 3.
+    pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_recovery`: bits of RACK loss detection. 2 keeps its
+    /// reordering window at a quarter of the round trip, 4 leaves the count
+    /// of SACKed segments out of it. Default 1.
+    pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_dsack`: non-zero reports data that arrived twice to the
+    /// sender (RFC 2883). Default 1.
+    pub static TCP_DSACK: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
+    /// it counts as lost, until a connection finds more. Default 3.
+    pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_max_reordering`: the most a connection may find.
+    /// Default 300.
+    pub static TCP_MAX_REORDERING: AtomicU32 = AtomicU32::new(300);
+
+    /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
+    /// spurious (RFC 5682). Default 2.
+    pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
+
+    /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
+    /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
+    pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_rto_min_us`: a new connection's `icsk_rto_min`.
+    /// Default 200 ms.
+    pub static TCP_RTO_MIN_US: AtomicU32 = AtomicU32::new(200_000);
+
+    /// `net.ipv4.tcp_rto_max_ms`: a new connection's `icsk_rto_max`.
+    /// Default 120 s, which is also the most.
+    pub static TCP_RTO_MAX_MS: AtomicU32 = AtomicU32::new(120_000);
+
+    /// `net.ipv4.tcp_mtu_probing`: non-zero lets a connection whose
+    /// segments never get through try smaller ones. Default 0.
+    pub static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
+
     /// `net.ipv4.tcp_moderate_rcvbuf`. Linux default 1: grow the receive
     /// buffer to match what the application reads per round trip.
     pub static TCP_MODERATE_RCVBUF: AtomicU32 = AtomicU32::new(1);
@@ -291,15 +443,10 @@ pub mod ipv4 {
         let mut g = DEV_CONF.lock();
         match g.iter_mut().find(|d| d.name == iface) {
             Some(d) => d.forwarding = v,
-            None => {
-                let dflt = SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed);
-                g.push(DevConf {
-                    name: String::from(iface),
-                    forwarding: v,
-                    send_redirects: dflt,
-                    rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-                });
-            }
+            None => g.push(DevConf {
+                forwarding: v,
+                ..DevConf::new(iface)
+            }),
         }
     }
 
@@ -331,15 +478,10 @@ pub mod ipv4 {
         let mut g = DEV_CONF.lock();
         match g.iter_mut().find(|d| d.name == iface) {
             Some(d) => d.send_redirects = v,
-            None => {
-                let dflt = IP_FORWARD_DEFAULT.load(Ordering::Relaxed);
-                g.push(DevConf {
-                    name: String::from(iface),
-                    forwarding: dflt,
-                    send_redirects: v,
-                    rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-                });
-            }
+            None => g.push(DevConf {
+                send_redirects: v,
+                ..DevConf::new(iface)
+            }),
         }
     }
 
@@ -374,12 +516,7 @@ pub mod ipv4 {
         if g.iter().any(|d| d.name == iface) {
             return;
         }
-        g.push(DevConf {
-            name: String::from(iface),
-            forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-            send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
-            rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-        });
+        g.push(DevConf::new(iface));
         count_rp_filter_devices(&g);
     }
 
@@ -398,13 +535,89 @@ pub mod ipv4 {
         match g.iter_mut().find(|d| d.name == iface) {
             Some(d) => d.rp_filter = v,
             None => g.push(DevConf {
-                name: String::from(iface),
-                forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-                send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
                 rp_filter: v,
+                ..DevConf::new(iface)
             }),
         }
         count_rp_filter_devices(&g);
+    }
+
+    /// `IN_DEV_ACCEPT_LOCAL`: `conf.all` or the device's own value.
+    pub fn accept_local(iface: &str) -> bool {
+        ACCEPT_LOCAL_ALL.load(Ordering::Relaxed) != 0 || device_accept_local_value(iface) != 0
+    }
+
+    /// The raw per-interface `accept_local` value, as procfs prints it.
+    pub fn device_accept_local_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.iter().find(|d| d.name == iface) {
+            Some(d) => d.accept_local,
+            None => ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.accept_local`.
+    pub fn set_device_accept_local(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.iter_mut().find(|d| d.name == iface) {
+            Some(d) => d.accept_local = v,
+            None => g.push(DevConf {
+                accept_local: v,
+                ..DevConf::new(iface)
+            }),
+        }
+    }
+
+    /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
+    pub fn route_localnet(iface: &str) -> bool {
+        ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
+    }
+
+    /// The raw per-interface `route_localnet` value, as procfs prints it.
+    pub fn device_route_localnet_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.iter().find(|d| d.name == iface) {
+            Some(d) => d.route_localnet,
+            None => ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.route_localnet`.
+    pub fn set_device_route_localnet(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.iter_mut().find(|d| d.name == iface) {
+            Some(d) => d.route_localnet = v,
+            None => g.push(DevConf {
+                route_localnet: v,
+                ..DevConf::new(iface)
+            }),
+        }
+    }
+
+    /// `IN_DEV_LOG_MARTIANS`: `conf.all` or the device's own value.
+    pub fn log_martians(iface: &str) -> bool {
+        LOG_MARTIANS_ALL.load(Ordering::Relaxed) != 0 || device_log_martians_value(iface) != 0
+    }
+
+    /// The raw per-interface `log_martians` value, as procfs prints it.
+    pub fn device_log_martians_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.iter().find(|d| d.name == iface) {
+            Some(d) => d.log_martians,
+            None => LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.log_martians`.
+    pub fn set_device_log_martians(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.iter_mut().find(|d| d.name == iface) {
+            Some(d) => d.log_martians = v,
+            None => g.push(DevConf {
+                log_martians: v,
+                ..DevConf::new(iface)
+            }),
+        }
     }
 
     /// Drop an interface's settings when it goes away.
@@ -440,10 +653,32 @@ pub mod ipv4 {
         TCP_WMEM_MAX.store(4_194_304, Ordering::Relaxed);
         TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
         TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
+        TCP_RETRIES1.store(3, Ordering::Relaxed);
+        TCP_RETRIES2.store(15, Ordering::Relaxed);
+        TCP_ORPHAN_RETRIES.store(0, Ordering::Relaxed);
+        TCP_SYN_RETRIES.store(6, Ordering::Relaxed);
+        TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
+        TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
+        TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+        TCP_RECOVERY.store(1, Ordering::Relaxed);
+        TCP_DSACK.store(1, Ordering::Relaxed);
+        TCP_REORDERING.store(3, Ordering::Relaxed);
+        TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
+        TCP_FRTO.store(2, Ordering::Relaxed);
+        TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
+        TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
+        TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);
+        TCP_MTU_PROBING.store(0, Ordering::Relaxed);
         SEND_REDIRECTS_ALL.store(1, Ordering::Relaxed);
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);
         RP_FILTER_DEFAULT.store(0, Ordering::Relaxed);
+        ACCEPT_LOCAL_ALL.store(0, Ordering::Relaxed);
+        ACCEPT_LOCAL_DEFAULT.store(0, Ordering::Relaxed);
+        ROUTE_LOCALNET_ALL.store(0, Ordering::Relaxed);
+        ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
+        LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
+        LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
         DEV_CONF.lock().clear();
         RP_FILTER_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);

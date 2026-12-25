@@ -303,8 +303,8 @@ fn smoke_input_from_evdev_covers_standard_codes() -> TestResult {
     use crate::KeyCode;
     // Spot-check the boundary cases that hand-coded ranges trip on:
     // 0/1 (Reserved/Escape), 70/71 (last contiguous / first keypad
-    // gap), 84..=86 (Linux gap → must be Unknown not UB), 87/88 (F11/
-    // F12), 100/101 (RightAlt yes, 101=KEY_LINEFEED no), 127 (Menu),
+    // gap), 84 (Linux gap → must be Unknown not UB), 86 (the 102nd key),
+    // 87/88 (F11/F12), 100/101 (RightAlt yes, 101=KEY_LINEFEED no), 127 (Menu),
     // 0x110 (BTN_LEFT, not a KeyCode → Unknown).
     let cases: &[(u16, KeyCode)] = &[
         (0, KeyCode::Reserved),
@@ -315,15 +315,19 @@ fn smoke_input_from_evdev_covers_standard_codes() -> TestResult {
         (71, KeyCode::Kp7),
         (83, KeyCode::KpDot),
         (84, KeyCode::Unknown),
-        (86, KeyCode::Unknown),
+        (86, KeyCode::Key102nd),
         (87, KeyCode::F11),
         (88, KeyCode::F12),
+        (89, KeyCode::Ro),
         (100, KeyCode::RightAlt),
         (101, KeyCode::Unknown),
         (102, KeyCode::Home),
         (111, KeyCode::Delete),
+        (124, KeyCode::Yen),
         (125, KeyCode::LeftMeta),
         (127, KeyCode::Menu),
+        (183, KeyCode::F13),
+        (194, KeyCode::F24),
         (0x110, KeyCode::Unknown),
         (0xFFFF, KeyCode::Unknown),
     ];
@@ -402,6 +406,33 @@ fn smoke_input_push_key_stamps_live_modifiers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input", smoke_input_push_key_stamps_live_modifiers);
+
+fn smoke_input_modifier_is_held_by_both_keys() -> TestResult {
+    use crate::{
+        __reset_modifiers_for_test, current_modifiers, update_modifiers, KeyCode, Modifiers,
+    };
+    __reset_modifiers_for_test();
+    for (left, right, modifier) in [
+        (KeyCode::LeftShift, KeyCode::RightShift, Modifiers::SHIFT),
+        (KeyCode::LeftCtrl, KeyCode::RightCtrl, Modifiers::CTRL),
+        (KeyCode::LeftAlt, KeyCode::RightAlt, Modifiers::ALT),
+        (KeyCode::LeftMeta, KeyCode::RightMeta, Modifiers::META),
+    ] {
+        let both = update_modifiers(left, true) | update_modifiers(right, true);
+        let one = update_modifiers(left, false);
+        let none = update_modifiers(right, false);
+        if both != modifier
+            || one != modifier
+            || none != Modifiers::EMPTY
+            || current_modifiers() != Modifiers::EMPTY
+        {
+            __reset_modifiers_for_test();
+            return TestResult::Fail("a modifier is not held until both of its keys are up");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_modifier_is_held_by_both_keys);
 
 fn smoke_input_kind_default_domain() -> TestResult {
     use narf_drivers::BoundKind;
@@ -2265,73 +2296,234 @@ fn smoke_input_evdev_led_caps_and_ev_led_state() -> TestResult {
 }
 kernel_test_in!("input", smoke_input_evdev_led_caps_and_ev_led_state);
 
-fn smoke_input_evdev_lock_keys_toggle_leds() -> TestResult {
+/// The LEDs show what `Router::set_leds` says, which the console calls for its lock
+/// keys (`kbd_propagate_led_state`), also on a keyboard that comes later. The key
+/// alone changes none.
+fn smoke_input_evdev_leds_follow_the_router() -> TestResult {
     use crate::evdev::{key, led, DeviceCaps, EvdevEvent, EventType, ROUTER};
     use core::sync::atomic::Ordering;
+    const CAPS: u16 = 1 << led::LED_CAPSL;
 
     LED_SINK_LAST.store(0, Ordering::SeqCst);
     LED_SINK_CALLS.store(0, Ordering::SeqCst);
     let mut caps = DeviceCaps::new();
     caps.add_key(key::KEY_CAPSLOCK);
-    caps.add_key(key::KEY_NUMLOCK);
-    caps.add_key(key::KEY_SCROLLLOCK);
     caps.add_led(led::LED_NUML);
     caps.add_led(led::LED_CAPSL);
-    caps.add_led(led::LED_SCROLLL);
-    let (id, node) = ROUTER.register_device(caps);
+    let (id, node) = ROUTER.register_device(caps.clone());
+    ROUTER.set_leds(u16::MAX, 0);
     node.set_led_sink(recording_led_sink);
-    let key_ev = |code: u16, value: i32| EvdevEvent {
-        time: 0,
-        type_: EventType::Key,
-        code,
-        value,
-    };
-
-    // Press toggles on; release does not; autorepeat does not;
-    // a second press toggles off.
     let Some(reader) = ROUTER.open_reader(id) else {
         return TestResult::Fail("the device does not open");
     };
-    node.dispatch(key_ev(key::KEY_CAPSLOCK, 1));
+    while reader.poll_event().is_some() {}
+    node.dispatch(EvdevEvent {
+        time: 0,
+        type_: EventType::Key,
+        code: key::KEY_CAPSLOCK,
+        value: 1,
+    });
+    let by_key = node.led_state();
+    let _ = reader.poll_event();
+    ROUTER.set_leds(CAPS, CAPS);
     let told = [reader.poll_event(), reader.poll_event()]
         .map(|ev| ev.map(|ev| (ev.type_, ev.code, ev.value)));
+    let (late_id, late) = ROUTER.register_device(caps);
+    let (early, later) = (node.led_state(), late.led_state());
+    ROUTER.set_leds(CAPS, 0);
+    let (early_off, late_off) = (node.led_state(), late.led_state());
+    ROUTER.unregister_device(id);
+    ROUTER.unregister_device(late_id);
+    if by_key != 0 {
+        return TestResult::Fail("a lock key changed an LED by itself");
+    }
+    if early != CAPS || later != CAPS || early_off != 0 || late_off != 0 {
+        return TestResult::Fail("a keyboard does not show the LEDs of the router");
+    }
     if told
         != [
-            Some((EventType::Key, key::KEY_CAPSLOCK, 1)),
             Some((EventType::Led, led::LED_CAPSL, 1)),
+            Some((EventType::Syn, 0, 0)),
         ]
+        || LED_SINK_CALLS.load(Ordering::SeqCst) != 2
+        || LED_SINK_LAST.load(Ordering::SeqCst) != 0
     {
-        return TestResult::Fail("clients are told of the key and its LED");
+        return TestResult::Fail("clients or the driver were not told of an LED");
     }
-    if node.led_state() != (1 << led::LED_CAPSL) {
-        return TestResult::Fail("CapsLock press did not light LED_CAPSL");
-    }
-    node.dispatch(key_ev(key::KEY_CAPSLOCK, 0));
-    node.dispatch(key_ev(key::KEY_CAPSLOCK, 2));
-    if node.led_state() != (1 << led::LED_CAPSL) {
-        return TestResult::Fail("CapsLock release/repeat changed the LED state");
-    }
-    if LED_SINK_CALLS.load(Ordering::SeqCst) != 1 {
-        return TestResult::Fail("sink fired for a release/repeat");
-    }
-    node.dispatch(key_ev(key::KEY_CAPSLOCK, 1));
-    if node.led_state() != 0 {
-        return TestResult::Fail("second CapsLock press did not toggle off");
-    }
-    // NumLock and ScrollLock map to their own bits (Linux LED-code
-    // order: Num=bit0, Scroll=bit2).
-    node.dispatch(key_ev(key::KEY_NUMLOCK, 1));
-    node.dispatch(key_ev(key::KEY_SCROLLLOCK, 1));
-    if node.led_state() != ((1 << led::LED_NUML) | (1 << led::LED_SCROLLL)) {
-        return TestResult::Fail("Num/Scroll lock presses mapped to wrong LED bits");
-    }
-    if LED_SINK_LAST.load(Ordering::SeqCst) != node.led_state() {
-        return TestResult::Fail("sink bitmap disagrees with node state");
-    }
-    ROUTER.unregister_device(id);
     TestResult::Pass
 }
-kernel_test_in!("input", smoke_input_evdev_lock_keys_toggle_leds);
+kernel_test_in!("input", smoke_input_evdev_leds_follow_the_router);
+
+/// Long enough for a key with a delay and a period of 1 ms to repeat.
+fn pass_time() {
+    let end = narf_time::monotonic_ns() + 20_000_000;
+    while narf_time::monotonic_ns() < end {
+        narf_time::timer::run_timer_softirq();
+        core::hint::spin_loop();
+    }
+}
+
+/// `input_repeat_key`: a key that is held repeats, for the device's clients and for
+/// the console, until it is released, and no other modifier state comes of it. One
+/// of a keyboard that repeats by itself does not.
+fn smoke_input_held_key_repeats() -> TestResult {
+    use crate::evdev::{dispatch_key_to_node, DeviceCaps, EventType, ROUTER};
+    use crate::KeyCode;
+    crate::init_global_ring(64);
+    crate::__reset_global_ring_for_test();
+    crate::__reset_modifiers_for_test();
+    let mut caps = DeviceCaps::new();
+    caps.add_key(KeyCode::CapsLock as u16);
+    let mut own = caps.clone();
+    caps.add_rep();
+    own.add_hardware_rep();
+    let (id, node) = ROUTER.register_device(caps);
+    let (own_id, own_node) = ROUTER.register_device(own);
+    let (Some(reader), Some(own_reader)) = (ROUTER.open_reader(id), ROUTER.open_reader(own_id))
+    else {
+        return TestResult::Fail("the devices do not open");
+    };
+    for node in [&node, &own_node] {
+        node.set_rep(1, 1);
+        dispatch_key_to_node(node, KeyCode::CapsLock as u16, true);
+    }
+    let repeats = |reader: &crate::evdev::Reader| {
+        core::iter::from_fn(|| reader.poll_event())
+            .filter(|ev| ev.type_ == EventType::Key && ev.value == 2)
+            .count()
+    };
+    pass_time();
+    let held = repeats(&reader);
+    let typed = core::iter::from_fn(crate::pop_key).find(|key| key.code == KeyCode::CapsLock);
+    dispatch_key_to_node(&node, KeyCode::CapsLock as u16, false);
+    let _ = repeats(&reader);
+    pass_time();
+    let released = repeats(&reader);
+    let by_itself = repeats(&own_reader);
+    ROUTER.unregister_device(id);
+    ROUTER.unregister_device(own_id);
+    crate::__reset_global_ring_for_test();
+    if held < 2 || released != 0 {
+        return TestResult::Fail("a key does not repeat while it is held, or goes on");
+    }
+    if by_itself != 0 {
+        return TestResult::Fail("a key of a keyboard that repeats by itself repeats twice");
+    }
+    if typed.is_none_or(|key| !key.pressed || key.modifiers != crate::Modifiers::EMPTY) {
+        return TestResult::Fail("the console does not get the repeats as they are");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_held_key_repeats);
+
+/// A client that has a keyboard to itself has its LEDs, too: the console's come back
+/// when the grab ends (`kbd_start`). A sink that is set later gets what is lit.
+fn smoke_input_grabbed_keyboard_keeps_its_leds() -> TestResult {
+    use crate::evdev::{led, DeviceCaps, ROUTER};
+    use core::sync::atomic::Ordering;
+    const CAPS: u16 = 1 << led::LED_CAPSL;
+
+    ROUTER.set_leds(CAPS, 0);
+    let mut caps = DeviceCaps::new();
+    caps.add_led(led::LED_CAPSL);
+    let (id, node) = ROUTER.register_device(caps);
+    let Some(reader) = ROUTER.open_reader(id) else {
+        return TestResult::Fail("the device does not open");
+    };
+    let grabbed = reader.grab();
+    ROUTER.set_leds(CAPS, CAPS);
+    let during = node.led_state();
+    let let_go = reader.ungrab();
+    let after = node.led_state();
+    LED_SINK_LAST.store(0, Ordering::SeqCst);
+    node.set_led_sink(recording_led_sink);
+    let told = LED_SINK_LAST.load(Ordering::SeqCst);
+    // The same when the client closes the device, or is revoked.
+    let _ = reader.grab();
+    ROUTER.set_leds(CAPS, 0);
+    let still = node.led_state();
+    drop(reader);
+    let closed = node.led_state();
+    ROUTER.unregister_device(id);
+    if grabbed.is_err() || let_go.is_err() {
+        return TestResult::Fail("the grab was refused");
+    }
+    if during & CAPS != 0 || still & CAPS == 0 {
+        return TestResult::Fail("the console changed the LEDs of a grabbed keyboard");
+    }
+    if after & CAPS == 0 || closed & CAPS != 0 {
+        return TestResult::Fail("the LEDs are not the console's again after the grab");
+    }
+    if told & CAPS == 0 {
+        return TestResult::Fail("a new sink was not told of an LED that is on");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_grabbed_keyboard_keeps_its_leds);
+
+/// `EVIOCSREP` and `KDKBDREP`: clients get an `EV_REP` event for what changes, and a
+/// keyboard that repeats by itself gets the rate, of which it takes the nearest it
+/// has.
+fn smoke_input_repeat_rate_reaches_clients_and_driver() -> TestResult {
+    use crate::evdev::{rep, DeviceCaps, EventType, ROUTER};
+    fn takes_tens([delay, period]: [u32; 2]) -> [u32; 2] {
+        [delay, period.next_multiple_of(10)]
+    }
+    let mut caps = DeviceCaps::new();
+    caps.add_hardware_rep();
+    let (id, node) = ROUTER.register_device(caps);
+    let Some(reader) = ROUTER.open_reader(id) else {
+        return TestResult::Fail("the device does not open");
+    };
+    node.set_rep_sink(takes_tens);
+    node.set_rep(rep::REP_DEFAULT_DELAY_MS, 45);
+    let told = [reader.poll_event(), reader.poll_event()]
+        .map(|ev| ev.map(|ev| (ev.type_, ev.code, ev.value)));
+    let now = node.rep();
+    ROUTER.unregister_device(id);
+    if told != [Some((EventType::Rep, rep::REP_PERIOD, 45)), None] {
+        return TestResult::Fail("clients must hear of the value that changed, only");
+    }
+    if now != [rep::REP_DEFAULT_DELAY_MS, 50] {
+        return TestResult::Fail("the rate is not the one that the keyboard took");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_repeat_rate_reaches_clients_and_driver);
+
+/// The console hears of a key that SysRq takes as little as clients do, and both hear
+/// of the release of one that was down before (`sysrq_handle_keypress`). A suspend
+/// lets go of what is held.
+fn smoke_input_console_key_follows_sysrq_and_suspend() -> TestResult {
+    use crate::evdev::key::KEY_A;
+    use crate::evdev::{dispatch_key_to_node, DeviceCaps, ROUTER};
+    use crate::KeyCode;
+    const KEY_T: u16 = KeyCode::T as u16;
+    let mut caps = DeviceCaps::new();
+    for code in [KeyCode::LeftAlt, KeyCode::SysRq, KeyCode::T, KeyCode::A] {
+        caps.add_key(code as u16);
+    }
+    let (id, node) = ROUTER.register_device(caps);
+    let before = node.console_key(KEY_T);
+    for code in [KeyCode::A, KeyCode::LeftAlt, KeyCode::SysRq] {
+        dispatch_key_to_node(&node, code as u16, true);
+    }
+    let taken = [KEY_T, KEY_A].map(|code| node.console_key(code));
+    dispatch_key_to_node(&node, KEY_A, false);
+    let released = !node.is_key_down(KEY_A);
+    ROUTER.release_keys();
+    let held = [KeyCode::LeftAlt, KeyCode::SysRq].map(|key| node.is_key_down(key as u16));
+    let after = node.console_key(KEY_T);
+    ROUTER.unregister_device(id);
+    if before != KeyCode::T || taken != [KeyCode::Unknown, KeyCode::A] || !released {
+        return TestResult::Fail("the console does not get the keys that SysRq leaves");
+    }
+    if held != [false; 2] || after != KeyCode::T {
+        return TestResult::Fail("a key is still down after a suspend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input", smoke_input_console_key_follows_sysrq_and_suspend);
 
 // ── Secret key entry and the shared keymap ───────────────────────────────────
 
@@ -2351,6 +2543,8 @@ fn smoke_input_key_to_ascii_us_layout() -> TestResult {
         (K::Key1, shift_caps, Some(b'!')),
         (K::Slash, caps, Some(b'/')),
         (K::Slash, M::SHIFT, Some(b'?')),
+        (K::Key102nd, none, Some(b'<')),
+        (K::Key102nd, M::SHIFT, Some(b'>')),
         (K::Backspace, none, Some(0x7f)),
         (K::Enter, none, Some(b'\n')),
         (K::Escape, none, Some(0x1b)),
@@ -2469,6 +2663,56 @@ kernel_test_in!(
     "input/secret",
     smoke_input_secret_entry_withholds_evdev_keys
 );
+
+/// A key that is down when a prompt starts does not repeat into it, and a driver that
+/// asks the node what is news still learns of every release.
+fn smoke_input_secret_entry_keeps_track_of_keys() -> TestResult {
+    use crate::evdev::key::KEY_A;
+    use crate::evdev::{dispatch_key_to_node, DeviceCaps, EvdevEvent, EventType, ROUTER};
+    use crate::{begin_secret_entry, pop_secret_key, KeyCode};
+    const SHIFT: u16 = KeyCode::LeftShift as u16;
+
+    let mut caps = DeviceCaps::new();
+    caps.add_key(KEY_A);
+    caps.add_key(SHIFT);
+    caps.add_rep();
+    let (id, node) = ROUTER.register_device(caps);
+    node.set_rep(1, 1);
+    let change = |code: u16, value: i32| {
+        node.dispatch_change(EvdevEvent {
+            time: 0,
+            type_: EventType::Key,
+            code,
+            value,
+        })
+    };
+    dispatch_key_to_node(&node, KEY_A, true);
+    let Some(guard) = begin_secret_entry() else {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("secret entry already active");
+    };
+    pass_time();
+    let typed = pop_secret_key();
+    let news = [
+        change(KEY_A, 0),
+        change(SHIFT, 1),
+        change(SHIFT, 0),
+        change(KEY_A, 1),
+    ];
+    let down = [KEY_A, SHIFT].map(|code| node.is_key_down(code));
+    pass_time();
+    let again = pop_secret_key();
+    drop(guard);
+    ROUTER.unregister_device(id);
+    if typed.is_some() || again.is_some() {
+        return TestResult::Fail("a key that is held repeats into a prompt");
+    }
+    if news != [true; 4] || down != [true, false] {
+        return TestResult::Fail("a prompt hides from the driver which keys are down");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("input/secret", smoke_input_secret_entry_keeps_track_of_keys);
 
 static POLLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

@@ -109,6 +109,17 @@ fn zstd(src: &[u8], max_out: usize) -> Result<Vec<u8>, FsError> {
     if stated.is_some_and(|size| size > max_out as u64) {
         return Err(FsError::InvalidData);
     }
+    let window = match stated {
+        Some(size) if single_segment => size,
+        _ => {
+            let window = *src.get(5).ok_or(FsError::InvalidData)?;
+            let base = 1u64 << (10 + (window >> 3));
+            base + base / 8 * u64::from(window & 7)
+        }
+    };
+    if !narf_lib::zstd::literals_fit(src, window) {
+        return Err(FsError::InvalidData);
+    }
     let mut frame = src.to_vec();
     if !single_segment {
         let window = frame.get_mut(5).ok_or(FsError::InvalidData)?;

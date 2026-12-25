@@ -967,13 +967,12 @@ fn smoke_abi_bpf_task_fd_query_pos() -> TestResult {
             return Err("BPF_TASK_FD_QUERY did not report fd_type TRACEPOINT");
         }
 
-        // Detach, and the event no longer carries a program.
-        let _ = call(
-            Syscall::Ioctl.raw(),
-            a2(ev as u64, PERF_EVENT_IOC_SET_BPF, u64::from(u32::MAX)),
-        );
-        let mut q = task_fd_query_attr(FAKE_TASK as u32, ev);
-        if bpf_mut(BPF_TASK_FD_QUERY, &mut q) != Some(EOPNOTSUPP) {
+        // Another event has none.
+        let bare = open_tracepoint_event().ok_or("could not open a second tracepoint event")?;
+        let mut q = task_fd_query_attr(FAKE_TASK as u32, bare);
+        let answer = bpf_mut(BPF_TASK_FD_QUERY, &mut q);
+        let _ = call(Syscall::Close.raw(), a0(bare as u64));
+        if answer != Some(EOPNOTSUPP) {
             return Err("query on an event with no program was not ENOTSUP");
         }
 
@@ -1073,14 +1072,22 @@ fn smoke_abi_perf_set_bpf_pos() -> TestResult {
         {
             return Err("SET_BPF on a tracepoint event was refused");
         }
-        // Detaching with an all-ones fd is the SET_OUTPUT convention and must
-        // work here too, or a program can never be removed.
+        // `perf_event_attach_bpf_prog`: "if (event->prog) goto unlock;" with
+        // -EEXIST. An event keeps its program until it is closed: -1 is no
+        // descriptor (`bpf_prog_get`).
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(ev as u64, PERF_EVENT_IOC_SET_BPF, prog_fd as u64),
+        ) != Some(-crate::errno::EEXIST)
+        {
+            return Err("a second SET_BPF was not EEXIST");
+        }
         if call(
             Syscall::Ioctl.raw(),
             a2(ev as u64, PERF_EVENT_IOC_SET_BPF, u64::from(u32::MAX)),
-        ) != Some(0)
+        ) != Some(EBADF)
         {
-            return Err("detaching the program was refused");
+            return Err("SET_BPF with -1 was not EBADF");
         }
         let _ = call(Syscall::Close.raw(), a0(ev as u64));
         let _ = call(Syscall::Close.raw(), a0(prog_fd as u64));
@@ -1102,9 +1109,9 @@ fn smoke_abi_perf_set_bpf_neg() -> TestResult {
         if call(
             Syscall::Ioctl.raw(),
             a2(ev as u64, PERF_EVENT_IOC_SET_BPF, 4095),
-        ) != Some(EINVAL)
+        ) != Some(EBADF)
         {
-            return Err("SET_BPF with a bad fd did not return EINVAL");
+            return Err("SET_BPF with a bad fd did not return EBADF");
         }
         if call(
             Syscall::Ioctl.raw(),
@@ -1125,21 +1132,22 @@ kernel_test_in!("syscall_abi", smoke_abi_perf_set_bpf_neg);
 /// context, and its load asked for less.
 fn smoke_abi_perf_set_bpf_takes_tracing_programs_only() -> TestResult {
     with_setup(|| {
-        let ev = open_tracepoint_event().ok_or("could not open a tracepoint event")?;
+        // An event for each: one that has a program takes no other.
         let attach = |ty: u32| {
             let fd = load_prog(ty, &ret_imm(1)).filter(|fd| *fd >= 0)?;
+            let ev = open_tracepoint_event()?;
             let set = call(
                 Syscall::Ioctl.raw(),
                 a2(ev as u64, PERF_EVENT_IOC_SET_BPF, fd as u64),
             );
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            // The event drops the program that it has.
+            let _ = call(Syscall::Close.raw(), a0(ev as u64));
             set
         };
         let filter = attach(BPF_PROG_TYPE_SOCKET_FILTER);
         let raw = attach(BPF_PROG_TYPE_RAW_TRACEPOINT);
         let tracing = attach(BPF_PROG_TYPE_TRACING);
-        // The event drops the program that it still has.
-        let _ = call(Syscall::Close.raw(), a0(ev as u64));
         if filter != Some(EINVAL) {
             return Err("SET_BPF took a socket filter");
         }
@@ -1165,9 +1173,7 @@ kernel_test_in!(
 /// it at will. Each fire runs up to `DEFAULT_FUEL` instructions from the perf
 /// drain with IRQs masked and two locks held.
 ///
-/// Both arms are gated, and both are checked here: the *clear* arm matters
-/// independently, because without it any holder of the event fd could silently
-/// remove a filter a privileged task installed.
+/// The gate comes before anything is said about the descriptor.
 fn smoke_abi_perf_set_bpf_requires_privilege() -> TestResult {
     with_setup(|| {
         // Set up privileged, exactly as the legitimate loader would.
@@ -1202,7 +1208,7 @@ fn smoke_abi_perf_set_bpf_requires_privilege() -> TestResult {
             a2(ev as u64, PERF_EVENT_IOC_SET_BPF, u64::from(u32::MAX)),
         ) != Some(EACCES)
         {
-            return Err("unprivileged SET_BPF clear was not refused");
+            return Err("SET_BPF looked at a descriptor before the privilege");
         }
 
         // Privileged again: the same calls work, so this is a privilege gate
@@ -1215,10 +1221,6 @@ fn smoke_abi_perf_set_bpf_requires_privilege() -> TestResult {
         {
             return Err("privileged SET_BPF was refused");
         }
-        let _ = call(
-            Syscall::Ioctl.raw(),
-            a2(ev as u64, PERF_EVENT_IOC_SET_BPF, u64::from(u32::MAX)),
-        );
         let _ = call(Syscall::Close.raw(), a0(ev as u64));
         let _ = call(Syscall::Close.raw(), a0(prog_fd as u64));
         Ok(())

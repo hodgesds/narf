@@ -342,6 +342,10 @@ pub fn unregister_netdevice_notifier_net(
 /// block's value (`NOTIFY_DONE` for an empty chain). No lock is held
 /// while a block runs.
 pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+    // `__dev_open` and `netif_set_mac_address` do this next to their events.
+    if matches!(event, NETDEV_UP | NETDEV_CHANGEADDR) {
+        crate::ip_output::add_device_randomness(&info.dev.mac);
+    }
     let blocks: Vec<Link> = {
         let chain = CHAIN.lock();
         if chain.is_empty() {

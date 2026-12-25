@@ -190,6 +190,21 @@ pub(crate) fn mount_reference_at(
     }
 }
 
+/// `touch_atime` of the file `ops`, found at the host-absolute `path` in the
+/// calling task's mount namespace: a link that was read, or a program that
+/// `open_exec` opened.
+pub(crate) fn accessed_at(ops: &dyn narf_filesystem::FileOps, path: &str) {
+    // Which mount it is does not matter to a filesystem that keeps none, as
+    // procfs with its links.
+    if ops.atime_needs_update(false) {
+        let writable = || {
+            mount_active_at(current_task_id(), path)
+                .is_some_and(|active| active.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+        };
+        narf_filesystem::atime::touch_atime(ops, current_mount_flags_at(path), writable);
+    }
+}
+
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
 ///
@@ -1754,6 +1769,9 @@ fn proc_link_inode(
         }
         _ => return None,
     };
+    if has_left_fs(task) {
+        return None;
+    }
     dir.dentry.directory().map(narf_filesystem::HeldInode::Dir)
 }
 
@@ -2892,6 +2910,21 @@ pub(crate) fn inherit_acls_from_parent(
             default: None,
         },
     }
+}
+
+/// The part of `ext4_init_acl` / `simple_acl_create` that stores the access ACL
+/// a new inode is born with. An inode that cannot be given it must not stay: its
+/// group bits are the ACL's mask, which is more than its group is to have.
+fn init_access_acl(
+    node: &dyn narf_filesystem::FileOps,
+    inherited: &InheritedAcls,
+) -> Result<(), narf_filesystem::FsError> {
+    let Some(blob) = inherited.access.as_ref() else {
+        return Ok(());
+    };
+    let name = narf_filesystem::AclType::Access.xattr_name();
+    poll_blocking(node.set_xattr(name, blob, 0))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
 }
 
 pub(crate) fn resolve_dir_absolute(
@@ -4424,8 +4457,16 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.set_tty_fg_pgrp(pgrp)
     }
 
-    fn tty_write_lock(&self) -> Option<&narf_filesystem::devfs_pty::WriteLock> {
+    fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
         self.inner.tty_write_lock()
+    }
+
+    fn tty_redirect(&self) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+        self.inner.tty_redirect()
+    }
+
+    fn tty_hung_up(&self) -> bool {
+        self.inner.tty_hung_up()
     }
 
     fn tty_acquire_controlling(
@@ -5027,6 +5068,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
+        accessed_at(&*ops, ep);
         Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
     };
 
@@ -5431,7 +5473,7 @@ pub(crate) fn exec_commit(
     // do_clone3's vfork park. (Load succeeded above, so the exec is committed.)
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     vfork_child_release(task_to_pid_raw(task).unwrap_or(task));
-    exec_reset_exit_signal(task_to_pid_raw(task).unwrap_or(task));
+    exec_reset_exit_signals(task);
 
     // POSIX execve: reset caught signal handlers to SIG_DFL — their code
     // addresses belong to the old image. (Inherited e.g. via fork from a shell
@@ -5463,14 +5505,14 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
-    let inodes =
-        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    let image_files =
+        crate::perf_event::exec_image_files(task, &new_proc.loaded_mappings, &cur_path);
     // `exec_mmap` takes `exec_update_lock`: from the credential to the address
     // space, nobody finds one of them new and another one old.
     let Ok(update) = cred_guard.start_update() else {
         // Killed, with the old program half gone. This need not return, so
         // nothing may be left to drop.
-        drop(inodes);
+        drop(image_files);
         drop(argv_refs);
         drop(new_proc);
         drop(cur_argv);
@@ -5499,8 +5541,8 @@ pub(crate) fn exec_commit(
         Some(path) => path.as_str(),
         None => cur_path.trim_start_matches(HOST_ANCHORED),
     };
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
-    drop(inodes);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &image_files, shown);
+    drop(image_files);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -6072,6 +6114,8 @@ fn read_file_image(
     // mount it was opened through.
     let opened = crate::fd::open_without_descriptor(&ops, run);
     crate::fd::names::bind_again(&opened, description);
+    // As a file of its own, it does not have the descriptor's `O_NOATIME`.
+    opened.accessed(&*ops);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
         mount_id: name.as_ref().and_then(|name| name.mount_id),
@@ -6919,8 +6963,8 @@ pub(crate) unsafe fn copy_raw_to_user(dst_uptr: u64, src: *const u8, len: usize)
 // MS_NOSUID is enforced too: `bprm_fill_uid` consults it (`mnt_may_suid`)
 // before honouring a set-user-ID / set-group-ID bit. The atime policy
 // (MS_NOATIME / MS_NODIRATIME / MS_RELATIME / MS_STRICTATIME) is recorded on
-// the mount and reported through mountinfo and statmount; NARF's filesystems
-// do not maintain atime from reads, so it has nothing to relax.
+// the mount, reported through mountinfo and statmount, and applied when a file
+// is read (`narf_filesystem::atime`).
 const MS_RDONLY: u64 = 1 << 0;
 const MS_NOSUID: u64 = 1 << 1;
 const MS_NODEV: u64 = 1 << 2;
@@ -7456,7 +7500,7 @@ pub(crate) fn current_mount_arc(
     narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
     narf_filesystem::FsError,
 > {
-    current_mount_arc_with_flags(authority, path, fs, 0)
+    current_mount_arc_with_flags(authority, path, fs, narf_filesystem::mnt_flags::RELATIME)
 }
 
 /// [`current_mount_arc`] carrying the mount's `MNT_*` flags.
@@ -8020,6 +8064,16 @@ pub fn caller_in_group_or_capable(uid: u32, gid: u32) -> bool {
     task_in_group_or_capable(current_task_id(), uid, gid)
 }
 
+/// Whether `task` has none of its root, its working directory and its mount
+/// namespace any more: Linux's task without `fs` and `nsproxy`. Exit marks the
+/// task before it gives them up, and then nothing in their tables is what a
+/// task in the initial ones has too, so ask this after reading them. The
+/// current task has them.
+fn has_left_fs(task: u64) -> bool {
+    task != current_task_id() && crate::task::task_has_exited(task)
+}
+
+/// `None` for a task that has exited.
 pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
     let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
@@ -8058,7 +8112,7 @@ pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
             propagation
         );
     }
-    Some(s)
+    (!has_left_fs(task)).then_some(s)
 }
 
 /// The mount rows `task` sees: its namespace's mounts reachable from its root,
@@ -8093,12 +8147,11 @@ pub(crate) fn mountinfo_rows_seen_by(task: u64) -> alloc::vec::Vec<narf_filesyst
 
 /// Current mount-table generation in the named task's mount namespace. Procfs
 /// uses this to expose Linux's `POLLPRI` edge on an open mountinfo file after
-/// attach, detach, or move operations.
-pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
+/// attach, detach, or move operations. `None` for a task that has exited.
+pub fn proc_ns_mountinfo_generation(pid: u64) -> Option<u64> {
     let task = proc_pid_to_tid(pid);
-    mount_namespace_of(task)
-        .map(|ns| ns.mountinfo_generation())
-        .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
+    let generation = with_mount_table(task, |table| table.mountinfo_generation());
+    (!has_left_fs(task)).then_some(generation)
 }
 
 /// `file->f_cred`, as far as [`Self::capable`] needs it.
@@ -11293,6 +11346,33 @@ fn smoke_fatal_signal_pending_is_sigkill() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("userspace", smoke_fatal_signal_pending_is_sigkill);
 
+/// What a killed task is making is killed with it, a process or a thread, and
+/// what any other task makes is not, whatever else is pending for it.
+#[cfg(feature = "kernel-test")]
+fn smoke_fork_of_a_killed_task_is_killed() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const PARENT: u64 = 0x5f_a7a2;
+    const CHILD: u64 = 0x5f_a7a3;
+    let mut result = TestResult::Pass;
+    for thread in [false, true] {
+        __test_signal_reset();
+        raise_signal_pending(PARENT, 10); // SIGUSR1
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if signal_pending_of(CHILD) != 0 {
+            result = TestResult::Fail("the child of a live task was killed");
+        }
+        raise_signal_pending(PARENT, 9); // SIGKILL
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if !task_fatal_signal_pending(CHILD) {
+            result = TestResult::Fail("the child of a killed task lives on");
+        }
+    }
+    __test_signal_reset();
+    result
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("userspace", smoke_fork_of_a_killed_task_is_killed);
+
 /// Test hook for the exact empty/non-empty task count that gates syscall-return
 /// signal delivery.
 #[doc(hidden)]
@@ -11678,19 +11758,21 @@ fn executable_path(exe: &crate::proc_identity::ExecutableFile) -> Option<alloc::
 /// unlinked one carries ` (deleted)`, neither of which the cwd
 /// string can express. The host path is rendered in the READER's
 /// root frame, as Linux `proc_pid_readlink`/`d_path` does. When no
-/// pin renders, the string tables compose the same host spelling.
+/// pin renders, the string tables compose the same host spelling. `None` for a
+/// task that has exited (`proc_cwd_link`: -ENOENT).
 pub fn proc_cwd_path(pid: u64) -> Option<alloc::string::String> {
     let tid = proc_pid_to_tid(pid);
     let root = root_dir_prefix(tid).unwrap_or_else(|| alloc::string::String::from("/"));
     let string_host = compose_host_path(&root, &cwd_of(tid));
-    Some(match pwd_pin(tid) {
+    let link = match pwd_pin(tid) {
         Some(pin) => match render_pin_host(tid, &pin) {
             PinRender::Path(host) => render_proc_link(&host, false),
             PinRender::Deleted => render_proc_link(&string_host, true),
             PinRender::Unavailable => render_proc_link(&string_host, false),
         },
         None => render_proc_link(&string_host, false),
-    })
+    };
+    (!has_left_fs(tid)).then_some(link)
 }
 
 /// Render `target` (a host-view absolute path) the way Linux's `d_path()`
@@ -11734,6 +11816,8 @@ fn d_path_from_root(target: &str, reader_root: &str) -> alloc::string::String {
 /// (`src/modules/flatpak-utils.h`, `module-access.c`). With the host-view name
 /// the open resolves inside the reader's chroot, finds nothing, and every
 /// PipeWire client in the container hangs at connect.
+///
+/// `None` for a task that has exited (`proc_root_link`: -ENOENT).
 pub fn proc_root_path(pid: u64) -> Option<alloc::string::String> {
     let tid = proc_pid_to_tid(pid);
     // From the target's root pin when it renders (Refs #3177): a
@@ -11743,14 +11827,15 @@ pub fn proc_root_path(pid: u64) -> Option<alloc::string::String> {
     // so the string table stays the fallback either way.
     let target = task_map_get(&ROOT_DIR_TABLE, fs_key(tid))
         .unwrap_or_else(|| alloc::string::String::from("/"));
-    Some(match root_pin(tid) {
+    let link = match root_pin(tid) {
         Some(pin) => match render_pin_host(tid, &pin) {
             PinRender::Path(host) => render_proc_link(&host, false),
             PinRender::Deleted => render_proc_link(&target, true),
             PinRender::Unavailable => render_proc_link(&target, false),
         },
         None => render_proc_link(&target, false),
-    })
+    };
+    (!has_left_fs(tid)).then_some(link)
 }
 
 /// Store NUL-separated argv bytes for a task. /proc/[pid]/cmdline
@@ -13895,11 +13980,14 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
     if pgrp == 0 || signum > 64 {
         return false;
     }
-    let processes = pgrp_processes(pgrp);
-    for &(_, member) in &processes {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+        processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
     }
-    !processes.is_empty()
+    next != 0
 }
 
 /// `__kill_pgrp_info` for `kill(-pgid)`/`kill(0)`: like
@@ -13917,7 +14005,10 @@ pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
 fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Result<(), i64> {
     let sender = current_task_id();
     let mut result = Err(ESRCH);
-    for (process, member) in pgrp_processes(pgrp) {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let sent = check_kill_permission(sender, signum, process).and_then(|()| {
             let info = match info {
                 Some(info) => imported_for(member, signum, info),
@@ -13928,6 +14019,10 @@ fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Resu
                 .map(|_| ())
                 .ok_or(EAGAIN)
         });
+        if sent.is_ok() {
+            // Children that the process made after the list was taken.
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
+        }
         if result.is_err() {
             result = sent;
         }
@@ -14936,12 +15031,13 @@ pub(crate) struct FutexKey {
     /// on a private mapping), or one of the object kinds below.
     namespace: u64,
     /// Object identity for the object kinds (`[st_dev, st_ino]` for an
-    /// inode key, `[0, backing identity]` for an inode-less file object);
-    /// zero for the mm-scoped kinds.
+    /// inode key, `[0, backing identity]` for an inode-less file object or a
+    /// System V segment); zero for the mm-scoped kinds.
     object: [u64; 2],
     /// The address inside the object: the user virtual address for the
-    /// mm-scoped kinds, the absolute file offset for a file key, the
-    /// physical address of the word for an anonymous shared key.
+    /// mm-scoped kinds, the absolute file offset for a file key, the byte of
+    /// the segment for a System V one, the physical address of the word for a
+    /// shared mapping without an owner row.
     uaddr: u64,
     /// `key->both.node`. `FUTEX_NO_NODE` (-1) for every futex that did not
     /// ask for NUMA/MPOL hashing, which is all of the classic `futex(2)`
@@ -15133,16 +15229,21 @@ const FUTEX_NS_KIND_MASK: u64 = 7;
 /// private op and a shared op on the same word are DIFFERENT futexes
 /// (`futex_match` compares `offset` too).
 const FUTEX_NS_MMSHARED: u64 = 1;
-/// Anonymous shared memory (`MAP_SHARED|MAP_ANONYMOUS`, System V shm): the
-/// key is the physical address of the word. Linux keys these by their shmem
-/// inode + page index; NARF's anonymous shared backing has no inode, but its
-/// frames are pinned to the object for the object's life — SHARED frames are
-/// never migrated or swapped (`AddressSpace::page_backing`) — so the frame
-/// identifies the object page exactly, across fork and across processes.
+/// A shared mapping without an owner row (narf's own `shmem_map`, a device
+/// ring): the key is the physical address of the word. The frames of such a
+/// mapping are pinned to its object for the object's life — they are never
+/// migrated or swapped (`AddressSpace::page_backing`) — so the frame identifies
+/// the object page exactly, across fork and across processes. Linux has no such
+/// mapping. `MAP_SHARED | MAP_ANONYMOUS` memory has an owner row and is keyed
+/// like a file.
 const FUTEX_NS_SHARED_PHYS: u64 = 2;
 /// A file-backed `MAP_SHARED` mapping (memfd, tmpfs, device, page cache):
 /// `FUT_OFF_INODE`, keyed `[st_dev, st_ino]` + absolute file offset.
 const FUTEX_NS_SHARED_INODE: u64 = 3;
+/// System V shared memory: `FUT_OFF_INODE` of the segment's shmem inode, here
+/// the handle of its backing, + the offset in the segment. Its frames may move
+/// (`move_pages`), the segment stays the same object.
+const FUTEX_NS_SHARED_SYSV: u64 = 4;
 /// A file object that reports no inode number: keyed by its mmap backing
 /// identity + file offset instead.
 const FUTEX_NS_SHARED_FILEOBJ: u64 = 5;
@@ -15229,10 +15330,12 @@ fn futex_park_key_parts(uc: &crate::user_task::UserTaskCtx, uaddr: u64) -> (Fute
 ///   * PRIVATE mapping (anonymous, heap, stack, `MAP_PRIVATE` file):
 ///     `(mm, address)` + `FUT_OFF_MMSHARED` — per process, never shared
 ///     with another mm that happens to use the same address.
-///   * `MAP_SHARED` file (memfd, tmpfs, device): `(inode, file offset)`, so
+///   * `MAP_SHARED` file (memfd, tmpfs, device) or anonymous memory:
+///     `(inode, file offset)`, or the object where it has no inode, so
 ///     every mapping of the object, at any address, in any process, is one
 ///     futex.
-///   * anonymous `MAP_SHARED` / SysV shm: the physical word (see
+///   * System V shared memory: `(segment, offset)`, for every attachment of it.
+///   * a shared mapping without an owner row: the physical word (see
 ///     [`FUTEX_NS_SHARED_PHYS`]).
 ///
 /// Linux runs `get_user_pages_fast` here, which faults the page in and fails
@@ -15277,6 +15380,18 @@ pub(crate) fn futex_shared_key_in(
                 && crate::mapped_file::gup_refused_at(space.identity(), uaddr))
         {
             return Err(EFAULT);
+        }
+        let sysv = perms.contains(narf_memory::RegionPerms::SYSV_SHM);
+        if let Some((handle, offset)) = sysv
+            .then(|| shm_object_at(shm_as_key(space), uaddr))
+            .flatten()
+        {
+            return Ok(FutexKey {
+                namespace: FUTEX_NS_SHARED_SYSV,
+                object: [0, handle],
+                uaddr: offset,
+                node: handler_sys_futex_wait::FUTEX_NO_NODE,
+            });
         }
         if let Some(key) = crate::mapped_file::shared_futex_key_at(space.identity(), uaddr) {
             let (namespace, object) = match key.identity {
@@ -18301,7 +18416,12 @@ fn deliver_sync_signal(
     let own_code = match vector {
         1 => match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return SyncDelivery::Answered(true),
+            None => {
+                // A perf event's breakpoint can have raised a signal for the
+                // return to user mode (`perf_sigtrap`).
+                let _ = default_signal_delivery(ctx, SYSCALL_NUM_NONE);
+                return SyncDelivery::Answered(true);
+            }
         },
         16 | 19 => match current_fp_exception(vector == 19) {
             Some(code) => Some(code),
@@ -22297,6 +22417,7 @@ mod aio {
     /// descriptor or not, because this backend cannot leave a request in
     /// flight.
     fn do_rw(
+        ctx: &mut dyn TrapContext,
         tid: u64,
         file: &super::CopyFdEndpoint,
         iocb: &Iocb,
@@ -22317,6 +22438,11 @@ mod aio {
         if file.ops.as_dir().is_some() || file.ops.unsigned_offsets() {
             return EINVAL;
         }
+        if is_write {
+            if let Some(lock) = file.ops.tty_write_lock() {
+                return write_tty(ctx, file, lock, iocb, vectored).unwrap_or_else(|errno| -errno);
+            }
+        }
         let (buf, len) = (iocb.aio_buf, iocb.aio_nbytes as usize);
         let offset = iocb.aio_offset as u64;
         let moved = match (vectored, is_write) {
@@ -22330,6 +22456,48 @@ mod aio {
             // cannot be run again.
             Err(narf_lib::errno::ERESTARTSYS) => EINTR,
             Err(errno) => -errno,
+        }
+    }
+
+    /// A write to a tty, which is written whole before `io_submit` returns, as
+    /// `tty_write` does it. The error is a positive errno; a signal is `EINTR`
+    /// (`aio_rw_done`).
+    fn write_tty(
+        ctx: &mut dyn TrapContext,
+        file: &super::CopyFdEndpoint,
+        lock: narf_filesystem::devfs_pty::PtyWriter<'_>,
+        iocb: &Iocb,
+        vectored: bool,
+    ) -> Result<i64, i64> {
+        use super::TtyWriteEnd;
+        let (buf, len) = (iocb.aio_buf, iocb.aio_nbytes as usize);
+        let iovecs = if vectored {
+            super::import_rw_iovecs(buf, len).map_err(|errno| errno as i64)?
+        } else {
+            super::validate_rw_user_range(buf, len).map_err(|errno| errno as i64)?;
+            Vec::new()
+        };
+        let count: usize = if vectored {
+            iovecs.iter().map(|iov| iov.len).sum()
+        } else {
+            len
+        };
+        super::rw_verify_area_file(file.ops.as_ref(), iocb.aio_offset as u64, count)?;
+        let count = count.min(super::LINUX_MAX_RW_COUNT);
+        let (done, end) = super::write_tty(ctx, file, lock, count, &mut |offset, len| {
+            if vectored {
+                return super::handler_sys_writev::gather_iovecs(&iovecs, offset, len);
+            }
+            // SAFETY: the complete source range was validated above; the
+            // guarded copy still catches a racing unmap.
+            unsafe { super::copy_from_user_vec(buf + offset as u64, len) }
+        });
+        match end {
+            _ if done != 0 => Ok(done as i64),
+            TtyWriteEnd::Written => Ok(0),
+            TtyWriteEnd::Errno(errno) => Err(errno),
+            TtyWriteEnd::Interrupted => Err(super::EINTR),
+            TtyWriteEnd::NoStack => Err(super::EAGAIN),
         }
     }
 
@@ -22376,7 +22544,7 @@ mod aio {
     /// `O_PATH` descriptor is not open) and the eventfd second, and a request
     /// that names either wrongly does nothing. Both are held for the whole
     /// request, whatever another thread does to the descriptor numbers.
-    fn execute_iocb(tid: u64, iocb: &Iocb) -> i64 {
+    fn execute_iocb(ctx: &mut dyn TrapContext, tid: u64, iocb: &Iocb) -> i64 {
         let file = super::copy_fd_endpoint(tid, iocb.aio_fildes);
         let resfd = (iocb.aio_flags & IOCB_FLAG_RESFD != 0)
             .then(|| completion_eventfd(tid, iocb.aio_resfd));
@@ -22385,7 +22553,7 @@ mod aio {
             (_, Some(Err(errno))) => *errno,
             // NOOP: nothing to do, and no file to do it to.
             (None, _) => 0,
-            (Some(file), _) => run_iocb(tid, file, iocb),
+            (Some(file), _) => run_iocb(ctx, tid, file, iocb),
         };
         // `eventfd_signal(iocb->ki_eventfd)` when the completion is posted.
         if let Some(Ok(eventfd)) = &resfd {
@@ -22395,15 +22563,20 @@ mod aio {
     }
 
     /// The opcode switch of `__io_submit_one`, on an open file.
-    fn run_iocb(tid: u64, file: &super::CopyFdEndpoint, iocb: &Iocb) -> i64 {
+    fn run_iocb(
+        ctx: &mut dyn TrapContext,
+        tid: u64,
+        file: &super::CopyFdEndpoint,
+        iocb: &Iocb,
+    ) -> i64 {
         match iocb.aio_lio_opcode {
-            IOCB_CMD_PREAD => do_rw(tid, file, iocb, false, false),
-            IOCB_CMD_PWRITE => do_rw(tid, file, iocb, true, false),
-            IOCB_CMD_PREADV => do_rw(tid, file, iocb, false, true),
-            IOCB_CMD_PWRITEV => do_rw(tid, file, iocb, true, true),
+            IOCB_CMD_PREAD => do_rw(ctx, tid, file, iocb, false, false),
+            IOCB_CMD_PWRITE => do_rw(ctx, tid, file, iocb, true, false),
+            IOCB_CMD_PREADV => do_rw(ctx, tid, file, iocb, false, true),
+            IOCB_CMD_PWRITEV => do_rw(ctx, tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
                 let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
-                match super::handler_sys_fsync::sync_file(&file.ops, data_only) {
+                match super::handler_sys_fsync::sync_file(&file.ops, file.description.clone(), data_only) {
                     Ok(()) => 0,
                     Err(errno) => -errno,
                 }
@@ -22485,7 +22658,7 @@ mod aio {
 
             // Execute synchronously; a bad fd is NOT a syscall error — it
             // surfaces as io_event.res = -EBADF.
-            let res = execute_iocb(tid, &iocb);
+            let res = execute_iocb(ctx, tid, &iocb);
 
             pending.push(Completion {
                 data: iocb.aio_data,
@@ -23517,7 +23690,7 @@ pub(crate) use {
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
     handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
-    handler_sys_reboot::sys_reboot,
+    handler_sys_reboot::{cad_pid_released, sys_reboot},
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
     handler_sys_rename::{rename_at, sys_rename},
     handler_sys_renameat::sys_renameat,

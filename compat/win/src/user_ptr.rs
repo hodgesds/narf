@@ -85,7 +85,7 @@ pub unsafe fn copy_in(va: u64, dst: &mut [u8]) -> Result<(), UserPtrError> {
     // a single region; cross-region reads are refused at this
     // level. (A real M1 walker stitches them when needed.)
     let region = as_arc
-        .lookup(VirtAddr::new(va))
+        .mapping_at(VirtAddr::new(va))
         .ok_or(UserPtrError::Inaccessible)?;
     if !region.perms.contains(RegionPerms::READ) {
         return Err(UserPtrError::Inaccessible);

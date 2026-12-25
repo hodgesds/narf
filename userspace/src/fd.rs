@@ -392,6 +392,45 @@ impl OpenFileDescription {
         self.mount_reference().map_or(0, |active| active.sb_flags())
     }
 
+    /// `file_accessed`: the file `ops`, which this has open, was read.
+    pub(crate) fn accessed(&self, ops: &dyn FileOps) {
+        if self.status_flags() & O_NOATIME == 0 {
+            narf_filesystem::atime::touch_atime(ops, self.atime_policy(), || self.sb_is_writable());
+        }
+    }
+
+    /// [`Self::accessed`] for the directory `dir`, which is what `ops` is.
+    pub(crate) fn dir_accessed(&self, ops: &dyn FileOps, dir: &dyn narf_filesystem::DirOps) {
+        if self.status_flags() & O_NOATIME != 0 {
+            return;
+        }
+        if let Some(mount) = ops.mount_object_id() {
+            crate::mount_api::detached_root_accessed(mount, dir);
+        } else {
+            narf_filesystem::atime::touch_dir_atime(dir, self.atime_policy(), || {
+                self.sb_is_writable()
+            });
+        }
+    }
+
+    /// The flags of the mount that it was opened on. A file on the kernel's own
+    /// mount of a filesystem (`kern_mount`), as a memfd is, has none.
+    ///
+    /// LINUX-GAP: a fanotify event's descriptor does not know which mount it
+    /// is on, so reads through it move no time.
+    fn atime_policy(&self) -> u64 {
+        let named = (self.name.lock().as_ref()).map(names::FileName::own_mount_flags);
+        named.unwrap_or_else(|| match self.mount_reference() {
+            Some(_) => narf_filesystem::mnt_flags::NOATIME,
+            None => 0,
+        })
+    }
+
+    fn sb_is_writable(&self) -> bool {
+        self.mount_reference()
+            .is_none_or(|active| active.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+    }
+
     /// Whether read/write/lseek serialize on this description's position —
     /// Linux `fdget_pos()`, which takes `f_pos_lock` only for files with
     /// `FMODE_ATOMIC_POS`. `do_dentry_open` sets that for regular files and
@@ -573,6 +612,8 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_ASYNC: u32 = 0o20000;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_DIRECT: u32 = 0o40000;
+/// Reads through this file do not move its access time.
+pub const O_NOATIME: u32 = 0o1000000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 /// Path-only open description. Unlike the access-mode value 0 (`O_RDONLY`),
 /// an `O_PATH` file has neither Linux `FMODE_READ` nor `FMODE_WRITE`.
@@ -592,7 +633,7 @@ pub(crate) fn opened_for_writing(status_flags: u32) -> bool {
 
 /// Settable subset of file status flags per `F_SETFL`. Linux honours
 /// these and silently masks the rest.
-pub const O_SETFL_MASK: u32 = O_NONBLOCK | O_APPEND | O_DIRECT;
+pub const O_SETFL_MASK: u32 = O_NONBLOCK | O_APPEND | O_DIRECT | O_NOATIME;
 
 impl core::fmt::Debug for FdEntry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1502,7 +1543,11 @@ pub(crate) struct FdReservation {
     active: bool,
     landlock_denied: u32,
     writer: Option<Arc<WriteCount>>,
+    kept: Option<Arc<KeptFile>>,
 }
+
+/// Where the file goes that a kernel-internal open opened ([`reserve_kept`]).
+pub(crate) type KeptFile = IrqSafeSpinLock<Option<FdEntry>>;
 
 impl FdReservation {
     /// `do_dentry_open`: the file `ops` on the superblock `active` is being opened
@@ -1529,7 +1574,13 @@ impl FdReservation {
         self.fd
     }
 
+    /// `None`: the file did not get the number. So it is for one that is kept
+    /// ([`reserve_kept`]).
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
+        if let Some(kept) = &self.kept {
+            *kept.lock() = Some(entry);
+            return None;
+        }
         let installed = with_table(self.task_id, |table| {
             table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
         })
@@ -1561,7 +1612,18 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         active: true,
         landlock_denied: 0,
         writer: None,
+        kept: None,
     })
+}
+
+/// [`reserve`] for an open whose file is for the kernel alone (`filp_open`): it
+/// goes to the second of the two and never has a descriptor, so that no thread
+/// can put another one in its place.
+pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>)> {
+    let kept = Arc::new(KeptFile::new(None));
+    let mut reservation = reserve(task_id)?;
+    reservation.kept = Some(Arc::clone(&kept));
+    Some((reservation, kept))
 }
 
 /// Install two descriptors that must both exist, or neither.
@@ -1745,11 +1807,11 @@ pub struct ConsoleFile;
 
 /// Whether a console read parked on tty `tty_id` should wake and re-run:
 /// that tty has input a read would consume (completed line-discipline input
-/// or bytes still queued by its device). An unknown id falls back to any
-/// console input.
-pub fn console_input_ready(tty_id: u32) -> bool {
+/// or bytes still queued by its device), or was hung up since it had been
+/// `hangups` times. An unknown id falls back to any console input.
+pub fn console_input_ready(tty_id: u32, hangups: u32) -> bool {
     match narf_filesystem::console_tty::port_by_id(tty_id) {
-        Some(port) => port.readable_bytes() > 0,
+        Some(port) => port.hangups() != hangups || port.readable_bytes() > 0,
         None => narf_input::pending_input() > 0,
     }
 }
@@ -1822,8 +1884,7 @@ pub const TIOCGSID: u32 = 0x5429;
 /// `ioctl(fd, TCSBRK, int)` — drain output, optionally send a BREAK.
 /// The console has no hardware BREAK; drain is a no-op, so this succeeds.
 pub const TCSBRK: u32 = 0x5409;
-/// `ioctl(fd, TCXONC, int)` — suspend/resume output (tcflow). No flow
-/// control on the singleton console — accepted as a no-op.
+/// `ioctl(fd, TCXONC, int)` — suspend/resume output (tcflow).
 pub const TCXONC: u32 = 0x540A;
 /// `ioctl(fd, TCFLSH, int)` — flush pending input/output (tcflush).
 /// Output is unbuffered, so only the input has anything to flush.
@@ -1844,9 +1905,8 @@ pub const KDGKBMODE: u32 = 0x4B44;
 /// Validated and stored per VT (`narf_filesystem::vt`).
 pub const KDSKBMODE: u32 = 0x4B45;
 /// `ioctl(fd, KDSIGACCEPT, int)` — nominate the signal delivered on the
-/// magic "keyboard request" (kbrequest) SysRq. systemd-PID-1 arms this
-/// on `/dev/console` during early init; accepted and ignored (NARF has
-/// no VT kbrequest source to route through it).
+/// magic "keyboard request" (kbrequest), the `KeyboardSignal` of a key map.
+/// systemd-PID-1 arms this on `/dev/console` during early init.
 pub const KDSIGACCEPT: u32 = 0x4B4E;
 /// `ioctl(fd, KDGETMODE, &int)` — query the VT graphics/text mode. agetty
 /// on a Linux VT probes this.
@@ -1953,6 +2013,9 @@ impl FileOps for ConsoleFile {
         if let Some(target) = narf_filesystem::console_tty::redirect() {
             return Box::pin(async move { target.write(0, buf).await });
         }
+        if console_port().output_stopped() && !buf.is_empty() {
+            return Box::pin(async { Err(FsError::WouldBlock) });
+        }
         // The tty write path of the console's port: OPOST, then that tty's
         // device (the UART for `ttyS0`, the framebuffer console for the VT).
         // Eagerly write: the future just reports the count.
@@ -1979,18 +2042,14 @@ impl FileOps for ConsoleFile {
         }
     }
     /// `poll(2)` readiness — POLLIN only when at least one ASCII
-    /// byte is queued in the input ring, POLLOUT always (the
-    /// kernel console writer never blocks). Returning POLLIN
+    /// byte is queued in the input ring, POLLOUT unless the output is
+    /// stopped (`^S`, `TCOOFF`). Returning POLLIN
     /// unconditionally — the default — breaks interactive shells:
     /// busybox sh's read-loop does `poll(stdin, POLLIN, -1)`,
     /// reads zero bytes when the ring is empty, interprets that
     /// as EOF and exits the moment the user gets to a prompt.
     fn poll_readiness(&self) -> u32 {
-        let mut mask = narf_filesystem::POLL_OUT;
-        if console_port().poll_readable() {
-            mask |= narf_filesystem::POLL_IN;
-        }
-        mask
+        console_port().poll_mask()
     }
     /// `n_tty_poll`: queue on the console's input wait queue, then recompute.
     fn arm_readiness(
@@ -2028,9 +2087,27 @@ impl FileOps for ConsoleFile {
         narf_filesystem::console_tty::tiocsctty(console_port(), arg, readable)?;
         Ok(true)
     }
+    fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
+        console_port().write_lock()
+    }
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        narf_filesystem::console_tty::redirect()
+    }
     /// Job control: TOSTOP from the shared console termios.
     fn tty_tostop(&self) -> bool {
         console_port().tostop()
+    }
+    /// The waits of `/dev/console` sleep here too.
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        _context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        match narf_filesystem::console_tty::wait_ioctl(console_port(), cmd, arg) {
+            Some(wait) => wait,
+            None => Box::pin(async move { self.ioctl(cmd, arg as usize) }),
+        }
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // Terminal ioctls. All return Ok(0) on success; any
@@ -2126,14 +2203,7 @@ impl FileOps for ConsoleFile {
                 }
                 Ok(0)
             }
-            TCXONC => {
-                // `tty_ioctl.c` TCXONC: TCOOFF(0)/TCOON(1)/TCIOFF(2)/
-                // TCION(3); anything else is -EINVAL.
-                if arg > 3 {
-                    return Err(FsError::InvalidData);
-                }
-                Ok(0)
-            }
+            TCXONC => console_port().flow_control(arg),
             TIOCGWINSZ => {
                 let ws = console_winsize();
                 // SAFETY: `Winsize` is a `repr(C)` POD of four `u16` (8 bytes)
@@ -2242,8 +2312,9 @@ impl FileOps for ConsoleFile {
                     return Err(FsError::OperationNotPermitted);
                 }
                 narf_filesystem::vt::set_kbd_mode(console_port().ioctl_vt(), arg as u32)
-                    .map(|()| 0)
-                    .map_err(|()| FsError::InvalidData)
+                    .map_err(|()| FsError::InvalidData)?;
+                console_port().flush_input();
+                Ok(0)
             }
             KDGKBMODE => {
                 // `vt_do_kdgkbmode` for the console's VT. This used to report
@@ -2328,25 +2399,33 @@ impl FileOps for ConsoleFile {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                let target = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
+                let target = u32::try_from(arg).map_err(|_| FsError::NoDeviceAddress)?;
                 narf_filesystem::vt::activate(target)
                     .map(|()| 0)
-                    .map_err(|()| FsError::InvalidData)
+                    .map_err(|()| FsError::NoDeviceAddress)
+            }
+            narf_filesystem::devfs_pty::VT_LOCKSWITCH => {
+                narf_filesystem::vt::lock_switch(true).map(|()| 0)
+            }
+            narf_filesystem::devfs_pty::VT_UNLOCKSWITCH => {
+                narf_filesystem::vt::lock_switch(false).map(|()| 0)
             }
             VT_WAITACTIVE => {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 // The synchronous ioctl: succeed only when the target is
-                // already active; the async wait lives in the devfs
-                // `ioctl_user` path.
+                // already active; the async wait lives in `ioctl_user`.
                 if !(1..=narf_filesystem::vt::MAX_VT as usize).contains(&arg) {
-                    Err(FsError::InvalidData)
+                    Err(FsError::NoDeviceAddress)
                 } else if narf_filesystem::vt::active_vt() as usize == arg {
                     Ok(0)
                 } else {
                     Err(FsError::WouldBlock)
                 }
+            }
+            narf_filesystem::devfs_pty::VT_DISALLOCATE => {
+                narf_filesystem::vt::disallocate(arg).map(|()| 0)
             }
             VT_GETMODE => {
                 let m = narf_filesystem::vt::get_mode(console_port().ioctl_vt());
@@ -2396,7 +2475,7 @@ impl FileOps for ConsoleFile {
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
-            _ => Err(FsError::Unsupported),
+            _ => narf_filesystem::console_tty::keyboard_ioctl(console_port(), cmd, arg),
         }
     }
 }
@@ -2720,8 +2799,10 @@ pub fn close_cloexec(task_id: u64) -> usize {
 
 /// `exit_files`: drop `task_id`'s use of its table, and with the last one close
 /// every file in it. This can block in a filesystem, so the exiting task calls
-/// it on its own stack, before its parent can see it as a zombie.
+/// it on its own stack, before its parent can see it as a zombie. A wait that
+/// the task's death cut short lets go of its files first.
 pub fn detach(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files);
     }
@@ -2730,6 +2811,7 @@ pub fn detach(task_id: u64) {
 /// [`detach`] for a task that has no stack of its own any more. Nothing is left
 /// to do for one that went through its own exit.
 pub(crate) fn detach_dropped(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files_deferred);
     }

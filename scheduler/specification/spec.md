@@ -232,7 +232,14 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>>;
 /// lock is released, so it changes only with the cell, and before any
 /// switch hook that runs for the published address space.
 pub fn active_user_as_identity(cpu: usize) -> u64;
+/// The online CPUs that run a user task whose address space `selects` picks.
+/// Read under the lock of each cell, so the memory accesses of a task that is
+/// left out are ordered before or after those of the caller, who needs a
+/// barrier only on the CPUs returned (`membarrier(2)`).
+pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
+/// In that hook, when a task leaves the CPU: whether it was preempted.
+pub fn stackful::perf_switch_preempted() -> bool;
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]
@@ -330,13 +337,18 @@ that every lookup returns the unconstrained mask without entering a task-map
 shard. The publisher raises that gate before table insertion, so a racing
 reader may conservatively take the slow path but cannot miss a completed
 restriction; the gate is never cleared.
+Cgroup controllers name a task by its Linux id, the pid of a process's leader
+or the tid of another thread, and `install_process_task_resolver` takes it to
+the `TaskId`; `set_cgroup_mems` and `cgroup_set_affinity` go through it. A task
+that runs on a CPU which a new affinity mask leaves out is taken off it at the
+next interrupt there.
 The memory-controller charge provider resolves the executor-private `TaskId`
 through `install_memory_pid_resolver` before charging: cgroup membership is
 keyed by the outer userspace ProcessId, never by a numerically coincident task
 id. Kernel tasks and unmapped bootstrap tasks remain unattributed.
 The cgroup-v2 `cpu` controller publishes each member's effective config
-(hierarchical `cpu.weight`, any-ancestor `cpu.idle`, one `cpu.max` quota
-group per ancestor) keyed by outer pid — or Linux tid for a threaded
+(hierarchical `cpu.weight`, any-ancestor `cpu.idle`, the quota group of the
+nearest `cpu.max`) keyed by outer pid — or Linux tid for a threaded
 override, resolved through `install_task_tid_resolver` — and every thread
 folds it into `TaskSpec.cgroup` at enqueue/dispatch/charge boundaries,
 separately from nice and the `Priority(-rt_priority)` encoding, which a
@@ -344,10 +356,23 @@ weight write never rewrites. Fair-class vruntime is charged at the
 entity weight — nice weight scaled by `cpu.weight / 100` — and a
 weight change reweights preserving lag, as a nice change does;
 `cpu.idle` demotes fair picks below non-idle
-fair peers; quota groups are charged real elapsed by every member and
-report throttled eligibility with a period-end replenishment deadline
-once a window's quota (+burst carry) is spent. Detach clears the key and
-restores the default config.
+fair peers. `set_cgroup_quota_group` publishes one quota group per level with
+a `cpu.max`, and `link_cgroup_quota_groups` names the next one above it, so
+that every level of any hierarchy limits a member. Before each run a member
+takes `kernel.sched_cfs_bandwidth_slice_us` from the pool of its group and of
+all above it, or as much as the least of them has, and the run ends with that
+time; one that gets nothing goes on inside the kernel and stops where it would
+return to user mode. What a run left goes back, and what it ran beyond is owed
+by the pool and paid by later periods. Runs on many CPUs therefore share one
+quota. Each group has a lock of its own, and no two are held at once, so the
+depth of a hierarchy costs its own members time and no others. A pool
+with nothing left reports throttled eligibility with the deadline of the
+period that brings time again, or 5 ms while runs under way may give some
+back. It holds a task only where that stopped on its way to user mode, or
+between two turns of a virtual machine it runs (`throttle_cfs_rq_work`): a task
+that stopped inside the kernel goes on, as it may own what others wait for, and
+its groups owe the time. Realtime and deadline tasks are outside `cpu.max`, as on Linux. Detach
+clears the key and restores the default config.
 An own-stack task may publish one opaque owner-defined context pointer in its
 private `KernelTask`. The scheduler never dereferences it and returns it only
 while that same task is current on the calling CPU. The publishing future must
@@ -612,7 +637,10 @@ borrowed. Thus both hardware-root transitions retain the outgoing page tables
 without extra Arc clones, nested IRQ-lock operations, or an observable
 ownerless interval. When the global perf gate is off, switch
 attribution stops before the cross-crate callback; an enabled gate still
-reaches the perf registry's authoritative live-event check.
+reaches the perf registry's authoritative live-event check. While the gate is
+on, each slice start says whether its task last ran on another CPU
+(`narf_lib::perf::slice_starts`), which the switch hook that follows counts as
+the task's migration.
 Syscall-frequency per-CPU wake, urgent-handoff, and runnable-peer cells occupy
 separate cache lines; independent CPUs never serialize their local scheduling
 hints through false sharing. This is a representation rule only: the same
@@ -2287,6 +2315,10 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   The target sees to those objects before it acknowledges, and takes no RCU
   lock from the acknowledgement on while it is `Draining`: the CPU that asked
   may take the objects over, or stop the target at any instruction.
+- Before a CPU goes offline, and before `stop_parked` stops one, it leaves its
+  perf counters (`narf_lib::perf::cpu_down`); once it runs again its events go
+  back on them (`cpu_up`). Going offline also ends the perf events of that CPU
+  (Linux `perf_event_exit_cpu`); parking and stopping alone does not.
 - Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
   integration gates. Logical queue drain completion is not proof firmware has
   powered the CPU down.
@@ -2346,8 +2378,8 @@ This is hibernation's `freeze_secondary_cpus`, without a hot-unplug.
 `cpu_park` moves an online CPU to `Draining` and waits, up to 100 ms, for
 the same between-polls acknowledgement `cpu_take_offline` waits for. It
 does not drain the queue. The CPU's tasks, pinned per-CPU work included,
-stay where they are, so no subsystem needs an offline callback. The online
-mask is untouched.
+stay where they are, so no subsystem but perf (above) needs an offline
+callback. The online mask is untouched.
 
 A parked CPU holds no lock and runs no task. `stop_parked` INITs it there,
 and `restart_parked` starts it from the top. `run_forever` clears the

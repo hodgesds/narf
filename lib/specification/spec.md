@@ -269,6 +269,17 @@ that copy is elided changes with inlining, so a type of several KiB whose
 initial value is all zeroes comes from `zeroed_box`. Panics on a zero-sized
 type.
 
+### 3.6.3 Literals of a zstd frame (`zstd`)
+
+```rust
+pub fn literals_fit(frame: &[u8], window: u64) -> bool;
+```
+
+Whether every compressed block of the frame keeps its literals to the smaller
+of `window` and 128 KiB (RFC 8878 `Block_Maximum_Size`,
+`ZSTD_decodeLiteralsBlock`). Btrfs and UBIFS ask before they decode, as the
+decoder does not look at the literals.
+
 ### 3.7 Durable readiness
 
 ```rust
@@ -463,6 +474,10 @@ pub fn faults() -> (u64, u64);                      // /proc/vmstat pgfault, pgm
 resolved it. It counts for the CPU, for the calling task through the hook, and
 for perf if `task` is not 0. A fault is major if its page had to be read, or if
 it waited for another task to read it.
+
+`perf::with_event_address(addr, body)` gives what `body` notes with
+`perf::note_sw_event` an address, which the hook of that function finds in
+`perf::event_address()` (0 without one). `body` runs with interrupts masked.
 
 Vector mapping: `TIMER` = timer-wheel expiry, `HRTIMER` = soft hrtimer expiry,
 `NET_RX` = a `WorkKind::SoftIrq` task poll, `SCHED` = a policy-requested

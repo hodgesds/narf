@@ -775,6 +775,7 @@ fn console_job_control(
     const KDSETMODE: u64 = 0x4B3A;
     const KDSKBMODE: u64 = 0x4B45;
     const KDSKBENT: u64 = 0x4B47;
+    const KDSETKEYCODE: u64 = 0x4B4D;
     const KDSIGACCEPT: u64 = 0x4B4E;
     const KDSKBDIACRUC: u64 = 0x4BFB;
     const K_UNICODE: u64 = 3;
@@ -802,6 +803,9 @@ fn console_job_control(
     // `struct kbentry`: key 30 of the plain table.
     let mut entry = [0u8, 30, 0x61, 0];
     let entry = entry.as_mut_ptr() as u64;
+    // `struct kbkeycode`: a scancode that no keyboard has.
+    let mut keycode = [u32::MAX, 30];
+    let keycode = keycode.as_mut_ptr() as u64;
 
     set_task(owner);
     let mine = open_tty1(O_RDWR | O_NOCTTY)?;
@@ -830,8 +834,12 @@ fn console_job_control(
     {
         return Err("the console did not obey the session that has it");
     }
-    // The key map is every VT's, and a kbrequest signal needs CAP_KILL too.
-    if ioctl(mine, KDSKBENT, entry) != Some(EPERM) || ioctl(mine, KDSIGACCEPT, 28) != Some(EPERM) {
+    // The key map is every VT's, and so are the keyboards; a kbrequest signal needs
+    // CAP_KILL too.
+    if ioctl(mine, KDSKBENT, entry) != Some(EPERM)
+        || ioctl(mine, KDSETKEYCODE, keycode) != Some(EPERM)
+        || ioctl(mine, KDSIGACCEPT, 28) != Some(EPERM)
+    {
         return Err("having the terminal stood in for a capability");
     }
     if set_fg(mine, 0x6BFF_FFF0) != Some(ESRCH) || set_fg(mine, other) != Some(EPERM) {
@@ -1312,6 +1320,417 @@ kernel_test_in!(
     smoke_abi_pty_orphaned_stopped_job_is_hung_up
 );
 
+const SIGINT: u32 = 2;
+
+/// Press a key, and let the keyboard task do what it does then.
+fn press(code: narf_input::KeyCode, modifiers: narf_input::Modifiers) {
+    let _ = narf_input::push_global(narf_input::InputEvent::Key(narf_input::KeyEvent {
+        code,
+        pressed: true,
+        modifiers,
+    }));
+    narf_filesystem::console_tty::keyboard_work();
+}
+
+/// Run `body` with no input queued, VT 1 in the foreground and default termios on
+/// every console, and leave them so.
+fn with_consoles(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    let reset = || {
+        narf_input::init_global_ring(64);
+        narf_input::__reset_global_ring_for_test();
+        narf_filesystem::vt::__reset_for_test();
+        narf_filesystem::console_tty::__test_reset_cooked();
+    };
+    with_sessions(|| {
+        reset();
+        let outcome = body();
+        reset();
+        outcome
+    })
+}
+
+/// ^C on a virtual terminal interrupts the foreground process group when the key
+/// arrives, with nobody reading, and takes what was typed before it along. ^V
+/// before it makes it a character like any other.
+fn smoke_abi_pty_console_intr_needs_no_reader() -> TestResult {
+    use narf_input::{KeyCode, Modifiers};
+    with_consoles(|| {
+        let port = narf_filesystem::console_tty::vt_port(1);
+        port.set_fg_pgrp(JOB);
+        press(KeyCode::A, Modifiers::EMPTY);
+        press(KeyCode::V, Modifiers::CTRL);
+        press(KeyCode::C, Modifiers::CTRL);
+        let quoted = has_signal(JOB, SIGINT);
+        press(KeyCode::C, Modifiers::CTRL);
+        if quoted || !has_signal(JOB, SIGINT) {
+            return Err("^C did not reach the foreground group when it was typed");
+        }
+        press(KeyCode::B, Modifiers::EMPTY);
+        press(KeyCode::Enter, Modifiers::EMPTY);
+        let mut buf = [0u8; 8];
+        let len = port.read_into(&mut buf);
+        if &buf[..len] != b"b\n" {
+            return Err("^C did not drop what was typed before it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_console_intr_needs_no_reader
+);
+
+/// The same on the serial line, whose bytes keep their order, and with the signal
+/// character that the terminal has (`c_cc[VINTR]`), not always ^C.
+fn smoke_abi_pty_serial_intr_needs_no_reader() -> TestResult {
+    use narf_input::InputEvent;
+    with_consoles(|| {
+        let port = &narf_filesystem::console_tty::SERIAL;
+        port.set_fg_pgrp(JOB);
+        let receive = |bytes: &[u8]| {
+            for &b in bytes {
+                let _ = narf_input::push_global(InputEvent::AsciiByte(b));
+            }
+            narf_filesystem::console_tty::keyboard_work();
+        };
+        receive(b"ab");
+        if port.readable_bytes() != 2 {
+            return Err("typed bytes got lost");
+        }
+        receive(b"\x03cd");
+        if !has_signal(JOB, SIGINT) {
+            return Err("^C on the serial line waited for a reader");
+        }
+        let _ = narf_input::push_global(InputEvent::AsciiByte(b'\n'));
+        let mut buf = [0u8; 8];
+        let len = port.read_into(&mut buf);
+        if &buf[..len] != b"cd\n" {
+            return Err("the bytes after ^C are not what was typed");
+        }
+
+        crate::handlers::__test_signal_reset();
+        let mut termios = port.termios();
+        // c_cc[VINTR], behind the four flag words and c_line.
+        termios[17] = 0x18;
+        port.set_termios(termios);
+        receive(b"\x03");
+        if has_signal(JOB, SIGINT) {
+            return Err("^C sent a signal though another character is INTR");
+        }
+        receive(b"\x18");
+        if !has_signal(JOB, SIGINT) {
+            return Err("the INTR character of the terminal sent no signal");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_serial_intr_needs_no_reader);
+
+/// ^C on a terminal whose foreground group is empty, or that has none, does
+/// nothing to whoever read another terminal (`isig`).
+fn smoke_abi_pty_console_intr_stays_on_its_terminal() -> TestResult {
+    use narf_input::{KeyCode, Modifiers};
+    const NOBODY: u64 = 0x6B30_0001;
+    with_consoles(|| {
+        let reader = crate::handlers::foreground_task();
+        narf_filesystem::console_tty::install_signal_hook(
+            crate::handlers::maybe_deliver_signal_for_input,
+        );
+        // OTHER is at the serial line.
+        crate::handlers::note_console_reader(OTHER);
+        let mut byte = [0u8; 1];
+        let _ = narf_filesystem::console_tty::SERIAL.read_into(&mut byte);
+        let port = narf_filesystem::console_tty::vt_port(1);
+        for pgrp in [NOBODY, 0] {
+            port.set_fg_pgrp(pgrp);
+            press(KeyCode::C, Modifiers::CTRL);
+            // What poll(2) does with the input.
+            let _ = port.poll_readable();
+        }
+        crate::handlers::note_console_reader(reader);
+        if has_signal(OTHER, SIGINT) {
+            return Err("^C on a terminal signalled the reader of another one");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pty",
+    smoke_abi_pty_console_intr_stays_on_its_terminal
+);
+
+/// ^S and Scroll Lock stop the output of a virtual terminal when the key arrives,
+/// with nobody reading, and ^Q and Scroll Lock restart it, but not what `TCOOFF`
+/// stopped. A write waits meanwhile, and `poll` does not report `POLLOUT`.
+fn smoke_abi_pty_console_flow_control() -> TestResult {
+    use narf_input::{KeyCode, Modifiers};
+    const TCXONC: u64 = 0x540A;
+    const O_NONBLOCK: u64 = 0o4000;
+    with_consoles(|| {
+        set_task(LEADER);
+        let tty = call_open(c"/dev/tty1".as_ptr() as u64, O_RDWR | O_NONBLOCK)
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("open(/dev/tty1) failed")?;
+        let port = narf_filesystem::console_tty::vt_port(1);
+        let write = || {
+            let writable = port.poll_mask() & narf_filesystem::POLL_OUT != 0;
+            match call(Syscall::Write.raw(), a2(tty, b"x".as_ptr() as u64, 1)) {
+                Some(1) if writable => Some(true),
+                Some(EAGAIN) if !writable => Some(false),
+                _ => None,
+            }
+        };
+        let hold = || {
+            press(KeyCode::ScrollLock, Modifiers::EMPTY);
+            let _ = narf_input::push_global(narf_input::InputEvent::Key(narf_input::KeyEvent {
+                code: KeyCode::ScrollLock,
+                pressed: false,
+                modifiers: Modifiers::EMPTY,
+            }));
+            narf_filesystem::vt::kbd_lock_flags(1) & 1 != 0
+        };
+        press(KeyCode::A, Modifiers::EMPTY);
+        press(KeyCode::S, Modifiers::CTRL);
+        if write() != Some(false) {
+            return Err("^S did not stop the output of the terminal");
+        }
+        press(KeyCode::Q, Modifiers::CTRL);
+        if write() != Some(true) {
+            return Err("^Q did not restart the output of the terminal");
+        }
+        if !hold() || write() != Some(false) || hold() || write() != Some(true) {
+            return Err("Scroll Lock did not stop and restart the output");
+        }
+        if tty_ioctl(tty, TCXONC, 0) != Some(0) || write() != Some(false) {
+            return Err("TCOOFF did not stop the output");
+        }
+        press(KeyCode::Q, Modifiers::CTRL);
+        if write() != Some(false) {
+            return Err("^Q restarted what TCOOFF stopped");
+        }
+        if tty_ioctl(tty, TCXONC, 1) != Some(0) || write() != Some(true) {
+            return Err("TCOON did not restart the output");
+        }
+        // What else was typed is still there, and ^S and ^Q are not.
+        press(KeyCode::Enter, Modifiers::EMPTY);
+        let mut line = [0u8; 8];
+        let len = port.read_into(&mut line);
+        if line[..len] != *b"a\n" {
+            return Err("the line that was typed around ^S and ^Q is not what was typed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_console_flow_control);
+
+/// `VT_LOCKSWITCH` keeps the VT in the foreground there, against keys and
+/// `VT_ACTIVATE`, until `VT_UNLOCKSWITCH`. Both need CAP_SYS_TTY_CONFIG, also on
+/// the caller's own terminal.
+fn smoke_abi_pty_vt_lockswitch() -> TestResult {
+    use narf_input::{KeyCode, Modifiers};
+    const VT_ACTIVATE: u64 = 0x5606;
+    const VT_LOCKSWITCH: u64 = 0x560B;
+    const VT_UNLOCKSWITCH: u64 = 0x560C;
+    const CAP_SYS_TTY_CONFIG: u64 = 1 << 26;
+    with_consoles(|| {
+        set_task(LEADER);
+        let tty = call_open(c"/dev/tty1".as_ptr() as u64, O_RDWR)
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("open(/dev/tty1) failed")?;
+        let active = narf_filesystem::vt::active_vt;
+        crate::handlers::__test_set_caps(LEADER, 0, 0);
+        if tty_ioctl(tty, VT_ACTIVATE, 64) != Some(ENXIO) {
+            return Err("VT_ACTIVATE(64) must be ENXIO");
+        }
+        if tty_ioctl(tty, VT_LOCKSWITCH, 0) != Some(EPERM)
+            || tty_ioctl(tty, VT_ACTIVATE, 2) != Some(0)
+            || active() != 2
+        {
+            return Err("VT_LOCKSWITCH worked without CAP_SYS_TTY_CONFIG");
+        }
+        crate::handlers::__test_set_caps(LEADER, CAP_SYS_TTY_CONFIG, CAP_SYS_TTY_CONFIG);
+        if tty_ioctl(tty, VT_LOCKSWITCH, 0) != Some(0) || tty_ioctl(tty, VT_ACTIVATE, 1) != Some(0)
+        {
+            return Err("VT_LOCKSWITCH, or VT_ACTIVATE after it, failed");
+        }
+        press(KeyCode::F1, Modifiers::ALT);
+        if active() != 2 {
+            return Err("the VT was left though switching is locked");
+        }
+        if tty_ioctl(tty, VT_UNLOCKSWITCH, 0) != Some(0) {
+            return Err("VT_UNLOCKSWITCH failed");
+        }
+        press(KeyCode::F1, Modifiers::ALT);
+        if active() != 1 {
+            return Err("switching stayed locked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_vt_lockswitch);
+
+const CTRL_ALT_DEL: &[u8] = b"/proc/sys/kernel/ctrl-alt-del\0";
+const CAD_PID: &[u8] = b"/proc/sys/kernel/cad_pid\0";
+
+/// Write `value` to the sysctl file `path` and return write(2)'s answer, or read
+/// the number in it.
+fn sysctl(path: &[u8], value: Option<&[u8]>) -> i64 {
+    let Some(fd) = call_open(path.as_ptr() as u64, if value.is_some() { 1 } else { 0 }) else {
+        return i64::MIN;
+    };
+    if fd < 0 {
+        return fd;
+    }
+    let mut buf = [0u8; 32];
+    let (nr, ptr, len) = match value {
+        Some(value) => (Syscall::Write.raw(), value.as_ptr() as u64, value.len()),
+        None => (Syscall::Read.raw(), buf.as_mut_ptr() as u64, buf.len()),
+    };
+    let n = call(nr, a2(fd as u64, ptr, len as u64)).unwrap_or(i64::MIN);
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    if value.is_some() || n < 0 {
+        return n;
+    }
+    core::str::from_utf8(&buf[..n as usize])
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(i64::MIN)
+}
+
+/// Ctrl+Alt+Del sends SIGINT to init once init has asked for that
+/// (`reboot(LINUX_REBOOT_CMD_CAD_OFF)`), or to the process that
+/// `/proc/sys/kernel/cad_pid` names.
+fn smoke_abi_pty_ctrl_alt_del_signals_init() -> TestResult {
+    use crate::handlers::INIT_PID;
+    use narf_input::{KeyCode, Modifiers};
+    const TASK: u64 = 0x6B30_0002;
+    with_consoles(|| {
+        if crate::handlers::pid_to_task_raw(INIT_PID).is_some() {
+            return Err("the test needs pid 1 for itself");
+        }
+        if call(Syscall::Reboot.raw(), a2(0xfee1_dead, 672_274_793, 0)) != Some(0) {
+            return Err("reboot(CAD_OFF) failed");
+        }
+        crate::task::release_task(TASK);
+        let _ = crate::task::Task::new_registered(TASK, INIT_PID);
+        crate::handlers::register_pid_task_mapping(INIT_PID, TASK);
+        // Without a handler init gets only what it has blocked.
+        set_task(TASK);
+        let mut mask = crate::handlers::sig_bit(SIGINT);
+        let blocked = call(
+            Syscall::Sigprocmask.raw(),
+            a3(0, &mut mask as *mut u64 as u64, 0, 8),
+        );
+        press(KeyCode::Delete, Modifiers::CTRL | Modifiers::ALT);
+        let signalled = has_signal(TASK, SIGINT);
+        // `ctrl-alt-del` shows what reboot(2) set, and `cad_pid` takes a process.
+        set_task(FAKE_TASK);
+        let was = [sysctl(CTRL_ALT_DEL, None), sysctl(CAD_PID, None)];
+        let nobody = sysctl(CAD_PID, Some(b"2147483000\n"));
+        let named = sysctl(CAD_PID, Some(alloc::format!("{JOB}\n").as_bytes()));
+        press(KeyCode::Delete, Modifiers::CTRL | Modifiers::ALT);
+        let named_signalled = has_signal(JOB, SIGINT);
+        let back = [
+            sysctl(CAD_PID, Some(b"1\n")),
+            sysctl(CTRL_ALT_DEL, Some(b"1\n")),
+            sysctl(CTRL_ALT_DEL, None),
+        ];
+        crate::task::release_task(TASK);
+        if blocked != Some(0) || !signalled {
+            return Err("Ctrl+Alt+Del did not signal init");
+        }
+        if was != [0, 1] || back != [2, 2, 1] {
+            return Err("ctrl-alt-del or cad_pid does not show what was set");
+        }
+        if nobody != ESRCH || named <= 0 || !named_signalled {
+            return Err("Ctrl+Alt+Del did not signal the process of cad_pid");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_ctrl_alt_del_signals_init);
+
+/// `vhangup(2)`, `TIOCVHANGUP` and the exit of the leader on a virtual
+/// terminal, as `getty@.service` and login(1) need them: the files that are open
+/// on it are hung up, and the terminal is free for the next session.
+fn smoke_abi_pty_console_hangup() -> TestResult {
+    const TIOCVHANGUP: u64 = 0x5437;
+    with_sessions(|| {
+        let port = narf_filesystem::console_tty::vt_port(1);
+        let saved = port.fg_pgrp();
+        narf_filesystem::vt::__reset_for_test();
+        let open = |flags: u64| {
+            call_open(c"/dev/tty1".as_ptr() as u64, flags)
+                .and_then(|fd| u64::try_from(fd).ok())
+                .ok_or("open(/dev/tty1) failed")
+        };
+        let mut byte = 0u8;
+        let byte = &mut byte as *mut u8 as u64;
+        let hung_up = |fd: u64| {
+            call(Syscall::Read.raw(), a2(fd, byte, 1)) == Some(0)
+                && call(Syscall::Write.raw(), a2(fd, byte, 1)) == Some(EIO)
+                && call(Syscall::Write.raw(), a2(fd, byte, 0)) == Some(EIO)
+                && foreground(fd) == Some(EIO)
+                && set_foreground(fd, LEADER) == Some(ENOTTY)
+        };
+        let outcome = (|| {
+            set_task(LEADER);
+            let old = open(O_RDWR)?;
+            crate::handlers::ctty_fork(LEADER, JOB);
+            if foreground(old) != Some(LEADER as i64) || set_foreground(old, JOB) != Some(0) {
+                return Err("the leader did not get the free terminal");
+            }
+            if call(Syscall::Vhangup.raw(), a0(0)) != Some(0) || !hung_up(old) {
+                return Err("vhangup left a file of the terminal in use");
+            }
+            if !has_sighup(LEADER) || has_sighup(JOB) || port.fg_pgrp() != 0 {
+                return Err("vhangup must send SIGHUP to the leader alone");
+            }
+            if !is_detached(JOB) || !is_detached(LEADER) {
+                return Err("vhangup left the terminal with the session");
+            }
+
+            crate::handlers::__test_signal_reset();
+            let new = open(O_RDWR)?;
+            crate::handlers::ctty_fork(LEADER, JOB);
+            if foreground(new) != Some(LEADER as i64) || set_foreground(new, JOB) != Some(0) {
+                return Err("the terminal cannot be opened again after vhangup");
+            }
+            if call(Syscall::Write.raw(), a2(new, byte, 0)) != Some(0) {
+                return Err("a write of no bytes to a terminal in use must be 0");
+            }
+            set_task(JOB);
+            let kept = open(O_RDWR | O_NOCTTY)?;
+            crate::handlers::disassociate_ctty(LEADER, true);
+            if !hung_up(kept) || !has_sighup(JOB) || has_sighup(LEADER) {
+                return Err("the leader's exit must hang up the terminal and its group");
+            }
+
+            set_task(OTHER);
+            let next = open(O_RDWR)?;
+            if foreground(next) != Some(OTHER as i64) {
+                return Err("the terminal of a session that ended is not free");
+            }
+            crate::handlers::__test_set_caps(OTHER, 0, 0);
+            if tty_ioctl(next, TIOCVHANGUP, 0) != Some(EPERM)
+                || foreground(next) != Some(OTHER as i64)
+            {
+                return Err("TIOCVHANGUP worked without CAP_SYS_ADMIN");
+            }
+            const CAP_SYS_ADMIN: u64 = 1 << 21;
+            crate::handlers::__test_set_caps(OTHER, CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+            if tty_ioctl(next, TIOCVHANGUP, 0) != Some(0) || !hung_up(next) {
+                return Err("TIOCVHANGUP left the terminal's file in use");
+            }
+            Ok(())
+        })();
+        port.set_fg_pgrp(saved);
+        narf_filesystem::vt::__reset_for_test();
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_console_hangup);
+
 /// `vhangup(2)` on a pty, as login(1) uses it: the files open on the slave are
 /// hung up, and the leader has the terminal again once it opens it again.
 fn smoke_abi_pty_vhangup_then_open_again() -> TestResult {
@@ -1328,6 +1747,7 @@ fn smoke_abi_pty_vhangup_then_open_again() -> TestResult {
             || foreground(old) != Some(EIO)
             || set_foreground(old, LEADER) != Some(ENOTTY)
             || tty_ioctl(old, TIOCSCTTY, 0) != Some(EIO)
+            || call(Syscall::Write.raw(), a2(old, termios, 0)) != Some(EIO)
         {
             return Err("vhangup left a file of the terminal in use");
         }
