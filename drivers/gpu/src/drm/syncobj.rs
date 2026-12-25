@@ -47,6 +47,7 @@
 //! - `include/uapi/drm/drm.h` — `DRM_SYNCOBJ_*` flags.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -136,6 +137,17 @@ pub trait DmaFence: Send + Sync + core::fmt::Debug {
     /// `to_dma_fence_chain`: this fence as a timeline node, if it is one.
     fn as_chain(&self) -> Option<&FenceChain> {
         None
+    }
+
+    /// `to_dma_fence_array`: this fence as an array, if it is one.
+    fn as_array(&self) -> Option<&FenceArray> {
+        None
+    }
+
+    /// Which fence this is: equal for two references to one fence, also when
+    /// one of them reaches it through an adapter.
+    fn identity(&self) -> usize {
+        core::ptr::from_ref(self).cast::<()>() as usize
     }
 
     /// `dma_fence_unwrap` for fences that already are sync_file leaves (a
@@ -232,14 +244,20 @@ impl DmaFence for BinaryFence {
 
 /// A container fence that signals once every member has: Linux's
 /// `dma_fence_array` with `signal_on_any = false`, which
-/// `dma_fence_unwrap_merge` and `sync_file` imports produce.
+/// `dma_fence_unwrap_merge` and `sync_file` imports produce. Its members are
+/// plain fences, never a chain or another array (Linux's "no nesting"
+/// rule for `dma_fence_array_create`), so a query or a release looks one
+/// level down.
 #[derive(Debug)]
 pub struct FenceArray {
     fences: Vec<Arc<dyn DmaFence>>,
 }
 
 impl FenceArray {
-    pub fn new(fences: Vec<Arc<dyn DmaFence>>) -> Arc<Self> {
+    fn new(fences: Vec<Arc<dyn DmaFence>>) -> Arc<Self> {
+        debug_assert!(fences
+            .iter()
+            .all(|f| f.as_chain().is_none() && f.as_array().is_none()));
         Arc::new(FenceArray { fences })
     }
 }
@@ -260,12 +278,11 @@ impl DmaFence for FenceArray {
     }
     /// Not CPU-signallable: its members are.
     fn signal(&self) {}
+    fn as_array(&self) -> Option<&FenceArray> {
+        Some(self)
+    }
     fn drm_leaves(self: Arc<Self>) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
-        let mut out = Vec::new();
-        for f in &self.fences {
-            out.extend(to_drm_leaves(f));
-        }
-        Some(out)
+        Some(self.fences.iter().flat_map(to_drm_leaves).collect())
     }
 }
 
@@ -447,50 +464,88 @@ impl DmaFence for FenceChain {
     }
     /// `dma_fence_unwrap` of a chain: every contained fence still linked.
     fn drm_leaves(self: Arc<Self>) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
-        let mut out = to_drm_leaves(&self.fence);
-        let mut cur = self.walk();
-        while let Some(node) = cur {
-            match node.as_chain() {
-                Some(c) => {
-                    out.extend(to_drm_leaves(&c.fence));
-                    cur = c.walk();
-                }
-                None => {
-                    out.extend(to_drm_leaves(&node));
-                    cur = None;
-                }
-            }
-        }
-        Some(out)
+        let chain: Arc<dyn DmaFence> = self;
+        Some(unwrapped(&chain).iter().flat_map(to_drm_leaves).collect())
     }
 }
 
-/// `dma_fence_unwrap_merge` of one fence before it becomes a timeline
-/// point: a chain is flattened to the array of its fences (Linux WARNs on
-/// chaining a chain through the contained fence).
-fn flatten(fence: Arc<dyn DmaFence>) -> Arc<dyn DmaFence> {
-    let Some(chain) = fence.as_chain() else {
-        return fence;
+// ── Unwrapping (`dma-fence-unwrap.c`) ─────────────────────────────────
+
+/// `dma_fence_unwrap_for_each`: every plain fence `fence` stands for. That is
+/// each one a timeline's unsignalled nodes hold, an array's members, or
+/// `fence` itself. A node holds a plain fence or an array, and an array holds
+/// plain fences only ([`flatten`], [`FenceArray`]), so nothing nests deeper.
+fn for_each_unwrapped(fence: &Arc<dyn DmaFence>, visit: &mut dyn FnMut(&Arc<dyn DmaFence>)) {
+    let mut held = |fence: &Arc<dyn DmaFence>| match fence.as_array() {
+        Some(array) => array.fences.iter().for_each(&mut *visit),
+        None => visit(fence),
     };
-    let mut leaves = alloc::vec![chain.fence.clone()];
+    let Some(chain) = fence.as_chain() else {
+        return held(fence);
+    };
+    held(&chain.fence);
     let mut cur = chain.walk();
     while let Some(node) = cur {
-        match node.as_chain() {
+        cur = match node.as_chain() {
             Some(c) => {
-                leaves.push(c.fence.clone());
-                cur = c.walk();
+                held(&c.fence);
+                c.walk()
             }
             None => {
-                leaves.push(node);
-                cur = None;
+                held(&node);
+                None
             }
+        };
+    }
+}
+
+/// The plain fences of `fence`, each once however many points hold it, in the
+/// order they are met. A list of them is never longer than the fences that
+/// exist, whatever was copied between timelines.
+fn unwrapped(fence: &Arc<dyn DmaFence>) -> Vec<Arc<dyn DmaFence>> {
+    let mut seen = BTreeSet::new();
+    let mut fences = Vec::new();
+    for_each_unwrapped(fence, &mut |plain| {
+        if seen.insert(plain.identity()) {
+            fences.push(plain.clone());
+        }
+    });
+    fences
+}
+
+/// `dma_fence_dedup_array`: sort by context, the latest first within one, and
+/// keep that one: the earlier fences of a context signal before it. A fence
+/// without a context is a context of its own.
+fn dedup_array(fences: &mut Vec<Arc<dyn DmaFence>>) {
+    fn context(fence: &Arc<dyn DmaFence>) -> (bool, u64) {
+        match fence.context() {
+            Some(context) => (false, context),
+            None => (true, fence.identity() as u64),
         }
     }
-    leaves.retain(|f| !f.is_signalled());
-    match leaves.len() {
+    fences.sort_by(|a, b| {
+        context(a)
+            .cmp(&context(b))
+            .then_with(|| b.seqno().cmp(&a.seqno()))
+    });
+    fences.dedup_by(|later, kept| context(later) == context(kept));
+}
+
+/// `dma_fence_unwrap_merge` of one fence before it becomes a timeline point:
+/// a plain fence stays, a chain or an array becomes the pending fences it
+/// stands for, the latest of each context — the stub for none, that fence for
+/// one, else a new array.
+fn flatten(fence: Arc<dyn DmaFence>) -> Arc<dyn DmaFence> {
+    if fence.as_chain().is_none() && fence.as_array().is_none() {
+        return fence;
+    }
+    let mut fences = unwrapped(&fence);
+    fences.retain(|f| !f.is_signalled());
+    dedup_array(&mut fences);
+    match fences.len() {
         0 => stub(),
-        1 => leaves.pop().unwrap(),
-        _ => FenceArray::new(leaves),
+        1 => fences.pop().unwrap(),
+        _ => FenceArray::new(fences),
     }
 }
 
@@ -627,6 +682,9 @@ impl DmaFence for FromDrmFence {
     fn seqno(&self) -> u64 {
         self.0.seqno()
     }
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0).cast::<()>() as usize
+    }
     fn drm_leaves(self: Arc<Self>) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
         Some(alloc::vec![self.0.clone()])
     }
@@ -634,10 +692,13 @@ impl DmaFence for FromDrmFence {
 
 /// `sync_file_get_fence`: the leaves of an imported sync_file as one
 /// syncobj fence — the stub for none, the leaf for one, an array otherwise.
+/// A leaf the sync_file names more than once is held once.
 pub fn from_drm_leaves(leaves: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Arc<dyn DmaFence> {
+    let mut seen = BTreeSet::new();
     let mut fences: Vec<Arc<dyn DmaFence>> = leaves
         .into_iter()
         .map(|l| Arc::new(FromDrmFence(l)) as Arc<dyn DmaFence>)
+        .filter(|f| seen.insert(f.identity()))
         .collect();
     match fences.len() {
         0 => stub(),

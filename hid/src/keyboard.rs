@@ -461,6 +461,10 @@ mod key {
     pub const K102ND: u16 = 86;
     pub const F11: u16 = 87;
     pub const F12: u16 = 88;
+    pub const RO: u16 = 89;
+    pub const HENKAN: u16 = 92;
+    pub const KATAKANAHIRAGANA: u16 = 93;
+    pub const MUHENKAN: u16 = 94;
     pub const KPENTER: u16 = 96;
     pub const RIGHTCTRL: u16 = 97;
     pub const KPSLASH: u16 = 98;
@@ -483,6 +487,9 @@ mod key {
     pub const KPEQUAL: u16 = 117;
     pub const PAUSE: u16 = 119;
     pub const KPCOMMA: u16 = 121;
+    pub const HANGEUL: u16 = 122;
+    pub const HANJA: u16 = 123;
+    pub const YEN: u16 = 124;
     pub const LEFTMETA: u16 = 125;
     pub const RIGHTMETA: u16 = 126;
     pub const COMPOSE: u16 = 127;
@@ -491,6 +498,7 @@ mod key {
     pub const PLAYPAUSE: u16 = 164;
     pub const PREVIOUSSONG: u16 = 165;
     pub const STOPCD: u16 = 166;
+    pub const F13: u16 = 183;
     pub const SEARCH: u16 = 217;
     pub const BRIGHTNESSDOWN: u16 = 224;
     pub const BRIGHTNESSUP: u16 = 225;
@@ -616,8 +624,15 @@ pub fn hid_usage_to_keycode(usage: u16) -> Option<u16> {
         0x65 => key::COMPOSE, // Application / Menu
         0x66 => key::POWER,
         0x67 => key::KPEQUAL,
+        0x68..=0x73 => key::F13 + (usage - 0x68), // F13..F24
         0x85 => key::KPCOMMA,
-        0x87 => key::RIGHTSHIFT, // International1 (Ro) — rare; approx
+        0x87 => key::RO, // International1
+        0x88 => key::KATAKANAHIRAGANA,
+        0x89 => key::YEN,
+        0x8A => key::HENKAN,
+        0x8B => key::MUHENKAN,
+        0x90 => key::HANGEUL, // LANG1
+        0x91 => key::HANJA,   // LANG2
         // Modifiers (HID 0xE0..0xE7).
         0xE0 => key::LEFTCTRL,
         0xE1 => key::LEFTSHIFT,

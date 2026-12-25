@@ -328,8 +328,10 @@ impl<T> Sessions<T> {
     /// recipient with a QSTA_TIMEOUT DELBA (returned body); reorder holes
     /// release at `sta_rx_agg_reorder_timer_expired` (returned items).
     /// BlockAckReq advance is `bar`, not here: holes also advance on a
-    /// peer BAR once the RX filter passes it (gen2 F9).
-    pub(super) fn service(&mut self, now: u64) -> (Vec<T>, Vec<Vec<u8>>) {
+    /// peer BAR once the RX filter passes it (gen2 F9). `room`: the action
+    /// frames the station can still queue. A recipient session whose DELBA
+    /// has no room ends at a later call.
+    pub(super) fn service(&mut self, now: u64, room: usize) -> (Vec<T>, Vec<Vec<u8>>) {
         for slot in &mut self.tx {
             let expired = match *slot {
                 Some(TxBa::Requested { deadline, .. }) => now >= deadline,
@@ -351,6 +353,7 @@ impl<T> Sessions<T> {
             };
             if session.timeout_tu != 0
                 && now.saturating_sub(session.last_rx) >= tu_ms(session.timeout_tu)
+                && delba.len() < room
             {
                 if let Some(session) = self.rx[usize::from(tid)].take() {
                     session.reorder.retire();

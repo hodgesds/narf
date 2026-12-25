@@ -591,14 +591,15 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
         let admitted = self.controlled_port_open();
         match self.radio.poll().map_err(Error::Radio)? {
             Some(frames) => {
-                if self.batch.len() + frames.len() > BATCH {
-                    return Err(Error::State);
-                }
-                self.batch.extend(frames.into_iter().map(|frame| Captured {
-                    frame,
-                    admitted,
-                    ordered: false,
-                }));
+                // Nothing is processed while a frame of ours waits for its
+                // status; what exceeds the queue meanwhile is dropped.
+                let room = BATCH.saturating_sub(self.batch.len());
+                self.batch
+                    .extend(frames.into_iter().take(room).map(|frame| Captured {
+                        frame,
+                        admitted,
+                        ordered: false,
+                    }));
             }
             None => {
                 if let Some(bytes) = self.delivered_reply.take() {
@@ -716,16 +717,12 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
         if !self.plan.ht_selected() || !matches!(self.phase, Phase::FourWay | Phase::Open) {
             return Ok(());
         }
-        let (released, delba) = self.ba.service(now);
+        let room = CONTROLS.saturating_sub(self.controls.len());
+        let (released, delba) = self.ba.service(now, room);
         for item in released.into_iter().rev() {
             self.batch.push_front(item);
         }
-        for body in delba {
-            if self.controls.len() >= CONTROLS {
-                return Err(Error::State);
-            }
-            self.controls.push_back(body);
-        }
+        self.controls.extend(delba);
         self.sync_ba();
         Ok(())
     }
@@ -751,11 +748,11 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
         {
             return Ok(true);
         }
-        if self.controls.len() >= CONTROLS {
-            return Err(Error::State);
-        }
-        if let Some(body) = self.ba.action(&b[24..], now) {
-            self.controls.push_back(body);
+        // An ADDBA Request without room for its answer changes no session.
+        if b[25] != 0 || self.controls.len() < CONTROLS {
+            if let Some(body) = self.ba.action(&b[24..], now) {
+                self.controls.push_back(body);
+            }
         }
         self.sync_ba();
         Ok(true)
@@ -778,16 +775,15 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
         if !admitted || !self.controlled_port_open() || !self.plan.ht_selected() {
             return Ok(true);
         }
+        // The one DELBA of a TID without a session waits for room.
+        if self.controls.len() >= CONTROLS && self.ba.rx_tids() & (1 << tid) == 0 {
+            return Ok(true);
+        }
         let (released, delba) = self.ba.bar(tid, ssn, now);
         for item in released.into_iter().rev() {
             self.batch.push_front(item);
         }
-        for body in delba {
-            if self.controls.len() >= CONTROLS {
-                return Err(Error::State);
-            }
-            self.controls.push_back(body);
-        }
+        self.controls.extend(delba);
         self.sync_ba();
         Ok(true)
     }
@@ -795,10 +791,11 @@ impl<C: ControlIo, B: packet_transport::Io> Station<C, B> {
     /// Request (SSN = the TID's next QoS sequence) or the initiator DELBA.
     async fn apply_tx_ba(&mut self) -> Result<(), Error> {
         let now = self.last_now;
-        while let Some(work) = self.ba.work() {
-            if self.controls.len() >= CONTROLS {
-                return Err(Error::State);
-            }
+        // Without room for its action frame the work waits for the next pass.
+        while self.controls.len() < CONTROLS {
+            let Some(work) = self.ba.work() else {
+                break;
+            };
             let body = match work {
                 Work::Start(tid) => {
                     let (factor, density) = self.plan.peer_ampdu().ok_or(Error::State)?;

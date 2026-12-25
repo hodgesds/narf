@@ -160,7 +160,7 @@ fn chown_dir(
     let (old_uid, old_gid) = dir.dir_owners();
     if let Err(errno) = chown_setattr_check(
         task,
-        path_inode_flags(path),
+        dir.dir_inode_flags(),
         (old_uid, old_gid),
         requested_uid,
         requested_gid,

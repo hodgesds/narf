@@ -109,6 +109,10 @@ pub(crate) fn stations() -> Vec<[u8; 6]> {
         })
         .unwrap_or_default()
 }
+/// `wcid->stats.tx_failed` of a station of the AP.
+pub(crate) fn station_tx_failed(peer: [u8; 6]) -> Option<u32> {
+    BOOT_OWNER.try_lock()?.as_ref()?.ap_station_tx_failed(peer)
+}
 /// A final non-reentrant IPC/event publication is serialized with native
 /// key/peer/epoch replacement. Callbacks must run before entering here.
 pub(crate) fn publish(epoch: u64, publish: impl FnOnce()) -> Result<bool, Error> {

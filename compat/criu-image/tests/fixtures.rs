@@ -3,8 +3,9 @@
 //! Fixtures are synthetic byte strings built to the upstream format
 //! (magic.h + images/*.proto @ criu b4ebcc721708): magics and field
 //! numbers are the real ones, payloads are hand-encoded protobuf. They
-//! are NOT yet images captured from a real Linux `criu dump` — that
-//! fixture set needs a Linux host with CRIU and is a named remainder.
+//! are NOT images captured from a real Linux `criu dump` — that
+//! fixture set is a follow-on validation; the resume acceptance
+//! fixture is generated in code (`synthetic` + production tests).
 
 use narf_criu_image::*;
 
