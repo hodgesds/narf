@@ -130,6 +130,21 @@ pub fn nat() -> &'static Nat {
     &NAT
 }
 
+/// Whether the flow of `ct` is translated, or may yet be when its first packet
+/// leaves. A redirect about such a flow goes nowhere, as the other way does not
+/// lead through the translation (`nf_nat_icmp_reply_translation`).
+pub(crate) fn may_translate(net_ns_id: u64, ct: &CtRef) -> bool {
+    let (original, reply) = ct.tuples();
+    if reply != original.invert() {
+        return true;
+    }
+    ct.is_unconfirmed()
+        && match net_ns_id {
+            0 => NAT.has_rules(),
+            id => super::namespace::lookup(id).is_some_and(|ns| ns.nat.has_rules()),
+        }
+}
+
 /// Public masquerade-add helper.
 pub fn nat_masquerade_add(iface: &str, net: [u8; 4], prefix: u8, iface_ip: [u8; 4]) {
     nat_masquerade_add_in(0, iface, net, prefix, iface_ip);
@@ -494,7 +509,8 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
     let Some(ct) = ctx.ct.as_ref().filter(|ct| !ct.is_reply()) else {
         return Verdict::Accept;
     };
-    let (original, _) = ct.tuples();
+    let (original, mut reply) = ct.tuples();
+    let related = ct.state() == CtState::Related;
     if ct.is_unconfirmed() {
         let namespace = match ctx.net_ns_id {
             0 => None,
@@ -509,22 +525,28 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
             .map_or(conntrack::ct(), |ns| &ns.conntrack);
         // Without a rule the flow keeps its address, but its answers must not be
         // taken for those of a translated one (`nf_nat_alloc_null_binding`).
-        let source = nat
-            .lookup_rule(ctx.iface_out, original.src_ip)
-            .map_or(original.src_ip, |rule| rule.iface_ip);
+        let rule = nat.lookup_rule(ctx.iface_out, original.src_ip);
+        let source = rule.as_ref().map_or(original.src_ip, |rule| rule.iface_ip);
         if nat.has_rules() {
-            let Some(reply) = unique_reply(table, ct, source) else {
+            let Some(unique) = unique_reply(table, ct, source) else {
                 return Verdict::Drop; // port pressure
             };
+            reply = unique;
             ct.set_reply(reply);
         }
+        if rule.is_some() {
+            ct.set_masquerade(ctx.iface_out);
+        }
+    } else if !related && ct.is_masqueraded_elsewhere(ctx.iface_out) {
+        // `oif_changed`: the route is by another device now, and the peer does not
+        // know the flow by the address of that. The next packet begins it anew.
+        conntrack::end(ctx.net_ns_id, ct);
+        return Verdict::Drop;
     }
     // `nf_nat_packet`: the source is what the answers go to.
-    let (_, reply) = ct.tuples();
     if reply == original.invert() {
         return Verdict::Accept;
     }
-    let related = ct.state() == CtState::Related;
     let partial = ctx.csum_partial;
     let packet = ctx.packet_mut();
     if related {

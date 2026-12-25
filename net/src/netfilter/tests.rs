@@ -424,19 +424,23 @@ fn ct_first_packets_at_once_share_a_flow() -> TestResult {
     let first = tracked(&query);
     let again = tracked(&query);
     let translated = tracked(&query);
+    let like_that = tracked(&query);
     let reverse = tracked(&own);
     kt_assert_eq!(arrives(&query, first), Verdict::Accept);
     kt_assert_eq!(arrives(&query, again), Verdict::Accept);
     kt_assert_eq!(arrives(&own, reverse), Verdict::Accept);
     kt_assert_eq!(ns.flows(), 1);
 
-    let Some(ct) = &translated else {
-        return TestResult::Fail("the packet has no flow");
-    };
-    let (_, mut reply) = ct.tuples();
-    reply.dst_port = 6000;
-    ct.set_reply(reply);
+    for ct in [&translated, &like_that] {
+        let Some(ct) = ct else {
+            return TestResult::Fail("the packet has no flow");
+        };
+        let (_, mut reply) = ct.tuples();
+        reply.dst_port = 6000;
+        ct.set_reply(reply);
+    }
     kt_assert_eq!(arrives(&query, translated), Verdict::Accept);
+    kt_assert_eq!(arrives(&query, like_that), Verdict::Accept);
     kt_assert_eq!(ns.flows(), 2);
     kt_assert_eq!(conntrack::snapshot_in(ns.0).len(), 1);
     // The answer to it is its last packet.
@@ -745,7 +749,12 @@ fn masquerade_restores_answers_only() -> TestResult {
 kernel_test_in!("net/netfilter/nat", masquerade_restores_answers_only);
 
 /// What a packet that comes in from "lan" leaves to "wan" as.
-fn masqueraded(ns: &Ns, mut packet: Vec<u8>) -> Option<Vec<u8>> {
+fn masqueraded(ns: &Ns, packet: Vec<u8>) -> Option<Vec<u8>> {
+    leaves_by(ns, "wan", packet)
+}
+
+/// What a packet that comes in from "lan" leaves to the device `out` as.
+fn leaves_by(ns: &Ns, out: &str, mut packet: Vec<u8>) -> Option<Vec<u8>> {
     let ct = {
         let mut ctx =
             PktCtx::new_ipv4(HookPoint::PreRouting, "lan", "", &mut packet).with_net_ns(ns.0);
@@ -755,13 +764,37 @@ fn masqueraded(ns: &Ns, mut packet: Vec<u8>) -> Option<Vec<u8>> {
         ctx.ct
     };
     let accepted = {
-        let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "lan", "wan", &mut packet)
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "lan", out, &mut packet)
             .with_net_ns(ns.0)
             .with_conntrack(ct);
         super::nf_dispatch(&mut ctx) == Verdict::Accept
     };
     accepted.then_some(packet)
 }
+
+/// `nf_nat_oif_changed`: a masqueraded flow ends when its route is by another device,
+/// and the next packet begins one with the address of that.
+fn masquerade_follows_the_route() -> TestResult {
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    const SPARE: [u8; 4] = [192, 0, 2, 9];
+    let ns = Ns::new(0x7566_780F);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    super::nat::nat_masquerade_add_in(ns.0, "spare", [10, 99, 0, 0], 24, SPARE);
+    let source = |out: &str| {
+        let query = udp((REMOTE, 5000), (SERVER, 53), b"?", true);
+        leaves_by(&ns, out, query).map(|sent| [sent[12], sent[13], sent[14], sent[15]])
+    };
+    kt_assert_eq!(source("wan"), Some(PUBLIC));
+    kt_assert_eq!(source("wan"), Some(PUBLIC));
+    kt_assert_eq!(ns.flows(), 1);
+    kt_assert_eq!(source("spare"), None);
+    kt_assert_eq!(ns.flows(), 0);
+    kt_assert_eq!(source("spare"), Some(SPARE));
+    kt_assert_eq!(ns.flows(), 1);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/nat", masquerade_follows_the_route);
 
 /// `get_unique_tuple`: a masqueraded flow has its port, or ICMP identifier,
 /// towards its peer for itself as long as it lasts, and no longer.

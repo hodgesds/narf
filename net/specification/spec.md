@@ -1943,14 +1943,18 @@ alone, and translates back only answers in the flow. The mapping is the flow's
 reply tuple, so a port or ICMP identifier is taken as long as the flow lasts and
 towards its peer alone (`get_unique_tuple`). Flows of one sender leave from one
 port where they can (`find_appropriate_src`), and when free ones are hard to find
-that of a connection that is over will do (`nf_nat_used_tuple_harder`). An ICMP
-error about a translated flow is translated with the packet it quotes, and a
-redirect is dropped (`nf_nat_icmp_reply_translation`). Where a masquerade rule
-exists, a flow that none translates keeps its address but not its port if the
-answers could be taken for those of another flow (`nf_nat_alloc_null_binding`). A
-UDP flow is a stream, with the longer timeout and assured, once it goes on two
-seconds after it began and an answer was seen. A protocol without a tracker of its
-own, SCTP and GRE included, has the generic timeout. Expired entries are not found,
+that of a connection that is over will do (`nf_nat_used_tuple_harder`). A
+masqueraded flow ends with the first packet that leaves by another device
+(`nf_nat_oif_changed`). An ICMP error about a translated flow is translated with
+the packet it quotes, and a redirect is dropped (`nf_nat_icmp_reply_translation`).
+The errors that this host sends about packets it forwards pass LOCAL_OUT and
+POST_ROUTING as packets of the same flow (`nf_ct_attach`), but for redirects about
+a translated one, which it does not send. Where a masquerade rule exists, a flow
+that none translates keeps its address but not its port if the answers could be
+taken for those of another flow (`nf_nat_alloc_null_binding`). A UDP flow is a
+stream, with the longer timeout and assured, once it goes on two seconds after it
+began and an answer was seen. A protocol without a tracker of its own, SCTP and
+GRE included, has the generic timeout. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
 namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
 `nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for

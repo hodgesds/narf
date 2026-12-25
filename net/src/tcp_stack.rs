@@ -1304,32 +1304,7 @@ pub(crate) fn nf_tx_filter_csum_in(
     ipv4_packet: &mut [u8],
     csum_partial: bool,
 ) -> crate::netfilter::Verdict {
-    let ct = {
-        let mut ctx = crate::netfilter::PktCtx::new_ipv4(
-            crate::netfilter::HookPoint::LocalOut,
-            "",
-            iface_out,
-            ipv4_packet,
-        )
-        .with_net_ns(net_ns_id);
-        let v = crate::netfilter::nf_dispatch(&mut ctx);
-        if v != crate::netfilter::Verdict::Accept {
-            return v;
-        }
-        ctx.ct
-    };
-    let v = {
-        let mut ctx = crate::netfilter::PktCtx::new_ipv4(
-            crate::netfilter::HookPoint::PostRouting,
-            "",
-            iface_out,
-            ipv4_packet,
-        )
-        .with_net_ns(net_ns_id)
-        .with_conntrack(ct);
-        ctx.csum_partial = csum_partial;
-        crate::netfilter::nf_dispatch(&mut ctx)
-    };
+    let v = nf_tx_hooks(net_ns_id, iface_out, ipv4_packet, csum_partial, None);
     // IPsec output: a packet an outbound policy covers leaves transformed.
     if v == crate::netfilter::Verdict::Accept && crate::xfrm::active() {
         let mtu = iface::lookup_in(net_ns_id, iface_out).map_or(0, |d| d.mtu);
@@ -1340,4 +1315,40 @@ pub(crate) fn nf_tx_filter_csum_in(
         }
     }
     v
+}
+
+/// LOCAL_OUT and POST_ROUTING of [`nf_tx_filter_in`], without IPsec after them. `ct`
+/// is the flow that the packet is known to be of, if any.
+pub(crate) fn nf_tx_hooks(
+    net_ns_id: u64,
+    iface_out: &str,
+    ipv4_packet: &mut [u8],
+    csum_partial: bool,
+    ct: Option<crate::netfilter::conntrack::CtRef>,
+) -> crate::netfilter::Verdict {
+    let ct = {
+        let mut ctx = crate::netfilter::PktCtx::new_ipv4(
+            crate::netfilter::HookPoint::LocalOut,
+            "",
+            iface_out,
+            ipv4_packet,
+        )
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
+        let v = crate::netfilter::nf_dispatch(&mut ctx);
+        if v != crate::netfilter::Verdict::Accept {
+            return v;
+        }
+        ctx.ct
+    };
+    let mut ctx = crate::netfilter::PktCtx::new_ipv4(
+        crate::netfilter::HookPoint::PostRouting,
+        "",
+        iface_out,
+        ipv4_packet,
+    )
+    .with_net_ns(net_ns_id)
+    .with_conntrack(ct);
+    ctx.csum_partial = csum_partial;
+    crate::netfilter::nf_dispatch(&mut ctx)
 }

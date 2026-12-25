@@ -54,6 +54,7 @@ use narf_scheduler::narf_time;
 use crate::iface;
 use crate::ifaddr;
 use crate::ipv4::Ipv4Addr;
+use crate::netfilter::conntrack::CtRef;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IP_PROTO_ICMP};
 use crate::pkt_icmp_extra::{
     build_error, build_fragmentation_needed, build_redirect, build_time_exceeded,
@@ -95,7 +96,7 @@ pub(crate) fn try_forward_from(
     packet: &[u8],
     rx_queue: Option<u16>,
     frag_max_size: usize,
-    ct: Option<crate::netfilter::conntrack::CtRef>,
+    ct: Option<CtRef>,
 ) -> bool {
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
@@ -151,6 +152,7 @@ pub(crate) fn try_forward_from(
             send_icmp_error(
                 net_ns_id,
                 src,
+                ct.as_ref(),
                 build_time_exceeded(TE_TTL_EXCEEDED_IN_TRANSIT, packet),
             );
         }
@@ -165,6 +167,7 @@ pub(crate) fn try_forward_from(
                 send_icmp_error(
                     net_ns_id,
                     src,
+                    ct.as_ref(),
                     build_error(ICMP_DEST_UNREACHABLE, DUR_NET_UNREACHABLE, 0, packet),
                 );
             }
@@ -195,6 +198,7 @@ pub(crate) fn try_forward_from(
             send_icmp_error(
                 net_ns_id,
                 src,
+                ct.as_ref(),
                 build_fragmentation_needed(egress.mtu as u16, packet),
             );
         }
@@ -223,7 +227,15 @@ pub(crate) fn try_forward_from(
     // FORWARD hook, where `ip_forward()` does it — and forward the packet
     // anyway, as Linux does.
     if icmp_ok {
-        maybe_send_redirect(net_ns_id, iface_in, &egress, src, route.nexthop, &owned);
+        maybe_send_redirect(
+            net_ns_id,
+            iface_in,
+            &egress,
+            src,
+            route.nexthop,
+            ct.as_ref(),
+            &owned,
+        );
     }
 
     let ct = {
@@ -393,8 +405,11 @@ fn send_ipv4(
 /// route's NEXT HOP, not `dst` itself — the sender of a forwarded packet is
 /// by definition somewhere else, and for an off-link one its own address has
 /// no MAC on this segment to find.
-fn send_icmp_error(net_ns_id: u64, dst: Ipv4Addr, icmp_body: Vec<u8>) {
-    send_icmp_error_with(net_ns_id, dst, None, icmp_body);
+///
+/// `about` is the flow of the packet that the error quotes, of which the error is
+/// then too.
+fn send_icmp_error(net_ns_id: u64, dst: Ipv4Addr, about: Option<&CtRef>, icmp_body: Vec<u8>) {
+    send_icmp_error_with(net_ns_id, dst, None, about, icmp_body);
 }
 
 /// [`send_icmp_error`] with a source address override. Neither waits on
@@ -410,13 +425,14 @@ pub(crate) fn send_icmp_error_nonblocking(
     src: Option<[u8; 4]>,
     icmp_body: Vec<u8>,
 ) {
-    send_icmp_error_with(net_ns_id, dst, src, icmp_body);
+    send_icmp_error_with(net_ns_id, dst, src, None, icmp_body);
 }
 
 fn send_icmp_error_with(
     net_ns_id: u64,
     dst: Ipv4Addr,
     src_override: Option<[u8; 4]>,
+    about: Option<&CtRef>,
     icmp_body: Vec<u8>,
 ) {
     let (egress, nexthop, src) = match route::route_lookup_in(net_ns_id, dst) {
@@ -455,6 +471,18 @@ fn send_icmp_error_with(
     );
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
+    // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
+    // flow that it is about (`nf_ct_attach`), so it is translated with that.
+    let verdict = crate::tcp_stack::nf_tx_hooks(
+        net_ns_id,
+        &egress.name,
+        &mut frame[ETH_HDR_LEN..],
+        false,
+        about.map(CtRef::of_error),
+    );
+    if verdict != crate::netfilter::Verdict::Accept {
+        return;
+    }
     let len = frame.len();
     let name = egress.name.clone();
     crate::tcp_stack::neigh_output_on(
@@ -596,6 +624,7 @@ fn maybe_send_redirect(
     egress: &iface::NetIfaceSnapshot,
     src: Ipv4Addr,
     nexthop: Ipv4Addr,
+    about: Option<&CtRef>,
     packet: &[u8],
 ) {
     if egress.name != iface_in {
@@ -607,12 +636,16 @@ fn maybe_send_redirect(
     if !same_link(&egress.name, src.0, nexthop.0) {
         return;
     }
+    if about.is_some_and(|ct| crate::netfilter::nat::may_translate(net_ns_id, ct)) {
+        return;
+    }
     if !redirect_budget(src.0) {
         return;
     }
     send_icmp_error(
         net_ns_id,
         src,
+        about,
         build_redirect(ICMP_REDIR_HOST, nexthop.0, packet),
     );
 }

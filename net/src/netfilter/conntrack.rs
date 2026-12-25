@@ -132,6 +132,41 @@ impl CtRef {
     pub(super) fn set_reply(&self, reply: Tuple) {
         self.flow.lock().reply = reply;
     }
+
+    /// `nf_nat_masquerade_ipv4`: the flow leaves from the address of `iface`.
+    pub(super) fn set_masquerade(&self, iface: &str) {
+        self.flow.lock().masquerade = Some(device(iface));
+    }
+
+    /// `nf_nat_oif_changed`: whether the flow leaves from the address of another
+    /// device than `iface`.
+    pub(super) fn is_masqueraded_elsewhere(&self, iface: &str) -> bool {
+        let masquerade = self.flow.lock().masquerade;
+        masquerade.is_some_and(|masquerade| masquerade != device(iface))
+    }
+
+    /// `nf_conntrack_attach`: how an ICMP error is of the flow that this host sends
+    /// about the packet. It goes the other way, and begins no flow even if the
+    /// packet did.
+    pub(crate) fn of_error(&self) -> Self {
+        Self {
+            flow: self.flow.clone(),
+            state: CtState::Related,
+            reply: !self.reply,
+            unconfirmed: false,
+        }
+    }
+}
+
+/// The name of a device, of which `IFNAMSIZ` bytes count.
+type Device = [u8; 16];
+
+fn device(name: &str) -> Device {
+    let mut device = [0; 16];
+    for (to, from) in device.iter_mut().zip(name.as_bytes()) {
+        *to = *from;
+    }
+    device
 }
 
 /// The original tuple of `flow`, and that of the answers.
@@ -186,6 +221,8 @@ pub struct ConntrackEntry {
     /// `IPS_NAT_CLASH`: another flow has the original tuple, and the table
     /// knows this one by its reply alone, for a second or until that comes.
     clash: bool,
+    /// `nat->masq_index`: the device whose address a masqueraded flow has.
+    masquerade: Option<Device>,
 }
 
 impl ConntrackEntry {
@@ -214,6 +251,7 @@ impl ConntrackEntry {
             expires_at_ns: now_ns + timeout_ns(timeout),
             rests: 0,
             clash: false,
+            masquerade: None,
         }
     }
 
@@ -592,23 +630,25 @@ impl Conntrack {
         if other == (original, reply) || other == (reply, original) {
             return Some(known);
         }
-        self.insert_reply(flow, now_ns).then(|| flow.clone())
+        self.insert_reply(flow, now_ns)
     }
 
     /// `nf_ct_resolve_clash_harder`: the packet was translated in another way than
-    /// the one before it. An answer to it finds `flow` for a second, and the next
-    /// packets are those of the other flow. `false` when that cannot be.
-    fn insert_reply(&self, flow: &Flow, now_ns: u64) -> bool {
+    /// the one before it. An answer to it finds the flow that is returned, for a
+    /// second, and the next packets are those of the other flow. `None` when that
+    /// cannot be.
+    fn insert_reply(&self, flow: &Flow, now_ns: u64) -> Option<Flow> {
         const LASTS_NS: u64 = 1_000_000_000;
         let max = self.max();
         let mut flows = self.flows.lock();
-        let (_, reply) = tuples(flow);
-        if flows.find(&reply, now_ns).is_some() {
-            return false;
+        let own = tuples(flow);
+        if let Some(known) = flows.find(&own.1, now_ns) {
+            // One more packet, translated as the one that this flow is there for.
+            return (tuples(&known) == own).then_some(known);
         }
         flows.sweep(now_ns, max);
         if flows.by_id.len() >= max {
-            return false;
+            return None;
         }
         let id = {
             let mut e = flow.lock();
@@ -617,9 +657,9 @@ impl Conntrack {
             e.expires_at_ns = now_ns + LASTS_NS;
             e.id
         };
-        flows.by_tuple.insert(reply, id);
+        flows.by_tuple.insert(own.1, id);
         flows.by_id.insert(id, flow.clone());
-        true
+        Some(flow.clone())
     }
 
     /// Insert a new flow originating from `original`. Returns the new
@@ -686,6 +726,16 @@ static CT: Conntrack = Conntrack::sized_by_ram();
 
 pub fn ct() -> &'static Conntrack {
     &CT
+}
+
+/// `nf_ct_kill`: end the flow of `ct` in network namespace `net_ns_id`.
+pub(super) fn end(net_ns_id: u64, ct: &CtRef) {
+    let id = ct.id();
+    if net_ns_id == 0 {
+        CT.kill(id);
+    } else if let Some(ns) = super::namespace::lookup(net_ns_id) {
+        ns.conntrack.kill(id);
+    }
 }
 
 /// Reset the global table — test-only.
