@@ -820,38 +820,6 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
 }
 
-fn build_newrule(family: u8, table: u32, priority: u32, seq: u32, pid: u32) -> Vec<u8> {
-    build_newrule_fwmark(family, table, priority, None, seq, pid)
-}
-
-fn build_newrule_fwmark(
-    family: u8,
-    table: u32,
-    priority: u32,
-    fwmark: Option<(u32, u32)>,
-    seq: u32,
-    pid: u32,
-) -> Vec<u8> {
-    // struct fib_rule_hdr: family, dst_len, src_len, tos, table,
-    // res1, res2, action, flags.
-    let mut body = Vec::new();
-    body.push(family);
-    body.extend_from_slice(&[0, 0, 0]);
-    body.push(table_byte(table));
-    body.extend_from_slice(&[0, 0]);
-    body.push(FR_ACT_TO_TBL);
-    body.extend_from_slice(&0u32.to_ne_bytes());
-    push_rtattr(&mut body, FRA_PRIORITY, &priority.to_ne_bytes());
-    if let Some((mark, mask)) = fwmark {
-        push_rtattr(&mut body, FRA_FWMARK, &mark.to_ne_bytes());
-        if mask != u32::MAX {
-            push_rtattr(&mut body, FRA_FWMASK, &mask.to_ne_bytes());
-        }
-    }
-    push_rtattr(&mut body, FRA_TABLE, &table.to_ne_bytes());
-    frame_message(RTM_NEWRULE, NLM_F_MULTI, seq, pid, &body)
-}
-
 fn build_qdisc_msg(
     ifindex: u32,
     handle: u32,
@@ -1310,6 +1278,17 @@ pub fn build_dump_in(net_ns_id: u64, req: &[u8]) -> Vec<Vec<u8>> {
 /// dumpit (`dump::run`); otherwise the doit. `strict` is the socket's
 /// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`.
 fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u8>> {
+    build_get_for(net_ns_id, req, strict, ext_ack, None)
+}
+
+/// [`build_get_in`] for the sender `nets`.
+fn build_get_for(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    ext_ack: bool,
+    nets: Option<&dyn link_ops::LinkNets>,
+) -> Vec<Vec<u8>> {
     let hdr = match parse_hdr(req) {
         Some(h) => h,
         None => return Vec::new(),
@@ -1322,7 +1301,7 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
     // `rtnetlink_rcv_msg`: `nlmsg_flags & NLM_F_DUMP` (either bit) selects
     // the dumpit.
     if hdr.flags & NLM_F_DUMP != 0 && dump::is_dump_type(hdr.msg_type) {
-        return dump::run(net_ns_id, req, strict, ext_ack);
+        return dump::run(net_ns_id, req, strict, ext_ack, nets);
     }
     let seq = hdr.seq;
     // Replies originate from the kernel netlink endpoint. Linux stamps
@@ -1451,7 +1430,7 @@ fn build_get_in(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
         msg_type if dump::is_dump_type(msg_type) => {
-            return dump::run(net_ns_id, req, false, ext_ack);
+            return dump::run(net_ns_id, req, false, ext_ack, nets);
         }
         _ => {
             out.push(build_error(EOPNOTSUPP, seq, pid, req));
@@ -2603,6 +2582,15 @@ fn rtnl_newlink_create(
     Ok(name)
 }
 
+/// IFLA_GROUP (`dev_set_group`).
+fn set_group(request: &[u8], name: &str) -> Result<(), i32> {
+    let Some(raw) = find_attr(request, 16, IFLA_GROUP) else {
+        return Ok(());
+    };
+    let group: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
+    crate::iface::with_features(name, |dev| dev.netdev_group = u32::from_ne_bytes(group))
+}
+
 /// `do_set_master`: a device that has another master leaves it first
 /// (`ndo_del_slave`); then the new one takes it (`ndo_add_slave`). Index 0 is
 /// `nomaster`. -EINVAL for a master that does not exist, -EOPNOTSUPP for a
@@ -2882,42 +2870,6 @@ fn check_room(net_ns_id: u64) -> Result<(), i32> {
     Ok(())
 }
 
-/// Whether a rule request is for more than a look into a table for the packets
-/// with a mark. Without the rest of what it says the rule would be for other
-/// packets than were asked for.
-fn rule_unsupported(request: &[u8]) -> bool {
-    /// "not" in `fib_rule_hdr.flags`.
-    const FIB_RULE_INVERT: u32 = 2;
-    /// The first after FRA_DST and FRA_SRC, which count only with a length.
-    const FRA_IIFNAME: u16 = 3;
-    const FRA_L3MDEV: u16 = 19;
-    const FRA_PROTOCOL: u16 = 21;
-    const FRA_IP_PROTO: u16 = 22;
-    /// FRA_DSCP_MASK.
-    const FRA_LAST: u16 = 30;
-    const KNOWN: [u16; 5] = [
-        FRA_PRIORITY,
-        FRA_FWMARK,
-        FRA_FWMASK,
-        FRA_TABLE,
-        FRA_PROTOCOL,
-    ];
-    // `struct fib_rule_hdr`: family, dst_len, src_len, tos, table, two unused
-    // bytes, action, flags.
-    let hdr = &request[NLMSG_HDRLEN..NLMSG_HDRLEN + 12];
-    let flags = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    // 0 is any protocol, and no l3mdev table.
-    let given = |kind: u16, raw: &[u8]| {
-        !matches!(kind, FRA_L3MDEV | FRA_IP_PROTO) || raw.iter().any(|byte| *byte != 0)
-    };
-    hdr[1..4] != [0; 3]
-        || !matches!(hdr[7], 0 | FR_ACT_TO_TBL)
-        || flags & FIB_RULE_INVERT != 0
-        || (FRA_IIFNAME..=FRA_LAST)
-            .filter(|kind| !KNOWN.contains(kind))
-            .any(|kind| find_attr(request, 12, kind).is_some_and(|raw| given(kind, raw)))
-}
-
 /// Apply one rtnetlink change. On failure `msg` may hold the extended-ACK
 /// text the Linux handler sets for that error (`NL_SET_ERR_MSG`); most Linux
 /// failures set none, and neither does this.
@@ -2998,6 +2950,7 @@ fn apply_mutation(
             let Some(iface_name) = resolve_link(request, hdr.msg_type, hdr.flags, device_ns)?
             else {
                 let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
+                set_group(request, &name)?;
                 // `register_netdevice`'s RTM_NEWLINK for the new device.
                 match target_ns {
                     Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
@@ -3067,6 +3020,7 @@ fn apply_mutation(
                 let len: [u8; 4] = len.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
                 crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
+            set_group(request, admin.iface_name())?;
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
@@ -3665,58 +3619,7 @@ fn apply_mutation(
                 _ => Err(EINVAL),
             }
         }
-        RTM_NEWRULE | RTM_DELRULE => {
-            // `ip rule add fwmark M[/mask] table T` (#4093).
-            if request.len() < NLMSG_HDRLEN + 12 {
-                return Err(EINVAL);
-            }
-            if request[NLMSG_HDRLEN] != AF_INET {
-                return Err(EOPNOTSUPP);
-            }
-            if rule_unsupported(request) {
-                // There is no such rule to delete.
-                let deletes = hdr.msg_type == RTM_DELRULE;
-                return Err(if deletes { ENOENT } else { EOPNOTSUPP });
-            }
-            let attr_u32 = |kind: u16| -> Option<u32> {
-                find_attr(request, 12, kind)
-                    .filter(|raw| raw.len() == 4)
-                    .map(|raw| u32::from_ne_bytes(raw.try_into().unwrap()))
-            };
-            let priority = attr_u32(FRA_PRIORITY);
-            let mark = attr_u32(FRA_FWMARK);
-            // `fib_nl2rule`: a mark without a mask is compared whole.
-            let whole = mark.map_or(0, |m| if m == 0 { 0 } else { u32::MAX });
-            let mask = attr_u32(FRA_FWMASK).unwrap_or(whole);
-            let table = attr_u32(FRA_TABLE).unwrap_or(u32::from(request[NLMSG_HDRLEN + 4]));
-            if hdr.msg_type == RTM_DELRULE {
-                // `rule_find`: the first with all that the request names.
-                let named = |r: &crate::route::FibRule| {
-                    priority.is_none_or(|asked| r.priority == asked)
-                        && mark.is_none_or(|asked| asked == 0 || r.mark == asked)
-                        && (mask == 0 || r.mask == mask)
-                        && (table == 0 || r.table == table)
-                };
-                return if crate::route::fib_rule_delete_if(authority.net_ns_id, named) {
-                    Ok(())
-                } else {
-                    Err(ENOENT)
-                };
-            }
-            let rule = crate::route::FibRule {
-                net_ns_id: authority.net_ns_id,
-                priority: 0,
-                mark: mark.ok_or(EOPNOTSUPP)?,
-                mask,
-                table,
-            };
-            let exclusive = hdr.flags & NLM_F_EXCL != 0;
-            if crate::route::fib_rule_insert(rule, priority, exclusive) {
-                Ok(())
-            } else {
-                Err(EEXIST)
-            }
-        }
+        RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
         _ => Err(EOPNOTSUPP),
@@ -3898,12 +3801,19 @@ pub fn build_replies_and_notifications_in(
                 request,
                 options.strict_check,
                 options.ext_ack,
+                options.nets,
             ));
             continue;
         }
         // A doit's error is its (only) ACK; a successful doit's reply is
         // followed by the ACK when NLM_F_ACK asked for one.
-        let answer = build_get_in(net_ns_id, request, options.strict_check, options.ext_ack);
+        let answer = build_get_for(
+            net_ns_id,
+            request,
+            options.strict_check,
+            options.ext_ack,
+            options.nets,
+        );
         let failed = answer
             .iter()
             .any(|message| parse_hdr(message).is_some_and(|reply| reply.msg_type == NLMSG_ERROR));
@@ -4249,9 +4159,13 @@ mod dump;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
 mod next_hop;
+mod rule;
 #[path = "netlink_route/tc.rs"]
 mod tc;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod rule_tests;

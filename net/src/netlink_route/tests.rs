@@ -32,7 +32,7 @@ fn hdr_of(msg: &[u8]) -> (u32, u16, u16, u32, u32) {
 
 /// Walk a message's rtattrs (starting after `ifhdr_len` bytes of fixed
 /// header) and return the payload of the first attribute of `want_type`.
-fn find_rtattr(msg: &[u8], ifhdr_len: usize, want_type: u16) -> Option<Vec<u8>> {
+pub(super) fn find_rtattr(msg: &[u8], ifhdr_len: usize, want_type: u16) -> Option<Vec<u8>> {
     let mut off = NLMSG_HDRLEN + ifhdr_len;
     let end = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
     while off + 4 <= end {
@@ -1022,8 +1022,8 @@ fn getrule_dump_has_linux_default_ipv4_rules() -> narf_kernel_test::TestResult {
         narf_kernel_test::kt_assert_eq!(msg[NLMSG_HDRLEN], AF_INET);
         narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 4]), table);
         narf_kernel_test::kt_assert_eq!(
-            find_rtattr(msg, 12, FRA_PRIORITY).as_deref(),
-            Some(&priority.to_ne_bytes()[..])
+            find_rtattr(msg, 12, FRA_PRIORITY),
+            (priority != 0).then(|| priority.to_ne_bytes().to_vec())
         );
         narf_kernel_test::kt_assert_eq!(
             find_rtattr(msg, 12, FRA_TABLE).as_deref(),
@@ -2475,7 +2475,7 @@ narf_kernel_test::kernel_test_in!(
 );
 
 /// The answer to `request` from a socket of namespace `net_ns_id`.
-fn request_in(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
+pub(super) fn request_in(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> i32 {
     let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 7, 0, body);
     let options = ReplyOptions {
         net_admin: true,
@@ -2575,7 +2575,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
 
         set_device_forwarding(DEV, true);
         crate::release_network_namespace(NET);
-        if crate::route::held_in(NET) != 0 || !crate::route::fib_rules_in(NET).is_empty() {
+        if crate::route::held_in(NET) != 0 || crate::route::fib_rules_in(NET).len() != 3 {
             return Err("routes or rules outlived their namespace");
         }
         if device_forwarding_value(DEV)
@@ -2615,6 +2615,7 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
     let rules = || -> Vec<(u32, u32, u32)> {
         crate::route::fib_rules_in(NET)
             .iter()
+            .filter(|r| r.protocol != RTPROT_KERNEL)
             .map(|r| (r.priority, r.mark, r.table))
             .collect()
     };
@@ -2649,19 +2650,11 @@ fn rule_and_table_requests_do_as_in_linux() -> narf_kernel_test::TestResult {
         if answers != [0, -ENOENT, 0] || rules() != left {
             return Err("a delete takes another rule than the first it names");
         }
-        // FRA_L3MDEV, FRA_IP_PROTO; a source of 24 bits; `not`.
+        // FRA_L3MDEV, and a source of 24 bits that the request does not give.
         let mut from = rule(100, &[(FRA_FWMARK, 4)]);
         from[2] = 24;
-        let mut not = rule(100, &[(FRA_FWMARK, 4)]);
-        not[8..12].copy_from_slice(&2u32.to_ne_bytes());
-        let others = [
-            rule(100, &[(FRA_FWMARK, 4), (19, 1)]),
-            rule(100, &[(FRA_FWMARK, 4), (22, 17)]),
-            from,
-            not,
-        ];
-        for body in others {
-            if request_in(NET, RTM_NEWRULE, EXCL, &body) != -EOPNOTSUPP {
+        for body in [rule(100, &[(FRA_FWMARK, 4), (19, 1)]), from] {
+            if request_in(NET, RTM_NEWRULE, EXCL, &body) != -EINVAL {
                 return Err("a rule for other packets than asked for was added");
             }
         }

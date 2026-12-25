@@ -1429,10 +1429,10 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 
 **Routing tables.** `route` keeps the IPv4 routes of a namespace in one trie
 over address prefixes for each table (`prefix_trie`), the routes of one prefix
-by metric. A lookup reads the local table, the tables of the fwmark rules that
-match in the order of their priority, main (32766) and default (32767), and the
-first one with a route answers (`fib_rules_lookup`); a table that no rule names
-is not read. Within a table the longest prefix wins, then a route for the type
+by metric. A lookup reads the tables of the policy rules that the packet matches,
+by default local (rule 0), main (32766) and default (32767), and the first one
+with a route answers (`fib_rules_lookup`); a table that no rule names is not
+read, and as long as the rules are the default ones no rule is looked at. Within a table the longest prefix wins, then a route for the type
 of service of the packets (`rtm_tos`; UDP, raw sockets and forwarded packets
 have one), then the lowest metric; SO_DONTROUTE takes no route of universe
 scope. RTM_DELROUTE takes the first route that has the type of service, and the
@@ -1453,12 +1453,25 @@ nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
 lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
 ascending, and of the prefixes that start with one address the longest first. A
 table exists from its first route until its namespace ends; where there are 256,
-those without a route go when another is made. Table numbers have 32 bits
-(`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
-local table's rule (`fib_default_rule_pref`), several rules may have one
-priority, and `RTM_DELRULE` takes the first rule with all that the request
-names (`rule_find`), else `ENOENT`. A rule that asks for another action or
-selects by more than the mark is `EOPNOTSUPP`.
+those without a route that no rule names go when another is made. Table numbers
+have 32 bits
+(`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
+
+**Policy rules.** `fib_rules` keeps the rules of a namespace, for each address
+family with its routes and under their lock. A rule names packets by source and
+destination prefix, input device (`lo` for packets of this host), output device,
+mark and mask, type of service or DSCP, user, protocol and ports, and with
+`FIB_RULE_INVERT` it is for all others. It leads them to a table, to a rule
+further on (`FR_ACT_GOTO`), to the next (`FR_ACT_NOP`), or refuses them:
+blackhole is `EINVAL`, unreachable `ENETUNREACH`, prohibit `EACCES`. A route to a
+prefix no longer than `FRA_SUPPRESS_PREFIXLEN`, or out of a device of the group
+`FRA_SUPPRESS_IFGROUP`, is left out. `RTM_NEWRULE` without a priority goes ahead
+of all but the first rule (`fib_default_rule_pref`); several rules may have one
+priority, but no two alike under `NLM_F_EXCL` (`EEXIST`). `RTM_DELRULE` takes the
+first rule with all that the request names (`rule_find`), a default one too, else
+`ENOENT`. Both need CAP_NET_ADMIN and tell RTNLGRP_IPV4_RULE. There are no VRF
+devices: `FRA_L3MDEV` is `EINVAL`, as without CONFIG_NET_L3_MASTER_DEV. No tunnel
+here keeps its key beside a packet, so a rule with `FRA_TUN_ID` matches none.
 
 `ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree
 (`ip6_fib.c`). The longest prefix wins, then the lowest metric, then the router

@@ -11,11 +11,11 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::ipv4::Ipv4Addr;
 use crate::prefix_trie::PrefixTrie;
 use crate::route::{
-    alias_list_in, carrier_changed, fib_rule_add, held_in, lookup_raw, only_through_gateway_in,
-    remove_namespace, route_add, route_delete_in, route_delete_matching_in, route_list_in,
-    route_lookup_marked_in, route_lookup_raw_in, snapshot_in, table_exists_in, table_insert,
-    FibAlias, FibRule, Flow4, Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT,
-    TABLE_LOCAL, TABLE_MAIN,
+    alias_list_in, carrier_changed, held_in, lookup_raw, only_through_gateway_in, remove_namespace,
+    route_add, route_delete_in, route_delete_matching_in, route_list_in, route_lookup_marked_in,
+    route_lookup_raw_in, snapshot_in, table_exists_in, table_insert, with_rules, FibAlias, FibRule,
+    Flow4, Ipv4Net, Route, RouteMatch, Scope, RTPROT_KERNEL, TABLE_DEFAULT, TABLE_LOCAL,
+    TABLE_MAIN,
 };
 
 /// Made-up numbers, the same in every run (xorshift64*).
@@ -198,13 +198,16 @@ fn the_rules_order_the_tables() -> TestResult {
     let table = |mark| route_lookup_marked_in(NS, ip, mark).map(|r| u32::from(r.src.0[3]));
     let run = || {
         for (priority, mark, table) in [(200, 7, SECOND), (100, 7, FIRST), (50, 8, TABLE_DEFAULT)] {
-            fib_rule_add(FibRule {
-                net_ns_id: NS,
-                priority,
+            let rule = FibRule {
                 mark,
                 mask: u32::MAX,
                 table,
-            });
+                ..FibRule::default()
+            };
+            with_rules(NS, |rules| {
+                rules.insert(rule, Some(priority), true, &mut None)
+            })
+            .map_err(|_| "a rule was refused")?;
         }
         route_add(route(NS, [198, 51, 100, 0], 24, SECOND, 0));
         if table(0).is_some() || route_lookup_raw_in(NS, ip).is_some() {

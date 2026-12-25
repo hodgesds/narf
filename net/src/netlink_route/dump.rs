@@ -28,14 +28,13 @@ use alloc::vec::Vec;
 
 use super::{
     build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh, build_newroute,
-    build_newroute_v6, build_newrule, build_newrule_fwmark, build_qdisc_messages, build_route_v6,
-    builtin_loopback_ipv6, enumerate_in, frame_message, ifindex_for_name_in, nlmsg_align,
-    parse_hdr, push_rtattr, rta_align, LinkInfo, NeighInfo, AF_INET, AF_INET6, EAFNOSUPPORT,
-    EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN,
-    NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE,
-    NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH,
-    RTM_GETNEXTHOP, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER,
-    RTN_LOCAL, RTN_UNICAST,
+    build_newroute_v6, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6, enumerate_in,
+    frame_message, ifindex_for_name_in, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
+    LinkInfo, NeighInfo, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP,
+    NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN, NLM_F_ACK_TLVS, NLM_F_MULTI, NTF_ROUTER,
+    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
+    RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETQDISC,
+    RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_LOCAL, RTN_UNICAST,
 };
 
 pub const ERANGE: i32 = 34;
@@ -653,6 +652,8 @@ struct Dump<'a> {
     extack: ExtAck,
     out: Vec<Vec<u8>>,
     links: Vec<LinkInfo>,
+    /// Who reads the dump.
+    nets: Option<&'a dyn super::link_ops::LinkNets>,
 }
 
 impl Dump<'_> {
@@ -673,7 +674,13 @@ impl Dump<'_> {
 /// Build the complete reply for a dump request: `NLMSG_ERROR(-EOPNOTSUPP)`
 /// when no dumpit is registered, otherwise the dump's messages terminated by
 /// `NLMSG_DONE` carrying the dumpit's return value.
-pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u8>> {
+pub fn run(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    ext_ack: bool,
+    nets: Option<&dyn super::link_ops::LinkNets>,
+) -> Vec<Vec<u8>> {
     let Some(hdr) = parse_hdr(req) else {
         return Vec::new();
     };
@@ -692,6 +699,7 @@ pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u
         extack: ExtAck::default(),
         out: Vec::new(),
         links,
+        nets,
     };
     let result = match dumpit {
         Dumpit::Link => dump_ifinfo(&mut dump),
@@ -1596,17 +1604,20 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
 
 const FIB_RULE_HDR_LEN: usize = 12;
 
-/// `fib_nl_fill_rule` for a rule that was added.
-fn push_rule(d: &mut Dump<'_>, rule: &crate::route::FibRule) {
-    let msg = build_newrule_fwmark(
-        AF_INET,
-        rule.table,
-        rule.priority,
-        Some((rule.mark, rule.mask)),
-        d.seq,
-        0,
-    );
-    d.push(msg, 0);
+/// `dump_rules`: the rules of `family` in their order.
+fn push_rules(d: &mut Dump<'_>, family: u8, rules: &[crate::fib_rules::FibRule]) {
+    let nets = d.nets;
+    for rule in rules {
+        let shown = rule::Shown {
+            family,
+            net_ns_id: d.net_ns_id,
+            followed: rules
+                .binary_search_by_key(&rule.target, |other| other.priority)
+                .is_ok(),
+            uid_to_user: &|uid: u32| nets.map_or(uid, |nets| nets.uid_to_user(uid)),
+        };
+        d.push(rule::build_newrule(rule, &shown, d.seq, 0), 0);
+    }
 }
 
 /// `fib_nl_dumprule` / `fib_valid_dumprule_req` (net/core/fib_rules.c).
@@ -1634,24 +1645,8 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     match d.family {
         0 | AF_INET => {
-            // Linux installs these IPv4 policy-routing rules by default:
-            // priority 0 → local, 32766 → main, 32767 → default. The others
-            // are between them by priority.
             let rules = crate::route::fib_rules_in(d.net_ns_id);
-            let mut rules = rules.iter().peekable();
-            for (table, priority) in [
-                (crate::route::TABLE_LOCAL, 0),
-                (crate::route::TABLE_MAIN, 32_766),
-                (crate::route::TABLE_DEFAULT, 32_767),
-            ] {
-                while let Some(rule) = rules.next_if(|r| r.priority < priority) {
-                    push_rule(d, rule);
-                }
-                d.push(build_newrule(AF_INET, table, priority, d.seq, 0), 0);
-            }
-            for rule in rules {
-                push_rule(d, rule);
-            }
+            push_rules(d, AF_INET, &rules);
             // LINUX-GAP: an AF_UNSPEC dump also walks the IPv6, IPMR, and
             // IP6MR rules_ops (their default rules); NARF has IPv4 rules only.
             Ok(())

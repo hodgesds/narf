@@ -12,6 +12,7 @@ use crate::handlers::{current_task_id, find_task_by_vpid};
 use alloc::sync::Arc;
 use narf_net::netlink_route::link_ops::{LinkNet, LinkNets, NetNsRef};
 
+const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
 const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
@@ -33,6 +34,18 @@ impl LinkNets for SocketFile {
             }
         }
     }
+
+    fn uid_from_user(&self, uid: u32) -> Result<Option<u32>, i32> {
+        let sender = current_task_id();
+        if !self.owned_by_user_ns_of(sender) {
+            return Err(EPERM);
+        }
+        Ok(crate::handlers::uid_from_user(sender, uid))
+    }
+
+    fn uid_to_user(&self, uid: u32) -> u32 {
+        crate::handlers::uid_to_user(current_task_id(), uid)
+    }
 }
 
 fn has_exited(sender: u64, task: u64) -> bool {
@@ -41,6 +54,14 @@ fn has_exited(sender: u64, task: u64) -> bool {
 
 #[cfg(feature = "container")]
 impl SocketFile {
+    /// Whether the user namespace of `task` is the one that the socket's network
+    /// namespace belongs to.
+    fn owned_by_user_ns_of(&self, task: u64) -> bool {
+        let net = self.net_namespace.lock().clone();
+        let net = net.unwrap_or_else(|| crate::namespaces::initial_net_ns().clone());
+        net.owner_user_ns().id() == crate::namespaces::current_user_ns(task).id()
+    }
+
     fn net_of_task(&self, sender: u64, task: u64) -> Result<LinkNet, i32> {
         let ns = match crate::namespaces::current_net_ns(task) {
             Some(ns) => ns,
@@ -83,6 +104,10 @@ impl SocketFile {
 /// A build without namespaces has the initial one only.
 #[cfg(not(feature = "container"))]
 impl SocketFile {
+    fn owned_by_user_ns_of(&self, _task: u64) -> bool {
+        true
+    }
+
     fn net_of_task(&self, sender: u64, task: u64) -> Result<LinkNet, i32> {
         if has_exited(sender, task) {
             return Err(ESRCH);

@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md (`net/core/fib_rules.c`).
+
+//! Policy rules as `ip rule` asks for them: which table packets are led to.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::rule::{build_newrule, Shown};
+use super::tests::{find_rtattr, request_in};
+use super::*;
+use crate::fib_rules::{ACT_BLACKHOLE, ACT_GOTO, ACT_NOP, ACT_PROHIBIT, ACT_UNREACHABLE};
+use crate::ipv4::Ipv4Addr;
+use crate::route::{fib_lookup, Flow4, Ipv4Net, Route, Scope, TABLE_MAIN};
+
+const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+const FAR: [u8; 4] = [198, 51, 100, 7];
+
+/// The body of a rule request for `table`, and its attributes.
+fn body(family: u8, action: u8, flags: u32, table: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut body = alloc::vec![family, 0, 0, 0, 0, 0, 0, action];
+    body.extend_from_slice(&flags.to_ne_bytes());
+    push_rtattr(&mut body, FRA_TABLE, &table.to_ne_bytes());
+    for (kind, value) in attrs {
+        push_rtattr(&mut body, *kind, value);
+    }
+    body
+}
+
+fn default_route(net_ns_id: u64, table: u32) {
+    crate::route::route_add(Route {
+        net_ns_id,
+        dst: Ipv4Net {
+            addr: Ipv4Addr([0; 4]),
+            prefix_len: 0,
+        },
+        gateway: None,
+        iface: String::from("rule4test0"),
+        src_hint: None,
+        metric: 0,
+        scope: Scope::Link,
+        table,
+        protocol: 4,
+    });
+}
+
+/// Run `f` in namespace `net_ns_id`, which has a default route in main and in
+/// table 100.
+fn in_namespace(net_ns_id: u64, f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    crate::create_network_namespace(net_ns_id);
+    default_route(net_ns_id, TABLE_MAIN);
+    default_route(net_ns_id, 100);
+    let result = f();
+    crate::release_network_namespace(net_ns_id);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+
+fn table_of(flow: &Flow4<'_>) -> Result<u32, Option<i32>> {
+    fib_lookup(flow).map(|alias| alias.route.table)
+}
+
+/// Each selector of a rule leads exactly the packets it names to its table, and
+/// `not` all others (`fib_rule_match`, `fib4_rule_match`).
+fn a_rule_is_for_the_packets_it_names() -> TestResult {
+    const NET: u64 = 0x6e73_7278;
+    let any = || Flow4::to(NET, Ipv4Addr(FAR));
+    let port = |first: u16, last: u16| {
+        let ([a, b], [c, d]) = (first.to_ne_bytes(), last.to_ne_bytes());
+        [a, b, c, d]
+    };
+    let users = {
+        let mut range = 1000u32.to_ne_bytes().to_vec();
+        range.extend_from_slice(&1999u32.to_ne_bytes());
+        range
+    };
+    let mark = 7u32.to_ne_bytes();
+    let (udp, dscp) = ([17u8], [46u8]);
+    // The attribute, the packets it is for, and others.
+    let cases: [(u16, &[u8], Flow4<'_>, Flow4<'_>); 9] = [
+        (10, &mark, Flow4 { mark: 7, ..any() }, any()),
+        (
+            3,
+            b"rulein0\0",
+            Flow4 {
+                iif: "rulein0",
+                ..any()
+            },
+            any(),
+        ),
+        (
+            3,
+            b"lo\0",
+            any(),
+            Flow4 {
+                iif: "rulein0",
+                ..any()
+            },
+        ),
+        (
+            17,
+            b"rule4test0\0",
+            Flow4 {
+                oif: Some("rule4test0"),
+                ..any()
+            },
+            any(),
+        ),
+        (
+            20,
+            &users,
+            Flow4 { uid: 1999, ..any() },
+            Flow4 { uid: 2000, ..any() },
+        ),
+        (
+            22,
+            &udp,
+            Flow4 { proto: 17, ..any() },
+            Flow4 { proto: 6, ..any() },
+        ),
+        (
+            23,
+            &port(500, 600),
+            Flow4 {
+                sport: 600,
+                ..any()
+            },
+            Flow4 {
+                sport: 601,
+                ..any()
+            },
+        ),
+        (
+            24,
+            &port(53, 53),
+            Flow4 { dport: 53, ..any() },
+            Flow4 { dport: 54, ..any() },
+        ),
+        (
+            25,
+            &dscp,
+            Flow4 { tos: 0xb9, ..any() },
+            Flow4 { tos: 0x18, ..any() },
+        ),
+    ];
+    in_namespace(NET, || {
+        for (kind, value, inside, outside) in &cases {
+            for invert in [false, true] {
+                let flags = if invert {
+                    crate::fib_rules::RULE_INVERT
+                } else {
+                    0
+                };
+                let rule = body(AF_INET, FR_ACT_TO_TBL, flags, 100, &[(*kind, *value)]);
+                if request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0 {
+                    return Err("a selector was refused");
+                }
+                let (to, other) = match invert {
+                    false => (100, TABLE_MAIN),
+                    true => (TABLE_MAIN, 100),
+                };
+                if table_of(outside) != Ok(other) || table_of(inside) != Ok(to) {
+                    return Err("a rule took other packets than those it names");
+                }
+                if request_in(NET, RTM_DELRULE, 0, &rule) != 0
+                    || crate::route::fib_rules_in(NET).len() != 3
+                {
+                    return Err("a rule is not deleted by what it was added with");
+                }
+            }
+        }
+        // `from` and `to` a prefix.
+        for (at, kind) in [(1, 1u16), (2, 2)] {
+            let mut rule = body(AF_INET, FR_ACT_TO_TBL, 0, 100, &[(kind, &[198, 51, 0, 0])]);
+            rule[at] = 16;
+            if request_in(NET, RTM_NEWRULE, CREATE, &rule) != 0 {
+                return Err("a rule by address was refused");
+            }
+            let near = Ipv4Addr([198, 51, 9, 9]);
+            let far = Ipv4Addr([198, 52, 9, 9]);
+            let of = |addr: Ipv4Addr| match kind {
+                1 => Flow4::to(NET, addr),
+                _ => Flow4 { src: addr, ..any() },
+            };
+            if table_of(&of(near)) != Ok(100) || table_of(&of(far)) != Ok(TABLE_MAIN) {
+                return Err("a rule by address took other packets");
+            }
+            if request_in(NET, RTM_DELRULE, 0, &rule) != 0 {
+                return Err("a rule by address was not deleted");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", a_rule_is_for_the_packets_it_names);
+
+/// The actions of a rule: an errno, the next rule, or one further on
+/// (`fib_rules_lookup`). A goto without its target is passed by, and goes there
+/// once it is added.
+fn a_rule_does_what_it_says() -> TestResult {
+    const NET: u64 = 0x6e73_7279;
+    let any = Flow4::to(NET, Ipv4Addr(FAR));
+    in_namespace(NET, || {
+        let priority = |n: u32| n.to_ne_bytes();
+        let add = |action: u8, at: u32, more: &[(u16, &[u8])]| {
+            let at = priority(at);
+            let mut attrs: Vec<(u16, &[u8])> = alloc::vec![(FRA_PRIORITY, &at[..])];
+            attrs.extend_from_slice(more);
+            let rule = body(AF_INET, action, 0, 0, &attrs);
+            request_in(NET, RTM_NEWRULE, CREATE, &rule)
+        };
+        let remove = |at: u32| {
+            let rule = body(AF_INET, 0, 0, 0, &[(FRA_PRIORITY, &priority(at))]);
+            request_in(NET, RTM_DELRULE, 0, &rule)
+        };
+        for (action, errno) in [
+            (ACT_BLACKHOLE, EINVAL),
+            (ACT_UNREACHABLE, ENETUNREACH),
+            (ACT_PROHIBIT, 13),
+        ] {
+            if add(action, 10, &[]) != 0 || table_of(&any) != Err(Some(errno)) {
+                return Err("a rule that refuses packets has another errno");
+            }
+            if remove(10) != 0 || table_of(&any) != Ok(TABLE_MAIN) {
+                return Err("a rule still refuses packets after it was deleted");
+            }
+        }
+        // 20 goes to 40 and passes by the refusal at 30.
+        if add(ACT_NOP, 5, &[]) != 0
+            || add(ACT_PROHIBIT, 30, &[]) != 0
+            || add(ACT_GOTO, 20, &[(4, &priority(40))]) != 0
+        {
+            return Err("nop or goto was refused");
+        }
+        if table_of(&any) != Err(Some(13)) {
+            return Err("a goto without a target was not passed by");
+        }
+        if add(ACT_NOP, 40, &[]) != 0 || table_of(&any) != Ok(TABLE_MAIN) {
+            return Err("a goto did not follow its target");
+        }
+        if remove(40) != 0 || table_of(&any) != Err(Some(13)) {
+            return Err("a goto went on without its target");
+        }
+        if add(ACT_GOTO, 50, &[(4, &priority(50))]) != -EINVAL
+            || add(ACT_GOTO, 50, &[]) != -EINVAL
+            || add(ACT_NOP, 50, &[(4, &priority(60))]) != -EINVAL
+        {
+            return Err("a goto backwards, without or in place of a target was added");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", a_rule_does_what_it_says);
+
+/// The rules of wg-quick(8), `not fwmark M table T` and `table main
+/// suppress_prefixlength 0`: a destination with a route of its own in main keeps
+/// it, and the others go by T, but for packets with the mark.
+fn rules_lead_unmarked_packets_to_a_table() -> TestResult {
+    const NET: u64 = 0x6e73_7277;
+    const NEAR: [u8; 4] = [192, 0, 2, 7];
+    const MARK: u32 = 100;
+    in_namespace(NET, || {
+        crate::route::route_add(Route {
+            dst: Ipv4Net {
+                addr: Ipv4Addr([192, 0, 2, 0]),
+                prefix_len: 24,
+            },
+            table: TABLE_MAIN,
+            ..crate::route::route_list_in(NET).remove(0)
+        });
+        let marked = MARK.to_ne_bytes();
+        let not_marked = body(AF_INET, 1, 2, MARK, &[(FRA_FWMARK, &marked)]);
+        let not_default = body(AF_INET, 1, 0, TABLE_MAIN, &[(14, &[0; 4])]);
+        for body in [&not_marked, &not_default] {
+            if request_in(NET, RTM_NEWRULE, CREATE, body) != 0 {
+                return Err("a rule was refused");
+            }
+        }
+        let table = |dst: [u8; 4], mark: u32| {
+            table_of(&Flow4 {
+                mark,
+                ..Flow4::to(NET, Ipv4Addr(dst))
+            })
+        };
+        let tables = [table(NEAR, 0), table(FAR, 0), table(FAR, MARK)];
+        if tables != [Ok(TABLE_MAIN), Ok(MARK), Ok(TABLE_MAIN)] {
+            return Err("the rules do not lead to their tables");
+        }
+        let shown = Shown {
+            family: AF_INET,
+            net_ns_id: NET,
+            followed: true,
+            uid_to_user: &|uid: u32| uid,
+        };
+        let told: Vec<_> = crate::route::fib_rules_in(NET)
+            .iter()
+            .map(|rule| build_newrule(rule, &shown, 0, 0))
+            .map(|m| (m[NLMSG_HDRLEN + 8], find_rtattr(&m, 12, 14)))
+            .collect();
+        let none = Some(alloc::vec![0xff; 4]);
+        if told.get(1..3) != Some(&[(0, Some(alloc::vec![0; 4])), (2, none)][..]) {
+            return Err("the rules are not told as they are");
+        }
+        let gone = [
+            request_in(NET, RTM_DELRULE, 0, &not_default),
+            request_in(NET, RTM_DELRULE, 0, &not_default),
+            request_in(NET, RTM_DELRULE, 0, &not_marked),
+        ];
+        if gone != [0, -ENOENT, 0] {
+            return Err("the rules are not deleted by what they name");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", rules_lead_unmarked_packets_to_a_table);

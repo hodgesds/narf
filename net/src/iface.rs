@@ -2098,6 +2098,15 @@ pub fn net_ns_of(name: &str) -> Option<u64> {
     Some(dev.net_ns_id)
 }
 
+/// `dev->group` of the device `name`. It is only read while the lock of the
+/// routes is held, so nothing here takes that one under the lock of the devices.
+pub(crate) fn group_of(name: &str) -> Option<u32> {
+    let g = IFACES.lock();
+    let entries = g.as_deref().unwrap_or(&[]);
+    let dev = entries.iter().find(|entry| entry.name == name)?;
+    Some(dev.netdev_group)
+}
+
 /// The names of the devices of namespace `net_ns_id`, without its own `lo`.
 pub(crate) fn names_in(net_ns_id: u64) -> Vec<String> {
     let g = IFACES.lock();
