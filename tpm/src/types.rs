@@ -145,10 +145,9 @@ pub enum StartupType {
     /// `TPM_SU_STATE` — resume the state a matching
     /// `TPM2_Shutdown(TPM_SU_STATE)` saved; valid only when the TPM
     /// was shut down in that mode with no intervening power loss.
-    /// The suspend/resume sequencing that pairs the Shutdown and
-    /// this Startup is owned by the power-suspend program (#1003);
-    /// the type exists here so that lane consumes the same
-    /// lifecycle surface instead of growing a second one.
+    /// The platform transport submits that Shutdown from the chip's
+    /// suspend callback; on resume the firmware submits this Startup,
+    /// as on Linux (`tpm_pm_suspend`, `tpm_pm_resume`).
     State,
 }
 

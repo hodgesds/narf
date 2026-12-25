@@ -35,7 +35,6 @@ use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
-const EEXIST: i32 = 17;
 const EADDRNOTAVAIL: i32 = 99;
 
 /// One dummy device (`struct dummy_priv` is empty in Linux; the
@@ -61,16 +60,6 @@ pub fn is_dummy(name: &str) -> bool {
 
 fn valid_ether_addr(mac: &[u8]) -> bool {
     mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0)
-}
-
-fn dev_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 16
-        && name != "."
-        && name != ".."
-        && !name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
 }
 
 /// `eth_hw_addr_random`: a locally administered unicast address.
@@ -109,21 +98,10 @@ fn dummy_validate(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<(), i32> {
 /// ignored, as the generic `rtnl_newlink` create does for a kind
 /// with no `validate`/`newlink` of its own.
 fn dummy_newlink(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<String, i32> {
-    let pattern = match req.ifname {
-        Some(name) => {
-            if !dev_valid_name(name) {
-                return Err(EINVAL);
-            }
-            String::from(name)
-        }
-        None => String::from("dummy%d"),
-    };
-    if !pattern.contains('%') && iface::lookup(&pattern).is_some() {
-        return Err(EEXIST);
-    }
+    let pattern = req.ifname.unwrap_or("dummy%d");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = req.address.unwrap_or_else(|| random_mac(id));
-    let name = iface::try_register_with_context(&pattern, mac, id, dummy_xmit_ctx, req.ifindex)?;
+    let name = iface::try_register_with_context(pattern, mac, id, dummy_xmit_ctx, req.ifindex)?;
     iface::set_send_info(&name, id, dummy_hard_start_xmit);
     if req.net_ns_id != 0 {
         if let Err(e) = iface::dev_change_net_namespace(&name, req.net_ns_id) {

@@ -2281,11 +2281,13 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
     station BSS, key service, or TX queue runs under the AP. Management
     receive events are filtered by the module's frame registrations and
     control PDUs by the started AP's control port, then reported as
-    `OP_AP_EVENT`; delivery requires administrative UP, as built in.
+    `OP_AP_EVENT`, as is a station that lost 50 frames in a row; delivery
+    requires administrative UP, as built in.
   - Remainders: probe-response templates above ~3 KB cannot ride one
     4096-byte `WIFI` v2 request (`MAX_REQUEST`) and are refused with
-    EMSGSIZE before any hardware write; AP GET_STATION returns the built-in
-    default record for known peers (no measured station fields);
+    EMSGSIZE before any hardware write; AP GET_STATION returns a default
+    record for known peers (no measured station fields; built in, it has the
+    failed frames);
     `key_sequence_ap_async` stays unsupported (no wire op).
 - **Parameters.** `.narf_kparams` declares `debug`; `mt76.debug=1` enables
   the routine traces the built-in prints under `mt76.dyndbg=+p`.

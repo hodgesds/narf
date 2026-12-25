@@ -35,7 +35,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_IN};
+use narf_filesystem::{
+    FileOps, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_HUP, POLL_IN, POLL_OUT,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::errno::{to_ret as err, *};
@@ -260,8 +262,7 @@ pub struct SeccompFilter {
     /// `SECCOMP_FILTER_FLAG_LOG`.
     log: bool,
     /// The single user-notification listener created with this filter, if
-    /// any. The filter retains it after its returned fd is closed, just as
-    /// Linux keeps the notification object attached to the filter chain.
+    /// any. Once the last descriptor of it is closed it answers `ENOSYS`.
     listener: Option<Arc<UserNotifListener>>,
 }
 
@@ -277,10 +278,15 @@ impl core::fmt::Debug for SeccompFilter {
 }
 
 impl Drop for SeccompFilter {
-    /// Unlink the chain iteratively. A chain may be thousands of filters
-    /// long; the derived recursive drop would walk the kernel stack once per
-    /// filter (Linux `__put_seccomp_filter` is a loop for the same reason).
+    /// Tell the listener, and unlink the chain iteratively. A chain may be
+    /// thousands of filters long; the derived recursive drop would walk the
+    /// kernel stack once per filter (Linux `__put_seccomp_filter` is a loop for
+    /// the same reason).
     fn drop(&mut self) {
+        // `seccomp_filter_release`: the last task that used the filter is gone.
+        if let Some(listener) = &self.listener {
+            listener.filter_unused();
+        }
         let mut next = self.prev.take();
         while let Some(f) = next {
             match Arc::try_unwrap(f) {
@@ -736,7 +742,7 @@ fn run_filters(
 fn chain_has_listener(top: Option<&Arc<SeccompFilter>>) -> bool {
     let mut filter = top;
     while let Some(current) = filter {
-        if current.listener.is_some() {
+        if current.listener.as_ref().is_some_and(|l| !l.is_closed()) {
             return true;
         }
         filter = current.prev.as_ref();
@@ -764,11 +770,37 @@ struct UserNotifResponse {
 struct UserNotifState {
     next_id: u64,
     pending: Vec<UserNotification>,
+    /// `seccomp_notify_detach`: the last descriptor is closed, and nobody
+    /// answers any more.
+    closed: bool,
+    /// `!refcount_read(&filter->users)`: no task has the filter any more.
+    unused: bool,
 }
 
-/// Backing state of a Linux `struct seccomp_notif` listener fd. It is held by
-/// the filter rather than by an fd-table entry, so the task's seccomp policy
-/// outlives an individual duplicate/close of the listener descriptor. Public only because
+impl UserNotifState {
+    /// `seccomp_notify_poll`.
+    fn poll_mask(&self) -> u32 {
+        let mut mask = if self.unused { POLL_HUP } else { 0 };
+        for notification in self.pending.iter().filter(|n| n.response.is_none()) {
+            mask |= if notification.delivered {
+                POLL_OUT
+            } else {
+                POLL_IN
+            };
+        }
+        mask
+    }
+}
+
+/// `seccomp_notify_detach`: what a call gets that nobody can answer.
+const NO_LISTENER: UserNotifResponse = UserNotifResponse {
+    value: 0,
+    error: -(ENOSYS as i32),
+    flags: 0,
+};
+
+/// What a filter and its listener descriptors (`UserNotifFile`) have in
+/// common, Linux's `struct notification`. Public only because
 /// [`Verdict::UserNotif`] is part of the seccomp evaluation surface; callers
 /// receive it from the kernel path and cannot construct or mutate it directly.
 pub struct UserNotifListener {
@@ -796,32 +828,48 @@ impl UserNotifListener {
                 // in practice, but preserve non-zero ids even then.
                 next_id: 1,
                 pending: Vec::new(),
+                closed: false,
+                unused: false,
             }),
             readiness: narf_lib::readiness::Readiness::new(0),
         }
     }
 
-    fn sync_readiness(&self, notify: bool) {
-        let queued = self
-            .state
-            .lock()
-            .pending
-            .iter()
-            .any(|n| !n.delivered && n.response.is_none());
-        if queued {
-            self.readiness.set(POLL_IN, 0);
-            if notify {
-                self.readiness.notify(POLL_IN);
-            }
-        } else {
-            self.readiness.set(0, POLL_IN);
+    /// Publish what a poll finds now, and wake those that wait for `event`.
+    /// Under the lock, so that the last change is also the last one published.
+    fn publish(&self, state: &UserNotifState, event: u32) {
+        let mask = state.poll_mask();
+        let clear = (POLL_IN | POLL_OUT | POLL_HUP) & !mask;
+        self.readiness.set_event(mask, clear, mask & event);
+    }
+
+    /// `seccomp_notify_release` of the last descriptor: the calls that wait for
+    /// an answer end with `ENOSYS`, and so do those that come later. They look
+    /// again by themselves.
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        for notification in &mut state.pending {
+            notification.response.get_or_insert(NO_LISTENER);
         }
+        self.publish(&state, 0);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    /// Nothing will come any more: a poll hangs up.
+    fn filter_unused(&self) {
+        self.state.lock().unused = true;
+        self.readiness.set_wake_all(POLL_HUP, 0);
     }
 
     /// Return an already supplied answer for this re-executed syscall, or
     /// append one notification exactly once. An interrupted syscall that is
     /// later replaced by a different one invalidates its old id instead of
-    /// accidentally delivering the old listener reply to the new call.
+    /// accidentally delivering the old listener reply to the new call. Without
+    /// a listener the answer is `ENOSYS` at once.
     fn wait_or_queue(&self, task: u64, data: SeccompData) -> UserNotifWait {
         let mut state = self.state.lock();
         if let Some(pos) = state.pending.iter().position(|n| n.task == task) {
@@ -831,13 +879,15 @@ impl UserNotifListener {
             {
                 if let Some(response) = state.pending[pos].response.take() {
                     state.pending.remove(pos);
-                    drop(state);
-                    self.sync_readiness(false);
                     return UserNotifWait::Response(response);
                 }
                 return UserNotifWait::Waiting;
             }
             state.pending.remove(pos);
+            self.publish(&state, 0);
+        }
+        if state.closed {
+            return UserNotifWait::Response(NO_LISTENER);
         }
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1).max(1);
@@ -848,8 +898,7 @@ impl UserNotifListener {
             delivered: false,
             response: None,
         });
-        drop(state);
-        self.sync_readiness(true);
+        self.publish(&state, POLL_IN);
         UserNotifWait::Queued
     }
 
@@ -858,29 +907,39 @@ impl UserNotifListener {
         state
             .pending
             .retain(|notification| notification.task != task);
-        drop(state);
-        self.sync_readiness(false);
+        self.publish(&state, 0);
     }
 
-    fn receive(&self) -> Result<(u64, [u8; 80]), FsError> {
-        let mut state = self.state.lock();
-        let notification = state
-            .pending
-            .iter_mut()
-            .find(|notification| !notification.delivered && notification.response.is_none())
-            .ok_or(FsError::WouldBlock)?;
-        notification.delivered = true;
+    /// The next notification, for the task `receiver`, whose pid namespace the
+    /// `pid` in it is of.
+    fn receive(&self, receiver: u64) -> Result<(u64, [u8; 80]), FsError> {
+        let notification = {
+            let mut state = self.state.lock();
+            // `recv_wait_event` does not wait for a filter that nobody uses.
+            let none = if state.unused {
+                FsError::NotFound
+            } else {
+                FsError::WouldBlock
+            };
+            let notification = state
+                .pending
+                .iter_mut()
+                .find(|notification| !notification.delivered && notification.response.is_none())
+                .ok_or(none)?;
+            notification.delivered = true;
+            let notification = notification.clone();
+            self.publish(&state, POLL_OUT);
+            notification
+        };
         let id = notification.id;
         let mut out = [0u8; 80];
         out[0..8].copy_from_slice(&notification.id.to_ne_bytes());
-        // Process leaders live in the process-id map, whereas non-leader
-        // CLONE_THREAD tasks have their own Linux tid entry.  seccomp_notif's
-        // pid identifies the task that issued the syscall, so prefer the tid
-        // mapping but fall back to the leader's visible pid rather than
-        // leaking the scheduler TaskId.
+        // `task_pid_vnr(knotif->task)`. Process leaders live in the process-id
+        // map, whereas non-leader CLONE_THREAD tasks have their own Linux tid
+        // entry. 0 is a task that the receiver's namespace does not have.
         let pid = crate::handlers::task_to_linux_tid_raw(notification.task)
             .or_else(|| crate::handlers::task_to_pid_raw(notification.task))
-            .unwrap_or(notification.task) as u32;
+            .map_or(0, |id| crate::handlers::report_pid_to(receiver, id)) as u32;
         out[8..12].copy_from_slice(&pid.to_ne_bytes());
         out[16..20].copy_from_slice(&notification.data.nr.to_ne_bytes());
         out[20..24].copy_from_slice(&notification.data.arch.to_ne_bytes());
@@ -889,8 +948,6 @@ impl UserNotifListener {
             let offset = 32 + index * 8;
             out[offset..offset + 8].copy_from_slice(&arg.to_ne_bytes());
         }
-        drop(state);
-        self.sync_readiness(false);
         Ok((id, out))
     }
 
@@ -903,8 +960,7 @@ impl UserNotifListener {
         {
             notification.delivered = false;
         }
-        drop(state);
-        self.sync_readiness(true);
+        self.publish(&state, POLL_IN);
     }
 
     fn send(&self, response: UserNotifResponse, id: u64) -> Result<(), FsError> {
@@ -929,6 +985,7 @@ impl UserNotifListener {
             return Err(FsError::NotFound);
         }
         notification.response = Some(response);
+        self.publish(&state, 0);
         Ok(())
     }
 
@@ -1029,7 +1086,17 @@ impl UserNotifListener {
     }
 }
 
-impl FileOps for UserNotifListener {
+/// The open file of a listener, which its duplicates, and the descriptors that
+/// it is passed on as, share (`seccomp_notify_ops`).
+struct UserNotifFile(Arc<UserNotifListener>);
+
+impl Drop for UserNotifFile {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl FileOps for UserNotifFile {
     fn ino(&self) -> u64 {
         narf_filesystem::inode_id::anon_inode().ino
     }
@@ -1062,21 +1129,11 @@ impl FileOps for UserNotifListener {
     }
 
     fn poll_readiness(&self) -> u32 {
-        if self
-            .state
-            .lock()
-            .pending
-            .iter()
-            .any(|notification| !notification.delivered && notification.response.is_none())
-        {
-            POLL_IN
-        } else {
-            0
-        }
+        self.0.state.lock().poll_mask()
     }
 
     fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.readiness)
+        Some(&self.0.readiness)
     }
 
     fn ioctl_user<'a>(
@@ -1087,24 +1144,34 @@ impl FileOps for UserNotifListener {
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
             match cmd {
-                SECCOMP_IOCTL_NOTIF_RECV => match self.receive() {
-                    Ok((id, notification)) => {
-                        if let Err(error) = context.write(arg, &notification) {
-                            self.undeliver(id);
-                            return Err(error);
+                SECCOMP_IOCTL_NOTIF_RECV => {
+                    // "Verify that we're not given garbage to keep struct
+                    // extensible."
+                    let mut given = [0u8; 80];
+                    context.read(arg, &mut given)?;
+                    if given.iter().any(|&byte| byte != 0) {
+                        return Err(FsError::InvalidData);
+                    }
+                    match self.0.receive(current_task_id()) {
+                        Ok((id, notification)) => {
+                            if let Err(error) = context.write(arg, &notification) {
+                                self.0.undeliver(id);
+                                return Err(error);
+                            }
+                            Ok(0)
                         }
-                        Ok(0)
+                        Err(FsError::WouldBlock) => {
+                            // `NOTIF_RECV` is a blocking ioctl, whatever
+                            // O_NONBLOCK says. Ask the generic ioctl path to
+                            // rewind and retry, just like Linux's interruptible
+                            // wait queue; the listener's readiness wakes
+                            // poll/epoll observers immediately as well.
+                            let _ = context.restart_after(1_000_000);
+                            Err(FsError::WouldBlock)
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(FsError::WouldBlock) if !context.nonblocking() => {
-                        // `NOTIF_RECV` is a blocking ioctl. Ask the generic
-                        // ioctl path to rewind and retry, just like Linux's
-                        // interruptible wait queue; the listener's readiness
-                        // wakes poll/epoll observers immediately as well.
-                        let _ = context.restart_after(1_000_000);
-                        Err(FsError::WouldBlock)
-                    }
-                    Err(error) => Err(error),
-                },
+                }
                 SECCOMP_IOCTL_NOTIF_SEND => {
                     let mut input = [0u8; 24];
                     context.read(arg, &mut input)?;
@@ -1112,7 +1179,7 @@ impl FileOps for UserNotifListener {
                     let value = i64::from_ne_bytes(input[8..16].try_into().unwrap_or([0; 8]));
                     let error = i32::from_ne_bytes(input[16..20].try_into().unwrap_or([0; 4]));
                     let flags = u32::from_ne_bytes(input[20..24].try_into().unwrap_or([0; 4]));
-                    self.send(
+                    self.0.send(
                         UserNotifResponse {
                             value,
                             error,
@@ -1126,7 +1193,7 @@ impl FileOps for UserNotifListener {
                     let mut input = [0u8; 8];
                     context.read(arg, &mut input)?;
                     let id = u64::from_ne_bytes(input);
-                    let valid = self.state.lock().pending.iter().any(|notification| {
+                    let valid = self.0.state.lock().pending.iter().any(|notification| {
                         notification.id == id && notification.response.is_none()
                     });
                     if valid {
@@ -1144,7 +1211,7 @@ impl FileOps for UserNotifListener {
                         u32::from_ne_bytes(input[offset..offset + 4].try_into().unwrap_or([0; 4]))
                     };
                     let id = u64::from_ne_bytes(input[0..8].try_into().unwrap_or([0; 8]));
-                    let installed = self.addfd(
+                    let installed = self.0.addfd(
                         current_task_id(),
                         id,
                         field(8),
@@ -1195,14 +1262,15 @@ fn get(task: u64) -> TaskSeccomp {
 
 fn set(task: u64, st: TaskSeccomp) {
     let mut g = shard(task).lock();
-    let was = g.get(&task).map_or(SECCOMP_MODE_DISABLED, |s| s.mode);
     let now = st.mode;
-    if now == SECCOMP_MODE_DISABLED {
-        g.remove(&task);
+    let old = if now == SECCOMP_MODE_DISABLED {
+        g.remove(&task)
     } else {
-        g.insert(task, st);
-    }
+        g.insert(task, st)
+    };
+    // `old` may be the last to hold its filters, so it goes after the lock.
     drop(g);
+    let was = old.map_or(SECCOMP_MODE_DISABLED, |s| s.mode);
     // `set_task_syscall_work(SECCOMP)`, after the state it summarises is
     // visible: an entry that reads ACTIVE then finds the filter. Disabling
     // (only at release) forgets the summary instead of claiming NONE, so a
@@ -1343,15 +1411,20 @@ pub fn filter_count_of(task: u64) -> usize {
 }
 
 /// `copy_seccomp` (kernel/fork.c): a child of any `clone` shares its
-/// parent's filter chain and mode.
+/// parent's filter chain and mode. A new thread is in its thread group by now,
+/// so an attach with TSYNC either finds it there or is found here. The lock is
+/// what tells, also when no task had a filter yet.
 pub fn fork(parent: u64, child: u64) {
-    if ACTIVE_TASKS.load(Ordering::Acquire) == 0 {
-        return;
-    }
     let _m = MUTATION.lock();
     let st = get(parent);
-    if st.mode != SECCOMP_MODE_DISABLED {
-        set(child, st);
+    if st.mode == SECCOMP_MODE_DISABLED {
+        return;
+    }
+    set(child, st);
+    // "Explicitly enable no_new_privs here in case it got set": "the seccomp
+    // state and nnp must be in sync".
+    if crate::handlers::task_no_new_privs(parent) {
+        crate::handlers::task_set_no_new_privs(child);
     }
 }
 
@@ -1808,9 +1881,8 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     if total > MAX_INSNS_PER_PATH {
         return err(ENOMEM);
     }
-    // Linux allows one listener-bearing filter on a chain.  The returned fd
-    // can be duplicated or passed over SCM_RIGHTS, but attaching a second
-    // listener is EBUSY even if the original fd has since been closed.
+    // `has_duplicate_listener`: one listener on a chain, as long as a
+    // descriptor of it is open somewhere.
     if flags & SECCOMP_FILTER_FLAG_NEW_LISTENER != 0 && chain_has_listener(st.filter.as_ref()) {
         return err(EBUSY);
     }
@@ -1852,7 +1924,7 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     // leave a task permanently subject to RET_USER_NOTIF with no monitor able
     // to receive the request.  `fd::install` honours RLIMIT_NOFILE.
     let listener_fd = if let Some(listener) = listener.as_ref() {
-        let ops: Arc<dyn FileOps> = listener.clone();
+        let ops: Arc<dyn FileOps> = Arc::new(UserNotifFile(listener.clone()));
         match crate::fd::install(
             task,
             crate::fd::FdEntry {
@@ -2347,7 +2419,7 @@ mod tests {
         if !matches!(listener.wait_or_queue(41, request), UserNotifWait::Queued) {
             return TestResult::Fail("first notification was not queued");
         }
-        let (id, wire) = match listener.receive() {
+        let (id, wire) = match listener.receive(0) {
             Ok(notification) => notification,
             Err(_) => return TestResult::Fail("listener did not receive queued notification"),
         };
@@ -2394,7 +2466,7 @@ mod tests {
         if !matches!(listener.wait_or_queue(42, request), UserNotifWait::Queued) {
             return TestResult::Fail("continue notification was not queued");
         }
-        let (id, _) = match listener.receive() {
+        let (id, _) = match listener.receive(0) {
             Ok(notification) => notification,
             Err(_) => return TestResult::Fail("continue notification was not received"),
         };
@@ -2420,6 +2492,203 @@ mod tests {
     }
     kernel_test_in!("userspace/seccomp", smoke_seccomp_user_notification_queue);
 
+    /// When the last descriptor of a listener is closed, the calls that wait
+    /// and those that come later end with `ENOSYS`. An answer that was given
+    /// before stays, and the chain may have a listener again.
+    fn smoke_seccomp_user_notification_ends_with_the_listener() -> TestResult {
+        let listener = Arc::new(UserNotifListener::new());
+        let file = UserNotifFile(listener.clone());
+        let ret_allow = alloc::vec![stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)];
+        let filter = Arc::new(SeccompFilter::new(
+            ret_allow,
+            None,
+            false,
+            Some(listener.clone()),
+        ));
+        let request = sd(110);
+        for task in [41, 42, 43] {
+            if !matches!(listener.wait_or_queue(task, request), UserNotifWait::Queued) {
+                return TestResult::Fail("a notification was not queued");
+            }
+        }
+        let answered = listener.receive(0).map(|(id, _)| id);
+        let received = listener.receive(0).map(|(id, _)| id);
+        let (Ok(answered), Ok(received)) = (answered, received) else {
+            return TestResult::Fail("a notification was not received");
+        };
+        let answer = UserNotifResponse {
+            value: 7,
+            error: 0,
+            flags: 0,
+        };
+        if listener.send(answer, answered).is_err() || !chain_has_listener(Some(&filter)) {
+            return TestResult::Fail("the listener is not in use");
+        }
+        drop(file);
+        let ended = |task: u64| match listener.wait_or_queue(task, request) {
+            UserNotifWait::Response(response) => (response.value, i64::from(response.error)),
+            _ => (0, 0),
+        };
+        if ended(41) != (7, 0) {
+            return TestResult::Fail("an answer was lost with the listener");
+        }
+        if [42, 43, 44].map(ended) != [(0, -ENOSYS); 3] {
+            return TestResult::Fail("a call waits for a listener that is closed");
+        }
+        if listener.send(answer, received) != Err(FsError::NotFound) {
+            return TestResult::Fail("an ended call was answered");
+        }
+        if chain_has_listener(Some(&filter)) {
+            return TestResult::Fail("a closed listener keeps the chain busy");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/seccomp",
+        smoke_seccomp_user_notification_ends_with_the_listener
+    );
+
+    /// `seccomp_notify_poll`: in while a call waits to be received, out while
+    /// one waits to be answered, and a hangup when no task has the filter any
+    /// more. Then a receive does not wait either.
+    fn smoke_seccomp_user_notification_poll() -> TestResult {
+        let listener = Arc::new(UserNotifListener::new());
+        let file = UserNotifFile(listener.clone());
+        let ret_allow = alloc::vec![stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)];
+        let filter = Arc::new(SeccompFilter::new(
+            ret_allow.clone(),
+            None,
+            false,
+            Some(listener.clone()),
+        ));
+        let above = SeccompFilter::new(ret_allow, Some(filter), false, None);
+        let polls = |want: u32| {
+            file.poll_readiness() == want && file.readiness().map(|r| r.mask()) == Some(want)
+        };
+        if !polls(0) || listener.receive(0).err() != Some(FsError::WouldBlock) {
+            return TestResult::Fail("a new listener has something");
+        }
+        let _ = listener.wait_or_queue(41, sd(110));
+        if !polls(POLL_IN) {
+            return TestResult::Fail("a waiting call does not poll in");
+        }
+        let Ok((id, _)) = listener.receive(0) else {
+            return TestResult::Fail("the notification was not received");
+        };
+        if !polls(POLL_OUT) {
+            return TestResult::Fail("a received call does not poll out");
+        }
+        let answer = UserNotifResponse {
+            value: 0,
+            error: 0,
+            flags: 0,
+        };
+        if listener.send(answer, id).is_err() || !polls(0) {
+            return TestResult::Fail("an answered call still polls");
+        }
+        drop(above);
+        if !polls(POLL_HUP) || listener.receive(0).err() != Some(FsError::NotFound) {
+            return TestResult::Fail("no hangup without a task that has the filter");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/seccomp", smoke_seccomp_user_notification_poll);
+
+    /// `task_pid_vnr`: a notification names the task as the pid namespace of
+    /// whoever receives it does, or 0.
+    #[cfg(feature = "container")]
+    fn smoke_seccomp_user_notification_pid_is_the_receivers() -> TestResult {
+        const OUTSIDE: u64 = 0x5ECC_3000;
+        const OUTSIDE_PID: u64 = 0x5ECC_3001;
+        const INSIDE: u64 = 0x5ECC_3002;
+        crate::pid_ns::__test_reset();
+        let Ok(plan) = crate::pid_ns::prepare_clone(OUTSIDE, &[], true, None) else {
+            return TestResult::Fail("no new pid namespace");
+        };
+        let inside_pid = plan.outer();
+        for (task, pid) in [(OUTSIDE, OUTSIDE_PID), (INSIDE, inside_pid)] {
+            crate::task::release_task(task);
+            let _ = crate::task::Task::new_registered(task, pid);
+            crate::handlers::register_pid_task_mapping(pid, task);
+        }
+        plan.install(INSIDE);
+        let listener = UserNotifListener::new();
+        let pid_for = |receiver: u64, task: u64| {
+            let _ = listener.wait_or_queue(task, sd(110));
+            let wire = listener.receive(receiver).map(|(_, wire)| wire);
+            listener.cancel_task(task);
+            wire.ok()
+                .and_then(|wire| wire[8..12].try_into().ok())
+                .map(u32::from_ne_bytes)
+        };
+        let seen = [
+            pid_for(INSIDE, INSIDE),
+            pid_for(INSIDE, OUTSIDE),
+            pid_for(OUTSIDE, INSIDE),
+            pid_for(OUTSIDE, OUTSIDE),
+        ];
+        for (task, pid) in [(INSIDE, inside_pid), (OUTSIDE, OUTSIDE_PID)] {
+            crate::task::mark_zombie(task);
+            crate::handlers::release_reaped_task(pid);
+        }
+        crate::release_pid(crate::ProcessId(inside_pid));
+        crate::pid_ns::__test_reset();
+        if seen != [1, 0, inside_pid as u32, OUTSIDE_PID as u32].map(Some) {
+            return TestResult::Fail("a notification has a pid of another namespace");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "container")]
+    kernel_test_in!(
+        "userspace/seccomp",
+        smoke_seccomp_user_notification_pid_is_the_receivers
+    );
+
+    /// What a thread shares with its creator it has also if the creator got it
+    /// while no other task had a filter, and no_new_privs comes with it.
+    fn smoke_seccomp_fork_keeps_filter_and_no_new_privs() -> TestResult {
+        const PARENT: u64 = 0x5ECC_4000;
+        const CHILD: u64 = 0x5ECC_4001;
+        const OTHER: u64 = 0x5ECC_4002;
+        crate::handlers::__test_prctl_reset();
+        fork(PARENT, OTHER);
+        let filter = Arc::new(SeccompFilter::new(
+            alloc::vec![stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)],
+            None,
+            false,
+            None,
+        ));
+        set(
+            PARENT,
+            TaskSeccomp {
+                mode: SECCOMP_MODE_FILTER,
+                filter: Some(filter.clone()),
+            },
+        );
+        crate::handlers::task_set_no_new_privs(PARENT);
+        fork(PARENT, CHILD);
+        let child = get(CHILD);
+        let same = child.mode == SECCOMP_MODE_FILTER
+            && child.filter.is_some_and(|f| Arc::ptr_eq(&f, &filter))
+            && crate::handlers::task_no_new_privs(CHILD);
+        let none = mode_of(OTHER) == SECCOMP_MODE_DISABLED;
+        for task in [PARENT, CHILD] {
+            release_task(task);
+        }
+        crate::handlers::__test_prctl_reset();
+        if !same {
+            return TestResult::Fail("a child has not what its parent has");
+        }
+        if !none {
+            return TestResult::Fail("a child has a filter that its parent has not");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/seccomp",
+        smoke_seccomp_fork_keeps_filter_and_no_new_privs
+    );
+
     /// `SECCOMP_IOCTL_NOTIF_ADDFD`: the supervisor's descriptor lands in
     /// the notified task's table (lowest free, or the exact `SETFD`
     /// number replacing what was there), `SEND` answers with that number,
@@ -2431,7 +2700,7 @@ mod tests {
         let listener = UserNotifListener::new();
         // The file the supervisor emulates openat(2) with: any FileOps;
         // a second listener is the nearest inert one.
-        let ops: Arc<dyn FileOps> = Arc::new(UserNotifListener::new());
+        let ops: Arc<dyn FileOps> = Arc::new(UserNotifFile(Arc::new(UserNotifListener::new())));
         let Some(srcfd) = crate::fd::install(
             SUPERVISOR,
             crate::fd::FdEntry {
@@ -2450,7 +2719,7 @@ mod tests {
         ) {
             return TestResult::Fail("notification was not queued");
         }
-        let Ok((id, _)) = listener.receive() else {
+        let Ok((id, _)) = listener.receive(0) else {
             return TestResult::Fail("notification was not received");
         };
         // Refusals first, while the id is live: none may install anything.
