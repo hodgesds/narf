@@ -2957,7 +2957,9 @@ and page-cache pages (the task's own policy only, as in Linux). `mmap` fills
 the mapped tmpfs file has one of its own. When every node a binding or
 `cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
 nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
-wait for it and try again, up to 16 times. A copy-on-write break waits for one
+wait for it and try again until there is some. When reclaim gets nowhere there, a
+task is killed whose own `MPOL_BIND` policy, or whose cpuset, has one of the full
+nodes. A copy-on-write break waits for one
 cycle, then takes a page from any node, where Linux would run its OOM killer. A range
 policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 (`shmem_set_policy`): every process that maps the file follows it, reads it
@@ -2969,9 +2971,9 @@ System V segment are made in `shmget`, by the creator's policy and cpuset, where
 Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
 An interleaved segment starts its cycle at its own number, as tmpfs files do.
 `shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
-and the pages that `MCL_FUTURE` locks wait for a full node as a fault does;
-after 16 waits `shmget` and `mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the
-others go on without the page.
+and the pages that `MCL_FUTURE` locks wait for a full node as a fault does.
+Below the limit of a memory cgroup they give up after 16 waits: `shmget` and
+`mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
@@ -4570,14 +4572,18 @@ whoever's job that is.
   the descriptor's device), an unmount and the forced power-off's emergency sync write every
   file's, including files nothing has open any more. The flusher is an
   ordinary task that may run on any CPU; it exists from the first writable
-  shared file mapping until no user task is left and nothing unmapped is
+  shared file mapping, or from the first time reclaim wants mapped pages back,
+  until no user task is left and nothing unmapped is
   waiting for writeback, and teardown restarts it when pages were left.
   Oldest unwritten store with no sync: an unmapped page is written by the
   next pass (at most 5 s); a still-mapped page by the first pass after it
   has been seen dirty for 30 s (about 40 s from the store, Linux about 35 s,
   because the clock starts when a pass first sees the page, not at the
   store), longer when more writable mapped pages exist than one pass's
-  16,384-page sweep covers.
+  16,384-page sweep covers. When memory is short, on one node too, and there are
+  not enough clean pages, a mapped page does not wait for its 30 s. Clean mapped pages are
+  unmapped for reclaim, here and in a filesystem's own cache, except those of a
+  locked mapping.
 - *One batch.* Every writer runs the same engine. Per batch it takes the
   file's writeback lock; pins up to 256 pages (1 MiB) under the cache lock
   without comparing or copying anything; with the cache lock released
@@ -6219,7 +6225,9 @@ that its threads share, and a fork copies it:
 
 `oom_score` is the number by which the OOM killer picks (`oom::oom_badness`):
 resident, swapped and page-table pages, plus `oom_score_adj` thousandths of all
-memory, shown in Linux's range of 0 to 2000.
+memory, shown in Linux's range of 0 to 2000. `vm.panic_on_oom` asks for a panic
+instead: with 1 when the machine is out of memory, with 2 at a memory cgroup's
+limit too, and when only the nodes of a policy or a cpuset are full.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets

@@ -2260,22 +2260,18 @@ fn reserve_permits_zoned(
         if !crate::reclaim::zone_user_alloc_would_breach_reserve(zone) {
             return Ok(());
         }
-        // Wake the local node's reclaimer so it can shed clean cache and let
-        // the retry succeed. Under an overcommit policy that permits it
-        // (Heuristic / Always), also arm the OOM killer so sustained user
-        // pressure reclaims a hog rather than only failing the faulting task.
-        // Under `Never` (the default) this stays a graceful ENOMEM — no
-        // process is killed.
-        let ticket = if crate::reclaim::user_pressure_arms_oom() {
-            crate::reclaim::request_reclaim_ticket(node, 1, true)
-        } else {
-            crate::reclaim::request_reclaim_ticket(node, 1, false)
-        };
-        return ticket.map_or(Err(FrameAllocError::Exhausted), |ticket| {
-            Err(FrameAllocError::ReservePressure(ticket))
-        });
+        return Err(pressure_ticket(node));
     }
     Ok(())
+}
+
+/// The error of an allocation for a program that found no memory. The ticket in
+/// it is for a cycle of reclaim, which ends in the OOM killer if it frees
+/// nothing and the caller waits for it.
+#[cold]
+fn pressure_ticket(node: usize) -> FrameAllocError {
+    crate::reclaim::request_reclaim_ticket(reclaim_node(node), 1, true)
+        .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
 }
 
 /// Allocate one CPU-local frame for a userspace mapping, honouring the `min`
@@ -3484,6 +3480,23 @@ pub(crate) fn strict_zone(node: usize) -> buddy::Zone {
     }
 }
 
+/// Whether none of `nodes` has a page for user memory that may lie on them alone
+/// ([`alloc_frame_on_strict_for_ctx`]).
+pub(crate) fn nodes_are_short(nodes: u64) -> bool {
+    (0..MAX_NUMA_NODES)
+        .filter(|node| (nodes >> node) & 1 != 0)
+        .all(|node| {
+            let zone = strict_zone(node);
+            let first = node_zone_free(node, zone) != 0
+                && !crate::reclaim::zone_alloc_breaches_reserve(zone, 0);
+            let second = zone == buddy::Zone::Normal
+                && node_zone_free(node, buddy::Zone::Dma32) != 0
+                && !crate::reclaim::dma32_leg_blocked_by_reserve(0);
+            crate::reclaim::zone_user_alloc_would_breach_reserve(effective_zone(zone))
+                || !(first || second)
+        })
+}
+
 /// Strict per-node buddy allocation: only `node` is consulted, `first` and then
 /// the zone below it, as Linux walks one node's part of the zonelist. Dma32
 /// keeps its reserve for 32-bit devices when it is the second choice.
@@ -3567,12 +3580,11 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
             // authorize OOM; cgroup limits use their explicit scoped policy.
             let reclaim_node = node.min(MAX_NUMA_NODES - 1);
             crate::reclaim::request_reclaim(reclaim_node, 1);
-        } else {
-            // The reserve check passed but the selected buddy/cpuset could not
-            // satisfy the allocation (for example fragmentation or strict-node
-            // pressure). Give kswapd an opportunity to make progress before a
-            // later user fault retries.
-            crate::reclaim::request_reclaim(node.min(MAX_NUMA_NODES - 1), 1);
+        } else if matches!(r, Err(FrameAllocError::Exhausted)) {
+            // The reserve check passed, but the buddy keeps a reserve of its own,
+            // or other CPUs took the pages since. A fault waits for reclaim and
+            // tries again.
+            r = Err(pressure_ticket(node));
         }
     }
     r

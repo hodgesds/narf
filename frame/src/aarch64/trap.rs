@@ -429,9 +429,8 @@ enum HealOutcome {
     /// The address is mapped but its backing file refused the page
     /// (`VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR.
     Bus,
-    /// There was no room at a cgroup's limit, and the task was signalled: deliver
-    /// what signals there are, and re-execute the instruction. Only for an abort
-    /// from EL0.
+    /// There was no memory, and the task was signalled: deliver what signals there
+    /// are, and re-execute the instruction. Only for an abort from EL0.
     Refused,
 }
 
@@ -779,7 +778,7 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
             if r.is_ok() {
                 return HealOutcome::Healed;
             }
-            if from_el0 && crate::bare::reclaim_wait::refused_at_limit(r) {
+            if from_el0 && crate::bare::reclaim_wait::refused_for_now(r) {
                 return HealOutcome::Refused;
             }
             // The file refused a mapped page: SIGBUS, never a stack grow.

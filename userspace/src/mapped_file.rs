@@ -494,10 +494,16 @@ const UNMAP_PAGES_PER_HOLD: u64 = 16;
 ///
 /// Neighbouring pages are unmapped as one range (one TLB shootdown), at
 /// most [`UNMAP_PAGES_PER_HOLD`] pages per hold of the address space's VMA
-/// transaction, which is released between holds.
+/// transaction, which is released between holds. A page of an `mlock`ed mapping
+/// stays (`VM_LOCKED` in `try_to_unmap_one`).
 pub(super) fn unmap_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
     for (space, mut hits) in page_mappings(anchor, pages) {
         let id = space.identity();
+        hits.retain(|(vaddr, _)| {
+            space
+                .page_backing(narf_memory::VirtAddr::new(*vaddr))
+                .is_some_and(|(perms, _)| !perms.contains(narf_memory::RegionPerms::LOCKED))
+        });
         hits.sort_unstable_by_key(|(vaddr, _)| *vaddr);
         let mut index = 0;
         while index < hits.len() {
@@ -4303,6 +4309,21 @@ fn retain_page(phys: u64, writable: bool) -> bool {
     // Dirtiness is recorded by the write-notify fault, not by who maps it.
     let _ = writable;
     true
+}
+
+/// The pages of files that are dirty or being written, and the pages written since
+/// boot, of this cache and of the filesystems' own ones. Reclaim before an OOM kill
+/// goes by them.
+pub(crate) fn unwritten_pages() -> (usize, u64) {
+    use narf_filesystem::writeback::{node_page_state_snapshot, NodeStat};
+
+    let (unwritten, written) = writeback::unwritten();
+    let on_its_way = node_page_state_snapshot(NodeStat::FileDirty)
+        .saturating_add(node_page_state_snapshot(NodeStat::Writeback));
+    (
+        unwritten.saturating_add(on_its_way as usize),
+        written.wrapping_add(node_page_state_snapshot(NodeStat::Written)),
+    )
 }
 
 /// `/proc/meminfo`'s figures for the cache. Counts are O(1); a cache lock

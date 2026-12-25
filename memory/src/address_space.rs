@@ -3095,7 +3095,7 @@ pub enum AddressSpaceError {
     StackLimit,
     /// Anonymous demand backing hit the protected userspace-allocation
     /// reserve. The fault path may wake reclaim, park outside every
-    /// address-space/allocator lock, and retry once; this is distinct from a
+    /// address-space/allocator lock, and retry; this is distinct from a
     /// missing VMA (`Unmapped`) or invalid placement (`OutOfRange`).
     ReclaimPressure(crate::reclaim::ReclaimTicket),
     /// The requested NUMA node is outside the allocator's node table.
@@ -3249,9 +3249,7 @@ fn mlock_population_error(error: AddressSpaceError) -> AddressSpaceError {
             // explicitly scoped non-fault OOM path before returning, otherwise
             // the waiter requirement expires and repeated mlock failures can
             // leave every hog resident while kernel work drains the reserve.
-            if crate::reclaim::user_pressure_arms_oom() {
-                crate::reclaim::request_reclaim_with_oom(ticket.node, 1);
-            }
+            crate::reclaim::request_reclaim_with_oom(ticket.node, 1);
             AddressSpaceError::LockFailed
         }
         error => error,
@@ -10988,6 +10986,7 @@ impl AddressSpace {
                         if region.phys[i].raw() == 0
                             || table.swap_pages.contains_key(&va)
                             || swap_must_keep(region.phys[i])
+                            || !scan.covers(region.phys[i])
                             || !scope.takes(region.phys[i])
                         {
                             i += 1;
@@ -11014,6 +11013,7 @@ impl AddressSpace {
                             if region.phys[i].raw() == 0
                                 || table.swap_pages.contains_key(&cva)
                                 || swap_must_keep(region.phys[i])
+                                || !scan.covers(region.phys[i])
                                 || !scope.takes(region.phys[i])
                             {
                                 break;
@@ -18359,6 +18359,7 @@ const TEST_FAULT_TICKET: crate::reclaim::ReclaimTicket = crate::reclaim::Reclaim
     node: crate::frame::MAX_NUMA_NODES - 1,
     sequence: 77,
     memcg: false,
+    constraint: crate::reclaim::Constraint::None,
 };
 
 fn test_file_fault_hook(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
@@ -19350,6 +19351,7 @@ fn smoke_memory_demand_pressure_is_distinct_from_range_failure() -> TestResult {
         node: 0,
         sequence: 1,
         memcg: false,
+        constraint: crate::reclaim::Constraint::None,
     };
     if anonymous_demand_alloc_error(crate::FrameAllocError::ReservePressure(ticket))
         != AddressSpaceError::ReclaimPressure(ticket)
@@ -19379,6 +19381,7 @@ fn smoke_memory_mlock_population_error_is_typed() -> TestResult {
         node: NODE,
         sequence: 1,
         memcg: false,
+        constraint: crate::reclaim::Constraint::None,
     };
     if mlock_population_error(AddressSpaceError::OutOfRange) != AddressSpaceError::LockFailed
         || mlock_population_error(AddressSpaceError::ReclaimPressure(ticket))

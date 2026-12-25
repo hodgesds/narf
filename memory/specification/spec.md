@@ -102,9 +102,15 @@ pub struct PhysFrame;     // owned 4 KiB physical frame (base page)
 pub struct VirtAddr(u64);
 pub struct DomainId(u8);  // 0..16
 
+/// Which nodes a refused allocation could have used (Linux `oom_constraint`):
+/// all, or a mask of them by the cpuset or by an `MPOL_BIND` policy.
+pub enum reclaim::Constraint { None, Cpuset(u64), MemoryPolicy(u64) }
 pub struct ReclaimTicket {
     pub node: usize,
     pub sequence: u32,
+    /// A memory cgroup's limit refused the page, not the allocator.
+    pub memcg: bool,
+    pub constraint: Constraint,
 }
 
 pub enum FrameAllocError {
@@ -267,6 +273,13 @@ pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
 /// After a refused allocation of user memory, with no lock held: wait for the
 /// reclaim cycle it asked for. `false`: do not try again.
 pub fn reclaim::wait_to_retry(error: FrameAllocError, waits: u32) -> bool;
+/// The waits of a system call for a page that something else takes: `again`
+/// waits when `probe` found none, and gives up once others took it 16 times in a
+/// row.
+pub struct reclaim::PageWaits { .. }
+impl reclaim::PageWaits {
+    pub fn again(&mut self, probe: Result<(), FrameAllocError>) -> bool;
+}
 /// Drop one owner per input and return frames whose final owner was removed.
 pub fn cow::dec_ref_batch(frames: &[PhysAddr]) -> Vec<PhysAddr>;
 /// Install scatter backing under one root lock; the callback index preserves
@@ -535,9 +548,28 @@ pub struct ReclaimRequest {
 /// Atomically consume one node's coalesced target, newest ticket, and OOM
 /// authorization while retaining the sequence base for later requests.
 pub fn take_reclaim_request(node: usize) -> ReclaimRequest;
+/// Whether user memory that is limited to `constraint` is refused right now.
+pub fn reclaim::user_memory_is_short(constraint: Constraint) -> bool;
+/// Whether free and reclaimable pages, `unwritten` file pages included, reach
+/// `min`, so that more reclaim is worth it before a kill (`should_reclaim_retry`).
+pub fn reclaim::could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool;
+/// The last look before a kill, with `ReclaimFlags::LAST_TRY`: every node, or
+/// each of `constraint`, every cache as a whole, pages in active use too. Returns
+/// the number freed; with a `constraint` only the pages of programs on its nodes.
+/// kswapd only.
+pub fn reclaim::reclaim_last_try(constraint: Constraint, target: usize) -> usize;
+/// Rounds of reclaim that freed nothing, counted before a kill: sixteen in a row
+/// (`MAX_RECLAIM_RETRIES`), begun again while pages are being written.
+pub struct oom::ReclaimRetries { .. }
+impl oom::ReclaimRetries {
+    pub const fn new() -> Self;
+    pub fn restart(&mut self);
+    pub fn again(&mut self, worth_it: bool, written: u64) -> bool;
+}
 /// Serialize global victim selection, re-check viability, and stage one victim
-/// for the dedicated reaper before another node may select.
-pub fn request_oom_relief_and_reap_if(still_needed: fn() -> bool) -> Option<u64>;
+/// for the dedicated reaper before another node may select. With a `constraint` it
+/// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
+pub fn request_oom_relief_and_reap_if(constraint: Constraint, still_needed: fn(Constraint) -> bool) -> Option<u64>;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
 /// Process one bounded snapshot of the O(1)-ended victim deque.
@@ -2819,10 +2851,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   locks. The error carries the exact node/request ticket published by the
   allocator. The frame fault path may then register the current stackful task
   in a fixed allocation-free waiter table, park, and retry only after the
-  node's kswapd completes a cycle that consumed that ticket. As in Linux's
-  `MAX_RECLAIM_RETRIES`, repeated pressure is bounded to sixteen completed
-  cycles before the fault fails; a successful allocation or a non-pressure
-  error terminates the loop immediately. Completion of an
+  node's kswapd completes a cycle that consumed that ticket. A fault waits until
+  there is memory or a signal ends it (any signal for an access from user mode,
+  which is then made again, a fatal one otherwise); it never becomes a SIGSEGV.
+  System calls that prepare user memory outside a fault wait as long, unless their
+  task is killed; only below a memory cgroup's limit do they give up after sixteen
+  completed cycles (Linux's `MAX_RECLAIM_RETRIES`). Completion of an
   overlapping older or background-only cycle cannot satisfy it. Intermediate
   gross eviction is not a retry signal because swap metadata or compressed
   payload allocation can consume those pages before the buddy reserve becomes
@@ -3005,7 +3039,18 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   still rejects an allocation; progress or a concurrent recovery defers killing
   until a later failed allocation requests another pass. Global victim selection
   is serialized across node workers and the chosen victim is reaped before a
-  competing worker may select another. OOM authorization is
+  competing worker may select another. While a victim still has its memory,
+  at a memory cgroup's limit too, no other process is selected, for at most two
+  seconds. A cycle that frees nothing looks once more everywhere
+  (`reclaim_last_try`), and as long as `could_reclaim_enough` holds a kill comes
+  only after sixteen such cycles; it waits for dirty pages to be written in
+  between. Where the waiters are kept to some nodes by a policy or a cpuset
+  (`Constraint` in their tickets) and these are full, memory elsewhere does not
+  count: the cycles are counted by whether pages of programs there were freed or
+  those nodes have room at their end, the
+  last look takes pages of programs there, and the victim is a task whose own
+  `MPOL_BIND` policy, or whose cpuset, has one of the nodes (`constrained_alloc`,
+  `oom_cpuset_eligible`). OOM authorization is
   packed into the same per-node atomic word as its matching reclaim target and
   monotonic completion sequence. User-fault OOM authority also carries a
   waiter-required bit: it expires if no live waiter owns a ticket consumed by
@@ -3016,9 +3061,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   when reserve pressure ends the synchronous population with `EAGAIN`, it
   republishes the request without the fault-waiter requirement so the failed
   syscall cannot leave every memory hog resident while later kernel work drains
-  the protected reserve. `Never` overcommit mode still suppresses that
-  authorization. Other explicitly scoped non-fault OOM policy likewise does
-  not require a waiter. Eager `mlock`, `mlock2(flags=0)`, and MCL_CURRENT
+  the protected reserve. The overcommit mode has no part in this. Other
+  explicitly scoped non-fault OOM policy likewise does not require a waiter.
+  Eager `mlock`, `mlock2(flags=0)`, and MCL_CURRENT
   population also call the upper layer's O(1) fatal-signal predicate before
   each page fault, outside every address-space and allocator lock. Cancellation
   stops further allocation while retaining already-published LOCKED metadata,
