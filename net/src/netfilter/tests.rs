@@ -36,26 +36,31 @@ impl Ns {
         nf_table_add_in(self.0, "filter", "input", m, verdict);
     }
 
-    fn at(&self, hook: HookPoint, packet: &[u8]) -> Verdict {
+    /// The verdict on `packet` at both of `hooks`, one after the other.
+    fn at(&self, hooks: [HookPoint; 2], iface_out: &str, packet: &[u8]) -> Verdict {
         let mut packet = packet.to_vec();
-        let mut ctx = PktCtx::new_ipv4(hook, "", "", &mut packet).with_net_ns(self.0);
-        super::nf_dispatch(&mut ctx)
+        let mut ct = None;
+        for hook in hooks {
+            let mut ctx = PktCtx::new_ipv4(hook, "", iface_out, &mut packet)
+                .with_net_ns(self.0)
+                .with_conntrack(ct);
+            let verdict = super::nf_dispatch(&mut ctx);
+            if verdict != Verdict::Accept {
+                return verdict;
+            }
+            ct = ctx.ct;
+        }
+        Verdict::Accept
     }
 
     /// The verdict on a packet that arrives for this host.
     fn receive(&self, packet: &[u8]) -> Verdict {
-        match self.at(HookPoint::PreRouting, packet) {
-            Verdict::Accept => self.at(HookPoint::LocalIn, packet),
-            verdict => verdict,
-        }
+        self.at([HookPoint::PreRouting, HookPoint::LocalIn], "", packet)
     }
 
     /// The verdict on a packet this host sends.
     fn transmit(&self, packet: &[u8]) -> Verdict {
-        match self.at(HookPoint::LocalOut, packet) {
-            Verdict::Accept => self.at(HookPoint::PostRouting, packet),
-            verdict => verdict,
-        }
+        self.at([HookPoint::LocalOut, HookPoint::PostRouting], "", packet)
     }
 
     /// Flows tracked.
@@ -89,6 +94,8 @@ fn tcp(src: ([u8; 4], u16), dst: ([u8; 4], u16), flags: u8) -> Vec<u8> {
     l4[2..4].copy_from_slice(&dst.1.to_be_bytes());
     l4[12] = 0x50;
     l4[13] = flags;
+    let sum = crate::pkt_tcp::ipv4_pseudo_checksum(src.0, dst.0, &l4);
+    l4[16..18].copy_from_slice(&sum.to_be_bytes());
     ipv4(6, src.0, dst.0, &l4)
 }
 
@@ -97,7 +104,23 @@ fn icmp(src: [u8; 4], dst: [u8; 4], kind: u8, id: u16, data: &[u8]) -> Vec<u8> {
     l4.extend_from_slice(&id.to_be_bytes());
     l4.extend_from_slice(&[0, 0]);
     l4.extend_from_slice(data);
+    let sum = crate::pkt::ip_checksum(&l4);
+    l4[2..4].copy_from_slice(&sum.to_be_bytes());
     ipv4(1, src, dst, &l4)
+}
+
+/// A UDP datagram of `data`, or of a wrong checksum.
+fn udp(src: ([u8; 4], u16), dst: ([u8; 4], u16), data: &[u8], good: bool) -> Vec<u8> {
+    let mut l4 = Vec::new();
+    l4.extend_from_slice(&src.1.to_be_bytes());
+    l4.extend_from_slice(&dst.1.to_be_bytes());
+    l4.extend_from_slice(&(8 + data.len() as u16).to_be_bytes());
+    l4.extend_from_slice(&[0, 0]);
+    l4.extend_from_slice(data);
+    let sum = crate::pkt_tcp::ipv4_pseudo_checksum_proto(src.0, dst.0, 17, &l4);
+    let sum = if good { sum } else { sum ^ 0x0101 };
+    l4[6..8].copy_from_slice(&sum.to_be_bytes());
+    ipv4(17, src.0, dst.0, &l4)
 }
 
 fn ct_state(state: CtState) -> Match {
@@ -362,6 +385,101 @@ kernel_test_in!(
     ct_tracks_only_what_is_used_and_accepted
 );
 
+/// `tcp_error`, `udp_error`, `nf_conntrack_icmpv4_error`: a received packet
+/// whose transport header is no good is invalid. Its checksum counts unless
+/// `nf_conntrack_checksum` is off, and only on the way in.
+fn ct_malformed_packets_are_invalid() -> TestResult {
+    let ns = Ns::new(0x7566_7805);
+    ns.rule(ct_state(CtState::Invalid), Verdict::Drop);
+    let (us, them) = ((LOCAL, 53), (REMOTE, 5353));
+    let wrong = udp(them, us, b"question", false);
+    kt_assert_eq!(ns.receive(&wrong), Verdict::Drop);
+    let own = sysctl::of(ns.0);
+    {
+        let _checksum = Changed::to(&own.checksum, 0);
+        kt_assert_eq!(ns.receive(&wrong), Verdict::Accept);
+    }
+    kt_assert_eq!(ns.receive(&wrong), Verdict::Drop);
+    let good = udp(them, us, b"question", true);
+    kt_assert_eq!(ns.receive(&good), Verdict::Accept);
+    // Padding of the link is not the datagram's.
+    let mut padded = good.clone();
+    padded.extend_from_slice(&[0xAA; 7]);
+    kt_assert_eq!(ns.receive(&padded), Verdict::Accept);
+    // Longer than the packet that it is in.
+    let mut long = good;
+    long[25] += 1;
+    let _checksum = Changed::to(&own.checksum, 0);
+    kt_assert_eq!(ns.receive(&long), Verdict::Drop);
+
+    // SYN with FIN, no flag at all, and a header longer than the segment.
+    let server = (LOCAL, 80);
+    kt_assert_eq!(
+        ns.receive(&tcp((REMOTE, 1), server, SYN | 1)),
+        Verdict::Drop
+    );
+    kt_assert_eq!(ns.receive(&tcp((REMOTE, 2), server, 0)), Verdict::Drop);
+    let mut cut = tcp((REMOTE, 3), server, SYN);
+    cut[32] = 0x60;
+    kt_assert_eq!(ns.receive(&cut), Verdict::Drop);
+    kt_assert_eq!(ns.receive(&tcp((REMOTE, 3), server, SYN)), Verdict::Accept);
+    // An ICMP type that there is not.
+    kt_assert_eq!(ns.receive(&icmp(REMOTE, LOCAL, 19, 1, &[])), Verdict::Drop);
+    kt_assert_eq!(ns.receive(&icmp(REMOTE, LOCAL, 8, 1, &[])), Verdict::Accept);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/conntrack", ct_malformed_packets_are_invalid);
+
+/// `nf_conntrack_udp_packet`: a UDP flow is a stream, with the longer timeout
+/// and never given up, once it goes on for two seconds after an answer.
+fn ct_udp_becomes_a_stream() -> TestResult {
+    const SECOND: u64 = 1_000_000_000;
+    let table = Conntrack::new(4);
+    let Some(flow) = table.insert_new(udp_tuple(1), 0) else {
+        return TestResult::Fail("no entry");
+    };
+    let mut flow = flow.lock();
+    let idle = |timeout: &AtomicU32| sysctl::timeout_ns(timeout);
+    let own = &sysctl::INITIAL;
+    flow.udp_packet(own, 9 * SECOND);
+    kt_assert_eq!(flow.expires_at_ns, 9 * SECOND + idle(&own.udp));
+    kt_assert!(!flow.assured);
+    flow.seen_reply = true;
+    flow.udp_packet(own, SECOND);
+    kt_assert_eq!(flow.expires_at_ns, SECOND + idle(&own.udp));
+    kt_assert!(!flow.assured);
+    flow.udp_packet(own, 3 * SECOND);
+    kt_assert_eq!(flow.expires_at_ns, 3 * SECOND + idle(&own.udp_stream));
+    kt_assert!(flow.assured);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/conntrack", ct_udp_becomes_a_stream);
+
+/// `loopback_xmit` hands on the skb with its flow, so what comes in on
+/// loopback is not tracked a second time.
+fn ct_loopback_packets_keep_their_flow() -> TestResult {
+    let ns = Ns::new(0x7566_7806);
+    ns.rule(ct_state(CtState::Invalid), Verdict::Drop);
+    let hooks = [HookPoint::LocalOut, HookPoint::PostRouting];
+    let syn = tcp((LOCAL, 4000), (LOCAL, 80), SYN);
+    kt_assert_eq!(ns.at(hooks, "lo", &syn), Verdict::Accept);
+    let answer = tcp((LOCAL, 80), (LOCAL, 4000), SYN | ACK);
+    kt_assert_eq!(ns.at(hooks, "lo", &answer), Verdict::Accept);
+    let state = |packet: &[u8]| conntrack::looped(ns.0, packet).map(|ct| ct.state());
+    kt_assert_eq!(state(&answer), Some(CtState::Established));
+    kt_assert_eq!(state(&syn), Some(CtState::New));
+    // Each arrives once.
+    kt_assert_eq!(state(&syn), None);
+    // One that leaves another way does not come back.
+    kt_assert_eq!(ns.transmit(&syn), Verdict::Accept);
+    kt_assert_eq!(state(&syn), None);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/netfilter/conntrack",
+    ct_loopback_packets_keep_their_flow
+);
+
 /// The usual host firewall: `ct state established,related accept` and
 /// `policy drop` on input. The answers to what the host sent come in, and
 /// nothing else does.
@@ -481,7 +599,10 @@ fn chains_run_around_tracking_and_translation() -> TestResult {
     let pass = |packet: &mut Vec<u8>, from: &str, to: &str| {
         let mut ctx = PktCtx::new_ipv4(pre, from, "", packet).with_net_ns(ns.0);
         let accepted = super::nf_dispatch(&mut ctx) == Verdict::Accept;
-        let mut ctx = PktCtx::new_ipv4(post, from, to, packet).with_net_ns(ns.0);
+        let ct = ctx.ct.take();
+        let mut ctx = PktCtx::new_ipv4(post, from, to, packet)
+            .with_net_ns(ns.0)
+            .with_conntrack(ct);
         accepted && super::nf_dispatch(&mut ctx) == Verdict::Accept
     };
     let mut syn = tcp((REMOTE, 1234), (SERVER, 80), SYN);
@@ -506,3 +627,48 @@ kernel_test_in!(
     "net/netfilter/filter",
     chains_run_around_tracking_and_translation
 );
+
+/// The answer to a masqueraded ping goes to the host that asked, with the ICMP
+/// header as it was sent; and a packet that is no answer in a flow is not
+/// translated back.
+fn masquerade_restores_answers_only() -> TestResult {
+    const SERVER: [u8; 4] = [198, 51, 100, 1];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+    let ns = Ns::new(0x7566_7807);
+    super::nat::nat_masquerade_add_in(ns.0, "wan", [10, 99, 0, 0], 24, PUBLIC);
+    let through = |hook: HookPoint, out: &str, packet: &mut Vec<u8>| {
+        let mut ctx = PktCtx::new_ipv4(hook, "", out, packet).with_net_ns(ns.0);
+        super::nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    let send = |packet: &mut Vec<u8>| {
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, "lan", "", packet).with_net_ns(ns.0);
+        let accepted = super::nf_dispatch(&mut ctx) == Verdict::Accept;
+        let ct = ctx.ct.take();
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, "lan", "wan", packet)
+            .with_net_ns(ns.0)
+            .with_conntrack(ct);
+        accepted && super::nf_dispatch(&mut ctx) == Verdict::Accept
+    };
+    let mut ping = icmp(REMOTE, SERVER, 8, 77, b"data");
+    let sent = ping.clone();
+    kt_assert!(send(&mut ping));
+    kt_assert_eq!(&ping[12..16], &PUBLIC[..]);
+    kt_assert_eq!(&ping[20..], &sent[20..]);
+    let mut pong = icmp(SERVER, PUBLIC, 0, 77, b"data");
+    kt_assert!(through(HookPoint::PreRouting, "", &mut pong));
+    kt_assert_eq!(&pong[16..20], &REMOTE[..]);
+
+    let mut query = udp((REMOTE, 5000), (SERVER, 53), b"?", true);
+    kt_assert!(send(&mut query));
+    let port = u16::from_be_bytes([query[20], query[21]]);
+    let stranger = [198, 51, 100, 2];
+    let mut other = udp((stranger, 53), (PUBLIC, port), b"!", true);
+    kt_assert!(through(HookPoint::PreRouting, "", &mut other));
+    kt_assert_eq!(&other[16..20], &PUBLIC[..]);
+    let mut answer = udp((SERVER, 53), (PUBLIC, port), b"!", true);
+    kt_assert!(through(HookPoint::PreRouting, "", &mut answer));
+    kt_assert_eq!(&answer[16..20], &REMOTE[..]);
+    kt_assert_eq!(&answer[22..24], &5000u16.to_be_bytes()[..]);
+    TestResult::Pass
+}
+kernel_test_in!("net/netfilter/nat", masquerade_restores_answers_only);

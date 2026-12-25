@@ -903,6 +903,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     )
     .with_net_ns(net_ns_id);
     ctx.csum_unnecessary = csum.l4;
+    if iface_in == "lo" {
+        ctx.ct = crate::netfilter::conntrack::looped(net_ns_id, body);
+    }
     // A fragment may stay in PRE_ROUTING, to come out as a whole datagram with
     // the last one.
     if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
@@ -946,6 +949,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                     decided,
                     csum.rx_queue,
                     ctx.frag_max_size,
+                    ctx.ct.clone(),
                 );
                 return;
             }
@@ -987,7 +991,6 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     }
 
     ctx.hook = crate::netfilter::HookPoint::LocalIn;
-    ctx.conntrack_id = None;
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
@@ -1290,7 +1293,7 @@ pub fn nf_tx_filter_in(
     iface_out: &str,
     ipv4_packet: &mut [u8],
 ) -> crate::netfilter::Verdict {
-    {
+    let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalOut,
             "",
@@ -1302,7 +1305,8 @@ pub fn nf_tx_filter_in(
         if v != crate::netfilter::Verdict::Accept {
             return v;
         }
-    }
+        ctx.ct
+    };
     let v = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::PostRouting,
@@ -1310,7 +1314,8 @@ pub fn nf_tx_filter_in(
             iface_out,
             ipv4_packet,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
         crate::netfilter::nf_dispatch(&mut ctx)
     };
     // IPsec output: a packet an outbound policy covers leaves transformed.

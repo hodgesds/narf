@@ -18,8 +18,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    conntrack, parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Tuple, Verdict, IPV4_OFF_DST,
-    IPV4_OFF_SRC, L4_OFF_DPORT, L4_OFF_SPORT,
+    conntrack, parse_tuple_ipv4, HookPoint, L4Proto, PktCtx, Verdict, IPV4_OFF_DST, IPV4_OFF_SRC,
+    L4_OFF_DPORT, L4_OFF_SPORT,
 };
 
 /// First port in the NAT ephemeral range — matches Linux's default
@@ -59,8 +59,8 @@ type EgressKey = ([u8; 4], u16, u8);
 type Endpoint = ([u8; 4], u16);
 
 /// NAT mapping table. Keys are `(iface_ip, nat_port, proto)`; values
-/// are `(orig_src_ip, orig_src_port)`. On ingress with dst matching a
-/// key, restore the original.
+/// are `(orig_src_ip, orig_src_port)`. On the way back the flow itself
+/// ([`super::conntrack::CtRef`]) says what the original was.
 #[derive(Debug)]
 pub struct Nat {
     rules: IrqSafeSpinLock<Vec<MasqRule>>,
@@ -166,20 +166,6 @@ impl Nat {
     /// Look up the NAT mapping for an outbound conntrack id.
     pub fn lookup_ct(&self, ct_id: u64) -> Option<([u8; 4], u16)> {
         self.by_ct.lock().get(&ct_id).copied()
-    }
-
-    /// Reverse lookup an ingress packet: `(dst_ip, dst_port, proto)`
-    /// matching → original `(orig_src_ip, orig_src_port)`.
-    pub fn lookup_ingress(
-        &self,
-        dst_ip: [u8; 4],
-        dst_port: u16,
-        proto: u8,
-    ) -> Option<([u8; 4], u16)> {
-        self.egress_map
-            .lock()
-            .get(&(dst_ip, dst_port, proto))
-            .copied()
     }
 
     /// Wipe NAT state. Test-only.
@@ -451,12 +437,21 @@ fn rewrite_dst_port(packet: &mut [u8], new_port: u16) {
 
 // ── Hooks ───────────────────────────────────────────────────────────
 
+/// Whether `proto` has ports to translate with the address.
+fn has_ports(proto: u8) -> bool {
+    matches!(L4Proto::from_u8(proto), L4Proto::Tcp | L4Proto::Udp)
+}
+
 /// POST_ROUTING hook: source-NAT outgoing flows matching a masquerade
 /// rule. Allocates a NAT port if this is the first packet of the flow,
 /// rewrites `(src_ip, src_port)`, records the mapping, and updates the
-/// conntrack reply tuple so PRE_ROUTING can find the flow on the way
-/// back.
+/// flow's reply tuple so tracking can find the flow on the way back.
+/// Packets of no flow, and the answers in one, stay as they are
+/// (`nf_nat_inet_fn`).
 pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
+    let Some(ct) = ctx.ct.as_ref().filter(|ct| !ct.is_reply()) else {
+        return Verdict::Accept;
+    };
     let tuple = match parse_tuple_ipv4(ctx.packet()) {
         Some(t) => t,
         None => return Verdict::Accept,
@@ -469,32 +464,33 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         },
     };
     let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
-    let ct = namespace
-        .as_ref()
-        .map_or(conntrack::ct(), |namespace| &namespace.conntrack);
     let rule = match nat.lookup_rule(ctx.iface_out, tuple.src_ip) {
         Some(r) => r,
         None => return Verdict::Accept,
     };
-    // Find / create conntrack entry.
-    let now = narf_scheduler::narf_time::monotonic_ns();
-    let Some(entry) = ct.lookup(&tuple).or_else(|| ct.insert_new(tuple, now)) else {
-        return Verdict::Drop; // the table is full
-    };
-    let id = entry.lock().id;
-    ctx.conntrack_id = Some(id);
+    let id = ct.id();
 
     // Already NAT'd? Reuse mapping.
     if let Some((nat_ip, nat_port)) = nat.lookup_ct(id) {
         rewrite_src_ip(ctx.packet_mut(), nat_ip);
-        rewrite_src_port(ctx.packet_mut(), nat_port);
+        if has_ports(tuple.proto) {
+            rewrite_src_port(ctx.packet_mut(), nat_port);
+        }
+        return Verdict::Accept;
+    }
+    // `nf_nat_setup_info`: a flow keeps the addresses it began with.
+    if !ct.is_unconfirmed() || ct.state() != conntrack::CtState::New {
         return Verdict::Accept;
     }
 
     // Allocate a NAT port for this flow.
-    let nat_port = match nat.allocate_port(rule.iface_ip, tuple.proto, tuple.src_port) {
-        Some(p) => p,
-        None => return Verdict::Drop, // port pressure
+    let nat_port = if has_ports(tuple.proto) {
+        match nat.allocate_port(rule.iface_ip, tuple.proto, tuple.src_port) {
+            Some(p) => p,
+            None => return Verdict::Drop, // port pressure
+        }
+    } else {
+        tuple.src_port
     };
     nat.insert_mapping(
         id,
@@ -505,46 +501,43 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         tuple.proto,
     );
 
-    // Update conntrack's reply tuple so the ingress lookup finds this flow.
-    let new_reply = Tuple {
-        src_ip: tuple.dst_ip,
-        dst_ip: rule.iface_ip,
-        src_port: tuple.dst_port,
-        dst_port: nat_port,
-        proto: tuple.proto,
-    };
-    {
-        entry.lock().set_nat_reply(new_reply);
-        ct.add_reply_tuple(id, new_reply);
+    // Update the reply tuple before the flow gets into the table, so that
+    // the answers find it.
+    let mut reply = tuple.invert();
+    reply.dst_ip = rule.iface_ip;
+    if has_ports(tuple.proto) {
+        reply.dst_port = nat_port;
     }
+    ct.flow().lock().set_nat_reply(reply);
 
     // Rewrite the packet in place.
     rewrite_src_ip(ctx.packet_mut(), rule.iface_ip);
-    rewrite_src_port(ctx.packet_mut(), nat_port);
+    if has_ports(tuple.proto) {
+        rewrite_src_port(ctx.packet_mut(), nat_port);
+    }
     Verdict::Accept
 }
 
-/// PRE_ROUTING hook: reverse-NAT ingress traffic whose dst matches a
-/// recorded egress mapping. Rewrites
-/// `(dst_ip, dst_port) → (orig_src_ip, orig_src_port)`.
+/// PRE_ROUTING hook: reverse-NAT the answers in a flow whose source was
+/// translated. Rewrites `(dst_ip, dst_port) → (orig_src_ip, orig_src_port)`.
 pub fn dnat_prerouting(ctx: &mut PktCtx<'_>) -> Verdict {
-    let tuple = match parse_tuple_ipv4(ctx.packet()) {
-        Some(t) => t,
-        None => return Verdict::Accept,
+    let Some(ct) = ctx.ct.as_ref().filter(|ct| ct.is_reply()) else {
+        return Verdict::Accept;
     };
-    let namespace = match ctx.net_ns_id {
-        0 => None,
-        id => match super::namespace::lookup(id) {
-            None => return Verdict::Accept,
-            namespace => namespace,
-        },
+    // An error about the flow is not the flow's own packet.
+    if ct.state() == conntrack::CtState::Related {
+        return Verdict::Accept;
+    }
+    let (original, reply) = {
+        let flow = ct.flow().lock();
+        (flow.original, flow.reply)
     };
-    let nat = namespace.as_ref().map_or(&NAT, |namespace| &namespace.nat);
-    if let Some((orig_ip, orig_port)) =
-        nat.lookup_ingress(tuple.dst_ip, tuple.dst_port, tuple.proto)
-    {
-        rewrite_dst_ip(ctx.packet_mut(), orig_ip);
-        rewrite_dst_port(ctx.packet_mut(), orig_port);
+    if reply == original.invert() {
+        return Verdict::Accept;
+    }
+    rewrite_dst_ip(ctx.packet_mut(), original.src_ip);
+    if has_ports(original.proto) {
+        rewrite_dst_port(ctx.packet_mut(), original.src_port);
     }
     Verdict::Accept
 }

@@ -103,6 +103,9 @@ pub mod conntrack {
     /// flow without packets is remembered.
     #[derive(Debug)]
     pub struct Tunables {
+        /// `nf_conntrack_checksum`: whether a received packet with a wrong
+        /// transport checksum is invalid.
+        pub checksum: AtomicU32,
         /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in
         /// the middle.
         pub tcp_loose: AtomicU32,
@@ -129,6 +132,7 @@ pub mod conntrack {
         /// What a new namespace begins with (`nf_conntrack_init_net`).
         const fn defaults() -> Self {
             Self {
+                checksum: AtomicU32::new(1),
                 tcp_loose: AtomicU32::new(1),
                 generic: AtomicU32::new(600),
                 icmp: AtomicU32::new(30),

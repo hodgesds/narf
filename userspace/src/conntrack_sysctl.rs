@@ -51,6 +51,7 @@ pub(crate) fn install() {
         };
     }
     install! {
+        "checksum", checksum, 1;
         "tcp_loose", tcp_loose, 1;
         "generic_timeout", generic, SECONDS;
         "icmp_timeout", icmp, SECONDS;

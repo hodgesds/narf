@@ -1012,20 +1012,15 @@ pub fn nf_table_set_policy_in(net_ns_id: u64, table: &str, chain: &str, v: Verdi
 /// Run the base chains at the packet's hook with one of `priorities`.
 fn filter_for(ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict {
     if ctx.net_ns_id == 0 {
-        return filter_with(filter(), conntrack::ct(), ctx, priorities);
+        return filter_with(filter(), ctx, priorities);
     }
     match ctx.netfilter() {
-        Some(ns) => filter_with(&ns.filter, &ns.conntrack, ctx, priorities),
+        Some(ns) => filter_with(&ns.filter, ctx, priorities),
         None => Verdict::Accept,
     }
 }
 
-fn filter_with(
-    filter: &Filter,
-    table: &conntrack::Conntrack,
-    ctx: &mut PktCtx<'_>,
-    priorities: &RangeInclusive<i32>,
-) -> Verdict {
+fn filter_with(filter: &Filter, ctx: &mut PktCtx<'_>, priorities: &RangeInclusive<i32>) -> Verdict {
     let hook = ctx.hook;
     if !filter.runs_at(hook) {
         return Verdict::Accept;
@@ -1061,16 +1056,12 @@ fn filter_with(
             0
         }
     };
-    // Chains that run before tracking see a packet of no flow
-    // (`nft_ct_get_eval`).
-    let tracked = !matches!(hook, HookPoint::PreRouting | HookPoint::LocalOut)
-        || *priorities.start() >= NF_IP_PRI_CONNTRACK;
+    // `nft_ct_get_eval`. A packet of no flow is invalid, as all are in chains
+    // that run before tracking.
     let ct_state = filter.uses_conntrack().then(|| {
-        if tracked {
-            conntrack::packet_state(table, packet, ctx.conntrack_id)
-        } else {
-            conntrack::CtState::Invalid
-        }
+        ctx.ct
+            .as_ref()
+            .map_or(conntrack::CtState::Invalid, |ct| ct.state())
     });
     let mut facts = nft_expr::Packet {
         saddr4: u32::from_be_bytes(tuple.src_ip),

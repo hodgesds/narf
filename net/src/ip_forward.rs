@@ -78,7 +78,7 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, None, 0)
+    try_forward_from(net_ns_id, iface_in, packet, None, 0, None)
 }
 
 /// [`try_forward`] for a packet whose RX queue the driver recorded
@@ -88,13 +88,14 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
 /// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
 /// `ip_forward_update_priority` default). A datagram that was reassembled
 /// here has the length of its largest fragment as `frag_max_size`, any other
-/// 0.
-pub fn try_forward_from(
+/// 0. `ct` is the flow that PRE_ROUTING found the packet to be of.
+pub(crate) fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
     rx_queue: Option<u16>,
     frag_max_size: usize,
+    ct: Option<crate::netfilter::conntrack::CtRef>,
 ) -> bool {
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
@@ -225,18 +226,20 @@ pub fn try_forward_from(
         maybe_send_redirect(net_ns_id, iface_in, &egress, src, route.nexthop, &owned);
     }
 
-    {
+    let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::Forward,
             iface_in,
             &egress.name,
             &mut owned,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
         if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
             return true;
         }
-    }
+        ctx.ct
+    };
     {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::PostRouting,
@@ -244,7 +247,8 @@ pub fn try_forward_from(
             &egress.name,
             &mut owned,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
         if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
             return true;
         }

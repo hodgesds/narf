@@ -1907,10 +1907,21 @@ protocol. Where flows are tracked, received fragments are reassembled first, at
 PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
 sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
 fragments meet only chains of a lower priority one by one, a raw socket's none.
-`ct state` is `established` for every packet of a flow whose responder answered
-and for every answer, `related` for an ICMP error to the sender of the packet
-of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
-that may begin a flow, and `invalid` otherwise. Expired entries are not found,
+A packet is tracked once, at PRE_ROUTING or LOCAL_OUT priority -200, and carries
+its flow (`PktCtx::ct`, a `conntrack::CtRef`, Linux's `skb->_nfct`) through every
+later hook point and through loopback, where it is not tracked again. `ct state`
+is `established` for every packet of a flow whose responder answered and for
+every answer, `related` for an ICMP error to the sender of the packet of a known
+flow that it quotes (`nf_conntrack_inet_error`), `new` for any other packet of a
+flow, and `invalid` for a packet that carries none: in chains before tracking,
+where it may begin no flow, and where its transport header is no good
+(`tcp_error`, `udp_error`, `nf_conntrack_icmpv4_error`), which on the way in
+includes a wrong checksum unless `nf_conntrack_checksum` is 0. A checksum summed
+up here is not summed up again. Address translation leaves packets without a flow
+alone, and translates back only answers in the flow. A UDP flow is a stream, with
+the longer timeout and assured, once it goes on two seconds after it began and an
+answer was seen. A protocol without a tracker of its own, SCTP and GRE included,
+has the generic timeout. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
 namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
 `nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for

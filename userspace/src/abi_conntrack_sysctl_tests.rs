@@ -42,6 +42,7 @@ fn set(name: &str, text: &str) -> i64 {
 fn smoke_abi_conntrack_keys() -> TestResult {
     with_setup(|| {
         for name in [
+            "checksum",
             "tcp_loose",
             "generic_timeout",
             "icmp_timeout",

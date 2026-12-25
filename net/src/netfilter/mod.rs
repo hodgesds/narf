@@ -218,9 +218,10 @@ pub struct PktCtx<'a> {
     /// The netfilter state of a namespace other than the initial one, once
     /// it was looked up.
     netfilter: Option<Option<alloc::sync::Arc<namespace::NetfilterNamespace>>>,
-    /// Optional conntrack entry id assigned by the conntrack hook.
-    /// Downstream hooks (NAT) read this to find the mapping.
-    pub conntrack_id: Option<u64>,
+    /// `skb->_nfct`: the flow that tracking found the packet to be of. Later
+    /// hooks and rules go by it, whatever the packet's addresses are by then;
+    /// without one the packet is invalid.
+    pub(crate) ct: Option<conntrack::CtRef>,
     /// Packet mark (`skb->mark`; SO_MARK on the sending socket,
     /// matched by nft `meta mark` and fwmark policy routing).
     pub mark: u32,
@@ -249,7 +250,7 @@ impl<'a> PktCtx<'a> {
             iface_out,
             packet: PktBuf::Mut(packet),
             netfilter: None,
-            conntrack_id: None,
+            ct: None,
             mark: 0,
             csum_unnecessary: false,
             frag_max_size: 0,
@@ -275,7 +276,7 @@ impl<'a> PktCtx<'a> {
             iface_out,
             packet: PktBuf::Ref(packet),
             netfilter: None,
-            conntrack_id: None,
+            ct: None,
             mark: 0,
             csum_unnecessary: false,
             frag_max_size: 0,
@@ -287,6 +288,19 @@ impl<'a> PktCtx<'a> {
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
         self
+    }
+
+    /// The packet comes from an earlier hook point, where it was found to be of
+    /// `ct`.
+    #[inline]
+    pub(crate) fn with_conntrack(mut self, ct: Option<conntrack::CtRef>) -> Self {
+        self.ct = ct;
+        self
+    }
+
+    /// The id of the flow that the packet is of.
+    pub fn conntrack_id(&self) -> Option<u64> {
+        self.ct.as_ref().map(conntrack::CtRef::id)
     }
 
     /// Go on with the datagram that the packet was the last fragment of.
@@ -548,18 +562,28 @@ pub fn ipv4_is_later_fragment(packet: &[u8]) -> bool {
     packet.len() >= 8 && u16::from_be_bytes([packet[6], packet[7]]) & 0x1FFF != 0
 }
 
+/// The IPv4 datagram at the beginning of `packet`: what comes after its total
+/// length is padding of the link (`ip_rcv_core` trims it). A datagram too long
+/// for that field says 0 there.
+pub fn ipv4_datagram(packet: &[u8]) -> &[u8] {
+    match packet {
+        [_, _, high, low, ..] => match usize::from(u16::from_be_bytes([*high, *low])) {
+            0 => packet,
+            len => packet.get(..len).unwrap_or(packet),
+        },
+        _ => packet,
+    }
+}
+
 /// Extract the 5-tuple from an IPv4 packet, locating the L4 header via
 /// the IHL. For ICMP the "src/dst port" fields are repurposed:
 /// `src_port = (type<<8)|code`, `dst_port = id`. A non-first fragment has
 /// no L4 header, so its ports are reported as 0 rather than read out of
-/// payload bytes. Returns `None` if the packet is too short or its header
-/// length is malformed.
+/// payload bytes, and a protocol without ports has the ports 0. Returns `None`
+/// if the packet is too short or its header length is malformed.
 pub fn parse_tuple_ipv4(packet: &[u8]) -> Option<Tuple> {
     let ihl = ipv4_l4_offset(packet)?;
     let later_fragment = ipv4_is_later_fragment(packet);
-    if !later_fragment && packet.len() < ihl + 4 {
-        return None;
-    }
     let proto = packet[IPV4_OFF_PROTO];
     let src_ip = [
         packet[IPV4_OFF_SRC],
@@ -585,6 +609,9 @@ pub fn parse_tuple_ipv4(packet: &[u8]) -> Option<Tuple> {
     let l4 = &packet[ihl..];
     match L4Proto::from_u8(proto) {
         L4Proto::Tcp | L4Proto::Udp => {
+            if l4.len() < 4 {
+                return None;
+            }
             let src_port = u16::from_be_bytes([l4[L4_OFF_SPORT], l4[L4_OFF_SPORT + 1]]);
             let dst_port = u16::from_be_bytes([l4[L4_OFF_DPORT], l4[L4_OFF_DPORT + 1]]);
             Some(Tuple {
