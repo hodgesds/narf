@@ -397,6 +397,7 @@ pub mod nr {
     pub const FILE_GETATTR: u32 = 468;
     pub const FILE_SETATTR: u32 = 469;
     pub const LISTNS: u32 = 470;
+    pub const FCHROOT: u32 = 472;
 }
 
 /// i386 `exit`.
@@ -803,6 +804,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         FILE_GETATTR => forward_sx(ctx, Syscall::FileGetattr, 0b1),
         FILE_SETATTR => forward_sx(ctx, Syscall::FileSetattr, 0b1),
         LISTNS => forward(ctx, Syscall::Listns),
+        FCHROOT => forward_sx(ctx, Syscall::Fchroot, 0b1),
         // Compat structures, 32-bit times and split 64-bit arguments
         // (`compat_sys_*`, `sys_ia32_*`), converted in `compat32::misc`.
         TIME => super::misc::time32(ctx),
