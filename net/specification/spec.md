@@ -1143,7 +1143,11 @@ compatibility-only values.
 Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
-hardware-address lists) with the registry lock released. Control transactions
+hardware-address lists) with the registry lock released. The multicast list has
+the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets
+(`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
+multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
+the list as it is and do not hear the missing groups. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
@@ -1326,7 +1330,8 @@ cgroup of the task has no room for an address, and `Ok(false)` when
 nothing changed. It applies the Linux side effects: bringing `lo` up adds
 127.0.0.1/8 unless that address is already there (`inetdev_event`
 NETDEV_UP), and it holds `::1/128` while it is up. Taking it down keeps its
-IPv4 addresses and drops its IPv6 ones (`addrconf_ifdown`).
+IPv4 addresses and drops its IPv6 ones (`addrconf_ifdown`), as for any device
+(`ipv6::addrs::device_down`).
 `RTM_NEWLINK`/`RTM_SETLINK`, `RTM_NEWADDR`/`RTM_DELADDR` and
 SIOCSIFFLAGS/SIOCSIFMTU on that namespace's `lo` call it, and require
 CAP_NET_ADMIN over the namespace. No delegated `AdminHandle` names it.
@@ -1461,13 +1466,12 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 
 **Routing tables.** `route` keeps the IPv4 routes of a namespace in one trie
 over address prefixes for each table (`prefix_trie`), the routes of one prefix
-by metric. A lookup reads the local table, the tables of the fwmark rules that
-match in the order of their priority, main (32766) and default (32767), and the
-first one with a route answers (`fib_rules_lookup`); a table that no rule names
-is not read. Within a table the longest prefix wins, then a route for the type
-of service of the packets (`rtm_tos`; UDP, raw sockets and forwarded packets
-have one), then the lowest metric; SO_DONTROUTE takes no route of universe
-scope. RTM_DELROUTE takes the first route that has the type of service, and the
+by metric. A lookup reads the tables of the policy rules that the packet matches,
+by default local (rule 0), main (32766) and default (32767), and the first one
+with a route answers (`fib_rules_lookup`); a table that no rule names is not
+read, and as long as the rules are the default ones no rule is looked at. Within a table the longest prefix wins, then a route for the type
+of service of the packets (`rtm_tos`), then the lowest metric; SO_DONTROUTE takes
+no route of universe scope. RTM_DELROUTE takes the first route that has the type of service, and the
 type, scope, preferred source, metric, gateway, device and protocol as far as
 the request names them. The routes out of a device, but for those to addresses
 of this host (scope host), go when it is set down
@@ -1484,32 +1488,124 @@ here packets are looked up one by one. A lookup takes at most 33 steps however m
 nothing but its result. Dumps, `route_list_in` and `/proc/net/route` (which
 lists main only) are in the order of `fib_table_dump`: tables by ID, addresses
 ascending, and of the prefixes that start with one address the longest first. A
-table exists from its first route until its namespace ends. Table 0 in a route
-request is main. `RTM_NEWRULE` without a priority goes ahead of all but the
-local table's rule (`fib_default_rule_pref`), several rules may have one
-priority, and `RTM_DELRULE` takes the first rule with all that the request
-names (`rule_find`), else `ENOENT`. A rule that asks for another action or
-selects by more than the mark is `EOPNOTSUPP`.
+table exists from its first route until its namespace ends; where there are 256,
+512 and so on, those without a route that no rule names go when another is made.
+Table numbers have 32 bits
+(`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
-`ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree
-(`ip6_fib.c`). The longest prefix wins, then the lowest metric, then the router
+**Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
+with a device or a gateway that is checked as that of a route with one, its own
+RTNH_F_ONLINK and a weight of 1 to 256. An IPv4 one is one route (`route::Hop`):
+a flow takes the next hop that its hash falls to by the weights
+(`fib_select_multipath`), but one for a device that one out of that device, and
+one that has a source address already one that would have given it that. The hash
+is that of `multipath`, by `net.ipv4.fib_multipath_hash_policy` 0 to 3 as below
+(0 is the addresses alone) and `fib_multipath_hash_fields`; a forwarded packet
+goes by what is in it, an ICMP error by the packet that it is about, and a TCP
+connection is looked up again once its port is chosen where ports count. With
+`fib_multipath_use_neigh` a next hop whose neighbour does not answer gets no flow.
+One whose device is down is dead until that is up again, and the route goes with
+the last of them, or when one of the devices is unregistered. Strict `rp_filter`
+takes any of the devices. RTM_DELROUTE compares the next hops in their order as
+far as the request names them; without RTA_MULTIPATH a device or a gateway is
+compared with the first. To IPv6 the request adds one sibling for each next hop,
+each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
+those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
+handle delegated for one interface neither adds, replaces nor deletes such a
+route. LINUX-GAP: next hop objects (RTM_NEWNEXTHOP, RTA_NH_ID) are `EOPNOTSUPP`,
+as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
+
+**Routes that refuse packets.** A route of type blackhole, unreachable or
+prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
+`EACCES` (`fib_props`), which a socket gets and a forwarded packet's sender hears
+of as below, and one of type throw leaves the packets to the next rule. An IPv4
+one has no device, and a request that names a device, a gateway or several next
+hops for it is `EINVAL`; an IPv6 one is a route out of lo whatever it names, with
+metric 1024 unless given. Adding and deleting one needs CAP_NET_ADMIN over the
+namespace. A socket bound to a device passes them by, as in Linux: to IPv4 the
+destination is then on the link. Dumps show `rtm_type` as the request gave it,
+RTM_DELROUTE of an IPv4 route compares it, `/proc/net/route` marks unreachable
+and prohibit with RTF_REJECT and `*` as the device, and `/proc/net/ipv6_route`
+each with RTF_REJECT.
+
+**Policy rules.** `fib_rules` keeps the rules of a namespace, for each address
+family with its routes and under their lock. A rule names packets by source and
+destination prefix, input device (`lo` for packets of this host), output device,
+mark and mask, type of service or DSCP, user, protocol and ports, and with
+`FIB_RULE_INVERT` it is for all others. It leads them to a table, to a rule
+further on (`FR_ACT_GOTO`), to the next (`FR_ACT_NOP`), or refuses them:
+blackhole is `EINVAL`, unreachable `ENETUNREACH`, prohibit `EACCES`. A route to a
+prefix no longer than `FRA_SUPPRESS_PREFIXLEN`, or out of a device of the group
+`FRA_SUPPRESS_IFGROUP`, is left out. `RTM_NEWRULE` without a priority goes ahead
+of all but the first rule (`fib_default_rule_pref`); several rules may have one
+priority, but no two alike under `NLM_F_EXCL` (`EEXIST`). `RTM_DELRULE` takes the
+first rule with all that the request names (`rule_find`), a default one too, else
+`ENOENT`. Both need CAP_NET_ADMIN and tell RTNLGRP_IPV4_RULE. There are no VRF
+devices: `FRA_L3MDEV` is `EINVAL`, as without CONFIG_NET_L3_MASTER_DEV. No tunnel
+here keeps its key beside a packet, so a rule with `FRA_TUN_ID` matches none.
+A rule is for the device of its namespace that has the name now, as programs see it:
+one that is renamed or moves away is the rule's no longer (`detach_rules`), and
+`FIB_RULE_IIF_DETACHED` or `FIB_RULE_OIF_DETACHED` shows a rule without a device.
+
+What the rules see of a packet is `route::Flow4`. A socket gives its mark, user,
+type of service, bound source, protocol and ports (`route::SocketFlow`): TCP with
+its connection, whose way is looked up again when SO_MARK or IP_TOS change
+(`tcp::core::set_route_by`) and when a segment stays unanswered (`dst_reset`,
+after `tcp_retries1`), UDP, ping and raw sockets with each message, and
+their callers get the errno of a rule that refuses it. A passive connection goes
+by the mark and the user of its listener. A packet that came in gives its device,
+header, ports (none for a fragment) and mark; a forwarded one that a rule
+or a route refuses is answered with ICMP net unreachable, host unreachable or,
+for `EACCES`, communication prohibited, and one for a blackhole not at all
+(`ip_error`).
+`rp_filter` looks up the packet turned around, with its mark where
+`net.ipv4.conf.{all,<dev>}.src_valid_mark` is set. RTM_GETROUTE answers for the
+mark, user, protocol, ports and input device that it names.
+
+`ipv6::route` keeps the IPv6 routes of a namespace in the same kind of tree for
+each table (`ip6_fib.c`). The rules for IPv6 are a list of their own, which
+requests of family AF_INET6 change and RTNLGRP_IPV6_RULE is told: local (0) and
+main (32766) by default (`fib6_rules_net_init`). They name packets by the same
+and by the flow label with its mask; one that leads to a table names it and
+makes it if need be, and one for some sources with `FIB_RULE_FIND_SADDR` leads a
+packet without a source to a route only if the address picked for that is one of
+them (`fib6_rule_saddr`). The kernel's own routes and those of Router
+Advertisements are in main. A redirect belongs to the routes of the tables that
+packets for its destination are looked up in. A new route's gateway is looked for
+in the route's own table and then in those of the rules (`ip6_route_check_nh`).
+Dumps show the tables by their number, `/proc/net/ipv6_route` all of them.
+
+Within a table the longest prefix wins, then the lowest metric, then the router
 preference; a route that has expired, or whose router does not answer, leaves it
 to the next and to shorter prefixes. Routes are listed with each prefix after
 those within it, so the default route is last (`fib6_walk`). Routes of one
 prefix and metric through gateways are siblings: each packet takes one by a hash
-of its addresses, flow label and protocol, an ICMPv6 error by those of the packet
-it is about (`fib6_select_path`), RTM_GETROUTE shows them as one route with
+of its flow (`fib6_select_path`, `multipath`): `net.ipv6.fib_multipath_hash_policy`
+0 takes the addresses, flow label and protocol, 1 the addresses, protocol and
+ports, 2 as 0 what a tunnel (IP in IP, GRE) carries, and 3 what
+`net.ipv6.fib_multipath_hash_fields` names; an ICMPv6 error goes by the packet it
+is about. Both directions of a flow have one hash, which starts from
+`net.ipv4.fib_multipath_hash_seed`, or from a random number of this boot where
+that is 0. RTM_GETROUTE shows them as one route with
 RTA_MULTIPATH, NLM_F_REPLACE replaces them all, and RTM_DELROUTE without a
 gateway removes them all. Under `NLM_F_EXCL` a route of the same prefix and
 metric is `EEXIST`, and one to the same next hop always (`fib6_add_rt2node`). A
 delegated `AdminHandle` changes no route out of another interface (`EPERM`).
-The flow of a packet sent from here has the source that its socket is bound to
-(`route::lookup_from_in`), or none, so that the device, its address as the source
-and the next hop come from one route. A lookup for a device takes a route out of
-that device if there is one.
+The flow of a packet sent from here (`route::Flow6`) has the source that its
+socket is bound to, or none, so that the device, its address as the source and
+the next hop come from one route. It has the mark and the user of the socket,
+its protocol and ports, and the traffic class of IPV6_TCLASS, which for TCP is
+that at connect(2) and none for a passive connection.
+That of a packet that came in has the device, addresses, flow label,
+traffic class, and the protocol and ports behind the extension headers (no ports
+for a fragment). A socket gets the errno of a rule that refuses its packets; a
+forwarded packet is answered with no route, with communication prohibited for
+`EACCES`, and for a blackhole not at all (`ip6_rt_init_dst_reject`). A lookup for
+a device takes a route out of that device if there is one, and a TCP socket bound
+to a device takes no other.
 
 Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
-built in: `bond`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
+built in: `bond`, `bridge`, `macsec`, `vlan`, `wireguard`, `xfrm`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
 `IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
@@ -1517,7 +1613,8 @@ header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `IFLA_INFO_DATA`) before the device lookup; a failing op's
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
-`changelink`, else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
+`changelink`, else `EOPNOTSUPP`; `IFLA_INFO_SLAVE_DATA` goes to the kind of
+its master (`link_ops::RtnlSlaveOps`: `bond`, `bridge`), else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
 `EOPNOTSUPP` with `IFLA_MAP` / `IFLA_PROTINFO` or without a kind ("Unknown
 device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
 handle delegated for one interface), runs `newlink`, then
@@ -1606,6 +1703,7 @@ name can be. A name that a program gives becomes a device with
 from `ifname`, `ifname_of(key)` or, where the device may be a namespace's own `lo`,
 `ifname_in(net_ns_id, key)`. This holds for rtnetlink, the device ioctls,
 `SO_BINDTODEVICE`, ethtool, `nl80211`, WireGuard, firewall rules (`meta iifname`),
+the devices of policy rules (`FRA_IIFNAME`, `FRA_OIFNAME`),
 the files of bonds and VLANs, `/proc/net` and `/proc/sys/net/*/conf`.
 
 The visible name belongs to the device's network namespace (`net->dev_name_head`):
@@ -1686,17 +1784,30 @@ with `NLMSG_ERROR`; a successful doit's reply precedes its `NLM_F_ACK`.
 Non-dump `RTM_GETLINK` resolves one interface by positive ifindex or else
 `IFLA_IFNAME`, returning a non-multipart reply, `ENODEV` when the named
 interface is absent, or `EINVAL` when neither selector is present.
+`RTM_GETSTATS` (`netlink_route::stats`, one device by ifindex or a dump)
+answers `RTM_NEWSTATS` with what the `filter_mask` asks for (none: `EINVAL`):
+`IFLA_STATS_LINK_64`, and `IFLA_STATS_LINK_XSTATS` / `_XSTATS_SLAVE` of the
+device's or its master's kind (`bond`). Offload statistics are not there.
 Non-dump `RTM_GETROUTE` runs the output lookup for `RTA_DST` (absent:
 0.0.0.0, the loopback route, as `inet_rtm_getroute`), with `RTA_OIF` as the
 output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY` and `RTA_CACHEINFO`; a local destination is an
+the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
+destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
-answers the matched FIB entry instead. No route is `ENETUNREACH`; a family
-other than `AF_INET` returns `EOPNOTSUPP`. LINUX-GAP: `RTA_UID` is not
-reported.
+answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
+that came in by `RTA_IIF` the user is shown only if the request named one. For IPv6
+(`inet6_rtm_getroute`, `ipv6::route::taken_in`) the answer is the route that the
+packets take, as `rt6_fill_node` shows it: both lengths 128, `RTA_DST` and
+`RTA_SRC` as asked, `RTA_PREFSRC` or, for packets that came in, `RTA_IIF`, and the
+gateway of a redirect and the path MTU with `RTM_F_CLONED` where there is one. An
+address of this host is an `RTN_LOCAL` route through lo and a group an
+`RTN_MULTICAST` one, both in the local table. Without a source, or to a group or a
+link-local address, only a route out of `RTA_OIF` will do (`ENETUNREACH`), else one
+out of it is preferred. With `RTM_F_FIB_MATCH` a route with more than 1024 next hops
+is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an
@@ -1918,7 +2029,8 @@ hooks. A namespace move (`AdminHandle::move_to_net_ns` →
 `iface::dev_change_net_namespace`, Linux `__dev_change_net_namespace`)
 closes a running device (NETDEV_GOING_DOWN / NETDEV_DOWN), raises
 NETDEV_UNREGISTER in the old namespace, flushes the unicast / multicast
-lists, moves the device and raises NETDEV_REGISTER in the new namespace;
+lists, moves the device and raises NETDEV_REGISTER in the new namespace. The
+routes out of it and its IPv6 neighbours are the old namespace's and go;
 `lo` cannot move (-EINVAL, `netns_immutable`). A released namespace's
 devices go back to the initial namespace without these events (LINUX-GAP:
 `default_device_exit_net` moves them with `__dev_change_net_namespace`; the
@@ -1957,8 +2069,10 @@ walkers `netdev_walk_all_upper_dev` / `netdev_walk_all_lower_dev(dev, f)`
 when it backtracks; a non-zero return stops). `iface::unregister` drops any
 links the NETDEV_UNREGISTER listeners left (Linux WARNs). RTM_NEWLINK
 carries IFLA_MASTER, and the link dump's IFLA_MASTER filter follows
-`link_master_filtered`. Not modelled: the `upper_*` / `lower_*` / `master`
-sysfs links.
+`link_master_filtered`. `sysfs_links` names the `upper_*` / `lower_*` (same
+network namespace) and `master` links in a device's sysfs directory, and the
+hook of `install_sysfs_links_hook` brings both ends up to date on every link,
+unlink, rename and move.
 
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
@@ -1978,95 +2092,223 @@ families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
 handler return `ENOENT`.
 
-`NETLINK_NETFILTER` accepts IPv4 conntrack `IPCTNL_MSG_CT_GET` dumps and
+`NETLINK_NETFILTER` answers a datagram only to a socket whose opener and sender
+both hold CAP_NET_ADMIN in the user namespace that owns the socket's network
+namespace (`netlink_net_capable` in `nfnetlink_rcv`), listings included. Any
+other gets one `EPERM`, for its first message, and nothing in the datagram is
+looked at. So root of a user namespace rules its own network namespaces and not
+the initial one. Inside the kernel this authority is a `NetfilterAdminHandle`
+made for the one request; a launcher can also delegate a revocable one of
+limited rights to a socket, which then decides in place of the capabilities.
+
+It accepts conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
-status, timeout, flow ID and use count from the canonical conntrack table. A
-tuple has ports for TCP and UDP and `CTA_PROTO_ICMP_*` for ICMP; a TCP record has
-`CTA_PROTOINFO_TCP` with the state, window scales and flags of the tracker. Dumps end
-with `NLMSG_DONE`; aligned requests may be batched and `NLM_F_ACK` produces a
-zero-error acknowledgement after a successful query. Non-dump point queries
-select an entry by `CTA_ID` or complete `CTA_TUPLE_ORIG`, return a
-non-multipart record, and report `ENOENT` when the canonical table has no
-match. Creating or deleting nftables tables, chains, rules, sets and set
-elements requires a delegated namespace-matched `NetfilterAdminHandle` with
-ruleset rights; missing, revoked, cross-namespace, or rights-attenuated
-authority returns `EPERM`, and nothing gives a program such a handle yet. It is
-done only in a batch (below); by itself such a message is `EINVAL`
-(`NFNL_CB_BATCH`). A table, chain or set is deleted with what it contains, or
-under `NLM_F_NONREC` only when empty (`EBUSY`); a chain or set that a rule
-refers to, also one in the chain itself, is `EBUSY`. Tables have handles of the namespace, chains, rules and
-sets share those of their table, and each can be deleted by handle; a chain
-named by handle in `NFT_MSG_NEWCHAIN` takes the name beside it.
-`NFT_MSG_DESTROY*` deletes the same way and succeeds when there is no such
-object. Names are at most 255 bytes long and user data 256 (`ERANGE`); the user
-data of tables, chains, sets and rules is listed with them.
+status, timeout, flow ID and use count from the canonical conntrack table; that
+of a TCP connection has `CTA_PROTOINFO_TCP` with the state, window scales and
+flags of the tracker. Dumps end
+with `NLMSG_DONE`; one datagram may hold several requests and `NLM_F_ACK`
+produces a zero-error acknowledgement after a successful query. A query without
+`NLM_F_DUMP` names one flow by `CTA_TUPLE_ORIG` or `CTA_TUPLE_REPLY`, in either
+direction (`ctnetlink_get_conntrack`): `EINVAL` without one, `EOPNOTSUPP` for a
+family other than IPv4 and IPv6, `ENOENT` when no flow has it. A dump lists the IPv4 or the IPv6 flows, of family `NFPROTO_UNSPEC` both,
+and of another nothing. A flow of ICMP or ICMPv6 has its identifier, type and
+code in place of the ports of TCP and UDP, and one of another protocol neither. A dump ends with `NLMSG_DONE` and has no
+acknowledgement behind it (`netlink_dump_start`).
+
+A socket reads one dump at a time: while it does, another is `EBUSY`, and
+nothing of it is made. A dump is made as it is read, some 16 KiB when it is
+asked for and again whenever half of the receive buffer is free after a message
+was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the buffer is
+full is `ENOBUFS` and goes on once there is room. A dump that waits keeps its
+place in nf_tables, not the ruleset: each message is made from the ruleset of its
+moment, the elements of a set from the last key on. From the first message made
+from another generation than the dump began with, all carry `NLM_F_DUMP_INTR`,
+`NLMSG_DONE` included (`nl_dump_check_consistent`), and a set that is gone ends
+the dump with `ENOENT` in `NLMSG_DONE` (`nf_tables_dump_set`). A dump makes no
+state for a namespace that has none. Between two messages of a datagram, and between two
+of a dump, the sending task has a scheduling point, and a fatal signal ends its
+work: a batch is then not applied and not answered (`nfnetlink_rcv_batch`).
+
+nf_tables messages (`net/src/netlink_nft.rs`) change the ruleset in a batch
+only: outside one a change, and inside one a `GET`, is `EINVAL`
+(`nfnetlink_rcv_msg`, `nfnetlink_rcv_batch`). A delegated handle needs the
+ruleset right for a batch and for `NFT_MSG_GETRULE_RESET`, and the read right
+for anything else. The messages between `NFNL_MSG_BATCH_BEGIN` and
+`NFNL_MSG_BATCH_END` change a private copy of the ruleset, which replaces the
+ruleset at the end as one new generation; a batch that changes nothing makes
+none. One batch at a time does so in a namespace, and others wait
+(`nft_net->commit_mutex`). The copy shares the tables, chains, rules and sets that
+no message touches, and at the end only the rules of changed tables are looked
+at. Of what a batch replaced, the sender frees the first thousand rules, elements
+and the like, and a worker the rest (`nf_tables_trans_destroy_work`). After an
+error in any message, or without the end, nothing is changed. A batch without its end (`nft -c`) hears of jumps that go
+too far all the same (`NFNL_ABORT_VALIDATE`). The answers are errors, of every
+message that has one, and the acknowledgements asked for. An error quotes its
+message, or the header of it with `NETLINK_CAP_ACK`. Jumps that go too far
+are the error of the message that makes them so and of each behind it that adds
+a rule or an element to the same table (`NFT_VALIDATE_DO`). A batch in
+which another begins, or a message is cut short, is not answered.
+`NFNL_BATCH_GENID` of another generation is `ERESTART`, and a subsystem other
+than nf_tables in the batch's header `EOPNOTSUPP`.
+
+Attributes are checked as `nla_parse_deprecated` does with the policies of
+`nf_tables_api.c`: a value too short, or a name or user data too long (255 and
+256 bytes), is `ERANGE`, an unknown flag `EINVAL`. A rule has at most
+`NFT_RULE_MAXEXPRS` (128) expressions. An expression reads only registers that
+an expression before it in the rule has stored (`ENODATA`). Tables, chains,
+sets and rules have handles, and a chain, set or table is found by handle or
+name.
+
+A table or chain is deleted with what it contains, or under `NLM_F_NONREC` only
+when empty (`EBUSY`); a chain that something jumps to or a set that a rule
+looks into is `EBUSY`. `NFT_MSG_DESTROY*` passes over a table, chain, rule, set
+or element that is not there; it is `ENOENT` where the table of a chain, rule or
+set, or the set of an element, is missing.
 `NFT_MSG_DELTABLE` of family `NFPROTO_UNSPEC` or without a name deletes every
 table it matches (`nft_flush`), and `NFT_MSG_DELRULE` without a handle every
 rule of the chain, or without a chain every rule of the table. Creating a
 table, chain or set that already exists returns `EEXIST` under `NLM_F_EXCL`,
 `EOPNOTSUPP` under `NLM_F_REPLACE`, and otherwise is an update
-(`nf_tables_newtable` / `nf_tables_newchain`), which gives a set the size it
-names. nf_tables requests for a family
-other than IPv4 return `EOPNOTSUPP` (`nft_supported_family`), except that
-`NFPROTO_UNSPEC` in a dump or `NFT_MSG_DELTABLE` is the IPv4 ruleset.
+(`nf_tables_newtable` / `nf_tables_newchain`). Tables are of the families `ip`,
+`ip6` and `inet`; packets of both versions of IP meet the chains of the last. A
+new table of a family without hooks here (`arp`, `bridge`, `netdev`) is
+`EOPNOTSUPP` (`nft_supported_family`).
+
+An IPv6 packet meets the same five hooks as an IPv4 one: PRE_ROUTING before the
+routing decision and LOCAL_IN before its protocol, FORWARD and POST_ROUTING with
+the hop limit it leaves with, LOCAL_OUT and POST_ROUTING before IPsec and before
+it is cut into fragments. That holds for TCP, UDP, ICMPv6 and neighbour
+discovery and for a packet that IPsec made or unwrapped. The output hooks come
+before the neighbour is looked up: nobody is asked for the address of a packet
+that a rule drops, and one that waits for a neighbour has passed them, as has a
+packet in transit that waits for its next hop: the answer sends it, whole or in
+fragments, without asking them again. ICMP and
+ICMPv6 errors that this host sends meet them like any packet of its own.
+
+A UDP datagram, or an ICMPv6 message of a raw socket, that the socket layer
+hands to a socket of the same host meets the hooks of `lo`, out and in, in both
+versions of IP. The copy of a broadcast or multicast datagram that comes back to
+this host meets those of the device that it is sent on. The datagram itself
+passes LOCAL_OUT again when it is sent, so a rule there counts it twice; Linux
+makes the copy behind LOCAL_OUT. A UDP, ICMP or raw send that a rule drops on
+its way out is `EPERM` (`nf_hook_slow`); one that is dropped on its way in is
+not reported.
+
+A TCP connection of a host to itself (127.0.0.0/8, `::1`, an IPv6 address of its
+own, an IPv4 one that a socket listens on) joins two sockets without segments. The hooks of `lo`
+see its handshake (`loopback_handshake_passes`): the SYN and the SYN-ACK, or the
+reset where nothing listens on 127.0.0.0/8 or an IPv6 address of the host, each
+out and in. When one of them is dropped, nobody hears the SYN: it is sent again
+as any unanswered SYN is, to the hooks only, and the connect is `ETIMEDOUT`, or
+`EINPROGRESS` first in a socket that does not block. The rules so decide once for the connection. What Linux does for
+each segment does not happen: no rule counts or limits the ACK, data and FIN of
+such a connection, a rule added later does not stop it, one taken away later does
+not complete a connect that is already waiting, and connection tracking forgets
+it after the time for `SYN_RECV`.
+
+Fragments meet the hooks one by one, and where IPv6
+connections are tracked as the datagram they make up (`ipv6_defrag`), unless they
+are forwarded.
 
 A chain with `NFTA_CHAIN_HOOK` is a base chain: it runs at the hook number,
 in the priority order and with the `NFTA_CHAIN_POLICY` it was created with
 (`nft_chain_parse_hook`; a missing number or priority or a type other than
 `filter` is `ENOENT`, an unknown hook, a device or chain counters `EOPNOTSUPP`).
-A chain
-without a hook never runs by itself, whatever its name, and a policy on it is
-`EOPNOTSUPP`. An update changes the policy or the name. Of the base chains of a
-hook all must accept a packet; they run in ascending priority, and before or
-after connection tracking (-200) and address translation (-100 at PRE_ROUTING,
-100 at POST_ROUTING) as their priority says; before tracking `ct state` is
-`invalid`. `NFT_MSG_NEWRULE` needs `NLM_F_CREATE`, or `NLM_F_REPLACE` with a
-rule handle, and puts the rule last with `NLM_F_APPEND` and first without, or
-next to `NFTA_RULE_POSITION`; a rule it names has to be in the chain (`ENOENT`).
-A jump goes to an existing (`ENOENT`) regular (`EOPNOTSUPP`) chain. When the
-batch is done, jumps must lead from no base chain through more than 16 chains, itself
-included, which in a circle they would: `EMLINK` for the last message that made
-a way too long (`nft_table_validate`). A rule has at most 128 expressions
-(`EINVAL`).
+A chain without a hook never runs by itself, whatever its name, and a policy on
+it is `EOPNOTSUPP`. An update changes the policy, or, by handle, the name. Of the
+base chains of a hook all must accept a packet; of one priority the newest runs
+first, and there are at most 1024 (`E2BIG`, `nf_hook_entries_grow`). They run
+before or after connection tracking (-200) and address translation (-100 at
+PRE_ROUTING, 100 at POST_ROUTING) as their priority says, and see the packet as
+it is there; at PRE_ROUTING and LOCAL_OUT one below -200 sees every packet as
+`ct state invalid`, but for those that come in from `lo`, which have their flow
+from the way out. IPv6 fragments are put together, where that is done, before
+PRE_ROUTING, not at -400. `NFT_MSG_NEWRULE` needs
+`NLM_F_CREATE`, or `NLM_F_REPLACE` with a rule handle, and puts the rule last
+with `NLM_F_APPEND` and first without, or next to `NFTA_RULE_POSITION` or
+`NFTA_RULE_POSITION_ID`. A jump goes to an existing (`ENOENT`) regular
+(`EOPNOTSUPP`) chain. The jumps from a base chain go through at most 16 chains,
+itself included (`NFT_JUMP_STACK_SIZE`); a rule or element that makes them go
+further, or back into a chain, is `EMLINK` (`nft_chain_validate`).
 
-Adding an element that a set has is `EEXIST` with `NLM_F_EXCL` and otherwise
-nothing, one more than `NFTA_SET_DESC_SIZE` is `ENFILE`, and deleting one that is
-not there `ENOENT`. `NFT_MSG_DELSETELEM` without elements empties the set. A
-constant set that a rule looks into does not change (`EBUSY`).
+Jumps can also multiply the work for a packet: 16 chains with two jumps each to
+the next have 31 rules, of which a packet meets some 65000. Linux takes such a
+ruleset; NARF refuses it with `EMLINK`, in every namespace. At the end of a
+batch the most that a packet can cost at each hook is computed in one pass that
+looks at each chain and map once. A rule costs one and one for each expression,
+a look-up as much more as it takes steps in its set; a chain costs its rules and
+what each jumps to, of a verdict map the costliest element, and of a `goto` the
+costlier way. What is above meeting every rule in reach once may be 131072 at
+most, about a millisecond. A list without repeated jumps has nothing above that
+and loads at any length; the rulesets of Docker, firewalld and kube-proxy repeat
+only chains of a rule or two, once for each service and endpoint, which fits some
+26000 times for a rule that marks a packet. There is no sysctl for the bound.
 
-Rules are made of `payload` (IPv4 addresses, whole or their first bytes, and
-protocol, transport ports), `meta` (`len`, `iif`, `oif`, `iifname`, `oifname`,
-`l4proto`), `ct state`, `bitwise` masks, `cmp`, `range`, `lookup`, `counter` and
-verdicts. An expression, set kind (intervals, maps, timeouts, concatenations,
-anonymous sets, sets with expressions of their own) or operand size that would
-not be evaluated exactly as written is refused with `EOPNOTSUPP`; an interface's name may be compared with a shorter operand,
-which is the beginning of a name. A counter counts the packets that reach it. A
-rule that reads a port does not match a packet without a
-transport header; a packet too short for one still meets the other rules and
-the policy.
+Tables, chains, rules, sets and elements are charged to the memory cgroup of
+the task that makes them (`GFP_KERNEL_ACCOUNT`), and the bytes go back to it
+with the object, at the latest with the network namespace. Where a
+`memory.max` refuses a charge, `ENOMEM` for the batch's header is the only
+answer and nothing is changed (`nfnetlink_rcv_batch`).
+
+A rule is a list of expressions that work on 64 bytes of registers
+(`net/src/nft_expr.rs`): `immediate`, `payload` loads from the network and
+transport headers, `meta` (`length`, `protocol`, `iif`, `oif`, `iifname`,
+`oifname`, `nfproto`, `l4proto`), `ct state`, `bitwise` masks, `byteorder`,
+`cmp`, `range`, `lookup`, `counter`, `limit` and verdicts. Another expression
+that Linux has, or another key or operator, is refused with `EOPNOTSUPP`, an
+unknown name with `ENOENT`. An expression that reads what a packet has not,
+like the ports of a later fragment, does not match. A listing gives a rule's
+expressions, user data and counts back as they are; `NFT_MSG_GETRULE_RESET`
+sets the counts to zero.
+
+A set has keys of 1 to 64 bytes and may be anonymous, constant, a map or a
+verdict map, and hold ranges, each as the element where it begins and the one
+where it ends (`NFT_SET_ELEM_INTERVAL_END`). An element that is there already
+is an error only under `NLM_F_EXCL` or with other data (`EEXIST`); one that is
+not there cannot be deleted (`ENOENT`). Beginnings and ends go in one by one
+(`__nft_rbtree_insert`): it is `EEXIST` to begin a range within another, to end
+one behind or before the end of another, and to give a range again with another
+end. In an anonymous set a range may begin where the one before it has not been
+ended, which ends it there. The end that only says that nothing begins at zero is
+never an error. A set given again may have another size (`NFTA_SET_DESC_SIZE`)
+and policy, but no other keys, data or flags (`EEXIST`); more elements than its
+size are `ENFILE`. An anonymous set gets the first
+free name of its pattern, belongs to one rule (`EBUSY`) and goes with it; a
+batch that leaves one without a rule is `EINVAL`. A constant or anonymous set in
+use changes no more (`EBUSY`). Timeouts, sets that rules add to, objects,
+expressions of elements and ranges of concatenated keys are `EOPNOTSUPP`, and so
+are flowtables, stateful objects, tables with flags, chain counters and chains
+bound to a rule.
+
+A committed batch tells the members of `NFNLGRP_NFTABLES` in its namespace of
+each table, chain, rule, set and element that it made or deleted, in the order of
+its messages, and then of the new generation (`nf_tables_commit`; `nft monitor`).
+A table that is deleted goes from the inside out: its rules, each with its
+anonymous sets, its named sets, its chains and the table. An event is a
+`NFT_MSG_NEW*` or `NFT_MSG_DEL*` message with the port and the sequence number of
+the sender's message, zero for an element. A message with `NLM_F_ECHO` has its
+events sent to the sender too, before the acknowledgements. `NFTA_CHAIN_USE` and
+`NFTA_TABLE_USE` are those of the moment of the message, not of the batch's end,
+and so is `NFTA_RULE_POSITION`, which Linux takes from the committed chain.
+Events share a datagram up to 3776 bytes (`nft_commit_notify`); of one batch 4
+MiB are kept, and `ENOBUFS` tells the listeners when there were more. The groups
+of conntrack can be joined, and nothing is sent to them yet.
+
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
-`NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. Table and chain records
-carry the low 16 bits of their snapshot's generation in `nfgenmsg.res_id`.
-The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END` change a
-private copy of the ruleset, which replaces the ruleset at the end as one new
-generation. After an error in any of them, or without the end, nothing is
-changed. One batch is read at a time in a namespace, and one made for another
-generation (`NFNL_BATCH_GENID`) is `ERESTART`. The copy shares the chains, rules
-and sets that no message touches, packets take a lock only to read a pointer,
-and a replaced ruleset is freed by a later writer. Reading a long datagram gives
-way to other tasks every millisecond. A batch is answered with errors and
-acknowledgements only, that of its end once it was applied
-(`nfnetlink_rcv_batch`). Listing the ruleset creates no state for its
-namespace. Conntrack mutations plus unsupported
-nfnetlink subsystems return `EOPNOTSUPP`; Linux netlink does not grant ambient
-filter/NAT authority.
+`NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply, with the thread id and the name
+of the task that asks (`NFTA_GEN_PROC_PID`, `NFTA_GEN_PROC_NAME`). All records
+carry the low 16 bits of the generation they show in `nfgenmsg.res_id`.
+Conntrack mutations return `EOPNOTSUPP` and unknown nfnetlink subsystems
+`EINVAL`.
 
 Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
-the packet alone. A flow gets its entry when its first packet has passed
+the packet alone. For IPv6 a rule in a table of family `ip6` or `inet` has to
+read it. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
-or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP request, any other
-protocol. A TCP segment is held against the connection's windows
+or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP or ICMPv6 request,
+any other protocol. Multicast listener, neighbour and multicast router discovery
+have no flow and are `untracked` (`nf_conntrack_icmpv6_error`). A TCP segment is held against the connection's windows
 (`conntrack::tcp`, `tcp_in_window`: sequence numbers, acknowledgements with SACK
 blocks, scaled windows) and moves it through `tcp_conntracks`. One that is out of
 the window, or has no place in the connection's state, is of no flow: it changes
@@ -2078,28 +2320,33 @@ next segment; elsewhere in the window it stays, for a challenge ACK (RFC 5961),
 but no longer than `nf_conntrack_tcp_timeout_close` unless one comes. A SYN after
 the connection ended begins a new flow in its place. A connection that was open
 while nothing needed tracking goes on, by windows that its next segments tell
-(`nf_ct_tcp_fixup`).
+(`nf_ct_tcp_fixup`): a flow notes how often rules began to need it
+(`Filter::conntrack_starts`, `Nat::starts`).
 `nf_conntrack_tcp_be_liberal` lets segments out of the window be the
 connection's, as they are in a connection that was picked up in the middle until
 its windows are known; `nf_conntrack_tcp_ignore_invalid_rst` does so for a RST
 below what the peer acknowledged. `nf_conntrack_tcp_max_retrans` ACKs in a row
 or a closed window, and data without an acknowledgement, shorten the timeout to
 `nf_conntrack_tcp_timeout_max_retrans` and `_unacknowledged`.
-Where flows are tracked, received fragments are reassembled first, at
+Where IPv4 flows are tracked, received IPv4 fragments are reassembled first, at
 PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
 sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
 fragments meet only chains of a lower priority one by one, a raw socket's none.
 A packet is tracked once, at PRE_ROUTING or LOCAL_OUT priority -200, and carries
-its flow (`PktCtx::ct`, a `conntrack::CtRef`, Linux's `skb->_nfct`) through every
-later hook point and through loopback, where it is not tracked again. `ct state`
+its flow (`PktCtx::ct`, or `ct6` for IPv6, a `conntrack::CtRef`, Linux's
+`skb->_nfct`) through every later hook point and through loopback, where it is not
+tracked again. `ct state`
 is `established` for every packet of a flow whose responder answered and for
-every answer, `related` for an ICMP error to the sender of the packet of a known
-flow that it quotes (`nf_conntrack_inet_error`), `new` for any other packet of a
-flow, and `invalid` for a packet that carries none: in chains before tracking,
+every answer, `related` for an ICMP error, or a Redirect from the link, to the
+sender of the packet of a known flow that it quotes (`nf_conntrack_inet_error`,
+`nf_conntrack_icmpv6_redirect`), `new` for any other packet of a
+flow, and `invalid` for a packet that carries none: in chains before tracking
+unless it comes from loopback,
 where it may begin no flow, and where its transport header is no good
-(`tcp_error`, `udp_error`, `nf_conntrack_icmpv4_error`), which on the way in
-includes a wrong checksum unless `nf_conntrack_checksum` is 0. A checksum summed
-up here is not summed up again. Address translation leaves packets without a flow
+(`tcp_error`, `udp_error`, `nf_conntrack_icmpv4_error`,
+`nf_conntrack_icmpv6_error`), which on the way in includes a wrong checksum unless
+`nf_conntrack_checksum` is 0. The checksum of an IPv4 packet summed up here is not
+summed up again. Address translation leaves packets without a flow
 alone, and translates back only answers in the flow. The mapping is the flow's
 reply tuple, so a port or ICMP identifier is taken as long as the flow lasts and
 towards its peer alone (`get_unique_tuple`). Flows of one sender leave from one
@@ -2117,27 +2364,28 @@ stream, with the longer timeout and assured, once it goes on two seconds after i
 began and an answer was seen. A protocol without a tracker of its own, SCTP and
 GRE included, has the generic timeout. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
-namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
-`nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for
+namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, at boot
+sized by RAM as in `nf_conntrack_init_start`. That is `narf_lib::sysctl::conntrack::MAX`, one for
 all namespaces; the timeouts of each protocol and TCP state (`tcp_conntracks`)
 and the switches are the `Tunables` of `conntrack::of` that namespace, and end
 with it.
-When it is full the longest-idle entry of eight that may go makes room, and with
-none the packet is dropped where it is tracked, ahead of the filters
+When it is full the longest-idle entry of eight that may go makes room, then one of
+eight of the other version, and with none the packet is dropped where it is tracked, ahead of the filters
 (`early_drop`, `__nf_conntrack_alloc`). Assured flows do not go unless their TCP
 connection is ending (`tcp_can_early_drop`). Packets that begin one flow at once
-share it, from whichever side, but for TCP and ICMP, where the first to pass the
+share it, from whichever side, but for TCP, ICMP and ICMPv6, where the first to pass the
 filters begins it and the others are dropped. One that was translated in another
 way than the first has an entry of its own by its reply alone, for a second or
 until the answer (`nf_ct_resolve_clash`).
+`/proc/net/nf_conntrack` lists the flows as `ct_seq_show` does.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
 entries, and NAT mappings are stored independently for each id. Mutable
-operations require a live `Cap<NetfilterAdminCap, Invoke>` wrapped with the
-exact namespace id and explicit read/ruleset/conntrack/NAT operation rights;
-namespace membership, uid, and Linux ambient capability bits are not
-authority.
+operations require a `NetfilterAdminHandle` with the exact namespace id and
+explicit read/ruleset/conntrack/NAT operation rights: one that holds a live
+`Cap<NetfilterAdminCap, Invoke>`, or one made for a single request after the
+CAP_NET_ADMIN check above. Namespace membership and uid are not authority.
 
 Physical interfaces carry one owning network-namespace id. Moving an
 interface requires its live interface-bound `AdminHandle`; afterward namespace
@@ -2264,12 +2512,22 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` and
+`ENODEV`. An IPv6 active open (`connect6_start_in`) takes the same with
+`local_addr6`; its routes are those of `ipv6::route::find_on_in(ns, dst,
+device, flow)`, and without one it is `ENETUNREACH`, also for an unknown device and
+for a link-local peer without `oif`. `listen_on_in(ns, addr, port, backlog, oif)` and
 `listen6_on_in(ns, addr, port, backlog, oif)` publish an IPv4 or IPv6 listener
 with a device binding: only segments that arrive on that device
-(`handle_segment_on`, `handle_segment6_on`: `dif`) match it. Passive opens
-inherit that binding, and accept-queue selection stays within listeners with
-the same binding.
+(`handle_segment_on`, `handle_segment6_on`: `dif`) match it, and of two on one
+address the bound one takes them. Passive opens inherit that binding, are
+answered by the routes of that device only, and stay within the listeners on
+the same address with the same binding when they reach an accept queue. An IPv6
+connection from a link-local peer to an unbound listener is bound to the device
+its SYN arrived on. Connections are told apart by addresses, ports and bound
+device, so the same four on two devices are two connections.
+`set_bound_device(id, oif)` changes the binding of a listener or a connection;
+a connection takes a new route and next hop with it. `bound_device(id)` reads
+it, and `inet_diag` reports it as `idiag_if`.
 Passive-open children are bounded and owned until accepted: a listener
 holds at most `net.ipv4.tcp_max_syn_backlog` SYN-RECEIVED children
 (further SYNs are dropped for the peer to retransmit; no SYN cookies),
@@ -2378,8 +2636,11 @@ no echo replies, and
 reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
 destinations per namespace; the oldest makes room. An IPv6 TCP connection
-sends segments that fit it and its device's MTU, and sends those on their way
-again in the new size without counting a timeout (`tcp_v6_mtu_reduced`).
+sends segments that fit it and its device's MTU. Of those on their way it sends
+the ones that were longer again in the new size (`tcp_v6_mtu_reduced`): the
+connection is in the Loss state then, but with its window unchanged in segments,
+without an undo and without counting a timeout (`tcp_simple_retransmit`). A
+message whose MTU does not make its segments smaller changes nothing.
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -2432,7 +2693,9 @@ RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
 stack does not track are omitted and the socket ABI reports them as zero.
 Per-TCB transport controls are effective, not passive metadata:
-`TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline;
+`TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline
+(0, a socket that never set it, takes `net.ipv4.tcp_syn_retries`);
+`TCP_RTO_MAX_MS` / `TCP_RTO_MIN_US` bound the retransmission timeout;
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
@@ -2535,7 +2798,8 @@ off with `sk_err = ENETDOWN`); `recv(peek)` reports a pending `sk_err` first,
 then the head `PacketRecord` (`EAGAIN` when empty); `sendmsg(data, sockaddr)`
 is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
 `check_send(len, name)` is what they judge before they copy the data;
-`mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop`;
+`mc_add`/`mc_drop` are `packet_mc_add`/`packet_mc_drop` (at most 2340
+different memberships of a socket, `ENOBUFS`; Linux has no limit);
 `take_statistics`, `take_error`, `inq`, `poll_mask`, `readiness` (a durable
 cell set on every enqueue, error and device event), `set_filter`,
 `set_rcvbuf`, `with_opts` and `release` complete the surface.
@@ -2722,6 +2986,11 @@ encapsulations).
   takes SAs from the flow's or template's source, and only when there is none
   of these an SA for any source (`::`, `0.0.0.0`). A tunnel template without a
   source stands for the source of the route to its peer (`xfrm_get_saddr`).
+- **Routing** (`output::Way`, `xfrm_dst_lookup`). The packets of an SA are routed
+  by its addresses, the mark of `XFRMA_SET_MARK` (none without it), the type of
+  service of the packet inside, the SA's protocol, or UDP or TCP with the ports
+  of `XFRMA_ENCAP`, and out of the `link` of an xfrm interface. Those of a
+  transport mode SA are routed by their own addresses, protocol and ports.
   `states`, GETSA and `SADB_DUMP` list the newest first.
 - **Finding a policy** (`spd.rs`). A policy whose selector has at least as many
   bits of the local and of the remote address as `XFRMA_SPD_IPV4_HTHRESH` /
@@ -3066,7 +3335,7 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | device made by a program, with its counters | yes | `ENOMEM` |
 | network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
 | nftables table, chain, rule, set, element | yes | `ENOMEM` |
-| neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
+| list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
@@ -3083,6 +3352,8 @@ pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
 pub fn listen6_on_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize, oif: u32) -> Result<u32, ()>;
+pub fn bound_device(id: u32) -> u32;
+pub fn set_bound_device(id: u32, oif: u32);
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
 pub fn send_errno_sockc(id: u32, buf: &[u8],
@@ -3102,7 +3373,8 @@ pub enum TcpQueueIoctl { Inq, Outq, OutqNsd }
 pub fn queue_ioctl(id: u32, which: TcpQueueIoctl) -> Result<u32, i32>;
 pub fn take_sock_error(id: u32) -> i32;  // getsockopt(SO_ERROR); 0 = none
 pub fn release(id: u32);                 // socket closed: forget the TCB id
-pub fn signal_icmp_error_in(ns, local, lport, remote, rport,
+// `dif`: the device the error arrived on, 0 if that is not known.
+pub fn signal_icmp_error_in(ns, dif: u32, local, lport, remote, rport,
                             icmp_type: u8, icmp_code: u8, seq: u32);
 ```
 
@@ -3184,11 +3456,12 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
   outstanding.
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
-  the mark: `snd_nxt`, the send-buffer offset and `snd_high` return to the
-  segment's start, nothing enters the retransmit queue, no timer is armed and
-  the acknowledgement it carried stays owed. The connection registers on its
-  queue (`TxQueue::wait`) and stops. `Err(Dropped)` is treated as sent and
-  lost, as on an egress without the contract.
+  the mark: `snd_nxt` and the send-buffer offset return to the segment's
+  start, nothing enters the retransmit queue, no timer is armed and the
+  acknowledgement it carried stays owed. The connection registers on its
+  queue (`TxQueue::wait`) and stops. `Err(Dropped)` undoes the mark as well
+  and enters CWR; the next ACK sends the segment, or with nothing in flight
+  the probe timer.
 - `TxQueue::run_wakeups` resumes waiters once per wake (`tcp::core::tx_resume`).
   A connection that has waited `TX_WAIT_PROBE_NS` (10 ms) without a wake
   offers its segment again from the TCP timer tick.
@@ -3271,7 +3544,7 @@ hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
 `try_xmit_requeue` on the picked queue). If the device refuses it there and
 has not stopped its queue: a pure ACK stays owed and is retried from the
 delayed-ACK timer (`__tcp_send_ack`'s fallback); an RTO retransmission is
-retried after `min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast
+retried after `TCP_RESOURCE_PROBE_INTERVAL` (500 ms); SYN, FIN and fast
 retransmissions are covered by their retransmission timers; RST and non-TCP
 frames are dropped and counted. A refusal from a driver that stopped its
 queue is requeued in the qdisc (`dev_requeue_skb`). A run of the qdisc that
@@ -3310,11 +3583,114 @@ neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
 
-A TCP connection's retransmission limit counts consecutive timeouts without
-an advancing acknowledgment. An ACK that advances `SND.UNA` renews the retry
-budget, including when it acknowledges retransmitted data. The backed-off
-timer interval remains in effect until a usable RTT measurement arrives
-(RFC 6298 §3 and §5).
+### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
+
+The estimator is `tcp_rtt_estimator`: `RTO = SRTT + rttvar`, where `rttvar`
+follows four mean deviations up at once, comes down a quarter of the way per
+round trip and never goes under `tcp_rto_min_us` (200 ms). So the timeout is
+at least 200 ms above the round-trip time. Back-off doubles it up to
+`tcp_rto_max_ms` (120 s) and lasts until a usable RTT measurement arrives.
+
+`tcp_retransmit_timer` / `tcp_write_timeout` decide when to give up. The
+limits are times, not counts: a connection ends when its first unanswered
+retransmission is as old as `tcp_retries2` (15) retransmissions would take
+starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
+for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
+brought forward to it. After `tcp_retries1` (3) the route is looked up again
+and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
+up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+`tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
+that back off, and no more time than the latter take from the first SYN on; a
+SYN-ACK gets `tcp_synack_retries` (5). A handshake that
+resent its SYN starts with an unreduced `ssthresh`, and with a timeout of 3 s
+if no round trip could be measured.
+
+A connection has one transmit timer (`icsk_pending`, `recovery::XmitTimer`):
+the timeout, the tail loss probe and the RACK reordering window replace each
+other. The first segment in flight starts the timeout, later ones leave it.
+With SACK and `tcp_early_retrans` 3 or 4, and outside recovery, the probe
+replaces it (`tcp_schedule_loss_probe`): `2 * SRTT + 2 ms`, or
+`+ tcp_rto_min_us` for a lone segment, at most the time the timeout has left.
+`tcp_send_loss_probe` sends the next segment of new data if the peer's window
+takes it, whatever the congestion window and Nagle say, else the last segment
+sent, and never bytes that were not sent before. One probe is outstanding at
+a time; an ACK past the probed data without a D-SACK for it shows that the
+probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
+
+Congestion states are Linux's (`recovery::CaState`, reported as
+`tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and
+`tcp_fastretrans_alert` moves between them. The sender remembers every range
+the peer SACKed, at most 128, until SND.UNA passes it. The window comes down
+over a round trip (`tcp_cwnd_reduction`), to 717/1024 with CUBIC and to a half
+with NewReno. Past the threshold CUBIC opens it by at most half of what is
+acknowledged (`bictcp_update`).
+
+Every outstanding segment carries Linux's marks (`retransmit::OutSeg`: SACKed,
+lost, resent, ever resent). `recovery::in_flight` is `tcp_packets_in_flight`:
+what is sent, less what is SACKed or lost, and what was resent. Losses are
+found in three ways, and `tcp_xmit_retransmit_queue` then resends what is
+lost, oldest first, as far as the congestion window allows, ahead of new data.
+`SND.NXT` never goes back.
+
+Past 256 records, segments sent within an eighth of a round trip share one, up
+to 64 KiB, as they share an skb in Linux; past 1024 records all do. Such a
+record gives no RTT sample. RACK counts its age from the newest segment and the
+round trip of a delivered part from the oldest, so it never finds a loss early.
+
+- With SACK, RACK (`tcp_rack_detect_loss`): a segment is lost when one sent
+  after it arrived and it has been out for the round trip of the last
+  delivered segment and a reordering window. Each segment is judged by its own
+  age, resent ones too. The window is a quarter of the least round trip, one
+  step more after a D-SACK, and nothing in recovery or with `tcp_reordering`
+  (3) segments SACKed unless the connection has seen reordering. The timer runs
+  until the last segment that is only late is overdue. `tcp_recovery` bit 2
+  keeps the window fixed, bit 4 leaves the SACK count out.
+- Without SACK, as many duplicate ACKs as `tcp_reordering`, and then every ACK
+  that does not end the recovery, condemn the oldest segment
+  (`tcp_newreno_mark_lost`). Each duplicate ACK takes one segment out of
+  flight.
+- A timeout condemns everything not SACKed, except what RACK would call recent
+  (`tcp_timeout_mark_lost`). If the oldest segment was SACKed the receiver has
+  dropped what it held, and all of it counts as lost.
+
+A segment that is still in the transmit queue of its device is not resent
+(`skb_still_in_host_queue`); the connection goes on when the device has sent
+some of what it holds. A device without `TxBackpressure` does not tell. The
+bytes are counted for the connection, not for each segment, so a second after a
+segment was given to the device it counts as sent.
+
+A segment the local queue or device drops puts the connection in CWR
+(`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
+It was not sent: new data stays unsent and a retransmission stays to be
+resent, until the next ACK, or with nothing in flight the probe timer. A device
+that is down or has no carrier is no such case (`noop_qdisc`, `NET_XMIT_CN`):
+the segment counts as sent and is repaired with back-off.
+
+With `tcp_frto` the sender first tests after a timeout whether it was
+spurious (`tcp_process_loss`): the first ACK that advances is answered with
+new data, and an ACK of data that was never resent ends the recovery. That,
+an echoed timestamp from before the retransmission, or a D-SACK for every
+retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
+
+The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
+`tcp_dsack` is 0: data below `RCV.NXT`, or the first range held out of order
+that a segment overlaps. It is the first SACK block of the next segment sent,
+and of no other. The blocks after it are ranges the receive buffer holds; data
+dropped for want of a window is not SACKed. The ACK for data that fills a gap,
+or part of one, is not delayed.
+
+`tcp::mib` counts these events per network namespace under Linux's names;
+`/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
+counts nothing.
+
+When the peer closes its window over data in flight, the retransmissions are
+its window probes: they back off, count as no timeout, and end the connection
+only after `2 * tcp_rto_max_ms` without any ACK. With nothing in flight the
+probe timer asks for the window (`tcp_probe_timer`): after one timeout, at
+least 200 ms, then after twice that and so on up to `tcp_rto_max_ms`. Any ACK
+starts the count again; `tcp_retries2` probes without one, the orphan's limit,
+or `TCP_USER_TIMEOUT` since the first probe end the connection. If data fits
+the window when the timer fires, the data is the probe (`tcp_write_wakeup`).
 
 ### Receive batches
 
@@ -3586,9 +3962,11 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
   (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
-  lists follow to the link while up, promiscuity / allmulti changes made
-  while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and
-  carrier down (not with `BRIDGE_BINDING`).
+  lists follow to the link while up (`vlan_dev_set_rx_mode`), promiscuity and
+  allmulti also while down (`vlan_dev_change_rx_flags`); stop takes the lists
+  off and carrier down (not with `BRIDGE_BINDING`). A device that goes gives
+  its promiscuity and allmulti references back (`vlan_dev_uninit`). A link that
+  is in the middle of another change is told later (`rx_mode::defer_busy`).
 - MTU above the link's: `ERANGE` (`vlan_dev_change_mtu`). An invalid new
   address: `EADDRNOTAVAIL`.
 - The link's events (`vlan_device_event` on the netdev notifier chain,
@@ -3646,15 +4024,16 @@ info "bonding" with firmware version 2. A bond never changes its namespace
 its slaves and unregister it.
 
 Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
-`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `alb`.
+`monitor`, `options`, `netlink`, `sysfs`, `proc`, `ad`, `arp`, `alb`.
 
 - Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
   spinlock over the parameters and slaves, never held over a transmit, an
   interface setter, a notifier or the proc and sysfs hooks. Works
-  (`mii_work`, `mcast_work`) run on the bond's own ordered workqueue, only
-  try rtnl and come back after a jiffy; a pending work holds a reference on
-  its bond, and none is queued once the bond is closed. A workqueue is
-  never freed: a new bond takes the one of a bond that is gone.
+  (`mii_work`, `arp_work`, `alb_work`, `ad_work`, `mcast_work`) run on the
+  bond's own ordered workqueue, only try rtnl and come back after a jiffy; a
+  pending work holds a reference on its bond, and none is queued once the
+  bond is closed. A workqueue is never freed: a new bond takes the one of a
+  bond that is gone.
 - `DeviceControl::configure` of a bond or MACsec device does not wait for
   `rtnl_lock`: a receive mode comes from the receive path or with a lock
   held. It tries rtnl; while another owner has it, or the device is being
@@ -3692,18 +4071,24 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   each option's names, range, modes and state. -EINVAL for a value outside
   it, -EACCES in a mode that has no such option, -ENOTEMPTY with slaves,
   -EBUSY while up, -EPERM for a delay without `miimon`; netlink answers
-  -ERANGE for an attribute shorter than its type. Not implemented, and
-  therefore -EOPNOTSUPP after those checks unless set to what the bond does
-  anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
-  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`, `arp_missed_max`),
-  LACP (`lacp_active` off, `lacp_rate` fast, `lacp_strict`,
-  `coupled_control` off, `broadcast_neighbor`, `ad_select`,
-  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`) and the
-  learning packets of `lp_interval`.
+  -ERANGE for an attribute shorter than its type.
 - Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
   up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
   and `peer_notif_delay` count its rounds. The up delay is ignored while no
   slave is usable. With `miimon` 0 a slave's link always counts as up.
+- ARP and NS monitor (`arp`, `bond_arp_monitor`, every `arp_interval` ms, in
+  balance-rr, active-backup, balance-xor and broadcast): takes the place of
+  the MII monitor, each switching the other off. ARP requests go to up to 16
+  `arp_ip_target`, neighbour solicitations to up to 16 `ns_ip6_target`, with
+  the source address and VLAN tags of the route to the target, or from no
+  address without a route; a target behind another device is skipped. In
+  active-backup the active slave sends them and goes down after
+  `arp_missed_max` and a half intervals without a frame; without an active
+  slave the others probe in turn and the first that gets an answer takes
+  over. In the other modes every slave probes. `arp_validate` counts, on the
+  active slave, only answers of a target to an address of the bond, and on a
+  backup the probes of the active slave (`filter`: any ARP or IPv6 frame);
+  with `arp_all_targets` "all" the target silent for longest decides.
 - Active slave (`bond_select_active_slave`): the primary by
   `primary_reselect`, else the current one, else the first of the highest
   priority, else the one whose up delay ends first. A change moves the
@@ -3722,23 +4107,69 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Transmit: balance-rr gives each slave `packets_per_slave` frames in turn
   (0: at random) and IGMP to the active one; active-backup the active slave;
   balance-xor and 802.3ad hash by `xmit_hash_policy` over the slaves that
-  can transmit; broadcast every slave; balance-tlb and balance-alb the slave
-  that sent least, or by hash with `tlb_dynamic_lb` 0. A slave's `queue_id`
+  can transmit; broadcast every slave. A slave's `queue_id`
   takes the frames of that transmit queue. Offloads are the slaves'
   intersection; one the chosen slave lost since is done in software.
 - Receive (`bond_handle_frame`): a frame goes on as the bond's, with its
   VLAN tag. On an inactive slave a link-local one (LLDP) stays with the
   slave (`RxHandlerResult::Pass`) and the rest reaches only packet sockets
   bound to the slave (`RxHandlerResult::Exact`), unless `all_slaves_active`.
-- Carrier while a slave's link is up; 802.3ad needs `min_links` of them.
-  Speed is the sum over the slaves that transmit, in broadcast the lowest.
-- 802.3ad does not negotiate yet: LACPDUs are checked and consumed, none is
-  sent. balance-alb does not balance received traffic yet.
-- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
-  and `/proc/net/bonding/<bond>`, which only the bond's network namespace
-  has, report the state in Linux's formats. The
-  files `ad_actor_*`, `ad_partner_*` and `ad_user_port_key` read empty
-  without CAP_NET_ADMIN.
+- Carrier while a slave's link is up; 802.3ad needs an active aggregator
+  with `min_links` enabled ports (`lacp_strict`: that collect and
+  distribute). Speed is the sum over the slaves that transmit, in broadcast
+  the lowest.
+- 802.3ad (`ad`, `bond_3ad.c`): each slave is a port and lends the bond one
+  aggregator. While the bond is up the receive, periodic, selection, mux,
+  transmit and churn machines run every 100 ms, and the receive machine for
+  each LACPDU. LACPDUs are 124 byte frames from the slave's own address to
+  01:80:c2:00:00:02, at most one per 300 ms, every 1 s or 30 s as the partner
+  asks (`lacp_active` off: only to a partner that is active). A partner times
+  out after 3 s (`lacp_rate` fast) or 90 s. A port of a partner that does not
+  answer is an aggregator of its own; one of them is used. `ad_select`
+  chooses the active aggregator: `stable` (kept until it has no port or
+  partner), `bandwidth`, `count`, `actor_port_prio`. Only its ports, once
+  they distribute, transmit; with `coupled_control` off a port collects
+  before it distributes. `broadcast_neighbor` sends ARP and IPv6 neighbour
+  discovery on all of them. `ad_actor_system`, `ad_actor_sys_prio` and
+  `ad_user_port_key` are the actor's identity. A marker PDU is answered on
+  the slave it came in on; other slow protocols are not touched.
+- balance-tlb and balance-alb (`alb`, `bond_alb.c`): the active slave has the
+  bond's address, each other slave its own (in balance-tlb the hardware of
+  every slave takes the bond's), and a change of the active slave exchanges
+  them. Unicast IP other than neighbour discovery is balanced: 256 entries by
+  transmit hash (balance-alb: by destination address) each keep a slave, the
+  one with the largest gap between speed and load, for 10 s; with
+  `tlb_dynamic_lb` 0 the hash picks the slave. The rest goes through the
+  active slave, and a frame on another one has that one's source address.
+  Learning packets go out every `lp_interval` s.
+- balance-alb also balances what it receives: ARP replies of the bond name
+  the slave chosen for the client (one of 256 by address) and are repeated
+  when that changes, 2 s after an ARP request of the bond (which teaches all
+  stations the active slave's address), and when a slave comes or goes. The
+  active slave is promiscuous for 10 s for the address of one that failed. A
+  frame for a slave's address goes up with the bond's. The clients in a VLAN
+  that leaves the bond are forgotten (`bond_alb_clear_vlan`).
+- A slave's own options come in its `IFLA_INFO_SLAVE_DATA`
+  (`bond_slave_changelink`): `queue_id`, `prio` (balance-tlb, balance-alb,
+  active-backup; chooses the active slave again unless there is a primary)
+  and `actor_port_prio` (802.3ad: its port's priority). A link message of a
+  slave has `IFLA_INFO_SLAVE_KIND` "bond" and `bond_fill_slave_info`'s state,
+  link, failure count, address, options and LACP states. The flags have
+  `IFF_MASTER` for a bond and `IFF_SLAVE` for its slaves.
+- Ioctls (`ioctl`, any socket): `SIOCBONDENSLAVE`, `RELEASE`, `SETHWADDR`,
+  `CHANGEACTIVE` (`CAP_NET_ADMIN`), `SLAVEINFOQUERY` and `INFOQUERY`, also
+  under their old `SIOCDEVPRIVATE` numbers, and `SIOCGMIIPHY` / `SIOCGMIIREG`,
+  where a bond is PHY 0 with only the link bit. `SIOCBOND*` on a device that
+  is no bond is -EOPNOTSUPP.
+- `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`),
+  `/sys/class/net/<slave>/bonding_slave/*` (`BOND_SLAVE_SYSFS_ATTRS`, there
+  while the device is a slave: `install_slave_sysfs_hook`) and
+  `/proc/net/bonding/<bond>`, which only the bond's network namespace has,
+  report the state in Linux's formats; sysfs
+  and procfs show the LACP identities of both ends to a reader with
+  `CAP_NET_ADMIN` only, and so does netlink for the actor's settings
+  (`RtnlSlaveOps::admin_info`). `RTM_GETSTATS` has the LACPDU and marker
+  counters of an 802.3ad bond and of each slave (`bond_fill_linkxstats`).
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 
@@ -3778,6 +4209,75 @@ it); both default to 0, no limit, as on Linux. All tables together learn at
 most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
 groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
 260 s; one more group turns snooping off.
+
+### Bridge ports (`bridge::port`, Linux `br_setport`)
+
+`ip link set <port> type bridge_slave <options>` sets the options of a bridge
+port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
+`br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
+`guard`, `root_block`, `fast_leave` (a leave always ends a membership at once),
+`learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
+The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
+`mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their
+default. Errnos are Linux's: -ERANGE for a cost outside 1..65535, a priority
+above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
+STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
+cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
+identifier is the priority in the upper 6 bits and the number in the lower 10.
+A bridge that was given no address has the lowest one of its ports; before the
+first one joins, its identifier has none. The bridge holds a promiscuity and an
+allmulti reference on a port while it is one, and the driver takes every frame.
+LINUX-GAP: a driver that does not look at the receive mode does not; of those,
+r8152 filters by its own address, so a port on it hears BPDUs but no frame for a
+station behind the bridge. A device that is not Ethernet or has no valid address
+cannot be a port (-EINVAL), nor can a bridge (-ELOOP). A port whose device goes
+away waits at most 100 ms for rtnl: closing the files of a dead task may leave
+nothing to yield to its holder. Without it no NETDEV_CHANGEUPPER is sent.
+
+Frames to the reserved group addresses 01-80-C2-00-00-0X are not forwarded; the
+port's own stack gets them (802.1X, LLDP). BPDUs are forwarded while STP is off,
+`group_fwd_mask` names others to forward (-EINVAL for BPDUs, pause frames and
+LACPDUs), and pause frames are dropped.
+
+### Spanning tree (`bridge::stp`, Linux `br_stp.c`, `br_stp_if.c`, `br_stp_timer.c`)
+
+One state machine (`Stp`) decides the states of the ports, with and without
+STP. A port without a link, or of a bridge that is down, is disabled: it forgets
+what it learned and its multicast groups, and the root and designated ports are
+chosen again. With a link it is listening, learning and forwarding, each for the
+forward delay; without STP it forwards at once. The bridge has carrier while a
+port forwards. Every change of a port's state is told in a link message of the
+bridge family, and so is its end, also when its device goes away.
+
+With `stp_state 1` the bridge sends BPDUs from its designated ports every hello
+time and after a better one came in, one a second and port at most
+(`BR_HOLD_TIME`), takes part in the election of the root, passes changes of the
+topology on (TCN) and ages addresses faster meanwhile. A blocked port takes over
+when the BPDUs it hears are older than the maximum age or the root port loses
+its link. `guard` disables a port that hears a BPDU until its link comes back;
+a `root_block` port that hears a better root listens, and forwards again after
+twice the forward delay without one. `stp_state 0` leaves blocked ports as they
+are until their BPDUs are too old, as Linux does. `hello_time` (1 to 10 s),
+`max_age` (6 to 40 s) and, while STP runs, `forward_delay` (2 to 30 s) are
+-ERANGE outside these limits. One kernel timer, armed for the earliest deadline,
+serves all bridges. There is no user space STP (`/sbin/bridge-stp`,
+`IFLA_BR_STP_MODE`).
+
+`bridge link` works too (`netlink_route::bridge`): `RTM_GETLINK` of the bridge
+family dumps the ports (`br_fill_ifinfo`: `IFLA_PROTINFO`, and with
+`RTEXT_FILTER_BRVLAN` the VLAN a port joined with), `RTM_SETLINK` sets the same
+options from `IFLA_PROTINFO`, or a state from one that is not nested
+(`br_setlink`), and each change is told to `RTNLGRP_LINK`
+(`br_ifinfo_notify`). `self`, the switch inside a NIC, is -EOPNOTSUPP, whatever
+its `IFLA_BRIDGE_MODE`, as no driver has one. So are changes of a port's VLANs,
+`RTM_DELLINK` of this family included: NARF keeps one VLAN per port.
+
+`/sys/class/net/<port>/brport/` has the options and the state of a port
+(`br_sysfs_if.c`) with a link `bridge`, and the bridge's `brif/` a link to it by its
+visible name;
+options NARF does not have get no file. A write needs CAP_NET_ADMIN, takes a
+number as `simple_strtoul` does (-EINVAL without a digit) and has the limits of
+the netlink option. The bridge's own directory `bridge/` is missing.
 
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
@@ -3872,7 +4372,7 @@ own code with the driver's observable behaviour.
   `device::encap_rcv_v4` / `encap_rcv_v6`, called by `udp_sock::deliver_in`
   and `ipv6_stack::handle_udp6` before the socket table (Linux
   `encap_rcv`); a route back into a `wireguard` device is -ELOOP.
-  `fwmark` is stored and reported; NARF has no policy routing.
+  `fwmark` marks the outer packets, and the rules lead them by it.
 - *Data path*: transmit routes by allowed IPs (no peer: tx error; no
   endpoint: tx error), stages at most 128 packets per peer while a
   handshake runs, pads to 16 under the MTU and encrypts with no device
@@ -4534,8 +5034,8 @@ References (public-only, all IETF documents):
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
   otherwise), sends a message above the path MTU in fragments (with
   `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
-  `EMSGSIZE`; `Icmp6Mtu`: from `IPV6_PMTUDISC_PROBE` on the device's MTU counts
-  and not the path's),
+  `EMSGSIZE`; `Icmp6TxOpts::device_mtu`: from `IPV6_PMTUDISC_PROBE` on the device's
+  MTU counts and not the path's),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one
@@ -4633,13 +5133,30 @@ References (public-only, all IETF documents):
   `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
   it is given, and its prefix gets an on-link route (metric 256 or
   IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
-  it (`check_cleanup_prefix_route`); there is none with `IFA_F_NOPREFIXROUTE`,
-  or beside a route that somebody else installed for the prefix and interface.
+  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it;
+  there is none with `IFA_F_NOPREFIXROUTE`, or beside a route that somebody else
+  installed for the prefix and interface.
   There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
   where `accept_dad` is below 1 for the device and for `all`; 2 is as 1. The
   end of a detection, and an autoconfigured address that needs none, is
   announced to `RTNLGRP_IPV6_IFADDR`. Expired routes leave within 30 s
   (`ip6_rt_gc_interval`).
+- A device that is set down loses its IPv6 routes, neighbours, routers and
+  addresses (`addrs::device_down`, `addrconf_ifdown`), which RTM_DELROUTE and
+  RTM_DELADDR announce. One of several next hops out of it stays, marked
+  RTNH_F_DEAD, while another one's device is up, and takes no flow until its own
+  is. Where `net.ipv6.conf.{all,<dev>}.keep_addr_on_down` is above 0 (the one for
+  all decides unless it is 0), the addresses without an end stay, but for
+  link-local ones, and are tentative. When the device is up (`addrs::device_up`)
+  the prefixes of these are on the link again, their duplicate address detection
+  starts anew unless they came with `IFA_F_NODAD`, and a link-local address that
+  went is made again from the MAC where `addr_gen_mode` is 0. Once duplicate
+  address detection lets a link-local address into use, one Router Solicitation
+  asks for the routes and prefixes that went, where `accept_ra` is set. A request
+  that gives an address to a device that is down makes no route. The routes out of
+  a device without carrier are shown with RTNH_F_LINKDOWN, and go unused only where
+  `net.ipv6.conf.<dev>.ignore_routes_with_linkdown` is set; a write to that for all
+  reaches every device (`addrconf_fixup_linkdown`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

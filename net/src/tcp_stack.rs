@@ -42,15 +42,16 @@ pub use crate::tcp::core::fin_wait2_timeout_ns;
 pub use crate::tcp::core::{
     accept, at_urgent_mark, close, close_linger, close_linger_wait, connect, connect6_errno_in,
     connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
-    connect_start_in, connect_status, connect_wait, endpoints, endpoints6, getsockopt_cong,
-    getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending, listen_in, listen_on_in,
-    lookup_tcb, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
+    connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints, endpoints6,
+    getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending,
+    listen_in, listen_on_in, lookup_tcb, loopback_handshake_passes, loopback_is_hooked,
+    poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
     recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno, set_oobinline,
     setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg, take_sock_error,
     tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK,
     TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2,
-    TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_SYNCNT, TCP_THIN_DUPACK,
-    TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
+    TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS, TCP_RTO_MIN_US,
+    TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};
@@ -696,10 +697,7 @@ fn dispatch_l3_proto(
             handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), &eth, csum);
         }
         ETHERTYPE_IPV6 => {
-            // The IPv6 stack resolves its namespace from the iface name
-            // (`iface::lookup`, as in `handle_tcp6`/`handle_udp6`), so the
-            // arm passes the same `iface_name.unwrap_or("")` the IPv4 arm
-            // uses. A unicast packet whose destination is not assigned
+            // A unicast packet whose destination is not assigned
             // to this node is transit, mirroring the IPv4
             // `deliver_locally_in` gate in `handle_ipv4` — without it
             // the host would answer Echo Requests addressed to other
@@ -716,12 +714,18 @@ fn dispatch_l3_proto(
             // yet; switching the arm once #2038 lands is a one-line
             // follow-up.
             if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame_csum(iface_name.unwrap_or(""), body, csum.l4);
+                let iface = iface_name.unwrap_or("");
+                let _ = crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, body, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6(net_ns_id, iface_name.unwrap_or(""), body);
+                let _ = crate::ip_forward::try_forward6_csum(
+                    net_ns_id,
+                    iface_name.unwrap_or(""),
+                    body,
+                    csum.l4,
+                );
             }
         }
         _ => {}
@@ -935,7 +939,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                 handle_martian(why, iface_in, eth, src, dst);
                 return;
             }
-            if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {
+            if !reverse_path_ok(net_ns_id, iface_in, decided, ctx.mark) {
                 RP_FILTER_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
@@ -947,6 +951,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                     net_ns_id,
                     iface_in,
                     decided,
+                    ctx.mark,
                     csum.rx_queue,
                     ctx.frag_max_size,
                     ctx.ct.clone(),
@@ -1001,14 +1006,15 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
 /// `IPReversePathFilter`).
 pub static RP_FILTER_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// `fib_validate_source` for a packet from `src` that arrived on
-/// `iface_in`. With the device's `rp_filter` mode at 0 every source passes.
+/// `fib_validate_source` for `packet`, which arrived on `iface_in`. With the
+/// device's `rp_filter` mode at 0 every source passes.
 /// Strict (1): the best route back to `src` must leave through `iface_in`.
 /// Loose (2 and above, `rpf == 1` being the only strict test): a route
 /// back must exist. Loopback and the unspecified source (DHCP, which
-/// `ip_route_input_slow` sends to `brd_input` unvalidated) are not checked.
-fn reverse_path_ok(net_ns_id: u64, iface_in: &str, src: [u8; 4]) -> bool {
-    if iface_in.is_empty() || iface_in == "lo" || src == [0; 4] {
+/// `ip_route_input_slow` sends to `brd_input` unvalidated) are not checked. The
+/// packet's `mark` counts where `src_valid_mark` says so (`IN_DEV_SRC_VMARK`).
+fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> bool {
+    if iface_in.is_empty() || iface_in == "lo" || packet[12..16] == [0; 4] {
         return true;
     }
     let mode = narf_lib::sysctl::ipv4::rp_filter_mode(iface_in);
@@ -1017,14 +1023,22 @@ fn reverse_path_ok(net_ns_id: u64, iface_in: &str, src: [u8; 4]) -> bool {
     }
     // `fib_lookup` alone: a packet that comes in takes no part in the choice
     // between equal default routes (`fib_select_default`).
-    let flow = crate::route::Flow4 {
-        input: true,
-        ..crate::route::Flow4::to(net_ns_id, crate::ipv4::Ipv4Addr(src))
+    let flow = crate::route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    // A rule can tell the way back of a packet that is passed on by the device
+    // it is to leave by.
+    let onward = crate::route::has_rules_in(net_ns_id)
+        && !crate::ip_local::deliver_locally_in(net_ns_id, flow.dst.0);
+    let out = onward.then(|| crate::route::lookup_raw(&flow)).flatten();
+    let marked = mark != 0 && narf_lib::sysctl::ipv4::src_valid_mark(iface_in);
+    let back = crate::route::Flow4 {
+        mark: if marked { mark } else { 0 },
+        ..flow.reversed(out.as_ref().map(|alias| alias.route.iface.as_str()))
     };
-    match crate::route::lookup_raw(&flow) {
+    match crate::route::find(&back) {
         // `last_resort`: no route back fails both modes.
-        None => false,
-        Some(alias) => mode != 1 || alias.route.iface == iface_in,
+        Err(_) => false,
+        // `fib_info_nh_uses_dev`: any of its next hops will do.
+        Ok(alias) => mode != 1 || alias.leaves_by(iface_in),
     }
 }
 
@@ -1201,9 +1215,11 @@ pub fn signal_icmp_error(
     );
 }
 
+/// `dif` is the device the error arrived on, 0 if that is not known.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
+    dif: u32,
     local_addr: [u8; 4],
     local_port: u16,
     remote_addr: [u8; 4],
@@ -1214,6 +1230,7 @@ pub fn signal_icmp_error_in(
 ) {
     crate::tcp::core::signal_icmp_error_in(
         net_ns_id,
+        dif,
         remote_addr,
         remote_port,
         local_addr,
@@ -1310,22 +1327,12 @@ pub(crate) fn nf_tx_filter_csum_in(
     ipv4_packet: &mut [u8],
     csum_partial: bool,
 ) -> crate::netfilter::Verdict {
-    let v = nf_tx_hooks(net_ns_id, iface_out, ipv4_packet, csum_partial, None);
-    // IPsec output: a packet an outbound policy covers leaves transformed.
-    if v == crate::netfilter::Verdict::Accept && crate::xfrm::active() {
-        let mtu = iface::lookup_in(net_ns_id, iface_out).map_or(0, |d| d.mtu);
-        if crate::xfrm::output::local_out(net_ns_id, ipv4_packet, mtu)
-            == crate::xfrm::output::Out::Consumed
-        {
-            return crate::netfilter::Verdict::Stolen;
-        }
-    }
-    v
+    nf_tx_filter_ct_in(net_ns_id, iface_out, ipv4_packet, csum_partial, None)
 }
 
-/// LOCAL_OUT and POST_ROUTING of [`nf_tx_filter_in`], without IPsec after them. `ct`
-/// is the flow that the packet is known to be of, if any.
-pub(crate) fn nf_tx_hooks(
+/// [`nf_tx_filter_csum_in`] for a packet that is known to be of the flow `ct`, if
+/// any (`nf_ct_attach`).
+pub(crate) fn nf_tx_filter_ct_in(
     net_ns_id: u64,
     iface_out: &str,
     ipv4_packet: &mut [u8],
@@ -1347,14 +1354,26 @@ pub(crate) fn nf_tx_hooks(
         }
         ctx.ct
     };
-    let mut ctx = crate::netfilter::PktCtx::new_ipv4(
-        crate::netfilter::HookPoint::PostRouting,
-        "",
-        iface_out,
-        ipv4_packet,
-    )
-    .with_net_ns(net_ns_id)
-    .with_conntrack(ct);
-    ctx.csum_partial = csum_partial;
-    crate::netfilter::nf_dispatch(&mut ctx)
+    let v = {
+        let mut ctx = crate::netfilter::PktCtx::new_ipv4(
+            crate::netfilter::HookPoint::PostRouting,
+            "",
+            iface_out,
+            ipv4_packet,
+        )
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
+        ctx.csum_partial = csum_partial;
+        crate::netfilter::nf_dispatch(&mut ctx)
+    };
+    // IPsec output: a packet an outbound policy covers leaves transformed.
+    if v == crate::netfilter::Verdict::Accept && crate::xfrm::active() {
+        let mtu = iface::lookup_in(net_ns_id, iface_out).map_or(0, |d| d.mtu);
+        if crate::xfrm::output::local_out(net_ns_id, ipv4_packet, mtu)
+            == crate::xfrm::output::Out::Consumed
+        {
+            return crate::netfilter::Verdict::Stolen;
+        }
+    }
+    v
 }

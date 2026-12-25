@@ -28,6 +28,7 @@
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
+//! | `conf/{all,<dev>}/src_valid_mark` | `net::tcp_stack` `reverse_path_ok`  |
 //! | `conf/{all,<dev>}/accept_local` | `net::ip_local::martian`, ARP input |
 //! | `conf/{all,<dev>}/route_localnet` | ditto                                |
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
@@ -39,10 +40,15 @@
 //! | `ipv6/conf/<dev>/accept_redirects` | `net::ipv6::ndp::on_redirect`      |
 //! | `ipv6/conf/{all,<dev>}/accept_dad` | `net::ipv6::addrs`: DAD off where both are below 1 (2 is as 1) |
 //! | `ipv6/conf/<dev>/dad_transmits` | ditto, how many probes DAD sends      |
+//! | `ipv6/conf/{all,<dev>}/keep_addr_on_down` | ditto, when a device is set down |
+//! | `ipv6/conf/<dev>/ignore_routes_with_linkdown` | `net::ipv6::route` lookups |
 //!
 //! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
 //! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
 //! reaches every device's value, as `addrconf_disable_ipv6` does).
+//! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
+//! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
+//! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
@@ -57,6 +63,15 @@
 //! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket          |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
+//! | `tcp_retries1`, `tcp_retries2` | `net::tcp::recovery` retransmit timer  |
+//! | `tcp_early_retrans`            | ditto, tail loss probes                |
+//! | `tcp_frto`                     | ditto, spurious timeouts               |
+//! | `tcp_recovery`, `tcp_reordering`, `tcp_max_reordering` | ditto, RACK    |
+//! | `tcp_dsack`                    | `net::tcp::core` D-SACKs sent          |
+//! | `tcp_orphan_retries`           | `net::tcp::recovery` retransmit timer  |
+//! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
+//! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
+//! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
@@ -155,8 +170,13 @@ static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 // Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
 // bound), so it lives in `narf_lib::sysctl` like the knobs above.
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
-static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
-static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
+// Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
+pub use narf_lib::sysctl::ipv4::{
+    TCP_DSACK, TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING,
+    TCP_ORPHAN_RETRIES, TCP_RECOVERY, TCP_REORDERING, TCP_RETRIES1, TCP_RETRIES2, TCP_RTO_MAX_MS,
+    TCP_RTO_MIN_US, TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES,
+    TCP_THIN_LINEAR_TIMEOUTS,
+};
 // Consulted by the TCP option layer in `narf-net`, so these live in
 // `narf_lib::sysctl` for the same reason the ICMP and forwarding knobs do.
 pub use narf_lib::sysctl::ipv4::TCP_SACK;
@@ -164,7 +184,6 @@ pub use narf_lib::sysctl::ipv4::TCP_TIMESTAMPS;
 pub use narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING as TCP_WSCALE;
 static TCP_ECN: AtomicU32 = AtomicU32::new(2);
 static TCP_NO_METRICS_SAVE: AtomicU32 = AtomicU32::new(0);
-static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
 // tcp_rmem: min / default / max (bytes)
 static TCP_RMEM_DEFAULT: AtomicU32 = AtomicU32::new(131072);
 // The maxima bound the TCP stack's buffer autotuning, so they live where
@@ -189,6 +208,7 @@ use narf_lib::sysctl::ipv4::{
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
 use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
+use narf_lib::sysctl::multipath;
 static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
@@ -759,6 +779,18 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/all/src_valid_mark",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/conf/default/src_valid_mark",
+        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "net/ipv4/conf/all/accept_local",
         read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL, s)),
@@ -894,13 +926,101 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_synack_retries",
         read: || read_atomic(&TCP_SYNACK_RETRIES),
-        write: Some(|s| write_atomic(&TCP_SYNACK_RETRIES, s)),
+        // `proc_dou8vec_minmax` with no extras — the full u8 range.
+        write: Some(|s| write_u8_minmax(&TCP_SYNACK_RETRIES, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_retries1",
+        read: || read_atomic(&TCP_RETRIES1),
+        write: Some(|s| write_u8_minmax(&TCP_RETRIES1, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_retries2",
+        read: || read_atomic(&TCP_RETRIES2),
+        write: Some(|s| write_u8_minmax(&TCP_RETRIES2, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_orphan_retries",
+        read: || read_atomic(&TCP_ORPHAN_RETRIES),
+        write: Some(|s| write_u8_minmax(&TCP_ORPHAN_RETRIES, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_syn_linear_timeouts",
+        read: || read_atomic(&TCP_SYN_LINEAR_TIMEOUTS),
+        // `extra2 = &tcp_syn_linear_timeouts_max` (`MAX_TCP_SYNCNT`).
+        write: Some(|s| write_u8_minmax(&TCP_SYN_LINEAR_TIMEOUTS, s, 0, 127)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_early_retrans",
+        read: || read_atomic(&TCP_EARLY_RETRANS),
+        // `extra2 = SYSCTL_FOUR`.
+        write: Some(|s| write_u8_minmax(&TCP_EARLY_RETRANS, s, 0, 4)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_recovery",
+        read: || read_atomic(&TCP_RECOVERY),
+        write: Some(|s| write_u8_minmax(&TCP_RECOVERY, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_dsack",
+        read: || read_atomic(&TCP_DSACK),
+        write: Some(|s| write_u8_minmax(&TCP_DSACK, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_reordering",
+        read: || read_atomic(&TCP_REORDERING),
+        // `extra2 = &sysctl_tcp_max_reordering`.
+        write: Some(|s| {
+            let max = TCP_MAX_REORDERING.load(Ordering::Relaxed);
+            write_u8_minmax(&TCP_REORDERING, s, 1, max)
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_max_reordering",
+        read: || read_atomic(&TCP_MAX_REORDERING),
+        write: Some(|s| write_u8_minmax(&TCP_MAX_REORDERING, s, 1, i32::MAX as u32)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_frto",
+        read: || read_atomic(&TCP_FRTO),
+        write: Some(|s| write_u8_minmax(&TCP_FRTO, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_thin_linear_timeouts",
+        read: || read_atomic(&TCP_THIN_LINEAR_TIMEOUTS),
+        write: Some(|s| write_u8_minmax(&TCP_THIN_LINEAR_TIMEOUTS, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_rto_min_us",
+        read: || read_atomic(&TCP_RTO_MIN_US),
+        // `proc_dointvec_minmax` from 1.
+        write: Some(|s| write_u8_minmax(&TCP_RTO_MIN_US, s, 1, i32::MAX as u32)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_rto_max_ms",
+        read: || read_atomic(&TCP_RTO_MAX_MS),
+        // `proc_dointvec_minmax`, one second to `TCP_RTO_MAX_SEC`.
+        write: Some(|s| write_u8_minmax(&TCP_RTO_MAX_MS, s, 1_000, 120_000)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_syn_retries",
         read: || read_atomic(&TCP_SYN_RETRIES),
-        write: Some(|s| write_atomic(&TCP_SYN_RETRIES, s)),
+        // `extra1`/`extra2`: 1..=`MAX_TCP_SYNCNT`.
+        write: Some(|s| write_u8_minmax(&TCP_SYN_RETRIES, s, 1, 127)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -939,7 +1059,8 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_mtu_probing",
         read: || read_atomic(&TCP_MTU_PROBING),
-        write: Some(|s| write_atomic(&TCP_MTU_PROBING, s)),
+        // `proc_dou8vec_minmax` with no extras — the full u8 range.
+        write: Some(|s| write_u8_minmax(&TCP_MTU_PROBING, s, 0, 255)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1133,10 +1254,59 @@ pub fn register_all() {
         "net/ipv6/conf/default/dad_transmits",
         V6::DadTransmits
     );
+    ipv6_conf!(
+        "net/ipv6/conf/all/keep_addr_on_down",
+        "net/ipv6/conf/default/keep_addr_on_down",
+        V6::KeepAddrOnDown
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/ignore_routes_with_linkdown",
+        "net/ipv6/conf/default/ignore_routes_with_linkdown",
+        V6::IgnoreRoutesWithLinkdown
+    );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
         read: || read_atomic(&IPV6_BINDV6ONLY),
         write: Some(|s| write_bool_atomic(&IPV6_BINDV6ONLY, s)),
+        perms: 0o644,
+    });
+
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_policy",
+        read: || read_atomic(&multipath::IPV4_HASH_POLICY),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_HASH_POLICY, s, 0, 3)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_fields",
+        read: || read_atomic(&multipath::IPV4_HASH_FIELDS),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_use_neigh",
+        read: || read_atomic(&multipath::IPV4_USE_NEIGH),
+        write: Some(|s| write_u8_minmax(&multipath::IPV4_USE_NEIGH, s, 0, 1)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/fib_multipath_hash_seed",
+        read: || read_atomic(&multipath::HASH_SEED),
+        // `proc_douintvec_minmax`.
+        write: Some(|s| write_atomic(&multipath::HASH_SEED, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/fib_multipath_hash_policy",
+        read: || read_atomic(&multipath::IPV6_HASH_POLICY),
+        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_POLICY, s, 0, 3)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/fib_multipath_hash_fields",
+        read: || read_atomic(&multipath::IPV6_HASH_FIELDS),
+        // `proc_douintvec_minmax`.
+        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
         perms: 0o644,
     });
 
@@ -1557,17 +1727,19 @@ enum DevKey {
     SendRedirects,
     RpFilter,
     AcceptLocal,
+    SrcValidMark,
     RouteLocalnet,
     LogMartians,
     IgnoreLinkdown,
 }
 
 impl DevKey {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         DevKey::Forwarding,
         DevKey::SendRedirects,
         DevKey::RpFilter,
         DevKey::AcceptLocal,
+        DevKey::SrcValidMark,
         DevKey::RouteLocalnet,
         DevKey::LogMartians,
         DevKey::IgnoreLinkdown,
@@ -1579,6 +1751,7 @@ impl DevKey {
             DevKey::SendRedirects => "send_redirects",
             DevKey::RpFilter => "rp_filter",
             DevKey::AcceptLocal => "accept_local",
+            DevKey::SrcValidMark => "src_valid_mark",
             DevKey::RouteLocalnet => "route_localnet",
             DevKey::LogMartians => "log_martians",
             DevKey::IgnoreLinkdown => "ignore_routes_with_linkdown",
@@ -1591,6 +1764,7 @@ impl DevKey {
             DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
             DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
+            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::device_src_valid_mark_value(iface),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
             DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
@@ -1605,6 +1779,7 @@ impl DevKey {
             }
             DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
             DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
+            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::set_device_src_valid_mark(iface, v),
             DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
             DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
             DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),

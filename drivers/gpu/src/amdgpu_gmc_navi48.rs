@@ -632,6 +632,26 @@ impl Gmc {
     pub fn aperture(&self) -> Option<Aperture> {
         self.engine.aperture
     }
+    /// The entries of VMID 0's flat table that map nothing of the driver's,
+    /// for `amdgpu_gart`.
+    pub(crate) fn gart_window(&self) -> Option<crate::amdgpu_gart::Table> {
+        if !self.state().vmid0_ready() {
+            return None;
+        }
+        let first = 2;
+        // SAFETY: the table is the first page of the published backing, which
+        // stays until the queues are withdrawn (`amdgpu_gart::detach`). Only
+        // its first two entries are this owner's.
+        unsafe {
+            crate::amdgpu_gart::Table::new(
+                self.engine.memory.mapping(),
+                first,
+                self.aperture()?.start + first * 4096,
+                crate::amdgpu_vm::PteFormat::Gfx12,
+                alloc::sync::Arc::new(self.hdp_flusher()),
+            )
+        }
+    }
     pub(crate) fn test_mapping(&mut self) -> Option<MmioRegion> {
         if !self.state().vmid0_ready() {
             return None;

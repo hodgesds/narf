@@ -58,6 +58,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+#[cfg(feature = "cgroup")]
+pub(crate) use narf_memory::KernelCharge;
 
 /// Authority to create a BPF map.
 ///
@@ -1143,8 +1145,9 @@ pub struct BpfMap {
     /// Name as supplied at creation, at most 16 bytes.
     pub name: alloc::string::String,
     ops: MapImpl,
-    /// Bytes charged to the creating task's cgroup, to uncharge on drop.
-    charged: u64,
+    /// The footprint, charged to the cgroup of the task that made the map
+    /// (`bpf_map_save_memcg`) until the map goes, whoever drops it.
+    _charge: KernelCharge,
     /// References currently held by running BPF programs — see
     /// [`MAX_BPF_PINS`] and [`narf_map_acquire`].
     bpf_pins: AtomicU32,
@@ -1269,23 +1272,10 @@ impl BpfMap {
     ) -> Result<Arc<Self>, MapError> {
         cap.check_live()?;
         check_attr(attr)?;
-        let charged = footprint_bytes(attr);
-        // Charged before the allocation commits, and uncharged in `Drop`, so a
-        // task cannot pin unbounded kernel memory behind an fd it owns. The
-        // hook denies when a level is over `memory.max`, exactly as it does
-        // for a frame allocation.
-        //
-        // Both directions attribute to whichever task is *running*, because
-        // that is the only identity `cgroup_charge` has. A map dropped by a
-        // task other than its creator therefore credits the wrong chain — the
-        // same asymmetry a frame freed by another task already has, and the
-        // reason this is a footprint cap rather than a precise accounting.
-        // What it does enforce is the bound that matters: the charge is taken
-        // from the creator, before the memory exists, and is refused when that
-        // creator is already at its limit.
-        if !charge(charged) {
-            return Err(MapError::NoMemory);
-        }
+        // Charged before the allocation commits, so a task cannot pin
+        // unbounded kernel memory behind an fd it owns: refused when a level
+        // is over `memory.max`, exactly as a user page is.
+        let charge = KernelCharge::current(footprint_bytes(attr)).ok_or(MapError::NoMemory)?;
         let built = match attr.kind {
             // A cpumap is dense-`u32`-keyed storage of a 4-byte field — the array
             // backend verbatim (single value per key).
@@ -1294,25 +1284,18 @@ impl BpfMap {
             }
             MapKind::DevMap => crate::devmap::DevMap::new(attr).map(MapImpl::Dev),
             MapKind::Hash | MapKind::PerCpuHash => HashMap::new(attr).map(MapImpl::Hash),
-            // Frame-backed, and its own cgroup accountant (see
-            // `footprint_bytes`): fallible if the frames cannot be allocated.
+            // Frame-backed: fallible if the frames cannot be allocated.
             MapKind::RingBuf => crate::ringbuf::RingBuf::new(attr).map(MapImpl::RingBuf),
             MapKind::SockMap | MapKind::SockHash => {
                 crate::sockmap::SockMap::new(attr).map(MapImpl::Sock)
             }
         };
-        let ops = match built {
-            Ok(o) => o,
-            Err(e) => {
-                uncharge(charged);
-                return Err(e);
-            }
-        };
+        let ops = built?;
         let map = Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name,
             ops,
-            charged,
+            _charge: charge,
             bpf_pins: AtomicU32::new(0),
             urefs: AtomicU32::new(0),
             freeze: IrqSafeSpinLock::new(FreezeState::default()),
@@ -1589,42 +1572,19 @@ const _: () = assert!(
 
 impl Drop for BpfMap {
     fn drop(&mut self) {
-        // Prune the id entry before the charge is released — order does not
-        // matter for correctness, but keeping the registry edit adjacent to the
-        // `create` that inserted it is what stops the pair drifting apart.
         crate::idreg::maps().remove(self.id);
-        uncharge(self.charged);
     }
 }
 
-/// Charge a map's footprint to the creating task's cgroup chain.
-///
-/// `true` when the charge is allowed — including in a kernel built without the
-/// memory controller, where there is nothing to charge against. Wrapped rather
-/// than `#[cfg]`-ed at each call site so `BpfMap`'s create/failure/drop triple
-/// cannot end up with the arms gated inconsistently, which is the way a
-/// cfg-gated charge/uncharge pair leaks.
-fn charge(bytes: u64) -> bool {
-    #[cfg(feature = "cgroup")]
-    {
-        narf_memory::cgroup_charge::try_charge(bytes)
-    }
-    #[cfg(not(feature = "cgroup"))]
-    {
-        let _ = bytes;
-        true
-    }
-}
+/// Nothing is charged without memory cgroups.
+#[cfg(not(feature = "cgroup"))]
+#[derive(Debug)]
+pub(crate) struct KernelCharge(());
 
-/// Release a charge taken by [`charge`].
-fn uncharge(bytes: u64) {
-    #[cfg(feature = "cgroup")]
-    {
-        narf_memory::cgroup_charge::uncharge(bytes);
-    }
-    #[cfg(not(feature = "cgroup"))]
-    {
-        let _ = bytes;
+#[cfg(not(feature = "cgroup"))]
+impl KernelCharge {
+    pub(crate) fn current(_bytes: u64) -> Option<Self> {
+        Some(Self(()))
     }
 }
 
@@ -1640,12 +1600,8 @@ fn footprint_bytes(attr: MapAttr) -> u64 {
         return crate::sockmap::SockMap::footprint(attr);
     }
     if attr.kind == MapKind::RingBuf {
-        // A ring buffer's storage is frame-backed (`RingBuf::new` calls
-        // `alloc_pages_on`), and the buddy allocator charges those frames to
-        // the creating task's cgroup itself — data area plus the two control
-        // pages. Charging again here would double-count, so the map layer takes
-        // no separate footprint for a ring.
-        return 0;
+        // `ringbuf_map_mem_usage`: the data area and the two control pages.
+        return u64::from(attr.max_entries) + 2 * narf_memory::frame::PAGE_SIZE;
     }
     let cpus = cpu_width(attr.kind) as u64;
     let n = u64::from(attr.max_entries);

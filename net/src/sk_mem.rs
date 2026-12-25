@@ -510,6 +510,21 @@ pub struct MemMib {
 }
 
 impl MemMib {
+    /// What of it is in `TcpExt`, by the names of `snmp4_net_list`
+    /// (`net/ipv4/proc.c`).
+    pub fn tcp_ext(&self) -> [(&'static str, u64); 8] {
+        [
+            ("PruneCalled", self.tcp_prune_called),
+            ("RcvPruned", self.tcp_rcv_pruned),
+            ("OfoPruned", self.tcp_ofo_pruned),
+            ("TCPMemoryPressures", self.tcp_memory_pressures),
+            ("TCPMemoryPressuresChrono", self.tcp_memory_pressures_chrono),
+            ("TCPAbortOnMemory", self.tcp_abort_on_memory),
+            ("TCPRcvQDrop", self.tcp_rcvq_drop),
+            ("TCPOFODrop", self.tcp_ofo_drop),
+        ]
+    }
+
     fn udp(&mut self, ipv6: bool) -> &mut UdpDrops {
         if ipv6 {
             &mut self.udp6

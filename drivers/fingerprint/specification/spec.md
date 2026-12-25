@@ -98,5 +98,8 @@ and its per-gap issues (#918–#924).
   (`KNOWN_FP_IDS`, mirroring the pre-#918 live table, zero
   production callers). Reconciling it belongs to the WBDI lane
   (#919), not to this crate.
-- No SPI/I2C fingerprint transports exist (#924); this table is
-  USB VID/PID only.
+- SPI/I2C readers bind through `bus_bind` (#924): an SPI driver
+  (DT `fpc,fpc1020`, ACPI `GXFP5187`/`BF63112`) and I2C client
+  binding, with live claimed-session / repeated-start transfers.
+  This table remains USB VID/PID only; vendor protocols stay in
+  userspace on every transport.

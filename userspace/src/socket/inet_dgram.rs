@@ -24,6 +24,7 @@
 //! nothing may take the table lock while holding a socket's `state`.
 
 use super::*;
+use narf_net::route::SocketFlow;
 
 /// `sk_shutdown` bits (`include/net/sock.h`: `RCV_SHUTDOWN`, `SEND_SHUTDOWN`).
 pub(crate) const RCV_SHUTDOWN: u8 = 1;
@@ -263,6 +264,35 @@ fn is_unbound(st: &SocketState) -> bool {
     )
 }
 
+/// Whether the netfilter hooks let the copy of a datagram to a group or to all
+/// that comes back to this host, as `rx` describes it, out and back in. `Err`
+/// when they do not let it out.
+fn copy_passes(
+    ns: u64,
+    from: u32,
+    local_port: u16,
+    rx: &super::Inet4RxInfo,
+    payload: &[u8],
+) -> Result<bool, SockError> {
+    use narf_net::udp_sock::{udp_copy_passes, UdpError};
+
+    udp_copy_passes(
+        ns,
+        rx.ifindex,
+        from.to_be_bytes(),
+        rx.dst.to_be_bytes(),
+        local_port,
+        rx.dport,
+        rx.ttl,
+        rx.tos,
+        payload,
+    )
+    .map_err(|error| match error {
+        UdpError::MsgTooLong => SockError::MsgSize,
+        _ => SockError::PermDenied,
+    })
+}
+
 /// Every socket on `dport` that takes a copy of a broadcast from
 /// `saddr:sport` to `daddr` — `__udp_is_mcast_sock` (`net/ipv4/udp.c:579`):
 /// a connected peer must match the sender, a bound address must be the
@@ -462,7 +492,12 @@ fn local_route_ifindex(ns: u64, daddr: u32) -> u32 {
         .unwrap_or(super::sockopt::LOOPBACK_IFINDEX)
 }
 
-pub(super) fn select_source(ns: u64, daddr: u32, dev: u32) -> Result<u32, SockError> {
+pub(super) fn select_source(
+    ns: u64,
+    daddr: u32,
+    dev: u32,
+    sent: &SocketFlow,
+) -> Result<u32, SockError> {
     let d = daddr.to_be_bytes();
     if d[0] == 127 {
         return Ok(INADDR_LOOPBACK);
@@ -478,9 +513,9 @@ pub(super) fn select_source(ns: u64, daddr: u32, dev: u32) -> Result<u32, SockEr
             return Ok(u32::from_be_bytes(i.ipv4));
         }
     }
-    narf_net::iface::for_dst_in(ns, d)
-        .map(|i| u32::from_be_bytes(i.ipv4))
-        .ok_or(SockError::NetUnreach)
+    narf_net::iface::output_route_in(ns, d, 0, sent)
+        .map(|route| u32::from_be_bytes(route.src))
+        .map_err(SockError::from_stack)
 }
 
 /// `udp_send_skb`'s GSO checks for an IPv4 send of a `len`-byte payload
@@ -598,7 +633,7 @@ pub(super) fn deliver_wire(
                 .flatten()
                 .map(|r| u32::from_be_bytes(r.src.0))
                 .filter(|a| *a != 0)
-                .or_else(|| select_source(ns, saddr, in_ifindex).ok())
+                .or_else(|| select_source(ns, saddr, in_ifindex, &SocketFlow::default()).ok())
                 .unwrap_or(0)
         } else {
             daddr
@@ -882,11 +917,20 @@ impl SocketFile {
         }
         // The route lookup below takes the interface registry's lock, so it
         // runs with the binding table released.
-        let (dev, broadcast) = {
-            let o = self.options.lock();
-            (unicast_oif(&o), o.broadcast)
+        let (local, local_port) = match &*self.state.lock() {
+            SocketState::InetDgram {
+                local_addr,
+                local_port,
+                ..
+            } => (*local_addr, *local_port),
+            _ => (INADDR_ANY, 0),
         };
-        let src = match select_source(ns, ip, dev) {
+        let (dev, broadcast, sent) = {
+            let o = self.options.lock();
+            let sent = self.udp_flow(&o, local, local_port, port);
+            (unicast_oif(&o), o.broadcast, sent)
+        };
+        let src = match select_source(ns, ip, dev, &sent) {
             Ok(s) => s,
             Err(e) => return SocketOpResult::Err(e),
         };
@@ -1064,6 +1108,10 @@ impl SocketFile {
                 edt_ns,
             );
         }
+        let sent = {
+            let source = src_override.unwrap_or(local_addr);
+            self.udp_flow(&self.options.lock(), source, local_port, dest.1)
+        };
         let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
             let o = self.options.lock();
             (
@@ -1087,7 +1135,7 @@ impl SocketFile {
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
         // a broadcast route without SO_BROADCAST → EACCES
         // (`net/ipv4/udp.c:1247-1250`).
-        let src = match select_source(ns, dest.0, dev) {
+        let src = match select_source(ns, dest.0, dev, &sent) {
             Ok(s) => s,
             Err(e) => return SocketOpResult::Err(e),
         };
@@ -1106,6 +1154,7 @@ impl SocketFile {
             if narf_net::route::only_through_gateway_in(
                 ns,
                 narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
+                &sent,
             ) {
                 return SocketOpResult::Err(SockError::NetUnreach);
             }
@@ -1123,7 +1172,7 @@ impl SocketFile {
         let fragsize = match self.inet_dgram_append_check(
             ns,
             dest,
-            dev,
+            (dev, &sent),
             ip_pmtudisc,
             buf.len(),
             connected,
@@ -1173,16 +1222,11 @@ impl SocketFile {
                 dport: dest.1,
                 ifindex: if dev != 0 {
                     dev
+                } else if dest.0 >> 24 == 127 {
+                    super::sockopt::LOOPBACK_IFINDEX
                 } else {
-                    narf_net::route::route_lookup_in(
-                        ns,
-                        narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
-                    )
-                    .and_then(|r| narf_net::iface::ifindex_of(&r.iface))
-                    .or_else(|| {
-                        narf_net::iface::for_dst_in(ns, dest.0.to_be_bytes()).map(|i| i.ifindex)
-                    })
-                    .unwrap_or(super::sockopt::LOOPBACK_IFINDEX)
+                    narf_net::iface::output_route_in(ns, dest.0.to_be_bytes(), 0, &sent)
+                        .map_or(super::sockopt::LOOPBACK_IFINDEX, |route| route.ifindex)
                 },
                 spec_dst: from,
                 ttl: ip_ttl.min(255) as u8,
@@ -1195,12 +1239,18 @@ impl SocketFile {
             // A broadcast route's output (`ip_mc_output`,
             // `net/ipv4/ip_output.c:413`) loops a clone back to this host,
             // where every matching socket on the port gets a copy.
-            let targets = {
+            let received = match copy_passes(ns, from, local_port, &rx, buf) {
+                Ok(received) => received,
+                Err(e) => return SocketOpResult::Err(e),
+            };
+            let targets = if received {
                 let bound = INET_DGRAM_BOUND.lock();
                 bound
                     .as_ref()
                     .map(|m| broadcast_targets(m, ns, from, local_port, dest.0, dest.1))
                     .unwrap_or_default()
+            } else {
+                Default::default()
             };
             for t in targets {
                 enqueue_local(
@@ -1238,7 +1288,8 @@ impl SocketFile {
                 priority,
                 tstamp: tstamp.clone(),
                 edt_ns,
-                mark: self.options.lock().ext.mark,
+                mark: sent.by.mark,
+                uid: self.sk_uid,
                 dontroute,
                 ..Default::default()
             };
@@ -1251,7 +1302,11 @@ impl SocketFile {
             if let (Err(e), Some(req)) = (&sent, tstamp) {
                 // Failed before `__ip_append_data` queued the datagram: the
                 // key goes back (`hold_tskey`).
-                if !matches!(e, narf_net::udp_sock::UdpError::NetworkUnreachable) {
+                if !matches!(
+                    e,
+                    narf_net::udp_sock::UdpError::NetworkUnreachable
+                        | narf_net::udp_sock::UdpError::NotPermitted
+                ) {
                     req.abort(&sockc);
                 }
             }
@@ -1282,10 +1337,33 @@ impl SocketFile {
                 Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                     SocketOpResult::Err(SockError::InvalidArg)
                 }
+                Err(narf_net::udp_sock::UdpError::NotPermitted) => {
+                    SocketOpResult::Err(SockError::PermDenied)
+                }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
         }
 
+        let received = match narf_net::udp_sock::udp_passes_loopback(
+            ns,
+            from.to_be_bytes(),
+            dest.0.to_be_bytes(),
+            local_port,
+            dest.1,
+            ip_ttl.min(255) as u8,
+            ip_tos.min(255) as u8,
+            buf,
+        ) {
+            Ok(received) => received,
+            Err(narf_net::udp_sock::UdpError::MsgTooLong) => {
+                return SocketOpResult::Err(SockError::MsgSize);
+            }
+            Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+        };
+        // A rule that drops it on its way in does not tell the sender.
+        if !received {
+            return SocketOpResult::Ok(buf.len() as u64);
+        }
         let dest_sock = {
             let bound = INET_DGRAM_BOUND.lock();
             bound
@@ -1352,6 +1430,24 @@ impl SocketFile {
         SocketOpResult::Ok(buf.len() as u64)
     }
 
+    /// The datagrams of this socket, whose options are `options`, from `src` and
+    /// `sport` to port `dport` (`flowi4_init_output` in `udp_sendmsg`).
+    pub(super) fn udp_flow(
+        &self,
+        options: &SockOptions,
+        src: u32,
+        sport: u16,
+        dport: u16,
+    ) -> SocketFlow {
+        SocketFlow {
+            by: self.route_by(options),
+            src: src.to_be_bytes(),
+            proto: narf_net::pkt::IP_PROTO_UDP,
+            sport,
+            dport,
+        }
+    }
+
     /// `ip_setup_cork` + `__ip_append_data`'s size check for a `len`-byte
     /// UDP payload to `dest` leaving through the route `bound_dev` / the
     /// destination selects (`lo` for a local destination). Over the limit
@@ -1364,14 +1460,14 @@ impl SocketFile {
         &self,
         ns: u64,
         dest: (u32, u16),
-        bound_dev: u32,
+        (bound_dev, sent): (u32, &SocketFlow),
         pmtudisc: i32,
         len: usize,
         connected: Option<(u32, u16)>,
         gso: bool,
     ) -> Result<u32, SockError> {
         let Some(dev_mtu) =
-            narf_net::ip_output::route_dev_mtu_in(ns, dest.0.to_be_bytes(), bound_dev)
+            narf_net::ip_output::route_dev_mtu_in(ns, dest.0.to_be_bytes(), bound_dev, sent)
         else {
             return Err(SockError::NetUnreach);
         };
@@ -1449,7 +1545,7 @@ impl SocketFile {
         let fragsize = match self.inet_dgram_append_check(
             ns,
             dest,
-            egress,
+            (egress, &SocketFlow::default()),
             ip_pmtudisc,
             buf.len(),
             connected,
@@ -1491,13 +1587,22 @@ impl SocketFile {
             hwtstamp_ns: None,
             pkt_len: 0,
         };
-        if (via_lo || mc_loop) && super::sockopt::host_joined_v4(ns, egress, dest.0) {
-            let targets = {
+        let joined = super::sockopt::host_joined_v4(ns, egress, dest.0);
+        // What goes out of `lo`, or has a TTL of 0, meets the hooks also when
+        // nobody here gets it: `__ip_local_out` comes before `ip_mc_output`.
+        if via_lo || mc_ttl == 0 || (mc_loop && joined) {
+            let received = match copy_passes(ns, from, local_port, &rx, buf) {
+                Ok(received) => received,
+                Err(e) => return SocketOpResult::Err(e),
+            };
+            let targets = if received && joined && (via_lo || mc_loop) {
                 let bound = INET_DGRAM_BOUND.lock();
                 bound
                     .as_ref()
                     .map(|m| mcast_targets(m, ns, from, local_port, dest.0, dest.1, egress))
                     .unwrap_or_default()
+            } else {
+                Default::default()
             };
             for t in targets {
                 enqueue_local(
@@ -1547,6 +1652,7 @@ impl SocketFile {
             tstamp,
             edt_ns,
             mark: self.options.lock().ext.mark,
+            uid: self.sk_uid,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1572,6 +1678,9 @@ impl SocketFile {
             }
             Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                 SocketOpResult::Err(SockError::InvalidArg)
+            }
+            Err(narf_net::udp_sock::UdpError::NotPermitted) => {
+                SocketOpResult::Err(SockError::PermDenied)
             }
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }

@@ -15,11 +15,13 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::rx_mode::{retry_busy, BusyDriver};
 use crate::vlan::{self, garp, mrp};
 
 const REAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x01];
@@ -335,6 +337,84 @@ fn smoke_vlan_gvrp_mvrp_applicants() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_vlan_gvrp_mvrp_applicants);
+
+/// `vlan_dev_change_rx_flags`, `vlan_dev_set_rx_mode` and `vlan_dev_uninit`:
+/// promiscuity and allmulti reach the real device whether the VLAN device is up
+/// or not, its address lists while it is up, and nothing stays when it goes,
+/// closed first or not. A real device in the middle of another change loses
+/// nothing.
+fn smoke_vlan_rx_mode_reaches_real_dev() -> TestResult {
+    const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x0e];
+    const OWN: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x03];
+    let real = Real::new(0x7b03);
+    let ri = real.ifindex();
+    let counts = || iface::dev_promisc_counts(0, ri);
+    let listed = |addr: [u8; 6]| iface::dev_hw_addrs(0, ri).iter().any(|a| a.addr == addr);
+    let set_down =
+        |name: &str| crate::stack::kernel_admin(name).is_some_and(|a| a.set_link(false).is_ok());
+    let r = (|| {
+        let v = add_vlan(&real, "vw5m.9", 9, None).map_err(|_| "newlink")?;
+        let vi = iface::ifindex_of(&v).ok_or("no VLAN device")?;
+        iface::try_set_mac(&v, OWN).map_err(|_| "set the address")?;
+        // What a bridge does with a port, before `ip link set <port> up`.
+        iface::dev_set_allmulti(0, vi, 1).map_err(|_| "allmulti")?;
+        iface::dev_set_promiscuity(0, vi, 1).map_err(|_| "promiscuity")?;
+        iface::dev_hw_addr_add(0, vi, GROUP, false).map_err(|_| "a group")?;
+        if counts() != Some((1, 1)) || listed(GROUP) || listed(OWN) {
+            return Err("a VLAN device that is down: want promiscuity and allmulti alone");
+        }
+        if !set_up(&v) || counts() != Some((1, 1)) || !listed(GROUP) || !listed(OWN) {
+            return Err("open did not pass the address lists on");
+        }
+        if !set_down(&v) || counts() != Some((1, 1)) || listed(GROUP) || listed(OWN) {
+            return Err("stop takes the address lists back and nothing else");
+        }
+        iface::dev_set_promiscuity(0, vi, -1).map_err(|_| "promiscuity off")?;
+        if counts() != Some((0, 1)) || !set_up(&v) {
+            return Err("promiscuity given back while down stayed on the real device");
+        }
+        // The real device is busy for one call each.
+        let busy = Arc::new(BusyDriver(AtomicU32::new(1)));
+        iface::set_device_control(&real.name, busy.clone());
+        retry_busy(|| iface::dev_set_promiscuity(0, vi, 1)).map_err(|_| "promiscuity, busy")?;
+        if counts() != Some((1, 1)) {
+            return Err("a busy real device lost a reference");
+        }
+        retry_busy(|| iface::dev_hw_addr_del(0, vi, GROUP, false)).map_err(|_| "a group less")?;
+        busy.0.store(1, Ordering::Relaxed);
+        retry_busy(|| iface::dev_hw_addr_add(0, vi, GROUP, false)).map_err(|_| "a group, busy")?;
+        let told = || {
+            crate::rx_mode::__run_for_test();
+            listed(GROUP).then_some(())
+        };
+        if crate::rtnl::wait_for(1000, told).is_none() {
+            return Err("a busy real device was not told later");
+        }
+        // `ip link del` of a device that is up and promiscuous.
+        busy.0.store(2, Ordering::Relaxed);
+        del_vlan(&v);
+        if counts() != Some((0, 0)) || listed(GROUP) || listed(OWN) {
+            return Err("a deleted VLAN device left something on the real device");
+        }
+        // The same without `vlan_dellink`.
+        let v = add_vlan(&real, "vw5n.10", 10, None).map_err(|_| "second newlink")?;
+        let vi = iface::ifindex_of(&v).ok_or("no second VLAN device")?;
+        iface::try_set_mac(&v, OWN).map_err(|_| "set the second address")?;
+        iface::dev_set_promiscuity(0, vi, 1).map_err(|_| "second promiscuity")?;
+        iface::dev_hw_addr_add(0, vi, GROUP, false).map_err(|_| "second group")?;
+        if !set_up(&v) || counts() != Some((1, 0)) || !listed(GROUP) || !listed(OWN) {
+            return Err("the second VLAN device did not pass its mode on");
+        }
+        iface::unregister(&v);
+        if counts() != Some((0, 0)) || listed(GROUP) || listed(OWN) {
+            return Err("an unregistered VLAN device left something on the real device");
+        }
+        Ok(())
+    })();
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_rx_mode_reaches_real_dev);
 
 /// `struct vlan_ioctl_args` for `cmd` on `device1`, the union's u32 and
 /// `vlan_qos`.

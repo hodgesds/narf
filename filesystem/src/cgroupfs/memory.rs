@@ -54,12 +54,12 @@
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (what a `KernelCharge` holds, and the pid-keyed BPF-map and zswap-payload
-//!   charges), and `sock` what the buffers of sockets hold
-//!   (`narf_memory::SockMemcg`). With no per-cgroup LRU aging every page
-//!   reads as active. Keys NARF does not track per cgroup (dirty/writeback,
-//!   THP, slab, workingset, reclaim and fault counters) read `0`, in Linux's
-//!   order.
+//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges),
+//!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
+//!   With no per-cgroup
+//!   LRU aging every page reads as active. Keys NARF does not track per
+//!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
+//!   counters) read `0`, in Linux's order.
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
@@ -86,7 +86,7 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -924,33 +924,30 @@ fn sock_get(pid: u64) -> u32 {
     let Some(leaf) = leaf else {
         return 0;
     };
-    let id = match leaf.as_any().downcast_ref::<MemoryState>() {
-        // Only the root cgroup has none above it.
-        Some(m) if m.parent.is_some() => m.memcg_id(),
-        _ => return 0,
+    let Some(leaf) = leaf.as_any().downcast_ref::<MemoryState>() else {
+        return 0;
     };
+    // Only the root cgroup has none above it.
+    if leaf.parent.is_none() {
+        return 0;
+    }
+    let id = leaf.memcg_id();
     let mut pinned = 0usize;
     let mut level = Some(leaf);
-    while let Some(state) = level {
-        if !pin_level(&state) {
+    while let Some(m) = level {
+        if !pin_level(m) {
             // Removed just now.
             undo_levels(id, pinned, MemoryState::unpin);
             return 0;
         }
         pinned += 1;
-        level = state
-            .as_any()
-            .downcast_ref::<MemoryState>()
-            .and_then(|m| m.parent.clone());
+        level = m.parent.as_deref();
     }
     id
 }
 
-/// Keep the id of `state` from being released. `false` if it has none.
-fn pin_level(state: &Arc<dyn ControllerState>) -> bool {
-    let Some(m) = state.as_any().downcast_ref::<MemoryState>() else {
-        return false;
-    };
+/// Keep the id of `m` from being released. `false` if it has none.
+fn pin_level(m: &MemoryState) -> bool {
     let Some(slot) = (m.memcg_id() as usize)
         .checked_sub(1)
         .and_then(|index| memcg_slots()?.get(index))
@@ -959,7 +956,10 @@ fn pin_level(state: &Arc<dyn ControllerState>) -> bool {
     };
     // An id is released with this lock held.
     let entry = slot.entry.lock();
-    let here = entry.as_ref().is_some_and(|e| Arc::ptr_eq(&e.state, state));
+    let here = entry
+        .as_ref()
+        .and_then(|e| e.state.as_any().downcast_ref::<MemoryState>())
+        .is_some_and(|held| core::ptr::eq(held, m));
     if here {
         m.pins.fetch_add(1, Ordering::AcqRel);
     }
@@ -1201,31 +1201,37 @@ impl Controller for MemoryController {
 
     fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         ensure_hook_installed();
-        let state: Arc<dyn ControllerState> = Arc::new(MemoryState {
-            id: AtomicU32::new(0),
-            parent: parent.clone(),
-            current: AtomicU64::new(0),
-            peak: AtomicU64::new(0),
-            swap_current: AtomicU64::new(0),
-            swap_peak: AtomicU64::new(0),
-            sock: AtomicU64::new(0),
-            pins: AtomicU64::new(0),
-            sock_pressure_until: AtomicU64::new(0),
-            zswap_current: AtomicU64::new(0),
-            min: IrqSafeSpinLock::new(0),
-            low: IrqSafeSpinLock::new(0),
-            high: IrqSafeSpinLock::new(None),
-            max: IrqSafeSpinLock::new(None),
-            swap_high: IrqSafeSpinLock::new(None),
-            swap_max: IrqSafeSpinLock::new(None),
-            zswap_max: IrqSafeSpinLock::new(None),
-            events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
-            events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
-            pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
-            oom_group: AtomicBool::new(false),
-            oom_victim: IrqSafeSpinLock::new(None),
-            zswap_writeback: AtomicBool::new(true),
-        });
+        let above = parent
+            .as_ref()
+            .and_then(|p| p.as_any().downcast_ref::<MemoryState>())
+            .and_then(|p| p.me.upgrade());
+        let state: Arc<dyn ControllerState> =
+            Arc::new_cyclic(|me: &Weak<MemoryState>| MemoryState {
+                id: AtomicU32::new(0),
+                me: me.clone(),
+                parent: above,
+                current: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
+                swap_current: AtomicU64::new(0),
+                swap_peak: AtomicU64::new(0),
+                sock: AtomicU64::new(0),
+                pins: AtomicU64::new(0),
+                sock_pressure_until: AtomicU64::new(0),
+                zswap_current: AtomicU64::new(0),
+                min: IrqSafeSpinLock::new(0),
+                low: IrqSafeSpinLock::new(0),
+                high: IrqSafeSpinLock::new(None),
+                max: IrqSafeSpinLock::new(None),
+                swap_high: IrqSafeSpinLock::new(None),
+                swap_max: IrqSafeSpinLock::new(None),
+                zswap_max: IrqSafeSpinLock::new(None),
+                events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
+                events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
+                pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
+                oom_group: AtomicBool::new(false),
+                oom_victim: IrqSafeSpinLock::new(None),
+                zswap_writeback: AtomicBool::new(true),
+            });
         register_memcg(&state, parent.as_ref());
         state
     }
@@ -1235,8 +1241,10 @@ impl Controller for MemoryController {
 pub struct MemoryState {
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
+    /// This state, for a child that is made to refer to it.
+    me: Weak<MemoryState>,
     /// The nearest ancestor's memory state; events propagate up through it.
-    parent: Option<Arc<dyn ControllerState>>,
+    parent: Option<Arc<MemoryState>>,
     /// `memory.current` — live charged bytes for this level.
     current: AtomicU64,
     /// `memory.peak` — high-water mark of `current`.
@@ -1283,6 +1291,15 @@ pub struct MemoryState {
     /// The last process killed here or below for lack of memory, and until when
     /// (`CLOCK_MONOTONIC`, ns) its exit is waited for before another is.
     oom_victim: IrqSafeSpinLock<Option<(u64, u64)>>,
+}
+
+impl Drop for MemoryState {
+    /// Runs where the last page of a removed cgroup is freed: no allocation,
+    /// and no call per level.
+    #[inline(never)]
+    fn drop(&mut self) {
+        super::drop_parents(self.parent.take(), |state| state.parent.take());
+    }
 }
 
 /// Linux `enum memcg_memory_event`.
@@ -1475,24 +1492,25 @@ impl MemoryState {
     /// effective protection and by usage (Linux
     /// `effective_protection`).
     fn effective_protection(&self, usage: u64) -> MemoryProtection {
-        let own = MemoryProtection {
-            min: *self.min.lock(),
-            low: *self.low.lock(),
-        };
-        let parent = match self.parent.as_ref() {
-            Some(parent) => match parent.as_any().downcast_ref::<MemoryState>() {
-                Some(parent) => parent.effective_protection(usage),
-                None => MemoryProtection {
-                    min: u64::MAX,
-                    low: u64::MAX,
-                },
-            },
-            None => MemoryProtection {
-                min: u64::MAX,
-                low: u64::MAX,
-            },
-        };
-        memory_effective_protection(own, parent, usage)
+        // `memory_effective_protection` at each level from the top down, put
+        // together on the way up: a page being charged asks, so there is no
+        // list of the levels. `lifted` is what an ancestor's `min` raises
+        // `low` to, within the `min` of every level above that one.
+        let mut min = *self.min.lock();
+        let mut low = *self.low.lock();
+        let mut lifted = min;
+        let mut level = self.parent.as_deref();
+        while let Some(m) = level {
+            let (own_min, own_low) = (*m.min.lock(), *m.low.lock());
+            lifted = lifted.max(low).min(own_min);
+            min = min.min(own_min);
+            low = low.min(own_low);
+            level = m.parent.as_deref();
+        }
+        MemoryProtection {
+            min: min.min(usage),
+            low: low.max(lifted).min(usage),
+        }
     }
 
     /// Deterministically place a competing current update after this caller's
@@ -1677,10 +1695,7 @@ impl MemoryState {
         let mut level = Some(self);
         while let Some(m) = level {
             m.events[event].fetch_add(count, Ordering::Relaxed);
-            level = m
-                .parent
-                .as_ref()
-                .and_then(|p| p.as_any().downcast_ref::<MemoryState>());
+            level = m.parent.as_deref();
         }
     }
 
@@ -1756,8 +1771,8 @@ impl MemoryState {
         let current = self.current.load(Ordering::Acquire);
         let all_sock = self.sock.load(Ordering::Acquire);
         // What is charged but is neither a user page nor socket memory: what a
-        // `KernelCharge` holds and the pid-keyed charges (BPF maps, zswap
-        // payloads). Linux counts such charges as kernel memory.
+        // `KernelCharge` holds and the pid-keyed charges (zswap payloads).
+        // Linux counts such charges as kernel memory.
         let kernel = current.saturating_sub(anon + file + all_sock);
         // `MEMCG_SOCK`: what sockets have, without what CPUs keep for them.
         let stocked = narf_memory::sock_memcg::stocked(self.memcg_id());

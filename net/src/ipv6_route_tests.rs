@@ -10,10 +10,12 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::ipv6::route::{
     add_in, delete_in, held_in, insert_in, learn_in, list_all_in, list_groups_in, lookup_flow_in,
-    lookup_from_in, lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey,
-    PREF_HIGH, PREF_LOW, PREF_MEDIUM, RTPROT_BOOT,
+    lookup_in, remove_in, remove_namespace, Flow6, NextHop, Route, RouteKey, PREF_HIGH, PREF_LOW,
+    PREF_MEDIUM, RTPROT_BOOT,
 };
+use crate::netlink_route::RTN_UNICAST;
 use crate::prefix_trie::PrefixTrie;
+use crate::route::TABLE_MAIN;
 use crate::route_tests::{mask, result, Numbers};
 
 /// `fib6_walk`: a prefix comes after all within it, and prefixes apart by
@@ -169,7 +171,7 @@ fn ipv6_route_flags_do_as_in_linux() -> TestResult {
         if iface.starts_with(|c: char| c.is_ascii_uppercase()) {
             r.gateway = None;
         }
-        insert_in(NS, r, flags, any_iface)
+        insert_in(NS, TABLE_MAIN, RTN_UNICAST, 1, r, flags, any_iface)
             .err()
             .map_or(0, i64::from)
     };
@@ -217,14 +219,15 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
     const PREFIX: u128 = 0x2001_0db8 << 96;
     let dst = (PREFIX | 9).to_be_bytes();
     let of = |dev: &str| route(PREFIX, 32, dev, 7, PREF_MEDIUM);
-    let way = |flow: &Flow6| match lookup_flow_in(NS, &dst, None, flow) {
+    let way = |flow: &Flow6<'_>| match lookup_flow_in(NS, &dst, None, flow) {
         NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
         _ => None,
     };
     let run = || {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
-            insert_in(NS, of(dev), flags, true).map_err(|_| "a sibling is refused")?;
+            insert_in(NS, TABLE_MAIN, RTN_UNICAST, 1, of(dev), flags, true)
+                .map_err(|_| "a sibling is refused")?;
         }
         if !learn_in(NS, of("fib6m4")) {
             return Err("an advertised route is refused");
@@ -240,10 +243,13 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
                 return Err("the packets of one flow went different ways");
             }
             // An error about a packet of the flow, which is for its sender.
+            let mut about = [0u8; 40];
+            about[0] = 0x60;
+            about[8..24].copy_from_slice(&dst);
+            about[24..].copy_from_slice(&flow.src);
             let error = Flow6 {
-                src: dst,
-                dst: Some(flow.src),
-                ..flow
+                packet: Some(&about),
+                ..Flow6::default()
             };
             if way(&error) != Some(at) {
                 return Err("an error did not go the way of the flow it is about");
@@ -253,12 +259,14 @@ fn ipv6_siblings_share_the_flows() -> TestResult {
         if taken.iter().any(|n| *n < 100) {
             return Err("the siblings do not share the flows evenly");
         }
-        let sizes: Vec<usize> = list_groups_in(NS).iter().map(Vec::len).collect();
+        let groups = list_groups_in(NS);
+        let sizes: Vec<usize> = groups.iter().map(|group| group.routes.len()).collect();
         if sizes != [3, 1] {
             return Err("siblings are not shown as one route");
         }
         let first = of(DEVS[0]);
         let mut which = RouteKey {
+            table: TABLE_MAIN,
             prefix: first.prefix,
             prefix_len: 32,
             iface: Some(DEVS[0]),
@@ -293,14 +301,22 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
     const PREFIX: u128 = 0x2001_0db8 << 96;
     const UDP: u8 = 17;
     let dst = (PREFIX | 9).to_be_bytes();
-    let way = |src: [u8; 16], dev: Option<&str>| match lookup_from_in(NS, &dst, dev, src, UDP) {
-        NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
-        _ => None,
+    let way = |src: [u8; 16], dev: Option<&str>| {
+        let flow = Flow6 {
+            src,
+            proto: UDP,
+            ..Flow6::default()
+        };
+        match lookup_flow_in(NS, &dst, dev, &flow) {
+            NextHop::Gateway { iface, .. } => DEVS.iter().position(|dev| *dev == iface),
+            _ => None,
+        }
     };
     let run = || {
         for dev in DEVS {
             let flags = crate::netlink_route::NLM_F_CREATE;
-            insert_in(NS, route(PREFIX, 32, dev, 7, PREF_MEDIUM), flags, true)
+            let sibling = route(PREFIX, 32, dev, 7, PREF_MEDIUM);
+            insert_in(NS, TABLE_MAIN, RTN_UNICAST, 1, sibling, flags, true)
                 .map_err(|_| "a sibling is refused")?;
         }
         let mut taken = [0u32; 2];
@@ -332,3 +348,29 @@ fn ipv6_siblings_share_what_is_sent_from_here() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/route", ipv6_siblings_share_what_is_sent_from_here);
+
+/// Tables without a route go where there are many, but for those that a rule names
+/// (`fib6_new_table`).
+fn ipv6_tables_that_a_rule_names_stay() -> TestResult {
+    use crate::fib_rules::FibRule;
+    use crate::ipv6::route::{make_table_in, table_exists_in, with_rules};
+    const NS: u64 = 0x5eed_0007_0000_0025;
+    const NAMED: u32 = 1000;
+    let rule = FibRule {
+        table: NAMED,
+        ..FibRule::default()
+    };
+    let added = with_rules(NS, |rules| {
+        rules.insert(rule, None, false, &mut None, Default::default())
+    });
+    for id in NAMED..=NAMED + 256 {
+        make_table_in(NS, id);
+    }
+    let there = [0, 1, 256].map(|n| table_exists_in(NS, NAMED + n));
+    remove_namespace(NS);
+    if added.is_err() || there != [true, false, true] {
+        return TestResult::Fail("other tables stay than those that a rule names, and the new one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/route", ipv6_tables_that_a_rule_names_stay);

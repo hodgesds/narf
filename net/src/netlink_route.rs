@@ -160,6 +160,7 @@ const INFINITY_LIFE_TIME: u32 = 0xFFFF_FFFF;
 
 pub const RTA_DST: u16 = 1;
 pub const RTA_SRC: u16 = 2;
+const RTA_IIF: u16 = 3;
 pub const RTA_OIF: u16 = 4;
 pub const RTA_GATEWAY: u16 = 5;
 pub const RTA_PRIORITY: u16 = 6;
@@ -240,6 +241,11 @@ pub const AF_INET6: u8 = 10;
 pub const RTPROT_KERNEL: u8 = 2;
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
+pub const RTN_MULTICAST: u8 = 5;
+pub const RTN_BLACKHOLE: u8 = 6;
+pub const RTN_UNREACHABLE: u8 = 7;
+pub const RTN_PROHIBIT: u8 = 8;
+pub const RTN_THROW: u8 = 9;
 pub const NUD_INCOMPLETE: u16 = 0x01;
 pub const NUD_REACHABLE: u16 = 0x02;
 pub const NUD_STALE: u16 = 0x04;
@@ -402,7 +408,9 @@ fn master_ifindex(name: &str) -> Option<u32> {
 
 /// Build one `RTM_NEWLINK` message. Payload is `struct ifinfomsg` +
 /// IFLA_IFNAME / IFLA_ADDRESS / IFLA_MTU attributes.
-fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
+/// `net_admin`: the reader is `capable(CAP_NET_ADMIN)`, see
+/// [`link_ops::fill_link`].
+fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8> {
     // struct ifinfomsg: family(u8) pad(u8) type(u16) index(i32) flags(u32) change(u32)
     let mut body = Vec::new();
     body.push(0u8); // ifi_family = AF_UNSPEC
@@ -449,7 +457,8 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     }
     // `rtnl_fill_link_netnsid` + `rtnl_link_fill` for a device of a link
     // kind: IFLA_LINK_NETNSID, IFLA_LINK and IFLA_LINKINFO.
-    body.extend_from_slice(&link_ops::fill_link(&link.name, link.ifindex, link.nets));
+    let info = link_ops::fill_link(&link.name, link.ifindex, link.nets, net_admin);
+    body.extend_from_slice(&info);
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
 
     frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body)
@@ -557,6 +566,12 @@ fn clear_multipart(message: &mut [u8]) {
         let flags = u16::from_ne_bytes([message[6], message[7]]) & !NLM_F_MULTI;
         message[6..8].copy_from_slice(&flags.to_ne_bytes());
     }
+}
+
+/// `rtm_table`, and the same field of a rule, for table `id`: a number that does
+/// not fit is only in the attribute (RT_TABLE_COMPAT).
+fn table_byte(id: u32) -> u8 {
+    u8::try_from(id).unwrap_or(252)
 }
 
 /// `ifa_address`: the other end of the link of `addr` on `iface`, or `addr`.
@@ -672,6 +687,8 @@ fn build_newaddr_v6(
 /// Build one `RTM_NEWROUTE` message from the kernel FIB. Payload is
 /// `struct rtmsg` followed by the Linux route attributes relevant to IPv4
 /// consumers (`RTA_DST`, `RTA_OIF`, gateway, metric, and preferred source).
+/// `ifindex` is 0 for a route that refuses its packets. Several next hops are in
+/// RTA_MULTIPATH.
 fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u32) -> Vec<u8> {
     let route = &alias.route;
     let mut body = Vec::new();
@@ -679,27 +696,24 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     body.push(route.dst.prefix_len); // rtm_dst_len
     body.push(0); // rtm_src_len
     body.push(alias.tos); // rtm_tos
-    body.push(route.table); // rtm_table (all current table IDs fit in u8)
+    body.push(table_byte(route.table)); // rtm_table
     body.push(route.protocol); // rtm_protocol, as installed
     body.push(route.scope as u8); // rtm_scope
-    body.push(if route.table == crate::route::TABLE_LOCAL {
-        RTN_LOCAL
-    } else {
-        RTN_UNICAST
-    }); // rtm_type
+    body.push(alias.kind); // rtm_type
 
-    // `fib_nexthop_info`: rtm_flags.
+    // `fib_nexthop_info`: rtm_flags. Those of several next hops are with them.
     const RTNH_F_DEAD: u32 = 1;
     const RTNH_F_ONLINK: u32 = 4;
     const RTNH_F_LINKDOWN: u32 = 16;
     let mut rtm_flags = 0;
-    if alias.unusable() {
+    let single = alias.hops.is_empty();
+    if single && alias.unusable() {
         rtm_flags |= RTNH_F_DEAD;
     }
-    if alias.linkdown {
+    if single && alias.linkdown {
         rtm_flags |= RTNH_F_LINKDOWN;
     }
-    if alias.onlink {
+    if single && alias.onlink {
         rtm_flags |= RTNH_F_ONLINK;
     }
     body.extend_from_slice(&rtm_flags.to_ne_bytes());
@@ -708,9 +722,15 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if route.dst.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.dst.addr.0);
     }
-    push_rtattr(&mut body, RTA_OIF, &ifindex.to_le_bytes());
-    if let Some(gateway) = route.gateway {
-        push_rtattr(&mut body, RTA_GATEWAY, &gateway.0);
+    if !alias.hops.is_empty() {
+        multipath::push4(&mut body, &alias.hops);
+    } else {
+        if ifindex != 0 {
+            push_rtattr(&mut body, RTA_OIF, &ifindex.to_le_bytes());
+        }
+        if let Some(gateway) = route.gateway {
+            push_rtattr(&mut body, RTA_GATEWAY, &gateway.0);
+        }
     }
     if route.metric != 0 {
         push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_le_bytes());
@@ -718,44 +738,68 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if let Some(src) = route.src_hint {
         push_rtattr(&mut body, RTA_PREFSRC, &src.0);
     }
-    // Keep the full table ID available to parsers even though current IDs
-    // also fit in rtmsg.rtm_table.
-    push_rtattr(&mut body, RTA_TABLE, &(route.table as u32).to_le_bytes());
+    push_rtattr(&mut body, RTA_TABLE, &route.table.to_ne_bytes());
 
     frame_message(RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body)
 }
 
-/// `rt6_fill_node` of a route, or of several that share its packets, each with
-/// its device.
-fn build_newroute_v6(routes: &[(&crate::ipv6::route::Route, u32)], seq: u32, pid: u32) -> Vec<u8> {
-    let (route, ifindex) = routes[0];
-    build_route_v6(route, 0, None, ifindex, &routes[1..], seq, pid)
+/// What [`build_route_v6`] shows.
+struct Node6<'a> {
+    table: u32,
+    /// `rtm_type`.
+    kind: u8,
+    rtm_flags: u32,
+    /// The MTU of the route itself, if it has one.
+    mtu: Option<u32>,
+    /// One route, or those that share its packets.
+    hops: &'a [Hop6<'a>],
+    /// The packets that it is shown for; `None` shows the route itself.
+    packets: Option<getroute6::Packets>,
 }
 
-/// `rt6_fill_node`: `route` with `rtm_flags` and, if it has one, its own MTU.
-/// With `siblings` the next hops are in RTA_MULTIPATH.
-fn build_route_v6(
-    route: &crate::ipv6::route::Route,
-    rtm_flags: u32,
-    mtu: Option<u32>,
+/// One next hop of a [`Node6`].
+struct Hop6<'a> {
+    route: &'a crate::ipv6::route::Route,
     ifindex: u32,
-    siblings: &[(&crate::ipv6::route::Route, u32)],
-    seq: u32,
-    pid: u32,
-) -> Vec<u8> {
+    weight: u16,
+    /// RTNH_F_DEAD, RTNH_F_LINKDOWN.
+    flags: u8,
+}
+
+/// `rt6_fill_node`. Several next hops are in RTA_MULTIPATH.
+fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
+    let &Node6 {
+        table,
+        kind,
+        rtm_flags,
+        mtu,
+        hops,
+        packets,
+    } = node;
+    let (route, ifindex) = (hops[0].route, hops[0].ifindex);
     const RTA_METRICS: u16 = 8;
-    const RTA_MULTIPATH: u16 = 9;
     const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
     body.push(AF_INET6);
-    body.push(route.prefix_len);
-    body.extend_from_slice(&[0, 0]);
-    body.push(crate::route::TABLE_MAIN);
+    let (dst_len, src_len) = packets.map_or((route.prefix_len, 0), |_| (128, 128));
+    body.extend_from_slice(&[dst_len, src_len, 0]);
+    body.push(table_byte(table));
     body.push(route.protocol); // `rtm_protocol = rt->fib6_protocol`
     body.push(0);
-    body.push(RTN_UNICAST);
-    body.extend_from_slice(&rtm_flags.to_ne_bytes());
-    if route.prefix_len != 0 {
+    body.push(kind);
+    // Those of several next hops are with them.
+    let own_flags = if hops.len() == 1 { hops[0].flags } else { 0 };
+    body.extend_from_slice(&(rtm_flags | u32::from(own_flags)).to_ne_bytes());
+    if let Some(packets) = &packets {
+        push_rtattr(&mut body, RTA_DST, &packets.dst);
+        push_rtattr(&mut body, RTA_SRC, &packets.src);
+        if packets.iif != 0 {
+            push_rtattr(&mut body, RTA_IIF, &packets.iif.to_ne_bytes());
+        }
+        if let Some(prefsrc) = &packets.prefsrc {
+            push_rtattr(&mut body, RTA_PREFSRC, prefsrc);
+        }
+    } else if route.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.prefix);
     }
     if let Some(mtu) = mtu {
@@ -763,34 +807,22 @@ fn build_route_v6(
         push_rtattr(&mut metrics, RTAX_MTU, &mtu.to_ne_bytes());
         push_rtattr(&mut body, RTA_METRICS, &metrics);
     }
-    if siblings.is_empty() {
+    if hops.len() == 1 {
         push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
         if let Some(gateway) = route.gateway {
             push_rtattr(&mut body, RTA_GATEWAY, &gateway);
         }
     } else {
-        let mut hops = Vec::new();
-        for (route, ifindex) in core::iter::once(&(route, ifindex)).chain(siblings) {
-            // `struct rtnexthop`: length, flags, weight - 1, device.
-            let mut hop = alloc::vec![0u8; 4];
-            hop.extend_from_slice(&ifindex.to_ne_bytes());
-            if let Some(gateway) = route.gateway {
-                push_rtattr(&mut hop, RTA_GATEWAY, &gateway);
-            }
-            let len = hop.len() as u16;
-            hop[..2].copy_from_slice(&len.to_ne_bytes());
-            hops.append(&mut hop);
-        }
-        push_rtattr(&mut body, RTA_MULTIPATH, &hops);
+        let shown = hops.iter().map(|hop| multipath::Shown {
+            flags: hop.flags,
+            weight: hop.weight,
+            ifindex: hop.ifindex,
+            gateway: hop.route.gateway.as_ref().map(|gateway| &gateway[..]),
+        });
+        multipath::push(&mut body, shown);
     }
-    if route.metric != 0 {
-        push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
-    }
-    push_rtattr(
-        &mut body,
-        RTA_TABLE,
-        &(crate::route::TABLE_MAIN as u32).to_ne_bytes(),
-    );
+    push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
+    push_rtattr(&mut body, RTA_TABLE, &table.to_ne_bytes());
     // `rtnl_put_cacheinfo`: an RTF_EXPIRES route's remaining lifetime in
     // clock_t (USER_HZ = 100); then RTA_PREF on every route.
     const RTA_CACHEINFO: u16 = 12;
@@ -831,38 +863,6 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, NDA_LLADDR, &mac);
     }
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
-}
-
-fn build_newrule(family: u8, table: u8, priority: u32, seq: u32, pid: u32) -> Vec<u8> {
-    build_newrule_fwmark(family, table, priority, None, seq, pid)
-}
-
-fn build_newrule_fwmark(
-    family: u8,
-    table: u8,
-    priority: u32,
-    fwmark: Option<(u32, u32)>,
-    seq: u32,
-    pid: u32,
-) -> Vec<u8> {
-    // struct fib_rule_hdr: family, dst_len, src_len, tos, table,
-    // res1, res2, action, flags.
-    let mut body = Vec::new();
-    body.push(family);
-    body.extend_from_slice(&[0, 0, 0]);
-    body.push(table);
-    body.extend_from_slice(&[0, 0]);
-    body.push(FR_ACT_TO_TBL);
-    body.extend_from_slice(&0u32.to_ne_bytes());
-    push_rtattr(&mut body, FRA_PRIORITY, &priority.to_ne_bytes());
-    if let Some((mark, mask)) = fwmark {
-        push_rtattr(&mut body, FRA_FWMARK, &mark.to_ne_bytes());
-        if mask != u32::MAX {
-            push_rtattr(&mut body, FRA_FWMASK, &mask.to_ne_bytes());
-        }
-    }
-    push_rtattr(&mut body, FRA_TABLE, &(table as u32).to_ne_bytes());
-    frame_message(RTM_NEWRULE, NLM_F_MULTI, seq, pid, &body)
 }
 
 fn build_qdisc_msg(
@@ -1229,6 +1229,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             ifindex,
             flags: IFF_BROADCAST
                 | IFF_MULTICAST
+                | crate::bonding::dev_flags(&nic.name, nic.uid)
                 | if nic.link_up { IFF_UP } else { 0 }
                 | if nic.link_up && nic.carrier {
                     IFF_RUNNING
@@ -1346,19 +1347,21 @@ pub fn build_dump(req: &[u8]) -> Vec<Vec<u8>> {
 }
 
 pub fn build_dump_in(net_ns_id: u64, req: &[u8]) -> Vec<Vec<u8>> {
-    build_get_in(net_ns_id, req, false, false, None)
+    build_get_in(net_ns_id, req, false, false, None, true)
 }
 
 /// Answer one `RTM_GET*` request: a `NLM_F_DUMP` request runs the Linux
 /// dumpit (`dump::run`); otherwise the doit. `strict` is the socket's
 /// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`; `nets` resolves the
-/// namespace that the request asks about.
+/// namespace that the request asks about; `net_admin` is the reader's
+/// `CAP_NET_ADMIN`.
 fn build_get_in(
     net_ns_id: u64,
     req: &[u8],
     strict: bool,
     ext_ack: bool,
     nets: Option<&dyn link_ops::LinkNets>,
+    net_admin: bool,
 ) -> Vec<Vec<u8>> {
     let hdr = match parse_hdr(req) {
         Some(h) => h,
@@ -1372,7 +1375,7 @@ fn build_get_in(
     // `rtnetlink_rcv_msg`: `nlmsg_flags & NLM_F_DUMP` (either bit) selects
     // the dumpit.
     if hdr.flags & NLM_F_DUMP != 0 && dump::is_dump_type(hdr.msg_type) {
-        return dump::run(net_ns_id, req, strict, ext_ack, nets);
+        return dump::run(net_ns_id, req, strict, ext_ack, nets, net_admin);
     }
     let seq = hdr.seq;
     // Replies originate from the kernel netlink endpoint. Linux stamps
@@ -1414,7 +1417,7 @@ fn build_get_in(
                 }
             });
             if let Some(link) = selected {
-                let mut message = build_newlink(link, seq, pid);
+                let mut message = build_newlink(link, seq, pid, net_admin);
                 clear_multipart(&mut message);
                 if let Some((_, id)) = &target {
                     append_attr(
@@ -1431,11 +1434,16 @@ fn build_get_in(
         RTM_GETROUTE => {
             let (links, _addrs) = enumerate_in(net_ns_id);
             // `rtnetlink_rcv_msg` dispatches a doit by family; a family
-            // without an RTM_GETROUTE doit (AF_UNSPEC, or AF_INET6 which
-            // NARF has not implemented) answers -EOPNOTSUPP.
-            // LINUX-GAP: inet6_rtm_getroute / ipmr_rtm_getroute /
-            // ip6mr_rtm_getroute are not implemented.
-            if req.get(NLMSG_HDRLEN).copied() != Some(AF_INET) {
+            // without an RTM_GETROUTE doit (AF_UNSPEC) answers -EOPNOTSUPP.
+            // LINUX-GAP: ipmr_rtm_getroute / ip6mr_rtm_getroute are not
+            // implemented.
+            let family = req.get(NLMSG_HDRLEN).copied();
+            if family == Some(AF_INET6) {
+                let answer = getroute6::answer(net_ns_id, &links, req, strict, nets, seq, pid);
+                out.push(answer.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+                return out;
+            }
+            if family != Some(AF_INET) {
                 out.push(build_error(EOPNOTSUPP, seq, pid, req));
                 return out;
             }
@@ -1466,8 +1474,20 @@ fn build_get_in(
             // `flowi4_oif = nla_get_u32(tb[RTA_OIF])`; `flowi4_saddr` from RTA_SRC.
             let oif = attr4(RTA_OIF).map_or(0, u32::from_ne_bytes);
             let src = attr4(RTA_SRC);
-            // `flowi4_dscp` from rtm_tos.
-            let tos = req.get(NLMSG_HDRLEN + 3).copied().unwrap_or(0) & 0xfc;
+            let ask = match asked_flow(req, &tb, src, nets) {
+                Ok(sent) => RouteQuery {
+                    dst: dst.0,
+                    src,
+                    oif,
+                    iif: attr4(RTA_IIF).map_or(0, u32::from_ne_bytes),
+                    flags: rtm_flags,
+                    sent,
+                },
+                Err(errno) => {
+                    out.push(build_error(errno, seq, pid, req));
+                    return out;
+                }
+            };
             if rtm_flags & RTM_F_FIB_MATCH != 0 {
                 // `fib_dump_info` of the FIB entry the lookup matched.
                 let bound = links.iter().find(|link| link.ifindex == oif && oif != 0);
@@ -1475,40 +1495,48 @@ fn build_get_in(
                     out.push(build_error(ENODEV, seq, pid, req));
                     return out;
                 }
-                if let Some(alias) = crate::route::lookup_raw(&crate::route::Flow4 {
+                let flow = crate::route::Flow4 {
                     oif: bound.map(|link| link.name.as_str()),
-                    tos,
-                    ..crate::route::Flow4::to(net_ns_id, dst)
-                }) {
-                    if let Some(link) = links.iter().find(|link| link.name == alias.route.iface) {
-                        let mut message = build_newroute(&alias, link.ifindex, seq, pid);
-                        clear_multipart(&mut message);
-                        out.push(message);
-                    } else {
-                        out.push(build_error(ENODEV, seq, pid, req));
+                    ..crate::route::Flow4::sent(net_ns_id, dst.0, &ask.sent)
+                };
+                match crate::route::find(&flow) {
+                    Ok(alias) => {
+                        if let Some(link) = links.iter().find(|link| link.name == alias.route.iface)
+                        {
+                            let mut message = build_newroute(&alias, link.ifindex, seq, pid);
+                            clear_multipart(&mut message);
+                            out.push(message);
+                        } else {
+                            out.push(build_error(ENODEV, seq, pid, req));
+                        }
                     }
-                } else {
-                    // A forced on-link output with no FIB entry has no
-                    // fib_info to dump (inet_rtm_getroute).
-                    let errno = if bound.is_some() {
-                        narf_lib::errno::EHOSTUNREACH as i32
-                    } else {
-                        ENETUNREACH
-                    };
-                    out.push(build_error(errno, seq, pid, req));
+                    Err(why) => {
+                        // A forced on-link output with no FIB entry has no
+                        // fib_info to dump (inet_rtm_getroute).
+                        let errno = if bound.is_some() {
+                            narf_lib::errno::EHOSTUNREACH as i32
+                        } else {
+                            crate::route::no_route_errno(why)
+                        };
+                        out.push(build_error(errno, seq, pid, req));
+                    }
                 }
                 return out;
             }
-            match getroute_output(net_ns_id, &links, dst, oif, src, tos) {
+            match getroute(net_ns_id, &links, &ask, nets) {
                 Ok(route) => out.push(build_cloned_route(&route, seq, pid)),
                 Err(errno) => out.push(build_error(errno, seq, pid, req)),
             }
+        }
+        stats::RTM_GETSTATS => {
+            let reply = stats::get(net_ns_id, req, seq, strict);
+            out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
         // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
         msg_type if dump::is_dump_type(msg_type) => {
-            return dump::run(net_ns_id, req, false, ext_ack, nets);
+            return dump::run(net_ns_id, req, false, ext_ack, nets, net_admin);
         }
         _ => {
             out.push(build_error(EOPNOTSUPP, seq, pid, req));
@@ -1526,24 +1554,126 @@ struct ClonedRoute {
     prefsrc: [u8; 4],
     gateway: Option<[u8; 4]>,
     oif: u32,
-    table: u8,
+    /// The device that the packets came in from, for an input route.
+    iif: Option<u32>,
+    table: u32,
     rtn_type: u8,
     tos: u8,
+    mark: u32,
+    /// As the reader numbers it.
+    uid: Option<u32>,
 }
 
-/// The output lookup behind `inet_rtm_getroute` (no RTA_IIF): a local
+/// What an RTM_GETROUTE asks for.
+struct RouteQuery {
+    dst: [u8; 4],
+    src: Option<[u8; 4]>,
+    oif: u32,
+    iif: u32,
+    /// `rtm_flags`.
+    flags: u32,
+    sent: crate::route::SocketFlow,
+}
+
+/// `INVALID_UID`: that of packets which came in, unless the request names one, and
+/// of a user that the sender's namespace has not. It is not shown.
+const NO_USER: u32 = u32::MAX;
+
+/// `inet_rtm_getroute`, `inet6_rtm_getroute`: the packets that the request asks the
+/// route of.
+fn asked_flow(
+    req: &[u8],
+    tb: &dump::Tb,
+    src: Option<[u8; 4]>,
+    nets: Option<&dyn link_ops::LinkNets>,
+) -> Result<crate::route::SocketFlow, i32> {
+    const RTA_MARK: usize = 16;
+    const RTA_UID: usize = 25;
+    const RTA_IP_PROTO: usize = 27;
+    const RTA_SPORT: usize = 28;
+    const RTA_DPORT: usize = 29;
+    let raw = |kind: usize| tb[kind].and_then(|(at, len)| req.get(at..at + len));
+    let word = |kind: usize| {
+        let raw = raw(kind)?.get(..4)?;
+        Some(u32::from_ne_bytes(raw.try_into().ok()?))
+    };
+    // Ports are in network byte order.
+    let port = |kind: usize| match raw(kind) {
+        Some([a, b, ..]) => u16::from_be_bytes([*a, *b]),
+        _ => 0,
+    };
+    // `rtm_getroute_parse_ip_proto`: TCP, UDP and the family's ICMP. Linux looks
+    // up a request without one as UDP to IPv4, and as no protocol to IPv6.
+    let (icmp, none) = if req.get(NLMSG_HDRLEN).copied() == Some(AF_INET6) {
+        (58, 0)
+    } else {
+        (1, crate::pkt::IP_PROTO_UDP)
+    };
+    let proto = raw(RTA_IP_PROTO).and_then(|raw| raw.first().copied());
+    if proto.is_some_and(|proto| !matches!(proto, 6 | 17) && proto != icmp) {
+        return Err(EOPNOTSUPP);
+    }
+    let arrived = word(usize::from(RTA_IIF)).is_some_and(|iif| iif != 0);
+    let uid = match (word(RTA_UID), nets) {
+        (Some(uid), Some(nets)) => nets.uid_from_user(uid)?.unwrap_or(NO_USER),
+        (Some(uid), None) => uid,
+        (None, _) if arrived => NO_USER,
+        (None, nets) => nets.map_or(0, |nets| nets.sender_uid()),
+    };
+    Ok(crate::route::SocketFlow {
+        by: crate::route::RouteBy {
+            mark: word(RTA_MARK).unwrap_or(0),
+            uid,
+            // `flowi4_dscp` from rtm_tos.
+            tos: req.get(NLMSG_HDRLEN + 3).copied().unwrap_or(0) & 0xfc,
+        },
+        src: src.unwrap_or([0; 4]),
+        proto: proto.unwrap_or(none),
+        sport: port(RTA_SPORT),
+        dport: port(RTA_DPORT),
+    })
+}
+
+/// The lookup behind `inet_rtm_getroute`: with RTA_IIF that of a packet which
+/// came in there, which a host that does not forward leads nowhere
+/// (`EHOSTUNREACH`), else that of one from here. A local
 /// destination is an RTN_LOCAL route through lo in the local table; with
 /// RTA_OIF only that device's routes count, and without one the destination
 /// is on-link there (`route_lookup_oif_in`); an unknown oif is -ENODEV and no
 /// route -ENETUNREACH.
-fn getroute_output(
+fn getroute(
     net_ns_id: u64,
     links: &[LinkInfo],
-    dst: crate::ipv4::Ipv4Addr,
-    oif: u32,
-    src: Option<[u8; 4]>,
-    tos: u8,
+    ask: &RouteQuery,
+    nets: Option<&dyn link_ops::LinkNets>,
 ) -> Result<ClonedRoute, i32> {
+    const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
+    let (dst, src, oif) = (crate::ipv4::Ipv4Addr(ask.dst), ask.src, ask.oif);
+    let by = ask.sent.by;
+    let tos = by.tos;
+    let from = match ask.iif {
+        0 => None,
+        iif => {
+            let link = links.iter().find(|link| link.ifindex == iif);
+            Some(link.ok_or(ENODEV)?.name.as_str())
+        }
+    };
+    let uid = nets
+        .filter(|_| by.uid != NO_USER)
+        .map(|nets| nets.uid_to_user(by.uid));
+    let shown = ClonedRoute {
+        dst: dst.0,
+        src,
+        prefsrc: src.unwrap_or([0; 4]),
+        gateway: None,
+        oif: 1,
+        iif: from.map(|_| ask.iif),
+        table: crate::route::TABLE_LOCAL,
+        rtn_type: RTN_LOCAL,
+        tos,
+        mark: by.mark,
+        uid,
+    };
     // `ip_route_output_key_hash_rcu`: no destination is the loopback address
     // (`fl4->daddr = fl4->saddr = htonl(INADDR_LOOPBACK)`), a local route.
     if dst.0 == [0; 4] || crate::iface::is_local_addr_in(net_ns_id, dst.0) {
@@ -1553,15 +1683,12 @@ fn getroute_output(
             dst.0
         };
         return Ok(ClonedRoute {
-            dst: dst.0,
-            src,
             prefsrc: src.unwrap_or(local),
-            gateway: None,
-            oif: 1,
-            table: crate::route::TABLE_LOCAL,
-            rtn_type: RTN_LOCAL,
-            tos,
+            ..shown
         });
+    }
+    if from.is_some_and(|dev| !narf_lib::sysctl::ipv4::device_forwarding(dev)) {
+        return Err(narf_lib::errno::EHOSTUNREACH as i32);
     }
     let bound = match oif {
         0 => None,
@@ -1570,35 +1697,42 @@ fn getroute_output(
             Some(link.ok_or(ENODEV)?.name.as_str())
         }
     };
-    let result = crate::route::route_lookup_flow(&crate::route::Flow4 {
+    let mut flow = crate::route::Flow4 {
         oif: bound,
-        tos,
-        ..crate::route::Flow4::to(net_ns_id, dst)
-    })
-    .ok_or(ENETUNREACH)?;
+        ..crate::route::Flow4::sent(net_ns_id, dst.0, &ask.sent)
+    };
+    if let Some(dev) = from {
+        // `ip_route_input_rcu`.
+        flow.iif = dev;
+        flow.input = true;
+        flow.uid = 0;
+    }
+    let result = crate::route::route_output(&flow).map_err(crate::route::no_route_errno)?;
+    let table = match ask.flags & RTM_F_LOOKUP_TABLE {
+        0 => crate::route::TABLE_MAIN,
+        // None for a destination that is only taken to be on the link.
+        _ => crate::route::lookup_raw(&flow).map_or(0, |alias| alias.route.table),
+    };
     let oif = links
         .iter()
         .find(|link| link.name == result.iface)
         .map(|link| link.ifindex)
         .ok_or(ENODEV)?;
     Ok(ClonedRoute {
-        dst: dst.0,
-        src,
         prefsrc: src.unwrap_or(result.src.0),
         gateway: result.gateway.map(|g| g.0),
         oif,
-        table: crate::route::TABLE_MAIN,
+        table,
         rtn_type: RTN_UNICAST,
-        tos,
+        ..shown
     })
 }
 
 /// `rt_fill_info` for an output route: rtm_dst_len 32, RTPROT_UNSPEC,
 /// RT_SCOPE_UNIVERSE, RTM_F_CLONED; RTA_TABLE, RTA_DST, [RTA_SRC], RTA_OIF,
-/// RTA_PREFSRC (unless the query fixed the source), [RTA_GATEWAY] and
-/// RTA_CACHEINFO, in that order.
-// LINUX-GAP: RTA_UID (the requester's uid) is not reported; the netlink
-// request path does not carry the sender's credentials here.
+/// RTA_PREFSRC (unless the query fixed the source, or for an input route),
+/// [RTA_GATEWAY], [RTA_MARK], [RTA_UID], [RTA_IIF] and RTA_CACHEINFO, in that
+/// order.
 fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     const RTA_CACHEINFO: u16 = 12;
     const RTM_F_CLONED: u32 = 0x200;
@@ -1607,22 +1741,33 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     body.push(32); // rtm_dst_len
     body.push(if route.src.is_some() { 32 } else { 0 }); // rtm_src_len
     body.push(route.tos); // rtm_tos
-    body.push(route.table);
+    body.push(table_byte(route.table));
     body.push(0); // rtm_protocol RTPROT_UNSPEC
     body.push(0); // rtm_scope RT_SCOPE_UNIVERSE
     body.push(route.rtn_type);
     body.extend_from_slice(&RTM_F_CLONED.to_ne_bytes());
-    push_rtattr(&mut body, RTA_TABLE, &u32::from(route.table).to_ne_bytes());
+    push_rtattr(&mut body, RTA_TABLE, &route.table.to_ne_bytes());
     push_rtattr(&mut body, RTA_DST, &route.dst);
     if let Some(src) = route.src {
         push_rtattr(&mut body, RTA_SRC, &src);
     }
     push_rtattr(&mut body, RTA_OIF, &route.oif.to_ne_bytes());
-    if route.src.is_none() {
+    if route.src.is_none() && route.iif.is_none() {
         push_rtattr(&mut body, RTA_PREFSRC, &route.prefsrc);
     }
     if let Some(gateway) = route.gateway {
         push_rtattr(&mut body, RTA_GATEWAY, &gateway);
+    }
+    const RTA_MARK: u16 = 16;
+    const RTA_UID: u16 = 25;
+    if route.mark != 0 {
+        push_rtattr(&mut body, RTA_MARK, &route.mark.to_ne_bytes());
+    }
+    if let Some(uid) = route.uid {
+        push_rtattr(&mut body, RTA_UID, &uid.to_ne_bytes());
+    }
+    if let Some(iif) = route.iif {
+        push_rtattr(&mut body, RTA_IIF, &iif.to_ne_bytes());
     }
     // `rtnl_put_cacheinfo`: struct rta_cacheinfo, nothing expiring.
     push_rtattr(&mut body, RTA_CACHEINFO, &[0u8; 32]);
@@ -1669,7 +1814,8 @@ fn valid_getlink_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
     Ok(tb)
 }
 
-/// `inet_rtm_valid_getroute_req` (net/ipv4/route.c).
+/// `inet_rtm_valid_getroute_req` (net/ipv4/route.c) and, for a request of IPv6,
+/// `inet6_rtm_valid_getroute_req` (net/ipv6/route.c).
 fn valid_getroute_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
     const RTM_F_NOTIFY: u32 = 0x100;
     const RTM_F_FIB_MATCH: u32 = 0x2000;
@@ -1678,20 +1824,22 @@ fn valid_getroute_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
     if req.len() < NLMSG_HDRLEN + 12 {
         return Err(EINVAL);
     }
+    // The policy, the length of an address, the flags, and the last of the
+    // attributes that only one family has (RTA_FLOWLABEL).
+    let (policy, host, known, label) = if req[NLMSG_HDRLEN] == AF_INET6 {
+        (&dump::RTM_IPV6_POLICY, 128, RTM_F_FIB_MATCH, 31)
+    } else {
+        let known = RTM_F_NOTIFY | RTM_F_LOOKUP_TABLE | RTM_F_FIB_MATCH;
+        (&dump::RTM_IPV4_POLICY, 32, known, 0)
+    };
     if !strict {
-        return dump::nlmsg_parse(
-            req,
-            12,
-            &dump::RTM_IPV4_POLICY,
-            dump::NL_VALIDATE_LIBERAL,
-            &mut extack,
-        );
+        return dump::nlmsg_parse(req, 12, policy, dump::NL_VALIDATE_LIBERAL, &mut extack);
     }
     let dst_len = req[NLMSG_HDRLEN + 1];
     let src_len = req[NLMSG_HDRLEN + 2];
     // rtm_table, rtm_protocol, rtm_scope, rtm_type.
-    if (src_len != 0 && src_len != 32)
-        || (dst_len != 0 && dst_len != 32)
+    if (src_len != 0 && src_len != host)
+        || (dst_len != 0 && dst_len != host)
         || req[NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8] != [0; 4]
     {
         return Err(EINVAL);
@@ -1701,26 +1849,27 @@ fn valid_getroute_req(req: &[u8], strict: bool) -> Result<dump::Tb, i32> {
             .try_into()
             .unwrap_or([0; 4]),
     );
-    if flags & !(RTM_F_NOTIFY | RTM_F_LOOKUP_TABLE | RTM_F_FIB_MATCH) != 0 {
+    if flags & !known != 0 {
         return Err(EINVAL);
     }
     let tb = dump::nlmsg_parse(
         req,
         12,
-        &dump::RTM_IPV4_POLICY,
+        policy,
         dump::NL_VALIDATE_DEPRECATED_STRICT,
         &mut extack,
     )?;
-    // RTA_SRC (2) / RTA_DST (1) require the matching /32 header length.
+    // RTA_SRC (2) / RTA_DST (1) require the matching header length.
     if (tb[2].is_some() && src_len == 0) || (tb[1].is_some() && dst_len == 0) {
         return Err(EINVAL);
     }
     // RTA_IIF RTA_OIF RTA_SRC RTA_DST RTA_IP_PROTO RTA_SPORT RTA_DPORT
-    // RTA_MARK RTA_UID.
+    // RTA_MARK RTA_UID, and for IPv6 RTA_FLOWLABEL.
     if tb
         .iter()
         .enumerate()
-        .any(|(i, attr)| attr.is_some() && !matches!(i, 1 | 2 | 3 | 4 | 16 | 25 | 27 | 28 | 29))
+        .filter(|(i, attr)| attr.is_some() && *i != label)
+        .any(|(i, _)| !matches!(i, 1 | 2 | 3 | 4 | 16 | 25 | 27 | 28 | 29))
     {
         return Err(EINVAL);
     }
@@ -2679,6 +2828,15 @@ fn rtnl_newlink_create(
     Ok(name)
 }
 
+/// IFLA_GROUP (`dev_set_group`).
+fn set_group(request: &[u8], name: &str) -> Result<(), i32> {
+    let Some(raw) = find_attr(request, 16, IFLA_GROUP) else {
+        return Ok(());
+    };
+    let group: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
+    crate::iface::with_features(name, |dev| dev.netdev_group = u32::from_ne_bytes(group))
+}
+
 /// `do_set_master`: a device that has another master leaves it first
 /// (`ndo_del_slave`); then the new one takes it (`ndo_add_slave`). Index 0 is
 /// `nomaster`. -EINVAL for a master that does not exist, -EOPNOTSUPP for a
@@ -3025,42 +3183,6 @@ fn check_room(net_ns_id: u64) -> Result<(), i32> {
     Ok(())
 }
 
-/// Whether a rule request is for more than a look into a table for the packets
-/// with a mark. Without the rest of what it says the rule would be for other
-/// packets than were asked for.
-fn rule_unsupported(request: &[u8]) -> bool {
-    /// "not" in `fib_rule_hdr.flags`.
-    const FIB_RULE_INVERT: u32 = 2;
-    /// The first after FRA_DST and FRA_SRC, which count only with a length.
-    const FRA_IIFNAME: u16 = 3;
-    const FRA_L3MDEV: u16 = 19;
-    const FRA_PROTOCOL: u16 = 21;
-    const FRA_IP_PROTO: u16 = 22;
-    /// FRA_DSCP_MASK.
-    const FRA_LAST: u16 = 30;
-    const KNOWN: [u16; 5] = [
-        FRA_PRIORITY,
-        FRA_FWMARK,
-        FRA_FWMASK,
-        FRA_TABLE,
-        FRA_PROTOCOL,
-    ];
-    // `struct fib_rule_hdr`: family, dst_len, src_len, tos, table, two unused
-    // bytes, action, flags.
-    let hdr = &request[NLMSG_HDRLEN..NLMSG_HDRLEN + 12];
-    let flags = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    // 0 is any protocol, and no l3mdev table.
-    let given = |kind: u16, raw: &[u8]| {
-        !matches!(kind, FRA_L3MDEV | FRA_IP_PROTO) || raw.iter().any(|byte| *byte != 0)
-    };
-    hdr[1..4] != [0; 3]
-        || !matches!(hdr[7], 0 | FR_ACT_TO_TBL)
-        || flags & FIB_RULE_INVERT != 0
-        || (FRA_IIFNAME..=FRA_LAST)
-            .filter(|kind| !KNOWN.contains(kind))
-            .any(|kind| find_attr(request, 12, kind).is_some_and(|raw| given(kind, raw)))
-}
-
 /// Apply one rtnetlink change. On failure `msg` may hold the extended-ACK
 /// text the Linux handler sets for that error (`NL_SET_ERR_MSG`); most Linux
 /// failures set none, and neither does this.
@@ -3082,6 +3204,14 @@ fn apply_mutation(
         check_room(authority.net_ns_id)?;
     }
     match hdr.msg_type {
+        // `rtnetlink_init` registers both for PF_BRIDGE too: `bridge link set`
+        // and `bridge vlan del` name a port, and the latter deletes no device.
+        RTM_SETLINK | RTM_DELLINK if request[NLMSG_HDRLEN] == dump::AF_BRIDGE => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            bridge::change(request, hdr.msg_type, authority.net_ns_id, msg)
+        }
         RTM_NEWLINK | RTM_SETLINK => {
             if request.len() < NLMSG_HDRLEN + 16 {
                 return Err(EINVAL);
@@ -3092,11 +3222,12 @@ fn apply_mutation(
             let new_ifindex = requested_new_ifindex(request)?;
             // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
             // and `validate` run before the device is looked up.
-            let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
+            let info = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
                 Some(raw) if hdr.msg_type == RTM_NEWLINK => link_ops::parse_linkinfo(raw)?,
-                _ => (None, None),
+                _ => link_ops::LinkInfoReq::default(),
             };
-            let ops = kind.and_then(link_ops::rtnl_link_ops_get);
+            let info_data = info.data;
+            let ops = info.kind.and_then(link_ops::rtnl_link_ops_get);
             let mut req = link_ops::LinkReq {
                 ifname,
                 link: find_attr(request, 16, link_ops::IFLA_LINK)
@@ -3155,6 +3286,7 @@ fn apply_mutation(
             let Some(iface_name) = resolve_link(request, hdr.msg_type, hdr.flags, device_ns)?
             else {
                 let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
+                set_group(request, &name)?;
                 // `register_netdevice`'s RTM_NEWLINK for the new device.
                 match target_ns {
                     Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
@@ -3181,7 +3313,20 @@ fn apply_mutation(
                     .filter(|ops| (ops.owns)(&iface_name))
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
-                changelink(&iface_name, Some(data))?;
+                let _ = link_ops::take_extack();
+                changelink(&iface_name, Some(data)).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
+            }
+            // IFLA_INFO_SLAVE_DATA to the kind of its master.
+            if let Some(data) = info.slave_data {
+                if !authority.net_admin {
+                    return Err(EPERM);
+                }
+                let _ = link_ops::take_extack();
+                link_ops::slave_changelink(&iface_name, data).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
             }
             // `do_setlink`: the move comes first, and the rest changes the device
             // where it is; address, MTU, name, flags, master, queue length, XDP.
@@ -3235,6 +3380,7 @@ fn apply_mutation(
                 let len: [u8; 4] = len.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
                 crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
+            set_group(request, admin.iface_name())?;
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
@@ -3520,10 +3666,8 @@ fn apply_mutation(
                     return Err(EINVAL);
                 }
                 u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?)
-                    .try_into()
-                    .map_err(|_| EINVAL)?
             } else {
-                request[NLMSG_HDRLEN + 4]
+                u32::from(request[NLMSG_HDRLEN + 4])
             };
             // `fib_new_table`, `fib_get_table`: RT_TABLE_UNSPEC is main.
             let table = if table == 0 {
@@ -3540,26 +3684,29 @@ fn apply_mutation(
                 Some(_) => return Err(EINVAL),
                 None => 0,
             };
-            let named = match oif {
+            let kind = request[NLMSG_HDRLEN + 7];
+            let name = match oif {
                 0 => None,
-                oif => {
-                    let name = iface_name_for_index_in(authority.net_ns_id, oif).ok_or(ENODEV)?;
-                    Some(authority.for_iface(&name)?)
-                }
+                oif => Some(iface_name_for_index_in(authority.net_ns_id, oif).ok_or(ENODEV)?),
             };
-            let oif = named.as_ref().map(|admin| admin.iface_name());
+            // The IPv6 routes that refuse their packets are shown as out of lo, and
+            // named so. They are the namespace's, whatever its lo is.
+            let of_lo = authority.net_admin
+                && family == AF_INET6
+                && name.as_deref() == Some("lo")
+                && crate::route::refusal(kind).is_some();
+            let named = name.as_deref().filter(|_| !of_lo);
+            let named = named.map(|name| authority.for_iface(name)).transpose()?;
+            let oif = name.as_deref();
             // The listeners are told the device that the request leaves out.
             let mut done = |dev: &str| {
-                if named.is_none() {
+                if oif.is_none() {
                     let net_ns_id = authority.net_ns_id;
                     events.extend(route_notification(net_ns_id, request, &hdr, dev));
                 }
             };
             let onlink = next_hop::wants_onlink(request);
             if family == AF_INET6 {
-                if table != crate::route::TABLE_MAIN {
-                    return Err(EOPNOTSUPP);
-                }
                 let dst = match find_attr(request, 12, RTA_DST) {
                     Some(raw) if raw.len() == 16 => raw.try_into().map_err(|_| EINVAL)?,
                     Some(_) => return Err(EINVAL),
@@ -3584,8 +3731,23 @@ fn apply_mutation(
                     None => 0,
                 };
                 let protocol = request[NLMSG_HDRLEN + 5];
+                if let Some(raw) = multipath::attr(request) {
+                    if hdr.msg_type == RTM_DELROUTE {
+                        let key = crate::ipv6::route::RouteKey {
+                            table,
+                            prefix: dst,
+                            prefix_len,
+                            iface: oif,
+                            gateway,
+                            metric,
+                            protocol,
+                        };
+                        return multipath::delete6(authority, &key, raw, msg);
+                    }
+                }
                 if hdr.msg_type == RTM_DELROUTE {
                     let key = crate::AdminIpv6RouteKey {
+                        table,
                         dst,
                         prefix_len,
                         gateway,
@@ -3594,17 +3756,26 @@ fn apply_mutation(
                     };
                     let admin = match &named {
                         Some(admin) => admin.clone(),
+                        // One that refuses its packets is found out of lo.
                         None => {
                             let which = crate::ipv6::route::RouteKey {
+                                table,
                                 prefix: dst,
                                 prefix_len,
-                                iface: None,
+                                iface: oif,
                                 gateway,
                                 metric,
                                 protocol,
                             };
-                            let dev = crate::ipv6::route::device_of_in(authority.net_ns_id, &which);
-                            authority.for_iface(&dev.ok_or(ESRCH)?)?
+                            let net_ns_id = authority.net_ns_id;
+                            let dev =
+                                crate::ipv6::route::device_of_in(net_ns_id, &which).ok_or(ESRCH)?;
+                            if authority.net_admin {
+                                let gone = crate::ipv6::route::delete_in(net_ns_id, &which, true);
+                                done(&dev);
+                                return if gone { Ok(()) } else { Err(ESRCH) };
+                            }
+                            authority.for_iface(&dev)?
                         }
                     };
                     return match admin.del_ipv6_route(key, authority.net_admin) {
@@ -3623,21 +3794,38 @@ fn apply_mutation(
                     Some(p @ (crate::ipv6::route::PREF_LOW | crate::ipv6::route::PREF_HIGH)) => p,
                     _ => crate::ipv6::route::PREF_MEDIUM,
                 };
-                let dev = next_hop::check6(authority.net_ns_id, gateway, oif, onlink, msg)?;
+                let mut route = crate::AdminIpv6Route {
+                    table,
+                    kind,
+                    dst,
+                    prefix_len,
+                    gateway,
+                    metric,
+                    protocol,
+                    pref,
+                };
+                let refuses = next_hop::check_type6(&mut route, msg)?;
+                if let Some(raw) = multipath::attr(request) {
+                    let nlflags = hdr.flags;
+                    return multipath::add6(authority, &route, raw, oif, onlink, nlflags, msg);
+                }
+                if refuses {
+                    if !authority.net_admin {
+                        return Err(EPERM);
+                    }
+                    let entry = route.out_of(alloc::string::String::from("lo"));
+                    let net_ns_id = authority.net_ns_id;
+                    let (table, kind) = (route.table, route.kind);
+                    crate::ipv6::route::insert_in(
+                        net_ns_id, table, kind, 1, entry, hdr.flags, true,
+                    )?;
+                    done("lo");
+                    return Ok(());
+                }
+                let dev = next_hop::check6(authority.net_ns_id, table, gateway, oif, onlink, msg)?;
                 authority
                     .for_iface(&dev)?
-                    .add_ipv6_route(
-                        crate::AdminIpv6Route {
-                            dst,
-                            prefix_len,
-                            gateway,
-                            metric,
-                            protocol,
-                            pref,
-                        },
-                        hdr.flags,
-                        authority.net_admin,
-                    )
+                    .add_ipv6_route(route, hdr.flags, authority.net_admin)
                     .map_err(admin_errno)?;
                 done(&dev);
                 return Ok(());
@@ -3683,19 +3871,11 @@ fn apply_mutation(
                 // route came first. RT_SCOPE_NOWHERE (255), which iproute2,
                 // libnl and NetworkManager send, is any scope, and priority 0
                 // any priority.
-                let rt_type = request[NLMSG_HDRLEN + 7];
-                let held_type = if table == crate::route::TABLE_LOCAL {
-                    RTN_LOCAL
-                } else {
-                    RTN_UNICAST
-                };
-                if rt_type != 0 && rt_type != held_type {
-                    return Err(ESRCH);
-                }
                 let key = crate::AdminIpv4RouteKey {
                     dst,
                     prefix_len,
                     table,
+                    kind,
                     tos,
                     metric: given_metric.filter(|metric| *metric != 0),
                     gateway,
@@ -3703,15 +3883,32 @@ fn apply_mutation(
                     scope: (scope != 255).then_some(scope),
                     preferred_src,
                 };
+                let net_ns_id = authority.net_ns_id;
+                if authority.net_admin {
+                    let hops = multipath::named4(net_ns_id, request, msg)?;
+                    let which = crate::route::RouteMatch {
+                        hops: &hops,
+                        ..key.of_device(oif)
+                    };
+                    let prefix = key.prefix();
+                    let gone = crate::route::take_matching_in(net_ns_id, prefix, table, which)
+                        .ok_or(ESRCH)?;
+                    if gone.hops.is_empty() {
+                        done(&gone.route.iface);
+                    } else {
+                        // `rtmsg_fib`: the route with all its next hops.
+                        let mut message = build_newroute(&gone, 0, 0, 0);
+                        clear_multipart(&mut message);
+                        message[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
+                        events.push((1 << (7 - 1), message));
+                    }
+                    return Ok(());
+                }
                 let admin = match &named {
                     Some(admin) => admin.clone(),
                     None => {
-                        let dev = crate::route::device_of_in(
-                            authority.net_ns_id,
-                            key.prefix(),
-                            table,
-                            key.of_device(None),
-                        );
+                        let which = key.of_device(None);
+                        let dev = crate::route::device_of_in(net_ns_id, key.prefix(), table, which);
                         authority.for_iface(&dev.ok_or(ESRCH)?)?
                     }
                 };
@@ -3734,6 +3931,33 @@ fn apply_mutation(
                 254 => crate::route::Scope::Host,
                 _ => return Err(EINVAL),
             };
+            let mut route = crate::AdminIpv4Route {
+                dst,
+                prefix_len,
+                gateway,
+                preferred_src,
+                metric,
+                scope,
+                table,
+                kind,
+                protocol,
+                tos,
+                onlink,
+            };
+            let several = multipath::attr(request);
+            let has_hops = oif.is_some() || several.is_some();
+            let refuses = next_hop::check_type4(&mut route, has_hops, msg)?;
+            if let Some(raw) = several {
+                return multipath::add4(authority, &route, raw, oif, hdr.flags, msg);
+            }
+            if refuses {
+                if !authority.net_admin {
+                    return Err(EPERM);
+                }
+                let none = alloc::string::String::new();
+                let alias = route.out_of(authority.net_ns_id, none);
+                return crate::route::table_insert(alias, hdr.flags, true);
+            }
             let dev =
                 next_hop::check4(authority.net_ns_id, table, scope, gateway, oif, onlink, msg)?;
             // `fib_valid_prefsrc`.
@@ -3745,22 +3969,7 @@ fn apply_mutation(
             }
             authority
                 .for_iface(&dev)?
-                .add_ipv4_route(
-                    crate::AdminIpv4Route {
-                        dst,
-                        prefix_len,
-                        gateway,
-                        preferred_src,
-                        metric,
-                        scope,
-                        table,
-                        protocol,
-                        tos,
-                        onlink,
-                    },
-                    hdr.flags,
-                    authority.net_admin,
-                )
+                .add_ipv4_route(route, hdr.flags, authority.net_admin)
                 .map_err(admin_errno)?;
             done(&dev);
             Ok(())
@@ -3842,55 +4051,7 @@ fn apply_mutation(
                 _ => Err(EINVAL),
             }
         }
-        RTM_NEWRULE | RTM_DELRULE => {
-            // `ip rule add fwmark M[/mask] table T` (#4093).
-            if request.len() < NLMSG_HDRLEN + 12 {
-                return Err(EINVAL);
-            }
-            if request[NLMSG_HDRLEN] != AF_INET {
-                return Err(EOPNOTSUPP);
-            }
-            if rule_unsupported(request) {
-                // There is no such rule to delete.
-                let deletes = hdr.msg_type == RTM_DELRULE;
-                return Err(if deletes { ENOENT } else { EOPNOTSUPP });
-            }
-            let attr_u32 = |kind: u16| -> Option<u32> {
-                find_attr(request, 12, kind)
-                    .filter(|raw| raw.len() == 4)
-                    .map(|raw| u32::from_ne_bytes(raw.try_into().unwrap()))
-            };
-            let priority = attr_u32(FRA_PRIORITY);
-            let mark = attr_u32(FRA_FWMARK);
-            // `fib_nl2rule`: a mark without a mask is compared whole.
-            let whole = mark.map_or(0, |m| if m == 0 { 0 } else { u32::MAX });
-            let mask = attr_u32(FRA_FWMASK).unwrap_or(whole);
-            let table = attr_u32(FRA_TABLE).unwrap_or(u32::from(request[NLMSG_HDRLEN + 4]));
-            let table = u8::try_from(table).map_err(|_| EINVAL)?;
-            if hdr.msg_type == RTM_DELRULE {
-                // `rule_find`: the first with all that the request names.
-                let named = |r: &crate::route::FibRule| {
-                    priority.is_none_or(|asked| r.priority == asked)
-                        && mark.is_none_or(|asked| asked == 0 || r.mark == asked)
-                        && (mask == 0 || r.mask == mask)
-                        && (table == 0 || r.table == table)
-                };
-                return if crate::route::fib_rule_delete_if(authority.net_ns_id, named) {
-                    Ok(())
-                } else {
-                    Err(ENOENT)
-                };
-            }
-            let rule = crate::route::FibRule {
-                net_ns_id: authority.net_ns_id,
-                priority: 0,
-                mark: mark.ok_or(EOPNOTSUPP)?,
-                mask,
-                table,
-            };
-            let exclusive = hdr.flags & NLM_F_EXCL != 0;
-            crate::route::fib_rule_insert(rule, priority, exclusive)
-        }
+        RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
         // `rtnetlink_rcv_msg` asks this before it looks for a handler, and there
@@ -4080,6 +4241,7 @@ pub fn build_replies_and_notifications_in(
                 options.strict_check,
                 options.ext_ack,
                 options.nets,
+                options.net_admin,
             ));
             continue;
         }
@@ -4108,6 +4270,7 @@ pub fn build_replies_and_notifications_in(
             options.strict_check,
             options.ext_ack,
             options.nets,
+            options.net_admin,
         );
         let failed = answer
             .iter()
@@ -4134,7 +4297,7 @@ pub fn build_replies_and_notifications_in(
 /// multicast (`rtnl_fill_ifinfo`, kernel-originated: seq and pid 0) for
 /// `RTNLGRP_LINK` (legacy mask 1).
 fn link_notification(link: &LinkInfo, msg_type: u16) -> (u32, Vec<u8>) {
-    let mut message = build_newlink(link, 0, 0);
+    let mut message = build_newlink(link, 0, 0, true);
     clear_multipart(&mut message);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     message[6..8].copy_from_slice(&0u16.to_ne_bytes());
@@ -4255,6 +4418,50 @@ pub(crate) fn rtmsg_ifaddr6(net_ns_id: u64, msg_type: u16, addr: &crate::ipv6::a
         let mut message = ifaddr6_message(addr, ifindex);
         message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
         sink(net_ns_id, IPV6_IFADDR_GROUP, &message);
+    }
+}
+
+/// `inet6_rt_notify`: multicast IPv6 routes that the kernel changed on its own, as
+/// `msg_type` (RTM_NEWROUTE, RTM_DELROUTE).
+pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6::route::Group]) {
+    /// `RTNLGRP_IPV6_ROUTE` as a legacy group mask.
+    const IPV6_ROUTE_GROUP: u32 = 1 << (11 - 1);
+    let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
+        return;
+    };
+    // Routes that go with a device are many, and out of one.
+    let mut last: Option<(&str, Option<u32>)> = None;
+    for group in groups {
+        let mut hops = Vec::new();
+        for sibling in &group.routes {
+            let iface = sibling.route.iface.as_str();
+            let ifindex = match last {
+                Some((known, ifindex)) if known == iface => ifindex,
+                _ => ifindex_for_name_in(net_ns_id, iface),
+            };
+            last = Some((iface, ifindex));
+            hops.extend(ifindex.map(|ifindex| Hop6 {
+                route: &sibling.route,
+                ifindex,
+                weight: sibling.weight,
+                flags: sibling.flags,
+            }));
+        }
+        if hops.is_empty() {
+            continue;
+        }
+        let node = Node6 {
+            table: group.table,
+            kind: group.kind,
+            rtm_flags: 0,
+            mtu: None,
+            hops: &hops,
+            packets: None,
+        };
+        let mut message = build_route_v6(&node, 0, 0);
+        clear_multipart(&mut message);
+        message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+        sink(net_ns_id, IPV6_ROUTE_GROUP, &message);
     }
 }
 
@@ -4432,7 +4639,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
                     || requested_name.is_some_and(|name| *name == *link.ifname)
             })
             .map(|link| {
-                let mut message = build_newlink(&link, 0, 0);
+                let mut message = build_newlink(&link, 0, 0, true);
                 clear_multipart(&mut message);
                 message
             })
@@ -4455,16 +4662,28 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     Some((group, message))
 }
 
+#[path = "netlink_route/bridge.rs"]
+pub(crate) mod bridge;
 #[path = "netlink_route/dump.rs"]
 mod dump;
+mod getroute6;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+mod multipath;
 mod next_hop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;
+mod rule;
+#[path = "netlink_route/stats.rs"]
+pub mod stats;
 #[path = "netlink_route/tc.rs"]
 mod tc;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod multipath_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod rule_tests;

@@ -177,8 +177,9 @@ pub(crate) fn iface_add_peer(
     }
 }
 
-/// `fib_inetdev_event`, NETDEV_UP: the routes to the prefixes of the addresses
-/// of `iface_name` are there again (`fib_add_ifaddr` for each address).
+/// `fib_netdev_event`, NETDEV_UP: the routes to the prefixes of the addresses
+/// of `iface_name` are there again (`fib_add_ifaddr` for each address), and next
+/// hops out of it are used again.
 pub(crate) fn device_up(net_ns_id: u64, iface_name: &str) {
     let g = IFACE_ADDRS.lock();
     let mut seen = BTreeSet::new();
@@ -191,6 +192,7 @@ pub(crate) fn device_up(net_ns_id: u64, iface_name: &str) {
             crate::route::update_connected_route(net_ns_id, iface_name, prefix, source, source);
         }
     }
+    crate::route::device_up(net_ns_id, iface_name);
 }
 
 /// Replace the primary in place. A delete followed by an append would

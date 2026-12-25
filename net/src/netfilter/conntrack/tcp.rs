@@ -20,6 +20,7 @@ use core::sync::atomic::Ordering;
 use narf_lib::sysctl::conntrack::{timeout_ns, Tunables};
 
 use super::{ConntrackEntry, Outcome};
+use crate::netfilter::Address;
 
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
@@ -735,8 +736,8 @@ struct Seen {
 
 /// `nf_conntrack_tcp_packet`: note `seg` in `flow`, whose answering side sent
 /// it if `reply`.
-pub(in crate::netfilter) fn packet(
-    flow: &mut ConntrackEntry,
+pub(in crate::netfilter) fn packet<A: Address>(
+    flow: &mut ConntrackEntry<A>,
     seg: &Segment<'_>,
     reply: bool,
     sysctl: &Tunables,
@@ -872,8 +873,8 @@ pub(in crate::netfilter) fn packet(
 /// window, means that the connection has ended without the tracker, so it is
 /// not kept for as long as an established one.
 #[cold]
-fn handle_invalid(
-    flow: &mut ConntrackEntry,
+fn handle_invalid<A: Address>(
+    flow: &mut ConntrackEntry<A>,
     dir: usize,
     kind: Kind,
     sysctl: &Tunables,

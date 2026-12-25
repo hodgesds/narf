@@ -169,7 +169,7 @@ fn link_del(ns: u64, name: &str) -> Option<i32> {
 fn dumped(name: &str, link: u32) -> Result<Vec<u8>, &'static str> {
     let dev = crate::iface::lookup(name).ok_or("no device")?;
     let nets = (dev.net_ns_id, dev.net_ns_id);
-    let raw = crate::netlink_route::link_ops::fill_link(name, dev.ifindex, nets);
+    let raw = crate::netlink_route::link_ops::fill_link(name, dev.ifindex, nets, true);
     check!(
         attr(&raw, 5) == Some(link.to_ne_bytes().to_vec()),
         "IFLA_LINK is the link"

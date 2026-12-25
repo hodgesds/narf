@@ -847,7 +847,7 @@ impl NetXfrm {
             .cloned()
     }
 
-    /// The outbound crypto-offload SA that the device `ifindex` knows as
+    /// The outbound crypto-offload SA that the device `dev` knows as
     /// `handle`.
     pub(crate) fn state_find_offloaded(&self, dev: DevUid, handle: u32) -> Option<Arc<XfrmState>> {
         let sad = self.sad.lock();

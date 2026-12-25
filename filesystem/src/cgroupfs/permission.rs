@@ -15,9 +15,7 @@ use alloc::sync::Arc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{
-    caller_pid, cgroup_attr_ino, cgroup_namespace_of, root_flags, Cgroup, CgroupNamespace, CoreFile,
-};
+use super::{caller_pid, cgroup_namespace_of, root_flags, Cgroup, CgroupNamespace, CoreFile};
 use crate::FsError;
 
 /// A credential, as far as a cgroup file needs it. The crate above this one
@@ -26,6 +24,9 @@ pub trait Credential: Send + Sync {
     /// `inode_permission(inode, MAY_WRITE)` for a file that belongs to `uid`
     /// and `gid` and has the permission bits `perms`.
     fn may_write(&self, uid: u32, gid: u32, perms: u16) -> bool;
+
+    /// `current_fsuid()` and `current_fsgid()`.
+    fn fsids(&self) -> (u32, u32);
 }
 
 /// `current_cred()`.
@@ -67,12 +68,17 @@ impl Mover {
         self.ns.as_ref()
     }
 
+    /// Whom a file belongs to that the mover makes appear (`cgroup_add_file`).
+    pub(super) fn fsids(&self) -> (u32, u32) {
+        self.cred.as_ref().map_or((0, 0), |cred| cred.fsids())
+    }
+
     /// `cgroup_may_write`: write permission on the `cgroup.procs` of `cg`.
     pub(super) fn may_write(&self, cg: &Cgroup) -> Result<(), FsError> {
         let Some(cred) = &self.cred else {
             return Ok(());
         };
-        let ino = cgroup_attr_ino(cg.ino, CoreFile::Procs.file_name());
+        let ino = cg.attr_ino(CoreFile::Procs.file_name());
         let (uid, gid) = cg.attr_owners(ino);
         let perms = cg.file_modes.lock().get(&ino).copied();
         if cred.may_write(uid, gid, perms.unwrap_or(super::WRITABLE_ATTR_PERMS)) {

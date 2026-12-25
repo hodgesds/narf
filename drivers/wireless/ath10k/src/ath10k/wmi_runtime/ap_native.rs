@@ -744,6 +744,9 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         self.ap_current(domain)?;
         self.htt.wmi.htc.transport.runtime_idle(false);
         for _ in 0..64 {
+            if self.ap.as_ref().ok_or(Error::Failed)?.received_full() {
+                break;
+            }
             let event = self.htt.poll_now()?;
             if self.ap_event(event)? {
                 break;
@@ -758,6 +761,11 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         received.extend(ap.received.drain(..));
         Ok(received)
     }
+    /// Whether received frames wait for the next [`Self::ap_poll_now`]:
+    /// sending reads events too, but does not deliver.
+    pub(in crate::ath10k) fn ap_received_waiting(&self) -> bool {
+        self.ap.as_ref().is_some_and(|ap| !ap.received.is_empty())
+    }
     pub(in crate::ath10k) fn ap_begin_ethernet(
         &mut self,
         domain: &narf_wireless::reg::RegulatoryDomain,
@@ -770,6 +778,9 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         // No fresh capture after draining may revive this queued original.
         let mut quiet = false;
         for _ in 0..64 {
+            if self.ap.as_ref().ok_or(Error::Failed)?.received_full() {
+                break;
+            }
             let event = self.htt.poll_now()?;
             let deferred = self.htt.take_idle_deferred();
             if self.ap_event(event)? && !deferred {

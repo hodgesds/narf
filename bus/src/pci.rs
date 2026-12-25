@@ -660,6 +660,55 @@ pub fn park_inherited_interrupts(
     Ok(parked)
 }
 
+/// PCIe Device Status bit 5: Transactions Pending — a
+/// non-posted transaction the function issued has not completed.
+const DEV_STATUS_TRANS_PENDING: u16 = 1 << 5;
+
+/// Prove in-flight DMA drained after inherited mastering was
+/// parked (#4268): poll PCIe Device Status Transactions
+/// Pending until it clears, bounded. Clearing `BUS_MASTER`
+/// stops new DMA initiation; this is the evidence that a
+/// transfer already in flight at handoff finished. A function
+/// without a PCIe capability reports `NotPcie` (drain
+/// unobservable this way, recorded as such in the audit); a
+/// pending bit that never clears is `PendingTimeout` and the
+/// probe gate refuses reset-first classes on it.
+pub fn drain_inherited_dma(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> crate::reset_audit::DrainVerdict {
+    use crate::reset_audit::DrainVerdict;
+    if cap.check_live().is_err() {
+        return DrainVerdict::NotChecked;
+    }
+    let Ok(cfg) = pcie_cfg_phys(device) else {
+        return DrainVerdict::NotPcie;
+    };
+    // SAFETY: bounded aligned cfg reads on the enumerated
+    // function, as in `park_inherited_interrupts`.
+    let exp = match unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::PCI_EXPRESS) } {
+        Ok(found) => found,
+        Err(_) => return DrainVerdict::NotPcie,
+    };
+    let Some(off) = exp else {
+        return DrainVerdict::NotPcie;
+    };
+    // Device Status is at PCIe cap + 0x0A.
+    for _ in 0..10_000 {
+        // SAFETY: cap offset + 0x0A is Device Status, inside the
+        // standard config window at `cfg`.
+        let status = unsafe { cfg_read16(cfg, off + 0x0A) };
+        if status == u16::MAX {
+            return DrainVerdict::NotChecked;
+        }
+        if status & DEV_STATUS_TRANS_PENDING == 0 {
+            return DrainVerdict::Drained;
+        }
+        core::hint::spin_loop();
+    }
+    DrainVerdict::PendingTimeout
+}
+
 /// PMCSR with inherited PME delivery parked: PME_Enable
 /// (bit 8) clears, PME_Status (bit 15, RW1C) is written as 0
 /// so parking preserves it, every other field untouched.

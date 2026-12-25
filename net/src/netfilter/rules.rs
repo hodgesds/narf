@@ -2,24 +2,47 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Rule-list types — match predicate + verdict, organised into tables
-//! and chains, modeled (loosely) after nftables.
+//! Tables, chains, rules and sets of nftables
+//! (`net/netfilter/nf_tables_api.c`), and the match predicate of rules that
+//! come from inside the kernel.
 //!
-//! Linux ref: `net/netfilter/nf_tables_api.c` for the table/chain
-//! hierarchy, `nf_tables_core.c:nft_do_chain()` for the dispatch
-//! loop. We don't implement the full expression language — just the
-//! 5-tuple + iface + conntrack-state predicate matrix that covers
-//! the common filter/NAT use cases.
+//! A ruleset is copied to be changed while packets still read it, so what a
+//! copy need not change is shared: rules, and the elements of sets.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::conntrack::CtState;
-use super::{HookPoint, Tuple, Verdict};
-use crate::obj_memory::ObjMemory;
+use super::filter::Summary;
+use super::{HookPoint, Tuple, Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6};
+use crate::nft_expr::{self, Data, Expr};
+
+#[cfg(feature = "cgroup")]
+pub(crate) use narf_memory::KernelCharge as Charge;
+
+/// Nothing is charged without memory cgroups.
+#[cfg(not(feature = "cgroup"))]
+#[derive(Debug, Default)]
+pub(crate) struct Charge(());
+
+#[cfg(not(feature = "cgroup"))]
+impl Charge {
+    pub(crate) fn current(_bytes: u64) -> Option<Self> {
+        Some(Self(()))
+    }
+}
+
+/// Charge an object of the ruleset to the memory cgroup of the task that
+/// makes it, as Linux does with `GFP_KERNEL_ACCOUNT`: `T`, and `more` bytes
+/// that it points to. The copies of the object share the charge, which goes
+/// back to that cgroup with the last of them. `None` where a `memory.max`
+/// refuses it.
+pub(crate) fn account<T>(more: usize) -> Option<Arc<Charge>> {
+    let bytes = core::mem::size_of::<T>().saturating_add(more);
+    Charge::current(bytes as u64).map(Arc::new)
+}
 
 /// Direction relative to the interface a packet is leaving or
 /// arriving on. Useful for the `iifname` / `oifname` distinction
@@ -119,52 +142,20 @@ impl Match {
     }
 }
 
-/// Packets and bytes a rule's `counter` expression saw. Every copy of the
-/// ruleset shares it, so replacing the ruleset loses no count.
-#[derive(Debug, Default)]
-pub struct RuleCounter {
-    packets: AtomicU64,
-    bytes: AtomicU64,
-}
-
-impl RuleCounter {
-    /// `nft_counter_do_eval`.
-    pub fn add(&self, bytes: u32) {
-        self.packets.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(u64::from(bytes), Ordering::Relaxed);
-    }
-
-    /// `(packets, bytes)` so far.
-    pub fn read(&self) -> (u64, u64) {
-        (
-            self.packets.load(Ordering::Relaxed),
-            self.bytes.load(Ordering::Relaxed),
-        )
-    }
-}
-
-/// One rule: a match predicate paired with the verdict to apply on
-/// match. Rules installed through nfnetlink (#4097) have a `handle` and
-/// carry their nft expression list instead: the expression evaluator
-/// decides (payload/meta/cmp/range/lookup/counter/verdict) and
-/// `m`/`verdict` are the rendered summary.
-#[derive(Clone, Debug)]
+/// A rule of nftables is a list of expressions and has a `handle`. A rule of
+/// the in-kernel API has none and is a match predicate with the verdict to
+/// apply on match.
+#[derive(Debug)]
 pub struct Rule {
     pub m: Match,
     pub verdict: Verdict,
-    /// nft expressions (empty for internal 5-tuple rules).
-    pub exprs: Vec<crate::nft_expr::Expr>,
-    /// nfnetlink rule handle (0 = internal rule).
+    /// nftables expressions; empty for an in-kernel rule.
+    pub exprs: Vec<Expr>,
+    /// The handle in its table; 0 for an in-kernel rule.
     pub handle: u64,
-    /// Counter expression accounting (packets / bytes matched).
-    pub counter: Arc<RuleCounter>,
-    /// `NFTA_RULE_USERDATA`: kept for user space, which has its comments here.
+    /// `NFTA_RULE_USERDATA`: comments of the program that made the rule.
     pub userdata: Vec<u8>,
-    /// Of the task that had it made (`nf_tables_newrule` allocates with
-    /// GFP_KERNEL_ACCOUNT, as does what makes a chain, a table, a set and an
-    /// element). A changed copy of a ruleset shares it with the original, and
-    /// the last of them that has the object gives it back.
-    pub(crate) _memory: Arc<ObjMemory>,
+    _charge: Arc<Charge>,
 }
 
 impl Rule {
@@ -174,50 +165,32 @@ impl Rule {
             verdict,
             exprs: Vec::new(),
             handle: 0,
-            counter: Arc::default(),
             userdata: Vec::new(),
-            _memory: Arc::default(),
+            _charge: Arc::default(),
         }
     }
 
-    pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + size_of::<RuleCounter>()
-            + size_of_val(&*self.exprs)
-            + self.userdata.len()
+    /// A rule of nftables. `None` when the memory cgroup has no room for it.
+    pub fn nft(handle: u64, mut exprs: Vec<Expr>, userdata: Vec<u8>) -> Option<Self> {
+        exprs.shrink_to_fit();
+        let size = core::mem::size_of_val(exprs.as_slice()) + userdata.len();
+        Some(Self {
+            _charge: account::<Self>(size)?,
+            exprs,
+            handle,
+            userdata,
+            ..Self::new(Match::any(), Verdict::Accept)
+        })
     }
 
     /// Whether the rule reads connection-tracking state, which is then
     /// needed for the namespace's packets (`nf_ct_netns_get`).
     pub fn uses_conntrack(&self) -> bool {
-        use crate::nft_expr::{Expr, Field};
         self.m.ct_state.is_some()
-            || self.exprs.iter().any(|expr| {
-                matches!(
-                    expr,
-                    Expr::Cmp {
-                        field: Field::CtState,
-                        ..
-                    } | Expr::Range {
-                        field: Field::CtState,
-                        ..
-                    } | Expr::Lookup {
-                        field: Field::CtState,
-                        ..
-                    }
-                )
-            })
-    }
-
-    /// The handles of the chains the rule jumps to and of the sets it looks
-    /// into.
-    pub fn references(&self) -> impl Iterator<Item = u64> + '_ {
-        use crate::nft_expr::Expr;
-        self.exprs.iter().filter_map(|expr| match expr {
-            Expr::Jump { chain, .. } => Some(*chain),
-            Expr::Lookup { set, .. } => Some(*set),
-            _ => None,
-        })
+            || self
+                .exprs
+                .iter()
+                .any(|expr| matches!(expr, Expr::CtState { .. }))
     }
 }
 
@@ -234,129 +207,461 @@ pub struct BaseHook {
 /// has no hook and runs only when a rule jumps to it.
 #[derive(Clone, Debug)]
 pub struct Chain {
-    pub name: Arc<str>,
+    pub name: String,
     pub handle: u64,
     pub base: Option<BaseHook>,
+    /// Orders the base chains of one hook and priority by age.
+    pub registered: u64,
     pub policy: Verdict,
     pub rules: Vec<Arc<Rule>>,
+    /// Rules and set elements that jump here (`nft_chain::use`, which counts
+    /// the chain's own rules too).
+    pub jumps: u32,
     /// `NFTA_CHAIN_USERDATA`.
     pub userdata: Vec<u8>,
-    /// See [`Rule::_memory`].
-    pub(crate) _memory: Arc<ObjMemory>,
+    _charge: Arc<Charge>,
 }
 
 impl Chain {
-    pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.name.len() + self.userdata.len()
-    }
-}
-
-/// One nft set: named element collection (`NFT_MSG_NEWSET`).
-#[derive(Clone, Debug)]
-pub struct NftSet {
-    pub name: Arc<str>,
-    /// What lookup expressions refer to it by.
-    pub handle: u64,
-    /// `NFTA_SET_KEY_TYPE` (nft data type of elements).
-    pub key_type: u32,
-    /// `NFTA_SET_KEY_LEN`.
-    pub key_len: u32,
-    /// `NFTA_SET_FLAGS`.
-    pub flags: u32,
-    /// `NFTA_SET_DESC_SIZE`: the most elements it takes, 0 for any number.
-    pub size: u32,
-    /// Each with its memory, see [`Rule::_memory`].
-    pub(crate) elements: BTreeMap<u128, Arc<ObjMemory>>,
-    /// `NFTA_SET_USERDATA`.
-    pub userdata: Vec<u8>,
-    /// Without the elements, see [`Rule::_memory`].
-    pub(crate) _memory: Arc<ObjMemory>,
-}
-
-impl NftSet {
-    /// What an element takes.
-    pub(super) const ELEMENT: usize = size_of::<(u128, Arc<ObjMemory>)>() + size_of::<ObjMemory>();
-
-    pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.name.len() + self.userdata.len()
-    }
-}
-
-/// A table — collection of chains and sets, in the spirit of nftables
-/// tables. A changed copy of a table shares with the original every chain,
-/// rule and set that was not changed.
-#[derive(Clone, Debug)]
-pub struct Table {
-    pub name: String,
-    pub handle: u64,
-    /// `NFTA_TABLE_USERDATA`.
-    pub userdata: Vec<u8>,
-    /// Without what is in it, see [`Rule::_memory`].
-    pub(crate) _memory: Arc<ObjMemory>,
-    /// `hgenerator`: the last handle given to a chain, rule or set here.
-    last_handle: u64,
-    /// By handle, which is the order they were made in.
-    pub chains: BTreeMap<u64, Arc<Chain>>,
-    pub sets: BTreeMap<u64, Arc<NftSet>>,
-    pub(super) chain_names: BTreeMap<Arc<str>, u64>,
-    pub(super) set_names: BTreeMap<Arc<str>, u64>,
-    /// How many expressions refer to a chain or set, by its handle.
-    pub(super) uses: BTreeMap<u64, usize>,
-}
-
-impl Table {
-    pub fn new(name: String, handle: u64) -> Self {
+    pub fn new(name: String, handle: u64, base: Option<BaseHook>) -> Self {
         Self {
             name,
             handle,
+            base,
+            registered: 0,
+            policy: Verdict::Accept,
+            rules: Vec::new(),
+            jumps: 0,
             userdata: Vec::new(),
-            _memory: Arc::default(),
-            last_handle: 0,
-            chains: BTreeMap::new(),
-            sets: BTreeMap::new(),
-            chain_names: BTreeMap::new(),
-            set_names: BTreeMap::new(),
-            uses: BTreeMap::new(),
+            _charge: Arc::default(),
         }
     }
 
-    pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.name.len() + self.userdata.len()
+    /// Charge the chain to the current task's memory cgroup. False when that
+    /// has no room for it.
+    pub fn charge(&mut self) -> bool {
+        match account::<Self>(self.name.len() + self.userdata.len()) {
+            Some(charge) => {
+                self._charge = charge;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Append a rule.
+    pub fn append(&mut self, r: Rule) {
+        self.rules.push(Arc::new(r));
+    }
+
+    /// Where the rule with `handle` is.
+    pub fn position(&self, handle: u64) -> Option<usize> {
+        self.rules.iter().position(|rule| rule.handle == handle)
+    }
+}
+
+/// `NFT_DATA_VALUE_MAXLEN`: the longest key.
+pub const KEY_BYTES: usize = 64;
+
+/// `NFT_SET_ANONYMOUS`: the set belongs to the one rule that uses it.
+pub const NFT_SET_ANONYMOUS: u32 = 1;
+/// `NFT_SET_CONSTANT`: no element comes or goes once a rule uses the set.
+pub const NFT_SET_CONSTANT: u32 = 2;
+/// `NFT_SET_INTERVAL`: an element is where a range begins or ends.
+pub const NFT_SET_INTERVAL: u32 = 4;
+/// `NFT_SET_MAP`.
+pub const NFT_SET_MAP: u32 = 8;
+
+/// An element's key, zeroes behind its last byte, and whether the element
+/// begins a range (every one does in a set without ranges). In this order the
+/// end of a range comes before one that begins at the same key.
+pub type ElemKey = ([u8; KEY_BYTES], bool);
+
+/// What a map has for a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElemData {
+    Value(Data),
+    Verdict(nft_expr::Verdict),
+}
+
+/// An element of a set.
+#[derive(Clone, Debug, Default)]
+pub struct Elem {
+    pub data: Option<ElemData>,
+    /// `NFTA_SET_ELEM_USERDATA`.
+    pub userdata: Option<Arc<[u8]>>,
+    /// Shared by the copies of the element.
+    pub(crate) _charge: Option<Arc<Charge>>,
+}
+
+/// A set or map (`struct nft_set`).
+#[derive(Clone, Debug)]
+pub struct NftSet {
+    pub name: String,
+    pub handle: u64,
+    pub flags: u32,
+    pub key_type: u32,
+    /// Bytes in a key, 1 to [`KEY_BYTES`].
+    pub key_len: u32,
+    /// Type and length of what a map has for a key.
+    pub data_type: u32,
+    pub data_len: u32,
+    /// `NFTA_SET_POLICY`.
+    pub policy: u32,
+    /// `NFTA_SET_DESC_SIZE`: the most elements, 0 for no limit.
+    pub size: u32,
+    /// `NFTA_SET_DESC_CONCAT`: the lengths of a key's parts.
+    pub fields: Vec<u8>,
+    /// `NFTA_SET_USERDATA`.
+    pub userdata: Vec<u8>,
+    /// Rules that look into the set.
+    pub bindings: u32,
+    /// Shared by the copies of the set, until one of them gains or loses an
+    /// element.
+    pub elements: Arc<BTreeMap<ElemKey, Elem>>,
+    pub(crate) _charge: Arc<Charge>,
+}
+
+/// `key` as an [`ElemKey`] has it. It is at most [`KEY_BYTES`] long.
+pub fn padded_key(key: &[u8]) -> [u8; KEY_BYTES] {
+    let mut padded = [0; KEY_BYTES];
+    padded[..key.len()].copy_from_slice(key);
+    padded
+}
+
+impl NftSet {
+    /// The element for `key`: with ranges, the one that begins the range
+    /// around it (`nft_rbtree_lookup`).
+    pub fn lookup(&self, key: &[u8]) -> Option<&Elem> {
+        let key = (padded_key(key), true);
+        if self.flags & NFT_SET_INTERVAL == 0 {
+            return self.elements.get(&key);
+        }
+        self.elements
+            .range(..=key)
+            .next_back()
+            .filter(|((_, begins), _)| *begins)
+            .map(|(_, elem)| elem)
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.flags & NFT_SET_ANONYMOUS != 0
+    }
+}
+
+/// The handles of a table's chains, or of its sets, by name
+/// (`nft_table::chains_ht`).
+type Names = Arc<BTreeMap<Arc<str>, u64>>;
+
+/// The most patterns [`Table::free_set_name`] remembers.
+const PATTERNS: usize = 8;
+
+/// A table: the chains and sets of one family. Both are in the order of
+/// their handles, which is that of their creation.
+#[derive(Clone, Debug)]
+pub struct Table {
+    /// `NFPROTO_*`.
+    pub family: u8,
+    pub name: String,
+    pub handle: u64,
+    /// `hgenerator`: the last handle given to a chain, rule or set.
+    last_handle: u64,
+    /// `NFTA_TABLE_USERDATA`.
+    pub userdata: Vec<u8>,
+    pub chains: Vec<Arc<Chain>>,
+    pub sets: Vec<Arc<NftSet>>,
+    chain_names: Names,
+    set_names: Names,
+    /// How many base chains it has at each hook.
+    hooked: [usize; HookPoint::NUM],
+    /// For what stands before and behind the number in the names of sets, a
+    /// number below which none is free.
+    numbered: BTreeMap<(String, String), usize>,
+    /// What its rules come to. `None` when it was changed since.
+    pub(super) summary: Option<Arc<Summary>>,
+    _charge: Arc<Charge>,
+}
+
+impl Table {
+    pub fn new(family: u8, name: String, handle: u64) -> Self {
+        Self {
+            family,
+            name,
+            handle,
+            last_handle: 0,
+            userdata: Vec::new(),
+            chains: Vec::new(),
+            sets: Vec::new(),
+            chain_names: Names::default(),
+            set_names: Names::default(),
+            hooked: [0; HookPoint::NUM],
+            numbered: BTreeMap::new(),
+            summary: None,
+            _charge: Arc::default(),
+        }
+    }
+
+    /// Charge the table to the current task's memory cgroup. False when that
+    /// has no room for it.
+    pub fn charge(&mut self) -> bool {
+        match account::<Self>(self.name.len() + self.userdata.len()) {
+            Some(charge) => {
+                self._charge = charge;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The families of the packets its base chains see.
+    pub fn packets(&self) -> &'static [u8] {
+        match self.family {
+            NFPROTO_INET => &[NFPROTO_IPV4, NFPROTO_IPV6],
+            NFPROTO_IPV6 => &[NFPROTO_IPV6],
+            _ => &[NFPROTO_IPV4],
+        }
     }
 
     /// `nf_tables_alloc_handle`.
-    pub(super) fn new_handle(&mut self) -> u64 {
+    pub fn next_handle(&mut self) -> u64 {
         self.last_handle += 1;
         self.last_handle
     }
 
-    pub fn chain(&self, name: &str) -> Option<&Arc<Chain>> {
-        self.chains.get(self.chain_names.get(name)?)
+    pub fn find_chain(&self, name: &str) -> Option<&Arc<Chain>> {
+        self.chains
+            .get(self.chain_index(*self.chain_names.get(name)?)?)
     }
 
-    pub fn set(&self, name: &str) -> Option<&Arc<NftSet>> {
-        self.sets.get(self.set_names.get(name)?)
-    }
-
-    /// How many expressions refer to the chain or set with this handle.
-    pub fn uses(&self, handle: u64) -> usize {
-        self.uses.get(&handle).copied().unwrap_or(0)
-    }
-
-    pub(super) fn hold(&mut self, rule: &Rule) {
-        for handle in rule.references() {
-            *self.uses.entry(handle).or_default() += 1;
+    /// Put in a chain with a handle from [`Self::next_handle`] and a name that
+    /// no other has.
+    pub fn add_chain(&mut self, chain: Chain) {
+        Arc::make_mut(&mut self.chain_names).insert(chain.name.as_str().into(), chain.handle);
+        if let Some(base) = chain.base {
+            self.hooked[base.hook as usize] += 1;
         }
+        self.chains.push(Arc::new(chain));
     }
 
-    pub(super) fn release(&mut self, rule: &Rule) {
-        for handle in rule.references() {
-            if let Some(uses) = self.uses.get_mut(&handle) {
-                *uses -= 1;
-                if *uses == 0 {
-                    self.uses.remove(&handle);
-                }
+    /// Take the chain with `handle` out. What it refers to is still counted.
+    pub fn take_chain(&mut self, handle: u64) -> Option<Arc<Chain>> {
+        let index = self.chain_index(handle)?;
+        let chain = self.chains.remove(index);
+        Arc::make_mut(&mut self.chain_names).remove(chain.name.as_str());
+        if let Some(base) = chain.base {
+            self.hooked[base.hook as usize] -= 1;
+        }
+        Some(chain)
+    }
+
+    /// How many base chains it has at `hook`.
+    pub fn base_chains(&self, hook: HookPoint) -> usize {
+        self.hooked[hook as usize]
+    }
+
+    /// Give the chain with `handle` a name that no other has. `None` when the
+    /// memory cgroup has no room for it.
+    pub fn rename_chain(&mut self, handle: u64, name: &str) -> Option<()> {
+        let chain = self.chain_mut(handle)?;
+        let old = core::mem::replace(&mut chain.name, name.into());
+        if !chain.charge() {
+            return None;
+        }
+        let names = Arc::make_mut(&mut self.chain_names);
+        names.remove(old.as_str());
+        names.insert(name.into(), handle);
+        Some(())
+    }
+
+    /// Where the chain with `handle` is.
+    pub fn chain_index(&self, handle: u64) -> Option<usize> {
+        self.chains
+            .binary_search_by_key(&handle, |chain| chain.handle)
+            .ok()
+    }
+
+    /// The chain with `handle`, to change it.
+    pub fn chain_mut(&mut self, handle: u64) -> Option<&mut Chain> {
+        let index = self.chain_index(handle)?;
+        self.chains.get_mut(index).map(Arc::make_mut)
+    }
+
+    pub fn find_set(&self, name: &str) -> Option<&Arc<NftSet>> {
+        nft_expr::find_set(&self.sets, *self.set_names.get(name)?)
+    }
+
+    /// Put in a set with a handle from [`Self::next_handle`] and a name that no
+    /// other has.
+    pub fn add_set(&mut self, set: NftSet) {
+        Arc::make_mut(&mut self.set_names).insert(set.name.as_str().into(), set.handle);
+        self.sets.push(Arc::new(set));
+    }
+
+    /// The first name that no set has of `before`, a number, and `after`
+    /// (`nf_tables_set_alloc_name`).
+    pub fn free_set_name(&mut self, before: &str, after: &str) -> String {
+        let pattern = (String::from(before), String::from(after));
+        let mut number = self.numbered.get(&pattern).copied().unwrap_or(0);
+        let mut name = alloc::format!("{before}{number}{after}");
+        while self.set_names.contains_key(name.as_str()) {
+            number += 1;
+            name = alloc::format!("{before}{number}{after}");
+        }
+        if self.numbered.len() >= PATTERNS && !self.numbered.contains_key(&pattern) {
+            self.numbered.clear();
+        }
+        self.numbered.insert(pattern, number);
+        name
+    }
+
+    /// The set with `handle`, to change it.
+    pub fn set_mut(&mut self, handle: u64) -> Option<&mut NftSet> {
+        let index = self
+            .sets
+            .binary_search_by_key(&handle, |set| set.handle)
+            .ok()?;
+        self.sets.get_mut(index).map(Arc::make_mut)
+    }
+
+    /// Get-or-create a chain for in-kernel rules: one named after a hook is
+    /// that hook's base chain.
+    pub fn chain(&mut self, name: &str) -> &mut Chain {
+        let known = self.chain_names.get(name).copied();
+        let index = match known.and_then(|handle| self.chain_index(handle)) {
+            Some(index) => index,
+            None => {
+                let base =
+                    HookPoint::from_chain_name(name).map(|hook| BaseHook { hook, priority: 0 });
+                let handle = self.next_handle();
+                self.add_chain(Chain::new(name.into(), handle, base));
+                self.chains.len() - 1
+            }
+        };
+        Arc::make_mut(&mut self.chains[index])
+    }
+
+    /// Count the jump that `verdict` makes, or no longer makes.
+    pub fn count_jump(&mut self, verdict: nft_expr::Verdict, gone: bool) {
+        if let nft_expr::Verdict::Jump { chain, .. } = verdict {
+            if let Some(chain) = self.chain_mut(chain) {
+                chain.jumps = if gone {
+                    chain.jumps.saturating_sub(1)
+                } else {
+                    chain.jumps.saturating_add(1)
+                };
             }
         }
+    }
+
+    /// Count what `rule` refers to (`nft_rule_expr_activate`).
+    pub fn bind(&mut self, rule: &Rule) {
+        for expr in &rule.exprs {
+            match expr {
+                Expr::Verdict(verdict) => self.count_jump(*verdict, false),
+                Expr::Lookup { set, .. } => {
+                    if let Some(set) = self.set_mut(*set) {
+                        set.bindings = set.bindings.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `rule` is gone, and with it the anonymous sets it had
+    /// (`nft_rule_expr_deactivate`).
+    pub fn unbind(&mut self, rule: &Rule) {
+        for expr in &rule.exprs {
+            match expr {
+                Expr::Verdict(verdict) => self.count_jump(*verdict, true),
+                Expr::Lookup { set: handle, .. } => {
+                    let Some(set) = self.set_mut(*handle) else {
+                        continue;
+                    };
+                    set.bindings = set.bindings.saturating_sub(1);
+                    if set.bindings == 0 && set.is_anonymous() {
+                        self.remove_set(*handle);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Take a set out, with the jumps its elements make (`nft_map_deactivate`).
+    pub fn remove_set(&mut self, handle: u64) {
+        let Ok(index) = self.sets.binary_search_by_key(&handle, |set| set.handle) else {
+            return;
+        };
+        let set = self.sets.remove(index);
+        Arc::make_mut(&mut self.set_names).remove(set.name.as_str());
+        for ((before, after), free) in &mut self.numbered {
+            let number = set.name.strip_prefix(before.as_str());
+            let number = number.and_then(|rest| rest.strip_suffix(after.as_str()));
+            if let Some(Ok(number)) = number.map(str::parse::<usize>) {
+                *free = number.min(*free);
+            }
+        }
+        self.uncount_elements(set.elements.values());
+    }
+
+    /// Take back the jumps of `elements`, which are gone.
+    pub fn uncount_elements<'a>(&mut self, elements: impl Iterator<Item = &'a Elem>) {
+        for elem in elements {
+            if let Some(ElemData::Verdict(verdict)) = elem.data {
+                self.count_jump(verdict, true);
+            }
+        }
+    }
+}
+
+/// Parts of rulesets that nobody can come to read any more, freed a few at a
+/// time. What another version of the ruleset has too stays.
+#[derive(Default)]
+pub(super) struct Garbage {
+    tables: Vec<Arc<Table>>,
+    chains: Vec<Arc<Chain>>,
+    rules: Vec<Arc<Rule>>,
+    sets: Vec<Arc<NftSet>>,
+    elements: BTreeMap<ElemKey, Elem>,
+    names: Vec<BTreeMap<Arc<str>, u64>>,
+}
+
+impl Garbage {
+    pub(super) fn new(tables: Vec<Arc<Table>>) -> Self {
+        Self {
+            tables,
+            ..Self::default()
+        }
+    }
+
+    /// Free up to `most` parts. True when nothing is left.
+    pub(super) fn free(&mut self, most: usize) -> bool {
+        for _ in 0..most {
+            if self.rules.pop().is_some() || self.elements.pop_first().is_some() {
+                continue;
+            }
+            if let Some(names) = self.names.last_mut() {
+                if names.pop_first().is_none() {
+                    self.names.pop();
+                }
+            } else if let Some(chain) = self.chains.pop() {
+                self.rules = Arc::into_inner(chain).map_or_else(Vec::new, |chain| chain.rules);
+            } else if let Some(set) = self.sets.pop() {
+                let elements = Arc::into_inner(set).and_then(|set| Arc::into_inner(set.elements));
+                self.elements = elements.unwrap_or_default();
+            } else if let Some(table) = self.tables.pop() {
+                let Some(table) = Arc::into_inner(table) else {
+                    continue;
+                };
+                self.chains = table.chains;
+                self.sets = table.sets;
+                let names = [table.chain_names, table.set_names];
+                self.names = names.into_iter().filter_map(Arc::into_inner).collect();
+            } else {
+                return true;
+            }
+        }
+        false
     }
 }

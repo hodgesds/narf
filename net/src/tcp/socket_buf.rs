@@ -100,7 +100,7 @@ pub struct SendBuf {
     /// unacked byte).
     pub unacked_head_seq: u32,
     /// Bytes already sent at least once — sum of segment lengths
-    /// pushed via `mark_sent`. Reset on retransmit.
+    /// pushed via `mark_sent`.
     pub sent_offset: usize,
     /// Maximum bytes the user may queue at once.
     pub limit: usize,
@@ -232,19 +232,6 @@ impl SendBuf {
         self.unacked_head_seq = self.unacked_head_seq.wrapping_add(n as u32);
         self.sent_offset = self.sent_offset.saturating_sub(n);
         n
-    }
-
-    /// Rewind `sent_offset` to 0 — used on RTO when we must
-    /// retransmit from `unacked_head_seq`.
-    pub fn rewind_for_retransmit(&mut self) {
-        self.sent_offset = 0;
-    }
-
-    /// Walk forward `n` bytes from `sent_offset`. Used by the
-    /// SACK-aware retransmit loop to skip ranges the peer
-    /// already SACK'd.
-    pub fn advance_sent_offset(&mut self, n: usize) {
-        self.sent_offset = (self.sent_offset + n).min(self.bytes.len());
     }
 
     /// Sequence number at the current `sent_offset` (i.e. seq of

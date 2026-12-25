@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::input::decap_one;
-use super::output::output_one;
+use super::output::{output_one, Way};
 use super::policy::{policy_check, SpEntry};
 use super::selector::flow4;
 use super::state::*;
@@ -1457,3 +1457,93 @@ fn smoke_xfrm_tunnel_decap_checks_the_inner_header() -> TestResult {
     })
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_tunnel_decap_checks_the_inner_header);
+
+/// `xfrm_dst_lookup`: the packets of an SA are routed by its addresses, its
+/// XFRMA_SET_MARK and its encapsulation, those of transport mode by their own
+/// flow.
+fn smoke_xfrm_outer_packet_is_routed_by_its_sa() -> TestResult {
+    use crate::route::{fib_lookup, route_add, FibRule, Ipv4Net, Route, Scope, TABLE_MAIN};
+    in_ns(17, |ns| {
+        let aead = alg("rfc4106(gcm(aes))", GCM_KEY, Some(128));
+        let mode = XFRM_MODE_TUNNEL;
+        let info = sa(IPPROTO_ESP, 0x1700, mode, AF_INET, &O1, &O2, 32, 0);
+        let mut enc = [0u8; ENCAP_TMPL_LEN];
+        EncapTmpl {
+            encap_type: UDP_ENCAP_ESPINUDP,
+            sport: 4500,
+            dport: 4501,
+            oa: [0; 16],
+        }
+        .write(&mut enc);
+        let (mark, mask) = (0x12u32.to_ne_bytes(), 0xffu32.to_ne_bytes());
+        let attrs = [
+            (XFRMA_ALG_AEAD, &aead[..]),
+            (XFRMA_ENCAP, &enc[..]),
+            (XFRMA_SET_MARK, &mark[..]),
+            (XFRMA_SET_MARK_MASK, &mask[..]),
+        ];
+        check!(add_sa(ns, &info, &attrs) == 0, "SA with a mark");
+        let x = state(ns, &info).ok_or("lookup")?;
+        let mut pkt = udp4(A, B, b"marked");
+        pkt[1] = 0x10;
+        let mut fl = flow4(&pkt).ok_or("flow")?;
+        fl.mark = 0x3434;
+        let own = Way {
+            src: addr(&A),
+            oif: 0,
+            mark: 0x3434,
+            tos: 0x10,
+            proto: IPPROTO_UDP,
+            sport: 1000,
+            dport: 2000,
+        };
+        check!(Way::of(&fl, &pkt, &[]) == own, "the packet's own route");
+        let outer = Way {
+            src: addr(&O1),
+            mark: 0x3412,
+            sport: 4500,
+            dport: 4501,
+            ..own
+        };
+        let way = Way::of(&fl, &pkt, &[x]);
+        check!(way == outer, "the route of the SA's packets");
+        for (table, iface) in [(TABLE_MAIN, "xfrmway0"), (100, "xfrmway1")] {
+            route_add(Route {
+                net_ns_id: ns,
+                dst: Ipv4Net {
+                    addr: crate::ipv4::Ipv4Addr([0; 4]),
+                    prefix_len: 0,
+                },
+                gateway: None,
+                iface: iface.into(),
+                src_hint: None,
+                metric: 0,
+                scope: Scope::Link,
+                table,
+                protocol: 4,
+            });
+        }
+        let rule = FibRule {
+            table: 100,
+            mark: 0x12,
+            mask: 0xff,
+            ..FibRule::default()
+        };
+        let added = crate::route::with_rules(ns, |rules| {
+            rules.insert(rule, None, false, &mut None, Default::default())
+        });
+        let dev = |way: &Way| {
+            let found = fib_lookup(&way.flow4(ns, O2));
+            found.map(|alias| alias.route.iface).unwrap_or_default()
+        };
+        let devs = (dev(&own), dev(&way));
+        crate::route::remove_namespace(ns);
+        check!(added.is_ok(), "a rule for the mark");
+        check!(
+            devs.0 == "xfrmway0" && devs.1 == "xfrmway1",
+            "the mark of the SA leads its packets to the rule's table"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_outer_packet_is_routed_by_its_sa);

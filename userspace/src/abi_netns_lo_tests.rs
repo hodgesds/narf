@@ -825,7 +825,7 @@ fn smoke_abi_netns_lo_route_on_lo_stays_in_namespace() -> TestResult {
                     prefix_len: 24,
                 },
                 "lo",
-                RT_TABLE_MAIN,
+                narf_net::route::TABLE_MAIN,
             );
         }
         expect(

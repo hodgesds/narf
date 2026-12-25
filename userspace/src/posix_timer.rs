@@ -51,12 +51,13 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tracepoint::{enabled, SignalResult, Tp};
 use narf_scheduler::narf_time::hrtimer::{
     self, ClockId, HrTimer, HrTimerFn, HrtimerMode, HrtimerRestart,
 };
 
 use crate::cpu_timer::{self, CpuTimer};
-use crate::handlers::{current_task_id, is_cpu_clock, PendingQueue, QueuedSiginfo};
+use crate::handlers::{current_task_id, is_cpu_clock, PendingQueue, QueuedSiginfo, SI_KERNEL};
 use crate::syscall::{SyscallReturn, TrapContext};
 
 // ── `sigevent.sigev_notify` ──────────────────────────────────────────
@@ -72,6 +73,9 @@ const SIGEV_THREAD_ID: i32 = 4;
 
 // ── `timer_settime` flags ────────────────────────────────────────────
 const TIMER_ABSTIME: u64 = 1;
+
+/// `si_code` of a timer's signal.
+const SI_TIMER: i32 = -2;
 
 const SIGALRM: u32 = 14;
 /// `good_sigevent()` bounds `sigev_signo` by `SIGRTMAX`, which is 64 on
@@ -204,6 +208,20 @@ impl Destination {
             self.signum,
             was_empty,
         );
+    }
+
+    /// Tell a tracer what became of the signal. No lock may be held.
+    fn generated(&self, code: i32, result: SignalResult) {
+        if enabled(Tp::SignalGenerate) {
+            let to_process = !self.thread_directed;
+            crate::task_events::signal_generated(
+                self.thread(),
+                self.signum,
+                (0, code),
+                to_process,
+                || result,
+            );
+        }
     }
 }
 
@@ -726,13 +744,22 @@ pub(crate) fn clock_base_of(clockid: i32) -> ClockId {
 /// other SIGALRM is taken.
 fn raise_sigalrm(signal: Destination) {
     if signal.ignored() {
+        signal.generated(SI_KERNEL, SignalResult::Ignored);
         return;
     }
     // `kill_pid_info` sends to the leader, whose user it counts for.
     let user = || crate::cred::ucounts_irq(signal.target);
     let pending = PendingQueue::lock(signal.key).raise_bare(signal.signum, user);
-    if let Some(was_empty) = pending {
+    if let Some((was_empty, was_set)) = pending {
         signal.notify(was_empty);
+        signal.generated(
+            SI_KERNEL,
+            if was_set {
+                SignalResult::AlreadyPending
+            } else {
+                SignalResult::Delivered
+            },
+        );
     }
 }
 
@@ -765,8 +792,12 @@ fn expire_timer(owner: u64, id: u32, signal: Destination, due: impl Fn(&PosixTim
         }
         timers.expire(&queue, owner, id, ignored)
     };
+    if ignored {
+        signal.generated(SI_TIMER, SignalResult::Ignored);
+    }
     if let Some(was_empty) = pending {
         signal.notify(was_empty);
+        signal.generated(SI_TIMER, SignalResult::Delivered);
     } else if ignored && !signal.ignored() {
         // The disposition changed since it was read, and whoever changed it
         // may have looked for ignored timers before this was one.

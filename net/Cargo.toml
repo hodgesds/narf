@@ -22,8 +22,7 @@ narf-scheduler    = { path = "../scheduler" }
 narf-console      = { path = "../console" }
 narf-net-aqm      = { path = "aqm" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
-# Socket and configuration memory is charged to memory cgroups. The scaling
-# harness of the test image also reports slab operations per packet.
+# What a socket and what a program configures is charged to memory cgroups.
 narf-memory       = { path = "../memory" }
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
@@ -35,6 +34,9 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 # default so production kernels exclude all test code; the frame aggregator's
 # `kernel-test` feature enables it for the test image.
 kernel-test = []
+# Charge what a program makes the network stack keep, such as nftables rules,
+# to its memory cgroup. Forwarded from `narf-userspace/cgroup`.
+cgroup = ["narf-memory/cgroup"]
 
 [lints]
 workspace = true
