@@ -476,6 +476,32 @@ fn tunnel(a: &mut Side, b: &mut Side) -> R {
         if &buf[..n] != b"under load" {
             return Err("wrong staged packet");
         }
+
+        // A copied machine sends nothing more on the sessions it came with.
+        device::expire_all_sessions();
+        if pa.has_current_session() || pb.has_current_session() {
+            return Err("a session was kept for a copied machine");
+        }
+        // The next packet starts a handshake at once, and one that is under way
+        // when the machine is copied ends in no session.
+        device::__advance_clock_for_test(100_000_000);
+        crate::udp_sock::udp_send_from(
+            a.ns,
+            7001,
+            crate::udp_sock::SocketAddrV4::new(b.inner, 7002),
+            b"after a copy",
+            &opts,
+            None,
+        )
+        .map_err(|_| "send after a copy")?;
+        if WIRE.lock().is_empty() {
+            return Err("the last handshake held the next one back after a copy");
+        }
+        device::expire_all_sessions();
+        pump(a, b);
+        if pa.has_current_session() {
+            return Err("a handshake from before the copy made a session");
+        }
         Ok(())
     })();
     if let Ok(d) = b.dev() {

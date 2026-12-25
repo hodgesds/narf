@@ -230,6 +230,14 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
         crate::pipe::transfer(input.ops.as_ref(), output.ops.as_ref(), requested, false)
             .map(|result| result.map_err(CopyFdError::Fs))
             .unwrap_or_else(|| copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested))
+    } else if let Some(lock) = output.ops.tty_write_lock() {
+        match copy_fd_to_tty(ctx, &input, &output, lock, explicit_in, requested) {
+            Some(copied) => copied,
+            None => {
+                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
+                return;
+            }
+        }
     } else {
         copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested)
     };
@@ -251,6 +259,10 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
                     input.ops.as_ref(),
                     narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
                 )
+            } else if !out_is_pipe && output.nonblocking() {
+                // The sink's own answer: SPLICE_F_NONBLOCK is about pipes.
+                ctx.set_return(errno_ret(EAGAIN));
+                return;
             } else {
                 (
                     output.ops.as_ref(),
@@ -267,6 +279,10 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
                 raise_signal_pending(task, 13); // SIGPIPE
             }
             ctx.set_return(errno_ret(EPIPE));
+        }
+        // Nothing was moved.
+        Err(CopyFdError::Fs(narf_filesystem::FsError::Restart)) => {
+            handler_sys_read::restart_read(ctx);
         }
         Err(CopyFdError::Fs(error)) => {
             ctx.set_return(errno_ret(copy_fs_errno(error)));

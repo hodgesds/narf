@@ -36,6 +36,7 @@
 //! `XFRM_MSG_EXPIRE` (hard = 0) once and marks the SA dying; a hard one
 //! deletes it and sends the hard expire.
 
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -61,6 +62,7 @@ pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
 pub const ESRCH: i32 = 3;
 pub const EAGAIN: i32 = 11;
+pub const ENOMEM: i32 = 12;
 pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
 pub const ENOSYS: i32 = 38;
@@ -762,7 +764,7 @@ impl NetXfrm {
         {
             return Some(x);
         }
-        if !create {
+        if !create || super::check_room(self.net_ns_id, sad.states.len()).is_err() {
             return None;
         }
         let host = if family == AF_INET { 32 } else { 128 };
@@ -832,8 +834,15 @@ impl NetXfrm {
     }
 
     /// `xfrm_state_add`: `-EEXIST` for a duplicate; the larval state it
-    /// answers (by ACQUIRE sequence, or by addresses and reqid) goes.
+    /// answers (by ACQUIRE sequence, or by addresses and reqid) goes. `-ENOMEM`
+    /// when the namespace is full ([`super::MAX_ENTRIES`]).
     pub fn state_add(&self, x: &Arc<XfrmState>) -> Result<(), i32> {
+        self.state_add_beside(x, false)
+    }
+
+    /// [`NetXfrm::state_add`]. With `moved`, `x` is the copy of a state that the
+    /// caller deletes next, and needs no more room than that one.
+    pub(crate) fn state_add_beside(&self, x: &Arc<XfrmState>, moved: bool) -> Result<(), i32> {
         let mut sad = self.sad.lock();
         if Self::locate_locked(&sad, x).is_some() {
             return Err(EEXIST);
@@ -857,6 +866,9 @@ impl NetXfrm {
                 &x.daddr,
                 &x.saddr,
             );
+        }
+        if acq.is_none() && !moved {
+            super::check_room(self.net_ns_id, sad.states.len())?;
         }
         sad.states.push(x.clone());
         let removed = acq.filter(|a| Self::remove_locked(&mut sad, a));
@@ -954,6 +966,30 @@ impl NetXfrm {
         removed
     }
 
+    /// [`NetXfrm::state_delete`] of all of `gone` in one pass over the SAD.
+    /// Returns those that this call removed.
+    fn states_delete(&self, gone: Vec<Arc<XfrmState>>) -> Vec<Arc<XfrmState>> {
+        if gone.is_empty() {
+            return gone;
+        }
+        let serials: BTreeSet<u64> = gone.iter().map(|x| x.serial).collect();
+        let mut removed = Vec::with_capacity(gone.len());
+        self.sad.lock().states.retain(|x| {
+            let keep = !serials.contains(&x.serial);
+            if !keep {
+                x.kill();
+                removed.push(x.clone());
+            }
+            keep
+        });
+        super::active_sub(removed.len());
+        for x in &removed {
+            super::device::state_release(x);
+            x.delete_tunnel();
+        }
+        removed
+    }
+
     /// `xfrm_state_flush`: every SA whose protocol matches `proto`, but
     /// not the tunnel SAs IPComp SAs use (they go with the last of those).
     pub fn state_flush(&self, proto: u8) -> usize {
@@ -990,7 +1026,9 @@ impl NetXfrm {
     }
 
     /// `xfrm_alloc_spi`: give the larval state `x` an SPI in
-    /// `[min, max]` not used by another SA to the same destination.
+    /// `[min, max]` that no other SA of its protocol has
+    /// (`xfrm_state_lookup_spi_proto`); `-ENOENT` when there is none. Each free SPI is as likely as another; the SAD is
+    /// read once, however full the range is.
     pub fn alloc_spi(&self, x: &Arc<XfrmState>, min: u32, max: u32) -> Result<(), i32> {
         let sad = self.sad.lock();
         if x.km_state() == KM_DEAD {
@@ -999,44 +1037,34 @@ impl NetXfrm {
         if x.spi() != 0 {
             return Ok(());
         }
-        let used = |spi: u32| {
-            sad.states.iter().any(|y| {
-                y.spi() == spi
-                    && y.proto == x.proto
-                    && y.family == x.family
-                    && addr_equal(&y.daddr, &x.daddr, x.family)
-                    && y.mark.matches(x.mark.v & x.mark.m)
-            })
-        };
-        if min == max {
-            if used(min) || min == 0 {
-                return Err(ENOENT);
-            }
-            x.spi.store(min, Ordering::Release);
-            return Ok(());
+        // The SPIs of the range that `x` cannot have, in order. 0 is none.
+        let mut used: Vec<u32> = sad
+            .states
+            .iter()
+            .filter(|y| (min..=max).contains(&y.spi()) && y.proto == x.proto)
+            .map(|y| y.spi())
+            .collect();
+        if min == 0 {
+            used.push(0);
         }
-        let range = u64::from(max - min) + 1;
-        for _ in 0..range.min(4096) {
-            let mut b = [0u8; 4];
-            crate::ip_output::get_random_bytes(&mut b);
-            let spi = min + (u64::from(u32::from_ne_bytes(b)) % range) as u32;
-            if spi != 0 && !used(spi) {
-                x.spi.store(spi, Ordering::Release);
-                return Ok(());
-            }
+        used.sort_unstable();
+        used.dedup();
+        let free = (u64::from(max) + 1).saturating_sub(u64::from(min) + used.len() as u64);
+        if free == 0 {
+            return Err(ENOENT);
         }
-        // A dense range: scan it.
-        let mut spi = min;
-        loop {
-            if spi != 0 && !used(spi) {
-                x.spi.store(spi, Ordering::Release);
-                return Ok(());
-            }
-            if spi == max {
-                return Err(ENOENT);
+        let mut b = [0u8; 4];
+        crate::ip_output::get_random_bytes(&mut b);
+        // The free SPI of that rank: one further for each used one before it.
+        let mut spi = u64::from(min) + u64::from(u32::from_ne_bytes(b)) % free;
+        for u in used {
+            if u64::from(u) > spi {
+                break;
             }
             spi += 1;
         }
+        x.spi.store(spi as u32, Ordering::Release);
+        Ok(())
     }
 
     /// `xfrm_state_find` for one template: the best valid SA (not dying
@@ -1146,6 +1174,13 @@ impl NetXfrm {
         {
             return Found::None(EEXIST);
         }
+        let (held, acq_expires) = {
+            let sad = self.sad.lock();
+            (sad.states.len(), sad.acq_expires)
+        };
+        if let Err(e) = super::check_room(self.net_ns_id, held) {
+            return Found::None(e);
+        }
         // `xfrm_init_tempstate` + `km_query`.
         let mut id = tmpl.id;
         if addr_any(&id.daddr, encap_family) {
@@ -1156,7 +1191,6 @@ impl NetXfrm {
             props_saddr = *saddr;
         }
         let seq = next_acqseq();
-        let acq_expires = self.sad.lock().acq_expires;
         let x = XfrmState::larval(
             self.net_ns_id,
             super::selector::tempsel(fl),
@@ -1303,6 +1337,7 @@ pub fn tick() {
 /// [`tick`] at `now` (tests drive the clock).
 pub fn tick_at(now: u64) {
     for n in super::all_nets() {
+        let mut hard = Vec::new();
         for x in n.states() {
             super::device::state_update_stats(&x);
             match state_timer(&x, now) {
@@ -1316,14 +1351,16 @@ pub fn tick_at(now: u64) {
                     if x.km_state() == KM_ACQ && x.spi() == 0 {
                         x.km.store(KM_EXPIRED, Ordering::Release);
                     }
-                    if n.state_delete(&x) {
-                        super::netlink::notify_expire(n.net_ns_id, &x, true);
-                    }
+                    hard.push(x);
+                    continue;
                 }
             }
             if x.is_valid() {
                 super::output::nat_keepalive(&n, &x, now);
             }
+        }
+        for x in n.states_delete(hard) {
+            super::netlink::notify_expire(n.net_ns_id, &x, true);
         }
         super::policy::policy_tick(&n, now);
     }

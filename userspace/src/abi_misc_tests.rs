@@ -242,6 +242,39 @@ fn smoke_abi_misc_fb_connect_needs_the_device() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_misc_fb_connect_needs_the_device);
 
+/// The file of an open that the kernel makes for itself never has a descriptor.
+fn smoke_abi_misc_a_kept_file_has_no_descriptor() -> TestResult {
+    with_setup(|| {
+        let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(Fb0 {
+            perms: 0o600,
+            rdev: 0,
+        });
+        let before = crate::fd::open_fds(FAKE_TASK);
+        let (reservation, kept) =
+            crate::fd::reserve_kept(FAKE_TASK).ok_or("no descriptor is left to reserve")?;
+        let number = reservation.fd();
+        let installed = reservation.install(crate::fd::FdEntry {
+            ops: ops.clone(),
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        });
+        if installed.is_some() || crate::fd::open_fds(FAKE_TASK) != before {
+            return Err("a kept file got a descriptor");
+        }
+        let file = kept.lock().take();
+        if !file.is_some_and(|file| alloc::sync::Arc::ptr_eq(&file.ops, &ops)) {
+            return Err("the file that was opened is not the one that was kept");
+        }
+        let again = crate::fd::reserve(FAKE_TASK).map(|reservation| reservation.fd());
+        if again != Some(number) {
+            return Err("the number of a kept file stayed reserved");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_misc_a_kept_file_has_no_descriptor);
+
 /// A framebuffer handle is the process's: every thread may use it.
 fn smoke_abi_misc_fb_handle_is_the_process_s() -> TestResult {
     const THREAD: u64 = 0xD031;

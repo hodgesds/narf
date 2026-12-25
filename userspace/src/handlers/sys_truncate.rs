@@ -155,7 +155,8 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
         Some(Ok(())) => {
             // inotify: truncate changes file content → IN_MODIFY.
             crate::mqueue::notify_modify_path(&path);
-            ctx.set_return(SyscallReturn::ok(0));
+            let synced = XattrTarget::File(ops).sync_if_asked(sync_flags_at(&path));
+            ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
         }
         Some(Err(error)) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         None => ctx.set_return(errno_ret(EIO)),
