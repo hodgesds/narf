@@ -89,9 +89,9 @@ pub mod conntrack {
 
     use crate::sync::IrqSafeSpinLock;
 
-    /// `nf_conntrack_max`: the most flows one network namespace tracks. The
-    /// network stack's boot sizes it by RAM (`nf_conntrack_init_start`); this
-    /// is the least.
+    /// `nf_conntrack_max`: the most flows one network namespace tracks,
+    /// IPv4 and IPv6 together. The network stack's boot sizes it by RAM
+    /// (`nf_conntrack_init_start`); this is the least.
     pub static MAX: AtomicU32 = AtomicU32::new(1024);
 
     /// `nf_conntrack_buckets`: by default as many as [`MAX`]. Tracking has no
@@ -122,6 +122,7 @@ pub mod conntrack {
         /// `nf_conntrack_generic_timeout`, and so on for each.
         pub generic: AtomicU32,
         pub icmp: AtomicU32,
+        pub icmpv6: AtomicU32,
         pub udp: AtomicU32,
         /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
         pub udp_stream: AtomicU32,
@@ -153,6 +154,7 @@ pub mod conntrack {
                 tcp_max_retrans: AtomicU32::new(3),
                 generic: AtomicU32::new(600),
                 icmp: AtomicU32::new(30),
+                icmpv6: AtomicU32::new(30),
                 udp: AtomicU32::new(30),
                 udp_stream: AtomicU32::new(120),
                 tcp_syn_sent: AtomicU32::new(120),
@@ -220,8 +222,8 @@ pub mod conntrack {
 
 /// `net.ipv4.*` tunables.
 pub mod ipv4 {
+    use alloc::collections::BTreeMap;
     use alloc::string::String;
-    use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use crate::sync::IrqSafeSpinLock;
@@ -287,8 +289,8 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.log_martians`, seeding new devices.
     pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    fn count_rp_filter_devices(g: &[DevConf]) {
-        let n = g.iter().filter(|d| d.rp_filter != 0).count() as u32;
+    fn count_rp_filter_devices(g: &BTreeMap<String, DevConf>) {
+        let n = g.values().filter(|d| d.rp_filter != 0).count() as u32;
         RP_FILTER_DEVICES.store(n, Ordering::Release);
     }
 
@@ -308,7 +310,6 @@ pub mod ipv4 {
     /// One interface's `net.ipv4.conf.<dev>.*` values.
     #[derive(Clone, Debug)]
     struct DevConf {
-        name: String,
         forwarding: u32,
         send_redirects: u32,
         rp_filter: u32,
@@ -319,9 +320,8 @@ pub mod ipv4 {
 
     impl DevConf {
         /// What a new device starts with (`devconf_dflt`).
-        fn new(iface: &str) -> Self {
+        fn seeded() -> Self {
             Self {
-                name: String::from(iface),
                 forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
                 send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
                 rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
@@ -334,7 +334,8 @@ pub mod ipv4 {
 
     /// Per-interface conf, for interfaces that have been seeded. Absent means
     /// "inherit the `conf.default` value".
-    static DEV_CONF: IrqSafeSpinLock<Vec<DevConf>> = IrqSafeSpinLock::new(Vec::new());
+    static DEV_CONF: IrqSafeSpinLock<BTreeMap<String, DevConf>> =
+        IrqSafeSpinLock::new(BTreeMap::new());
 
     /// `net.ipv4.icmp_echo_ignore_all`. Non-zero means: do not answer ICMP
     /// echo requests at all. Linux default 0 (`icmp_sk_init`,
@@ -415,6 +416,72 @@ pub mod ipv4 {
     /// default 4 MiB.
     pub static TCP_LIMIT_OUTPUT_BYTES: AtomicU32 = AtomicU32::new(4 << 20);
 
+    /// `net.ipv4.tcp_retries1`: unanswered retransmissions after which the
+    /// route is looked up again and the segment size doubted. Default 3.
+    pub static TCP_RETRIES1: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_retries2`: unanswered retransmissions an established
+    /// connection gets, taken as the time they need when the timeout starts
+    /// at 200 ms and doubles. Default 15, which is 924.6 s.
+    pub static TCP_RETRIES2: AtomicU32 = AtomicU32::new(15);
+
+    /// `net.ipv4.tcp_orphan_retries`: the same for a connection its
+    /// application closed. Default 0, which stands for 8.
+    pub static TCP_ORPHAN_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_syn_retries`: SYN retransmissions of an active open,
+    /// unless `TCP_SYNCNT` sets them. Default 6.
+    pub static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
+
+    /// `net.ipv4.tcp_synack_retries`: SYN-ACK retransmissions of a passive
+    /// open, unless the listener's `TCP_SYNCNT` sets them. Default 5.
+    pub static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
+
+    /// `net.ipv4.tcp_syn_linear_timeouts`: SYN timeouts before the back-off
+    /// starts, on top of `tcp_syn_retries`. Default 4.
+    pub static TCP_SYN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(4);
+
+    /// `net.ipv4.tcp_early_retrans`: 3 or 4 enables tail loss probes.
+    /// Default 3.
+    pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_recovery`: bits of RACK loss detection. 2 keeps its
+    /// reordering window at a quarter of the round trip, 4 leaves the count
+    /// of SACKed segments out of it. Default 1.
+    pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_dsack`: non-zero reports data that arrived twice to the
+    /// sender (RFC 2883). Default 1.
+    pub static TCP_DSACK: AtomicU32 = AtomicU32::new(1);
+
+    /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
+    /// it counts as lost, until a connection finds more. Default 3.
+    pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_max_reordering`: the most a connection may find.
+    /// Default 300.
+    pub static TCP_MAX_REORDERING: AtomicU32 = AtomicU32::new(300);
+
+    /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
+    /// spurious (RFC 5682). Default 2.
+    pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
+
+    /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
+    /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
+    pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_rto_min_us`: a new connection's `icsk_rto_min`.
+    /// Default 200 ms.
+    pub static TCP_RTO_MIN_US: AtomicU32 = AtomicU32::new(200_000);
+
+    /// `net.ipv4.tcp_rto_max_ms`: a new connection's `icsk_rto_max`.
+    /// Default 120 s, which is also the most.
+    pub static TCP_RTO_MAX_MS: AtomicU32 = AtomicU32::new(120_000);
+
+    /// `net.ipv4.tcp_mtu_probing`: non-zero lets a connection whose
+    /// segments never get through try smaller ones. Default 0.
+    pub static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
+
     /// `net.ipv4.tcp_moderate_rcvbuf`. Linux default 1: grow the receive
     /// buffer to match what the application reads per round trip.
     pub static TCP_MODERATE_RCVBUF: AtomicU32 = AtomicU32::new(1);
@@ -459,7 +526,7 @@ pub mod ipv4 {
     /// As [`device_forwarding`], but the raw value — what procfs prints.
     pub fn device_forwarding_value(iface: &str) -> u32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
+        match g.get(iface) {
             Some(d) => d.forwarding,
             None => IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
         }
@@ -470,12 +537,15 @@ pub mod ipv4 {
     pub fn set_device_forwarding(iface: &str, on: bool) {
         let v = u32::from(on);
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
+        match g.get_mut(iface) {
             Some(d) => d.forwarding = v,
-            None => g.push(DevConf {
-                forwarding: v,
-                ..DevConf::new(iface)
-            }),
+            None => {
+                let conf = DevConf {
+                    forwarding: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
         }
     }
 
@@ -495,7 +565,7 @@ pub mod ipv4 {
     /// The raw per-interface `send_redirects` value — what procfs prints.
     pub fn device_send_redirects_value(iface: &str) -> u32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
+        match g.get(iface) {
             Some(d) => d.send_redirects,
             None => SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
         }
@@ -505,12 +575,15 @@ pub mod ipv4 {
     pub fn set_device_send_redirects(iface: &str, on: bool) {
         let v = u32::from(on);
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
+        match g.get_mut(iface) {
             Some(d) => d.send_redirects = v,
-            None => g.push(DevConf {
-                send_redirects: v,
-                ..DevConf::new(iface)
-            }),
+            None => {
+                let conf = DevConf {
+                    send_redirects: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
         }
     }
 
@@ -532,7 +605,7 @@ pub mod ipv4 {
         }
         IP_FORWARD_DEFAULT.store(v, Ordering::Relaxed);
         let mut g = DEV_CONF.lock();
-        for d in g.iter_mut() {
+        for d in g.values_mut() {
             d.forwarding = v;
         }
     }
@@ -542,17 +615,17 @@ pub mod ipv4 {
     /// `in_device`'s cnf from `devconf_dflt`.
     pub fn init_device_conf(iface: &str) {
         let mut g = DEV_CONF.lock();
-        if g.iter().any(|d| d.name == iface) {
+        if g.contains_key(iface) {
             return;
         }
-        g.push(DevConf::new(iface));
+        g.insert(String::from(iface), DevConf::seeded());
         count_rp_filter_devices(&g);
     }
 
     /// The raw per-interface `rp_filter` value — what procfs prints.
     pub fn device_rp_filter_value(iface: &str) -> u32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
+        match g.get(iface) {
             Some(d) => d.rp_filter,
             None => RP_FILTER_DEFAULT.load(Ordering::Relaxed),
         }
@@ -561,14 +634,23 @@ pub mod ipv4 {
     /// Set one interface's `conf.<dev>.rp_filter`.
     pub fn set_device_rp_filter(iface: &str, v: u32) {
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
+        match g.get_mut(iface) {
             Some(d) => d.rp_filter = v,
-            None => g.push(DevConf {
-                rp_filter: v,
-                ..DevConf::new(iface)
-            }),
+            None => {
+                let conf = DevConf {
+                    rp_filter: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
         }
         count_rp_filter_devices(&g);
+    }
+
+    /// Whether `iface` has settings of its own: from its registration until it
+    /// goes.
+    pub fn has_device_conf(iface: &str) -> bool {
+        DEV_CONF.lock().contains_key(iface)
     }
 
     /// `IN_DEV_ACCEPT_LOCAL`: `conf.all` or the device's own value.
@@ -579,7 +661,7 @@ pub mod ipv4 {
     /// The raw per-interface `accept_local` value, as procfs prints it.
     pub fn device_accept_local_value(iface: &str) -> u32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
+        match g.get(iface) {
             Some(d) => d.accept_local,
             None => ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
         }
@@ -588,12 +670,15 @@ pub mod ipv4 {
     /// Set one interface's `conf.<dev>.accept_local`.
     pub fn set_device_accept_local(iface: &str, v: u32) {
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
+        match g.get_mut(iface) {
             Some(d) => d.accept_local = v,
-            None => g.push(DevConf {
-                accept_local: v,
-                ..DevConf::new(iface)
-            }),
+            None => {
+                let conf = DevConf {
+                    accept_local: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
         }
     }
 
@@ -605,7 +690,7 @@ pub mod ipv4 {
     /// The raw per-interface `route_localnet` value, as procfs prints it.
     pub fn device_route_localnet_value(iface: &str) -> u32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
+        match g.get(iface) {
             Some(d) => d.route_localnet,
             None => ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
         }
@@ -614,12 +699,15 @@ pub mod ipv4 {
     /// Set one interface's `conf.<dev>.route_localnet`.
     pub fn set_device_route_localnet(iface: &str, v: u32) {
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
+        match g.get_mut(iface) {
             Some(d) => d.route_localnet = v,
-            None => g.push(DevConf {
-                route_localnet: v,
-                ..DevConf::new(iface)
-            }),
+            None => {
+                let conf = DevConf {
+                    route_localnet: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
         }
     }
 
@@ -631,7 +719,7 @@ pub mod ipv4 {
     /// The raw per-interface `log_martians` value, as procfs prints it.
     pub fn device_log_martians_value(iface: &str) -> u32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
+        match g.get(iface) {
             Some(d) => d.log_martians,
             None => LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
         }
@@ -640,19 +728,22 @@ pub mod ipv4 {
     /// Set one interface's `conf.<dev>.log_martians`.
     pub fn set_device_log_martians(iface: &str, v: u32) {
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
+        match g.get_mut(iface) {
             Some(d) => d.log_martians = v,
-            None => g.push(DevConf {
-                log_martians: v,
-                ..DevConf::new(iface)
-            }),
+            None => {
+                let conf = DevConf {
+                    log_martians: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
         }
     }
 
     /// Drop an interface's settings when it goes away.
     pub fn forget_device_conf(iface: &str) {
         let mut g = DEV_CONF.lock();
-        g.retain(|d| d.name != iface);
+        g.remove(iface);
         count_rp_filter_devices(&g);
     }
 
@@ -682,6 +773,22 @@ pub mod ipv4 {
         TCP_WMEM_MAX.store(4_194_304, Ordering::Relaxed);
         TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
         TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
+        TCP_RETRIES1.store(3, Ordering::Relaxed);
+        TCP_RETRIES2.store(15, Ordering::Relaxed);
+        TCP_ORPHAN_RETRIES.store(0, Ordering::Relaxed);
+        TCP_SYN_RETRIES.store(6, Ordering::Relaxed);
+        TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
+        TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
+        TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+        TCP_RECOVERY.store(1, Ordering::Relaxed);
+        TCP_DSACK.store(1, Ordering::Relaxed);
+        TCP_REORDERING.store(3, Ordering::Relaxed);
+        TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
+        TCP_FRTO.store(2, Ordering::Relaxed);
+        TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
+        TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
+        TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);
+        TCP_MTU_PROBING.store(0, Ordering::Relaxed);
         SEND_REDIRECTS_ALL.store(1, Ordering::Relaxed);
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);
@@ -706,8 +813,8 @@ pub mod ipv4 {
 /// prefix or address from an RA. The values live here because the IPv6
 /// stack in `narf-net` reads them and `narf-filesystem` publishes them.
 pub mod ipv6 {
+    use alloc::collections::BTreeMap;
     use alloc::string::String;
-    use alloc::vec::Vec;
     use core::sync::atomic::{AtomicI32, Ordering};
 
     use crate::sync::IrqSafeSpinLock;
@@ -831,13 +938,9 @@ pub mod ipv6 {
     };
     static DEFAULT: [AtomicI32; KEYS] = defaults();
 
-    #[derive(Clone, Debug)]
-    struct DevConf {
-        name: String,
-        values: [i32; KEYS],
-    }
-
-    static DEV_CONF: IrqSafeSpinLock<Vec<DevConf>> = IrqSafeSpinLock::new(Vec::new());
+    /// The values of each interface that has some of its own, by its name.
+    static DEV_CONF: IrqSafeSpinLock<BTreeMap<String, [i32; KEYS]>> =
+        IrqSafeSpinLock::new(BTreeMap::new());
 
     /// `conf.all.<key>`.
     pub fn all(key: Key) -> i32 {
@@ -852,8 +955,8 @@ pub mod ipv6 {
         ALL[key.index()].store(v, Ordering::Relaxed);
         if key == Key::DisableIpv6 || key == Key::Forwarding {
             DEFAULT[key.index()].store(v, Ordering::Relaxed);
-            for d in DEV_CONF.lock().iter_mut() {
-                d.values[key.index()] = v;
+            for values in DEV_CONF.lock().values_mut() {
+                values[key.index()] = v;
             }
         }
     }
@@ -868,22 +971,19 @@ pub mod ipv6 {
         DEFAULT[key.index()].store(v, Ordering::Relaxed);
     }
 
-    fn seeded(name: &str) -> DevConf {
+    fn seeded() -> [i32; KEYS] {
         let mut values = [0; KEYS];
         for key in Key::ALL {
             values[key.index()] = default_value(key);
         }
-        DevConf {
-            name: String::from(name),
-            values,
-        }
+        values
     }
 
     /// `<dev>`'s value of `key`, `conf.default`'s for an unseeded device.
     pub fn device(iface: &str, key: Key) -> i32 {
         let g = DEV_CONF.lock();
-        match g.iter().find(|d| d.name == iface) {
-            Some(d) => d.values[key.index()],
+        match g.get(iface) {
+            Some(values) => values[key.index()],
             None => default_value(key),
         }
     }
@@ -891,12 +991,12 @@ pub mod ipv6 {
     /// Write `<dev>`'s `key`.
     pub fn set_device(iface: &str, key: Key, v: i32) {
         let mut g = DEV_CONF.lock();
-        match g.iter_mut().find(|d| d.name == iface) {
-            Some(d) => d.values[key.index()] = v,
+        match g.get_mut(iface) {
+            Some(values) => values[key.index()] = v,
             None => {
-                let mut d = seeded(iface);
-                d.values[key.index()] = v;
-                g.push(d);
+                let mut values = seeded();
+                values[key.index()] = v;
+                g.insert(String::from(iface), values);
             }
         }
     }
@@ -905,17 +1005,17 @@ pub mod ipv6 {
     /// (`ipv6_add_dev`: `ndev->cnf.mtu6 = dev->mtu`).
     pub fn init_device_conf(iface: &str, mtu: u32) {
         let mut g = DEV_CONF.lock();
-        if g.iter().any(|d| d.name == iface) {
+        if g.contains_key(iface) {
             return;
         }
-        let mut d = seeded(iface);
-        d.values[Key::Mtu.index()] = mtu.min(i32::MAX as u32) as i32;
-        g.push(d);
+        let mut values = seeded();
+        values[Key::Mtu.index()] = mtu.min(i32::MAX as u32) as i32;
+        g.insert(String::from(iface), values);
     }
 
     /// Drop `iface`'s values when it goes away.
     pub fn forget_device_conf(iface: &str) {
-        DEV_CONF.lock().retain(|d| d.name != iface);
+        DEV_CONF.lock().remove(iface);
     }
 
     /// `in6_dev->cnf.forwarding`: whether `iface` forwards IPv6

@@ -49,6 +49,7 @@ fn smoke_abi_conntrack_keys() -> TestResult {
             "tcp_max_retrans",
             "generic_timeout",
             "icmp_timeout",
+            "icmpv6_timeout",
             "udp_timeout",
             "udp_timeout_stream",
             "tcp_timeout_syn_sent",

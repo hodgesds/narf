@@ -4308,6 +4308,16 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
             return TestResult::Fail("ICMP output missed the metric-selected gateway");
         }
     }
+    // `ip_local_out`: an output chain sees the ICMP errors of the host.
+    crate::netfilter::__reset_all_for_test();
+    crate::netfilter::filter::init_all_default_hooks();
+    let hooked = crate::netlink_nft_tests::drop_all(0, crate::netfilter::NFPROTO_IPV4, 3);
+    crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+    let dropped = !sent(MAC_A, GW_A, IP_PROTO_ICMP);
+    crate::netfilter::__reset_all_for_test();
+    if !hooked || !dropped {
+        return TestResult::Fail("an ICMP error passed an output chain that drops it");
+    }
     TestResult::Pass
 }
 kernel_test_in!(

@@ -473,7 +473,7 @@ fn send_icmp_error_with(
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
     // flow that it is about (`nf_ct_attach`), so it is translated with that.
-    let verdict = crate::tcp_stack::nf_tx_hooks(
+    let verdict = crate::tcp_stack::nf_tx_filter_ct_in(
         net_ns_id,
         &egress.name,
         &mut frame[ETH_HDR_LEN..],
@@ -805,13 +805,23 @@ fn ip6_forward_error(
 /// §2.5.6): the route table resolves it Direct on the ingress
 /// scope, and forwarding it back out would loop it.
 pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
+    try_forward6_csum(net_ns_id, iface_in, packet, false)
+}
+
+/// [`try_forward6`] for a packet whose transport checksum is known to be right
+/// if `csum_unnecessary`.
+pub(crate) fn try_forward6_csum(
+    net_ns_id: u64,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+) -> bool {
     use core::sync::atomic::Ordering;
 
     use crate::ipv6::route::NextHop;
     use crate::ipv6_stack::Icmp6ErrorKind;
 
-    let forwarding = narf_lib::sysctl::ipv6::device_forwarding(iface_in);
-    if !forwarding || packet.len() < 40 || packet[0] >> 4 != 6 {
+    if packet.len() < 40 || packet[0] >> 4 != 6 {
         return false;
     }
     let mut src = [0u8; 16];
@@ -820,6 +830,22 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     dst.copy_from_slice(&packet[24..40]);
     // `ip6_rcv_core` drops these ahead of the routing decision.
     if crate::ip_local::is_martian6(iface_in, &src, &dst) {
+        return false;
+    }
+    // `ipv6_rcv`: the first hook comes before the routing decision.
+    let first = [crate::netfilter::HookPoint::PreRouting];
+    let Some(ct) = crate::netfilter::ipv6_hooks(
+        net_ns_id,
+        &first,
+        iface_in,
+        "",
+        packet,
+        csum_unnecessary,
+        None,
+    ) else {
+        return false;
+    };
+    if !narf_lib::sysctl::ipv6::device_forwarding(iface_in) {
         return false;
     }
     // Multicast destinations are never unicast-forwarded and a
@@ -875,6 +901,28 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
             true
         }
         Ip6ForwardDecision::Forward { hop_limit } => {
+            // `ip6_forward` and `ip6_output` show the hooks the packet as it
+            // leaves.
+            if crate::netfilter::filter::meets_ipv6(net_ns_id) {
+                let mut leaving = packet.to_vec();
+                leaving[7] = hop_limit;
+                let points = [
+                    crate::netfilter::HookPoint::Forward,
+                    crate::netfilter::HookPoint::PostRouting,
+                ];
+                let passed = crate::netfilter::ipv6_hooks(
+                    net_ns_id,
+                    &points,
+                    iface_in,
+                    &egress_name,
+                    &leaving,
+                    true,
+                    ct,
+                );
+                if passed.is_none() {
+                    return true;
+                }
+            }
             let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
             let Some(frame) =
                 ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)

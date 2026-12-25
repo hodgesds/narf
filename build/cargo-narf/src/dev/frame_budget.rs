@@ -72,12 +72,15 @@
 //!   its bounded-depth reason (arch-scoped where only one arch's
 //!   instantiations recurse), and `build/frame-worst-path.txt`
 //!   records the per-arch worst-path ceiling. An unlisted recursive
-//!   group, a listed group that no longer recurses, or a worst path
-//!   over its ceiling fails the build, as does one more than
-//!   [`CEILING_SLACK`] under it: growth is a regression to justify,
+//!   group or a worst path over its ceiling fails the build, as does
+//!   one more than [`CEILING_SLACK`] under it: growth is a regression to justify,
 //!   shrinkage lowers the ceiling in the same change, so neither
-//!   list can quietly grow. Ordinary changes to a function on the
-//!   path move it by 16 or 32 bytes, and two of them that each pass
+//!   list can quietly grow. A listed group without a self-call is
+//!   only a note, because one image does not prove that the recursion
+//!   is gone: of functions that call each other, the inliner decides
+//!   which one calls itself, if any, and a call that a function local
+//!   to its object makes to itself has no relocation to see it by.
+//!   Ordinary changes to a function on the path move it by 16 or 32 bytes, and two of them that each pass
 //!   alone can miss an exact number once both are merged. A path
 //!   that little under gets a note, and growth back up to the
 //!   ceiling is not flagged. The ceiling is
@@ -86,6 +89,11 @@
 //! * **alloca ban.** A dynamic stack allocation has no static frame
 //!   size, so it would silently escape this gate. Any `alloca` symbol
 //!   in the image fails the check outright; there is no allowlist.
+//!
+//! A finding fails the build. CI sets [`VERDICT_ENV`] to have it written to a
+//! file instead, which a job or a step of its own turns into the failure: the
+//! image is good to test meanwhile, and a frame that is too large does not
+//! hide what the kernel tests have to say.
 //!
 //! `clippy::large_stack_frames` is deliberately not enabled: it is a
 //! MIR-level estimate that misses inlining and async layout, i.e. it
@@ -100,6 +108,10 @@ pub const BUDGET: u64 = 8 * 1024;
 /// How far under its ceiling the worst path may be before the ceiling has to
 /// be lowered.
 const CEILING_SLACK: u64 = 256;
+
+/// Environment variable with the file that takes the verdict of an enforced
+/// check, which then does not fail the build. Every build adds its own.
+const VERDICT_ENV: &str = "NARF_FRAME_BUDGET_VERDICT";
 
 fn u16_at(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
@@ -462,7 +474,7 @@ fn is_generic_shim(name: &str) -> bool {
 }
 
 /// Arch an allowlist entry applies to. An unscoped entry applies to
-/// both arches and must be over budget (or recursive) on both; a
+/// both arches, and in the frame list must be over budget on both; a
 /// scoped entry (`aarch64 <function> # <reason>`) is judged only on
 /// that arch, because the same function fitting on the other arch
 /// would otherwise make the shared entry stale there.
@@ -490,8 +502,8 @@ impl ArchScope {
 /// image is built in three feature variants in CI (canonical,
 /// `native-ring`, `user-mode-e2e`); inlining differs enough between
 /// them that frames and recursion groups cross the budget in one
-/// variant only. An unscoped entry applies to every variant and
-/// must be over budget (or recursive) in each; a scoped entry
+/// variant only. An unscoped entry applies to every variant, and in
+/// the frame list must be over budget in each; a scoped entry
 /// (`native-ring <function>`, `default <function>` for the
 /// canonical feature set) is judged only in that variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -738,20 +750,19 @@ fn worst_path(
     (*bytes, path)
 }
 
-/// Recursion-ratchet problems (#4035): unlisted self-recursive
-/// function groups, plus listed groups present in this build but
-/// with no self-recursive instantiation (remove the entry; the list
-/// only shrinks). `recursive` maps a demangled group to how many of
-/// its instantiations call themselves exactly; `present` is every
-/// demangled name with a frame in this build. A listed group absent
-/// from this build is arch / feature variance, not a problem — the
-/// same rule as the frame allowlist, with arch-scoped entries for
-/// groups that only recurse on one arch.
-fn recursion_problems(
+/// Recursion-ratchet problems (#4035), unlisted self-recursive
+/// function groups, and notes: listed groups present in this build but
+/// with no self-recursive instantiation, whose entry goes when no build
+/// sees the recursion and the source has none. `recursive` maps a
+/// demangled group to how many of its instantiations call themselves
+/// exactly; `present` is every demangled name with a frame in this
+/// build. A listed group absent from this build is arch / feature
+/// variance — the same rule as the frame allowlist.
+fn recursion_findings(
     recursive: &BTreeMap<String, usize>,
     allowed: &BTreeMap<&str, &AllowEntry>,
     present: &BTreeSet<String>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut problems = Vec::new();
     for (name, count) in recursive {
         if !allowed.contains_key(name.as_str()) {
@@ -761,15 +772,26 @@ fn recursion_problems(
             ));
         }
     }
-    for name in allowed.keys() {
-        if present.contains(*name) && !recursive.contains_key(*name) {
-            problems.push(format!(
-                "  {name}  (listed but no longer self-recursive: \
-                 remove the entry)"
-            ));
-        }
-    }
-    problems
+    let notes = allowed
+        .keys()
+        .filter(|name| present.contains(**name) && !recursive.contains_key(**name))
+        .map(|name| format!("  {name}"))
+        .collect();
+    (problems, notes)
+}
+
+/// Add the verdict of an enforced check to its file.
+fn record_verdict(file: &Path, arch: &str, failure: Option<&str>) -> Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut out| match failure {
+            Some(failure) => writeln!(out, "{failure}"),
+            None => writeln!(out, "kernel stack-frame budget ({arch}): clean"),
+        })
+        .with_context(|| format!("writing the stack-frame verdict to {}", file.display()))
 }
 
 /// Check `elf` against the budget and the allowlist at `list`, plus
@@ -777,11 +799,11 @@ fn recursion_problems(
 ///
 /// With `enforce`, fails on an unlisted function over the budget, a
 /// listed function that now fits, an unlisted self-recursive group,
-/// a listed group that no longer recurses, and a worst path off its
-/// ceiling (over it, or more than [`CEILING_SLACK`] under it). Remove
+/// and a worst path off its ceiling (over it, or more than [`CEILING_SLACK`] under it). Remove
 /// entries or lower the ceiling; the lists only shrink. Without it the
 /// same findings print as a report. Either way an `alloca` symbol fails. Both arches enforce
-/// since the #4035 census; `enforce` remains for report-only runs.
+/// since the #4035 census; `enforce` remains for report-only runs. With
+/// [`VERDICT_ENV`] set, the findings go to that file and do not fail the build.
 pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> Result<()> {
     let image = read_image(elf)?;
     let arch = arch_name(image.machine);
@@ -923,11 +945,14 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     if let Ok(text) = std::fs::read_to_string(&recursion_list) {
         let entries = parse_allowlist(&text, "frame-recursion.txt")?;
         let allowed_recursion = applicable(&entries, image.machine, variant);
-        problems.extend(recursion_problems(
-            &recursive_groups,
-            &allowed_recursion,
-            &present,
-        ));
+        let (found, notes) = recursion_findings(&recursive_groups, &allowed_recursion, &present);
+        problems.extend(found);
+        if !notes.is_empty() {
+            println!(
+                "cargo narf: frame budget: listed as recursive, no self-call seen in this build:\n{}",
+                notes.join("\n")
+            );
+        }
     }
     // Worst-path ceiling ratchet, same directory.
     let mut ceiling_mismatch = false;
@@ -970,9 +995,9 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
         }
     }
 
-    if !problems.is_empty() {
-        if enforce {
-            bail!(
+    if enforce {
+        let failure = (!problems.is_empty()).then(|| {
+            format!(
                 "kernel stack-frame budget ({BUDGET} bytes, {arch}) — {} problem(s):\n{}\n\
                  Move large locals and futures to the heap (Box), or add an \
                  entry with a reason to {} / frame-recursion.txt — they may \
@@ -980,8 +1005,22 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
                 problems.len(),
                 problems.join("\n"),
                 list.display()
-            );
+            )
+        });
+        match std::env::var_os(VERDICT_ENV).filter(|file| !file.is_empty()) {
+            Some(file) => {
+                if let Some(failure) = &failure {
+                    println!("cargo narf: {failure}");
+                }
+                record_verdict(Path::new(&file), arch, failure.as_deref())?;
+            }
+            None => {
+                if let Some(failure) = failure {
+                    bail!("{failure}");
+                }
+            }
         }
+    } else if !problems.is_empty() {
         println!(
             "cargo narf: frame budget: {} problem(s) (report-only):\n{}",
             problems.len(),
@@ -995,8 +1034,8 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 mod tests {
     use super::{
         applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
-        parse_worst_path_ceilings, recursion_problems, worst_path, ArchScope, VariantScope,
-        CEILING_SLACK,
+        parse_worst_path_ceilings, record_verdict, recursion_findings, worst_path, ArchScope,
+        VariantScope, CEILING_SLACK,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1091,21 +1130,37 @@ mod tests {
         let recursive: BTreeMap<String, usize> = [("a::rec".to_string(), 3)].into_iter().collect();
         // Unlisted recursion is a problem.
         let none = BTreeMap::new();
-        assert_eq!(recursion_problems(&recursive, &none, &present).len(), 1);
+        let (problems, notes) = recursion_findings(&recursive, &none, &present);
+        assert_eq!((problems.len(), notes.len()), (1, 0));
         // Listed with a bounded-depth reason: clean.
         let listed = parse_allowlist("a::rec # depth bounded by tree height\n", "f.txt").unwrap();
         let listed = applicable(&listed, 62, None);
-        assert!(recursion_problems(&recursive, &listed, &present).is_empty());
-        // Listed but no longer recursive (and present): remove it.
+        let (problems, notes) = recursion_findings(&recursive, &listed, &present);
+        assert!(problems.is_empty() && notes.is_empty());
+        // Listed and present, but no self-call in this image: a note.
         let stale = parse_allowlist("b::flat # was recursive\n", "f.txt").unwrap();
         let stale = applicable(&stale, 62, None);
-        let problems = recursion_problems(&recursive, &stale, &present);
-        assert_eq!(problems.len(), 2);
+        let (problems, notes) = recursion_findings(&recursive, &stale, &present);
+        assert_eq!((problems.len(), notes.len()), (1, 1));
         // Listed but absent from this build: arch variance, clean
         // apart from the unlisted recursion itself.
         let absent = parse_allowlist("c::other_arch # bounded\n", "f.txt").unwrap();
         let absent = applicable(&absent, 62, None);
-        assert_eq!(recursion_problems(&recursive, &absent, &present).len(), 1);
+        let (problems, notes) = recursion_findings(&recursive, &absent, &present);
+        assert_eq!((problems.len(), notes.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_verdict_file_holds_the_verdict_of_every_build() {
+        let file = std::env::temp_dir().join(format!("narf-frame-verdict-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        record_verdict(&file, "x86_64", None).unwrap();
+        record_verdict(&file, "aarch64", Some("2 problem(s)")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "kernel stack-frame budget (x86_64): clean\n2 problem(s)\n"
+        );
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

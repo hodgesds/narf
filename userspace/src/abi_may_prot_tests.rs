@@ -169,3 +169,65 @@ fn smoke_abi_may_prot_write_sealed_memfd() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_may_prot_write_sealed_memfd);
+
+/// `mapping_deny_writable`: `F_SEAL_WRITE` is EBUSY while a shared mapping may
+/// write the memfd, now or after an `mprotect`, and adds nothing. Mappings that
+/// may not, and `F_SEAL_FUTURE_WRITE`, do not care.
+fn smoke_abi_may_prot_write_seal_waits_for_shared_mappings() -> TestResult {
+    const F_ADD_SEALS: u64 = 1033;
+    with_space(|_space| {
+        let name = c"may-prot-busy".as_ptr() as u64;
+        let read_write = call(
+            Syscall::MemfdCreate.raw(),
+            a1(name, u64::from(MFD_ALLOW_SEALING)),
+        )
+        .filter(|fd| *fd >= 0)
+        .ok_or("memfd_create failed")? as u64;
+        let memfd = crate::handlers::memfd_arc_from_fd(FAKE_TASK, read_write as u32)
+            .ok_or("no memfd behind its descriptor")?;
+        let file: Arc<dyn FileOps> = Arc::clone(&memfd) as Arc<dyn FileOps>;
+        let read_only = install(&file, crate::fd::O_RDONLY)?;
+        let seal = |seals: u32| {
+            call(
+                Syscall::Fcntl.raw(),
+                a2(read_write, F_ADD_SEALS, u64::from(seals)),
+            )
+        };
+        let unmap =
+            |base: u64, pages: u64| call(Syscall::Munmap.raw(), a1(base, pages * PAGE)) == Some(0);
+
+        map(0, 1, PROT_READ_WRITE, MAP_PRIVATE, read_write)?;
+        map(0, 1, PROT_READ, MAP_SHARED, read_only)?;
+        for prot in [PROT_READ_WRITE, PROT_READ] {
+            let base = map(0, 3, prot, MAP_SHARED, read_write)?;
+            if seal(F_SEAL_WRITE) != Some(EBUSY) {
+                return Err("F_SEAL_WRITE with a writable shared mapping was not EBUSY");
+            }
+            // The two pieces left are the mapping still.
+            if !unmap(base + PAGE, 1) || !unmap(base, 1) || seal(F_SEAL_WRITE) != Some(EBUSY) {
+                return Err("a part of the mapping did not hold the seal off");
+            }
+            if !unmap(base + 2 * PAGE, 1) {
+                return Err("munmap failed");
+            }
+        }
+        if memfd.seals() != 0 {
+            return Err("a refused seal was added");
+        }
+        let kept = map(0, 1, PROT_READ_WRITE, MAP_SHARED, read_write)?;
+        if seal(F_SEAL_FUTURE_WRITE) != Some(0) || !unmap(kept, 1) {
+            return Err("F_SEAL_FUTURE_WRITE asked for the mappings");
+        }
+        if seal(F_SEAL_WRITE) != Some(0)
+            || memfd.seals() != F_SEAL_WRITE | F_SEAL_FUTURE_WRITE
+            || memfd.mmap_map_writable().is_ok()
+        {
+            return Err("F_SEAL_WRITE without a writable shared mapping");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_may_prot_write_seal_waits_for_shared_mappings
+);

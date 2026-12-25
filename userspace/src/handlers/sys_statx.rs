@@ -251,7 +251,15 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         #[cfg(feature = "container")]
         let ns_stat = if follow_final {
             let proc_prefix = apply_chroot("/proc");
-            proc_namespace_fd_from_path(task, &walked, &proc_prefix).map(|nsfd| {
+            let nsfd =
+                match proc_namespace_fd_from_path(task, &walked, &proc_prefix, PtraceCreds::Fs) {
+                    Ok(nsfd) => nsfd,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                };
+            nsfd.map(|nsfd| {
                 let (uid, gid) = narf_filesystem::FileOps::owners(&*nsfd);
                 (
                     narf_filesystem::FileOps::stat(&*nsfd),

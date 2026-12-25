@@ -1824,7 +1824,7 @@ fn smoke_tmpfs_link_counts_follow_the_namespace() -> TestResult {
         return TestResult::Fail("a replaced inode kept its link count");
     }
     // O_TMPFILE: nameless until linkat gives it one.
-    let tmp = match poll_once(root.tmpfile(0o600)) {
+    let tmp = match poll_once(root.tmpfile(0o600, 0, 0)) {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("tmpfs tmpfile failed"),
     };
@@ -1908,10 +1908,8 @@ fn smoke_tmpfs_timestamps_are_three_distinct_stamps() -> TestResult {
     }
     // relatime: atime is refreshed only when it is no newer than the last
     // change. atime(1s) <= mtime(2s), so this read must move it.
-    let mut buf = [0u8; 1];
-    if poll_once(file.read(0, &mut buf)).is_none() {
-        return TestResult::Fail("read failed");
-    }
+    let read = || crate::atime::touch_atime(&*file, crate::mnt_flags::RELATIME, || true);
+    read();
     let after_read = file.inode_attrs().atime_ns;
     if after_read == SECOND {
         return TestResult::Fail("relatime did not refresh a stale atime");
@@ -1923,9 +1921,7 @@ fn smoke_tmpfs_timestamps_are_three_distinct_stamps() -> TestResult {
     if file.set_times(Some(far), Some(2 * SECOND)).is_err() {
         return TestResult::Fail("set_times failed");
     }
-    if poll_once(file.read(0, &mut buf)).is_none() {
-        return TestResult::Fail("read failed");
-    }
+    read();
     if file.inode_attrs().atime_ns != far {
         return TestResult::Fail("relatime refreshed an atime that was already current");
     }
@@ -2413,6 +2409,40 @@ fn smoke_tmpfs_xattrs_and_reconfigure() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/tmpfs", smoke_tmpfs_xattrs_and_reconfigure);
+
+/// A tree of any depth is freed with its filesystem, except for what somebody
+/// still holds.
+fn smoke_memfs_deep_tree() -> TestResult {
+    const DEPTH: usize = 20_000;
+    let fs = MemFs::new("memfs-deep");
+    let root = fs.root();
+    let mut dir = alloc::sync::Arc::clone(&root);
+    let mut middle = None;
+    for depth in 0..DEPTH {
+        // Something beside the way down on each level.
+        let made = poll_once(dir.create("file")).and_then(Result::ok);
+        let next = poll_once(dir.mkdir("d")).and_then(Result::ok);
+        let (Some(_), Some(next)) = (made, next) else {
+            return TestResult::Fail("could not make a deep tree");
+        };
+        dir = next;
+        if depth == DEPTH / 2 {
+            middle = Some(alloc::sync::Arc::clone(&dir));
+        }
+    }
+    drop((dir, root, fs));
+    let Some(middle) = middle else {
+        return TestResult::Fail("the tree has no middle");
+    };
+    if !matches!(poll_once(middle.lookup_dir_async("d")), Some(Ok(_)))
+        || !matches!(poll_once(middle.lookup_async("file")), Some(Ok(_)))
+    {
+        return TestResult::Fail("a directory that is held lost what is in it");
+    }
+    drop(middle);
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/memfs", smoke_memfs_deep_tree);
 
 // ── Smoke: large-directory readdir walks every entry exactly once ─────
 //

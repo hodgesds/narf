@@ -58,6 +58,7 @@ pub(crate) fn install() {
         "tcp_max_retrans", tcp_max_retrans, u32::from(u8::MAX);
         "generic_timeout", generic, SECONDS;
         "icmp_timeout", icmp, SECONDS;
+        "icmpv6_timeout", icmpv6, SECONDS;
         "udp_timeout", udp, SECONDS;
         "udp_timeout_stream", udp_stream, SECONDS;
         "tcp_timeout_syn_sent", tcp_syn_sent, SECONDS;

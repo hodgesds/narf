@@ -300,8 +300,7 @@ const MS_NOUSER: u64 = 1 << 31;
 ///   * -ENOTBLK (a block-device fstype whose `source` names a non-block file)
 ///     has no NARF analogue: the block layer here is a flat name→device
 ///     registry with no file identity.
-///   * MS_RELATIME is accepted and then ignored: NARF has no per-inode atime
-///     policy to relax. MS_RDONLY / MS_NOSUID / MS_NODEV / MS_NOEXEC are
+///   * MS_RDONLY / MS_NOSUID / MS_NODEV / MS_NOEXEC and the atime flags are
 ///     translated into the mount's `MNT_*` set and enforced.
 pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
@@ -731,6 +730,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         return;
     }
     super::mount_types::register_mount_types();
+    // `get_fs_type` autoload (#3978): explicit-name mounts load
+    // the staged `fs-<name>` .ko first; root never autoloads.
+    if narf_filesystem::lookup_fstype(&fstype).is_none() {
+        narf_modules::request_fs_module(&fstype);
+    }
     let Some(fs_type) = narf_filesystem::lookup_fstype(&fstype) else {
         ctx.set_return(enodev);
         return;
