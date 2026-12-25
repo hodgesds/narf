@@ -1442,6 +1442,10 @@ impl<B: BlockDevice> VolCore<B> {
         self.orphans.lock().len()
     }
 
+    pub(crate) fn has_dead_roots(&self) -> bool {
+        !self.inode_tables.lock().dead_roots.is_empty()
+    }
+
     /// One orphan evicted whole.
     pub(crate) fn note_orphan_evicted(&self) {
         self.orphans_evicted
@@ -4744,10 +4748,6 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .keys()
             .copied()
             .collect()
-    }
-
-    pub(crate) fn has_dead_roots(&self) -> bool {
-        !self.inode_tables.lock().dead_roots.is_empty()
     }
 
     /// Whether the tree of the deleted subvolume `id` is being dropped, or is

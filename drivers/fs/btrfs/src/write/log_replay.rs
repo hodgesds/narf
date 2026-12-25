@@ -1016,7 +1016,7 @@ async fn replay_stages<B: BlockDevice + 'static>(
         if flags & format::ROOT_SUBVOL_RDONLY != 0 {
             return Err(FsError::InvalidData);
         }
-        vol.core().track_subvol(id, root, level, flags);
+        vol.track_subvol(id, root, level, flags);
         let view = BtrfsVolume::view_for_tree(vol.core(), id);
         boxed!(ensure_private_subvol(&view)).await?;
         opened.push((Log::new(view, log.items)?, Fixup::new()));
