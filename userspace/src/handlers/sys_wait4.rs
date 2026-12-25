@@ -29,6 +29,14 @@ pub(crate) fn sys_wait4(ctx: &mut dyn TrapContext) {
     }
 
     let parent = current_task_id();
+    crate::task_events::waits(|| match want_pid {
+        -1 => 0,
+        0 => {
+            let group = read_pgid(parent);
+            task_to_pid_raw(group).unwrap_or(group)
+        }
+        pid => accept_pid_from(parent, pid.unsigned_abs()).unwrap_or(0),
+    });
 
     // A specific `want_pid` arrives in the caller's PID-namespace view; the
     // reap machinery (PENDING_EXITS) is keyed by the outer ProcessId, so

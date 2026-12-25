@@ -38,6 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tracepoint::{self, Tp};
 
 /// `HZ`: jiffies per second.
 pub const HZ: u64 = 1000;
@@ -473,6 +474,16 @@ unsafe fn enqueue_timer(base: &TimerBase, w: &mut WheelInner, t: &TimerList) -> 
         *t.idx.get() = idx;
         w.pending_map[idx / LVL_SIZE] |= 1 << (idx % LVL_SIZE);
         t.pending.store(true, Ordering::Release);
+        if tracepoint::enabled(Tp::TimerStart) {
+            tracepoint::timer_start(
+                me as usize,
+                t.function as usize,
+                *t.expires.get(),
+                bucket_expiry,
+                jiffies(),
+                trace_flags(t.flags, base.cpu, idx),
+            );
+        }
         w.timers_pending = true;
         if bucket_expiry < w.next_expiry {
             w.next_expiry = bucket_expiry;
@@ -483,11 +494,28 @@ unsafe fn enqueue_timer(base: &TimerBase, w: &mut WheelInner, t: &TimerList) -> 
     }
 }
 
-/// `detach_timer`. Returns false if `t` was not pending.
+/// `timer->flags` as Linux has it for a timer in the bucket `idx` of `cpu`.
+fn trace_flags(flags: u32, cpu: u32, idx: usize) -> u32 {
+    let deferrable = if flags & TIMER_DEFERRABLE != 0 {
+        0x0008_0000
+    } else {
+        0
+    };
+    let pinned = if flags & TIMER_PINNED != 0 {
+        0x0010_0000
+    } else {
+        0
+    };
+    (cpu & 0x0003_FFFF) | deferrable | pinned | ((idx as u32) << 22)
+}
+
+/// `detach_timer`, whoever wants it: a cancel, another expiry or the expiry
+/// itself, which all make `timer_cancel`. Returns false if `t` was not pending.
 fn detach_timer(w: &mut WheelInner, t: &TimerList) -> bool {
     if !t.pending.load(Ordering::Relaxed) {
         return false;
     }
+    tracepoint::timer_cancel(ptr::from_ref(t) as usize);
     // SAFETY: pending under this lock ⇒ linked into `vectors[idx]`, or into
     // the expiry list when `idx == EXPIRING`.
     unsafe {
@@ -864,6 +892,8 @@ fn run_base(base: &'static TimerBase) -> u64 {
             g.clk = g.next_expiry;
         }
         collect_expired(&mut g);
+        // `expire_timers`: "expiry is related to the old base->clk value".
+        let baseclk = g.clk;
         // While timers run the clock is one ahead, so a callback re-arming
         // for "now" lands in the next round.
         g.clk += 1;
@@ -879,7 +909,11 @@ fn run_base(base: &'static TimerBase) -> u64 {
             g.running_timer = t;
             let f = t.function;
             drop(g);
+            if tracepoint::enabled(Tp::TimerExpireEntry) {
+                tracepoint::timer_expire_entry(head as usize, jiffies(), f as usize, baseclk);
+            }
             f(TimerRef(head));
+            tracepoint::timer_expire_exit(head as usize);
             ran += 1;
             // `t` may be freed by now: only its address is compared.
             g = base.inner.lock();

@@ -778,17 +778,19 @@ fn with_current(f: impl FnOnce(&PsiTask)) {
 /// [`narf_lib::kstat::IoWait`]'s hook: the running task's wait is, or is
 /// no longer, an I/O wait.
 fn iowait_hook(on: bool) {
+    crate::task_trace::note_iowait(on);
     with_current(|t| t.mark_iowait(on));
 }
 
-/// Create the system group and install the I/O-wait hook: from boot, once
+/// Create the system group and install the I/O-wait hook, which the scheduler's
+/// events need too: from boot, once
 /// the heap is up and before tasks need counting. Idempotent. Until this
 /// runs, tasks are counted in their cgroups' groups only.
 pub fn init() {
     if ENABLED {
         let _ = system_group();
-        narf_lib::kstat::install_psi_iowait_hook(iowait_hook);
     }
+    narf_lib::kstat::install_psi_iowait_hook(iowait_hook);
 }
 
 /// A memory stall in progress (`psi_memstall_enter` .. `psi_memstall_leave`)

@@ -190,6 +190,21 @@ pub(crate) fn mount_reference_at(
     }
 }
 
+/// `touch_atime` of the file `ops`, found at the host-absolute `path` in the
+/// calling task's mount namespace: a link that was read, or a program that
+/// `open_exec` opened.
+pub(crate) fn accessed_at(ops: &dyn narf_filesystem::FileOps, path: &str) {
+    // Which mount it is does not matter to a filesystem that keeps none, as
+    // procfs with its links.
+    if ops.atime_needs_update(false) {
+        let writable = || {
+            mount_active_at(current_task_id(), path)
+                .is_some_and(|active| active.sb_flags() & narf_filesystem::sb_flags::RDONLY == 0)
+        };
+        narf_filesystem::atime::touch_atime(ops, current_mount_flags_at(path), writable);
+    }
+}
+
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
 ///
@@ -2897,6 +2912,21 @@ pub(crate) fn inherit_acls_from_parent(
     }
 }
 
+/// The part of `ext4_init_acl` / `simple_acl_create` that stores the access ACL
+/// a new inode is born with. An inode that cannot be given it must not stay: its
+/// group bits are the ACL's mask, which is more than its group is to have.
+fn init_access_acl(
+    node: &dyn narf_filesystem::FileOps,
+    inherited: &InheritedAcls,
+) -> Result<(), narf_filesystem::FsError> {
+    let Some(blob) = inherited.access.as_ref() else {
+        return Ok(());
+    };
+    let name = narf_filesystem::AclType::Access.xattr_name();
+    poll_blocking(node.set_xattr(name, blob, 0))
+        .unwrap_or(Err(narf_filesystem::FsError::Interrupted))
+}
+
 pub(crate) fn resolve_dir_absolute(
     path: &str,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
@@ -4682,6 +4712,18 @@ impl crate::elf::ExecBytes for ExecSource {
     }
 }
 
+/// `AT_SYMLINK_NOFOLLOW` and `AT_EXECVE_CHECK` of `execveat`.
+const AT_EXEC_NOFOLLOW: u64 = 0x100;
+const AT_EXECVE_CHECK: u64 = 0x10000;
+
+/// Whether `walked`, whose final link was not followed, names a symlink, one of
+/// procfs too. Apart, for the sake of the stack.
+#[inline(never)]
+fn names_a_symlink(walked: &CheckedPath) -> bool {
+    let link = narf_filesystem::FileType::Symlink;
+    stat_ino_path_dir_aware_ext(walked, false).is_ok_and(|(stat, ..)| stat.mode.file_type == link)
+}
+
 /// Shared execve body: `path_owned` is the already-resolved (kernel-side)
 /// pathname of the image; `argv_uptr`/`envp_uptr` are the user vectors.
 /// `image_override`, when `Some`, supplies the ELF image directly (skipping
@@ -4689,6 +4731,10 @@ impl crate::elf::ExecBytes for ExecSource {
 /// pathless fd (a memfd; systemd fexecve's its sd-executor from a sealed
 /// memfd copy). `path_owned` is then just a label.
 /// `start` is where the walk of `path_owned` starts.
+/// `flags` are those of `execveat`. With `AT_EXECVE_CHECK` (`bprm->is_check`)
+/// the answer is whether the caller may execute the file, 0 or the errno, and
+/// nothing is executed. What the file holds is not looked at. With
+/// `AT_SYMLINK_NOFOLLOW` the path may not name a symlink.
 /// `sys_execve` (path from user) and `sys_execveat` (dirfd/AT_EMPTY_PATH)
 /// funnel through here.
 fn do_execve_resolved(
@@ -4698,7 +4744,9 @@ fn do_execve_resolved(
     argv_uptr: u64,
     envp_uptr: u64,
     mut image_override: Option<ExecOverride>,
+    flags: u64,
 ) {
+    let check = flags & AT_EXECVE_CHECK != 0;
     // `fs/exec.c::do_execveat_common`, before the binary is even opened:
     //
     //     if ((current->flags & PF_NPROC_EXCEEDED) &&
@@ -4720,6 +4768,7 @@ fn do_execve_resolved(
     // interpreter as its script argument — a relative `./prog` stays
     // `./prog` in both, it is never rewritten to an absolute path.
     let exec_name = path_owned.clone();
+    let filename = crate::task_events::exec_name(&exec_name);
 
     // `fs/exec.c::do_open_execat` opens the image with
     // `do_file_open(fd, name, ...)`, and for execve that fd is AT_FDCWD: a
@@ -4764,6 +4813,12 @@ fn do_execve_resolved(
         if !anchored && !path_owned.starts_with('/') {
             path_owned = resolve_from_pin_user(task, &path_owned);
         }
+        // `do_open_execat` walks without LOOKUP_FOLLOW, and `may_open` refuses
+        // the link that the walk ends at, one of procfs too.
+        if flags & AT_EXEC_NOFOLLOW != 0 && names_a_symlink(&walked) {
+            ctx.set_return(errno_ret(ELOOP));
+            return;
+        }
 
         // `/proc/<pid>/exe` is a magic link to the process's executable
         // (`proc_exe_link` -> `mm->exe_file`); following it does not re-walk
@@ -4787,7 +4842,7 @@ fn do_execve_resolved(
             }
         };
         if let Some((owner, link)) = walked.open_link() {
-            match read_linked_image(task, owner, link) {
+            match read_linked_image(task, owner, link, check) {
                 Ok(image) => image_override = image,
                 Err(errno) => {
                     ctx.set_return(errno_ret(errno));
@@ -4838,7 +4893,8 @@ fn do_execve_resolved(
     let envp_refs: alloc::vec::Vec<&str> = envp_strs.iter().map(|s| s.as_str()).collect();
 
     // Open the image that a walk led to and read its sniffing
-    // prefix. Returns the opened file, or a negative errno on failure. The errno
+    // prefix. Returns the opened file, or a negative errno on failure (0 where
+    // there was only a `check` to make). The errno
     // distinction is load-bearing: `execvp(3)` PATH-searches by execve'ing
     // each candidate and treating -ENOENT as "try the next dir" but -EINVAL/
     // -EIO as fatal. Returning EINVAL for a not-found path (the old behaviour)
@@ -4975,6 +5031,10 @@ fn do_execve_resolved(
         // `do_open_execat` -> `exe_file_deny_write_access`.
         let active = mount_active_at(current_task_id(), ep);
         let run = crate::fd::deny_write_access(&ops, active.as_deref()).map_err(|errno| -errno)?;
+        // `bprm_execve`: `if (retval || bprm->is_check) goto out;`.
+        if check {
+            return Err(0);
+        }
         let file_size = stat.size as usize;
         if file_size == 0 {
             return Err(-ENOEXEC); // ENOEXEC — empty file is not an executable
@@ -5038,6 +5098,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
+        accessed_at(&*ops, ep);
         Ok((buf, ops, file_size as u64, walked.into_path(), mount, run))
     };
 
@@ -5067,6 +5128,10 @@ fn do_execve_resolved(
     // filesystem path). Skip path resolution + shebang — a fexecve'd image is
     // a real binary, and argv[0] is whatever the caller passed.
     if let Some(image) = image_override {
+        if check {
+            ctx.set_return(SyscallReturn::ok(0));
+            return;
+        }
         if crate::elf::ExecBytes::size(&image.source) < 64 {
             // Too small to be a valid ELF → ENOEXEC.
             ctx.set_return(errno_ret(ENOEXEC));
@@ -5303,6 +5368,8 @@ fn do_execve_resolved(
         path: cur_path,
         exe: exe_identity,
         old_tid: task_to_linux_tid_raw(task).unwrap_or(pid),
+        filename,
+        traced_call: crate::task_events::current_call(),
         new_task: false,
     });
     match crate::group_exec::de_thread(task, pid) {
@@ -5332,6 +5399,9 @@ pub(crate) struct ExecImage {
     exe: Option<crate::proc_identity::ExecutableFile>,
     /// The thread id the calling thread had, for the tracer.
     old_tid: u64,
+    /// `bprm->filename` and the system call, for the tracepoints.
+    filename: Option<alloc::string::String>,
+    traced_call: u32,
     /// The image runs on the group leader's task, which had already exited,
     /// and not on the one that called execve.
     pub(crate) new_task: bool,
@@ -5412,6 +5482,8 @@ pub(crate) fn exec_commit(
         path: cur_path,
         exe,
         old_tid,
+        filename,
+        traced_call,
         new_task,
     } = image.unbox();
     // The other threads are gone.
@@ -5474,14 +5546,15 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
-    let inodes =
-        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    let image_files =
+        crate::perf_event::exec_image_files(task, &new_proc.loaded_mappings, &cur_path);
     // `exec_mmap` takes `exec_update_lock`: from the credential to the address
     // space, nobody finds one of them new and another one old.
     let Ok(update) = cred_guard.start_update() else {
         // Killed, with the old program half gone. This need not return, so
         // nothing may be left to drop.
-        drop(inodes);
+        drop(image_files);
+        drop(filename);
         drop(argv_refs);
         drop(new_proc);
         drop(cur_argv);
@@ -5499,10 +5572,10 @@ pub(crate) fn exec_commit(
     // /proc/[pid]/cmdline + comm: preserve argv as NUL-separated
     // bytes, derive comm from argv[0]'s basename (Linux convention).
     set_proc_argv(task, &argv_refs);
-    if let Some(first) = argv_refs.first() {
+    let renamed = argv_refs.first().and_then(|first| {
         let basename = first.rsplit('/').next().unwrap_or(first);
-        set_proc_comm(task, basename);
-    }
+        publish_proc_comm(task, basename)
+    });
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
     let linked = exe.as_ref().and_then(executable_path);
@@ -5510,8 +5583,12 @@ pub(crate) fn exec_commit(
         Some(path) => path.as_str(),
         None => cur_path.trim_start_matches(HOST_ANCHORED),
     };
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
-    drop(inodes);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &image_files, shown);
+    // After `perf_event_exec`, so that events which begin with the program see
+    // these.
+    crate::task_events::renamed(task, renamed);
+    crate::task_events::executed(task, filename, old_tid);
+    drop(image_files);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
@@ -5674,6 +5751,7 @@ pub(crate) fn exec_commit(
         // for — once the new image is in place, with its registers
         // (`start_thread` comes before both on Linux), and start it with what
         // the tracer left in them.
+        crate::task_events::exec_returned(traced_call);
         let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
         // `flush_thread`'s clean FPSIMD state for the new image. Loaded last,
@@ -6045,7 +6123,8 @@ pub(crate) fn may_exec_inode(
 /// The image in the open file that `link` of `owner` leads to (for
 /// `execveat(fd,"", AT_EMPTY_PATH)` on a pathless fd such as a memfd, and for a
 /// program whose name is gone). Returns None if the fd isn't open, or a file
-/// that is on no mount isn't readable or is empty.
+/// that is on no mount can't be read. For a `check` (`AT_EXECVE_CHECK`) it is
+/// not read.
 ///
 /// `Err` is the positive errno of a file that the calling `task` may not
 /// execute.
@@ -6053,6 +6132,7 @@ pub(crate) fn read_linked_image(
     task: u64,
     owner: u64,
     link: OpenLink,
+    check: bool,
 ) -> Result<Option<ExecOverride>, i64> {
     let Some((ops, description)) = linked_file(owner, link) else {
         return Ok(None);
@@ -6068,13 +6148,14 @@ pub(crate) fn read_linked_image(
     may_exec_inode(task, &*ops)?;
     crate::landlock::reopen_to_execute(task, &description, &*ops)?;
     let run = crate::fd::deny_write_access(&ops, description.mount_reference().as_deref())?;
-    Ok(read_file_image(ops, &description, run))
+    Ok(read_file_image(ops, &description, run, check))
 }
 
 fn read_file_image(
     ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
     description: &crate::fd::OpenFileDescription,
     run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    check: bool,
 ) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
@@ -6083,6 +6164,8 @@ fn read_file_image(
     // mount it was opened through.
     let opened = crate::fd::open_without_descriptor(&ops, run);
     crate::fd::names::bind_again(&opened, description);
+    // As a file of its own, it does not have the descriptor's `O_NOATIME`.
+    opened.accessed(&*ops);
     let file = crate::proc_identity::ExecutableFile {
         ops: ops.clone(),
         mount_id: name.as_ref().and_then(|name| name.mount_id),
@@ -6090,8 +6173,8 @@ fn read_file_image(
         opened: Some(opened),
     };
     // A file of a mounted filesystem is read as it is needed, like one that a
-    // path leads to.
-    if !crate::landlock::is_internal(&*ops) {
+    // path leads to. For a check nobody reads it.
+    if check || !crate::landlock::is_internal(&*ops) {
         let size = ops.stat().size;
         return Some(ExecOverride {
             source: ExecSource::File { ops, size },
@@ -6099,7 +6182,7 @@ fn read_file_image(
         });
     }
     let size = ops.stat().size as usize;
-    if size == 0 || size > 64 * 1024 * 1024 {
+    if size > 64 * 1024 * 1024 {
         return None;
     }
     let epoch = crate::mapped_file::read_epoch();
@@ -6124,14 +6207,11 @@ fn read_file_image(
     }
     buf.truncate(off);
     crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-    if buf.len() < 64 {
-        None
-    } else {
-        Some(ExecOverride {
-            source: ExecSource::Mem(buf),
-            file,
-        })
-    }
+    // What is too short for a program the caller finds out (ENOEXEC).
+    Some(ExecOverride {
+        source: ExecSource::Mem(buf),
+        file,
+    })
 }
 
 /// Parse a NUL-separated user-supplied string pack into a Vec of
@@ -6930,8 +7010,8 @@ pub(crate) unsafe fn copy_raw_to_user(dst_uptr: u64, src: *const u8, len: usize)
 // MS_NOSUID is enforced too: `bprm_fill_uid` consults it (`mnt_may_suid`)
 // before honouring a set-user-ID / set-group-ID bit. The atime policy
 // (MS_NOATIME / MS_NODIRATIME / MS_RELATIME / MS_STRICTATIME) is recorded on
-// the mount and reported through mountinfo and statmount; NARF's filesystems
-// do not maintain atime from reads, so it has nothing to relax.
+// the mount, reported through mountinfo and statmount, and applied when a file
+// is read (`narf_filesystem::atime`).
 const MS_RDONLY: u64 = 1 << 0;
 const MS_NOSUID: u64 = 1 << 1;
 const MS_NODEV: u64 = 1 << 2;
@@ -7467,7 +7547,7 @@ pub(crate) fn current_mount_arc(
     narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
     narf_filesystem::FsError,
 > {
-    current_mount_arc_with_flags(authority, path, fs, 0)
+    current_mount_arc_with_flags(authority, path, fs, narf_filesystem::mnt_flags::RELATIME)
 }
 
 /// [`current_mount_arc`] carrying the mount's `MNT_*` flags.
@@ -9884,11 +9964,26 @@ enum Sent {
         depth: usize,
         /// Nothing was pending in it before.
         was_empty: bool,
+        /// Its siginfo found no room.
+        lost: bool,
     },
     /// The user has too much queued, and it is a signal that must not go without
     /// its siginfo.
     Full,
 }
+
+impl Sent {
+    /// `TRACE_SIGNAL_*`.
+    const fn result(&self) -> SignalResult {
+        match self {
+            Self::Pending => SignalResult::AlreadyPending,
+            Self::Raised { lost: true, .. } => SignalResult::LoseInfo,
+            Self::Raised { lost: false, .. } => SignalResult::Delivered,
+            Self::Full => SignalResult::OverflowFail,
+        }
+    }
+}
+
 const SIGQUEUE_BUCKETS: usize = 64;
 
 #[repr(align(64))]
@@ -10009,12 +10104,13 @@ impl PendingQueue {
 
     /// [`Self::raise`] from a timer interrupt for a thread of `user`: unless it
     /// is pending already, the signal counts for that user (`SigQ`) until it is
-    /// taken or discarded. Never allocates and never drops a reference.
+    /// taken or discarded. Never allocates and never drops a reference. Returns
+    /// whether the set was empty, and whether the signal was pending already.
     pub(crate) fn raise_bare(
         &self,
         signum: u32,
         user: impl FnOnce() -> Option<crate::ucounts::Ucounts>,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         let (was_empty, was_set) = pending_signal_bits_update_existing(self.key, |slot| {
             let was = *slot;
             *slot |= sig_bit(signum);
@@ -10028,7 +10124,7 @@ impl PendingQueue {
                 *slot = user().and_then(|user| user.charge(crate::ucounts::Counted::Signals, None));
             }
         }
-        Some(was_empty)
+        Some((was_empty, was_set))
     }
 
     /// The charge of a pending `signum` that was raised bare, which is taken now
@@ -10060,11 +10156,13 @@ impl PendingQueue {
         if standard && signum != 9 && self.is_pending(signum) {
             return Sent::Pending;
         }
+        let mut lost = false;
         // "Skip useless siginfo allocation for SIGKILL".
         if signum != 9 {
             let limit = (!standard || info.code < 0).then_some(limit);
             let charge = user.charge(crate::ucounts::Counted::Signals, limit);
             let place = self.next_place();
+            lost = charge.is_none();
             if charge.is_some() {
                 let queue = self.queue_of(signum);
                 queue.retain(|entry| !entry.lost);
@@ -10089,6 +10187,7 @@ impl PendingQueue {
         Sent::Raised {
             depth: self.len(),
             was_empty,
+            lost,
         }
     }
 
@@ -11313,6 +11412,33 @@ fn smoke_fatal_signal_pending_is_sigkill() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("userspace", smoke_fatal_signal_pending_is_sigkill);
 
+/// What a killed task is making is killed with it, a process or a thread, and
+/// what any other task makes is not, whatever else is pending for it.
+#[cfg(feature = "kernel-test")]
+fn smoke_fork_of_a_killed_task_is_killed() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const PARENT: u64 = 0x5f_a7a2;
+    const CHILD: u64 = 0x5f_a7a3;
+    let mut result = TestResult::Pass;
+    for thread in [false, true] {
+        __test_signal_reset();
+        raise_signal_pending(PARENT, 10); // SIGUSR1
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if signal_pending_of(CHILD) != 0 {
+            result = TestResult::Fail("the child of a live task was killed");
+        }
+        raise_signal_pending(PARENT, 9); // SIGKILL
+        end_fork_of_killed(PARENT, CHILD, thread);
+        if !task_fatal_signal_pending(CHILD) {
+            result = TestResult::Fail("the child of a killed task lives on");
+        }
+    }
+    __test_signal_reset();
+    result
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("userspace", smoke_fork_of_a_killed_task_is_killed);
+
 /// Test hook for the exact empty/non-empty task count that gates syscall-return
 /// signal delivery.
 #[doc(hidden)]
@@ -11559,6 +11685,7 @@ fn proc_image_mapping_for_range(
 pub(crate) fn proc_identity_fork(parent_task: u64, child_task: u64) {
     crate::proc_identity::inherit(parent_task, child_task);
     crate::proc_task::fork(parent_task, child_task);
+    crate::task_events::inherit_name(parent_task, child_task);
 }
 
 /// Record the exec'd binary path for `/proc/[pid]/exe`. A relative
@@ -11797,10 +11924,18 @@ pub fn set_proc_argv_packed(pid: u64, packed: alloc::vec::Vec<u8>) {
 
 /// Set the per-task comm name, preserving the existing 15-character limit.
 pub fn set_proc_comm(pid: u64, name: &str) {
+    let names = publish_proc_comm(pid, name);
+    crate::task_events::renamed(pid, names);
+}
+
+/// [`set_proc_comm`] without its tracepoint event, for which it returns the old
+/// name and the new one.
+fn publish_proc_comm(pid: u64, name: &str) -> Option<crate::task_events::Names> {
     let comm = crate::proc_identity::Comm::new(name);
     #[cfg(feature = "syscall-trace")]
     crate::syscall::syscall_trace_note_comm(pid, comm.as_str());
     crate::proc_identity::update(pid, |state| state.comm = Some(comm));
+    crate::task_events::note_name(pid, comm.as_str())
 }
 
 /// Read-only accessor for the NUL-separated argv pack recorded
@@ -13641,10 +13776,12 @@ pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) ->
             );
         }
     }
+    let what = info.errno_and_code();
     // Job-control stop/continue bookkeeping (SIGCONT resume + stop/cont
     // mutual cancellation) runs before the pending bit is set.
     let resumed_stopped_task = signal_stopcont_interaction(task, signum);
     if signal_ignored_at_generation(task, signum, info.forces(task)) {
+        crate::task_events::signal_generated(task, signum, what, false, || SignalResult::Ignored);
         // prepare_signal(SIGCONT) resumes stopped threads even when the signal
         // itself is then discarded. The ordinary notify path would have fired
         // this wake after setting the pending bit; preserve just the wake.
@@ -13657,7 +13794,9 @@ pub(crate) fn raise_thread_signal(task: u64, signum: u32, info: GroupSigInfo) ->
         }
         return Some(0);
     }
-    post_thread_signal(task, signum, info, resumed_stopped_task)
+    let (sent, result) = post_thread_signal(task, signum, info, resumed_stopped_task);
+    crate::task_events::signal_generated(task, signum, what, false, || result);
+    sent
 }
 
 /// End the thread `task` because its process exits or execs, or got a SIGKILL:
@@ -13674,11 +13813,15 @@ fn post_thread_signal(
     signum: u32,
     info: GroupSigInfo,
     resumed_stopped_task: bool,
-) -> Option<usize> {
-    let raised = match send_signal(task, task, signum, info) {
+) -> (Option<usize>, SignalResult) {
+    let sent = send_signal(task, task, signum, info);
+    let result = sent.result();
+    let raised = match sent {
         Sent::Pending => None,
-        Sent::Full => return None,
-        Sent::Raised { depth, was_empty } => {
+        Sent::Full => return (None, result),
+        Sent::Raised {
+            depth, was_empty, ..
+        } => {
             signal_raise_notify(task, signum, was_empty);
             Some(depth)
         }
@@ -13689,7 +13832,7 @@ fn post_thread_signal(
         crate::jobctl::killed(task);
     }
     let Some(depth) = raised else {
-        return Some(0);
+        return (Some(0), result);
     };
     // On SMP the parent consuming CLD_CONTINUED and the resumed child can run
     // concurrently, so prefer the child on the sender's CPU when it is local.
@@ -13701,7 +13844,7 @@ fn post_thread_signal(
     {
         narf_scheduler::stackful::note_urgent_wake_preempt(task);
     }
-    Some(depth)
+    (Some(depth), result)
 }
 
 /// Send `signum` to the one thread `task` from the running one, which for a
@@ -13723,6 +13866,20 @@ pub(crate) enum GroupSigInfo {
 }
 
 impl GroupSigInfo {
+    /// `TP_STORE_SIGINFO`: its `si_errno` and `si_code`.
+    fn errno_and_code(&self) -> (i32, i32) {
+        match self {
+            GroupSigInfo::Kernel => (0, SI_KERNEL),
+            GroupSigInfo::Sender(code) => (0, *code),
+            GroupSigInfo::Queued(info) => match info.extra {
+                SiginfoExtra::Raw(raw) => {
+                    (i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]), info.code)
+                }
+                _ => (0, info.code),
+            },
+        }
+    }
+
     /// The `force` of `send_signal_locked`: the init process of a pid namespace
     /// gets a SIGKILL or SIGSTOP only from the kernel, or from a process that
     /// its namespace does not have, which is one of an ancestor's.
@@ -13757,8 +13914,13 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
     if signum == 0 || signum > 64 {
         return Some(0);
     }
+    let what = info.errno_and_code();
+    let generated = |result| {
+        crate::task_events::signal_generated(target, signum, what, true, || result);
+    };
     if signum == 9 {
         if signal_ignored_at_generation(target, 9, info.forces(target)) {
+            generated(SignalResult::Ignored);
             return Some(0);
         }
         let pid = task_to_pid_raw(target).unwrap_or(target);
@@ -13780,22 +13942,35 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
         if !saw_target {
             zap_thread(target);
         }
+        generated(SignalResult::Delivered);
         return Some(0);
     }
     let resumed = signal_stopcont_interaction(target, signum);
     if signal_ignored_at_generation(target, signum, info.forces(target)) {
         let _ = resumed; // the continue already woke every stopped thread
+        generated(SignalResult::Ignored);
         return Some(0);
     }
     let key = shared_pending_key(target);
-    let (depth, was_empty) = match send_signal(key, target, signum, info) {
+    let sent = send_signal(key, target, signum, info);
+    let result = sent.result();
+    let (depth, was_empty) = match sent {
         // `complete_signal` does not run a second time.
-        Sent::Pending => return Some(0),
-        Sent::Raised { depth, was_empty } => (depth, was_empty),
-        Sent::Full => return None,
+        Sent::Pending => {
+            generated(result);
+            return Some(0);
+        }
+        Sent::Raised {
+            depth, was_empty, ..
+        } => (depth, was_empty),
+        Sent::Full => {
+            generated(result);
+            return None;
+        }
     };
     group_signal_notify(target, key, was_empty);
     complete_group_signal(target, signum);
+    generated(result);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if resumed && prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask()) {
         narf_scheduler::stackful::note_urgent_wake_preempt(target);
@@ -13920,11 +14095,14 @@ pub fn deliver_signal_to_pgrp(pgrp: u64, signum: u32) -> bool {
     if pgrp == 0 || signum > 64 {
         return false;
     }
-    let processes = pgrp_processes(pgrp);
-    for &(_, member) in &processes {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let _ = raise_group_signal(member, signum, GroupSigInfo::Kernel);
+        processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
     }
-    !processes.is_empty()
+    next != 0
 }
 
 /// `__kill_pgrp_info` for `kill(-pgid)`/`kill(0)`: like
@@ -13942,7 +14120,10 @@ pub(crate) fn kill_pgrp_user(pgrp: u64, signum: u32) -> Result<(), i64> {
 fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Result<(), i64> {
     let sender = current_task_id();
     let mut result = Err(ESRCH);
-    for (process, member) in pgrp_processes(pgrp) {
+    let (send, mut processes) = GroupSend::begin(|_| pgrp_processes(pgrp));
+    let mut next = 0;
+    while let Some(&(process, member)) = processes.get(next) {
+        next += 1;
         let sent = check_kill_permission(sender, signum, process).and_then(|()| {
             let info = match info {
                 Some(info) => imported_for(member, signum, info),
@@ -13953,6 +14134,10 @@ fn kill_pgrp_info(pgrp: u64, signum: u32, info: Option<ImportedSiginfo>) -> Resu
                 .map(|_| ())
                 .ok_or(EAGAIN)
         });
+        if sent.is_ok() {
+            // Children that the process made after the list was taken.
+            processes.extend(send.sent(process, signum).into_iter().map(|c| (c, c)));
+        }
         if result.is_err() {
             result = sent;
         }
@@ -14193,10 +14378,19 @@ pub fn raise_group_signal_irq(task: u64, signum: u32) -> bool {
     }
     let key = shared_pending_key(task);
     let raised = PendingQueue::lock(key).raise_bare(signum, || crate::cred::ucounts_irq(task));
-    let Some(was_empty) = raised else {
+    let Some((was_empty, was_set)) = raised else {
         return false;
     };
     irq_signal_notify(task, key, false, signum, was_empty);
+    crate::task_events::signal_generated(task, signum, (0, SI_KERNEL), true, || {
+        if signal_ignored_at_generation(task, signum, true) {
+            SignalResult::Ignored
+        } else if was_set {
+            SignalResult::AlreadyPending
+        } else {
+            SignalResult::Delivered
+        }
+    });
     true
 }
 
@@ -17424,6 +17618,7 @@ fn signal_delivery_loop(
         // anything is dequeued, so that no signal meant for the process is lost
         // with a thread that an exec ends.
         if crate::group_exec::condemned(task) {
+            crate::task_events::signal_delivered(9, || [0; 128], || None);
             exit_condemned_thread(ctx);
             return true;
         }
@@ -17639,6 +17834,11 @@ fn dispatch_signal(
     syscall_no: u32,
     prerewound: bool,
 ) -> Dispatched {
+    crate::task_events::signal_delivered(
+        signum,
+        || info.siginfo_bytes(),
+        || sigaction_lookup_full(task, signum as usize),
+    );
     let action = match sigaction_lookup_full(task, signum as usize) {
         Some(a) => a,
         None if default_action_is_not_for(task, signum) => {
@@ -18319,6 +18519,14 @@ pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Op
     None
 }
 
+/// `trace_signal_generate` for a signal that the running thread `task` takes at
+/// once, without a pending set in between.
+fn forced_signal_generated(task: u64, signum: u32, info: &[u8; 128]) {
+    let word = |at: usize| i32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+    let what = (word(4), word(8));
+    crate::task_events::signal_generated(task, signum, what, false, || SignalResult::Delivered);
+}
+
 /// The `si_code` of the floating-point exception the current task just took
 /// (`simd`: #XM, else #MF), from its own FPU registers.
 #[cfg(target_arch = "x86_64")]
@@ -18346,7 +18554,12 @@ fn deliver_sync_signal(
     let own_code = match vector {
         1 => match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return SyncDelivery::Answered(true),
+            None => {
+                // A perf event's breakpoint can have raised a signal for the
+                // return to user mode (`perf_sigtrap`).
+                let _ = default_signal_delivery(ctx, SYSCALL_NUM_NONE);
+                return SyncDelivery::Answered(true);
+            }
         },
         16 | 19 => match current_fp_exception(vector == 19) {
             Some(code) => Some(code),
@@ -18383,11 +18596,13 @@ fn deliver_sync_signal(
     // instruction for ever (SIG_IGN's handler value is 1: "delivering" it
     // jumped to address 1, which faulted again).
     let forced = force_sig_action(task, signum, false);
+    forced_signal_generated(task, signum, &ptrace_info);
     let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User) {
         ForcedTrace::Done => return SyncDelivery::Answered(true),
         ForcedTrace::NoFrame(failed) => return SyncDelivery::NoFrame(failed),
         ForcedTrace::Deliver(info) => info,
     };
+    crate::task_events::signal_delivered(signum, || traced, || forced);
     let action = match forced {
         Some(a) => a,
         None => {
@@ -18856,6 +19071,7 @@ pub(crate) fn force_sigsys_seccomp(
         ..Default::default()
     }.siginfo_bytes();
     let action = force_sig_action(task, SIGSYS, force_coredump);
+    forced_signal_generated(task, SIGSYS, &ptrace_info);
     // A kill action's SIGSYS is `SA_IMMUTABLE`: its tracer does not see it.
     let traced = if force_coredump {
         ptrace_info
@@ -18867,6 +19083,7 @@ pub(crate) fn force_sigsys_seccomp(
             ForcedTrace::Deliver(info) => info,
         }
     };
+    crate::task_events::signal_delivered(SIGSYS, || traced, || action);
     let Some(action) = action else {
         terminate_current_task(ctx, task, SIGSYS, true);
         return;
@@ -22501,7 +22718,7 @@ mod aio {
             IOCB_CMD_PWRITEV => do_rw(ctx, tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
                 let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
-                match super::handler_sys_fsync::sync_file(&file.ops, data_only) {
+                match super::handler_sys_fsync::sync_file(&file.ops, file.description.clone(), data_only) {
                     Ok(()) => 0,
                     Err(errno) => -errno,
                 }
