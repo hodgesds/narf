@@ -699,6 +699,10 @@ pub struct Udp6TxOpts {
     /// `SCM_TXTIME` launch time as a monotonic EDT (`skb->tstamp`);
     /// 0 = send at once. See `udp_sock::UdpOptions::edt_ns`.
     pub edt_ns: u64,
+    /// `fl6->saddr`: the source that the socket is bound to or the send names,
+    /// by which one of several equal routes is taken; 0 where the source comes
+    /// from the route.
+    pub route_src: [u8; 16],
 }
 
 /// A UDP segment awaiting neighbor resolution.
@@ -1065,7 +1069,13 @@ pub fn send_udp_tstamped(
     if bound_ifindex != 0 && scoped_iface.is_none() {
         return Err(Udp6SendError::NetworkUnreachable);
     }
-    let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &destination, scoped_iface.as_deref());
+    let next_hop = crate::ipv6::route::lookup_from_in(
+        net_ns_id,
+        &destination,
+        scoped_iface.as_deref(),
+        tx.route_src,
+        NEXT_HEADER_UDP,
+    );
     let (iface_name, neighbor_ip) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, destination),
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
@@ -1852,10 +1862,12 @@ pub fn send_icmp6_in(
 }
 
 /// The neighbour that the ICMPv6 message `body` for `destination` goes to on
-/// `iface_name`: its first hop. Neighbour discovery stays on the link.
+/// `iface_name`: its first hop. Neighbour discovery stays on the link; an error
+/// goes the way of the packet it quotes (`icmp6_send` → `fl6.mp_hash`).
 fn icmp6_neighbor(
     net_ns_id: u64,
     iface_name: &str,
+    source: [u8; 16],
     destination: &[u8; 16],
     body: &[u8],
 ) -> [u8; 16] {
@@ -1865,7 +1877,18 @@ fn icmp6_neighbor(
     if discovery {
         return *destination;
     }
-    match crate::ipv6::route::lookup_in(net_ns_id, destination, Some(iface_name)) {
+    let quoted = body
+        .get(8..8 + IPV6_HDR_LEN)
+        .filter(|_| matches!(body[0], 1..=4));
+    let flow = match quoted {
+        Some(ip) => crate::ipv6::route::Flow6::of_header(ip, true),
+        None => crate::ipv6::route::Flow6 {
+            src: source,
+            proto: NEXT_HEADER_ICMPV6,
+            ..Default::default()
+        },
+    };
+    match crate::ipv6::route::lookup_flow_in(net_ns_id, destination, Some(iface_name), &flow) {
         crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == iface_name => gateway,
         _ => *destination,
     }
@@ -1892,7 +1915,7 @@ pub fn send_icmp6_prio_in(
     {
         return Err(Icmp6SendError::MessageTooLong);
     }
-    let neighbor = icmp6_neighbor(net_ns_id, iface_name, &dst_ip, body);
+    let neighbor = icmp6_neighbor(net_ns_id, iface_name, src_ip, &dst_ip, body);
     // Before the neighbour is looked up, as in `send_udp_tstamped`.
     let body = icmp6_out(&iface, src_ip, dst_ip, hop_limit, body)?;
     let dst_mac = if dst_ip[0] == 0xff {
@@ -2537,12 +2560,27 @@ fn rx_frame_l2_at_csum(
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
-    let passes_in =
-        |packet: &[u8]| crate::netfilter::ipv6_passes(net_ns_id, &HOOKS_IN, iface, "", packet);
+    let passes_in = |packet: &[u8], csum_unnecessary: bool| {
+        crate::netfilter::ipv6_hooks(
+            net_ns_id,
+            &HOOKS_IN,
+            iface,
+            "",
+            packet,
+            csum_unnecessary,
+            None,
+        )
+        .is_some()
+    };
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
     let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(net_ns_id);
-    if !defrag && !passes_in(&frame_after_eth[..IPV6_HDR_LEN + payload.len()]) {
+    if !defrag
+        && !passes_in(
+            &frame_after_eth[..IPV6_HDR_LEN + payload.len()],
+            csum_unnecessary,
+        )
+    {
         return false;
     }
     // Handle a single Fragment header up front (RFC 8200 §4.5).
@@ -2584,7 +2622,7 @@ fn rx_frame_l2_at_csum(
         hdr.next_header = next_nh;
         let mut invoking = hdr.encode().to_vec();
         invoking.extend_from_slice(&body);
-        if defrag && !passes_in(&invoking) {
+        if defrag && !passes_in(&invoking, reasm_csum_unnecessary) {
             return false;
         }
         return dispatch_l4(
@@ -2821,6 +2859,7 @@ fn handle_icmp6(
                                 let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
                                 crate::tcp::core::signal_icmp6_error_in(
                                     net_ns_id,
+                                    ifindex,
                                     invoking.dst_ip,
                                     orig_dst_port,
                                     invoking.src_ip,
@@ -3247,6 +3286,7 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
                 sent.src_ip,
                 source_port,
             ),
+            ifindex,
             u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
             mtu,
             narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),

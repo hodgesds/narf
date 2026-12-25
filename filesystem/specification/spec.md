@@ -414,6 +414,28 @@ LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
 `BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
 accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
 
+A driver of another crate whose disks come and go on demand (`loop` and `nbd`
+do it this way) uses `devfs_block`:
+
+```rust
+pub struct BlockMajor { major: u32, name: &'static str,
+                        number: fn(&str) -> Option<(u32, u32)> }
+pub fn register_blkdev(major: BlockMajor);        // numbers, /proc/devices
+pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>); // does not read
+pub fn del_disk(name: &str);                      // its partitions first
+pub fn disk_changed(name: &str, resized: bool);   // sysfs, uevent `change`
+pub fn read_partitions(name: &str);               // reads the disk: may wait
+```
+
+`add_disk` returns without reading the disk, whose requests may need the very
+task that adds it. The driver calls `narf_block::check_block_device(name)`, from
+a task that can wait, as soon as the disk can be read: until then the write
+policy knows the disk by its name alone.
+
+`sysfs::register_disk_attrs(add: fn(&'static str, &Kobject))` lets it add
+attributes to `/sys/block/<disk>/`; it is asked about every disk whenever the
+tree is refreshed.
+
 A target may announce a condition of its own in a CHANGE uevent of the mapping
 (`EventSink::uevent`): `verity` names a corrupt block.
 
@@ -1735,6 +1757,28 @@ overlay forwards it to the active file of a special file, and refuses one on a
 regular file that was in a lower layer when it was looked up, as
 `ovl_file_operations` has no ioctl handler.
 Drivers never dereference process addresses themselves.
+`caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
+request that names a descriptor and arrives without an `IoctlContext`, such as
+a netlink message: the calling process's table, `BadFd` for a descriptor that is
+not open or is `O_PATH`. The syscall layer installs it
+(`install_caller_file_hook`).
+
+`FileOps::stream_socket() -> Option<&dyn StreamSocket>` is a connected TCP or
+`AF_UNIX` stream socket as a kernel service uses one (Linux `sock_sendmsg` on a
+`struct socket`; default `None`). `StreamSocket` has `recv_now(buf)`,
+`send_now(buf, more)`, neither of which waits (`WouldBlock`; 0 bytes received
+is the end of the stream), and `shutdown()`. `stream_socket::recv_exact` and
+`send_all` wait on the file's readiness and move a whole message, whose bytes a
+callback hands out piece by piece; a `stop` condition ends the wait
+(`Canceled`), and a stream that ends in the middle is `BrokenPipe`.
+`KeptSocket::new(file)` (`None` for no stream socket) is for a service that
+goes on with the socket after the program that handed it over has closed its
+descriptors or ended: the connection stays up until the `KeptSocket` is
+dropped, which closes it if no descriptor is left. It must be dropped where no
+lock is held. A socket implements `StreamSocket::{keep, let_go}` for it.
+
+`killable::interruptible(future)` gives up (`None`) when the calling task has a
+signal to take while it waits.
 
 A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
 caller passed it and copies through `uaccess`:
@@ -4320,6 +4364,10 @@ cache the daemon's `revents`. `FUSE_NOTIFY_POLL` invalidates that
 registration so the next readiness query re-polls the daemon. Poll
 requests never leave ordinary reply slots behind.
 
+`FUSE_INIT` is queued before mount(2) returns (`FuseFs::send_init`, Linux
+`fuse_send_init`), so it is the first request the daemon reads, and its header
+names no caller; a task on any CPU waits for the answer
+(`FuseFs::process_init_reply`).
 `FUSE_INIT` uses the Linux 7.45 64-byte extended request/reply layout. The
 client advertises only implemented protocol features, accepts compatible
 short legacy replies by zero-extending them, intersects daemon flags with
@@ -4856,16 +4904,24 @@ ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_named_table` registers the file of one device
 (`/proc/net/bonding/<bond>`) with the device's network namespace
 (`ProcFile::net_ns_id`); readers in another one neither list nor find it.
-`/proc/net/nf_conntrack` is 0440 and belongs to root of the user namespace that
+`/proc/net/nf_conntrack` has the lines of `ct_seq_show`: a state for TCP alone,
+type, code and identifier for ICMP and ICMPv6 in place of ports, `[UNREPLIED]` and
+`[ASSURED]`. It is 0440 and belongs to root of the user namespace that
 the network namespace was made in, or to the host's root when that one had no
 ids at the time (`nf_conntrack_standalone_init_proc`).
 `/proc/sys/net/netfilter/nf_conntrack_count` is the number of flows tracked in
 the reader's network namespace (`procfs::net::install_conntrack_count`);
-`nf_conntrack_max` (at least 1, also as `net.nf_conntrack_max`),
-`nf_conntrack_tcp_loose` and the timeouts beside it are
-`narf_lib::sysctl::conntrack`, one value for all namespaces.
-`nf_conntrack_buckets` takes and shows a number, but tracking has no hash table
-to size. There is nothing for features that connection tracking does not have.
+`nf_conntrack_max` (at least 1; in the initial namespace also as
+`net.nf_conntrack_max`) and `nf_conntrack_buckets`, which takes and shows a
+number but has no hash table to size, are the host's: another namespace only
+reads them. The other keys beside them (`nf_conntrack_checksum`,
+`nf_conntrack_tcp_loose`, `_tcp_be_liberal`, `_tcp_ignore_invalid_rst`,
+`_tcp_max_retrans`, the timeouts) have a value of their own in each network
+namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in a new
+one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
+root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
+(`net_ctl_permissions`). There is nothing for features that connection tracking
+does not have.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or

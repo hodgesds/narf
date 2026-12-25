@@ -1032,6 +1032,12 @@ impl RegionPerms {
     pub const FILE_DEMAND: RegionPerms;
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
+    /// Linux VM_DONTCOPY, VM_WIPEONFORK and VM_DONTDUMP as madvise sets them
+    /// (`advise_vmas_locked`). A fork child does not get a DONT_FORK mapping
+    /// and gets a WIPE_ON_FORK one without its pages and guard markers.
+    pub const DONT_FORK: RegionPerms;
+    pub const WIPE_ON_FORK: RegionPerms;
+    pub const DONT_DUMP: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
@@ -1396,6 +1402,17 @@ impl AddressSpace {
         -> Result<(), AddressSpaceError>;
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
+    /// `madvise_vma_behavior` for the advice a mapping keeps: set or clear
+    /// DONT_FORK, WIPE_ON_FORK or DONT_DUMP on `[lo, hi)`, cutting the first
+    /// and last mapping. The first mapping the advice is not for ends it with
+    /// `AlignmentMismatch` (EINVAL), the ones before it changed;
+    /// `MappingLimit` and `AllocationFailed` are EAGAIN; holes are not
+    /// reported. The VMA transaction is held.
+    pub unsafe fn advise_vmas_locked(&self, lo: u64, hi: u64, advice: VmaAdvice)
+        -> Result<(), AddressSpaceError>;
+    /// `[base, end)` of the first mapping, hugetlb ones included, that ends
+    /// after `from` and has every flag of `flags`; `base` is not before `from`.
+    pub fn next_mapping_with(&self, from: u64, flags: RegionPerms) -> Option<(u64, u64)>;
     /// Place and permissions of the base-page mapping at `vaddr`. Allocates
     /// nothing; `lookup` copies the list of all the region's pages.
     pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
@@ -1860,7 +1877,10 @@ impl AddressSpace {
 /// Callers that create SHARED mappings without EXTERNAL_REFS must either
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
-pub fn install_address_space_fork_hook(fork: fn(parent_id: u64, child_id: u64));
+/// An error ends the fork.
+pub fn install_address_space_fork_hook(
+    fork: fn(parent: &AddressSpace, child: &AddressSpace) -> Result<(), AddressSpaceError>,
+);
 /// Retire upper-layer VMA ownership once all leaves are invalidated and their
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.
@@ -2218,9 +2238,13 @@ pub fn reclaim::drop_slab() -> usize;
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
 /// inside a non-FRAME domain scope is served from that domain's own slab
 /// pages — one central list per (domain, class), no page ever shared
-/// between domains, no shared-heap fallback — and charged against the
-/// domain's quota. Frees route by the owner recorded in the frame
-/// descriptor, so cross-domain frees return home. Pages are not yet
+/// between domains — and charged against the domain's quota. When that slab
+/// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
+/// the global allocator then takes the memory from the shared heap,
+/// uncharged and counted in `shared_fallbacks`, because a null there panics
+/// the kernel. Frees
+/// route by the owner recorded in the frame descriptor, so cross-domain
+/// frees return home. Pages are not yet
 /// PKS-keyed/MTE-tagged and FRAME stays open (slice 4); there is no
 /// (cpu, domain, class) magazine layer yet.
 /// Bootstrap phases: pre-domain (bump/shared FRAME slab; domain allocation
@@ -2243,8 +2267,8 @@ pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
 /// `limit_bytes` / `watermark_bytes`; accounting (`usage_bytes`,
 /// `footprint_bytes`, `peak_usage_bytes`, `live_objects`, `pages`,
-/// `empty_pages`, `quota_rejects`, `cross_domain_frees`, ...) is readable
-/// in the same directory. Lowering a limit evicts nothing live.
+/// `empty_pages`, `quota_rejects`, `shared_fallbacks`,
+/// `cross_domain_frees`, ...) is readable in the same directory. Lowering a limit evicts nothing live.
 pub fn slab::domain::set_limit(domain: DomainId, bytes: usize)
     -> Result<(), DomainSlabError>;
 pub fn slab::domain::set_watermark(domain: DomainId, bytes: usize)

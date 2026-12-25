@@ -82,40 +82,137 @@ pub mod core {
 /// `net.netfilter.nf_conntrack_*` tunables: connection tracking in `narf-net`
 /// obeys them.
 pub mod conntrack {
+    use alloc::collections::BTreeMap;
+    use alloc::sync::Arc;
+    use core::ops::Deref;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    /// `nf_conntrack_max`: the most flows one network namespace tracks. The
-    /// network stack's boot sizes it by RAM (`nf_conntrack_init_start`); this
-    /// is the least.
+    use crate::sync::IrqSafeSpinLock;
+
+    /// `nf_conntrack_max`: the most flows one network namespace tracks,
+    /// IPv4 and IPv6 together. The network stack's boot sizes it by RAM
+    /// (`nf_conntrack_init_start`); this is the least.
     pub static MAX: AtomicU32 = AtomicU32::new(1024);
 
     /// `nf_conntrack_buckets`: by default as many as [`MAX`]. Tracking has no
     /// hash table to size by it.
     pub static BUCKETS: AtomicU32 = AtomicU32::new(1024);
 
-    /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in the
-    /// middle.
-    pub static TCP_LOOSE: AtomicU32 = AtomicU32::new(1);
+    /// What each network namespace has a value of its own for
+    /// (`nf_tcp_net`, `nf_udp_net` and so on). A timeout is how many seconds a
+    /// flow without packets is remembered.
+    #[derive(Debug)]
+    pub struct Tunables {
+        /// `nf_conntrack_checksum`: whether a received packet with a wrong
+        /// transport checksum is invalid.
+        pub checksum: AtomicU32,
+        /// `nf_conntrack_tcp_loose`: whether a connection may be picked up in
+        /// the middle.
+        pub tcp_loose: AtomicU32,
+        /// `nf_conntrack_tcp_be_liberal`: whether a segment out of the window
+        /// is the connection's all the same.
+        pub tcp_be_liberal: AtomicU32,
+        /// `nf_conntrack_tcp_ignore_invalid_rst`: whether a RST from before
+        /// what the peer acknowledged is one all the same.
+        pub tcp_ignore_invalid_rst: AtomicU32,
+        /// `nf_conntrack_tcp_max_retrans`: how often an ACK may come again
+        /// before the connection has only
+        /// [`tcp_timeout_max_retrans`](Self::tcp_timeout_max_retrans).
+        pub tcp_max_retrans: AtomicU32,
+        /// `nf_conntrack_generic_timeout`, and so on for each.
+        pub generic: AtomicU32,
+        pub icmp: AtomicU32,
+        pub icmpv6: AtomicU32,
+        pub udp: AtomicU32,
+        /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
+        pub udp_stream: AtomicU32,
+        pub tcp_syn_sent: AtomicU32,
+        pub tcp_syn_recv: AtomicU32,
+        pub tcp_established: AtomicU32,
+        pub tcp_fin_wait: AtomicU32,
+        pub tcp_close_wait: AtomicU32,
+        pub tcp_last_ack: AtomicU32,
+        pub tcp_time_wait: AtomicU32,
+        pub tcp_close: AtomicU32,
+        /// `TCP_CONNTRACK_RETRANS`: at most this long for a connection with
+        /// `tcp_max_retrans` retransmissions or a closed window.
+        pub tcp_timeout_max_retrans: AtomicU32,
+        /// `TCP_CONNTRACK_UNACK`: at most this long for one with data that was
+        /// not acknowledged, or picked up in the middle with only one side
+        /// seen.
+        pub tcp_unacknowledged: AtomicU32,
+    }
 
-    // The timeouts, `nf_conntrack_generic_timeout` and so on: how many
-    // seconds a flow without packets is remembered.
-    pub static GENERIC: AtomicU32 = AtomicU32::new(600);
-    pub static ICMP: AtomicU32 = AtomicU32::new(30);
-    pub static ICMPV6: AtomicU32 = AtomicU32::new(30);
-    pub static UDP: AtomicU32 = AtomicU32::new(30);
-    /// `UDP_CT_REPLIED`: a flow that went on for more than an exchange.
-    pub static UDP_STREAM: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_SYN_SENT: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_SYN_RECV: AtomicU32 = AtomicU32::new(60);
-    pub static TCP_ESTABLISHED: AtomicU32 = AtomicU32::new(5 * 24 * 3600);
-    pub static TCP_FIN_WAIT: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_CLOSE_WAIT: AtomicU32 = AtomicU32::new(60);
-    pub static TCP_LAST_ACK: AtomicU32 = AtomicU32::new(30);
-    pub static TCP_TIME_WAIT: AtomicU32 = AtomicU32::new(120);
-    pub static TCP_CLOSE: AtomicU32 = AtomicU32::new(10);
-    /// `TCP_CONNTRACK_UNACK`: at most this long for a connection picked up in
-    /// the middle of which only one side was seen.
-    pub static TCP_UNACKNOWLEDGED: AtomicU32 = AtomicU32::new(300);
+    impl Tunables {
+        /// What a new namespace begins with (`nf_conntrack_init_net`).
+        const fn defaults() -> Self {
+            Self {
+                checksum: AtomicU32::new(1),
+                tcp_loose: AtomicU32::new(1),
+                tcp_be_liberal: AtomicU32::new(0),
+                tcp_ignore_invalid_rst: AtomicU32::new(0),
+                tcp_max_retrans: AtomicU32::new(3),
+                generic: AtomicU32::new(600),
+                icmp: AtomicU32::new(30),
+                icmpv6: AtomicU32::new(30),
+                udp: AtomicU32::new(30),
+                udp_stream: AtomicU32::new(120),
+                tcp_syn_sent: AtomicU32::new(120),
+                tcp_syn_recv: AtomicU32::new(60),
+                tcp_established: AtomicU32::new(5 * 24 * 3600),
+                tcp_fin_wait: AtomicU32::new(120),
+                tcp_close_wait: AtomicU32::new(60),
+                tcp_last_ack: AtomicU32::new(30),
+                tcp_time_wait: AtomicU32::new(120),
+                tcp_close: AtomicU32::new(10),
+                tcp_timeout_max_retrans: AtomicU32::new(300),
+                tcp_unacknowledged: AtomicU32::new(300),
+            }
+        }
+    }
+
+    /// The initial namespace's.
+    pub static INITIAL: Tunables = Tunables::defaults();
+
+    /// Those of the other namespaces, by id, once something asked for them.
+    static PRIVATE: IrqSafeSpinLock<BTreeMap<u64, Arc<Tunables>>> =
+        IrqSafeSpinLock::new(BTreeMap::new());
+
+    /// The [`Tunables`] of one namespace. Tracking keeps them, so that a
+    /// packet takes no lock to read them.
+    #[derive(Clone, Debug)]
+    pub enum Namespace {
+        Initial,
+        Private(Arc<Tunables>),
+    }
+
+    impl Deref for Namespace {
+        type Target = Tunables;
+
+        fn deref(&self) -> &Tunables {
+            match self {
+                Self::Initial => &INITIAL,
+                Self::Private(tunables) => tunables,
+            }
+        }
+    }
+
+    /// The tunables of network namespace `net_ns_id`.
+    pub fn of(net_ns_id: u64) -> Namespace {
+        if net_ns_id == 0 {
+            return Namespace::Initial;
+        }
+        let mut namespaces = PRIVATE.lock();
+        let tunables = namespaces
+            .entry(net_ns_id)
+            .or_insert_with(|| Arc::new(Tunables::defaults()));
+        Namespace::Private(tunables.clone())
+    }
+
+    /// Network namespace `net_ns_id` is gone.
+    pub fn remove_namespace(net_ns_id: u64) {
+        PRIVATE.lock().remove(&net_ns_id);
+    }
 
     /// One of the timeouts, in nanoseconds.
     pub fn timeout_ns(seconds: &AtomicU32) -> u64 {
@@ -192,9 +289,31 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.log_martians`, seeding new devices.
     pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    fn count_rp_filter_devices(g: &BTreeMap<String, DevConf>) {
+    /// `net.ipv4.conf.all.ignore_routes_with_linkdown`. Kept, and obeyed by
+    /// nothing: only the device's own value counts
+    /// (`IN_DEV_IGNORE_ROUTES_WITH_LINKDOWN` is `IN_DEV_CONF_GET`).
+    pub static IGNORE_LINKDOWN_ALL: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.conf.default.ignore_routes_with_linkdown`, seeding new devices.
+    pub static IGNORE_LINKDOWN_DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    /// Devices whose own `ignore_routes_with_linkdown` is not 0, kept as
+    /// [`RP_FILTER_DEVICES`] is.
+    static IGNORE_LINKDOWN_DEVICES: AtomicU32 = AtomicU32::new(0);
+
+    /// Count again the devices that have something a packet path asks for.
+    fn count_devices(g: &BTreeMap<String, DevConf>) {
         let n = g.values().filter(|d| d.rp_filter != 0).count() as u32;
         RP_FILTER_DEVICES.store(n, Ordering::Release);
+        let n = g.values().filter(|d| d.ignore_linkdown != 0).count() as u32;
+        IGNORE_LINKDOWN_DEVICES.store(n, Ordering::Release);
+    }
+
+    /// Whether a route out of `iface` goes unused while that has no carrier.
+    /// Takes no lock while no device is set so (the Linux default).
+    pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
+        IGNORE_LINKDOWN_DEVICES.load(Ordering::Acquire) != 0
+            && device_ignore_linkdown_value(iface) != 0
     }
 
     /// `IN_DEV_RPFILTER(in_dev)` for `iface`: the larger of `conf.all` and
@@ -219,6 +338,7 @@ pub mod ipv4 {
         accept_local: u32,
         route_localnet: u32,
         log_martians: u32,
+        ignore_linkdown: u32,
     }
 
     impl DevConf {
@@ -231,6 +351,7 @@ pub mod ipv4 {
                 accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
                 route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
                 log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
+                ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
             }
         }
     }
@@ -522,7 +643,7 @@ pub mod ipv4 {
             return;
         }
         g.insert(String::from(iface), DevConf::seeded());
-        count_rp_filter_devices(&g);
+        count_devices(&g);
     }
 
     /// The raw per-interface `rp_filter` value — what procfs prints.
@@ -547,7 +668,32 @@ pub mod ipv4 {
                 g.insert(String::from(iface), conf);
             }
         }
-        count_rp_filter_devices(&g);
+        count_devices(&g);
+    }
+
+    /// The raw per-interface `ignore_routes_with_linkdown` value.
+    pub fn device_ignore_linkdown_value(iface: &str) -> u32 {
+        let g = DEV_CONF.lock();
+        match g.get(iface) {
+            Some(d) => d.ignore_linkdown,
+            None => IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Set one interface's `conf.<dev>.ignore_routes_with_linkdown`.
+    pub fn set_device_ignore_linkdown(iface: &str, v: u32) {
+        let mut g = DEV_CONF.lock();
+        match g.get_mut(iface) {
+            Some(d) => d.ignore_linkdown = v,
+            None => {
+                let conf = DevConf {
+                    ignore_linkdown: v,
+                    ..DevConf::seeded()
+                };
+                g.insert(String::from(iface), conf);
+            }
+        }
+        count_devices(&g);
     }
 
     /// Whether `iface` has settings of its own: from its registration until it
@@ -647,7 +793,7 @@ pub mod ipv4 {
     pub fn forget_device_conf(iface: &str) {
         let mut g = DEV_CONF.lock();
         g.remove(iface);
-        count_rp_filter_devices(&g);
+        count_devices(&g);
     }
 
     /// True iff echo requests must be ignored outright.
@@ -704,6 +850,9 @@ pub mod ipv4 {
         LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
         DEV_CONF.lock().clear();
         RP_FILTER_DEVICES.store(0, Ordering::Release);
+        IGNORE_LINKDOWN_ALL.store(0, Ordering::Relaxed);
+        IGNORE_LINKDOWN_DEFAULT.store(0, Ordering::Relaxed);
+        IGNORE_LINKDOWN_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
         ICMP_ECHO_IGNORE_BROADCASTS.store(1, Ordering::Relaxed);
     }

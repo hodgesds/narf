@@ -607,7 +607,8 @@ pub fn process_vnr(pid: u64) -> u64 {
     pid_report(pid).unwrap_or(0)
 }
 
-pub(crate) fn current_pid() -> u64 {
+/// The process id of the caller, 0 when there is none.
+pub fn current_pid() -> u64 {
     let v = CURRENT_PID_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return 0;
@@ -3595,8 +3596,9 @@ impl DirOps for ProcDynamicDir {
         let mut children = list_registry_dir(&comps);
         if comps.len() > 1 {
             // A directory of per-device files (`net/bonding`) or directories
-            // (`sys/net/ipv4/conf`).
-            let files = comps[0] == "net";
+            // (`sys/net/ipv4/conf`), or of the keys that every namespace has and
+            // some that one alone has.
+            let files = comps[0] == "net" || comps == ["sys", "net"];
             children.retain(|(name, _)| {
                 let mut path = comps.clone();
                 path.push(name);

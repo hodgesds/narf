@@ -156,7 +156,11 @@ impl HeapBackend for SlabBackend {
         "slab"
     }
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        match crate::slab::alloc(layout) {
+        // A null here is a panic in most callers, so a driver whose own slab
+        // refuses gets the memory from the shared heap.
+        match crate::slab::alloc(layout)
+            .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
+        {
             Ok(p) => p.as_ptr(),
             Err(_) => core::ptr::null_mut(),
         }

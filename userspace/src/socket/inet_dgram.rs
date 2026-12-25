@@ -240,37 +240,17 @@ fn lport_inuse(map: &InetDgramMap, ns: u64, port: u16, me: &BindView, skip: &Soc
     })
 }
 
-/// Pick an ephemeral port no socket in `ns` conflicts on, of either family,
-/// and reserve it for `skip`.
+/// Pick a port of `ns`'s `ip_local_port_range` that no socket conflicts on, of
+/// either family, and reserve it for `skip`.
 ///
 /// Exhaustion is the caller's to map: `bind()` reports EADDRINUSE
 /// (`udp_lib_get_port`'s `error = -EADDRINUSE`, `net/ipv4/udp.c:246`), while
 /// `connect()` / `sendto()` autobind reports EAGAIN (`inet_autobind`,
 /// `net/ipv4/af_inet.c:182`).
 fn alloc_port(map: &InetDgramMap, ns: u64, me: &BindView, skip: &Arc<SocketFile>) -> Option<u16> {
-    use super::inet_port::{reserve, BindAddr};
-    use crate::ephemeral_port::{alloc, free, SocketProto, EPHEMERAL_COUNT};
-    let mut rejected = Vec::new();
-    let mut found = None;
-    for _ in 0..EPHEMERAL_COUNT {
-        match alloc(0, SocketProto::Udp) {
-            None => break,
-            Some(p)
-                if lport_inuse(map, ns, p, me, skip)
-                    || reserve(skip, p, BindAddr::V4(me.addr)).is_err() =>
-            {
-                rejected.push(p)
-            }
-            Some(p) => {
-                found = Some(p);
-                break;
-            }
-        }
-    }
-    for p in rejected {
-        free(0, SocketProto::Udp, p);
-    }
-    found
+    super::inet_port::pick_and_reserve(skip, super::inet_port::BindAddr::V4(me.addr), |p| {
+        lport_inuse(map, ns, p, me, skip)
+    })
 }
 
 /// `inet->inet_num == 0`: never bound, or unhashed again by a disconnect
@@ -793,7 +773,7 @@ impl SocketFile {
         }
         // A port below `ip_unprivileged_port_start` without
         // CAP_NET_BIND_SERVICE → EACCES (`net/ipv4/af_inet.c:503-507`).
-        if super::inet_port_denied(port) {
+        if self.port_denied(port) {
             return SocketOpResult::Err(SockError::Access);
         }
         let mut bound = INET_DGRAM_BOUND.lock();
@@ -838,6 +818,7 @@ impl SocketFile {
     /// of a socket a disconnect had unhashed.
     fn install_binding(&self, addr: u32, port: u16, addr_locked: bool, port_locked: bool) {
         let mut st = self.state.lock();
+        self.xfrm_port_changed(port);
         if let SocketState::InetDgram {
             local_addr,
             local_port,
@@ -991,6 +972,7 @@ impl SocketFile {
                 } else {
                     let p = *local_port;
                     *local_port = 0;
+                    self.xfrm_port_changed(0);
                     Some(p)
                 }
             } else {
@@ -1008,7 +990,6 @@ impl SocketFile {
             if let Some(map) = bound.as_mut() {
                 unhash(map, ns, p, self);
             }
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, p);
             super::inet_port::release(self, p);
         }
     }
@@ -1141,23 +1122,21 @@ impl SocketFile {
             Err(e) => return SocketOpResult::Err(e),
         };
         // SO_DONTROUTE (`SOCK_LOCALROUTE`, #4093): only directly
-        // connected destinations — a route whose next hop is a
-        // gateway is refused ENETUNREACH, as Linux's scope-link
+        // connected destinations — one that only a route through a
+        // gateway has is refused ENETUNREACH, as Linux's scope-link
         // route lookup finds no route. Local/loopback destinations
         // are direct by construction.
         if dontroute
             && dest.0.to_be_bytes()[0] != 127
             && !narf_net::iface::is_local_addr_in(ns, dest.0.to_be_bytes())
         {
-            let via_gateway = narf_net::route::route_lookup_in(
-                ns,
-                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
-            )
-            .is_some_and(|r| r.gateway.is_some());
             // No route at all but an on-link iface covers the
             // destination (connected subnet without an explicit
             // route entry): direct, allowed. Gateway route: refuse.
-            if via_gateway {
+            if narf_net::route::only_through_gateway_in(
+                ns,
+                narf_net::ipv4::Ipv4Addr(dest.0.to_be_bytes()),
+            ) {
                 return SocketOpResult::Err(SockError::NetUnreach);
             }
         }
@@ -1296,6 +1275,7 @@ impl SocketFile {
                 tstamp: tstamp.clone(),
                 edt_ns,
                 mark: self.options.lock().ext.mark,
+                dontroute,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1783,13 +1763,10 @@ impl SocketFile {
     }
 
     /// Drop this socket's binding on close.
-    pub(super) fn inet_dgram_unregister(&self, port: u16, port_locked: bool) {
+    pub(super) fn inet_dgram_unregister(&self, port: u16) {
         let ns = self.net_ns_id();
         if let Some(map) = INET_DGRAM_BOUND.lock().as_mut() {
             unhash(map, ns, port, self);
-        }
-        if !port_locked {
-            crate::ephemeral_port::free(0, crate::ephemeral_port::SocketProto::Udp, port);
         }
         super::inet_port::release(self, port);
     }

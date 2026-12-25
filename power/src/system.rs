@@ -184,9 +184,16 @@ pub fn power_off() -> ! {
     pci_device_shutdown(narf_bus::SystemState::PowerOff);
     narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Shutdown);
     crate::acpi_device_pm::AcpiPm::firmware().acpi_power_off_prepare();
+    crate::reboot::migrate_to_reboot_cpu(machine_power_off)
+}
+
+/// `machine_power_off`, on the reboot CPU: the write to the sleep registers
+/// may raise an SMI, which some machines survive on CPU 0 only.
+#[cfg(target_arch = "x86_64")]
+fn machine_power_off() -> ! {
     let (slp_typ_a, slp_typ_b) = select_s5_sleep_types(narf_aml::evaluate_s5());
     // SAFETY: enters S5 — the platform powers off; acpi_power_off_prepare
-    // ran above.
+    // ran in `power_off`.
     unsafe {
         crate::acpi_device_pm::acpi_power_off(slp_typ_a, slp_typ_b);
     }
@@ -385,6 +392,12 @@ pub fn power_off() -> ! {
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::PowerOff);
     narf_console::kmsg_dump::kmsg_dump(narf_console::kmsg_dump::KmsgDumpReason::Shutdown);
+    crate::reboot::migrate_to_reboot_cpu(machine_power_off)
+}
+
+/// `machine_power_off`, on the reboot CPU.
+#[cfg(target_arch = "aarch64")]
+fn machine_power_off() -> ! {
     let _ = narf_arch::aarch64::psci::system_off();
     narf_arch::halt_forever();
 }

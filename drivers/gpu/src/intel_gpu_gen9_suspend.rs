@@ -916,7 +916,7 @@ fn reopen_kms(bar: &narf_bus::MmioRegion) {
     ) else {
         return;
     };
-    let guard = display.legacy();
+    let guard = display.legacy_wait();
     if let Ok(mut guard) = guard {
         guard.console_replaced(&console);
     }
@@ -933,6 +933,22 @@ fn relight_installed(owner: &Installed, saved: &Saved) -> Result<(), Gen9Suspend
     // The sequencer was reprogrammed here: a DC9 excursion's PPS reset is
     // consumed.
     let _ = dc::take_pps_reset_for_bar(&owner.bar);
+    result
+}
+
+/// [`relight_installed`] after a refused preparation. The relight takes the
+/// external-output pass itself, so `pass` ends here; the panel is recorded
+/// off until the relight is done, or a drain on another CPU would connect a
+/// route in between and the relight would refuse beside it.
+fn relight_refused(
+    owner: &Installed,
+    saved: Saved,
+    pass: crate::intel_gpu::ExternalPass,
+) -> Result<(), Gen9SuspendError> {
+    owner.state.lock().saved = Some(saved);
+    drop(pass);
+    let result = relight_installed(owner, &saved);
+    *owner.state.lock() = Transition::default();
     result
 }
 
@@ -953,6 +969,16 @@ fn error_text(error: Gen9SuspendError) -> &'static str {
     }
 }
 
+/// Whether the panel is off for system sleep: from the end of the
+/// preparation to the end of the resume's relight, which refuses beside an
+/// external route. An external-output pass does nothing meanwhile
+/// (`intel_irq_suspend` and `intel_hpd_cancel_work` after
+/// `intel_display_driver_suspend`); its events stay queued for the first
+/// pass after the resume.
+pub(crate) fn panel_off_for_sleep() -> bool {
+    owner().is_some_and(|owner| owner.state.lock().saved.is_some())
+}
+
 async fn prepare_installed(target: SystemSleepState) -> Result<(), Gen9SuspendError> {
     let Some(owner) = owner() else {
         return Ok(());
@@ -962,6 +988,19 @@ async fn prepare_installed(target: SystemSleepState) -> Result<(), Gen9SuspendEr
     crate::intel_gpu_kms::quiesce_for_legacy(&owner.bar)
         .await
         .map_err(|_| Gen9SuspendError::Kms)?;
+    // A hotplug drain on another CPU may be inside its connect: it records
+    // the route at the end, so the check before that says "stopped" and the
+    // drain lights a pipe after the dark check below. Wait for it and hold
+    // the pass through the panel-off, as `drm_atomic_helper_suspend` holds
+    // the modeset locks. A route which that connect left goes as well. The
+    // pass ends once `state` says that the panel is off: from then until the
+    // resume a drain does nothing ([`panel_off_for_sleep`]).
+    let mut pass = crate::intel_gpu::external_pass().await;
+    if !crate::intel_gpu::external_routes_stopped(&owner.bar) {
+        drop(pass);
+        let _ = crate::intel_gpu::retire_external_sst(&owner.bar).await;
+        pass = crate::intel_gpu::external_pass().await;
+    }
     if !crate::intel_gpu::external_routes_stopped(&owner.bar) {
         reopen_kms(&owner.bar);
         return Err(Gen9SuspendError::ExternalRoute);
@@ -983,7 +1022,7 @@ async fn prepare_installed(target: SystemSleepState) -> Result<(), Gen9SuspendEr
                 pwm: refusal.pwm,
                 vco: 0,
             };
-            if relight_installed(&owner, &undo).is_err() {
+            if relight_refused(&owner, undo, pass).is_err() {
                 log("Gen9 display suspend: the panel did not relight after a refused suspend");
             }
             return Err(refusal.error);
@@ -993,7 +1032,7 @@ async fn prepare_installed(target: SystemSleepState) -> Result<(), Gen9SuspendEr
         Ok(pci) => pci,
         Err(_) => {
             dc_off.suspend_abort(narf_time::monotonic_ns());
-            let _ = relight_installed(&owner, &saved);
+            let _ = relight_refused(&owner, saved, pass);
             return Err(Gen9SuspendError::Pci);
         }
     };
@@ -1004,6 +1043,7 @@ async fn prepare_installed(target: SystemSleepState) -> Result<(), Gen9SuspendEr
         late: None,
         early: None,
     };
+    drop(pass);
     log("Gen9 display suspend: the panel is off");
     Ok(())
 }
@@ -1012,10 +1052,10 @@ async fn resume_installed() -> Result<(), Gen9SuspendError> {
     let Some(owner) = owner() else {
         return Ok(());
     };
+    // `saved` stays until the relight is done: see `panel_off_for_sleep`.
     let (saved, early) = {
         let mut state = owner.state.lock();
-        let taken = core::mem::take(&mut *state);
-        (taken.saved, taken.early)
+        (state.saved, state.early.take())
     };
     let Some(saved) = saved else {
         return Ok(());
@@ -1036,6 +1076,7 @@ async fn resume_installed() -> Result<(), Gen9SuspendError> {
             crate::intel_gpu::relight_display(&mode).is_some()
         },
     );
+    *owner.state.lock() = Transition::default();
     let _ = dc::take_pps_reset_for_bar(&owner.bar);
     match result {
         Ok(()) => log("Gen9 display resume: the panel is relit"),

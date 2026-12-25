@@ -451,20 +451,35 @@ impl Sap {
 
     // ── Receive (iwl_mei_rx) ───────────────────────────────────────
 
+    /// [`Sap::handle_me_msg`] for a message that the client of the bind
+    /// `generation` sent. `mei_cldev_disable` waits for a running `iwl_mei_rx`;
+    /// here a remove on another CPU does not wait for the receive task, so
+    /// what that task still holds must not count for the next bind.
+    pub fn handle_me_msg_of(&self, generation: u64, m: &[u8]) {
+        self.receive(Some(generation), m);
+    }
+
     /// `iwl_mei_rx`: one message from the MEI client.
     pub fn handle_me_msg(&self, m: &[u8]) {
+        self.receive(None, m);
+    }
+
+    fn receive(&self, generation: Option<u64>, m: &[u8]) {
+        let current = |b: &Bound| generation.is_none_or(|g| b.generation == g);
         match sap::me_msg_type(m) {
             Some(sap::SAP_ME_MSG_START_OK) => {
                 let mut st = self.st.lock();
                 let want = st.cache.sap_version;
                 // iwl_mei_handle_rx_start_ok: exact size and version.
                 if sap::start_ok_version(m) == Some(want) {
-                    if let Some(b) = st.bound.as_mut() {
+                    if let Some(b) = st.bound.as_mut().filter(|b| current(b)) {
                         b.connected = true;
                         self.connected.store(true, Ordering::Release);
                     }
                 }
             }
+            // It drains the queues of the bind there is now, which is right
+            // whichever bind the notice came from.
             Some(sap::SAP_ME_MSG_CHECK_SHARED_AREA) => self.handle_check_shared_area(),
             _ => {}
         }
