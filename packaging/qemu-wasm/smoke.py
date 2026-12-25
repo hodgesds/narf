@@ -31,10 +31,14 @@ def smoke(site, chromium, timeout):
                 expect(page.locator("#status")).to_have_text("BusyBox shell ready", timeout=timeout)
                 if not page.evaluate("window.crossOriginIsolated"):
                     raise RuntimeError("missing isolation")
-                page.locator(".xterm-helper-textarea").focus()
-                page.keyboard.type("echo NARF-$((6*7)); uname -r")
-                page.keyboard.press("Enter")
                 terminal = page.locator(".xterm-rows")
+                expect(terminal).to_contain_text("narf / #", timeout=timeout)
+                print("BusyBox prompt visible, testing keyboard input", flush=True)
+                page.locator(".xterm-helper-textarea").focus()
+                # Let xterm answer ash's initial cursor-position query.
+                page.wait_for_timeout(2000)
+                page.keyboard.type("echo NARF-$((6*7)); uname -r", delay=55)
+                page.keyboard.press("Enter")
                 expect(terminal).to_contain_text("NARF-42", timeout=timeout)
                 # The typed text does not contain the answer. Check the
                 # kernel identity in the response after the evaluated marker.
@@ -45,7 +49,14 @@ def smoke(site, chromium, timeout):
                            .split('NARF-42').at(-1).includes('-narf')""",
                         timeout=timeout,
                     )
-                print("PASS: NARF BusyBox evaluated shell arithmetic and returned uname -r")
+                # Let the input queue drain. A second, slowly typed command
+                # exercises nonblocking reads between individual keystrokes.
+                page.wait_for_timeout(3000)
+                page.keyboard.type("cd /tmp && echo AGAIN-$((23+19))", delay=100)
+                page.keyboard.press("Enter")
+                expect(terminal).to_contain_text("AGAIN-42", timeout=timeout)
+                expect(terminal).to_contain_text("narf /tmp #", timeout=timeout)
+                print("PASS: NARF BusyBox returned uname -r and accepted a second command")
                 browser.close()
         finally:
             server.shutdown()

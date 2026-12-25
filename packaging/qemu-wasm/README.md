@@ -36,7 +36,9 @@ The PTY is connected to the guest's interactive BusyBox shell.
 
 With Python Playwright and Chromium installed, run the following smoke
 test. It starts a temporary server on loopback, boots a fresh tab and
-checks both a computed result and the kernel release over the terminal.
+checks shell arithmetic and the kernel release over the terminal. It then
+waits for the input queue to drain and types a second command to verify
+the guest can still read keystrokes and change directories.
 
 ```sh
 python3 packaging/qemu-wasm/smoke.py target/qemu-wasm

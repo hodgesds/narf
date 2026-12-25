@@ -109,11 +109,22 @@ async function boot() {
         tail = text.slice(-64);
     });
     await init(mod);
-    // Match the Wasm PTY's nonblocking poll path before any input arrives.
+    // QEMU's chardev/char-stdio.c makes stdin nonblocking. GLib can
+    // retry a short serial read immediately, even after draining the PTY.
+    // xterm-pty would wait for another key inside that read, stalling
+    // QEMU's event loop before it can deliver input to the guest.
     const streams = mod.TTY.stream_ops;
-    const poll = streams.poll;
-    streams.poll = function(stream, timeout) {
-        return slave.readable ? poll.call(this, stream, timeout) : (slave.writable ? 4 : 0);
+    const {poll, read} = streams;
+    const O_NONBLOCK = 0x800;
+    const EAGAIN = 6; // Emscripten uses WASI errno values.
+    streams.poll = function(stream) {
+        return poll.call(this, stream, 0);
+    };
+    streams.read = function(stream, buffer, offset, length, position) {
+        if (length && (stream.flags & O_NONBLOCK) && !slave.readable) {
+            throw new mod.FS.ErrnoError(EAGAIN);
+        }
+        return read.call(this, stream, buffer, offset, length, position);
     };
 }
 
