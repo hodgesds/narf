@@ -110,8 +110,16 @@ mod tests {
             element_bytes: 64,
         };
         assert!(create.admits_create());
-        assert!(!QueueCreate { num_elements: 250, ..create }.admits_create());
-        assert!(!QueueCreate { element_array_addr: 0, ..create }.admits_create());
+        assert!(!QueueCreate {
+            num_elements: 250,
+            ..create
+        }
+        .admits_create());
+        assert!(!QueueCreate {
+            element_array_addr: 0,
+            ..create
+        }
+        .admits_create());
     }
 
     #[test]

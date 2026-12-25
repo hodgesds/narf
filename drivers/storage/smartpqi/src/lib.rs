@@ -11,11 +11,11 @@ use narf_driver_macros::narf_driver;
 extern crate alloc;
 #[cfg(feature = "builtin")]
 pub use narf_drivers_storage_core::*;
-pub mod wire;
 #[cfg(feature = "module")]
 mod module_probe;
 #[cfg(feature = "builtin")]
 pub mod smartpqi;
+pub mod wire;
 narf_driver! {
     name: "smartpqi",
     module: {

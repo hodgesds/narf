@@ -137,7 +137,10 @@ mod tests {
         let bytes = frame.encode();
         assert_eq!(bytes[0], Cmd::Dcmd as u8);
         assert_eq!(bytes[2], 0xFF);
-        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), DCMD_CTRL_GET_INFO);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            DCMD_CTRL_GET_INFO
+        );
         assert_eq!(completion_status(&bytes), None);
         assert!(frame.admits_issue(STATE_OPERATIONAL));
         assert!(frame.admits_issue(STATE_READY | 0x1234));
@@ -157,7 +160,11 @@ mod tests {
             context: 0,
         };
         assert!(!base.admits_issue(STATE_READY));
-        let zero_op = DcmdFrame { opcode: 0, flags: dir::READ, ..base };
+        let zero_op = DcmdFrame {
+            opcode: 0,
+            flags: dir::READ,
+            ..base
+        };
         assert!(!zero_op.admits_issue(STATE_READY));
     }
 }

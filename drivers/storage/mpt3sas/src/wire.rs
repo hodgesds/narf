@@ -72,8 +72,7 @@ impl QueuePlan {
     pub const fn admitted_by(&self, facts: &IocFacts) -> bool {
         facts.admits_queues()
             && self.reply_descriptor_post_depth > 0
-            && self.reply_descriptor_post_depth
-                <= facts.max_reply_descriptor_post_queue_depth
+            && self.reply_descriptor_post_depth <= facts.max_reply_descriptor_post_queue_depth
             && self.reply_free_depth > 0
             && self.reply_free_depth <= facts.max_reply_free_queue_depth
             && self.request_depth > 0
@@ -99,7 +98,10 @@ mod tests {
     fn facts_gate_queue_allocation() {
         assert!(facts().admits_queues());
         assert_eq!(facts().reply_frame_bytes(), 128);
-        let small = IocFacts { reply_frame_size_dwords: 8, ..facts() };
+        let small = IocFacts {
+            reply_frame_size_dwords: 8,
+            ..facts()
+        };
         assert!(!small.admits_queues());
     }
 
@@ -111,9 +113,15 @@ mod tests {
             request_depth: 256,
         };
         assert!(plan.admitted_by(&facts()));
-        let deep = QueuePlan { reply_free_depth: 2048, ..plan };
+        let deep = QueuePlan {
+            reply_free_depth: 2048,
+            ..plan
+        };
         assert!(!deep.admitted_by(&facts()));
-        let over = QueuePlan { request_depth: 1024, ..plan };
+        let over = QueuePlan {
+            request_depth: 1024,
+            ..plan
+        };
         assert!(!over.admitted_by(&facts()));
     }
 }
