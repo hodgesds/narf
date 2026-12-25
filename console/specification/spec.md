@@ -162,6 +162,17 @@ pub type VtPrepareHook = fn(u32);
 pub type VtWriteHook = fn(u32, &[u8]);
 pub fn set_vt_screen_hooks(prepare: VtPrepareHook, write: VtWriteHook);
 pub fn prepare_vt(vt: u32);
+pub struct VtText { cols, rows, cursor, chars }
+pub struct VtTextOps { size, read, write, set_cursor, free }  // framebuffer console's
+pub fn set_vt_text_ops(ops: &'static VtTextOps);
+pub fn vt_text(vt: u32) -> Option<VtText>;        // /dev/vcs*
+pub fn vt_text_size() -> Option<(u32, u32)>;      // columns, rows
+pub fn vt_text_generation(vt: u32) -> u32;        // changes; 0: the foreground VT
+pub static VT_TEXT_WAIT: WaitQueue;               // pollers of /dev/vcs*
+pub fn flush_vt_text_wakeups();                   // from an executor pump
+pub fn write_vt_text(vt: u32, first: usize, chars: &[u8]);
+pub fn set_vt_cursor(vt: u32, col: u32, row: u32);
+pub fn free_vt(vt: u32);                          // VT_DISALLOCATE
 ```
 
 `write_str` always records into the kernel log store, then applies Linux's

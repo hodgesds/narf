@@ -30,6 +30,11 @@ pub trait KeyTables: Sync {
     fn keys(&self) -> Arc<dyn ProcFile>;
     /// `/proc/key-users` as the calling task may see it from now on.
     fn key_users(&self) -> Arc<dyn ProcFile>;
+    /// Count one more key of `bytes` bytes for the user `uid`; `false` when
+    /// that is more than their quota ([`quota_of`]).
+    fn charge(&self, uid: u32, bytes: usize) -> bool;
+    /// That key is gone.
+    fn uncharge(&self, uid: u32, bytes: usize);
 }
 
 static TABLES: IrqSafeSpinLock<Option<&'static dyn KeyTables>> = IrqSafeSpinLock::new(None);
@@ -41,6 +46,44 @@ pub fn install_key_tables(tables: &'static dyn KeyTables) {
 
 fn tables() -> Option<&'static dyn KeyTables> {
     *TABLES.lock()
+}
+
+/// A key that this crate holds for a user. It counts in the user's quota
+/// with the keys of the key service, for as long as this lives.
+pub struct HeldKey {
+    uid: u32,
+    bytes: usize,
+    tables: Option<&'static dyn KeyTables>,
+}
+
+impl HeldKey {
+    /// A key of `bytes` bytes for the user `uid` (`key_alloc` with
+    /// `KEY_ALLOC_IN_QUOTA`), or `EDQUOT`. Before the key service is up there
+    /// are no users to count for.
+    pub fn new(uid: u32, bytes: usize) -> Result<Self, FsError> {
+        let tables = tables();
+        if tables.is_some_and(|tables| !tables.charge(uid, bytes)) {
+            return Err(FsError::QuotaExceeded);
+        }
+        Ok(Self { uid, bytes, tables })
+    }
+}
+
+impl Drop for HeldKey {
+    fn drop(&mut self) {
+        if let Some(tables) = self.tables {
+            tables.uncharge(self.uid, self.bytes);
+        }
+    }
+}
+
+impl core::fmt::Debug for HeldKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldKey")
+            .field("uid", &self.uid)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 // ── the tables ───────────────────────────────────────────────────

@@ -2516,6 +2516,7 @@ impl<B: Backend> Session<B> {
             self.station.link_stats.observe_txs(report);
         }
         Ok(super::PacketStep {
+            dropped: false,
             transmitted,
             again: again || self.keys_pending(),
             received,

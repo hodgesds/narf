@@ -781,6 +781,8 @@ async fn finish_received_data(
 #[derive(Debug)]
 pub struct PacketStep {
     pub transmitted: bool,
+    /// The offered frame was dropped instead: no station takes it.
+    pub(crate) dropped: bool,
     /// Control work is due, or a frame had to wait: step again soon, since no
     /// interrupt may tell when it can go.
     pub(crate) again: bool,
@@ -2108,6 +2110,9 @@ trait Backend {
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error>;
     fn poll_ap_management_ack(&mut self) -> Result<Option<bool>, Error>;
+    /// The report of the last AP or P2P management frame did not come in
+    /// time: release its identity, so that the next frame can ask for one.
+    fn give_up_management_ack(&mut self) -> Result<(), Error>;
     fn arm_p2p_management(
         &mut self,
         _vif: crate::mt7921::vif_slots::Vif,
