@@ -604,3 +604,47 @@ fn smoke_vt_events_and_resize() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/vt/process", smoke_vt_events_and_resize);
+
+/// What the output of a VT asks for: an answer is input of its tty, whole or not at all,
+/// and a switch goes to a VT that there is.
+fn smoke_vt_output_asks_for_input_lamps_and_a_switch() -> TestResult {
+    use crate::console_tty::{keyboard_work, vt_event, vt_port};
+    use narf_console::vt::{VtAnswer, VtEvent};
+    let _hooks = Hooks::install();
+    crate::console_tty::__test_reset_raw();
+    allocate(2);
+    for _ in 0..2000 {
+        vt_event(2, VtEvent::Answer(VtAnswer::new(b"\x1b[0n")));
+    }
+    let mut buf = [0u8; 8];
+    let mut read = 0;
+    let mut whole = true;
+    while let Some(n) = vt_port(2).read(&mut buf[..4]).filter(|&n| n != 0) {
+        read += n;
+        whole &= buf[..n] == *b"\x1b[0n";
+    }
+    vt_event(1, VtEvent::Lamps(5));
+    let lamps = kbd_lamps();
+    vt_event(1, VtEvent::ResetKeyboard);
+    let reset = kbd_lamps();
+    let shown = [Some(2), Some(9), None].map(|to| {
+        vt_event(1, VtEvent::Switch(to));
+        keyboard_work();
+        active_vt()
+    });
+    crate::console_tty::__test_reset_cooked();
+    if !whole || read == 0 || read % 4 != 0 {
+        return TestResult::Fail("an answer is not input of the VT that asked");
+    }
+    if (lamps, reset) != (5, 0) {
+        return TestResult::Fail("DECLL or a reset did not set the lamps");
+    }
+    if shown != [2, 2, 1] {
+        return TestResult::Fail("a control function did not switch VTs as it should");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/vt/process",
+    smoke_vt_output_asks_for_input_lamps_and_a_switch
+);

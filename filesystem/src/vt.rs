@@ -748,6 +748,8 @@ struct VtKbd {
     default_leds: u8,
     /// `LED_SHOW_IOCTL`: the lamps show what `KDSETLED` said.
     leds_by_ioctl: bool,
+    /// The modes that output of the VT switches, `narf_console::vt::KBD_*`.
+    modes: u8,
 }
 
 impl VtKbd {
@@ -760,6 +762,7 @@ impl VtKbd {
         leds: 0,
         default_leds: 0,
         leds_by_ioctl: false,
+        modes: narf_console::vt::KBD_REPEAT,
     };
 }
 
@@ -903,6 +906,26 @@ pub(crate) fn set_scroll_lock(vt: u32, on: bool) {
     *leds = (*leds & !LED_SCR) | u8::from(on);
 }
 
+/// Switch the modes `on` of VT `vt`'s keyboard on, and `off` off (`set_kbd`, `clr_kbd`).
+pub(crate) fn set_kbd_modes(vt: u32, on: u8, off: u8) {
+    let mut k = KBD.lock();
+    let modes = &mut k.vt(vt).modes;
+    *modes = (*modes | on) & !off;
+}
+
+/// `vt_reset_keyboard`. The lamps show it after [`show_lamps`].
+pub(crate) fn reset_keyboard(vt: u32) {
+    let mut k = KBD.lock();
+    let kbd = k.vt(vt);
+    *kbd = VtKbd {
+        mode: kbd.mode,
+        meta_esc: kbd.meta_esc,
+        leds: kbd.default_leds,
+        default_leds: kbd.default_leds,
+        ..VtKbd::BOOT
+    };
+}
+
 /// `KDGKBLED`: the lock flags of VT `vt`, and in the upper half those that a
 /// reset gives it.
 pub fn kbd_lock_flags(vt: u32) -> u8 {
@@ -973,14 +996,18 @@ fn set_lamps(all: bool) {
 /// `KDSETLED`, `setledstate`: have the lamps show `lamps` while VT `vt` is in the
 /// foreground, or its lock flags again if that is no set of lamps.
 pub fn set_kbd_lamps(vt: u32, lamps: usize) {
+    choose_lamps(vt, lamps);
+    show_lamps();
+}
+
+/// The part of [`set_kbd_lamps`] that is before [`show_lamps`].
+pub(crate) fn choose_lamps(vt: u32, lamps: usize) {
     let mut k = KBD.lock();
     let by_ioctl = lamps & !7 == 0;
     if by_ioctl {
         k.led_ioctl = lamps as u8;
     }
     k.vt(vt).leds_by_ioctl = by_ioctl;
-    drop(k);
-    show_lamps();
 }
 
 /// `vt_do_kdgkbmeta`.

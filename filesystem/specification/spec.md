@@ -1913,7 +1913,9 @@ restart the tty's output, for which a write and `POLL_OUT` wait
 and a key that asks for a VT (Alt+Fn, Ctrl+Alt+Fn, Alt+Left and Alt+Right at boot)
 switches to it if it was opened before (`set_console`), `Boot` (Ctrl+Alt+Del) calls
 the hook of `install_ctrl_alt_del_hook`, and `KeyboardSignal` sends the signal of
-`KDSIGACCEPT`. While `VT_LOCKSWITCH` holds, no key
+`KDSIGACCEPT`. `console_tty::vt_event` is what the output of a VT asks for
+(`narf_console::vt::VtEvent`): an answer is input of its tty, and the modes of its
+keyboard, its lamps and a switch are as keys and ioctls set them. While `VT_LOCKSWITCH` holds, no key
 and no `VT_ACTIVATE` switches. `/dev/tty0`, and
 `/dev/console` when that is `tty0`, name the foreground VT when they are opened,
 and the open file stays with that VT (`FileOps::open_instance`);

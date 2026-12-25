@@ -92,15 +92,9 @@ const MAX_FONT_WIDTH: u32 = 64;
 const MAX_FONT_HEIGHT: u32 = 128;
 const MAX_FONT_GLYPHS: u32 = 512;
 
-/// `conv_8bit_to_uni` / `conv_uni_to_8bit` over the default (identity)
-/// user map. LINUX-GAP: `PIO_UNISCRNMAP` is not modelled, so the user map
-/// never changes.
+/// `conv_uni_to_8bit`, as a character of `struct kbdiacr`: -1 if there is none.
 fn conv_uni_to_8bit(uni: u32) -> u8 {
-    if uni < 0x100 {
-        uni as u8
-    } else {
-        0xFF // (unsigned char)-1
-    }
+    narf_console::vt::unicode_to_byte(uni).unwrap_or(0xFF)
 }
 
 /// More of `vt_ioctl` and `vt_k_ioctl`, on `vt` through a file of `port`.
@@ -508,11 +502,12 @@ pub(crate) fn vt_keyboard_ioctl(
                 .chunks_exact(size)
                 .map(|c| {
                     if size == 3 {
-                        // `conv_8bit_to_uni` over the identity user map.
+                        let [diacr, base, result] =
+                            [c[0], c[1], c[2]].map(narf_console::vt::byte_to_unicode);
                         crate::vt::DiacrUc {
-                            diacr: u32::from(c[0]),
-                            base: u32::from(c[1]),
-                            result: u32::from(c[2]),
+                            diacr,
+                            base,
+                            result,
                         }
                     } else {
                         let w = |o: usize| u32::from_ne_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);

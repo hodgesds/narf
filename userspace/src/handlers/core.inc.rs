@@ -1787,6 +1787,8 @@ pub fn init_per_task_state() {
         // the framebuffer console is already up.
         narf_console::set_text_grid_hook(narf_filesystem::console_tty::grid_changed);
         narf_console::vt::set_size_hook(narf_filesystem::console_tty::vt_size_changed);
+        // What the output of a VT asks of its keyboard and its tty.
+        narf_console::vt::set_event_hook(narf_filesystem::console_tty::vt_event);
     }
 }
 

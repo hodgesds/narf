@@ -1112,6 +1112,45 @@ pub(crate) enum SwitchKey {
 /// them.
 static ACT_KEYS: IrqSafeSpinLock<Vec<(u32, ActKey)>> = IrqSafeSpinLock::new(Vec::new());
 
+/// What a control function in the output of `vt` asks for (installed by the userspace
+/// crate as `narf_console`'s event hook). The CPU may hold the line discipline's lock of
+/// `vt`, so [`keyboard_work`] does what needs more than the keyboard's state.
+pub fn vt_event(vt: u32, event: narf_console::vt::VtEvent) {
+    use narf_console::vt::VtEvent;
+    match event {
+        // `respond_string`: input like what is typed, all of it or nothing.
+        VtEvent::Answer(answer) => {
+            let answer = answer.as_bytes();
+            let mut keys = vt_port(vt).keys.lock();
+            if keys.queue.len() + answer.len() > VT_KEYS_MAX {
+                return;
+            }
+            keys.queue.extend(answer);
+        }
+        VtEvent::Keyboard { on, off } => {
+            crate::vt::set_kbd_modes(vt, on, off);
+            return;
+        }
+        VtEvent::ResetKeyboard => crate::vt::reset_keyboard(vt),
+        VtEvent::Lamps(lamps) => crate::vt::choose_lamps(vt, usize::from(lamps)),
+        VtEvent::Switch(to) => {
+            let to = to.map_or(SwitchKey::Last, SwitchKey::To);
+            let mut acts = ACT_KEYS.lock();
+            // `want_console`: the last switch counts.
+            match acts.last_mut() {
+                Some((_, ActKey::Switch(before))) => *before = to,
+                _ => acts.push((vt, ActKey::Switch(to))),
+            }
+        }
+        // There is no speaker, and the screen is never blank.
+        VtEvent::Bell { .. }
+        | VtEvent::BlankAfter(_)
+        | VtEvent::PowerDownAfter(_)
+        | VtEvent::Unblank => return,
+    }
+    narf_input::CONSOLE_INPUT_WAIT.wake(crate::POLL_IN);
+}
+
 /// What the keyboard handler does with a key whether or not anybody reads: the
 /// key goes to the VT in the foreground, an INTR, QUIT or SUSP character signals
 /// that VT's foreground process group (`n_tty_receive_signal_char`), a STOP or
