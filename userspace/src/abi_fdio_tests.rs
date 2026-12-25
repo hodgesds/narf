@@ -46,6 +46,70 @@ fn make_pipe() -> Result<(u32, u32), &'static str> {
 
 // ── read / write ───────────────────────────────────────────────────
 
+/// `-ERESTARTSYS` (`FsError::Restart`: `rng_dev_read` with a signal or a
+/// freeze before its first byte). The call has no result of its own: the
+/// frame is left for the way out, which runs it again or makes it -EINTR.
+fn smoke_abi_fdio_interrupted_read_is_restarted() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+
+    struct Interrupted;
+    impl FileOps for Interrupted {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::Restart) })
+        }
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::InvalidData) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode {
+                    file_type: FileType::Special,
+                    perms: 0o600,
+                },
+                mtime_cycles: 0,
+            }
+        }
+    }
+
+    with_memfs("/rst", "rst", &[("f", b"hi")], || {
+        let file = open_fd(b"/rst/f\0")?;
+        fd::with_table(FAKE_TASK, |t| {
+            t.set(
+                file,
+                fd::FdEntry {
+                    ops: Arc::new(Interrupted),
+                    offset: 0,
+                    flags: 0,
+                    status_flags: fd::O_RDWR,
+                },
+            );
+        });
+        let file = u64::from(file);
+        let mut buf = [0u8; 8];
+        let ptr = buf.as_mut_ptr() as u64;
+        let iov = [ptr, 8];
+        let iov_ptr = iov.as_ptr() as u64;
+        if call(Syscall::Read.raw(), a2(file, ptr, 8)) != Some(0xDEAD) {
+            return Err("an interrupted read must be restarted");
+        }
+        if call(Syscall::Pread64.raw(), a3(file, ptr, 8, 0)) != Some(0xDEAD) {
+            return Err("an interrupted pread64 must be restarted");
+        }
+        if call(Syscall::Readv.raw(), a2(file, iov_ptr, 1)) != Some(0xDEAD) {
+            return Err("an interrupted readv must be restarted");
+        }
+        if call(Syscall::Preadv.raw(), a3(file, iov_ptr, 1, 0)) != Some(0xDEAD) {
+            return Err("an interrupted preadv must be restarted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fdio_interrupted_read_is_restarted);
+
 fn smoke_abi_fdio_read_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
         let fd = open_fd(b"/abi/f\0")?;

@@ -43,8 +43,8 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
-    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply, FsStat, Mode,
-    Stat,
+    DirEntry, DirOps, FileAttr, FileOps, FileType, FsError, FsFuture, FsInstance, FsStat, Mode,
+    Stat, FS_IMMUTABLE_FL,
 };
 
 const EFIVARFS_MAGIC: u64 = 0xde5e_81e4;
@@ -57,9 +57,6 @@ const EFI_VARIABLE_MASK: u32 = attr::NON_VOLATILE
     | attr::TIME_BASED_AUTHENTICATED_WRITE_ACCESS
     | attr::APPEND_WRITE;
 const QUERY_ATTRS: u32 = attr::NON_VOLATILE | attr::BOOTSERVICE_ACCESS | attr::RUNTIME_ACCESS;
-const FS_IMMUTABLE_FL: u32 = 0x10;
-const FS_IOC_GETFLAGS_NR: u32 = 0x6601;
-const FS_IOC_SETFLAGS_NR: u32 = 0x6602;
 
 const LINUX_EFI_RANDOM_SEED_TABLE_GUID: Guid = Guid::new(
     0x1ce1_e5bc,
@@ -485,9 +482,6 @@ impl FileOps for EfivarFile {
             if self.entry.removed.load(Ordering::Acquire) {
                 return Err(FsError::Io(BlockError::IOError));
             }
-            if self.entry.immutable.load(Ordering::Acquire) {
-                return Err(FsError::PermissionDenied);
-            }
             let attributes = u32::from_le_bytes(
                 buf.get(..4)
                     .ok_or(FsError::InvalidData)?
@@ -555,6 +549,7 @@ impl FileOps for EfivarFile {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         crate::InodeAttrs {
             dev: efivarfs_dev(),
+            flags: Some(self.inode_flags()),
             ..Default::default()
         }
     }
@@ -563,49 +558,34 @@ impl FileOps for EfivarFile {
         (self.inner.uid, self.inner.gid)
     }
 
-    fn ioctl_async<'a>(
-        &'a self,
-        cmd: u32,
-        _arg: u64,
-        input: &'a [u8],
-        out_size: usize,
-    ) -> FsFuture<'a, FsIoctlReply> {
+    fn inode_flags(&self) -> u32 {
+        if self.entry.immutable.load(Ordering::Acquire) {
+            FS_IMMUTABLE_FL
+        } else {
+            0
+        }
+    }
+
+    /// `efivarfs_fileattr_set`: a variable that is not known to be safe to
+    /// remove is immutable until somebody says otherwise.
+    fn fileattr_set<'a>(&'a self, attr: FileAttr) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            match cmd & 0xffff {
-                FS_IOC_GETFLAGS_NR => {
-                    if out_size != 4 && out_size != 8 {
-                        return Err(FsError::InvalidData);
-                    }
-                    let flags = if self.entry.immutable.load(Ordering::Acquire) {
-                        FS_IMMUTABLE_FL
-                    } else {
-                        0
-                    };
-                    let mut output = Vec::with_capacity(out_size);
-                    output.extend_from_slice(&flags.to_ne_bytes());
-                    output.resize(out_size, 0);
-                    Ok(FsIoctlReply { result: 0, output })
-                }
-                FS_IOC_SETFLAGS_NR => {
-                    if self.inner.read_only {
-                        return Err(FsError::ReadOnly);
-                    }
-                    let raw = input.get(..4).ok_or(FsError::InvalidData)?;
-                    let flags =
-                        u32::from_ne_bytes(raw.try_into().map_err(|_| FsError::InvalidData)?);
-                    if flags & !FS_IMMUTABLE_FL != 0 {
-                        return Err(FsError::Unsupported);
-                    }
-                    self.entry
-                        .immutable
-                        .store(flags & FS_IMMUTABLE_FL != 0, Ordering::Release);
-                    Ok(FsIoctlReply {
-                        result: 0,
-                        output: Vec::new(),
-                    })
-                }
-                _ => Err(FsError::Unsupported),
+            if self.inner.read_only {
+                return Err(FsError::ReadOnly);
             }
+            if attr.has_fsx() || attr.flags & !FS_IMMUTABLE_FL != 0 {
+                return Err(FsError::OperationNotSupported);
+            }
+            self.entry
+                .immutable
+                .compare_exchange(
+                    attr.old_flags & FS_IMMUTABLE_FL != 0,
+                    attr.flags & FS_IMMUTABLE_FL != 0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .map(|_| ())
+                .map_err(|_| FsError::TryAgain)
         })
     }
 }
@@ -1017,28 +997,26 @@ mod tests {
             ))
         );
         let protected_file = root.lookup(&protected).unwrap();
-        let write = [0u8; 4];
-        if poll_once(protected_file.write(0, &write)) != Some(Err(FsError::PermissionDenied)) {
+        // The VFS refuses to open one for writing.
+        if protected_file.inode_attrs().flags != Some(FS_IMMUTABLE_FL)
+            || protected_file.inode_flags() != FS_IMMUTABLE_FL
+        {
             return TestResult::Fail("unknown firmware variable was not immutable by default");
         }
-        let flags = match poll_once(protected_file.ioctl_async(0x8008_6601, 0, &[], 8)) {
-            Some(Ok(reply)) => reply.output,
-            _ => return TestResult::Fail("FS_IOC_GETFLAGS failed"),
+        let clear = FileAttr {
+            old_flags: FS_IMMUTABLE_FL,
+            ..FileAttr::default()
         };
-        if u32::from_ne_bytes(flags[..4].try_into().unwrap()) != FS_IMMUTABLE_FL {
-            return TestResult::Fail("FS_IMMUTABLE_FL missing");
-        }
-        if poll_once(protected_file.ioctl_async(0x4008_6602, 0, &0u64.to_ne_bytes(), 0))
-            .and_then(Result::ok)
-            .is_none()
+        if poll_once(protected_file.fileattr_set(clear)) != Some(Ok(()))
+            || poll_once(protected_file.fileattr_set(clear)) != Some(Err(FsError::TryAgain))
         {
-            return TestResult::Fail("FS_IOC_SETFLAGS could not clear immutable");
+            return TestResult::Fail("chattr could not clear immutable");
         }
         if poll_once(root.unlink(&protected)) != Some(Ok(())) || root.lookup(&protected).is_some() {
             return TestResult::Fail("cleared variable could not be deleted");
         }
         if !matches!(
-            poll_once(protected_file.write(0, &write)),
+            poll_once(protected_file.write(0, &[0u8; 4])),
             Some(Err(FsError::Io(BlockError::IOError)))
         ) {
             return TestResult::Fail("unlinked file handle could recreate a firmware variable");
@@ -1118,10 +1096,8 @@ mod tests {
         if poll_once(file.write(0, &value)) != Some(Err(FsError::ReadOnly)) {
             return TestResult::Fail("write on read-only efivarfs not EROFS");
         }
-        if poll_once(file.ioctl_async(0x4008_6602, 0, &0u64.to_ne_bytes(), 0)).map(|r| r.err())
-            != Some(Some(FsError::ReadOnly))
-        {
-            return TestResult::Fail("FS_IOC_SETFLAGS on read-only efivarfs not EROFS");
+        if poll_once(file.fileattr_set(FileAttr::default())) != Some(Err(FsError::ReadOnly)) {
+            return TestResult::Fail("chattr on read-only efivarfs not EROFS");
         }
         let new_name = format!("Boot0001-{}", format_guid(EFI_GLOBAL_VARIABLE));
         if !matches!(

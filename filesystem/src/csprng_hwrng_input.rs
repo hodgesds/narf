@@ -145,6 +145,21 @@ pub fn add_hwgenerator_randomness(buf: &[u8], entropy_bits: u32) -> bool {
     super::is_seeded() || credit >= super::POOL_BITS
 }
 
+/// Mix `buf` in without credit (`write_pool_user`, `add_device_randomness`): it
+/// reaches the pool with the next seed. A piece at a time, for the sake of what
+/// waits for the lock.
+pub fn add_uncredited(buf: &[u8]) {
+    for piece in buf.chunks(256) {
+        INPUT.lock().absorb(piece, 0);
+    }
+}
+
+/// A digest of the input, which stays for the seed it is meant for: neither
+/// that nor the input can be told from it.
+pub(crate) fn digest() -> [u8; 32] {
+    HwInput::hash(b"narf hwrng digest", &INPUT.lock().chain, &[])
+}
+
 /// Credited bits waiting in the input.
 pub fn hwrng_credit_bits() -> u32 {
     INPUT.lock().credit()

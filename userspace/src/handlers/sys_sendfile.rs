@@ -165,6 +165,11 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
                 }
                 (-EPIPE, 0)
             }
+            Err(CopyFdError::Fs(narf_filesystem::FsError::Restart)) => {
+                // Nothing was moved.
+                handler_sys_read::restart_read(ctx);
+                return;
+            }
             Err(CopyFdError::Fs(error)) => (-copy_fs_errno(error), 0),
         };
     finish_sendfile(

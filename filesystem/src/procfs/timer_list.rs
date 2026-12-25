@@ -35,7 +35,8 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_observability::kallsyms::{self, NameBuf};
-use narf_time::hrtimer::{CpuBaseStats, TimerSnapshot, HRTIMER_MAX_CLOCK_BASES};
+use narf_time::clockevent::TickSchedStats;
+use narf_time::hrtimer::{CpuBaseStats, TimerSnapshot, HRTIMER_MAX_CLOCK_BASES, KTIME_MAX};
 use narf_time::timer::{WheelBaseStats, WheelTimerSnapshot};
 
 use super::{register_proc, ProcFile};
@@ -43,6 +44,8 @@ use super::{register_proc, ProcFile};
 /// One hrtimer clock base of one CPU, snapshotted.
 #[derive(Debug, Default)]
 pub struct ClockBaseView {
+    /// The address of the base.
+    pub addr: usize,
     /// `base->offset` (ns).
     pub offset: i64,
     pub timers: Vec<TimerSnapshot>,
@@ -64,6 +67,7 @@ pub struct WheelBaseView {
 pub struct CpuTimerView {
     pub cpu: usize,
     pub stats: CpuBaseStats,
+    pub tick: TickSchedStats,
     pub clock_bases: Vec<ClockBaseView>,
     pub wheel: Vec<WheelBaseView>,
 }
@@ -74,12 +78,14 @@ pub fn snapshot_cpu(cpu: usize) -> Option<CpuTimerView> {
     let mut view = CpuTimerView {
         cpu,
         stats,
+        tick: narf_time::clockevent::tick_sched_stats(cpu),
         ..CpuTimerView::default()
     };
     for index in 0..HRTIMER_MAX_CLOCK_BASES {
         let mut timers = Vec::new();
         let queued = narf_time::hrtimer::snapshot_base(cpu, index, &mut timers);
         view.clock_bases.push(ClockBaseView {
+            addr: narf_time::hrtimer::clock_base_addr(cpu, index),
             offset: narf_time::hrtimer::clock_base_offset(index),
             timers,
             queued,
@@ -233,6 +239,16 @@ fn print_timer(
     );
 }
 
+/// A time as `%lld` prints a `ktime_t`, whose `KTIME_MAX` is the largest signed
+/// one.
+fn ktime(t: u64) -> u64 {
+    if t == KTIME_MAX {
+        i64::MAX as u64
+    } else {
+        t
+    }
+}
+
 /// Render the whole file. `now` is CLOCK_MONOTONIC in ns, `jiffies` the
 /// wheel clock; `resolve` names a function address.
 pub fn render(
@@ -244,7 +260,7 @@ pub fn render(
 ) -> String {
     let mut s = String::new();
     // `timer_list_header`.
-    let _ = writeln!(s, "Timer List Version: v0.10");
+    let _ = writeln!(s, "Timer List Version: v0.11");
     let _ = writeln!(s, "HRTIMER_MAX_CLOCK_BASES: {}", HRTIMER_MAX_CLOCK_BASES);
     let _ = writeln!(s, "now at {} nsecs", now);
     let _ = writeln!(s);
@@ -253,6 +269,7 @@ pub fn render(
         let _ = writeln!(s, "cpu: {}", cpu.cpu);
         for (i, base) in cpu.clock_bases.iter().enumerate() {
             let _ = writeln!(s, " clock {}:", i);
+            let _ = writeln!(s, "  .base:       {:016x}", base.addr);
             let _ = writeln!(s, "  .index:      {}", i);
             let _ = writeln!(s, "  .resolution: 1 nsecs");
             let _ = writeln!(s, "  .offset:     {} nsecs", base.offset);
@@ -269,18 +286,29 @@ pub fn render(
                 );
             }
         }
-        let expires_next = if cpu.stats.expires_next == narf_time::hrtimer::KTIME_MAX {
-            i64::MAX as u64
-        } else {
-            cpu.stats.expires_next
-        };
+        let expires_next = ktime(cpu.stats.expires_next);
         let _ = writeln!(s, "  .{:<15}: {} nsecs", "expires_next", expires_next);
         let _ = writeln!(s, "  .{:<15}: {}", "hres_active", 1);
         let _ = writeln!(s, "  .{:<15}: {}", "nr_events", cpu.stats.nr_events);
         let _ = writeln!(s, "  .{:<15}: {}", "nr_retries", cpu.stats.nr_retries);
         let _ = writeln!(s, "  .{:<15}: {}", "nr_hangs", cpu.stats.nr_hangs);
-        let _ = writeln!(s, "  .{:<15}: {}", "max_hang_time", 0);
-        let _ = writeln!(s, "  .{:<15}: {}", "nr_queued", cpu.stats.nr_queued);
+        let _ = writeln!(s, "  .{:<15}: {}", "max_hang_time", cpu.stats.max_hang_time);
+        let tick = &cpu.tick;
+        for (name, value, unit) in [
+            ("nohz", u64::from(tick.nohz), ""),
+            ("highres", 1, ""),
+            ("last_tick", ktime(tick.last_tick), " nsecs"),
+            ("tick_stopped", u64::from(tick.tick_stopped), ""),
+            ("idle_calls", tick.idle_calls, ""),
+            ("idle_sleeps", tick.idle_sleeps, ""),
+            ("idle_entrytime", ktime(tick.idle_entrytime), " nsecs"),
+            ("idle_waketime", ktime(tick.idle_waketime), " nsecs"),
+            ("last_jiffies", tick.last_jiffies, ""),
+            ("next_timer", ktime(tick.next_timer), ""),
+            ("idle_expires", ktime(tick.idle_expires), " nsecs"),
+        ] {
+            let _ = writeln!(s, "  .{:<15}: {}{}", name, value, unit);
+        }
         let _ = writeln!(s, "jiffies: {}", jiffies);
         let _ = writeln!(s);
     }

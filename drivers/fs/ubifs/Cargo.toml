@@ -19,7 +19,9 @@ narf-filesystem = { path = "../../../filesystem" }
 narf-kernel-test = { path = "../../../verification/kernel-test" }
 narf-lib = { path = "../../../lib" }
 narf-time = { path = "../../../time" }
-ruzstd = { version = "0.8", default-features = false }
+# 0.9.1 holds a block to the format's Block_Maximum_Size, all but its literals
+# (`narf_lib::zstd`).
+ruzstd = { version = "0.9.1", default-features = false }
 
 [lints]
 workspace = true
