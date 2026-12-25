@@ -31,7 +31,7 @@ use narf_scheduler::narf_time;
 
 use super::congestion::seq_leq;
 use super::core::Tcb;
-use crate::sk_mem::{count, Want, TCP_MEM};
+use crate::sk_mem::{count, MemMib, Want, TCP_MEM};
 
 /// `HZ / 5`, the longest wait of `sk_stream_wait_memory` for memory alone.
 const MEMORY_WAIT_NS: u64 = 200_000_000;
@@ -168,6 +168,14 @@ fn need_in_order(t: &Tcb, len: usize) -> usize {
     t.recv_buf.in_order_len() + len
 }
 
+/// [`count`] for the connection `t`. One that was removed counts nothing: its
+/// namespace may be gone, and the counters would come back and stay.
+fn count_for(t: &Tcb, f: impl FnOnce(&mut MemMib)) {
+    if !t.removed {
+        count(t.net_ns_id, f);
+    }
+}
+
 /// `tcp_try_rmem_schedule`, and what its callers do when it fails.
 fn hold_for_segment(t: &mut Tcb, seq: u32, growth: usize, in_order: bool) -> bool {
     let want = |t: &Tcb| Want::Receive {
@@ -177,13 +185,13 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, growth: usize, in_order: bool) -> boo
     if t.mem.hold(total, want(t)) {
         return true;
     }
-    count(t.net_ns_id, |c| c.tcp_prune_called += 1);
+    count_for(t, |c| c.tcp_prune_called += 1);
     // `tcp_prune_ofo_queue`.
     let mut pruned = false;
     while t.recv_buf.prune_out_of_order(seq) {
         if !pruned {
             pruned = true;
-            count(t.net_ns_id, |c| c.tcp_ofo_pruned += 1);
+            count_for(t, |c| c.tcp_ofo_pruned += 1);
         }
         // `tcp_sack_reset`: a peer must not count on what is gone.
         t.sack_book.clear();
@@ -196,7 +204,7 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, growth: usize, in_order: bool) -> boo
             return true;
         }
     }
-    count(t.net_ns_id, |c| c.tcp_rcv_pruned += 1);
+    count_for(t, |c| c.tcp_rcv_pruned += 1);
     if in_order && !t.recv_buf.has_data() {
         // `sk_forced_mem_schedule`: or the connection would never go on.
         let total = held(t) + growth;
@@ -205,7 +213,7 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, growth: usize, in_order: bool) -> boo
     }
     // `ICSK_ACK_NOMEM`.
     t.ack_no_memory = in_order;
-    count(t.net_ns_id, |c| {
+    count_for(t, |c| {
         if in_order {
             c.tcp_rcvq_drop += 1;
         } else {
@@ -271,7 +279,7 @@ pub(super) fn orphan_must_go(t: &Tcb, shift: u32) -> bool {
     let too_many = orphans() << shift > u64::from(TCP_MAX_ORPHANS.load(Ordering::Relaxed));
     let must = too_many || (t.send_buf.len() > LEAST && TCP_MEM.past_hard_limit());
     if must {
-        count(t.net_ns_id, |c| c.tcp_abort_on_memory += 1);
+        count_for(t, |c| c.tcp_abort_on_memory += 1);
     }
     must
 }
