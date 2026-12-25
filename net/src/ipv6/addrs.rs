@@ -203,7 +203,7 @@ const DAD_WAIT_NS: u64 = 1_000_000_000;
 /// nodes have them.
 const REGEN_MAX_RETRY: u8 = 3;
 
-static ADDRS: PerNet<NamespacedAddr> = PerNet::new();
+static ADDRS: PerNet<Vec<NamespacedAddr>> = PerNet::new(Vec::new());
 
 /// `MIN_VALID_LIFETIME`: an advertisement does not shorten the life left to
 /// an address below two hours (RFC 4862 §5.5.3 e).
@@ -374,7 +374,7 @@ fn add_configured(
 }
 
 /// The first `prefix_len` bits of `addr`.
-fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
+pub(crate) fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
     let host_bits = 128 - u32::from(prefix_len.min(128));
     let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
     (u128::from_be_bytes(*addr) & mask).to_be_bytes()
@@ -384,10 +384,11 @@ fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
 /// (`addrconf_get_prefix_route`), and whether there is one of somebody else.
 fn prefix_routes(net_ns_id: u64, addr: &Ipv6IfAddr) -> (Option<Route>, bool) {
     let prefix = prefix_of(&addr.addr, addr.prefix_len);
-    let (own, others): (Vec<Route>, Vec<Route>) = route::list_all_in(net_ns_id)
-        .into_iter()
-        .filter(|r| r.iface == addr.iface && r.prefix == prefix && r.prefix_len == addr.prefix_len)
-        .partition(|r| r.protocol == route::RTPROT_KERNEL && r.gateway.is_none());
+    let (own, others): (Vec<Route>, Vec<Route>) =
+        route::list_prefix_in(net_ns_id, &prefix, addr.prefix_len)
+            .into_iter()
+            .filter(|r| r.iface == addr.iface)
+            .partition(|r| r.protocol == route::RTPROT_KERNEL && r.gateway.is_none());
     (own.into_iter().next(), !others.is_empty())
 }
 
@@ -442,21 +443,13 @@ fn drop_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr) {
         }
         needed_until = needed_until.max(Some(e.addr.valid_deadline_ns));
     }
-    let (Some(own), false) = prefix_routes(net_ns_id, addr) else {
+    let (Some(own), _) = prefix_routes(net_ns_id, addr) else {
         return;
     };
     match needed_until {
-        None => {
-            route::remove_in(net_ns_id, &own.prefix, own.prefix_len, &own.iface);
-        }
+        None => route::own_prefix_route_in(net_ns_id, &own, None),
         Some(valid_deadline_ns) => {
-            route::add_in(
-                net_ns_id,
-                Route {
-                    valid_deadline_ns,
-                    ..own
-                },
-            );
+            route::own_prefix_route_in(net_ns_id, &own, Some(valid_deadline_ns));
             super::timer::arm_gc();
         }
     }

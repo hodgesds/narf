@@ -735,29 +735,32 @@ async fn bring_up(device: Arc<USBDevice>) -> Result<(), WwanError> {
     // RX pump: NTBs off the bulk-IN pair, demultiplexed by bearer.rs.
     {
         let transport = transport.clone();
-        narf_scheduler::spawn(async move {
-            let mut buf = alloc::vec![0u8; ntb_out_max];
-            let mut errors = 0u32;
-            loop {
-                if bearer::bearer_detached(bearer) {
-                    break;
-                }
-                match transport.data_recv(&mut buf).await {
-                    Ok(n) if n > 0 => {
-                        errors = 0;
-                        let _ = bearer::deliver_ntb(bearer, &buf[..n]);
+        narf_scheduler::spawn_with_spec(
+            async move {
+                let mut buf = alloc::vec![0u8; ntb_out_max];
+                let mut errors = 0u32;
+                loop {
+                    if bearer::bearer_detached(bearer) {
+                        break;
                     }
-                    Ok(_) => narf_scheduler::yield_now().await,
-                    Err(_) => {
-                        errors += 1;
-                        if errors >= 16 {
-                            break;
+                    match transport.data_recv(&mut buf).await {
+                        Ok(n) if n > 0 => {
+                            errors = 0;
+                            let _ = bearer::deliver_ntb(bearer, &buf[..n]);
                         }
-                        narf_scheduler::yield_now().await;
+                        Ok(_) => narf_scheduler::yield_now().await,
+                        Err(_) => {
+                            errors += 1;
+                            if errors >= 16 {
+                                break;
+                            }
+                            narf_scheduler::yield_now().await;
+                        }
                     }
                 }
-            }
-        });
+            },
+            bearer::rx_pump_spec(),
+        );
     }
 
     // Notification drain: RESPONSE_AVAILABLE on the interrupt
@@ -781,7 +784,9 @@ async fn bring_up(device: Arc<USBDevice>) -> Result<(), WwanError> {
                     Ok(Some(_)) if note[0] == 0xA1 && note[1] == NOTIFY_RESPONSE_AVAILABLE => {
                         drain_notifications(&record).await;
                     }
-                    Ok(_) => narf_scheduler::yield_now().await,
+                    // Asleep in between: a loop of yields would keep a whole
+                    // CPU busy while the modem has nothing to say.
+                    Ok(_) => narf_time::sleep_ms(5).await,
                     Err(_) => break,
                 }
             }

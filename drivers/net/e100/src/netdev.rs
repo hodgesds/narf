@@ -189,7 +189,7 @@ fn spawn_tasks(port: &Arc<Port>, frames: Consumer<Frame, TX_RING_N>) {
         .dev
         .vector()
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |c| c as u32);
+        .map_or_else(napi::polled_pump_cpu, |c| c as u32);
     let handoff = Arc::new(SoftirqHandoff::new());
     if let Some(spec) = napi::rx_deferral_spec(cpu) {
         narf_scheduler::spawn_with_spec(rx_deferral(port.clone(), handoff.clone()), spec);

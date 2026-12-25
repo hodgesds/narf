@@ -196,6 +196,8 @@ fn smoke_rtnl_delroute_scope_nowhere_matches() -> TestResult {
     let Some((admin, ifindex)) = rtnl_admin("errno-rt5", 6) else {
         return TestResult::Fail("test interface has no rtnetlink ifindex");
     };
+    // `fib_check_nh`: only a device that is up gets a route.
+    crate::iface::set_link_state("errno-rt5", true);
     let mut body = rtmsg(AF_INET, 24, Some(&[203, 0, 113, 0]), ifindex);
     body[6] = 255;
     let create = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
@@ -284,6 +286,8 @@ fn smoke_rtnl_newroute_create_flag_per_family() -> TestResult {
     let Some((admin, ifindex)) = rtnl_admin("errno-rt3", 4) else {
         return TestResult::Fail("test interface has no rtnetlink ifindex");
     };
+    // `fib_check_nh`: only a device that is up gets a route.
+    crate::iface::set_link_state("errno-rt3", true);
     let v4 = nlmsg(
         RTM_NEWROUTE,
         NLM_F_REQUEST | NLM_F_ACK,
@@ -317,6 +321,30 @@ fn smoke_rtnl_newroute_create_flag_per_family() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/errno", smoke_rtnl_newroute_create_flag_per_family);
+
+/// `rtm_to_fib_config`: ECN bits in rtm_tos, a route type above RTN_MAX and
+/// address bits after the prefix are -EINVAL, for a new route and a delete.
+fn smoke_rtnl_route_request_is_checked_like_linux() -> TestResult {
+    let Some((admin, ifindex)) = rtnl_admin("errno-rt8", 9) else {
+        return TestResult::Fail("test interface has no rtnetlink ifindex");
+    };
+    let good = rtmsg(AF_INET, 24, Some(&[203, 0, 114, 0]), ifindex);
+    let mut ecn = good.clone();
+    ecn[3] = 0x12;
+    let mut unknown_type = good;
+    unknown_type[7] = 12;
+    let host_bits = rtmsg(AF_INET, 24, Some(&[203, 0, 114, 1]), ifindex);
+    for body in [ecn, unknown_type, host_bits] {
+        for (kind, flags) in [(RTM_NEWROUTE, NLM_F_CREATE), (RTM_DELROUTE, 0)] {
+            let request = nlmsg(kind, NLM_F_REQUEST | NLM_F_ACK | flags, 15, &body);
+            if rtnl(Some(&admin), &request) != Some(e::EINVAL) {
+                return TestResult::Fail("a malformed IPv4 route request is not -EINVAL");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/errno", smoke_rtnl_route_request_is_checked_like_linux);
 
 /// Linux `neigh_add` (net/core/neighbour.c): a missing entry without
 /// NLM_F_CREATE is -ENOENT; an existing entry is -EEXIST only under
