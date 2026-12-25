@@ -693,6 +693,8 @@ pub const TCP_INQ: u32 = 36;
 pub const TCP_NOTSENT_LOWAT: u32 = 25;
 pub const TCP_TX_DELAY: u32 = 37;
 pub const TCP_IS_MPTCP: u32 = 43;
+pub const TCP_RTO_MAX_MS: u32 = 44;
+pub const TCP_RTO_MIN_US: u32 = 45;
 
 pub const IP_TOS: u32 = 1;
 pub const IP_TTL: u32 = 2;
@@ -1701,7 +1703,11 @@ pub struct SockOptions {
     pub tcp_keepidle: u32,
     pub tcp_keepintvl: u32,
     pub tcp_keepcnt: u32,
+    /// `icsk_syn_retries`; 0 takes `net.ipv4.tcp_syn_retries`.
     pub tcp_syncnt: u32,
+    /// `TCP_RTO_MAX_MS` / `TCP_RTO_MIN_US`; 0 takes the sysctl.
+    pub tcp_rto_max_ms: u32,
+    pub tcp_rto_min_us: u32,
     pub tcp_linger2: i32,
     pub tcp_defer_accept: u32,
     pub tcp_window_clamp: u32,
@@ -1782,7 +1788,9 @@ impl Default for SockOptions {
             tcp_keepidle: 7200,
             tcp_keepintvl: 75,
             tcp_keepcnt: 9,
-            tcp_syncnt: 6,
+            tcp_syncnt: 0,
+            tcp_rto_max_ms: 0,
+            tcp_rto_min_us: 0,
             tcp_linger2: 60,
             tcp_defer_accept: 0,
             tcp_window_clamp: 0,
@@ -2475,6 +2483,15 @@ impl SocketFile {
         let opts = self.options.lock();
         for (name, value) in tcb_int_options(&opts) {
             let _ = narf_net::tcp_stack::setsockopt_int(id, name, value);
+        }
+        // Unset, the connection keeps what the sysctls gave it.
+        for (name, value) in [
+            (narf_net::tcp_stack::TCP_RTO_MAX_MS, opts.tcp_rto_max_ms),
+            (narf_net::tcp_stack::TCP_RTO_MIN_US, opts.tcp_rto_min_us),
+        ] {
+            if value != 0 {
+                let _ = narf_net::tcp_stack::setsockopt_int(id, name, value as i32);
+            }
         }
         let _ = narf_net::tcp_stack::setsockopt_str(
             id,
@@ -10020,6 +10037,8 @@ impl SocketFile {
                         TCP_CORK => Some(narf_net::tcp_stack::TCP_CORK),
                         TCP_QUICKACK => Some(narf_net::tcp_stack::TCP_QUICKACK),
                         TCP_SYNCNT => Some(narf_net::tcp_stack::TCP_SYNCNT),
+                        TCP_RTO_MAX_MS => Some(narf_net::tcp_stack::TCP_RTO_MAX_MS),
+                        TCP_RTO_MIN_US => Some(narf_net::tcp_stack::TCP_RTO_MIN_US),
                         TCP_DEFER_ACCEPT => Some(narf_net::tcp_stack::TCP_DEFER_ACCEPT),
                         TCP_THIN_LINEAR_TIMEOUTS => {
                             Some(narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS)
@@ -10285,6 +10304,28 @@ impl SocketFile {
                 }
                 Ok(v) => {
                     opts.tcp_syncnt = v;
+                    SocketOpResult::Ok(0)
+                }
+                Err(e) => SocketOpResult::Err(e),
+            },
+            // `do_tcp_setsockopt`: one second to `TCP_RTO_MAX_SEC`.
+            (IPPROTO_TCP, TCP_RTO_MAX_MS) => match read_u32(value) {
+                Ok(v) if !(1_000..=120_000).contains(&(v as i32)) => {
+                    SocketOpResult::Err(SockError::InvalidArg)
+                }
+                Ok(v) => {
+                    opts.tcp_rto_max_ms = v;
+                    SocketOpResult::Ok(0)
+                }
+                Err(e) => SocketOpResult::Err(e),
+            },
+            // `TCP_TIMEOUT_MIN` (two jiffies) to `TCP_RTO_MIN`.
+            (IPPROTO_TCP, TCP_RTO_MIN_US) => match read_u32(value) {
+                Ok(v) if !(2_000..=200_000).contains(&(v as i32)) => {
+                    SocketOpResult::Err(SockError::InvalidArg)
+                }
+                Ok(v) => {
+                    opts.tcp_rto_min_us = v;
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10769,7 +10810,28 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_KEEPIDLE) => write_u32(buf, opts.tcp_keepidle),
             (IPPROTO_TCP, TCP_KEEPINTVL) => write_u32(buf, opts.tcp_keepintvl),
             (IPPROTO_TCP, TCP_KEEPCNT) => write_u32(buf, opts.tcp_keepcnt),
-            (IPPROTO_TCP, TCP_SYNCNT) => write_u32(buf, opts.tcp_syncnt),
+            (IPPROTO_TCP, TCP_SYNCNT) => {
+                // `icsk_syn_retries ? : sysctl_tcp_syn_retries`.
+                let retries = match opts.tcp_syncnt {
+                    0 => narf_lib::sysctl::ipv4::TCP_SYN_RETRIES.load(Ordering::Relaxed),
+                    n => n,
+                };
+                write_u32(buf, retries)
+            }
+            (IPPROTO_TCP, TCP_RTO_MAX_MS) => {
+                let ms = match opts.tcp_rto_max_ms {
+                    0 => narf_lib::sysctl::ipv4::TCP_RTO_MAX_MS.load(Ordering::Relaxed),
+                    ms => ms,
+                };
+                write_u32(buf, ms)
+            }
+            (IPPROTO_TCP, TCP_RTO_MIN_US) => {
+                let us = match opts.tcp_rto_min_us {
+                    0 => narf_lib::sysctl::ipv4::TCP_RTO_MIN_US.load(Ordering::Relaxed),
+                    us => us,
+                };
+                write_u32(buf, us)
+            }
             (IPPROTO_TCP, TCP_LINGER2) => write_u32(buf, opts.tcp_linger2 as u32),
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),

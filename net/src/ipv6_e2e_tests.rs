@@ -3362,9 +3362,11 @@ impl Drop for Routed {
 
 /// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
 /// on its way makes the connection send it again in segments that fit; one
-/// that quotes another sequence number changes nothing.
+/// that quotes another sequence number changes nothing. The loss is no sign of
+/// congestion (`tcp_simple_retransmit`).
 fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
     use crate::tcp::core::{self as tcp, ConnectStatus};
+    use crate::tcp::recovery::CaState;
     let hosts = Routed::new("v6e2e-pmtu-tcp");
     let Ok(id) = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default()) else {
         return TestResult::Fail("setup: connect failed");
@@ -3438,6 +3440,7 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
         if !segments(&drain_v6()).is_empty() || ipv6_stack::path_mtus_held_in(0) != 0 {
             return Err("a message that is not to be believed set the path MTU");
         }
+        let window = tcp::__with_tcb(id, |t| t.cong.cwnd / t.cong.mss).unwrap_or(0);
         hosts.too_big(1300, &sent[0][ETH_HDR_LEN..]);
         let again = segments(&drain_v6());
         if again != [(first, 1240), (first.wrapping_add(1240), 760)] {
@@ -3445,6 +3448,24 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
         }
         if ipv6_stack::path_mtu_to(0, &hosts.remote).map(|(mtu, _)| mtu) != Some(1300) {
             return Err("the path MTU is not known to the next connection");
+        }
+        let after = tcp::__with_tcb(id, |t| {
+            (
+                t.loss.ca_state,
+                t.rto_count,
+                t.loss.undo_marker,
+                t.cong.cwnd / t.cong.mss,
+                t.snd_nxt.wrapping_sub(first),
+            )
+        });
+        if window == 0 || after != Some((CaState::Loss, 0, None, window, 2000)) {
+            return Err("want the Loss state with the window as it was and no timeout");
+        }
+        // What was resent in a size that is too large again is lost again.
+        hosts.too_big(1280, &sent[0][ETH_HDR_LEN..]);
+        let again = segments(&drain_v6());
+        if again != [(first, 1220), (first.wrapping_add(1220), 780)] {
+            return Err("a second Packet Too Big did not resend what is too large");
         }
         Ok(())
     })();

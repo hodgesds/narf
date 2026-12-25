@@ -2276,8 +2276,11 @@ no echo replies, and
 reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
 destinations per namespace; the oldest makes room. An IPv6 TCP connection
-sends segments that fit it and its device's MTU, and sends those on their way
-again in the new size without counting a timeout (`tcp_v6_mtu_reduced`).
+sends segments that fit it and its device's MTU. Of those on their way it sends
+the ones that were longer again in the new size (`tcp_v6_mtu_reduced`): the
+connection is in the Loss state then, but with its window unchanged in segments,
+without an undo and without counting a timeout (`tcp_simple_retransmit`). A
+message whose MTU does not make its segments smaller changes nothing.
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -2330,7 +2333,9 @@ RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
 stack does not track are omitted and the socket ABI reports them as zero.
 Per-TCB transport controls are effective, not passive metadata:
-`TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline;
+`TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline
+(0, a socket that never set it, takes `net.ipv4.tcp_syn_retries`);
+`TCP_RTO_MAX_MS` / `TCP_RTO_MIN_US` bound the retransmission timeout;
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
@@ -3014,11 +3019,12 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
   outstanding.
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
-  the mark: `snd_nxt`, the send-buffer offset and `snd_high` return to the
-  segment's start, nothing enters the retransmit queue, no timer is armed and
-  the acknowledgement it carried stays owed. The connection registers on its
-  queue (`TxQueue::wait`) and stops. `Err(Dropped)` is treated as sent and
-  lost, as on an egress without the contract.
+  the mark: `snd_nxt` and the send-buffer offset return to the segment's
+  start, nothing enters the retransmit queue, no timer is armed and the
+  acknowledgement it carried stays owed. The connection registers on its
+  queue (`TxQueue::wait`) and stops. `Err(Dropped)` undoes the mark as well
+  and enters CWR; the next ACK sends the segment, or with nothing in flight
+  the probe timer.
 - `TxQueue::run_wakeups` resumes waiters once per wake (`tcp::core::tx_resume`).
   A connection that has waited `TX_WAIT_PROBE_NS` (10 ms) without a wake
   offers its segment again from the TCP timer tick.
@@ -3101,7 +3107,7 @@ hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
 `try_xmit_requeue` on the picked queue). If the device refuses it there and
 has not stopped its queue: a pure ACK stays owed and is retried from the
 delayed-ACK timer (`__tcp_send_ack`'s fallback); an RTO retransmission is
-retried after `min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast
+retried after `TCP_RESOURCE_PROBE_INTERVAL` (500 ms); SYN, FIN and fast
 retransmissions are covered by their retransmission timers; RST and non-TCP
 frames are dropped and counted. A refusal from a driver that stopped its
 queue is requeued in the qdisc (`dev_requeue_skb`). A run of the qdisc that
@@ -3140,11 +3146,114 @@ neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
 
-A TCP connection's retransmission limit counts consecutive timeouts without
-an advancing acknowledgment. An ACK that advances `SND.UNA` renews the retry
-budget, including when it acknowledges retransmitted data. The backed-off
-timer interval remains in effect until a usable RTT measurement arrives
-(RFC 6298 §3 and §5).
+### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
+
+The estimator is `tcp_rtt_estimator`: `RTO = SRTT + rttvar`, where `rttvar`
+follows four mean deviations up at once, comes down a quarter of the way per
+round trip and never goes under `tcp_rto_min_us` (200 ms). So the timeout is
+at least 200 ms above the round-trip time. Back-off doubles it up to
+`tcp_rto_max_ms` (120 s) and lasts until a usable RTT measurement arrives.
+
+`tcp_retransmit_timer` / `tcp_write_timeout` decide when to give up. The
+limits are times, not counts: a connection ends when its first unanswered
+retransmission is as old as `tcp_retries2` (15) retransmissions would take
+starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
+for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
+brought forward to it. After `tcp_retries1` (3) the route is looked up again
+and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
+up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+`tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
+that back off, and no more time than the latter take from the first SYN on; a
+SYN-ACK gets `tcp_synack_retries` (5). A handshake that
+resent its SYN starts with an unreduced `ssthresh`, and with a timeout of 3 s
+if no round trip could be measured.
+
+A connection has one transmit timer (`icsk_pending`, `recovery::XmitTimer`):
+the timeout, the tail loss probe and the RACK reordering window replace each
+other. The first segment in flight starts the timeout, later ones leave it.
+With SACK and `tcp_early_retrans` 3 or 4, and outside recovery, the probe
+replaces it (`tcp_schedule_loss_probe`): `2 * SRTT + 2 ms`, or
+`+ tcp_rto_min_us` for a lone segment, at most the time the timeout has left.
+`tcp_send_loss_probe` sends the next segment of new data if the peer's window
+takes it, whatever the congestion window and Nagle say, else the last segment
+sent, and never bytes that were not sent before. One probe is outstanding at
+a time; an ACK past the probed data without a D-SACK for it shows that the
+probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
+
+Congestion states are Linux's (`recovery::CaState`, reported as
+`tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and
+`tcp_fastretrans_alert` moves between them. The sender remembers every range
+the peer SACKed, at most 128, until SND.UNA passes it. The window comes down
+over a round trip (`tcp_cwnd_reduction`), to 717/1024 with CUBIC and to a half
+with NewReno. Past the threshold CUBIC opens it by at most half of what is
+acknowledged (`bictcp_update`).
+
+Every outstanding segment carries Linux's marks (`retransmit::OutSeg`: SACKed,
+lost, resent, ever resent). `recovery::in_flight` is `tcp_packets_in_flight`:
+what is sent, less what is SACKed or lost, and what was resent. Losses are
+found in three ways, and `tcp_xmit_retransmit_queue` then resends what is
+lost, oldest first, as far as the congestion window allows, ahead of new data.
+`SND.NXT` never goes back.
+
+Past 256 records, segments sent within an eighth of a round trip share one, up
+to 64 KiB, as they share an skb in Linux; past 1024 records all do. Such a
+record gives no RTT sample. RACK counts its age from the newest segment and the
+round trip of a delivered part from the oldest, so it never finds a loss early.
+
+- With SACK, RACK (`tcp_rack_detect_loss`): a segment is lost when one sent
+  after it arrived and it has been out for the round trip of the last
+  delivered segment and a reordering window. Each segment is judged by its own
+  age, resent ones too. The window is a quarter of the least round trip, one
+  step more after a D-SACK, and nothing in recovery or with `tcp_reordering`
+  (3) segments SACKed unless the connection has seen reordering. The timer runs
+  until the last segment that is only late is overdue. `tcp_recovery` bit 2
+  keeps the window fixed, bit 4 leaves the SACK count out.
+- Without SACK, as many duplicate ACKs as `tcp_reordering`, and then every ACK
+  that does not end the recovery, condemn the oldest segment
+  (`tcp_newreno_mark_lost`). Each duplicate ACK takes one segment out of
+  flight.
+- A timeout condemns everything not SACKed, except what RACK would call recent
+  (`tcp_timeout_mark_lost`). If the oldest segment was SACKed the receiver has
+  dropped what it held, and all of it counts as lost.
+
+A segment that is still in the transmit queue of its device is not resent
+(`skb_still_in_host_queue`); the connection goes on when the device has sent
+some of what it holds. A device without `TxBackpressure` does not tell. The
+bytes are counted for the connection, not for each segment, so a second after a
+segment was given to the device it counts as sent.
+
+A segment the local queue or device drops puts the connection in CWR
+(`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
+It was not sent: new data stays unsent and a retransmission stays to be
+resent, until the next ACK, or with nothing in flight the probe timer. A device
+that is down or has no carrier is no such case (`noop_qdisc`, `NET_XMIT_CN`):
+the segment counts as sent and is repaired with back-off.
+
+With `tcp_frto` the sender first tests after a timeout whether it was
+spurious (`tcp_process_loss`): the first ACK that advances is answered with
+new data, and an ACK of data that was never resent ends the recovery. That,
+an echoed timestamp from before the retransmission, or a D-SACK for every
+retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
+
+The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
+`tcp_dsack` is 0: data below `RCV.NXT`, or the first range held out of order
+that a segment overlaps. It is the first SACK block of the next segment sent,
+and of no other. The blocks after it are ranges the receive buffer holds; data
+dropped for want of a window is not SACKed. The ACK for data that fills a gap,
+or part of one, is not delayed.
+
+`tcp::mib` counts these events per network namespace under Linux's names;
+`/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
+counts nothing.
+
+When the peer closes its window over data in flight, the retransmissions are
+its window probes: they back off, count as no timeout, and end the connection
+only after `2 * tcp_rto_max_ms` without any ACK. With nothing in flight the
+probe timer asks for the window (`tcp_probe_timer`): after one timeout, at
+least 200 ms, then after twice that and so on up to `tcp_rto_max_ms`. Any ACK
+starts the count again; `tcp_retries2` probes without one, the orphan's limit,
+or `TCP_USER_TIMEOUT` since the first probe end the connection. If data fits
+the window when the timer fires, the data is the probe (`tcp_write_wakeup`).
 
 ### Receive batches
 
