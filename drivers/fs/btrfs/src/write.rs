@@ -8675,6 +8675,7 @@ async fn create_node<B: BlockDevice + 'static>(
         gid: spec.gid,
         nlink: 1,
         rdev: spec.rdev,
+        flags: 0,
         // `inode_item` stamps all four timespecs with the parent's mtime.
         atime_sec: ptime_sec,
         atime_nsec: ptime_nsec,

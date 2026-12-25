@@ -2540,6 +2540,7 @@ fn release_closed(task: u64, file: ClosedFile) {
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);
+    crate::perf_event::note_close(&file.ops);
     // `__fput` drops the description's locks before it calls `->release`, and
     // the mount last (`mntput`): the shutdown of its superblock has to find an
     // inode that this was the last file of.

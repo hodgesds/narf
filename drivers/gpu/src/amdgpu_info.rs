@@ -1077,16 +1077,16 @@ fn dispatch_query(
         }
         (uapi::AMDGPU_INFO_VRAM_LOST_COUNTER, Some(_)) => {
             let snap = snapshot().ok_or(FsError::NotFound)?;
-            let count = if answers_navi22(&snap) {
-                crate::amdgpu_navi22_recovery::recoveries()
-            } else if rdna4(&snap).is_some() {
-                crate::amdgpu_navi48_platform::recoveries()
-            } else if crate::amdgpu_info_phoenix::is_phoenix(&snap) {
-                crate::amdgpu_platform::recoveries()
-            } else {
+            if !answers_navi22(&snap)
+                && rdna4(&snap).is_none()
+                && !crate::amdgpu_info_phoenix::is_phoenix(&snap)
+            {
                 return Err(FsError::InvalidData);
-            };
-            (count as u32).to_le_bytes().to_vec()
+            }
+            // The counter that QUERY_STATE2's VRAMLOST goes by.
+            (crate::amdgpu_ctx::vram_losses() as u32)
+                .to_le_bytes()
+                .to_vec()
         }
         // The open's card's client VRAM heap, where it has one. RDNA2's
         // snapshot fallback cannot account for the native owner's reserved

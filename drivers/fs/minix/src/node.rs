@@ -127,6 +127,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             mtime_ns: inode.map_or(0, |i| i.mtime_ns().into()),
             has_times: inode.is_some(),
             tracked: inode.is_some(),
+            ..Default::default()
         }
     }
 
