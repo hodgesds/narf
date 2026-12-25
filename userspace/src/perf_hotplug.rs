@@ -8,20 +8,27 @@
 //! ones until it runs again. A CPU that is unplugged, which includes the
 //! secondary CPUs in a suspend to RAM or to disk, also loses its events for
 //! good, as in Linux: they are off, stay in no context, and keep their count.
-//! An event of a task only waits for its task to run elsewhere.
+//! Only where another CPU has the same counters, as those of a package or of a
+//! memory controller, do the events go on there. An event of a task only waits
+//! for its task to run elsewhere.
 //!
 //! What a CPU keeps in its registers does not have to last. Its first sampling
 //! event after it came back routes the overflow interrupt again, and each event
-//! writes all of a counter when it goes on it. The debug registers are loaded
-//! again as soon as it runs.
+//! writes all of a counter when it goes on it, with the filter of the branch
+//! records or the interrupt entry of an IBS unit if it has one. The debug
+//! registers are loaded again as soon as it runs.
 //!
 //! # Linux references (GPL-2.0-or-later)
 //!
 //! - `kernel/events/core.c`: `perf_event_init_cpu`, `perf_event_exit_cpu`,
 //!   `perf_event_exit_cpu_context`, `__perf_event_exit_context`,
-//!   `__perf_remove_from_context`, `perf_group_detach`.
+//!   `__perf_remove_from_context`, `perf_group_detach`,
+//!   `perf_event_clear_cpumask`, `perf_pmu_migrate_context`.
 //! - `arch/x86/events/core.c`: `x86_pmu_dying_cpu`, `x86_pmu_starting_cpu`,
 //!   `perf_events_lapic_init`.
+//! - `arch/x86/events/amd/ibs.c`: `x86_pmu_amd_ibs_starting_cpu`,
+//!   `perf_ibs_resume`.
+//! - `arch/x86/events/amd/uncore.c`: `amd_uncore_ctx_move`.
 //! - `arch/x86/kernel/hw_breakpoint.c`: `hw_breakpoint_restore`.
 //! - `drivers/perf/arm_pmu.c`: `cpu_pm_pmu_notify`, `arm_perf_starting_cpu`.
 
@@ -49,9 +56,64 @@ fn next_event(list: EventList, after: u64) -> Option<Arc<PerfEventFile>> {
         .find_map(|(_, event)| event.upgrade())
 }
 
+/// Whether the events of the group of `event` go on elsewhere when `cpu`, whose
+/// events they are, is unplugged: the CPU that has the same counters.
+#[cfg(target_arch = "x86_64")]
+fn successor(event: &PerfEventFile, cpu: usize) -> Option<usize> {
+    let leader = event.leader_event().unwrap_or(event);
+    let members = leader.member_files();
+    core::iter::once(leader)
+        .chain(members.iter().filter_map(as_perf_event))
+        .filter_map(PerfEventFile::registered_pmu)
+        .find_map(|type_id| pmus::another_cpu_of(type_id, cpu))
+}
+
+/// Every counter of arm64 is one CPU's own.
+#[cfg(not(target_arch = "x86_64"))]
+fn successor(_: &PerfEventFile, _: usize) -> Option<usize> {
+    None
+}
+
+/// `perf_pmu_migrate_context`: the events left to `cpu`, which has no counters
+/// any more, are those of its [`successor`]s from here on.
+#[cfg(target_arch = "x86_64")]
+fn migrate_events(cpu: usize) {
+    let mut last = 0;
+    while let Some(event) = next_event(EventList::Cpu(cpu), last) {
+        last = event.id;
+        let Some(to) = successor(&event, cpu) else {
+            // The group has changed since.
+            event.detach();
+            continue;
+        };
+        move_group(&event, cpu, to);
+    }
+}
+
+/// `perf_event_remove_from_context` and `perf_pmu_install_group`: the group of
+/// the leader `event`, which counts on `cpu`, counts on `to` instead.
+#[cfg(target_arch = "x86_64")]
+fn move_group(event: &PerfEventFile, cpu: usize, to: usize) {
+    let members = event.member_files();
+    // "Re-instate events in 2 passes": the leader last.
+    let group = (members.iter().filter_map(as_perf_event)).chain(core::iter::once(event));
+    for event in group {
+        // A software event counts what happens on its CPU, by itself.
+        let counts = !event.is_slot_event() && event.enabled.load(Ordering::Acquire);
+        if counts {
+            event.stop_counting();
+        }
+        PERF_EVENT_REGISTRY.lock().move_to_cpu(event.id, cpu, to);
+        if counts && event.wanted.load(Ordering::Acquire) {
+            let _ = event.start_counting();
+        }
+    }
+    perf_mux_kick(to);
+}
+
 /// `perf_event_exit_cpu`, on any CPU: `cpu` is about to stop, but still takes
-/// interrupts. With `unplug` its own events and those of its cgroups end;
-/// without, they go on after [`up`].
+/// interrupts. With `unplug` its own events and those of its cgroups end, but
+/// for those that have a [`successor`]; without, they go on after [`up`].
 fn down(cpu: usize, unplug: bool) {
     if cpu >= narf_lib::percpu::MAX_CPUS {
         return;
@@ -66,12 +128,21 @@ fn down(cpu: usize, unplug: bool) {
             let mut last = 0;
             while let Some(event) = next_event(list, last) {
                 last = event.id;
-                event.detach();
+                if successor(&event, cpu).is_none() {
+                    event.detach();
+                }
             }
         }
     }
     // One that is off already has nothing to leave.
     let _ = cross_cpu::cpu_function_call(cpu, leave_counters, 0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        pmus::stop_updates(cpu);
+        if unplug {
+            migrate_events(cpu);
+        }
+    }
     breakpoint::on_cpu_down(cpu);
     // Whoever was about to start the timer has done it by the time this has the
     // lock, and from then on nobody does.
@@ -149,6 +220,20 @@ pub(crate) fn cpu_down_for_test(cpu: usize, unplug: bool) {
 #[cfg(feature = "kernel-test")]
 pub(crate) fn cpu_up_for_test(cpu: usize) {
     up(cpu);
+}
+
+/// The leader `fd_num`, an event of a CPU, goes on at `to` with its group.
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+pub(crate) fn move_event_for_test(fd_num: u32, to: usize) -> bool {
+    let file = fd::with_table(current_task_id(), |table| {
+        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+    })
+    .flatten();
+    let Some(event) = file.as_ref().and_then(as_perf_event) else {
+        return false;
+    };
+    move_group(event, event.target_cpu() as usize, to);
+    true
 }
 
 #[cfg(feature = "kernel-test")]

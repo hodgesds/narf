@@ -2362,6 +2362,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 }
             }
         }
+        // `trace_page_fault_entries`. Not on a stack that has run out.
+        if from_user {
+            narf_lib::tracepoint::page_fault_user(cr2, frame.rip, ec);
+        } else {
+            narf_lib::tracepoint::page_fault_kernel(cr2, frame.rip, ec);
+        }
 
         // DIAG (stall-watchdog): detect a fault LOOP — the same CPU faulting on
         // the same (rip, cr2) repeatedly means the fault handler "resolves" it

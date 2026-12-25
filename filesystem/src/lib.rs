@@ -106,7 +106,6 @@ pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
 pub mod dynamic_debug;
-pub mod dynamic_events;
 pub mod efivarfs;
 pub mod fifo;
 pub mod fileattr;
@@ -152,6 +151,7 @@ pub mod swapfile;
 pub mod sync_all;
 pub mod sysfs;
 mod tmpfs_mpol;
+pub mod tracefs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
@@ -234,9 +234,9 @@ pub use posix_acl::{
 pub use sysfs::{
     class_device_register, class_device_unregister, class_register, get_or_create_child, get_root,
     install_net_snapshot_hook, install_sriov_hook, kobject_add_attr, kobject_add_bin_attr,
-    kobject_add_uevent_attr, kobject_add_writable_attr, kobject_emit_uevent, sync_net_iface,
-    sysfs_root, unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject, NetDuplex,
-    NetIfaceInfo, NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
+    kobject_add_uevent_attr, kobject_add_writable_attr, kobject_emit_uevent, publish_perf_pmu,
+    sync_net_iface, sysfs_root, unpublish_net_iface, AttrShow, AttrStore, BinAttrRead, Kobject,
+    NetDuplex, NetIfaceInfo, NetIfaceStats, NetPciParent, SysFs, SysKobjDir,
 };
 #[cfg(target_arch = "x86_64")]
 pub use sysfs::{install_perf_rdpmc_hooks, PerfRdpmcHooks};
@@ -1183,8 +1183,8 @@ pub enum FsError {
     Interrupted,
     /// A signal of the calling task, or the freezer, ended an interruptible
     /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
-    /// `read(2)` family runs the call again after the freeze and after a
-    /// handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
+    /// `read(2)` family and `ioctl(2)` run the call again after the freeze and
+    /// after a handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
     /// to `EINTR` where a call cannot be run again, as in Linux's
     /// `aio_rw_done`.
     Restart,
@@ -3063,6 +3063,15 @@ pub trait FileOps: Send + Sync {
     /// does nothing. A wrapper of another file asks that file.
     fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
         None
+    }
+
+    /// `mapping_map_writable`: the counterpart for a file that can refuse
+    /// writable shared mappings for good, as a sealed memfd does. Asked for a
+    /// `MAP_SHARED` mapping of demand-faulted pages that a store may reach now
+    /// or after an `mprotect`. An error refuses the `mmap`; what `Ok` returns is
+    /// held for as long as the mapping, a part of it or a forked copy exists.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError> {
+        Ok(None)
     }
 
     /// What a `MAP_SHARED` `mmap(2)` of `len` bytes at `offset` waits for

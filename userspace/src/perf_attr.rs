@@ -11,6 +11,7 @@
 //!   `perf_event_open` before `get_unused_fd_flags` and those of
 //!   `perf_event_alloc` before `perf_init_event`
 
+use super::branches::pmu_has;
 use super::{max_sample_rate, PERF_FORMAT_SUPPORTED};
 use crate::errno::*;
 use crate::handlers::{capable, capable_over_task, copy_from_user, copy_to_user};
@@ -325,11 +326,11 @@ pub(super) fn check_alloc(
 }
 
 /// What the PMUs that are not of the CPU's counters refuse, and what
-/// `perf_try_init_event` does for all of them: no NARF PMU records branches,
-/// and none but arm64's samples registers past the 32 ordinary ones
+/// `perf_try_init_event` does for all of them: only a CPU's own PMU can record
+/// branches, and none but arm64's samples registers past the 32 ordinary ones
 /// (`PERF_PMU_CAP_EXTENDED_REGS`).
 pub(super) fn check_sampled_state(attr: &PerfEventAttr) -> Result<(), i64> {
-    if attr.sample_type & PERF_SAMPLE_BRANCH_STACK != 0 {
+    if !pmu_has(attr) {
         return Err(EOPNOTSUPP);
     }
     #[cfg(target_arch = "x86_64")]

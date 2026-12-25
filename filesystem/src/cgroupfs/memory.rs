@@ -54,8 +54,8 @@
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (what a `KernelCharge` holds, and the pid-keyed BPF-map and zswap-payload
-//!   charges). With no per-cgroup
+//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges).
+//!   With no per-cgroup
 //!   LRU aging every page reads as active. Keys NARF does not track per
 //!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
 //!   counters) read `0`, in Linux's order.
@@ -1593,7 +1593,7 @@ impl MemoryState {
         let file = file_only + shmem;
         let current = self.current.load(Ordering::Acquire);
         // What is charged but is not a user page: what a `KernelCharge` holds
-        // and the pid-keyed charges (BPF maps, zswap payloads). Linux counts
+        // and the pid-keyed charges (zswap payloads). Linux counts
         // such charges as kernel memory.
         let kernel = current.saturating_sub(anon + file);
         let mut s = String::new();
