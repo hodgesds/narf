@@ -18,6 +18,8 @@ use super::{FuseConnection, FuseInode};
 /// The most names that one connection keeps, as many as the dentry cache is made
 /// for: the least recently used go first.
 const MAX_ENTRIES: usize = 16384;
+/// And the most bytes of all these names. Reclaim cannot take them back.
+const MAX_NAME_BYTES: usize = MAX_ENTRIES * 128;
 
 /// A directory's node and a name in it.
 type Name = (u64, String);
@@ -37,13 +39,15 @@ struct Entry {
 
 /// Entries that left the cache. The last use of a node takes locks, so they go
 /// off the lock of the cache.
-type Gone = [Option<Entry>; 2];
+type Gone = Vec<Entry>;
 
 #[derive(Default)]
 pub(super) struct EntryCache {
     entries: BTreeMap<Name, Entry>,
     /// The names in the order of their last use.
     ages: BTreeMap<u64, Name>,
+    /// Of the names in `entries`.
+    bytes: usize,
     last_stamp: u64,
     /// Counts what makes an answer that is on its way out of date.
     changes: u64,
@@ -53,20 +57,25 @@ impl EntryCache {
     fn remove(&mut self, name: &Name) -> Option<Entry> {
         let entry = self.entries.remove(name)?;
         self.ages.remove(&entry.stamp);
+        self.bytes -= name.1.len();
         Some(entry)
     }
 
     fn insert(&mut self, name: Name, mut entry: Entry) -> Gone {
-        let old = self.remove(&name);
-        let oldest = match self.entries.len() >= MAX_ENTRIES {
-            true => (self.ages.pop_first()).and_then(|(_, oldest)| self.entries.remove(&oldest)),
-            false => None,
-        };
+        let mut gone: Gone = self.remove(&name).into_iter().collect();
+        self.bytes += name.1.len();
+        while self.entries.len() >= MAX_ENTRIES || self.bytes > MAX_NAME_BYTES {
+            let Some((_, oldest)) = self.ages.pop_first() else {
+                break;
+            };
+            self.bytes -= oldest.1.len();
+            gone.extend(self.entries.remove(&oldest));
+        }
         self.last_stamp += 1;
         entry.stamp = self.last_stamp;
         self.ages.insert(entry.stamp, name.clone());
         self.entries.insert(name, entry);
-        [old, oldest]
+        gone
     }
 
     fn touch(&mut self, name: &Name) {
@@ -92,6 +101,7 @@ impl FuseConnection {
             let mut cache = self.entries.lock();
             cache.changes += 1;
             cache.ages.clear();
+            cache.bytes = 0;
             core::mem::take(&mut cache.entries)
         };
         drop(gone);
@@ -177,7 +187,7 @@ impl FuseInode {
         let kept = valid != 0 && self.conn.mounts.load(Ordering::Acquire) != 0;
         let gone = match kept {
             true => cache.insert(key, entry),
-            false => [cache.remove(&key), Some(entry)],
+            false => cache.remove(&key).into_iter().chain([entry]).collect(),
         };
         drop(cache);
         drop(gone);
@@ -221,7 +231,7 @@ impl FuseInode {
                 gone
             }
             None => {
-                let gone = [cache.remove(&new_key), None];
+                let gone: Gone = cache.remove(&new_key).into_iter().collect();
                 drop(cache);
                 gone
             }

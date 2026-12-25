@@ -103,6 +103,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
     self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
@@ -808,21 +809,85 @@ fn mkclean_hook() -> Option<fn(usize, u64, u64)> {
 /// with its byte offset in the file `anchor`, out of every user mapping.
 static UNMAP_HOOK: AtomicUsize = AtomicUsize::new(0);
 
+/// `hook(anchor, pages)` of [`install_unmap_hook`].
+pub type UnmapHook = fn(anchor: usize, pages: &[(u64, u64)]);
+
 /// Install the reverse-map walk [`FileMapping::invalidate_range`] and
 /// [`FileMapping::truncate_range`] take pages away from user mappings with, so
 /// that the next access faults them in again. `hook(anchor, pages)` is as
 /// [`install_mkclean_hook`]'s, with the offsets and frames of several pages.
-pub fn install_unmap_hook(hook: fn(anchor: usize, pages: &[(u64, u64)])) {
+pub fn install_unmap_hook(hook: UnmapHook) {
     UNMAP_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// The tracked owner of mapped frame `phys`, if it has one: its mapping, its
-/// file page and the folio the registry knows it by.
-fn mapped_owner(phys: u64) -> Option<(FileMapping, u64, Weak<CacheFolio>)> {
+fn unmap_hook() -> Option<UnmapHook> {
+    let raw = UNMAP_HOOK.load(Ordering::Acquire);
+    // SAFETY: the slot is 0 or holds an `UnmapHook`.
+    (raw != 0).then(|| unsafe { core::mem::transmute::<usize, UnmapHook>(raw) })
+}
+
+/// Install `hook`, or none, and return the one it replaces (tests).
+#[doc(hidden)]
+pub fn __swap_unmap_hook(hook: Option<UnmapHook>) -> Option<UnmapHook> {
+    let old = unmap_hook();
+    UNMAP_HOOK.store(hook.map_or(0, |hook| hook as usize), Ordering::Release);
+    old
+}
+
+/// The frames that a store found in a user mapping after they had left the
+/// cache, for [`unmap_orphans`]: the anchor, the byte offset in the file, and the
+/// frame.
+static ORPHANS: IrqSafeSpinLock<Vec<(usize, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static ORPHAN_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(unmap_orphans));
+
+/// Have frame `phys`, page `page` of the file `anchor`, taken out of the user
+/// mappings soon. Called with an address-space lock held, which the reverse-map
+/// walk takes itself.
+fn unmap_orphan(anchor: usize, page: u64, phys: u64) {
+    if unmap_hook().is_none() {
+        return;
+    }
+    let orphan = (anchor, page * PAGE_SIZE as u64, phys);
+    {
+        let mut orphans = ORPHANS.lock();
+        if !orphans.contains(&orphan) {
+            orphans.push(orphan);
+        }
+    }
+    // SAFETY: the work is a static.
+    unsafe { workqueue::queue_work(workqueue::system_unbound_wq(), &ORPHAN_WORK) };
+}
+
+fn unmap_orphans(_: WorkRef) {
+    let orphans = core::mem::take(&mut *ORPHANS.lock());
+    let Some(hook) = unmap_hook() else {
+        return;
+    };
+    for (anchor, offset, phys) in orphans {
+        hook(anchor, &[(offset, phys)]);
+    }
+}
+
+/// What the registry knows of a tracked mapped frame.
+struct TrackedFrame {
+    mapping: FileMapping,
+    /// The file page.
+    page: u64,
+    anchor: usize,
+    folio: Weak<CacheFolio>,
+}
+
+/// The tracked owner of mapped frame `phys`, if it has one.
+fn mapped_owner(phys: u64) -> Option<TrackedFrame> {
     let mapped = MAPPED_FILE_FOLIOS.lock();
     let entry = mapped.get(&(phys & !(PAGE_SIZE as u64 - 1)))?;
     let owner = entry.owner.as_ref()?;
-    Some((owner.mapping.clone(), owner.page, entry.folio.clone()))
+    Some(TrackedFrame {
+        mapping: owner.mapping.clone(),
+        page: owner.page,
+        anchor: owner.anchor,
+        folio: entry.folio.clone(),
+    })
 }
 
 /// May a PTE that maps frame `phys` in a writable shared mapping carry the
@@ -831,18 +896,17 @@ fn mapped_owner(phys: u64) -> Option<(FileMapping, u64, Weak<CacheFolio>)> {
 /// a page offered through [`FileMapping::mmap_frame`] of a mapping with
 /// writeback, so not this cache's to restrict.
 ///
+/// A folio that is not in the cache any more is not to be stored to: nobody
+/// would write that back. [`mapped_folio_write_fault`] has it unmapped.
+///
 /// Called by the memory crate's `write_enabled` hook with an address-space
 /// lock held: it takes only this crate's spinlocks.
 pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
-    let (mapping, page, folio) = mapped_owner(phys)?;
-    // A folio no longer in the cache (truncated away under the mapping) has
-    // no writeback to keep honest.
-    Some(
-        mapping
-            .cache
-            .folio_dirty(mapping.key(page), &folio)
-            .unwrap_or(true),
-    )
+    let owner = mapped_owner(phys)?;
+    let key = owner.mapping.key(owner.page);
+    let dirty = owner.mapping.cache.folio_dirty(key, &owner.folio);
+    // Without the hook nothing could take it out of the mappings.
+    Some(dirty.unwrap_or_else(|| unmap_hook().is_none()))
 }
 
 /// A store hit a read-only PTE that maps frame `phys` in a writable shared
@@ -857,13 +921,21 @@ pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
 /// lock held: it takes only spinlocks and never waits, so unlike Linux
 /// `fault_dirty_shared_page` it does not throttle the dirtier.
 pub fn mapped_folio_write_fault(phys: u64) -> bool {
-    let Some((mapping, page, folio)) = mapped_owner(phys) else {
+    let Some(owner) = mapped_owner(phys) else {
         return false;
     };
+    let mapping = &owner.mapping;
     if (mapping.host()).is_some_and(|host| host.refuses_mapped_stores()) {
         return false;
     }
-    mapping.dirty_folio(page, Some(&folio));
+    if !mapping.dirty_folio(owner.page, Some(&owner.folio)) {
+        // Taken out of the cache under the mapping (`do_page_mkwrite` sees
+        // another `folio->mapping` and has the access made again). The PTE stays
+        // read-only until the frame is unmapped, and the next fault finds the
+        // page that the file has now.
+        unmap_orphan(owner.anchor, owner.page, phys & !(PAGE_SIZE as u64 - 1));
+        return true;
+    }
     // A store through the mapping changed the file's data without
     // `write(2)`: Linux `page_mkwrite` updates the times. The hook runs
     // in fault context (spinlocks only); the filesystem persists the
@@ -2553,6 +2625,13 @@ impl FileMapping {
         self.dirty_folio(page, None)
     }
 
+    /// [`Self::mark_dirty`] of the page `folio`, if it is still the one in the
+    /// cache: `false` if another one took its place, which does not have what was
+    /// written to this one.
+    pub fn mark_folio_dirty(&self, folio: &FileFolio) -> bool {
+        self.dirty_folio(folio.page, Some(&Arc::downgrade(&folio.data)))
+    }
+
     /// [`Self::mark_dirty`], restricted with `same` to one particular folio.
     fn dirty_folio(&self, page: u64, same: Option<&Weak<CacheFolio>>) -> bool {
         match self.cache.set_dirty(self.key(page), same) {
@@ -2681,10 +2760,9 @@ impl FileMapping {
     /// Take `folios`, which are out of the cache, away from user mappings. Call
     /// it without a spinlock.
     fn unmap_folios(folios: &[(u64, Arc<CacheFolio>)]) {
-        let raw = UNMAP_HOOK.load(Ordering::Acquire);
-        if raw == 0 || folios.is_empty() {
+        let Some(hook) = unmap_hook().filter(|_| !folios.is_empty()) else {
             return;
-        }
+        };
         let mut anchor = None;
         let mut pages = Vec::new();
         for (page, folio) in folios {
@@ -2700,9 +2778,6 @@ impl FileMapping {
             }
         }
         if let Some(anchor) = anchor {
-            // SAFETY: only `install_unmap_hook` stores here, a function of this
-            // type.
-            let hook = unsafe { core::mem::transmute::<usize, fn(usize, &[(u64, u64)])>(raw) };
             hook(anchor, &pages);
         }
     }

@@ -3880,13 +3880,15 @@ credential instead.
 negotiated `max_stack_depth` for a FUSE connection with passthrough, and one
 more than its deepest layer for an overlay. Passthrough is negotiated only
 with a `max_stack_depth` from 1 to 2 (`FILESYSTEM_MAX_STACK_DEPTH`), fixed by
-the connection's first INIT, and a backing on a filesystem stacked that deep
+the connection's first INIT, and not together with `FUSE_WRITEBACK_CACHE`; a backing on a filesystem stacked that deep
 or deeper is `ELOOP`, so a file never backs itself.
 
 Dropping an initialized `FuseFs` sends exactly one forced `FUSE_DESTROY`
 request with an empty body, retires registered passthrough backings, and
 does not retain an unobserved reply slot. Failed INIT and already-disconnected
-connections do not send DESTROY.
+connections do not send DESTROY. The shutdown of the last superblock ends the
+connection without waiting for the server; only what the last use of a mapped file
+left to be written is brought to it first, or lost with the server.
 
 Every `/dev/fuse` or direct `FuseFs` connection is represented at
 `/sys/fs/fuse/connections/<id>`. Its `waiting` attribute reports queued plus
@@ -3975,7 +3977,8 @@ matching Linux's connection-level timeout behavior.
 - `FUSE_NOTIFY_INVAL_ENTRY` with `FUSE_EXPIRE_ONLY` has the name asked for again and
   keeps what it was until then.
 - `FOPEN_NONSEEKABLE` and `FOPEN_STREAM` make lseek(2), pread(2) and the like
-  `ESPIPE` (`FileOps::positioned`); a stream has no position at all.
+  `ESPIPE` (`FileOps::positioned`, and `DirOps::positioned` for lseek(2) on a
+  directory); a stream has no position at all.
 - `FUSE_SETATTR` names the open file that a change comes through (`FATTR_FH`), for
   a new size the owner of the caller's record locks, and times of this moment as
   such. With `FUSE_HANDLE_KILLPRIV_V2` it, `FUSE_OPEN` and `FUSE_WRITE` say when the
@@ -4267,7 +4270,7 @@ reclaimed like any other). A daemon's notification about any other node is
 
 - `STORE` puts data into the page cache and extends the file (`fuse_notify_store`).
   A page that is not there gets there only whole, or from its start to the end of
-  the file.
+  the file. The answer to a `READ` of the page that is with the daemon then is void.
 - A read goes through the page cache, unless the open has `FOPEN_DIRECT_IO` or
   `O_DIRECT`; those send the lock owner with `FUSE_READ`. What is missing is asked for
   in whole pages, up to `max_pages` and the mount's `max_read` at once. With
@@ -4296,14 +4299,16 @@ reclaimed like any other). A daemon's notification about any other node is
   its page dirty, and the flusher, fsync(2), close(2) and whatever goes around the page
   cache bring such pages to the daemon: `FUSE_WRITE` with `FUSE_WRITE_CACHE`, as many
   successive pages as a request takes and no further than the file goes, in the
-  background and without a caller's ids (`fuse_writepages`). The flusher leaves a
+  background and without a caller's ids (`fuse_writepages`). Pages for whose request there
+  is no memory stay dirty. The flusher leaves a
   congested daemon alone, and sync(2) and syncfs(2) start the writes and do not wait for
   the daemon. An error is for the next fsync(2) or close(2) (`FileOps::flush`, which goes
   on after the first `ENOSYS` to `FUSE_FLUSH` while something is owed). `FUSE_FSYNC` comes
   after the data; its first `ENOSYS` is success from then on. A page that is dirty or on
   its way outlasts an invalidation; a new size waits for those on their way.
   `FileMapping::invalidate_range` and `truncate_range` take pages from user mappings too
-  (`page_cache::install_unmap_hook`).
+  (`page_cache::install_unmap_hook`). A page outside the cache takes no store through a
+  mapping: the access is made again once the page is unmapped, on the one the file has then.
 - With `FUSE_WRITEBACK_CACHE` a write(2) ends in the page cache, but for one that takes
   the set-user-ID bit off with `FUSE_HANDLE_KILLPRIV_V2`; a page that is written in part
   is read first unless it is past the end. The size, `mtime` and `ctime` of a regular file
@@ -4338,8 +4343,8 @@ reclaimed like any other). A daemon's notification about any other node is
   `default_permissions`. Impossible attributes, or those of another type of node, are
   `EIO` and make the inode unusable (`fuse_make_bad`).
 - A name holds for its `entry_valid`, and one that is not there for that of an answer
-  with node 0. The connection keeps up to 16384 of them, the least recently used go
-  first. One that no longer holds is asked for again, and its node stays what it was if
+  with node 0. The connection keeps up to 16384 of them and 2 MiB of names, the least
+  recently used go first. One that no longer holds is asked for again, and its node stays what it was if
   the server says so. An answer that was on its way when a name was invalidated, made or
   removed is used, but not kept.
 - A node id that comes back with another generation or type gets a new inode, and a

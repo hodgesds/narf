@@ -3782,7 +3782,7 @@ pub(crate) fn update_permission(file: &dyn narf_filesystem::FileOps) -> Result<(
     if file.setattr_forced() {
         return Ok(());
     }
-    finish_refresh(file.refresh_attrs(0)).map_err(copy_fs_errno)
+    finish_refresh(file.refresh_mode()).map_err(copy_fs_errno)
 }
 
 /// [`may_open_inode`] by what `ops` shows as its owners, mode and ACL.

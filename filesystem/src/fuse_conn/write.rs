@@ -18,6 +18,7 @@ use narf_lib::mutex::MutexGuard;
 use super::open::{caller_keeps_suidgid, caller_lock_owner, O_APPEND, O_DIRECT};
 use super::{FuseConnection, FuseHandle, FuseInode, EIO, MAX_FILE_SIZE, PAGE, STATX_MODSIZE};
 use crate::fuse::*;
+use crate::killable::killable;
 use crate::page_cache::PageFills;
 use crate::{FsError, PAGE_SIZE};
 
@@ -204,27 +205,35 @@ impl FuseHandle {
         let mut page = offset / PAGE;
         let mut fills: Vec<PageFills> = Vec::new();
         let mut absent: Vec<u64> = Vec::new();
+        let mut killed = false;
         while page * PAGE < end {
             if let Some(folio) = pages.lookup(page) {
                 let (start, part) = part_in(page, offset, data);
                 folio.write(start, part);
             } else if let Some(fill) = pages.start_fills(page, page + 1, 1) {
                 fills.push(fill);
-            } else if pages.wait_fill(page).await || pages.lookup(page).is_some() {
-                // Somebody read it meanwhile.
-                continue;
             } else {
-                absent.push(page);
+                match killable(pages.wait_fill(page)).await {
+                    // Somebody read it meanwhile.
+                    Some(filled) if filled || pages.lookup(page).is_some() => continue,
+                    Some(_) => absent.push(page),
+                    None => {
+                        killed = true;
+                        break;
+                    }
+                }
             }
             page += 1;
         }
         // Not while the server has older data of the pages on its way.
-        pages
-            .wait_writeback_range(offset / PAGE, end.div_ceil(PAGE))
-            .await;
-        let kills = inode.conn.has(FuseInitFlag::HandleKillprivV2) && !caller_keeps_suidgid();
-        let flags = if kills { FUSE_WRITE_KILL_SUIDGID } else { 0 };
-        let taken = self.send_write(offset, data, flags, None).await;
+        let arrived = pages.wait_writeback_range(offset / PAGE, end.div_ceil(PAGE));
+        let taken = if killed || killable(arrived).await.is_none() {
+            Err(FsError::Interrupted)
+        } else {
+            let kills = inode.conn.has(FuseInitFlag::HandleKillprivV2) && !caller_keeps_suidgid();
+            let flags = if kills { FUSE_WRITE_KILL_SUIDGID } else { 0 };
+            self.send_write(offset, data, flags, None).await
+        };
         let written = *taken.as_ref().unwrap_or(&0);
         for fill in fills {
             let at = fill.first() * PAGE;
@@ -378,7 +387,7 @@ impl FuseInode {
     /// `inode_lock`: nobody else changes the file. The direct writes that go on
     /// beside each other end first.
     pub(super) async fn lock(&self) -> Result<MutexGuard<'_, ()>, FsError> {
-        let guard = crate::killable::killable(self.changes.lock())
+        let guard = killable(self.changes.lock())
             .await
             .ok_or(FsError::Interrupted)?;
         let alone = || self.io.lock().parallel == 0;
@@ -400,7 +409,7 @@ impl FuseInode {
             && handle.flags() & O_APPEND == 0
             && !self.io.lock().cached;
         if shares && end <= self.size() {
-            let guard = crate::killable::killable(self.changes.lock())
+            let guard = killable(self.changes.lock())
                 .await
                 .ok_or(FsError::Interrupted)?;
             // Both may have changed during the wait.

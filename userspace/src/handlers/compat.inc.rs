@@ -4128,6 +4128,10 @@ impl narf_filesystem::FileOps for DirFdFile {
         self.dir.admits_caller()
     }
 
+    fn positioned(&self) -> bool {
+        self.dir.positioned()
+    }
+
     fn ino(&self) -> u64 {
         // Forward the backing directory's real inode so fstat(2) on an
         // open dir fd matches a path-based stat of the same directory —

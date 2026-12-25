@@ -2078,6 +2078,12 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// [`Self::refresh_attrs`] ahead of a check of the mode: only what that goes by
+    /// has to hold (`fuse_perm_getattr`).
+    fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.refresh_attrs(0)
+    }
+
     /// Whether a change of the owner or the mode is for the filesystem's server
     /// to allow, which gets it with the caller's ids, and not for the VFS
     /// (`ATTR_FORCE` in `fuse_setattr`). Such a file may also be executed as
@@ -4005,6 +4011,11 @@ pub trait DirOps: Send + Sync {
     /// directory as that open file has it. `None`: there is nothing to do.
     fn open_dir<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
         None
+    }
+
+    /// [`FileOps::positioned`] for an open directory.
+    fn positioned(&self) -> bool {
+        true
     }
 
     /// [`Self::readdir_async`] for an open directory whose per-open state

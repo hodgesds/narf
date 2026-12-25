@@ -428,6 +428,10 @@ impl DirOps for IdmappedDir {
         Some(Box::pin(async move { Ok(self.dir(opened.await?)) }))
     }
 
+    fn positioned(&self) -> bool {
+        self.inner.positioned()
+    }
+
     fn readdir_stream_async<'a>(
         &'a self,
         stream: &'a DirStream,
@@ -868,6 +872,10 @@ impl FileOps for IdmappedFile {
 
     fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
         self.inner.refresh_attrs(flags)
+    }
+
+    fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.inner.refresh_mode()
     }
 
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {

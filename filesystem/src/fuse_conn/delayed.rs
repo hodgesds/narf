@@ -196,7 +196,13 @@ impl FuseInode {
             writeback::filemap_flush_range(host, 0, u64::MAX).await?;
             bdi.start_writeback(WbReason::Background);
             let fewer = || owed() < now || !conn.is_connected();
-            conn.wait_until(&conn.written_wait, &fewer).await?;
+            let written = conn.wait_until(&conn.written_wait, &fewer);
+            // No longer than `MAX_PAUSE` at a time: while other requests fill the
+            // background no write starts, and so none ends either.
+            let deadline = narf_time::Deadline::after_ms(200);
+            if let Ok(ended) = narf_time::timeout(deadline, written).await {
+                ended?;
+            }
         }
     }
 }
@@ -272,8 +278,8 @@ impl FuseHandle {
                 .ok_or(FsError::Interrupted)?;
             folio.write(start, piece);
             inode.grow(offset, piece.len() as u64);
-            // The page may have been invalidated since.
-            if pages.mark_dirty(page) {
+            // The page may have been invalidated since, and read again.
+            if pages.mark_folio_dirty(&folio) {
                 return Ok(());
             }
         }

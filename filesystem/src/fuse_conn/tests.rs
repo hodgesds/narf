@@ -335,6 +335,15 @@ fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
             getattrs.get() == 0 && again.refresh_attrs(AT_STATX_FORCE_SYNC).is_some(),
             "attributes that hold were asked for, or not even where statx wants it",
         )?;
+        let node = conn.ilookup(2).map_err(|_| "no inode")?;
+        node.outdate(STATX_ATIME);
+        let after_read = again.refresh_mode().is_none() && again.refresh_attrs(0).is_some();
+        node.known.lock().stale = 0;
+        drop(node);
+        check(
+            after_read,
+            "a read put the mode out of date, or not the times",
+        )?;
         drop(again);
 
         // The server takes back what it said of a name, of all, and of the node.
@@ -1503,3 +1512,143 @@ fn smoke_fs_fuse_tells_a_server_what_it_asked_for() -> TestResult {
     })
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_tells_a_server_what_it_asked_for);
+
+/// `fuse_notify_store`: what the server stores while a FUSE_READ of the page is
+/// with it counts, and not what that brings.
+fn smoke_fs_fuse_store_outdates_a_read_on_its_way() -> TestResult {
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let file = open_node(&conn, PAGE, 0, FOPEN_KEEP_CACHE)?;
+        let mut data = [0u8; 4];
+        let mut read = file.read(0, &mut data);
+        check(poll_once(read.as_mut()).is_pending(), "a read ended early")?;
+        let (unique, _, size) = next_read(&conn).ok_or("no FUSE_READ")?;
+        let mut store = pod_as_bytes(&FuseNotifyStoreOut {
+            nodeid: 2,
+            offset: 0,
+            size: PAGE as u32,
+            padding: 0,
+        });
+        store.extend(core::iter::repeat_n(2u8, PAGE_SIZE));
+        reply(&conn, 0, FUSE_NOTIFY_STORE, &store).map_err(|_| "the store was refused")?;
+        reply(&conn, unique, 0, &alloc::vec![1; size]).map_err(|_| "no answer")?;
+        check(
+            poll_once(read.as_mut()) == Poll::Ready(Ok(4)),
+            "the read did not end with its answer",
+        )?;
+        drop(read);
+        check(data == [2; 4], "an older answer replaced what was stored")
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_store_outdates_a_read_on_its_way);
+
+/// `fuse_vma_close` and `fuse_conn_destroy`: while the data that the last use of a
+/// file left is on its way to the server, the end of the last superblock does not
+/// end the connection.
+fn smoke_fs_fuse_connection_outlasts_the_last_data() -> TestResult {
+    result((|| {
+        let conn = Arc::new(FuseConnection::new());
+        let file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
+        let fs = FuseFs::new("fuse-last", Arc::clone(&conn));
+        let handle = file
+            .as_any()
+            .and_then(|any| any.downcast_ref::<FuseFile>())
+            .and_then(FuseFile::known_handle)
+            .ok_or("no open file")?;
+        drop(file);
+        let last = writeback::LastWrite::new(handle);
+        fs.kill_sb();
+        drop(fs);
+        check(
+            conn.is_connected(),
+            "the connection ended before the server had the data",
+        )?;
+        let mut sync = Box::pin(conn.request_syncfs());
+        check(
+            poll_once(sync.as_mut()) == Poll::Ready(Err(FsError::NotConnected)),
+            "the shutdown waits for the server",
+        )?;
+        drop(last);
+        check(
+            !conn.is_connected(),
+            "the connection outlasted its last superblock",
+        )
+    })())
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_connection_outlasts_the_last_data
+);
+
+/// `process_init_reply`: a server that takes FUSE_WRITEBACK_CACHE has no
+/// passthrough.
+fn smoke_fs_fuse_writeback_cache_excludes_passthrough() -> TestResult {
+    result((|| {
+        for writeback in [false, true] {
+            let conn = Arc::new(FuseConnection::new());
+            let fs = FuseFs::new("fuse-init", Arc::clone(&conn));
+            let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+                let cache = FuseInitFlag::WritebackCache as u32;
+                (header.opcode == FuseOpcode::Init as u32).then(|| {
+                    Ok(pod_as_bytes(&FuseInitOut {
+                        major: FUSE_KERNEL_VERSION,
+                        minor: FUSE_KERNEL_MINOR_VERSION,
+                        max_readahead: 0,
+                        flags: FuseInitFlag::InitExt as u32 | if writeback { cache } else { 0 },
+                        max_background: 0,
+                        congestion_threshold: 0,
+                        max_write: 4096,
+                        time_gran: 1,
+                        max_pages: 0,
+                        map_alignment: 0,
+                        flags2: (FUSE_PASSTHROUGH >> 32) as u32,
+                        max_stack_depth: 1,
+                        request_timeout: 0,
+                        unused: [0; 11],
+                    }))
+                })
+            };
+            let init = serve(&conn, fs.init(), &server)?;
+            check(init.is_ok(), "the FUSE_INIT failed")?;
+            check(
+                conn.passthrough() != writeback
+                    && conn.has(FuseInitFlag::WritebackCache) == writeback,
+                "FUSE_WRITEBACK_CACHE and passthrough do not exclude each other",
+            )?;
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_writeback_cache_excludes_passthrough
+);
+
+/// `fuse_dir_open`: a directory that the server opens with FOPEN_NONSEEKABLE has
+/// no position to choose.
+fn smoke_fs_fuse_directory_without_a_position() -> TestResult {
+    result((|| {
+        for (open_flags, positioned) in [(0, true), (FOPEN_NONSEEKABLE, false)] {
+            let conn = Arc::new(FuseConnection::new());
+            let fs = FuseFs::new("fuse-dir", Arc::clone(&conn));
+            let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
+                (header.opcode == FuseOpcode::OpenDir as u32).then(|| {
+                    Ok(pod_as_bytes(&FuseOpenOut {
+                        fh: 7,
+                        open_flags,
+                        padding: 0,
+                    }))
+                })
+            };
+            let root = fs.root();
+            let open = root.open_dir(0).ok_or("nothing to open")?;
+            let open = serve(&conn, open, &server)?.map_err(|_| "the open failed")?;
+            check(
+                open.positioned() == positioned && root.positioned(),
+                "FOPEN_NONSEEKABLE does not count for a directory",
+            )?;
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_directory_without_a_position);

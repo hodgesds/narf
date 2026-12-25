@@ -59,10 +59,25 @@ pub(super) fn encode(
     body: &[&[u8]],
 ) -> Vec<u8> {
     let len: usize = body.iter().map(|part| part.len()).sum();
-    let total = core::mem::size_of::<FuseInHeader>() + len;
-    let mut message = Vec::with_capacity(total);
+    let mut message = Vec::with_capacity(core::mem::size_of::<FuseInHeader>() + len);
+    encode_front(&mut message, context, opcode, unique, nodeid, len);
+    for part in body {
+        message.extend_from_slice(part);
+    }
+    message
+}
+
+/// The header of a request whose body has `len` bytes, into the empty `message`.
+pub(super) fn encode_front(
+    message: &mut Vec<u8>,
+    context: FuseRequestContext,
+    opcode: FuseOpcode,
+    unique: u64,
+    nodeid: u64,
+    len: usize,
+) {
     message.extend_from_slice(&pod_as_bytes(&FuseInHeader {
-        len: total as u32,
+        len: (core::mem::size_of::<FuseInHeader>() + len) as u32,
         opcode: opcode as u32,
         unique,
         nodeid,
@@ -71,10 +86,6 @@ pub(super) fn encode(
         pid: context.pid,
         ..Default::default()
     }));
-    for part in body {
-        message.extend_from_slice(part);
-    }
-    message
 }
 
 /// See [`FuseConnection::wait_until`].
@@ -225,8 +236,21 @@ impl FuseConnection {
     ) {
         let unique = self.alloc_unique();
         let message = encode(context, opcode, unique, nodeid, body);
+        let sizes = answer_sizes(opcode, body.first().copied().unwrap_or(&[]));
+        self.submit_message(message, sizes, end);
+    }
+
+    /// [`Self::submit_background`] of a whole `message`, whose answer has the
+    /// [`answer_sizes`] `sizes`.
+    pub(super) fn submit_message(
+        &self,
+        message: Vec<u8>,
+        sizes: (usize, usize),
+        end: Option<BackgroundEnd>,
+    ) {
+        let unique = wire_unique(&message);
         let background = Background {
-            sizes: answer_sizes(opcode, body.first().copied().unwrap_or(&[])),
+            sizes,
             end,
             created_ns: narf_time::monotonic_ns(),
         };

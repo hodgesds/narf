@@ -58,7 +58,7 @@ use open::{
     O_RDWR, O_TRUNC,
 };
 use request::{encode, request_of, wire_unique, Background};
-use writeback::PageWrites;
+use writeback::{LastWrites, PageWrites};
 
 use crate::fuse::*;
 use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache};
@@ -277,6 +277,8 @@ const STATX_CTIME: u32 = 0x80;
 const STATX_SIZE: u32 = 0x200;
 const STATX_BLOCKS: u32 = 0x400;
 const STATX_BASIC_STATS: u32 = 0x7ff;
+/// What `fuse_permission` goes by.
+const STATX_PERMISSION: u32 = STATX_MODE | STATX_UID | STATX_GID;
 /// `FUSE_STATX_MODSIZE`: what a write changes.
 const STATX_MODSIZE: u32 = STATX_MTIME | STATX_CTIME | STATX_SIZE | STATX_BLOCKS;
 /// `fcntl.h`: what a caller of `statx(2)` wants of a remote filesystem.
@@ -676,6 +678,9 @@ impl FuseInode {
             folio.write(start, piece);
             return Ok(());
         }
+        // A FUSE_READ that is on its way may bring what was there before. Linux
+        // waits for its end; here its answer does not count.
+        self.invalidate(page * PAGE, PAGE);
         if !whole {
             return Ok(());
         }
@@ -1056,6 +1061,7 @@ pub struct FuseConnection {
     /// Superblocks this connection serves (`fuse_mount_add` /
     /// `fuse_mount_remove`): the last one's shutdown aborts it.
     mounts: AtomicUsize,
+    last_writes: IrqSafeSpinLock<LastWrites>,
     /// True once FUSE_INIT has completed successfully.
     initialized: core::sync::atomic::AtomicBool,
     /// A FUSE_INIT is on its way, and other requests wait for its end.
@@ -1157,6 +1163,7 @@ impl FuseConnection {
             daemon_endpoints: AtomicUsize::new(1),
             installed: AtomicBool::new(false),
             mounts: AtomicUsize::new(0),
+            last_writes: IrqSafeSpinLock::new(LastWrites::default()),
             initialized: core::sync::atomic::AtomicBool::new(false),
             init_pending: AtomicBool::new(false),
             init_failed: AtomicBool::new(false),
@@ -2586,6 +2593,10 @@ impl FuseConnection {
         if self.access.get().is_some() {
             return Ok(());
         }
+        if self.is_unmounted() {
+            // The connection may be there still, for the last data.
+            return Err(FsError::NotConnected);
+        }
         let body = pod_as_bytes(&FuseSyncfsIn::default());
         self.request_optional(
             request_context(),
@@ -3147,6 +3158,11 @@ impl FileOps for FuseFile {
 
     fn refresh_attrs<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, ()>> {
         let outdated = self.inode.outdated(STATX_BASIC_STATS, flags);
+        outdated.then(|| Box::pin(self.getattr()) as FsFuture<'a, ()>)
+    }
+
+    fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        let outdated = self.inode.outdated(STATX_PERMISSION, 0);
         outdated.then(|| Box::pin(self.getattr()) as FsFuture<'a, ()>)
     }
 
@@ -4045,8 +4061,8 @@ impl FuseDir {
         let mut body = Vec::with_capacity(name.len() + 1);
         body.extend_from_slice(name.as_bytes());
         body.push(0);
-        let (changes, version) = (self.conn.entry_changes(), self.conn.attr_version());
         let lock = self.inode.lock_names().await?;
+        let (changes, version) = (self.conn.entry_changes(), self.conn.attr_version());
         let reply = self
             .conn
             .request(FuseOpcode::Lookup, self.nodeid, body)
@@ -4078,7 +4094,12 @@ impl FuseDir {
         if let Some(Some(node)) = self.inode.forget_entry(name) {
             {
                 let mut known = node.known.lock();
-                known.attr.nlink = known.attr.nlink.saturating_sub(1);
+                // An answer from before this does not count.
+                known.version = self.conn.next_attr_version();
+                known.attr.nlink = match node.format {
+                    S_IFDIR => 0,
+                    _ => known.attr.nlink.saturating_sub(1),
+                };
             }
             node.touch_ctime();
         }
@@ -4164,13 +4185,11 @@ impl DirOps for FuseDir {
     }
 
     fn mode_check(&self) -> ModeCheck {
-        /// What `fuse_permission` goes by.
-        const PERMISSION: u32 = STATX_MODE | STATX_UID | STATX_GID;
         if self.conn.access.get().is_none() {
             ModeCheck::Vfs
         } else if self.conn.server_decides() {
             ModeCheck::Server
-        } else if self.inode.outdated(PERMISSION, 0) {
+        } else if self.inode.outdated(STATX_PERMISSION, 0) {
             ModeCheck::Refresh
         } else {
             ModeCheck::Cached
@@ -4432,6 +4451,11 @@ impl DirOps for FuseDir {
                 open: Some(Arc::new(open)),
             }) as Arc<dyn DirOps>)
         }))
+    }
+
+    /// `fuse_dir_open`: `nonseekable_open` with FOPEN_NONSEEKABLE and FOPEN_STREAM.
+    fn positioned(&self) -> bool {
+        self.open.as_ref().is_none_or(|open| open.positioned())
     }
 
     /// `fuse_readdir`: every read of an open directory goes to the server
@@ -4795,7 +4819,13 @@ impl FuseFs {
             } else {
                 0
             };
-        if !self.conn.decide_stack_depth(flags, out.max_stack_depth) {
+        // `process_init_reply`: not together with FUSE_WRITEBACK_CACHE, where the
+        // size and the times of a file are the kernel's, and not a backing's.
+        let depth = match flags & FuseInitFlag::WritebackCache as u64 {
+            0 => out.max_stack_depth,
+            _ => 0,
+        };
+        if !self.conn.decide_stack_depth(flags, depth) {
             flags &= !FUSE_PASSTHROUGH;
         }
         let max_write = core::cmp::max(out.max_write, 4096);
@@ -4864,7 +4894,9 @@ impl Drop for FuseConnection {
 impl Drop for FuseFs {
     fn drop(&mut self) {
         let last = !self.removed.swap(true, Ordering::AcqRel) && self.conn.remove_mount();
-        self.conn.send_destroy();
+        if !self.conn.is_unmounted() {
+            self.conn.send_destroy();
+        }
         if last {
             self.conn.clear_entries();
         }
@@ -4880,9 +4912,7 @@ impl FsInstance for FuseFs {
     /// queued behind it on the deferred worker, forever.
     fn kill_sb(&self) {
         if !self.removed.swap(true, Ordering::AcqRel) && self.conn.remove_mount() {
-            self.conn.send_destroy();
-            self.conn.disconnect();
-            self.conn.clear_entries();
+            self.conn.unmounted();
         }
     }
 

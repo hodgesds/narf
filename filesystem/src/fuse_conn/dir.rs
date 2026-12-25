@@ -104,6 +104,10 @@ impl FuseDirHandle {
         self.fh.unwrap_or(0)
     }
 
+    pub(super) fn positioned(&self) -> bool {
+        self.open_flags & (FOPEN_NONSEEKABLE | FOPEN_STREAM) == 0
+    }
+
     fn release_body(&self, fh: u64) -> Vec<u8> {
         pod_as_bytes(&FuseReleaseIn {
             fh,
