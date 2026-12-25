@@ -11,7 +11,7 @@
 //! - A *reply* tuple (what we expect the response to look like; NAT
 //!   may rewrite this so it differs from `invert(original)`)
 //! - A state machine — `NEW` until a reply is seen, then `ESTABLISHED`.
-//!   TCP tracks a richer state derived from header flags.
+//!   TCP follows the states of the connection ([`tcp`]).
 //! - An expiry deadline; an entry idle past it is gone.
 //!
 //! A flow is tracked only in a namespace whose ruleset reads connection
@@ -37,6 +37,11 @@ use super::{
 };
 use crate::ip_fragment::{self, DefragUser};
 
+pub(super) mod tcp;
+
+pub use tcp::TcpCtState;
+use tcp::{Segment, TcpTrack};
+
 /// Entries one insertion looks at (`NF_CT_EVICTION_RANGE`).
 const SWEEP: usize = 8;
 
@@ -57,26 +62,6 @@ pub enum CtState {
     /// Doesn't fit — bad flags, out-of-window.
     Invalid,
 }
-
-/// TCP sub-state — `enum tcp_conntrack` in
-/// `net/netfilter/nf_conntrack_proto_tcp.c:24`. Subset that's needed
-/// for the NAT path; ignore the SACK/window edge-cases.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TcpCtState {
-    SynSent,
-    SynRecv,
-    Established,
-    FinWait,
-    CloseWait,
-    LastAck,
-    TimeWait,
-    Close,
-}
-
-const TCP_SYN: u8 = 0x02;
-const TCP_RST: u8 = 0x04;
-const TCP_ACK: u8 = 0x10;
-const TCP_FIN: u8 = 0x01;
 
 /// `UDP_CT_UNREPLIED` flows become streams after this long.
 const UDP_STREAM_AFTER_NS: u64 = 2 * 1_000_000_000;
@@ -151,8 +136,8 @@ pub struct ConntrackEntry {
     /// Tuple in the reply direction. After NAT this differs from
     /// `original.invert()`.
     pub reply: Tuple,
-    /// TCP sub-state (only meaningful for TCP flows).
-    pub tcp_state: Option<TcpCtState>,
+    /// What a TCP flow is tracked by.
+    pub tcp: Option<TcpTrack>,
     /// `IPS_SEEN_REPLY`: the responder answered.
     pub seen_reply: bool,
     /// `IPS_ASSURED`: a full exchange was seen, so the entry is never given
@@ -167,21 +152,30 @@ pub struct ConntrackEntry {
 }
 
 impl ConntrackEntry {
-    fn new(id: u64, original: Tuple, sysctl: &Tunables, now_ns: u64) -> Self {
-        let tcp = L4Proto::from_u8(original.proto) == L4Proto::Tcp;
-        let mut entry = Self {
+    fn new(
+        id: u64,
+        original: Tuple,
+        tcp: Option<TcpTrack>,
+        sysctl: &Tunables,
+        now_ns: u64,
+    ) -> Self {
+        let timeout = match L4Proto::from_u8(original.proto) {
+            L4Proto::Tcp => &sysctl.tcp_syn_sent,
+            L4Proto::Udp => &sysctl.udp,
+            L4Proto::Icmp => &sysctl.icmp,
+            L4Proto::Other(_) => &sysctl.generic,
+        };
+        Self {
             id,
             original,
             reply: original.invert(),
-            tcp_state: tcp.then_some(TcpCtState::SynSent),
+            tcp,
             seen_reply: false,
             assured: false,
             created_ns: now_ns,
             last_seen_ns: now_ns,
-            expires_at_ns: now_ns,
-        };
-        entry.refresh_expiry(sysctl, now_ns);
-        entry
+            expires_at_ns: now_ns + timeout_ns(timeout),
+        }
     }
 
     /// Rewrite `reply` after NAT has decided what the masqueraded
@@ -190,49 +184,29 @@ impl ConntrackEntry {
         self.reply = reply;
     }
 
-    fn tcp_packet(&mut self, flags: u8, is_reply: bool, sysctl: &Tunables, now_ns: u64) {
-        let cur = self.tcp_state.unwrap_or(TcpCtState::SynSent);
-        let new = next_tcp_state(cur, flags, is_reply);
-        self.tcp_state = Some(new);
-        self.seen_reply |= is_reply;
-        self.assured |= self.seen_reply
-            && new == TcpCtState::Established
-            && matches!(cur, TcpCtState::SynRecv | TcpCtState::Established);
-        self.refresh_expiry(sysctl, now_ns);
-    }
-
     /// `nf_conntrack_udp_packet`: a flow is a stream when its responder has
     /// answered and it goes on past one exchange.
     pub(super) fn udp_packet(&mut self, sysctl: &Tunables, now_ns: u64) {
-        self.assured |= self.seen_reply && now_ns > self.created_ns + UDP_STREAM_AFTER_NS;
-        self.refresh_expiry(sysctl, now_ns);
+        let stream = self.seen_reply && now_ns > self.created_ns + UDP_STREAM_AFTER_NS;
+        self.assured |= stream;
+        let timeout = if stream {
+            &sysctl.udp_stream
+        } else {
+            &sysctl.udp
+        };
+        self.refresh(timeout_ns(timeout), now_ns);
     }
 
-    fn refresh_expiry(&mut self, sysctl: &Tunables, now_ns: u64) {
+    /// `nf_ct_refresh_acct`: without another packet the flow ends in `idle_ns`.
+    fn refresh(&mut self, idle_ns: u64, now_ns: u64) {
         self.last_seen_ns = now_ns;
-        let timeout = match (L4Proto::from_u8(self.original.proto), self.tcp_state) {
-            (L4Proto::Tcp, Some(state)) => match state {
-                TcpCtState::SynSent => &sysctl.tcp_syn_sent,
-                TcpCtState::SynRecv => &sysctl.tcp_syn_recv,
-                TcpCtState::Established => &sysctl.tcp_established,
-                TcpCtState::FinWait => &sysctl.tcp_fin_wait,
-                TcpCtState::CloseWait => &sysctl.tcp_close_wait,
-                TcpCtState::LastAck => &sysctl.tcp_last_ack,
-                TcpCtState::TimeWait => &sysctl.tcp_time_wait,
-                TcpCtState::Close => &sysctl.tcp_close,
-            },
-            (L4Proto::Tcp, None) => &sysctl.tcp_established,
-            (L4Proto::Udp, _) if self.assured => &sysctl.udp_stream,
-            (L4Proto::Udp, _) => &sysctl.udp,
-            (L4Proto::Icmp, _) => &sysctl.icmp,
-            (L4Proto::Other(_), _) => &sysctl.generic,
-        };
-        let mut idle = timeout_ns(timeout);
-        // A connection picked up in the middle.
-        if self.tcp_state == Some(TcpCtState::Established) && !self.seen_reply {
-            idle = idle.min(timeout_ns(&sysctl.tcp_unacknowledged));
-        }
-        self.expires_at_ns = now_ns + idle;
+        self.expires_at_ns = now_ns + idle_ns;
+    }
+
+    /// Whether the entry may go to make room: it is not assured, or the
+    /// connection is ending (`gc_worker_can_early_drop`).
+    fn may_go(&self) -> bool {
+        !self.assured || self.tcp.as_ref().is_some_and(|tcp| tcp.state.is_ending())
     }
 }
 
@@ -320,8 +294,8 @@ impl Flows {
     }
 
     /// Look at the next few entries, dropping the expired ones and, when the
-    /// table holds `max`, one more that is not assured: the one idle for
-    /// longest (`early_drop`, `gc_worker`). Every insertion pays for one
+    /// table holds `max`, one more that is not assured or is ending: the one
+    /// idle for longest (`early_drop`, `gc_worker`). Every insertion pays for one
     /// sweep, so expired entries go as new ones come, at a fixed cost.
     fn sweep(&mut self, now_ns: u64, max: usize) {
         let mut expired = [None; SWEEP];
@@ -336,7 +310,7 @@ impl Flows {
             let e = entry.lock();
             if e.expires_at_ns <= now_ns {
                 *slot = Some(*id);
-            } else if !e.assured && spare.is_none_or(|(seen, _)| e.last_seen_ns < seen) {
+            } else if e.may_go() && spare.is_none_or(|(seen, _)| e.last_seen_ns < seen) {
                 spare = Some((e.last_seen_ns, *id));
             }
         }
@@ -420,11 +394,29 @@ impl Conntrack {
         self.flows.lock().by_id.is_empty()
     }
 
-    /// `init_conntrack`: a flow that begins with a packet of `original`. The
-    /// table does not have it yet.
-    fn new_flow(&self, original: Tuple, now_ns: u64) -> Flow {
+    /// `init_conntrack`: the flow that begins with a packet of `original`, a
+    /// TCP `segment` if any. The table does not have it yet. `None` when such a
+    /// packet begins none: that takes a SYN, or an ACK of a connection older
+    /// than the table while `nf_conntrack_tcp_loose` is set (`tcp_new`), or an
+    /// ICMP request (`nf_conntrack_icmp_packet`).
+    fn begin(&self, original: Tuple, segment: Option<&Segment>, now_ns: u64) -> Option<Flow> {
+        let tcp = match segment {
+            Some(segment) => {
+                let loose = self.sysctl.tcp_loose.load(Ordering::Relaxed) != 0;
+                Some(TcpTrack::new(segment, loose)?)
+            }
+            None => None,
+        };
+        let icmp = original.proto == L4Proto::Icmp.as_u8();
+        if icmp && !matches!(original.src_port >> 8, 8 | 13 | 15 | 17) {
+            return None;
+        }
+        Some(self.new_flow(original, tcp, now_ns))
+    }
+
+    fn new_flow(&self, original: Tuple, tcp: Option<TcpTrack>, now_ns: u64) -> Flow {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let entry = ConntrackEntry::new(id, original, &self.sysctl, now_ns);
+        let entry = ConntrackEntry::new(id, original, tcp, &self.sysctl, now_ns);
         Arc::new(IrqSafeSpinLock::new(entry))
     }
 
@@ -465,7 +457,7 @@ impl Conntrack {
     /// existing one (no double-insert). `None` when the table is full and
     /// no entry nearby may be given up (`__nf_conntrack_alloc`).
     pub fn insert_new(&self, original: Tuple, now_ns: u64) -> Option<Flow> {
-        let flow = self.new_flow(original, now_ns);
+        let flow = self.new_flow(original, None, now_ns);
         match self.insert(&flow, now_ns) {
             Ok(()) => Some(flow),
             Err(Refused::Known(known)) => Some(known),
@@ -613,17 +605,10 @@ fn snapshot_entry(e: &ConntrackEntry, now: u64) -> ConntrackSnapshot {
         super::L4Proto::Icmp => "icmp",
         super::L4Proto::Other(_) => "other",
     };
-    let state_str = match (l4_name, e.seen_reply, e.tcp_state) {
-        ("tcp", _, Some(TcpCtState::SynSent)) => "SYN_SENT",
-        ("tcp", _, Some(TcpCtState::SynRecv)) => "SYN_RECV",
-        ("tcp", _, Some(TcpCtState::Established)) => "ESTABLISHED",
-        ("tcp", _, Some(TcpCtState::FinWait)) => "FIN_WAIT",
-        ("tcp", _, Some(TcpCtState::CloseWait)) => "CLOSE_WAIT",
-        ("tcp", _, Some(TcpCtState::LastAck)) => "LAST_ACK",
-        ("tcp", _, Some(TcpCtState::TimeWait)) => "TIME_WAIT",
-        ("tcp", _, Some(TcpCtState::Close)) => "CLOSE",
-        (_, true, _) => "ESTABLISHED",
-        (_, false, _) => "NEW",
+    let state_str = match &e.tcp {
+        Some(tcp) => tcp.state.name(),
+        None if e.seen_reply => "ESTABLISHED",
+        None => "NEW",
     };
     let timeout = (e.expires_at_ns.saturating_sub(now) / 1_000_000_000) as u32;
     ConntrackSnapshot {
@@ -647,93 +632,19 @@ fn snapshot_entry(e: &ConntrackEntry, now: u64) -> ConntrackSnapshot {
     }
 }
 
-/// Advance a TCP entry's sub-state based on inbound flags + direction.
-/// `is_reply` is true when the packet matches the reply tuple (or
-/// equivalently, originated from the responder).
-pub fn tcp_advance(entry: &Flow, flags: u8, is_reply: bool, sysctl: &Tunables, now_ns: u64) {
-    entry.lock().tcp_packet(flags, is_reply, sysctl, now_ns);
-}
-
-/// Tiny TCP state machine. Subset that handles SYN_SENT → ESTABLISHED
-/// → FIN-driven teardown. Models the `tcp_conntracks` lookup table in
-/// Linux `net/netfilter/nf_conntrack_proto_tcp.c:134`.
-fn next_tcp_state(cur: TcpCtState, flags: u8, is_reply: bool) -> TcpCtState {
-    let syn = flags & TCP_SYN != 0;
-    let ack = flags & TCP_ACK != 0;
-    let fin = flags & TCP_FIN != 0;
-    let rst = flags & TCP_RST != 0;
-    if rst {
-        return TcpCtState::Close;
-    }
-    match cur {
-        TcpCtState::SynSent => {
-            if is_reply && syn && ack {
-                TcpCtState::SynRecv
-            } else if syn {
-                TcpCtState::SynSent
-            } else {
-                cur
-            }
-        }
-        TcpCtState::SynRecv => {
-            // After SYN+ACK, the originator's ACK promotes to ESTABLISHED.
-            if fin && !syn {
-                TcpCtState::FinWait
-            } else if !is_reply && ack && !syn {
-                TcpCtState::Established
-            } else {
-                cur
-            }
-        }
-        TcpCtState::Established if fin && !syn => TcpCtState::FinWait,
-        TcpCtState::FinWait | TcpCtState::CloseWait if fin && !syn => TcpCtState::LastAck,
-        TcpCtState::FinWait if ack && !syn => TcpCtState::CloseWait,
-        TcpCtState::LastAck if ack && !fin && !syn => TcpCtState::TimeWait,
-        TcpCtState::Established
-        | TcpCtState::FinWait
-        | TcpCtState::CloseWait
-        | TcpCtState::LastAck
-        | TcpCtState::TimeWait
-        | TcpCtState::Close => cur,
-    }
-}
-
-const TCP_URG: u8 = 0x20;
-/// The TCP flags that no combination is wrong for: ECE, CWR and PSH.
-const TCP_ANY: u8 = 0x80 | 0x40 | 0x08;
-
 /// `NR_ICMP_TYPES`: the highest ICMP type there is. Others are discarded
 /// (RFC 1122, 3.2.2).
 const NR_ICMP_TYPES: u8 = 18;
 
-/// `tcp_valid_flags`.
-fn tcp_flags_are_valid(flags: u8) -> bool {
-    const SYN_URG: u8 = TCP_SYN | TCP_URG;
-    const SYN_ACK: u8 = TCP_SYN | TCP_ACK;
-    const RST_ACK: u8 = TCP_RST | TCP_ACK;
-    const FIN_ACK: u8 = TCP_FIN | TCP_ACK;
-    const FIN_ACK_URG: u8 = FIN_ACK | TCP_URG;
-    const ACK_URG: u8 = TCP_ACK | TCP_URG;
-    matches!(
-        flags & !TCP_ANY,
-        TCP_SYN | SYN_URG | SYN_ACK | TCP_RST | RST_ACK | FIN_ACK | FIN_ACK_URG | TCP_ACK | ACK_URG
-    )
-}
-
 /// `tcp_error`, `udp_error` and the beginning of `nf_conntrack_icmpv4_error`:
-/// whether the transport header of `packet`, at `l4`, is no good. Unless
-/// `summed` says that its checksum is known to be right, that is summed up,
-/// and `summed` set when it is.
+/// whether the transport header of `packet`, at `l4`, is no good. That of TCP
+/// was read already ([`Segment::parse`]). Unless `summed` says that its checksum
+/// is known to be right, that is summed up, and `summed` set when it is.
 fn is_malformed(packet: &[u8], l4: usize, summed: &mut bool) -> bool {
     let body = &packet[l4..];
     let proto = L4Proto::from_u8(packet[IPV4_OFF_PROTO]);
     match proto {
-        L4Proto::Tcp => {
-            let header = body.get(12).map_or(0, |b| usize::from(b >> 4) * 4);
-            if header < 20 || body.len() < header || !tcp_flags_are_valid(body[13]) {
-                return true;
-            }
-        }
+        L4Proto::Tcp => {}
         L4Proto::Udp => {
             if body.len() < 8 {
                 return true;
@@ -772,30 +683,15 @@ fn is_malformed(packet: &[u8], l4: usize, summed: &mut bool) -> bool {
     false
 }
 
-/// Whether a well-formed packet of no known flow may begin one. For TCP that
-/// is a SYN, or an ACK of a connection older than the table (`tcp_new` with
-/// `nf_conntrack_tcp_loose`); for ICMP a request (`nf_conntrack_icmp_packet`).
-fn begins_flow(tuple: &Tuple, body: &[u8], sysctl: &Tunables) -> bool {
-    match L4Proto::from_u8(tuple.proto) {
-        L4Proto::Tcp => {
-            let flags = body[13];
-            if flags & TCP_SYN != 0 {
-                flags & (TCP_ACK | TCP_RST) == 0
-            } else {
-                sysctl.tcp_loose.load(Ordering::Relaxed) != 0
-                    && flags & TCP_ACK != 0
-                    && flags & (TCP_RST | TCP_FIN) == 0
-            }
-        }
-        L4Proto::Icmp => matches!(tuple.src_port >> 8, 8 | 13 | 15 | 17),
-        L4Proto::Udp | L4Proto::Other(_) => true,
-    }
-}
-
 /// What a protocol's tracker makes of a packet of a flow.
-enum Outcome {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
     /// The packet is the flow's.
     Accept,
+    /// The same, and the flow is over with it.
+    Last,
+    /// The packet is not the flow's.
+    Invalid,
     /// `-NF_REPEAT`: the packet begins a new connection in place of the flow,
     /// which has ended.
     Reopen,
@@ -804,24 +700,20 @@ enum Outcome {
 /// `nf_conntrack_handle_packet`.
 fn handle_packet(
     e: &mut ConntrackEntry,
-    body: &[u8],
+    segment: Option<&Segment>,
     reply: bool,
     sysctl: &Tunables,
     now_ns: u64,
 ) -> Outcome {
+    if let Some(segment) = segment {
+        return tcp::packet(e, segment, reply, sysctl, now_ns);
+    }
     match L4Proto::from_u8(e.original.proto) {
-        L4Proto::Tcp => {
-            let flags = body[13];
-            let syn = flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN;
-            if syn && matches!(e.tcp_state, Some(TcpCtState::TimeWait | TcpCtState::Close)) {
-                return Outcome::Reopen;
-            }
-            e.tcp_packet(flags, reply, sysctl, now_ns);
-        }
         L4Proto::Udp => e.udp_packet(sysctl, now_ns),
-        // `nf_conntrack_icmp_packet`, and `generic_packet` for what has no
-        // tracker of its own, SCTP and GRE included.
-        L4Proto::Icmp | L4Proto::Other(_) => e.refresh_expiry(sysctl, now_ns),
+        L4Proto::Icmp => e.refresh(timeout_ns(&sysctl.icmp), now_ns),
+        // `generic_packet`, for what has no tracker of its own, SCTP and GRE
+        // included.
+        L4Proto::Tcp | L4Proto::Other(_) => e.refresh(timeout_ns(&sysctl.generic), now_ns),
     }
     Outcome::Accept
 }
@@ -861,10 +753,18 @@ fn flow_of(table: &Conntrack, packet: &[u8], summed: &mut bool) -> Result<Option
         return Ok(None);
     };
     let proto = L4Proto::from_u8(tuple.proto);
+    let body = &packet[l4..];
+    let segment = if proto == L4Proto::Tcp {
+        let Some(segment) = Segment::parse(body) else {
+            return Ok(None);
+        };
+        Some(segment)
+    } else {
+        None
+    };
     if is_malformed(packet, l4, summed) {
         return Ok(None);
     }
-    let body = &packet[l4..];
     let now = narf_scheduler::narf_time::monotonic_ns();
     // `icmp_is_err`.
     if proto == L4Proto::Icmp && matches!(body[0], 3 | 4 | 5 | 11 | 12) {
@@ -874,8 +774,10 @@ fn flow_of(table: &Conntrack, packet: &[u8], summed: &mut bool) -> Result<Option
         // `resolve_normal_ct`.
         let (flow, unconfirmed) = match table.find(&tuple, now) {
             Some(flow) => (flow, false),
-            None if begins_flow(&tuple, body, &table.sysctl) => (table.new_flow(tuple, now), true),
-            None => return Ok(None),
+            None => match table.begin(tuple, segment.as_ref(), now) {
+                Some(flow) => (flow, true),
+                None => return Ok(None),
+            },
         };
         let mut e = flow.lock();
         let reply = tuple != e.original;
@@ -886,10 +788,16 @@ fn flow_of(table: &Conntrack, packet: &[u8], summed: &mut bool) -> Result<Option
         } else {
             CtState::New
         };
-        match handle_packet(&mut e, body, reply, &table.sysctl, now) {
-            Outcome::Accept => {
+        let outcome = handle_packet(&mut e, segment.as_ref(), reply, &table.sysctl, now);
+        match outcome {
+            Outcome::Invalid => return Ok(None),
+            Outcome::Accept | Outcome::Last => {
                 e.seen_reply |= reply;
+                let id = e.id;
                 drop(e);
+                if outcome == Outcome::Last {
+                    table.kill(id);
+                }
                 return Ok(Some(CtRef {
                     flow,
                     state,

@@ -1903,7 +1903,14 @@ masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
 the packet alone. A flow gets its entry when its first packet has passed
 LOCAL_IN or POST_ROUTING, and only a packet that may begin one does: a TCP SYN,
 or while `nf_conntrack_tcp_loose` is set a bare ACK, an ICMP request, any other
-protocol. Where flows are tracked, received fragments are reassembled first, at
+protocol. A TCP segment moves its connection through `tcp_conntracks`
+(`conntrack::tcp`). One that has no place in the connection's state is of no
+flow: it changes nothing and does not keep the connection alive. A SYN in a
+connection, and a SYN/ACK or ACK in answer to it, pass as the connection's but do
+not keep it alive either (`TCP_CONNTRACK_IGNORE`), and what answers them brings
+the tracker back in step. A SYN after the connection ended begins a new flow in
+its place.
+Where flows are tracked, received fragments are reassembled first, at
 PRE_ROUTING priority -400 (`nf_defrag_ipv4`), and so are those a raw socket
 sends without `IP_NODEFRAG`: chains from there on see the datagram. The received
 fragments meet only chains of a lower priority one by one, a raw socket's none.
@@ -1928,9 +1935,9 @@ namespace tracks at most `nf_conntrack_max` flows, at boot sized by RAM as in
 all namespaces; the timeouts of each protocol and TCP state (`tcp_conntracks`)
 and the switches are the `Tunables` of `conntrack::of` that namespace, and end
 with it.
-When it is full the longest-idle unassured entry of
-those eight makes room, and with none the packet is dropped (`early_drop`).
-Assured flows are never evicted.
+When it is full the longest-idle entry of those eight that may go makes room, and
+with none the packet is dropped (`early_drop`). Assured flows do not go unless
+their TCP connection is ending (`tcp_can_early_drop`).
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack

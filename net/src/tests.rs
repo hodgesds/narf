@@ -5544,7 +5544,7 @@ fn smoke_ct_new_tcp_syn_creates_syn_sent() -> TestResult {
     if entry.lock().id != id {
         return TestResult::Fail("id mismatch");
     }
-    if entry.lock().tcp_state != Some(TcpCtState::SynSent) {
+    if entry.lock().tcp.map(|tcp| tcp.state) != Some(TcpCtState::SynSent) {
         return TestResult::Fail("TCP state should be SynSent");
     }
     TestResult::Pass
@@ -5580,7 +5580,7 @@ fn smoke_ct_tcp_synack_advances_to_synrecv() -> TestResult {
     let entry = ct().lookup(&tuple).expect("entry");
     let g = entry.lock();
     // After SYN+ACK the state moves to SynRecv (await ACK to become Established).
-    if g.tcp_state != Some(TcpCtState::SynRecv) {
+    if g.tcp.map(|tcp| tcp.state) != Some(TcpCtState::SynRecv) {
         return TestResult::Fail("TCP state should be SynRecv after SYN+ACK reply");
     }
     TestResult::Pass
@@ -5911,7 +5911,7 @@ fn smoke_nf_e2e_nat_round_trip_smoke() -> TestResult {
         proto: 6,
     };
     let entry = ct().lookup(&t).expect("entry");
-    let state = entry.lock().tcp_state;
+    let state = entry.lock().tcp.map(|tcp| tcp.state);
     if state != Some(TcpCtState::SynRecv) {
         return TestResult::Fail("TCP state should be SynRecv after SYN+ACK reply");
     }

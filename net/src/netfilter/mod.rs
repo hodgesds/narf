@@ -38,6 +38,8 @@ pub mod namespace;
 pub mod nat;
 pub mod rules;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tcp_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
 /// `enum nf_ip_hook_priorities` (`include/uapi/linux/netfilter_ipv4.h`).
