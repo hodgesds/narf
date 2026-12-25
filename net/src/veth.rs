@@ -169,12 +169,10 @@ fn register_end(
     mtu: Option<u32>,
     net_ns_id: u64,
 ) -> Result<String, i32> {
-    let name = iface::try_register_with_context(pattern, mac, id, veth_xmit_ctx, ifindex)?;
+    let name =
+        iface::try_register_with_context(net_ns_id, pattern, mac, id, veth_xmit_ctx, ifindex)?;
     iface::set_send_info(&name, id, veth_hard_start_xmit);
-    let configured = mtu
-        .map_or(Ok(()), |mtu| iface::try_set_mtu(&name, mtu))
-        .and_then(|()| iface::dev_change_net_namespace(&name, net_ns_id));
-    if let Err(e) = configured {
+    if let Err(e) = mtu.map_or(Ok(()), |mtu| iface::try_set_mtu(&name, mtu)) {
         iface::unregister(&name);
         return Err(e);
     }
@@ -216,7 +214,7 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     // "if (ifmp && (dev->ifindex != 0)) peer->ifindex = ifmp->ifi_index;"
     let index_b = if req.ifindex != 0 { peer.ifindex } else { 0 };
     let name_b = register_end(peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
-    let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.net_ns_id) {
+    let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.dev_net()) {
         Ok(name) => name,
         Err(e) => {
             iface::unregister(&name_b);

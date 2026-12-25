@@ -2111,6 +2111,9 @@ impl Vcpu {
             // SAFETY: mirror of the entry swap.
             unsafe { x.leave_guest(self.guest_xcr0, host_xcr0) };
         }
+        // SAFETY: CPL 0 with GIF clear, and guest accesses to the
+        // debug registers are intercepted.
+        unsafe { crate::x86_64::debugreg::rearm() };
         // SAFETY: `vmcb` maps the page VMRUN just wrote; the
         // field is copied out of the packed struct.
         let exit_code = unsafe { core::ptr::addr_of!((*vmcb).control.exit_code).read_unaligned() };

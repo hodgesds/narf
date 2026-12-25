@@ -35,7 +35,7 @@ pub(crate) fn sys_finit_module(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    let outcome = resolved.map(|(ops, mut offset, _)| {
+    let outcome = resolved.map(|(ops, mut offset, description)| {
         let mut accum = alloc::vec::Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -52,6 +52,7 @@ pub(crate) fn sys_finit_module(ctx: &mut dyn TrapContext) {
             }
         }
         let _ = fd::with_table(task, |t| t.set_offset(fd, offset));
+        description.accessed(&*ops);
         Ok(accum)
     });
     match outcome {

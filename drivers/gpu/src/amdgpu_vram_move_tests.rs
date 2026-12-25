@@ -327,6 +327,40 @@ kernel_test_in!(
     no_cpu_access_buffers_land_in_the_hidden_pool
 );
 
+/// `amdgpu_bo_gpu_offset` of a user fence in VRAM is its own frame-buffer
+/// address, whether or not the CPU reaches it. It takes no page-table entry
+/// and no flush, and the buffer cannot move while the job may write it.
+fn user_fence_in_vram_is_written_at_its_own_address() -> TestResult {
+    const CARD: u32 = 0x4b0f;
+    let fx = setup(CARD);
+    let domains = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM | uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let no_cpu = u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
+    for (flags, base) in [(0, FB_BASE), (no_cpu, HIDDEN_ORIGIN)] {
+        let Ok((_, object)) = fx.make(domains, flags) else {
+            return TestResult::Fail("VRAM buffer");
+        };
+        let buffer = crate::amdgpu_gart::FenceBuffer::new(object.mapping(), 0x20);
+        let Ok(writes) = crate::amdgpu_gart::writes(CARD, Some(&buffer), 3) else {
+            return TestResult::Fail("a VRAM buffer needs no window");
+        };
+        let address = object.placement().vram_address();
+        if address.is_none_or(|at| !(base..base + (1 << 20)).contains(&at))
+            || writes.user_fence != address.map(|at| (at + 0x20, 3))
+            || writes.flush.is_some()
+        {
+            return TestResult::Fail("the user fence is not at the buffer's VRAM address");
+        }
+        if fx.relocate(&object, false) != Err(FsError::Busy) {
+            return TestResult::Fail("the buffer moved under its user fence");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    user_fence_in_vram_is_written_at_its_own_address
+);
+
 /// Visible VRAM is always cleared, through the card's SDMA fill
 /// (amdgpu_gem_create_ioctl sets VRAM_CLEARED for every buffer): a buffer
 /// reads zero whatever its range held, and GEM_OP reports the flag. The CPU

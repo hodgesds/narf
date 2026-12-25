@@ -38,6 +38,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
@@ -115,11 +116,29 @@ struct Compressor {
 impl Compressor {
     fn new(record_size: usize) -> Option<Self> {
         let text = zeroed_buffer(record_size * 100 / COMPRESSED_PERCENT)?;
-        // `Box::default` builds the state, some of it 64 KiB large, in the
-        // heap.
-        let mut deflate = Box::<CompressorOxide>::default();
+        let mut deflate = Self::deflate_state()?;
         deflate.set_format_and_level(DataFormat::Raw, DEFLATE_LEVEL);
         Some(Self { deflate, text })
+    }
+
+    /// The state of a deflate stream, or `None` without memory. 64 KiB of it
+    /// are one array, for which the stack has no room. `Box::default` was seen
+    /// to build it there first (ci 51677768021); written to an allocation made
+    /// here, it is built in place.
+    #[inline(never)]
+    fn deflate_state() -> Option<Box<CompressorOxide>> {
+        let layout = Layout::new::<CompressorOxide>();
+        // SAFETY: the type is not zero-sized.
+        let state = unsafe { alloc::alloc::alloc(layout) }.cast::<CompressorOxide>();
+        if state.is_null() {
+            return None;
+        }
+        // SAFETY: `state` is a new allocation with the layout of the type, and
+        // is initialized before the box, its only owner, is made of it.
+        unsafe {
+            state.write(CompressorOxide::default());
+            Some(Box::from_raw(state))
+        }
     }
 
     /// `pstore_compress`: put the first `len` bytes of the text into `out` as

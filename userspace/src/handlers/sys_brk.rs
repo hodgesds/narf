@@ -120,6 +120,7 @@ fn brk_shrink(
     update: impl FnOnce() -> narf_memory::BrkUpdateResult,
 ) -> narf_memory::BrkUpdateResult {
     let id = as_ref.identity();
+    let _closing = crate::mapped_file::CloseRetired(id);
     let _quiesced = as_ref.quiesce_swap();
     crate::mapped_file::with_unsplittable_lock(id, || {
         let current = as_ref.brk_top();

@@ -134,10 +134,6 @@ struct Encap {
     sport: u16,
 }
 
-fn ns_of(iface: &str) -> u64 {
-    crate::iface::lookup(iface).map_or(0, |e| e.net_ns_id)
-}
-
 /// The IPv4 local-delivery hook (`ip_local_deliver_finish` dispatch +
 /// the transports' `xfrm4_policy_check`): `true` when the packet was
 /// consumed — ESP / AH / ESP-in-UDP handled, a NAT keepalive eaten, or
@@ -184,8 +180,13 @@ pub(crate) fn local_deliver4(
 /// The IPv6 hook in `dispatch_l4`: `Some(true)` when consumed, `None` to
 /// continue delivery. `pkt` is the whole packet, the upper-layer header
 /// `proto` at `pkt.len() - l4_len`.
-pub(crate) fn dispatch6(iface: &str, proto: u8, l4_len: usize, pkt: &[u8]) -> Option<bool> {
-    let net_ns_id = ns_of(iface);
+pub(crate) fn dispatch6(
+    net_ns_id: u64,
+    iface: &str,
+    proto: u8,
+    l4_len: usize,
+    pkt: &[u8],
+) -> Option<bool> {
     let n = super::net_if_exists(net_ns_id)?;
     let off = pkt.len().checked_sub(l4_len)?;
     match proto {
@@ -573,7 +574,7 @@ fn reinject(
             crate::tcp_stack::xfrm_rcv_ipv4(inner, net_ns_id, iface, &eth, csum_unnecessary);
         }
         Some(6) => {
-            crate::ipv6_stack::rx_frame_csum(iface, inner, csum_unnecessary);
+            crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, inner, csum_unnecessary);
         }
         _ => {}
     }
