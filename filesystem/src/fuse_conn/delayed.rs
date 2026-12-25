@@ -255,7 +255,7 @@ impl FuseHandle {
         let pages = inode.mapping();
         let page = offset / PAGE;
         let start = (offset % PAGE) as usize;
-        let mut waits = 0;
+        let mut waits = narf_memory::reclaim::PageWaits::default();
         loop {
             let known = piece.len() == PAGE_SIZE || inode.size() <= page * PAGE;
             let folio = if known {

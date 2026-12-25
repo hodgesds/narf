@@ -117,7 +117,7 @@ impl SocketFile {
                     return Some(EOPNOTSUPP_R);
                 }
                 self.options.lock().reuseport = on;
-                self.update_bind_terms();
+                self.tcp_update_bind();
                 OK
             }
             SO_DONTROUTE => {
@@ -312,7 +312,7 @@ impl SocketFile {
                     ifindex_name(self.net_ns_id(), val as u32)
                 };
                 drop(o);
-                self.update_listener_device();
+                self.update_bound_device();
                 OK
             }
             SO_BUF_LOCK => {

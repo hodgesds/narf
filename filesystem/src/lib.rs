@@ -5925,12 +5925,20 @@ pub struct PinnedSearch {
     pub dirs: alloc::vec::Vec<Arc<Dentry>>,
     /// A magic link on the way may not be followed by this caller.
     pub refused: bool,
+    /// The owners of the links that `fs.protected_symlinks` lets nobody but
+    /// them follow (`may_follow_link`).
+    pub links: alloc::vec::Vec<u32>,
+    /// The last magic link that was jumped through had nothing after it: the
+    /// walk ended by that, and not by the lookup of a name.
+    pub landed: bool,
     jump: Option<ProcJump>,
     /// How many of the components still ahead spell the way to `held`.
     exempt: usize,
     held: Option<HeldInode>,
     /// The directories of that way so far.
     skipped: alloc::vec::Vec<Arc<Dentry>>,
+    /// The owner of a link at the end of that way, for `links`.
+    skipped_link: Option<u32>,
 }
 
 /// What the `/proc/<tid>/{root,cwd,exe}` link of a thread, by its outer tid,
@@ -5974,8 +5982,10 @@ impl PinnedSearch {
             .is_some_and(|(held, reached)| held.is(&reached))
         {
             self.skipped.clear();
+            self.skipped_link = None;
         } else {
             self.dirs.append(&mut self.skipped);
+            self.links.extend(self.skipped_link.take());
         }
     }
 
@@ -6003,6 +6013,36 @@ impl PinnedSearch {
         }
         self.dirs.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
         self.dirs.push(Arc::clone(dir));
+        Ok(())
+    }
+
+    /// `may_follow_link`: the walk is about to follow `link`, the last component
+    /// of a path, in `dir`. With `fs.protected_symlinks` only its owner may, if
+    /// `dir` is a sticky directory that everybody may write to and belongs to
+    /// somebody else.
+    fn note_last_link(&mut self, dir: &Dentry, link: &dyn FileOps) -> Result<(), FsError> {
+        const STICKY_FOR_ALL: u16 = 0o1002;
+        if !procfs::sys_fs::protected_symlinks() {
+            return Ok(());
+        }
+        let Some(dir) = dir.directory() else {
+            return Ok(());
+        };
+        let (owner, _) = link.owners();
+        if dir.dir_mode() & STICKY_FOR_ALL != STICKY_FOR_ALL
+            || (owner != idmap::INVALID_ID && owner == dir.dir_owners().0)
+        {
+            return Ok(());
+        }
+        // `end_skip` may move the other one over, and cannot fail.
+        self.links
+            .try_reserve(2)
+            .map_err(|_| FsError::OutOfMemory)?;
+        if self.on_exempt_way() {
+            self.skipped_link = Some(owner);
+        } else {
+            self.links.push(owner);
+        }
         Ok(())
     }
 }
@@ -7694,6 +7734,14 @@ pub fn resolve_pinned_async<'a>(
             }
 
             if kind == FileType::Symlink {
+                // `pick_link`: `may_follow_link` comes first, and looks at the
+                // last component alone.
+                if let Some(search) = search.as_deref_mut().filter(|_| is_final) {
+                    if let Err(error) = search.note_last_link(&current, &*f) {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(error), None);
+                    }
+                }
                 // `RESOLVE_NO_SYMLINKS`, or the mount the link lives on
                 // carrying `MNT_NOSYMFOLLOW` (Linux checks both in the
                 // same breath, `fs/namei.c:2036`): encountering a symlink

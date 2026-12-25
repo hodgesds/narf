@@ -1049,16 +1049,9 @@ pub async fn try_bind_ccid_already_addressed(
         seq: IrqSafeSpinLock::new([0u8; 16]),
         controller: xhci_dev.id(),
     });
-    let idx = {
-        let mut g = CCID_READERS.lock();
-        let idx = g.len();
-        g.push(reader);
-        idx
-    };
     // Publish /dev/ccid<idx> — the userspace surface attach.rs
     // documents for the PC/SC daemon.
-    devfs_bridge::register_reader(idx);
-    Ok(idx)
+    Ok(devfs_bridge::register_reader(reader))
 }
 
 #[cfg(test)]

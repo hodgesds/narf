@@ -3714,6 +3714,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
@@ -4316,6 +4317,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
@@ -4928,7 +4930,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         "  measured-boot: starting hardware attestation..."
                     );
 
-                    // SAFETY: Single-threaded boot path, statics populated in _start_rust.
+                    // SAFETY: `_start_rust` wrote both once, long before the
+                    // initcalls; since then they are only read, on any CPU.
                     #[allow(static_mut_refs)]
                     // TODO(narf): migrate this boot-time static to addr_of!/OnceCell
                     // SAFETY: Valid memory or trusted environment
@@ -6580,6 +6583,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
+        narf_scheduler::release_boot_tasks();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
@@ -6629,7 +6633,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     }
 
     // Boot-smoke: real init flow + a real platform power-off.
-    // Drains queued async tasks (including measured-boot) for ~2 s so
+    // Lets the tasks of the initcalls (measured-boot) run for ~2 s so
     // the boot log surfaces, then enters ACPI S5 on x86_64 or invokes
     // PSCI SYSTEM_OFF on aarch64. The cargo narf `boot-smoke` subcommand
     // waits for QEMU to power off naturally + checks stdout for panic
@@ -6637,6 +6641,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     #[cfg(feature = "boot-smoke")]
     {
         let _ = writeln!(console::Writer, "  boot-smoke: draining tasks...");
+        narf_scheduler::release_boot_tasks();
         // Same async-runtime spin pattern as run_async_demo, capped
         // at ~2 seconds so the boot log is fully emitted.
         let deadline = narf_time::Deadline::after_ms(2_000);
@@ -6771,6 +6776,32 @@ fn init_hpet_and_calibrate_tsc() {
             console::Writer,
             "  tsc: calibration failed — running in raw-tick units"
         );
+    }
+}
+
+/// `kthreads=any|boot`: where a kernel task runs whose spawner names no CPU
+/// ([`narf_scheduler::set_kthreads_default`]). To be read before the first
+/// spawn.
+///
+/// A kernel-test boot takes `boot` unless told otherwise. Tests run their own
+/// CPU's queue by hand and look at what they spawned there, also where they
+/// turn work stealing on, and none of them expects the tasks that the drivers
+/// spawned at boot to run on another CPU meanwhile.
+#[inline(never)]
+fn init_kthreads_default() {
+    let default = if cfg!(feature = "kernel-test") {
+        "boot"
+    } else {
+        "any"
+    };
+    let name = narf_boot::args().value("kthreads").unwrap_or(default);
+    if narf_scheduler::set_kthreads_default(name) {
+        if name != default {
+            let _ = writeln!(console::Writer, "  kthreads: {name}");
+        }
+    } else {
+        let _ = writeln!(console::Writer, "  kthreads: unknown value {name}");
+        let _ = narf_scheduler::set_kthreads_default(default);
     }
 }
 
@@ -7063,6 +7094,10 @@ fn run_async_demo() -> ! {
         console::Writer,
         "  scheduler: spawning 1 task, running to completion"
     );
+    // The initcalls and all that a task may count on after them are done, also
+    // where one failed: from here on this CPU serves its queue, and the others
+    // take a share of it.
+    narf_scheduler::release_boot_tasks();
     narf_scheduler::run_until_empty();
 
     let _ = writeln!(
@@ -7082,13 +7117,12 @@ fn run_async_demo() -> ! {
         let _ = writeln!(console::Writer, "  timer IRQs delivered: {} ticks", ticks);
     }
 
-    // Interactive boot (FB up → cursor pump + USB HID supervisor
-    // are alive): switch to run_forever so timer/IRQ wakes resume
-    // polling instead of exiting. Without this the kernel would
-    // proceed to the exit-kernel path and tear down still-live
-    // tasks. Headless boots (no FB) fall through to the existing
-    // 5 s pause + exit_kernel path.
-    if interactive {
+    // `run_until_empty` returns when nothing is left on THIS CPU. The tasks
+    // of a running system (init, drivers, reclaim workers) may all live on
+    // others just now, so go on as Linux's `cpu_startup_entry` does while any
+    // task lives, and wait for work here. Only a boot without any falls
+    // through to the 5 s pause and `exit_kernel`.
+    if interactive || narf_scheduler::total_task_count() > 0 {
         let _ = writeln!(
             console::Writer,
             "  Stage 1 exit-gate demo complete; entering interactive run_forever"
@@ -7433,16 +7467,16 @@ fn boot_userspace_init() {
             pid.raw(),
             entry
         );
-        // Boot-init's initial user tasks (init / getty / the login
-        // shell) stay BOOT-pinned: they live on the console / tty /
-        // job-control path, which isn't SMP-hardened (un-locked shared
-        // state, output-ordering the gates assert on). Their fork/exec
-        // CHILDREN — the actual workload — spawn with `user_task()` and
-        // migrate freely (see do_clone3 / sys_fork). `unthrottled()` is
-        // the BOOT-pinned spec.
+        // On the boot CPU, which is still in this function: the task must not
+        // run before its pid, cgroup and name are registered below, and the
+        // in-tree init has to have printed its report before getty prints the
+        // prompt that `smoke musl-demo` waits for on the same serial line. An
+        // installed init has neither need and runs on any CPU
+        // (`spawn_rooted_pid1`), and so do the children of these tasks
+        // (`do_clone3`, `sys_fork`).
         let tid = narf_userspace::user_task::spawn_user_process(
             proc,
-            narf_scheduler::TaskSpec::unthrottled(),
+            narf_scheduler::TaskSpec::boot_cpu(),
         );
         // Register PID <-> TID mapping so syscalls like kill(pid) work.
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
@@ -7968,6 +8002,15 @@ fn boot_userspace_init() {
                 (
                     "sigwake_wait_glibc",
                     narf_verification::NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF,
+                ),
+                // SA_RESTART for a wait for a child, and sa_mask.
+                (
+                    "sigaction_wait_smoke",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_ELF,
+                ),
+                (
+                    "sigaction_wait_glibc",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF,
                 ),
                 // flock(2) release on last close / exec CLOEXEC / fork share,
                 // per-inode conflicts (fish's history lock), musl + glibc.

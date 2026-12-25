@@ -54,7 +54,7 @@ pub(super) struct IoUse {
     /// no more direct writes go on beside each other.
     pub(super) cached: bool,
     /// The backing that every file open on the inode has to have.
-    backing: Option<Arc<FuseBacking>>,
+    pub(super) backing: Option<Arc<FuseBacking>>,
 }
 
 /// `ff->iomode`.

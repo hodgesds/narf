@@ -27,6 +27,9 @@ use crate::namespaces::NetNamespace;
 /// How much of one write counts, `PAGE_SIZE - 1` (`do_proc_dointvec`).
 const WRITE_MAX: usize = 4095;
 
+/// Takes a written value, in the network namespace with this id.
+pub(crate) type SetValue = fn(u64, &str) -> Result<(), FsError>;
+
 /// One key.
 #[derive(Clone, Copy)]
 pub(crate) struct NetSysctl {
@@ -35,7 +38,11 @@ pub(crate) struct NetSysctl {
     /// What the key shows in the network namespace with this id.
     pub(crate) read: fn(u64) -> String,
     /// Set it there.
-    pub(crate) write: fn(u64, &str) -> Result<(), FsError>,
+    pub(crate) write: SetValue,
+    /// What a write behind the start of the file does, for a list that may
+    /// take several (`proc_do_large_bitmap`). `None` lets it do nothing
+    /// (`proc_first_pos_non_zero_ignore`).
+    pub(crate) append: Option<SetValue>,
 }
 
 impl core::fmt::Debug for NetSysctl {
@@ -123,14 +130,22 @@ impl ProcFile for NamespaceKey {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
-        // `proc_first_pos_non_zero_ignore`: a value is written whole.
-        if offset != 0 {
-            return Ok(buf.len());
+        let store = match (offset, self.key.append) {
+            (0, _) => self.key.write,
+            (_, Some(append)) => append,
+            (_, None) => return Ok(buf.len()),
+        };
+        let mut text = &buf[..buf.len().min(WRITE_MAX)];
+        let mut taken = buf.len();
+        if text.len() < buf.len() && self.key.append.is_some() {
+            // The rest of a list comes with the next write, whole items each.
+            let end = text.iter().rposition(|b| *b == b',');
+            text = &text[..end.ok_or(FsError::InvalidData)?];
+            taken = text.len() + 1;
         }
-        let text = core::str::from_utf8(&buf[..buf.len().min(WRITE_MAX)])
-            .map_err(|_| FsError::InvalidData)?;
-        self.with_namespace(|ns| (self.key.write)(ns, text.trim()))??;
-        Ok(buf.len())
+        let text = core::str::from_utf8(text).map_err(|_| FsError::InvalidData)?;
+        self.with_namespace(|ns| store(ns, text.trim()))??;
+        Ok(taken)
     }
 
     fn owners(&self) -> (u32, u32) {

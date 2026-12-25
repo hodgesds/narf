@@ -619,6 +619,9 @@ pub struct Xhci {
     /// don't burn `MaxSlots+1` empty slots up-front.
     devices: IrqSafeSpinLock<alloc::vec::Vec<Option<Device>>>,
     slots: IrqSafeSpinLock<bulk_owner::Slots>,
+    /// A controller reset holds `slots` for its whole length
+    /// (`lock_slots`).
+    slots_resetting: core::sync::atomic::AtomicBool,
     command_completions: IrqSafeSpinLock<completion::Commands>,
     /// Demuxed event queues populated by `xhci_isr` (and by
     /// callers when they happen to dequeue a TE not destined for
@@ -1212,9 +1215,10 @@ impl Xhci {
     fn soft_recover(&self) -> Result<(), XhciError> {
         // Hold the reservation lock through this synchronous reset so an
         // Address Device attempt cannot publish ownership concurrently.
-        // Entry paths use try_lock: a boot-context sleep pump may poll a peer
-        // USB task here, and that peer must fail rather than spin recursively.
-        let slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        // Entry paths use `lock_slots`: a boot-context sleep pump may poll a
+        // peer USB task here, and that peer must fail rather than spin
+        // recursively.
+        let slots = self.lock_slots()?;
         if slots.any_reserved() || self.command_completions.lock().active() {
             return Err(XhciError::NotReady);
         }
@@ -1223,8 +1227,21 @@ impl Xhci {
         // restart completes, so no Address Device attempt or command
         // submission can publish against the half-reset controller.
         let _reservation = slots;
+        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         self.stop_and_reset_hardware()?;
         self.reprogram_and_restart()
+    }
+
+    /// The slot table, for one short step (Linux takes `xhci->lock` for
+    /// it). Another CPU that holds it for such a step is waited for:
+    /// failing there would leave the caller's slot or endpoint claimed for
+    /// good. Only a controller reset holds it long, and it runs the sleep
+    /// pumps, which may poll a USB task on this very CPU: that one, and
+    /// everybody else until the reset is over, gets `NotReady`.
+    fn lock_slots(
+        &self,
+    ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, bulk_owner::Slots>, XhciError> {
+        lock_unless_resetting(&self.slots, &self.slots_resetting).ok_or(XhciError::NotReady)
     }
 
     /// First half of the reset dance: halt the controller and issue
@@ -1233,7 +1250,7 @@ impl Xhci {
     /// provably performs no further DMA — that is what licenses a
     /// caller to release device DMA pages afterwards. Callers own
     /// the slot-reservation discipline: no command may be submitted
-    /// concurrently (submission try-locks the same reservation and
+    /// concurrently (submission takes the same reservation and
     /// fails while a recovery holds it).
     fn stop_and_reset_hardware(&self) -> Result<(), XhciError> {
         let mmio = &self.mmio;
@@ -1335,8 +1352,14 @@ impl Xhci {
         // CCS=1), so we mirror that here.
         *self.cmd_pcs.lock() = 1;
         *self.cmd_enqueue.lock() = 0;
-        *self.er_ccs.lock() = 1;
-        *self.er_dequeue.lock() = 0;
+        {
+            // Both halves of the event cursor change as one step: an
+            // interrupt or a waiter on another CPU may be demuxing.
+            let _publication = self.demux_publication.lock();
+            let mut dequeue = self.er_dequeue.lock();
+            *self.er_ccs.lock() = 1;
+            *dequeue = 0;
+        }
 
         // Zero the command-ring data TRBs (preserve the Link TRB at
         // slot N-1). All-zero data TRBs have cycle=0; with PCS=1 the
@@ -1482,7 +1505,8 @@ impl Xhci {
     /// invalidated — a dead but honest state; a later call may
     /// retry the whole sequence.
     pub fn recover_controller(&self) -> Result<u64, XhciError> {
-        let mut slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        let mut slots = self.lock_slots()?;
+        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         slots.invalidate_all();
 
         self.stop_and_reset_hardware()?;
@@ -2265,6 +2289,7 @@ impl Xhci {
             }),
             devices: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             slots: IrqSafeSpinLock::new(bulk_owner::Slots::new()),
+            slots_resetting: core::sync::atomic::AtomicBool::new(false),
             command_completions: IrqSafeSpinLock::new(completion::Commands::new(CMD_RING_TRBS)),
             // Pre-allocate to MAX_DEPTH (64) so the ISR's
             // `push_back` from `demux_one_event` never grows the
@@ -3134,7 +3159,7 @@ impl Xhci {
         // Serialize publication with HCE recovery too. A nested boot pump can
         // see HCE clear before reset finishes and attempt Enable Slot; it must
         // fail without touching a ring whose indices recovery is resetting.
-        let _slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        let _slots = self.lock_slots()?;
         let mut enq_g = self.cmd_enqueue.lock();
         let mut pcs_g = self.cmd_pcs.lock();
         let entry = if *enq_g >= CMD_RING_TRBS - 1 {
@@ -3793,7 +3818,7 @@ impl Xhci {
             return Err(XhciError::CmdFailed(0xFD));
         }
         {
-            let mut slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+            let mut slots = self.lock_slots()?;
             slots.retire(slot_id);
             let mut devices = self.devices.lock();
             if let Some(device) = devices
@@ -3893,7 +3918,7 @@ impl Xhci {
             return Err(XhciError::CmdFailed(0xFD));
         }
         {
-            let slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+            let slots = self.lock_slots()?;
             if !slots.is_retired(slot_id) {
                 return Err(XhciError::NotReady);
             }
@@ -3904,7 +3929,7 @@ impl Xhci {
         // so after this drain the slot is event-quiet.
         self.drain_events();
 
-        let mut slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+        let mut slots = self.lock_slots()?;
         // Re-check under the lock that performs the reclaim: a
         // racing reclaim of the same slot must lose here.
         if !slots.is_retired(slot_id) {
@@ -4400,9 +4425,7 @@ impl Xhci {
         }
 
         let generation = next_device_generation()?;
-        self.slots
-            .try_lock()
-            .ok_or(XhciError::NotReady)?
+        self.lock_slots()?
             .begin(slot_id, generation)
             .map_err(bulk_error)?;
         let mut claim = AddressAttempt {
@@ -4636,7 +4659,7 @@ impl Xhci {
         // Block scope: the slot-table and device-table guards must not be
         // part of this future's state across the settle await below.
         {
-            let slots = self.slots.try_lock().ok_or(XhciError::NotReady)?;
+            let slots = self.lock_slots()?;
             if !slots.matches(slot_id, generation) {
                 return Err(XhciError::NotReady);
             }
@@ -8024,6 +8047,38 @@ impl cmd_abort::Bus for CommandRingAbort<'_> {
     }
     async fn pause(&self) {
         narf_scheduler::yield_now().await;
+    }
+}
+
+/// [`Xhci::slots_resetting`] for the length of a controller reset, on every
+/// way out of it. Declared after the slot-table guard, so it ends first.
+struct SlotsResetting<'a>(&'a core::sync::atomic::AtomicBool);
+impl<'a> SlotsResetting<'a> {
+    fn begin(flag: &'a core::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+impl Drop for SlotsResetting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Take `lock`, waiting for a holder on another CPU; `None` while a
+/// [`SlotsResetting`] is held along with it.
+fn lock_unless_resetting<'a, T>(
+    lock: &'a IrqSafeSpinLock<T>,
+    resetting: &core::sync::atomic::AtomicBool,
+) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'a, T>> {
+    loop {
+        if let Some(guard) = lock.try_lock() {
+            return Some(guard);
+        }
+        if resetting.load(Ordering::Acquire) {
+            return None;
+        }
+        core::hint::spin_loop();
     }
 }
 

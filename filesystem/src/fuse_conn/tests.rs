@@ -184,14 +184,14 @@ fn smoke_fs_fuse_requests_wait_for_the_init() -> TestResult {
         ] {
             let conn = Arc::new(FuseConnection::new());
             let fs = FuseFs::new("fuse-init", Arc::clone(&conn));
-            fs.expect_init();
+            let unique = fs.send_init().map_err(|_| "no FUSE_INIT")?;
             let mut early = Box::pin(conn.request_syncfs());
             check(
-                poll_once(early.as_mut()).is_pending() && !conn.has_request(),
-                "a request went ahead of the FUSE_INIT",
+                poll_once(early.as_mut()).is_pending(),
+                "a request did not wait for the FUSE_INIT",
             )?;
-            let mut init = Box::pin(fs.init());
-            check(poll_once(init.as_mut()).is_pending(), "no FUSE_INIT")?;
+            let mut init = Box::pin(fs.process_init_reply(unique));
+            check(poll_once(init.as_mut()).is_pending(), "no answer yet")?;
             let (header, _) = next_message(&conn).ok_or("no FUSE_INIT message")?;
             check(
                 header.opcode == FuseOpcode::Init as u32 && !conn.has_request(),

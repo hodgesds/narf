@@ -1718,6 +1718,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // `net.ipv4.ip_local_port_range` and its like; same reasoning.
+    crate::local_port_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
     crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
@@ -1737,6 +1739,8 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
+    crate::conntrack_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));
@@ -2159,6 +2163,58 @@ const OPEN_JUMPS: u8 = 4;
 /// How many times an `O_CREAT` open without `O_EXCL` walks again after its
 /// create found the name taken by another task's (`open_impl_reserved`).
 const OPEN_CREATE_REWALKS: u8 = 2;
+
+/// `may_create_in_sticky`: whether an open with `O_CREAT` may take `file`, which
+/// was there already under the name `path`. In a sticky directory that everybody
+/// may write to only a file of the caller's own is taken, or one of the owner of
+/// the directory; with `fs.protected_fifos` and `fs.protected_regular` at 2 that
+/// also goes for a directory that its group may write to. A FIFO or a regular
+/// file is subject to that only if its sysctl is on. The error is a positive
+/// errno.
+///
+/// `parent` is the directory of `file` if the caller has it.
+#[inline(never)]
+fn may_create_in_sticky(
+    task: u64,
+    path: &str,
+    parent: Option<&dyn narf_filesystem::DirOps>,
+    file: &dyn narf_filesystem::FileOps,
+) -> Result<(), i64> {
+    use narf_filesystem::{procfs::sys_fs, FileType};
+    const STICKY: u16 = 0o1000;
+    let level = match file.stat().mode.file_type {
+        FileType::File => sys_fs::protected_regular(),
+        FileType::Fifo => sys_fs::protected_fifos(),
+        _ => 1,
+    };
+    if level == 0 {
+        return Ok(());
+    }
+    let looked_up;
+    let dir = match parent {
+        Some(dir) => dir,
+        None => match resolve_parent_dir_async(path) {
+            Some((dir, _)) => {
+                looked_up = dir;
+                &*looked_up
+            }
+            None => return Ok(()),
+        },
+    };
+    let mode = dir.dir_mode();
+    if mode & STICKY == 0 {
+        return Ok(());
+    }
+    let (owner, _) = file.owners();
+    let mapped = owner != narf_filesystem::idmap::INVALID_ID;
+    if mapped && (owner == dir.dir_owners().0 || owner == current_host_fsuid(task)) {
+        return Ok(());
+    }
+    if mode & 0o002 != 0 || (level >= 2 && mode & 0o020 != 0) {
+        return Err(EACCES);
+    }
+    Ok(())
+}
 
 /// Continue an `open(2)` transaction after its descriptor number has been
 /// reserved. A proc-fd magic link may re-enter this path with its target;
@@ -3099,6 +3155,14 @@ fn open_impl_reserved(
     // that resolve as `DirOps`; this covers directory-typed file nodes.
     {
         let is_dir = ops.stat().mode.file_type == narf_filesystem::FileType::Dir;
+        // The link to an open file leads to it past the directory it is in.
+        let by_name = mnt_len == 0 && jumps == 0 && !path_owned.jumped();
+        if flags & O_CREAT != 0 && !created && !is_dir && by_name {
+            if let Err(errno) = may_create_in_sticky(task, path, open_parent.as_deref(), &*ops) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
         if want_dir && !is_dir {
             ctx.set_return(errno_ret(ENOTDIR)); // -ENOTDIR
             return;
@@ -12844,7 +12908,7 @@ const MPOL_F_MEMS_ALLOWED: u32 = 1 << 2; // return the allowed-nodes mask
 
 /// One stored policy: mode (with flags), first-word nodemask, and optional
 /// BIND distance anchor installed by set_mempolicy_home_node(2).
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 struct StoredPolicy {
     mode: u32,
     nodemask: u64,
@@ -12881,8 +12945,7 @@ static MEMPOLICY_TABLE: narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<u64, StoredPolicy>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
-/// Range policies (mbind), keyed by ADDRESS-SPACE identity; each entry
-/// covers `[start, start+len)`.
+/// Range policies (mbind), keyed by ADDRESS-SPACE identity.
 ///
 /// Linux keeps these in `vma->vm_policy` (`mm/mempolicy.c:1029`), which
 /// lives in `mm_struct`. `CLONE_VM` shares that mm outright
@@ -12895,10 +12958,10 @@ static MEMPOLICY_TABLE: narf_lib::sync::IrqSafeSpinLock<
 /// Contrast `MEMPOLICY_TABLE`, which is correctly per-task: `set_mempolicy`
 /// writes `current->mempolicy` (`mm/mempolicy.c:1091-1092`) and every clone
 /// takes its own copy (`kernel/fork.c:2156`).
-#[allow(clippy::type_complexity)]
 static MBIND_TABLE: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::collections::BTreeMap<u64, alloc::vec::Vec<(u64, u64, StoredPolicy)>>>,
+    Option<alloc::collections::BTreeMap<u64, MbindRanges>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+type MbindRanges = crate::range_map::RangeMap<StoredPolicy>;
 
 /// Monotonic fault-path gate. False proves both policy tables have always been
 /// empty/default, letting ordinary anonymous faults avoid two IRQ-safe global
@@ -13397,23 +13460,19 @@ fn mbind_scope() -> u64 {
 /// `CLONE_VM` does not come through here: it shares the parent's address
 /// space outright (`kernel/fork.c:1579`), so it shares the ranges already,
 /// which is exactly why they are keyed by address space rather than task.
-pub(crate) fn fork_address_space_mbind_ranges(parent_id: u64, child_id: u64) {
-    if parent_id == child_id || !custom_mempolicy_possible() {
-        return;
+///
+/// `withheld` are the mappings the child does not get: `dup_mmap` duplicates
+/// no `VM_DONTCOPY` VMA, so no policy of one. Memory's fork hook calls this
+/// under the parent's VMA transaction.
+pub(crate) fn fork_address_space_mbind_ranges(
+    parent_id: u64,
+    child_id: u64,
+    withheld: &[(u64, u64)],
+) -> Result<(), crate::range_map::RangeMapFull> {
+    if !custom_mempolicy_possible() {
+        return Ok(());
     }
-    // `dup_mmap` duplicates no `VM_DONTCOPY` VMA, so no policy of one.
-    let dont_copy = crate::mapped_file::dont_copy_ranges(parent_id);
-    let mut table = MBIND_TABLE.lock();
-    let Some(map) = table.as_mut() else {
-        return;
-    };
-    let Some(mut inherited) = map.get(&parent_id).cloned() else {
-        return;
-    };
-    for (base, len) in dont_copy {
-        mbind_remove_range(&mut inherited, base, base.saturating_add(len));
-    }
-    map.insert(child_id, inherited);
+    crate::range_map::fork(&MBIND_TABLE, parent_id, child_id, withheld)
 }
 
 /// Copy the parent's interleave cursor to a new child.
@@ -13741,7 +13800,7 @@ pub fn __test_mbind_policy_at(scope: u64, at: u64) -> Option<(u32, u64)> {
         .lock()
         .as_ref()
         .and_then(|m| m.get(&scope))
-        .and_then(|ranges| mbind_policy_at(ranges, at))
+        .and_then(|ranges| ranges.at(at))
         .map(|policy| (policy.mode, policy.nodemask))
 }
 
@@ -13820,42 +13879,6 @@ fn mpol_equal(a: Option<StoredPolicy>, b: Option<StoredPolicy>, allowed: u64) ->
     mode(a) == narf_memory::MPOL_LOCAL || nodes(a) == nodes(b)
 }
 
-/// The range policy at `at` in `ranges`.
-fn mbind_policy_at(ranges: &[(u64, u64, StoredPolicy)], at: u64) -> Option<StoredPolicy> {
-    ranges
-        .iter()
-        .find(|&&(start, len, _)| at >= start && at - start < len)
-        .map(|&(_, _, policy)| policy)
-}
-
-/// Take `[start, end)` out of `ranges`, cutting the entries it overlaps.
-fn mbind_remove_range(
-    ranges: &mut alloc::vec::Vec<(u64, u64, StoredPolicy)>,
-    start: u64,
-    end: u64,
-) {
-    if !ranges
-        .iter()
-        .any(|&(range_start, len, _)| range_start < end && start < range_start.saturating_add(len))
-    {
-        return;
-    }
-    let old = core::mem::take(ranges);
-    for (range_start, len, policy) in old {
-        let range_end = range_start.saturating_add(len);
-        if range_start >= end || range_end <= start {
-            ranges.push((range_start, len, policy));
-            continue;
-        }
-        if range_start < start {
-            ranges.push((range_start, start - range_start, policy));
-        }
-        if range_end > end {
-            ranges.push((end, range_end - end, policy));
-        }
-    }
-}
-
 /// A VMA's policy goes with it (`vma_close` → `mpol_put`), and a new VMA has
 /// none: drop the range policies of `[base, base + len)` of an address space
 /// after an unmap, a replacing `MAP_FIXED` or `SHM_REMAP` mapping, or a new
@@ -13869,7 +13892,7 @@ pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
         .as_mut()
         .and_then(|m| m.get_mut(&address_space_id))
     {
-        mbind_remove_range(ranges, base, base.saturating_add(len));
+        ranges.remove(base, base.saturating_add(len));
     }
 }
 
@@ -13882,7 +13905,8 @@ pub(crate) fn drop_mbind_range(address_space_id: u64, base: u64, len: u64) {
 /// whatever the destination had (`do_munmap` of a `MREMAP_FIXED` target),
 /// and drops the source's unless `MREMAP_DONTUNMAP` keeps the source VMA or
 /// `old_len == 0` duplicated a shared one. The caller holds the VMA
-/// transaction.
+/// transaction. A policy that has no room at its new place
+/// ([`crate::range_map::RangeMapFull`]) is not there.
 pub(crate) fn mremap_mbind_ranges(
     address_space_id: u64,
     old_addr: u64,
@@ -13901,52 +13925,48 @@ pub(crate) fn mremap_mbind_ranges(
     let old_end = old_addr.saturating_add(old_len);
     // The policy of the VMA's last byte, which a grown VMA extends; that of
     // the VMA at `old_addr` for a duplicated shared mapping.
-    let tail = mbind_policy_at(ranges, old_end.saturating_sub(1).max(old_addr));
+    let tail = ranges.at(old_end.saturating_sub(1).max(old_addr));
     if destination == old_addr {
         if new_len < old_len {
-            mbind_remove_range(ranges, old_addr + new_len, old_end);
+            ranges.remove(old_addr + new_len, old_end);
         } else if new_len > old_len {
-            mbind_remove_range(ranges, old_end, old_addr + new_len);
+            ranges.remove(old_end, old_addr + new_len);
             if let Some(policy) = tail {
-                ranges.push((old_end, new_len - old_len, policy));
+                let _ = ranges.set(old_end, old_addr + new_len, policy);
             }
         }
-    } else {
-        let kept = old_len.min(new_len);
-        let copied: alloc::vec::Vec<_> = ranges
-            .iter()
-            .filter_map(|&(start, len, policy)| {
-                let from = start.max(old_addr);
-                let to = start.saturating_add(len).min(old_addr + kept);
-                (from < to).then(|| (destination + (from - old_addr), to - from, policy))
-            })
-            .collect();
-        if !keep_source && old_len != 0 {
-            mbind_remove_range(ranges, old_addr, old_end);
-        }
-        mbind_remove_range(ranges, destination, destination.saturating_add(new_len));
-        ranges.extend(copied);
-        if new_len > kept {
-            if let Some(policy) = tail {
-                ranges.push((destination + kept, new_len - kept, policy));
-            }
-        }
+        return;
     }
-    ranges.sort_by_key(|&(start, _, _)| start);
+    let kept = old_len.min(new_len);
+    let source = ranges.overlapping(old_addr, old_addr + kept);
+    let mut copied = alloc::vec::Vec::new();
+    if copied.try_reserve_exact(source.len()).is_ok() {
+        copied.extend(source.iter().map(|&(start, end, policy)| {
+            let from = start.max(old_addr) - old_addr;
+            let to = end.min(old_addr + kept) - old_addr;
+            (destination + from, destination + to, policy)
+        }));
+    }
+    if !keep_source && old_len != 0 {
+        ranges.remove(old_addr, old_end);
+    }
+    ranges.remove(destination, destination.saturating_add(new_len));
+    let _ = ranges.add(copied);
+    if let Some(policy) = tail.filter(|_| new_len > kept) {
+        let _ = ranges.set(destination + kept, destination + new_len, policy);
+    }
 }
 
-/// A stack grew from `bottom` down to `new_bottom`: the policy of its lowest VMA
-/// grows with it (`expand_downwards` only moves `vm_start`).
-fn mbind_stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+/// A stack grew from `bottom` down to `new_bottom`: the policy and the seal of
+/// its lowest VMA grow with it (`expand_downwards` only moves `vm_start`).
+fn stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    handler_sys_mseal::stack_seal_grew(space, bottom, new_bottom);
     if !custom_mempolicy_possible() {
         return;
     }
     let mut table = MBIND_TABLE.lock();
-    let ranges = table.as_mut().and_then(|spaces| spaces.get_mut(&space));
-    let lowest = ranges.and_then(|ranges| ranges.iter_mut().find(|range| range.0 == bottom));
-    if let Some((start, len, _)) = lowest {
-        *start = new_bottom;
-        *len += bottom - new_bottom;
+    if let Some(ranges) = table.as_mut().and_then(|spaces| spaces.get_mut(&space)) {
+        ranges.grow_down(bottom, new_bottom);
     }
 }
 
@@ -13991,7 +14011,7 @@ fn vma_policy_in(scope: u64, va: u64) -> Option<StoredPolicy> {
         .lock()
         .as_ref()
         .and_then(|m| m.get(&scope))
-        .and_then(|ranges| mbind_policy_at(ranges, va))
+        .and_then(|ranges| ranges.at(va))
 }
 
 /// `current->mempolicy` of `task`, the default policy when it has none.
@@ -14048,14 +14068,7 @@ fn futex_mpol_node(va: u64) -> i32 {
         let Some(ranges) = table.as_ref().and_then(|m| m.get(&scope)) else {
             return FUTEX_NO_NODE;
         };
-        let mut found = None;
-        for &(start, len, pol) in ranges.iter() {
-            if va >= start && va < start.saturating_add(len) {
-                found = Some(pol);
-                break;
-            }
-        }
-        match found {
+        match ranges.at(va) {
             Some(p) => p,
             None => return FUTEX_NO_NODE,
         }
@@ -14147,7 +14160,7 @@ fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
 /// make a policy.
 pub fn install_mempolicy_hooks() {
     narf_memory::install_policy_hook(allocation_policy);
-    narf_memory::install_stack_growth_hook(mbind_stack_grew);
+    narf_memory::install_stack_growth_hook(stack_grew);
     narf_memory::hugetlb::install_policy_nodes_hook(hugetlb_policy_nodes);
 }
 
@@ -17154,16 +17167,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     if flags & CLONE_VFORK != 0 {
         vfork_wait_register(child_visible_pid, parent_pid);
     }
-    // Publish the remaining per-mm compatibility state before the child
-    // becomes runnable. File/device VMA owners were already cloned atomically
-    // by memory's fork hook while the parent VMA transaction was held.
-    if !share_vm {
-        // A child with its OWN mm carries copies of the parent's mbind range
-        // policies (`dup_mmap` -> `vma_dup_policy`). A CLONE_VM child shares
-        // the address space, and therefore the ranges, already.
-        fork_address_space_mbind_ranges(parent_as.identity(), child_as.identity());
-    }
-
     // CLONE_PIDFD: mint the shared exit-state BEFORE the child is spawned.
     // `pidfd::notify_exit` only flips entries that already exist in the
     // table — under SMP (or an exec-then-crash child) the child can exit
@@ -17507,13 +17510,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // fork branch takes the fused `signal_fork` (handler deep-copy +
     // mask seed in one step).
     if (flags & CLONE_CLEAR_SIGHAND) != 0 && !share_sighand && !share_thread {
-        // clone3 CLONE_CLEAR_SIGHAND: the child starts with every
-        // disposition SIG_DFL. Simply don't copy the parent's table —
-        // an absent SIGACTION_TABLE entry IS the all-default table
-        // (delivery falls back to default actions; sys_rt_sigaction
-        // lazily allocates on first write). glibc posix_spawn passes
-        // this on every spawn to close the handler-inheritance race.
-        signal_mask_fork(parent_pid, child_tid.raw());
+        // clone3 CLONE_CLEAR_SIGHAND: the child starts without its parent's
+        // handlers, but still ignores what that ignores (`copy_sighand` ->
+        // `flush_signal_handlers(tsk, 0)`). glibc posix_spawn passes this on
+        // every spawn to close the handler-inheritance race.
+        signal_fork(parent_pid, child_tid.raw());
+        sigaction_exec_reset(child_tid.raw());
     } else if share_sighand || share_thread {
         sigaction_share(parent_pid, child_tid.raw());
         signal_mask_fork(parent_pid, child_tid.raw());
@@ -19239,10 +19241,10 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
             crate::user_task::drop_wait_child_waker(parent);
             return abandon(ctx);
         }
-        // A deliverable signal is pending — abandon the wait with EINTR. The
-        // syscall-return path (the caller returns straight after this) runs
-        // the signal-delivery hook, so the handler executes and the syscall
-        // returns -EINTR; musl's waitpid loop then re-issues the wait.
+        // A signal to act on: `do_wait` returns -ERESTARTSYS. Its delivery at
+        // the return to user makes that -EINTR for a handler without
+        // SA_RESTART. With SA_RESTART, or after a stop that ran no handler, the
+        // call runs again from its arguments.
         if has_interrupting_signal(parent) {
             crate::user_task::drop_wait_child_waker(parent);
             // Abandoning the wait — drop the staged rusage pointer so a
@@ -19250,17 +19252,12 @@ fn own_stack_wait_child(ctx: &mut dyn TrapContext) {
             let _ = take_wait_rusage_ptr(parent);
             uc.wait_child_pending
                 .store(false, core::sync::atomic::Ordering::Release);
-            // Deliver the pending signal NOW. The own-stack syscall return
-            // (`dispatch_syscall` + its sysret asm) runs NO delivery hook, so
-            // unlike the trap-return paths we must set up the handler frame
-            // here: `maybe_deliver_signal_before_yield` bakes -EINTR into the
-            // saved state and invokes the signal-delivery hook, so the handler
-            // runs on this sysret and the syscall returns -EINTR (musl's
-            // waitpid loop then re-issues the wait). If no hook is installed
-            // (test contexts) fall back to a bare -EINTR.
-            if !maybe_deliver_signal_before_yield(ctx, SYSCALL_NUM_NONE) {
-                ctx.set_return(errno_ret(EINTR)); // -EINTR
+            if is_waitid && handler_sys_waitid::waitid_write_empty_infop(status_ptr).is_err() {
+                // As for any other error of waitid(2).
+                ctx.set_return(errno_ret(EFAULT));
+                return;
             }
+            restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
             return;
         }
         // SAFETY: CPL0 on our own kernel stack, a stackful task is current.
@@ -26114,7 +26111,10 @@ fn shm_fork_process(
         return;
     }
 
-    let absent = crate::mapped_file::dont_fork_ranges(child_key);
+    // A mapping the child did not get is not attached there.
+    let withheld: alloc::vec::Vec<_> =
+        crate::mapped_file::mappings_with(parent_as, RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM)
+            .collect();
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -26125,13 +26125,14 @@ fn shm_fork_process(
                 entries
                     .iter()
                     .cloned()
-                    .filter_map(|mut entry| {
-                        for &(start, len) in &absent {
-                            shm_clip_attachment_prepared(&mut entry, start, start + len);
-                        }
-                        (!entry.fragments.is_empty()).then_some((*base, entry))
-                    })
+                    .map(|entry| (*base, entry))
                     .collect::<alloc::vec::Vec<_>>()
+            })
+            .filter_map(|(base, mut entry)| {
+                for &(lo, hi) in &withheld {
+                    shm_punch_fragments(&mut entry.fragments, lo, hi);
+                }
+                (!entry.fragments.is_empty()).then_some((base, entry))
             })
             .collect();
         for (base, entry) in &inherited {
@@ -26865,6 +26866,25 @@ impl Drop for PreparedShmMremapAlias {
     }
 }
 
+/// Take `[lo, hi)` out of an attachment's `(base, length)` fragments.
+fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi: u64) {
+    let mut kept = alloc::vec::Vec::new();
+    for &(base, len) in fragments.iter() {
+        let end = base.saturating_add(len);
+        if end <= lo || base >= hi {
+            kept.push((base, len));
+            continue;
+        }
+        if base < lo {
+            kept.push((base, lo - base));
+        }
+        if end > hi {
+            kept.push((hi, end - hi));
+        }
+    }
+    *fragments = kept;
+}
+
 /// Account for mappings displaced by `SHM_REMAP`. Fully covered logical
 /// attachments detach; partially covered ones retain the surviving fragments
 /// so a later `shmdt(original_base)` still finds and removes them.
@@ -26883,21 +26903,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
                     surviving.push(attachment);
                     continue;
                 }
-                let mut kept = alloc::vec::Vec::new();
-                for &(base, len) in &attachment.fragments {
-                    let end = base.saturating_add(len);
-                    if end <= lo || base >= hi {
-                        kept.push((base, len));
-                        continue;
-                    }
-                    if base < lo {
-                        kept.push((base, lo - base));
-                    }
-                    if end > hi {
-                        kept.push((hi, end - hi));
-                    }
-                }
-                attachment.fragments = kept;
+                shm_punch_fragments(&mut attachment.fragments, lo, hi);
                 if attachment.fragments.is_empty() {
                     detached_ids.push((attachment.ipc_ns, attachment.shmid));
                 } else {

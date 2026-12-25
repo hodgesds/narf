@@ -352,7 +352,10 @@ pub(crate) fn release(namespace: u64, portid: u32) {
             .into_iter()
             .find(|i| i.name() == name)
         {
-            narf_scheduler::spawn(autodisconnect(iface, namespace, index, portid, grant_epoch));
+            crate::wiphy_work::spawn(
+                iface.wiphy_id(),
+                autodisconnect(iface, namespace, index, portid, grant_epoch),
+            );
         }
     }
 }

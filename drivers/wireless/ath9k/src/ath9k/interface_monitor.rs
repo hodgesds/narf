@@ -107,7 +107,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             return Err(WirelessError::Busy);
         }
         {
-            let radio = self.radio.try_lock().ok_or(WirelessError::Busy)?;
+            let radio = super::lock_radio(&self.radio).ok_or(WirelessError::Busy)?;
             if !matches!(radio.phase(), Phase::Prepared | Phase::Passive) || radio.peer().is_some()
             {
                 return Err(WirelessError::Busy);
@@ -157,7 +157,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         let frequency =
             u16::try_from(channel.frequency_mhz).map_err(|_| WirelessError::InvalidArgs)?;
         crate::ath9k::channels::channel(frequency).map_err(|_| WirelessError::InvalidArgs)?;
-        let radio = self.radio.try_lock().ok_or(WirelessError::Busy)?;
+        let radio = super::lock_radio(&self.radio).ok_or(WirelessError::Busy)?;
         // The channel1-only reference selector, as in scan admission.
         let reference = radio.channel_mask() == 1 && frequency == 2412;
         if !crate::ath9k::channels::admits(radio.channel_mask(), frequency)

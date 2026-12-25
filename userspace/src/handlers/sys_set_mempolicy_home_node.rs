@@ -108,43 +108,41 @@ fn set_home_node(
                 .lock()
                 .as_ref()
                 .and_then(|m| m.get(&scope))
-                .and_then(|ranges| mbind_policy_at(ranges, at))
+                .and_then(|ranges| ranges.at(at))
                 .is_some_and(|policy| takes_home(&policy) && policy.home_node != home_node)
         });
     let walk_end = refused.unwrap_or(end);
     let mut changed = false;
+    // The first policy without a home node, where the walk ends.
+    let mut other = None;
     let mut table = MBIND_TABLE.lock();
     if let Some(ranges) = table.as_mut().and_then(|m| m.get_mut(&scope)) {
-        let old = core::mem::take(ranges);
-        let mut updated = alloc::vec::Vec::with_capacity(old.len() + 2);
-        let mut iter = old.into_iter();
-        while let Some((range_start, range_len, policy)) = iter.next() {
-            let range_end = range_start.saturating_add(range_len);
-            if range_start >= walk_end || range_end <= start {
-                updated.push((range_start, range_len, policy));
-                continue;
-            }
+        // The first and last policy are cut where the range ends inside them.
+        let mut cuts = [None; 2];
+        for &(from, to, mut policy) in ranges.overlapping(start, walk_end) {
             if !takes_home(&policy) {
-                updated.push((range_start, range_len, policy));
-                updated.extend(iter);
-                *ranges = updated;
-                return EOPNOTSUPP;
-            }
-            let overlap_start = range_start.max(start);
-            let overlap_end = range_end.min(walk_end);
-            if range_start < overlap_start {
-                updated.push((range_start, overlap_start - range_start, policy));
-            }
-            let mut home_policy = policy;
-            home_policy.home_node = home_node;
-            updated.push((overlap_start, overlap_end - overlap_start, home_policy));
-            shared.push((overlap_start, overlap_end, home_policy));
-            if overlap_end < range_end {
-                updated.push((overlap_end, range_end - overlap_end, policy));
+                other = Some(from.max(start));
+                break;
             }
             changed = true;
+            let cut = policy.home_node != home_node && (from < start || walk_end < to);
+            policy.home_node = home_node;
+            let part = (from.max(start), to.min(walk_end), policy);
+            shared.push(part);
+            if cut {
+                cuts[usize::from(cuts[0].is_some())] = Some(part);
+            }
         }
-        *ranges = updated;
+        let walk_end = other.unwrap_or(walk_end);
+        ranges.update_inside(start, walk_end, |policy| policy.home_node = home_node);
+        for (from, to, policy) in cuts.into_iter().flatten() {
+            if ranges.set(from, to, policy).is_err() {
+                return ENOMEM;
+            }
+        }
+    }
+    if other.is_some() {
+        return EOPNOTSUPP;
     }
     drop(table);
     if refused.is_some() {

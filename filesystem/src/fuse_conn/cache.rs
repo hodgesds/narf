@@ -31,7 +31,7 @@ impl FuseConnection {
     /// FUSE_READ asks for.
     pub(super) fn max_read(&self) -> usize {
         let pages = usize::from(self.max_pages()) * PAGE_SIZE;
-        let option = self.access.get().and_then(|access| access.max_read);
+        let option = self.access.get().and_then(|access| access.options.max_read);
         option.map_or(pages, |most| pages.min(most.max(4096) as usize))
     }
 }
