@@ -866,7 +866,7 @@ pub fn classify_on(
         // skb is copied into the socket's UMEM; a refusal is a drop.
         (XdpAction::RedirectXsk { id }, len) => {
             let q = queue.map_or(0, u32::from);
-            return match super::xsk::xsk_generic_rcv(id, iface_name, q, &frame[..len]) {
+            return match super::xsk::xsk_generic_rcv(id, net_ns_id, iface_name, q, &frame[..len]) {
                 Ok(()) => (Verdict::Consumed, len),
                 Err(_) => {
                     count_xdp_tx_drop();

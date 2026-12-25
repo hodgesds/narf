@@ -1139,6 +1139,13 @@ pub enum FsError {
     /// lookup that ends this way must not be remembered as a miss: the name
     /// may well exist, and only the killed caller gets the error.
     Interrupted,
+    /// A signal of the calling task, or the freezer, ended an interruptible
+    /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
+    /// `read(2)` family runs the call again after the freeze and after a
+    /// handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
+    /// to `EINTR` where a call cannot be run again, as in Linux's
+    /// `aio_rw_done`.
+    Restart,
     /// The operation needs an encryption key that is not available: an
     /// encrypted file opened, created in, or linked into while its master
     /// key is absent, or a key the keyring does not hold
@@ -3168,9 +3175,23 @@ pub trait FileOps: Send + Sync {
     /// its last. `Some` also says that [`Self::write`] may take a part of the
     /// buffer and that a blocking `write(2)` waits for room for the rest
     /// (`iterate_tty_write`, `n_tty_write`). Default: `None`, for a file that
-    /// is no pty.
-    fn tty_write_lock(&self) -> Option<&devfs_pty::WriteLock> {
+    /// is no tty, or a polled one.
+    fn tty_write_lock(&self) -> Option<devfs_pty::PtyWriter<'_>> {
         None
+    }
+
+    /// The tty that writes to this file go to while console output is redirected
+    /// with `TIOCCONS` (`redirected_tty_write`). Default: `None`, for a file that
+    /// is not `/dev/console`.
+    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+        None
+    }
+
+    /// `tty_hung_up_p`: this file is on a tty that was hung up since. What
+    /// [`Self::write`] answers then holds for a write of no bytes too
+    /// (`hung_up_tty_write`), which the syscall layer does not pass on.
+    fn tty_hung_up(&self) -> bool {
+        false
     }
 
     /// True when this tty has `TOSTOP` set (background writes raise

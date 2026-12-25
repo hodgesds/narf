@@ -656,7 +656,6 @@ static INDEX: IrqSafeSpinLock<BTreeMap<i32, Weak<Key>>> = IrqSafeSpinLock::new(B
 /// how many keys the others make.
 fn reserve_serial() -> i32 {
     let mut random = [0u8; 4];
-    // Before the pool is seeded this is all zeros, and the numbers count up.
     narf_filesystem::csprng::fill(&mut random);
     let mut serial = ((u32::from_ne_bytes(random) >> 1) as i32).max(3);
     let mut index = INDEX.lock();
@@ -712,6 +711,27 @@ fn leave_user(uid: u32, instantiated: usize, quota: Option<usize>) {
             usage.quota_bytes -= bytes;
         }
     });
+}
+
+/// Count a key of `bytes` bytes that lives outside this service for `uid`;
+/// `false` when that is more than their quota.
+pub(super) fn charge(uid: u32, bytes: usize) -> bool {
+    let (max_keys, max_bytes) = narf_filesystem::procfs::keys::quota_of(uid);
+    with_users(uid, |usage| {
+        if usage.quota_keys + 1 > max_keys || usage.quota_bytes + bytes > max_bytes {
+            return false;
+        }
+        usage.keys += 1;
+        usage.instantiated += 1;
+        usage.quota_keys += 1;
+        usage.quota_bytes += bytes;
+        true
+    })
+}
+
+/// The key that [`charge`] counted is gone.
+pub(super) fn uncharge(uid: u32, bytes: usize) {
+    leave_user(uid, 1, Some(bytes));
 }
 
 /// What each user has, for `/proc/key-users`.

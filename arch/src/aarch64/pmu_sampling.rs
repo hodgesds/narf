@@ -1,94 +1,58 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: 2012 ARM Limited
 // SPDX-FileCopyrightText: NARF contributors
+// Linux sources for this file (Linux 7.3, GPL-2.0-only):
+// - drivers/perf/arm_pmu.c, drivers/perf/arm_pmuv3.c
+//   Original author: Will Deacon <will.deacon@arm.com>
+// Rewritten in Rust for NARF, 2026-12-24.
 // Linux kernel credits: see LICENSES.md.
 
-//! Sampling counters by slot, for the perf core's rate control and throttling.
+//! The counters of this CPU by slot, for the perf core's rate control and
+//! throttling.
 //!
-//! Slot 0 is the cycle counter, slot N + 1 is PMEVCNTRn (n = N). The calls mirror
-//! those of the x86_64 backend (`x86_64/pmu_sampling.rs`). All are for a
-//! counter of the current CPU, with interrupts masked or from the PMU
-//! interrupt.
+//! The slot of a counter is its number ([`Counter::sample_slot`]). The calls
+//! mirror those of the x86_64 backend (`x86_64/pmu_sampling.rs`), and work on
+//! the same counters, counts and periods as the rest of [`super`]. All are for
+//! the current CPU, with interrupts masked or from the PMU interrupt, but for
+//! the reads that take a CPU. A slot that no event has is left alone, and so is
+//! every slot of a CPU without a PMU, whose registers do not exist: a software
+//! clock can throttle its group there too.
 //!
-//! Linux references (GPL-2.0-or-later): `armv8pmu_start`, `armv8pmu_stop` and
-//! `armv8pmu_handle_irq` in `drivers/perf/arm_pmuv3.c`, `armpmu_start`,
-//! `armpmu_stop` and `armpmu_event_set_period` in `drivers/perf/arm_pmu.c`.
+//! [`Counter::sample_slot`]: super::Counter::sample_slot
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
-use super::super::sysreg;
-use super::{
-    select_programmable, CYCLE_BIT, LOADED_PERIOD, MAX_CPUS, PERIOD, PROGRAMMABLE_LOADED_PERIOD,
-    PROGRAMMABLE_PERIOD,
-};
+use narf_lib::percpu::current_cpu;
 
-/// `ARMV8_PMU_PMCR_E`: all counters enabled.
-const PMCR_E: u64 = 1;
-/// The slots the perf core uses: the cycle counter and seven event counters.
-const SLOTS: usize = 8;
+use super::{cpu_pmu, valid_period, CounterState, CpuPmu, LEAVING, OWNED, RUNNING, SAMPLING};
 
-/// What the counter of each slot counted in the stretches that are over.
-static COUNTED: [[AtomicU64; SLOTS]; MAX_CPUS] =
-    [const { [const { AtomicU64::new(0) }; SLOTS] }; MAX_CPUS];
-
-fn enable_bit(slot: usize) -> u64 {
-    match slot.checked_sub(1) {
-        None => CYCLE_BIT,
-        Some(idx) => 1 << idx,
-    }
+/// The counter of `slot` on this CPU, while an event has it.
+fn own_counter(slot: usize) -> Option<(&'static CpuPmu, u8, &'static CounterState)> {
+    let pmu = cpu_pmu(current_cpu())?;
+    let state = pmu.counters.get(slot)?;
+    (state.flags.load(Ordering::Acquire) & OWNED != 0).then_some((pmu, slot as u8, state))
 }
 
-/// The period of the next stretch and that of the running one.
-fn periods(cpu: usize, slot: usize) -> Option<(&'static AtomicU64, &'static AtomicU64)> {
-    if slot >= SLOTS {
-        return None;
-    }
-    match slot.checked_sub(1) {
-        None => Some((PERIOD.get(cpu)?, LOADED_PERIOD.get(cpu)?)),
-        Some(idx) => Some((
-            PROGRAMMABLE_PERIOD.get(cpu)?.get(idx)?,
-            PROGRAMMABLE_LOADED_PERIOD.get(cpu)?.get(idx)?,
-        )),
-    }
+/// The state of the counter of `slot` on `cpu`.
+fn counter_of(cpu: usize, slot: usize) -> Option<&'static CounterState> {
+    cpu_pmu(cpu)?.counters.get(slot)
 }
 
-/// The events counted since the counter of `slot` was last loaded.
-fn consumed(slot: usize, loaded: u64) -> u64 {
-    match slot.checked_sub(1) {
-        None => {
-            // SAFETY: reading the current CPU's cycle counter at EL1.
-            let raw = unsafe { sysreg::read_pmccntr_el0() };
-            raw.wrapping_add(loaded)
-        }
-        Some(idx) => {
-            // SAFETY: the slot is an event counter in use on this CPU, so it
-            // is implemented; nothing else selects a counter meanwhile.
-            let raw = unsafe {
-                select_programmable(idx as u8);
-                sysreg::read_pmxevcntr_el0()
-            };
-            u64::from((raw as u32).wrapping_add(loaded as u32))
-        }
-    }
-}
-
-/// `armv8pmu_stop`: every counter of this CPU stands still until
-/// [`enable_all`] gets the returned value.
+/// `perf_pmu_disable` (`armv8pmu_stop`): every counter of this CPU stands still
+/// until [`enable_all`] gets the returned value.
 pub fn disable_all() -> u64 {
-    // SAFETY: PMCR_EL0 of the current CPU, whose PMU the perf core uses.
-    unsafe {
-        let pmcr = sysreg::read_pmcr_el0();
-        sysreg::write_pmcr_el0(pmcr & !PMCR_E);
-        pmcr & PMCR_E
-    }
+    cpu_pmu(current_cpu()).map_or(0, |pmu| u64::from(pmu.stop_all()))
 }
 
-/// `armv8pmu_start`: undo [`disable_all`].
+/// `perf_pmu_enable` (`armpmu_enable`): undo [`disable_all`]. Inside another
+/// one, whose value was 0, the counters stay off.
 pub fn enable_all(control: u64) {
-    if control != 0 {
-        // SAFETY: as in `disable_all`.
-        unsafe {
-            let pmcr = sysreg::read_pmcr_el0();
-            sysreg::write_pmcr_el0(pmcr | PMCR_E);
+    if control == 0 {
+        return;
+    }
+    if let Some(pmu) = cpu_pmu(current_cpu()) {
+        if pmu.used.load(Ordering::Acquire) != 0 {
+            pmu.resume_all();
         }
     }
 }
@@ -98,126 +62,93 @@ pub fn in_interrupt<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// `pmu->stop(event, 0)`: the counter of `slot` stands still.
+/// `pmu->stop(event, 0)`: the counter of `slot`, whose event samples or not,
+/// stands still until [`start_slot`], with its count and what is left of its
+/// period up to date.
 pub fn stop_slot(slot: usize) {
-    if slot < SLOTS {
-        // SAFETY: clears the enable of one counter of the current CPU.
-        unsafe { sysreg::write_pmcntenclr_el0(enable_bit(slot)) };
+    if let Some((pmu, idx, _)) = own_counter(slot) {
+        pmu.stop(idx);
     }
 }
 
-/// `pmu->start(event, 0)` after [`stop_slot`].
+/// `pmu->start(event, 0)` after [`stop_slot`]: the counter goes on with what is
+/// left of its period, or with the next one if that is over.
 pub fn start_slot(slot: usize) {
-    if slot < SLOTS {
-        // SAFETY: sets the enable of one counter of the current CPU that an
-        // event owns.
-        unsafe { sysreg::write_pmcntenset_el0(enable_bit(slot)) };
+    let Some((pmu, idx, state)) = own_counter(slot) else {
+        return;
+    };
+    let flags = state.flags.load(Ordering::Acquire);
+    if flags & (RUNNING | LEAVING) == 0 {
+        pmu.start(idx);
+        pmu.programmed(flags);
     }
 }
 
-/// The interrupt handler loaded the counter of `slot` again after a stretch of
-/// `counted` events.
-pub fn note_overflow(cpu: usize, slot: usize, counted: u64) {
-    if let Some(total) = COUNTED.get(cpu).and_then(|slots| slots.get(slot)) {
-        total.fetch_add(counted, Ordering::Relaxed);
-    }
-}
-
-/// Everything the counter of `slot` on the current CPU `cpu` has counted. Only
-/// differences between two values mean anything.
+/// Everything the event on the counter of `slot` on `cpu` has counted there:
+/// up to now on this CPU, and up to the last overflow or stop on another.
 pub fn slot_count(cpu: usize, slot: usize) -> u64 {
-    let (Some((_, loaded)), Some(total)) = (
-        periods(cpu, slot),
-        COUNTED.get(cpu).and_then(|slots| slots.get(slot)),
-    ) else {
-        return 0;
-    };
-    let loaded = loaded.load(Ordering::Acquire);
-    let running = if loaded == 0 {
-        0
-    } else {
-        consumed(slot, loaded)
-    };
-    total.load(Ordering::Relaxed).wrapping_add(running)
+    if cpu == current_cpu() {
+        if let Some((pmu, idx, state)) = own_counter(slot) {
+            if state.flags.load(Ordering::Relaxed) & RUNNING != 0 {
+                pmu.update(idx);
+            }
+        }
+    }
+    counter_of(cpu, slot).map_or(0, |state| state.count.load(Ordering::Acquire))
 }
 
 /// `hwc->sample_period` of `slot` on `cpu`.
 pub fn slot_period(cpu: usize, slot: usize) -> u64 {
-    periods(cpu, slot).map_or(0, |(period, _)| period.load(Ordering::Acquire))
+    counter_of(cpu, slot).map_or(0, |state| state.period.load(Ordering::Acquire))
 }
 
 /// `hwc->last_period` of `slot` on `cpu`: the period that is running.
 pub fn slot_last_period(cpu: usize, slot: usize) -> u64 {
-    periods(cpu, slot).map_or(0, |(_, loaded)| loaded.load(Ordering::Acquire))
-}
-
-/// `arm_pmu_event_max_period`: an event counter holds 32 bits.
-fn cap_period(slot: usize, period: u64) -> u64 {
-    if slot == 0 {
-        period
-    } else {
-        period.min(u64::from(u32::MAX))
-    }
+    counter_of(cpu, slot).map_or(0, |state| state.last_period.load(Ordering::Acquire))
 }
 
 /// The end of `perf_adjust_period`: `slot` samples every `period` events from
 /// its next overflow on, or from now on when what is left to that one is more
 /// than eight times as long.
 pub fn set_slot_period(slot: usize, period: u64) {
-    let cpu = narf_lib::percpu::current_cpu();
-    let Some((next, loaded)) = periods(cpu, slot) else {
+    let Some((pmu, idx, state)) = own_counter(slot) else {
         return;
     };
-    let period = cap_period(slot, period);
-    next.store(period, Ordering::Release);
-    let loaded = loaded.load(Ordering::Acquire);
-    if loaded != 0 && loaded.saturating_sub(consumed(slot, loaded)) > period.saturating_mul(8) {
-        load(cpu, slot, period);
+    let period = valid_period(period);
+    state.period.store(period, Ordering::Release);
+    if state.left.load(Ordering::Relaxed) as i64 > (period as i64).saturating_mul(8) {
+        begin_period(pmu, idx, state);
     }
 }
 
-/// `__perf_event_period` for the counter of `slot` on this CPU: the running
-/// period is off and the next starts now, `period` events long if given. A
-/// counter that [`stop_slot`] stopped goes on. Returns false when the slot
-/// does not sample.
+/// `__perf_event_period` for the counter of `slot`: the running period is off
+/// and the next starts now, `period` events long if given. A counter that
+/// [`stop_slot`] stopped goes on. Returns false when the slot does not sample,
+/// or when its event is about to leave it.
 pub fn restart_slot(slot: usize, period: Option<u64>) -> bool {
-    let cpu = narf_lib::percpu::current_cpu();
-    let Some((next, loaded)) = periods(cpu, slot) else {
+    let Some((pmu, idx, state)) = own_counter(slot) else {
         return false;
     };
-    if loaded.load(Ordering::Acquire) == 0 {
+    let flags = state.flags.load(Ordering::Acquire);
+    if flags & SAMPLING == 0 || flags & LEAVING != 0 {
         return false;
     }
     if let Some(period) = period {
-        next.store(cap_period(slot, period), Ordering::Release);
+        state.period.store(valid_period(period), Ordering::Release);
     }
-    load(cpu, slot, next.load(Ordering::Acquire));
+    begin_period(pmu, idx, state);
     start_slot(slot);
     true
 }
 
-/// Load the counter of `slot` for a stretch of `period` events, standing still
-/// meanwhile.
-fn load(cpu: usize, slot: usize, period: u64) {
-    let Some((_, loaded)) = periods(cpu, slot) else {
-        return;
-    };
-    let bit = enable_bit(slot);
-    // SAFETY: the counter belongs to an event on the current CPU; its enable
-    // is put back as it was.
-    unsafe {
-        let enabled = sysreg::read_pmcntenset_el0() & bit;
-        sysreg::write_pmcntenclr_el0(bit);
-        note_overflow(cpu, slot, consumed(slot, loaded.load(Ordering::Acquire)));
-        if slot == 0 {
-            sysreg::write_pmccntr_el0(0u64.wrapping_sub(period));
-        } else {
-            select_programmable((slot - 1) as u8);
-            sysreg::write_pmxevcntr_el0(u64::from(0u32.wrapping_sub(period as u32)));
-        }
-        loaded.store(period, Ordering::Release);
-        if enabled != 0 {
-            sysreg::write_pmcntenset_el0(bit);
-        }
+/// Nothing is left of the running period of the counter `idx`. One that runs
+/// begins the next now, and any other when it is started.
+fn begin_period(pmu: &CpuPmu, idx: u8, state: &CounterState) {
+    let flags = state.flags.load(Ordering::Acquire);
+    pmu.stop(idx);
+    state.left.store(0, Ordering::Relaxed);
+    if flags & RUNNING != 0 {
+        pmu.start(idx);
+        pmu.programmed(flags);
     }
 }

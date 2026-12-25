@@ -436,6 +436,16 @@ pub fn register_family(family: GenlFamily) -> bool {
     true
 }
 
+/// How many multicast groups generic netlink has: Linux numbers those of its
+/// families in a bitmap of `mc_groups_longs` words of 64, whose size is that of
+/// the protocol (`netlink_change_ngroups`).
+pub fn multicast_groups() -> u32 {
+    let last_of = |family: &GenlFamily| family.groups.iter().map(|group| group.id).max();
+    let families = FAMILIES.lock().iter().filter_map(last_of).max();
+    let last = families.max(last_of(&CONTROL_FAMILY)).unwrap_or(0);
+    (last + 1).next_multiple_of(64)
+}
+
 fn align(len: usize) -> usize {
     (len + 3) & !3
 }
