@@ -81,6 +81,7 @@ pub mod bluetooth;
 pub mod bpffs;
 pub mod caller;
 pub mod killable;
+pub mod stream_socket;
 pub mod sync_wait;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
@@ -2243,6 +2244,12 @@ pub trait FileOps: Send + Sync {
         _buf: &[u8],
         _waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
+        None
+    }
+
+    /// This file as a socket that a kernel service can do its own I/O on,
+    /// if it is a TCP or an `AF_UNIX` stream socket.
+    fn stream_socket(&self) -> Option<&dyn stream_socket::StreamSocket> {
         None
     }
 
@@ -9447,6 +9454,32 @@ static CALLER_CAPABLE_HOOK: core::sync::atomic::AtomicUsize =
 /// Install the caller-capability query (userspace `caller_capable`).
 pub fn install_caller_capable_hook(f: fn(u32) -> bool) {
     CALLER_CAPABLE_HOOK.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// The calling process's open file `fd`, for a request that names one and
+/// arrives where there is no [`IoctlContext`], such as a netlink message.
+pub type CallerFile = fn(i32) -> Result<Arc<dyn FileOps>, FsError>;
+static CALLER_FILE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the descriptor lookup (userspace `caller_file`). Gives the one that
+/// was installed, for a test to put back.
+pub fn install_caller_file_hook(f: CallerFile) -> Option<CallerFile> {
+    let old = CALLER_FILE_HOOK.swap(f as usize, core::sync::atomic::Ordering::AcqRel);
+    // SAFETY: a non-zero slot was stored as a `CallerFile` by this function.
+    (old != 0).then(|| unsafe { core::mem::transmute::<usize, CallerFile>(old) })
+}
+
+/// `fget(fd)` for the calling process: `BadFd` for a descriptor that is not
+/// open, or open with `O_PATH`, and where no hook is installed.
+pub fn caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    let v = CALLER_FILE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if v == 0 {
+        return Err(FsError::BadFd);
+    }
+    // SAFETY: v was stored by `install_caller_file_hook` as a `CallerFile`;
+    // non-zero confirms that it was installed.
+    let f: CallerFile = unsafe { core::mem::transmute::<usize, CallerFile>(v) };
+    f(fd)
 }
 
 /// Swap the caller-capability hook, returning the previous one.

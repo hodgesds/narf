@@ -2758,7 +2758,7 @@ fn release_closed(task: u64, file: ClosedFile) {
 /// waits forever for an accept that never comes.
 ///
 /// A file still open in this task's table or any other task's (a fork or
-/// SCM_RIGHTS sharer) stays bound.
+/// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
 fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
     let Some(sock) = ops
         .as_any()
@@ -2782,6 +2782,14 @@ fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
     if !has_duplicate && !ops_held_by_other_task(task, ops) {
         sock.unregister();
     }
+}
+
+/// The last kernel service that kept the socket `ops` let go of it: do what the
+/// close of its last descriptor would have done, if that is past already.
+pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
+    /// No task has this id, so every table is looked at.
+    const NOBODY: u64 = u64::MAX;
+    release_registration(NOBODY, ops);
 }
 
 /// Whether any fd table OTHER than `closing_task`'s still holds `ops`.

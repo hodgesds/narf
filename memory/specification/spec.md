@@ -2286,9 +2286,13 @@ pub fn reclaim::drop_slab() -> usize;
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
 /// inside a non-FRAME domain scope is served from that domain's own slab
 /// pages — one central list per (domain, class), no page ever shared
-/// between domains, no shared-heap fallback — and charged against the
-/// domain's quota. Frees route by the owner recorded in the frame
-/// descriptor, so cross-domain frees return home. Pages are not yet
+/// between domains — and charged against the domain's quota. When that slab
+/// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
+/// the global allocator then takes the memory from the shared heap,
+/// uncharged and counted in `shared_fallbacks`, because a null there panics
+/// the kernel. Frees
+/// route by the owner recorded in the frame descriptor, so cross-domain
+/// frees return home. Pages are not yet
 /// PKS-keyed/MTE-tagged and FRAME stays open (slice 4); there is no
 /// (cpu, domain, class) magazine layer yet.
 /// Bootstrap phases: pre-domain (bump/shared FRAME slab; domain allocation
@@ -2311,8 +2315,8 @@ pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
 /// `limit_bytes` / `watermark_bytes`; accounting (`usage_bytes`,
 /// `footprint_bytes`, `peak_usage_bytes`, `live_objects`, `pages`,
-/// `empty_pages`, `quota_rejects`, `cross_domain_frees`, ...) is readable
-/// in the same directory. Lowering a limit evicts nothing live.
+/// `empty_pages`, `quota_rejects`, `shared_fallbacks`,
+/// `cross_domain_frees`, ...) is readable in the same directory. Lowering a limit evicts nothing live.
 pub fn slab::domain::set_limit(domain: DomainId, bytes: usize)
     -> Result<(), DomainSlabError>;
 pub fn slab::domain::set_watermark(domain: DomainId, bytes: usize)

@@ -825,6 +825,10 @@ pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
     crate::device_mapper::device_number(name)
         .or_else(|| crate::devfs_loop::device_number(name))
         .or_else(|| crate::devfs_zram::device_number(name))
+        .or_else(|| {
+            let majors = MAJORS.lock().clone();
+            majors.iter().find_map(|major| (major.number)(name))
+        })
         .unwrap_or((BLOCK_EXT_MAJOR, minor))
 }
 
@@ -839,6 +843,81 @@ fn is_claimed(name: &str) -> bool {
             crate::fs_registry::block_source_name(source)
                 .is_some_and(|mounted| claimed.contains(&mounted))
         })
+}
+
+/// A block major that a driver of another crate has.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockMajor {
+    pub major: u32,
+    /// Its name in `/proc/devices`.
+    pub name: &'static str,
+    /// `(major, minor)` of a disk or partition of the driver, by name.
+    pub number: fn(&str) -> Option<(u32, u32)>,
+}
+
+static MAJORS: IrqSafeSpinLock<Vec<BlockMajor>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `register_blkdev`. A major that is taken keeps its driver.
+pub fn register_blkdev(major: BlockMajor) {
+    let mut all = MAJORS.lock();
+    if !all.iter().any(|m| m.major == major.major) {
+        all.push(major);
+    }
+}
+
+/// The majors of [`register_blkdev`].
+pub(crate) fn block_majors() -> Vec<BlockMajor> {
+    MAJORS.lock().clone()
+}
+
+/// `add_disk` for a disk that a driver makes on demand: publish `dev` as
+/// `name`. This does not read the disk; call
+/// [`narf_block::registry::check_block_device`] when it can be read.
+pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>) {
+    narf_block::registry::register_block_device_unread(name, dev);
+    crate::sysfs::refresh_block_devices();
+}
+
+/// `del_gendisk`: withdraw the disk `name`, its partitions first.
+pub fn del_disk(name: &str) {
+    let nodes = crate::sysfs::partition_nodes(name);
+    let change = partition::drop_partitions(name);
+    crate::sysfs::partitions_changed(name, &nodes, &change);
+    drop(change);
+    narf_block::unregister_block_device(name);
+    crate::sysfs::refresh_block_devices();
+}
+
+/// The size of the disk `name` or something else about it changed: bring
+/// sysfs up to date and announce it, with `RESIZE=1` when one size took the
+/// place of another (`set_capacity_and_notify`).
+pub fn disk_changed(name: &str, resized: bool) {
+    crate::sysfs::refresh_block_devices();
+    let env: &[(&str, &str)] = if resized { &[("RESIZE", "1")] } else { &[] };
+    crate::sysfs::block_uevent(name, crate::uevent::UeventAction::Change, env);
+}
+
+/// (Re)read the partition table of the disk `name`, replacing the partitions
+/// it has, unless one is in use. A disk without a valid table gets none, as
+/// on Linux. This reads the disk, so the caller must be able to wait.
+pub fn read_partitions(name: &str) {
+    use core::fmt::Write as _;
+    let nodes = crate::sysfs::partition_nodes(name);
+    let Some(disk) = narf_block::block_devices()
+        .into_iter()
+        .find(|entry| entry.name == name)
+    else {
+        return;
+    };
+    match partition::rescan(&disk) {
+        Ok((change, _)) => crate::sysfs::partitions_changed(name, &nodes, &change),
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "{name}: partition scan failed: {error:?}"
+            );
+        }
+    }
 }
 
 /// Attempt to resolve `name` as a registered block device, returning
