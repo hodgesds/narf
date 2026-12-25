@@ -92,7 +92,7 @@ fn process_broadcasts() {
 #[cfg(any(test, feature = "kernel-test"))]
 static HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether the work leaves the queues alone.
+/// Whether the works leave the queues alone, here and in [`crate::ipvlan`].
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn held() -> bool {
     HOLD.load(core::sync::atomic::Ordering::Acquire)

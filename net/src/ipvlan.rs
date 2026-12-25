@@ -28,20 +28,26 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
+use crate::macvlan::filter::{OwnMode, RxMode};
 use crate::macvlan::{attr, put, transfer_features, transfer_operstate, validate_mtu};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkNets, LinkReq, NetNsRef, RtnlLinkOps};
 use crate::netlink_route::{rtmsg_ifinfo, rtnetlink_event, RTM_DELLINK};
-use crate::rtnl::rtnl_lock;
+use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
+use crate::rx_mode;
 
 mod data;
 
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) use data::__process_for_test;
 use data::{port_of, Port, Slave};
 
 const EPERM: i32 = 1;
+const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
+const EOPNOTSUPP: i32 = 95;
 
 /// `IFLA_IPVLAN_*` (include/uapi/linux/if_link.h).
 pub const IFLA_IPVLAN_MODE: u16 = 1;
@@ -94,6 +100,17 @@ pub fn is_ipvlan(name: &str) -> bool {
 /// `ipvlan->phy_dev`.
 fn lower_uid(name: &str) -> Option<DevUid> {
     by_name(name).map(|(_, dev)| dev.port.dev)
+}
+
+/// `ipvlan_addr4_validator_event`: whether an ipvlan device on the lower device
+/// of the ipvlan device `name` has `addr`. A device of another kind may have any.
+pub(crate) fn addr4_busy(name: &str, addr: [u8; 4]) -> bool {
+    by_name(name).is_some_and(|(_, dev)| dev.port.has(&data::Addr::V4(addr)))
+}
+
+/// `ipvlan_addr6_validator_event`.
+pub(crate) fn addr6_busy(name: &str, addr: [u8; 16]) -> bool {
+    by_name(name).is_some_and(|(_, dev)| dev.port.has(&data::Addr::V6(addr)))
 }
 
 /// `ns_capable(dev_net(phy_dev)->user_ns, CAP_NET_ADMIN)` of a sender in
@@ -185,8 +202,13 @@ fn register(
     let key: Arc<str> = Arc::from(name.as_str());
     port.state.lock().slaves.push(Slave {
         id,
+        uid,
         name: key.clone(),
         dev_id,
+        up: false,
+        net_ns_id: lower.net_ns_id,
+        mc_filter: Default::default(),
+        held: RxMode::default(),
     });
     let dev = Dev {
         uid,
@@ -211,6 +233,8 @@ fn register(
         .and_then(|()| iface::lookup_uid(lower.uid).ok_or(ENODEV));
     match linked {
         Ok(lower) => {
+            iface::set_device_control(&name, Arc::new(IpvlanControl { id, uid }));
+            iface::set_ndo_open_stop(&name, ipvlan_open_stop);
             if let Some(flags) = data.flags {
                 port.state.lock().flags = flags;
             }
@@ -254,6 +278,8 @@ fn ipvlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
 fn ipvlan_link_delete(name: &str) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     let (id, dev) = by_name(name).ok_or(ENODEV)?;
+    // `unregister_netdevice` closes it first.
+    ipvlan_stop(&dev.port, id);
     unlink(&dev);
     forget(&dev.port, id);
     iface::unregister(name);
@@ -270,7 +296,7 @@ fn unlink(dev: &Dev) {
     }
 }
 
-/// `ipvlan_uninit` for device `id`.
+/// `ipvlan_uninit` for device `id`, which is closed.
 fn forget(port: &Port, id: u64) {
     let last = {
         let mut state = port.state.lock();
@@ -284,6 +310,115 @@ fn forget(port: &Port, id: u64) {
     }
     if last {
         data::port_destroy(port);
+    }
+}
+
+/// `ndo_open` / `ndo_stop` of an ipvlan device.
+fn ipvlan_open_stop(name: &str, up: bool) -> Result<(), i32> {
+    let _rtnl = rtnl_lock();
+    let Some((id, dev)) = by_name(name) else {
+        return Ok(());
+    };
+    if !up {
+        ipvlan_stop(&dev.port, id);
+        return Ok(());
+    }
+    let (own, net_ns_id) = {
+        let now = iface::lookup_uid(dev.uid).ok_or(ENODEV)?;
+        (OwnMode::of(&now), now.net_ns_id)
+    };
+    if let Some(slave) = dev.port.state.lock().slave_mut(id) {
+        slave.up = true;
+        slave.net_ns_id = net_ns_id;
+    }
+    set_rx_mode(&dev, id, &own);
+    Ok(())
+}
+
+/// `ipvlan_stop`.
+fn ipvlan_stop(port: &Port, id: u64) {
+    let held = port.state.lock().slave_mut(id).map(|slave| {
+        slave.up = false;
+        core::mem::take(&mut slave.held)
+    });
+    if let Some(mut held) = held {
+        // Nothing remembers these references after this.
+        let _ = held.become_mode(port.dev, &RxMode::default(), true);
+    }
+}
+
+/// `ipvlan_change_rx_flags` and `ipvlan_set_multicast_mac_filter` of device `id`,
+/// whose mode is now `own`; again later if the lower device is busy.
+fn set_rx_mode(dev: &Dev, id: u64, own: &OwnMode) {
+    let running = |port: &Port| {
+        let state = port.state.lock();
+        let slave = state.slaves.iter().find(|slave| slave.id == id)?;
+        slave.up.then(|| slave.held.clone())
+    };
+    let Some(mut held) = running(&dev.port) else {
+        return;
+    };
+    let result = held.become_mode(dev.port.dev, &RxMode::lists(own), false);
+    let filter = own.filter();
+    if let Some(slave) = dev.port.state.lock().slave_mut(id) {
+        slave.held = held;
+        slave.mc_filter = filter;
+    }
+    if result == Err(EBUSY) {
+        rx_mode::defer_busy(dev.uid);
+    }
+}
+
+/// The device-control hook of an ipvlan device (`ipvlan_netdev_ops`), and what
+/// `ipvlan_ethtool_ops` ask the lower device.
+#[derive(Debug)]
+struct IpvlanControl {
+    id: u64,
+    uid: DevUid,
+}
+
+impl iface::DeviceControl for IpvlanControl {
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+
+    fn configures_under_rtnl(&self) -> bool {
+        true
+    }
+
+    fn unicast_filter(&self) -> bool {
+        true
+    }
+
+    fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
+        // The address changes with rtnl held since before `config` was made;
+        // without it this is a receive mode, which does not wait here.
+        let setter = rtnl_is_held();
+        let Some(_rtnl) = rtnl_trylock() else {
+            rx_mode::defer(self.uid, 1);
+            return Ok(());
+        };
+        if setter {
+            let dev = iface::lookup_uid(self.uid).ok_or(ENODEV)?;
+            // There is no `ndo_set_mac_address`.
+            if dev.mac != config.mac {
+                return Err(EOPNOTSUPP);
+            }
+            if dev.mtu != config.mtu {
+                validate_mtu(config.mtu)?;
+            }
+        }
+        let dev = by_id(self.id).ok_or(ENODEV)?;
+        set_rx_mode(&dev, self.id, &OwnMode::configured(config));
+        Ok(())
+    }
+}
+
+impl crate::nic::NicControl for IpvlanControl {
+    /// `ipvlan_ethtool_get_link_ksettings`.
+    fn link_ksettings(&self) -> crate::nic::Result<crate::nic::LinkKsettings> {
+        let dev = by_id(self.id).ok_or(ENODEV)?;
+        crate::nic::with_control(&dev.port.dev_name, |lower| lower.link_ksettings())
     }
 }
 
@@ -342,6 +477,7 @@ fn unregistered(dev: &NetIfaceSnapshot) {
     }
     let _rtnl = rtnl_lock();
     if let Some((id, own)) = own {
+        ipvlan_stop(&own.port, id);
         forget(&own.port, id);
     }
     let Some(port) = port else {

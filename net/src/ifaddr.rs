@@ -264,6 +264,18 @@ pub(crate) fn holders(addr: Ipv4Addr) -> Vec<String> {
         .collect()
 }
 
+/// Which of `names` is the first interface that has the address `addr`.
+pub(crate) fn position_of<'a>(
+    addr: Ipv4Addr,
+    mut names: impl Iterator<Item = &'a str>,
+) -> Option<usize> {
+    let g = IFACE_ADDRS.lock();
+    names.position(|name| {
+        g.get(name)
+            .is_some_and(|addrs| addrs.iter().any(|b| b.address.addr == addr))
+    })
+}
+
 /// Return the first address on the named interface, or `None`.
 pub fn iface_primary_addr(iface_name: &str) -> Option<IfaceAddr> {
     let g = IFACE_ADDRS.lock();

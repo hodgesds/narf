@@ -385,6 +385,7 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
+        self.validate_ipv4(addr, |known| known.prefix_len == prefix_len)?;
         crate::iface::add_peer_addr(
             &self.iface_name,
             addr,
@@ -396,6 +397,23 @@ impl AdminHandle {
         Ok(())
     }
 
+    /// `inetaddr_validator_chain` for a new address: not one that another ipvlan
+    /// device of the same lower device has. The device keeps one that is `known`.
+    fn validate_ipv4(
+        &self,
+        addr: [u8; 4],
+        known: impl Fn(&crate::ifaddr::IfaceAddr) -> bool,
+    ) -> Result<(), AdminError> {
+        const EADDRINUSE: i32 = 98;
+        let own = crate::ifaddr::iface_addrs(&self.iface_name);
+        if own.iter().any(|a| a.addr.0 == addr && known(a))
+            || !crate::ipvlan::addr4_busy(&self.iface_name, addr)
+        {
+            return Ok(());
+        }
+        Err(AdminError::DeviceError(EADDRINUSE))
+    }
+
     /// Set the primary IPv4 binding and its connected route under RTNL.
     pub fn set_primary_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
         let _rtnl = crate::rtnl::rtnl_lock();
@@ -403,6 +421,7 @@ impl AdminHandle {
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
+        self.validate_ipv4(addr, |_| true)?;
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         crate::iface::set_primary_ipv4(&dev, addr, prefix_len);
         crate::route::address_added(&self.iface_name);
@@ -433,6 +452,12 @@ impl AdminHandle {
         let Some(iface) = crate::iface::lookup(&self.iface_name) else {
             return Err(AdminError::NoIface);
         };
+        // `inet6addr_validator_chain`, for a new address: EADDRINUSE.
+        if !crate::ipv6::addrs::is_local_on_in(iface.net_ns_id, &self.iface_name, &addr)
+            && crate::ipvlan::addr6_busy(&self.iface_name, addr)
+        {
+            return Err(AdminError::DeviceError(98));
+        }
         crate::ipv6::addrs::configure_in(
             iface.net_ns_id,
             &self.iface_name,

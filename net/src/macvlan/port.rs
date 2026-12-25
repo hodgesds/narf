@@ -207,7 +207,7 @@ pub(crate) struct Skb<'a> {
     pub(crate) queue: Option<u16>,
 }
 
-/// A macvlan device that a frame is for.
+/// A macvlan or ipvlan device that a frame is for.
 pub(crate) type Target = (DevUid, Arc<str>);
 
 /// `macvlan_count_rx`.

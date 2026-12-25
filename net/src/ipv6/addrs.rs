@@ -957,6 +957,31 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     })
 }
 
+/// The interfaces, in any namespace, that have `addr`, or will have it unless
+/// another node turns out to.
+pub(crate) fn holders(addr: &[u8; 16]) -> Vec<String> {
+    let mut names = Vec::new();
+    ADDRS.for_each(|table| names.extend(holders_among(table, addr)));
+    names
+}
+
+/// [`holders`] in namespace `net_ns_id`.
+pub(crate) fn holders_in(net_ns_id: u64, addr: &[u8; 16]) -> Vec<String> {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    holders_among(&table, addr).collect()
+}
+
+fn holders_among<'a>(
+    table: &'a [NamespacedAddr],
+    addr: &'a [u8; 16],
+) -> impl Iterator<Item = String> + 'a {
+    let on = table.iter().filter(move |e| {
+        &e.addr.addr == addr && !matches!(e.addr.state, AddrState::Duplicate | AddrState::Invalid)
+    });
+    on.map(|e| e.addr.iface.clone())
+}
+
 /// Walk every address and demote/expire per the current time
 /// (`addrconf_verify_rtnl`). Returns when the next lifetime ends.
 pub fn age_tick(now_ns: u64) -> Option<u64> {
@@ -1058,6 +1083,19 @@ pub fn eui64_from_mac(mac: [u8; 6]) -> [u8; 8] {
     iid[5] = mac[3];
     iid[6] = mac[4];
     iid[7] = mac[5];
+    iid
+}
+
+/// `addrconf_ifid_eui48`: the identifier of `iface`, whose address is `mac`.
+/// Devices that share an address have a number each (`dev->dev_id`), which goes
+/// in the middle then.
+pub(super) fn ifid_eui48(iface: &str, mac: [u8; 6]) -> [u8; 8] {
+    let mut iid = eui64_from_mac(mac);
+    let dev_id = crate::iface::lookup(iface).map_or(0, |dev| dev.dev_id);
+    if dev_id != 0 {
+        iid[0] = mac[0];
+        iid[3..5].copy_from_slice(&(dev_id as u16).to_be_bytes());
+    }
     iid
 }
 

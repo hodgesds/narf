@@ -47,7 +47,7 @@ impl McFilter {
     }
 }
 
-/// The references a macvlan device holds on its lower device.
+/// The references a macvlan or ipvlan device holds on its lower device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RxMode {
     /// The device's own address, on the list of unicast addresses.
@@ -60,6 +60,17 @@ pub(crate) struct RxMode {
 }
 
 impl RxMode {
+    /// The lists and `IFF_ALLMULTI` of a device with the mode `own`, without an
+    /// address of its own.
+    pub(crate) fn lists(own: &OwnMode) -> Self {
+        Self {
+            mac: None,
+            promisc: false,
+            allmulti: own.allmulti,
+            addrs: own.addrs.clone(),
+        }
+    }
+
     /// Make these references on the lower device `dev` those of `want`. Every
     /// step that works counts, whatever became of the others.
     pub(crate) fn become_mode(&mut self, dev: DevUid, want: &Self, wait: bool) -> Result<(), i32> {
@@ -123,7 +134,7 @@ impl RxMode {
     }
 }
 
-/// The receive mode of a macvlan device itself.
+/// The receive mode of a macvlan or ipvlan device itself.
 #[derive(Debug)]
 pub(crate) struct OwnMode {
     promisc: bool,
