@@ -51,7 +51,8 @@ pub mod bypass {
         pub const XDP_XMIT_FLUSH: u32 = 1;
         pub const MAX_XDP_BROADCAST_PORTS: usize = 16;
 
-        /// `XdpAction`.
+        /// `XdpAction`. A redirect's `ifindex` is the kernel's name for the target,
+        /// which [`xdp_do_redirect`] takes.
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub enum XdpAction {
             Pass,
@@ -379,7 +380,8 @@ impl XdpProgram for ModuleXdpProg {
                 words,
             )
         };
-        if r < 0 {
+        // An errno. A verdict whose target has its top bit set is negative too.
+        if (-4095..0).contains(&r) {
             return XdpAction::Aborted;
         }
         xdp.data = (rec[0] as usize).min(xdp.hard.len());

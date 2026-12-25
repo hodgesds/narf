@@ -30,6 +30,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
 use super::xdp_frame::{XdpFrameBuf, XdpFrameSeg, XdpMemType};
+use crate::iface::DevUid;
 
 // ── uapi ────────────────────────────────────────────────────────────
 
@@ -520,8 +521,8 @@ fn dev_xdp_install(
                 "Native and generic XDP can't be active at the same time",
             ));
         }
-        let bound = prog.map_or(0, |p| p.dev_bound_ifindex());
-        if bound != 0 && crate::iface::ifindex_of(iface) != Some(bound) {
+        let bound = prog.map_or(0, |p| p.dev_bound_uid());
+        if bound != 0 && crate::iface::uid_of(iface).map(DevUid::raw) != Some(bound) {
             return Err(attach_err(EINVAL, "Program bound to different device"));
         }
         if bound != 0 && mode == XdpMode::Skb {
@@ -784,6 +785,7 @@ pub fn xdp_ok_fwd_dev(target: &crate::iface::NetIfaceSnapshot, pktlen: usize) ->
 #[derive(Clone)]
 pub struct XdpRedirectTarget {
     pub dev: Arc<dyn XdpDevice>,
+    /// The device, as [`crate::iface::lookup_port`] takes it.
     pub ifindex: u32,
 }
 
@@ -818,7 +820,8 @@ fn xdp_enqueue_check(
 
 /// `xdp_do_redirect` for a `bpf_redirect(ifindex)` (`BPF_MAP_TYPE_UNSPEC`,
 /// `dev_xdp_enqueue`) of a frame of `len` bytes: `-EINVAL` for an unknown
-/// ifindex, else [`xdp_enqueue_check`]'s errno. `Ok` is the queued target;
+/// ifindex, else [`xdp_enqueue_check`]'s errno. `ifindex` is the target as
+/// [`crate::iface::lookup_port`] takes it. `Ok` is the queued target;
 /// the redirect has succeeded from here on (the driver counts
 /// `xdp_redirect`) and [`xdp_do_flush`] sends it.
 pub fn xdp_do_redirect(
@@ -826,7 +829,7 @@ pub fn xdp_do_redirect(
     len: usize,
     has_frags: bool,
 ) -> Result<XdpRedirectTarget, i32> {
-    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+    let Some(target) = crate::iface::lookup_port(ifindex) else {
         return Err(-EINVAL);
     };
     let dev = xdp_enqueue_check(&target, len, has_frags)?;
@@ -1010,11 +1013,11 @@ pub fn xdp_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
 /// then `generic_xdp_tx` — the target's ordinary transmit (a refused send is
 /// a drop, counted). Linux needs no XDP features here.
 pub fn xdp_do_generic_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
-    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+    let Some(target) = crate::iface::lookup_port(ifindex) else {
         return Err(-EINVAL);
     };
     xdp_ok_fwd_dev(&target, frame.len())?;
-    if crate::iface::send_on_ifindex(ifindex, frame).is_err() {
+    if crate::iface::send_on_in(target.net_ns_id, &target.name, frame).is_err() {
         count_xdp_tx_drop();
     }
     Ok(())

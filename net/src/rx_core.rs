@@ -338,7 +338,9 @@ fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         Verdict::Broadcast => {
             let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude_ingress) = classifier::take_xdp_broadcast(&mut ports);
-            let ingress = exclude_ingress.then_some(dev.ifindex);
+            let ingress = exclude_ingress
+                .then(|| crate::iface::port_of(&dev.name))
+                .flatten();
             classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, &frame[..len]);
             false
         }

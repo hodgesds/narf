@@ -44,14 +44,12 @@
 //!
 //! **XDP takes an ifindex, resolved the way NARF's rtnetlink assigns them.**
 //! `net/src/bypass/classifier.rs` keys its XDP slot by interface *name*, and
-//! the only ifindex numbering NARF publishes to userspace is the one
-//! `netlink_route`'s `RTM_GETLINK` dump uses: 1 is a synthetic loopback, and
-//! registered NICs follow at 2, 3, … in registration order.
-//! [`iface_for_ifindex`] reproduces that from the same public source
-//! `netlink_route` derives it from (`narf_net::iface::snapshot_all`), and
-//! `smoke_bpf_syscall_link_close_detaches_xdp` pins the numbering by
-//! registering an interface, computing its index from `snapshot_all`, and
-//! checking that frames *on that name* are the ones the program sees.
+//! an ifindex is a number of the caller's network namespace
+//! (`dev_get_by_index(net, target_ifindex)`), as in `netlink_route`'s
+//! `RTM_GETLINK` dump. [`iface_for_ifindex`] resolves it, and
+//! `smoke_bpf_syscall_link_close_detaches_xdp` pins that by registering an
+//! interface, taking its index, and checking that frames *on that name* are the
+//! ones the program sees.
 //! // LINUX-GAP: Linux attaches XDP through rtnetlink `IFLA_XDP`, not through
 //! `bpf(2)`. NARF's rtnetlink has no `IFLA_XDP`, so accepting `BPF_XDP` here
 //! gives a loader one working path instead of none.
@@ -236,8 +234,8 @@ fn link_from_fd(fd: u32) -> Result<Arc<BpfLink>, i64> {
         .ok_or(-EINVAL)
 }
 
-/// The interface that has `ifindex` — the number rtnetlink, SIOCGIFINDEX and
-/// sysfs report for it, fixed when the device registered (`dev_new_index`).
+/// The interface that has `ifindex` in the caller's network namespace — the number
+/// rtnetlink, SIOCGIFINDEX and sysfs report for it there.
 /// `smoke_bpf_syscall_link_close_detaches_xdp` pins it end to end: it attaches
 /// to the ifindex `iface::ifindex_of` reports for an interface and checks that
 /// traffic *on that interface's name* is what the attached program sees.
@@ -252,18 +250,16 @@ fn iface_for_ifindex(ifindex: u32) -> Option<String> {
     if ifindex < 2 {
         return None;
     }
-    narf_net::iface::snapshot_all()
-        .into_iter()
-        .find(|nic| nic.ifindex == ifindex)
-        .map(|nic| nic.name)
+    let net_ns_id = crate::socket::proc_sockets::current_net_ns_id();
+    narf_net::iface::by_index_in(net_ns_id, ifindex).map(|nic| nic.name)
 }
 
 /// The inverse of [`iface_for_ifindex`], for `bpf_link_info.xdp.ifindex`.
 ///
-/// Kept beside its inverse deliberately: both read the one per-device ifindex
-/// `narf_net::iface` assigns. `None` for a name no longer registered — an
-/// interface can be removed while a link on it is still held, and reporting a
-/// stale index would be worse than reporting none.
+/// Kept beside its inverse deliberately. The number is the device's in its own
+/// network namespace (`bpf_xdp_link_fill_link_info`). `None` for a name no longer
+/// registered — an interface can be removed while a link on it is still held, and
+/// reporting a stale index would be worse than reporting none.
 pub(crate) fn ifindex_for_iface(name: &str) -> Option<u32> {
     narf_net::iface::ifindex_of(name)
 }

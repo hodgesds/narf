@@ -732,6 +732,12 @@ pub mod narf_net {
                 .map(|n| n.ifindex)
         }
 
+        /// The interface as `xdpf->dev_rx`. The kernel leaves it out of a broadcast
+        /// that excludes it, before the module sees the ports.
+        pub fn port_of(name: &str) -> Option<u32> {
+            ifindex_of(name)
+        }
+
         /// A frame to the stack (`napi_gro_receive`) with the skb fields the
         /// RX clean set (`narf_netif_rx_meta`).
         pub fn on_rx_frame_meta(name: &str, frame: &mut [u8], meta: &RxMeta, queue: Option<u16>) {

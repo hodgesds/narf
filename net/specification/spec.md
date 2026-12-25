@@ -570,8 +570,8 @@ receiving driver's `xdp_metadata_ops` answer for the frame, which the BPF
 metadata kfuncs return; `bpf_prog_run_xdp_slice_meta` / `XdpProgram::run_meta`
 carry it for the slice entry. `XdpDevice::xdp_rx_metadata_features()`
 (`NETDEV_XDP_RX_METADATA_*`) and `xdp_zc_max_segs()` (default 1) feed
-`NETDEV_CMD_DEV_GET`. `XdpProgram::dev_bound_ifindex()` is a device-bound
-program's device: `dev_xdp_install` refuses it on another device ("Program
+`NETDEV_CMD_DEV_GET`. `XdpProgram::dev_bound_uid()` is a device-bound
+program's device (`DevUid::raw`): `dev_xdp_install` refuses it on another device ("Program
 bound to different device") and in generic mode (`-EINVAL`).
 
 **cpumap (`bypass::cpumap`).** `cpu_map_enqueue(cpu, XdpFrameBuf)` is a
@@ -613,7 +613,13 @@ drops); `xdp_enqueue_multi_frames(targets, frame)` is `dev_map_enqueue_multi`'s
 hand-out (`xdpf_clone` for all but the last target, `-EOPNOTSUPP` for a frame
 with frags, `-ENOMEM`); `xdpf_clone` copies into a fresh order-0 page.
 
-**Redirect.** `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
+**Redirect.** A target is a `u32` that `iface::lookup_port` takes: a plain ifindex is
+one of the initial namespace, and `DevUid::port()` (its top bit is set) names a device
+wherever that is. `iface::redirect_port(key, ifindex)` turns the number of a program
+that runs on a frame of the device `key` into one: a device of that device's
+namespace (`dev_get_by_index_rcu(dev_net(dev), ifindex)`), else 0.
+`XdpFrameBuf::dev_rx` and the ports of a broadcast are such numbers too
+(`iface::port_of(key)`). `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
 i32>` is `xdp_do_redirect` for a `bpf_redirect` target: `-EINVAL` for an
 unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without
 `NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (a device without an

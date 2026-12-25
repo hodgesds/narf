@@ -544,7 +544,7 @@ fn rx_handler_with(
             let mut ports = [0u32; crate::bypass::classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude_ingress) = crate::bypass::classifier::take_xdp_broadcast(&mut ports);
             let ingress = if exclude_ingress {
-                iface::ifindex_of(bypass_iface)
+                iface::port_of(bypass_iface)
             } else {
                 None
             };

@@ -1137,8 +1137,11 @@ record — `data`, `data_end`, `queue_index`, frags flag with
 `rxq->frag_size`, `nr_frags`, `data_meta` (`data + 1` for a buffer
 prepared without metadata room, as Atlantic's is), then per frag address,
 reach and size — runs the program there, and writes back the window,
-`data_meta`, frags flag, frag count and sizes with the verdict (low byte; the redirect ifindex or cpumap CPU in bits
-32..63). The program sees the interface it was attached to, never a name the
+`data_meta`, frags flag, frag count and sizes with the verdict (low byte; the
+redirect target or cpumap CPU in bits 32..63). A target is for
+`narf_xdp_redirect` only: it names a device whatever network namespace that is
+in, and its top bit may be set, so of the negative results only -4095 to -1 are
+errnos. The program sees the interface it was attached to, never a name the
 module supplies. `narf_xdp_redirect` / `narf_xdp_flush` /
 `narf_xdp_target_release` are `xdp_do_redirect` (the checks and errnos of
 `__xdp_enqueue`), `xdp_do_flush` (frames lent for the call) and the end of

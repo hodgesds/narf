@@ -26,8 +26,9 @@ use crate::types::{fnv1a32_nonzero, TraceFieldOffset, TraceSource};
 /// [`take_xdp_redirect_target`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RedirectTarget {
-    /// Send the frame out this interface index — `bpf_redirect(ifindex)` or a
-    /// devmap `bpf_redirect_map`.
+    /// Send the frame out this interface: the ifindex of `bpf_redirect(ifindex)`,
+    /// which is one of the namespace of the receiving device, or a devmap's
+    /// device ([`narf_net::iface::DevUid::port`]).
     Iface(u32),
     /// Deliver the frame to CPU `cpu`'s network stack — a cpumap
     /// `bpf_redirect_map`. On NARF's single RX-processing context this resolves
@@ -315,7 +316,8 @@ crate::kfunc! {
     /// `bpf_redirect_map` (see `crate::map`).
     #[context(Atomic)]
     pub fn bpf_redirect(ifindex: u32, _flags: u64) -> u64 {
-        set_xdp_redirect_iface(ifindex);
+        // No device has a number above `INT_MAX`, and 0 is none either.
+        set_xdp_redirect_iface(if ifindex > i32::MAX as u32 { 0 } else { ifindex });
         // XDP_REDIRECT.
         4
     }
