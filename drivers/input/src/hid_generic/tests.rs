@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use async_trait::async_trait;
 use narf_filesystem::devfs_uhid::UhidFile;
-use narf_filesystem::{wait_sync, FileOps, FsError};
+use narf_filesystem::{hidraw, sysfs, wait_sync, FileOps, FsError};
 use narf_hid::quirks;
 use narf_input::evdev::{
     led, DeviceId, EvdevEvent, EventType, InputId, KeymapSelector, Reader, ROUTER,
@@ -112,6 +112,8 @@ fn touchscreen() -> Vec<u8> {
 #[derive(Debug, Default)]
 struct Asked {
     outputs: Vec<Vec<u8>>,
+    /// Feature reports it was given.
+    set: Vec<Vec<u8>>,
     open: bool,
 }
 
@@ -120,6 +122,9 @@ struct Asked {
 struct Manner {
     /// `HID_QUIRK_*`.
     quirks: u32,
+    /// The reports it answers with and takes, id first. Any other request
+    /// fails.
+    reports: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -134,12 +139,20 @@ impl HidTransport for Wire {
 
     async fn raw_request(
         &self,
-        _id: u8,
-        _buf: &mut [u8],
+        id: u8,
+        buf: &mut [u8],
         _kind: ReportType,
-        _set: bool,
+        set: bool,
     ) -> Result<usize, HidIoError> {
-        Err(HidIoError::Io)
+        let known = self.1.reports.iter().find(|report| report[0] == id);
+        let known = known.ok_or(HidIoError::Io)?;
+        if set {
+            self.0.lock().set.push(buf.to_vec());
+            return Ok(buf.len());
+        }
+        let n = known.len().min(buf.len());
+        buf[..n].copy_from_slice(&known[..n]);
+        Ok(n)
     }
 
     fn quirks(&self) -> u32 {
@@ -178,6 +191,13 @@ fn device(vendor: u32, product: u32, report_descriptor: Vec<u8>) -> HidInfo {
         name: String::from("Rig"),
         report_descriptor,
         ..HidInfo::default()
+    }
+}
+
+/// Let what was spawned run.
+fn settle() {
+    for _ in 0..16 {
+        narf_scheduler::poll_one_round();
     }
 }
 
@@ -763,6 +783,60 @@ kernel_test_in!(
     smoke_hid_generic_touchscreen_with_pen
 );
 
+/// A wheel that can report eighths of a detent, and says so with a
+/// Resolution Multiplier in the Logical collection of the wheel.
+const FINE_WHEEL: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x05, 0x01, 0xa1, 0x02, 0x09, 0x48,
+    0x35, 0x01, 0x45, 0x08, 0x75, 0x02, 0x95, 0x01, 0xb1, 0x02, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f,
+    0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x81, 0x06, 0xc0, 0x75, 0x06, 0xb1, 0x03, 0xc0, 0xc0,
+];
+
+fn smoke_hid_generic_high_resolution_wheel() -> TestResult {
+    run(|| {
+        let turn = |detents: i32, parts: i32| {
+            let mut events = vec![(EV_REL, 8, detents), (EV_REL, 0x0b, parts), SYN];
+            events.retain(|event| event.0 != EV_REL || event.2 != 0);
+            events
+        };
+        // It refuses: one count stays one detent.
+        let rig = Rig::new(FINE_WHEEL.to_vec());
+        settle();
+        let client = rig.client(0)?;
+        check(
+            rig.after(&client, &[0, 1]) == turn(1, 120),
+            "a wheel whose multiplier is not set",
+        )?;
+        drop((client, rig));
+
+        let manner = Manner {
+            reports: vec![vec![0, 0]],
+            ..Manner::default()
+        };
+        let rig = Rig::of(device(0x1234, 0x5678, FINE_WHEEL.to_vec()), manner);
+        settle();
+        check(
+            rig.wire.0.lock().set == [[0u8, 1]],
+            "the multiplier is set to its largest value",
+        )?;
+        let client = rig.client(0)?;
+        check(rig.after(&client, &[0, 1]) == turn(0, 15), "an eighth")?;
+        check(
+            rig.after(&client, &[0, 6]) == turn(0, 90),
+            "seven of eight make no detent",
+        )?;
+        check(rig.after(&client, &[0, 2]) == turn(1, 30), "nine make one")?;
+        check(
+            rig.after(&client, &[0, 0xf7]) == turn(-1, -135),
+            "and back again",
+        )
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid_generic",
+    smoke_hid_generic_high_resolution_wheel
+);
+
 /// A pen that is turned over: the tool changes, and touches as what it is.
 fn smoke_hid_generic_pen_and_eraser() -> TestResult {
     run(|| {
@@ -825,7 +899,10 @@ fn smoke_hid_generic_quirk_flags() -> TestResult {
         }
         pads.push(0xc0);
         let with = |quirks: u32, report_descriptor: &[u8]| {
-            let manner = Manner { quirks };
+            let manner = Manner {
+                quirks,
+                ..Manner::default()
+            };
             Rig::of(device(0x1234, 0x5678, report_descriptor.to_vec()), manner)
         };
         check(
@@ -886,6 +963,50 @@ fn smoke_hid_generic_quirk_flags() -> TestResult {
     })
 }
 kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_quirk_flags);
+
+fn smoke_hid_generic_battery() -> TestResult {
+    run(|| {
+        hidraw::populate_hidraw_class();
+        // X, and the charge from 0 to 200, as reports 1 and 2.
+        let rig = Rig::new(vec![
+            0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7f,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x85, 0x02, 0x05, 0x06, 0x09, 0x20, 0x15, 0x00,
+            0x26, 0xc8, 0x00, 0x81, 0x02, 0xc0,
+        ]);
+        let name = alloc::format!("hid-{}-battery", rig.hid.sysfs_name());
+        let class = sysfs::class_register("power_supply");
+        check(class.get_symlink(&name).is_some(), "it is in the class")?;
+        let node = hidraw::kobject_of(&rig.hid)
+            .and_then(|device| device.get_child("power_supply"))
+            .and_then(|glue| glue.get_child(&name))
+            .ok_or("and below the HID device")?;
+        let reads = |attr: &str, want: &str| matches!(node.attr_show_result(attr), Ok(text) if text == want);
+        check(
+            reads("status", "Unknown\n") && node.attr_show_result("capacity").is_err(),
+            "nothing is known before the first report",
+        )?;
+        rig.hid.report_in(&[2, 100]);
+        check(
+            reads("capacity", "50\n") && reads("status", "Discharging\n"),
+            "half of its range is 50 percent",
+        )?;
+        rig.hid.report_in(&[2, 201]);
+        check(
+            reads("capacity", "50\n"),
+            "a value out of range says nothing",
+        )?;
+        check(
+            reads("type", "Battery\n") && reads("scope", "Device\n"),
+            "it is the battery of a device",
+        )?;
+        drop(rig);
+        check(
+            class.get_symlink(&name).is_none(),
+            "it goes away with the device",
+        )
+    })
+}
+kernel_test_in!("drivers/input/hid_generic", smoke_hid_generic_battery);
 
 fn smoke_hid_generic_volume_knob() -> TestResult {
     run(|| {

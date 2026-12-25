@@ -35,8 +35,7 @@
 //!   mouse that Linux leaves out with a touch screen older than Win8;
 //! - each usage of a D-pad field is mapped, where Linux maps the first;
 //! - at most 127 steps of volume knobs are taken from one report;
-//! - no battery strength, and no wheel resolution multiplier: it stays at 1,
-//!   the device's default.
+//! - a device has one battery, the first its descriptor has.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -75,8 +74,13 @@ use crate::i2c_hid_touch::{
     PenPumpState, PtpPumpState, TouchPumpState,
 };
 
+mod battery;
 mod keys;
+mod scroll;
 pub mod tests;
+
+use battery::Battery;
+use scroll::Multiplier;
 
 /// Offer this driver to devices whose transport asks for one.
 pub fn register_initcalls() {
@@ -130,6 +134,11 @@ const DG_IN_RANGE: u32 = full(DIGITIZER, 0x32);
 const DG_INVERT: u32 = full(DIGITIZER, 0x3c);
 const DG_TIP_SWITCH: u32 = full(DIGITIZER, 0x42);
 const DG_ERASER: u32 = full(DIGITIZER, 0x45);
+
+// Usages of a battery.
+const DC_BATTERY_STRENGTH: u32 = full(DEVICE_CONTROLS, 0x20);
+const BATTERY_CHARGING: u32 = full(BATTERY, 0x44);
+const BATTERY_CHARGE: u32 = full(BATTERY, 0x65);
 
 /// `HID_UP_KEYBOARD + 1`: too many keys are down to tell which.
 const ERROR_ROLL_OVER: u32 = full(KEYBOARD, 0x01);
@@ -278,6 +287,10 @@ enum Target {
         sign: i32,
     },
     Serial,
+    /// The charge of the battery.
+    Charge,
+    /// Whether the battery is charging.
+    Charging,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -285,6 +298,10 @@ struct Usage {
     /// The scancode: what `MSC_SCAN` says and `EVIOCSKEYCODE` names.
     hid: u32,
     target: Target,
+    /// Of a wheel: which Resolution Multiplier is for it, and how far it was
+    /// turned since the last whole detent.
+    multiplier: Option<usize>,
+    left_over: i32,
 }
 
 /// One LED of an output report.
@@ -388,9 +405,9 @@ impl Draft {
                     None => Target::Nothing,
                 }
             }
-            // Battery strength; the charge of a battery, and whether it is charging.
-            DEVICE_CONTROLS if id == 0x20 => Target::Nothing,
-            BATTERY if matches!(id, 0x44 | 0x65) => Target::Nothing,
+            DEVICE_CONTROLS if hid == DC_BATTERY_STRENGTH => Target::Charge,
+            BATTERY if hid == BATTERY_CHARGE => Target::Charge,
+            BATTERY if hid == BATTERY_CHARGING => Target::Charging,
             // Undefined, force feedback, custom, and the vendor pages of
             // Microsoft and Logitech.
             0x00 | PHYSICAL_INTERFACE | LEDS | 0xff | 0xff00 | 0xff09 | 0xff43 | 0xffbc => {
@@ -454,7 +471,8 @@ impl Draft {
             _ => {}
         }
         match hid as u16 {
-            0x00 | 0x3b => Target::Nothing,
+            0x00 => Target::Nothing,
+            0x3b => Target::Charge,
             0x30 => {
                 if !self.caps.keybit.get(btn::BTN_TOUCH) {
                     self.flags |= quirks::NOTOUCH;
@@ -763,6 +781,17 @@ struct PenTool {
 }
 
 impl InputReport {
+    /// Whether it says something of the battery.
+    fn is_of_battery(&self) -> bool {
+        let Decoder::Fields(fields) = &self.decoder else {
+            return false;
+        };
+        fields
+            .iter()
+            .flat_map(|field| &field.usages)
+            .any(|usage| matches!(usage.target, Target::Charge | Target::Charging))
+    }
+
     /// Whether fingers are down that a lost report could leave there.
     fn holds_fingers(&self) -> bool {
         match &self.decoder {
@@ -791,6 +820,8 @@ struct HidGeneric {
     numbered: bool,
     nodes: Vec<(DeviceId, Arc<DeviceNode>)>,
     work: IrqSafeSpinLock<Work>,
+    multipliers: Arc<Vec<Multiplier>>,
+    battery: Option<Battery>,
     this: Weak<Self>,
     /// [`Self::release_lost_fingers`] runs.
     watching: AtomicBool,
@@ -839,6 +870,9 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         return None;
     }
 
+    let may_ask = flags & quirks::NOGET == 0;
+    let multipliers = Arc::new(Multiplier::all(&parsed));
+    let mut battery = feature_battery(hid, &parsed, may_ask);
     let group = narf_hid::scan_group(&parsed, info.vendor as u16, info.product as u16);
     let sharing = if flags & quirks::MULTI_INPUT != 0 {
         Sharing::Report
@@ -904,11 +938,14 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
                 continue;
             }
             room -= hids.len().max(values);
+            let multiplier = Multiplier::index_for(&multipliers, field);
             let usages: Vec<Usage> = hids
                 .into_iter()
                 .map(|hid| Usage {
                     hid,
                     target: draft.configure(field, hid),
+                    multiplier,
+                    left_over: 0,
                 })
                 .collect();
             let mut layout = Field {
@@ -927,6 +964,10 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
                     .any(|usage| matches!(usage.target, Target::Abs(axis) if is_position(axis)))
             {
                 (layout.logical_min, layout.logical_max) = BADPAD_RANGE;
+            }
+            if battery.is_none() && usages.iter().any(|usage| usage.target == Target::Charge) {
+                let percent = usages.iter().any(|usage| usage.hid == BATTERY_CHARGE);
+                battery = Battery::new(hid, field, percent, may_ask);
             }
             decoded.push(InputField {
                 layout,
@@ -987,10 +1028,23 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
             report.node = place;
             true
         }
+        None if report.is_of_battery() => {
+            // It has no events for a node.
+            report.node = 0;
+            true
+        }
         None => false,
     });
     if let Some(mode) = touch {
         narf_scheduler::spawn(set_touch_modes(hid.clone(), parsed.clone(), mode));
+    }
+    if !multipliers.is_empty() {
+        narf_scheduler::spawn(scroll::raise(
+            hid.clone(),
+            parsed.clone(),
+            multipliers.clone(),
+            may_ask,
+        ));
     }
     if types {
         // The console reads every device with such keys, all the time.
@@ -1004,6 +1058,8 @@ fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
             reports: Some(reports),
             waiting: VecDeque::new(),
         }),
+        multipliers,
+        battery,
         this: this.clone(),
         watching: AtomicBool::new(false),
     }))
@@ -1021,6 +1077,18 @@ fn quirk_flags(hid: &HidDevice) -> u32 {
         0 => quirks::lookup(id, info.version as u16),
         flags => flags,
     }
+}
+
+/// "Verify if Battery Strength feature is available" (`report_features`).
+fn feature_battery(
+    hid: &Arc<HidDevice>,
+    parsed: &ReportDescriptor,
+    may_ask: bool,
+) -> Option<Battery> {
+    let field = parsed.fields.iter().find(|field| {
+        field.kind == FieldKind::Feature && usages(field).contains(&DC_BATTERY_STRENGTH)
+    })?;
+    Battery::new(hid, field, false, may_ask)
 }
 
 /// `hid_report_process_ordering`, for the usages that have a priority.
@@ -1494,6 +1562,8 @@ struct Frame<'a> {
     /// Steps a volume knob may still turn in this report.
     volume_steps: u32,
     pen: PenTool,
+    multipliers: &'a [Multiplier],
+    battery: Option<&'a Battery>,
 }
 
 impl<'a> Frame<'a> {
@@ -1504,6 +1574,8 @@ impl<'a> Frame<'a> {
             open: false,
             volume_steps: MAX_VOLUME_STEPS,
             pen: report.pen,
+            multipliers: &device.multipliers,
+            battery: device.battery.as_ref(),
         }
     }
 
@@ -1527,10 +1599,23 @@ impl<'a> Frame<'a> {
 
     /// `hidinput_hid_event`. `changed` is whether the report says something
     /// else about the usage than the last one did.
-    fn usage(&mut self, layout: &Field, usage: &Usage, value: i32, changed: bool) {
+    fn usage(&mut self, layout: &Field, usage: &mut Usage, value: i32, changed: bool) {
         let (min, max) = (layout.logical_min, layout.logical_max);
-        if usage.target == Target::Nothing {
-            return;
+        match usage.target {
+            Target::Nothing => return,
+            Target::Charge => {
+                if let Some(battery) = self.battery {
+                    battery.update(value);
+                }
+                return;
+            }
+            Target::Charging => {
+                if let Some(battery) = self.battery {
+                    battery.set_charging(value != 0);
+                }
+                return;
+            }
+            _ => {}
         }
         if usage.target == Target::Hat {
             let place = if (min..=max).contains(&value) {
@@ -1576,14 +1661,19 @@ impl<'a> Frame<'a> {
             return;
         }
         match usage.target {
-            Target::Nothing | Target::Hat => {}
+            Target::Nothing | Target::Hat | Target::Charge | Target::Charging => {}
             Target::Key(code) => self.key(layout, usage.hid, code, value != 0),
             Target::Fixed(code) => self.press(layout, usage.hid, code, value != 0),
             Target::Rel(code) => self.emit(EventType::Rel, code, value),
             Target::Wheel { detents, hi_res } => {
                 // "Windows reports one wheel click as value 120."
-                self.emit(EventType::Rel, detents, value);
-                self.emit(EventType::Rel, hi_res, value.saturating_mul(120));
+                let per_detent = usage
+                    .multiplier
+                    .and_then(|index| self.multipliers.get(index))
+                    .map_or(1, Multiplier::get);
+                let (clicks, turned) = scroll::turn(&mut usage.left_over, value, per_detent);
+                self.emit(EventType::Rel, detents, clicks);
+                self.emit(EventType::Rel, hi_res, turned);
             }
             Target::Abs(code) => self.emit(EventType::Abs, code, value),
             Target::Volume => {
@@ -1765,7 +1855,7 @@ impl<'a> Frame<'a> {
     /// One element of a variable field.
     fn element(&mut self, field: &mut InputField, index: usize) {
         let (Some(usage), Some(&value), Some(&previous)) = (
-            field.usages.get(index),
+            field.usages.get_mut(index),
             field.new.get(index),
             field.previous.get(index),
         ) else {
@@ -1777,7 +1867,7 @@ impl<'a> Frame<'a> {
     /// `hid_input_array_field`, which leaves a variable field alone.
     fn array(&mut self, field: &mut InputField) {
         if !field.layout.flags.contains(FieldFlags::VARIABLE) {
-            let (values, usages) = (&field.new, &field.usages);
+            let (values, usages) = (&field.new, &mut field.usages);
             let (min, max) = (field.layout.logical_min, field.layout.logical_max);
             // `hid_array_value_is_valid`, and what the value stands for.
             let meaning = |value: i32| {
@@ -1800,7 +1890,7 @@ impl<'a> Frame<'a> {
             for (old, new) in field.previous.iter().zip(values) {
                 for (value, others, on) in [(old, values, 0), (new, &field.previous, 1)] {
                     let index = meaning(*value).filter(|_| !others.contains(value));
-                    if let Some(usage) = index.and_then(|index| usages.get(index)) {
+                    if let Some(usage) = index.and_then(|index| usages.get_mut(index)) {
                         self.usage(&field.layout, usage, on, true);
                     }
                 }

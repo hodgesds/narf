@@ -396,7 +396,10 @@ first client opens the device and its last closes it; a device with ordinary
 keys is open while it is bound, because the console reads it, and keys down
 when it goes away are released there. A pen's tool follows Eraser, Invert, In
 Range and Tip Switch in this order, whatever their order in the report. A
-report is decoded with interrupts on;
+wheel with a Resolution Multiplier has it set to its largest value, and
+reports `REL_*_HI_RES` in 120ths of a detent. A battery is
+`/sys/class/power_supply/hid-<uniq>-battery` below the HID device
+(`hid_generic::battery`). A report is decoded with interrupts on;
 one that arrives meanwhile waits for it. Fingers that a touch device stops
 reporting are released after `STICKY_FINGERS_TIMEOUT_MS`, for the classes that
 have it. The differences from Linux are listed at the top of the file.
