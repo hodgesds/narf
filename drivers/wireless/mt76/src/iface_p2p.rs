@@ -62,7 +62,7 @@ impl Mt76Iface {
         if !authority.has_reservation() {
             return Err(WirelessError::Denied);
         }
-        if name.is_empty() || name.len() > 15 || name.as_bytes().contains(&0) {
+        if !narf_net::iface::dev_valid_name(name) {
             return Err(WirelessError::InvalidArgs);
         }
         let mac = mac.unwrap_or_else(|| {

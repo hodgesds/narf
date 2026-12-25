@@ -243,12 +243,13 @@ pub fn poll_count() -> u64 {
 /// Stage::Late `power-monitor` initcall; the task sleeps
 /// [`POLL_INTERVAL_MS`] between [`poll_once`] calls for the life of
 /// the system. Spawning — not polling — is what the initcall does,
-/// so no AML evaluation ever runs on the boot path.
+/// so no AML evaluation ever runs on the boot path. The task has its own
+/// stack, so that its AML sleeps for the EC and for AML mutexes.
 pub fn start_watcher() {
     if WATCHER_SPAWNED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_scheduler::spawn(async {
+    narf_scheduler::spawn_stackful(async {
         loop {
             let deadline = narf_time::Deadline::after_ms(POLL_INTERVAL_MS);
             narf_time::SleepUntil::new(deadline.as_instant()).await;

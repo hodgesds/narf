@@ -1265,3 +1265,26 @@ fn smoke_uevent_synth_uuid_round_trip() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("uevent_e2e", smoke_uevent_synth_uuid_round_trip);
+
+/// The strings of an event are C strings: what stands after a NUL in one is no
+/// record of its own.
+fn smoke_uevent_one_record_per_variable() -> TestResult {
+    let env = uevent::UeventEnv {
+        action: UeventAction::Add,
+        devpath: "/devices/virtual/one\0TWO=2".to_string(),
+        subsystem: "net".to_string(),
+        seqnum: 7,
+        extras: alloc::vec![("INTERFACE".to_string(), "one\0TWO=2".to_string())],
+    };
+    let expect: &[u8] = b"add@/devices/virtual/one\0ACTION=add\0DEVPATH=/devices/virtual/one\0\
+        SUBSYSTEM=net\0SEQNUM=7\0INTERFACE=one\0";
+    if env.to_netlink_bytes() != expect {
+        return TestResult::Fail("a NUL in a value ended its record with another one after it");
+    }
+    // In the text of a `uevent` attribute, a value is one line.
+    if uevent::uevent_value("one\nTWO=2\0THREE=3") != "one TWO=2" {
+        return TestResult::Fail("a value of an attribute's text is not one line up to its NUL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("uevent_e2e", smoke_uevent_one_record_per_variable);

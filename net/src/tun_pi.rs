@@ -63,8 +63,6 @@ pub enum TunError {
     AttachDetach,
     /// Multi-queue flags without IFF_MULTI_QUEUE.
     QueueFlagsWithoutMulti,
-    /// Name too long, empty, or with illegal characters.
-    BadName,
 }
 
 /// Validate `TUNSETIFF` flags, returning the device kind.
@@ -84,26 +82,6 @@ pub fn validate_flags(flags: u16) -> Result<TunKind, TunError> {
         return Err(TunError::QueueFlagsWithoutMulti);
     }
     Ok(kind)
-}
-
-/// Validate an interface name for `TUNSETIFF` (`dev_valid_name`): at
-/// most 15 bytes (`IFNAMSIZ - 1`), not `.` or `..`, no
-/// slash/colon/space/control characters, and at most one `%d` unit
-/// template.
-pub fn validate_name(name: &str) -> Result<(), TunError> {
-    if name.is_empty() || name.len() > 15 || name == "." || name == ".." {
-        return Err(TunError::BadName);
-    }
-    if name
-        .bytes()
-        .any(|b| b <= b' ' || b == b'/' || b == b':' || b == 0x7f)
-    {
-        return Err(TunError::BadName);
-    }
-    if name.matches("%d").count() > 1 || (name.contains('%') && !name.contains("%d")) {
-        return Err(TunError::BadName);
-    }
-    Ok(())
 }
 
 /// Expand a `%d` name template with the allocated unit number.
@@ -166,16 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn name_rules() {
-        assert!(validate_name("tun0").is_ok());
-        assert!(validate_name("tun%d").is_ok());
-        assert_eq!(validate_name(""), Err(TunError::BadName));
-        for name in ["a/b", "a:b", "a b", "a\tb", ".", ".."] {
-            assert_eq!(validate_name(name), Err(TunError::BadName));
-        }
-        assert!(validate_name("tun.0").is_ok());
-        assert_eq!(validate_name("tun%d%d"), Err(TunError::BadName));
-        assert_eq!(validate_name("0123456789abcdef"), Err(TunError::BadName));
+    fn name_templates() {
         assert_eq!(expand_name("tun%d", 3), "tun3");
         assert_eq!(expand_name("wg0", 3), "wg0");
     }
@@ -199,35 +168,35 @@ mod kernel_smoke {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_tun_pi() -> TestResult {
-        if validate_flags(IFF_TUN | IFF_NO_PI) != Ok(TunKind::Tun)
-            || validate_name("tun%d").is_err()
-        {
+        if validate_flags(IFF_TUN | IFF_NO_PI) != Ok(TunKind::Tun) {
             return TestResult::Fail("tun ABI validation wrong");
         }
-        for name in ["", ".", "..", "a/b", "a:b", "a b", "a\tb"] {
-            if validate_name(name).is_ok() {
-                return TestResult::Fail("a name dev_valid_name refuses was taken");
+        for name in [
+            ".", "..", "a/b", "a:b", "a b", "a\tb", "tun%d%d", "tun%s", "all",
+        ] {
+            if tun_set_iff(name, IFF_TUN, &admin()) != Err(EINVAL) {
+                return TestResult::Fail("a name that no device may have was taken");
             }
         }
         TestResult::Pass
     }
     kernel_test_in!("net/tun", smoke_tun_pi);
 
-    /// `__dev_alloc_name`: a template that `TUNSETIFF` or rtnetlink passes on
-    /// names a device only while the name with its number fits in `IFNAMSIZ`.
+    /// `dev_valid_name`: a template that `TUNSETIFF` or rtnetlink passes on is a
+    /// name of at most `IFNAMSIZ - 1` bytes itself.
     fn smoke_tun_template_names_fit_ifnamsiz() -> TestResult {
         fn accept(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
             Ok(())
         }
-        let fits = iface::try_register("tuntemplate-07%d", [2, 0, 0, 0, 0x74, 1], accept, 0);
-        let long = iface::try_register("tuntemplate-008%d", [2, 0, 0, 0, 0x74, 2], accept, 0);
-        iface::unregister("tuntemplate-070");
-        let made = iface::unregister("tuntemplate-0080");
-        if fits.as_deref() != Ok("tuntemplate-070") {
-            return TestResult::Fail("a 15-byte interface name was not given");
+        let fits = iface::try_register("tuntemplate-7%d", [2, 0, 0, 0, 0x74, 1], accept, 0);
+        let long = iface::try_register("tuntemplate-07%d", [2, 0, 0, 0, 0x74, 2], accept, 0);
+        iface::unregister("tuntemplate-70");
+        let made = iface::unregister("tuntemplate-070");
+        if fits.as_deref() != Ok("tuntemplate-70") {
+            return TestResult::Fail("a 15-byte template did not name a device");
         }
-        if long != Err(23) || made {
-            return TestResult::Fail("a name past IFNAMSIZ was not refused with ENFILE");
+        if long != Err(EINVAL) || made {
+            return TestResult::Fail("a 16-byte template was not refused with EINVAL");
         }
         TestResult::Pass
     }
@@ -432,7 +401,6 @@ use crate::{iface, netlink_route};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
-const EEXIST: i32 = 17;
 const EOPNOTSUPP: i32 = 95;
 const EPERM: i32 = 1;
 const E2BIG: i32 = 7;
@@ -587,12 +555,6 @@ pub fn tun_set_iff(
     } else {
         name_template
     };
-    validate_name(template).map_err(|_| EINVAL)?;
-    // NARF names are unique across namespaces: one that another namespace
-    // uses is taken, and nothing more is said about its device.
-    if !template.contains("%d") && iface::lookup(template).is_some() {
-        return Err(EEXIST);
-    }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mac = match kind {
         TunKind::Tap => {
@@ -607,6 +569,8 @@ pub fn tun_set_iff(
         // Linux); the registry carries the zero address.
         TunKind::Tun => [0; 6],
     };
+    // `dev_get_valid_name`. NARF names are unique across namespaces: one that
+    // another namespace uses is taken (-EEXIST).
     let name = iface::try_register_with_context(template, mac, id, tun_xmit_ctx, 0)?;
     iface::set_send_info(&name, id, tun_hard_start_xmit);
     if caller.net_ns_id != 0 {

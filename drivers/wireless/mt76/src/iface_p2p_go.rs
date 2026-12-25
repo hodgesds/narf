@@ -84,12 +84,7 @@ impl Mt76Iface {
         if self.p2p_profile.is_none() {
             return Err(WirelessError::NotSupported);
         }
-        if name.is_empty()
-            || name.len() > 15
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !narf_net::iface::dev_valid_name(name) {
             return Err(WirelessError::InvalidArgs);
         }
         let parent = ACTIVE
@@ -164,7 +159,12 @@ impl Mt76Iface {
                 narf_net::RegisterError::AuthorityRevoked => WirelessError::Denied,
             });
         }
-        narf_net::iface::register_with_context(name, mac, go.cookie, send_go);
+        if narf_net::iface::register_requested(name, mac, go.cookie, send_go).is_err() {
+            narf_net::registry().unregister(name);
+            let _ = transport::close_boot_go();
+            self.vif_slots.lock().release_retired(allocation);
+            return Err(WirelessError::Busy);
+        }
         publish_link(name, false);
         *self.p2p_go.lock() = Some(go.clone());
         narf_wireless::registry::register(go.clone());

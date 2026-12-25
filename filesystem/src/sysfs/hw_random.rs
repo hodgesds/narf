@@ -41,6 +41,7 @@ fn fs_error(e: HwRngError) -> FsError {
     match e {
         HwRngError::NoDevice => FsError::NoDevice,
         HwRngError::WouldBlock => FsError::WouldBlock,
+        HwRngError::Interrupted => FsError::Interrupted,
         HwRngError::Invalid | HwRngError::Exists => FsError::InvalidData,
         HwRngError::Io => FsError::Io(narf_block::BlockError::IOError),
     }
