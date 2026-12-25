@@ -337,13 +337,13 @@ fn htree_checksum_layout(block: &[u8]) -> Option<(usize, usize, usize)> {
     if block.len() < 40 {
         return None;
     }
-    let first_rec_len = u16::from_le_bytes(block[4..6].try_into().ok()?) as usize;
+    let first_rec_len = super::dir::rec_len_from_disk(block[4..6].try_into().ok()?) as usize;
     let count_offset = if first_rec_len == block.len() {
         // Interior dx_node: fake dirent followed by count/limit at byte 8.
         8
     } else if first_rec_len == 12 {
         // dx_root: `.` then a `..` record spanning the rest of the block.
-        let second_rec_len = u16::from_le_bytes(block[16..18].try_into().ok()?) as usize;
+        let second_rec_len = super::dir::rec_len_from_disk(block[16..18].try_into().ok()?) as usize;
         if second_rec_len != block.len() - 12 || block[24..28] != [0; 4] || block[29] != 8 {
             return None;
         }

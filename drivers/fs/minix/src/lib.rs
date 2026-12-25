@@ -179,6 +179,11 @@ fn build_named(
     }
     let name = source.strip_prefix("/dev/").unwrap_or(source);
     let dev = narf_block::find_block_device(name).ok_or(narf_filesystem::FsError::NotFound)?;
+    narf_filesystem::fs_registry::check_disk_blocks(
+        &*dev,
+        1024,
+        format_args!("MINIX-fs: blocksize too small for device"),
+    )?;
     let fs = narf_filesystem::fs_registry::mount_wait(volume::MinixVolume::mount(
         narf_block::SyncBlock::new(dev),
         narf_driver_runtime::DomainId::DRIVER_0,

@@ -120,6 +120,11 @@ fn build_named(
         .strip_prefix("/dev/")
         .unwrap_or(request.source);
     let dev = narf_block::find_block_device(name).ok_or(narf_filesystem::FsError::NotFound)?;
+    narf_filesystem::fs_registry::check_disk_blocks(
+        &*dev,
+        4096,
+        format_args!("exFAT-fs ({name}): unable to set blocksize"),
+    )?;
     let fs = narf_filesystem::fs_registry::mount_wait(volume::ExfatVolume::mount_with_opts(
         narf_block::SyncBlock::new(dev),
         narf_driver_runtime::DomainId::DRIVER_0,

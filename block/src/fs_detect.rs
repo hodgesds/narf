@@ -79,7 +79,7 @@ impl FsType {
 pub enum DetectError {
     /// Underlying block read failed.
     Io(BlockIoError),
-    /// Device LBA size isn't supported (we expect 512, 1024, 2048, 4096).
+    /// No disk has blocks of this size ([`crate::is_valid_block_size`]).
     UnsupportedLbaSize(u32),
 }
 
@@ -101,7 +101,7 @@ pub fn detect_filesystem(dev: &Arc<dyn BlockDeviceSync>) -> Result<Option<FsType
 /// Borrowed-device probe for authenticated block adapters before registration.
 pub fn detect_filesystem_sync(dev: &dyn BlockDeviceSync) -> Result<Option<FsType>, DetectError> {
     let lba_size = dev.lba_size();
-    if !matches!(lba_size, 512 | 1024 | 2048 | 4096) {
+    if !crate::is_valid_block_size(lba_size) {
         return Err(DetectError::UnsupportedLbaSize(lba_size));
     }
     let mut lba0 = vec![0u8; lba_size as usize];

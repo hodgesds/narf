@@ -247,7 +247,7 @@ fn smoke_dm_crypt_rejects_invalid_geometry() -> TestResult {
             return TestResult::Fail("invalid DM key or geometry accepted");
         }
     }
-    for (lba, offset) in [(513, 16), (8192, 16), (4096, 1)] {
+    for (lba, offset) in [(513, 16), (0x2_0000, 16), (8192, 8), (4096, 1)] {
         if EncryptedBlockDevice::from_dm_crypt(
             Arc::new(MemoryDisk::new(lba)),
             &[0x35; 64],
@@ -265,6 +265,60 @@ fn smoke_dm_crypt_rejects_invalid_geometry() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("block/dmcrypt", smoke_dm_crypt_rejects_invalid_geometry);
+
+/// On a disk whose blocks are above the page the encryption sector keeps its
+/// own size and limit, the device has the disk's blocks, and the bytes on the
+/// disk are those that a disk of 512-byte blocks gets.
+fn smoke_dm_crypt_on_large_blocks() -> TestResult {
+    let plaintext: alloc::vec::Vec<u8> = (0..16384u32).map(|i| (i * 7 % 253) as u8).collect();
+    for sector_size in [512, 4096] {
+        let geometry = DmCryptParams {
+            data_offset_sectors: 32,
+            iv_offset_sectors: 0,
+            sector_size,
+            ..params()
+        };
+        let mut reference: Option<alloc::vec::Vec<u8>> = None;
+        for lba in [512, 8192, 16384] {
+            let disk = Arc::new(MemoryDisk::new(lba));
+            let Ok(device) =
+                EncryptedBlockDevice::from_dm_crypt(disk.clone(), &[0x35; 64], geometry)
+            else {
+                return TestResult::Fail("a crypt device on large blocks was refused");
+            };
+            let block = lba.max(sector_size);
+            if device.lba_size() != block || device.capacity() != u64::from(16384 / block) {
+                return TestResult::Fail("the crypt device does not have the disk's blocks");
+            }
+            let blocks = (16384 / block) as u16;
+            let mut back = alloc::vec![0u8; 16384];
+            if device.write(0, blocks, &plaintext).is_err()
+                || device.read(0, blocks, &mut back).is_err()
+                || back != plaintext
+            {
+                return TestResult::Fail("a crypt device on large blocks lost data");
+            }
+            let stored = disk.bytes.lock().clone();
+            match &reference {
+                None => reference = Some(stored),
+                Some(first) if *first == stored => {}
+                Some(_) => return TestResult::Fail("the ciphertext depends on the disk's block"),
+            }
+        }
+    }
+    let disk = Arc::new(MemoryDisk::new(8192));
+    let large = DmCryptParams {
+        sector_size: 8192,
+        ..params()
+    };
+    if EncryptedBlockDevice::from_dm_crypt(disk, &[0x35; 64], large).err()
+        != Some(DmCryptError::UnsupportedSectorSize)
+    {
+        return TestResult::Fail("an encryption sector above 4096 bytes was accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/dmcrypt", smoke_dm_crypt_on_large_blocks);
 
 fn smoke_dm_crypt_preserves_backing_guard() -> TestResult {
     use crate::disk_policy::{self, DiskPolicy, PolicyGuard};

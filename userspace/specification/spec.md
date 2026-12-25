@@ -815,6 +815,12 @@ Dup, fork and descriptor transfer share it; a later overmount or detach does
 not reclassify an older descriptor by its pathname. Anonymous/O_TMPFILE
 inodes are not mount roots.
 
+For a block device `STATX_DIOALIGN` reports the logical block and the memory
+alignment that an `O_DIRECT` transfer has to keep, and the block size is the
+disk's `io_min`. Direct reads and writes of a block device that start or end
+inside a logical block, in any segment, or whose memory is not aligned, are
+`EINVAL`.
+
 Linux `statx(2)` returns a stable `STATX_MNT_ID` whenever the resolved path
 has a covering NARF mount, even when the request mask names only basic fields.
 This is a deliberately useful Linux-permitted superset: service managers use

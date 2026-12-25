@@ -483,15 +483,14 @@ pub(crate) fn unlock(
 }
 
 fn validate_geometry(inner: &dyn BlockDeviceSync) -> Result<(), Luks2Error> {
-    let block = inner.lba_size() as usize;
-    if !(512..=BINARY_HEADER_BYTES).contains(&block) || BINARY_HEADER_BYTES % block != 0 {
+    if !crate::is_valid_block_size(inner.lba_size()) {
         return Err(Luks2Error::UnsupportedLogicalBlockSize);
     }
     Ok(())
 }
 
 fn load_candidate(inner: &dyn BlockDeviceSync, offset: u64) -> Result<Candidate, Luks2Error> {
-    let prefix = read_aligned(inner, offset, BINARY_HEADER_BYTES)?;
+    let prefix = read_range(inner, offset, BINARY_HEADER_BYTES)?;
     let expected_magic = if offset == 0 {
         MAGIC_PRIMARY
     } else {
@@ -507,7 +506,7 @@ fn load_candidate(inner: &dyn BlockDeviceSync, offset: u64) -> Result<Candidate,
     if be_u64(&prefix, 256) != Some(offset) {
         return Err(Luks2Error::InvalidMetadata);
     }
-    let serialized = read_aligned(
+    let serialized = read_range(
         inner,
         offset,
         usize::try_from(header_size).map_err(|_| Luks2Error::OutOfBounds)?,
@@ -840,7 +839,7 @@ fn unlock_slot(
     }
     let salt = decode_base64(&slot.kdf.salt)?;
     let derived = derive_key(passphrase, &salt, area_key_bytes, &slot.kdf, policy)?;
-    let mut material = Zeroizing::new(read_aligned(inner, area_offset, area_size as usize)?);
+    let mut material = Zeroizing::new(read_range(inner, area_offset, area_size as usize)?);
     // cryptsetup encrypts the whole area from IV sector 0, 512-byte units.
     area.set_key(&derived)
         .map_err(|_| Luks2Error::UnsupportedFeature)?;
@@ -963,17 +962,14 @@ fn parse_hash(name: &str) -> Result<Luks1Hash, Luks2Error> {
         .ok_or(Luks2Error::UnsupportedFeature)
 }
 
-fn read_aligned(
+/// `length` bytes from byte `offset`, neither of which need be a multiple of
+/// the disk's block.
+fn read_range(
     inner: &dyn BlockDeviceSync,
     offset: u64,
     length: usize,
 ) -> Result<Vec<u8>, Luks2Error> {
-    let block = inner.lba_size() as usize;
-    if offset % block as u64 != 0 || length == 0 || length % block != 0 {
-        return Err(Luks2Error::OutOfBounds);
-    }
-    let blocks = length / block;
-    if blocks > u16::MAX as usize
+    if length == 0
         || offset
             .checked_add(length as u64)
             .is_none_or(|end| end > device_bytes(inner).unwrap_or(0))
@@ -985,7 +981,7 @@ fn read_aligned(
         .try_reserve_exact(length)
         .map_err(|_| Luks2Error::OutOfMemory)?;
     output.resize(length, 0);
-    inner.read(offset / block as u64, blocks as u16, &mut output)?;
+    crate::read_bytes(inner, offset, &mut output)?;
     Ok(output)
 }
 

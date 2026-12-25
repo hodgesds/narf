@@ -246,6 +246,11 @@ fn build_named(
         .strip_prefix("/dev/")
         .unwrap_or(request.source);
     let dev = narf_block::find_block_device(name).ok_or(narf_filesystem::FsError::NotFound)?;
+    narf_filesystem::fs_registry::check_disk_blocks(
+        &*dev,
+        4096,
+        format_args!("FAT-fs ({name}): unable to set blocksize"),
+    )?;
     let async_dev = narf_block::SyncBlock::new(dev);
     let vol = narf_filesystem::fs_registry::mount_wait(volume::FatVolume::mount_with_opts(
         async_dev,

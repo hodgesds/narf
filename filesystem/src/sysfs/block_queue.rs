@@ -225,6 +225,10 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
     limit_attr(queue, "max_segment_size", &dev, |l| {
         line(l.max_segment_size())
     });
+    // As a mask.
+    limit_attr(queue, "dma_alignment", &dev, |l| {
+        line(l.dma_alignment() - 1)
+    });
     limit_attr(queue, "chunk_sectors", &dev, |_| line(0));
     limit_attr(queue, "discard_granularity", &dev, |l| {
         line(l.discard_granularity())
@@ -571,6 +575,7 @@ fn smoke_sysfs_block_queue_limits_and_knobs() -> narf_kernel_test::TestResult {
             ("physical_block_size", "4096\n"),
             ("minimum_io_size", "4096\n"),
             ("optimal_io_size", "0\n"),
+            ("dma_alignment", "511\n"),
             ("rotational", "1\n"),
             ("discard_granularity", "4096\n"),
             ("discard_max_hw_bytes", "524288\n"),
