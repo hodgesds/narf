@@ -29,9 +29,9 @@ impl Startup {
         idle: bool,
         force: bool,
         admission: &Admission,
-    ) -> Result<(bool, bool), power::Error> {
+    ) -> Result<(bool, Option<lps::Wake>), power::Error> {
         let Some(runtime) = self.sleep.as_mut() else {
-            return Ok((false, false));
+            return Ok((false, None));
         };
         let native = self
             .firmware

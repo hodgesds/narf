@@ -42,10 +42,11 @@ struct Slot {
     /// ACPICA `mask_for_run` ([`acpi_mask_gpe`]): run-time enable-register
     /// writes are skipped, so the GPE stays off whatever its references.
     masked: bool,
-    /// ACPICA `disable_for_dispatch`: the SCI handler turned the GPE off and
-    /// [`finish_dispatch`] has not turned it on again. The kind is the one
-    /// the SCI handler went by.
+    /// The SCI handler turned the GPE off and [`finish_dispatch`] has not
+    /// turned it on again. The kind is the one the SCI handler went by.
     dispatching: Option<GpeDispatch>,
+    /// [`acpi_set_gpe`] turned it off: its handler polls the device meanwhile.
+    polled: bool,
 }
 
 impl Slot {
@@ -56,7 +57,13 @@ impl Slot {
         wake: false,
         masked: false,
         dispatching: None,
+        polled: false,
     };
+
+    /// ACPICA `disable_for_dispatch`: off for now, whatever its references.
+    const fn held_off(&self) -> bool {
+        self.dispatching.is_some() || self.polled
+    }
 
     /// Whether the GPE is enabled while the system runs (ACPICA
     /// `enable_for_run`): a runtime enable, an ACPI reference or a lease.
@@ -235,9 +242,9 @@ pub unsafe fn claim_with_prepare(
             let old = read_port(enable_port);
             // An ACPI wakeup reference owns the bit it set; it is not a
             // runtime enable the release must later restore. The bit of a
-            // GPE that is masked or being served is off whatever its
-            // runtime enable.
-            if slot.run_refs == 0 && !slot.masked && slot.dispatching.is_none() {
+            // GPE that is masked, being served or polled is off whatever
+            // its runtime enable.
+            if slot.run_refs == 0 && !slot.masked && !slot.held_off() {
                 slot.runtime_enabled = old & bit != 0;
             }
             slot.claimed = true;
@@ -245,7 +252,7 @@ pub unsafe fn claim_with_prepare(
             // acpi_hw_low_set_gpe writes nothing for a masked GPE, so the
             // lease reads back disabled.
             if !slot.masked {
-                if !slot.runtime_enabled {
+                if !slot.runtime_enabled && slot.run_refs == 0 {
                     // Preserve a pending shared runtime GPE; clear stale
                     // status only when this source was disabled before our
                     // claim.
@@ -312,7 +319,7 @@ pub unsafe fn release_with_complete(
             unsafe {
                 let old = read_port(enable_port);
                 // While it is served, finish_dispatch turns it on again.
-                let on = (slot.runtime_enabled || slot.run_refs > 0) && slot.dispatching.is_none();
+                let on = (slot.runtime_enabled || slot.run_refs > 0) && !slot.held_off();
                 let new = if on { old | bit } else { old & !bit };
                 write_port(enable_port, new);
                 if (read_port(enable_port) & bit != 0) != on {
@@ -363,6 +370,17 @@ pub(super) fn enable_runtime(number: u32) {
 /// references, [`WakeGpeError::Unsupported`] a GPE outside every valid
 /// FADT byte-port block (`AE_BAD_PARAMETER`).
 pub fn acpi_enable_gpe(number: u32) -> Result<(), WakeGpeError> {
+    add_reference(number, true)
+}
+
+/// `acpi_ev_add_gpe_reference(gpe, FALSE)`, as `acpi_ev_initialize_gpe_block`
+/// takes one for every GPE with a method that cannot wake: an event that is
+/// latched already is kept for the method. Errors as [`acpi_enable_gpe`].
+pub fn enable_method_gpe(number: u32) -> Result<(), WakeGpeError> {
+    add_reference(number, false)
+}
+
+fn add_reference(number: u32, clear_on_enable: bool) -> Result<(), WakeGpeError> {
     let descriptor = block(number).ok_or(WakeGpeError::Unsupported)?;
     let mut slots = CONTROL.lock();
     let slot = &mut slots[number as usize];
@@ -378,7 +396,7 @@ pub fn acpi_enable_gpe(number: u32) -> Result<(), WakeGpeError> {
             // serializes the enable byte with leases and runtime enables.
             unsafe {
                 let old = read_port(enable_port);
-                if old & bit == 0 {
+                if clear_on_enable && old & bit == 0 {
                     // acpi_hw_clear_gpe (clear_on_enable) for a GPE that
                     // was off; a pending shared runtime event is kept.
                     write_port(status_port, bit);
@@ -390,7 +408,7 @@ pub fn acpi_enable_gpe(number: u32) -> Result<(), WakeGpeError> {
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = descriptor;
+        let _ = (descriptor, clear_on_enable);
     }
     Ok(())
 }
@@ -491,7 +509,7 @@ pub fn acpi_mask_gpe(number: u32, masked: bool) -> Result<(), WakeGpeError> {
         slot.masked = true;
     } else {
         slot.masked = false;
-        if slot.runs() && slot.dispatching.is_none() {
+        if slot.runs() && !slot.held_off() {
             #[cfg(target_arch = "x86_64")]
             {
                 let (_, enable_port, bit) = ports(descriptor, number);
@@ -501,6 +519,29 @@ pub fn acpi_mask_gpe(number: u32, masked: bool) -> Result<(), WakeGpeError> {
                     write_port(enable_port, old | bit);
                 }
             }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = descriptor;
+    Ok(())
+}
+
+/// ACPICA `acpi_set_gpe(NULL, number, ACPI_GPE_ENABLE / ACPI_GPE_DISABLE)`: a
+/// raw handler's switch between the interrupt and polling its device. The
+/// references stay as they are; while off, nothing but the opposite call and a
+/// first reference turns the GPE on. A masked GPE stays off.
+pub fn acpi_set_gpe(number: u32, enable: bool) -> Result<(), WakeGpeError> {
+    let descriptor = block(number).ok_or(WakeGpeError::Unsupported)?;
+    let mut slots = CONTROL.lock();
+    let slot = &mut slots[number as usize];
+    slot.polled = !enable;
+    #[cfg(target_arch = "x86_64")]
+    if !slot.masked {
+        let (_, enable_port, bit) = ports(descriptor, number);
+        // SAFETY: as acpi_enable_gpe.
+        unsafe {
+            let old = read_port(enable_port);
+            write_port(enable_port, if enable { old | bit } else { old & !bit });
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -570,54 +611,37 @@ pub fn gpe_status(number: u32) -> Option<u32> {
 /// half of `acpi_ev_gpe_dispatch`. Hard IRQ; `block` passed
 /// `gpe_byte_ports_valid` and holds `number`.
 ///
-/// `None` when there is nothing to do for it. `Some` when it is to be served,
-/// with whether its enable bit was set, that is, whether it can have raised
-/// the interrupt. Unless `kind` is [`GpeDispatch::Raw`] the GPE is off from
-/// here until [`finish_dispatch`]: a level source that stays asserted would
-/// otherwise raise the interrupt again at once, before the task that serves it
-/// can run.
-///
-/// ACPICA serves only GPEs whose enable bit is set. NARF does not enable every
-/// GPE with a method at boot (`acpi_update_all_gpes`), so a latched GPE that
-/// is off is served too, unless it is masked or being served already.
+/// Returns whether it is to be served, that is, whether it is latched and on
+/// and so can have raised the interrupt. Unless `kind` is [`GpeDispatch::Raw`]
+/// the GPE is off from here until [`finish_dispatch`]: a level source that
+/// stays asserted would otherwise raise the interrupt again at once, before the
+/// task that serves it can run. A GPE that is off is left alone, latched or
+/// not.
 #[cfg(target_arch = "x86_64")]
-pub fn begin_dispatch_irq(block: GpeBlockInfo, number: u32, kind: GpeDispatch) -> Option<bool> {
+pub fn begin_dispatch_irq(block: GpeBlockInfo, number: u32, kind: GpeDispatch) -> bool {
     let (status_port, enable_port, bit) = ports(block, number);
     let mut slots = CONTROL.lock();
     // SAFETY: the caller's block bounds both ports; CONTROL serializes the
     // enable byte with every other writer; status is W1C.
     unsafe {
         let enable = read_port(enable_port);
-        let enabled = enable & bit != 0;
-        if read_port(status_port) & bit == 0 {
-            return None;
+        if enable & bit == 0 || read_port(status_port) & bit == 0 {
+            return false;
         }
         let Some(slot) = slots.get_mut(number as usize) else {
             // Nothing serves a GPE this high: off for good.
-            if !enabled {
-                return None;
-            }
             write_port(enable_port, enable & !bit);
             write_port(status_port, bit);
-            return Some(true);
+            return true;
         };
-        if !enabled && (slot.masked || slot.dispatching.is_some()) {
-            return None;
-        }
         if kind != GpeDispatch::Raw {
-            if enabled {
-                if !slot.runs() {
-                    // The firmware left it on: that is its runtime enable.
-                    slot.runtime_enabled = true;
-                }
-                write_port(enable_port, enable & !bit);
-            }
+            write_port(enable_port, enable & !bit);
             slot.dispatching = Some(kind);
         }
         if kind != GpeDispatch::Level {
             write_port(status_port, bit);
         }
-        Some(enabled)
+        true
     }
 }
 
@@ -626,25 +650,24 @@ pub fn begin_dispatch_irq(block: GpeBlockInfo, number: u32, kind: GpeDispatch) -
 /// runtime enable. Does nothing for a GPE [`begin_dispatch_irq`] did not turn
 /// off.
 ///
-/// `claimed` is false when nothing serves the GPE. It then stays off, so that
-/// a pointless event does not keep firing, unless an ACPI reference or a wake
-/// lease wants it. Returns whether it was left off for that reason.
+/// `claimed` is false when nothing serves the GPE. It then loses its runtime
+/// enable and stays off, so that a pointless event does not keep firing, until
+/// something enables it again; an ACPI reference or a wake lease that wants it
+/// keeps it on. Returns whether it was left off for that reason.
 pub fn finish_dispatch(number: u32, claimed: bool) -> bool {
     let Some(descriptor) = block(number) else {
         return false;
     };
     let mut slots = CONTROL.lock();
     let slot = &mut slots[number as usize];
-    let Some(kind) = slot.dispatching else {
+    let Some(kind) = slot.dispatching.take() else {
         return false;
     };
     let off = !claimed && slot.run_refs == 0 && !slot.claimed;
     if off {
         slot.runtime_enabled = false;
-    } else {
-        slot.dispatching = None;
     }
-    let on = slot.runs() && !slot.masked;
+    let on = slot.runs() && !slot.masked && !slot.polled;
     #[cfg(target_arch = "x86_64")]
     {
         let (status_port, enable_port, bit) = ports(descriptor, number);
@@ -730,8 +753,9 @@ pub fn enable_all_wakeup_gpes() {
 /// ACPICA `acpi_hw_enable_all_runtime_gpes` (`acpi_enable_all_runtime_gpes`):
 /// the runtime set enabled again after a sleep transition did not happen.
 pub fn enable_all_runtime_gpes() {
-    // `enable_for_run & ~mask_for_run`.
-    write_all_enables(false, |slot| slot.runs() && !slot.masked);
+    // `enable_for_run & ~mask_for_run`. One that its handler polls stays off
+    // as well: that handler turns it on again.
+    write_all_enables(false, |slot| slot.runs() && !slot.masked && !slot.polled);
 }
 
 /// ACPICA `acpi_hw_clear_gpe_block` over every block.

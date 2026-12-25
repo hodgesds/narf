@@ -1510,6 +1510,12 @@ on the receive ring and takes the data in the handler once woken (Linux
 `unix_stream_read_generic`); it does not return to user mode to issue the
 call again. A signal or the SO_RCVTIMEO timeout ends it as described for
 sends above.
+A `FileOps` read that answers `FsError::Restart` (`-ERESTARTSYS`: a
+`/dev/hwrng` read that a signal or the freezer stopped before its first
+byte) leaves `read`, `readv`, `pread64`, `preadv` and `sendfile`
+with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
+call runs again, `O_NONBLOCK` or not, unless a handler without `SA_RESTART`
+makes it `EINTR`. In an `io_submit` request it is `-EINTR` (`aio_rw_done`).
 These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
@@ -2004,7 +2010,8 @@ the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
 a creator's included and 0 for one it does not own, which `move_pages(2)`
-compares with the mappings it found. It also
+compares with the mappings it found. `frame_position` is the page's place in an
+interleave cycle, the handle plus its index in the segment. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
 dispatched before the shared-file cache without scanning either registry. Every
@@ -2439,7 +2446,9 @@ it gets the mode as asked. Chown preserves a field requested as `(uid_t)-1` and
 clears setuid and setgid on non-directories; a setgid bit without group execute
 stays on a disk filesystem for a member of the old group or a `CAP_FSETID` holder
 (`setattr_should_drop_sgid`). `mknod(2)` of a name that exists is `EEXIST`,
-whatever is there. Successful disk-backed metadata calls return
+whatever is there; a regular file that it makes is born with its owner and mode,
+as one of `open(2)` is, and what the filesystem refuses it with is its errno
+(`EDQUOT`, `ENOSPC`, `EROFS`). Successful disk-backed metadata calls return
 only after persistence; failures do not emit an attribute notification.
 Credential-based authorization of these mutations is not yet enforced by the
 Linux-compatibility shim; capability-based filesystem authority remains the
@@ -2833,10 +2842,38 @@ cookie from `IA32_TSC_AUX`, while node queries and aarch64 use the syscall until
 their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
-another node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. Fault-time `set_mempolicy(2)` and `mbind(2)` placement
-is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask;
-`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
+another node. What is wrong with one page is its status (`-EFAULT` without a
+mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+`MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
+failure of the call. A node without memory ends it with `ENODEV`, one outside
+`cpuset.mems` with `EACCES`, and a page that found no memory there with the
+number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
+between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
+covers private anonymous pages, pages read back from swap, copy-on-write
+copies, the pages a private mapping of a file keeps, pages that `mlock` fills,
+and shared anonymous and tmpfs pages (the mapping's policy, else the task's),
+and page-cache pages (the task's own policy only, as in Linux). `mmap` fills
+`MAP_POPULATE` pages by the task's policy, since a new mapping has none, unless
+the mapped tmpfs file has one of its own. When every node a binding or
+`cpuset.mems` allows is full, the allocation asks the reclaimer of the policy's
+nearest node for room: a page fault, a write to tmpfs or ext2 and `fallocate`
+wait for it and try again, up to 16 times. A copy-on-write break waits for one
+cycle, then takes a page from any node, where Linux would run its OOM killer. A range
+policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
+(`shmem_set_policy`): every process that maps the file follows it, reads it
+with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
+file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
+a file with 65536 ranges of different policies, the mappings before it bound.
+A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
+System V segment are made in `shmget`, by the creator's policy and cpuset, where
+Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+An interleaved segment starts its cycle at its own number, as tmpfs files do.
+`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+and the pages that `MCL_FUTURE` locks wait for a full node as a fault does;
+after 16 waits `shmget` and `mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the
+others go on without the page.
+`get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
 entering the corresponding IRQ-safe global maps. Each writer raises its gate
@@ -2844,7 +2881,15 @@ before table publication and the gates are never lowered, so this optimization
 can add conservative slow-path lookups but can never hide live policy state.
 `get_mempolicy(2)` rejects unknown/conflicting flags, undersized nodemask
 buffers, and addresses supplied without `MPOL_F_ADDR`; address+node
-queries fault in valid lazy pages and report their actual SRAT node.
+queries fault in valid lazy pages and report their actual SRAT node. An
+address without a policy of its own answers `MPOL_DEFAULT`, not the task's
+policy. The mask it writes is the user's own under the static and relative
+flags, else the nodes in use; words past the kernel's are cleared
+and a failed copy is `EFAULT`.
+A node mask is read as Linux `get_nodes` does: `maxnode` is one more than its
+bits, it may be up to a page long if every id the kernel does not have
+(`MAX_NUMNODES`, 16) is clear, and an id without memory is left out of the
+policy rather than refused.
 `MPOL_F_STATIC_NODES` preserves physical node identities across cpuset
 changes; `MPOL_F_RELATIVE_NODES` maps user-mask ordinals into the current
 `cpuset.mems.effective` set and folds oversized ordinals as Linux does.
@@ -2853,20 +2898,25 @@ nearest member of its preferred set by SLIT distance and falls back only
 after preferred nodes are exhausted.
 `MPOL_WEIGHTED_INTERLEAVE` distributes new base-page and hardware-huge-page
 allocations according to the global per-node weights, while still intersecting
-the policy mask with `cpuset.mems`. Weights are configured through Linux's
+the policy mask with `cpuset.mems`. Both interleave modes only name the node to
+try first: when it is full, the page comes from the nearest node of the cpuset,
+in the policy's mask or not (`policy_nodemask` gives them no mask). Weights are configured through Linux's
 `/sys/kernel/mm/mempolicy/weighted_interleave/nodeN` ABI.
 Automatic mode consumes real local-node HMAT access-bandwidth coordinates,
 reduces them to bounded integer ratios, and is controlled by the sibling
 `auto` attribute. A manual node-weight write disables automatic mode.
 A page fault under ordinary or weighted interleave takes its position in the
-placement cycle from the faulting address (its page number), as Linux does
-for a mapping: neither the order of the faults nor a fault that finds its
-page already there changes the pattern, and a page read ahead from swap
-takes the position of its own address. Hugetlb mappings, which are filled at
-`mmap` time, use a task-owned sequence position instead (Linux takes the
-address there too); it survives CPU migration and is reclaimed with the
-task. CPU-local allocator state does not determine a process's placement
-cycle.
+placement cycle from the page's place in its mapping, as Linux
+`get_vma_policy` does: the page number for private anonymous memory, the page
+offset in the file for a file mapping (moved on by the inode number for
+tmpfs), so every mapping of a file agrees. Neither the order of the faults
+nor a fault that finds its page already there changes the pattern, and a page
+read ahead from swap takes the position of its own address. A hugetlb mapping
+takes each huge page's index in the mapped file, from the offset given to
+`mmap` on (`huge_node`), and a part cut off keeps its pages' places. The task-owned
+sequence position (`il_prev`), which survives CPU migration and is reclaimed
+with the task, is for pages without a mapping. CPU-local allocator state does
+not determine a process's placement cycle.
 `MPOL_F_NUMA_BALANCING` is accepted only with `MPOL_BIND` or
 `MPOL_PREFERRED_MANY`. A bounded periodic scan protects one eligible base page
 per task every 256 running timer ticks. Its next access restores the mapping
@@ -2874,15 +2924,24 @@ and, when the accessing CPU's node is inside the effective policy/cpuset mask,
 migrates the private page there. Shared, locked, lazy, and policy-ineligible
 pages are not sampled; allocation failure restores the original mapping.
 `mbind(MPOL_MF_MOVE)` immediately conforms resident private pages in the
-range, `MPOL_MF_STRICT` reports remaining misplacement as `EIO`, and
-`MPOL_MF_MOVE_ALL` requires authority NARF does not grant ambiently.
+range: an interleaved page goes to the node its place in the mapping names,
+by weight under weighted interleave, any other to the policy's nearest node,
+and the rest of the binding, or of the cpuset for any other mode, is the
+fallback (`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
+outside the mask as `EIO`; without a MOVE flag one page outside it is enough,
+and then nothing is bound (`strictly_unmovable`). `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; with it a
+System V page that other processes map moves too, for all of them, where
+`MPOL_MF_MOVE` only moves one with a single mapping. LINUX-GAP: the pages of
+tmpfs, memfd and shared anonymous memory do not move, and count for
+`MPOL_MF_STRICT`.
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
 under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the
 policy of what they unmap; every new mapping (`mmap`, including a
 replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
-the grown part of a VMA the policy of its old end (`vma_expand`); a fork
+the grown part of a VMA the policy of its old end (`vma_expand`), as a stack
+gives its lowest VMA's to what it grows by (`expand_downwards`); a fork
 child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
@@ -2891,9 +2950,9 @@ the new one unchanged, which matters for a mapping that refuses splits:
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`. Whatever its flags, `mbind` of a range with a
+hole is `EFAULT` and binds nothing; a return to `MPOL_DEFAULT` only needs one
+mapping in the range (`queue_pages_test_walk`).
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at

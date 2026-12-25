@@ -1543,6 +1543,9 @@ fn ioctl_layout_compatible(cmd: u32) -> bool {
         | 0x5451
         | 0x5452
         | 0x5460
+        // FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR
+        | 0x801C_581F
+        | 0x401C_5820
         // FIBMAP, FIGETBSZ, FIFREEZE, FITHAW, FICLONE
         | 0x0000_0001
         | 0x0000_0002

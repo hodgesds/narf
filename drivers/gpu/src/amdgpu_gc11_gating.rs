@@ -668,6 +668,18 @@ impl Gating {
     pub async unsafe fn set_clockgating(&mut self, gate: bool) -> Result<(), Error> {
         self.engine.set_clockgating(gate).await
     }
+    /// `amdgpu_gfx_rlc_enter_safe_mode`, for other registers that need it.
+    /// [`Self::exit_safe_mode`] ends it.
+    ///
+    /// # Safety
+    /// As [`Self::set_clockgating`].
+    pub(crate) async unsafe fn enter_safe_mode(&mut self) -> Result<(), Error> {
+        self.engine.enter_safe_mode().await
+    }
+    /// `amdgpu_gfx_rlc_exit_safe_mode`.
+    pub(crate) fn exit_safe_mode(&mut self) -> Result<(), Error> {
+        self.engine.exit_safe_mode()
+    }
 }
 
 #[cfg(feature = "kernel-test")]
