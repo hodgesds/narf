@@ -721,9 +721,10 @@ jobs:
   # while `run_clippy` is false (cargo-narf is a host crate, so
   # `clippy_crates` is empty) — direct `needs:` would silently skip
   # every test job on exactly that change, including the main oracle.
-  # The aggregator runs under `if: !cancelled()` and treats a skipped lint
-  # job as OK while failing on a failed/cancelled one. `fmt` never
-  # skips (no `if:`), so it is always a real result.
+  # The aggregator runs under `if: !cancelled()`. It accepts a skipped
+  # Clippy job only when `compute affected` said there was nothing for it
+  # to lint, and fails on anything else. `fmt` never skips (no `if:`), so
+  # it is always a real result.
   #
   # The aggregator alone does NOT shield the test jobs. A job-level
   # `if:` with no status function carries an implicit `success()`,
@@ -735,17 +736,15 @@ jobs:
   # each test job below carries an explicit `if: !cancelled() &&
   # needs.lint-gate.result == 'success' && ...` instead of relying
   # on implicit `success()`: a lint failure still skips the tests
-  # (fail-fast preserved), a skipped lint job does not, and
+  # (fail-fast preserved), a job skipped with nothing to lint does not, and
   # `!cancelled()` keeps a cancelled run from starting new test
   # jobs. musl-demo checks `needs.musl-build.result` (it needs
   # musl-build, not lint-gate directly).
   #
-  # This name and `host unit tests` are the checks a merge into main can
-  # require, so a green result has to mean that Clippy ran wherever it was
-  # due. A skipped Clippy job is fine only when `compute affected` said that
-  # there is nothing to lint. When that job itself fails, Clippy is skipped
-  # too, and the gate is red. Renaming either job blocks every merge until
-  # the ruleset on GitHub names the new one.
+  # When `compute affected` itself fails, both Clippy jobs are skipped with
+  # nothing linted, so the gate is red then. If a GitHub ruleset ever
+  # requires this check for a merge, renaming the job blocks every merge
+  # until the ruleset has the new name.
   lint-gate:
     name: lint gate (fmt + clippy)
     needs: [changes, fmt, clippy-kernel, clippy-host]
@@ -781,6 +780,7 @@ jobs:
             case "$result:$due" in
               success:*) echo "$name: success"; echo "| $name | PASSED (executed) |" >> "$GITHUB_STEP_SUMMARY" ;;
               skipped:false) echo "$name: skipped (not a pass)"; echo "| $name | SKIPPED (not run — not a pass) |" >> "$GITHUB_STEP_SUMMARY" ;;
+              skipped:true) echo "::error::lint gate: $name was skipped although it had to run"; echo "| $name | SKIPPED although it had to run |" >> "$GITHUB_STEP_SUMMARY"; fail=1 ;;
               *) echo "::error::lint gate: $name $result"; echo "| $name | $result |" >> "$GITHUB_STEP_SUMMARY"; fail=1 ;;
             esac
           done
