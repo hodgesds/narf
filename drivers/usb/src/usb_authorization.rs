@@ -59,6 +59,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usb_intf::{key, DevKey};
 use crate::usbdev::{RootHub, UsbDev};
+use crate::xhci::{route_port, Route};
 
 /// `USB_DEVICE_AUTHORIZE_NONE`.
 pub const AUTHORIZE_NONE: u32 = 0;
@@ -115,7 +116,7 @@ fn with_bus<R>(busnum: u8, f: impl FnOnce(&mut Bus) -> R) -> R {
 }
 
 /// A device location: controller, xHCI root port, route string.
-type Loc = (u8, u8, u32);
+type Loc = (u8, u8, Route);
 
 #[derive(Copy, Clone, Debug)]
 struct Decision {
@@ -206,28 +207,23 @@ fn loc_of(dev: &UsbDev) -> Loc {
 }
 
 /// Whether `route` lies at or below `prefix` (both on one root port).
-fn under(route: u32, prefix: u32) -> bool {
-    let tiers = (0..5)
-        .take_while(|t| (prefix >> (4 * t)) & 0xf != 0)
-        .count();
-    let mask = if tiers == 5 {
-        0xf_ffff
-    } else {
-        (1u32 << (4 * tiers)) - 1
-    };
-    route & mask == prefix
+fn under(route: Route, prefix: Route) -> bool {
+    (0..5)
+        .map(|tier| (route_port(route, tier), route_port(prefix, tier)))
+        .take_while(|(_, want)| *want != 0)
+        .all(|(port, want)| port == want)
 }
 
 /// The device at `(root_port, route)` of `controller` was unplugged: its
 /// decision, and those of everything below it, end with it.
-pub(crate) fn port_disconnected(controller: u8, root_port: u8, route: u32) {
+pub(crate) fn port_disconnected(controller: u8, root_port: u8, route: Route) {
     let gone = |loc: &Loc| loc.0 == controller && loc.1 == root_port && under(loc.2, route);
     DEVICES.lock().retain(|d| !gone(&d.loc));
 }
 
 /// The devices below the hub at `(root_port, route)` were disconnected
 /// (the hub was unconfigured): their decisions end.
-fn forget_below(controller: u8, root_port: u8, route: u32) {
+fn forget_below(controller: u8, root_port: u8, route: Route) {
     let gone = |loc: &Loc| {
         loc.0 == controller && loc.1 == root_port && loc.2 != route && under(loc.2, route)
     };
@@ -487,7 +483,7 @@ pub(crate) async fn run_pending(
 /// Re-enumerate a hub-attached device: detach it, clear its port's bound
 /// bit and walk the hub again, which attaches it through the gate. Root
 /// ports are handled by the supervisor, which owns their claims.
-pub(crate) async fn reenumerate_hub_child(c: &crate::xhci::Xhci, root_port: u8, route: u32) {
+pub(crate) async fn reenumerate_hub_child(c: &crate::xhci::Xhci, root_port: u8, route: Route) {
     let parent: Option<(u8, u8)> = {
         let g = crate::attach::HUBS.of(c.id()).lock();
         g.iter()
@@ -634,14 +630,14 @@ pub fn __reset_for_test() {
 }
 
 #[doc(hidden)]
-pub fn __admit_for_test(busnum: u8, loc: (u8, u8, u32)) -> bool {
+pub fn __admit_for_test(busnum: u8, loc: (u8, u8, Route)) -> bool {
     admit(busnum, loc)
 }
 
 /// The decisions on `controller` waiting for the supervisor, as
 /// `(root_port, route, authorized)`.
 #[doc(hidden)]
-pub fn __device_work_for_test(controller: u8) -> Vec<(u8, u32, bool)> {
+pub fn __device_work_for_test(controller: u8) -> Vec<(u8, Route, bool)> {
     device_work(controller)
         .into_iter()
         .map(|((_, port, route), on)| (port, route, on))
@@ -650,7 +646,7 @@ pub fn __device_work_for_test(controller: u8) -> Vec<(u8, u32, bool)> {
 
 /// Record that the supervisor applied the decision on `loc`.
 #[doc(hidden)]
-pub fn __mark_applied_for_test(loc: (u8, u8, u32), value: bool) {
+pub fn __mark_applied_for_test(loc: (u8, u8, Route), value: bool) {
     mark_applied(loc, value);
 }
 
@@ -680,12 +676,12 @@ pub fn __set_interface_for_test(dev: &UsbDev, iface: u8, value: bool) {
 
 /// `authorized_store` on the device at `loc`.
 #[doc(hidden)]
-pub fn __request_for_test(loc: (u8, u8, u32), value: bool) {
+pub fn __request_for_test(loc: (u8, u8, Route), value: bool) {
     request(loc, value);
 }
 
 #[doc(hidden)]
-pub fn __port_disconnected_for_test(controller: u8, root_port: u8, route: u32) {
+pub fn __port_disconnected_for_test(controller: u8, root_port: u8, route: Route) {
     port_disconnected(controller, root_port, route);
 }
 
