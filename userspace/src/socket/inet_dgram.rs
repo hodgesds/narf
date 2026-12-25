@@ -811,7 +811,7 @@ impl SocketFile {
             peer: None,
             addr_locked,
             port_locked,
-            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.clone(), false),
+            rmem: UdpRmem::new(self.net_ns_id(), self.memcg.lock().clone(), false),
         };
     }
 

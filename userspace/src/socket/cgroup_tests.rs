@@ -300,6 +300,86 @@ kernel_test_in!(
     smoke_udp_datagrams_are_charged_to_the_receivers_cgroup
 );
 
+fn done(result: SocketOpResult) -> bool {
+    matches!(result, SocketOpResult::Ok(0))
+}
+
+fn tcp_loopback() -> Result<(), &'static str> {
+    const LEN: usize = 20_000;
+    let addr = SockAddr {
+        family: AF_INET,
+        body: {
+            let mut body = vec![0u8; 14];
+            body[..2].copy_from_slice(&41_991u16.to_be_bytes());
+            body[2..6].copy_from_slice(&[127, 0, 0, 1]);
+            body
+        },
+    };
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    let outcome = (|| {
+        check(
+            done(listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }))
+                && done(listener.dispatch_op(SocketOp::Listen { backlog: 1 }))
+                && done(client.dispatch_op(SocketOp::Connect { addr: addr.clone() })),
+            "could not set a loopback connection up",
+        )?;
+        let mut buf = vec![0x5au8; LEN];
+        check(
+            send(&client, &buf[..100], None) == Ok(100) && sock_stat()? == 0,
+            "a connection that nobody has accepted is charged",
+        )?;
+        narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
+        let accepted = listener.dispatch_op(SocketOp::Accept);
+        narf_memory::install_cgroup_pid_provider(|| None);
+        let SocketOpResult::Accepted { socket: server, .. } = accepted else {
+            return Err("could not accept the connection");
+        };
+        check(
+            sock_stat()? == 4096,
+            "what an accepted connection holds is not charged to who accepts it",
+        )?;
+        check(
+            send(&client, &buf, None) == Ok(LEN as u64) && sock_stat()? >= LEN,
+            "waiting data is not charged to the cgroup of its reader",
+        )?;
+        check(
+            receive(&server, &mut buf) == Ok(LEN) && receive(&server, &mut buf) == Ok(100),
+            "the data was not received",
+        )?;
+        check(sock_stat()? <= 4096, "data that was read is still charged")?;
+        // A page at a time is all that goes through without memory.
+        write_file(MAX, b"4096")?;
+        let first = send(&client, &buf, None);
+        let second = send(&client, &buf, None);
+        let some = receive(&server, &mut buf);
+        let third = send(&client, &buf, None);
+        write_file(MAX, b"max")?;
+        check(
+            matches!(first, Ok(1..=4096))
+                && second == Err(SockError::WouldBlock)
+                && first == some.map(|n| n as u64)
+                && matches!(third, Ok(1..=4096)),
+            "a stream went on past memory.max, or stood still",
+        )
+    })();
+    client.unregister();
+    listener.unregister();
+    drop((client, listener));
+    outcome?;
+    check(sock_stat()? == 0, "a closed connection is still charged")
+}
+
+/// What waits in a loopback TCP connection is charged to the cgroup of the task
+/// that accepted the end that reads it, and stops at its `memory.max`.
+fn smoke_tcp_loopback_is_charged_to_the_accepters_cgroup() -> TestResult {
+    in_test_group(tcp_loopback)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_tcp_loopback_is_charged_to_the_accepters_cgroup
+);
+
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
 /// current for a charge.
 fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {

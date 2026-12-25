@@ -3039,6 +3039,16 @@ a packet writes nothing that CPUs share.
 (`mib_in`: `RcvbufErrors`, `MemErrors`). ICMP and raw sockets have `SO_RCVBUF`
 alone, as `ping_prot` and `raw_prot`.
 
+A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
+send without memory queues what fits; with nothing in flight the writer tries
+again after at most 200 ms (`Tcb::mem_wait_deadline_cycles`). An arriving
+segment without memory costs the out-of-order data after it and is then dropped,
+unless there is nothing at all to read. `tcp::core::set_memcg` names the cgroup:
+that of the socket which connected or listened, and for an accepted one that of
+the task that accepts it, with what it holds by then. A closed connection past
+`net.ipv4.tcp_max_orphans`, or with data past `tcp_mem[2]`, is reset. A loopback
+stream of `narf-userspace` holds its pages for the end that reads it.
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and
@@ -3131,9 +3141,11 @@ a reader that consumed more than in the previous round has its window limit
 raised to twice that amount plus slow-start headroom, up to half of
 `net.ipv4.tcp_rmem[2]` and the negotiated window scale. Send:
 `tcp_sndbuf_expand` raises a full send buffer to twice the congestion window,
-up to `net.ipv4.tcp_wmem[2]`. `SO_RCVBUF`/`SO_SNDBUF` lock the respective
-buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. Buffers
-never shrink. `tcp_info.rcv_space` reports the current receive limit.
+up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
+(`tcp_should_expand_sndbuf`). `SO_RCVBUF`/`SO_SNDBUF` lock the respective
+buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
+limit never shrinks, a send limit only for want of memory
+(`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
 
 ### Transmit backpressure (`txq`)
 
