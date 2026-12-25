@@ -46,6 +46,13 @@ pub(crate) enum Entry {
     /// The Ethernet frame a tunnel device built around an inner packet
     /// ([`crate::tcp_stack::rx_handler_meta`]).
     Tunnel,
+    /// An Ethernet frame that another device passes on
+    /// ([`crate::rx_core::netif_receive_handed`]).
+    Handed {
+        meta: crate::RxMeta,
+        queue: Option<u16>,
+        pkt_type: u8,
+    },
     /// An IPv6 packet, without a link header.
     Ipv6,
     /// An IP packet an SA decapsulated on an xfrm interface that left the
@@ -180,6 +187,11 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
                 crate::tcp_stack::gro_flush();
             }
         }
+        Entry::Handed {
+            meta,
+            queue,
+            pkt_type,
+        } => crate::rx_core::netif_receive_handed(dev, frame, &meta, queue, pkt_type),
         Entry::Ipv6 => {
             let _ = crate::ipv6_stack::rx_frame_csum(&dev.name, frame, false);
         }

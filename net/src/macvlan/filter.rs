@@ -24,6 +24,29 @@ use crate::rx_mode::{self, note_result, retry_busy};
 const ENOENT: i32 = 2;
 const EOPNOTSUPP: i32 = 95;
 
+/// `mc_filter`: the multicast and broadcast addresses that are received. It
+/// lists them; Linux keeps a hash of 256 bits, which lets a few others through.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct McFilter {
+    /// `IFF_PROMISC` or `IFF_ALLMULTI`.
+    all: bool,
+    /// In order.
+    groups: Vec<Mac>,
+}
+
+impl McFilter {
+    /// `macvlan_compute_filter` for a device with these flags and groups.
+    fn compute(all: bool, groups: impl Iterator<Item = Mac>) -> Self {
+        let mut groups: Vec<Mac> = groups.chain(core::iter::once([0xff; 6])).collect();
+        groups.sort_unstable();
+        Self { all, groups }
+    }
+
+    pub(crate) fn contains(&self, addr: &Mac) -> bool {
+        self.all || self.groups.binary_search(addr).is_ok()
+    }
+}
+
 /// The references a macvlan device holds on its lower device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RxMode {
@@ -133,6 +156,17 @@ impl OwnMode {
             addrs: in_order(&config.addresses),
         }
     }
+
+    /// What a device with this mode receives.
+    pub(crate) fn filter(&self) -> McFilter {
+        McFilter::compute(self.promisc || self.allmulti, groups(&self.addrs))
+    }
+}
+
+/// The multicast addresses among `addrs`.
+fn groups(addrs: &[(Mac, bool)]) -> impl Iterator<Item = Mac> + '_ {
+    let multicast = addrs.iter().filter(|(_, unicast)| !unicast);
+    multicast.map(|(addr, _)| *addr)
 }
 
 /// One change of a lower device; with `wait`, again for as long as the device is
@@ -189,7 +223,19 @@ impl Port {
     /// `id`, whose mode is now `own`.
     fn set_rx_mode(&self, id: u64, own: &OwnMode) -> Result<(), i32> {
         let want = self.wanted(id, own).ok_or(ENODEV)?;
-        self.hold(id, &want, false)
+        let result = self.hold(id, &want, false);
+        let filter = own.filter();
+        // "This is slightly inaccurate as we're including the subscription list
+        // of vlan->lowerdev too."
+        let port_filter = iface::lookup_uid(self.dev).map(|lower| OwnMode::of(&lower).filter());
+        let mut state = self.state.lock();
+        if let Some(port_filter) = port_filter {
+            state.mc_filter = port_filter;
+        }
+        if let Some(vlan) = state.vlan_mut(id) {
+            vlan.mc_filter = filter;
+        }
+        result
     }
 }
 

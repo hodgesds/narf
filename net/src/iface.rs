@@ -5472,13 +5472,15 @@ pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
 
 // ── Per-device rx_handler ───────────────────────────────────────
 
-/// Linux `rx_handler_result_t` as a handler returns it. `Another` is the
-/// handler re-delivering the frame on its own device (it calls
-/// [`on_rx_frame_from`] with that device) and then answering `Consumed`.
+/// Linux `rx_handler_result_t` as a handler returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RxHandlerResult {
     /// `RX_HANDLER_CONSUMED`: the frame stops here.
     Consumed,
+    /// `RX_HANDLER_ANOTHER`: the frame, with its tag and metadata, is now one
+    /// of this device and goes round again, with this packet type if the
+    /// handler changed it (`skb->pkt_type`).
+    Another(DevUid, Option<u8>),
     /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
     /// or with the `start..end` window of it the handler left there.
     Pass(Option<(usize, usize)>),

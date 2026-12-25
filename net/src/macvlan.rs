@@ -6,9 +6,10 @@
 //! rtnl link kind (#4078).
 //!
 //! `ip link add link <lower> name macvlan0 type macvlan mode bridge` makes an
-//! Ethernet device with an address of its own on a lower device
-//! (`macvlan/port.rs`). Its address and receive mode go to the lower device
-//! while it is up (`macvlan/filter.rs`).
+//! Ethernet device with an address of its own on a lower device. The lower
+//! device's `rx_handler` hands the frames for that address, and the groups the
+//! device joined, over to it (`macvlan/port.rs`). Its address and receive mode
+//! go to the lower device while it is up (`macvlan/filter.rs`).
 //!
 //! The modes (`enum macvlan_mode`, `IFLA_MACVLAN_MODE`) say what goes between
 //! the macvlan devices of one lower device: nothing (`private`), what a switch
@@ -38,6 +39,7 @@ use crate::rtnl::rtnl_lock;
 pub(crate) mod filter;
 pub(crate) mod port;
 
+pub(crate) use port::defrag_multicast;
 use port::{port_of, Port, Vlan};
 
 const ENODEV: i32 = 19;
@@ -257,11 +259,13 @@ fn register(
         state.passthru = passthru;
         state.vlans.push(Vlan {
             id,
+            uid,
             name: key.clone(),
             mode,
             flags: data.flags.unwrap_or(0),
             up: false,
             mac,
+            mc_filter: Default::default(),
             held: Default::default(),
         });
         let mut devs = DEVS.lock();
