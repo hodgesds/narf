@@ -1768,7 +1768,10 @@ options, `sin6_scope_id`, `sockaddr_ll`, `sockaddr_xdp` and the BPF XDP attach p
 all use that one number, each in the namespace of its socket or task. A name containing `%d` takes
 the lowest unused number (`dev_alloc_name`): e1000 and virtio-net register as
 `eth%d` and wireless drivers as `wlan%d`, each device under one name in both
-registries (a driver needing its name before registering reserves it). The link dump lists
+registries (a driver needing its name before registering reserves it, and gives
+it back when its bring-up fails; r8169, whose bring-up goes on after its probe,
+reserves in the probe, so ports are numbered in probe order). A reserved name
+reports `name_assign_type` 1 (`NET_NAME_ENUM`), as a `%d` one. The link dump lists
 exactly one loopback, `lo`, and a running device reports `IFF_LOWER_UP`
 (`dev_get_flags`). A device registers administratively down (no `IFF_UP`) and
 with no address, as `register_netdevice` leaves it, while its driver reports
@@ -1908,7 +1911,9 @@ After synchronous validation it may `defer` an owned `Send` ACK future and
 return no immediate payloads. Only that successful empty return commits the
 job; errors or mixed immediate replies drop it unpolled. Dumps cannot defer.
 The job produces one actual terminal result, preserving the original request
-and sequence plus CAP_ACK/EXT_ACK/cookie options. Following `netlink_ack`,
+and sequence plus CAP_ACK/EXT_ACK/cookie options. The jobs run as tasks on any
+CPU but start in the order of their requests, as Linux runs each request in its
+sender: a job is first polled after every earlier job was. Following `netlink_ack`,
 successful ACKs always cap their request echo; CAP_ACK additionally caps
 errors. Retained request bytes are zeroized on retirement/cancellation.
 Queuing never reports a
@@ -4540,6 +4545,19 @@ runs (`cond_resched`), and hands the queue back when a poll leaves the
 ring empty; the pump's next run completes it.
 
 The igc, igb and e1000 receive pumps use this model.
+
+A pump without softirq bounds follows its vector with
+`narf_interrupts::irq_thread::spawn_irq_thread`. One without a vector polls
+on the CPU that `napi::polled_pump_cpu()` picks when the device comes up, with
+the spec `napi::polled_pump_spec()`. It stays there: what GRO holds between two
+polls belongs to a CPU, so a pump that moved would reorder flows. No receive
+pump runs with the any-CPU default.
+
+`napi::PollGate` keeps the pump and the control path (reset, suspend, resume)
+of a device apart when they run on two CPUs, as `napi_disable` does. The pump
+calls `enter()` for each pass and skips it on `None`; the pass ends when the
+result is dropped, before any `.await`. The control path calls `stop()`, which
+waits for a pass under way and keeps the pump out until its result is dropped.
 
 ### 3.8 Kernel TLS record layer (`ktls`)
 

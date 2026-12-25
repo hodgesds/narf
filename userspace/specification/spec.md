@@ -1168,8 +1168,17 @@ swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
 `madvise(2)` accepts unimplemented performance-only hints
-as no-ops, but unknown advice and semantic state controls such as DONTFORK or
-WIPEONFORK fail with `EINVAL` until their observable behavior exists.
+as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
+`MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
+`MADV_DODUMP`, which take them back) are flags of the mappings in the range
+(`RegionPerms::{DONT_FORK, WIPE_ON_FORK, DONT_DUMP}`), which are cut at its ends:
+they go with a mapping through `mprotect`, `mremap` and `fork` and end with it.
+`EINVAL` is for a mapping that cannot have the advice (`MADV_WIPEONFORK` on a
+shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
+one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole. A
+fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
+`VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 
 The Linux-compatibility syscall surface includes stored `prctl(2)` process
 state required by service managers and brokers. Capability-shaped controls
@@ -1739,6 +1748,32 @@ reused. Independent `O_APPEND` opens share an inode/FileOps append lock held
 across EOF selection and write, while their ordinary positions remain
 independent.
 
+A write through a descriptor opened with `O_APPEND` goes to the end of a regular
+file whatever position the call names (`generic_write_checks`): `pwrite64`,
+`pwritev*` and an `io_submit` write too; `sendfile`, `splice` and
+`copy_file_range` refuse such a descriptor. `RWF_APPEND` and `RWF_NOAPPEND` of
+`pwritev2` say the same, or the opposite, for one write; the latter is `EPERM` on
+an append-only file opened with `O_APPEND`. An append-only file is opened for
+writing with `O_APPEND` alone, keeps its length and cannot be mapped shared through
+a descriptor open for writing (`EACCES`). A descriptor from before the append-only
+or the immutable flag goes on writing, except where the filesystem refuses that for
+an immutable file, as ext4 does (`EPERM`).
+
+Before the contents of a regular file change, by any write, `fallocate`,
+`truncate`, `ftruncate` or `O_TRUNC`, it loses `security.capability`, whoever the
+caller is, and its set-user-ID and set-group-ID bits unless the caller has
+CAP_FSETID in the initial user namespace (`file_remove_privs`); if that fails, so
+does the call. A call that writes in several steps asks again before each. A
+`fallocate` mode that the filesystem does not have (`FileOps::fallocate_modes`)
+changes nothing. A changed owner takes the same from anything but a directory, and
+a chown that would take the bits away needs the file's owner or CAP_FOWNER, also
+if it names no new owner; one that names none, by anybody else, leaves the
+capabilities, which Linux takes. An open file remembers that it has no capabilities
+until its inode number, or one of the few that share a counter with it, is given
+one, also on a FUSE server that could give one by itself (Linux asks that at
+each write). As on Linux, a store to a shared mapping takes
+nothing away.
+
 In the calls below, the length a program passes does not size a staging buffer
 by itself. It is first cut to what the call can transfer: `PATH_MAX` for
 `readlink`, the 12-byte `struct ucred` for `getsockopt(SO_PEERCRED)` and 256 KiB
@@ -2176,9 +2211,12 @@ namespace that is a child subreaper, or else to the namespace's init. When that 
 exits, every process of the namespace is killed, and init is not a zombie before they
 are gone. No process can be created there any more (`ENOMEM`). After a `reboot` in
 the namespace, init dies of SIGHUP (restart) or SIGINT (halt and power-off).
-A child whose parent ignores SIGCHLD, or handles it with `SA_NOCLDWAIT`, is reaped as
-it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
+A child whose parent ignores SIGCHLD, or set `SA_NOCLDWAIT` for it, with a handler or
+without, is reaped as it exits, and a wait that has no child left to wait for ends with `ECHILD`. A zombie
 whose tracer exits without waiting for it goes to its parent.
+A signal that interrupts wait4(2) or waitid(2) restarts the call under `SA_RESTART`, as
+does a stop and a continue; another handler makes it `EINTR`. A handler runs with its
+`sa_mask` blocked, and its own signal unless it has `SA_NODEFER`.
 A child tells its parent of its exit with the signal that clone(2) named, or
 with SIGCHLD once the parent has executed another program since then
 (`parent_exec_id` and `self_exec_id`); `__WCLONE` still selects by the signal
@@ -2497,9 +2535,13 @@ it gets the mode as asked. Chown preserves a field requested as `(uid_t)-1` and
 clears setuid and setgid on non-directories; a setgid bit without group execute
 stays on a disk filesystem for a member of the old group or a `CAP_FSETID` holder
 (`setattr_should_drop_sgid`). `mknod(2)` of a name that exists is `EEXIST`,
-whatever is there; a regular file that it makes is born with its owner and mode,
-as one of `open(2)` is, and what the filesystem refuses it with is its errno
-(`EDQUOT`, `ENOSPC`, `EROFS`). Successful disk-backed metadata calls return
+whatever is there; what it makes is born with its owner and mode, as a file of
+`open(2)` and a directory of `mkdir(2)` are, and what the filesystem refuses it
+with is its errno (`EDQUOT`, `ENOSPC`, `EROFS`; `EPERM` for a kind of node that
+it does not have). `S_IFSOCK` makes a socket inode. An access ACL that follows
+from the parent's default ACL is stored before the call returns, and until then
+the inode is its owner's alone; if it cannot be stored, the inode goes again and
+the call fails. Successful disk-backed metadata calls return
 only after persistence; failures do not emit an attribute notification.
 Credential-based authorization of these mutations is not yet enforced by the
 Linux-compatibility shim; capability-based filesystem authority remains the
@@ -3001,7 +3043,13 @@ carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
 the grown part of a VMA the policy of its old end (`vma_expand`), as a stack
 gives its lowest VMA's to what it grows by (`expand_downwards`); a fork
-child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+child gets no policy of a `VM_DONTCOPY` mapping. Neighbouring ranges with one
+policy are one range, and an address space has at most `vm.max_map_count` of
+them: one more is `ENOMEM`, as splitting the VMA is, and a fork without the
+memory to copy them fails. The `mseal(2)` seals of an address space are kept and
+limited in the same way (`userspace/src/range_map.rs`), and a fork child's
+mappings are sealed as the parent's are, and a sealed stack stays sealed where
+it grows. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
 the new one unchanged, which matters for a mapping that refuses splits:
@@ -3182,6 +3230,16 @@ With `fs.protected_hardlinks` (0 at boot, as in Linux) `link(2)` gives another
 user's file a name only when it is an ordinary file without set-user-ID or
 executable set-group-ID that the caller may read and write (`may_linkat`,
 `EPERM`).
+With `fs.protected_symlinks` (0 at boot, as in Linux) a symlink that is the last
+component of a path is followed in a sticky directory that everybody may write to
+only by its owner, unless it belongs to the owner of the directory
+(`may_follow_link`, `EACCES`, for the superuser too). There, `open(2)` with
+`O_CREAT` takes an object that is there already only if it is the caller's or the
+directory owner's (`may_create_in_sticky`, `EACCES`): a FIFO with
+`fs.protected_fifos`, a regular file with `fs.protected_regular` (both 0 at boot),
+any other type always. With 2 in either of them that also goes for a sticky
+directory that its group may write to. The link to an open file in `/proc` leads
+to that file past its directory, and is exempt.
 
 The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
 and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer

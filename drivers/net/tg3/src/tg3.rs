@@ -959,6 +959,9 @@ pub struct Tg3Nic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// Cycle-stamp of the TX post occupying each ring slot (`0` =
     /// nothing outstanding). `transmit` stamps on post;
     /// `poll_tx_completions` clears on reap; the watchdog ages the
@@ -1227,6 +1230,7 @@ impl Tg3Nic {
             addr: device.addr,
             ifname: crate::publish::IfName::new(),
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             tx_posted_at: IrqSafeSpinLock::new([0; TX_RING_LEN]),
             carrier_up: AtomicBool::new(link_up),
             recovering: AtomicBool::new(false),
@@ -1387,6 +1391,7 @@ impl Tg3Nic {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
     }
@@ -1401,6 +1406,7 @@ impl Tg3Nic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         if !pm::chip_reset_plan(&pm::MmioBank::new(&self.mmio)) {
             return Err(NicError::ResetTimeout);
         }
@@ -1602,6 +1608,8 @@ impl Tg3Nic {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return Err(NicError::Recovering);
         }
+        // `tg3_reset_task`: `tg3_netif_stop` disables NAPI first.
+        let _stopped = self.poll_gate.stop();
         let result = self.recover_inner();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -1947,9 +1955,13 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        tg3_rx_pump(d1, rx_prod).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            tg3_rx_pump(d1, rx_prod).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
 
     // `dev_watchdog` (issue #796): a timer every `watchdog_timeo`
     // (5 s) that queues the reset when a transmit is stuck; it
@@ -1971,7 +1983,13 @@ async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N
     // metadata instead of leaving it a probe-time photograph.
     let mut last_up = device.live_link_up();
     loop {
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_scheduler::yield_now().await;
+            continue;
+        };
         let up = device.live_link_up();
+        let received = device.receive();
+        drop(pass);
         // Keep the watchdog's carrier sample current: the timer
         // callback must not wait on the MDIO bus itself (issue
         // #796).
@@ -1983,7 +2001,7 @@ async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N
                 crate::publish::LinkSample::carrier_only(up),
             );
         }
-        if let Some(pkt) = device.receive() {
+        if let Some(pkt) = received {
             let dma_buf =
                 alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
@@ -2691,6 +2709,7 @@ mod smoke {
                 addr: narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(0, 0, 0, 0)),
                 ifname: crate::publish::IfName::new(),
                 suspended: AtomicBool::new(false),
+                poll_gate: narf_net::napi::PollGate::new(),
                 tx_posted_at: IrqSafeSpinLock::new([0; TX_RING_LEN]),
                 carrier_up: AtomicBool::new(true),
                 recovering: AtomicBool::new(false),

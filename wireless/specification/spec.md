@@ -1467,6 +1467,16 @@ authority.
 the feature (-EOPNOTSUPP); they are applied after the type change through
 `set_monitor_mu_mimo(groups, follow)`.
 
+**Order of requests.** Linux runs an nl80211 operation in the caller, under
+the wiphy mutex, and defers through one work list per wiphy
+(`wiphy_work_queue`). NARF runs SCAN, CONNECT, DISCONNECT, the userspace-SME
+frames, FRAME, EXTERNAL_AUTH, JOIN/LEAVE_IBSS, the disconnect of a closed
+connection owner and the rfkill disconnect as tasks on any CPU.
+`wiphy_work::spawn(wiphy, request)` keeps their order: a request is polled for
+the first time only after the request of the same wiphy that was spawned before
+it. Later polls may overlap, since a CONNECT with SAE waits for the
+EXTERNAL_AUTH that follows it.
+
 **IBSS (ad-hoc).** `WirelessModes::ADHOC` advertises
 `NL80211_IFTYPE_ADHOC`; `supports_ibss()` adds `JOIN_IBSS`/`LEAVE_IBSS`
 (43/44) to the supported commands, and `SET_INTERFACE` reaches
@@ -1477,7 +1487,7 @@ defaulting to the band's mandatory set, `nl80211_parse_mcast_rate`, static
 WEP keys refused, CONTROL_PORT_OVER_NL80211 only with the ext feature); only
 20 MHz no-HT is accepted because neither `NL80211_FEATURE_HT_IBSS` nor
 `NL80211_EXT_FEATURE_VHT_IBSS` is advertised. The netdev must be up and of
-type ADHOC. `join_ibss(params)` / `leave_ibss()` run on a spawned task; the
+type ADHOC. `join_ibss(params)` / `leave_ibss()` run on a spawned task, in order (below); the
 driver reports the join with `nl80211::notify_ibss_joined(name, bssid)`
 (`cfg80211_ibss_joined`) and peers with `nl80211::notify_station(name, mac,
 added)` (`cfg80211_new_sta`/`cfg80211_del_sta`). GET_STATION lists IBSS
