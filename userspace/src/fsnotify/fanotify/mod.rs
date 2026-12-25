@@ -6,9 +6,10 @@
 
 //! fanotify(7) on top of the shared marks: which events a group gets, what each
 //! remembers, and the answers that permission events wait for. [`read`] hands
-//! events to the program.
+//! events to the program, and [`syscalls`] makes groups and marks.
 
 pub(crate) mod read;
+pub(crate) mod syscalls;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

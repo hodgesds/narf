@@ -8073,6 +8073,7 @@ pub(crate) const CAP_SYS_MODULE: u32 = 16;
 pub(crate) const CAP_SYS_CHROOT: u32 = 18;
 pub(crate) const CAP_SYS_NICE: u32 = 23;
 pub(crate) const CAP_SYS_ADMIN: u32 = 21;
+pub(crate) const CAP_AUDIT_WRITE: u32 = 29;
 /// `CAP_SYS_BOOT` (`include/uapi/linux/capability.h`: 22) — `reboot(2)` and
 /// `kexec_load(2)`. `kernel/reboot.c` checks it against the caller's ACTIVE
 /// PID namespace's user namespace, so a container owner holds it over its own

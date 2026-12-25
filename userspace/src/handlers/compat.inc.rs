@@ -3574,6 +3574,20 @@ pub(crate) fn user_path_lookup(
     })
 }
 
+/// The namespace that following `raw` ends at, a link of `/proc/<pid>/ns`: as no
+/// name leads to it, [`user_path_lookup`] does not find it.
+#[cfg(feature = "container")]
+#[allow(dead_code)] // for a later part
+pub(crate) fn namespace_at(
+    task: u64,
+    dirfd: i64,
+    raw: &str,
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+    let path = walk_path_at(task, dirfd, raw).ok()?;
+    let namespace = proc_namespace_fd_from_path(task, &path, &apply_chroot("/proc"))?;
+    Some(namespace)
+}
+
 /// `path_permission(&path, mask)` on a node [`user_path_lookup`] found:
 /// mode bits plus the file's ACCESS ACL. Errors are POSITIVE errnos.
 pub(crate) fn looked_up_permission(
@@ -7107,6 +7121,13 @@ fn statfs_f_flags(mnt: u64, sb: u64) -> u64 {
     flags
 }
 
+/// `statfs`'s `f_fsid` of the filesystem `fs`, whose files have the `st_dev`
+/// `dev`: `u64_to_fsid(huge_encode_dev(sb->s_dev))`, which is encoded as `st_dev`
+/// is, unless the filesystem derives its own.
+pub(crate) fn fsid_of(fs: &dyn narf_filesystem::FsInstance, dev: u64) -> u64 {
+    fs.statfs_fsid().unwrap_or(dev)
+}
+
 /// Errors are POSITIVE errnos. The destination is only touched after the
 /// filesystem answered — `user_statfs`/`fd_statfs` run `vfs_statfs` first and
 /// `copy_to_user` last — so a bad `buf` never hides a lookup error. `path` is
@@ -7136,13 +7157,8 @@ fn fill_statfs_for_path(path: &str, buf_ptr: u64) -> Result<(), i64> {
         current_mount_flags_at(path),
         narf_filesystem::sb_flags::of(&fs),
     );
-    // `u64_to_fsid(huge_encode_dev(sb->s_dev))` unless the filesystem
-    // derives its own; `huge_encode_dev` is the encoding `st_dev` reports.
-    let f_fsid = fs.statfs_fsid().unwrap_or_else(|| {
-        stat_ino_path_dir_aware(path)
-            .map(|stat| stat.5.dev)
-            .unwrap_or(0)
-    });
+    let dev = stat_ino_path_dir_aware(path).map_or(0, |stat| stat.5.dev);
+    let f_fsid = fsid_of(&*fs, dev);
     let stat = StatfsBuf {
         f_type: fs.magic(),
         f_fsid,
