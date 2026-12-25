@@ -1551,6 +1551,7 @@ fn magic_link_jump(
     };
     // Linux lands on the file; only what follows the link is walked.
     if let Some(search) = search {
+        search.landed = resolved.remaining.is_empty();
         if let Some(held) = linked_inode(owner, link) {
             search.start_at(path_components(&path), held);
         }
@@ -1925,7 +1926,8 @@ fn search_by_name(
     Ok((host, new_search(0, None), None))
 }
 
-/// `may_lookup` on each directory a walk searched.
+/// `may_lookup` on each directory a walk searched, and `may_follow_link` on the
+/// last links that it followed.
 fn may_search_all(
     task: u64,
     search: &mut narf_filesystem::PinnedSearch,
@@ -1939,7 +1941,16 @@ fn may_search_all(
             dir_permitted(&*dir, task, MAY_SEARCH, creds).map_err(|error| -copy_fs_errno(error))?;
         }
     }
-    if search.refused {
+    // `may_follow_link`: links that only their owner may follow.
+    let is_callers = |owner: &u32| {
+        let ids = read_uidgid(task);
+        let caller = match creds {
+            PtraceCreds::Access => ids.uid,
+            PtraceCreds::Fs | PtraceCreds::Real => ids.fsuid,
+        };
+        *owner == caller
+    };
+    if search.refused || !search.links.iter().all(is_callers) {
         return Err(-EACCES);
     }
     Ok(())

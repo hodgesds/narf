@@ -2160,6 +2160,58 @@ const OPEN_JUMPS: u8 = 4;
 /// create found the name taken by another task's (`open_impl_reserved`).
 const OPEN_CREATE_REWALKS: u8 = 2;
 
+/// `may_create_in_sticky`: whether an open with `O_CREAT` may take `file`, which
+/// was there already under the name `path`. In a sticky directory that everybody
+/// may write to only a file of the caller's own is taken, or one of the owner of
+/// the directory; with `fs.protected_fifos` and `fs.protected_regular` at 2 that
+/// also goes for a directory that its group may write to. A FIFO or a regular
+/// file is subject to that only if its sysctl is on. The error is a positive
+/// errno.
+///
+/// `parent` is the directory of `file` if the caller has it.
+#[inline(never)]
+fn may_create_in_sticky(
+    task: u64,
+    path: &str,
+    parent: Option<&dyn narf_filesystem::DirOps>,
+    file: &dyn narf_filesystem::FileOps,
+) -> Result<(), i64> {
+    use narf_filesystem::{procfs::sys_fs, FileType};
+    const STICKY: u16 = 0o1000;
+    let level = match file.stat().mode.file_type {
+        FileType::File => sys_fs::protected_regular(),
+        FileType::Fifo => sys_fs::protected_fifos(),
+        _ => 1,
+    };
+    if level == 0 {
+        return Ok(());
+    }
+    let looked_up;
+    let dir = match parent {
+        Some(dir) => dir,
+        None => match resolve_parent_dir_async(path) {
+            Some((dir, _)) => {
+                looked_up = dir;
+                &*looked_up
+            }
+            None => return Ok(()),
+        },
+    };
+    let mode = dir.dir_mode();
+    if mode & STICKY == 0 {
+        return Ok(());
+    }
+    let (owner, _) = file.owners();
+    let mapped = owner != narf_filesystem::idmap::INVALID_ID;
+    if mapped && (owner == dir.dir_owners().0 || owner == current_host_fsuid(task)) {
+        return Ok(());
+    }
+    if mode & 0o002 != 0 || (level >= 2 && mode & 0o020 != 0) {
+        return Err(EACCES);
+    }
+    Ok(())
+}
+
 /// Continue an `open(2)` transaction after its descriptor number has been
 /// reserved. A proc-fd magic link may re-enter this path with its target;
 /// carrying the reservation prevents a concurrent `CLONE_FILES` sibling from
@@ -3224,6 +3276,14 @@ fn open_impl_reserved(
     // that resolve as `DirOps`; this covers directory-typed file nodes.
     {
         let is_dir = ops.stat().mode.file_type == narf_filesystem::FileType::Dir;
+        // The link to an open file leads to it past the directory it is in.
+        let by_name = mnt_len == 0 && jumps == 0 && !path_owned.jumped();
+        if flags & O_CREAT != 0 && !created && !is_dir && by_name {
+            if let Err(errno) = may_create_in_sticky(task, path, open_parent.as_deref(), &*ops) {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
         if want_dir && !is_dir {
             ctx.set_return(errno_ret(ENOTDIR)); // -ENOTDIR
             return;
