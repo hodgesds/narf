@@ -114,7 +114,7 @@ impl Drop for InReset {
     }
 }
 /// `amdgpu_in_reset`.
-fn in_reset() -> bool {
+pub(crate) fn in_reset() -> bool {
     RESETS_RUNNING.load(Ordering::Acquire) != 0
 }
 
